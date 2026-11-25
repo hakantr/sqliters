@@ -6168,6 +6168,24 @@ fn check_c_prepare_error(
     usage: Option<&cgen::SelectSchemaUse>,
     sql: &str,
 ) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
+    let write_target = match stmt {
+        Some(Stmt::Insert(insert)) => Some(&insert.table),
+        Some(Stmt::Update(update)) => Some(&update.table),
+        Some(Stmt::Delete(delete)) => Some(&delete.table),
+        _ => None,
+    };
+    if !inner.authorizer.is_some()
+        && write_target.is_some_and(|name| {
+            matches!(inner.db_set.find_relation_ref_in_set(name),
+                Ok(Some((_, db_set::RelationRef::View(_)))))
+        })
+        && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
+            cgen::c_prepare_diagnostic(inner, sql)
+        && code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
+    {
+        return Err(SqliteError::with_extended(code, message)
+            .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+    }
     if !usage.is_some_and(|u| u.btree_mask.is_none()) {
         return Ok(None);
     }
