@@ -229,6 +229,9 @@ impl Host for EngineHost<'_> {
         }
         self.db_set.pragma_file_control(sqliters_types::DatabaseId(i_db), name, value)
     }
+    fn pragma_temp_directory(&self) -> Option<String> {
+        sqliters_vfs::temporary_directory()
+    }
     fn pragma_mmap_size(&self, i_db: usize, request: Option<i64>) -> Option<sqliters_types::Result<Option<i64>>> {
         let slot = self.db_set.slots().get(i_db)?;
         if i_db == 1 && slot.btree.is_none() { return Some(Ok(None)); }

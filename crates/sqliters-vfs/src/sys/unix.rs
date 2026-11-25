@@ -77,14 +77,20 @@ pub(crate) const O_NOFOLLOW: i32 = 0;
 
 /// Selects the first usable directory in the Unix temporary-file search.
 fn temp_file_dir() -> Option<PathBuf> {
-    const W_OK: i32 = 2;
-    const X_OK: i32 = 1;
-    std::env::var_os("SQLITE_TMPDIR")
+    crate::temporary_directory()
+        .map(std::ffi::OsString::from)
         .into_iter()
+        .chain(std::env::var_os("SQLITE_TMPDIR"))
         .chain(std::env::var_os("TMPDIR"))
         .map(PathBuf::from)
         .chain(["/var/tmp", "/usr/tmp", "/tmp", "."].map(PathBuf::from))
-        .find(|dir| dir.is_dir() && path_access(dir, W_OK | X_OK))
+        .find(|dir| temporary_directory_writable(dir))
+}
+
+pub(crate) fn temporary_directory_writable(path: &Path) -> bool {
+    const W_OK: i32 = 2;
+    const X_OK: i32 = 1;
+    path.is_dir() && path_access(path, W_OK | X_OK)
 }
 
 fn path_access(path: &Path, mode: i32) -> bool {

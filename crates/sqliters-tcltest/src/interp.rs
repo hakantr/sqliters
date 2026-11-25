@@ -2939,6 +2939,32 @@ impl<'scope> TclInterp<'scope> {
                 let p = self.resolve_path(args.get(1).map_or(".", String::as_str));
                 Ok(p.to_string_lossy().into_owned())
             }
+            "nativename" => {
+                let [_, name] = args else {
+                    return Err(TclControl::Error("wrong # args: should be \"file nativename name\"".to_owned()));
+                };
+                let expanded;
+                let path = if name == "~" || name.starts_with("~/") {
+                    let home = std::env::home_dir().ok_or_else(|| {
+                        TclControl::Error("couldn't find HOME environment variable to expand path".to_owned())
+                    })?;
+                    expanded = home.join(name.get(2..).unwrap_or_default());
+                    expanded.to_string_lossy()
+                } else {
+                    std::borrow::Cow::Borrowed(name.as_str())
+                };
+                #[cfg(windows)]
+                return Ok(path.replace('/', "\\"));
+                #[cfg(not(windows))]
+                {
+                    let mut native = String::new();
+                    if path.starts_with('/') {
+                        native.push('/');
+                    }
+                    native.push_str(&path.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/"));
+                    Ok(native)
+                }
+            }
             "extension" => {
                 let p = Path::new(args.get(1).map_or("", String::as_str));
                 Ok(p.extension()

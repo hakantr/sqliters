@@ -1593,6 +1593,12 @@ impl DatabaseSet {
         if self.temp_store == mode {
             return Ok(false);
         }
+        let closed = self.invalidate_temp_storage(in_autocommit)?;
+        self.temp_store = mode;
+        Ok(closed)
+    }
+
+    fn invalidate_temp_storage(&mut self, in_autocommit: bool) -> Result<bool> {
         if let Some(ref mut bt) = self.slots[1].btree {
             if !in_autocommit || bt.transaction_state() != TransactionState::Open {
                 return Err(SqliteError::new(
@@ -1611,10 +1617,8 @@ impl DatabaseSet {
             let temp_inst = self.slots[1].schema_instance_id;
             self.invalidate_blobs_for_instance(temp_inst);
             self.vtab_registry.disconnect_schema("temp");
-            self.temp_store = mode;
             return Ok(true);
         }
-        self.temp_store = mode;
         Ok(false)
     }
 
@@ -1622,14 +1626,34 @@ impl DatabaseSet {
     pub(crate) fn set_sql_temp_store(&mut self, mode: TempStoreMode, in_autocommit: bool) -> Result<bool> {
         let closed = self.set_temp_store(mode, in_autocommit)?;
         if closed {
-            self.c_clear_all_schemas();
-            for slot in &mut self.slots {
-                if slot.btree.is_some() {
-                    slot.schema = Schema::default();
-                }
-            }
+            self.clear_schemas_after_temp_invalidation();
         }
         Ok(closed)
+    }
+
+    fn clear_schemas_after_temp_invalidation(&mut self) {
+        self.c_clear_all_schemas();
+        for slot in &mut self.slots {
+            if slot.btree.is_some() {
+                slot.schema = Schema::default();
+            }
+        }
+    }
+
+    pub(crate) fn set_temp_store_directory(&mut self, directory: String, in_autocommit: bool) -> Result<bool> {
+        if !directory.is_empty() && !self.disk_vfs.temporary_directory_writable(Path::new(&directory)) {
+            return Err(SqliteError::new(ErrorCode::Error, "not a writable directory"));
+        }
+        let invalidation = if self.temp_store.is_memory() {
+            Ok(false)
+        } else {
+            self.invalidate_temp_storage(in_autocommit)
+        };
+        sqliters_vfs::set_temporary_directory((!directory.is_empty()).then_some(directory));
+        if invalidation.as_ref().is_ok_and(|closed| *closed) {
+            self.clear_schemas_after_temp_invalidation();
+        }
+        invalidation
     }
 
     /// Finds a database slot by case-insensitive schema name across `0..nDb`, **including** slot `1`

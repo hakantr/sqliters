@@ -7199,6 +7199,13 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
                     inner.v1_expire_generation += 1;
                 }
             }
+            PrepareEffect::TempStoreDirectory(directory) => {
+                let auto_commit = inner.is_autocommit();
+                if inner.db_set.set_temp_store_directory(directory, auto_commit)? {
+                    inner.schema_generation += 1;
+                    inner.v1_expire_generation += 1;
+                }
+            }
             PrepareEffect::LockingMode { i_db, mode } => {
                 let mode = if mode == 0 { LockingMode::Normal } else { LockingMode::Exclusive };
                 if let Some(id) = i_db {

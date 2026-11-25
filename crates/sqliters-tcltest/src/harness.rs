@@ -447,6 +447,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("subquery", true),
     ("tclvar", true),
     ("tempdb", true),
+    ("wsd", true),
     ("threadsafe", true),
     ("trace", true),
     ("trigger", true),
@@ -651,6 +652,10 @@ impl Vfs for HarnessVfs {
 
     fn lock_geometry(&self) -> LockGeometry {
         self.inner.lock_geometry()
+    }
+
+    fn temporary_directory_writable(&self, path: &Path) -> bool {
+        self.inner.temporary_directory_writable(path)
     }
 
     fn open(

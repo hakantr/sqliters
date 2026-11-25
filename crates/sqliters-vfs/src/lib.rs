@@ -506,6 +506,11 @@ pub trait Vfs: Send + Sync {
         false
     }
 
+    /// Whether a path can be selected for temporary database files.
+    fn temporary_directory_writable(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// Byte-range lock geometry configured for this VFS (`LockGeometry::PRODUCTION` by default).
     fn lock_geometry(&self) -> LockGeometry {
         LockGeometry::PRODUCTION
@@ -2367,6 +2372,18 @@ impl shm::ShmBackend for WinShmSession {
 
 // ============================================================================
 // Standard OS Filesystem VFS (`OsFile` & `OsVfs`)
+
+static TEMPORARY_DIRECTORY: RwLock<Option<String>> = RwLock::new(None);
+
+/// The process-wide temporary directory configured by SQLite's directory pragma.
+pub fn temporary_directory() -> Option<String> {
+    TEMPORARY_DIRECTORY.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// Replaces the process-wide directory. An empty pragma clears the override.
+pub fn set_temporary_directory(directory: Option<String>) {
+    *TEMPORARY_DIRECTORY.write().unwrap_or_else(std::sync::PoisonError::into_inner) = directory;
+}
 // ============================================================================
 
 #[cfg(test)]
@@ -3789,6 +3806,17 @@ impl Vfs for OsVfs {
         self.lock_geometry
     }
 
+    fn temporary_directory_writable(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            sys::unix::temporary_directory_writable(path)
+        }
+        #[cfg(not(unix))]
+        {
+            fs::metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.permissions().readonly())
+        }
+    }
+
     fn open(&self, path: Option<&Path>, flags: OpenFlags) -> Result<Box<dyn VfsFile>> {
         if flags.contains(OpenFlags::AUTOPROXY) {
             return Err(SqliteError::new(
@@ -4189,7 +4217,10 @@ fn make_temp_file_path() -> PathBuf {
     for b in rnd {
         suffix.push_str(&format!("{b:02x}"));
     }
-    std::env::temp_dir().join(format!("etilqs_{suffix}"))
+    let directory = temporary_directory().map(PathBuf::from)
+        .filter(|path| OsVfs::new().temporary_directory_writable(path))
+        .unwrap_or_else(std::env::temp_dir);
+    directory.join(format!("etilqs_{suffix}"))
 }
 
 #[cfg(test)]

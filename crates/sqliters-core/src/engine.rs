@@ -50460,6 +50460,21 @@ fn exec_pragma(
                 Value::Integer(ctx.db_set.temp_store().as_int()),
             ));
         }
+        "TEMP_STORE_DIRECTORY" => {
+            if let Some(value) = value {
+                let auto_commit = is_in_autocommit(ctx);
+                if ctx.db_set.set_temp_store_directory(pragma_to_string(value), auto_commit)? {
+                    *ctx.schema_generation += 1;
+                    *ctx.v1_expire_generation += 1;
+                }
+                return Ok(QueryOutput::default());
+            }
+            return Ok(QueryOutput {
+                column_names: vec!["temp_store_directory".to_owned()],
+                rows: sqliters_vfs::temporary_directory().into_iter()
+                    .map(|path| vec![Value::Text(path)]).collect(),
+            });
+        }
         "WRITABLE_SCHEMA" => {
             if let Some(pv) = value {
                 let is_reset = matches!(

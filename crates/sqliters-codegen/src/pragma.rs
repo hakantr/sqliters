@@ -59,6 +59,7 @@ pub enum PrepareEffect {
     WalAutocheckpoint(i32),
     LockingMode { i_db: Option<usize>, mode: u8 },
     TempStore(u8),
+    TempStoreDirectory(String),
     Encoding(u8),
     WorkerThreads(i32),
     ShrinkMemory,
@@ -94,6 +95,7 @@ pub fn prepare_constant(name: &str) -> bool {
             "wal_autocheckpoint",
             "locking_mode",
             "temp_store",
+            "temp_store_directory",
             "encoding",
             "threads",
             "shrink_memory",
@@ -761,6 +763,14 @@ pub fn sqlite3_pragma(
                     p.db.host.note_pragma_effect(PrepareEffect::TempStore(mode));
                 }
             } else { return_int(p, current); }
+        }
+        40 => {
+            if let Some(directory) = right {
+                p.db.host.note_pragma_effect(PrepareEffect::TempStoreDirectory(directory.to_owned()));
+            } else if let Some(directory) = p.db.host.pragma_temp_directory() {
+                p.v.load_string(1, &directory);
+                p.v.add_op2(OP_ResultRow, 1, 1);
+            }
         }
         41 => {
             if let Some(n) = right.and_then(worker_threads_setting) {
