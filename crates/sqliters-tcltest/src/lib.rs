@@ -204,7 +204,8 @@ pub fn strip_test_comments(raw_tcl: &str) -> String {
                 && !trimmed.starts_with("# ")
                 && trimmed != "#"
                 && !trimmed.bytes().all(|b| b == b'#');
-            if !is_nested_literal_data && !trimmed.contains('\'') && !trimmed.contains('/') {
+            // Tcl counts braces in comments while collecting a braced command body.
+            if !is_nested_literal_data && !trimmed.contains(['{', '}', '\'', '/']) {
                 prev_backslash_cont = trimmed.ends_with('\\');
                 continue;
             }

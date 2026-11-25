@@ -207,11 +207,9 @@ fn register_builtin_extension_functions(
         });
     }
 
-    functions.register_scalar("fts5", Some(1), FunctionFlags::NONE, |args| {
-        Ok(RuntimeValue::plain(Fts5AuxRegistry::eval_fts5_ptr_func(
-            &args[0].value,
-        )))
-    });
+    functions.register_scalar_shared(
+        "fts5", Some(1), FunctionFlags::NONE, Arc::clone(fts5_api_scalar()),
+    );
 
     functions.register_scalar(
         "fts5_source_id",
@@ -283,6 +281,13 @@ fn register_builtin_extension_functions(
             "__sqliters_builtin_rtreecheck__",
         ))
     });
+}
+
+fn fts5_api_scalar() -> &'static ScalarFunctionCallback {
+    static CALLBACK: std::sync::OnceLock<ScalarFunctionCallback> = std::sync::OnceLock::new();
+    CALLBACK.get_or_init(|| Arc::new(|args: &[RuntimeValue]| {
+        Ok(RuntimeValue::plain(Fts5AuxRegistry::eval_fts5_ptr_func(&args[0].value)))
+    }))
 }
 
 /// `true` when the calling thread is currently inside the execution gate of *any* connection (it is
@@ -4321,6 +4326,11 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        if !inner.functions.find_scalar("fts5", 1)
+            .is_some_and(|function| Arc::ptr_eq(&function.callback, fts5_api_scalar()))
+        {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
         if !inner.functions.has_scalar_name(name) && !inner.functions.has_aggregate_name(name) {
             let label = name.to_owned();
             inner.prepare_function_change(false)?;
