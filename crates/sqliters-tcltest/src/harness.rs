@@ -745,7 +745,7 @@ fn register_builtin_test_extensions(conn: &Connection) {
         FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS,
         || Box::new(Md5SumAcc(Vec::new())),
     );
-    let _ = conn.register_test_fts5_expr_functions();
+    let _ = conn.register_test_fts5_sql_functions();
     let _ = conn.register_test_fts5_structure();
 }
 

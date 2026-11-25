@@ -3459,6 +3459,33 @@ pub use expr::fts5_expr_for_testing;
 mod test_structure;
 #[cfg(feature = "test-diagnostics")]
 pub use test_structure::Fts5StructureModule;
+
+/// `fts5_decode` and `fts5_decode_none` from the test fixture.
+#[cfg(feature = "test-diagnostics")]
+pub fn fts5_decode_for_testing(rowid: &Value, record: &Value, detail_none: bool) -> Result<Value> {
+    let bytes = fts5_value_bytes(record).unwrap_or_default();
+    crate::fts5_index::test_diagnostics::describe_record(rowid.to_integer_lossy(), &bytes, detail_none)
+        .map(Value::Text)
+}
+
+/// `fts5_rowid` from the test fixture.
+#[cfg(feature = "test-diagnostics")]
+pub fn fts5_rowid_for_testing(args: &[sqliters_types::RuntimeValue]) -> Result<Value> {
+    let Some(first) = args.first() else {
+        return Err(fts5_query_err("should be: fts5_rowid(subject, ....)"));
+    };
+    let name = fts5_value_text(&first.value).unwrap_or_default();
+    if !name.split('\0').next().unwrap_or_default().eq_ignore_ascii_case("segment") {
+        return Err(fts5_query_err("first arg to fts5_rowid() must be 'segment'"));
+    }
+    let [_, segment, page] = args else {
+        return Err(fts5_query_err("should be: fts5_rowid('segment', segid, pgno))"));
+    };
+    Ok(Value::Integer(crate::fts5_index::segment_rowid(
+        segment.value.to_integer_lossy() as i32,
+        page.value.to_integer_lossy() as i32,
+    )))
+}
 mod main;
 mod vocab;
 pub use main::{Fts5AuxRegistry, Fts5AuxTarget};

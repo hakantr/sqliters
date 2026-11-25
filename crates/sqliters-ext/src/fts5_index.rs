@@ -5327,6 +5327,8 @@ impl Fts5Index {
 }
 
 mod read;
+#[cfg(feature = "test-diagnostics")]
+pub(crate) mod test_diagnostics;
 pub(crate) use read::*;
 
 #[cfg(test)]

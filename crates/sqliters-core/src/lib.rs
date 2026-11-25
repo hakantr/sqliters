@@ -4254,16 +4254,24 @@ impl Connection {
         Ok(())
     }
 
-    /// Register the FTS5 expression formatters from SQLite's test build.
+    /// Register the FTS5 diagnostic scalars from SQLite's test build.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
-    pub fn register_test_fts5_expr_functions(&self) -> Result<()> {
+    pub fn register_test_fts5_sql_functions(&self) -> Result<()> {
         for (name, tcl) in [("fts5_expr", false), ("fts5_expr_tcl", true)] {
             self.create_scalar_function(name, -1, FunctionFlags::NONE, move |args| {
                 sqliters_ext::fts5_expr_for_testing(args, tcl).map(RuntimeValue::plain)
             })?;
         }
-        Ok(())
+        for (name, detail_none) in [("fts5_decode", false), ("fts5_decode_none", true)] {
+            self.create_scalar_function(name, 2, FunctionFlags::NONE, move |args| {
+                sqliters_ext::fts5_decode_for_testing(&args[0].value, &args[1].value, detail_none)
+                    .map(RuntimeValue::plain)
+            })?;
+        }
+        self.create_scalar_function("fts5_rowid", -1, FunctionFlags::NONE, |args| {
+            sqliters_ext::fts5_rowid_for_testing(args).map(RuntimeValue::plain)
+        })
     }
 
     /// Register SQLite's `fts5_structure` fixture module.
