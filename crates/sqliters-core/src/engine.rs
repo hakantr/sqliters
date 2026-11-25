@@ -36914,6 +36914,15 @@ fn validate_drop_or_alter_schema_table_in_set(
     Ok(())
 }
 
+fn create_table_collision_error(ct: &CreateTableStmt, object_kind: &str) -> SqliteError {
+    // sqlite3StartTable renders the original unqualified name token with %T.
+    let name = ct.catalog_sql.strip_prefix("CREATE TABLE ")
+        .and_then(|sql| tokenize(sql).ok())
+        .and_then(|tokens| tokens.first().map(|token| token.text))
+        .unwrap_or(&ct.name.name);
+    SqliteError::new(ErrorCode::Error, format!("{object_kind} {name} already exists"))
+}
+
 fn exec_create_table(ctx: &mut ExecContext<'_>, ct: &CreateTableStmt) -> Result<()> {
     exec_create_table_started(ctx, ct, None)
 }
@@ -37010,19 +37019,13 @@ fn exec_create_table_started(
             if ct.if_not_exists {
                 return Ok(());
             }
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("table {} already exists", ct.name.name),
-            ));
+            return Err(create_table_collision_error(ct, "table"));
         }
         if slot.schema.find_view(&ct.name.name).is_some() {
             if ct.if_not_exists {
                 return Ok(());
             }
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("view {} already exists", ct.name.name),
-            ));
+            return Err(create_table_collision_error(ct, "view"));
         }
         if slot.schema.find_index(&ct.name.name).is_some() {
             return Err(SqliteError::new(
@@ -52685,19 +52688,13 @@ pub(crate) fn validate_and_infer_columns(
                     if ct.if_not_exists {
                         return Ok(Vec::new());
                     }
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        format!("table {} already exists", ct.name.name),
-                    ));
+                    return Err(create_table_collision_error(ct, "table"));
                 }
                 if slot.schema.find_view(&ct.name.name).is_some() {
                     if ct.if_not_exists {
                         return Ok(Vec::new());
                     }
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        format!("view {} already exists", ct.name.name),
-                    ));
+                    return Err(create_table_collision_error(ct, "view"));
                 }
                 if slot.schema.find_index(&ct.name.name).is_some() {
                     return Err(SqliteError::new(

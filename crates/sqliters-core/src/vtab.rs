@@ -93,8 +93,12 @@ pub fn parse_declare_vtab_sql(
             "vtable constructor did not declare schema",
         ));
     }
+    if !sqliters_codegen::vtab::has_declare_vtab_prefix(create_table_sql) {
+        return Err(SqliteError::new(ErrorCode::Error, "syntax error"));
+    }
+    // sqlite3_declare_vtab forwards the nested parser's message after checking the prefix.
     let parsed = parse_one(create_table_sql)
-        .map_err(|_| SqliteError::new(ErrorCode::Error, "syntax error"))?;
+        .map_err(|err| SqliteError::new(ErrorCode::Error, err.message))?;
     let mut ct = match parsed {
         (Some(Stmt::CreateTable(ct)), tail) => {
             if !tail.trim().is_empty() {

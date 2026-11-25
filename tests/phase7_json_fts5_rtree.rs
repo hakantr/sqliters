@@ -803,6 +803,50 @@ fn test_fts5_external_content_contentless_integrity_check_and_fts5vocab() {
 // ============================================================================
 
 #[test]
+fn test_rtree_constructor_diagnostics_match_c() {
+    let cases = [
+        (
+            "CREATE TABLE boxes_rowid(a);",
+            "boxes",
+            "id",
+            "table \"boxes_rowid\" already exists",
+        ),
+        (
+            "CREATE VIEW boxes_node AS SELECT 1;",
+            "boxes",
+            "id",
+            "view \"boxes_node\" already exists",
+        ),
+        (
+            "CREATE TABLE \"boxes\"\"map_parent\"(a);",
+            "\"boxes\"\"map\"",
+            "id",
+            "table \"boxes\"\"map_parent\" already exists",
+        ),
+        ("", "boxes", "index", "near \"index\": syntax error"),
+    ];
+    for (setup, name, id, expected) in cases {
+        let create = format!("CREATE VIRTUAL TABLE {name} USING rtree({id}, min_x, max_x);");
+        let reference = Command::new(sqlite_ext_bin())
+            .args(["-init", "/dev/null", "-batch", "-bail", ":memory:"])
+            .arg(format!("{setup}\n{create}"))
+            .output()
+            .expect("execute C SQLite R-Tree constructor");
+        assert!(!reference.status.success());
+        let stderr = String::from_utf8(reference.stderr).unwrap();
+        assert_eq!(stderr.trim().split_once(": ").unwrap().1, expected);
+
+        let conn = Connection::open_in_memory().unwrap();
+        let schema = "SELECT name, sql FROM sqlite_schema ORDER BY name";
+        let before = run_sqliters_lines(&conn, setup, schema);
+        let error = conn.execute(&create).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Error);
+        assert_eq!(error.message, expected);
+        assert_eq!(run_sqliters_lines(&conn, "", schema), before);
+    }
+}
+
+#[test]
 fn test_rtree_and_rtree_i32_splits_updates_deletes_and_differential_parity() {
     let ext_bin = sqlite_ext_bin();
     let mut sql = String::from(
