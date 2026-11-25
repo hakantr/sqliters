@@ -1183,6 +1183,10 @@ impl Schema {
     }
 
     fn load_inner(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
+        let format = btree.pager().header().schema_format as u8;
+        if i32::from(format) > sqliters_codegen::consts::SQLITE_MAX_FILE_FORMAT {
+            return Err(SqliteError::new(ErrorCode::Error, "unsupported file format"));
+        }
         let enc = btree.encoding();
         let writable_schema = btree.writable_schema();
         let raw_rows = scan_table_incremental(btree, 1)?;
@@ -2001,7 +2005,7 @@ pub fn build_table_schema_from_ast(
                 has_pk = true;
                 let resolved = resolve_indexed_columns(&columns, pk_cols, false)?;
                 for (ord, ic) in resolved.iter().enumerate() {
-                    if let Some(ci) = ic.col_idx {
+                    if let Some(ci) = ic.col_idx && !columns[ci].is_primary_key {
                         columns[ci].is_primary_key = true;
                         columns[ci].pk_order = ord + 1;
                     }
@@ -2182,6 +2186,11 @@ pub fn build_table_schema_from_ast(
             if !is_dup {
                 without_rowid_pk_cols.push(ic);
             }
+        }
+        for (ci, col) in columns.iter_mut().enumerate().filter(|(_, col)| col.is_primary_key) {
+            col.pk_order = without_rowid_pk_cols.iter()
+                .position(|key| key.col_idx == Some(ci))
+                .map_or(0, |position| position + 1);
         }
 
         // 2. Append non-redundant PK columns (`desc = false` per `build.c:2558`) to all inline `UNIQUE` autoindexes.
