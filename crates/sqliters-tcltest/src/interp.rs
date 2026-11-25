@@ -2013,7 +2013,7 @@ impl<'scope> TclInterp<'scope> {
                 "-ascii" | "-dictionary" => kind = SortKind::Ascii,
                 "-decreasing" => decreasing = true,
                 "-increasing" => decreasing = false,
-                "-unique" => unique = true,
+                option if "-unique".starts_with(option) && option.len() >= 2 => unique = true,
                 "-nocase" => nocase = true,
                 "-index" if i + 2 < args.len() => {
                     index_opt = Some(args[i + 1].clone());
