@@ -319,6 +319,8 @@ pub struct Pager {
     lock_geometry: LockGeometry,
     db_kind: DatabaseKind,
     is_memdb_backing: bool,
+    /// `Pager.memVfs`: named memory storage still participates in file locking.
+    mem_vfs: bool,
 
     db_path: Option<PathBuf>,
     journal_path: Option<PathBuf>,
@@ -661,7 +663,8 @@ impl Pager {
 
         let readonly = readonly || options.immutable;
 
-        let journal_mode = if is_memdb_backing {
+        let mem_vfs = vfs.is_sqlite_memdb();
+        let journal_mode = if is_memdb_backing || mem_vfs {
             JournalMode::Memory
         } else {
             JournalMode::Delete
@@ -675,6 +678,7 @@ impl Pager {
             lock_geometry,
             db_kind,
             is_memdb_backing,
+            mem_vfs,
             mx_pgno: Pgno::MAX,
             db_path,
             journal_path,
@@ -979,7 +983,8 @@ impl Pager {
     /// Returns `true` when the pager is backed by heap memory or a temporary file (`sqlite3PagerIsMemdb`).
     #[inline]
     pub const fn is_pager_memdb(&self) -> bool {
-        self.is_memdb_backing || !matches!(self.db_kind, DatabaseKind::NamedDisk) || self.immutable
+        self.is_memdb_backing || self.mem_vfs
+            || !matches!(self.db_kind, DatabaseKind::NamedDisk) || self.immutable
     }
 
     /// Returns `true` when WAL mode is active or configured (`use_wal() || journal_mode == Wal`).
@@ -2544,7 +2549,7 @@ impl Pager {
     }
 
     fn wal_supported(&self) -> bool {
-        if self.db_kind != DatabaseKind::NamedDisk || self.is_memdb_backing || self.immutable {
+        if self.is_pager_memdb() {
             return false;
         }
         if self.locking_mode == LockingMode::Exclusive {

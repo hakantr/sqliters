@@ -83,7 +83,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 #[cfg(windows)]
 use std::sync::atomic::AtomicI64;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sqliters_types::{ErrorCode, LockGeometry, Result, SqliteError, extended};
@@ -494,6 +494,11 @@ pub trait VfsFile: Send + Sync {
 pub trait Vfs: Send + Sync {
     /// Name of this VFS (e.g. `"unix"`, `"win32"`, or `"memdb"`).
     fn name(&self) -> &str;
+
+    /// SQLite's URI-selected `memdb` VFS uses an in-memory rollback journal by default.
+    fn is_sqlite_memdb(&self) -> bool {
+        false
+    }
 
     /// Byte-range lock geometry configured for this VFS (`LockGeometry::PRODUCTION` by default).
     fn lock_geometry(&self) -> LockGeometry {
@@ -940,6 +945,7 @@ struct MemFile {
     entry: Arc<MemEntry>,
     readonly: bool,
     min_shm_granularity: usize,
+    sqlite_memdb: bool,
     held_lock: Mutex<LockLevel>,
     closed: Mutex<bool>,
 }
@@ -1063,7 +1069,7 @@ impl VfsFile for MemFile {
         if *held == LockLevel::NoLock {
             if let Some((wid, wlvl)) = state.writer
                 && wid != self.id
-                && wlvl >= LockLevel::Pending
+                && (self.sqlite_memdb || wlvl >= LockLevel::Pending)
             {
                 return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
             }
@@ -1092,7 +1098,7 @@ impl VfsFile for MemFile {
                 {
                     return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
                 }
-                if *held == LockLevel::Reserved {
+                if *held == LockLevel::Reserved && !self.sqlite_memdb {
                     state.writer = Some((self.id, LockLevel::Pending));
                     *held = LockLevel::Pending;
                 }
@@ -1265,7 +1271,7 @@ impl VfsFile for MemFile {
     }
 
     fn supports_wal_shm(&self) -> bool {
-        true
+        !self.sqlite_memdb
     }
 }
 
@@ -1274,6 +1280,7 @@ pub struct MemoryVfs {
     files: RwLock<HashMap<PathBuf, Arc<MemEntry>>>,
     lock_geometry: LockGeometry,
     min_shm_granularity: usize,
+    sqlite_memdb: bool,
 }
 
 impl Default for MemoryVfs {
@@ -1292,7 +1299,26 @@ impl MemoryVfs {
             files: RwLock::new(HashMap::new()),
             lock_geometry,
             min_shm_granularity: SHM_CHUNK_SIZE,
+            sqlite_memdb: false,
         }
+    }
+
+    /// A `vfs=memdb` database. A slash-prefixed name shares storage only while a
+    /// connection holds it, following `memdbOpen` and `memdbClose`.
+    pub fn for_sqlite_uri(name: &str, lock_geometry: LockGeometry) -> Arc<Self> {
+        static NAMED: OnceLock<Mutex<HashMap<String, Weak<MemoryVfs>>>> = OnceLock::new();
+        let new = || Arc::new(Self { sqlite_memdb: true, ..Self::with_lock_geometry(lock_geometry) });
+        if name.len() <= 1 || !name.starts_with(['/', '\\']) {
+            return new();
+        }
+        let mut named = NAMED.get_or_init(Mutex::default).lock().unwrap_or_else(|error| error.into_inner());
+        named.retain(|_, vfs| vfs.strong_count() != 0);
+        if let Some(open) = named.get(name).and_then(Weak::upgrade) {
+            return open;
+        }
+        let vfs = new();
+        named.insert(name.to_owned(), Arc::downgrade(&vfs));
+        vfs
     }
 
     /// Configures minimum `MapView` granularity in bytes (e.g. `65_536` to test 64 KiB page chunk
@@ -1393,6 +1419,7 @@ impl MemoryVfs {
             entry,
             readonly,
             min_shm_granularity: self.min_shm_granularity,
+            sqlite_memdb: self.sqlite_memdb,
             held_lock: Mutex::new(LockLevel::NoLock),
             closed: Mutex::new(false),
         }))
@@ -1402,6 +1429,10 @@ impl MemoryVfs {
 impl Vfs for MemoryVfs {
     fn name(&self) -> &str {
         "memdb"
+    }
+
+    fn is_sqlite_memdb(&self) -> bool {
+        self.sqlite_memdb
     }
 
     fn lock_geometry(&self) -> LockGeometry {

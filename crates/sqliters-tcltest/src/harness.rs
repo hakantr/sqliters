@@ -3276,6 +3276,7 @@ fn resolve_file_uri_in_cwd(raw_uri: &str, cwd: &Path) -> String {
     if path_part.is_empty()
         || path_part.starts_with('/')
         || query_lower.contains("mode=memory")
+        || Connection::uri_uses_memdb(raw_uri)
         || path_part == ":memory:"
     {
         return raw_uri.to_string();

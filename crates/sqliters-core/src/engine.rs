@@ -882,6 +882,17 @@ pub(crate) struct ParsedOpenTarget {
     pub explicit_mode: bool,
     pub immutable: bool,
     pub enable_8_3_names: bool,
+    pub(crate) sqlite_memdb: bool,
+}
+
+impl ParsedOpenTarget {
+    pub(crate) fn named_vfs(&self, default: &Arc<dyn Vfs>) -> Arc<dyn Vfs> {
+        if self.sqlite_memdb && !default.is_sqlite_memdb() {
+            MemoryVfs::for_sqlite_uri(&self.path, default.lock_geometry())
+        } else {
+            Arc::clone(default)
+        }
+    }
 }
 
 fn decode_uri_component(s: &str) -> String {
@@ -953,6 +964,7 @@ pub(crate) fn parse_sqlite_uri(
             explicit_mode: false,
             immutable: false,
             enable_8_3_names: false,
+            sqlite_memdb: false,
         });
     }
     if z_file == ":memory:" {
@@ -965,6 +977,7 @@ pub(crate) fn parse_sqlite_uri(
             explicit_mode: false,
             immutable: false,
             enable_8_3_names: false,
+            sqlite_memdb: false,
         });
     }
     if !uri_enabled || !z_file.starts_with("file:") {
@@ -977,6 +990,7 @@ pub(crate) fn parse_sqlite_uri(
             explicit_mode: false,
             immutable: false,
             enable_8_3_names: false,
+            sqlite_memdb: false,
         });
     }
 
@@ -1009,6 +1023,7 @@ pub(crate) fn parse_sqlite_uri(
     let mut mode_memory = false;
     let mut immutable = false;
     let mut enable_8_3_names = false;
+    let mut sqlite_memdb = false;
 
     if let Some(query) = query_opt {
         for pair in query.split('&') {
@@ -1033,6 +1048,7 @@ pub(crate) fn parse_sqlite_uri(
                             format!("no such vfs: {val}"),
                         ));
                     }
+                    sqlite_memdb = val == "memdb";
                 }
                 "cache" => {
                     if val != "shared" && val != "private" {
@@ -1110,6 +1126,7 @@ pub(crate) fn parse_sqlite_uri(
             explicit_mode,
             immutable: false,
             enable_8_3_names,
+            sqlite_memdb,
         });
     }
 
@@ -1124,6 +1141,7 @@ pub(crate) fn parse_sqlite_uri(
             explicit_mode,
             immutable: false,
             enable_8_3_names,
+            sqlite_memdb,
         });
     }
     if decoded_path.is_empty() {
@@ -1136,6 +1154,7 @@ pub(crate) fn parse_sqlite_uri(
             explicit_mode,
             immutable,
             enable_8_3_names,
+            sqlite_memdb,
         });
     }
 
@@ -1148,6 +1167,7 @@ pub(crate) fn parse_sqlite_uri(
         explicit_mode,
         immutable,
         enable_8_3_names,
+        sqlite_memdb,
     })
 }
 
@@ -1275,7 +1295,12 @@ fn exec_attach_database(
             Ok(bt)
         }
     } else {
-        let full_path = resolve_disk_path(ctx.working_dir, &parsed.path);
+        let vfs = parsed.named_vfs(ctx.db_set.disk_vfs());
+        let full_path = if parsed.sqlite_memdb {
+            PathBuf::from(&parsed.path)
+        } else {
+            resolve_disk_path(ctx.working_dir, &parsed.path)
+        };
         let opts = PagerOpenOptions {
             default_page_size: ctx.db_set.attach_page_size(),
             lock_geometry: Some(ctx.db_set.lock_geometry()),
@@ -1283,7 +1308,6 @@ fn exec_attach_database(
             immutable: parsed.immutable,
             ..PagerOpenOptions::default()
         };
-        let vfs = Arc::clone(ctx.db_set.disk_vfs());
         if parsed.readonly {
             Btree::open_with_options(
                 vfs,

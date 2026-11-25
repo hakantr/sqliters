@@ -3463,6 +3463,13 @@ impl fmt::Debug for Connection {
 }
 
 impl Connection {
+    /// Check which VFS a file URI selects before the Tcl fixture resolves its working directory.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn uri_uses_memdb(uri: &str) -> bool {
+        parse_sqlite_uri(uri, true, false, true, None).is_ok_and(|target| target.sqlite_memdb)
+    }
+
     /// Opens or creates a SQLite Format 3 database (`":memory:"` -> [`DatabaseKind::Memory`],
     /// `""` -> isolated [`DatabaseKind::PrivateTemporary`], named path -> [`DatabaseKind::NamedDisk`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -3604,7 +3611,7 @@ impl Connection {
                 OpenFlags::READWRITE
             };
             let btree = Btree::open_with_options(
-                Arc::clone(&disk_vfs),
+                parsed.named_vfs(&disk_vfs),
                 Some(Path::new(&parsed.path)),
                 effective_flags,
                 pager_opts,
@@ -3710,7 +3717,7 @@ impl Connection {
                 OpenFlags::READWRITE
             };
             let btree = Btree::open_with_options(
-                Arc::clone(&vfs),
+                parsed.named_vfs(&vfs),
                 Some(Path::new(&parsed.path)),
                 effective_flags,
                 pager_opts,
