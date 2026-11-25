@@ -4114,16 +4114,8 @@ pub(crate) fn plan_vtab_scan_static_ob(
         .iter()
         .zip(&in_flags)
         .any(|(u, is_in)| *is_in && u.argv_index > 0);
-    let n_terms = info
-        .constraints
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.op,
-                VOp::Eq | VOp::Lt | VOp::Le | VOp::Gt | VOp::Ge | VOp::Is | VOp::IsNull
-            )
-        })
-        .count();
+    // C includes WO_AUX constraints (such as MATCH) in the terms eligible for OR scans.
+    let n_terms = info.constraints.len();
     Some(VtabStaticPlan {
         idx_num: info.idx_num,
         idx_str: info.idx_str,
@@ -12597,13 +12589,13 @@ fn eval_vtab_scan(
             })
         })
     };
+    let original_where = where_hint;
     let where_hint = or_as_in.as_ref().map(|r| &r.0).or(where_hint);
 
     // MULTI-INDEX OR on a virtual table (see `choose_vtab_or_plan`): one scan per branch of
     // the OR, in the order written; a row an earlier branch delivered is skipped (C tests
     // the rowid against a RowSet).
     if tvf_args.is_none()
-        && order_by_hint.is_empty()
         && !ctx.stmt_tx.vtab_or_subclause
         && !matches!(indexed_by, Some(IndexHint::NotIndexed))
         && let Some(wh) = where_hint
@@ -12688,6 +12680,12 @@ fn eval_vtab_scan(
                 }
             }
         }
+        // Each branch already applied its residual predicates. The caller cannot
+        // re-evaluate a consumed MATCH through the generic SQL function dispatcher.
+        let mut checked = Vec::new();
+        split_where_conjuncts(original_where.unwrap_or(wh), &mut checked);
+        omitted_conjuncts.extend(checked.into_iter().cloned());
+        ctx.stmt_tx.vtab_order_consumed = false;
         return Ok(combined);
     }
 
