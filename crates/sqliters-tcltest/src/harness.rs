@@ -336,6 +336,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_declare_vtab", "sqlite3_declare_vtab"),
     ("sqlite3_fts5_may_be_corrupt", "sqlite3_fts5_may_be_corrupt"),
     ("sqlite3_fts5_tokenize", "sqlite3_fts5_tokenize"),
+    ("sqlite3_fts5_register_str", "sqlite3_fts5_register_str"),
     (
         "sqlite3_fts5_drop_corrupt_table",
         "sqlite3_fts5_drop_corrupt_table",
@@ -1834,6 +1835,7 @@ fn dispatch_host_builtin(
         "sqlite3_declare_vtab" => cmd_sqlite3_declare_vtab(host, invoked_name, args),
         "sqlite3_fts5_may_be_corrupt" => cmd_fts5_may_be_corrupt(host, invoked_name, args),
         "sqlite3_fts5_tokenize" => cmd_fts5_tokenize(host, invoked_name, args),
+        "sqlite3_fts5_register_str" => cmd_fts5_register_str(host, invoked_name, args),
         "sqlite3_fts5_drop_corrupt_table" => {
             cmd_fts5_drop_corrupt_table(host, interp, invoked_name, args)
         }
@@ -6189,6 +6191,29 @@ fn cmd_fts5_tokenize(host: &SharedHost, invoked_name: &str, args: &[String]) -> 
     })
     .map_err(|err| TclControl::Error(err.message))?;
     Ok(format_list(&result))
+}
+
+fn cmd_fts5_register_str(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    let [db] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} DB\""
+        )));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)
+        .map_err(|_| TclControl::Error(String::new()))?;
+    let _ = conn.create_scalar_function("str", 1, FunctionFlags::NONE, |args| {
+        let value = &args[0].value;
+        if value.is_null() {
+            return Ok(RuntimeValue::plain(Value::Null));
+        }
+        let text = match value {
+            Value::Real(number) => sqliters_types::real_to_text(*number),
+            _ => value.to_text_lossy(),
+        };
+        let prefix = text.split('\0').next().unwrap_or_default();
+        Ok(RuntimeValue::plain(Value::Text(prefix.to_owned())))
+    });
+    Ok(String::new())
 }
 
 fn cmd_fts5_may_be_corrupt(
