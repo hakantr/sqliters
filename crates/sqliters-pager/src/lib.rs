@@ -980,6 +980,17 @@ impl Pager {
         self.is_memdb_backing
     }
 
+    /// Temporary databases open their backing file only when pages have to spill.
+    #[doc(hidden)]
+    pub fn backing_file_is_open(&self) -> bool {
+        !self.is_memdb_backing && self.file.is_some()
+    }
+
+    /// Delegates pragma handling to this database's active VFS file.
+    pub fn pragma_file_control(&self, name: &str, value: Option<&str>) -> Result<Option<String>> {
+        self.file.as_ref().map_or(Ok(None), |file| file.pragma_file_control(name, value))
+    }
+
     /// Returns `true` when the pager is backed by heap memory or a temporary file (`sqlite3PagerIsMemdb`).
     #[inline]
     pub const fn is_pager_memdb(&self) -> bool {

@@ -11,7 +11,7 @@
 
 use std::cmp::Ordering;
 
-use crate::error::{Result, SqliteError};
+use crate::error::{ErrorCode, Result, SqliteError};
 use crate::runtime_api::RuntimeValue;
 use crate::value::{Collation, CustomCollation, TextEncoding, Value, cmp_int_float};
 use crate::varint::{get_varint, push_varint, varint_len};
@@ -610,7 +610,7 @@ pub fn decode_record_with_encoding(record: &[u8], enc: TextEncoding) -> Result<V
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end > record.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
         values.push(decode_serial_value_with_encoding(
             st,
@@ -655,7 +655,7 @@ pub fn decode_record_column_with_encoding(
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end > record.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
         if idx == col_idx {
             return Ok(Some(decode_serial_value_with_encoding(
@@ -747,7 +747,7 @@ pub fn compare_records_with_encoding(
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end > lhs_record.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
 
         if decided == Ordering::Equal && col_idx < rhs_values.len() {
@@ -1027,7 +1027,7 @@ pub fn parse_raw_record_prefix<'a>(
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end > raw.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
         out_fields[idx] = RawField::from_serial(st, &raw[body_pos..end])?;
         body_pos = end;
@@ -1058,7 +1058,7 @@ pub fn read_raw_record_field(raw: &[u8], col_idx: usize) -> Result<Option<RawFie
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end > raw.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
         if cur == col_idx {
             return Ok(Some(RawField::from_serial(st, &raw[body_pos..end])?));
@@ -1120,7 +1120,7 @@ pub fn compare_raw_record_range(
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end > rec.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
 
         if decided == Ordering::Equal {
@@ -1597,7 +1597,7 @@ pub fn compare_raw_records_with_encoding(
             let end_a = lhs_body_pos + len_a;
             let end_b = rhs_body_pos + len_b;
             if end_a > lhs_record.len() || end_b > rhs_record.len() {
-                return Err(SqliteError::corrupt("record payload truncated"));
+                return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
             }
             let ia = read_int_serial(st_a0, &lhs_record[lhs_body_pos..end_a]);
             let ib = read_int_serial(st_b0, &rhs_record[rhs_body_pos..end_b]);
@@ -1621,7 +1621,7 @@ pub fn compare_raw_records_with_encoding(
             .checked_add(len_a)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end_a > lhs_record.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
 
         let (st_b, used_b) = get_varint(&rhs_record[rhs_hdr_pos..rhs_hdr_size])?;
@@ -1631,7 +1631,7 @@ pub fn compare_raw_records_with_encoding(
             .checked_add(len_b)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end_b > rhs_record.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
 
         let fa = RawField::from_serial(st_a, &lhs_record[lhs_body_pos..end_a])?;
@@ -1799,7 +1799,7 @@ impl<'a> RawRecordKey<'a> {
             {
                 let end = body_pos + len;
                 if end > stored.len() {
-                    return Err(SqliteError::corrupt("record payload truncated"));
+                    return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
                 }
                 let stored_int = read_int_serial(stored[hdr_pos], &stored[body_pos..end]);
                 if stored_int != key_int {
@@ -1819,7 +1819,7 @@ impl<'a> RawRecordKey<'a> {
                 .checked_add(len)
                 .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
             if end > stored.len() {
-                return Err(SqliteError::corrupt("record payload truncated"));
+                return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
             }
             let stored_field = RawField::from_serial(st, &stored[body_pos..end])?;
             let default_spec;
@@ -1881,7 +1881,7 @@ pub fn raw_record_prefix_has_null(record: &[u8], prefix_cols: usize) -> Result<b
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
         if end > record.len() {
-            return Err(SqliteError::corrupt("record payload truncated"));
+            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
         }
         if st == 0 {
             return Ok(true);

@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use sqliters_core::{
     AuthorizerResult, Backup, BackupStepResult, Blob, CloseError, Connection,
-    ConnectionOpenOptions, FunctionFlags, PrepareMode, Row, RowMutationOp, RuntimeValue, Statement,
+    ConnectionOpenOptions, FunctionFlags, PrepareMode, Row, RowMutationOp, RuntimeValue, SchemaInstanceId, Statement,
     StepResult, WalCheckpointMode, WindowAggregateInstance,
 };
-use sqliters_types::{ErrorCode, LockGeometry, SqliteError, Value, extended, format_sqlite_real};
+use sqliters_types::{DatabaseId, ErrorCode, LockGeometry, SqliteError, Value, extended, format_sqlite_real};
 use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
 use sqliters_vfs::{
     LockLevel, OpenFlags, OsVfs, ShmOpenOptions, SyncFlags, UNIX_EPOCH_JD_MS, Vfs, VfsFile, WalShm,
@@ -306,6 +306,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_wal_autocheckpoint", "sqlite3_wal_autocheckpoint"),
     ("file_control_persist_wal", "file_control_persist_wal"),
     ("sqlite3_db_filename", "sqlite3_db_filename"),
+    ("btree_from_db", "btree_from_db"),
+    ("btree_ismemdb", "btree_ismemdb"),
     ("sqlite3_limit", "sqlite3_limit"),
     ("decode_hexdb", "decode_hexdb"),
     ("sqlite3_db_config", "sqlite3_db_config"),
@@ -511,6 +513,7 @@ struct HarnessVfs {
     inner: OsVfs,
     counters: Arc<HarnessVfsCounters>,
     clock_seconds: Arc<AtomicI32>,
+    test_name: Option<String>,
 }
 
 struct HarnessVfsFile {
@@ -518,6 +521,7 @@ struct HarnessVfsFile {
     counters: Arc<HarnessVfsCounters>,
     pending_dir_sync: AtomicBool,
     closed: AtomicBool,
+    pragma_path: Option<PathBuf>,
 }
 
 impl HarnessVfsFile {
@@ -611,6 +615,30 @@ impl VfsFile for HarnessVfsFile {
         self.inner.sector_size()
     }
 
+    fn pragma_file_control(&self, name: &str, value: Option<&str>) -> sqliters_types::Result<Option<String>> {
+        let Some(path) = &self.pragma_path else { return self.inner.pragma_file_control(name, value) };
+        if name.eq_ignore_ascii_case("filename") {
+            return Ok(Some(path.to_string_lossy().into_owned()));
+        }
+        if !name.eq_ignore_ascii_case("error") {
+            return self.inner.pragma_file_control(name, value);
+        }
+        let text = value.unwrap_or_default();
+        let trimmed = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let digits = trimmed.trim_start_matches(['+', '-']);
+        let digit_count = digits.bytes().take_while(u8::is_ascii_digit).count();
+        let number_end = trimmed.len() - digits.len() + digit_count;
+        let raw_code = trimmed[..number_end].parse::<i32>().unwrap_or(0);
+        let (code, message) = if raw_code == 0 {
+            (ErrorCode::Error as i32, text)
+        } else {
+            (raw_code, text.trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(|c: char| c.is_ascii_whitespace()))
+        };
+        let message = if message.is_empty() { ErrorCode::from_raw_primary(code).as_str() } else { message };
+        Err(SqliteError::with_extended(code, message))
+    }
+
     fn is_readonly(&self) -> bool {
         self.inner.is_readonly()
     }
@@ -618,7 +646,7 @@ impl VfsFile for HarnessVfsFile {
 
 impl Vfs for HarnessVfs {
     fn name(&self) -> &str {
-        self.inner.name()
+        self.test_name.as_deref().unwrap_or_else(|| self.inner.name())
     }
 
     fn lock_geometry(&self) -> LockGeometry {
@@ -652,6 +680,7 @@ impl Vfs for HarnessVfs {
             counters: Arc::clone(&self.counters),
             pending_dir_sync: AtomicBool::new(needs_dir_sync),
             closed: AtomicBool::new(false),
+            pragma_path: self.test_name.as_ref().and(path).map(Path::to_path_buf),
         }))
     }
 
@@ -707,6 +736,7 @@ pub struct SqliteTestHost {
     vfs_counters: Arc<HarnessVfsCounters>,
     clock_seconds: Arc<AtomicI32>,
     disk_vfs: Arc<dyn Vfs>,
+    named_vfs: HashMap<String, Arc<dyn Vfs>>,
     pub report: TestFileReport,
     pub sqlite_test_dir: PathBuf,
     pub source_roots: Vec<PathBuf>,
@@ -784,6 +814,7 @@ impl SqliteTestHost {
             inner: OsVfs::with_lock_geometry(lock_geometry),
             counters: Arc::clone(&vfs_counters),
             clock_seconds: Arc::clone(&clock_seconds),
+            test_name: None,
         });
 
         Rc::new(RefCell::new(Self {
@@ -803,6 +834,7 @@ impl SqliteTestHost {
             vfs_counters,
             clock_seconds,
             disk_vfs,
+            named_vfs: HashMap::new(),
             report: TestFileReport {
                 file_name: file_name.to_string(),
                 passed: 0,
@@ -1313,6 +1345,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         inner: OsVfs::with_lock_geometry(new_geom),
         counters: Arc::clone(&h.vfs_counters),
         clock_seconds: Arc::clone(&h.clock_seconds),
+        test_name: None,
     });
     Ok(old)
 }
@@ -1822,6 +1855,8 @@ fn dispatch_host_builtin(
         "sqlite3_wal_autocheckpoint" => cmd_wal_autocheckpoint(host, args),
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
+        "btree_from_db" => cmd_btree_from_db(host, args),
+        "btree_ismemdb" => cmd_btree_ismemdb(host, args),
         "sqlite3_limit" => cmd_sqlite3_limit(host, invoked_name, args),
         "optimization_control" => cmd_optimization_control(host, args),
         "sqlite3_db_config" => cmd_sqlite3_db_config(host, invoked_name, args),
@@ -1878,9 +1913,8 @@ fn dispatch_host_builtin(
         "sqlite3_fts5_drop_corrupt_table" => {
             cmd_fts5_drop_corrupt_table(host, interp, invoked_name, args)
         }
-        "testvfs" => Err(TclControl::Error(
-            "C testvfs is not supported in safe Rust harness".to_string(),
-        )),
+        "testvfs" => cmd_testvfs(host, interp, args),
+        "testvfs_instance" => cmd_testvfs_instance(host, invoked_name, args),
         "sqlite3_test_control" => {
             if args.first().is_none_or(|op| op != "SQLITE_TESTCTRL_LOCALTIME_FAULT") {
                 return Ok("0".to_string());
@@ -1961,16 +1995,15 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         i += 2;
     }
 
-    if let Some(vfs_name) = requested_vfs
-        && !vfs_name.is_empty()
-        && !is_supported_default_vfs_name(vfs_name)
-    {
-        return Err(TclControl::Error(format!("no such vfs: {vfs_name}")));
-    }
-
     let (mut opts, vfs) = {
         let h = host.borrow();
-        (h.open_options(), h.disk_vfs())
+        let vfs = match requested_vfs {
+            None | Some("") => h.disk_vfs(),
+            Some(name) if is_supported_default_vfs_name(name) => h.disk_vfs(),
+            Some(name) => h.named_vfs.get(name).cloned()
+                .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
+        };
+        (h.open_options(), vfs)
     };
     opts.uri = uri;
     let mut base_flags = if readonly {
@@ -2030,6 +2063,34 @@ fn is_supported_default_vfs_name(name: &str) -> bool {
         let _ = name;
         false
     }
+}
+
+fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
+    let [name] = args else {
+        return Err(TclControl::Error("unsupported testvfs options".to_owned()));
+    };
+    interp.remove_non_host_cmd(name);
+    delete_host_cmd_if_exists(host, interp, name);
+    let mut h = host.borrow_mut();
+    let vfs = Arc::new(HarnessVfs {
+        inner: OsVfs::with_lock_geometry(h.lock_geometry),
+        counters: Arc::clone(&h.vfs_counters),
+        clock_seconds: Arc::clone(&h.clock_seconds),
+        test_name: Some(name.clone()),
+    });
+    h.named_vfs.insert(name.clone(), vfs);
+    h.cmd_table.insert(name.clone(), HostCmdTarget::Builtin("testvfs_instance"));
+    Ok(name.clone())
+}
+
+fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclResult<String> {
+    if args.len() != 1 || args[0] != "delete" {
+        return Err(TclControl::Error("unsupported testvfs method".to_owned()));
+    }
+    let mut h = host.borrow_mut();
+    h.named_vfs.remove(name);
+    h.cmd_table.remove(name);
+    Ok(String::new())
 }
 
 fn dispatch_db_method(
@@ -3299,6 +3360,39 @@ fn cmd_db_filename(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclRes
         .db_filename(&args[1])
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default())
+}
+
+fn cmd_btree_from_db(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"btree_from_db DB-HANDLE ?N?\"".to_owned(),
+        ));
+    }
+    let (db_id, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])
+        .map_err(|_| TclControl::Error(format!("No such db-handle: \"{}\"", args[0])))?;
+    let index = args.get(1).and_then(|value| parse_tcl_int(value)).unwrap_or(0);
+    let instance = conn.test_btree_instance(DatabaseId(index as usize))
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    Ok(instance.map_or_else(|| "0".to_owned(), |id| format!("btree:{}:{}", db_id.0, id.0)))
+}
+
+fn cmd_btree_ismemdb(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [handle] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"btree_ismemdb ID\"".to_owned(),
+        ));
+    };
+    let invalid = || TclControl::Error("invalid B-tree handle".to_owned());
+    let (db_id, instance) = handle.strip_prefix("btree:")
+        .and_then(|pair| pair.split_once(':'))
+        .ok_or_else(invalid)?;
+    let db_id = DbId(db_id.parse().map_err(|_| invalid())?);
+    let instance = SchemaInstanceId(instance.parse().map_err(|_| invalid())?);
+    let (conn, _) = checkout_db_conn(host, db_id).map_err(|_| invalid())?;
+    let in_memory = conn.test_btree_is_memory(instance)
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+        .ok_or_else(invalid)?;
+    Ok(i32::from(in_memory).to_string())
 }
 
 fn cmd_optimization_control(host: &SharedHost, args: &[String]) -> TclResult<String> {
@@ -7105,6 +7199,7 @@ proc verify_ex_errcode {name expected {db db}} {
 }
 
 proc do_not_use_codec {} {}
+proc nonzero_reserved_bytes {} { return [sqlite3 -has-codec] }
 proc wal_is_wal_mode {} {
   expr {[permutation] eq "wal"}
 }

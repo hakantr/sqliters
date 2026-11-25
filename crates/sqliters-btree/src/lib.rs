@@ -163,7 +163,7 @@ fn decode_projected_cols_from_record(
             let next_b = body_pos
                 .checked_add(len)
                 .filter(|&nb| nb <= payload.len())
-                .ok_or_else(|| SqliteError::corrupt("record payload truncated"))?;
+                .ok_or_else(|| SqliteError::corrupt(ErrorCode::Corrupt.as_str()))?;
             serials[parsed] = st;
             offs[parsed] = body_pos;
             lens[parsed] = len;
@@ -205,7 +205,7 @@ fn decode_projected_cols_from_record(
         let next_b = body_pos
             .checked_add(len)
             .filter(|&nb| nb <= payload.len())
-            .ok_or_else(|| SqliteError::corrupt("record payload truncated"))?;
+            .ok_or_else(|| SqliteError::corrupt(ErrorCode::Corrupt.as_str()))?;
         meta.push((st, body_pos, len));
         hdr_pos += used;
         body_pos = next_b;

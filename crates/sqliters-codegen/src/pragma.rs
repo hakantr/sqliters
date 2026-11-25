@@ -299,6 +299,21 @@ pub fn sqlite3_pragma(
         p.rc = SQLITE_ERROR;
         return;
     }
+    match p.db.host.pragma_file_control(i_db as usize, &name, right) {
+        Ok(None) => {},
+        Ok(Some(value)) => {
+            p.v.set_num_cols(1);
+            p.v.set_col_name(0, COLNAME_NAME, Some(&value));
+            row(p, vec![value.into()]);
+            return;
+        }
+        Err(error) => {
+            p.z_err_msg = Some(error.message);
+            p.n_err += 1;
+            p.rc = error.extended_code;
+            return;
+        }
+    }
     let Some(pragma) = locate(&name) else {
         return;
     };

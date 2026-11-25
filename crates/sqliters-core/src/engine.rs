@@ -39046,7 +39046,7 @@ fn populate_index_btree(
                         let next_b = body_pos
                             .checked_add(len)
                             .filter(|&nb| nb <= raw_rec.len())
-                            .ok_or_else(|| SqliteError::corrupt("record payload truncated"))?;
+                            .ok_or_else(|| SqliteError::corrupt(ErrorCode::Corrupt.as_str()))?;
                         rec_st[parsed_cols] = st;
                         rec_off[parsed_cols] = body_pos;
                         rec_len[parsed_cols] = len;
@@ -42019,7 +42019,7 @@ fn record_with_one_byte_small_ints(rec: &[u8]) -> Result<Vec<u8>> {
                 let end = body_pos
                     .checked_add(len)
                     .filter(|&e| e <= rec.len())
-                    .ok_or_else(|| SqliteError::corrupt("record payload truncated"))?;
+                    .ok_or_else(|| SqliteError::corrupt(ErrorCode::Corrupt.as_str()))?;
                 serials.push(st);
                 body.extend_from_slice(&rec[body_pos..end]);
                 body_pos = end;
@@ -51177,14 +51177,9 @@ fn exec_pragma(
 
             let idxs = if let Some(tid) = target_slot_id
                 && let Some(slot) = ctx.db_set.slot(tid)
+                && let Some(tbl) = slot.schema.find_user_table(&tname)
             {
-                let mut v = slot.schema.indexes_for_table(&tname);
-                if let Some(tbl) = slot.schema.find_user_table(&tname)
-                    && let Some(pk_idx) = tbl.without_rowid_pk_as_index()
-                {
-                    v.insert(0, pk_idx);
-                }
-                v
+                ordered_table_indexes(tbl, &slot.schema.indexes_for_table(&tname))
             } else {
                 Vec::new()
             };
@@ -52188,7 +52183,7 @@ fn pragma_to_bool(pv: &PragmaValue) -> bool {
     }
 }
 
-fn pragma_to_string(pv: &PragmaValue) -> String {
+pub(crate) fn pragma_to_string(pv: &PragmaValue) -> String {
     match pv {
         PragmaValue::Integer(i) => i.to_string(),
         PragmaValue::Ident(s) | PragmaValue::String(s) => s.clone(),

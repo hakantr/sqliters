@@ -504,6 +504,18 @@ impl DatabaseSet {
         { self.wal_commit_events = None; }
     }
 
+    pub(crate) fn pragma_file_control(
+        &self, db: DatabaseId, name: &str, value: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(bt) = self.slot(db).and_then(|slot| slot.btree.as_ref()) else {
+            return Ok(None);
+        };
+        match bt.pager().pragma_file_control(name, value) {
+            Err(error) if error.code == ErrorCode::NotFound => Ok(None),
+            result => result,
+        }
+    }
+
     /// Returns immutable reference to the connection's virtual table registry.
     #[inline]
     pub fn vtab_registry(&self) -> &crate::vtab::VTabRegistry {

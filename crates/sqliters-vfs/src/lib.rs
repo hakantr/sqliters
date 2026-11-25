@@ -394,6 +394,12 @@ pub trait VfsFile: Send + Sync {
         Ok(())
     }
 
+    /// `SQLITE_FCNTL_PRAGMA`. A returned string supplies the column name and row.
+    /// `Ok(None)` delegates to SQLite's ordinary pragma handling.
+    fn pragma_file_control(&self, _name: &str, _value: Option<&str>) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Whether the file exposes the optional xFetch and xUnfetch methods.
     fn supports_fetch(&self) -> bool {
         false

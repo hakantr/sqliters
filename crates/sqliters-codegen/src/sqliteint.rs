@@ -1184,6 +1184,8 @@ pub trait Host {
     }
     /// A lossless UTF-8 prepare-time pager string. None leaves the handler unsupported.
     fn pragma_text(&self, _i_db: usize, _name: &str) -> Option<String> { None }
+    fn pragma_file_control(&self, _i_db: usize, _name: &str, _value: Option<&str>)
+        -> sqliters_types::Result<Option<String>> { Ok(None) }
     /// C's live aCollSeq hash order, including entries whose comparator was removed.
     fn pragma_module_names(&self) -> Option<Vec<String>> { None }
     /// An explicit decision already returned by the authorizer for this direct pragma.

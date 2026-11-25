@@ -4405,6 +4405,31 @@ impl Connection {
             .sum())
     }
 
+    /// Resolve a fixture B-tree handle without keeping the connection borrowed.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_btree_instance(&self, db: DatabaseId) -> Result<Option<SchemaInstanceId>> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slot(db)
+            .filter(|slot| slot.btree.is_some())
+            .map(|slot| slot.schema_instance_id))
+    }
+
+    /// The fixture's `btree_ismemdb` checks whether a VFS handle has opened yet.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_btree_is_memory(&self, instance: SchemaInstanceId) -> Result<Option<bool>> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots().iter()
+            .find(|slot| slot.schema_instance_id == instance)
+            .and_then(|slot| slot.btree.as_ref())
+            .map(|btree| !btree.pager().backing_file_is_open()))
+    }
+
     /// Replace the optimization test flags for subsequently prepared statements.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
@@ -7539,6 +7564,16 @@ fn prepare_constant_pragma(
 ) -> Result<Option<Box<QueryOutput>>> {
     use sqliters_vdbe::opcodes::{OP_Int64, OP_Integer, OP_String8};
     let Some(Stmt::Pragma { schema, name, value }) = stmt else { return Ok(None); };
+    if !inner.authorizer.is_some() {
+        let db = inner.db_set.resolve_schema_or_err(schema.as_deref())?;
+        let value = value.as_ref().map(engine::pragma_to_string);
+        if let Some(result) = inner.db_set.pragma_file_control(db, name, value.as_deref())? {
+            return Ok(Some(Box::new(QueryOutput {
+                column_names: vec![result.clone()],
+                rows: vec![vec![Value::Text(result)]],
+            })));
+        }
+    }
     if name.eq_ignore_ascii_case("function_list") {
         if row_program {
             return Ok(None);

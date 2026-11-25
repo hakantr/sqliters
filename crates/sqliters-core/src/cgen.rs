@@ -43,6 +43,7 @@ struct EngineHost<'a> {
     busy_timeout: Option<i64>,
     wal_autocheckpoint: i32,
     default_locking_mode: i64,
+    explain_file_control: bool,
     /// set by [`Host::note_schema_loaded`]
     schema_loaded: std::cell::Cell<bool>,
     /// Inspect preparation without invoking application virtual-table callbacks.
@@ -220,6 +221,13 @@ impl Host for EngineHost<'_> {
     }
     fn pragma_function_list(&self) -> Option<Vec<Vec<Value>>> {
         Some(crate::engine::pragma_function_list(self.functions).rows)
+    }
+    fn pragma_file_control(&self, i_db: usize, name: &str, value: Option<&str>)
+        -> sqliters_types::Result<Option<String>> {
+        if !self.explain_file_control {
+            return Ok(None);
+        }
+        self.db_set.pragma_file_control(sqliters_types::DatabaseId(i_db), name, value)
     }
     fn pragma_mmap_size(&self, i_db: usize, request: Option<i64>) -> Option<sqliters_types::Result<Option<i64>>> {
         let slot = self.db_set.slots().get(i_db)?;
@@ -800,6 +808,7 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
         default_locking_mode: i64::from(
             inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive,
         ),
+        explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
@@ -831,6 +840,7 @@ pub(crate) fn reparse_rename_index(
         busy_timeout: None,
         wal_autocheckpoint: *ctx.wal_autocheckpoint_threshold,
         default_locking_mode: i64::from(*ctx.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
@@ -907,6 +917,7 @@ fn c_prepare_impl(
         busy_timeout: match inner.busy_policy { crate::engine::BusyPolicy::TimeoutMs(ms) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
         wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
         default_locking_mode: i64::from(inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        explain_file_control: is_explain(sql) && !C_QUIET.with(std::cell::Cell::get),
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks,
         deferred_vtab_connect,

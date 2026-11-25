@@ -1788,7 +1788,7 @@ impl Btree {
                                                         }
                                                         _ => {
                                                             parse_err = Some(SqliteError::corrupt(
-                                                                "record payload truncated",
+                                                                ErrorCode::Corrupt.as_str(),
                                                             ));
                                                             break;
                                                         }
@@ -2070,7 +2070,7 @@ impl Btree {
                             .checked_add(len)
                             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
                         if end > total {
-                            return Err(SqliteError::corrupt("record payload truncated"));
+                            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
                         }
                         match target_col {
                             Some(want) if idx == want => {
@@ -2161,7 +2161,7 @@ impl Btree {
                         .checked_add(len)
                         .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
                     if end > total {
-                        return Err(SqliteError::corrupt("record payload truncated"));
+                        return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
                     }
                     match target_col {
                         Some(want) if idx == want => {
@@ -2248,7 +2248,7 @@ impl Btree {
                             .checked_add(len)
                             .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
                         if end > total {
-                            return Err(SqliteError::corrupt("record payload truncated"));
+                            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
                         }
                         if !need_ovfl && (len == 0 || end <= cell.local_payload.len()) {
                             let slice = if len == 0 {
@@ -2322,7 +2322,7 @@ impl Btree {
                 .checked_add(len)
                 .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
             if end > buf.len() {
-                return Err(SqliteError::corrupt("record payload truncated"));
+                return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
             }
             let a = decode_serial_value_with_encoding(st, &buf[body_pos..end], enc)?;
             let default_spec = KeySortOrder::default();
