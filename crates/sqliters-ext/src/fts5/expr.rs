@@ -114,7 +114,7 @@ pub fn fts5_expr_for_testing(args: &[sqliters_types::RuntimeValue], tcl: bool) -
     } else {
         ExprDisplay::Match
     };
-    let config = Fts5Config::parse("tbl", &config.iter().map(to_text).collect::<Vec<_>>(), false)?;
+    let config = Fts5Config::parse("tbl", &config.iter().map(to_text).collect::<Vec<_>>(), Fts5ConfigUse::Diagnostic)?;
     let expr = Fts5Expr::new(&config, false, config.columns.len(), &to_text(query))?;
     let mut rendered = String::new();
     if expr.nodes[expr.root].has_next {
@@ -1757,8 +1757,9 @@ impl Fts5Expr {
         a_populator: &mut [PoslistPopulator],
         i_col: i32,
         text: &[u8],
-    ) {
+    ) -> Result<()> {
         let mut i_off: i64 = (i64::from(i_col) << 32) - 1;
+        let tokenizer = cfg.tokenizer.get()?;
         for (i, &k) in self.ap_expr_phrase.iter().enumerate() {
             let colset = self.nodes[self.phrases[k].p_node]
                 .near
@@ -1772,7 +1773,7 @@ impl Fts5Expr {
         let ap = self.ap_expr_phrase.clone();
         let phrases = &mut self.phrases;
         // fts5ExprPopulatePoslistsCb
-        cfg.tokenizer.tok.tokenize(text, &mut |tok, _, _| {
+        tokenizer.tokenize(text, &mut |tok, _, _| {
             let n_token = tok.len();
             let mut n_query = n_token.min(FTS5_MAX_TOKEN_SIZE);
             if b_tokendata {
@@ -1810,6 +1811,7 @@ impl Fts5Expr {
                 }
             }
         });
+        Ok(())
     }
 
     /// `fts5ExprClearPoslists`.

@@ -185,7 +185,8 @@ impl<'cmd, 'cursor> AuxiliaryCommand<'cmd, 'cursor> {
         self.context
             .tokenize(text.as_bytes(), &mut |token, start, end| {
                 tokens.push((String::from_utf8_lossy(token).into_owned(), start, end));
-            });
+            })
+            .map_err(tcl_error)?;
         for (token, start, end) in tokens {
             let mut call = words.clone();
             call.extend([token, start.to_string(), end.to_string()]);

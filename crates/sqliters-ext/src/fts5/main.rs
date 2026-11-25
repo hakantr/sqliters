@@ -1361,8 +1361,7 @@ impl CsrCore {
                         let z = self.text_from_stmt(i).unwrap_or_default();
                         let z = &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())];
                         self.with_expr(|e, ix| {
-                            e.populate_poslists(&cfg, ix, &mut a_populator, i as i32, z);
-                            Ok(())
+                        e.populate_poslists(&cfg, ix, &mut a_populator, i as i32, z)
                         })?;
                     }
                 }
@@ -1605,7 +1604,13 @@ impl CsrCore {
                             let z = self.text_from_stmt(i).unwrap_or_default();
                             let z = &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())];
                             let mut n = 0i32;
-                            cfg.tokenizer.tok.tokenize(z, &mut |_, _, _| n += 1);
+                            match cfg.tokenizer.get() {
+                                Ok(tokenizer) => tokenizer.tokenize(z, &mut |_, _, _| n += 1),
+                                Err(error) => {
+                                    res = Err(rc_only_keep_ext(error));
+                                    break;
+                                }
+                            }
                             self.a_column_size[i] = n;
                         }
                     }

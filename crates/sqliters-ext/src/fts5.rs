@@ -52,38 +52,53 @@ fn real_result(r: f64) -> Value {
 /// conversions the rest of this module needs.
 #[derive(Debug, Clone)]
 struct TokenizerSpec {
-    tok: Tokenizer,
+    args: Arc<[String]>,
+    loaded: Arc<std::sync::OnceLock<Tokenizer>>,
+    detailed_errors: bool,
 }
 
 impl Default for TokenizerSpec {
     fn default() -> Self {
-        Self::load(&[]).expect("default unicode61 tokenizer")
+        Self::new(Vec::new(), true)
     }
 }
 
 impl TokenizerSpec {
+    fn new(args: Vec<String>, detailed_errors: bool) -> Self {
+        Self { args: args.into(), loaded: Arc::default(), detailed_errors }
+    }
+
     /// `sqlite3Fts5LoadTokenizer`: `args` is the dequoted word list of the `tokenize=` option
     /// (empty = default `unicode61`).
-    fn load(args: &[String]) -> Result<Self> {
-        match Tokenizer::load(args) {
-            Ok(tok) => Ok(Self { tok }),
-            Err(TokenizerError::NoSuch(name)) => Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("no such tokenizer: {name}"),
-            )),
-            Err(TokenizerError::Constructor) => Err(SqliteError::new(
-                ErrorCode::Error,
-                "error in tokenizer constructor",
-            )),
+    fn get(&self) -> Result<&Tokenizer> {
+        if let Some(tokenizer) = self.loaded.get() {
+            return Ok(tokenizer);
         }
+        let tokenizer = Tokenizer::load(&self.args).map_err(|error| {
+            let message = if self.detailed_errors {
+                match error {
+                    TokenizerError::NoSuch(name) => format!("no such tokenizer: {name}"),
+                    TokenizerError::Constructor => "error in tokenizer constructor".to_owned(),
+                }
+            } else {
+                ErrorCode::Error.as_str().to_owned()
+            };
+            SqliteError::new(ErrorCode::Error, message)
+        })?;
+        Ok(self.loaded.get_or_init(|| tokenizer))
+    }
+
+    fn pattern(&self) -> TokenizerPattern {
+        self.loaded.get().map_or(TokenizerPattern::None, Tokenizer::pattern)
     }
 
     /// Invokes `cb` with the bytes of every token of a document column, truncated like
     /// `fts5StorageInsertCallback` does.
-    fn for_each_doc_token(&self, text: &[u8], mut cb: impl FnMut(&[u8])) {
-        self.tok.tokenize(text, &mut |tok, _, _| {
+    fn for_each_doc_token(&self, text: &[u8], mut cb: impl FnMut(&[u8])) -> Result<()> {
+        self.get()?.tokenize(text, &mut |tok, _, _| {
             cb(&tok[..tok.len().min(FTS5_MAX_TOKEN_SIZE)]);
         });
+        Ok(())
     }
 }
 
@@ -450,9 +465,17 @@ impl Fts5ConfigBuilder {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fts5ConfigUse {
+    Create,
+    Connect,
+    #[cfg_attr(not(feature = "test-diagnostics"), allow(dead_code))]
+    Diagnostic,
+}
+
 impl Fts5Config {
     /// `sqlite3Fts5ConfigParse`.
-    fn parse(table_name: &str, raw_args: &[String], declare_table: bool) -> Result<Self> {
+    fn parse(table_name: &str, raw_args: &[String], usage: Fts5ConfigUse) -> Result<Self> {
         if table_name.eq_ignore_ascii_case("rank") {
             return Err(cfg_err(format!("reserved fts5 table name: {table_name}")));
         }
@@ -517,7 +540,7 @@ impl Fts5Config {
 
         // The hidden columns of the declared table (`sqlite3Fts5ConfigDeclareVtab`) make a
         // user column of the same name a duplicate.
-        if declare_table {
+        if usage != Fts5ConfigUse::Diagnostic {
             for (i, c) in b.columns.iter().enumerate() {
                 if b.columns[..i].iter().any(|p| p.eq_ignore_ascii_case(c))
                     || c.eq_ignore_ascii_case(table_name)
@@ -527,7 +550,12 @@ impl Fts5Config {
             }
         }
 
-        let tokenizer = TokenizerSpec::load(b.tokenize_args.as_deref().unwrap_or(&[]))?;
+        let tokenizer = TokenizerSpec::new(b.tokenize_args.unwrap_or_default(), usage != Fts5ConfigUse::Diagnostic);
+        // The trigram module needs its pattern mode before the first xBestIndex.
+        let preload = tokenizer.args.first().is_some_and(|name| name.eq_ignore_ascii_case("trigram"));
+        if usage == Fts5ConfigUse::Create || usage == Fts5ConfigUse::Connect && preload {
+            tokenizer.get()?;
+        }
         let content_mode = match b.content {
             None => ContentMode::Normal,
             Some(s) if s.is_empty() => ContentMode::Contentless,
@@ -1229,7 +1257,7 @@ impl<'a> QueryParser<'a> {
                 self.advance()?;
             }
             self.stack = base + 1;
-            self.cfg.tokenizer.tok.tokenize(&text, &mut |tok, _, _| {
+            self.cfg.tokenizer.get()?.tokenize(&text, &mut |tok, _, _| {
                 phrase.tokens.push(QueryPhraseToken {
                     raw: tok[..tok.len().min(FTS5_MAX_TOKEN_SIZE)].to_vec(),
                     is_prefix: false,
@@ -1620,7 +1648,7 @@ impl VirtualTableModule for Fts5Module {
     ) -> Result<Box<dyn VirtualTable>> {
         let tbl_name = ctx.table_name().to_owned();
         let db_name = ctx.db_name().to_owned();
-        let mut cfg = Fts5Config::parse(&tbl_name, args, true)?;
+        let mut cfg = Fts5Config::parse(&tbl_name, args, Fts5ConfigUse::Create)?;
         cfg.locale_hdr = self.aux_registry.locale_hdr();
 
         let db_q = quote_ident(&db_name);
@@ -1701,7 +1729,7 @@ impl VirtualTableModule for Fts5Module {
         args: &[String],
     ) -> Result<Box<dyn VirtualTable>> {
         let tbl_name = ctx.table_name().to_owned();
-        let mut cfg = Fts5Config::parse(&tbl_name, args, true)?;
+        let mut cfg = Fts5Config::parse(&tbl_name, args, Fts5ConfigUse::Connect)?;
         cfg.locale_hdr = self.aux_registry.locale_hdr();
         ctx.declare_vtab(&cfg.declare_sql(&tbl_name))?;
         if cfg.content_mode == ContentMode::Normal {
@@ -1984,10 +2012,13 @@ impl Fts5Table {
                 if let Some(text) = text {
                     let index = &mut state.index;
                     let col_arg = if delete { -1 } else { i_col as i32 };
-                    self.cfg.tokenizer.for_each_doc_token(&text, |tok| {
+                    res = self.cfg.tokenizer.for_each_doc_token(&text, |tok| {
                         sz_col += 1;
                         index.write(col_arg, sz_col - 1, tok);
                     });
+                    if res.is_err() {
+                        break;
+                    }
                 }
                 if delete {
                     state.a_total_size[i_col] -= i64::from(sz_col);
@@ -2485,7 +2516,7 @@ impl Fts5Table {
                                     }
                                 }
                             }
-                        });
+                        })?;
                     }
                     // If this is not a columnsize=0 database, check that the number of
                     // tokens in the value matches the aColSize[] value read from the
@@ -2729,7 +2760,7 @@ impl VirtualTable for Fts5Table {
                 let pattern_ok = i_col >= 0
                     && i_col < n_col
                     && matches!(op, VTabConstraintOp::Like | VTabConstraintOp::Glob)
-                    && match self.cfg.tokenizer.tok.pattern() {
+                    && match self.cfg.tokenizer.pattern() {
                         // `fts5UsePatternMatch`: a case-insensitive trigram tokenizer without
                         // diacritic removal serves LIKE and GLOB, a case-sensitive one GLOB.
                         TokenizerPattern::Like => true,

@@ -146,8 +146,9 @@ impl<'a> Fts5TestAuxContext<'a> {
             })
     }
 
-    pub fn tokenize(&self, text: &[u8], emit: &mut dyn FnMut(&[u8], usize, usize)) {
-        self.cursor.cfg.tokenizer.tok.tokenize(text, emit);
+    pub fn tokenize(&self, text: &[u8], emit: &mut dyn FnMut(&[u8], usize, usize)) -> Result<()> {
+        self.cursor.cfg.tokenizer.get()?.tokenize(text, emit);
+        Ok(())
     }
 
     pub fn set_auxdata(&mut self, value: Box<dyn Any + Send + Sync>) {
