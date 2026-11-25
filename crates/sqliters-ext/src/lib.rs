@@ -17,6 +17,9 @@ pub use fts5::{Fts5StructureModule, fts5_decode_for_testing, fts5_expr_for_testi
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
 pub use fts5_tokenize::fts5_tokenize_for_testing;
+#[doc(hidden)]
+#[cfg(feature = "test-diagnostics")]
+pub use fts5_unicode::{fts5_fold_for_testing, fts5_isalnum_for_testing};
 
 /// `FTS5_INSTTOKEN_SUBTYPE`: the subtype `fts5_insttoken()` gives its result.
 pub const FTS5_INSTTOKEN_SUBTYPE: u8 = 73;

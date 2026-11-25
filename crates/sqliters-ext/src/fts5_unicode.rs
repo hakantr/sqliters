@@ -555,6 +555,27 @@ pub(crate) fn cat_parse(cat: &[u8], array: &mut [u8; 32]) -> bool {
     true
 }
 
+/// `fts5_fold()` in SQLite's test build.
+#[cfg(feature = "test-diagnostics")]
+pub fn fts5_fold_for_testing(code: i32, diacritics: i32) -> i32 {
+    let mode = if diacritics == 2 { 2 } else { u8::from(diacritics != 0) };
+    unicode_fold(code as u32, mode) as i32
+}
+
+/// `fts5_isalnum()` in SQLite's test build.
+#[cfg(feature = "test-diagnostics")]
+pub fn fts5_isalnum_for_testing(code: i32) -> bool {
+    static CATEGORIES: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let categories = CATEGORIES.get_or_init(|| {
+        let mut categories = [0; 32];
+        for category in [b"L*", b"N*", b"Co"] {
+            cat_parse(category, &mut categories);
+        }
+        categories
+    });
+    categories[unicode_category(code as u32)] != 0
+}
+
 /// `sqlite3Fts5UnicodeCategory`: general category index (0..=31) of a code point.
 pub(crate) fn unicode_category(code: u32) -> usize {
     if code >= (1 << 20) {

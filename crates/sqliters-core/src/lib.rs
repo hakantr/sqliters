@@ -4271,6 +4271,26 @@ impl Connection {
         }
         self.create_scalar_function("fts5_rowid", -1, FunctionFlags::NONE, |args| {
             sqliters_ext::fts5_rowid_for_testing(args).map(RuntimeValue::plain)
+        })?;
+        self.create_scalar_function("fts5_fold", -1, FunctionFlags::NONE, |args| {
+            let (code, mode) = match args {
+                [code] => (code, 0),
+                [code, mode] => (code, mode.value.to_integer_lossy() as i32),
+                _ => return Err(SqliteError::new(
+                    ErrorCode::Error, "wrong number of arguments to function fts5_fold",
+                )),
+            };
+            let folded = sqliters_ext::fts5_fold_for_testing(code.value.to_integer_lossy() as i32, mode);
+            Ok(RuntimeValue::plain(Value::Integer(i64::from(folded))))
+        })?;
+        self.create_scalar_function("fts5_isalnum", -1, FunctionFlags::NONE, |args| {
+            let [code] = args else {
+                return Err(SqliteError::new(
+                    ErrorCode::Error, "wrong number of arguments to function fts5_isalnum",
+                ));
+            };
+            let matched = sqliters_ext::fts5_isalnum_for_testing(code.value.to_integer_lossy() as i32);
+            Ok(RuntimeValue::plain(Value::Integer(i64::from(matched))))
         })
     }
 
