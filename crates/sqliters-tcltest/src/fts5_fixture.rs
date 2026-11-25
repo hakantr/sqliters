@@ -13,6 +13,9 @@ use crate::harness::{
 use crate::interp::{ScopedTclCommand, TclControl, TclInterp, TclResult, TclScalar};
 use crate::list::parse_list;
 
+mod matchinfo;
+pub(crate) use matchinfo::evaluate as eval_matchinfo;
+
 static NEXT_COMMAND: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn eval_auxiliary(
