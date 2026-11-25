@@ -137,8 +137,8 @@ pub struct StmtTxTracker {
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
     /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
-    /// CREATE INDEX steps through the startup Goto, then through the table Rewind.
-    pub(crate) create_index_setup_steps: Option<(u64, u64)>,
+    /// Instruction counts from the generated CREATE INDEX program.
+    pub(crate) create_index_steps: Option<crate::vdbe_host::CreateIndexSteps>,
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
     pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
     /// Rows from the full table scan and rows retained by its WHERE clause.
@@ -38457,7 +38457,8 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
     if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
         // Goto checks for interrupts after initializing the constant registers.
         // The next group sets up the catalog entry, sorter, and table cursor.
-        let (entry_steps, setup_steps) = ctx.stmt_tx.create_index_setup_steps.unwrap_or((3, 14));
+        let (entry_steps, setup_steps) = ctx.stmt_tx.create_index_steps
+            .map_or((3, 14), |steps| (steps.entry, steps.setup));
         let r = tracker
             .advance(ctx.progress, entry_steps, true)
             .and_then(|()| tracker.advance(ctx.progress, setup_steps, false));
@@ -38734,6 +38735,11 @@ fn populate_index_btree(
     let mut scanned_rows = 0u64;
     let has_create_tracker = matches!(mode, IndexRefillMode::Create)
         && ctx.stmt_tx.engine_vm_tracker.is_some();
+    let partial_scan_steps = if has_create_tracker && idx_schema.where_clause.is_some() {
+        ctx.stmt_tx.create_index_steps.and_then(|steps| steps.partial_scan)
+    } else {
+        None
+    };
 
     if can_fast_scan
         && n_key <= 15
@@ -39016,7 +39022,15 @@ fn populate_index_btree(
             scan_res?;
         }
     } else {
-        let existing_rows = scan_table_raw_entries(ctx, db_id, tbl)?;
+        // Buffering the rows is part of this scan. For a compiled scan count, the
+        // row loop below drives progress at Next and replaces the buffer's ticks.
+        let saved_progress = partial_scan_steps.is_some()
+            .then(|| std::mem::replace(ctx.progress, ProgressTracker::new()));
+        let existing_rows = scan_table_raw_entries(ctx, db_id, tbl);
+        if let Some(progress) = saved_progress {
+            *ctx.progress = progress;
+        }
+        let existing_rows = existing_rows?;
         let has_real_col = tbl.has_real_col();
         descriptors.reserve(existing_rows.len());
         let mut rec_buf: Vec<u8> = Vec::with_capacity(64);
@@ -39036,7 +39050,8 @@ fn populate_index_btree(
                 if ctx.progress.interval() != 0
                     && let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take()
                 {
-                    let r = tracker.advance(ctx.progress, 3, true);
+                    let steps = partial_scan_steps.map_or(3, |steps| steps.visit);
+                    let r = tracker.advance(ctx.progress, steps, true);
                     ctx.stmt_tx.engine_vm_tracker = Some(tracker);
                     r?;
                 }
@@ -39059,7 +39074,9 @@ fn populate_index_btree(
             scanned_rows += 1;
             if ctx.progress.interval() != 0 {
                 if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
-                    let r = tracker.advance(ctx.progress, row_scan_ops, true);
+                    let steps = partial_scan_steps
+                        .map_or(row_scan_ops, |steps| steps.visit + steps.accepted_extra);
+                    let r = tracker.advance(ctx.progress, steps, true);
                     ctx.stmt_tx.engine_vm_tracker = Some(tracker);
                     r?;
                 } else {
@@ -39079,7 +39096,10 @@ fn populate_index_btree(
         } else if ctx.progress.interval() == 0
             && let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take()
         {
-            let _ = tracker.advance(ctx.progress, scanned_rows * row_scan_ops, false);
+            let steps = partial_scan_steps.map_or(scanned_rows * row_scan_ops, |steps| {
+                scanned_rows * steps.visit + descriptors.len() as u64 * steps.accepted_extra
+            });
+            let _ = tracker.advance(ctx.progress, steps, false);
             ctx.stmt_tx.engine_vm_tracker = Some(tracker);
         }
     }

@@ -17126,6 +17126,95 @@ fn group65_engine_create_index_counts_generated_setup() {
 }
 
 #[test]
+fn group65_engine_create_index_counts_partial_scan_rows() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};
+
+    // C SQLite 3.54.1 with the handler disabled and with period 4.
+    // The column comparison also visits a different number of predicate opcodes.
+    for (filter, input, c_steps, c_callbacks, expected_rows) in [
+        ("v >= 4", "(1,1,4),(2,2,4),(3,2,4),(4,3,4)", 39, 14, &[][..]),
+        ("v >= 4", "(1,2,4),(2,3,4),(3,4,4),(4,5,4)", 55, 18, &[(3, 4), (4, 5)][..]),
+        ("v >= 4", "(1,4,4),(2,5,4),(3,6,4),(4,7,4)", 71, 22, &[(1, 4), (2, 5), (3, 6), (4, 7)][..]),
+        ("v >= w", "(1,2,3),(2,3,4),(3,4,3),(4,5,4)", 58, 19, &[(3, 4), (4, 5)][..]),
+        ("1", "(1,2,4),(2,3,4),(3,4,4),(4,5,4)", 62, 20, &[(1, 2), (2, 3), (3, 4), (4, 5)][..]),
+    ] {
+        for period in [0, 4] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT,w INT); INSERT INTO t VALUES {input};",
+            )).unwrap();
+            db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+            let mut stmt = db.prepare(&format!("CREATE INDEX ix ON t(v) WHERE {filter};")).unwrap();
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            if period != 0 {
+                let calls = Arc::clone(&callbacks);
+                db.progress_handler(period, Some(Box::new(move || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    false
+                }))).unwrap();
+            }
+            assert_eq!(stmt.step().unwrap(), StepResult::Done);
+            assert_eq!(stmt.last_execution_path(), "engine");
+            let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+            assert_eq!(steps, c_steps, "filter={filter} input={input} period={period}");
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+            let calls = callbacks.load(AtomicOrdering::SeqCst);
+            assert_eq!(calls, if period == 0 { 0 } else { c_callbacks },
+                "filter={filter} input={input} period={period}");
+            db.progress_handler(0, None).unwrap();
+            stmt.finalize().unwrap();
+
+            let result = db.query(
+                &format!("SELECT id,v FROM t INDEXED BY ix WHERE {filter} ORDER BY v,id"), &[],
+            ).unwrap();
+            let indexed: Vec<_> = result.rows.iter()
+                .map(|row| (row.get_i64(0).unwrap(), row.get_i64(1).unwrap()))
+                .collect();
+            assert_eq!(indexed, expected_rows);
+            let check = db.query("PRAGMA integrity_check", &[]).unwrap();
+            assert_eq!(check.rows[0].get_str(0), Some("ok"));
+            eprintln!("filter={filter} selected={} period={period} C_VM_STEP={c_steps} Rust_VM_STEP={steps} callbacks={calls}",
+                indexed.len());
+        }
+    }
+}
+
+#[test]
+fn group65_engine_create_index_partial_scan_cancels_at_first_next() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+    // The second callback with period 4 runs at Next for both C profiles.
+    for (input, c_steps) in [
+        ("(1,2),(2,3),(3,4),(4,5)", 21),
+        ("(1,4),(2,5),(3,6),(4,7)", 25),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT); INSERT INTO t VALUES {input};",
+        )).unwrap();
+        db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+        let mut stmt = db.prepare("CREATE INDEX ix ON t(v) WHERE v >= 4;").unwrap();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&callbacks);
+        db.progress_handler(4, Some(Box::new(move || {
+            calls.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 2
+        }))).unwrap();
+
+        assert_eq!(stmt.step().unwrap_err().code, ErrorCode::Interrupt);
+        assert_eq!(stmt.last_execution_path(), "engine");
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), c_steps);
+        assert_eq!(callbacks.load(AtomicOrdering::SeqCst), 2);
+        db.progress_handler(0, None).unwrap();
+        assert_eq!(stmt.reset().unwrap_err().code, ErrorCode::Interrupt);
+        stmt.finalize().unwrap();
+        let result = db.query("SELECT count(*) FROM sqlite_schema WHERE name='ix'", &[]).unwrap();
+        assert_eq!(result.rows[0].get_i64(0), Some(0));
+    }
+}
+
+#[test]
 fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
     use sqliters::AuthorizerResult;
     use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};

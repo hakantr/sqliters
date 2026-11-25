@@ -3806,9 +3806,41 @@ impl EngineVmTracker {
     }
 }
 
-/// Counts the two preparation blocks of the generated CREATE INDEX program.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CreateIndexSteps {
+    pub(crate) entry: u64,
+    pub(crate) setup: u64,
+    pub(crate) partial_scan: Option<PartialIndexScanSteps>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PartialIndexScanSteps {
+    pub(crate) visit: u64,
+    pub(crate) accepted_extra: u64,
+}
+
 #[allow(non_upper_case_globals)]
-pub(crate) fn engine_create_index_setup_steps(inner: &ConnectionInner, sql: &str) -> Option<(u64, u64)> {
+fn is_straight_line_op(op: &VdbeOp) -> bool {
+    use sqliters_vdbe::opcodes::*;
+
+    OPCODE_PROPERTY[op.opcode as usize] & OPFLG_JUMP == 0
+        && !matches!(op.opcode, OP_Halt | OP_Return | OP_Program)
+}
+
+#[allow(non_upper_case_globals)]
+fn rejects_row_at(op: &VdbeOp, target: usize) -> bool {
+    use sqliters_vdbe::opcodes::*;
+
+    op.p2 == target as i32
+        && matches!(
+            op.opcode,
+            OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge | OP_If | OP_IfNot | OP_IsNull | OP_NotNull
+        )
+}
+
+/// Counts the preparation and any straight-line partial-index filter of the generated program.
+#[allow(non_upper_case_globals)]
+pub(crate) fn engine_create_index_steps(inner: &ConnectionInner, sql: &str) -> Option<CreateIndexSteps> {
     use sqliters_vdbe::opcodes::*;
 
     let PrepareResult::Program(program) = crate::cgen::c_prepare_no_auth_quiet(inner, sql) else {
@@ -3833,12 +3865,45 @@ pub(crate) fn engine_create_index_setup_steps(inner: &ConnectionInner, sql: &str
     if open_read.opcode != OP_OpenRead || rewind.opcode != OP_Rewind || rewind.p1 != open_read.p1 {
         return None;
     }
-    let straight_line = |op: &VdbeOp| {
-        OPCODE_PROPERTY[op.opcode as usize] & OPFLG_JUMP == 0
-            && !matches!(op.opcode, OP_Halt | OP_Return | OP_Program)
-    };
-    startup.iter().chain(&setup[..=sorter + 1]).all(straight_line)
-        .then_some(((startup.len() + 2) as u64, (sorter + 3) as u64))
+    if !startup.iter().chain(&setup[..=sorter + 1]).all(is_straight_line_op) {
+        return None;
+    }
+    let setup_steps = sorter + 3;
+    Some(CreateIndexSteps {
+        entry: (startup.len() + 2) as u64,
+        setup: setup_steps as u64,
+        partial_scan: partial_index_scan_steps(ops, setup_at + setup_steps, rewind, setup[sorter].p1),
+    })
+}
+
+#[allow(non_upper_case_globals)]
+fn partial_index_scan_steps(
+    ops: &[VdbeOp],
+    start: usize,
+    rewind: &VdbeOp,
+    sorter_cursor: i32,
+) -> Option<PartialIndexScanSteps> {
+    use sqliters_vdbe::opcodes::*;
+
+    let end = usize::try_from(rewind.p2).ok()?;
+    let (next, body) = ops.get(start..end)?.split_last()?;
+    if next.opcode != OP_Next || next.p1 != rewind.p1 || next.p2 != start as i32 {
+        return None;
+    }
+    // A constant true predicate may be removed entirely by the compiler.
+    let filter = body.iter().position(|op| rejects_row_at(op, end - 1)).map_or(0, |pc| pc + 1);
+    let accepted = &body[filter..];
+    let insert = accepted.last()?;
+    if insert.opcode != OP_SorterInsert || insert.p1 != sorter_cursor
+        || !body[..filter.saturating_sub(1)].iter().chain(accepted).all(is_straight_line_op)
+    {
+        return None;
+    }
+    Some(PartialIndexScanSteps {
+        // Predicate evaluation through the reject jump, plus Next for either outcome.
+        visit: (filter + 1) as u64,
+        accepted_extra: accepted.len() as u64,
+    })
 }
 
 /// Runs C's inner `OP_ParseSchema` catalog scan on a fresh inner `Vdbe` when a progress
@@ -3925,17 +3990,7 @@ fn returning_filter_scan_ops(
     {
         return None;
     }
-    let rejects_row = |op: &VdbeOp| {
-        op.p2 == end as i32
-            && matches!(
-                op.opcode,
-                OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge | OP_If | OP_IfNot | OP_IsNull | OP_NotNull
-            )
-    };
-    let straight_line = |op: &VdbeOp| {
-        OPCODE_PROPERTY[op.opcode as usize] & OPFLG_JUMP == 0
-            && !matches!(op.opcode, OP_Halt | OP_Return | OP_Program)
-    };
+    let rejects_row = |op: &VdbeOp| rejects_row_at(op, end);
     let startup = ops.get(1..rewind_at)?;
     let (startup, filter) = match source {
         ReturningScanSource::Update => {
@@ -3977,7 +4032,7 @@ fn returning_filter_scan_ops(
                 return None;
             }
             let filter_end = projection.iter().position(rejects_row)? + 1;
-            if !projection[filter_end..].iter().all(straight_line) {
+            if !projection[filter_end..].iter().all(is_straight_line_op) {
                 return None;
             }
             (startup, &projection[..filter_end])
@@ -3985,7 +4040,7 @@ fn returning_filter_scan_ops(
     };
     let (reject, setup) = filter.split_last()?;
     // Startup cannot bypass the scan, and only the final filter instruction can reject.
-    let visits_filter = rejects_row(reject) && startup.iter().chain(setup).all(straight_line);
+    let visits_filter = rejects_row(reject) && startup.iter().chain(setup).all(is_straight_line_op);
     visits_filter.then_some(filter.len() + 1)
 }
 
