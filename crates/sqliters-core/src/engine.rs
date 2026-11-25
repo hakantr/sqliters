@@ -10564,15 +10564,22 @@ fn eval_from_clause_inner(
         .joins
         .iter()
         .all(|j| !j.natural && !matches!(j.constraint, Some(JoinConstraint::Using(_))));
-    let full_from_cols_opt = if no_using_anywhere && !fc.joins.is_empty() && where_hint.is_some() {
-        schema_cols_preview(ctx, fc, params, outer_scopes, ctes)
-    } else {
-        None
-    };
     let mut pushable_conjuncts: Vec<&Expr> = Vec::new();
-    if let (Some(wh), Some(_)) = (where_hint, &full_from_cols_opt) {
+    if let Some(wh) = where_hint.filter(|_| !fc.joins.is_empty()) {
         split_where_conjuncts(wh, &mut pushable_conjuncts);
+        if !no_using_anywhere {
+            // A MATCH on an unmerged virtual-table column must reach xBestIndex even
+            // when the join uses NATURAL or USING. Scope checks below reject merged columns.
+            pushable_conjuncts.retain(|term| matches!(term, Expr::Like {
+                op: LikeOp::Match, negated: false, ..
+            }));
+        }
     }
+    let full_from_cols_opt = if pushable_conjuncts.is_empty() {
+        None
+    } else {
+        schema_cols_preview(ctx, fc, params, outer_scopes, ctes)
+    };
     let mut applied = vec![false; pushable_conjuncts.len()];
 
     let no_right_or_full_after_head = fc
@@ -11053,12 +11060,15 @@ fn eval_from_clause_inner(
         }
 
         if right_is_vtab {
+            let using_constraints = vtab_join_using_constraints(&left_cols_fallback, &right_cols_fallback, join);
+            let right_hints = in_join_where_conjuncts.iter().copied()
+                .chain(using_constraints.iter().map(|(_, expr)| expr)).collect::<Vec<_>>();
             let right_wh = combine_and_exprs(
                 match &join.constraint {
                     Some(JoinConstraint::On(on_e)) => Some(on_e.clone()),
                     _ => None,
                 },
-                &in_join_where_conjuncts,
+                &right_hints,
             );
             if left_rows.is_empty() {
                 let dummy_l = EvalRow::new(
@@ -11106,6 +11116,9 @@ fn eval_from_clause_inner(
                         .copied()
                         .filter(|c| !omitted_conjuncts.contains(c))
                         .collect();
+                    let omitted_using: Vec<&str> = using_constraints.iter()
+                        .filter_map(|(name, expr)| omitted_conjuncts.contains(expr).then_some(*name))
+                        .collect();
                     let filtered_join = JoinClause {
                         join_type: join.join_type,
                         natural: join.natural,
@@ -11125,6 +11138,7 @@ fn eval_from_clause_inner(
                         &left_cols_fallback,
                         &r_cols_actual,
                         &filtered_join,
+                        &omitted_using,
                         &rem_where_conjs,
                         params,
                         outer_scopes,
@@ -11214,6 +11228,7 @@ fn eval_from_clause_inner(
                     &left_cols_fallback,
                     &right_cols_actual,
                     join,
+                    &[],
                     &in_join_where_conjuncts,
                     params,
                     outer_scopes,
@@ -17399,6 +17414,37 @@ fn join_using_column_index(cols: &[ScopedColumn], name: &str, natural: bool) -> 
         .position(|column| matches_join_using_column(column, name, natural))
 }
 
+/// Explicit USING can constrain a hidden column. A virtual table may implement that
+/// equality itself, like MATCH on the table-name column of an FTS5 table.
+fn vtab_join_using_constraints<'a>(
+    left: &[ScopedColumn],
+    right: &[ScopedColumn],
+    join: &'a JoinClause,
+) -> Vec<(&'a str, Expr)> {
+    let Some(JoinConstraint::Using(names)) = &join.constraint else {
+        return Vec::new();
+    };
+    let qualified = |column: &ScopedColumn| Some(Expr::Column(ColumnRef {
+        schema: column.schema_name.clone(),
+        table: Some(column.table_alias.clone()?),
+        column: column.name.clone(),
+        double_quoted: false,
+    }));
+    names.iter().filter_map(|name| {
+        let left = &left[join_using_column_index(left, name, false)?];
+        let right = &right[join_using_column_index(right, name, false)?];
+        if !right.hidden_vtab {
+            return None;
+        }
+        let equality = Expr::Binary {
+            left: Box::new(qualified(left)?),
+            op: BinaryOp::Eq,
+            right: Box::new(qualified(right)?),
+        };
+        Some((name.as_str(), equality))
+    }).collect()
+}
+
 fn matches_join_using_column(column: &ScopedColumn, name: &str, natural: bool) -> bool {
     !column.hidden_rowid
         && (!natural || !column.hidden_vtab)
@@ -17558,6 +17604,7 @@ fn apply_join(
     left_cols_fallback: &[ScopedColumn],
     right_cols_fallback: &[ScopedColumn],
     join: &JoinClause,
+    omitted_using: &[&str],
     extra_where_conjuncts: &[&Expr],
     params: &[Value],
     outer_scopes: &[EvalRow],
@@ -17715,7 +17762,10 @@ fn apply_join(
                 let mut candidate_opt: Option<EvalRow> = None;
                 let matches = if !using_cols.is_empty() {
                     let mut ok = true;
-                    for &(l_idx, r_idx) in &using_indices {
+                    for (name, &(l_idx, r_idx)) in using_cols.iter().zip(&using_indices) {
+                        if omitted_using.contains(&name.as_str()) {
+                            continue;
+                        }
                         let (lv, lcoll, laff, lcustom) = match l_idx {
                             Some(idx) => {
                                 let sc = &l.cols[idx];
