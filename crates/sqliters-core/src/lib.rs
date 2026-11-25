@@ -46,6 +46,7 @@ use sqliters_pager::{PagerOpenOptions, TransactionState};
 use sqliters_syntax::{
     BindParam, Expr, FromClause, FunctionArgs, InsertSource, PragmaValue, ResultColumn, SelectCore,
     SelectStmt, Stmt, TableOrSubquery, UpsertAction, WindowFrameBound, WindowRef, WindowSpec, parse_one,
+    parse_one_for_prepare,
 };
 pub use sqliters_syntax::{ColumnRef, QualifiedName};
 pub use sqliters_types::{
@@ -3968,7 +3969,7 @@ impl Connection {
         // Seed the same already-known encoding flag as real prepare, including
         // after a literal INSERT that bypassed prepare (prepare.c:104).
         session.inner_mut().db_set.c_note_encoding_fixed();
-        if let Ok((Some(st), _)) = parse_one(sql) {
+        if let Ok((Some(st), _)) = parse_one_for_prepare(sql) {
             let schema_use = select_schema_use_of(session.inner(), &st, sql);
             let needs_schema = schema_use.as_ref().map_or_else(
                 || stmt_loads_schema_on_prepare(&st), |usage| usage.reads_schema,
@@ -6409,7 +6410,7 @@ fn compile_first_sql(
     collations: &CollationRegistry,
     authorizer: &mut AuthorizerSlot,
 ) -> Result<CompiledArtifacts> {
-    let (stmt_opt, _) = parse_one(raw_sql)?;
+    let (stmt_opt, _) = parse_one_for_prepare(raw_sql)?;
     compile_parsed_stmt(
         stmt_opt,
         db_set,
@@ -9274,7 +9275,7 @@ impl Statement {
         let _ = cgen::take_c_temp_opened();
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
-        let (stmt_opt, tail) = match parse_one(sql) {
+        let (stmt_opt, tail) = match parse_one_for_prepare(sql) {
             Ok(x) => x,
             Err(e) => {
                 if !cgen::is_explain(sql) {
@@ -10556,7 +10557,7 @@ impl Statement {
 
     fn recompile_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
         for _ in 0..SQLITE_MAX_SCHEMA_RETRY {
-            let parsed_stmt = parse_one(&self.raw_sql).ok().and_then(|(st, _)| st);
+            let parsed_stmt = parse_one_for_prepare(&self.raw_sql).ok().and_then(|(st, _)| st);
             let select_schema_use = parsed_stmt.as_ref().and_then(|st| select_schema_use_of(inner, st, &self.raw_sql));
             let needs_schema = select_schema_use.as_ref().map_or_else(
                 || parsed_stmt.as_ref().is_some_and(stmt_loads_schema_on_prepare), |usage| usage.reads_schema,

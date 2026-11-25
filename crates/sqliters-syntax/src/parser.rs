@@ -38,14 +38,21 @@ impl IdentSpanMap {
 /// Parses a single SQL statement from the beginning of `sql`, returning `(Some(stmt), remaining_tail)`
 /// or `(None, "")` if `sql` contains only whitespace, comments, and/or empty semicolons.
 pub fn parse_one(sql: &str) -> Result<(Option<Stmt>, &str)> {
-    let (stmt, _spans, tail) = parse_one_inner(sql, false)?;
+    let (stmt, _spans, tail) = parse_one_inner(sql, false, false)?;
+    Ok((stmt, tail))
+}
+
+/// Parses a statement for preparation, where trigger body validation can consult the schema.
+#[doc(hidden)]
+pub fn parse_one_for_prepare(sql: &str) -> Result<(Option<Stmt>, &str)> {
+    let (stmt, _spans, tail) = parse_one_inner(sql, false, true)?;
     Ok((stmt, tail))
 }
 
 /// Parses a single SQL statement while recording the exact source [`TokenSpan`] of every parsed
 /// identifier in the returned [`IdentSpanMap`].
 pub fn parse_one_with_spans(sql: &str) -> Result<(Option<Stmt>, IdentSpanMap, &str)> {
-    parse_one_inner(sql, true)
+    parse_one_inner(sql, true, false)
 }
 
 /// Returns the collation named by the root of one CREATE INDEX term.
@@ -64,7 +71,11 @@ pub fn parse_index_term_outer_collation(sql: &str) -> Result<Option<String>> {
     })
 }
 
-fn parse_one_inner(sql: &str, track_spans: bool) -> Result<(Option<Stmt>, IdentSpanMap, &str)> {
+fn parse_one_inner(
+    sql: &str,
+    track_spans: bool,
+    defer_trigger_returning: bool,
+) -> Result<(Option<Stmt>, IdentSpanMap, &str)> {
     let prefix_end = first_statement_end_offset(sql);
     let prefix = &sql[..prefix_end];
     let mut tokens = match tokenize(prefix) {
@@ -104,6 +115,7 @@ fn parse_one_inner(sql: &str, track_spans: bool) -> Result<(Option<Stmt>, IdentS
     };
     disambiguate_window_keywords(&mut tokens);
     let mut parser = Parser::new(prefix, &tokens, track_spans);
+    parser.defer_trigger_returning = defer_trigger_returning;
     while parser.eat(TokenKind::Semi) {}
     if parser.at(TokenKind::Eof) {
         return Ok((None, IdentSpanMap::default(), ""));
@@ -209,6 +221,7 @@ struct Parser<'a> {
     ident_spans: IdentSpanMap,
     orphan_join_clause: Option<&'static str>,
     in_trigger_body: bool,
+    defer_trigger_returning: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -224,6 +237,7 @@ impl<'a> Parser<'a> {
             ident_spans: IdentSpanMap::default(),
             orphan_join_clause: None,
             in_trigger_body: false,
+            defer_trigger_returning: false,
         }
     }
 
@@ -1940,8 +1954,8 @@ impl<'a> Parser<'a> {
                     );
                 };
                 let upsert_clauses = self.parse_upsert_clauses()?;
-                if self.eat(TokenKind::Returning) {
-                    let _ = self.parse_projection()?;
+                let returning = self.parse_optional_returning()?;
+                if !returning.is_empty() && !self.defer_trigger_returning {
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         "cannot use RETURNING in a trigger",
@@ -1955,7 +1969,7 @@ impl<'a> Parser<'a> {
                     columns,
                     source,
                     upsert_clauses,
-                    returning: Vec::new(),
+                    returning,
                 }))
             }
             TokenKind::Update => {

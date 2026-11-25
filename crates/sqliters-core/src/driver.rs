@@ -1088,6 +1088,14 @@ impl<'a> AuthWalkCtx<'a> {
         } else {
             DatabaseId::MAIN
         };
+        // sqlite3BeginTrigger verifies the existing trigger's schema before authorization.
+        if ct.if_not_exists
+            && self.db_set.slot(db_id).is_some_and(|slot| {
+                slot.btree.is_some() && slot.schema.find_trigger(&ct.name.name).is_some()
+            })
+        {
+            return Ok(true);
+        }
         let db_name = self.slot_name(db_id);
         let action = if db_id == DatabaseId::TEMP {
             AuthorizerAction::CreateTempTrigger

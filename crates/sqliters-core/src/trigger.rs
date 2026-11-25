@@ -282,6 +282,13 @@ pub fn resolve_and_validate_create_trigger(
         _ => {}
     }
 
+    // sqlite3AddReturning rejects RETURNING only while a new trigger is being built.
+    if ct.body.iter().any(|step| {
+        matches!(step, TriggerStep::Insert(insert) if !insert.returning.is_empty())
+    }) {
+        return Err(SqliteError::new(ErrorCode::Error, "cannot use RETURNING in a trigger"));
+    }
+
     // 8. Disallow qualified DML target tables inside trigger bodies (`trigger.c:485-491`, `implementation_plan.md:661`)
     validate_trigger_body_dml_targets(&ct.body)?;
 

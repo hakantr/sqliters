@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sqliters::syntax::{Stmt, TriggerTiming};
-use sqliters::{Connection, DatabaseId, ErrorCode, Value, is_complete, parse_one};
+use sqliters::{AuthorizerAction, AuthorizerResult, Connection, DatabaseId, ErrorCode, Value, is_complete, parse_one};
 use sqliters_tcltest::{evaluate_test_script_in_root, strip_test_comments};
 
 static NEXT_PHASE4A_SANDBOX_ID: AtomicU64 = AtomicU64::new(1);
@@ -163,6 +163,53 @@ fn assert_differential_error(cwd: &Path, label: &str, setup_sql: &str, failing_s
         rust_err.message, expected_msg,
         "[{label}] differential error message mismatch on `{failing_stmt}`"
     );
+}
+
+#[test]
+fn step4a_existing_trigger_skips_returning_validation() {
+    let sandbox = Phase4ASandbox::new("existing_trigger_returning");
+    let setup = "CREATE TABLE t(a); CREATE TABLE audit(a); INSERT INTO t VALUES(1);
+        CREATE TRIGGER r AFTER UPDATE ON t BEGIN INSERT INTO audit VALUES(new.a); END;";
+    let noop = "CREATE TRIGGER IF NOT EXISTS r AFTER DELETE ON t
+        BEGIN INSERT INTO audit VALUES(42) RETURNING a; END;";
+    let readback = "UPDATE t SET a=2; DELETE FROM t; SELECT a FROM audit;";
+    let (ok, output, stderr) = run_c_sqlite(
+        sandbox.path(),
+        ":memory:",
+        &format!("{setup}\n{noop}\n{readback}"),
+    );
+    assert!(ok && stderr.is_empty(), "{stderr}");
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(setup).unwrap();
+    conn.prepare(noop).unwrap().finalize().unwrap();
+    conn.execute_batch(noop).unwrap();
+    conn.set_authorizer(Some(Box::new(|action, _, _, _, _| {
+        if matches!(action, AuthorizerAction::CreateTrigger) {
+            AuthorizerResult::Deny
+        } else {
+            AuthorizerResult::Ok
+        }
+    }))).unwrap();
+    conn.execute_batch(noop).unwrap();
+    assert_eq!(conn.execute("CREATE TRIGGER fresh AFTER DELETE ON t BEGIN SELECT 1; END;")
+        .unwrap_err().code, ErrorCode::Auth);
+    conn.set_authorizer(None).unwrap();
+    conn.execute_batch("UPDATE t SET a=2; DELETE FROM t;").unwrap();
+    assert_eq!(format_rows_pipe(&conn.query("SELECT a FROM audit", &[]).unwrap().rows), output);
+    assert_eq!(output, "2\n");
+
+    for (label, sql) in [
+        ("new trigger", "CREATE TRIGGER IF NOT EXISTS fresh AFTER DELETE ON t
+            BEGIN INSERT INTO audit VALUES(42) RETURNING a; END;"),
+        ("duplicate trigger", "CREATE TRIGGER r AFTER DELETE ON t
+            BEGIN INSERT INTO audit VALUES(42) RETURNING a; END;"),
+        ("missing target", "CREATE TRIGGER IF NOT EXISTS r AFTER DELETE ON missing
+            BEGIN INSERT INTO audit VALUES(42) RETURNING a; END;"),
+        ("invalid syntax", "CREATE TRIGGER IF NOT EXISTS r AFTER DELETE ON t
+            BEGIN INSERT INTO audit VALUES(42) RETURNING ; END;"),
+    ] {
+        assert_differential_error(sandbox.path(), label, setup, sql);
+    }
 }
 
 #[test]
