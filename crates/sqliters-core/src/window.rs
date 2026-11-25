@@ -424,27 +424,7 @@ fn order_by_slice_is_prefix(short: &[OrderByTerm], long: &[OrderByTerm]) -> bool
 /// Collects the distinct merged `(PARTITION BY ++ ORDER BY)` sort-order groups required by
 /// window functions in `sel` (`selectWindowRewriteEList` in `sqlite/src/window.c`).
 pub fn collect_window_sort_groups(sel: &SelectStmt) -> Vec<Vec<OrderByTerm>> {
-    if !core_has_window(&sel.body.head, &sel.order_by) {
-        return Vec::new();
-    }
-    let SelectCore::Select {
-        projection,
-        windows,
-        ..
-    } = &sel.body.head
-    else {
-        return Vec::new();
-    };
-    let defs = chain_window_definitions(windows).unwrap_or_default();
-    let mut specs = Vec::new();
-    for rc in projection {
-        if let ResultColumn::Expr { expr, .. } = rc {
-            let _ = collect_resolved_specs_in_expr(expr, &defs, &mut specs);
-        }
-    }
-    for ob in &sel.order_by {
-        let _ = collect_resolved_specs_in_expr(&ob.expr, &defs, &mut specs);
-    }
+    let specs = collect_query_window_specs(&sel.body.head, &sel.order_by);
     let mut groups: Vec<Vec<OrderByTerm>> = Vec::new();
     for spec in specs {
         let mut combined: Vec<OrderByTerm> =
@@ -484,6 +464,41 @@ pub fn collect_window_sort_groups(sel: &SelectStmt) -> Vec<Vec<OrderByTerm>> {
         }
     }
     groups
+}
+
+fn collect_query_window_specs(core: &SelectCore, order_by: &[OrderByTerm]) -> Vec<ResolvedWindowSpec> {
+    if !core_has_window(core, order_by) {
+        return Vec::new();
+    }
+    let SelectCore::Select { projection, windows, .. } = core else {
+        return Vec::new();
+    };
+    let defs = chain_window_definitions(windows).unwrap_or_default();
+    let mut specs = Vec::new();
+    for item in projection {
+        if let ResultColumn::Expr { expr, .. } = item {
+            let _ = collect_resolved_specs_in_expr(expr, &defs, &mut specs);
+        }
+    }
+    for term in order_by {
+        let _ = collect_resolved_specs_in_expr(&term.expr, &defs, &mut specs);
+    }
+    specs
+}
+
+/// The same unpartitioned input ordering for every window in the SELECT.
+pub(crate) fn single_window_input_order(core: &SelectCore) -> Option<OrderByTerm> {
+    let specs = collect_query_window_specs(core, &[]);
+    let first = specs.first()?;
+    let [term] = first.order_by.as_slice() else { return None; };
+    if specs.iter().all(|spec| {
+        spec.partition_by.is_empty()
+            && matches!(spec.order_by.as_slice(), [other] if order_by_terms_match(term, other))
+    }) {
+        Some(term.clone())
+    } else {
+        None
+    }
 }
 
 fn collect_resolved_specs_in_expr(
@@ -1919,6 +1934,7 @@ pub(crate) fn execute_window_pipeline(
     params: &[Value],
     outer_scopes: &[EvalRow],
     ctes: &CteStore,
+    input_already_ordered: bool,
 ) -> Result<()> {
     let total_calls = calls.len();
     if total_calls == 0 || items.is_empty() {
@@ -1965,7 +1981,8 @@ pub(crate) fn execute_window_pipeline(
                 }
             }
         }
-        execute_single_window_stage(ctx, items, stage, sample_cols, params, outer_scopes, ctes)?;
+        execute_single_window_stage(ctx, items, stage, sample_cols, params, outer_scopes, ctes,
+            input_already_ordered && rev_idx == 0)?;
     }
 
     for item in items.iter_mut() {
@@ -2273,6 +2290,7 @@ fn execute_single_window_stage(
     params: &[Value],
     outer_scopes: &[EvalRow],
     ctes: &CteStore,
+    input_already_ordered: bool,
 ) -> Result<()> {
     let part_metas: Vec<SortTermMeta> = stage
         .partition_by
@@ -2347,7 +2365,7 @@ fn execute_single_window_stage(
             keys.push((pv, ov));
         }
 
-        if !stage.partition_by.is_empty() || !stage.order_by.is_empty() {
+        if !input_already_ordered && (!stage.partition_by.is_empty() || !stage.order_by.is_empty()) {
             let mut perm: Vec<usize> = (0..n_total).collect();
             let has_p = !part_metas.is_empty();
             let has_o = !order_metas.is_empty();
@@ -2995,58 +3013,15 @@ fn execute_stage_on_partition(
             let mut cur_eg = 0usize;
             for g in 0..num_groups {
                 let curr_row_idx = peer_groups[g].0;
-                let sg = match &eval_start {
-                    EvalFrameBound::UnboundedPreceding => 0,
-                    EvalFrameBound::CurrentRow => g,
-                    EvalFrameBound::PrecedingNum(off) => {
-                        let om = &order_metas[0];
-                        let curr_v = part_keys.order_val(curr_row_idx, 0);
-                        while cur_sg < num_groups {
-                            let cand_v = part_keys.order_val(peer_groups[cur_sg].0, 0);
-                            if window_code_range_test(
-                                RangeTestOp::Ge,
-                                cand_v,
-                                off,
-                                curr_v,
-                                om,
-                                ctx.collations,
-                                enc,
-                            )? {
-                                break;
-                            }
-                            cur_sg += 1;
-                        }
-                        cur_sg
-                    }
-                    EvalFrameBound::FollowingNum(off) => {
-                        let om = &order_metas[0];
-                        let curr_v = part_keys.order_val(curr_row_idx, 0);
-                        while cur_sg < num_groups {
-                            let cand_v = part_keys.order_val(peer_groups[cur_sg].0, 0);
-                            if window_code_range_test(
-                                RangeTestOp::Le,
-                                curr_v,
-                                off,
-                                cand_v,
-                                om,
-                                ctx.collations,
-                                enc,
-                            )? {
-                                break;
-                            }
-                            cur_sg += 1;
-                        }
-                        cur_sg
-                    }
-                    _ => unreachable!(),
-                };
                 let eg = match &eval_end {
                     EvalFrameBound::CurrentRow => g + 1,
                     EvalFrameBound::UnboundedFollowing => num_groups,
                     EvalFrameBound::PrecedingNum(off) => {
                         let om = &order_metas[0];
                         let curr_v = part_keys.order_val(curr_row_idx, 0);
-                        while cur_eg < num_groups {
+                        // The end cursor cannot advance beyond the current peer
+                        // group while the input cursor is still reading rows.
+                        while cur_eg <= g {
                             let cand_v = part_keys.order_val(peer_groups[cur_eg].0, 0);
                             if window_code_range_test(
                                 RangeTestOp::Gt,
@@ -3082,6 +3057,56 @@ fn execute_stage_on_partition(
                             cur_eg += 1;
                         }
                         cur_eg
+                    }
+                    _ => unreachable!(),
+                };
+                let sg = match &eval_start {
+                    EvalFrameBound::UnboundedPreceding => 0,
+                    EvalFrameBound::CurrentRow => g,
+                    EvalFrameBound::PrecedingNum(off) => {
+                        let om = &order_metas[0];
+                        let curr_v = part_keys.order_val(curr_row_idx, 0);
+                        let available_groups = if matches!(eval_end, EvalFrameBound::PrecedingNum(_)) {
+                            eg
+                        } else {
+                            num_groups
+                        };
+                        while cur_sg < available_groups {
+                            let cand_v = part_keys.order_val(peer_groups[cur_sg].0, 0);
+                            if window_code_range_test(
+                                RangeTestOp::Ge,
+                                cand_v,
+                                off,
+                                curr_v,
+                                om,
+                                ctx.collations,
+                                enc,
+                            )? {
+                                break;
+                            }
+                            cur_sg += 1;
+                        }
+                        cur_sg
+                    }
+                    EvalFrameBound::FollowingNum(off) => {
+                        let om = &order_metas[0];
+                        let curr_v = part_keys.order_val(curr_row_idx, 0);
+                        while cur_sg < num_groups {
+                            let cand_v = part_keys.order_val(peer_groups[cur_sg].0, 0);
+                            if window_code_range_test(
+                                RangeTestOp::Le,
+                                curr_v,
+                                off,
+                                cand_v,
+                                om,
+                                ctx.collations,
+                                enc,
+                            )? {
+                                break;
+                            }
+                            cur_sg += 1;
+                        }
+                        cur_sg
                     }
                     _ => unreachable!(),
                 };

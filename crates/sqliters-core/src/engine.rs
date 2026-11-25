@@ -75,7 +75,7 @@ use crate::window::{
     check_aliased_window_misuse, classify_and_validate_window_fn, collect_and_rewrite_window_calls,
     core_has_regular_aggregates, core_has_window, execute_window_pipeline, expr_contains_window,
     finalize_window_spec_for_fn, first_window_function_name_in_expr, is_window_bound_constant,
-    resolve_over_clause,
+    resolve_over_clause, single_window_input_order,
 };
 
 /// Materialized result set (`column_names` + `rows`) produced by executing a statement.
@@ -8390,6 +8390,7 @@ fn exec_single_select_core_inner(
                         params,
                         outer_scopes,
                         ctes,
+                        false,
                     )?;
                     let row_eval = items.pop().unwrap().row;
                     let scopes = push_scope(outer_scopes, &row_eval);
@@ -8527,6 +8528,16 @@ fn exec_single_select_core_inner(
             } else {
                 None
             };
+            let window_index_input = if !*distinct && selection.is_none() && order_by.is_empty()
+                && group_by.is_empty() && having.is_none()
+                && outer_scopes.is_empty() && ctes.scopes.is_empty()
+                && core_has_window(core, order_by)
+                && !core_has_regular_aggregates(core, order_by)
+            {
+                ordered_window_index(ctx.db_set, core, from.as_ref(), projection)
+            } else {
+                None
+            };
             // 1. Evaluate FROM & JOINs
             let mut omitted_vtab_conjuncts: Vec<Expr> = Vec::new();
             let preset = ctx.stmt_tx.lazy_vtab_preset.take();
@@ -8590,8 +8601,9 @@ fn exec_single_select_core_inner(
                             single_qinfo.allow_reverse_index_order =
                                 !*distinct && (order_by.is_empty() || !has_proj_aliases);
                             single_qinfo.allow_ordered_extremum_index_scan = !*distinct && limit.is_none();
-                            single_qinfo.group_extremum_index = group_extremum_input.as_ref()
-                                .and_then(|input| input.index.as_ref());
+                            single_qinfo.ordered_index = group_extremum_input.as_ref()
+                                .and_then(|input| input.index.as_ref())
+                                .or(window_index_input.as_ref());
                             eval_table_or_subquery(
                                 ctx,
                                 &fc.head,
@@ -9009,6 +9021,7 @@ fn exec_single_select_core_inner(
                     params,
                     outer_scopes,
                     ctes,
+                    window_index_input.is_some() && !is_agg,
                 )?;
 
                 #[derive(Clone, Copy)]
@@ -9486,17 +9499,50 @@ struct RepresentativeMinMax {
 }
 
 struct GroupExtremumInput {
-    index: Option<GroupExtremumIndex>,
+    index: Option<OrderedIndexInput>,
     paired_extrema: bool,
 }
 
 #[derive(Debug)]
-struct GroupExtremumIndex {
+struct OrderedIndexInput {
     index: IndexSchema,
     reverse: bool,
     covering: bool,
     prefix: Option<Expr>,
     scalar_extremum: Option<AggregateKind>,
+}
+
+fn ordered_window_index(
+    db_set: &DatabaseSet,
+    core: &SelectCore,
+    from: Option<&FromClause>,
+    projection: &[ResultColumn],
+) -> Option<OrderedIndexInput> {
+    let from = from.filter(|source| source.joins.is_empty())?;
+    let TableOrSubquery::Table { name, table_args: None, alias, indexed_by } = &from.head else {
+        return None;
+    };
+    let (db, table) = db_set.find_user_table_in_set(name)?;
+    if db != DatabaseId::MAIN || table.without_rowid {
+        return None;
+    }
+    let slot = db_set.slot(db)?;
+    let order = single_window_input_order(core)?;
+    let order_by = std::slice::from_ref(&order);
+    let AccessPlan::IndexFullScan { index, is_covering } =
+        crate::compiler::choose_access_plan_with_context(table, &slot.name, alias.as_deref(), None,
+            &slot.schema, QueryPlanContext {
+                projection: Some(projection),
+                order_by,
+                indexed_by: indexed_by.as_ref(),
+                ..Default::default()
+            }) else { return None; };
+    // A custom collation may change after the index was built. C reads its persisted
+    // order and runs the RANGE comparisons with the current collation callback.
+    index.columns.first()?.sort_order.custom_collation.as_ref()?;
+    let reverse = crate::compiler::index_order_by_direction(&index, table, &slot.name,
+        alias.as_deref(), None, order_by, false)?;
+    Some(OrderedIndexInput { index, reverse, covering: is_covering, prefix: None, scalar_extremum: None })
 }
 
 fn is_stock_count_star(expr: &Expr, functions: &FunctionRegistry) -> bool {
@@ -9755,7 +9801,7 @@ fn group_extremum_input(
             && crate::compiler::index_order_by_direction(index, &table, &schema_name, None, None, order_by, true)?
     };
     Some(GroupExtremumInput {
-        index: Some(GroupExtremumIndex {
+        index: Some(OrderedIndexInput {
             index: index.clone(), reverse, covering, prefix: prefix.cloned(), scalar_extremum,
         }),
         paired_extrema,
@@ -11636,7 +11682,7 @@ struct SingleVtabQueryInfo<'a> {
     allow_wr_autoindex_covering: bool,
     allow_reverse_index_order: bool,
     allow_ordered_extremum_index_scan: bool,
-    group_extremum_index: Option<&'a GroupExtremumIndex>,
+    ordered_index: Option<&'a OrderedIndexInput>,
     reverse_unordered_rowid_source: bool,
 }
 
@@ -16102,12 +16148,12 @@ fn eval_table_or_subquery(
                 where_hint
             };
 
-            if let Some(scan) = vtab_query_info.and_then(|info| info.group_extremum_index)
+            if let Some(scan) = vtab_query_info.and_then(|info| info.ordered_index)
                 && (scan.covering || scan.scalar_extremum.is_some()) && db_id == DatabaseId::MAIN
                 && (plan_where_hint.is_none() || scan.prefix.is_some())
                 && scan.index.table_name.eq_ignore_ascii_case(&tbl.name)
             {
-                return read_group_index_rows(ctx, db_id, &tbl, shared_cols, scan, params);
+                return read_ordered_index_rows(ctx, db_id, &tbl, shared_cols, scan, params);
             }
 
             let can_selective_raw = !tbl.without_rowid
@@ -16206,7 +16252,7 @@ fn eval_table_or_subquery(
                     };
 
                 if !ctx.progress.is_enabled()
-                    && !vtab_query_info.is_some_and(|info| info.group_extremum_index.is_some())
+                    && !vtab_query_info.is_some_and(|info| info.ordered_index.is_some())
                     && !reverse_plain_rowid_scan(ctx, db_id, &tbl, plan_where_hint, vtab_query_info)
                     && (indexed_by.is_none() || matches!(indexed_by, Some(IndexHint::NotIndexed)))
                 {
@@ -16658,7 +16704,7 @@ fn read_table_with_plan_ctx(
                 ctx.functions, ctx.collations,
             )
         });
-    let group_extremum = query_info.and_then(|info| info.group_extremum_index)
+    let group_extremum = query_info.and_then(|info| info.ordered_index)
         .filter(|scan| db_id == DatabaseId::MAIN && !scan.covering
             && (where_hint.is_none() || scan.prefix.is_some())
             && scan.index.table_name.eq_ignore_ascii_case(&tbl.name))
@@ -16819,12 +16865,12 @@ fn reverse_rowid_seek(value: &Value, inclusive: bool) -> Option<(i64, bool)> {
     }
 }
 
-fn read_group_index_rows(
+fn read_ordered_index_rows(
     ctx: &mut ExecContext<'_>,
     db_id: DatabaseId,
     table: &TableSchema,
     columns: Rc<[ScopedColumn]>,
-    scan: &GroupExtremumIndex,
+    scan: &OrderedIndexInput,
     params: &[Value],
 ) -> Result<Vec<EvalRow>> {
     ctx.ensure_read_db(db_id, true)?;
@@ -33369,6 +33415,7 @@ fn prepare_update_exec<'a>(
                             params,
                             outer_scopes,
                             &dml_ctes,
+                            false,
                         )?;
                         for ((_, sc), wi) in staged.iter_mut().zip(win_items) {
                             *sc = wi.row;
