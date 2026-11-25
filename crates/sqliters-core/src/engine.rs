@@ -3260,16 +3260,7 @@ pub(crate) fn apply_stmt_journal_policy(ctx: &mut ExecContext<'_>, stmt: &Stmt) 
     if ctx.stmt_tx.stmt_sp_slot.is_none() && !tracing && !has_autoinc {
         return;
     }
-    let (flags, autoinc) = match vtab_dml_stmt_flags(ctx, stmt) {
-        Some(f) => (f, Vec::new()),
-        None => crate::dml_c::dml_stmt_flags(
-            ctx.db_set,
-            stmt,
-            *ctx.foreign_keys,
-            ctx.prepared_recursive_triggers(),
-            ctx.prepared_defer_fks(),
-        ),
-    };
+    let (flags, autoinc) = statement_journal_flags(ctx, stmt);
     ctx.stmt_tx.autoinc_coded = autoinc;
     sqliters_types::dtrace!(
         "TR|stmt|usj|v={} multi={} abort={}",
@@ -3284,6 +3275,22 @@ pub(crate) fn apply_stmt_journal_policy(ctx: &mut ExecContext<'_>, stmt: &Stmt) 
             ctx.stmt_tx.stmt_sp_slot = None;
             ctx.stmt_tx.no_stmt_journal = true;
         }
+    }
+}
+
+pub(crate) fn statement_journal_flags(
+    ctx: &mut ExecContext<'_>,
+    stmt: &Stmt,
+) -> (crate::dml_c::StmtFlags, Vec<(DatabaseId, String)>) {
+    match vtab_dml_stmt_flags(ctx, stmt) {
+        Some(flags) => (flags, Vec::new()),
+        None => crate::dml_c::dml_stmt_flags(
+            ctx.db_set,
+            stmt,
+            *ctx.foreign_keys,
+            ctx.prepared_recursive_triggers(),
+            ctx.prepared_defer_fks(),
+        ),
     }
 }
 

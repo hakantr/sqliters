@@ -274,6 +274,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_column_blob", "sqlite3_column_blob"),
     ("sqlite3_sql", "sqlite3_sql"),
     ("sqlite3_stmt_busy", "sqlite3_stmt_busy"),
+    ("uses_stmt_journal", "uses_stmt_journal"),
     ("sqlite3_bind_int", "sqlite3_bind_int"),
     ("sqlite3_bind_int64", "sqlite3_bind_int64"),
     ("sqlite3_bind_double", "sqlite3_bind_double"),
@@ -1773,6 +1774,7 @@ fn dispatch_host_builtin(
         "sqlite3_column_blob" => cmd_col_blob(host, args),
         "sqlite3_sql" => cmd_stmt_sql(host, args),
         "sqlite3_stmt_busy" => cmd_stmt_busy(host, args),
+        "uses_stmt_journal" => cmd_uses_stmt_journal(host, args),
         "sqlite3_bind_int" => cmd_bind_scalar(host, "int", args),
         "sqlite3_bind_int64" => cmd_bind_scalar(host, "int64", args),
         "sqlite3_bind_double" => cmd_bind_scalar(host, "double", args),
@@ -4083,6 +4085,21 @@ fn cmd_stmt_busy(host: &SharedHost, args: &[String]) -> TclResult<String> {
         None => false,
     };
     Ok(if busy { "1" } else { "0" }.to_string())
+}
+
+fn cmd_uses_stmt_journal(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [id] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"uses_stmt_journal STMT\"".to_string(),
+        ));
+    };
+    let host = host.borrow();
+    let Some(StmtSlot::Present(record)) = host.stmts.get(id) else {
+        return Err(TclControl::Error("invalid statement handle".to_string()));
+    };
+    let uses = record.stmt.uses_stmt_journal_for_testing()
+        .map_err(|err| TclControl::Error(err.message))?;
+    Ok(if uses { "1" } else { "0" }.to_string())
 }
 
 fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<String> {
@@ -6760,6 +6777,13 @@ proc delete_all_data {} {
   foreach tbl [db eval {SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'}] {
     db eval "DELETE FROM \"$tbl\""
   }
+}
+
+proc sql_uses_stmt {db sql} {
+  set stmt [sqlite3_prepare $db $sql -1 dummy]
+  set uses [uses_stmt_journal $stmt]
+  sqlite3_finalize $stmt
+  return $uses
 }
 
 proc stepsql {dbptr sql} {

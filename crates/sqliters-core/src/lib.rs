@@ -8694,6 +8694,24 @@ impl Statement {
         self.c_machine.as_deref().or(self.c_explain.as_deref()).or(self.c_machine_write.as_deref())
     }
 
+    /// Statement-journal flag for DML, exposed to the SQLite test fixture.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn uses_stmt_journal_for_testing(&self) -> Result<bool> {
+        if let Some(program) = self.c_program_for_testing() {
+            return Ok(program.uses_stmt_journal);
+        }
+        let Some(stmt @ (Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))) = self.stmt.as_ref() else {
+            return Err(SqliteError::misuse("statement journal diagnostics unavailable for this statement"));
+        };
+        let mut session = self.shared.enter()?;
+        Ok(session.inner_mut().with_default_exec_ctx(&self.shared, ActivitySummary::default(), |ctx| {
+            ctx.stmt_tx.prepared_recursive_triggers = Some(self.compiled_recursive_triggers);
+            ctx.stmt_tx.prepared_defer_fks = Some(self.compiled_defer_fks);
+            engine::statement_journal_flags(ctx, stmt).0.uses_stmt_journal()
+        }))
+    }
+
     /// Execution route actually used by the most recent `step()` (`"vdbe"`, `"engine"`, or `"none"`).
     pub fn last_execution_path(&self) -> &'static str {
         self.last_execution_path
