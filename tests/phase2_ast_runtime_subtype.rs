@@ -17292,6 +17292,120 @@ fn group65_engine_update_returning_counts_else_only_on_fallthrough() {
 }
 
 #[test]
+fn group65_engine_update_returning_counts_filtered_scan_rows() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+    // C SQLite 3.54.1 reports the counters at each ROW and at DONE.
+    // Both statements visit four rows. The second collects no update keys.
+    for (sql, expected_rows, expected_steps, expected_table) in [
+        (
+            "UPDATE t SET v = CASE WHEN v % 2 THEN v+5 ELSE v END WHERE v >= 3 RETURNING id,v;",
+            &[(2, 8), (3, 4), (4, 10)][..],
+            &[94, 98, 102, 104][..],
+            [(1, 2), (2, 8), (3, 4), (4, 10)],
+        ),
+        (
+            "UPDATE t SET v=v+1 WHERE v=99 RETURNING id,v;",
+            &[][..],
+            &[27][..],
+            [(1, 2), (2, 3), (3, 4), (4, 5)],
+        ),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT);
+             INSERT INTO t VALUES (1,2),(2,3),(3,4),(4,5);",
+        ).unwrap();
+        db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+        let mut stmt = db.prepare(sql).unwrap();
+
+        let mut returned = Vec::new();
+        let mut steps = Vec::new();
+        loop {
+            let step = stmt.step().unwrap();
+            steps.push(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false));
+            match step {
+                StepResult::Row(row) => returned.push((row.get_i64(0).unwrap(), row.get_i64(1).unwrap())),
+                StepResult::Done => break,
+            }
+        }
+        assert_eq!(stmt.last_execution_path(), "engine");
+        assert_eq!(returned, expected_rows, "{sql}");
+        assert_eq!(steps, expected_steps, "{sql}");
+        stmt.finalize().unwrap();
+
+        let changes = db.query("SELECT changes()", &[]).unwrap();
+        assert_eq!(changes.rows[0].get_i64(0), Some(expected_rows.len() as i64));
+        let rows = db.query("SELECT id,v FROM t ORDER BY id", &[]).unwrap().rows;
+        let stored: Vec<_> = rows.iter()
+            .map(|row| (row.get_i64(0).unwrap(), row.get_i64(1).unwrap()))
+            .collect();
+        assert_eq!(stored, expected_table);
+    }
+}
+
+#[test]
+fn group65_engine_update_returning_matches_c_over_scan_counts() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+    // Measured on C SQLite 3.54.1. Hold the scan size and the match count
+    // constant in separate controls so a fixed correction cannot pass.
+    let cases: [(i64, i64, u32); 5] = [
+        (10, 6, 196),
+        (10, 2, 96),
+        (16, 6, 214),
+        (23, 11, 361),
+        (500, 243, 7592),
+    ];
+    for (visited, matched, c_vm_steps) in cases {
+        let db = Connection::open_in_memory().unwrap();
+        let mut input = Vec::new();
+        let mut expected_returned = Vec::new();
+        let mut expected_table = Vec::new();
+        for id in 1..=visited {
+            let match_number = id * matched / visited;
+            let accepts = match_number > (id - 1) * matched / visited;
+            let v = if !accepts { 2 } else if match_number % 2 != 0 { 3 } else { 4 };
+            input.push(format!("({id},{v})"));
+            let stored = (id, if v == 3 { 8 } else { v });
+            expected_table.push(stored);
+            if accepts {
+                expected_returned.push(stored);
+            }
+        }
+        db.execute_batch(&format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT); INSERT INTO t VALUES {};",
+            input.join(","),
+        )).unwrap();
+        db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+        let mut stmt = db.prepare(
+            "UPDATE t SET v = CASE WHEN v % 2 THEN v+5 ELSE v END WHERE v >= 3 RETURNING id,v;",
+        ).unwrap();
+        let mut returned = Vec::new();
+        while let StepResult::Row(row) = stmt.step().unwrap() {
+            returned.push((row.get_i64(0).unwrap(), row.get_i64(1).unwrap()));
+        }
+        assert_eq!(stmt.last_execution_path(), "engine");
+        assert_eq!(returned.len(), matched as usize);
+        assert_eq!(returned, expected_returned);
+        let vm_steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+        assert_eq!(vm_steps, c_vm_steps, "visited={visited} matched={matched}");
+        stmt.finalize().unwrap();
+
+        let changes = db.query("SELECT changes()", &[]).unwrap();
+        assert_eq!(changes.rows[0].get_i64(0), Some(matched));
+        let table = db.query("SELECT id,v FROM t ORDER BY id", &[]).unwrap().rows;
+        let stored: Vec<_> = table.iter()
+            .map(|row| (row.get_i64(0).unwrap(), row.get_i64(1).unwrap()))
+            .collect();
+        assert_eq!(stored, expected_table);
+        eprintln!("visited={visited} matched={matched} C_VM_STEP={c_vm_steps} Rust_VM_STEP={vm_steps}");
+    }
+}
+
+#[test]
 fn group65_bea52d9_v1_catalog_reader_lifecycle() {
     use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE;
 

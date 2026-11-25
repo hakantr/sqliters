@@ -121,6 +121,12 @@ pub(crate) struct UpdateCaseVisits {
     pub(crate) taken: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpdateScanCounts {
+    pub(crate) visited: usize,
+    pub(crate) matched: usize,
+}
+
 /// Per-statement tracking of `DatabaseId` slots locked or dirtied during a single execution.
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
@@ -133,6 +139,8 @@ pub struct StmtTxTracker {
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
     pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
+    /// Rows from the full table scan and rows retained by its WHERE clause.
+    pub(crate) update_scan_counts: Option<UpdateScanCounts>,
     /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
     pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
@@ -33633,6 +33641,18 @@ fn prepare_update_exec<'a>(
                     }
                     keys.push(old_key);
                     key_ords.push(ord as u32);
+                }
+                if ctx.stmt_tx.defer_returning_changes
+                    && ctx.stmt_tx.exec_depth == 1
+                    && ctx.stmt_tx.subprogram_stack.is_empty()
+                    && !tbl.without_rowid
+                    && scan.shape == crate::dml_c::ScanShape::FullTable
+                    && one_pass == crate::dml_c::OnePass::Off
+                {
+                    ctx.stmt_tx.update_scan_counts = Some(UpdateScanCounts {
+                        visited: n_scanned,
+                        matched: keys.len(),
+                    });
                 }
                 c_scan = crate::cscan::CScan::new(
                     ctx,

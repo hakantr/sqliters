@@ -10,7 +10,6 @@
 //! `vm: fallback: <reason> :: <sql>` on stderr for every prepared statement. Both variables are
 //! temporary port aids and go away at the switch-over.
 
-use std::collections::HashMap;
 use std::sync::{Arc, atomic::AtomicI32};
 
 use sqliters_btree::Btree;
@@ -3861,6 +3860,49 @@ pub(crate) fn run_parse_schema_progress(
     })
 }
 
+/// Recognizes the two-pass UPDATE full scan with a straight-line filter and one reject jump.
+/// Returns the filter and cursor advance instructions executed for each visited row.
+#[allow(non_upper_case_globals)]
+fn update_filter_scan_ops(ops: &[VdbeOp], start: usize, end: usize) -> Option<usize> {
+    use sqliters_vdbe::opcodes::*;
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP;
+
+    let [filter @ .., rowid, insert, next] = &ops[start..=end] else {
+        return None;
+    };
+    let (reject, setup) = filter.split_last()?;
+    let rewind = &ops[start - 1];
+    if next.opcode != OP_Next
+        || next.p5 != SQLITE_STMTSTATUS_FULLSCAN_STEP as u16
+        || rewind.opcode != OP_Rewind
+        || rewind.p1 != next.p1
+        || rewind.p2 != (end + 1) as i32
+        || rowid.opcode != OP_Rowid
+        || rowid.p1 != next.p1
+        || insert.opcode != OP_Insert
+        || insert.p1 == next.p1
+        || insert.p3 != rowid.p2
+        || !matches!(
+            reject.opcode,
+            OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge | OP_If | OP_IfNot | OP_IsNull | OP_NotNull
+        )
+        || reject.p2 != end as i32
+    {
+        return None;
+    }
+    // A constant WHERE term can jump over the scan. A short-circuiting filter can also
+    // skip instructions within it. Both require more information than the row counts.
+    let straight_line = |op: &VdbeOp| {
+        OPCODE_PROPERTY[op.opcode as usize] & OPFLG_JUMP == 0
+            && !matches!(op.opcode, OP_Halt | OP_Return | OP_Program)
+    };
+    ops[1..start - 1]
+        .iter()
+        .chain(setup)
+        .all(straight_line)
+        .then_some(filter.len() + 1)
+}
+
 /// Estimates the first-step (`ROW1`, empty `DONE`, or runtime abort) instruction count for an
 /// `Engine`-routed `RETURNING` DML statement (`authorizer`, custom collation, `mutation_trace`,
 /// or `open_blobs`), matching C's generated `Program` structure when available.
@@ -3870,7 +3912,7 @@ pub(crate) fn estimate_engine_returning_step0(
     n_rows: usize,
     n_cols: usize,
     aborted: bool,
-    update_case_visits: Option<&HashMap<usize, crate::engine::UpdateCaseVisits>>,
+    stmt_tx: &crate::engine::StmtTxTracker,
 ) -> u64 {
     use sqliters_vdbe::opcodes::*;
     if let PrepareResult::Program(p) = crate::cgen::c_prepare_no_auth_quiet(inner, raw_sql)
@@ -3931,8 +3973,16 @@ pub(crate) fn estimate_engine_returning_step0(
                 }
             }
             let extra_eof = usize::from(p.a_op[ls].opcode == OP_Yield);
-            pre_tail += n_rows * loop_active + extra_eof;
-            if !aborted && let Some(visits) = update_case_visits {
+            if !aborted
+                && let Some(scan) = stmt_tx.update_scan_counts
+                && loop_active == le - ls + 1
+                && let Some(scan_ops) = update_filter_scan_ops(&p.a_op, ls, le)
+            {
+                pre_tail += scan.visited * scan_ops + scan.matched * (loop_active - scan_ops);
+            } else {
+                pre_tail += n_rows * loop_active + extra_eof;
+            }
+            if !aborted && let Some(visits) = stmt_tx.update_case_visits.as_ref() {
                 for block in &p.update_case_blocks {
                     if block.ops.start < ls || block.ops.end > le + 1 {
                         continue;

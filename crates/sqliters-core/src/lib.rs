@@ -13587,7 +13587,7 @@ impl Statement {
                         n_rows,
                         returning_cols,
                         aborted,
-                        stmt_tx.update_case_visits.as_ref(),
+                        &stmt_tx,
                     );
                     let rem_ops = step0_ops.saturating_sub(4);
                     if aborted {
