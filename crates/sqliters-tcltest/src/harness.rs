@@ -1921,6 +1921,17 @@ fn dispatch_host_builtin(
         "testvfs" => cmd_testvfs(host, interp, args),
         "testvfs_instance" => cmd_testvfs_instance(host, invoked_name, args),
         "sqlite3_test_control" => {
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_INTERNAL_FUNCTIONS") {
+                let [_, database] = args else {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_INTERNAL_FUNCTIONS DB\"".to_owned(),
+                    ));
+                };
+                let (_, connection, _) = resolve_db_conn_and_cmd_name(host, database)?;
+                connection.toggle_test_internal_functions()
+                    .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+                return Ok(String::new());
+            }
             if args.first().is_none_or(|op| op != "SQLITE_TESTCTRL_LOCALTIME_FAULT") {
                 return Ok("0".to_string());
             }

@@ -194,6 +194,7 @@ pub struct FunctionRegistry {
     user_modified: bool,
     c_like_flags: BTreeMap<Option<usize>, u32>,
     c_like_modes: BTreeMap<Option<usize>, bool>,
+    pub(crate) test_internal_functions: bool,
 }
 
 impl FunctionRegistry {
@@ -201,6 +202,11 @@ impl FunctionRegistry {
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn uses_test_affinity(&self, name: &str) -> bool {
+        self.test_internal_functions && name.eq_ignore_ascii_case("affinity")
+            && self.find_scalar(name, 1).is_none() && self.find_aggregate(name, 1).is_none()
     }
 
     /// Marks built-in extension function registration complete so fast paths can check
@@ -609,6 +615,17 @@ impl FunctionRegistry {
                     ErrorCode::Error,
                     format!("misuse of aggregate function {name}()"),
                 ));
+            }
+            return Ok(());
+        }
+        if self.test_internal_functions && name.eq_ignore_ascii_case("affinity") {
+            if star_args || arg_count != 1 {
+                return Err(SqliteError::new(ErrorCode::Error,
+                    format!("wrong number of arguments to function {name}()")));
+            }
+            if has_filter {
+                return Err(SqliteError::new(ErrorCode::Error,
+                    format!("FILTER may not be used with non-aggregate {name}()")));
             }
             return Ok(());
         }

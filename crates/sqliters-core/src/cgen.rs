@@ -959,6 +959,9 @@ fn c_prepare_impl(
 /// The connection state the generator reads (`sqlite3 *db`).
 fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
     let mut db = Db::new(host);
+    if host.functions.test_internal_functions {
+        db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;
+    }
     #[cfg(feature = "test-diagnostics")]
     {
         db.db_opt_flags = inner.c_test_optimization_disable_mask;

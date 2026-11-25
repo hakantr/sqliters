@@ -20471,6 +20471,17 @@ fn infer_expr_affinity_in_scopes(
     infer_expr_affinity_in_scopes_guarded(expr, scopes, db_set, ctes, &mut visited)
 }
 
+pub(crate) fn test_affinity_label(affinity: Option<TypeAffinity>) -> &'static str {
+    match affinity {
+        Some(TypeAffinity::Blob) => "blob",
+        Some(TypeAffinity::Text) => "text",
+        Some(TypeAffinity::Numeric) => "numeric",
+        Some(TypeAffinity::Integer) => "integer",
+        Some(TypeAffinity::Real) => "real",
+        None => "none",
+    }
+}
+
 fn infer_expr_affinity_in_scopes_guarded(
     expr: &Expr,
     scopes: &[EvalRow],
@@ -21598,6 +21609,14 @@ fn eval_expr_rt(
                 && ctx.functions.find_scalar(name, 0).is_none();
             let is_star = matches!(args, FunctionArgs::Star) || is_count_zero;
             let upper = name.to_ascii_uppercase();
+            if ctx.functions.uses_test_affinity(name)
+                && let FunctionArgs::Exprs(args) = args
+                && let [arg] = args.as_slice()
+            {
+                ctx.functions.validate_call(name, false, 1, *distinct, filter.is_some(), false)?;
+                let affinity = infer_expr_affinity_in_scopes(arg, scopes, ctx.db_set, ctes);
+                return Ok(Value::Text(test_affinity_label(affinity).to_owned()).into());
+            }
             let agg_kind_opt = if is_star {
                 AggregateKind::from_name(name, true)
             } else if let FunctionArgs::Exprs(es) = args {

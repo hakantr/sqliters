@@ -4256,6 +4256,17 @@ impl Connection {
         Ok(())
     }
 
+    /// Mirrors `SQLITE_TESTCTRL_INTERNAL_FUNCTIONS` for fixture connections.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn toggle_test_internal_functions(&self) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.functions.test_internal_functions = !inner.functions.test_internal_functions;
+        Ok(())
+    }
+
     /// Register the FTS5 diagnostic scalars from SQLite's test build.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

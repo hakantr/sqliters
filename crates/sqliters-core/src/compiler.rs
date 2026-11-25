@@ -6785,6 +6785,16 @@ fn compile_expr(
                 filter.is_some(),
                 false,
             )?;
+            if functions.uses_test_affinity(name) && let [arg] = expr_list.as_slice() {
+                let affinity = compiler_expr_affinity(
+                    arg,
+                    binding.map(|b| (b.tbl, b.schema_name)),
+                    binding.and_then(|b| b.alias),
+                );
+                let label = crate::engine::test_affinity_label(affinity);
+                prog.emit(Instruction::new(Opcode::String8, 0, dest, 0).with_p4(P4::Str(label.to_owned())));
+                return Ok(());
+            }
             if !star_args
                 && !*distinct
                 && filter.is_none()

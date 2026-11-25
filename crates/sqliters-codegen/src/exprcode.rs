@@ -1329,7 +1329,20 @@ fn expr_code_inline_function(p: &mut Parse, farg: ExprListId, i_func_id: i64, mu
             let case_expr = p.new_expr(Expr { op: TK_CASE, x: farg.0, ..Expr::default() });
             return sqlite3_expr_code_target(p, case_expr, target);
         }
-        INLINEFUNC_expr_compare | INLINEFUNC_expr_implies_expr | INLINEFUNC_implies_nonnull_row | INLINEFUNC_affinity
+        INLINEFUNC_affinity => {
+            let affinity = sqlite3_expr_affinity(p, p.l(farg).a[0].p_expr);
+            let name = match affinity {
+                SQLITE_AFF_BLOB => "blob",
+                SQLITE_AFF_TEXT => "text",
+                SQLITE_AFF_NUMERIC => "numeric",
+                SQLITE_AFF_INTEGER => "integer",
+                SQLITE_AFF_REAL => "real",
+                SQLITE_AFF_FLEXNUM => "flexnum",
+                _ => "none",
+            };
+            p.v.load_string(target, name);
+        }
+        INLINEFUNC_expr_compare | INLINEFUNC_expr_implies_expr | INLINEFUNC_implies_nonnull_row
         | INLINEFUNC_sqlite_offset => {
             // Internal test functions (only reachable with SQLITE_TESTCTRL_INTERNAL_FUNCTIONS)
             // and sqlite_offset() (not compiled into the reference build).
