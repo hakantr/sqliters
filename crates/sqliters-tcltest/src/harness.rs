@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use sqliters_core::{
-    AuthorizerResult, Backup, BackupStepResult, Blob, CloseError, Connection,
+    AuthorizerResult, AutoVacuumPagesCallback, Backup, BackupStepResult, Blob, CloseError, Connection,
     ConnectionOpenOptions, FunctionFlags, PrepareMode, Row, RowMutationOp, RuntimeValue, SchemaInstanceId, Statement,
     StepResult, WalCheckpointMode, WindowAggregateInstance,
 };
@@ -306,6 +306,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_wal_autocheckpoint", "sqlite3_wal_autocheckpoint"),
     ("file_control_persist_wal", "file_control_persist_wal"),
     ("sqlite3_db_filename", "sqlite3_db_filename"),
+    ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
     ("btree_from_db", "btree_from_db"),
     ("btree_ismemdb", "btree_ismemdb"),
     ("sqlite3_limit", "sqlite3_limit"),
@@ -1860,6 +1861,7 @@ fn dispatch_host_builtin(
         "sqlite3_wal_autocheckpoint" => cmd_wal_autocheckpoint(host, args),
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
+        "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
         "btree_from_db" => cmd_btree_from_db(host, args),
         "btree_ismemdb" => cmd_btree_ismemdb(host, args),
         "sqlite3_limit" => cmd_sqlite3_limit(host, invoked_name, args),
@@ -3376,6 +3378,32 @@ fn cmd_db_filename(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclRes
         .db_filename(&args[1])
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default())
+}
+
+fn cmd_autovacuum_pages(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_autovacuum_pages DB ?SCRIPT?\"".to_owned(),
+        ));
+    }
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    let callback: Option<AutoVacuumPagesCallback> = args.get(1).filter(|script| !script.is_empty())
+        .map(|script| {
+            let script = script.clone();
+            let callback: AutoVacuumPagesCallback = Arc::new(move |schema, pages, free, size| {
+                let mut words = parse_list(&script).unwrap_or_else(|_| vec![script.clone()]);
+                words.extend([schema.to_owned(), pages.to_string(), free.to_string(), size.to_string()]);
+                with_active_interp(|interp| interp.eval(&format_list(&words)))
+                    .and_then(Result::ok)
+                    .and_then(|value| parse_tcl_int(&value))
+                    .and_then(|value| i32::try_from(value).ok())
+                    .map_or(free, |value| value as u32)
+            });
+            callback
+        });
+    conn.autovacuum_pages(callback)
+        .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+    Ok(String::new())
 }
 
 fn cmd_btree_from_db(host: &SharedHost, args: &[String]) -> TclResult<String> {

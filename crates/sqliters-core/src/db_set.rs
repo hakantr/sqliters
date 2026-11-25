@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use sqliters_btree::Btree;
+use sqliters_btree::{AutoVacuumPagesCallback, Btree};
 use sqliters_pager::{AutoVacuumMode, LockingMode, PagerOpenOptions, TransactionState, WalCheckpointMode};
 use sqliters_syntax::{QualifiedName, TriggerTiming};
 use sqliters_types::{
@@ -309,6 +309,7 @@ pub struct DatabaseSet {
     /// was opened with. `PRAGMA page_size` of another database does not change it (C:
     /// `attachFunc` opens the b-tree without calling `sqlite3BtreeSetPageSize`).
     attach_page_size: u32,
+    auto_vacuum_pages: Option<AutoVacuumPagesCallback>,
     lock_geometry: LockGeometry,
     interrupt_flag: Arc<AtomicBool>,
     temp_trigger_bindings: Vec<TempTriggerBinding>,
@@ -443,6 +444,7 @@ impl DatabaseSet {
             disk_vfs,
             default_page_size,
             attach_page_size: default_page_size,
+            auto_vacuum_pages: None,
             lock_geometry,
             interrupt_flag,
             temp_trigger_bindings: Vec::new(),
@@ -502,6 +504,15 @@ impl DatabaseSet {
         *threshold = frames.max(0);
         #[cfg(feature = "test-diagnostics")]
         { self.wal_commit_events = None; }
+    }
+
+    pub(crate) fn set_auto_vacuum_pages(&mut self, callback: Option<AutoVacuumPagesCallback>) {
+        for slot in &mut self.slots {
+            if let Some(btree) = &mut slot.btree {
+                btree.set_auto_vacuum_pages(&slot.name, callback.as_ref());
+            }
+        }
+        self.auto_vacuum_pages = callback;
     }
 
     pub(crate) fn pragma_file_control(
@@ -1570,6 +1581,7 @@ impl DatabaseSet {
                 ..PagerOpenOptions::default()
             };
             let mut bt = Btree::open_private_temporary(Arc::clone(&self.disk_vfs), opts)?;
+            bt.set_auto_vacuum_pages("temp", self.auto_vacuum_pages.as_ref());
             // btree.c:2715 initializes Pager.szMmap even when its TEMP fd is
             // unopened. pagerOpentemp does not later apply it to the new fd.
             bt.pager_mut().set_mmap_limit(self.mmap_limit);
@@ -2150,6 +2162,7 @@ impl DatabaseSet {
             ));
         }
         btree.set_interrupt_flag(Some(Arc::clone(&self.interrupt_flag)));
+        btree.set_auto_vacuum_pages(&name, self.auto_vacuum_pages.as_ref());
         // attach.c: "sqlite3BtreeSetPagerFlags(pNew->pBt, PAGER_SYNCHRONOUS_FULL | (db->flags &
         // PAGER_FLAGS_MASK))" — the new database takes the connection's `cache_spill` setting.
         btree.set_cache_spill(self.cache_spill);

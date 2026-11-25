@@ -33,6 +33,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use sqliters_btree::{Btree, BtreeCursorState, CursorId};
+pub use sqliters_btree::AutoVacuumPagesCallback;
 use sqliters_codegen::sqliteint::PartialIndexBinding;
 pub use sqliters_ext::{
     Fts5AuxRegistry, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
@@ -5027,6 +5028,16 @@ impl Connection {
     /// Alias for [`Connection::rollback_hook`].
     pub fn set_rollback_hook(&self, hook: Option<RollbackHookCallback>) -> Result<()> {
         self.rollback_hook(hook)
+    }
+
+    /// Sets the page budget callback for full auto-vacuum (`sqlite3_autovacuum_pages`).
+    /// The callback runs during commit while this connection is active.
+    pub fn autovacuum_pages(&self, callback: Option<AutoVacuumPagesCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.db_set.set_auto_vacuum_pages(callback);
+        Ok(())
     }
 
     /// Installs or clears the connection row-level update hook (`sqlite3_update_hook`).

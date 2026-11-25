@@ -2,7 +2,7 @@
 //! incremental vacuum, and commit-time compaction (`sqlite/src/btree.c:1055-1176`, `3860-4364`).
 
 use sqliters_pager::{AutoVacuumMode, DB_HEADER_SIZE, TransactionState};
-use sqliters_types::{Pgno, Result, SqliteError, get_varint, get_varint_i64};
+use sqliters_types::{ErrorCode, Pgno, Result, SqliteError, get_varint, get_varint_i64};
 
 use crate::page::{BtreePageType, ParsedPage, PayloadBounds, raw_cell_offset, raw_page_header};
 use crate::{AllocMode, Btree};
@@ -571,7 +571,7 @@ impl Btree {
         Ok(steps)
     }
 
-    /// Compacts all freelist pages at commit Phase 1 when in [`AutoVacuumMode::Full`]
+    /// Compacts freelist pages at commit Phase 1 when in [`AutoVacuumMode::Full`]
     /// (`autoVacuumCommit`, `btree.c:4232-4311`).
     pub(crate) fn auto_vacuum_commit(&mut self) -> Result<()> {
         if !self.is_auto_vacuum() || self.auto_vacuum_mode() != AutoVacuumMode::Full {
@@ -589,7 +589,15 @@ impl Btree {
             )));
         }
         let n_free = self.pager.header().total_freelist_pages;
-        if n_free == 0 {
+        let n_vac = if let Some((schema, callback)) = &self.auto_vacuum_pages {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback(schema, n_orig, n_free, self.pager.page_size())
+            })).map_err(|_| SqliteError::new(ErrorCode::Error, "auto-vacuum callback panicked"))?
+                .min(n_free)
+        } else {
+            n_free
+        };
+        if n_vac == 0 {
             return Ok(());
         }
         if n_free >= n_orig {
@@ -597,7 +605,7 @@ impl Btree {
                 "freelist page count >= database page count",
             ));
         }
-        let n_fin = self.final_db_size(n_orig, n_free);
+        let n_fin = self.final_db_size(n_orig, n_vac);
         if n_fin > n_orig {
             return Err(SqliteError::corrupt("computed final_db_size > page_count"));
         }
@@ -605,14 +613,15 @@ impl Btree {
             self.save_cursors_for_mutation(None, None)?;
         }
 
+        let all_free_pages = n_vac == n_free;
         for i_free in ((n_fin + 1)..=n_orig).rev() {
             self.check_interrupted()?;
-            if !self.incr_vacuum_step(n_fin, i_free, true)? {
+            if !self.incr_vacuum_step(n_fin, i_free, all_free_pages)? {
                 break;
             }
         }
 
-        {
+        if all_free_pages {
             let hdr = self.pager.header_mut()?;
             hdr.first_freelist_trunk_page = 0;
             hdr.total_freelist_pages = 0;

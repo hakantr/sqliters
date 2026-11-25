@@ -52,7 +52,7 @@ pub use sqliters_vfs as vfs;
 #[doc(hidden)]
 pub use sqliters_core::TestBlobHandle;
 pub use sqliters_core::{
-    AuthorizerAction, AuthorizerCallback, AuthorizerResult, Backup, BackupStepResult, Blob,
+    AuthorizerAction, AuthorizerCallback, AuthorizerResult, AutoVacuumPagesCallback, Backup, BackupStepResult, Blob,
     CloseError, CollationCallback, CollationRegistry, ColumnSchema, CommitHookCallback, Connection,
     ConnectionOpenOptions, DbStatModule, DeclaredVTabSchema, ExecutionContext,
     FallibleCollationCallback, ForeignKeySchema, Fts5AuxRegistry, Fts5Module, Fts5VocabModule,

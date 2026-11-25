@@ -235,9 +235,14 @@ fn decode_projected_cols_from_record(
     Ok(out)
 }
 
+/// Chooses how many free pages to reclaim, given schema name, page count,
+/// freelist count and page size.
+pub type AutoVacuumPagesCallback = Arc<dyn Fn(&str, u32, u32, u32) -> u32 + Send + Sync>;
+
 /// SQLite B-Tree storage manager over a [`Pager`].
 pub struct Btree {
     pager: Pager,
+    auto_vacuum_pages: Option<(String, AutoVacuumPagesCallback)>,
     pub(crate) cursor_slots: Vec<cursor::CursorSlot>,
     pub(crate) free_cursor_slots: Vec<u32>,
     pub(crate) open_cursor_count: usize,
@@ -346,6 +351,7 @@ impl Btree {
     pub fn new(pager: Pager) -> Self {
         Self {
             pager,
+            auto_vacuum_pages: None,
             bcs: Vec::new(),
             vcursors: Vec::new(),
             vc_frames: Vec::new(),
@@ -628,6 +634,11 @@ impl Btree {
     #[inline]
     pub fn auto_vacuum_mode(&self) -> AutoVacuumMode {
         self.pager.auto_vacuum_mode()
+    }
+
+    /// Provides the connection callback and schema name for full auto-vacuum commits.
+    pub fn set_auto_vacuum_pages(&mut self, schema: &str, callback: Option<&AutoVacuumPagesCallback>) {
+        self.auto_vacuum_pages = callback.map(|callback| (schema.to_owned(), Arc::clone(callback)));
     }
 
     /// Updates configured [`AutoVacuumMode`] following `sqlite3BtreeSetAutoVacuum` (`btree.c:3232`).
