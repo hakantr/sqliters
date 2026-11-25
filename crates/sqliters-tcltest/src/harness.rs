@@ -756,6 +756,9 @@ fn register_builtin_test_extensions(conn: &Connection) {
     );
     let _ = conn.register_test_fts5_sql_functions();
     let _ = conn.register_test_fts5_structure();
+    let _ = conn.create_scalar_function("test_setsubtype", 2, FunctionFlags::RESULT_SUBTYPE, |args| {
+        Ok(args[0].value.clone().with_subtype(args[1].value.to_integer_lossy() as u32))
+    });
 }
 
 impl SqliteTestHost {

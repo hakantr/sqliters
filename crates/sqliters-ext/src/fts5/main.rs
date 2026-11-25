@@ -1362,10 +1362,9 @@ impl CsrCore {
                     let cfg = Arc::clone(&self.cfg);
                     for i in 0..cfg.columns.len() {
                         let z = self.text_from_stmt(i).unwrap_or_default();
-                        let z = &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())];
                         let locale = self.api_column_locale(ctx, i as i32)?;
                         self.with_expr(|e, ix| {
-                            e.populate_poslists(&cfg, ix, &mut a_populator, i as i32, z, locale.as_deref())
+                            e.populate_poslists(&cfg, ix, &mut a_populator, i as i32, &z, locale.as_deref())
                         })?;
                     }
                 }
@@ -1606,10 +1605,9 @@ impl CsrCore {
                         if !cfg.unindexed[i] {
                             self.a_column_size[i] = 0;
                             let z = self.text_from_stmt(i).unwrap_or_default();
-                            let z = &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())];
                             let mut n = 0i32;
                             let tokenized = self.api_column_locale(ctx, i as i32).and_then(|locale| {
-                                cfg.tokenizer.get()?.tokenize(Fts5TokenizeMode::Auxiliary, z, locale.as_deref(),
+                                cfg.tokenizer.get()?.tokenize(Fts5TokenizeMode::Auxiliary, &z, locale.as_deref(),
                                     &mut |_, _, _, colocated| {
                                         if !colocated { n += 1; }
                                     })
@@ -2042,6 +2040,17 @@ impl Fts5AuxRegistry {
             let registration = self.lock().test_tokenizers.get(&name.to_ascii_lowercase()).cloned();
             if let Some(registration) = registration {
                 return registration.instantiate(tokenizer_args);
+            }
+            if name.eq_ignore_ascii_case("porter") {
+                let first_base = tokenizer_args.iter().position(|base| !base.eq_ignore_ascii_case("porter"));
+                if let Some(index) = first_base {
+                    let base_name = &tokenizer_args[index];
+                    let parent = self.lock().test_tokenizers.get(&base_name.to_ascii_lowercase()).cloned();
+                    if let Some(parent) = parent {
+                        let inner = parent.instantiate(&tokenizer_args[index + 1..]).map_err(|_| TokenizerError::Constructor)?;
+                        return Ok(Tokenizer::Porter(Box::new(inner)));
+                    }
+                }
             }
         }
 

@@ -493,6 +493,8 @@ enum Fts5ConfigUse {
     Diagnostic,
 }
 
+type DocumentText<'a> = (std::borrow::Cow<'a, [u8]>, Option<std::borrow::Cow<'a, [u8]>>);
+
 impl Fts5Config {
     /// `sqlite3Fts5ConfigParse`.
     fn parse(table_name: &str, raw_args: &[String], usage: Fts5ConfigUse) -> Result<Self> {
@@ -633,15 +635,16 @@ impl Fts5Config {
 
     /// The text a column value is tokenized as (`sqlite3_value_text`, or the text part of
     /// an `fts5_locale()` value on a locale=1 table).
-    fn doc_text<'a>(&self, v: &'a Value) -> Result<(Option<std::borrow::Cow<'a, [u8]>>, Option<&'a [u8]>)> {
+    fn doc_text<'a>(&self, v: &'a Value, stored_locale: Option<&'a Value>) -> Result<Option<DocumentText<'a>>> {
         if self.locale
             && self.is_locale_value(v)
             && let Value::Blob(b) = v
         {
             let (text, locale) = self.decode_locale_value(b)?;
-            return Ok((Some(std::borrow::Cow::Borrowed(text)), Some(locale)));
+            return Ok(Some((std::borrow::Cow::Borrowed(text), Some(std::borrow::Cow::Borrowed(locale)))));
         }
-        Ok((fts5_value_bytes(v), None))
+        let locale = stored_locale.and_then(fts5_value_bytes);
+        Ok(fts5_value_bytes(v).map(|text| (text, locale)))
     }
 
     fn declare_sql(&self, table_name: &str) -> String {
@@ -676,6 +679,20 @@ impl Fts5Config {
             }
         }
         defn
+    }
+
+    /// Normal content rows selected for rebuild and integrity checking. The locale
+    /// projection has one entry per column, including NULL for UNINDEXED columns.
+    fn content_scan_projection(&self) -> String {
+        let n = self.columns.len();
+        let mut columns = vec!["T.id".to_owned()];
+        columns.extend((0..n).map(|i| format!("T.c{i}")));
+        if self.locale {
+            columns.extend((0..n).map(|i| {
+                if self.unindexed[i] { "NULL".to_owned() } else { format!("T.l{i}") }
+            }));
+        }
+        columns.join(", ")
     }
 
     /// The `%_content` row for `col_vals` (`FTS5_STMT_INSERT_CONTENT` bindings in
@@ -2025,6 +2042,7 @@ impl Fts5Table {
         &self,
         state: &mut Fts5SharedState,
         col_vals: &[Value],
+        locs: &[Value],
         delete: bool,
         buf: &mut Vec<u8>,
         sizes_out: &mut Vec<u64>,
@@ -2036,20 +2054,20 @@ impl Fts5Table {
                 if delete && res.is_err() {
                     break;
                 }
-                let (text, locale) = match col_vals.get(i_col) {
-                    Some(v) => match self.cfg.doc_text(v) {
+                let document = match col_vals.get(i_col) {
+                    Some(v) => match self.cfg.doc_text(v, locs.get(i_col)) {
                         Ok(t) => t,
                         Err(e) => {
                             res = Err(e);
                             break;
                         }
                     },
-                    None => (None, None),
+                    None => None,
                 };
-                if let Some(text) = text {
+                if let Some((text, locale)) = document {
                     let index = &mut state.index;
                     let col_arg = if delete { -1 } else { i_col as i32 };
-                    res = self.cfg.tokenizer.for_each_doc_token(&text, locale, |tok, colocated| {
+                    res = self.cfg.tokenizer.for_each_doc_token(&text, locale.as_deref(), |tok, colocated| {
                         if !colocated || sz_col == 0 {
                             sz_col += 1;
                         }
@@ -2085,6 +2103,7 @@ impl Fts5Table {
         ctx: &mut dyn VTabHostContext,
         rowid: i64,
         col_vals: &[Value],
+        locs: &[Value],
     ) -> Result<()> {
         let mut res = state.load_totals(ctx);
         if res.is_ok() {
@@ -2093,7 +2112,7 @@ impl Fts5Table {
         let mut buf: Vec<u8> = Vec::with_capacity(self.cfg.columns.len() + 4);
         let mut sizes: Vec<u64> = Vec::with_capacity(self.cfg.columns.len());
         if res.is_ok() {
-            res = self.index_tokens(state, col_vals, false, &mut buf, &mut sizes);
+            res = self.index_tokens(state, col_vals, locs, false, &mut buf, &mut sizes);
         }
         // `p->nTotalRow++` is not guarded by `rc`: the row is counted even when the write
         // could not begin (the statement fails, the in-memory totals keep the count).
@@ -2114,7 +2133,7 @@ impl Fts5Table {
         locs: &[Value],
     ) -> Result<i64> {
         let rid = self.content_insert(state, ctx, false, new_rowid, col_vals, locs)?;
-        self.index_insert(state, ctx, rid, col_vals)?;
+        self.index_insert(state, ctx, rid, col_vals, locs)?;
         Ok(rid)
     }
 
@@ -2127,25 +2146,24 @@ impl Fts5Table {
         vals: Option<&[Value]>,
     ) -> Result<()> {
         let looked_up;
-        let old_vals: &[Value] = match vals {
-            Some(v) => v,
+        let (old_vals, locs): (&[Value], &[Value]) = match vals {
+            Some(v) => (v, &[]),
             None => {
                 // FTS5_STMT_LOOKUP (+bSaveRow): without a row there is nothing to remove.
                 let save = std::mem::take(&mut state.want_saved_row);
-                let row = self.read_saved_row(state, ctx, rowid)?;
-                looked_up = row.as_ref().map(|r| r.cols.clone());
+                looked_up = self.read_saved_row(state, ctx, rowid)?;
                 if save {
-                    state.saved_row = row;
+                    state.saved_row = looked_up.clone();
                 }
-                match looked_up.as_deref() {
-                    Some(v) => v,
+                match looked_up.as_ref() {
+                    Some(row) => (&row.cols, &row.locs),
                     None => return Ok(()),
                 }
             }
         };
         let mut buf = Vec::new();
         let mut sizes = Vec::new();
-        let mut res = self.index_tokens(state, old_vals, true, &mut buf, &mut sizes);
+        let mut res = self.index_tokens(state, old_vals, locs, true, &mut buf, &mut sizes);
         if res.is_ok() && state.n_total_row < 1 {
             res = Err(SqliteError::with_extended(
                 FTS5_CORRUPT,
@@ -2390,12 +2408,9 @@ impl Fts5Table {
         let src_rows = match &self.cfg.content_mode {
             ContentMode::Normal => {
                 let content_q = quote_ident(&state.shadows.content);
-                let mut cols = vec!["T.id".to_owned()];
-                for i in 0..self.cfg.columns.len() {
-                    cols.push(format!("T.c{i}"));
-                }
+                let projection = self.cfg.content_scan_projection();
                 ctx.query_sql(
-                    &format!("SELECT {} FROM {db_q}.{content_q} AS T", cols.join(", ")),
+                    &format!("SELECT {projection} FROM {db_q}.{content_q} AS T"),
                     &[],
                 )?
             }
@@ -2417,12 +2432,13 @@ impl Fts5Table {
 
         for row in src_rows {
             let rid = row.first().map_or(0, Value::to_integer_lossy);
-            let cvals = &row[1..];
+            let values = &row[1..];
+            let (cvals, locs) = values.split_at(self.cfg.columns.len().min(values.len()));
             let mut res = state.index.begin_write(ctx, false, rid);
             let mut buf: Vec<u8> = Vec::with_capacity(self.cfg.columns.len() + 4);
             let mut sizes: Vec<u64> = Vec::with_capacity(self.cfg.columns.len());
             if res.is_ok() {
-                res = self.index_tokens(state, cvals, false, &mut buf, &mut sizes);
+                res = self.index_tokens(state, cvals, locs, false, &mut buf, &mut sizes);
             }
             // `p->nTotalRow++` is not guarded by `rc` (as in `index_insert`)
             state.n_total_row += 1;
@@ -2457,12 +2473,9 @@ impl Fts5Table {
             let src_rows = match &self.cfg.content_mode {
                 ContentMode::Normal => {
                     let content_q = quote_ident(&state.shadows.content);
-                    let mut cols = vec!["T.id".to_owned()];
-                    for i in 0..n_cols {
-                        cols.push(format!("T.c{i}"));
-                    }
+                    let projection = self.cfg.content_scan_projection();
                     ctx.query_sql(
-                        &format!("SELECT {} FROM {db_q}.{content_q} AS T", cols.join(", ")),
+                        &format!("SELECT {projection} FROM {db_q}.{content_q} AS T"),
                         &[],
                     )?
                 }
@@ -2523,9 +2536,11 @@ impl Fts5Table {
                     if detail == DetailMode::Col {
                         termset.clear();
                     }
-                    if let Some(text) = row.get(i + 1).and_then(fts5_value_bytes) {
+                    if let Some(value) = row.get(i + 1)
+                        && let Some((text, locale)) = self.cfg.doc_text(value, row.get(n_cols + i + 1))?
+                    {
                         let prefixes = &self.cfg.prefixes;
-                        self.cfg.tokenizer.for_each_doc_token(&text, None, |tok, colocated| {
+                        self.cfg.tokenizer.for_each_doc_token(&text, locale.as_deref(), |tok, colocated| {
                             if !colocated || sz_col == 0 {
                                 sz_col += 1;
                             }
@@ -3215,7 +3230,7 @@ impl VirtualTable for Fts5Table {
                             let (cols, locs) = resolve(&st);
                             self.content_insert(&mut st, ctx, false, Some(&new_val), &cols, &locs)?;
                             self.storage_delete(&mut st, ctx, old_rid, None)?;
-                            self.index_insert(&mut st, ctx, new_rid, &cols)?;
+                            self.index_insert(&mut st, ctx, new_rid, &cols, &locs)?;
                         }
                     } else if content_only {
                         // Only UNINDEXED columns of a contentless table change: a write to
