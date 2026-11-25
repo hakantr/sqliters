@@ -1438,14 +1438,21 @@ fn resolve_select_step(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
             return WRC_Abort;
         }
 
-        // If the SF_Converted flags is set, then this Select object was created by the
-        // convertCompoundSelectToSubquery() function (not ported in step V1).
+        let src = p.s(s).p_src;
+        // A converted compound's ORDER BY names belong to its original SELECT arms.
+        let converted_sub = if p.s(s).sel_flags & SF_Converted != 0 {
+            let sub = p.src(src).a[0].p_subq.as_ref().unwrap().p_select;
+            p.sm(sub).p_order_by = p.s(s).p_order_by;
+            p.sm(s).p_order_by = ExprListId::NULL;
+            Some(sub)
+        } else {
+            None
+        };
 
         // Recursively resolve names in all subqueries in the FROM clause
         if outer_nc.nn() {
             p.ncm(outer_nc).n_nested_select += 1;
         }
-        let src = p.s(s).p_src;
         for i in 0..p.src(src).a.len() {
             let sub = {
                 let it = &p.src(src).a[i];
@@ -1543,6 +1550,13 @@ fn resolve_select_step(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
         // (3.54.1 keeps sNC.pNext = pOuterNC here: ORDER BY and GROUP BY terms of a sub-select
         // may refer to columns of outer queries; older releases cleared it.)
         p.ncm(snc).nc_flags |= NC_AllowAgg | NC_AllowWin;
+
+        if let Some(sub) = converted_sub {
+            // Resolution replaced the terms with result-column ordinals. The outer
+            // SELECT now sorts the compound's result using the specified collation.
+            p.sm(s).p_order_by = p.s(sub).p_order_by;
+            p.sm(sub).p_order_by = ExprListId::NULL;
+        }
 
         // Process the ORDER BY clause for singleton SELECT statements. The ORDER BY clause
         // for compounds SELECT statements is handled below, after all of the result-sets for
