@@ -1297,8 +1297,11 @@ impl Wal {
 
         let wg = match rg.upgrade_to_writer() {
             Ok(w) => w,
-            Err((restored_rg, err)) => {
+            Err((restored_rg, mut err)) => {
                 self.active_lock = ActiveShmLock::Reader(restored_rg);
+                if err.code == ErrorCode::Busy {
+                    err.message = ErrorCode::Busy.as_str().to_owned();
+                }
                 return Err(err);
             }
         };
@@ -1318,7 +1321,7 @@ impl Wal {
             self.active_lock = ActiveShmLock::Reader(rg_back);
             return Err(SqliteError::with_extended(
                 extended::SQLITE_BUSY_SNAPSHOT,
-                "cannot upgrade stale WAL read snapshot to write transaction",
+                ErrorCode::Busy.as_str(),
             ));
         }
 
