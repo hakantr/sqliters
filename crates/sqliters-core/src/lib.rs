@@ -4254,6 +4254,18 @@ impl Connection {
         Ok(())
     }
 
+    /// Register the FTS5 expression formatters from SQLite's test build.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_fts5_expr_functions(&self) -> Result<()> {
+        for (name, tcl) in [("fts5_expr", false), ("fts5_expr_tcl", true)] {
+            self.create_scalar_function(name, -1, FunctionFlags::NONE, move |args| {
+                sqliters_ext::fts5_expr_for_testing(args, tcl).map(RuntimeValue::plain)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Set the ORDER BY join-index test control for subsequently prepared statements.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

@@ -452,7 +452,7 @@ impl Fts5ConfigBuilder {
 
 impl Fts5Config {
     /// `sqlite3Fts5ConfigParse`.
-    fn parse(table_name: &str, raw_args: &[String]) -> Result<Self> {
+    fn parse(table_name: &str, raw_args: &[String], declare_table: bool) -> Result<Self> {
         if table_name.eq_ignore_ascii_case("rank") {
             return Err(cfg_err(format!("reserved fts5 table name: {table_name}")));
         }
@@ -517,11 +517,13 @@ impl Fts5Config {
 
         // The hidden columns of the declared table (`sqlite3Fts5ConfigDeclareVtab`) make a
         // user column of the same name a duplicate.
-        for (i, c) in b.columns.iter().enumerate() {
-            if b.columns[..i].iter().any(|p| p.eq_ignore_ascii_case(c))
-                || c.eq_ignore_ascii_case(table_name)
-            {
-                return Err(cfg_err(format!("duplicate column name: {c}")));
+        if declare_table {
+            for (i, c) in b.columns.iter().enumerate() {
+                if b.columns[..i].iter().any(|p| p.eq_ignore_ascii_case(c))
+                    || c.eq_ignore_ascii_case(table_name)
+                {
+                    return Err(cfg_err(format!("duplicate column name: {c}")));
+                }
             }
         }
 
@@ -1618,7 +1620,7 @@ impl VirtualTableModule for Fts5Module {
     ) -> Result<Box<dyn VirtualTable>> {
         let tbl_name = ctx.table_name().to_owned();
         let db_name = ctx.db_name().to_owned();
-        let mut cfg = Fts5Config::parse(&tbl_name, args)?;
+        let mut cfg = Fts5Config::parse(&tbl_name, args, true)?;
         cfg.locale_hdr = self.aux_registry.locale_hdr();
 
         let db_q = quote_ident(&db_name);
@@ -1699,7 +1701,7 @@ impl VirtualTableModule for Fts5Module {
         args: &[String],
     ) -> Result<Box<dyn VirtualTable>> {
         let tbl_name = ctx.table_name().to_owned();
-        let mut cfg = Fts5Config::parse(&tbl_name, args)?;
+        let mut cfg = Fts5Config::parse(&tbl_name, args, true)?;
         cfg.locale_hdr = self.aux_registry.locale_hdr();
         ctx.declare_vtab(&cfg.declare_sql(&tbl_name))?;
         if cfg.content_mode == ContentMode::Normal {
@@ -3451,6 +3453,8 @@ impl VirtualTable for Fts5VocabTable {
 
 mod auxfn;
 mod expr;
+#[cfg(feature = "test-diagnostics")]
+pub use expr::fts5_expr_for_testing;
 mod main;
 mod vocab;
 pub use main::{Fts5AuxRegistry, Fts5AuxTarget};

@@ -743,6 +743,7 @@ fn register_builtin_test_sql_functions(conn: &Connection) {
         FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS,
         || Box::new(Md5SumAcc(Vec::new())),
     );
+    let _ = conn.register_test_fts5_expr_functions();
 }
 
 impl SqliteTestHost {

@@ -84,6 +84,204 @@ pub(super) struct Fts5Expr {
     near_pool: Vec<Vec<u8>>,
 }
 
+#[cfg(feature = "test-diagnostics")]
+#[derive(Clone, Copy)]
+enum ExprDisplay<'a> {
+    Match,
+    Tcl(&'a str),
+}
+
+/// `fts5ExprFunction` in SQLite's test fixture.
+#[cfg(feature = "test-diagnostics")]
+pub fn fts5_expr_for_testing(args: &[sqliters_types::RuntimeValue], tcl: bool) -> Result<Value> {
+    let Some((query, mut config)) = args.split_first() else {
+        let name = if tcl { "fts5_expr_tcl" } else { "fts5_expr" };
+        return Err(fts5_query_err(format!("wrong number of arguments to function {name}")));
+    };
+    let to_text = |arg: &sqliters_types::RuntimeValue| {
+        let text = fts5_value_text(&arg.value).unwrap_or_default();
+        text.split('\0').next().unwrap_or_default().to_owned()
+    };
+    let nearset_command;
+    let display = if tcl {
+        if let Some((first, rest)) = config.split_first() {
+            nearset_command = to_text(first);
+            config = rest;
+            ExprDisplay::Tcl(&nearset_command)
+        } else {
+            ExprDisplay::Tcl("nearset")
+        }
+    } else {
+        ExprDisplay::Match
+    };
+    let config = Fts5Config::parse("tbl", &config.iter().map(to_text).collect::<Vec<_>>(), false)?;
+    let expr = Fts5Expr::new(&config, false, config.columns.len(), &to_text(query))?;
+    let mut rendered = String::new();
+    if expr.nodes[expr.root].has_next {
+        expr.render_diagnostic_node(&config, expr.root, display, &mut rendered)?;
+    }
+    Ok(Value::Text(rendered))
+}
+
+#[cfg(feature = "test-diagnostics")]
+impl Fts5Expr {
+    fn render_diagnostic_node(
+        &self,
+        cfg: &Fts5Config,
+        node: usize,
+        display: ExprDisplay<'_>,
+        out: &mut String,
+    ) -> Result<()> {
+        let node = &self.nodes[node];
+        let op = match node.e_type {
+            NodeType::Eof => {
+                out.push_str(match display {
+                    ExprDisplay::Match => "\"\"",
+                    ExprDisplay::Tcl(_) => "{}",
+                });
+                return Ok(());
+            }
+            NodeType::Term | NodeType::String => {
+                return self.render_diagnostic_nearset(cfg, node.near.as_ref().unwrap(), display, out);
+            }
+            NodeType::And => "AND",
+            NodeType::Or => "OR",
+            NodeType::Not => "NOT",
+        };
+        if matches!(display, ExprDisplay::Tcl(_)) {
+            out.push_str(op);
+        }
+        for (i, &child) in node.children.iter().enumerate() {
+            let close = match display {
+                ExprDisplay::Tcl(_) => {
+                    out.push_str(" [");
+                    Some(']')
+                }
+                ExprDisplay::Match => {
+                    if i != 0 {
+                        out.push(' ');
+                        out.push_str(op);
+                        out.push(' ');
+                    }
+                    if matches!(self.nodes[child].e_type, NodeType::And | NodeType::Or | NodeType::Not) {
+                        out.push('(');
+                        Some(')')
+                    } else {
+                        None
+                    }
+                }
+            };
+            self.render_diagnostic_node(cfg, child, display, out)?;
+            if let Some(close) = close {
+                out.push(close);
+            }
+        }
+        Ok(())
+    }
+
+    fn render_diagnostic_nearset(
+        &self,
+        cfg: &Fts5Config,
+        near: &ExprNearset,
+        display: ExprDisplay<'_>,
+        out: &mut String,
+    ) -> Result<()> {
+        let multiple_phrases = near.ap_phrase.len() > 1;
+        if let ExprDisplay::Tcl(command) = display {
+            out.push_str(command);
+            out.push(' ');
+        }
+        if let Some(columns) = &near.colset {
+            let as_tcl = matches!(display, ExprDisplay::Tcl(_));
+            if columns.is_empty() && !as_tcl {
+                return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()));
+            }
+            if columns.is_empty() {
+                // C's Tcl formatter prints the zero-initialized first slot.
+                out.push_str("-col {0} ");
+            } else {
+                if as_tcl {
+                    out.push_str("-col ");
+                }
+                let grouped = columns.len() > 1;
+                if grouped {
+                    out.push('{');
+                }
+                for (i, &column) in columns.iter().enumerate() {
+                    if i != 0 {
+                        out.push(' ');
+                    }
+                    match display {
+                        ExprDisplay::Match => out.push_str(&cfg.columns[column as usize]),
+                        ExprDisplay::Tcl(_) => out.push_str(&column.to_string()),
+                    }
+                }
+                if grouped {
+                    out.push('}');
+                }
+                out.push_str(if as_tcl { " " } else { " : " });
+            }
+        }
+        match display {
+            ExprDisplay::Tcl(_) => {
+                if multiple_phrases {
+                    out.push_str("-near ");
+                    out.push_str(&near.n_near.to_string());
+                    out.push(' ');
+                }
+                out.push_str("--");
+            }
+            ExprDisplay::Match if multiple_phrases => out.push_str("NEAR("),
+            ExprDisplay::Match => {}
+        }
+        for (i, &phrase) in near.ap_phrase.iter().enumerate() {
+            match display {
+                ExprDisplay::Tcl(_) => out.push_str(" {"),
+                ExprDisplay::Match if i != 0 => out.push(' '),
+                ExprDisplay::Match => {}
+            }
+            for (j, term) in self.phrases[phrase].a_term.iter().enumerate() {
+                if j != 0 {
+                    out.push_str(match display {
+                        ExprDisplay::Match => " + ",
+                        ExprDisplay::Tcl(_) => " ",
+                    });
+                }
+                let text = String::from_utf8_lossy(&term.term[..term.n_query_term]);
+                match display {
+                    ExprDisplay::Match => {
+                        out.push_str(&quote_ident(&text));
+                        for synonym in &term.syn {
+                            out.push('|');
+                            out.push_str(&quote_ident(&String::from_utf8_lossy(
+                                &synonym.term[..synonym.n_query_term],
+                            )));
+                        }
+                        if term.b_prefix {
+                            out.push_str(" *");
+                        }
+                    }
+                    ExprDisplay::Tcl(_) => {
+                        out.push_str(&text);
+                        if term.b_prefix {
+                            out.push('*');
+                        }
+                    }
+                }
+            }
+            if matches!(display, ExprDisplay::Tcl(_)) {
+                out.push('}');
+            }
+        }
+        if multiple_phrases && matches!(display, ExprDisplay::Match) {
+            out.push_str(", ");
+            out.push_str(&near.n_near.to_string());
+            out.push(')');
+        }
+        Ok(())
+    }
+}
+
 /// `Fts5PoslistPopulator`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct PoslistPopulator {
