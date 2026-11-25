@@ -21,6 +21,8 @@ const FTS5_MAX_LEVEL: usize = 64;
 const FTS5_MAX_SEGMENT: i32 = 2000;
 const FTS5_MAX_PGNO: i64 = 0x7FFF_FF00;
 const FTS5_DATA_PADDING: usize = 20;
+/// `SQLITE_MAX_ALLOCATION_SIZE` (`sqliteLimit.h`).
+const SQLITE_MAX_ALLOCATION_SIZE: i64 = 2_147_483_391;
 pub(crate) const FTS5_AVERAGES_ROWID: i64 = 1;
 pub(crate) const FTS5_STRUCTURE_ROWID: i64 = 10;
 const FTS5_STRUCTURE_V2: [u8; 4] = [0xFF, 0x00, 0x00, 0x01];
@@ -613,7 +615,10 @@ pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
                 seg.n_entry = v;
                 n_origin_cntr = n_origin_cntr.max(seg.i_origin2);
             }
-            if seg.pgno_last < seg.pgno_first || i64::from(seg.pgno_last) > FTS5_MAX_PGNO {
+            if seg.pgno_last < seg.pgno_first
+                || i64::from(seg.pgno_last) > FTS5_MAX_PGNO
+                || seg.n_pg_tombstone < 0
+            {
                 return Err(corrupt());
             }
             lvl.a_seg.push(seg);
@@ -1927,16 +1932,33 @@ impl Fts5Index {
         self.seg_iter_load_rowid(ctx, it)
     }
 
+    /// `SZ_FTS5TOMBSTONEARRAY(N)` on 64-bit (`offsetof(Fts5TombstoneArray, apTombstone) + N * 8`).
+    const fn sz_fts5_tombstone_array(n: i64) -> i64 {
+        8i64.saturating_add(n.saturating_mul(8))
+    }
+
+    fn nomem() -> SqliteError {
+        SqliteError::new(ErrorCode::NoMem, "out of memory")
+    }
+
     /// `fts5SegIterAllocTombstone`.
-    fn seg_iter_alloc_tombstone(it: &mut SegIter) {
-        let n_tomb = it.seg.n_pg_tombstone;
+    fn seg_iter_alloc_tombstone(it: &mut SegIter) -> Result<()> {
+        let n_tomb = i64::from(it.seg.n_pg_tombstone);
+        if n_tomb < 0 {
+            return Err(corrupt());
+        }
         if n_tomb > 0 {
+            if Self::sz_fts5_tombstone_array(n_tomb.saturating_add(1)) > SQLITE_MAX_ALLOCATION_SIZE
+            {
+                return Err(Self::nomem());
+            }
             // The structure record supplies the page count. Cache only pages actually read.
             it.tomb = Some(Arc::new(Mutex::new(TombstoneArray {
-                n_tombstone: n_tomb,
+                n_tombstone: it.seg.n_pg_tombstone,
                 pages: HashMap::new(),
             })));
         }
+        Ok(())
     }
 
     /// `fts5SegIterInit`.
@@ -1967,7 +1989,7 @@ impl Fts5Index {
             it.i_pgidx_off = sz_leaf + 1;
             self.seg_iter_load_term(ctx, it, 0)?;
             self.seg_iter_load_npos(it);
-            Self::seg_iter_alloc_tombstone(it);
+            Self::seg_iter_alloc_tombstone(it)?;
         }
         Ok(())
     }
@@ -2549,7 +2571,7 @@ impl Fts5Index {
             }
         }
         if (flags & FTS5INDEX_QUERY_SCANONETERM) == 0 {
-            Self::seg_iter_alloc_tombstone(it);
+            Self::seg_iter_alloc_tombstone(it)?;
         }
         Ok(())
     }
@@ -4375,27 +4397,45 @@ impl Fts5Index {
     // Tombstones (contentless_delete=1)
     // -----------------------------------------------------------------------------------
 
-    /// `fts5IndexTombstoneRehash`.
-    #[allow(clippy::too_many_arguments)]
-    fn tombstone_rehash(
+    fn tombstone_check_rebuild_alloc(n_out: i64, sz_page: i64) -> Result<()> {
+        // Matches `fts5_index.c:8067-8072`: `sizeof(Fts5Data*) * nOut` and
+        // `sizeof(Fts5Data) + szPage` must each fit within `SQLITE_MAX_ALLOCATION_SIZE`.
+        if n_out <= 0
+            || sz_page <= 0
+            || n_out.saturating_mul(8) > SQLITE_MAX_ALLOCATION_SIZE
+            || 24i64.saturating_add(sz_page) > SQLITE_MAX_ALLOCATION_SIZE
+        {
+            return Err(Self::nomem());
+        }
+        Ok(())
+    }
+
+    fn alloc_tombstone_page(sz_page: usize, sz_key: usize) -> Result<Data> {
+        let mut p = Vec::new();
+        p.try_reserve_exact(sz_page).map_err(|_| Self::nomem())?;
+        p.resize(sz_page, 0);
+        p[0] = sz_key as u8;
+        put_u32(&mut p, 4, 0);
+        Ok(Data {
+            p,
+            nn: sz_page as i32,
+            sz_leaf: 0,
+        })
+    }
+
+    /// Reads and validates all existing tombstone input pages `0..seg.n_pg_tombstone`
+    /// before any output hash table pages are allocated, collecting the page-0 `rowid=0`
+    /// flag and non-zero tombstone rowids.
+    fn tombstone_collect_inputs(
         &mut self,
         ctx: &mut dyn VTabHostContext,
         seg: &StructureSegment,
         data1: Option<&Data>,
         i_pg1: i32,
-        sz_key: usize,
-        ap_out: &mut [Data],
-    ) -> Result<i32> {
-        let n_out = ap_out.len() as i32;
-        let mut res = 0;
-        // Initialize the headers of all the output pages
-        for out in ap_out.iter_mut() {
-            out.p[0] = sz_key as u8;
-            put_u32(&mut out.p, 4, 0);
-        }
-        // Loop through the current pages of the hash table.
-        let mut ii = 0;
-        while res == 0 && ii < seg.n_pg_tombstone {
+    ) -> Result<(u8, Vec<u64>)> {
+        let mut rowid0_flag = 0u8;
+        let mut vals = Vec::new();
+        for ii in 0..seg.n_pg_tombstone {
             let loaded;
             let data: Option<&Data> = if i_pg1 == ii {
                 data1
@@ -4407,31 +4447,47 @@ impl Fts5Index {
                 let sz_key_in: usize = if byte_at(&data.p, 0) == 4 { 4 } else { 8 };
                 let n_slot_in = (i64::from(data.nn) - 8) / sz_key_in as i64;
                 for i_in in 0..n_slot_in.max(0) as usize {
-                    // Read the value from slot iIn of the input page into iVal.
                     let off = 8 + i_in * sz_key_in;
                     let i_val: u64 = if sz_key_in == 4 {
                         u64::from(get_u32(&data.p, off))
                     } else {
                         get_u64(&data.p, off)
                     };
-                    // If iVal is not 0 at this point, insert it into the new hash table
                     if i_val != 0 {
-                        let pg = &mut ap_out[(i_val % n_out as u64) as usize];
-                        res = tombstone_add_to_page(pg, false, n_out, i_val);
-                        if res != 0 {
-                            break;
+                        if vals.len() == vals.capacity() {
+                            vals.try_reserve(64).map_err(|_| Self::nomem())?;
                         }
+                        vals.push(i_val);
                     }
                 }
-                // If this is page 0 of the old hash, copy the rowid-0-flag from the old
-                // hash to the new.
                 if ii == 0 {
-                    ap_out[0].p[1] = byte_at(&data.p, 1);
+                    rowid0_flag = byte_at(&data.p, 1);
                 }
             }
-            ii += 1;
         }
-        Ok(res)
+        Ok((rowid0_flag, vals))
+    }
+
+    /// `fts5IndexTombstoneRehash` on already-validated input entries.
+    fn tombstone_rehash_vals(
+        rowid0_flag: u8,
+        has_old_pages: bool,
+        vals: &[u64],
+        ap_out: &mut [Data],
+    ) -> i32 {
+        let n_out = ap_out.len() as i32;
+        let mut res = 0;
+        for &i_val in vals {
+            let pg = &mut ap_out[(i_val % n_out as u64) as usize];
+            res = tombstone_add_to_page(pg, false, n_out, i_val);
+            if res != 0 {
+                break;
+            }
+        }
+        if res == 0 && has_old_pages {
+            ap_out[0].p[1] = rowid0_flag;
+        }
+        res
     }
 
     /// `fts5IndexTombstoneRebuild`: the output pages.
@@ -4443,24 +4499,15 @@ impl Fts5Index {
         i_pg1: i32,
         sz_key: usize,
     ) -> Result<Vec<Data>> {
+        if seg.n_pg_tombstone < 0 {
+            return Err(corrupt());
+        }
         const MINSLOT: i64 = 32;
         let n_slot_per_page = MINSLOT.max((i64::from(self.config.pgsz) - 8) / sz_key as i64);
         let mut n_slot: i64 = 0; // Number of slots in each output page
         let mut n_out: i64 = 0;
 
         // Figure out how many output pages (nOut) and how many slots per page (nSlot).
-        // There are three possibilities:
-        //
-        //   1. The hash table does not yet exist. In this case the new hash table will
-        //      consist of a single page with MINSLOT slots.
-        //
-        //   2. The hash table exists but is currently a single page. In this case an
-        //      attempt is made to grow the page to accommodate the new entry. The page
-        //      is allowed to grow up to nSlotPerPage (see above) slots.
-        //
-        //   3. The hash table already consists of more than one page, or of a single
-        //      page already so large that it cannot be grown. In this case the new hash
-        //      consists of (nPg*2+1) pages of nSlotPerPage slots each.
         if seg.n_pg_tombstone == 0 {
             // Case 1.
             n_out = 1;
@@ -4477,23 +4524,39 @@ impl Fts5Index {
         }
         if n_out == 0 {
             // Case 3.
-            n_out = i64::from(seg.n_pg_tombstone) * 2 + 1;
+            n_out = i64::from(seg.n_pg_tombstone)
+                .saturating_mul(2)
+                .saturating_add(1);
             n_slot = n_slot_per_page;
         }
 
+        let initial_sz_page = 8i64.saturating_add(n_slot.saturating_mul(sz_key as i64));
+        Self::tombstone_check_rebuild_alloc(n_out, initial_sz_page)?;
+
+        // Validate and read all existing input pages before allocating output buffers so
+        // corrupt `n_pg_tombstone` metadata cannot allocate output pages for missing inputs.
+        let (rowid0_flag, vals) = self.tombstone_collect_inputs(ctx, seg, data1, i_pg1)?;
+
         // Allocate the required array and output pages
         loop {
-            let sz_page = (8 + n_slot * sz_key as i64) as usize;
-            let mut ap_out: Vec<Data> = Vec::with_capacity(n_out as usize);
-            for _ in 0..n_out {
-                ap_out.push(Data {
-                    p: vec![0u8; sz_page],
-                    nn: sz_page as i32,
-                    sz_leaf: 0,
-                });
+            let sz_page_i64 = 8i64.saturating_add(n_slot.saturating_mul(sz_key as i64));
+            Self::tombstone_check_rebuild_alloc(n_out, sz_page_i64)?;
+            let sz_page = sz_page_i64 as usize;
+            let n_out_usize = usize::try_from(n_out).map_err(|_| Self::nomem())?;
+            let mut ap_out: Vec<Data> = Vec::new();
+            ap_out
+                .try_reserve_exact(n_out_usize)
+                .map_err(|_| Self::nomem())?;
+            for _ in 0..n_out_usize {
+                ap_out.push(Self::alloc_tombstone_page(sz_page, sz_key)?);
             }
             // Rebuild the hash table.
-            let res = self.tombstone_rehash(ctx, seg, data1, i_pg1, sz_key, &mut ap_out)?;
+            let res = Self::tombstone_rehash_vals(
+                rowid0_flag,
+                seg.n_pg_tombstone > 0,
+                &vals,
+                &mut ap_out,
+            );
             sqliters_types::dtrace!(
                 "TR|f5|tombreb|segid={} out={} slot={} key={} res={}",
                 seg.i_segid,
@@ -4508,7 +4571,7 @@ impl Fts5Index {
             // If control flows to here, it was not possible to rebuild the hash table.
             // Free all buffers and then try again with more pages.
             n_slot = n_slot_per_page;
-            n_out = n_out * 2 + 1;
+            n_out = n_out.saturating_mul(2).saturating_add(1);
         }
     }
 
@@ -4529,9 +4592,11 @@ impl Fts5Index {
         else {
             return Ok(());
         };
+        if seg.n_pg_tombstone < 0 {
+            return Err(corrupt());
+        }
         let mut pg: Option<Data> = None;
         let mut i_pg: i32 = -1;
-        self.n_contentless_delete += 1;
 
         if seg.n_pg_tombstone > 0 {
             i_pg = (i_rowid % seg.n_pg_tombstone as u64) as i32;
@@ -4540,6 +4605,7 @@ impl Fts5Index {
                 let page = d.p[..d.nn as usize].to_vec();
                 sqliters_types::dtrace!("TR|f5|tomb|segid={} pg={} o=add", seg.i_segid, i_pg);
                 self.data_write(ctx, tombstone_rowid(seg.i_segid, i_pg), &page)?;
+                self.n_contentless_delete += 1;
                 return Ok(());
             }
             pg = Some(d);
@@ -4582,6 +4648,7 @@ impl Fts5Index {
                 r?;
             }
         }
+        self.n_contentless_delete += 1;
         Ok(())
     }
 
@@ -4835,7 +4902,10 @@ impl Fts5Index {
                         }
                         b_found = true;
                     }
-                    self.tombstone_add(ctx, i_lvl, i_seg, i_rowid as u64)?;
+                    if let Err(e) = self.tombstone_add(ctx, i_lvl, i_seg, i_rowid as u64) {
+                        self.structure_invalidate();
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -5298,9 +5368,147 @@ mod tests {
             },
             ..SegIter::default()
         };
-        Fts5Index::seg_iter_alloc_tombstone(&mut iter);
+        Fts5Index::seg_iter_alloc_tombstone(&mut iter).unwrap();
         let tombstones = iter.tomb.as_ref().unwrap().lock().unwrap();
         assert_eq!(tombstones.n_tombstone, 3);
         assert_eq!(tombstones.pages.capacity(), 0);
+    }
+
+    #[test]
+    fn seg_iter_alloc_tombstone_enforces_sqlite_max_allocation_size() {
+        // Exact 64-bit SQLite boundary:
+        // SZ_FTS5TOMBSTONEARRAY(n + 1) = 8 + (n + 1) * 8 <= 2_147_483_391 iff n <= 268_435_421.
+        let mut ok_iter = SegIter {
+            seg: StructureSegment {
+                n_pg_tombstone: 268_435_421,
+                ..StructureSegment::default()
+            },
+            ..SegIter::default()
+        };
+        Fts5Index::seg_iter_alloc_tombstone(&mut ok_iter).unwrap();
+        assert_eq!(ok_iter.tomb.as_ref().unwrap().lock().unwrap().pages.capacity(), 0);
+
+        for n_bad in [268_435_422, 268_435_475, 637_423_616, 1_130_714_112] {
+            let mut bad_iter = SegIter {
+                seg: StructureSegment {
+                    n_pg_tombstone: n_bad,
+                    ..StructureSegment::default()
+                },
+                ..SegIter::default()
+            };
+            let err = Fts5Index::seg_iter_alloc_tombstone(&mut bad_iter).unwrap_err();
+            assert_eq!(err.code, ErrorCode::NoMem);
+            assert!(bad_iter.tomb.is_none());
+        }
+    }
+
+    #[test]
+    fn tombstone_rebuild_validates_bounds_and_inputs_before_output_allocation() {
+        struct MockDataCtx {
+            blobs: HashMap<i64, Vec<u8>>,
+            reads: Vec<i64>,
+            writes: usize,
+        }
+
+        impl VTabHostContext for MockDataCtx {
+            fn db_name(&self) -> &str {
+                "main"
+            }
+            fn table_name(&self) -> &str {
+                "x1"
+            }
+            fn declare_vtab(&mut self, _sql: &str) -> Result<()> {
+                Ok(())
+            }
+            fn set_vtab_config(&mut self, _opt: sqliters_types::VTabConfigOption) -> Result<()> {
+                Ok(())
+            }
+            fn with_table(
+                &mut self,
+                _db_name: &str,
+                _table_name: &str,
+                f: &mut dyn FnMut(&mut dyn VTabHostContext) -> Result<()>,
+            ) -> Result<()> {
+                f(self)
+            }
+            fn execute_sql(&mut self, _sql: &str, _params: &[Value]) -> Result<usize> {
+                self.writes += 1;
+                Ok(1)
+            }
+            fn query_sql(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Vec<Value>>> {
+                Ok(Vec::new())
+            }
+            fn shadow_get_rowid(
+                &mut self,
+                _shadow_table: &str,
+                rowid: i64,
+            ) -> Result<Option<Vec<Value>>> {
+                self.reads.push(rowid);
+                Ok(self
+                    .blobs
+                    .get(&rowid)
+                    .map(|b| vec![Value::Integer(rowid), Value::Blob(b.clone())]))
+            }
+        }
+
+        let mut pg0 = vec![0u8; 136];
+        pg0[0] = 4;
+        put_u32(&mut pg0, 4, 1);
+        put_u32(&mut pg0, 8, 1);
+
+        let make_index = |n_pg_tombstone: i32| {
+            let mut idx = Fts5Index::new("main", "x1", IndexConfig::new(Detail::Full, vec![], true, 1));
+            idx.p_struct = Some(Structure {
+                n_segment: 1,
+                n_origin_cntr: 2,
+                a_level: vec![StructureLevel {
+                    n_merge: 0,
+                    a_seg: vec![StructureSegment {
+                        i_segid: 1,
+                        pgno_first: 1,
+                        pgno_last: 1,
+                        i_origin1: 1,
+                        i_origin2: 1,
+                        n_pg_tombstone,
+                        n_entry_tombstone: 1,
+                        n_entry: 2,
+                    }],
+                }],
+                ..Structure::default()
+            });
+            idx
+        };
+
+        // 1) Above SQLITE_MAX_ALLOCATION_SIZE (`n_out * 8 > 2_147_483_391`): fails with NoMem
+        //    before reading missing input pages or allocating output buffers, and invalidates p_struct.
+        let mut ctx = MockDataCtx {
+            blobs: HashMap::from([(tombstone_rowid(1, 0), pg0.clone())]),
+            reads: Vec::new(),
+            writes: 0,
+        };
+        let mut idx = make_index(268_435_456);
+        let err = idx.contentless_delete(&mut ctx, 1, 4_294_967_296).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoMem);
+        assert_eq!(ctx.reads, vec![tombstone_rowid(1, 0)]);
+        assert_eq!(ctx.writes, 0);
+        assert!(idx.p_struct.is_none());
+
+        // 2) Below pointer-array limit (`n_pg_tombstone = 262_144`, where eager allocation would
+        //    allocate 524,289 * 4 KiB = 2 GiB): checks missing input page 1 first, fails with
+        //    FTS5_CORRUPT after reading only page 0 and missing page 1, writes nothing, and invalidates p_struct.
+        let mut ctx2 = MockDataCtx {
+            blobs: HashMap::from([(tombstone_rowid(1, 0), pg0)]),
+            reads: Vec::new(),
+            writes: 0,
+        };
+        let mut idx2 = make_index(262_144);
+        let err2 = idx2.contentless_delete(&mut ctx2, 1, 4_294_967_296).unwrap_err();
+        assert_eq!(err2.extended_code, FTS5_CORRUPT);
+        assert_eq!(
+            ctx2.reads,
+            vec![tombstone_rowid(1, 0), tombstone_rowid(1, 1)]
+        );
+        assert_eq!(ctx2.writes, 0);
+        assert!(idx2.p_struct.is_none());
     }
 }

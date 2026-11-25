@@ -1753,7 +1753,7 @@ impl Fts5Index {
                             new_it.tomb = Some(t);
                         }
                     } else {
-                        Self::seg_iter_alloc_tombstone(&mut new_it);
+                        Self::seg_iter_alloc_tombstone(&mut new_it)?;
                     }
                     if i_new < new.a_seg.len() {
                         new.a_seg[i_new] = new_it;
