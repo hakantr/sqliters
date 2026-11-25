@@ -3860,47 +3860,98 @@ pub(crate) fn run_parse_schema_progress(
     })
 }
 
-/// Recognizes the two-pass UPDATE full scan with a straight-line filter and one reject jump.
-/// Returns the filter and cursor advance instructions executed for each visited row.
+#[derive(Clone, Copy)]
+enum ReturningScanSource {
+    Update,
+    InsertSelect,
+}
+
+/// Returns the instructions executed for every visit in a full scan with one reject jump.
 #[allow(non_upper_case_globals)]
-fn update_filter_scan_ops(ops: &[VdbeOp], start: usize, end: usize) -> Option<usize> {
+fn returning_filter_scan_ops(
+    ops: &[VdbeOp],
+    start: usize,
+    end: usize,
+    source: ReturningScanSource,
+) -> Option<usize> {
     use sqliters_vdbe::opcodes::*;
     use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP;
 
-    let [filter @ .., rowid, insert, next] = &ops[start..=end] else {
+    let [body @ .., next] = ops.get(start..=end)? else {
         return None;
     };
-    let (reject, setup) = filter.split_last()?;
-    let rewind = &ops[start - 1];
+    let rewind_at = start.checked_sub(1)?;
+    let rewind = &ops[rewind_at];
     if next.opcode != OP_Next
         || next.p5 != SQLITE_STMTSTATUS_FULLSCAN_STEP as u16
         || rewind.opcode != OP_Rewind
         || rewind.p1 != next.p1
         || rewind.p2 != (end + 1) as i32
-        || rowid.opcode != OP_Rowid
-        || rowid.p1 != next.p1
-        || insert.opcode != OP_Insert
-        || insert.p1 == next.p1
-        || insert.p3 != rowid.p2
-        || !matches!(
-            reject.opcode,
-            OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge | OP_If | OP_IfNot | OP_IsNull | OP_NotNull
-        )
-        || reject.p2 != end as i32
     {
         return None;
     }
-    // A constant WHERE term can jump over the scan. A short-circuiting filter can also
-    // skip instructions within it. Both require more information than the row counts.
+    let rejects_row = |op: &VdbeOp| {
+        op.p2 == end as i32
+            && matches!(
+                op.opcode,
+                OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge | OP_If | OP_IfNot | OP_IsNull | OP_NotNull
+            )
+    };
     let straight_line = |op: &VdbeOp| {
         OPCODE_PROPERTY[op.opcode as usize] & OPFLG_JUMP == 0
             && !matches!(op.opcode, OP_Halt | OP_Return | OP_Program)
     };
-    ops[1..start - 1]
-        .iter()
-        .chain(setup)
-        .all(straight_line)
-        .then_some(filter.len() + 1)
+    let startup = ops.get(1..rewind_at)?;
+    let (startup, filter) = match source {
+        ReturningScanSource::Update => {
+            let [filter @ .., rowid, insert] = body else {
+                return None;
+            };
+            if rowid.opcode != OP_Rowid
+                || rowid.p1 != next.p1
+                || insert.opcode != OP_Insert
+                || insert.p1 == next.p1
+                || insert.p3 != rowid.p2
+            {
+                return None;
+            }
+            (startup, filter)
+        }
+        ReturningScanSource::InsertSelect => {
+            let [init, startup @ ..] = startup else {
+                return None;
+            };
+            let [projection @ .., output] = body else {
+                return None;
+            };
+            let [finish, open_temp, read] = ops.get(end + 1..=end + 3)? else {
+                return None;
+            };
+            // The INSERT first consumes the SELECT coroutine into a temporary table.
+            if init.opcode != OP_InitCoroutine
+                || init.p2 != (end + 2) as i32
+                || init.p3 != 2
+                || output.opcode != OP_Yield
+                || output.p1 != init.p1
+                || finish.opcode != OP_EndCoroutine
+                || finish.p1 != init.p1
+                || open_temp.opcode != OP_OpenEphemeral
+                || read.opcode != OP_Yield
+                || read.p1 != init.p1
+            {
+                return None;
+            }
+            let filter_end = projection.iter().position(rejects_row)? + 1;
+            if !projection[filter_end..].iter().all(straight_line) {
+                return None;
+            }
+            (startup, &projection[..filter_end])
+        }
+    };
+    let (reject, setup) = filter.split_last()?;
+    // Startup cannot bypass the scan, and only the final filter instruction can reject.
+    let visits_filter = rejects_row(reject) && startup.iter().chain(setup).all(straight_line);
+    visits_filter.then_some(filter.len() + 1)
 }
 
 /// Estimates the first-step (`ROW1`, empty `DONE`, or runtime abort) instruction count for an
@@ -3958,6 +4009,13 @@ pub(crate) fn estimate_engine_returning_step0(
             }
         }
 
+        let scan_counts = stmt_tx
+            .update_scan_counts
+            .map(|scan| (scan, ReturningScanSource::Update))
+            .or_else(|| {
+                stmt_tx.insert_select_scan_counts
+                    .map(|scan| (scan, ReturningScanSource::InsertSelect))
+            });
         let mut pre_tail = 1 + init_tail; // `OP_Init` at 0 + `init_p2..len`
         let mut cursor = 1usize;
         for (ls, le) in loops {
@@ -3974,9 +4032,9 @@ pub(crate) fn estimate_engine_returning_step0(
             }
             let extra_eof = usize::from(p.a_op[ls].opcode == OP_Yield);
             if !aborted
-                && let Some(scan) = stmt_tx.update_scan_counts
+                && let Some((scan, source)) = scan_counts
                 && loop_active == le - ls + 1
-                && let Some(scan_ops) = update_filter_scan_ops(&p.a_op, ls, le)
+                && let Some(scan_ops) = returning_filter_scan_ops(&p.a_op, ls, le, source)
             {
                 pre_tail += scan.visited * scan_ops + scan.matched * (loop_active - scan_ops);
             } else {

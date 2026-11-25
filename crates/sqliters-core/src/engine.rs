@@ -122,7 +122,7 @@ pub(crate) struct UpdateCaseVisits {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UpdateScanCounts {
+pub(crate) struct DmlScanCounts {
     pub(crate) visited: usize,
     pub(crate) matched: usize,
 }
@@ -140,7 +140,11 @@ pub struct StmtTxTracker {
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
     pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
     /// Rows from the full table scan and rows retained by its WHERE clause.
-    pub(crate) update_scan_counts: Option<UpdateScanCounts>,
+    pub(crate) update_scan_counts: Option<DmlScanCounts>,
+    /// Identity of the active INSERT source table reference, scoped to its SELECT.
+    pub(crate) insert_select_source: Option<usize>,
+    /// Rows visited and produced by a plain INSERT source SELECT.
+    pub(crate) insert_select_scan_counts: Option<DmlScanCounts>,
     /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
     pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
@@ -340,6 +344,12 @@ pub struct StmtTxTracker {
 }
 
 impl StmtTxTracker {
+    fn record_insert_select_scan(&mut self, name: &QualifiedName, visited: usize) {
+        if self.insert_select_source == Some(std::ptr::from_ref(name).addr()) {
+            self.insert_select_scan_counts = Some(DmlScanCounts { visited, matched: 0 });
+        }
+    }
+
     /// Whether the statement running at the current depth wrote the row before `rowid` of
     /// table `root` last, replacing it in place, and nothing else has written to that tree
     /// since (see `in_place_cursors`).
@@ -16142,6 +16152,7 @@ fn eval_table_or_subquery(
                                         },
                                     )?;
                                 }
+                                ctx.stmt_tx.record_insert_select_scan(name, out.len());
                                 return Ok(out);
                             }
                             AccessPlan::RowidRange { lower, upper } => {
@@ -16195,7 +16206,7 @@ fn eval_table_or_subquery(
                     }
                 }
 
-                let (raw_entries, _) = read_table_with_plan_ctx(
+                let (raw_entries, scan) = read_table_with_plan_ctx(
                     ctx,
                     db_id,
                     &tbl,
@@ -16209,6 +16220,9 @@ fn eval_table_or_subquery(
                     outer_scopes,
                     ctes,
                 )?;
+                if scan.shape == crate::dml_c::ScanShape::FullTable {
+                    ctx.stmt_tx.record_insert_select_scan(name, raw_entries.len());
+                }
                 let (db_enc, _) = slot_encoding_and_name(ctx, db_id);
                 let mut out = Vec::with_capacity(raw_entries.len());
                 for (rkey, payload) in raw_entries {
@@ -16221,7 +16235,7 @@ fn eval_table_or_subquery(
                 return Ok(out);
             }
 
-            let (raw_entries, _) = read_table_with_plan_ctx(
+            let (raw_entries, scan) = read_table_with_plan_ctx(
                 ctx,
                 db_id,
                 &tbl,
@@ -16236,6 +16250,9 @@ fn eval_table_or_subquery(
                 ctes,
             )?;
 
+            if !tbl.without_rowid && scan.shape == crate::dml_c::ScanShape::FullTable {
+                ctx.stmt_tx.record_insert_select_scan(name, raw_entries.len());
+            }
             let mut out = Vec::with_capacity(raw_entries.len());
             for (rkey, payload) in raw_entries {
                 let mut vals = decode_table_logical_row(ctx, db_id, &tbl, &rkey, &payload, params)?;
@@ -30687,7 +30704,32 @@ fn prepare_insert_exec<'a>(
                     };
                     let (source, args) = rewritten.as_ref().map_or((sel.as_ref(), params),
                         |(source, args)| (source, args.as_slice()));
-                    let rows = exec_select(ctx, source, args, outer_scopes, &dml_ctes)?.rows;
+                    let scan_source = if ctx.stmt_tx.defer_returning_changes
+                        && ctx.stmt_tx.exec_depth == 1
+                        && ctx.stmt_tx.subprogram_stack.is_empty()
+                        && let Some((projection, name, _, Some(_))) = single_table_select_parts(source)
+                        && !projection.iter().any(|col| matches!(
+                            col, ResultColumn::Expr { expr, .. }
+                                if expr_contains_aggregate(expr) || expr_contains_window(expr)
+                        ))
+                    {
+                        Some(std::ptr::from_ref(name).addr())
+                    } else {
+                        None
+                    };
+                    if scan_source.is_some() {
+                        ctx.stmt_tx.insert_select_source = scan_source;
+                    }
+                    let result = exec_select(ctx, source, args, outer_scopes, &dml_ctes);
+                    if scan_source.is_some() {
+                        ctx.stmt_tx.insert_select_source = None;
+                        if let Ok(out) = &result
+                            && let Some(scan) = ctx.stmt_tx.insert_select_scan_counts.as_mut()
+                        {
+                            scan.matched = out.rows.len();
+                        }
+                    }
+                    let rows = result?.rows;
                     PreparedInsertSource::Materialized(rows)
                 }
             };
@@ -33649,7 +33691,7 @@ fn prepare_update_exec<'a>(
                     && scan.shape == crate::dml_c::ScanShape::FullTable
                     && one_pass == crate::dml_c::OnePass::Off
                 {
-                    ctx.stmt_tx.update_scan_counts = Some(UpdateScanCounts {
+                    ctx.stmt_tx.update_scan_counts = Some(DmlScanCounts {
                         visited: n_scanned,
                         matched: keys.len(),
                     });
