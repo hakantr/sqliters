@@ -998,13 +998,16 @@ pub struct SubParseState {
     p_with: WithId,
     b_returning: bool,
     is_nested_trigger: bool,
+    current_trigger: Option<TriggerId>,
     nested: u8,
     n_select: i32,
 }
 
 fn swap_sub_parse(p: &mut Parse, s: &mut SubParseState) {
     // expmask bits recorded for the program being coded belong to it
-    p.v.expmask |= p.pending_expmask.take();
+    let unconditional = p.pending_expmask.take();
+    p.v.expmask |= unconditional;
+    p.v.smimask &= !unconditional;
     std::mem::swap(&mut p.v, &mut s.v);
     std::mem::swap(&mut p.has_vdbe, &mut s.has_vdbe);
     std::mem::swap(&mut p.n_mem, &mut s.n_mem);
@@ -1038,6 +1041,7 @@ fn swap_sub_parse(p: &mut Parse, s: &mut SubParseState) {
     std::mem::swap(&mut p.p_with, &mut s.p_with);
     std::mem::swap(&mut p.b_returning, &mut s.b_returning);
     std::mem::swap(&mut p.is_nested_trigger, &mut s.is_nested_trigger);
+    std::mem::swap(&mut p.current_trigger, &mut s.current_trigger);
     std::mem::swap(&mut p.nested, &mut s.nested);
     std::mem::swap(&mut p.n_select, &mut s.n_select);
 }
@@ -1110,7 +1114,11 @@ fn code_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32
     let k = p.p_trigger_prg.len() - 1;
 
     // Allocate and populate a new Parse context to use for coding the trigger sub-program.
-    let mut st = SubParseState { is_nested_trigger: true, ..SubParseState::default() };
+    let mut st = SubParseState {
+        is_nested_trigger: true,
+        current_trigger: Some(trigger),
+        ..SubParseState::default()
+    };
     swap_sub_parse(p, &mut st);
     // (the state of the calling Parse is kept on a stack: autoIncBegin() reaches the
     // top-level Parse's nMem through it)

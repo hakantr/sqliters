@@ -9,6 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 thread_local! {
     static TEST_FUNCTIONS_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static TEST_LOCALTIME_FAULT: Cell<i32> = const { Cell::new(0) };
+}
+
+/// Sets the C testfixture localtime mode for SQL test functions on the calling thread.
+#[doc(hidden)]
+pub fn set_test_localtime_fault(mode: i32) -> i32 {
+    TEST_LOCALTIME_FAULT.with(|fault| fault.replace(mode))
 }
 
 /// RAII guard enabling `testfixture` SQL functions (`randstr`) during `prepare` on connections
@@ -151,7 +158,11 @@ pub fn utc_ymdhms_from_unix_ms(unix_ms: i64) -> (i32, u32, u32, u32, u32, u32) {
 }
 
 pub fn format_utc_date(unix_ms: i64) -> String {
-    let (y, m, d, _, _, _) = utc_ymdhms_from_unix_ms(unix_ms);
+    let (year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(unix_ms);
+    format_calendar_date(i64::from(year), month, day)
+}
+
+fn format_calendar_date(y: i64, m: u32, d: u32) -> String {
     let sign = if y < 0 { "-" } else { "" };
     let year = y.unsigned_abs();
     format!("{sign}{year:04}-{m:02}-{d:02}")
@@ -1014,12 +1025,12 @@ fn eval_scalar_function_plain(
             )))
         }
         "DATE" | "TIME" | "DATETIME" | "UNIXEPOCH" | "JULIANDAY" => {
-            eval_datetime_function(upper, args, ctx)
+            eval_datetime_function(upper, args, ctx, None)
         }
-        "STRFTIME" => eval_strftime_function(args, ctx),
+        "STRFTIME" => eval_strftime_function(args, ctx, None),
         "TIMEDIFF" => {
             check_arity(name, args, 2, 2)?;
-            Ok(eval_timediff(&args[0], &args[1], ctx))
+            eval_timediff(&args[0], &args[1], ctx, None)
         }
         "PI" => {
             check_arity(name, args, 0, 0)?;
@@ -1419,6 +1430,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 const UNIX_EPOCH_JULIAN_MS: i64 = 210_866_760_000_000;
 const JULIAN_MS_LIMIT: i64 = 464_269_060_800_000;
+const YEAR_10000_MS: i64 = JULIAN_MS_LIMIT - UNIX_EPOCH_JULIAN_MS;
 
 fn valid_julian_unix_ms(unix_ms: i64) -> bool {
     (-UNIX_EPOCH_JULIAN_MS..JULIAN_MS_LIMIT - UNIX_EPOCH_JULIAN_MS).contains(&unix_ms)
@@ -1435,9 +1447,34 @@ struct ParsedDateTime {
     unix_ms: i64,
     raw_seconds: Option<f64>,
     is_utc: bool,
+    is_local: bool,
     signed_hour24: bool,
     calendar_retained: bool,
+    overflow_calendar: Option<(i64, u32, u32)>,
+    month_overflow_days: i64,
     bare_hour24: Option<BareHour24>,
+    local_clock: Option<LocalClock>,
+}
+
+#[derive(Clone, Copy)]
+struct LocalClock {
+    minute_ms: i64,
+    seconds: f64,
+}
+
+impl LocalClock {
+    fn whole_seconds_ms(self) -> i64 {
+        self.minute_ms + self.seconds as i64 * 1_000
+    }
+
+    fn append_subseconds(self, output: &mut String) {
+        let ms = (self.seconds * 1_000.0 + 0.5) as i64;
+        output.push('.');
+        // SQLite adds each signed remainder to the ASCII digit zero.
+        for divisor in [100, 10, 1] {
+            output.push((i64::from(b'0') + (ms / divisor) % 10) as u8 as char);
+        }
+    }
 }
 
 impl ParsedDateTime {
@@ -1449,23 +1486,275 @@ impl ParsedDateTime {
     }
 }
 
+struct LocalTimeConversion {
+    unix_ms: i64,
+    year: i64,
+    clock: Option<LocalClock>,
+}
+
+#[derive(Clone, Copy)]
+struct LocalTimeSeed {
+    unix_ms: i64,
+    reset_at: Option<usize>,
+    discarded_action: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct EarlierUtcSeed {
+    time: ParsedDateTime,
+    reset_at: Option<usize>,
+    discarded_action: Option<usize>,
+}
+
+fn local_datetime_ms(
+    utc_ms: i64,
+    test_fault: i32,
+    retained_year: Option<i64>,
+) -> Option<LocalTimeConversion> {
+    const DAY_MS: i64 = 86_400_000;
+    const LAST_NATIVE_MS: i64 = 2_147_385_600_000; // 2038-01-18 00:00:00
+    let invalid_julian = !valid_julian_unix_ms(utc_ms);
+    let (native_ms, year_delta) = if let Some(year) = retained_year {
+        let mapped_year = 2_000 + year % 4;
+        let year_offset = days_from_civil(mapped_year, 1, 1) - days_from_civil(year, 1, 1);
+        (utc_ms + year_offset * DAY_MS, year - mapped_year)
+    } else if invalid_julian {
+        // In SQLite, expanding an invalid Julian day clears the copied year.
+        (days_from_civil(2000, 1, 1) * DAY_MS, -2_000)
+    } else if (0..=LAST_NATIVE_MS).contains(&utc_ms) {
+        (utc_ms, 0)
+    } else {
+        // SQLite queries the host with an equivalent year inside the time_t range.
+        let (year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(utc_ms);
+        let mapped_year = 2000 + year % 4;
+        let native_ms =
+            days_from_civil(i64::from(mapped_year), month, day) * DAY_MS + utc_ms.rem_euclid(DAY_MS);
+        (native_ms, i64::from(year - mapped_year))
+    };
+    let native_seconds = native_ms.div_euclid(1_000);
+    let parts = match test_fault {
+        0 => sqliters_vfs::local_time_parts(native_seconds),
+        // SQLite's testfixture alternates its offset at each UTC midnight.
+        2 if native_seconds != 959_609_760 => {
+            let offset = if (native_seconds / 86_400) & 1 == 1 { 1_800 } else { -1_800 };
+            Some(utc_ymdhms_from_unix_ms((native_seconds + offset) * 1_000))
+        }
+        _ => None,
+    };
+    let (year, month, day, hour, minute, second) = parts?;
+    let local_year = i64::from(year) + year_delta;
+    let local_day = days_from_civil(local_year, month, day);
+    let clock_minutes = i64::from(hour * 60 + minute);
+    let minute_ms = local_day.checked_mul(DAY_MS)?.checked_add(clock_minutes * 60_000)?;
+    let remainder = utc_ms.checked_add(UNIX_EPOCH_JULIAN_MS)? % 1_000;
+    let seconds = f64::from(second) + remainder as f64 * 0.001;
+    let second_ms = if invalid_julian {
+        (seconds * 1_000.0 + 0.5) as i64
+    } else {
+        i64::from(second) * 1_000 + remainder
+    };
+    Some(LocalTimeConversion {
+        unix_ms: minute_ms.checked_add(second_ms)?,
+        year: local_year,
+        // SQLite retains the signed fraction in HMS after computing the Julian value.
+        clock: (remainder < 0).then_some(LocalClock { minute_ms, seconds }),
+    })
+}
+
+fn utc_datetime_ms(local_ms: i64, test_fault: i32) -> Option<i64> {
+    let mut guess = local_ms;
+    let mut difference = 0;
+    for _ in 0..4 {
+        // In a skipped DST interval the guesses can alternate. Keep the last
+        // evaluated guess, like SQLite, rather than applying an untested offset.
+        guess = guess.checked_sub(difference)?;
+        let converted = local_datetime_ms(guess, test_fault, None)?;
+        // SQLite computes a Julian day from the local calendar before comparing the guess.
+        let converted_ms = if (-4713..=9999).contains(&converted.year) {
+            converted.unix_ms
+        } else {
+            -UNIX_EPOCH_JULIAN_MS
+        };
+        difference = converted_ms.checked_sub(local_ms)?;
+        if difference == 0 {
+            break;
+        }
+    }
+    Some(guess)
+}
+
+fn check_datetime_clock_context(pure_function: Option<(&str, &str)>) -> Result<()> {
+    if let Some((name, location)) = pure_function {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("non-deterministic use of {name}() in {location}"),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_datetime_blob(value: &Value, encoding: TextEncoding) -> Option<String> {
+    let Value::Blob(bytes) = value else {
+        return None;
+    };
+    if encoding != TextEncoding::Utf8 && !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    Some(encoding.decode_bytes(bytes))
+}
+
+fn datetime_input_value(value: &Value, encoding: TextEncoding) -> std::borrow::Cow<'_, Value> {
+    match value {
+        Value::Text(text) => {
+            if let Some((prefix, _)) = text.split_once('\0') {
+                return std::borrow::Cow::Owned(Value::Text(prefix.to_owned()));
+            }
+        }
+        Value::Blob(_) => {
+            if let Some(mut text) = decode_datetime_blob(value, encoding) {
+                let length = datetime_c_string(&text).len();
+                text.truncate(length);
+                if text.is_ascii() {
+                    return std::borrow::Cow::Owned(Value::Text(text));
+                }
+            }
+        }
+        _ => {}
+    }
+    std::borrow::Cow::Borrowed(value)
+}
+
+/// Recognizes a clock-dependent date input after SQLite's text conversion.
+#[doc(hidden)]
+pub fn is_datetime_current_value(value: &Value, encoding: TextEncoding) -> bool {
+    matches!(datetime_input_value(value, encoding).as_ref(), Value::Text(text)
+        if is_datetime_current_text(text))
+}
+
+fn datetime_modifiers_as_text(
+    modifiers: &[Value],
+    encoding: TextEncoding,
+) -> std::borrow::Cow<'_, [Value]> {
+    let needs_conversion = |value: &Value| match value {
+        Value::Text(text) => text.contains('\0'),
+        Value::Blob(_) => true,
+        _ => false,
+    };
+    if modifiers.iter().any(needs_conversion) {
+        let converted = modifiers
+            .iter()
+            .map(|value| datetime_input_value(value, encoding).into_owned())
+            .collect();
+        std::borrow::Cow::Owned(converted)
+    } else {
+        std::borrow::Cow::Borrowed(modifiers)
+    }
+}
+
 fn parse_datetime_value(
     val: &Value,
     modifiers: &[Value],
     ctx: &VmRuntimeContext,
-) -> Option<(ParsedDateTime, bool)> {
-    if val.is_null() || modifiers.iter().any(Value::is_null) {
+    pure_function: Option<(&str, &str)>,
+) -> Option<Result<(ParsedDateTime, bool)>> {
+    if val.is_null() {
         return None;
     }
+    let converted = datetime_input_value(val, ctx.text_encoding);
+    let val = converted.as_ref();
+    let input_subsec = matches!(val, Value::Text(text) if is_datetime_subsec_text(text));
+    if matches!(val, Value::Text(text) if is_datetime_current_text(text))
+        && let Err(error) = check_datetime_clock_context(pure_function)
+    {
+        return Some(Err(error));
+    }
+    let bare_clock_input = match val {
+        Value::Text(stamp) if stamp.as_bytes().get(2) == Some(&b':') => Some(stamp.as_str()),
+        _ => None,
+    };
+    let direct_auto = initial_auto_flag(modifiers);
+    if matches!(val, Value::Text(_) | Value::Integer(_) | Value::Real(_)) {
+        let is_precision =
+            |value: &Value| matches!(value, Value::Text(text) if is_datetime_subsec_text(text));
+        let mut active = modifiers[usize::from(direct_auto)..]
+            .iter()
+            .filter(|value| !is_precision(value));
+        if let (Some(Value::Text(modifier)), None) = (active.next(), active.next()) {
+            let direct = [
+                "floor", "ceiling", "start of day", "start of month", "start of year",
+                "end of day", "end of month", "end of year",
+            ]
+            .into_iter()
+            .find(|name| modifier.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                (matches!(val, Value::Text(stamp) if stamp.starts_with('-'))
+                    && split_numeric_datetime_modifier(modifier).is_some_and(|fields| {
+                        fields.elapsed.is_some()
+                            && parse_datetime_number_text(fields.amount) == Some(0.0)
+                    })).then_some("normalize")
+            });
+            let parse_direct = |name: &str| {
+                if let Value::Text(stamp) = val
+                    && let Some(time) = parse_iso_datetime_with_overflow(stamp, true, true)
+                {
+                    return Some(time);
+                }
+                if direct_auto {
+                    return parse_auto_datetime(val, ctx, true);
+                }
+                if name.starts_with("end of ") {
+                    if let Value::Text(stamp) = val && is_datetime_current_text(stamp) {
+                        return parse_datetime_text(stamp, ctx, true).map(|(time, _)| time);
+                    }
+                    let days = parse_raw_datetime_number(val, ctx.text_encoding)?;
+                    return julian_days_to_ms(days).map(ParsedDateTime::from_unix_ms);
+                }
+                None
+            };
+            if let Some(name) = direct && let Some(time) = parse_direct(name) {
+                let calendar = || {
+                    if bare_clock_input.is_some() {
+                        return (2000, 1, 1);
+                    }
+                    time.overflow_calendar.unwrap_or_else(|| {
+                        let (year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(time.unix_ms);
+                        (i64::from(year), month, day)
+                    })
+                };
+                let unix_ms = match name {
+                    "start of month" | "start of year" => {
+                        let (year, month, _) = calendar();
+                        days_from_civil(year, if name == "start of year" { 1 } else { month }, 1)
+                            * 86_400_000
+                    }
+                    "start of day" if bare_clock_input.is_some() => {
+                        days_from_civil(2000, 1, 1) * 86_400_000
+                    }
+                    "start of day" => time.unix_ms.div_euclid(86_400_000) * 86_400_000,
+                    "floor" => time.unix_ms.checked_sub(time.month_overflow_days * 86_400_000)?,
+                    "end of day" | "end of month" | "end of year" => {
+                        let (year, month, day) = calendar();
+                        end_of_calendar_period_ms(year, month, day, name)?
+                    }
+                    _ => time.unix_ms,
+                };
+                let keep_calendar = matches!(name, "start of day" | "end of day");
+                return valid_julian_unix_ms(unix_ms).then_some(Ok((
+                    ParsedDateTime {
+                        overflow_calendar: if keep_calendar { time.overflow_calendar } else { None },
+                        ..ParsedDateTime::from_unix_ms(unix_ms)
+                    },
+                    input_subsec || modifiers.iter().any(is_precision),
+                )));
+            }
+        }
+    }
     let packed_hms = match modifiers {
-        [Value::Text(text)] => parse_packed_hms_modifier(text),
+        [Value::Text(text)] if bare_clock_input.is_none() => parse_packed_hms_modifier(text),
         _ => None,
     };
     // The signed date-and-clock shift applies to the ordinary unmodified value.
     let modifiers = if packed_hms.is_some() { &[] } else { modifiers };
-    // Host-local conversion for a signed ISO year is outside this parser path.
-    let allow_signed_year = !matches!(val, Value::Text(text) if text.starts_with('-')
-        && modifiers.iter().any(|m| m.to_text_lossy().trim().eq_ignore_ascii_case("utc")));
     let first_modifier = modifiers
         .first()
         .map(|modifier| value_to_text_in_encoding(modifier, ctx.text_encoding));
@@ -1473,13 +1762,354 @@ fn parse_datetime_value(
         .as_deref()
         .map(datetime_c_string)
         .unwrap_or_default();
+    let initial_interpretation = ["auto", "unixepoch", "julianday"]
+        .iter()
+        .any(|name| first_name.eq_ignore_ascii_case(name));
+    let calendar_steps = &modifiers[usize::from(initial_interpretation)..];
+    let is_rollover = |modifier: &Value| {
+        matches!(modifier, Value::Text(text) if text.eq_ignore_ascii_case("floor")
+            || text.eq_ignore_ascii_case("ceiling"))
+    };
+    let is_duration = |modifier: &Value| {
+        matches!(modifier, Value::Text(text) if split_numeric_datetime_modifier(text)
+            .is_some_and(|fields| fields.elapsed.is_some()))
+    };
+    let is_month_or_year = |modifier: &Value| {
+        matches!(modifier, Value::Text(text) if split_numeric_datetime_modifier(text)
+            .and_then(|fields| fields.calendar_unit()).is_some())
+    };
+    let is_start = |modifier: &Value| {
+        matches!(modifier, Value::Text(text) if start_of_period_modifier(text).is_some())
+    };
+    let is_precision = |modifier: &Value| {
+        matches!(modifier, Value::Text(text) if is_datetime_subsec_text(text))
+    };
+    let julian_text = match val {
+        Value::Text(text)
+            if !initial_interpretation && !text.contains('\0')
+                && calendar_steps.iter().any(|m| !is_precision(m))
+                && calendar_steps.iter().all(|m| {
+                    is_rollover(m) || is_duration(m) || is_start(m)
+                        || is_month_or_year(m) || is_precision(m)
+                }) =>
+        {
+            parse_datetime_number_text(text)
+                .filter(|days| julian_days_to_ms(*days).is_some())
+                .map(Value::real)
+        }
+        _ => None,
+    };
+    let val = julian_text.as_ref().unwrap_or(val);
+    let is_weekday_or_clock = |modifier: &Value| {
+        matches!(modifier, Value::Text(text)
+            if parse_clock_shift_ms(text).is_some() || parse_weekday_rollover(text).is_some())
+    };
+    let is_packed_shift = |modifier: &Value| {
+        matches!(modifier, Value::Text(text)
+            if parse_packed_calendar_shift(text).is_some() || parse_packed_hms_modifier(text).is_some())
+    };
+    let is_civil_action = |modifier: &Value| {
+        is_start(modifier) || is_month_or_year(modifier) || is_weekday_or_clock(modifier)
+            || is_packed_shift(modifier)
+            || matches!(modifier, Value::Text(text) if end_of_period_modifier(text).is_some())
+    };
+    let is_timezone = |modifier: &Value| {
+        matches!(modifier, Value::Text(text)
+            if text.eq_ignore_ascii_case("localtime") || text.eq_ignore_ascii_case("utc"))
+    };
+    let is_calendar_action = |m: &Value| is_civil_action(m) || is_duration(m) || is_timezone(m);
+    let has_timezone = calendar_steps.iter().any(is_timezone);
+    let has_day_overflow = matches!(val, Value::Text(stamp)
+        if has_raw_calendar_overflow(stamp.strip_prefix('-').unwrap_or(stamp)));
+    let calendar_chain = calendar_steps.iter().all(|m| {
+        is_rollover(m) || is_calendar_action(m) || is_precision(m)
+    }) && (has_timezone
+        || calendar_steps.iter().any(is_weekday_or_clock)
+        || (bare_clock_input.is_some() && calendar_steps.iter().any(|m| is_start(m) || is_packed_shift(m)))
+        || (has_day_overflow && calendar_steps.iter().any(is_month_or_year))
+        || (calendar_steps.iter().any(is_rollover)
+            && (calendar_steps.iter().any(is_calendar_action)
+                || matches!(val, Value::Integer(_) | Value::Real(_))))
+        || (calendar_steps.iter().any(is_civil_action)
+            && calendar_steps.iter().filter(|m| !is_precision(m)).take(2).count() == 2));
+    let has_calendar_shift = || {
+        calendar_chain || modifiers.iter().any(|modifier| {
+            let Value::Text(text) = modifier else {
+                return false;
+            };
+            parse_packed_calendar_shift(text).is_some()
+                || parse_packed_hms_modifier(text).is_some()
+                || end_of_period_modifier(text).is_some()
+        })
+    };
+    let allow_signed_year = true;
+    let parse_retained_calendar = || {
+        let Value::Text(text) = val else {
+            return None;
+        };
+        if (text.starts_with('-') || text.starts_with("9999-12-31"))
+            && (packed_hms.is_some() || has_calendar_shift())
+        {
+            parse_iso_datetime_with_overflow(text, allow_signed_year, true)
+        } else {
+            None
+        }
+    };
+
+    let first_action = if calendar_chain && !initial_interpretation {
+        calendar_steps.iter().position(|m| !is_precision(m))
+    } else {
+        None
+    };
+    let raw_timezone_reset = first_action.filter(|&index| {
+        matches!(val, Value::Integer(_) | Value::Real(_) | Value::Text(_))
+            && is_timezone(&calendar_steps[index])
+            && parse_raw_datetime_number(val, ctx.text_encoding)
+                .is_some_and(|days| julian_days_to_ms(days).is_none())
+    });
+    let localtime_seed = first_action.and_then(|index| {
+        let Value::Text(text) = val else {
+            return None;
+        };
+        let elapsed = is_duration(&calendar_steps[index]);
+        let period_end = match &calendar_steps[index] {
+            Value::Text(text) => end_of_period_modifier(text),
+            _ => None,
+        };
+        let end_period = period_end.is_some();
+        let needs_calendar = is_start(&calendar_steps[index]) || end_period;
+        let packed_shift = match &calendar_steps[index] {
+            Value::Text(text) => parse_packed_calendar_shift(text).map(|shift| (shift, 0))
+                .or_else(|| parse_packed_hms_modifier(text)),
+            _ => None,
+        };
+        let packed_clock_ms = packed_shift.as_ref()
+            .map_or(0, |(shift, clock)| shift.direction * clock);
+        let applies_to_julian_value = matches!(&calendar_steps[index], Value::Text(text)
+            if parse_clock_shift_ms(text).is_some() || parse_weekday_rollover(text).is_some())
+            || packed_shift.is_some();
+        let earlier_year = if needs_calendar || applies_to_julian_value
+            || is_month_or_year(&calendar_steps[index])
+        {
+            earlier_civil_date(text)
+        } else {
+            None
+        };
+        let localtime_index = if elapsed || is_rollover(&calendar_steps[index]) || earlier_year.is_some() {
+            calendar_steps.iter().enumerate().skip(index + 1)
+                .find(|(_, modifier)| !is_precision(modifier))?.0
+        } else {
+            index
+        };
+        let is_localtime = |m: &Value| matches!(m, Value::Text(text)
+            if text.eq_ignore_ascii_case("localtime"));
+        if !is_localtime(&calendar_steps[localtime_index]) {
+            return None;
+        }
+        let remaining = &calendar_steps[localtime_index + 1..];
+        let upper_state = year_end_date_state(text).filter(|_| remaining.iter().all(is_precision));
+        let (unix_ms, reset_at, discarded_action) = match upper_state {
+            Some(YearEndDateState::InvalidCivilYear { reset_precision }) => (
+                days_from_civil(2000, 1, 1) * 86_400_000,
+                reset_precision.then_some(index),
+                None,
+            ),
+            // Keep the actual Julian instant until the elapsed modifier has run.
+            Some(YearEndDateState::OutOfRangeJulian { unix_ms }) => (unix_ms, None, None),
+            None if remaining.iter().all(|m| is_precision(m) || is_localtime(m)) => {
+                let civil = earlier_year.or_else(|| earlier_civil_date(text))?;
+                if needs_calendar && civil.offset == CivilYearOffset::Nonzero {
+                    // Parsing the offset cleared the calendar before the period modifier could use it.
+                    return Some(Err(()));
+                }
+                let end_of_month = period_end == Some("end of month");
+                let computes_julian_end = end_of_month
+                    && matches!(civil.calendar, (-4714, 12, _));
+                let shifted_calendar = if civil.offset != CivilYearOffset::Nonzero {
+                    packed_shift.and_then(|(shift, _)| shift_calendar(
+                        civil.clock_ms, Some(civil.calendar), shift.direction * shift.months,
+                        shift.direction * shift.days, false,
+                    )).map(|shifted_ms| shifted_ms + packed_clock_ms)
+                } else {
+                    None
+                };
+                let reset_at = if computes_julian_end || shifted_calendar.is_some() {
+                    None
+                } else if end_of_month {
+                    // End-of-month computes the following month before localtime.
+                    Some(index)
+                } else if needs_calendar {
+                    // The calendar action preserves the invalid year until localtime.
+                    Some(localtime_index)
+                } else {
+                    (civil.offset != CivilYearOffset::Nonzero).then_some(index)
+                };
+                // An end-of-year/day clock disappears when localtime clears
+                // the invalid year. A clock or weekday action on an invalid
+                // Julian value also has no effect when localtime computes it again.
+                let discarded_action = (end_period
+                    || (applies_to_julian_value && civil.offset != CivilYearOffset::Nonzero))
+                    .then_some(index);
+                let unix_ms = if let Some(shifted_ms) = shifted_calendar {
+                    // The packed shift changed the civil year before computing the Julian value.
+                    shifted_ms
+                } else if computes_julian_end {
+                    // The computation reaches year -4713, then backs up to
+                    // the final millisecond of December -4714.
+                    days_from_civil(-4713, 1, 1) * 86_400_000 - 1
+                } else {
+                    let clock = if civil.offset == CivilYearOffset::Nonzero { 0 } else { packed_clock_ms };
+                    // If the date portion failed, the clock portion computes the default date.
+                    days_from_civil(2000, 1, 1) * 86_400_000 + clock
+                };
+                (unix_ms, reset_at, discarded_action)
+            }
+            None => return None,
+        };
+        Some(Ok(LocalTimeSeed { unix_ms, reset_at, discarded_action }))
+    }).transpose().ok()?;
+    let preserves_earlier_year = |modifier: &Value| {
+        is_start(modifier) || matches!(modifier, Value::Text(text)
+            if matches!(end_of_period_modifier(text), Some("end of day" | "end of year")))
+    };
+    let is_end_of_month = |modifier: &Value| matches!(modifier, Value::Text(text)
+        if end_of_period_modifier(text) == Some("end of month"));
+    let earlier_utc_seed = first_action.and_then(|index| {
+        let Value::Text(text) = val else {
+            return None;
+        };
+        let action = &calendar_steps[index];
+        let retains_year = preserves_earlier_year(action);
+        let ends_month = is_end_of_month(action);
+        let weekday = matches!(action, Value::Text(modifier) if parse_weekday_rollover(modifier).is_some());
+        let clock_shift = matches!(action, Value::Text(modifier) if parse_clock_shift_ms(modifier).is_some());
+        let packed = match action {
+            Value::Text(modifier) => parse_packed_calendar_shift(modifier),
+            _ => None,
+        };
+        let packed_months = packed.filter(|shift| shift.months != 0);
+        let computes_clock = weekday || packed.is_some_and(|shift| shift.months == 0);
+        let utc_index = if is_rollover(action) || is_duration(action)
+            || is_month_or_year(action) || retains_year || ends_month || computes_clock
+            || clock_shift || packed_months.is_some()
+        {
+            calendar_steps.iter().enumerate().skip(index + 1)
+                .find(|(_, modifier)| !is_precision(modifier))?.0
+        } else {
+            index
+        };
+        if !matches!(&calendar_steps[utc_index], Value::Text(modifier)
+            if modifier.eq_ignore_ascii_case("utc"))
+            || !calendar_steps[utc_index + 1..].iter().all(|m| is_timezone(m) || is_precision(m))
+        {
+            return None;
+        }
+        let civil = earlier_civil_date(text)?;
+        let offset = civil.offset;
+        let default_date = days_from_civil(2000, 1, 1) * 86_400_000;
+        let mut seed = EarlierUtcSeed {
+            time: ParsedDateTime::from_unix_ms(default_date),
+            reset_at: None,
+            discarded_action: None,
+        };
+        if let Some(shift) = packed_months {
+            if offset != CivilYearOffset::Nonzero {
+                if text[11..].contains(':') {
+                    let (year, month, day) = civil.calendar;
+                    let shifted_year = year
+                        + (i64::from(month) - 1 + shift.direction * shift.months).div_euclid(12);
+                    if (-4713..=9999).contains(&shifted_year) {
+                        // A supplied clock keeps the civil fields available until the packed shift.
+                        seed.time.unix_ms =
+                            days_from_civil(year, month, day) * 86_400_000 + civil.clock_ms;
+                        seed.time.overflow_calendar = Some(civil.calendar);
+                        seed.time.is_utc = offset == CivilYearOffset::ExplicitUtc;
+                    } else {
+                        // SQLite clears the invalid calendar before UTC computes its default date.
+                        seed.discarded_action = Some(index);
+                    }
+                } else {
+                    // Computing the missing clock clears the stored month and year.
+                    // SQLite still applies the day component to the default date at noon.
+                    seed.time.unix_ms += 43_200_000 + shift.direction * shift.days * 86_400_000;
+                    seed.discarded_action = Some(index);
+                }
+            }
+            return Some(seed);
+        }
+        if computes_clock || clock_shift {
+            if offset != CivilYearOffset::Nonzero {
+                if computes_clock && !text[11..].contains(':') {
+                    // Computing the missing clock from a cleared Julian value yields noon.
+                    seed.time.unix_ms += 43_200_000;
+                } else {
+                    // UTC computes the default date after the invalid calendar is cleared.
+                    seed.discarded_action = Some(index);
+                }
+            }
+            return Some(seed);
+        }
+        if ends_month {
+            if offset == CivilYearOffset::Nonzero {
+                return None;
+            }
+            seed.discarded_action = Some(index);
+            if matches!(civil.calendar, (-4714, 12, _)) {
+                // The next month's year is valid for computing a Julian day.
+                // End of month then backs up by a millisecond.
+                seed.time.unix_ms = days_from_civil(-4713, 1, 1) * 86_400_000 - 1;
+                seed.time.is_utc = offset == CivilYearOffset::ExplicitUtc;
+            }
+            return Some(seed);
+        }
+        if utc_index != index && !retains_year {
+            // The preceding conversion cleared the invalid calendar and any UTC marker.
+            return Some(seed);
+        }
+        if retains_year {
+            if offset == CivilYearOffset::Nonzero {
+                // Resolving the offset erased the calendar fields needed by period modifiers.
+                return None;
+            }
+            seed.discarded_action = Some(index);
+        }
+        match offset {
+            CivilYearOffset::Unspecified => seed.time.unix_ms = -UNIX_EPOCH_JULIAN_MS,
+            CivilYearOffset::Nonzero => {}
+            CivilYearOffset::ExplicitUtc => {
+                // A UTC marker skips conversion until localtime needs the civil fields.
+                seed.reset_at = calendar_steps.iter().enumerate().skip(utc_index + 1)
+                    .find(|(_, modifier)| matches!(modifier, Value::Text(text)
+                        if text.eq_ignore_ascii_case("localtime")))
+                    .map(|(position, _)| position);
+                if seed.reset_at.is_none() {
+                    seed.time.unix_ms = -UNIX_EPOCH_JULIAN_MS - 1;
+                }
+                seed.time.is_utc = true;
+            }
+        }
+        Some(seed)
+    });
 
     let mut single_typed_modifier_days = None;
     let mut single_typed_modifier_fields = None;
     let mut typed_modifier_fields = None;
     let mut typed_elapsed_chain = false;
-    let (mut time, modifiers, check_julian_range) = if first_name.eq_ignore_ascii_case("unixepoch")
-    {
+    let (mut time, modifiers, check_julian_range) = if let Some(index) = raw_timezone_reset {
+        // SQLite clears the invalid date. Localtime sees the default date, while UTC reads iJD=0.
+        let reset_ms = if matches!(&calendar_steps[index], Value::Text(text)
+            if text.eq_ignore_ascii_case("localtime"))
+        {
+            days_from_civil(2000, 1, 1) * 86_400_000
+        } else {
+            -UNIX_EPOCH_JULIAN_MS
+        };
+        (ParsedDateTime::from_unix_ms(reset_ms), modifiers, true)
+    } else if let Some(seed) = localtime_seed {
+        (ParsedDateTime::from_unix_ms(seed.unix_ms), modifiers, true)
+    } else if let Some(seed) = earlier_utc_seed {
+        (seed.time, modifiers, true)
+    } else if first_name.eq_ignore_ascii_case("unixepoch") {
         let seconds = parse_raw_datetime_number(val, ctx.text_encoding)?;
         (
             ParsedDateTime::from_unix_ms(unix_seconds_to_ms(seconds)?),
@@ -1495,7 +2125,7 @@ fn parse_datetime_value(
         )
     } else if first_name.eq_ignore_ascii_case("auto") {
         (
-            parse_auto_datetime(val, ctx, allow_signed_year)?,
+            parse_auto_datetime(val, ctx, allow_signed_year).or_else(parse_retained_calendar)?,
             &modifiers[1..],
             true,
         )
@@ -1544,15 +2174,16 @@ fn parse_datetime_value(
                                 let shifted =
                                     apply_calendar_shift(ms, amount * month_scale, 0, false)?;
                                 // All other modifiers are exact output precision flags.
-                                return valid_julian_unix_ms(shifted).then_some((
+                                return valid_julian_unix_ms(shifted).then_some(Ok((
                                     ParsedDateTime::from_unix_ms(shifted),
                                     modifiers.len() > 1,
-                                ));
+                                )));
                             }
                             single_typed_modifier_fields = Some(fields);
                             single_typed_modifier_days = (!single_start_of).then_some(days);
                         }
-                        let check_julian_range = typed_elapsed_chain || single_start_of;
+                        let check_julian_range =
+                            typed_elapsed_chain || single_start_of || has_calendar_shift();
                         let ms = if check_julian_range {
                             let ms = julian_days_to_ms(days)?;
                             // Start-of reads the calendar before producing its new Julian day.
@@ -1568,7 +2199,12 @@ fn parse_datetime_value(
                 }
             }
             Value::Text(s) => parse_datetime_text(s, ctx, allow_signed_year).or_else(|| {
-                if s.contains('\0') || !modifiers.iter().all(is_output_precision) {
+                if let Some(time) = parse_retained_calendar() {
+                    return Some((time, true));
+                }
+                if s.contains('\0')
+                    || (!modifiers.iter().all(is_output_precision) && !has_calendar_shift())
+                {
                     return None;
                 }
                 let days = parse_raw_datetime_number(val, ctx.text_encoding)?;
@@ -1625,21 +2261,15 @@ fn parse_datetime_value(
             }
             Value::Null | Value::Blob(_) => return None,
         };
-        if let Value::Text(stamp) = val {
+        if !calendar_chain && let Value::Text(stamp) = val {
             let mut date_modifiers = modifiers.iter().filter(|m| !is_output_precision(m));
             if let (Some(Value::Text(modifier)), None) =
                 (date_modifiers.next(), date_modifiers.next())
             {
                 let finish = |unix_ms| {
                     valid_julian_unix_ms(unix_ms)
-                        .then_some((ParsedDateTime::from_unix_ms(unix_ms), modifiers.len() > 1))
+                        .then_some(Ok((ParsedDateTime::from_unix_ms(unix_ms), modifiers.len() > 1)))
                 };
-                if modifier
-                    .get(..7)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("end of "))
-                {
-                    return finish(end_of_iso_period_ms(time.unix_ms, stamp, modifier)?);
-                }
                 if let Some(amount) = modifier
                     .get(8..)
                     .filter(|_| modifier[..8].eq_ignore_ascii_case("weekday "))
@@ -1664,7 +2294,9 @@ fn parse_datetime_value(
             }
         }
         // A canonical date is already normalized and has no raw clock fields.
-        let modifiers = if let Value::Text(date) = val
+        let modifiers = if calendar_chain {
+            modifiers
+        } else if let Value::Text(date) = val
             && matches!(date.as_bytes(), [_, _, _, _, b'-', _, _, b'-', _, _])
         {
             let raw_day = || date.get(8..)?.parse::<u32>().ok();
@@ -1734,6 +2366,21 @@ fn parse_datetime_value(
                 }
                 _ => modifiers,
             }
+        } else if let Value::Text(stamp) = val
+            && is_normal_iso_calendar(stamp.strip_prefix('-').unwrap_or(stamp))
+            && let [Value::Text(shift), Value::Text(rollover)] = modifiers
+            && (rollover.eq_ignore_ascii_case("floor") || rollover.eq_ignore_ascii_case("ceiling"))
+            && let Some(fields) = split_numeric_datetime_modifier(shift)
+            && fields.is_signed_integer_calendar_shift()
+        {
+            // A parsed timestamp uses its effective UTC calendar day for the shift.
+            let amount = fields.amount.parse::<i64>().ok()?;
+            let months = if fields.unit.eq_ignore_ascii_case("year") { amount * 12 } else { amount };
+            time.unix_ms = apply_calendar_shift(
+                time.unix_ms, months, 0, rollover.eq_ignore_ascii_case("floor"),
+            )?;
+            time.raw_seconds = None;
+            &modifiers[..0]
         } else {
             modifiers
         };
@@ -1741,47 +2388,346 @@ fn parse_datetime_value(
     };
 
     if let Some((shift, clock_ms)) = packed_hms {
-        if !check_julian_range
-            || time.bare_hour24.is_some()
-            || time.signed_hour24
-            || matches!(val, Value::Text(text) if has_raw_calendar_overflow(text))
-        {
+        if !check_julian_range {
             return None;
         }
-        let shifted = apply_calendar_shift(
+        let shifted = shift_calendar(
             time.unix_ms,
+            time.overflow_calendar,
             shift.direction * shift.months,
             shift.direction * shift.days,
             false,
         )?;
         time = ParsedDateTime::from_unix_ms(shifted + shift.direction * clock_ms);
     }
+    let bare_clock_offset = || {
+        let stamp = bare_clock_input?.trim_end_matches(is_date_time_space);
+        let offset_start = stamp.find(['+', '-'])?;
+        parse_numeric_time_offset_ms(&stamp[offset_start..])
+    };
+    let mut utc_from_bare_offset = false;
+    if calendar_chain && has_timezone && let Some(stamp) = bare_clock_input {
+        let stamp = stamp.trim_end_matches(is_date_time_space);
+        let offset = bare_clock_offset();
+        time.is_utc = stamp.ends_with(['Z', 'z']) || offset == Some(0);
+        utc_from_bare_offset = offset.is_some_and(|value| value != 0);
+    }
     let initial_time = time;
+    let retained_year_limit = localtime_seed.is_none()
+        && time.unix_ms == YEAR_10000_MS
+        && matches!(val, Value::Text(text) if text.starts_with("9999-12-31"));
     let mut bare_hour24 = time.bare_hour24;
     let use_subsec = 'modifiers: loop {
-        let mut use_subsec = false;
+        let mut use_subsec = input_subsec;
+        let mut floor_offset = calendar_chain
+            .then_some(time.month_overflow_days * 86_400_000);
+        let mut overflow_calendar = time.overflow_calendar.filter(|_| has_calendar_shift());
+        let mut bare_clock = bare_clock_input.is_some();
+        let mut julian_only = false;
         for (index, m) in modifiers.iter().enumerate() {
+            if m.is_null() {
+                return None;
+            }
             let mod_str = m.to_text_lossy();
             if mod_str.eq_ignore_ascii_case("subsec") || mod_str.eq_ignore_ascii_case("subsecond") {
                 use_subsec = true;
                 continue;
             }
-            if mod_str.eq_ignore_ascii_case("utc") {
-                if !time.is_utc {
-                    // Continue to use the previous path for host timezone conversion.
-                    if let Some(clock) = bare_hour24.take() {
-                        if !clock.legacy_accepted {
-                            return None;
-                        }
-                        time = initial_time;
-                        time.bare_hour24 = None;
-                        time.is_utc = true;
-                        continue 'modifiers;
+            if localtime_seed.is_some_and(|seed| seed.reset_at == Some(index))
+                || earlier_utc_seed.is_some_and(|seed| seed.reset_at == Some(index))
+            {
+                use_subsec = false;
+            }
+            if localtime_seed.is_some_and(|seed| seed.discarded_action == Some(index))
+                || earlier_utc_seed.is_some_and(|seed| seed.discarded_action == Some(index))
+            {
+                continue;
+            }
+            let civil_fields_available = !julian_only || valid_julian_unix_ms(time.unix_ms);
+            let to_utc = mod_str.eq_ignore_ascii_case("utc");
+            let to_local = mod_str.eq_ignore_ascii_case("localtime");
+            if to_utc || to_local {
+                if let Err(error) = check_datetime_clock_context(pure_function) {
+                    return Some(Err(error));
+                }
+                if (to_utc && time.is_utc) || (to_local && time.is_local) {
+                    continue;
+                }
+                if to_utc && !calendar_chain && let Some(clock) = bare_hour24.take() {
+                    if !clock.legacy_accepted {
+                        return None;
+                    }
+                    time = initial_time;
+                    time.bare_hour24 = None;
+                    time.is_utc = true;
+                    continue 'modifiers;
+                }
+                if retained_year_limit && time.unix_ms == YEAR_10000_MS {
+                    return None;
+                }
+                if raw_timezone_reset == Some(index) {
+                    use_subsec = false;
+                }
+                let test_fault = if ctx.enable_test_functions {
+                    TEST_LOCALTIME_FAULT.with(Cell::get)
+                } else {
+                    0
+                };
+                let converted = if to_utc {
+                    utc_datetime_ms(time.unix_ms, test_fault).map(|unix_ms| (unix_ms, None))
+                } else {
+                    let retained_year = first_action
+                        .filter(|&first| first == index)
+                        .and_then(|_| retained_lower_localtime_year(val, time.unix_ms));
+                    local_datetime_ms(time.unix_ms, test_fault, retained_year)
+                        .map(|converted| (converted.unix_ms, converted.clock))
+                };
+                let Some((unix_ms, local_clock)) = converted else {
+                    return Some(Err(SqliteError::new(ErrorCode::Error, "local time unavailable")));
+                };
+                time = ParsedDateTime {
+                    unix_ms,
+                    is_utc: to_utc,
+                    is_local: to_local,
+                    local_clock: local_clock.filter(|_| modifiers[index + 1..].iter().all(|m| {
+                        matches!(m, Value::Text(text) if is_datetime_subsec_text(text)
+                            || text.eq_ignore_ascii_case("localtime"))
+                    })),
+                    ..ParsedDateTime::default()
+                };
+                bare_hour24 = None;
+                julian_only = to_utc;
+                if calendar_chain {
+                    if to_utc {
+                        // SQLite's UTC conversion replaces the saved calendar state.
+                        floor_offset = Some(0);
+                        use_subsec = false;
+                    }
+                } else {
+                    floor_offset = None;
+                }
+                overflow_calendar = None;
+                bare_clock = false;
+                continue;
+            }
+            if let Some(overflow_ms) = floor_offset {
+                let floor = mod_str.eq_ignore_ascii_case("floor");
+                let ceiling = mod_str.eq_ignore_ascii_case("ceiling");
+                if floor || ceiling {
+                    if calendar_chain && retained_year_limit && time.unix_ms == YEAR_10000_MS {
+                        return None;
+                    }
+                    if floor {
+                        time.unix_ms = time.unix_ms.checked_sub(overflow_ms)?;
+                    } else {
+                        floor_offset = Some(0);
                     }
                     time.raw_seconds = None;
+                    time.calendar_retained = false;
+                    time.signed_hour24 = false;
+                    time.is_utc |= bare_clock && utc_from_bare_offset;
+                    time.bare_hour24 = None;
+                    bare_hour24 = None;
+                    bare_clock = false;
+                    overflow_calendar = None;
+                    julian_only = true;
+                    continue;
+                }
+            }
+            if let Some(name) = end_of_period_modifier(&mod_str) {
+                if calendar_chain && !civil_fields_available {
+                    return None;
+                }
+                let (year, month, day) = if bare_clock {
+                    (2000, 1, 1)
+                } else {
+                    overflow_calendar.unwrap_or_else(|| {
+                        let (year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(time.unix_ms);
+                        (i64::from(year), month, day)
+                    })
+                };
+                time.unix_ms = end_of_calendar_period_ms(year, month, day, name)?;
+                julian_only = name == "end of month";
+                if name == "end of month" {
+                    if !valid_julian_unix_ms(time.unix_ms) {
+                        return None;
+                    }
+                    floor_offset = Some(0);
+                } else if floor_offset.is_none() {
+                    floor_offset = Some(time.month_overflow_days * 86_400_000);
+                }
+                if name != "end of day" {
+                    overflow_calendar = None;
+                }
+                time.raw_seconds = None;
+                time.calendar_retained = false;
+                time.signed_hour24 = false;
+                time.bare_hour24 = None;
+                bare_hour24 = None;
+                bare_clock = false;
+                continue;
+            }
+            let clock_or_weekday = if calendar_chain {
+                if let Some(delta_ms) = parse_clock_shift_ms(&mod_str) {
+                    Some((time.unix_ms.checked_add(delta_ms)?, true))
+                } else if let Some((weekday, backward)) = parse_weekday_rollover(&mod_str) {
+                    if !civil_fields_available {
+                        return None;
+                    }
+                    // The first weekday action reads a bare clock's original wall time.
+                    let mut ms = time.unix_ms;
+                    if bare_clock
+                        && let Value::Text(stamp) = val
+                        && let Some(offset_start) = stamp.find(['+', '-'])
+                    {
+                        let offset = stamp[offset_start..].trim_end_matches(is_date_time_space);
+                        ms = ms.checked_add(parse_numeric_time_offset_ms(offset)?)?;
+                    }
+                    let current = ((ms + UNIX_EPOCH_JULIAN_MS + 129_600_000) / 86_400_000) % 7;
+                    if current == weekday {
+                        Some((ms, false))
+                    } else {
+                        let mut days = weekday - current;
+                        if current > weekday {
+                            days += 7;
+                        }
+                        if backward {
+                            days -= 7;
+                        }
+                        Some((ms.checked_add(days * 86_400_000)?, false))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((unix_ms, materializes_offset)) = clock_or_weekday {
+                if retained_year_limit && time.unix_ms == YEAR_10000_MS {
+                    return None;
+                }
+                // SQLite keeps the saved floor offset after these calendar actions.
+                time.unix_ms = unix_ms;
+                time.raw_seconds = None;
+                time.is_utc |= materializes_offset && bare_clock && utc_from_bare_offset;
+                julian_only = true;
+                time.calendar_retained = false;
+                time.signed_hour24 = false;
+                time.bare_hour24 = None;
+                overflow_calendar = None;
+                bare_hour24 = None;
+                bare_clock = false;
+                continue;
+            }
+            let calendar_shift = if calendar_chain && is_month_or_year(m) {
+                if !civil_fields_available
+                    || (retained_year_limit && time.unix_ms == YEAR_10000_MS)
+                {
+                    return None;
+                }
+                let fields = split_numeric_datetime_modifier(&mod_str)?;
+                let (month_scale, limit, seconds_per_unit) = fields.calendar_unit()?;
+                let (amount, status) = sqliters_types::sqlite_atof(fields.amount.as_bytes());
+                if status <= 0 || !amount.is_finite() || amount.abs() >= limit as f64 {
+                    return None;
+                }
+                let whole = amount.trunc();
+                let fraction = amount - whole;
+                let rounder = if amount < 0.0 { -0.5 } else { 0.5 };
+                let delta_ms = (fraction * 1_000.0 * seconds_per_unit + rounder) as i64;
+                Some((whole as i64 * month_scale, 0, delta_ms, 0))
+            } else {
+                parse_packed_hms_modifier(&mod_str)
+                    .or_else(|| parse_packed_calendar_shift(&mod_str).map(|shift| (shift, 0)))
+                    .map(|(shift, clock_ms)| {
+                        // C shifts the default civil date before applying a bare clock's offset.
+                        let offset = if calendar_chain && bare_clock {
+                            bare_clock_offset().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        (
+                            shift.direction * shift.months,
+                            shift.direction * shift.days,
+                            shift.direction * clock_ms,
+                            offset,
+                        )
+                    })
+            };
+            if let Some((months, days, delta_ms, offset)) = calendar_shift {
+                if !check_julian_range {
+                    return None;
+                }
+                let civil_ms = time.unix_ms.checked_add(offset)?;
+                let Some(shifted) = shift_calendar(civil_ms, overflow_calendar, months, days, false)
+                else {
+                    if earlier_utc_seed.is_some() && first_action == Some(index) && months != 0 {
+                        // The failed civil conversion clears the date. UTC then computes its default.
+                        use_subsec = false;
+                        continue;
+                    }
+                    return None;
+                };
+                let floored = shift_calendar(civil_ms, overflow_calendar, months, days, true)?;
+                overflow_calendar = None;
+                floor_offset = Some(shifted - floored);
+                time.unix_ms = shifted.checked_add(delta_ms)?.checked_sub(offset)?;
+                time.is_utc |= bare_clock && utc_from_bare_offset;
+                julian_only = true;
+                time.raw_seconds = None;
+                time.calendar_retained = false;
+                time.signed_hour24 = false;
+                time.bare_hour24 = None;
+                bare_hour24 = None;
+                bare_clock = false;
+                continue;
+            }
+            if let Some(name) = start_of_period_modifier(&mod_str)
+                && (calendar_chain || overflow_calendar.is_some())
+            {
+                if calendar_chain && !civil_fields_available {
+                    return None;
+                }
+                let (year, month, day) = if bare_clock {
+                    (2000, 1, 1)
+                } else {
+                    overflow_calendar.unwrap_or_else(|| {
+                        let (year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(time.unix_ms);
+                        (i64::from(year), month, day)
+                    })
+                };
+                let (month, day) = match name {
+                    "start of day" => (month, day),
+                    "start of month" => (month, 1),
+                    _ => (1, 1),
+                };
+                time.unix_ms = days_from_civil(year, month, day) * 86_400_000;
+                julian_only = false;
+                time.raw_seconds = None;
+                if day == 1 {
+                    overflow_calendar = None;
+                }
+                if calendar_chain {
+                    // SQLite's start-of modifiers retain the pending floor offset.
+                    time.calendar_retained = false;
+                    time.signed_hour24 = false;
+                    time.bare_hour24 = None;
+                    bare_hour24 = None;
+                    bare_clock = false;
+                } else {
+                    floor_offset = None;
                 }
                 continue;
             }
+            overflow_calendar = None;
+            if retained_year_limit && !valid_julian_unix_ms(time.unix_ms)
+                && start_of_period_modifier(&mod_str).is_none()
+            {
+                // An elapsed modifier materializes the original day before shifting it.
+                return None;
+            }
+            // SQLite clears the saved calendar overflow before applying elapsed time.
+            floor_offset = calendar_chain.then_some(0);
             let numeric_modifier = || match (&typed_modifier_fields, m) {
                 (Some(fields), Value::Text(_)) => fields[index],
                 _ => single_typed_modifier_fields
@@ -1791,10 +2737,13 @@ fn parse_datetime_value(
                 &mut time,
                 &mod_str,
                 single_typed_modifier_days,
-                typed_elapsed_chain,
+                typed_elapsed_chain || calendar_chain,
                 numeric_modifier,
             )?;
             time.raw_seconds = None;
+            time.is_utc |= bare_clock && utc_from_bare_offset;
+            bare_clock = false;
+            julian_only = true;
         }
         break use_subsec;
     };
@@ -1802,7 +2751,7 @@ fn parse_datetime_value(
     if check_julian_range && !valid_julian_unix_ms(time.unix_ms) {
         return None;
     }
-    Some((time, use_subsec))
+    Some(Ok((time, use_subsec)))
 }
 
 fn datetime_c_string(text: &str) -> &str {
@@ -1815,14 +2764,27 @@ pub fn is_datetime_now_text(text: &str) -> bool {
     text.eq_ignore_ascii_case("now")
 }
 
+fn is_datetime_subsec_text(text: &str) -> bool {
+    text.eq_ignore_ascii_case("subsec") || text.eq_ignore_ascii_case("subsecond")
+}
+
+#[doc(hidden)]
+pub fn is_datetime_current_text(text: &str) -> bool {
+    is_datetime_now_text(text) || is_datetime_subsec_text(text)
+}
+
 fn parse_datetime_text(
     text: &str,
     ctx: &VmRuntimeContext,
     allow_signed_year: bool,
 ) -> Option<(ParsedDateTime, bool)> {
-    if is_datetime_now_text(text) {
+    if is_datetime_current_text(text) {
         Some((
-            ParsedDateTime::from_unix_ms(ctx.effective_timestamp_ms()),
+            ParsedDateTime {
+                unix_ms: ctx.effective_timestamp_ms(),
+                is_utc: true,
+                ..ParsedDateTime::default()
+            },
             false,
         ))
     } else {
@@ -1891,8 +2853,119 @@ fn unix_seconds_to_ms(seconds: f64) -> Option<i64> {
         .then(|| (julian_ms + 0.5) as i64 - UNIX_EPOCH_JULIAN_MS)
 }
 
+enum YearEndDateState {
+    InvalidCivilYear { reset_precision: bool },
+    OutOfRangeJulian { unix_ms: i64 },
+}
+
+fn year_end_date_state(stamp: &str) -> Option<YearEndDateState> {
+    let clock = stamp.strip_prefix("9999-12-31")?;
+    let (civil, offset_ms) = if let Some(index) = clock.find(['+', '-']) {
+        let civil = &stamp[..10 + index];
+        if civil.trim_end_matches(is_date_time_space).ends_with(['Z', 'z']) {
+            return None;
+        }
+        (civil, parse_numeric_time_offset_ms(&clock[index..])?)
+    } else {
+        (stamp, 0)
+    };
+    let date = parse_iso_datetime_with_overflow(civil, true, true)?;
+    if date.unix_ms == YEAR_10000_MS {
+        // A 24:00 rollover makes the civil year invalid. A nonzero timezone
+        // offset already attempted conversion before any modifier ran.
+        return Some(YearEndDateState::InvalidCivilYear {
+            reset_precision: offset_ms == 0,
+        });
+    }
+    let utc_ms = date.unix_ms.checked_sub(offset_ms)?;
+    if utc_ms >= YEAR_10000_MS {
+        // An offset can instead leave a valid Julian integer outside the range.
+        // The localtime conversion clears its calendar copy and keeps the original fraction.
+        return Some(YearEndDateState::OutOfRangeJulian { unix_ms: utc_ms });
+    }
+    None
+}
+
+fn retained_lower_localtime_year(input: &Value, unix_ms: i64) -> Option<i64> {
+    if unix_ms >= -UNIX_EPOCH_JULIAN_MS {
+        return None;
+    }
+    let Value::Text(stamp) = input else {
+        return None;
+    };
+    let clock = stamp.strip_prefix("-4713-")?.get(5..)?;
+    if let Some(offset) = clock.find(['+', '-'])
+        && parse_numeric_time_offset_ms(&clock[offset..]) != Some(0)
+    {
+        return None;
+    }
+    // A directly parsed date still has its civil fields when localtime starts.
+    // An elapsed modifier or nonzero UTC offset has already cleared those fields.
+    Some(-4713)
+}
+
+#[derive(PartialEq)]
+enum CivilYearOffset {
+    Unspecified,
+    ExplicitUtc,
+    Nonzero,
+}
+
+struct EarlierCivilDate {
+    offset: CivilYearOffset,
+    calendar: (i64, u32, u32),
+    clock_ms: i64,
+}
+
+fn earlier_civil_date(stamp: &str) -> Option<EarlierCivilDate> {
+    let positive = stamp.strip_prefix('-')?;
+    let year: i64 = positive.get(..4)?.parse().ok()?;
+    if year < 4_713 {
+        return None;
+    }
+    let clock = positive.get(10..)?;
+    let (civil, offset) = if let Some(index) = clock.find(['+', '-']) {
+        let civil_clock = clock[..index].trim_start_matches(|ch| ch == 'T' || is_date_time_space(ch));
+        let civil = &positive[..10 + index];
+        if civil_clock.is_empty() || civil.trim_end_matches(is_date_time_space).ends_with(['Z', 'z']) {
+            return None;
+        }
+        let offset = clock[index..].trim_end_matches(is_date_time_space);
+        let offset = if parse_numeric_time_offset_ms(offset)? == 0 {
+            CivilYearOffset::ExplicitUtc
+        } else {
+            CivilYearOffset::Nonzero
+        };
+        (civil, offset)
+    } else {
+        let offset = if clock.trim_end_matches(is_date_time_space).ends_with(['Z', 'z']) {
+            CivilYearOffset::ExplicitUtc
+        } else {
+            CivilYearOffset::Unspecified
+        };
+        (positive, offset)
+    };
+    let parsed = parse_iso_datetime_with_overflow(civil, false, true)?;
+    // SQLite applies 24:00 rollover before putting back the minus sign.
+    let (civil_year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(parsed.unix_ms);
+    let (civil_year, month, day) = parsed.overflow_calendar
+        .unwrap_or((i64::from(civil_year), month, day));
+    (civil_year >= 4_714).then_some(EarlierCivilDate {
+        offset,
+        calendar: (-civil_year, month, day),
+        clock_ms: parsed.unix_ms.rem_euclid(86_400_000),
+    })
+}
+
 fn parse_iso_datetime(input: &str, allow_signed_year: bool) -> Option<ParsedDateTime> {
-    const YEAR_10000_MS: i64 = 253_402_300_800_000;
+    parse_iso_datetime_with_overflow(input, allow_signed_year, false)
+}
+
+fn parse_iso_datetime_with_overflow(
+    input: &str,
+    allow_signed_year: bool,
+    allow_packed_calendar_input: bool,
+) -> Option<ParsedDateTime> {
     let signed_date = input.strip_prefix('-').filter(|date| {
         allow_signed_year
             && date.as_bytes().get(..5).is_some_and(|prefix| {
@@ -1907,7 +2980,7 @@ fn parse_iso_datetime(input: &str, allow_signed_year: bool) -> Option<ParsedDate
     if signed && (!has_date || s.contains('\0')) {
         return None;
     }
-    let (days, clock, signed_year_end) = if has_date {
+    let (days, clock, signed_year_end, overflow_calendar, month_overflow_days) = if has_date {
         if !s.as_bytes()[..10]
             .iter()
             .enumerate()
@@ -1926,21 +2999,29 @@ fn parse_iso_datetime(input: &str, allow_signed_year: bool) -> Option<ParsedDate
             if y < -4713 {
                 return None;
             }
-            let month_days =
-                days_from_civil(y + i64::from(m == 12), m % 12 + 1, 1) - days_from_civil(y, m, 1);
-            if i64::from(d) > month_days {
-                return None;
-            }
+        }
+        let days = days_from_civil(y, m, d);
+        let month_overflow_days = if d > 28 {
+            let next_month = days_from_civil(y + i64::from(m == 12), m % 12 + 1, 1);
+            (days - next_month + 1).max(0)
+        } else {
+            0
+        };
+        let overflow_calendar = (month_overflow_days > 0).then_some((y, m, d));
+        if signed && !allow_packed_calendar_input && overflow_calendar.is_some() {
+            return None;
         }
         (
-            days_from_civil(y, m, d),
+            days,
             s.get(10..)?
                 .trim_start_matches(|c| c == 'T' || is_date_time_space(c)),
             (signed && m == 12 && d == 31).then_some(y),
+            overflow_calendar,
+            month_overflow_days,
         )
     } else if s.contains(':') {
         // SQLite treats a bare time as being on 2000-01-01.
-        (days_from_civil(2000, 1, 1), s, None)
+        (days_from_civil(2000, 1, 1), s, None, None, 0)
     } else {
         return None;
     };
@@ -1958,11 +3039,16 @@ fn parse_iso_datetime(input: &str, allow_signed_year: bool) -> Option<ParsedDate
         let clock = clock.trim_end_matches(is_date_time_space);
         let (clock_ms, raw_seconds) = parse_hms_ms(clock, true)?;
         let local_ms = local_clock_ms(clock_ms)?;
-        // A 24:00 clock advances the local date before applying its offset.
-        if local_ms >= YEAR_10000_MS {
+        let offset_ms = parse_numeric_time_offset_ms(offset)?;
+        // The packed modifier can shift a retained year-10000 calendar before
+        // its first Julian conversion. A nonzero offset requires that conversion here.
+        let retained_year_limit = allow_packed_calendar_input
+            && local_ms == YEAR_10000_MS
+            && clock_ms == 86_400_000
+            && offset_ms == 0;
+        if local_ms >= YEAR_10000_MS && !retained_year_limit {
             return None;
         }
-        let offset_ms = parse_numeric_time_offset_ms(offset)?;
         let utc_ms = local_ms - offset_ms;
         let signed_hour24 = signed && clock_ms == 86_400_000;
         let bare_hour24 = (!has_date && clock_ms == 86_400_000).then(|| BareHour24 {
@@ -1971,13 +3057,17 @@ fn parse_iso_datetime(input: &str, allow_signed_year: bool) -> Option<ParsedDate
                 .bytes()
                 .all(|byte| matches!(byte, b'0' | b':' | b'.')),
         });
-        return (utc_ms < YEAR_10000_MS).then_some(ParsedDateTime {
+        return (utc_ms < YEAR_10000_MS || retained_year_limit).then_some(ParsedDateTime {
             unix_ms: utc_ms,
             raw_seconds: if offset_ms == 0 { raw_seconds } else { None },
             is_utc: bare_hour24.is_none() || offset_ms == 0,
+            is_local: false,
             signed_hour24,
             calendar_retained: signed_hour24 && offset_ms == 0,
+            overflow_calendar: overflow_calendar.filter(|_| offset_ms == 0 && clock_ms < 86_400_000),
+            month_overflow_days: if clock_ms == 86_400_000 { 0 } else { month_overflow_days },
             bare_hour24,
+            local_clock: None,
         });
     }
 
@@ -1990,24 +3080,32 @@ fn parse_iso_datetime(input: &str, allow_signed_year: bool) -> Option<ParsedDate
         if without_z.is_some() {
             return None;
         }
-        return Some(ParsedDateTime::from_unix_ms(midnight_ms));
+        return Some(ParsedDateTime {
+            overflow_calendar,
+            month_overflow_days,
+            ..ParsedDateTime::from_unix_ms(midnight_ms)
+        });
     }
     let (clock_ms, raw_seconds) = parse_hms_ms(clock, hour24)?;
     let unix_ms = local_clock_ms(clock_ms)?;
     let signed_hour24 = signed && hour24;
-    if hour24 && unix_ms >= YEAR_10000_MS {
+    if hour24 && unix_ms >= YEAR_10000_MS && !allow_packed_calendar_input {
         return None;
     }
     Some(ParsedDateTime {
         unix_ms,
         raw_seconds,
         is_utc: without_z.is_some(),
+        is_local: false,
         signed_hour24,
         calendar_retained: signed_hour24,
+        overflow_calendar: overflow_calendar.filter(|_| !hour24),
+        month_overflow_days: if hour24 { 0 } else { month_overflow_days },
         bare_hour24: (!has_date && clock_ms == 86_400_000).then_some(BareHour24 {
             offset_ms: 0,
             legacy_accepted: false,
         }),
+        local_clock: None,
     })
 }
 
@@ -2126,18 +3224,22 @@ struct NumericDateTimeModifier<'a> {
 }
 
 impl NumericDateTimeModifier<'_> {
+    fn calendar_unit(&self) -> Option<(i64, i64, f64)> {
+        if self.unit.eq_ignore_ascii_case("month") {
+            Some((1, 176_546, 2_592_000.0))
+        } else if self.unit.eq_ignore_ascii_case("year") {
+            Some((12, 14_713, 31_536_000.0))
+        } else {
+            None
+        }
+    }
+
     fn whole_calendar_unit(&self) -> Option<(i64, i64)> {
         let digits = self.amount.strip_prefix(['+', '-']).unwrap_or(self.amount);
         if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        if self.unit.eq_ignore_ascii_case("month") {
-            Some((1, 176_546))
-        } else if self.unit.eq_ignore_ascii_case("year") {
-            Some((12, 14_713))
-        } else {
-            None
-        }
+        self.calendar_unit().map(|(months, limit, _)| (months, limit))
     }
 
     fn is_signed_integer_calendar_shift(&self) -> bool {
@@ -2196,7 +3298,7 @@ fn parse_packed_calendar_shift(text: &str) -> Option<PackedCalendarShift> {
     let years = year_text.parse::<i64>().ok()?;
     let months = i64::from(parse_two_time_digits(month_text)?);
     let days = i64::from(parse_two_time_digits(day_text)?);
-    if years > 14_712 || (year_text.len() == 5 && years < 10_000) || months > 11 || days > 30 {
+    if years > 14_712 || months > 11 || days > 30 {
         return None;
     }
     Some(PackedCalendarShift {
@@ -2207,16 +3309,12 @@ fn parse_packed_calendar_shift(text: &str) -> Option<PackedCalendarShift> {
 }
 
 fn parse_packed_hms_modifier(text: &str) -> Option<(PackedCalendarShift, i64)> {
-    let (date, clock) = text.split_once(' ')?;
-    if !matches!(
-        clock.as_bytes(),
-        [_, _, b':', _, _, b':', _, _, b'.', _, _, _]
-    ) {
+    let (date, clock) = text.split_once(is_date_time_space)?;
+    if clock.starts_with(['+', '-']) {
         return None;
     }
     let shift = parse_packed_calendar_shift(date)?;
-    let (clock_ms, _) = parse_hms_ms(clock, false)?;
-    Some((shift, clock_ms))
+    Some((shift, parse_clock_shift_ms(clock)?))
 }
 
 fn has_raw_calendar_overflow(text: &str) -> bool {
@@ -2253,14 +3351,20 @@ fn is_normal_iso_calendar(stamp: &str) -> bool {
         && !has_raw_calendar_overflow(stamp)
 }
 
-fn end_of_iso_period_ms(unix_ms: i64, stamp: &str, modifier: &str) -> Option<i64> {
-    if !is_normal_iso_calendar(stamp) || !valid_julian_unix_ms(unix_ms) {
-        return None;
-    }
+fn start_of_period_modifier(modifier: &str) -> Option<&'static str> {
+    ["start of day", "start of month", "start of year"]
+        .into_iter()
+        .find(|name| modifier.eq_ignore_ascii_case(name))
+}
 
-    let (year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(unix_ms);
-    let year = i64::from(year);
-    let next_day = match modifier.to_ascii_lowercase().as_str() {
+fn end_of_period_modifier(modifier: &str) -> Option<&'static str> {
+    ["end of day", "end of month", "end of year"]
+        .into_iter()
+        .find(|name| modifier.eq_ignore_ascii_case(name))
+}
+
+fn end_of_calendar_period_ms(year: i64, month: u32, day: u32, modifier: &str) -> Option<i64> {
+    let next_day = match modifier {
         "end of day" => days_from_civil(year, month, day) + 1,
         // SQLite computes the following month first, including its civil year check.
         "end of month" if (year, month) != (9999, 12) => {
@@ -2270,6 +3374,19 @@ fn end_of_iso_period_ms(unix_ms: i64, stamp: &str, modifier: &str) -> Option<i64
         _ => return None,
     };
     Some(next_day * 86_400_000 - 1)
+}
+
+fn parse_weekday_rollover(modifier: &str) -> Option<(i64, bool)> {
+    let modifier = datetime_c_string(modifier);
+    if !modifier.get(..8)?.eq_ignore_ascii_case("weekday ") {
+        return None;
+    }
+    let amount = &modifier[8..];
+    let (weekday, status) = sqliters_types::sqlite_atof(amount.as_bytes());
+    if status <= 0 || !(-6.0..=6.0).contains(&weekday) || weekday.fract() != 0.0 {
+        return None;
+    }
+    Some((weekday.abs() as i64, amount.contains('-')))
 }
 
 fn shift_weekday_ms(unix_ms: i64, target_day: i64, backward: bool) -> i64 {
@@ -2288,9 +3405,6 @@ fn apply_packed_calendar_shift(
     modifier: &str,
     floor: bool,
 ) -> Option<i64> {
-    if modifier.len() != 11 {
-        return None;
-    }
     let shift = parse_packed_calendar_shift(modifier)?;
     if utc_ymdhms_from_unix_ms(unix_ms).2 != parse_two_time_digits(original_date.get(8..)?)? {
         return None;
@@ -2304,8 +3418,21 @@ fn apply_packed_calendar_shift(
 }
 
 fn apply_calendar_shift(unix_ms: i64, months: i64, days: i64, floor: bool) -> Option<i64> {
-    let (year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(unix_ms);
-    let shifted_month = i64::from(year) * 12 + i64::from(month) - 1 + months;
+    shift_calendar(unix_ms, None, months, days, floor)
+}
+
+fn shift_calendar(
+    unix_ms: i64,
+    retained: Option<(i64, u32, u32)>,
+    months: i64,
+    days: i64,
+    floor: bool,
+) -> Option<i64> {
+    let (year, month, day) = retained.unwrap_or_else(|| {
+        let (year, month, day, _, _, _) = utc_ymdhms_from_unix_ms(unix_ms);
+        (i64::from(year), month, day)
+    });
+    let shifted_month = year * 12 + i64::from(month) - 1 + months;
     let year = shifted_month.div_euclid(12);
     if !(-4713..=9999).contains(&year) {
         return None;
@@ -2489,30 +3616,150 @@ fn valid_julian_day(unix_ms: i64) -> Option<f64> {
         .map(|julian_ms| julian_ms as f64 / 86_400_000.0)
 }
 
+/// Evaluates a date function that may use the clock or the host timezone in a schema.
+#[doc(hidden)]
+pub fn eval_pure_datetime(
+    name: &str,
+    args: &[RuntimeValue],
+    ctx: &VmRuntimeContext,
+    location: &str,
+) -> Option<Result<RuntimeValue>> {
+    let upper = name.to_ascii_uppercase();
+    let uses_current_time = |arg: &RuntimeValue| {
+        is_datetime_current_value(&arg.value, ctx.text_encoding)
+    };
+    let depends_on_clock_or_zone = |date_args: &[RuntimeValue]| {
+        let Some((input, modifiers)) = date_args.split_first() else {
+            return true;
+        };
+        uses_current_time(input)
+            || modifiers.iter().any(|arg| {
+                let modifier = value_to_text_in_encoding(&arg.value, ctx.text_encoding);
+                let modifier = datetime_c_string(&modifier);
+                modifier.eq_ignore_ascii_case("localtime") || modifier.eq_ignore_ascii_case("utc")
+            })
+    };
+    let depends = match upper.as_str() {
+        "DATE" | "TIME" | "DATETIME" | "UNIXEPOCH" | "JULIANDAY" => depends_on_clock_or_zone(args),
+        "STRFTIME" => depends_on_clock_or_zone(args.get(1..)?),
+        "TIMEDIFF" if args.len() == 2 => args.iter().any(uses_current_time),
+        _ => false,
+    };
+    if !depends {
+        return None;
+    }
+    let values: Vec<Value> = args.iter().map(|arg| arg.value.clone()).collect();
+    let name = upper.to_ascii_lowercase();
+    let pure_function = Some((name.as_str(), location));
+    let result = match upper.as_str() {
+        "STRFTIME" => eval_strftime_function(&values, ctx, pure_function),
+        "TIMEDIFF" => eval_timediff(&values[0], &values[1], ctx, pure_function),
+        _ => eval_datetime_function(&upper, &values, ctx, pure_function),
+    };
+    Some(result.map(RuntimeValue::plain))
+}
+
+fn initial_auto_flag(modifiers: &[Value]) -> bool {
+    matches!(modifiers.first(), Some(Value::Text(text)) if text.eq_ignore_ascii_case("auto"))
+}
+
+fn calendar_display_flags(modifiers: &[Value]) -> bool {
+    modifiers.iter().enumerate().all(|(index, value)| {
+        matches!(value, Value::Text(text) if is_datetime_subsec_text(text)
+            || (index == 0 && text.eq_ignore_ascii_case("auto")))
+    })
+}
+
+fn renders_retained_calendar(modifiers: &[Value]) -> bool {
+    if modifiers.is_empty() {
+        return false;
+    }
+    if calendar_display_flags(modifiers) {
+        return true;
+    }
+    let mut active = modifiers[usize::from(initial_auto_flag(modifiers))..]
+        .iter()
+        .filter(|value| !matches!(value, Value::Text(text) if is_datetime_subsec_text(text)));
+    matches!((active.next(), active.next()), (Some(Value::Text(text)), None)
+        if text.eq_ignore_ascii_case("start of day") || text.eq_ignore_ascii_case("end of day"))
+}
+
+fn parse_datetime_for_display(
+    input: &Value,
+    modifiers: &[Value],
+    ctx: &VmRuntimeContext,
+    pure_function: Option<(&str, &str)>,
+) -> Result<Option<(ParsedDateTime, bool)>> {
+    let converted = datetime_input_value(input, ctx.text_encoding);
+    let input = converted.as_ref();
+    let parsed = parse_datetime_value(input, modifiers, ctx, pure_function).transpose()?;
+    Ok(parsed.or_else(|| {
+        let Value::Text(text) = input else {
+            return None;
+        };
+        if !text.starts_with('-') || !calendar_display_flags(modifiers) {
+            return None;
+        }
+        let time = parse_iso_datetime_with_overflow(text, true, true)
+            .filter(|time| valid_julian_unix_ms(time.unix_ms))?;
+        let use_subsec = modifiers.iter().any(|value| {
+            matches!(value, Value::Text(text) if is_datetime_subsec_text(text))
+        });
+        Some((time, use_subsec))
+    }))
+}
+
 fn eval_datetime_function(
     upper_name: &str,
     args: &[Value],
     ctx: &VmRuntimeContext,
+    pure_function: Option<(&str, &str)>,
 ) -> Result<Value> {
-    let (unix_ms, use_subsec) = if args.is_empty() {
-        (ctx.effective_timestamp_ms(), false)
-    } else {
-        let Some((time, use_subsec)) = parse_datetime_value(&args[0], &args[1..], ctx) else {
+    let display_calendar = matches!(upper_name, "DATE" | "DATETIME");
+    let mut retained_calendar = None;
+    let mut local_clock = None;
+    let (unix_ms, use_subsec) = if let Some((input, modifiers)) = args.split_first() {
+        let modifiers = datetime_modifiers_as_text(modifiers, ctx.text_encoding);
+        let modifiers = modifiers.as_ref();
+        let parsed = if display_calendar {
+            parse_datetime_for_display(input, modifiers, ctx, pure_function)?
+        } else {
+            parse_datetime_value(input, modifiers, ctx, pure_function).transpose()?
+        };
+        let Some((time, use_subsec)) = parsed else {
             return Ok(Value::Null);
         };
+        // With no modifier, SQLite normalizes an overflowing day before rendering it.
+        if display_calendar && renders_retained_calendar(modifiers) {
+            retained_calendar = time.overflow_calendar;
+        }
+        local_clock = time.local_clock;
         (time.unix_ms, use_subsec)
+    } else {
+        check_datetime_clock_context(pure_function)?;
+        (ctx.effective_timestamp_ms(), false)
     };
 
+    let display_ms = local_clock.map_or(unix_ms, LocalClock::whole_seconds_ms);
     match upper_name {
-        "DATE" => Ok(Value::Text(format_utc_date(unix_ms))),
+        "DATE" => Ok(Value::Text(retained_calendar.map_or_else(
+            || format_utc_date(display_ms),
+            |(year, month, day)| format_calendar_date(year, month, day),
+        ))),
         "TIME" | "DATETIME" => {
             let mut text = if upper_name == "TIME" {
-                format_utc_time(unix_ms)
+                format_utc_time(display_ms)
+            } else if let Some((year, month, day)) = retained_calendar {
+                format!("{} {}", format_calendar_date(year, month, day), format_utc_time(display_ms))
             } else {
-                format_utc_timestamp(unix_ms)
+                format_utc_timestamp(display_ms)
             };
             if use_subsec {
-                text.push_str(&format!(".{:03}", unix_ms.rem_euclid(1_000)));
+                if let Some(clock) = local_clock {
+                    clock.append_subseconds(&mut text);
+                } else {
+                    text.push_str(&format!(".{:03}", unix_ms.rem_euclid(1_000)));
+                }
             }
             Ok(Value::Text(text))
         }
@@ -2527,14 +3774,19 @@ fn eval_datetime_function(
     }
 }
 
-fn eval_timediff(first: &Value, second: &Value, ctx: &VmRuntimeContext) -> Value {
+fn eval_timediff(
+    first: &Value,
+    second: &Value,
+    ctx: &VmRuntimeContext,
+    pure_function: Option<(&str, &str)>,
+) -> Result<Value> {
     const DAY_MS: i64 = 86_400_000;
 
-    let Some((first, _)) = parse_datetime_value(first, &[], ctx) else {
-        return Value::Null;
+    let Some((first, _)) = parse_datetime_value(first, &[], ctx, pure_function).transpose()? else {
+        return Ok(Value::Null);
     };
-    let Some((second, _)) = parse_datetime_value(second, &[], ctx) else {
-        return Value::Null;
+    let Some((second, _)) = parse_datetime_value(second, &[], ctx, pure_function).transpose()? else {
+        return Ok(Value::Null);
     };
 
     let (first_year, first_month, _, _, _, _) = utc_ymdhms_from_unix_ms(first.unix_ms);
@@ -2569,44 +3821,58 @@ fn eval_timediff(first: &Value, second: &Value, ctx: &VmRuntimeContext) -> Value
     let (_, _, day, hour, minute, second) = utc_ymdhms_from_unix_ms(remainder_date);
     let days = day - 1;
     let milliseconds = remainder % 1_000;
-    Value::Text(format!(
+    Ok(Value::Text(format!(
         "{sign}{years:04}-{months:02}-{days:02} {hour:02}:{minute:02}:{second:02}.{milliseconds:03}"
-    ))
+    )))
 }
 
-fn eval_strftime_function(args: &[Value], ctx: &VmRuntimeContext) -> Result<Value> {
+fn eval_strftime_function(
+    args: &[Value],
+    ctx: &VmRuntimeContext,
+    pure_function: Option<(&str, &str)>,
+) -> Result<Value> {
     if args.is_empty() {
         return Ok(Value::Null);
     }
     if args[0].is_null() {
         return Ok(Value::Null);
     }
-    let fmt = args[0].to_text_lossy();
+    let fmt = value_to_text_in_encoding(&args[0], ctx.text_encoding);
+    let fmt = datetime_c_string(&fmt);
+    let modifiers = datetime_modifiers_as_text(
+        args.get(2..).unwrap_or_default(), ctx.text_encoding,
+    );
     let (time, use_subsec) = if args.len() == 1 {
+        check_datetime_clock_context(pure_function)?;
         (
             ParsedDateTime::from_unix_ms(ctx.effective_timestamp_ms()),
             false,
         )
     } else {
-        let Some(parsed) = parse_datetime_value(&args[1], &args[2..], ctx) else {
+        let Some(parsed) =
+            parse_datetime_for_display(&args[1], modifiers.as_ref(), ctx, pure_function)?
+        else {
             return Ok(Value::Null);
         };
         parsed
     };
     let unix_ms = time.unix_ms;
-    let (y, m, d, hh, mm, ss) = utc_ymdhms_from_unix_ms(unix_ms);
+    let display_ms = time.local_clock.map_or(unix_ms, LocalClock::whole_seconds_ms);
+    let (y, m, d, hh, mm, ss) = utc_ymdhms_from_unix_ms(display_ms);
+    let (display_year, display_month, display_day) = if renders_retained_calendar(modifiers.as_ref())
+    {
+        time.overflow_calendar.unwrap_or((i64::from(y), m, d))
+    } else {
+        (i64::from(y), m, d)
+    };
     let ms_rem = unix_ms.rem_euclid(1_000) as u32;
     let total_secs = unix_ms.div_euclid(1_000);
     let days = total_secs.div_euclid(86_400);
     let dow = (days + 4).rem_euclid(7); // 1970-01-01 was Thursday (4); Sunday = 0
     let jan1_days = days_from_civil(i64::from(y), 1, 1);
-    let doy_1_based = (days - jan1_days) + 1;
+    let display_days = display_ms.div_euclid(86_400_000);
+    let doy_1_based = display_days - jan1_days + 1;
 
-    let is_fixed_text_format = || {
-        matches!(args, [Value::Text(_), _])
-            && !fmt.contains('\0')
-            && !matches!(&args[1], Value::Text(text) if is_datetime_now_text(text))
-    };
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut chars = fmt.chars();
     while let Some(c) = chars.next() {
@@ -2619,13 +3885,28 @@ fn eval_strftime_function(args: &[Value], ctx: &VmRuntimeContext) -> Result<Valu
         };
         match spec {
             '%' => out.push('%'),
-            'Y' => out.push_str(&format!("{y:04}")),
-            'm' => out.push_str(&format!("{m:02}")),
-            'd' => out.push_str(&format!("{d:02}")),
-            'e' => out.push_str(&format!("{d:2}")),
+            'Y' => out.push_str(&format!("{display_year:04}")),
+            'G' | 'g' | 'V' => {
+                // The Thursday of an ISO week determines its week year.
+                let thursday = days + 3 - (dow + 6) % 7;
+                let week_year = utc_ymdhms_from_unix_ms(thursday * 86_400_000).0;
+                match spec {
+                    'G' => out.push_str(&format!("{week_year:04}")),
+                    'g' => out.push_str(&format!("{:02}", week_year % 100)),
+                    _ => {
+                        let jan1 = days_from_civil(i64::from(week_year), 1, 1);
+                        // The Thursday calculation keeps the original HMS fields.
+                        let week = (thursday - jan1 + display_days - days) / 7 + 1;
+                        out.push_str(&format!("{week:02}"));
+                    }
+                }
+            }
+            'm' => out.push_str(&format!("{display_month:02}")),
+            'd' => out.push_str(&format!("{display_day:02}")),
+            'e' => out.push_str(&format!("{display_day:2}")),
             'H' => out.push_str(&format!("{hh:02}")),
             'k' => out.push_str(&format!("{hh:2}")),
-            'I' | 'l' if spec == 'I' || is_fixed_text_format() => {
+            'I' | 'l' => {
                 let h12 = match hh % 12 {
                     0 => 12,
                     v => v,
@@ -2639,7 +3920,7 @@ fn eval_strftime_function(args: &[Value], ctx: &VmRuntimeContext) -> Result<Valu
             'M' => out.push_str(&format!("{mm:02}")),
             'S' => out.push_str(&format!("{ss:02}")),
             'f' => {
-                if let Some(seconds) = time.raw_seconds {
+                if let Some(seconds) = time.local_clock.map(|clock| clock.seconds).or(time.raw_seconds) {
                     let bytes = crate::printf::sqlite_printf(b"%06.3f", &[Value::real(seconds)])
                         .map_err(|_| {
                             SqliteError::new(ErrorCode::TooBig, "string or blob too big")
@@ -2649,7 +3930,7 @@ fn eval_strftime_function(args: &[Value], ctx: &VmRuntimeContext) -> Result<Valu
                     out.push_str(&format!("{ss:02}.{ms_rem:03}"));
                 }
             }
-            'F' => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
+            'F' => out.push_str(&format!("{display_year:04}-{display_month:02}-{display_day:02}")),
             'T' => out.push_str(&format!("{hh:02}:{mm:02}:{ss:02}")),
             'R' => out.push_str(&format!("{hh:02}:{mm:02}")),
             'j' => out.push_str(&format!("{doy_1_based:03}")),
@@ -2675,7 +3956,7 @@ fn eval_strftime_function(args: &[Value], ctx: &VmRuntimeContext) -> Result<Valu
             's' => out.push_str(&format!("{total_secs}")),
             'w' => out.push_str(&format!("{dow}")),
             'u' => out.push_str(&format!("{}", if dow == 0 { 7 } else { dow })),
-            'W' | 'U' if is_fixed_text_format() => {
+            'W' | 'U' => {
                 let weekday_index = if spec == 'W' { (dow + 6) % 7 } else { dow };
                 let week = (doy_1_based + 6 - weekday_index) / 7;
                 out.push_str(&format!("{week:02}"));

@@ -1,5 +1,4 @@
 #[test]
-#[ignore = "11/29 subtests passed; pending: EQP/optimizer"]
 fn test_date2() {
     sqliters_tcltest::run_test_script(
         "date2",

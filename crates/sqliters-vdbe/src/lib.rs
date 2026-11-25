@@ -288,6 +288,10 @@ pub enum Opcode {
     /// `OP_RealAffinity`: if register `p1` holds an integer, make it a real. Emitted after
     /// reading a column with REAL affinity, whose integral values are stored as integers.
     RealAffinity,
+    /// Position an already-open index cursor at its final record.
+    Last,
+    /// Move an index cursor to its preceding record.
+    Prev,
 }
 
 impl Opcode {
@@ -304,7 +308,9 @@ impl Opcode {
             Self::OpenEphemeral => "OpenEphemeral",
             Self::Close => "Close",
             Self::Rewind => "Rewind",
+            Self::Last => "Last",
             Self::Next => "Next",
+            Self::Prev => "Prev",
             Self::SeekRowid => "SeekRowid",
             Self::SeekIndexEqual => "SeekGE",
             Self::IndexMatchNext => "IdxNext",
@@ -1556,6 +1562,22 @@ fn step_ops_loop(
                         }
                     }
                     _ => return Err(SqliteError::misuse("Next on invalid cursor")),
+                }
+            }
+            Opcode::Last | Opcode::Prev => {
+                let Some(CursorState::Index { db, cursor_id: Some(id), eq_prefix, .. }) =
+                    cursors.get_mut(ins.p1 as usize)
+                else {
+                    return Err(SqliteError::misuse("reverse scan on invalid index cursor"));
+                };
+                let btree = storage.btree_mut(*db)?;
+                if ins.opcode == Opcode::Last {
+                    *eq_prefix = None;
+                    if !btree.cursor_last(*id)? {
+                        next_pc = ins.p2 as usize;
+                    }
+                } else if btree.cursor_prev(*id)? {
+                    next_pc = ins.p2 as usize;
                 }
             }
             Opcode::SeekRowid => {

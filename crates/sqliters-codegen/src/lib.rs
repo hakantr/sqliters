@@ -87,6 +87,27 @@ pub fn prepare_tail(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize) {
     (r, tail)
 }
 
+/// Compile the internal `SELECT * FROM "<db>".sqlite_master WHERE ... ORDER BY rowid` of
+/// `OP_ParseSchema` (`vdbe.c:7330-7341`), where `db->init.busy == 1` suppresses `OP_Transaction`
+/// schema-cookie verification (`p5 = 0`) and authorizer checks while compiling a normal `SELECT`.
+pub fn prepare_parse_schema_select(mut db: Db<'_>, z_sql: &str) -> PrepareResult {
+    db.x_auth = false;
+    db.encoding_fixed = true;
+    db.schema_not_loaded = false;
+    let mut p = Parse::new(db, z_sql);
+    build_tab::sqlite3_init(&mut p);
+    tokenize::sqlite3_run_parser(&mut p);
+    let mut res = prepare_result(p);
+    if let PrepareResult::Program(ref mut prog) = res {
+        for op in &mut prog.a_op {
+            if op.opcode == sqliters_vdbe::opcodes::OP_Transaction {
+                op.p5 = 0;
+            }
+        }
+    }
+    res
+}
+
 /// [`prepare_tail`] that also returns the tree dumps of [`treedump`] (verification aid).
 pub fn prepare_with_tree_dump(db: Db<'_>, z_sql: &str, want_dump: bool) -> (PrepareResult, usize, Vec<String>) {
     let mut p = Parse::new(db, z_sql);

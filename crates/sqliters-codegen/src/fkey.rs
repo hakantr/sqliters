@@ -439,8 +439,7 @@ fn fk_parent_is_modified(p: &Parse, tab: TableId, f: &FKey, a_change: &[i32], b_
 /// is being used to code a trigger that is really a "SET NULL" action belonging to trigger
 /// pFKey.
 fn is_set_null_action(p: &Parse, f: FkRef) -> bool {
-    if let Some(top) = p.p_trigger_prg.last() {
-        let t = top.p_trigger;
+    if let Some(t) = p.current_trigger {
         let fkey = fk(p, f);
         let at = p.fk_action_triggers.iter().find(|x| x.0 == f.0 && x.1 == f.1);
         if let Some(&(_, _, a0, a1)) = at {

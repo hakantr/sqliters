@@ -5503,6 +5503,16 @@ fn try_compile_single_table_core(
         if aggs.is_empty() {
             return None;
         }
+        // Let the existing materialized index seek visit tied MIN/MAX values in C's scan order.
+        if db_id == DatabaseId::MAIN
+            && indexed_by.is_none()
+            && crate::compiler::ordered_extremum_index_scan(
+                tbl, &bindings_arr[0].schema_name, tbl_alias_opt, sub_where.as_ref(),
+                projection, &slot_schema, functions, collations,
+            ).is_some()
+        {
+            return None;
+        }
 
         let mut td = build_fast_table_desc(tbl)?;
         let mut tds = [td];

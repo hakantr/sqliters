@@ -17,7 +17,7 @@ use sqliters_codegen::PrepareResult;
 use sqliters_codegen::sqliteint::PartialIndexBinding;
 use sqliters_pager::{JournalMode, LockingMode, PagerOpenOptions, TransactionState};
 use sqliters_types::DatabaseKind;
-use sqliters_syntax::{SelectStmt, Stmt};
+use sqliters_syntax::{BinaryOp, SelectStmt, Stmt};
 use sqliters_types::{
     AggregateStepId, Collation, DatabaseId, ErrorCode, ExecutionServices, Result, RuntimeValue, SqliteError, TextEncoding, Value,
 };
@@ -31,7 +31,7 @@ use sqliters_vdbe::vdbemem::{CollRt, Mem};
 use sqliters_vdbe::vdbeaux::{P4, P4Vtab};
 
 use crate::ConnectionInner;
-use crate::engine::ExecContext;
+use crate::engine::{ExecContext, LimitBitwiseCounts, LimitBitwiseOperand, OrderLimitExpression};
 use crate::db_set::{DatabaseSet, TempStoreMode};
 use crate::execution_context::{CollationRegistry, ExecutionContext, FunctionRegistry, ProgressTracker};
 use crate::schema::TableSchema;
@@ -114,7 +114,7 @@ pub(crate) fn machine_program(
     raw_sql: &str,
     n_param: usize,
 ) -> Result<Option<Arc<Program>>> {
-    machine_program_with_prepare(inner, stmt, raw_sql, n_param, None)
+    machine_program_with_prepare(inner, stmt, raw_sql, n_param, None, None)
 }
 
 pub(crate) fn machine_program_with_prepare(
@@ -122,12 +122,27 @@ pub(crate) fn machine_program_with_prepare(
     stmt: Option<&Stmt>,
     raw_sql: &str,
     n_param: usize,
+    bound_values: Option<&[Value]>,
     prepared: Option<Box<Program>>,
 ) -> Result<Option<Arc<Program>>> {
     if !exec_switch_on() {
         return Ok(None);
     }
-    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, None, prepared)
+    if matches!(stmt, Some(Stmt::Pragma { schema: Some(schema), name, value: Some(_) })
+        if schema.eq_ignore_ascii_case("main") && name.eq_ignore_ascii_case("quick_check"))
+    {
+        let (result, _, _) = crate::cgen::c_prepare_quiet(inner, raw_sql);
+        return Ok(match result {
+            PrepareResult::Program(program)
+                if program.read_only && program.btree_mask == 1 && program.n_var as usize == n_param
+                    && unsupported_reason(&program).is_none() =>
+            {
+                Some(Arc::new(*program))
+            }
+            _ => None,
+        });
+    }
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, prepared)
 }
 
 fn has_two_named_sort_collations(op: &VdbeOp) -> bool {
@@ -141,9 +156,13 @@ pub(crate) fn custom_sort_policy_matches(
     if program.binary_sort_column.is_some() {
         let Some(Stmt::Select(select)) = stmt else { return false };
         return !inner.authorizer.is_some()
-            && crate::engine::binary_sort_order_collation(select, &inner.db_set, &inner.collations).is_some()
-            && (program.fallible_limit_sort_open.is_some()
-                || binary_file_sort_policy(inner, program.worker_file_sort));
+            && crate::engine::binary_sort_order_collation(select, &inner.db_set, &inner.collations)
+                .is_some_and(|(_, table, _, _)| program.fallible_limit_sort_open.is_some()
+                    || binary_file_sort_policy(inner, table, program.worker_file_sort));
+    }
+    if program.nonnegative_sort_limit_parameter.is_some() {
+        return !inner.authorizer.is_some() && matches!(stmt, Some(Stmt::Select(select))
+            if crate::engine::bound_prefix_ge_top_n(select, &inner.db_set, &inner.collations).is_some());
     }
     if let Some(open) = program.fallible_limit_sort_open {
         !inner.authorizer.is_some() && match stmt {
@@ -155,6 +174,13 @@ pub(crate) fn custom_sort_policy_matches(
             _ => true,
         }
     } else if let Some(open) = program.fallible_file_sort_open {
+        // The literal concat sorter is the only file sorter that accepts OP_Concat.
+        if program.btree_mask == 1 << DatabaseId::TEMP.index()
+            || program.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_Concat)
+        {
+            return literal_concat_sort_order(inner, stmt)
+                .is_some_and(|(db, _, _, _, _)| program.btree_mask == 1 << db.index());
+        }
         let Some(op) = program.a_op.get(open) else { return false };
         let P4::KeyInfo(key) = &op.p4 else { return false };
         let collation = key.a_coll.first().and_then(Option::as_deref).map(|coll| coll.name.as_str());
@@ -162,7 +188,7 @@ pub(crate) fn custom_sort_policy_matches(
         if has_named_pair && !program.worker_file_sort {
             return matches!(stmt, Some(Stmt::Select(select)) if serial_builtin_sort_order(inner, select).is_some());
         }
-        (!has_named_pair && file_sort_policy(inner, collation))
+        (!has_named_pair && registered_serial_file_sort_policy(inner, stmt, collation))
             || (op.p3 == 0
                 && (has_named_pair || collation.is_some_and(|name| {
                     crate::engine::registered_worker_order_collation(name, &inner.collations)
@@ -173,16 +199,20 @@ pub(crate) fn custom_sort_policy_matches(
     }
 }
 
-fn binary_sort_uses_workers(inner: &ConnectionInner) -> bool {
+fn binary_sort_uses_workers(inner: &ConnectionInner, table: &TableSchema) -> bool {
     (1..=sqliters_codegen::consts::SQLITE_MAX_WORKER_THREADS).contains(&inner.db_set.worker_threads_limit)
         && !inner.db_set.temp_store().is_memory()
-        && inner.collations.get_custom("BINARY").is_some()
-        && (inner.effective_encoding() != TextEncoding::Utf8 || inner.collations.has_infallible_registration("BINARY"))
+        && if inner.collations.get_custom("BINARY").is_some() {
+            inner.effective_encoding() != TextEncoding::Utf8 || inner.collations.has_infallible_registration("BINARY")
+        } else {
+            table.without_rowid
+        }
 }
 
-fn binary_file_sort_policy(inner: &ConnectionInner, with_workers: bool) -> bool {
-    if inner.collations.get_custom("BINARY").is_some() {
-        with_workers == binary_sort_uses_workers(inner)
+fn binary_file_sort_policy(inner: &ConnectionInner, table: &TableSchema, with_workers: bool) -> bool {
+    let workers = binary_sort_uses_workers(inner, table);
+    if workers || inner.collations.get_custom("BINARY").is_some() {
+        with_workers == workers
     } else {
         !with_workers && file_sort_policy(inner, Some("BINARY"))
     }
@@ -196,6 +226,16 @@ fn file_sort_policy(inner: &ConnectionInner, collation: Option<&str>) -> bool {
                 collation.and_then(Collation::from_name), Some(Collation::NoCase | Collation::RTrim)),
             TempStoreMode::Memory => false,
         }
+}
+
+fn registered_serial_file_sort_policy(
+    inner: &ConnectionInner, stmt: Option<&Stmt>, collation: Option<&str>,
+) -> bool {
+    file_sort_policy(inner, collation)
+        || (!inner.authorizer.is_some() && inner.db_set.worker_threads_limit == 0
+            && inner.db_set.temp_store() == TempStoreMode::Default
+            && matches!(stmt, Some(Stmt::Select(select))
+                if crate::engine::default_named_nulls_last_sort(select, &inner.db_set, &inner.collations)))
 }
 
 fn serial_builtin_sort_order<'a>(
@@ -218,9 +258,10 @@ pub(crate) fn registered_worker_file_sort(
     inner: &ConnectionInner, stmt: Option<&Stmt>, require_snapshot: bool,
 ) -> bool {
     !inner.authorizer.is_some()
-        && ((binary_sort_uses_workers(inner)
+        && ((inner.db_set.worker_threads_limit > 0
                 && matches!(stmt, Some(Stmt::Select(select)) if select.limit.is_none()
-                    && crate::engine::binary_sort_order_collation(select, &inner.db_set, &inner.collations).is_some()))
+                    && crate::engine::binary_sort_order_collation(select, &inner.db_set, &inner.collations)
+                        .is_some_and(|(_, table, _, _)| binary_sort_uses_workers(inner, table))))
             || crate::engine::registered_worker_file_sort(
                 stmt, &inner.db_set, &inner.collations, require_snapshot,
             ))
@@ -233,6 +274,212 @@ pub(crate) fn custom_sort_read_program(
         .or_else(|| custom_file_sort_read_program(inner, stmt, sql, n_param))
 }
 
+/// Validate the startup operands of the numeric LIMIT expression.
+#[allow(non_upper_case_globals)]
+fn limit_expression_program_ops(program: &Program, open: usize, expression: OrderLimitExpression) -> Option<Vec<usize>> {
+    use sqliters_vdbe::opcodes::*;
+    let parameter = match expression {
+        OrderLimitExpression::UnaryParameter(index) => Some(index),
+        _ => None,
+    };
+    let mixed_bitwise = match expression {
+        OrderLimitExpression::ConstantArithmetic { bitwise, .. } => bitwise,
+        _ => LimitBitwiseCounts::default(),
+    };
+    let bitwise_opcode = match expression {
+        OrderLimitExpression::ConstantBitwise { operator: BinaryOp::BitAnd, .. }
+        | OrderLimitExpression::BoundBitwise { operator: BinaryOp::BitAnd, .. } => Some(OP_BitAnd),
+        OrderLimitExpression::ConstantBitwise { operator: BinaryOp::BitOr, .. }
+        | OrderLimitExpression::BoundBitwise { operator: BinaryOp::BitOr, .. } => Some(OP_BitOr),
+        OrderLimitExpression::ConstantBitwise { operator: BinaryOp::ShiftLeft, .. } => Some(OP_ShiftLeft),
+        OrderLimitExpression::ConstantBitwise { operator: BinaryOp::ShiftRight, .. } => Some(OP_ShiftRight),
+        _ => None,
+    };
+    let (constant_opcode, add_or_subtract, multiply, divide, remainder, outer_negation) = match expression {
+        OrderLimitExpression::ConstantArithmetic { operator, add_or_subtract, multiply, divide, remainder, outer_negation, .. } => {
+            let opcode = match operator {
+                BinaryOp::Add => OP_Add,
+                BinaryOp::Subtract => OP_Subtract,
+                BinaryOp::Multiply => OP_Multiply,
+                BinaryOp::Divide => OP_Divide,
+                BinaryOp::Remainder => OP_Remainder,
+                BinaryOp::BitAnd => OP_BitAnd,
+                BinaryOp::BitOr => OP_BitOr,
+                _ => return None,
+            };
+            (Some(opcode), add_or_subtract, multiply, divide, remainder, outer_negation)
+        }
+        OrderLimitExpression::ConstantBitwise { outer_negation, .. } => {
+            let opcode = if outer_negation { OP_Subtract } else { bitwise_opcode? };
+            (Some(opcode), false, false, false, false, outer_negation)
+        }
+        OrderLimitExpression::BoundBitwise { outer_negation, .. } => {
+            let opcode = if outer_negation { OP_Subtract } else { bitwise_opcode? };
+            (Some(opcode), false, false, false, false, outer_negation)
+        }
+        _ => (None, false, false, false, false, false),
+    };
+    let ops = &program.a_op;
+    let pc = open + 1;
+    let load = ops.get(pc)?;
+    if load.opcode == OP_Integer && expression == OrderLimitExpression::UnaryLiteral {
+        // C folds signed 32-bit integer expressions into a single load.
+        return Some(Vec::new());
+    }
+    let register = match (load.opcode, parameter) {
+        (OP_Int64 | OP_Real, None) if constant_opcode.is_none() => load.p2,
+        (OP_Variable, Some(index)) if usize::try_from(load.p1).ok() == Some(index) && load.p3 == 0 => load.p2,
+        (OP_Subtract, _) if constant_opcode.is_none() => load.p3,
+        (opcode, None) if constant_opcode == Some(opcode) => load.p3,
+        _ => return None,
+    };
+    let [coerce, check] = ops.get(pc + 1..pc + 3)? else { return None };
+    if register <= 0 || load.p5 != 0
+        || coerce.opcode != OP_MustBeInt || coerce.p1 != register || coerce.p2 != 0
+        || coerce.p3 != 0 || coerce.p5 != 0 || check.opcode != OP_IfNot || check.p1 != register
+        || !ops.get(usize::try_from(check.p2).ok()?).is_some_and(|op| op.opcode == OP_Halt)
+    {
+        return None;
+    }
+    match load.opcode {
+        OP_Int64 | OP_Variable => return Some(Vec::new()),
+        OP_Real => return Some(vec![pc]),
+        _ => {}
+    }
+
+    let init = ops.first().filter(|op| op.opcode == OP_Init)?;
+    let startup = usize::try_from(init.p2).ok()?;
+    let [transaction, constants @ .., back] = ops.get(startup..)? else { return None };
+    if transaction.opcode != OP_Transaction || back.opcode != OP_Goto || back.p2 as usize != open {
+        return None;
+    }
+
+    if let OrderLimitExpression::BoundBitwise { left, right, outer_negation, .. } = expression {
+        let mut allowed = vec![pc];
+        let (bitwise, inputs_end) = if outer_negation {
+            if load.p2 <= 0 || load.p1 <= 0 {
+                return None;
+            }
+            let opcode = bitwise_opcode?;
+            let source = |register| constants.iter().enumerate().rev().find(|(_, op)| {
+                let output = if op.opcode == opcode { op.p3 } else { op.p2 };
+                output == register
+            });
+            let (_, zero) = source(load.p2)?;
+            let (position, bitwise) = source(load.p1)?;
+            // C loads the two startup operands into distinct registers, even when they share a bind index.
+            if zero.opcode != OP_Integer || zero.p1 != 0 || zero.p3 != 0
+                || bitwise.opcode != opcode || bitwise.p1 == bitwise.p2
+            {
+                return None;
+            }
+            allowed.push(startup + 1 + position);
+            (bitwise, position)
+        } else {
+            (load, constants.len())
+        };
+        if bitwise.p2 <= 0 || bitwise.p1 <= 0
+            || constants.iter().enumerate().any(|(position, op)| {
+                op.p5 != 0 || (position != inputs_end
+                    && !matches!(op.opcode, OP_Integer | OP_Int64 | OP_Variable))
+            })
+        {
+            return None;
+        }
+        for (register, operand) in [(bitwise.p2, left), (bitwise.p1, right)] {
+            let source = constants[..inputs_end].iter().rev().find(|op| op.p2 == register)?;
+            let matches = match operand {
+                LimitBitwiseOperand::Parameter(index) => source.opcode == OP_Variable && source.p3 == 0
+                    && usize::try_from(source.p1).ok() == Some(index),
+                LimitBitwiseOperand::Integer(integer) => match source.opcode {
+                    OP_Integer => source.p3 == 0 && i64::from(source.p1) == integer,
+                    OP_Int64 => sqliters_vdbe::vdbeaux::int32_to_64(source.p1, source.p3) == integer,
+                    _ => false,
+                },
+            };
+            if !matches {
+                return None;
+            }
+        }
+        return Some(allowed);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Operand {
+        Zero,
+        Literal,
+        Parameter,
+    }
+    // The LIMIT can use its own parameter and numeric loads. Other bindings
+    // cannot enter the calculation, including as a unary zero operand.
+    let mut registers = std::collections::BTreeMap::new();
+    let mut allowed = Vec::new();
+    let zero_counts = LimitBitwiseCounts::default();
+    let arithmetic = |op: &VdbeOp, registers: &std::collections::BTreeMap<i32, (Operand, LimitBitwiseCounts)>| {
+        if op.p3 <= 0 || op.p5 != 0 {
+            return None;
+        }
+        let &(left, left_bitwise) = registers.get(&op.p2)?;
+        let &(right, right_bitwise) = registers.get(&op.p1)?;
+        let constant_operands = left != Operand::Parameter && right != Operand::Parameter;
+        let mixed_operator = match op.opcode {
+            OP_BitAnd if mixed_bitwise.and != 0 => Some(BinaryOp::BitAnd),
+            OP_BitOr if mixed_bitwise.or != 0 => Some(BinaryOp::BitOr),
+            _ => None,
+        };
+        let operand = match op.opcode {
+            OP_Add | OP_Subtract if add_or_subtract && constant_operands => Some(Operand::Literal),
+            OP_Multiply if multiply && constant_operands => Some(Operand::Literal),
+            OP_Divide if divide && constant_operands => Some(Operand::Literal),
+            OP_Remainder if remainder && constant_operands => Some(Operand::Literal),
+            OP_BitAnd | OP_BitOr | OP_ShiftLeft | OP_ShiftRight
+                if constant_operands && (bitwise_opcode == Some(op.opcode) || mixed_operator.is_some()) => Some(Operand::Literal),
+            OP_Subtract if left == Operand::Zero => Some(match right {
+                Operand::Parameter => Operand::Parameter,
+                Operand::Zero | Operand::Literal => Operand::Literal,
+            }),
+            _ => None,
+        }?;
+        // A shared startup register contributes its expression to each input that reads it.
+        Some((operand, left_bitwise.for_operation(right_bitwise, mixed_operator)?))
+    };
+    for (address, op) in (startup + 1..).zip(constants) {
+        match op.opcode {
+            OP_Integer => { registers.insert(op.p2, (if op.p1 == 0 { Operand::Zero } else { Operand::Literal }, zero_counts)); }
+            OP_Int64 => { registers.insert(op.p2, (Operand::Literal, zero_counts)); }
+            OP_Real if op.p5 == 0 => {
+                registers.insert(op.p2, (Operand::Literal, zero_counts));
+                allowed.push(address);
+            }
+            OP_Add | OP_Subtract | OP_Multiply | OP_Divide | OP_Remainder | OP_BitAnd | OP_BitOr | OP_ShiftLeft | OP_ShiftRight => {
+                let operand = arithmetic(op, &registers)?;
+                registers.insert(op.p3, operand);
+                allowed.push(address);
+            }
+            OP_Variable if parameter.is_some_and(|index| usize::try_from(op.p1).ok() == Some(index))
+                && op.p3 == 0 && op.p5 == 0 => {
+                registers.insert(op.p2, (Operand::Parameter, zero_counts));
+            }
+            OP_Variable => { registers.remove(&op.p2); }
+            _ => return None,
+        }
+    }
+    if outer_negation && registers.get(&load.p2) != Some(&(Operand::Zero, zero_counts)) {
+        return None;
+    }
+    let expected = if parameter.is_some() { Operand::Parameter } else { Operand::Literal };
+    if arithmetic(load, &registers) != Some((expected, mixed_bitwise)) {
+        return None;
+    }
+    allowed.push(pc);
+    for (opcode, count) in [(OP_BitAnd, mixed_bitwise.and), (OP_BitOr, mixed_bitwise.or)] {
+        if count != 0 && allowed.iter().filter(|&&address| ops[address].opcode == opcode).count() > count {
+            return None;
+        }
+    }
+    Some(allowed)
+}
+
 /// A plain ORDER BY with LIMIT uses a private index rather than the full sorter.
 #[allow(non_upper_case_globals)]
 fn custom_limit_sort_read_program(
@@ -243,18 +490,38 @@ fn custom_limit_sort_read_program(
     if inner.authorizer.is_some() {
         return None;
     }
-    let (names, table, binary_slot) = if let Some((names, table, _, slot)) =
+    let (names, table, binary_slot, nonnegative_limit_parameter) = if let Some((names, table, _, slot)) =
         crate::engine::binary_sort_order_collation(select, &inner.db_set, &inner.collations)
     {
         if !crate::engine::simple_order_limit(select.limit.as_ref()?, true) {
             return None;
         }
-        (names, table, Some(slot))
+        (names, table, Some(slot), None)
+    } else if let Some((names, table)) =
+        crate::engine::custom_limit_order_collation(select, &inner.db_set, &inner.collations)
+    {
+        (names, table, None, None)
     } else {
-        let (names, table) = crate::engine::custom_limit_order_collation(select, &inner.db_set, &inner.collations)?;
-        (names, table, None)
+        let (names, table, parameter) =
+            crate::engine::bound_prefix_ge_top_n(select, &inner.db_set, &inner.collations)?;
+        (names, table, None, Some(parameter))
     };
-    let filtered = matches!(&select.body.head, sqliters_syntax::SelectCore::Select { selection: Some(_), .. });
+    let sqliters_syntax::SelectCore::Select { selection, .. } = &select.body.head else { return None; };
+    let filtered = selection.is_some();
+    // The admitted compound filter contains one primary-key prefix equality.
+    let prefix_threshold_jump = match selection {
+        Some(sqliters_syntax::Expr::Binary { op: sqliters_syntax::BinaryOp::And, right, .. }) => {
+            Some(match right.as_ref() {
+                sqliters_syntax::Expr::Binary { op: sqliters_syntax::BinaryOp::Ge, .. } => OP_Lt,
+                sqliters_syntax::Expr::Binary { op: sqliters_syntax::BinaryOp::Lt, .. } => OP_Ge,
+                _ => return None,
+            })
+        }
+        _ => None,
+    };
+    let prefix_equality = prefix_threshold_jump.is_some() || matches!(selection, Some(sqliters_syntax::Expr::Binary {
+        op: sqliters_syntax::BinaryOp::Eq, ..
+    }));
     let expanded = filtered || names.second.is_some() || binary_slot.is_some();
     let PrepareResult::Program(mut program) = crate::cgen::c_prepare(inner, sql).0 else {
         return None;
@@ -276,15 +543,69 @@ fn custom_limit_sort_read_program(
     }
     if table.without_rowid {
         binary_without_rowid_sort_table(&inner.db_set, encoding, read)
-            .filter(|table| binary_slot.is_none() || table.has_strict_integer_without_rowid_key())?;
+            .filter(|table| (binary_slot.is_none() && !prefix_equality) || table.has_strict_integer_without_rowid_key())?;
     } else if !matches!(read.p4, P4::Int32(_)) {
         return None;
     }
+    if prefix_equality {
+        // C's equality hint pairs a one-field seek with its adjacent upper bound.
+        let mut steps = program.a_op.iter().enumerate()
+            .filter(|(_, op)| op.opcode == OP_Next && op.p1 == read.p1);
+        let (step_pc, next) = steps.next()?;
+        let bound_pc = usize::try_from(next.p2).ok()?;
+        let seek_pc = bound_pc.checked_sub(1)?;
+        let seek = program.a_op.get(seek_pc)?;
+        let bound = program.a_op.get(bound_pc)?;
+        let end = step_pc + 1;
+        if !table.without_rowid || read.p5 != sqliters_codegen::consts::OPFLAG_SEEKEQ as u16
+            || steps.next().is_some() || next.p5 != 0 || bound_pc >= step_pc
+            || seek.opcode != OP_SeekGE || bound.opcode != OP_IdxGT || seek.p3 != bound.p3
+            || [seek, bound].iter().any(|op| op.p1 != read.p1 || op.p2 as usize != end)
+            || !program.a_op.get(end).is_some_and(|op| op.opcode == OP_Sort && op.p1 == sort.p1)
+        {
+            return None;
+        }
+        if let Some(jump) = prefix_threshold_jump {
+            let [column, comparison] = program.a_op.get(bound_pc + 1..bound_pc + 3)? else { return None; };
+            if column.opcode != OP_Column || column.p1 != read.p1 || column.p5 != 0
+                || column.p2 < table.without_rowid_pk_cols.len() as i32 || column.p2 >= table.columns.len() as i32
+                || comparison.opcode != jump || comparison.p3 != column.p3 || comparison.p2 as usize != step_pc
+            {
+                return None;
+            }
+        }
+    }
+    let limit = select.limit.as_ref()?;
+    let coerced_limit = crate::engine::coercible_order_limit(limit);
+    let expression_ops = if let Some(expression) = crate::engine::order_limit_expression(limit) {
+        limit_expression_program_ops(&program, open, expression)?
+    } else {
+        Vec::new()
+    };
     if !program.a_op.iter().enumerate().all(|(pc, op)| match op.opcode {
         OP_Init | OP_Integer | OP_Int64 | OP_Variable | OP_MustBeInt
         | OP_OffsetLimit | OP_IfNot | OP_IfNotZero | OP_IfPos | OP_AddImm
         | OP_MakeRecord | OP_ResultRow | OP_Goto | OP_Halt | OP_OpenRead => true,
         OP_OpenEphemeral => pc == open,
+        OP_Real | OP_Add | OP_Subtract | OP_Multiply | OP_Divide | OP_Remainder | OP_BitAnd | OP_BitOr | OP_ShiftLeft | OP_ShiftRight if expression_ops.contains(&pc) => true,
+        // Match the literal load and coercion for the LIMIT register, before any OFFSET.
+        OP_Real | OP_String8 => {
+            let literal_matches = match (op.opcode, coerced_limit) {
+                (OP_Real, Some(sqliters_syntax::Expr::Float(value))) => {
+                    sqliters_vdbe::vdbeaux::int32_to_64(op.p1, op.p3) as u64 == value.to_bits()
+                }
+                (OP_String8, Some(sqliters_syntax::Expr::String(text))) => {
+                    op.p1 == 0 && op.p3 == 0
+                        && matches!(&op.p4, P4::Dynamic(bytes) if bytes == text.as_bytes())
+                }
+                _ => false,
+            };
+            literal_matches && pc == open + 1 && op.p2 > 0 && op.p5 == 0
+                && program.a_op.get(pc + 1).is_some_and(|next| {
+                    next.opcode == OP_MustBeInt && next.p1 == op.p2
+                        && next.p2 == 0 && next.p3 == 0 && next.p5 == 0
+                })
+        },
         OP_Transaction => op.p1 == 0 && op.p2 == 0,
         OP_Rewind | OP_Rowid => op.p1 == read.p1,
         OP_Column | OP_Next => op.p1 == read.p1 || op.p1 == sort.p1,
@@ -295,6 +616,7 @@ fn custom_limit_sort_read_program(
         return None;
     }
     program.fallible_limit_sort_open = Some(open);
+    program.nonnegative_sort_limit_parameter = nonnegative_limit_parameter;
     program.binary_sort_column = binary_slot;
     trace("machine: custom LIMIT sorter", sql);
     Some(Arc::new(*program))
@@ -303,7 +625,149 @@ fn custom_limit_sort_read_program(
 pub(crate) fn custom_file_sort_read_program(
     inner: &ConnectionInner, stmt: Option<&Stmt>, sql: &str, n_param: usize,
 ) -> Option<Arc<Program>> {
-    file_sort_read_program(inner, stmt, sql, n_param, false)
+    literal_concat_sort_program(inner, stmt, sql, n_param)
+        .or_else(|| file_sort_read_program(inner, stmt, sql, n_param, false))
+}
+
+fn literal_concat_sort_order<'a>(
+    inner: &'a ConnectionInner, stmt: Option<&'a Stmt>,
+) -> Option<(DatabaseId, &'a str, &'a TableSchema, usize, bool)> {
+    use sqliters_syntax::{BinaryOp, ColumnRef, Expr, ResultColumn, SelectCore, TableOrSubquery};
+
+    if inner.authorizer.is_some() || inner.db_set.worker_threads_limit != 0
+        || inner.db_set.temp_store() != TempStoreMode::Default
+    {
+        return None;
+    }
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    if select.limit.is_some() || !select.ctes.is_empty() || !select.body.compounds.is_empty() {
+        return None;
+    }
+    let SelectCore::Select {
+        distinct: false, projection, from: Some(from), selection: None,
+        group_by, having: None, windows,
+    } = &select.body.head else { return None };
+    let TableOrSubquery::Table { name, table_args: None, alias: None, indexed_by: None } =
+        &from.head else { return None };
+    if !from.joins.is_empty() || !group_by.is_empty() || !windows.is_empty() {
+        return None;
+    }
+    let (db @ (DatabaseId::MAIN | DatabaseId::TEMP), table) =
+        inner.db_set.find_user_table_in_set(name)? else { return None };
+    if table.without_rowid || table.columns.iter().any(|column| column.generated.is_some()) {
+        return None;
+    }
+
+    let [ResultColumn::Expr {
+        expr: Expr::Collate { expr, collation }, alias: Some(alias), ..
+    }] = projection.as_slice() else { return None };
+    let Expr::Binary { op: BinaryOp::Concat, left, right } = expr.as_ref() else { return None };
+    let [order] = select.order_by.as_slice() else { return None };
+    let column = match (left.as_ref(), right.as_ref()) {
+        (Expr::Column(column), Expr::String(literal)) | (Expr::String(literal), Expr::Column(column))
+            if !literal.is_empty() => column,
+        _ => return None,
+    };
+    let ColumnRef { table: None, schema: None, column: source, .. } = column else { return None };
+    let Expr::Column(ColumnRef { table: None, schema: None, column: key, .. }) = &order.expr
+        else { return None };
+    if !key.eq_ignore_ascii_case(alias)
+        || Collation::from_name(collation).is_some() || !inner.collations.has_collation(collation)
+    {
+        return None;
+    }
+    let (source, _) = table.find_column(source)?;
+    let main_covering_order = db == DatabaseId::MAIN
+        && source == 0 && !order.desc && order.nulls_last.is_none();
+    Some((db, collation, table, source, main_covering_order))
+}
+
+#[allow(non_upper_case_globals)]
+fn literal_concat_sort_program(
+    inner: &ConnectionInner, stmt: Option<&Stmt>, sql: &str, n_param: usize,
+) -> Option<Arc<Program>> {
+    use sqliters_vdbe::opcodes::*;
+
+    let (db, name, table, source, main_covering_order) = literal_concat_sort_order(inner, stmt)?;
+    let PrepareResult::Program(mut program) = crate::cgen::c_prepare(inner, sql).0 else {
+        return None;
+    };
+    let db_index = db.index();
+    if !program.read_only || program.explain != 0 || program.btree_mask != 1 << db_index
+        || !program.p_program.is_empty() || program.n_var as usize != n_param
+    {
+        return None;
+    }
+    let names = ApplicationSortCollations { first: name, second: None, stock: None };
+    let encoding = inner.effective_encoding() as u8;
+    let open = sqliters_vdbe::vdbe::custom_file_sort_open(&program, names, encoding, 1)?;
+    let mut reads = program.a_op.iter().filter(|op| op.opcode == OP_OpenRead);
+    let read = reads.next()?;
+    let sort = &program.a_op[open];
+    let mut pseudos = program.a_op.iter().filter(|op| op.opcode == OP_OpenPseudo);
+    let pseudo = pseudos.next()?;
+    if reads.next().is_some() || pseudos.next().is_some() || read.p3 != db_index as i32
+        || read.p1 == sort.p1 || pseudo.p1 == read.p1 || pseudo.p1 == sort.p1
+    {
+        return None;
+    }
+    let indexes = &inner.db_set.slot(db)?.schema.indexes;
+    match &read.p4 {
+        P4::KeyInfo(read_key) if read_key.enc == encoding
+            && (db == DatabaseId::TEMP || main_covering_order) => {
+            let index = indexes.iter().find(|index| {
+                index.root_pgno as i32 == read.p2 && index.table_name.eq_ignore_ascii_case(&table.name)
+            })?;
+            let [key] = index.columns.as_slice() else { return None };
+            let index_collation = key.sort_order.collation_name();
+            // Rewind/Next read the index in physical order without comparing keys.
+            // For an application BINARY, require the supported bound ROWID key.
+            let binary_index = main_covering_order
+                && index_collation.eq_ignore_ascii_case("BINARY")
+                && inner.collations.has_registration_comparator("BINARY")
+                && (inner.collations.get_custom("BINARY").is_none()
+                    || (!index.unique && key.expr.is_none() && key.sort_order.custom_collation.is_some()));
+            if index.where_clause.is_some() || key.col_idx != Some(source)
+                || key.sort_order.nulls_last != key.sort_order.desc
+                || !(index_collation.eq_ignore_ascii_case(name) || binary_index)
+            {
+                return None;
+            }
+        }
+        P4::Int32(1) if source == 0 && read.p2 == table.root_pgno as i32
+            && !indexes.iter().any(|index| index.table_name.eq_ignore_ascii_case(&table.name)) => {}
+        _ => return None,
+    }
+
+    if !program.a_op.iter().enumerate().all(|(pc, op)| match op.opcode {
+        OP_Init | OP_String8 | OP_Concat | OP_MakeRecord | OP_ResultRow
+        | OP_Goto | OP_Halt | OP_OpenRead | OP_OpenPseudo => true,
+        OP_Transaction => op.p1 == db_index as i32 && op.p2 == 0,
+        OP_Rewind | OP_Next => op.p1 == read.p1,
+        OP_Column => (op.p1 == read.p1 || op.p1 == pseudo.p1) && op.p2 == 0,
+        OP_SorterOpen => pc == open,
+        OP_SorterInsert | OP_SorterSort | OP_SorterNext => op.p1 == sort.p1,
+        OP_SorterData => op.p1 == sort.p1 && op.p3 == pseudo.p1,
+        _ => false,
+    }) {
+        return None;
+    }
+    program.fallible_file_sort_open = Some(open);
+    trace("machine: literal concat sorter", sql);
+    Some(Arc::new(*program))
+}
+
+/// Keep the previous sorter VM until a replacement can inherit its statement counters.
+pub(crate) fn mixed_stock_without_rowid_serial_sort_program(
+    inner: &ConnectionInner, stmt: Option<&Stmt>, sql: &str, n_param: usize,
+) -> Option<Arc<Program>> {
+    let Some(Stmt::Select(select)) = stmt else { return None; };
+    let (names, table, _, _) =
+        crate::engine::binary_sort_order_collation(select, &inner.db_set, &inner.collations)?;
+    if !table.without_rowid || names.stock.is_none() || inner.collations.get_custom("BINARY").is_some() {
+        return None;
+    }
+    custom_file_sort_read_program(inner, stmt, sql, n_param)
 }
 
 pub(crate) fn registered_worker_file_sort_read_program(
@@ -323,7 +787,7 @@ fn file_sort_read_program(
     let Some(Stmt::Select(select)) = stmt else { return None };
     let (names, root, without_rowid, total, binary_slot) = if let Some((names, table, total, slot)) =
         crate::engine::binary_sort_order_collation(select, &inner.db_set, &inner.collations)
-            .filter(|_| binary_file_sort_policy(inner, with_workers))
+            .filter(|(_, table, _, _)| binary_file_sort_policy(inner, table, with_workers))
     {
         if inner.authorizer.is_some() || select.limit.is_some() {
             return None;
@@ -338,7 +802,7 @@ fn file_sort_read_program(
     } else {
         let (name, root) =
             crate::engine::custom_file_order_collation(select, &inner.db_set, &inner.collations)?;
-        if !file_sort_policy(inner, Some(name)) {
+        if !registered_serial_file_sort_policy(inner, stmt, Some(name)) {
             return None;
         }
         (ApplicationSortCollations { first: name, second: None, stock: None }, root, false, false, None)
@@ -703,6 +1167,86 @@ pub(crate) fn without_rowid_point_read_program(
     (program.n_var as usize == n_param && without_rowid_seek_matches(&program, root)
         && sqliters_vdbe::vdbe::unsupported_reason(&program).is_none())
         .then(|| Arc::new(*program))
+}
+
+/// A native scan in the order of a STRICT WITHOUT ROWID integer primary key.
+#[allow(non_upper_case_globals)]
+pub(crate) fn strict_without_rowid_ordered_scan_program(
+    inner: &ConnectionInner, stmt: Option<&Stmt>, sql: &str, n_param: usize,
+) -> Option<Arc<Program>> {
+    use sqliters_syntax::{Expr, ResultColumn, SelectCore, TableOrSubquery};
+    use sqliters_vdbe::opcodes::*;
+
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let SelectCore::Select {
+        distinct: false, projection, from: Some(from), selection: None,
+        group_by, having: None, windows,
+    } = &select.body.head else { return None };
+    let TableOrSubquery::Table { name, table_args: None, alias: None, indexed_by: None } = &from.head else { return None };
+    let integer = |expr: &Expr| matches!(expr, Expr::Integer(value) if *value >= 0);
+    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !from.joins.is_empty()
+        || !group_by.is_empty() || !windows.is_empty() || select.order_by.is_empty()
+        || select.limit.as_ref().is_some_and(|limit| !integer(&limit.limit)
+            || limit.offset.as_ref().is_some_and(|offset| !integer(offset)))
+        || !has_stock_sorter_collation(&inner.collations, "BINARY") || read_codegen_blocker(inner).is_some()
+    {
+        return None;
+    }
+    let (DatabaseId::MAIN, table) = inner.db_set.find_user_table_in_set(name)? else { return None };
+    let primary = &table.without_rowid_pk_cols;
+    if !table.has_strict_integer_without_rowid_key() || !(1..=2).contains(&primary.len())
+        || select.order_by.len() != primary.len()
+    {
+        return None;
+    }
+    let column_index = |expr: &Expr| {
+        let Expr::Column(column) = expr else { return None };
+        if column.schema.is_some() || column.table.is_some() {
+            return None;
+        }
+        table.find_column(&column.column).map(|(index, _)| index)
+    };
+    let backwards = select.order_by[0].desc != primary[0].sort_order.desc;
+    if !select.order_by.iter().zip(primary).all(|(term, key)| {
+        term.nulls_last.is_none() && term.desc == (key.sort_order.desc ^ backwards)
+            && column_index(&term.expr).is_some_and(|index| key.col_idx == Some(index))
+    }) || !projection.iter().all(|column| matches!(column,
+        ResultColumn::Expr { expr, alias: None, .. } if column_index(expr).is_some()))
+    {
+        return None;
+    }
+    let PrepareResult::Program(program) = crate::cgen::c_prepare(inner, sql).0 else { return None };
+    if !program.read_only || program.explain != 0 || program.btree_mask != 1
+        || !program.p_program.is_empty() || program.n_var as usize != n_param
+    {
+        return None;
+    }
+    let mut reads = program.a_op.iter().filter(|op| op.opcode == OP_OpenRead);
+    let read = reads.next()?;
+    let encoding = inner.effective_encoding();
+    if reads.next().is_some() || read.p2 != table.root_pgno as i32 || read.p3 != 0 || read.p5 != 0 {
+        return None;
+    }
+    binary_without_rowid_sort_table(&inner.db_set, encoding, read)?;
+    let (position, advance) = if backwards { (OP_Last, OP_Prev) } else { (OP_Rewind, OP_Next) };
+    if program.a_op.iter().filter(|op| op.opcode == position).count() != 1
+        || program.a_op.iter().filter(|op| op.opcode == advance).count() != 1
+        || !program.a_op.iter().all(|op| match op.opcode {
+            OP_Init | OP_Noop | OP_Integer | OP_Int64 | OP_IfPos | OP_MustBeInt | OP_OffsetLimit
+            | OP_DecrJumpZero | OP_ResultRow | OP_OpenRead | OP_Goto | OP_Halt => true,
+            OP_Transaction => op.p1 == 0 && op.p2 == 0 && op.p5 == 1,
+            OP_Rewind | OP_Last => op.opcode == position && op.p1 == read.p1,
+            OP_Next | OP_Prev => op.opcode == advance && op.p1 == read.p1
+                && usize::from(op.p5) == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP,
+            OP_Column => op.p1 == read.p1 && matches!(op.p4, P4::NotUsed),
+            _ => false,
+        })
+        || sqliters_vdbe::vdbe::unsupported_reason_row_case_read(&program, false, false, false, encoding as u8).is_some()
+    {
+        return None;
+    }
+    trace("machine: ordered STRICT primary-key scan", sql);
+    Some(Arc::new(*program))
 }
 
 pub(crate) fn machine_owns_without_rowid_seek(
@@ -1382,7 +1926,7 @@ fn plain_fk_action_chain(program: &Program) -> bool {
 }
 
 #[allow(non_upper_case_globals)]
-fn fk_actions_with_one_nested_branch(program: &Program) -> bool {
+fn fk_actions_with_terminal_branches(program: &Program) -> bool {
     use sqliters_vdbe::opcodes::{OP_Init, OP_Program};
 
     let mut entries = program.a_op.iter().filter(|op| op.opcode == OP_Program);
@@ -1399,8 +1943,8 @@ fn fk_actions_with_one_nested_branch(program: &Program) -> bool {
             && action.a_op.first().is_some_and(|op| op.opcode == OP_Init && !op.p4.is_used()))
             .then_some(action)
     };
-    // The root has two direct actions. Exactly one consumes the third
-    // registered subprogram, and that nested action is terminal.
+    // The root has two direct actions. Each action may call one
+    // registered terminal subprogram.
     for entry in [first, second] {
         let Some(action) = action_of(entry) else {
             return false;
@@ -1430,7 +1974,9 @@ fn parent_fk_counter_program(
     let matches_scope = match scope {
         ParentFkProgramScope::SingleRelation => action_count <= 1 || plain_fk_action_chain(program),
         ParentFkProgramScope::SiblingActions(count) => action_count == count
-            || (count == 2 && action_count == 3 && fk_actions_with_one_nested_branch(program)),
+            || (count == 2
+                && matches!(action_count, 3 | 4)
+                && fk_actions_with_terminal_branches(program)),
     };
     if program.read_only || program.btree_mask != 1 || program.n_res_column != 0 || !matches_scope {
         return false;
@@ -1472,6 +2018,7 @@ pub(crate) fn machine_write_program(
             Stmt::Insert(_)
                 | Stmt::Update(_)
                 | Stmt::Delete(_)
+                | Stmt::CreateIndex(_)
                 | Stmt::Begin { .. }
                 | Stmt::Commit
                 | Stmt::Rollback { .. }
@@ -1502,10 +2049,11 @@ pub(crate) fn machine_write_program(
         trace("fallback: open blob handle", raw_sql);
         return (WriteRoute::Engine, false);
     }
-    let custom_coll = inner.db_set.slots().iter().any(|slot| {
-        slot.schema.tables.iter().any(|t| t.columns.iter().any(|c| c.custom_collation.is_some()))
-            || slot.schema.indexes.iter().any(|ix| ix.columns.iter().any(|ic| ic.sort_order.custom_collation.is_some()))
-    });
+    let custom_coll = (matches!(stmt, Some(Stmt::CreateIndex(_))) && inner.collations.get_custom("BINARY").is_some())
+        || inner.db_set.slots().iter().any(|slot| {
+            slot.schema.tables.iter().any(|t| t.columns.iter().any(|c| c.custom_collation.is_some()))
+                || slot.schema.indexes.iter().any(|ix| ix.columns.iter().any(|ic| ic.sort_order.custom_collation.is_some()))
+        });
     if custom_coll {
         trace("fallback: schema with an application-defined collation", raw_sql);
         return (WriteRoute::Engine, false);
@@ -1660,41 +2208,17 @@ impl<'a> MachineHost<'a> {
     }
 }
 
-fn pure_datetime_error(
-    func: &FuncDef,
-    args: &[RuntimeValue],
-    context: u16,
-    functions: &FunctionRegistry,
-) -> Option<SqliteError> {
-    use sqliters_codegen::consts::{NC_GenCol, NC_IsCheck, SQLITE_FUNC_BUILTIN};
+fn pure_datetime_location(context: u16) -> &'static str {
+    use sqliters_codegen::consts::{NC_GenCol, NC_IsCheck};
 
-    if func.func_flags & SQLITE_FUNC_BUILTIN == 0 {
-        return None;
-    }
-    let name = ["date", "time", "datetime", "julianday", "unixepoch"]
-        .into_iter()
-        .find(|name| func.name.eq_ignore_ascii_case(name))?;
-    // Only the ambient-time forms already recognized in this lane.
-    match args {
-        [] => {}
-        [arg] if matches!(&arg.value, Value::Text(text) if text.eq_ignore_ascii_case("now")) => {}
-        _ => return None,
-    }
-    if functions.find_scalar(name, args.len()).is_some() {
-        return None;
-    }
     let context = i32::from(context);
-    let location = if context & NC_IsCheck != 0 {
+    if context & NC_IsCheck != 0 {
         "a CHECK constraint"
     } else if context & NC_GenCol != 0 {
         "a generated column"
     } else {
         "an index"
-    };
-    Some(SqliteError::new(
-        ErrorCode::Error,
-        format!("non-deterministic use of {name}() in {location}"),
-    ))
+    }
 }
 
 /// The methods of [`VdbeHost`] that are the same for a statement that reads
@@ -1746,8 +2270,14 @@ macro_rules! host_common {
             args: &[RuntimeValue],
             context: u16,
         ) -> Result<RuntimeValue> {
-            if let Some(error) = pure_datetime_error(func, args, context, self.svc().functions) {
-                return Err(error);
+            let svc = self.svc();
+            if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
+                && svc.functions.find_scalar(&func.name, args.len()).is_none()
+                && let Some(result) = sqliters_vdbe::functions::eval_pure_datetime(
+                    &func.name, args, svc.runtime, pure_datetime_location(context),
+                )
+            {
+                return result;
             }
             self.call_function(func, args)
         }
@@ -1901,6 +2431,10 @@ macro_rules! host_common {
         fn sorter_config(&mut self) -> (i64, i64, bool) {
             let bt = self.dbs().main_btree();
             (i64::from(bt.pager().page_size()), i64::from(bt.cache_size()), self.dbs().temp_store().is_memory())
+        }
+
+        fn journal_mode_name(&mut self, i_db: usize) -> &'static str {
+            self.btree(i_db).map_or("delete", |bt| bt.pager().journal_mode().as_str())
         }
     };
 }
@@ -2530,6 +3064,145 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.ctx.publish();
     }
 
+    fn create_btree(&mut self, i_db: usize, flags: i32) -> Result<sqliters_types::Pgno> {
+        let bt = self.btree(i_db).ok_or_else(|| SqliteError::misuse("database has no b-tree"))?;
+        if flags == 1 {
+            bt.create_table()
+        } else {
+            bt.create_index()
+        }
+    }
+
+    fn set_cookie(&mut self, i_db: usize, i_cookie: i32, val: i32, p5: u16) -> Result<()> {
+        let slot = self
+            .ctx
+            .db_set
+            .slot_mut(DatabaseId(i_db))
+            .ok_or_else(|| SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")))?;
+        let bt = slot.btree.as_mut().ok_or_else(|| SqliteError::misuse("database has no b-tree"))?;
+        {
+            let hdr = bt.pager_mut().header_mut()?;
+            match i_cookie {
+                1 => hdr.schema_cookie = val as u32,
+                2 => hdr.schema_format = val as u32,
+                3 => hdr.default_cache_size = val,
+                4 => hdr.largest_root_btree_page = val as u32,
+                6 => hdr.user_version = val,
+                7 => hdr.incremental_vacuum_mode = val as u32,
+                8 => hdr.application_id = val,
+                _ => {
+                    return Err(SqliteError::new(
+                        ErrorCode::Internal,
+                        "vdbe: OP_SetCookie of this cookie is not ported",
+                    ));
+                }
+            }
+        }
+        if i_cookie == 1 {
+            slot.schema.schema_cookie = (val as u32).wrapping_sub(u32::from(p5));
+            *self.ctx.schema_changed_in_tx = true;
+        }
+        if i_db == 1 {
+            self.ctx.db_set.c_expire_all();
+            self.ctx.stmt_tx.temp_ddl_expired = self.ctx.stmt_tx.exec_depth <= 1;
+        }
+        Ok(())
+    }
+
+    fn expire_prepared_statements(&mut self, advisory: bool) {
+        if advisory {
+            self.ctx.stmt_tx.advisory_expired_all = true;
+        } else {
+            self.ctx.db_set.c_expire_all();
+        }
+    }
+
+    fn parse_schema(&mut self, i_db: usize, z_where: Option<&str>, p5: u16) -> Result<()> {
+        if p5 != 0 {
+            return Err(SqliteError::new(
+                ErrorCode::Internal,
+                "vdbe: OP_ParseSchema with p5!=0 is not ported",
+            ));
+        }
+        let Some(where_sql) = z_where else {
+            return Err(SqliteError::new(
+                ErrorCode::Internal,
+                "vdbe: full OP_ParseSchema without WHERE is not ported",
+            ));
+        };
+        let (db_name, mx_page) = {
+            let slot = self
+                .ctx
+                .db_set
+                .slot(DatabaseId(i_db))
+                .ok_or_else(|| SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")))?;
+            let mx = slot.btree.as_ref().map_or(0, |bt| bt.pager().page_count());
+            (slot.name.clone(), mx)
+        };
+        let escaped = db_name.replace('"', "\"\"");
+        let z_sql = format!("SELECT*FROM\"{escaped}\".sqlite_master WHERE {where_sql} ORDER BY rowid");
+        let no_host = sqliters_codegen::NoHost;
+        let mut db = sqliters_codegen::Db::new(&no_host);
+        db.enc = match self.encoding {
+            TextEncoding::Utf8 => 1,
+            TextEncoding::Utf16Le => 2,
+            TextEncoding::Utf16Be => 3,
+        };
+        db.flags ^= self.ctx.db_set.c_flags_toggled();
+        db.a_db = crate::cgen::database_infos(self.ctx.db_set);
+        let prog = match sqliters_codegen::prepare_parse_schema_select(db, &z_sql) {
+            PrepareResult::Program(p) => p,
+            PrepareResult::Error { code, message, .. } => {
+                self.ctx.db_set.c_reset_all_schemas();
+                return Err(SqliteError::with_extended(code, message));
+            }
+            PrepareResult::Unsupported(why) => {
+                self.ctx.db_set.c_reset_all_schemas();
+                return Err(SqliteError::new(ErrorCode::Internal, format!("OP_ParseSchema: {why}")));
+            }
+        };
+        let mut inner_vm = Vdbe::new(Arc::new(*prog));
+        inner_vm.rewind();
+        let mut n_init_row = 0usize;
+        let step_res = (|| -> Result<()> {
+            while inner_vm.exec(self)? {
+                n_init_row += 1;
+                let row = inner_vm.result_row();
+                let root = row.get(3).map(Mem::int_value).unwrap_or(0);
+                if root <= 0 || (mx_page > 0 && root as u32 > mx_page) {
+                    return Err(SqliteError::corrupt(
+                        "malformed database schema (?) - invalid rootpage",
+                    ));
+                }
+            }
+            if n_init_row == 0 {
+                return Err(SqliteError::corrupt("database disk image is malformed"));
+            }
+            Ok(())
+        })();
+        self.ctx.progress.add_ops(inner_vm.n_vm_step);
+        if let Err(e) = step_res {
+            self.ctx.db_set.c_reset_all_schemas();
+            return Err(e);
+        }
+        let reload_res = if i_db == 1 {
+            self.ctx.db_set.reload_temp_schema_preserving_bindings()
+        } else if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.reload_schema()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = reload_res {
+            self.ctx.db_set.c_reset_all_schemas();
+            return Err(e);
+        }
+        self.ctx.db_set.rebind_all_collations(self.ctx.collations);
+        *self.ctx.schema_generation += 1;
+        *self.ctx.v1_expire_generation += 1;
+        *self.ctx.schema_changed_in_tx = true;
+        Ok(())
+    }
+
     host_common!();
 }
 
@@ -2631,6 +3304,21 @@ fn bind_machine_parameters(
     }
 }
 
+/// Steps executed between the eager VM's successive RETURNING boundaries.
+#[derive(Debug, Default)]
+pub(crate) struct ReturningVmSteps {
+    pub(crate) rows: std::collections::VecDeque<u32>,
+    pub(crate) terminal: u32,
+    /// The terminal result was an interruption from the VM itself.
+    pub(crate) interrupted: bool,
+}
+
+impl ReturningVmSteps {
+    pub(crate) fn next_row(&mut self) -> u32 {
+        self.rows.pop_front().expect("one VM step delta per RETURNING row")
+    }
+}
+
 /// A statement that writes, run by the machine to its end inside the engine's write
 /// statement (`lib.rs`: the implicit transaction, the statement savepoint, the commit or
 /// the abort of the statement are the engine's, as for its own executor). `prog` is the
@@ -2643,7 +3331,45 @@ pub(crate) fn run_write(
     prog: &Arc<Program>,
     params: (&[Value], &[Option<TextEncoding>]),
     sql: &str,
+    mut returning_steps: Option<&mut ReturningVmSteps>,
 ) -> Result<crate::engine::QueryOutput> {
+    let mut vm = begin_write_vm(ctx, prog, params, sql)?;
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let res = with_write_host(ctx, |host| {
+        let mut previous_steps = 0;
+        let r = loop {
+            let result = vm.exec(host);
+            if let Some(steps) = returning_steps.as_deref_mut() {
+                let current = vm.a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                let delta = current.wrapping_sub(previous_steps);
+                previous_steps = current;
+                if matches!(result, Ok(true)) {
+                    steps.rows.push_back(delta);
+                } else {
+                    steps.terminal = delta;
+                    steps.interrupted = result.as_ref().is_err_and(|error| error.code == ErrorCode::Interrupt);
+                }
+            }
+            match result {
+                Ok(true) => rows.push(vm.result_row().iter().map(Mem::to_value).collect()),
+                Ok(false) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        host.ctx.progress.add_ops(vm.n_vm_step);
+        finish_write_vm(host, &mut vm, r, !rows.is_empty(), sql)
+    });
+    crate::engine::c_statement_halt(ctx);
+    crate::engine::note_corrupt_in_transaction(ctx, &res);
+    res.map(|()| crate::engine::QueryOutput { column_names: Vec::new(), rows })
+}
+
+pub(crate) fn begin_write_vm(
+    ctx: &mut ExecContext<'_>,
+    prog: &Arc<Program>,
+    params: (&[Value], &[Option<TextEncoding>]),
+    sql: &str,
+) -> Result<Vdbe> {
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
     // statement transaction (see `engine::apply_stmt_journal_policy`).
     sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(prog.uses_stmt_journal));
@@ -2664,8 +3390,15 @@ pub(crate) fn run_write(
     bind_machine_parameters(&mut vm, params, ctx.encoding());
     vm.trace_sql(sql);
     RUNS.with(|r| r.set(r.get() + 1));
-    let encoding = ctx.encoding();
     ctx.stmt_tx.exec_depth += 1;
+    Ok(vm)
+}
+
+fn with_write_host<R>(
+    ctx: &mut ExecContext<'_>,
+    run: impl FnOnce(&mut WriteHost<'_, '_>) -> R,
+) -> R {
+    let encoding = ctx.encoding();
     // PRAGMA max_page_count: the pagers refuse a page past the limit when it is fetched
     // (getPageNormal), for every write of the statement
     let mx: Vec<(usize, u32)> = ctx
@@ -2681,78 +3414,141 @@ pub(crate) fn run_write(
             bt.pager_mut().set_mx_pgno(m);
         }
     }
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    let res = {
-        let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
-        let r = loop {
-            match vm.exec(&mut host) {
-                Ok(true) => rows.push(vm.result_row().iter().map(Mem::to_value).collect()),
-                Ok(false) => break Ok(()),
-                Err(e) => break Err(e),
-            }
-        };
-        if r.is_err() && vm.not_halted {
-            // (the engine's write statement does not repeat a busy OP_Transaction: it ends here)
-            vm.halt(&mut host);
-        }
-        let steps = vm.n_vm_step;
-        host.ctx.progress.add_ops(steps);
-        // sqlite3VdbeHalt: "if( p->rc==SQLITE_OK || (p->errorAction==OE_Fail && !isSpecialError) )
-        //   (void)sqlite3VdbeCheckFkImmediate(p);" (rc = SQLITE_CONSTRAINT_FOREIGNKEY, OE_Abort)
-        let r = match r {
-            Ok(()) if vm.n_fk_constraint != 0 => Err(sqliters_vdbe::vdbe::fk_error()),
-            Err(e)
-                if vm.n_fk_constraint != 0
-                    && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
-                    && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full) =>
-            {
-                Err(sqliters_vdbe::vdbe::fk_error())
-            }
-            r => r,
-        };
-        if r.is_ok() {
-            // sqlite3VdbeHalt: "if( p->changeCntOn ) sqlite3VdbeSetChanges(db, p->nChange)" —
-            // when the statement halts: after its last row, which the caller returns later
-            let n = vm.n_change;
-            if rows.is_empty() {
-                host.set_changes(n);
-            } else {
-                host.ctx.stmt_tx.pending_changes = Some(n);
-            }
-        } else {
-            if r.as_ref().is_err_and(|error| error.extended_code == sqliters_types::extended::SQLITE_CONSTRAINT_FOREIGNKEY)
-                && vm.failed_opcode() == Some(sqliters_vdbe::opcodes::OP_FkCheck)
-            {
-                host.ctx.stmt_tx.fk_check_before_result = true;
-            }
-            if let Some(path) = std::env::var_os("SQLITERS_VDBE_ERRLOG") {
-                use std::io::Write;
-                if let (Err(e), Ok(mut f)) = (&r, std::fs::OpenOptions::new().create(true).append(true).open(path)) {
-                    let _ = writeln!(f, "pc={} op={} err={} :: {}", vm.pc, vm.failed_op(), e.message, sql);
-                }
-            }
-            // sqlite3VdbeHalt: a statement stopped by OE_Fail keeps what it did
-            // ("eStatementOp = SAVEPOINT_RELEASE", `sqlite3VdbeSetChanges(db, p->nChange)`);
-            // one that is rolled back — the statement or the transaction — counts nothing
-            // (the abort of the engine's write statement sets `changes()` to 0).
-            if let Err(e) = &r
-                && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
-                && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full)
-            {
-                let n = vm.n_change;
-                host.set_changes(n);
-            }
-        }
-        r
-    };
+    let result = run(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false });
     for slot in ctx.db_set.slots_mut() {
         if let Some(bt) = slot.btree.as_mut() {
             bt.pager_mut().set_mx_pgno(u32::MAX);
         }
     }
+    result
+}
+
+fn finish_write_vm(
+    host: &mut WriteHost<'_, '_>,
+    vm: &mut Vdbe,
+    r: Result<()>,
+    has_returned: bool,
+    sql: &str,
+) -> Result<()> {
+    if r.is_err() && vm.not_halted {
+        // (the engine's write statement does not repeat a busy OP_Transaction: it ends here)
+        vm.halt(host);
+    }
+    // sqlite3VdbeHalt: "if( p->rc==SQLITE_OK || (p->errorAction==OE_Fail && !isSpecialError) )
+    //   (void)sqlite3VdbeCheckFkImmediate(p);" (rc = SQLITE_CONSTRAINT_FOREIGNKEY, OE_Abort)
+    let r = match r {
+        Ok(()) if vm.n_fk_constraint != 0 => Err(sqliters_vdbe::vdbe::fk_error()),
+        Err(e)
+            if vm.n_fk_constraint != 0
+                && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
+                && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full) =>
+        {
+            Err(sqliters_vdbe::vdbe::fk_error())
+        }
+        r => r,
+    };
+    if r.is_ok() {
+        // sqlite3VdbeHalt: "if( p->changeCntOn ) sqlite3VdbeSetChanges(db, p->nChange)" —
+        // when the statement halts: after its last row, which the caller returns later
+        if vm.prog.change_cnt_on {
+            let n = vm.n_change;
+            if !has_returned {
+                host.set_changes(n);
+            } else {
+                host.ctx.stmt_tx.pending_changes = Some(n);
+            }
+        }
+    } else {
+        if r.as_ref().is_err_and(|error| error.extended_code == sqliters_types::extended::SQLITE_CONSTRAINT_FOREIGNKEY)
+            && vm.failed_opcode() == Some(sqliters_vdbe::opcodes::OP_FkCheck)
+        {
+            host.ctx.stmt_tx.fk_check_before_result = true;
+        }
+        if let Some(path) = std::env::var_os("SQLITERS_VDBE_ERRLOG") {
+            use std::io::Write;
+            if let (Err(e), Ok(mut f)) = (&r, std::fs::OpenOptions::new().create(true).append(true).open(path)) {
+                let _ = writeln!(f, "pc={} op={} err={} :: {}", vm.pc, vm.failed_op(), e.message, sql);
+            }
+        }
+        // sqlite3VdbeHalt: a statement stopped by OE_Fail keeps what it did
+        // ("eStatementOp = SAVEPOINT_RELEASE", `sqlite3VdbeSetChanges(db, p->nChange)`);
+        // one that is rolled back — the statement or the transaction — counts nothing
+        // (the abort of the engine's write statement sets `changes()` to 0).
+        if vm.prog.change_cnt_on
+            && let Err(e) = &r
+            && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
+            && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full)
+        {
+            let n = vm.n_change;
+            host.set_changes(n);
+        }
+    }
+    r
+}
+
+/// The write VM can suspend in C's private temporary RETURNING loop.
+pub(crate) fn has_parkable_returning_tail(program: &Program) -> bool {
+    use sqliters_vdbe::opcodes::{
+        OP_Column, OP_FkCheck, OP_Halt, OP_Next, OP_OpenEphemeral, OP_ResultRow, OP_Rewind,
+    };
+
+    if program.read_only {
+        return false;
+    }
+    let n_col = program.n_res_column as usize;
+    let mut results = program.a_op.iter().enumerate().filter(|(_, op)| op.opcode == OP_ResultRow);
+    let Some((row, result)) = results.next() else { return false; };
+    let Some(rewind_at) = row.checked_sub(n_col + 1) else { return false; };
+    let Some(fk_at) = rewind_at.checked_sub(1) else { return false; };
+    let Some(after) = program.a_op.get(row + 1..=row + 2) else { return false; };
+    let rewind = &program.a_op[rewind_at];
+    let next = &after[0];
+    let halt = &after[1];
+    n_col > 0
+        && results.next().is_none()
+        && program.a_op.iter().any(|op| op.opcode == OP_OpenEphemeral
+            && op.p1 == rewind.p1 && op.p2 as usize == n_col)
+        && program.a_op[fk_at].opcode == OP_FkCheck
+        && rewind.opcode == OP_Rewind && rewind.p2 as usize == row + 2
+        && result.p2 as usize == n_col
+        && program.a_op[rewind_at + 1..row].iter().enumerate().all(|(i, op)| {
+            op.opcode == OP_Column && op.p1 == rewind.p1
+                && op.p2 as usize == i && op.p3 == result.p1 + i as i32
+        })
+        && next.opcode == OP_Next && next.p1 == rewind.p1 && next.p2 as usize == rewind_at + 1
+        && halt.opcode == OP_Halt && halt.p1 == 0
+}
+
+pub(crate) fn step_parked_write(
+    ctx: &mut ExecContext<'_>,
+    vm: &mut Vdbe,
+    had_row: bool,
+    sql: &str,
+) -> Result<Option<Vec<Value>>> {
+    let res = with_write_host(ctx, |host| {
+        let previous = vm.n_vm_step;
+        let r = vm.exec_defer_done_progress(host);
+        host.ctx.progress.add_ops(vm.n_vm_step.wrapping_sub(previous));
+        match r {
+            Ok(true) => Ok(Some(vm.result_row().iter().map(Mem::to_value).collect())),
+            terminal => finish_write_vm(host, vm, terminal.map(|_| ()), had_row, sql).map(|()| None),
+        }
+    });
+    if !matches!(&res, Ok(Some(_))) {
+        crate::engine::c_statement_halt(ctx);
+        crate::engine::note_corrupt_in_transaction(ctx, &res);
+    }
+    res
+}
+
+pub(crate) fn halt_parked_write(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
+    let encoding = ctx.encoding();
+    vm.halt(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false });
     crate::engine::c_statement_halt(ctx);
-    crate::engine::note_corrupt_in_transaction(ctx, &res);
-    res.map(|()| crate::engine::QueryOutput { column_names: Vec::new(), rows })
+}
+
+pub(crate) fn complete_parked_write_progress(inner: &mut ConnectionInner, vm: &mut Vdbe) -> Result<()> {
+    vm.complete_done_progress(&mut MachineHost::new(inner))
 }
 
 /// A transaction-control statement (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`,

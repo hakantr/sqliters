@@ -1,5 +1,4 @@
 #[test]
-#[ignore = "1/22 subtests passed; pending: collate9 edge cases"]
 fn test_collate9() {
     sqliters_tcltest::run_test_script(
         "collate9",

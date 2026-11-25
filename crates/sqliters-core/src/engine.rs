@@ -26,7 +26,7 @@ use sqliters_syntax::{
     parse_one_with_spans, remove_column_def_from_create_table_sql, tokenize,
 };
 use sqliters_types::{
-    Collation, ConflictResolutionEffect, DatabaseId, DatabaseKind, ErrorCode, ExecutionServices,
+    Collation, ConflictResolutionEffect, DatabaseId, DatabaseKind, ErrorCode,
     FunctionFlags, KeySortOrder, Pgno, Result, RuntimeValue, SqliteError, TextEncoding,
     TypeAffinity, Value, decode_record_with_encoding, encode_record_with_encoding, extended,
     fallible_sort_by,
@@ -119,6 +119,10 @@ pub struct ActivitySummary {
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct StmtTxTracker {
+    /// Runtime parser offset retained by an executed V1 schema reparse.
+    pub(crate) legacy_schema_reparse_offset: Option<usize>,
+    /// The inner quick_check error from evaluating a STRICT virtual column.
+    pub(crate) add_column_virtual_type_error: Option<SqliteError>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
     pub prepared_defer_fks: Option<bool>,
     /// CHECK elision is decided when the statement is prepared.
@@ -153,6 +157,10 @@ pub struct StmtTxTracker {
     /// them), whether C rewrites its entry (`aRegIdx[i] != 0` in update.c). Entries of the
     /// other indexes are left untouched and the table row is overwritten in place.
     pub update_index_rewrite: Option<(Pgno, Vec<bool>)>,
+    /// The table root of a top-level UPDATE compiled as a single rowid seek.
+    pub(crate) rowid_point_update_root: Option<Pgno>,
+    /// Number of sort operations entered by this write statement's engine path.
+    pub(crate) sort_operations: u32,
     /// Set while an UPDATE writes a row: whether this statement stores integral values of
     /// REAL-affinity columns as integers (see `real_cols_stored_as_int_on_update`).
     pub update_real_as_int: Option<bool>,
@@ -255,6 +263,8 @@ pub struct StmtTxTracker {
     /// CTE), 0 otherwise: a row-by-row scan of it that fails part-way has delivered the rows
     /// before the failing one (`sqlite3_step` returned SQLITE_ROW for them).
     pub top_core: usize,
+    /// Completed ORDER BY count for the tracked legacy top-N execution.
+    pub(crate) legacy_order_sort: Option<u32>,
     /// Those rows (column names, rows), for the statement object to hand out before the error.
     pub partial_rows: Option<(Vec<String>, Vec<Vec<Value>>)>,
     /// `OP_Once` for the right-hand side of `x IN (SELECT ...)`: C fills the ephemeral index
@@ -305,6 +315,8 @@ pub struct StmtTxTracker {
     /// default_cache_size's OP_SetCookie operand, frozen by the producer at prepare.
     pub prepared_default_cache_size: Option<i32>,
     pub prepared_incremental_vacuum: Option<i32>,
+    /// `OP_Expire 0, 1`: advisory expiration requested for all prepared statements on the connection.
+    pub advisory_expired_all: bool,
 }
 
 impl StmtTxTracker {
@@ -490,6 +502,7 @@ pub struct ExecContext<'a> {
     pub uri_enabled: bool,
     pub is_connection_readonly: bool,
     pub runtime: &'a mut VmRuntimeContext,
+    pub(crate) datetime_schema_location: Option<&'static str>,
     pub(crate) read_bindings: Option<ReadBindings<'a>>,
     pub interrupt_flag: &'a std::sync::atomic::AtomicBool,
     pub functions: &'a FunctionRegistry,
@@ -619,19 +632,13 @@ impl ExecContext<'_> {
         args: &[RuntimeValue],
     ) -> Result<RuntimeValue> {
         self.publish();
-        let res = {
-            let enc = self.encoding();
-            let mut svc = ExecutionContext {
-                interrupt_flag: self.interrupt_flag,
-                runtime: self.runtime,
-                encoding: enc,
-                functions: self.functions,
-                collations: self.collations,
-                progress: self.progress,
-                strict_subtype: self.strict_subtype,
-            };
-            svc.call_scalar(name, args)
-        };
+        let res = self.functions.call_scalar_in_schema(
+            name,
+            args,
+            self.runtime,
+            self.strict_subtype,
+            self.datetime_schema_location,
+        );
         match res {
             Err(e)
                 if e.code == ErrorCode::Internal
@@ -1752,18 +1759,12 @@ pub(crate) fn stmt_requires_schema(stmt: &Stmt) -> bool {
         | Stmt::Release(_)
         | Stmt::AttachDatabase { .. }
         | Stmt::DetachDatabase { .. } => false,
-        Stmt::Pragma { name, .. } => matches!(
-            name.to_ascii_uppercase().as_str(),
-            "TABLE_INFO"
-                | "TABLE_XINFO"
-                | "INDEX_LIST"
-                | "INDEX_INFO"
-                | "FOREIGN_KEY_LIST"
-                | "FOREIGN_KEY_CHECK"
-                | "INTEGRITY_CHECK"
-                | "QUICK_CHECK"
-                | "WAL_CHECKPOINT"
-        ),
+        Stmt::Pragma { name, value, .. } => match name.to_ascii_uppercase().as_str() {
+            "TABLE_INFO" | "TABLE_XINFO" => value.is_some(),
+            "INDEX_LIST" | "INDEX_INFO" | "FOREIGN_KEY_LIST" | "FOREIGN_KEY_CHECK"
+            | "INTEGRITY_CHECK" | "QUICK_CHECK" | "WAL_CHECKPOINT" => true,
+            _ => false,
+        },
         _ => true,
     }
 }
@@ -1805,6 +1806,7 @@ pub(crate) fn classify_stmt_category(stmt: &Stmt) -> StmtCategory {
         Stmt::Vacuum { .. } => StmtCategory::Vacuum,
         Stmt::Select(_) | Stmt::Explain { .. } => StmtCategory::Read,
         Stmt::Pragma { name, value, .. } => match name.to_ascii_uppercase().as_str() {
+            "TABLE_INFO" | "TABLE_XINFO" if value.is_none() => StmtCategory::NoLockPragma,
             "INTEGRITY_CHECK" | "QUICK_CHECK" | "PAGE_COUNT" | "MAX_PAGE_COUNT"
             | "FREELIST_COUNT" | "FOREIGN_KEY_LIST" | "FOREIGN_KEY_CHECK" | "TABLE_INFO"
             | "TABLE_XINFO" | "INDEX_LIST" | "INDEX_INFO" => StmtCategory::Read,
@@ -3243,13 +3245,42 @@ pub(crate) fn apply_stmt_journal_policy(ctx: &mut ExecContext<'_>, stmt: &Stmt) 
         u8::from(flags.may_abort)
     );
     if ctx.stmt_tx.stmt_sp_slot.is_some() {
-        if flags.uses_stmt_journal() {
+        if flags.uses_stmt_journal() || update_rewrites_registered_binary_index(ctx, stmt) {
             sqliters_types::dtrace!("TR|stmt|journal|open");
         } else {
             ctx.stmt_tx.stmt_sp_slot = None;
             ctx.stmt_tx.no_stmt_journal = true;
         }
     }
+}
+
+/// Rust's registered comparator can return an error after UPDATE removes the old index
+/// entry. Even where C can elide its statement journal, that error must undo the UPDATE.
+fn update_rewrites_registered_binary_index(ctx: &ExecContext<'_>, stmt: &Stmt) -> bool {
+    let Stmt::Update(update) = stmt else { return false };
+    let Ok(Some((DatabaseId::MAIN, RelationRef::Table(table)))) =
+        ctx.db_set.find_relation_ref_in_set(&update.table)
+    else {
+        return false;
+    };
+    let Some(slot) = ctx.db_set.slot(DatabaseId::MAIN) else { return false };
+    let mut indexes = slot.schema.indexes.iter()
+        .filter(|index| index.table_name.eq_ignore_ascii_case(&table.name));
+    let Some(index) = indexes.next() else { return false };
+    if indexes.next().is_some() || application_binary_rowid_index(table, index).is_none() {
+        return false;
+    }
+    let Ok(assignments) = resolve_set_assignments_for_table(table, &update.assignments) else {
+        return false;
+    };
+    let rowid_changes = assignments.iter().any(|(columns, _, _)| columns.iter().any(|&ci| {
+        ci == usize::MAX || table.rowid_alias_col == Some(ci)
+    }));
+    let modified = build_table_modified_col_mask(table, &assignments);
+    let fk_forces = crate::dml_c::fk_required_update(
+        ctx.db_set, DatabaseId::MAIN, table, *ctx.foreign_keys, &modified, rowid_changes,
+    ) > 1;
+    update_rewrites_index(table, index, &modified, rowid_changes, fk_forces)
 }
 
 /// vdbe.c `OP_Transaction`: `sqlite3VtabSavepoint(db, SAVEPOINT_BEGIN, p->iStatement-1)` is
@@ -7632,20 +7663,25 @@ pub(crate) fn binary_sort_order_collation<'a>(
     {
         return None;
     }
-    let include_without_rowid = collations.get_custom("BINARY").is_some();
     let (names, table, total) =
-        main_table_order_collation(db_set, &select.body.head, &select.order_by, include_without_rowid)?;
+        main_table_order_collation(db_set, &select.body.head, &select.order_by, true)?;
+    let registered = collations.get_custom("BINARY").is_some();
     let integer_key = if table.without_rowid {
         table.has_strict_integer_without_rowid_key()
     } else {
         table.rowid_alias_col.is_some()
     };
-    if !integer_key {
+    if !integer_key
+        || (table.without_rowid && !registered && !total && select.order_by.len() != names.count())
+    {
         return None;
     }
+    let stock_without_rowid_file_sort = table.without_rowid && !registered
+        && select.limit.is_none() && db_set.worker_threads_limit == 0
+        && db_set.temp_store() == TempStoreMode::File;
     let (slot, name) = match (names.stock, names.second) {
-        (Some(stock), Some(second)) if [names.first, second].into_iter()
-            .all(|name| collations.has_infallible_registration(name)) => stock,
+        (Some(stock), Some(second)) if (!table.without_rowid || registered || stock_without_rowid_file_sort)
+            && [names.first, second].into_iter().all(|name| collations.has_infallible_registration(name)) => stock,
         (None, None) => (0, names.first),
         _ => return None,
     };
@@ -7672,6 +7708,314 @@ fn complete_order_sort_collation<'a>(
     main_rowid_order_collation(db_set, core, order_by).map(|(name, _)| name)
 }
 
+// Resolve the alias for coverage while keeping the expression that requires a sorter.
+fn temp_alias_sort_order<'a>(
+    db_set: &DatabaseSet,
+    core: &'a SelectCore,
+    order_by: &[OrderByTerm],
+    collations: &CollationRegistry,
+) -> Option<(OrderByTerm, &'a str)> {
+    let SelectCore::Select {
+        distinct: false, projection, from: Some(from), selection: None,
+        group_by, having: None, windows,
+    } = core else { return None };
+    let TableOrSubquery::Table {
+        name, table_args: None, alias: None, indexed_by: None,
+    } = &from.head else { return None };
+    if !from.joins.is_empty() || !group_by.is_empty() || !windows.is_empty()
+        || db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder != 0
+    {
+        return None;
+    }
+    let (DatabaseId::TEMP, table) = db_set.find_user_table_in_set(name)? else { return None };
+    if table.without_rowid || table.columns.iter().any(|column| column.generated.is_some()) {
+        return None;
+    }
+
+    let [ResultColumn::Expr {
+        expr: projected @ Expr::Collate { expr, collation }, alias: Some(alias), ..
+    }] = projection.as_slice() else { return None };
+    if Collation::from_name(collation).is_some() || !collations.has_collation(collation) {
+        return None;
+    }
+
+    let [term] = order_by else { return None };
+    let (source, alias_expr, unary) = match (expr.as_ref(), &term.expr) {
+        (Expr::Column(source), Expr::Unary { op: UnaryOp::Plus, expr }) => {
+            if table.find_column(alias).is_some() || table.is_implicit_rowid_name(alias) {
+                return None;
+            }
+            (source, expr.as_ref(), true)
+        }
+        (Expr::Binary { op: BinaryOp::Concat, left, right }, key)
+            if matches!(right.as_ref(), Expr::String(text) if text.is_empty()) =>
+        {
+            let Expr::Column(source) = left.as_ref() else { return None };
+            // An expression index can supply the order itself.
+            if db_set.slot(DatabaseId::TEMP)?.schema.indexes.iter().any(|index| {
+                index.table_name.eq_ignore_ascii_case(&table.name)
+                    && index.columns.iter().any(|key| key.expr.is_some())
+            }) {
+                return None;
+            }
+            (source, key, false)
+        }
+        _ => return None,
+    };
+    let Expr::Column(key) = alias_expr else { return None };
+    if source.schema.is_some() || source.table.is_some() || table.find_column(&source.column).is_none()
+        || key.schema.is_some() || key.table.is_some() || !key.column.eq_ignore_ascii_case(alias)
+    {
+        return None;
+    }
+    let input_expr = if unary {
+        Expr::Unary { op: UnaryOp::Plus, expr: Box::new(projected.clone()) }
+    } else {
+        projected.clone()
+    };
+    Some((OrderByTerm { expr: input_expr, ..term.clone() }, collation))
+}
+
+fn stock_text_top_n_payload(
+    projection: &[ResultColumn], names: ApplicationSortCollations<'_>, table: &TableSchema,
+) -> bool {
+    projection.len() == 2
+        && table.has_strict_integer_without_rowid_key()
+        && names.stock.is_some_and(|(_, name)| name.eq_ignore_ascii_case("BINARY"))
+        && projection.iter().any(|result| matches!(
+            result, ResultColumn::Expr { expr: Expr::Column(column), alias: None, .. }
+                if table.find_column(&column.column).is_some_and(|(_, field)| field.affinity == TypeAffinity::Text)
+        ))
+}
+
+fn registered_order_prefix(
+    selection: &Expr, comparison: BinaryOp, names: ApplicationSortCollations<'_>, collations: &CollationRegistry,
+) -> bool {
+    matches!(selection, Expr::Binary { op: BinaryOp::And, right, .. }
+        if matches!(right.as_ref(), Expr::Binary { op, .. } if *op == comparison))
+        && collations.get_custom("BINARY").is_none()
+        && collations.get_custom(names.first).is_some()
+        && names.second.is_some_and(|name| collations.get_custom(name).is_some())
+}
+
+fn registered_prefix_top_n<'a>(
+    core: &SelectCore, order_by: &'a [OrderByTerm], limit: Option<&LimitClause>,
+    db_set: &'a DatabaseSet, collations: &CollationRegistry, comparison: BinaryOp,
+) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema)> {
+    if !limit.is_some_and(|limit| {
+        simple_order_limit(limit, true)
+            || (comparison == BinaryOp::Ge
+                && (coercible_order_limit(limit).is_some() || order_limit_expression(limit).is_some())
+                && limit.offset.as_ref().is_none_or(|expr| simple_order_limit_value(expr, true)))
+    }) {
+        return None;
+    }
+    let SelectCore::Select { projection, selection: Some(selection), .. } = core else { return None };
+    let (names, table, _) = main_table_order_collation(db_set, core, order_by, true)?;
+    (stock_text_top_n_payload(projection, names, table)
+        && table.without_rowid_pk_cols.len() == 2
+        && projection.len() + order_by.len() <= 7
+        && table.columns.iter().all(|column| column.default_expr.is_none())
+        && registered_order_prefix(selection, comparison, names, collations)
+        && order_primary_prefix_and_threshold(selection, table))
+        .then_some((names, table))
+}
+
+fn prefix_ge_top_n<'a>(
+    select: &'a SelectStmt, db_set: &'a DatabaseSet, collations: &CollationRegistry,
+) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema)> {
+    if !matches!(db_set.temp_store(), TempStoreMode::Default | TempStoreMode::File)
+        || !select.ctes.is_empty() || !select.body.compounds.is_empty()
+    {
+        return None;
+    }
+    registered_prefix_top_n(
+        &select.body.head, &select.order_by, select.limit.as_ref(), db_set, collations, BinaryOp::Ge,
+    )
+}
+
+pub(crate) fn bound_prefix_ge_top_n<'a>(
+    select: &'a SelectStmt, db_set: &'a DatabaseSet, collations: &CollationRegistry,
+) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema, usize)> {
+    let Expr::Bind(BindParam::Anonymous(index) | BindParam::Numbered(index) | BindParam::Named(_, index)) =
+        &select.limit.as_ref()?.limit else { return None; };
+    let (names, table) = prefix_ge_top_n(select, db_set, collations)?;
+    Some((names, table, *index))
+}
+
+fn default_prefix_top_n<'a>(
+    core: &SelectCore, order_by: &'a [OrderByTerm], limit: Option<&LimitClause>,
+    db_set: &'a DatabaseSet, collations: &CollationRegistry,
+) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema)> {
+    if db_set.temp_store() != TempStoreMode::Default {
+        return None;
+    }
+    registered_prefix_top_n(core, order_by, limit, db_set, collations, BinaryOp::Lt)
+}
+
+fn observes_default_prefix_top_n(
+    ctx: &ExecContext<'_>, core: &SelectCore, order_by: &[OrderByTerm], limit: Option<&LimitClause>,
+) -> bool {
+    ctx.stmt_tx.top_core == core as *const SelectCore as usize
+        && default_prefix_top_n(core, order_by, limit, ctx.db_set, ctx.collations).is_some()
+}
+
+fn order_limit_literal(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Unary { op: UnaryOp::Plus, expr } => expr.as_ref(),
+        expr => expr,
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LimitBitwiseCounts {
+    pub(crate) and: usize,
+    pub(crate) or: usize,
+}
+
+impl LimitBitwiseCounts {
+    pub(crate) fn for_operation(self, right: Self, operator: Option<BinaryOp>) -> Option<Self> {
+        Some(Self {
+            and: self.and.checked_add(right.and)?
+                .checked_add(usize::from(operator == Some(BinaryOp::BitAnd)))?,
+            or: self.or.checked_add(right.or)?
+                .checked_add(usize::from(operator == Some(BinaryOp::BitOr)))?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LimitBitwiseOperand {
+    Parameter(usize),
+    Integer(i64),
+}
+
+impl LimitBitwiseOperand {
+    fn from_expr(expr: &Expr) -> Option<Self> {
+        match expr {
+            Expr::Bind(BindParam::Anonymous(index) | BindParam::Numbered(index) | BindParam::Named(_, index)) => {
+                Some(Self::Parameter(*index))
+            }
+            Expr::Integer(value) => Some(Self::Integer(*value)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderLimitExpression {
+    UnaryLiteral,
+    UnaryParameter(usize),
+    BoundBitwise {
+        operator: BinaryOp,
+        left: LimitBitwiseOperand,
+        right: LimitBitwiseOperand,
+        outer_negation: bool,
+    },
+    ConstantBitwise { operator: BinaryOp, outer_negation: bool },
+    ConstantArithmetic {
+        operator: BinaryOp,
+        add_or_subtract: bool,
+        multiply: bool,
+        divide: bool,
+        remainder: bool,
+        bitwise: LimitBitwiseCounts,
+        outer_negation: bool,
+    },
+}
+
+fn numeric_limit_operators(expr: &Expr) -> Option<(bool, bool, bool, bool, LimitBitwiseCounts)> {
+    match expr {
+        Expr::Integer(_) | Expr::Float(_) => Some((false, false, false, false, LimitBitwiseCounts::default())),
+        Expr::Unary { op: UnaryOp::Negate | UnaryOp::Plus, expr } => numeric_limit_operators(expr),
+        Expr::Binary { op: op @ (BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide | BinaryOp::Remainder | BinaryOp::BitAnd | BinaryOp::BitOr),
+            left, right } => {
+            let (left_add_or_subtract, left_multiply, left_divide, left_remainder, left_bitwise) = numeric_limit_operators(left)?;
+            let (right_add_or_subtract, right_multiply, right_divide, right_remainder, right_bitwise) = numeric_limit_operators(right)?;
+            Some((
+                matches!(op, BinaryOp::Add | BinaryOp::Subtract) || left_add_or_subtract || right_add_or_subtract,
+                *op == BinaryOp::Multiply || left_multiply || right_multiply,
+                *op == BinaryOp::Divide || left_divide || right_divide,
+                *op == BinaryOp::Remainder || left_remainder || right_remainder,
+                left_bitwise.for_operation(right_bitwise, Some(*op))?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn is_numeric_bit_operand(expr: &Expr, operator: BinaryOp) -> bool {
+    match expr {
+        Expr::Integer(_) | Expr::Float(_) => true,
+        Expr::Unary { op: UnaryOp::Negate | UnaryOp::Plus, expr } => is_numeric_bit_operand(expr, operator),
+        Expr::Binary { op, left, right } if *op == operator => {
+            is_numeric_bit_operand(left, operator) && is_numeric_bit_operand(right, operator)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn order_limit_expression(limit: &LimitClause) -> Option<OrderLimitExpression> {
+    let mut arithmetic = &limit.limit;
+    while let Expr::Unary { op: UnaryOp::Plus, expr } = arithmetic {
+        arithmetic = expr;
+    }
+    let outer_negation = matches!(arithmetic, Expr::Unary { op: UnaryOp::Negate, .. });
+    let nested_literal = matches!(order_limit_literal(&limit.limit), Expr::Unary { .. });
+    let mut expr = &limit.limit;
+    let mut signed = false;
+    while let Expr::Unary { op: UnaryOp::Negate | UnaryOp::Plus, expr: inner } = expr {
+        expr = inner;
+        signed = true;
+    }
+    match expr {
+        Expr::Binary { op: operator @ (BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::ShiftLeft | BinaryOp::ShiftRight), .. }
+            if is_numeric_bit_operand(expr, *operator) => {
+            Some(OrderLimitExpression::ConstantBitwise { operator: *operator, outer_negation })
+        }
+        Expr::Binary { op, left, right } => {
+            let bound_negation = matches!(&limit.limit,
+                Expr::Unary { op: UnaryOp::Negate, expr }
+                    if matches!(expr.as_ref(), Expr::Binary { op: BinaryOp::BitAnd | BinaryOp::BitOr, .. }));
+            let bound_plus = matches!(&limit.limit,
+                Expr::Unary { op: UnaryOp::Plus, expr }
+                    if matches!(expr.as_ref(), Expr::Binary { op: BinaryOp::BitOr, .. }));
+            if (!signed || bound_negation || bound_plus) && matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr)
+                && let (Some(left), Some(right)) =
+                    (LimitBitwiseOperand::from_expr(left), LimitBitwiseOperand::from_expr(right))
+                && matches!((left, right),
+                    (LimitBitwiseOperand::Parameter(_), _) | (_, LimitBitwiseOperand::Parameter(_)))
+                && (!bound_plus || matches!((left, right),
+                    (LimitBitwiseOperand::Integer(_), _) | (_, LimitBitwiseOperand::Integer(_))))
+            {
+                return Some(OrderLimitExpression::BoundBitwise {
+                    operator: *op, left, right, outer_negation: bound_negation,
+                });
+            }
+            let (add_or_subtract, multiply, divide, remainder, bitwise) = numeric_limit_operators(expr)?;
+            if (bitwise.and != 0 || bitwise.or != 0) && (multiply || divide || remainder) {
+                return None;
+            }
+            let operator = if outer_negation { BinaryOp::Subtract } else { *op };
+            Some(OrderLimitExpression::ConstantArithmetic { operator, add_or_subtract, multiply, divide, remainder, bitwise, outer_negation })
+        }
+        Expr::Integer(_) | Expr::Float(_) if nested_literal => Some(OrderLimitExpression::UnaryLiteral),
+        Expr::Bind(BindParam::Anonymous(index) | BindParam::Numbered(index) | BindParam::Named(_, index))
+            if signed => Some(OrderLimitExpression::UnaryParameter(*index)),
+        _ => None,
+    }
+}
+
+pub(crate) fn coercible_order_limit(limit: &LimitClause) -> Option<&Expr> {
+    let literal = order_limit_literal(&limit.limit);
+    let value = match literal {
+        Expr::Float(real) => Value::real(*real),
+        Expr::String(text) => Value::text(text.as_str()),
+        _ => return None,
+    };
+    select_limit_integer(value).is_ok_and(|limit| limit != 0).then_some(literal)
+}
+
 pub(crate) fn custom_limit_order_collation<'a>(
     select: &'a SelectStmt,
     db_set: &'a DatabaseSet,
@@ -7682,6 +8026,15 @@ pub(crate) fn custom_limit_order_collation<'a>(
     if !select.ctes.is_empty() || !select.body.compounds.is_empty() {
         return None;
     }
+    if let Some(sort) = default_prefix_top_n(&select.body.head, &select.order_by, Some(limit), db_set, collations) {
+        return Some(sort);
+    }
+    if (matches!(order_limit_literal(&limit.limit), Expr::Integer(value) if *value != 0)
+        || coercible_order_limit(limit).is_some() || order_limit_expression(limit).is_some())
+        && let Some(sort) = prefix_ge_top_n(select, db_set, collations)
+    {
+        return Some(sort);
+    }
     let (names, table, _) = main_table_order_collation(db_set, &select.body.head, &select.order_by, true)?;
     let expanded = selection.is_some() || names.second.is_some();
     if !simple_order_limit(limit, expanded) {
@@ -7689,8 +8042,23 @@ pub(crate) fn custom_limit_order_collation<'a>(
     }
     let admitted = if expanded {
         let max_fields = (if table.without_rowid { 4 } else { 3 }) + names.count() - 1;
-        named_integer_order_scan(names, table, selection.as_ref(), collations, false)
-            && projection.len() + select.order_by.len() <= max_fields
+        let fields = projection.len() + select.order_by.len();
+        // The validated private top-N index can also store a second result column.
+        let stock_text_payload = db_set.temp_store() == TempStoreMode::File
+            && stock_text_top_n_payload(projection, names, table);
+        let mixed_stock_primary = stock_text_payload && table.without_rowid_pk_cols.len() == 2;
+        let filter_allowed = selection.as_ref().is_none_or(|filter| {
+            (names.second.is_none() || mixed_stock_primary)
+                && (order_integer_filter(filter, table, mixed_stock_primary)
+                    || (mixed_stock_primary && order_primary_prefix_and_threshold(filter, table)))
+        });
+        // This private index invokes both application callbacks on the caller thread.
+        let fallible_prefix_lt = mixed_stock_primary && selection.as_ref().is_some_and(|selection| {
+            registered_order_prefix(selection, BinaryOp::Lt, names, collations)
+        });
+        (fallible_prefix_lt || named_integer_order_scan(names, table, None, collations, false))
+            && filter_allowed
+            && (fields <= max_fields || (stock_text_payload && fields == max_fields + 1))
             && table.columns.iter().all(|column| column.default_expr.is_none())
     } else {
         !table.without_rowid && registered_order_collation(names.first, collations)
@@ -7698,14 +8066,18 @@ pub(crate) fn custom_limit_order_collation<'a>(
     admitted.then_some((names, table))
 }
 
-pub(crate) fn simple_order_limit(limit: &LimitClause, allow_null: bool) -> bool {
-    let simple_bound = |expr: &Expr| match expr {
+fn simple_order_limit_value(expr: &Expr, allow_null: bool) -> bool {
+    match expr {
         Expr::Integer(_) | Expr::Bind(_) => true,
         Expr::Null => allow_null,
         Expr::Unary { op: UnaryOp::Negate | UnaryOp::Plus, expr } => matches!(expr.as_ref(), Expr::Integer(_)),
         _ => false,
-    };
-    simple_bound(&limit.limit) && limit.offset.as_ref().is_none_or(|expr| simple_bound(expr))
+    }
+}
+
+pub(crate) fn simple_order_limit(limit: &LimitClause, allow_null: bool) -> bool {
+    simple_order_limit_value(&limit.limit, allow_null)
+        && limit.offset.as_ref().is_none_or(|expr| simple_order_limit_value(expr, allow_null))
 }
 
 pub(crate) fn custom_file_order_collation<'a>(
@@ -7720,30 +8092,76 @@ pub(crate) fn custom_file_order_collation<'a>(
         .filter(|(name, _)| registered_order_collation(name, collations))
 }
 
+/// A serial DEFAULT sorter for a direct registered TEXT key and a native rowid.
+pub(crate) fn default_named_nulls_last_sort(
+    select: &SelectStmt, db_set: &DatabaseSet, collations: &CollationRegistry,
+) -> bool {
+    let [OrderByTerm {
+        expr: Expr::Collate { expr, collation }, desc: false, nulls_last: Some(true),
+    }] = select.order_by.as_slice() else { return false };
+    if select.limit.is_some() || !select.ctes.is_empty() || !select.body.compounds.is_empty()
+        || !matches!(select.body.head, SelectCore::Select { selection: None, .. })
+        || Collation::from_name(collation).is_some() || !collations.has_infallible_registration(collation)
+    {
+        return false;
+    }
+    let Some((_, table, _)) = main_table_order_collation(db_set, &select.body.head, &select.order_by, false)
+    else {
+        return false;
+    };
+    let Expr::Column(column) = expr.as_ref() else { return false };
+    table.strict && table.rowid_alias_col.is_some()
+        && !table.columns.iter().any(|field| field.default_expr.is_some())
+        && table.find_column(&column.column).is_some_and(|(_, field)| field.affinity == TypeAffinity::Text)
+}
+
 pub(crate) fn registered_worker_order_collation(name: &str, collations: &CollationRegistry) -> bool {
     registered_builtin_name_collation(name, collations)
         || (Collation::from_name(name).is_none() && collations.has_infallible_registration(name))
 }
 
-fn order_integer_filter(selection: &Expr, table: &TableSchema) -> bool {
-    let Expr::Binary { op: BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge, left, right } = selection else {
-        return false;
+fn order_integer_filter(selection: &Expr, table: &TableSchema, allow_primary_prefix: bool) -> bool {
+    let Expr::Binary { op, left, right } = selection else { return false; };
+    let (column, value) = match (left.as_ref(), right.as_ref()) {
+        (Expr::Column(column), value) => (column, value),
+        (value, Expr::Column(column)) if allow_primary_prefix && *op == BinaryOp::Eq => (column, value),
+        _ => return false,
     };
-    let Expr::Column(column) = left.as_ref() else { return false; };
     if column.table.is_some() || column.schema.is_some() {
         return false;
     }
-    if !table.find_column(&column.column).is_some_and(|(_, field)| {
-        field.affinity == TypeAffinity::Integer && field.collation == Collation::Binary
+    if !table.find_column(&column.column).is_some_and(|(index, field)| {
+        let inequality = matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge);
+        let prefix_equality = allow_primary_prefix && *op == BinaryOp::Eq
+            && table.without_rowid_pk_cols.first().and_then(|part| part.col_idx) == Some(index);
+        (inequality || prefix_equality)
+            && field.affinity == TypeAffinity::Integer && field.collation == Collation::Binary
             && field.custom_collation.is_none()
     }) {
         return false;
     }
-    match right.as_ref() {
+    match value {
         Expr::Integer(_) | Expr::Bind(_) => true,
         Expr::Unary { op: UnaryOp::Plus | UnaryOp::Negate, expr } => matches!(expr.as_ref(), Expr::Integer(_)),
         _ => false,
     }
+}
+
+fn order_primary_prefix_and_threshold(selection: &Expr, table: &TableSchema) -> bool {
+    let Expr::Binary { op: BinaryOp::And, left: prefix, right: threshold } = selection else { return false; };
+    let Expr::Binary { op: BinaryOp::Ge | BinaryOp::Lt, left, right } = threshold.as_ref() else { return false; };
+    let Expr::Column(column) = left.as_ref() else { return false; };
+    let Some((index, _)) = table.find_column(&column.column) else { return false; };
+    let valid_threshold = match right.as_ref() {
+        Expr::Integer(value) => *value >= 0,
+        Expr::Unary { op: UnaryOp::Plus, expr } => matches!(expr.as_ref(), Expr::Integer(value) if *value >= 0),
+        Expr::Bind(_) => true,
+        _ => false,
+    };
+    valid_threshold && table.without_rowid_pk_cols.iter().all(|part| part.col_idx != Some(index))
+        && matches!(prefix.as_ref(), Expr::Binary { op: BinaryOp::Eq, .. })
+        && order_integer_filter(prefix, table, true)
+        && order_integer_filter(threshold, table, false)
 }
 
 fn named_integer_order_scan(
@@ -7758,7 +8176,7 @@ fn named_integer_order_scan(
                 Collation::from_name(name), Some(Collation::NoCase | Collation::RTrim))
                 && (!with_workers || collations.has_infallible_registration(name)))
         })
-        && filter.is_none_or(|filter| order_integer_filter(filter, table))
+        && filter.is_none_or(|filter| order_integer_filter(filter, table, false))
 }
 
 pub(crate) fn registered_file_order_collation<'a>(
@@ -7947,6 +8365,15 @@ fn exec_single_select_core_inner(
             having,
             windows,
         } => {
+            let top_level = ctx.stmt_tx.top_core == core as *const SelectCore as usize;
+            let temp_alias_sort = if top_level && limit.is_none() && ctes.scopes.is_empty() {
+                temp_alias_sort_order(ctx.db_set, core, order_by, ctx.collations)
+            } else {
+                None
+            };
+            let input_order = temp_alias_sort.as_ref().map_or(order_by, |(term, _)| {
+                std::slice::from_ref(term)
+            });
             let resolved_defs = chain_window_definitions(windows)?;
             let has_proj_aliases = projection
                 .iter()
@@ -8010,6 +8437,24 @@ fn exec_single_select_core_inner(
             };
             let empty_limit = matches!(evaluated_limit, Some((0, _)));
 
+            let group_extremum_input = if !*distinct && limit.is_none()
+                && outer_scopes.is_empty() && ctes.scopes.is_empty()
+            {
+                group_extremum_input(
+                    ctx.db_set,
+                    ctx.functions,
+                    ctx.collations,
+                    from.as_ref(),
+                    selection.as_ref(),
+                    QueryPlanContext {
+                        projection: Some(projection), group_by, having: having.as_ref(), order_by,
+                        ..Default::default()
+                    },
+                    windows.is_empty() && !ctx.in_trigger_program(),
+                )
+            } else {
+                None
+            };
             // 1. Evaluate FROM & JOINs
             let mut omitted_vtab_conjuncts: Vec<Expr> = Vec::new();
             let preset = ctx.stmt_tx.lazy_vtab_preset.take();
@@ -8059,7 +8504,7 @@ fn exec_single_select_core_inner(
                                 group_by,
                                 having.as_ref(),
                                 windows,
-                                order_by,
+                                input_order,
                                 limit,
                             );
                             single_qinfo.allow_local_exists_covering = !*distinct
@@ -8072,6 +8517,9 @@ fn exec_single_select_core_inner(
                                 !*distinct && selection.is_none();
                             single_qinfo.allow_reverse_index_order =
                                 !*distinct && (order_by.is_empty() || !has_proj_aliases);
+                            single_qinfo.allow_ordered_extremum_index_scan = !*distinct && limit.is_none();
+                            single_qinfo.group_extremum_index = group_extremum_input.as_ref()
+                                .and_then(|input| input.index.as_ref());
                             eval_table_or_subquery(
                                 ctx,
                                 &fc.head,
@@ -8174,6 +8622,9 @@ fn exec_single_select_core_inner(
                 ));
             }
             if empty_limit {
+                if observes_default_prefix_top_n(ctx, core, order_by, limit) {
+                    ctx.stmt_tx.legacy_order_sort = Some(0);
+                }
                 return Ok(QueryOutput {
                     column_names: col_names,
                     rows: Vec::new(),
@@ -8597,6 +9048,12 @@ fn exec_single_select_core_inner(
                         );
                     }
                 }
+                if let Some(input) = &group_extremum_input
+                    && (minmax_specs.len() == 1 || input.paired_extrema)
+                    && let Some(spec) = minmax_specs.last_mut()
+                {
+                    spec.use_last_null_row = true;
+                }
 
                 // A GROUP BY reference supplies the value for its selected result column.
                 let mut projected_key = vec![None; expanded_proj.len()];
@@ -8849,10 +9306,13 @@ fn exec_single_select_core_inner(
             }
             if !order_by.is_empty() {
                 let enc = ctx.encoding();
-                let top_level = ctx.stmt_tx.top_core == core as *const SelectCore as usize;
-                let memory_collation = if top_level && ctx.db_set.temp_store().is_memory() {
-                    complete_order_sort_collation(ctx.db_set, core, order_by, limit)
-                        .filter(|name| {
+                let complete_sort_collation = || {
+                    temp_alias_sort.as_ref().map(|(_, name)| *name)
+                        .or_else(|| complete_order_sort_collation(ctx.db_set, core, order_by, limit))
+                };
+                let temp_store = ctx.db_set.temp_store();
+                let memory_collation = if top_level && temp_store.is_memory() {
+                    complete_sort_collation().filter(|name| {
                             if Collation::from_name(name).is_none() {
                                 ctx.collations.get_custom(name).is_some()
                             } else {
@@ -8885,8 +9345,10 @@ fn exec_single_select_core_inner(
                     }
                 }
 
-                let file_in_memory = top_level && ctx.db_set.temp_store() == TempStoreMode::File
-                    && complete_order_sort_collation(ctx.db_set, core, order_by, limit)
+                let file_in_memory = top_level
+                    && (temp_store == TempStoreMode::File
+                        || (temp_store == TempStoreMode::Default && temp_alias_sort.is_some()))
+                    && complete_sort_collation()
                         .is_some_and(|name| Collation::from_name(name).is_none()
                             && specs[0].custom_collation.as_ref()
                                 .is_some_and(|collation| collation.name.eq_ignore_ascii_case(name)))
@@ -8908,6 +9370,20 @@ fn exec_single_select_core_inner(
                     fallible_sort_by(&mut result_rows_with_sort, |(_, sa), (_, sb)| {
                         compare_value_slices(sa, sb, &specs, enc)
                     })?;
+                    // SQLite reaches Sort for this empty top-N even though there
+                    // are no keys to compare. Record the completed legacy sort.
+                    if result_rows_with_sort.is_empty() && top_level
+                        && evaluated_limit.is_some_and(|(limit, _)| limit > 0)
+                        && matches!(ctx.db_set.temp_store(), TempStoreMode::Default | TempStoreMode::File)
+                        && registered_prefix_top_n(
+                            core, order_by, limit, ctx.db_set, ctx.collations, BinaryOp::Ge,
+                        ).is_some()
+                    {
+                        ctx.stmt_tx.legacy_order_sort = Some(1);
+                    }
+                }
+                if observes_default_prefix_top_n(ctx, core, order_by, limit) {
+                    ctx.stmt_tx.legacy_order_sort = Some(1);
                 }
             }
 
@@ -8934,6 +9410,309 @@ struct RepresentativeMinMax {
     collation: Collation,
     distinct: bool,
     unfiltered_column: Option<usize>,
+    use_last_null_row: bool,
+}
+
+struct GroupExtremumInput {
+    index: Option<GroupExtremumIndex>,
+    paired_extrema: bool,
+}
+
+#[derive(Debug)]
+struct GroupExtremumIndex {
+    index: IndexSchema,
+    reverse: bool,
+    covering: bool,
+    prefix: Option<Expr>,
+    scalar_extremum: Option<AggregateKind>,
+}
+
+fn is_stock_count_star(expr: &Expr, functions: &FunctionRegistry) -> bool {
+    matches!(expr, Expr::FunctionCall {
+        name, distinct: false, args: FunctionArgs::Star, filter: None, over: None,
+    } if name.eq_ignore_ascii_case("count")
+        && !functions.scalar_mask_matches(name, Some(0))
+        && functions.find_scalar(name, 0).is_none()
+        && functions.find_aggregate(name, 0).is_none())
+}
+
+fn group_extremum_input(
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+    from: Option<&FromClause>,
+    selection: Option<&Expr>,
+    query: QueryPlanContext<'_>,
+    allow_index: bool,
+) -> Option<GroupExtremumInput> {
+    let QueryPlanContext { projection: Some(projection), group_by, having, order_by, .. } = query else {
+        return None;
+    };
+    if let Some(predicate) = having
+        && !matches!(predicate, Expr::Binary { left, op: BinaryOp::Ge, right }
+            if is_stock_count_star(left, functions) && matches!(right.as_ref(), Expr::Integer(0..)))
+    {
+        return None;
+    }
+    let (key, result_order) = match (group_by, order_by, selection) {
+        ([key], [order], _) if &order.expr == key && order.nulls_last.is_none() => (key, None),
+        ([key], [maximum, group], None)
+            if having.is_none() && maximum.nulls_last.is_none() && group.nulls_last.is_none() =>
+        {
+            (key, Some((&maximum.expr, &group.expr)))
+        }
+        ([], [], Some(Expr::Binary { left, op: BinaryOp::Eq, .. })) => (left.as_ref(), None),
+        _ => return None,
+    };
+    let Expr::Column(group) = key else { return None };
+    let Some(FromClause {
+        head: TableOrSubquery::Table { name, alias: None, indexed_by: None, table_args: None, .. }, joins,
+    }) = from else { return None };
+    if !joins.is_empty()
+        || db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder != 0
+    {
+        return None;
+    }
+    let (group_range, prefix) = match selection {
+        None => (false, None),
+        Some(Expr::Binary { left, op, right }) if left.as_ref() == key => {
+            match (op, right.as_ref()) {
+                (BinaryOp::Lt, Expr::Integer(_)) => (true, None),
+                (BinaryOp::Eq, value @ (Expr::Integer(_)
+                    | Expr::Bind(BindParam::Anonymous(1) | BindParam::Numbered(1)))) => (false, Some(value)),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let mut stock_extrema = 0;
+    let mut stock_counts = 0;
+    let mut opposite_pair = false;
+    let mut has_bare_column = false;
+    let mut aggregate_column = None;
+    let mut aggregate_arg = None;
+    if !projection.iter().all(|column| match column {
+        ResultColumn::Expr { expr: expr @ Expr::Column(_), .. } => {
+            has_bare_column |= expr != key;
+            true
+        }
+        ResultColumn::Expr { expr, .. } if is_stock_count_star(expr, functions) => {
+            stock_counts += 1;
+            true
+        }
+        ResultColumn::Expr { expr, .. } => crate::compiler::stock_extremum_arg(expr, functions)
+            .is_some_and(|(is_max, arg)| {
+                let argument = match arg {
+                    Expr::Collate { expr, collation } if Collation::from_name(collation).is_some() => expr.as_ref(),
+                    _ => arg,
+                };
+                let Expr::Column(column) = argument else { return false };
+                let kind = if is_max { AggregateKind::Max } else { AggregateKind::Min };
+                opposite_pair = matches!(arg, Expr::Column(_))
+                    && aggregate_arg.is_some_and(|(previous_arg, previous_kind)| {
+                        previous_arg == arg && previous_kind != kind
+                    });
+                stock_extrema += 1;
+                aggregate_column = Some(column);
+                aggregate_arg = Some((arg, kind));
+                true
+            }),
+        _ => false,
+    }) {
+        return None;
+    }
+    let (DatabaseId::MAIN, table, schema_name) = resolve_table_for_query_in_set(db_set, name).ok()? else { return None };
+    if table.root_pgno == 0 || table.without_rowid {
+        return None;
+    }
+    let group_column = table.columns.iter().position(|column| column.name.eq_ignore_ascii_case(&group.column)
+        && column.affinity == TypeAffinity::Integer && column.collation_name().eq_ignore_ascii_case("BINARY"))?;
+    let slot = db_set.slot(DatabaseId::MAIN)?;
+    let indexes = slot.schema.indexes_for_table(&table.name);
+    let ordinary_rowid = || {
+        table.rowid_alias_col.is_some_and(|col| col != group_column)
+            && table.columns.iter().all(|col| col.generated.is_none())
+    };
+    let mixed_aggregates = match (stock_extrema, stock_counts, having.is_some()) {
+        (2, 0, false) => opposite_pair,
+        // COUNT(*) preserves the hit flag set by MIN and needs the same input rows.
+        (1, 1, false) | (1, 0, true) => matches!(aggregate_arg, Some((Expr::Column(_), AggregateKind::Min))),
+        _ => false,
+    };
+    let ordered_max = if let Some((maximum, group_order)) = result_order {
+        let resolve_alias = |order: &'_ Expr| {
+            if let Expr::Column(ColumnRef { schema: None, table: None, column, .. }) = order {
+                projection.iter().find_map(|result| match result {
+                    ResultColumn::Expr { expr, alias: Some(alias), .. }
+                        if alias.eq_ignore_ascii_case(column) => Some(expr),
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        };
+        let (argument @ Expr::Column(_), AggregateKind::Max) = aggregate_arg? else { return None };
+        if stock_extrema != 1 || stock_counts != 0
+            || resolve_alias(group_order).unwrap_or(group_order) != key
+            || !crate::compiler::stock_extremum_arg(resolve_alias(maximum).unwrap_or(maximum), functions)
+                .is_some_and(|(is_max, sort_argument)| is_max && sort_argument == argument)
+        {
+            return None;
+        }
+        true
+    } else {
+        false
+    };
+    let grouped_extrema = (mixed_aggregates || ordered_max) && !group_by.is_empty()
+        && selection.is_none() && has_bare_column && allow_index && ordinary_rowid()
+        && collations.get_custom("BINARY").is_none()
+        && aggregate_column.is_some_and(|column| {
+            !column.column.eq_ignore_ascii_case(&group.column)
+                && table.columns.iter().any(|field| {
+                    field.name.eq_ignore_ascii_case(&column.column)
+                        && field.collation_name().eq_ignore_ascii_case("BINARY")
+                })
+        });
+    if (stock_counts != 0 || having.is_some() || ordered_max) && !grouped_extrema {
+        return None;
+    }
+    let paired_extrema = grouped_extrema && stock_extrema == 2;
+    if indexes.is_empty() {
+        if group_by.is_empty() || matches!(prefix, Some(Expr::Bind(_))) {
+            return None;
+        }
+        return (!group_range || (stock_extrema == 1 && has_bare_column
+            && allow_index && ordinary_rowid()))
+            .then_some(GroupExtremumInput { index: None, paired_extrema });
+    }
+    if !allow_index || (stock_extrema != 1 && !grouped_extrema) || !has_bare_column || group_range
+        || table.stat1.has_stat1
+    {
+        return None;
+    }
+    let [index] = indexes.as_slice() else { return None };
+    let column = index.columns.first()?;
+    if index.origin != "c" || index.unique || column.col_idx != Some(group_column)
+        || !crate::compiler::ordinary_extremum_index_shape(index, collations)
+    {
+        return None;
+    }
+    if grouped_extrema {
+        let (arg, _) = aggregate_arg?;
+        let argument = index.columns.get(1)?;
+        crate::compiler::match_index_col_target(arg, argument, &table, &schema_name, None)?;
+    }
+    let ascending = || index.columns.iter().all(|col| !col.sort_order.desc);
+    // With no WHERE clause, the partial index cannot supply every group.
+    if selection.is_none() && ordinary_rowid() && table.columns[group_column].not_null.is_none()
+        && matches!(index.columns.len(), 2 | 3) && ascending()
+        && index.columns.iter().all(|col| col.sort_order.collation == Collation::Binary)
+        && matches!(&index.where_clause, Some(Expr::IsNull { expr, negated: true })
+            if matches!(expr.as_ref(), Expr::Column(predicate)
+                if predicate.table.is_none() && predicate.schema.is_none()
+                    && predicate.column.eq_ignore_ascii_case(&group.column)))
+    {
+        return Some(GroupExtremumInput { index: None, paired_extrema });
+    }
+    let partial_where_proven = prefix.is_some()
+        && index.where_clause.as_ref().zip(selection).is_some_and(|(predicate, selection)| {
+            matches!(predicate, Expr::IsNull { expr, negated: true } if matches!(expr.as_ref(), Expr::Column(_)))
+                && crate::compiler::expr_implies_partial_where(selection, predicate, &table, &schema_name, None)
+        });
+    if index.where_clause.is_some() && !partial_where_proven {
+        return None;
+    }
+    let scalar_extremum = if group_by.is_empty() {
+        let (arg, kind) = aggregate_arg?;
+        if index.columns.iter().any(|column| {
+            crate::compiler::match_index_col_target(arg, column, &table, &schema_name, None).is_some()
+        }) {
+            // The aggregate can stop after a seek when its order matches the key after the equality.
+            let argument = index.columns.get(1)?;
+            if argument.col_idx == Some(group_column) {
+                return None;
+            }
+            crate::compiler::match_index_col_target(arg, argument, &table, &schema_name, None)?;
+            Some(kind)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let coverage = if ordered_max {
+        // The two result sort keys are already covered by the projection and grouping key.
+        QueryPlanContext { order_by: &[], ..query }
+    } else {
+        query
+    };
+    let covers_query = || {
+        crate::compiler::index_is_covering_for_query(
+            index, &table, &schema_name, None, selection, &coverage,
+        )
+    };
+    let covering = match index.columns.as_slice() {
+        [_] if prefix.is_none() => false,
+        [_, _]
+            if (!partial_where_proven || ascending()) && ordinary_rowid()
+                && index.columns.iter().all(|col| col.sort_order.collation == Collation::Binary)
+                && !covers_query() => false,
+        [_, argument, trailing]
+            if ordinary_rowid() && !trailing.sort_order.desc
+                && (!partial_where_proven || ascending())
+                && index.columns.iter().all(|col| col.sort_order.collation == Collation::Binary)
+                && projection.iter().any(|result| matches!(result,
+                    ResultColumn::Expr { expr: Expr::Column(col), .. } if trailing.name.eq_ignore_ascii_case(&col.column))) =>
+        {
+            let covering = covers_query();
+            if covering && !aggregate_column.is_some_and(|col| argument.name.eq_ignore_ascii_case(&col.column)) {
+                return None;
+            }
+            covering
+        }
+        _ => return None,
+    };
+    let reverse = if ordered_max {
+        // ORDER BY sorts completed groups separately from this forward index scan.
+        false
+    } else if let Some(kind) = scalar_extremum {
+        index.columns[1].sort_order.desc != matches!(kind, AggregateKind::Max)
+    } else {
+        // Equality fixes the group key. C reads the full prefix forward in either output order.
+        prefix.is_none()
+            && crate::compiler::index_order_by_direction(index, &table, &schema_name, None, None, order_by, true)?
+    };
+    Some(GroupExtremumInput {
+        index: Some(GroupExtremumIndex {
+            index: index.clone(), reverse, covering, prefix: prefix.cloned(), scalar_extremum,
+        }),
+        paired_extrema,
+    })
+}
+
+/// Selects the same scalar equality-prefix extremum during prepare and execution.
+pub(crate) fn small_int_scalar_prefix_bound(
+    stmt: Option<&Stmt>,
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+) -> bool {
+    let Some(Stmt::Select(select)) = stmt else { return false };
+    let SelectCore::Select {
+        distinct: false, projection, from, selection: Some(selection), group_by, having: None, windows,
+    } = &select.body.head else { return false };
+    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty()
+        || select.limit.is_some() || !group_by.is_empty() || !windows.is_empty()
+        || !matches!(selection, Expr::Binary { op: BinaryOp::Eq, right, .. }
+            if matches!(right.as_ref(), Expr::Bind(BindParam::Anonymous(1) | BindParam::Numbered(1))))
+    {
+        return false;
+    }
+    group_extremum_input(
+        db_set, functions, collations, from.as_ref(), Some(selection),
+        QueryPlanContext { projection: Some(projection), ..Default::default() }, true,
+    )
+    .is_some_and(|input| input.index.is_some())
 }
 
 fn collect_minmax_aggregates(
@@ -8983,6 +9762,7 @@ fn collect_minmax_aggregates(
                     collation: infer_expr_collation_from_cols(arg, sample_cols),
                     distinct: *distinct,
                     unfiltered_column,
+                    use_last_null_row: false,
                 });
             }
         }
@@ -9068,8 +9848,8 @@ fn collect_minmax_aggregates(
     }
 }
 
-/// Chooses the group representative row for bare columns per SQLite `select.c` (`updateAccumulator`):
-/// when `MIN(x)` or `MAX(x)` is present, bare columns come from the row achieving the extremum.
+/// Chooses the bare-column row from the final MIN/MAX accumulator in SQLite
+/// `select.c` (`updateAccumulator`). Each MIN/MAX step resets the shared hit flag.
 fn choose_aggregate_representative_row(
     ctx: &mut ExecContext<'_>,
     group_rows: &[EvalRow],
@@ -9090,6 +9870,7 @@ fn choose_aggregate_representative_row(
         arg: arg_expr,
         filter: filt_expr,
         collation: coll,
+        use_last_null_row,
         ..
     }) = minmax_specs.last()
     else {
@@ -9137,7 +9918,10 @@ fn choose_aggregate_representative_row(
         }
     }
 
-    Ok(group_rows[best_idx.unwrap_or(0)].clone())
+    // C's minmaxStep leaves the bare-column load enabled while the accumulator
+    // is empty. A full scan of NULL inputs retains its final row.
+    let fallback = if *use_last_null_row && spec.custom_collation.is_none() { group_rows.len() - 1 } else { 0 };
+    Ok(group_rows[best_idx.unwrap_or(fallback)].clone())
 }
 
 fn split_where_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -10739,6 +11523,8 @@ struct SingleVtabQueryInfo<'a> {
     allow_local_exists_covering: bool,
     allow_wr_autoindex_covering: bool,
     allow_reverse_index_order: bool,
+    allow_ordered_extremum_index_scan: bool,
+    group_extremum_index: Option<&'a GroupExtremumIndex>,
     reverse_unordered_rowid_source: bool,
 }
 
@@ -15172,6 +15958,14 @@ fn eval_table_or_subquery(
                 where_hint
             };
 
+            if let Some(scan) = vtab_query_info.and_then(|info| info.group_extremum_index)
+                && (scan.covering || scan.scalar_extremum.is_some()) && db_id == DatabaseId::MAIN
+                && (plan_where_hint.is_none() || scan.prefix.is_some())
+                && scan.index.table_name.eq_ignore_ascii_case(&tbl.name)
+            {
+                return read_group_index_rows(ctx, db_id, &tbl, shared_cols, scan, params);
+            }
+
             let can_selective_raw = !tbl.without_rowid
                 && tbl.columns.len() <= 63
                 && tbl.columns.iter().all(|c| {
@@ -15268,6 +16062,7 @@ fn eval_table_or_subquery(
                     };
 
                 if !ctx.progress.is_enabled()
+                    && !vtab_query_info.is_some_and(|info| info.group_extremum_index.is_some())
                     && !reverse_plain_rowid_scan(ctx, db_id, &tbl, plan_where_hint, vtab_query_info)
                     && (indexed_by.is_none() || matches!(indexed_by, Some(IndexHint::NotIndexed)))
                 {
@@ -15697,24 +16492,56 @@ fn read_table_with_plan_ctx(
         }
     }
 
-    let mut plan = crate::compiler::choose_plain_table_plan(
-        tbl,
-        &slot_name,
-        alias,
-        where_hint,
-        &slot_ref.schema,
-        QueryPlanContext {
-            projection: query_ctx.map(|(p, _)| p),
-            order_by: query_ctx.map_or(&[], |(_, o)| o),
-            ..Default::default()
-        },
-        query_info.is_some_and(|info| info.allow_wr_autoindex_covering)
-            && db_id == DatabaseId::MAIN
-            && outer_scopes.is_empty()
-            && ctes.scopes.is_empty()
-            && !ctx.in_trigger_program()
-            && ctx.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder == 0,
-    );
+    let ordered_extremum = query_info.filter(|info| info.allow_ordered_extremum_index_scan)
+        .and_then(|info| info.plan_ctx)
+        .filter(|(_, order_by)| {
+            order_by.is_empty()
+                && db_id == DatabaseId::MAIN
+                && outer_scopes.is_empty()
+                && ctes.scopes.is_empty()
+                && !ctx.in_trigger_program()
+        })
+        .and_then(|(projection, _)| {
+            crate::compiler::ordered_extremum_index_scan(
+                tbl, &slot_name, alias, where_hint, projection, &slot_ref.schema,
+                ctx.functions, ctx.collations,
+            )
+        });
+    let group_extremum = query_info.and_then(|info| info.group_extremum_index)
+        .filter(|scan| db_id == DatabaseId::MAIN && !scan.covering
+            && (where_hint.is_none() || scan.prefix.is_some())
+            && scan.index.table_name.eq_ignore_ascii_case(&tbl.name))
+        .map(|scan| {
+            let index = scan.index.clone();
+            let plan = match &scan.prefix {
+                Some(prefix) => AccessPlan::IndexSeek {
+                    index, prefix_exprs: vec![prefix.clone()], is_covering: false,
+                },
+                None => AccessPlan::IndexFullScan { index, is_covering: false },
+            };
+            (plan, scan.reverse)
+        });
+    let (mut plan, reverse_extremum) = group_extremum.or(ordered_extremum).unwrap_or_else(|| {
+        let plan = crate::compiler::choose_plain_table_plan(
+            tbl,
+            &slot_name,
+            alias,
+            where_hint,
+            &slot_ref.schema,
+            QueryPlanContext {
+                projection: query_ctx.map(|(p, _)| p),
+                order_by: query_ctx.map_or(&[], |(_, o)| o),
+                ..Default::default()
+            },
+            query_info.is_some_and(|info| info.allow_wr_autoindex_covering)
+                && db_id == DatabaseId::MAIN
+                && outer_scopes.is_empty()
+                && ctes.scopes.is_empty()
+                && !ctx.in_trigger_program()
+                && ctx.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder == 0,
+        );
+        (plan, false)
+    });
     if allow_wr_delete_covering
         && matches!(plan, AccessPlan::FullScan)
         && let Some(covering) =
@@ -15757,7 +16584,7 @@ fn read_table_with_plan_ctx(
             }
             _ => false,
         };
-    let order = if reverse {
+    let order = if reverse || reverse_extremum {
         IndexScanOrder::Reverse
     } else {
         IndexScanOrder::Forward
@@ -15839,6 +16666,81 @@ fn reverse_rowid_seek(value: &Value, inclusive: bool) -> Option<(i64, bool)> {
             .and_then(|numeric| reverse_rowid_seek(&numeric, inclusive)),
         Value::Null | Value::Blob(_) => None,
     }
+}
+
+fn read_group_index_rows(
+    ctx: &mut ExecContext<'_>,
+    db_id: DatabaseId,
+    table: &TableSchema,
+    columns: Rc<[ScopedColumn]>,
+    scan: &GroupExtremumIndex,
+    params: &[Value],
+) -> Result<Vec<EvalRow>> {
+    ctx.ensure_read_db(db_id, true)?;
+    let (encoding, schema_name) = slot_encoding_and_name(ctx, db_id);
+    let index = &scan.index;
+    let orders = index.key_sort_orders();
+    let cells = if let Some(prefix) = &scan.prefix {
+        let value = eval_expr(ctx, prefix, params, &[], &CteStore::default(), None)?;
+        let key = TypeAffinity::Integer.apply(value);
+        if key.is_null() {
+            return Ok(Vec::new());
+        }
+        let Some(btree) = ctx.db_set.slot_mut(db_id).and_then(|slot| slot.btree.as_mut()) else {
+            return Ok(Vec::new());
+        };
+        if let Some(kind) = scan.scalar_extremum {
+            let mut cells = Vec::new();
+            let prefix = [key];
+            let mut lower = matches!(kind, AggregateKind::Min).then_some((&Value::Null, false));
+            loop {
+                btree.seek_index_range_raw_cells(
+                    index.root_pgno, &prefix, lower, None, &orders, scan.reverse,
+                    |record| {
+                        cells.push(record.to_vec());
+                        Ok(std::ops::ControlFlow::Break(()))
+                    },
+                )?;
+                // MIN first seeks past NULL. If that range is empty, keep the first NULL in scan order.
+                if !cells.is_empty() || lower.take().is_none() {
+                    break;
+                }
+            }
+            cells
+        } else {
+            btree.seek_index_equal_raw(index.root_pgno, &[key], &orders)?
+        }
+    } else {
+        ctx.scan_index_in_db(db_id, index.root_pgno, orders, scan.reverse)?
+    };
+    let mut rows = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let mut key = decode_record_with_encoding(&cell, encoding)?;
+        let Some(Value::Integer(rowid)) = key.pop() else {
+            return Err(SqliteError::corrupt("covering index record has no integer rowid"));
+        };
+        if key.len() != index.columns.len() {
+            return Err(SqliteError::corrupt("covering index record has an invalid field count"));
+        }
+        let row_key = TableRowKey::Rowid(rowid);
+        let mut values = if scan.covering {
+            let mut fields = vec![Value::Null; table.columns.len()];
+            for (column, value) in index.columns.iter().zip(key) {
+                if let Some(position) = column.col_idx {
+                    fields[position] = value;
+                }
+            }
+            decode_table_logical_fields(ctx, table, &row_key, fields, params, &schema_name)?
+        } else {
+            let Some(payload) = seek_table_raw_entry(ctx, db_id, table, &row_key)? else {
+                continue;
+            };
+            decode_table_logical_row(ctx, db_id, table, &row_key, &payload, params)?
+        };
+        values.push(Value::Integer(rowid));
+        rows.push(EvalRow::new(Rc::clone(&columns), values));
+    }
+    Ok(rows)
 }
 
 fn materialize_index_hits(
@@ -19535,6 +20437,19 @@ fn try_borrow_simple_expr_val<'a>(
     }
 }
 
+fn eval_schema_expr(
+    ctx: &mut ExecContext<'_>,
+    expression: &Expr,
+    params: &[Value],
+    scopes: &[EvalRow],
+    location: &'static str,
+) -> Result<Value> {
+    let previous = ctx.datetime_schema_location.replace(location);
+    let result = eval_expr(ctx, expression, params, scopes, &CteStore::default(), None);
+    ctx.datetime_schema_location = previous;
+    result
+}
+
 fn eval_expr(
     ctx: &mut ExecContext<'_>,
     expr: &Expr,
@@ -21650,7 +22565,7 @@ fn decode_table_logical_fields(
         for ci in generated_col_eval_order(tbl) {
             if let Some((ref gexpr, false)) = tbl.columns[ci].generated {
                 let scope = make_single_table_scope(tbl, schema_name, None, 0, &logical_vals);
-                let gv = eval_expr(ctx, gexpr, params, &[scope], &CteStore::default(), None)?;
+                let gv = eval_schema_expr(ctx, gexpr, params, &[scope], "a generated column")?;
                 let mut coerced = tbl.columns[ci].affinity.apply(gv);
                 if tbl.strict
                     && tbl.columns[ci]
@@ -21745,7 +22660,7 @@ fn decode_table_logical_fields(
     for ci in generated_col_eval_order(tbl) {
         if let Some((ref gexpr, false)) = tbl.columns[ci].generated {
             let scope = make_single_table_scope(tbl, schema_name, None, rowid, &logical_vals);
-            let gv = eval_expr(ctx, gexpr, params, &[scope], &CteStore::default(), None)?;
+            let gv = eval_schema_expr(ctx, gexpr, params, &[scope], "a generated column")?;
             let mut coerced = tbl.columns[ci].affinity.apply(gv);
             if tbl.strict
                 && tbl.columns[ci]
@@ -22021,7 +22936,7 @@ fn index_row_passes_partial_where(
     };
     let scope = make_single_table_scope(tbl, schema_name, None, rowid, logical_vals);
     Ok(
-        eval_expr(ctx, w, params, &[scope], &CteStore::default(), None)?
+        eval_schema_expr(ctx, w, params, &[scope], "an index")?
             .truthiness_with_encoding(ctx.encoding())
             == Some(true),
     )
@@ -22053,14 +22968,7 @@ fn eval_index_column_values(
         if let Some(ci) = ic.col_idx {
             vals.push(logical_vals[ci].clone());
         } else if let Some(ref e) = ic.expr {
-            vals.push(eval_expr(
-                ctx,
-                e,
-                params,
-                &scope_arr,
-                &CteStore::default(),
-                None,
-            )?);
+            vals.push(eval_schema_expr(ctx, e, params, &scope_arr, "an index")?);
         } else {
             vals.push(Value::Null);
         }
@@ -22786,7 +23694,7 @@ fn compute_write_generated_columns(
         let column = &tbl.columns[i];
         if let Some((expression, stored)) = &column.generated {
             let scope = make_single_table_scope(tbl, schema_name, None, rowid, raw_vals);
-            let value = eval_expr(ctx, expression, params, &[scope], &CteStore::default(), None)?;
+            let value = eval_schema_expr(ctx, expression, params, &[scope], "a generated column")?;
             raw_vals[i] = apply_row_column_affinity(tbl, column, value);
             if strict && !stored {
                 // VIRTUAL strict affinity checks the computed register (P3 = column + 2).
@@ -23389,13 +24297,12 @@ fn validate_and_write_row_inner(
         let eff = stmt_conflict.unwrap_or(ConflictAction::Abort);
         let scope = make_single_table_scope(tbl, &schema_name, None, rowid, &raw_vals);
         for chk in &tbl.checks {
-            let cv = eval_expr(
+            let cv = eval_schema_expr(
                 ctx,
                 &chk.expr,
                 params,
                 std::slice::from_ref(&scope),
-                &CteStore::default(),
-                None,
+                "a CHECK constraint",
             )?;
             if cv.truthiness_with_encoding(ctx.encoding()) == Some(false) {
                 if eff == ConflictAction::Ignore {
@@ -23724,11 +24631,23 @@ fn validate_and_write_row_inner(
                         &old_vals,
                         params,
                     )?;
-                    let orders = idx.key_sort_orders();
-                    if let Some(ref mut bt) =
-                        ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut())
+                    let declared_key = if db_id == DatabaseId::MAIN
+                        && indexes.len() == 1
+                        && ctx.stmt_tx.rowid_point_update_root == Some(tbl.root_pgno)
+                        && ctx.stmt_tx.subprogram_stack.is_empty()
+                        && !ctx.db_set.writable_schema_effective()
+                        && application_binary_rowid_index(tbl, idx).is_some()
                     {
-                        bt.delete_index(idx.root_pgno, &keys, &orders)?;
+                        declared_rowid_index_key(db_id, tbl, idx, ctx.collations, enc, true)
+                    } else {
+                        None
+                    };
+                    if let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) {
+                        if let Some((key_info, failure)) = declared_key {
+                            delete_rowid_update_index_key(bt, idx.root_pgno, &keys, enc, &key_info, failure.as_ref())?;
+                        } else {
+                            bt.delete_index(idx.root_pgno, &keys, &idx.key_sort_orders())?;
+                        }
                     }
                 }
             }
@@ -27846,13 +28765,12 @@ fn prepare_proposed_insert_row(
         let eff = stmt_conflict.unwrap_or(ConflictAction::Abort);
         let scope = make_single_table_scope(tbl, schema_name, None, rowid, &raw_vals);
         for chk in &tbl.checks {
-            let cv = eval_expr(
+            let cv = eval_schema_expr(
                 ctx,
                 &chk.expr,
                 params,
                 std::slice::from_ref(&scope),
-                &CteStore::default(),
-                None,
+                "a CHECK constraint",
             )?;
             if cv.truthiness_with_encoding(ctx.encoding()) == Some(false) {
                 if eff == ConflictAction::Ignore {
@@ -31844,6 +32762,7 @@ struct PreparedTableUpdate<'a> {
     resolved_assigns: Vec<(Vec<usize>, bool, &'a Expr)>,
     modified_col_mask: Vec<bool>,
     rows: PreparedTableUpdateRows,
+    rowid_point_update: bool,
     /// The scan cursor as C moves it (`cscan.rs`).
     c_scan: Option<Box<crate::cscan::CScan>>,
     ret_col_names: Vec<String>,
@@ -32689,6 +33608,9 @@ fn prepare_update_exec<'a>(
                 resolved_assigns,
                 modified_col_mask,
                 rows,
+                rowid_point_update: scan.rowid_seek
+                    && one_pass == crate::dml_c::OnePass::Single
+                    && ctx.stmt_tx.subprogram_stack.is_empty(),
                 c_scan,
                 ret_col_names,
                 ret_expanded,
@@ -33101,7 +34023,10 @@ fn run_table_update_loop(
                     continue;
                 };
                 let p_ref = &*p;
-                update_existing_table_row_with_triggers(
+                let saved_point_update_root = ctx.stmt_tx.rowid_point_update_root;
+                ctx.stmt_tx.rowid_point_update_root =
+                    p_ref.rowid_point_update.then_some(p_ref.tbl.root_pgno);
+                let result = update_existing_table_row_with_triggers(
                     ctx,
                     p_ref.db_id,
                     &p_ref.tbl,
@@ -33129,7 +34054,9 @@ fn run_table_update_loop(
                             &mut ret_rows,
                         )
                     },
-                )?;
+                );
+                ctx.stmt_tx.rowid_point_update_root = saved_point_update_root;
+                result?;
             }
             if let Some(cs) = c_scan.as_mut() {
                 cs.end(ctx)?;
@@ -37403,7 +38330,7 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
     crate::schema::rebind_index_collations(&mut idx_schema, ctx.collations);
     // `sqlite3CreateIndex`: `OP_CreateBtree`, the `INSERT INTO sqlite_schema` of the index row,
     // and only then `sqlite3RefillIndex`.
-    {
+    let schema_rowid = {
         let bt = ctx
             .db_set
             .slot_mut(db_id)
@@ -37416,10 +38343,18 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
             &tbl.name,
             idx_root,
             Some(&ci.catalog_sql),
-        )?;
-    }
-    populate_index_btree(ctx, db_id, &tbl, &idx_schema, false)?;
+        )?
+    };
+    populate_index_btree(ctx, db_id, &tbl, &idx_schema, IndexRefillMode::Create)?;
 
+    let catalog_collation = if db_id == DatabaseId::MAIN
+        && !ctx.db_set.writable_schema_effective()
+        && ctx.db_set.worker_threads_limit == 0 && ctx.db_set.temp_store() == TempStoreMode::Default
+    {
+        application_binary_rowid_index(&tbl, &idx_schema)
+    } else {
+        None
+    };
     let slot = ctx
         .db_set
         .slot_mut(db_id)
@@ -37436,14 +38371,81 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
     }
     if db_id == DatabaseId::TEMP {
         ctx.db_set.reload_temp_schema_preserving_bindings()?;
+    } else if let Some(collation) = catalog_collation {
+        slot.schema.reparse_created_index(bt, schema_rowid, &idx_schema.name, collation)?;
     } else {
         slot.reload_schema()?;
     }
     ctx.db_set.rebind_all_collations(ctx.collations);
+    if db_id == DatabaseId::TEMP {
+        ctx.db_set.c_expire_all();
+        ctx.stmt_tx.temp_ddl_expired = ctx.stmt_tx.exec_depth <= 1;
+    }
+    ctx.stmt_tx.advisory_expired_all = true;
     *ctx.schema_generation += 1;
     *ctx.v1_expire_generation += 1;
     *ctx.schema_changed_in_tx = true;
     Ok(())
+}
+
+/// Perform the single C IdxDelete seek for a plain column (P3=0 in delete.c).
+fn delete_rowid_update_index_key(
+    btree: &mut Btree,
+    root: Pgno,
+    keys: &[Value],
+    encoding: TextEncoding,
+    key_info: &sqliters_vdbe::vdbeaux_rt::KeyInfoRt,
+    failure: Option<&Arc<std::sync::Mutex<Option<SqliteError>>>>,
+) -> Result<()> {
+    use sqliters_btree::btcursor::BTREE_AUXDELETE;
+    use sqliters_vdbe::vdbeaux_rt::{UnpackedRecord, sqlite3_vdbe_record_unpack};
+
+    let record = encode_record_with_encoding(keys, encoding);
+    let registers = sqlite3_vdbe_record_unpack(key_info, &record, keys.len());
+    let mut search = UnpackedRecord::new(key_info, &registers, keys.len() as u16, 0);
+    search.set_callback_error(failure);
+    search.find_compare();
+
+    let mut cursor = btree.bc_cursor(root, true, true);
+    let result = (|| {
+        if btree.bc_index_moveto(&mut cursor, &mut search)? != 0 {
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_CORRUPT_INDEX,
+                ErrorCode::Corrupt.as_str(),
+            ));
+        }
+        btree.bc_delete(&mut cursor, BTREE_AUXDELETE)
+    })();
+    btree.bc_close_cursor(&mut cursor);
+    result
+}
+
+fn plain_rowid_index_column<'a>(
+    table: &TableSchema,
+    index: &'a IndexSchema,
+) -> Option<&'a IndexedColSchema> {
+    let [key] = index.columns.as_slice() else { return None };
+    if table.without_rowid || index.unique || index.where_clause.is_some() || key.expr.is_some()
+        || key.col_idx.and_then(|column| table.columns.get(column))
+            .is_none_or(|column| column.generated.is_some())
+    {
+        return None;
+    }
+    Some(key)
+}
+
+fn application_binary_rowid_index<'a>(
+    table: &TableSchema,
+    index: &'a IndexSchema,
+) -> Option<&'a sqliters_types::CustomCollation> {
+    plain_rowid_index_column(table, index)?.sort_order.custom_collation.as_ref()
+        .filter(|collation| collation.name.eq_ignore_ascii_case("BINARY"))
+}
+
+fn stock_nocase_rowid_index(table: &TableSchema, index: &IndexSchema) -> bool {
+    plain_rowid_index_column(table, index).is_some_and(|column| {
+        column.sort_order.collation == Collation::NoCase && column.sort_order.custom_collation.is_none()
+    })
 }
 
 /// One key waiting in the sorter of an index build: where its record is in the arena, and an
@@ -37507,16 +38509,23 @@ fn sorter_digest_value(val: &Value) -> (u64, bool) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IndexRefillMode {
+    Create,
+    ReindexByName,
+    ReindexBinaryAndNoCase,
+    Reindex,
+}
+
 /// `sqlite3RefillIndex` (`build.c`): the table scan that feeds the sorter
 /// (`sqlite3GenerateIndexKey` for every row the partial-index WHERE accepts), then
-/// [`refill_index_from_sorter`]. `clear_first`: the index exists (`REINDEX`, `memRootPage<0`)
-/// and is emptied with `OP_Clear` after the scan.
+/// [`refill_index_from_sorter`]. `REINDEX` empties the index with `OP_Clear` after the scan.
 fn populate_index_btree(
     ctx: &mut ExecContext<'_>,
     db_id: DatabaseId,
     tbl: &TableSchema,
     idx_schema: &IndexSchema,
-    clear_first: bool,
+    mode: IndexRefillMode,
 ) -> Result<()> {
     let (enc, schema_name) = slot_encoding_and_name(ctx, db_id);
     let orders = idx_schema.key_sort_orders();
@@ -37774,6 +38783,9 @@ fn populate_index_btree(
                     len: rec_total as u32,
                     exact: u8::from(dig[0].1) | (u8::from(dig[1].1) << 1),
                 });
+                if ctx.progress.interval() != 0 {
+                    ctx.progress.tick()?;
+                }
                 Ok(())
             })?;
         }
@@ -37810,6 +38822,9 @@ fn populate_index_btree(
                         len: rec_buf.len() as u32,
                         ..sk
                     });
+                    if ctx.progress.interval() != 0 {
+                        ctx.progress.tick()?;
+                    }
                     has_row = bt.cursor_next(cid)?;
                 }
                 Ok(())
@@ -37850,6 +38865,9 @@ fn populate_index_btree(
                 len: rec_buf.len() as u32,
                 ..sk
             });
+            if ctx.progress.interval() != 0 {
+                ctx.step_tick()?;
+            }
         }
     }
 
@@ -37862,7 +38880,7 @@ fn populate_index_btree(
         &mut descriptors,
         n_key,
         use_prefix,
-        clear_first,
+        mode,
     );
     // sqlite3RefillIndex: "sqlite3VdbeAddOp1(v, OP_Close, iTab); sqlite3VdbeAddOp1(v, OP_Close,
     // iIdx);" — the cursors of the build give their pages back before the statement goes on.
@@ -37916,12 +38934,12 @@ fn refill_index_from_sorter(
     descriptors: &mut [SorterKey],
     n_key: usize,
     use_prefix: [bool; 2],
-    clear_first: bool,
+    mode: IndexRefillMode,
 ) -> Result<()> {
     let (enc, _) = slot_encoding_and_name(ctx, db_id);
     let orders = idx_schema.key_sort_orders();
     let key_orders = &orders[..n_key.min(orders.len())];
-    if clear_first
+    if !matches!(mode, IndexRefillMode::Create)
         && let Some(ref mut bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut())
     {
         bt.clear_tree(idx_schema.root_pgno)?;
@@ -37936,11 +38954,40 @@ fn refill_index_from_sorter(
         // `OP_OpenWrite` with `OPFLAG_BULKCSR`.
         sqliters_types::dtrace!("TR|xf|open|root={} bulk=1", idx_schema.root_pgno);
     }
+    let use_c_comparison_order = match mode {
+        IndexRefillMode::Create | IndexRefillMode::ReindexByName => {
+            application_binary_rowid_index(tbl, idx_schema).is_some()
+        }
+        IndexRefillMode::ReindexBinaryAndNoCase => true,
+        IndexRefillMode::Reindex => false,
+    };
+    let c_memory_sort = use_c_comparison_order && db_id == DatabaseId::MAIN && n_key == 1
+        && ctx.db_set.worker_threads_limit == 0 && ctx.db_set.temp_store() == TempStoreMode::Default
+        && sqliters_vdbe::vdbesort::packed_sort_fits_default_pma(
+            descriptors.iter().map(|record| (record.len as usize).saturating_add(9)),
+            ctx.db_set.main_btree().pager().page_size(),
+        );
+    if c_memory_sort && !matches!(mode, IndexRefillMode::Create) {
+        // OP_SorterSort is counted when entered, even when the table supplied no records.
+        ctx.stmt_tx.sort_operations = ctx.stmt_tx.sort_operations.wrapping_add(1);
+    }
     if descriptors.is_empty() {
         return Ok(());
     }
 
-    if descriptors.len() > 1 {
+    let compare_records = |a: &SorterKey, b: &SorterKey| {
+        sqliters_types::compare_raw_records_with_encoding(
+            &arena[a.off..a.off + a.len as usize],
+            &arena[b.off..b.off + b.len as usize],
+            Some(n_key),
+            key_orders,
+            enc,
+        )
+    };
+    if c_memory_sort {
+        let sorted = sqliters_vdbe::vdbesort::sort_memory_rows(descriptors.to_vec(), compare_records)?;
+        descriptors.copy_from_slice(&sorted);
+    } else if descriptors.len() > 1 {
         let mut sort_err: Option<SqliteError> = None;
         descriptors.sort_unstable_by(|a, b| {
             if use_prefix[0] {
@@ -37967,13 +39014,7 @@ fn refill_index_from_sorter(
             if sort_err.is_some() {
                 return a.off.cmp(&b.off);
             }
-            match sqliters_types::compare_raw_records_with_encoding(
-                &arena[a.off..a.off + a.len as usize],
-                &arena[b.off..b.off + b.len as usize],
-                Some(n_key),
-                key_orders,
-                enc,
-            ) {
+            match compare_records(a, b) {
                 Ok(std::cmp::Ordering::Equal) => a.off.cmp(&b.off),
                 Ok(ord) => ord,
                 Err(e) => {
@@ -38023,6 +39064,9 @@ fn refill_index_from_sorter(
                 ext_code,
                 format_unique_index_failure(tbl, idx_schema),
             ));
+        }
+        if ctx.progress.interval() != 0 {
+            ctx.progress.tick()?;
         }
         prev = Some(rec);
         n_out += 1;
@@ -38259,13 +39303,43 @@ fn exec_reindex(ctx: &mut ExecContext<'_>, target: Option<&QualifiedName>) -> Re
         }
     }
 
+    let named_main_target = match (&re_tab, &re_idx) {
+        (Some((db_id, _)), None) | (None, Some((db_id, _))) => *db_id == DatabaseId::MAIN,
+        _ => false,
+    };
+    let named_binary_collation = coll.is_some_and(|name| name.eq_ignore_ascii_case("BINARY"))
+        && ctx.db_set.slots().iter().skip(1).all(|slot| slot.btree.is_none());
+    let mode = match plan.as_slice() {
+        [(DatabaseId::MAIN, _, Some(_))]
+            if !is_expr_idx && (named_main_target || named_binary_collation) =>
+        {
+            IndexRefillMode::ReindexByName
+        }
+        [(DatabaseId::MAIN, first_table, Some(first)), (DatabaseId::MAIN, second_table, Some(second))]
+            if named_binary_collation =>
+        {
+            let first_binary = application_binary_rowid_index(first_table, first).is_some();
+            let second_binary = application_binary_rowid_index(second_table, second).is_some();
+            if first_binary && second_binary {
+                IndexRefillMode::ReindexByName
+            } else if ((first_binary && stock_nocase_rowid_index(second_table, second))
+                || (second_binary && stock_nocase_rowid_index(first_table, first)))
+                && ctx.collations.has_registration_comparator("NOCASE")
+            {
+                IndexRefillMode::ReindexBinaryAndNoCase
+            } else {
+                IndexRefillMode::Reindex
+            }
+        }
+        _ => IndexRefillMode::Reindex,
+    };
     for (db_id, mut tbl, idx) in plan {
         ctx.ensure_write_db(db_id, true)?;
         crate::schema::rebind_table_collations(&mut tbl, ctx.collations);
         match idx {
             Some(mut idx) => {
                 crate::schema::rebind_index_collations(&mut idx, ctx.collations);
-                populate_index_btree(ctx, db_id, &tbl, &idx, true)?;
+                populate_index_btree(ctx, db_id, &tbl, &idx, mode)?;
             }
             None => refill_without_rowid_primary_key(ctx, db_id, &tbl)?,
         }
@@ -38309,7 +39383,7 @@ fn refill_without_rowid_primary_key(
         &mut descriptors,
         n_key,
         [false, false],
-        true,
+        IndexRefillMode::Reindex,
     )
 }
 
@@ -39498,18 +40572,33 @@ fn resolve_trigger_step_target_scope_static(
     }
 }
 
-/// Validates a trigger definition from `sqlite_schema` / `sqlite_temp_schema` against `db_set`,
-/// matching `renameParseSql` + `renameResolveTrigger` (`sqlite/src/alter.c:1369-1476`).
+/// A stored unqualified CREATE TRIGGER can reparse against a same-named TEMP
+/// relation. This is the rename parse binding, independent of the catalog owner.
+fn alter_trigger_parse_db(
+    stored_db: DatabaseId,
+    trigger: &CreateTriggerStmt,
+    db_set: &DatabaseSet,
+) -> DatabaseId {
+    if stored_db != DatabaseId::TEMP
+        && trigger.name.schema.is_none()
+        && trigger.on_table.schema.is_none()
+        && matches!(db_set.find_relation_ref_in_set(&trigger.on_table), Ok(Some((DatabaseId::TEMP, _))))
+    {
+        DatabaseId::TEMP
+    } else {
+        stored_db
+    }
+}
+
+/// Validates a trigger at its resolved rename parse schema.
 fn validate_single_trigger_definition(
     trig_db_id: DatabaseId,
-    raw_sql: &str,
+    ct: CreateTriggerStmt,
+    ident_spans: Option<&IdentSpanMap>,
+    select_offsets: bool,
     db_set: &DatabaseSet,
     functions: &FunctionRegistry,
 ) -> Result<()> {
-    let (Some(Stmt::CreateTrigger(ct)), _) = parse_one(raw_sql)? else {
-        return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
-    };
-
     let (target_db_id, target_rel) = if trig_db_id != DatabaseId::TEMP {
         let slot_name = db_set.slot(trig_db_id).map_or("main", |s| s.name.as_str());
         if let Some(ref explicit_s) = ct.on_table.schema
@@ -39627,58 +40716,73 @@ fn validate_single_trigger_definition(
     let pseudo_scope = make_static_trigger_pseudo_scope(&ct.event, &col_specs, has_hidden_rowid);
     let outer_scopes = std::slice::from_ref(&pseudo_scope);
 
-    if let Some(ref w) = when_clause {
+    let annotate = |error: &mut SqliteError, expr: &Expr, catalog_select: bool| {
+        if let Some(spans) = ident_spans
+            && error.offset.is_none()
+            && let Expr::Column(column) = expr
+            && error.message == format!("no such column: {}", column.display_name())
+        {
+            let token = column.schema.as_deref().filter(|_| catalog_select).or_else(|| {
+                column.table.as_deref().filter(|name| {
+                    name.eq_ignore_ascii_case("new") || name.eq_ignore_ascii_case("old")
+                })
+            });
+            error.offset = token.and_then(|name| spans.span_of(name)).map(|span| span.offset);
+        }
+    };
+    let validate_expr = |expr: &Expr, scopes: &[EvalRow], visited: &mut Vec<(usize, usize)>| {
         validate_expr_static(
-            w,
+            expr, scopes, db_set, &CteStore::default(), functions, false, false, visited,
+        )
+        .map_err(|mut error| {
+            if ident_spans.is_some() {
+                crate::dml_c::walk_expr(expr, &mut |expr| {
+                    annotate(&mut error, expr, false);
+                    crate::dml_c::Walk::Shallow
+                });
+            }
+            error
+        })
+    };
+    let validate_select = |select: &SelectStmt, visited: &mut Vec<(usize, usize)>| {
+        validate_select_stmt_static(
+            select,
             outer_scopes,
             db_set,
             &CteStore::default(),
             functions,
-            false,
-            false,
-            &mut visited,
-        )?;
+            visited,
+        )
+        .map_err(|mut error| {
+            if select_offsets && ident_spans.is_some() {
+                crate::dml_c::walk_select(select, &mut |expr| {
+                    annotate(&mut error, expr, true);
+                    crate::dml_c::Walk::Shallow
+                });
+            }
+            error
+        })
+    };
+    if let Some(ref w) = when_clause {
+        validate_expr(w, outer_scopes, &mut visited)?;
     }
 
     for step in &body {
         match step {
             TriggerStep::Select(sel) => {
-                let _ = validate_select_stmt_static(
-                    sel,
-                    outer_scopes,
-                    db_set,
-                    &CteStore::default(),
-                    functions,
-                    &mut visited,
-                )?;
+                let _ = validate_select(sel, &mut visited)?;
             }
             TriggerStep::Insert(ins) => {
                 match &ins.source {
                     InsertSource::Values(rows) => {
                         for row in rows {
                             for e in row {
-                                validate_expr_static(
-                                    e,
-                                    outer_scopes,
-                                    db_set,
-                                    &CteStore::default(),
-                                    functions,
-                                    false,
-                                    false,
-                                    &mut visited,
-                                )?;
+                                validate_expr(e, outer_scopes, &mut visited)?;
                             }
                         }
                     }
                     InsertSource::Select(sel) => {
-                        let _ = validate_select_stmt_static(
-                            sel,
-                            outer_scopes,
-                            db_set,
-                            &CteStore::default(),
-                            functions,
-                            &mut visited,
-                        )?;
+                        let _ = validate_select(sel, &mut visited)?;
                     }
                     InsertSource::DefaultValues => {}
                 }
@@ -39855,18 +40959,89 @@ fn validate_single_trigger_definition(
     Ok(())
 }
 
-fn validate_views_before_alter(
-    db_set: &DatabaseSet,
-    functions: &FunctionRegistry,
-    target_db_id: DatabaseId,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlterTriggerBinding {
+    CatalogOwner,
+    RenameColumn,
+    DropColumn,
+}
+
+#[derive(Clone, Copy)]
+struct AlterValidation {
     legacy_mode: bool,
     writable_schema: bool,
+    trigger_binding: AlterTriggerBinding,
+}
+
+fn validate_alter_trigger(
+    stored_db: DatabaseId,
+    trigger_name: &str,
+    sql: &str,
+    validation: AlterValidation,
+    after: Option<&str>,
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+) -> Result<()> {
+    let reparse_triggers = validation.trigger_binding != AlterTriggerBinding::CatalogOwner;
+    let parsed = if reparse_triggers && db_set.is_temp_open() {
+        parse_one_with_spans(sql).map(|(stmt, spans, _)| (stmt, Some(spans)))
+    } else {
+        parse_one(sql).map(|(stmt, _)| (stmt, None))
+    };
+    let mut shadowed_view = false;
+    let result = parsed.and_then(|(stmt, spans)| {
+        let Some(Stmt::CreateTrigger(trigger)) = stmt else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        let schema = if reparse_triggers {
+            alter_trigger_parse_db(stored_db, &trigger, db_set)
+        } else {
+            stored_db
+        };
+        let shadowed = schema != stored_db;
+        shadowed_view = shadowed && db_set.slot(DatabaseId::TEMP).is_some_and(|slot| {
+            slot.schema.find_view(&trigger.on_table.name).is_some()
+        });
+        let spans = spans.as_ref().filter(|_| shadowed);
+        validate_single_trigger_definition(
+            schema,
+            trigger,
+            spans,
+            validation.trigger_binding == AlterTriggerBinding::DropColumn,
+            db_set,
+            functions,
+        )
+    });
+    result.map_err(|cause| {
+        let message = if let Some(label) = after {
+            format!("error in trigger {trigger_name} after {label}: {}", cause.message)
+        } else if validation.legacy_mode && !shadowed_view {
+            "SQL logic error".to_owned()
+        } else {
+            format!("error in trigger {trigger_name}: {}", cause.message)
+        };
+        let mut error = SqliteError::new(ErrorCode::Error, message);
+        if reparse_triggers
+            && (after.is_none() || validation.trigger_binding == AlterTriggerBinding::DropColumn)
+        {
+            error.offset = cause.offset;
+        }
+        error
+    })
+}
+
+fn validate_views_before_alter(
+    ctx: &mut ExecContext<'_>,
+    target_db_id: DatabaseId,
+    validation: AlterValidation,
     live_sql_map: &HashMap<i64, Option<String>>,
     live_temp_sql_map: &HashMap<i64, Option<String>>,
 ) -> Result<()> {
-    if writable_schema {
+    if validation.writable_schema {
         return Ok(());
     }
+    let db_set = &*ctx.db_set;
+    let functions = ctx.functions;
     enum AlterCheckObj {
         View(Box<ViewSchema>),
         Trigger(String, String),
@@ -39909,7 +41084,7 @@ fn validate_views_before_alter(
                 AlterCheckObj::View(v) => {
                     if let Err(e) = validate_single_view_definition(check_db, &v, db_set, functions)
                     {
-                        if legacy_mode {
+                        if validation.legacy_mode {
                             return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
                         }
                         return Err(SqliteError::new(
@@ -39919,16 +41094,11 @@ fn validate_views_before_alter(
                     }
                 }
                 AlterCheckObj::Trigger(tr_name, tr_sql) => {
-                    if let Err(e) =
-                        validate_single_trigger_definition(check_db, &tr_sql, db_set, functions)
-                    {
-                        if legacy_mode {
-                            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
-                        }
-                        return Err(SqliteError::new(
-                            ErrorCode::Error,
-                            format!("error in trigger {tr_name}: {}", e.message),
-                        ));
+                    if let Err(mut error) = validate_alter_trigger(
+                        check_db, &tr_name, &tr_sql, validation, None, db_set, functions,
+                    ) {
+                        ctx.stmt_tx.legacy_schema_reparse_offset = error.offset.take();
+                        return Err(error);
                     }
                 }
             }
@@ -39938,11 +41108,13 @@ fn validate_views_before_alter(
 }
 
 fn validate_views_after_alter(
-    db_set: &DatabaseSet,
-    functions: &FunctionRegistry,
+    ctx: &mut ExecContext<'_>,
     target_db_id: DatabaseId,
     op_label: &str,
+    trigger_binding: AlterTriggerBinding,
 ) -> Result<()> {
+    let db_set = &*ctx.db_set;
+    let functions = ctx.functions;
     enum AlterCheckObj {
         View(Box<ViewSchema>),
         Trigger(String, String),
@@ -39983,13 +41155,17 @@ fn validate_views_after_alter(
                     }
                 }
                 AlterCheckObj::Trigger(tr_name, tr_sql) => {
-                    if let Err(e) =
-                        validate_single_trigger_definition(check_db, &tr_sql, db_set, functions)
-                    {
-                        return Err(SqliteError::new(
-                            ErrorCode::Error,
-                            format!("error in trigger {tr_name} after {op_label}: {}", e.message),
-                        ));
+                    if let Err(mut error) = validate_alter_trigger(
+                        check_db,
+                        &tr_name,
+                        &tr_sql,
+                        AlterValidation { legacy_mode: false, writable_schema: false, trigger_binding },
+                        Some(op_label),
+                        db_set,
+                        functions,
+                    ) {
+                        ctx.stmt_tx.legacy_schema_reparse_offset = error.offset.take();
+                        return Err(error);
                     }
                 }
             }
@@ -40445,11 +41621,13 @@ fn rename_table_in_catalogue(
     } = modes;
     if !legacy_mode {
         validate_views_before_alter(
-            ctx.db_set,
-            ctx.functions,
+            ctx,
             db_id,
-            false,
-            writable_schema,
+            AlterValidation {
+                legacy_mode: false,
+                writable_schema,
+                trigger_binding: AlterTriggerBinding::CatalogOwner,
+            },
             live_sql_map,
             live_temp_sql_map,
         )?;
@@ -40813,7 +41991,7 @@ fn rename_table_in_catalogue(
             )?;
         }
         if !legacy_mode {
-            validate_views_after_alter(ctx.db_set, ctx.functions, db_id, "rename")?;
+            validate_views_after_alter(ctx, db_id, "rename", AlterTriggerBinding::CatalogOwner)?;
         }
     }
     if let Some(inst_id) = ctx.db_set.slot(db_id).map(|s| s.schema_instance_id) {
@@ -41142,11 +42320,13 @@ fn exec_alter_table(
 
             // Both `renameTestSchema` (`!legacy_mode`) and `renameFixQuotes` (`legacy_mode`) run before `RENAME COLUMN`.
             validate_views_before_alter(
-                ctx.db_set,
-                ctx.functions,
+                ctx,
                 db_id,
-                legacy_mode,
-                writable_schema,
+                AlterValidation {
+                    legacy_mode,
+                    writable_schema,
+                    trigger_binding: AlterTriggerBinding::RenameColumn,
+                },
                 &live_sql_map,
                 &live_temp_sql_map,
             )?;
@@ -41260,13 +42440,51 @@ fn exec_alter_table(
             };
 
             let mut updated_explicit_indexes: Vec<(String, Pgno, String)> = Vec::new();
+            let mut shadowed_partial_indexes = Vec::new();
+            let mut sql_edits: HashMap<i64, String> = HashMap::new();
+            sql_edits.insert(tbl.schema_rowid, new_sql.clone());
+            let indexes = ctx
+                .db_set
+                .slot(db_id)
+                .ok_or_else(|| SqliteError::misuse("database slot closed"))?
+                .schema
+                .indexes_for_table(&tbl.name);
+            for idx in indexes.iter().filter(|idx| !idx.is_autoindex) {
+                let Some(idx_sql) = live_sql_map
+                    .get(&idx.schema_rowid)
+                    .and_then(|o| o.as_deref())
+                    .or(idx.raw_sql.as_deref())
+                else {
+                    continue;
+                };
+                let shadowed = if idx.where_clause.is_some() && !writable_schema {
+                    reparse_temp_shadowed_partial_index(ctx, db_id, &tbl.name, &idx.name, idx_sql)?
+                } else {
+                    None
+                };
+                let new_idx_sql = if let Some(ci) = shadowed {
+                    shadowed_partial_indexes.push((idx.name.clone(), ci));
+                    idx_sql.to_owned()
+                } else {
+                    rewrite_column_in_create_index_sql(idx_sql, &tbl.name, old_name, new_name)?
+                };
+                if new_idx_sql != idx_sql {
+                    let (Some(Stmt::CreateIndex(_)), _) = parse_one(&new_idx_sql)? else {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("error in index {} after rename", idx.name),
+                        ));
+                    };
+                    sql_edits.insert(idx.schema_rowid, new_idx_sql.clone());
+                }
+                updated_explicit_indexes.push((idx.name.clone(), idx.root_pgno, new_idx_sql));
+            }
             let legacy_ints = rename_column_writes_legacy_ints(ctx, db_id);
             {
                 let slot = ctx
                     .db_set
                     .slot_mut(db_id)
                     .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
-                let indexes = slot.schema.indexes_for_table(&tbl.name);
                 let other_tables: Vec<TableSchema> = slot
                     .schema
                     .tables
@@ -41279,36 +42497,6 @@ fn exec_alter_table(
                     .as_mut()
                     .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
 
-                let mut sql_edits: HashMap<i64, String> = HashMap::new();
-                sql_edits.insert(tbl.schema_rowid, new_sql.clone());
-                for idx in indexes {
-                    if idx.is_autoindex {
-                        continue;
-                    }
-                    let live_idx_sql = live_sql_map
-                        .get(&idx.schema_rowid)
-                        .and_then(|o| o.as_deref())
-                        .or(idx.raw_sql.as_deref());
-                    if let Some(idx_sql) = live_idx_sql {
-                        let new_idx_sql = rewrite_column_in_create_index_sql(
-                            idx_sql, &tbl.name, old_name, new_name,
-                        )?;
-                        updated_explicit_indexes.push((
-                            idx.name.clone(),
-                            idx.root_pgno,
-                            new_idx_sql.clone(),
-                        ));
-                        if new_idx_sql != idx_sql {
-                            let (Some(Stmt::CreateIndex(_)), _) = parse_one(&new_idx_sql)? else {
-                                return Err(SqliteError::new(
-                                    ErrorCode::Error,
-                                    format!("error in index {} after rename", idx.name),
-                                ));
-                            };
-                            sql_edits.insert(idx.schema_rowid, new_idx_sql);
-                        }
-                    }
-                }
                 for otbl in other_tables {
                     let otbl_sql = live_sql_map
                         .get(&otbl.schema_rowid)
@@ -41367,8 +42555,25 @@ fn exec_alter_table(
                         ),
                     ));
                 }
-                slot.reload_schema()?;
             }
+            if !shadowed_partial_indexes.is_empty() {
+                let (renamed, _) = build_table_schema_from_ast(&new_ct, tbl.root_pgno)?;
+                for (name, ci) in &shadowed_partial_indexes {
+                    validate_partial_index_bindings(
+                        ci, &renamed, &schema_name, ctx.db_set, ctx.functions,
+                    )
+                    .map_err(|e| {
+                        SqliteError::new(
+                            ErrorCode::Error,
+                            format!("error in index {name} after rename: {}", e.message),
+                        )
+                    })?;
+                }
+            }
+            ctx.db_set
+                .slot_mut(db_id)
+                .ok_or_else(|| SqliteError::misuse("database slot closed"))?
+                .reload_schema()?;
 
             if !temp_view_edits.is_empty() || !temp_trigger_edits.is_empty() {
                 ctx.ensure_write_db(DatabaseId::TEMP, true)?;
@@ -41415,7 +42620,7 @@ fn exec_alter_table(
                     "rename",
                 )?;
                 if !legacy_mode {
-                    validate_views_after_alter(ctx.db_set, ctx.functions, db_id, "rename")?;
+                    validate_views_after_alter(ctx, db_id, "rename", AlterTriggerBinding::RenameColumn)?;
                 }
             }
             if let Some(inst_id) = ctx.db_set.slot(db_id).map(|s| s.schema_instance_id) {
@@ -41456,11 +42661,13 @@ fn exec_alter_table(
 
             // Both `renameTestSchema` (`!legacy_mode`) and `renameFixQuotes` (`legacy_mode`) run before `DROP COLUMN`.
             validate_views_before_alter(
-                ctx.db_set,
-                ctx.functions,
+                ctx,
                 db_id,
-                legacy_mode,
-                writable_schema,
+                AlterValidation {
+                    legacy_mode,
+                    writable_schema,
+                    trigger_binding: AlterTriggerBinding::DropColumn,
+                },
                 &live_sql_map,
                 &live_temp_sql_map,
             )?;
@@ -41559,7 +42766,7 @@ fn exec_alter_table(
             *ctx.schema_changed_in_tx = true;
 
             if !writable_schema && !legacy_mode {
-                validate_views_after_alter(ctx.db_set, ctx.functions, db_id, "drop column")?;
+                validate_views_after_alter(ctx, db_id, "drop column", AlterTriggerBinding::DropColumn)?;
             }
 
             if !dropped_is_virtual {
@@ -41723,9 +42930,18 @@ fn exec_alter_table(
                         ));
                     }
                     if new_tbl.strict
-                        && check_strict_column_type(&new_tbl.name, new_col, &vals[new_col_idx])
-                            .is_err()
+                        && let Err(error) =
+                            check_strict_column_type(&new_tbl.name, new_col, &vals[new_col_idx])
                     {
+                        if generated == Some(false) {
+                            // OP_TypeCheck fails inside the quick_check virtual table.
+                            // Its cursor returns the error code without a message of its own.
+                            ctx.stmt_tx.add_column_virtual_type_error = Some(error);
+                            return Err(SqliteError::constraint(
+                                extended::SQLITE_CONSTRAINT_DATATYPE,
+                                ErrorCode::Constraint.as_str(),
+                            ));
+                        }
                         return Err(SqliteError::new(
                             ErrorCode::Error,
                             "type mismatch on DEFAULT",
@@ -41740,13 +42956,12 @@ fn exec_alter_table(
                             &vals,
                         );
                         for chk in &new_tbl.checks[tbl.checks.len()..] {
-                            let cv = eval_expr(
+                            let cv = eval_schema_expr(
                                 ctx,
                                 &chk.expr,
                                 &[],
                                 std::slice::from_ref(&scope),
-                                &CteStore::default(),
-                                None,
+                                "a CHECK constraint",
                             )?;
                             if cv.truthiness() == Some(false) {
                                 // Same remark as for NOT NULL above: C reports SQLITE_ERROR.
@@ -41903,7 +43118,7 @@ fn apply_token_replacements(sql: &str, mut edits: Vec<(usize, usize, String)>) -
 
 fn collect_self_table_qualifier_edits_in_expr(
     expr: &Expr,
-    schema_name: &str,
+    schema_name: Option<&str>,
     old_tbl: &str,
     new_tbl: &str,
     spans: &IdentSpanMap,
@@ -41912,10 +43127,9 @@ fn collect_self_table_qualifier_edits_in_expr(
     match expr {
         Expr::Column(cref) => {
             if let Some(ref tbl_tok) = cref.table {
-                let schema_ok = cref
-                    .schema
-                    .as_deref()
-                    .is_none_or(|s| s.eq_ignore_ascii_case(schema_name));
+                let schema_ok = schema_name.is_none_or(|name| {
+                    cref.schema.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(name))
+                });
                 if schema_ok
                     && tbl_tok.eq_ignore_ascii_case(old_tbl)
                     && let Some(sp) = spans.span_of(tbl_tok)
@@ -42215,28 +43429,29 @@ fn rewrite_table_name_in_create_table_sql(
         let mut span_edits = Vec::new();
         for cdef in &ct.columns {
             for cons in &cdef.constraints {
-                match cons {
-                    sqliters_syntax::ColumnConstraint::Check { expr, .. }
-                    | sqliters_syntax::ColumnConstraint::Generated { expr, .. }
+                let (expr, binding_schema) = match cons {
+                    sqliters_syntax::ColumnConstraint::Check { expr, .. } => (expr, None),
+                    sqliters_syntax::ColumnConstraint::Generated { expr, .. }
                     | sqliters_syntax::ColumnConstraint::Default(expr) => {
-                        collect_self_table_qualifier_edits_in_expr(
-                            expr,
-                            schema_name,
-                            old_tbl,
-                            new_tbl,
-                            &spans,
-                            &mut span_edits,
-                        );
+                        (expr, Some(schema_name))
                     }
-                    _ => {}
-                }
+                    _ => continue,
+                };
+                collect_self_table_qualifier_edits_in_expr(
+                    expr,
+                    binding_schema,
+                    old_tbl,
+                    new_tbl,
+                    &spans,
+                    &mut span_edits,
+                );
             }
         }
         for tcons in &ct.constraints {
             if let sqliters_syntax::TableConstraint::Check { expr, .. } = tcons {
                 collect_self_table_qualifier_edits_in_expr(
                     expr,
-                    schema_name,
+                    None,
                     old_tbl,
                     new_tbl,
                     &spans,
@@ -42285,7 +43500,7 @@ fn rewrite_table_name_in_create_index_sql(
             if let Some(ref ie) = ic.expr {
                 collect_self_table_qualifier_edits_in_expr(
                     ie,
-                    schema_name,
+                    Some(schema_name),
                     old_tbl,
                     new_tbl,
                     &spans,
@@ -42296,7 +43511,7 @@ fn rewrite_table_name_in_create_index_sql(
         if let Some(ref wc) = ci.where_clause {
             collect_self_table_qualifier_edits_in_expr(
                 wc,
-                schema_name,
+                None,
                 old_tbl,
                 new_tbl,
                 &spans,
@@ -42435,8 +43650,9 @@ fn collect_table_rename_edits_in_select(
     edits: &mut Vec<(TokenSpan, String)>,
 ) {
     let base_cte_len = cte_names.len();
+    // A WITH member can reference any other member of the same clause.
+    cte_names.extend(sel.ctes.iter().map(|cte| cte.name.clone()));
     for cte in &sel.ctes {
-        cte_names.push(cte.name.clone());
         collect_table_rename_edits_in_select(
             &cte.query,
             view_db_id,
@@ -44790,6 +46006,7 @@ fn rewrite_trigger_for_column_rename(
     let (Some(Stmt::CreateTrigger(ct)), spans, _) = parse_one_with_spans(trig_sql)? else {
         return Ok(None);
     };
+    let trig_db_id = alter_trigger_parse_db(trig_db_id, &ct, db_set);
     let mut edits: Vec<(TokenSpan, String)> = Vec::new();
     let ctes = CteStore::default();
 
@@ -45263,14 +46480,15 @@ fn rewrite_fk_ref_table_in_create_table_sql(
 
 fn collect_expr_column_edits(
     tokens: &[Token<'_>],
-    start: usize,
-    end: usize,
+    range: std::ops::Range<usize>,
     self_tbl: &str,
     old_col: &str,
     new_col: &str,
+    ignore_schema_qualifier: bool,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
-    let mut i = start;
+    let mut i = range.start;
+    let end = range.end;
     while i < end {
         let tok = &tokens[i];
         // Skip `COLLATE <collation_name>`
@@ -45283,17 +46501,26 @@ fn collect_expr_column_edits(
             i += 2;
             continue;
         }
-        // Qualified reference `<qual>.<col>`
+        // CHECK and partial-index predicates resolve against their own table.
+        // Consume the complete name so the schema and table tokens stay intact.
         if i + 2 < end && tokens[i + 1].kind == TokenKind::Dot {
-            if token_matches_ident(tok, self_tbl) && token_matches_ident(&tokens[i + 2], old_col) {
-                let col_tok = &tokens[i + 2];
+            let table_idx =
+                if ignore_schema_qualifier && i + 4 < end && tokens[i + 3].kind == TokenKind::Dot {
+                    i + 2
+                } else {
+                    i
+                };
+            let col_tok = &tokens[table_idx + 2];
+            if token_matches_ident(&tokens[table_idx], self_tbl)
+                && token_matches_ident(col_tok, old_col)
+            {
                 edits.push((
                     col_tok.offset,
                     col_tok.text.len(),
                     format_replacement_ident(col_tok.text, new_col),
                 ));
             }
-            i += 3;
+            i = table_idx + 3;
             continue;
         }
         // Skip function calls `<func_name>(`
@@ -45453,11 +46680,11 @@ fn rewrite_column_in_create_table_sql(
                     {
                         collect_expr_column_edits(
                             &tokens,
-                            p + 2,
-                            rp,
+                            p + 2..rp,
                             self_tbl,
                             old_col,
                             new_col,
+                            true,
                             &mut edits,
                         );
                     }
@@ -45529,11 +46756,11 @@ fn rewrite_column_in_create_table_sql(
                         {
                             collect_expr_column_edits(
                                 &tokens,
-                                p + 2,
-                                rp,
+                                p + 2..rp,
                                 self_tbl,
                                 old_col,
                                 new_col,
+                                tokens[p].kind == TokenKind::Check,
                                 &mut edits,
                             );
                             p = rp + 1;
@@ -45610,7 +46837,7 @@ fn rewrite_column_in_create_index_sql(
     };
 
     let mut edits = Vec::new();
-    collect_expr_column_edits(&tokens, lp + 1, rp, tbl_name, old_col, new_col, &mut edits);
+    collect_expr_column_edits(&tokens, lp + 1..rp, tbl_name, old_col, new_col, false, &mut edits);
 
     // Also rewrite `WHERE <expr>` on partial indexes if present
     if let Some(rel_where) = tokens[rp + 1..]
@@ -45625,17 +46852,102 @@ fn rewrite_column_in_create_index_sql(
         if where_idx + 1 < end_idx {
             collect_expr_column_edits(
                 &tokens,
-                where_idx + 1,
-                end_idx,
+                where_idx + 1..end_idx,
                 tbl_name,
                 old_col,
                 new_col,
+                true,
                 &mut edits,
             );
         }
     }
 
     Ok(apply_token_replacements(sql, edits))
+}
+
+/// C reparses an unqualified CREATE INDEX in rename mode using TEMP's table
+/// when its name shadows the actual index owner. Its resolved tokens therefore
+/// differ from the physical table targeted by ALTER TABLE.
+fn reparse_temp_shadowed_partial_index(
+    ctx: &mut ExecContext<'_>,
+    target_db: DatabaseId,
+    table_name: &str,
+    index_name: &str,
+    sql: &str,
+) -> Result<Option<CreateIndexStmt>> {
+    if target_db == DatabaseId::TEMP || !ctx.db_set.is_temp_open() {
+        return Ok(None);
+    }
+    let Some((DatabaseId::TEMP, relation)) = ctx
+        .db_set
+        .find_relation_ref_in_set(&QualifiedName::unqualified(table_name.to_owned()))?
+    else {
+        return Ok(None);
+    };
+    let (Some(Stmt::CreateIndex(ci)), _) = parse_one(sql)? else {
+        return Ok(None);
+    };
+    if ci.name.schema.is_some() {
+        return Ok(None);
+    }
+    let RelationRef::Table(table) = relation else {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("error in index {index_name}: views may not be indexed"),
+        ));
+    };
+    let resolved = crate::cgen::reparse_rename_index(ctx, target_db, sql).unwrap_or_else(|| {
+        validate_partial_index_bindings(&ci, table, "temp", ctx.db_set, ctx.functions)
+    });
+    if let Err(error) = resolved {
+        ctx.stmt_tx.legacy_schema_reparse_offset = error.offset;
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("error in index {index_name}: {}", error.message),
+        ));
+    }
+    Ok(Some(ci))
+}
+
+fn validate_partial_index_bindings(
+    index: &CreateIndexStmt,
+    table: &TableSchema,
+    schema_name: &str,
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+) -> Result<()> {
+    let scope = make_static_table_scope(table, schema_name, None);
+    let mut visited = Vec::new();
+    let mut validate = |expr: &Expr| {
+        validate_expr_static(
+            expr,
+            std::slice::from_ref(&scope),
+            db_set,
+            &CteStore::default(),
+            functions,
+            false,
+            false,
+            &mut visited,
+        )
+    };
+    // sqlite3CreateIndex also attempts the first key when the predicate failed.
+    let mut predicate_error = index.where_clause.as_ref().and_then(|predicate| {
+        validate(&crate::schema::strip_schema_from_expr(predicate)).err()
+    });
+    for key in &index.columns {
+        if let Some(ref expr) = key.expr {
+            validate(expr)?;
+        } else if table.find_column(&key.name).is_none() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("no such column: {}", key.name),
+            ));
+        }
+        if let Some(error) = predicate_error.take() {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn rewrite_fk_ref_column_in_create_table_sql(
@@ -45787,9 +47099,13 @@ fn check_add_column_definition(
                     return err(format!("no such collation sequence: {cname}"));
                 }
             }
-            Cc::PrimaryKey { .. } => {
+            Cc::PrimaryKey { desc, autoincrement, .. } => {
                 if is_generated {
                     return err("generated columns cannot be part of the PRIMARY KEY".to_owned());
+                }
+                // sqlite3AddPrimaryKey validates the column form before ALTER's general PK rejection.
+                if !is_pk && *autoincrement && (*desc || !cdef.type_name.eq_ignore_ascii_case("INTEGER")) {
+                    return err("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY".to_owned());
                 }
                 is_pk = true;
             }
@@ -46792,49 +48108,40 @@ fn can_coordinate_journal_mode(ctx: &ExecContext<'_>, target: JournalMode) -> bo
     if !is_in_autocommit(ctx) || ctx.activity.other_readers != 0 {
         return false;
     }
-    let supported = [JournalMode::Delete, JournalMode::Persist, JournalMode::Truncate, JournalMode::Wal];
-    if !supported.contains(&target) && !matches!(target, JournalMode::Memory | JournalMode::Off) {
-        return false;
-    }
-    // An empty main may join the WAL transition with at most one attached database.
-    let allow_empty_main = target == JournalMode::Wal
-        && ctx.db_set.attached_count() <= 1
-        && ctx.db_set.main_btree().pager().page_count() == 0;
+    // WAL entry can stage the first page of each empty named database.
+    let allow_empty_wal_entry = target == JournalMode::Wal;
     let allow_preserved_off = target == JournalMode::Off && ctx.db_set.attached_count() != 0;
     let mut has_wal_transition = false;
-    for (index, slot) in ctx.db_set.slots().iter().enumerate() {
+    for slot in ctx.db_set.slots() {
         let Some(bt) = slot.btree.as_ref() else {
             continue;
         };
         let pager = bt.pager();
-        // The anonymous TEMP pager cannot cross the WAL boundary.
-        if index == DatabaseId::TEMP.index() && pager.db_kind() == DatabaseKind::PrivateTemporary {
+        // In-memory and private temporary files do not cross the WAL boundary.
+        if pager.db_kind() != DatabaseKind::NamedDisk {
             continue;
         }
         let previous = pager.journal_mode();
+        let crosses_wal = (previous == JournalMode::Wal) != (target == JournalMode::Wal);
         let mode_after_busy = pager.has_sql_journal_mode_after_busy();
+        // A failed WAL entry can invalidate the header. The slot loads it again
+        // in execution order when the statement is retried.
+        let header_unknown = !pager.is_header_loaded() && !mode_after_busy;
         // A journal-free rollback can invalidate the cached page count. A
         // preserved mode already equal to the target needs no page-one write.
-        let allow_zero_pages = (allow_empty_main && index == DatabaseId::MAIN.index())
-            || ((allow_empty_main || allow_preserved_off) && mode_after_busy && previous == target);
-        let supported_previous = supported.contains(&previous)
-            || (previous == JournalMode::Memory
-                && matches!(target, JournalMode::Memory | JournalMode::Wal | JournalMode::Off))
-            || (previous == JournalMode::Off && matches!(target, JournalMode::Off | JournalMode::Wal));
-        if pager.db_kind() != DatabaseKind::NamedDisk
-            || pager.locking_mode() != LockingMode::Normal
-            || pager.transaction_state() != TransactionState::Open
-            || (!pager.is_header_loaded() && !mode_after_busy)
+        let allow_zero_pages = allow_empty_wal_entry
+            || (allow_preserved_off && mode_after_busy && previous == target);
+        if pager.transaction_state() != TransactionState::Open
+            || (header_unknown && !allow_empty_wal_entry)
             || (pager.page_count() == 0 && !allow_zero_pages)
-            || pager.is_readonly()
+            || (pager.is_readonly() && crosses_wal)
             || !pager.ok_to_change_journal_mode()
-            || !supported_previous
             || pager.effective_journal_mode_target(target) != target
         {
             return false;
         }
         // OP_JournalMode writes page one only when crossing the WAL boundary.
-        has_wal_transition |= (previous == JournalMode::Wal) != (target == JournalMode::Wal);
+        has_wal_transition |= header_unknown || crosses_wal;
     }
     has_wal_transition
 }
@@ -46891,9 +48198,9 @@ fn apply_journal_mode_on_slot(
         .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
     let instance = slot.schema_instance_id;
     let bt = slot.btree.as_mut().ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+    let target_mode = bt.pager().effective_journal_mode_target(target);
     if bt.pager().ok_to_change_journal_mode() {
         let old_mode = bt.pager().journal_mode();
-        let target_mode = bt.pager().effective_journal_mode_target(target);
         if target_mode != old_mode
             && (old_mode == JournalMode::Wal || target_mode == JournalMode::Wal)
             && disallow_wal_transition
@@ -46914,14 +48221,14 @@ fn apply_journal_mode_on_slot(
     let wal_exit = previous == JournalMode::Wal && target != JournalMode::Wal;
     let readonly_wal_exit = wal_exit && bt.pager().is_readonly();
     let coordinated = ctx.stmt_tx.coordinated_journal_mode
-        && ((previous == JournalMode::Wal) != (target == JournalMode::Wal));
+        && ((previous == JournalMode::Wal) != (target_mode == JournalMode::Wal));
     if (single_target || coordinated) && !disallow_wal_transition {
         let (active, staged) = if coordinated {
             let mut cleanup_error = None;
             let outcome = ctx.busy_policy.retry_btree(bt, |b| {
                 let pager = b.pager_mut();
                 let result = if pager.page_count() == 0 {
-                    // The empty main uses the pager staging path that initializes page one.
+                    // An empty file uses the pager staging path that initializes page one.
                     pager.stage_single_target_sql_journal_mode(target).map(Ok)
                 } else if wal_exit && has_attached {
                     pager.stage_sql_journal_mode_with_busy_retry(target)
@@ -47154,6 +48461,50 @@ impl IntegrityCheckRows {
     }
 }
 
+fn integrity_check_limit(value: &PragmaValue) -> Option<i32> {
+    match value {
+        PragmaValue::Integer(limit) => i32::try_from(*limit).ok(),
+        PragmaValue::Ident(text) => pragma_get_int32(text),
+        PragmaValue::String(_) => None,
+    }
+}
+
+pub(crate) fn is_check_pragma(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Pragma { name, .. }
+        if name.eq_ignore_ascii_case("integrity_check") || name.eq_ignore_ascii_case("quick_check"))
+}
+
+/// pragma.c calls sqlite3LocateTable while preparing a named integrity or quick check.
+pub(crate) fn validate_check_pragma_table(stmt: &Stmt, db_set: &DatabaseSet) -> Result<()> {
+    let Stmt::Pragma { schema, value: Some(value), .. } = stmt else {
+        return Ok(());
+    };
+    if !is_check_pragma(stmt) || integrity_check_limit(value).is_some() {
+        return Ok(());
+    }
+    let schema_name = schema.as_deref().and_then(|name| db_set.find_db_id(name))
+        .and_then(|db_id| db_set.slot(db_id))
+        .map(|slot| slot.name.as_str());
+    let target = QualifiedName {
+        schema: schema_name.map(str::to_owned).or_else(|| schema.clone()),
+        name: pragma_to_string(value),
+    };
+    if db_set.find_relation_ref_in_set(&target)?.is_some()
+        || db_set.find_virtual_table_in_set(&target).is_some()
+        || db_set.vtab_registry().get_module(&target.name)
+            .or_else(|| crate::vtab::VTabRegistry::lazy_module(&target.name).map(|(_, module)| module))
+            .is_some_and(|module| module.is_eponymous())
+    {
+        return Ok(());
+    }
+    let name = if let Some(schema_name) = schema_name {
+        format!("{}.{}", schema_name, target.name)
+    } else {
+        target.name
+    };
+    Err(SqliteError::new(ErrorCode::Error, format!("no such table: {name}")))
+}
+
 /// `PRAGMA [schema.]integrity_check[(N | table)]` and `quick_check` (`PragTyp_INTEGRITY_CHECK`
 /// in `pragma.c`): per database the B-tree level check, the index entry counts, the row-by-row
 /// checks of every ordinary table and the integrity methods of virtual tables.
@@ -47176,13 +48527,7 @@ fn exec_integrity_check(
     let mut mx_err = ERROR_MAX;
     let mut obj_name: Option<String> = None;
     if let Some(pv) = value {
-        let as_int = match pv {
-            PragmaValue::Integer(i) => pragma_get_int32(&i.to_string()),
-            PragmaValue::Ident(s) => pragma_get_int32(s),
-            // A quoted argument is never a number: `integrity_check('4')` looks for table "4".
-            PragmaValue::String(_) => None,
-        };
-        match as_int {
+        match integrity_check_limit(pv) {
             Some(n) if n > 0 => mx_err = i64::from(n),
             Some(_) => {}
             None => obj_name = Some(pragma_to_string(pv)),
@@ -47205,36 +48550,36 @@ fn exec_integrity_check(
         }
     }
 
-    // `sqlite3LocateTable`: the named table, view or virtual table, TEMP searched before MAIN.
-    let mut obj_target: Option<(DatabaseId, String)> = None;
-    if let Some(name) = obj_name {
-        let mut search = db_ids.clone();
-        if schema.is_none() && search.len() > 1 {
-            search.swap(0, 1);
-        }
-        for cand in search {
-            let Some(slot) = ctx.db_set.slot(cand) else {
-                continue;
-            };
-            if slot.btree.is_none() {
-                continue;
+    // `sqlite3FindTable` resolves the reserved catalog aliases before using the
+    // ordinary table, view and virtual table search order.
+    let obj_target = if let Some(name) = obj_name {
+        let target = QualifiedName { schema: schema.map(str::to_owned), name };
+        let selected = if let Some(catalog) = ctx.db_set.resolve_catalog_table(&target)? {
+            Some(catalog)
+        } else {
+            let mut search = db_ids.clone();
+            if schema.is_none() && search.len() > 1 {
+                search.swap(0, 1);
             }
-            let sch = &slot.schema;
-            if sch.find_table(&name).is_some()
-                || sch.find_view(&name).is_some()
-                || sch.find_virtual_table(&name).is_some()
-            {
-                obj_target = Some((cand, name.clone()));
-                break;
-            }
-        }
-        if obj_target.is_none() {
+            search.into_iter().find(|&id| {
+                ctx.db_set.slot(id).is_some_and(|slot| {
+                    slot.btree.is_some()
+                        && (slot.schema.find_user_table(&target.name).is_some()
+                            || slot.schema.find_view(&target.name).is_some()
+                            || slot.schema.find_virtual_table(&target.name).is_some())
+                })
+            })
+        };
+        let Some(selected) = selected else {
             return Err(SqliteError::new(
                 ErrorCode::Error,
-                format!("no such table: {name}"),
+                format!("no such table: {}", target.name),
             ));
-        }
-    }
+        };
+        Some((selected, target.name))
+    } else {
+        None
+    };
 
     let mut out = IntegrityCheckRows {
         rows: Vec::new(),
@@ -47413,7 +48758,7 @@ fn exec_integrity_check(
             {
                 Err(SqliteError::corrupt("b-tree page without cells"))
             } else {
-                integrity_check_table_rows(ctx, cur_id, &slot_name, t, &indexes, is_quick, &mut out)
+                integrity_check_table_rows(ctx, cur_id, t, &indexes, is_quick, &mut out)
             };
             match walk {
                 Ok(()) => {}
@@ -47605,47 +48950,62 @@ fn integrity_check_blob_column_encoding(
     }
 }
 
-/// The declaration used by C's OP_Found in the narrow mixed-collation case.
-fn integrity_declared_key(
+/// The declaration used by C's OP_Found and the registered BINARY IdxDelete seek.
+fn declared_rowid_index_key(
     db_id: DatabaseId,
     table: &TableSchema,
     index: &IndexSchema,
     collations: &CollationRegistry,
     encoding: TextEncoding,
-) -> Option<sqliters_vdbe::vdbeaux_rt::KeyInfoRt> {
+    allow_application_binary: bool,
+) -> Option<(sqliters_vdbe::vdbeaux_rt::KeyInfoRt, Option<Arc<std::sync::Mutex<Option<SqliteError>>>>)> {
     let [key] = index.columns.as_slice() else {
         return None;
     };
     if table.without_rowid
         || key.expr.is_some()
-        || key.sort_order.custom_collation.is_some()
         || key.sort_order.desc != key.sort_order.nulls_last
         || !key
             .col_idx
             .and_then(|ci| table.columns.get(ci))
             .is_some_and(|column| column.generated.is_none())
-        || ["BINARY", "NOCASE", "RTRIM"].iter().any(|name| collations.get_custom(name).is_some())
     {
         return None;
     }
-    let names = index_xinfo_collations(db_id, index, collations)?;
-    let [Some((declared, true))] = names.as_slice() else {
-        return None;
+    let (collation, failure) = if let Some(custom) = &key.sort_order.custom_collation {
+        if !allow_application_binary || index.unique
+            || index.where_clause.is_some() || !custom.name.eq_ignore_ascii_case("BINARY")
+        {
+            return None;
+        }
+        let failure = Arc::new(std::sync::Mutex::new(None));
+        let collation = sqliters_vdbe::vdbemem::CollRt::from_custom(custom.clone())
+            .with_fallible_cmp(&failure)?;
+        (collation, Some(failure))
+    } else {
+        if ["BINARY", "NOCASE", "RTRIM"].iter().any(|name| collations.get_custom(name).is_some()) {
+            return None;
+        }
+        let names = index_xinfo_collations(db_id, index, collations)?;
+        let [Some((declared, true))] = names.as_slice() else {
+            return None;
+        };
+        if Collation::from_name(declared)? == key.sort_order.collation {
+            return None;
+        }
+        let mut collation = sqliters_vdbe::vdbemem::builtin_coll(declared)?;
+        if collation.is_binary {
+            collation.enc = encoding as u8;
+        }
+        (collation, None)
     };
-    if Collation::from_name(declared)? == key.sort_order.collation {
-        return None;
-    }
-    let mut collation = sqliters_vdbe::vdbemem::builtin_coll(declared)?;
-    if collation.is_binary {
-        collation.enc = encoding as u8;
-    }
-    Some(sqliters_vdbe::vdbeaux_rt::KeyInfoRt {
+    Some((sqliters_vdbe::vdbeaux_rt::KeyInfoRt {
         enc: encoding as u8,
         n_key_field: 1,
         n_all_field: 2,
         a_sort_flags: vec![u8::from(key.sort_order.desc), 0],
         a_coll: vec![Some(Arc::new(collation)), None],
-    })
+    }, failure))
 }
 
 /// The row loop of `PRAGMA integrity_check` for one ordinary table (`pragma.c`): for every row,
@@ -47658,7 +49018,6 @@ fn integrity_declared_key(
 fn integrity_check_table_rows(
     ctx: &mut ExecContext<'_>,
     db_id: DatabaseId,
-    schema_name: &str,
     tbl: &TableSchema,
     indexes: &[&IndexSchema],
     is_quick: bool,
@@ -47676,7 +49035,8 @@ fn integrity_check_table_rows(
         NumericAffinity,
     }
 
-    let (enc, _) = slot_encoding_and_name(ctx, db_id);
+    let (enc, schema_name) = slot_encoding_and_name(ctx, db_id);
+    let schema_name = schema_name.as_str();
     let rules: Vec<(bool, TypeRule)> = tbl
         .columns
         .iter()
@@ -47732,28 +49092,51 @@ fn integrity_check_table_rows(
         }
     };
 
-    let declared_key = if !is_quick {
-        let key_for = |index: &IndexSchema| {
-            integrity_declared_key(db_id, tbl, index, ctx.collations, enc)
-                .map(|key| (index.root_pgno, key))
+    let declared_keys = if !is_quick {
+        let key_for = |index: &IndexSchema, allow_application_binary| {
+            declared_rowid_index_key(db_id, tbl, index, ctx.collations, enc, allow_application_binary)
+            .map(|(key, failure)| (index.root_pgno, key, failure))
         };
         match indexes {
-            [index] => key_for(index),
+            [index] => [key_for(index, true), None],
+            [first, second]
+                if first.root_pgno != second.root_pgno
+                    && application_binary_rowid_index(tbl, first).is_some()
+                    && application_binary_rowid_index(tbl, second).is_some() =>
+            {
+                match (key_for(first, true), key_for(second, true)) {
+                    (Some(first_key), Some(second_key)) => [Some(first_key), Some(second_key)],
+                    _ => [None, None],
+                }
+            }
             [first, second] if first.root_pgno != second.root_pgno => {
-                [(*first, *second), (*second, *first)].into_iter().find_map(|(mixed, ordinary)| {
-                    let column = ordinary_single_column_index(tbl, ordinary)?;
-                    if mixed.columns.first()?.col_idx == Some(column) {
+                let pairs = [(*first, *second), (*second, *first)];
+                let binary_key = pairs.into_iter().find_map(|(binary, nocase)| {
+                    if !ctx.collations.has_registration_comparator("NOCASE")
+                        || !stock_nocase_rowid_index(tbl, nocase)
+                        || application_binary_rowid_index(tbl, binary).is_none()
+                    {
                         return None;
                     }
-                    key_for(mixed)
-                })
+                    key_for(binary, true)
+                });
+                let key = binary_key.or_else(|| {
+                    pairs.into_iter().find_map(|(mixed, ordinary)| {
+                        let column = ordinary_single_column_index(tbl, ordinary)?;
+                        if mixed.columns.first()?.col_idx == Some(column) {
+                            return None;
+                        }
+                        key_for(mixed, false)
+                    })
+                });
+                [key, None]
             }
-            _ => None,
+            _ => [None, None],
         }
     } else {
-        None
+        [None, None]
     };
-    let (cid, mut declared_cursor) = {
+    let (cid, mut declared_cursors) = {
         let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
             return Ok(());
         };
@@ -47762,8 +49145,10 @@ fn integrity_check_table_rows(
         } else {
             bt.open_table_cursor(tbl.root_pgno, false)
         };
-        let cursor = declared_key.map(|(root, key)| (root, bt.bc_cursor(root, false, true), key));
-        (cid, cursor)
+        let cursors = declared_keys.map(|key| {
+            key.map(|(root, key, failure)| (root, bt.bc_cursor(root, false, true), key, failure))
+        });
+        (cid, cursors)
     };
     let res = (|| -> Result<()> {
         let mut has_row = {
@@ -47880,13 +49265,12 @@ fn integrity_check_table_rows(
                 let scope = make_single_table_scope(tbl, schema_name, None, rowid, &vals);
                 let mut failed = false;
                 for chk in &tbl.checks {
-                    let cv = eval_expr(
+                    let cv = eval_schema_expr(
                         ctx,
                         &chk.expr,
                         &[],
                         std::slice::from_ref(&scope),
-                        &CteStore::default(),
-                        None,
+                        "a CHECK constraint",
                     )?;
                     let blob_encoding = match cv {
                         Value::Blob(_) => {
@@ -47929,9 +49313,10 @@ fn integrity_check_table_rows(
                         .slot_mut(db_id)
                         .and_then(|s| s.btree.as_mut())
                         .ok_or_else(|| SqliteError::misuse("integrity_check: btree closed"))?;
-                    let mut index_cursor = declared_cursor
-                        .as_mut()
-                        .filter(|(root, _, _)| *root == idx.root_pgno);
+                    let mut index_cursor = declared_cursors
+                        .iter_mut()
+                        .flatten()
+                        .find(|(root, ..)| *root == idx.root_pgno);
                     // An index entry must exist for the current table row. The entry that is
                     // found is examined in the same descent (pragma.c, after `ckUniq`): for a
                     // rowid table the rowid must be the LAST field of the index record, and a
@@ -47942,12 +49327,13 @@ fn integrity_check_table_rows(
                         let n_all = keys.len();
                         let mut present = false;
                         let mut found: Option<Vec<Value>> = None;
-                        if let Some((_, cursor, key_info)) = &mut index_cursor {
+                        if let Some((_, cursor, key_info, failure)) = &mut index_cursor {
                             use sqliters_vdbe::vdbeaux_rt::{UnpackedRecord, sqlite3_vdbe_record_unpack};
 
                             let packed = encode_record_with_encoding(&keys, enc);
                             let registers = sqlite3_vdbe_record_unpack(key_info, &packed, n_all);
                             let mut unpacked = UnpackedRecord::new(key_info, &registers, n_all as u16, 0);
+                            unpacked.set_callback_error(failure.as_ref());
                             unpacked.find_compare();
                             // C's OP_Found keeps this cursor between table rows. In particular,
                             // a legacy index under the declared rule must follow C's descent
@@ -48008,10 +49394,10 @@ fn integrity_check_table_rows(
                                 continue;
                             }
                             let differs = idx.columns.iter().enumerate().any(|(kk, ic)| {
-                                let binary = if let Some((_, _, key_info)) = &index_cursor {
+                                let binary = if let Some((_, _, key_info, _)) = &index_cursor {
                                     key_info.a_coll[kk]
                                         .as_ref()
-                                        .is_none_or(|collation| collation.is_binary)
+                                        .is_none_or(|collation| collation.name.eq_ignore_ascii_case("BINARY"))
                                 } else {
                                     ic.sort_order.custom_collation.is_none()
                                         && ic.sort_order.collation == Collation::Binary
@@ -48093,7 +49479,7 @@ fn integrity_check_table_rows(
     })();
     if let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) {
         bt.close_cursor(cid);
-        if let Some((_, cursor, _)) = &mut declared_cursor {
+        for (_, cursor, ..) in declared_cursors.iter_mut().flatten() {
             bt.bc_close_cursor(cursor);
         }
     }
@@ -48935,10 +50321,6 @@ fn exec_pragma(
         }
         "TABLE_INFO" | "TABLE_XINFO" => {
             let is_xinfo = upper == "TABLE_XINFO";
-            let Some(pv) = value else {
-                return Ok(QueryOutput::default());
-            };
-            let tname = pragma_to_string(pv);
             let mut cols = vec![
                 "cid".to_owned(),
                 "name".to_owned(),
@@ -48950,6 +50332,13 @@ fn exec_pragma(
             if is_xinfo {
                 cols.push("hidden".to_owned());
             }
+            let Some(pv) = value else {
+                return Ok(QueryOutput {
+                    column_names: cols,
+                    rows: Vec::new(),
+                });
+            };
+            let tname = pragma_to_string(pv);
 
             enum PragmaInfoTarget {
                 Table(Box<TableSchema>, Option<Vec<bool>>),
@@ -51989,35 +53378,23 @@ fn infer_pragma_columns(name: &str, value: Option<&PragmaValue>) -> Vec<String> 
             }
         }
         "DATABASE_LIST" => vec!["seq".to_owned(), "name".to_owned(), "file".to_owned()],
-        "TABLE_INFO" => {
-            if value.is_none() {
-                Vec::new()
-            } else {
-                vec![
-                    "cid".to_owned(),
-                    "name".to_owned(),
-                    "type".to_owned(),
-                    "notnull".to_owned(),
-                    "dflt_value".to_owned(),
-                    "pk".to_owned(),
-                ]
-            }
-        }
-        "TABLE_XINFO" => {
-            if value.is_none() {
-                Vec::new()
-            } else {
-                vec![
-                    "cid".to_owned(),
-                    "name".to_owned(),
-                    "type".to_owned(),
-                    "notnull".to_owned(),
-                    "dflt_value".to_owned(),
-                    "pk".to_owned(),
-                    "hidden".to_owned(),
-                ]
-            }
-        }
+        "TABLE_INFO" => vec![
+            "cid".to_owned(),
+            "name".to_owned(),
+            "type".to_owned(),
+            "notnull".to_owned(),
+            "dflt_value".to_owned(),
+            "pk".to_owned(),
+        ],
+        "TABLE_XINFO" => vec![
+            "cid".to_owned(),
+            "name".to_owned(),
+            "type".to_owned(),
+            "notnull".to_owned(),
+            "dflt_value".to_owned(),
+            "pk".to_owned(),
+            "hidden".to_owned(),
+        ],
         "INDEX_LIST" => {
             if value.is_none() {
                 Vec::new()

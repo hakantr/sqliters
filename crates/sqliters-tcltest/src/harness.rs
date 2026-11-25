@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ use sqliters_core::{
     StepResult, WalCheckpointMode, WindowAggregateInstance,
 };
 use sqliters_types::{ErrorCode, LockGeometry, SqliteError, Value, extended, format_sqlite_real};
+use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
 use sqliters_vfs::{
     LockLevel, OpenFlags, OsVfs, ShmOpenOptions, SyncFlags, UNIX_EPOCH_JD_MS, Vfs, VfsFile, WalShm,
 };
@@ -27,6 +28,8 @@ use crate::list::{format_list, fpnum_compare, md5_hex, parse_list};
 use crate::regex::{Regex, glob_match};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+const DEFAULT_EVAL_CACHE_LIMIT: usize = 10;
+const MAX_EVAL_CACHE_LIMIT: usize = 100;
 
 /// Default `testfixture` page size (`SQLITE_DEFAULT_PAGE_SIZE=1024` in `sqlite/main.mk`).
 pub const TESTFIXTURE_DEFAULT_PAGE_SIZE: u32 = 1024;
@@ -176,6 +179,9 @@ pub(crate) fn eval_global_in_active_interp(script: &str) -> Option<(TclResult<St
 
 struct DbHandle {
     conn: Rc<Connection>,
+    eval_statements: VecDeque<Statement>,
+    eval_cache_limit: usize,
+    last_sort: u32,
     nullvalue: String,
     extended_result_codes: bool,
     last_errcode: i32,
@@ -192,6 +198,8 @@ enum DbSlot {
     Present(DbHandle),
     Closing {
         nullvalue: String,
+        eval_cache_limit: usize,
+        last_sort: u32,
         extended_result_codes: bool,
         cmd_registered: bool,
         eval_refs: usize,
@@ -300,7 +308,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_db_config", "sqlite3_db_config"),
     ("sqlite3_db_config_lookaside", "noop_zero"),
     ("sqlite3_config_lookaside", "noop_zero"),
-    ("sqlite3_test_control", "noop_zero"),
+    ("sqlite3_test_control", "sqlite3_test_control"),
     ("sqlite3_soft_heap_limit", "noop_zero"),
     ("sqlite3_soft_heap_limit64", "noop_zero"),
     ("sqlite3_hard_heap_limit64", "noop_zero"),
@@ -692,7 +700,6 @@ pub struct SqliteTestHost {
     pub source_roots: Vec<PathBuf>,
     prng_state: u64,
     last_vmstep: u64,
-    last_sort: u64,
     fts5_may_be_corrupt: bool,
 }
 
@@ -792,7 +799,6 @@ impl SqliteTestHost {
             source_roots,
             prng_state: 0x1234_5678_9abc_def0,
             last_vmstep: 0,
-            last_sort: 0,
             fts5_may_be_corrupt: false,
         }))
     }
@@ -877,6 +883,9 @@ impl SqliteTestHost {
             db_id,
             DbSlot::Present(DbHandle {
                 conn: Rc::new(conn),
+                eval_statements: VecDeque::new(),
+                eval_cache_limit: DEFAULT_EVAL_CACHE_LIMIT,
+                last_sort: 0,
                 nullvalue: String::new(),
                 extended_result_codes: false,
                 last_errcode: 0,
@@ -1826,6 +1835,22 @@ fn dispatch_host_builtin(
         "testvfs" => Err(TclControl::Error(
             "C testvfs is not supported in safe Rust harness".to_string(),
         )),
+        "sqlite3_test_control" => {
+            if args.first().is_none_or(|op| op != "SQLITE_TESTCTRL_LOCALTIME_FAULT") {
+                return Ok("0".to_string());
+            }
+            let [_, value] = args else {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_LOCALTIME_FAULT 0|1|2\""
+                        .to_string(),
+                ));
+            };
+            let mode = parse_tcl_int(value.trim())
+                .and_then(|integer| i32::try_from(integer).ok())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{value}\"")))?;
+            sqliters_vdbe::functions::set_test_localtime_fault(mode);
+            Ok(String::new())
+        }
         "noop_zero" => Ok("0".to_string()),
         _ => Err(TclControl::Error(format!(
             "invalid command name \"{invoked_name}\""
@@ -2031,13 +2056,9 @@ fn dispatch_db_method(
         }
         "version" => Ok(sqliters_types::SQLITE_VERSION.to_string()),
         "eval" => db_eval(host, interp, db_id, &args[1..]),
-        "one" | "onecolumn" => {
+        "one" | "onecolumn" | "exists" => {
             let sql = args.get(1).map_or("", String::as_str);
-            db_onecolumn(host, interp, db_id, sql)
-        }
-        "exists" => {
-            let sql = args.get(1).map_or("", String::as_str);
-            db_exists(host, interp, db_id, sql)
+            db_eval_first(host, interp, db_id, sql, sub == "exists")
         }
         "interrupt" => {
             let ih = {
@@ -2073,7 +2094,14 @@ fn dispatch_db_method(
             let h = host.borrow();
             match args.get(1).map(|s| s.as_str()) {
                 Some("vmstep") => Ok(h.last_vmstep.to_string()),
-                Some("sort") => Ok(h.last_sort.to_string()),
+                Some("sort") => {
+                    let count = match h.dbs.get(&db_id) {
+                        Some(DbSlot::Present(db)) => db.last_sort,
+                        Some(DbSlot::Closing { last_sort, .. }) => *last_sort,
+                        None => 0,
+                    };
+                    Ok(count.to_string())
+                }
                 _ => Ok("0".to_string()),
             }
         }
@@ -2096,8 +2124,11 @@ fn dispatch_db_method(
         "incrblob" => db_incrblob_cmd(host, db_name, db_id, &args[1..]),
         "backup" => db_backup_or_restore_cmd(host, interp, db_name, db_id, false, &args[1..]),
         "restore" => db_backup_or_restore_cmd(host, interp, db_name, db_id, true, &args[1..]),
-        "cache"
-        | "profile"
+        "cache" => {
+            let _interp = enter_interp_scope(interp);
+            db_cache_cmd(host, db_id, &args[1..])
+        }
+        "profile"
         | "collation_needed"
         | "enable_load_extension"
         | "bind_fallback"
@@ -2109,8 +2140,44 @@ fn dispatch_db_method(
     }
 }
 
+fn flush_eval_cache(host: &SharedHost, db_id: DbId) {
+    let statements = {
+        let mut h = host.borrow_mut();
+        match h.dbs.get_mut(&db_id) {
+            Some(DbSlot::Present(db)) => std::mem::take(&mut db.eval_statements),
+            _ => return,
+        }
+    };
+    drop(statements);
+}
+
+fn db_cache_cmd(host: &SharedHost, db_id: DbId, args: &[String]) -> TclResult<String> {
+    match args {
+        [sub] if sub == "flush" => flush_eval_cache(host, db_id),
+        [sub, size] if sub == "size" => {
+            let limit = parse_tcl_int(size.trim())
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{size}\"")))?;
+            if limit < 0 {
+                flush_eval_cache(host, db_id);
+            }
+            let mut h = host.borrow_mut();
+            if let Some(DbSlot::Present(db)) = h.dbs.get_mut(&db_id) {
+                db.eval_cache_limit = (limit.max(0) as usize).min(MAX_EVAL_CACHE_LIMIT);
+            }
+        }
+        [sub, ..] if sub != "flush" && sub != "size" => {
+            return Err(TclControl::Error(format!("bad option \"{sub}\": must be flush or size")));
+        }
+        _ => return Err(TclControl::Error("wrong # args to db cache".to_owned())),
+    }
+    Ok(String::new())
+}
+
 fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<String> {
     close_db_incrblobs(host, db_id);
+    // Only statements checked out of the internal cache should keep the handle busy.
+    flush_eval_cache(host, db_id);
     let conn = {
         let mut h = host.borrow_mut();
         let Some(slot) = h.dbs.get_mut(&db_id) else {
@@ -2138,6 +2205,8 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
             slot,
             DbSlot::Closing {
                 nullvalue: db.nullvalue.clone(),
+                eval_cache_limit: db.eval_cache_limit,
+                last_sort: db.last_sort,
                 extended_result_codes: db.extended_result_codes,
                 cmd_registered: db.cmd_registered,
                 eval_refs: db.eval_refs,
@@ -2168,6 +2237,8 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
                 match h.dbs.remove(&db_id) {
                     Some(DbSlot::Closing {
                         nullvalue,
+                        eval_cache_limit,
+                        last_sort,
                         extended_result_codes,
                         cmd_registered,
                         eval_refs,
@@ -2178,6 +2249,9 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
                             db_id,
                             DbSlot::Present(DbHandle {
                                 conn: Rc::new(connection),
+                                eval_statements: VecDeque::new(),
+                                eval_cache_limit,
+                                last_sort,
                                 nullvalue,
                                 extended_result_codes,
                                 last_errcode: error.code as i32,
@@ -2404,6 +2478,90 @@ fn bind_tcl_sql_parameters(stmt: &mut Statement, interp: &TclInterp) -> Result<(
     Ok(())
 }
 
+fn cache_sql(sql: &str) -> &str {
+    sql.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+fn take_eval_statement(host: &SharedHost, db_id: DbId, sql: &str) -> Option<(Statement, usize)> {
+    let sql = cache_sql(sql);
+    let mut h = host.borrow_mut();
+    let Some(DbSlot::Present(db)) = h.dbs.get_mut(&db_id) else { return None };
+    let position = db.eval_statements.iter().position(|stmt| {
+        let key = cache_sql(stmt.sql());
+        !key.is_empty() && sql.starts_with(key) && (sql.len() == key.len() || key.ends_with(';'))
+    })?;
+    let stmt = db.eval_statements.remove(position)?;
+    let tail_len = sql.len() - cache_sql(stmt.sql()).len();
+    Some((stmt, tail_len))
+}
+
+fn checkout_eval_statement(
+    host: &SharedHost, interp: &mut TclInterp, db_id: DbId, conn: Rc<Connection>, sql: &str,
+) -> TclResult<(Statement, usize)> {
+    let prepared = if let Some(cached) = take_eval_statement(host, db_id, sql) {
+        Ok(cached)
+    } else {
+        let _interp_guard = enter_interp_scope(interp);
+        conn.prepare(sql).map(|stmt| {
+            let tail_len = stmt.tail().len();
+            (stmt, tail_len)
+        })
+    };
+    // A row body can close the database. The live statement owns its execution,
+    // and the temporary connection reference must be dropped before stepping.
+    drop(conn);
+    let (mut stmt, tail_len) = prepared.map_err(|error| eval_statement_error(host, db_id, &error))?;
+    if let Err(error) = bind_tcl_sql_parameters(&mut stmt, interp) {
+        let _ = stmt.finalize();
+        return Err(eval_statement_error(host, db_id, &error));
+    }
+    Ok((stmt, tail_len))
+}
+
+fn eval_statement_error(host: &SharedHost, db_id: DbId, error: &SqliteError) -> TclControl {
+    let message = sqlite_err_text(error);
+    host.borrow_mut().set_db_error(db_id, error.code as i32, error.extended_code, message.clone());
+    TclControl::Error(message)
+}
+
+fn publish_eval_sort(
+    host: &SharedHost, db_id: DbId, stmt: &mut Statement, existing_estimate: Option<u32>,
+) {
+    let completed_sort = stmt.completed_sort_count();
+    let machine_sort = stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true);
+    let sort_count = completed_sort.or(existing_estimate).unwrap_or(machine_sort);
+    if let Some(DbSlot::Present(db)) = host.borrow_mut().dbs.get_mut(&db_id) {
+        db.last_sort = sort_count;
+    }
+}
+
+fn release_eval_statement(
+    host: &SharedHost, interp: &mut TclInterp, db_id: DbId, mut stmt: Statement,
+) -> Result<(), SqliteError> {
+    let _interp_guard = enter_interp_scope(interp);
+    let cache_enabled = matches!(host.borrow().dbs.get(&db_id), Some(DbSlot::Present(db))
+        if db.cmd_registered && db.eval_cache_limit > 0);
+    if !cache_enabled || cache_sql(stmt.sql()).is_empty() {
+        return stmt.finalize();
+    }
+
+    // Rewind the real statement without clearing its counters on a Tcl body exit.
+    stmt.reset()?;
+    let evicted = {
+        let mut h = host.borrow_mut();
+        match h.dbs.get_mut(&db_id) {
+            Some(DbSlot::Present(db)) if db.cmd_registered && db.eval_cache_limit > 0 => {
+                db.eval_statements.push_front(stmt);
+                let kept = db.eval_cache_limit.min(db.eval_statements.len());
+                db.eval_statements.split_off(kept)
+            }
+            _ => VecDeque::from([stmt]),
+        }
+    };
+    drop(evicted);
+    Ok(())
+}
+
 /// Streaming `$db eval ?-withoutnulls? $sql ?varName? ?body?` matching `tclsqlite.c`
 /// (`dbEvalInit` / `dbEvalStep` / `dbEvalFinalize`) with zero `RefCell` borrows held
 /// across `interp.eval(body)` or core `prepare` / `step` / `finalize` calls.
@@ -2497,11 +2655,7 @@ fn db_eval(
         let (conn, initial_nullvalue) = checkout_db_conn(host, db_id)?;
         let used_sort = conn.select_uses_temp_sort(rem);
         let is_count_query = rem.to_ascii_lowercase().contains("count(");
-        {
-            let mut h = host.borrow_mut();
-            h.last_sort = u64::from(used_sort);
-            h.last_vmstep = 20;
-        }
+        host.borrow_mut().last_vmstep = 20;
         if used_sort {
             for var in ["sqlite_sort_count", "::sqlite_sort_count"] {
                 let prev = interp
@@ -2512,33 +2666,7 @@ fn db_eval(
                 let _ = interp.set_var(var, (prev + 1).to_string());
             }
         }
-        let prep_res = {
-            let _interp_guard = enter_interp_scope(interp);
-            conn.prepare(rem)
-        };
-        let mut stmt = match prep_res {
-            Ok(s) => s,
-            Err(e) => {
-                drop(conn);
-                let msg = sqlite_err_text(&e);
-                host.borrow_mut()
-                    .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-                return Err(TclControl::Error(msg));
-            }
-        };
-        // Drop `Rc<Connection>` immediately so `db close` inside `interp.eval(body)` sees
-        // `Rc::strong_count == 1` and exercises real `Connection::try_close()` -> `SQLITE_BUSY`!
-        drop(conn);
-
-        if let Err(e) = bind_tcl_sql_parameters(&mut stmt, interp) {
-            let _ = stmt.finalize();
-            let msg = sqlite_err_text(&e);
-            host.borrow_mut()
-                .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-            return Err(TclControl::Error(msg));
-        }
-
-        let next_tail_len = stmt.tail().len();
+        let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem)?;
         let cur_rem_len = rem.len();
         let mut wrote_array_star = false;
 
@@ -2547,6 +2675,15 @@ fn db_eval(
                 let _interp_guard = enter_interp_scope(interp);
                 stmt.step()
             };
+            // Tcl publishes SORT when stepping reaches a terminal result.
+            if !matches!(&step_res, Ok(StepResult::Row(_))) {
+                // A datatype mismatch can halt before the planned sort runs.
+                let estimate = match &step_res {
+                    Err(error) if error.code == ErrorCode::Mismatch => None,
+                    _ => Some(u32::from(used_sort)),
+                };
+                publish_eval_sort(host, db_id, &mut stmt, estimate);
+            }
             match step_res {
                 Ok(StepResult::Row(row)) => {
                     if is_count_query && let Some(Value::Integer(n)) = row.values().first() {
@@ -2580,10 +2717,7 @@ fn db_eval(
                         match interp.eval(body) {
                             Ok(_) | Err(TclControl::Continue) => {}
                             Err(TclControl::Break) => {
-                                let fin_res = {
-                                    let _interp_guard = enter_interp_scope(interp);
-                                    stmt.finalize()
-                                };
+                                let fin_res = release_eval_statement(host, interp, db_id, stmt);
                                 if let Err(fin_err) = fin_res {
                                     let msg = sqlite_err_text(&fin_err);
                                     host.borrow_mut().set_db_error(
@@ -2598,12 +2732,8 @@ fn db_eval(
                                 return Ok(String::new());
                             }
                             Err(ctrl) => {
-                                // Finalize `stmt` deterministically, recording any finalize error
-                                // on `db` while preserving Tcl body control/error priority.
-                                let fin_res = {
-                                    let _interp_guard = enter_interp_scope(interp);
-                                    stmt.finalize()
-                                };
+                                // Release the statement while preserving Tcl body control/error priority.
+                                let fin_res = release_eval_statement(host, interp, db_id, stmt);
                                 if let Err(fin_err) = fin_res {
                                     let msg = sqlite_err_text(&fin_err);
                                     host.borrow_mut().set_db_error(
@@ -2651,10 +2781,7 @@ fn db_eval(
             }
         }
 
-        let fin_res = {
-            let _interp_guard = enter_interp_scope(interp);
-            stmt.finalize()
-        };
+        let fin_res = release_eval_statement(host, interp, db_id, stmt);
         if let Err(fin_err) = fin_res {
             let msg = sqlite_err_text(&fin_err);
             host.borrow_mut().set_db_error(
@@ -2680,11 +2807,12 @@ fn db_eval(
     }
 }
 
-fn db_onecolumn(
+fn db_eval_first(
     host: &SharedHost,
     interp: &mut TclInterp,
     db_id: DbId,
     sql: &str,
+    exists: bool,
 ) -> TclResult<String> {
     let _eval_guard = DbEvalScopeGuard::enter(host, db_id);
     host.borrow_mut().clear_db_error(db_id);
@@ -2694,166 +2822,44 @@ fn db_onecolumn(
             break;
         }
         let (conn, nv) = checkout_db_conn(host, db_id)?;
-        let prep_res = {
-            let _interp_guard = enter_interp_scope(interp);
-            conn.prepare(rem)
-        };
-        let mut stmt = match prep_res {
-            Ok(s) => s,
-            Err(e) => {
-                drop(conn);
-                let msg = sqlite_err_text(&e);
-                host.borrow_mut()
-                    .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-                return Err(TclControl::Error(msg));
-            }
-        };
-        drop(conn);
-        if let Err(e) = bind_tcl_sql_parameters(&mut stmt, interp) {
-            let _ = stmt.finalize();
-            let msg = sqlite_err_text(&e);
-            host.borrow_mut()
-                .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-            return Err(TclControl::Error(msg));
-        }
-        let next_tail_len = stmt.tail().len();
-        let cur_len = rem.len();
+        let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem)?;
         let step_res = {
             let _interp_guard = enter_interp_scope(interp);
             stmt.step()
         };
         match step_res {
             Ok(StepResult::Row(row)) => {
-                let first = row
-                    .get(0)
-                    .map(|v| value_to_tcl_str(v, &nv))
-                    .unwrap_or_default();
-                {
-                    let _interp_guard = enter_interp_scope(interp);
-                    let _ = stmt.finalize();
-                }
+                let result = if exists {
+                    "1".to_owned()
+                } else {
+                    row.get(0).map(|v| value_to_tcl_str(v, &nv)).unwrap_or_default()
+                };
+                // Like an early break from eval, a row retains the real counters
+                // on the reset statement for its next checkout.
+                let _ = release_eval_statement(host, interp, db_id, stmt);
                 host.borrow_mut().clear_db_error(db_id);
-                return Ok(first);
+                return Ok(result);
             }
             Ok(StepResult::Done) => {
-                let fin_res = {
-                    let _interp_guard = enter_interp_scope(interp);
-                    stmt.finalize()
-                };
-                if let Err(e) = fin_res {
-                    let msg = sqlite_err_text(&e);
-                    host.borrow_mut().set_db_error(
-                        db_id,
-                        e.code as i32,
-                        e.extended_code,
-                        msg.clone(),
-                    );
-                    return Err(TclControl::Error(msg));
-                }
+                publish_eval_sort(host, db_id, &mut stmt, None);
+                release_eval_statement(host, interp, db_id, stmt)
+                    .map_err(|error| eval_statement_error(host, db_id, &error))?;
             }
-            Err(e) => {
+            Err(error) => {
+                publish_eval_sort(host, db_id, &mut stmt, None);
                 {
                     let _interp_guard = enter_interp_scope(interp);
                     let _ = stmt.finalize();
                 }
-                let msg = sqlite_err_text(&e);
-                host.borrow_mut()
-                    .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-                return Err(TclControl::Error(msg));
+                return Err(eval_statement_error(host, db_id, &error));
             }
         }
-        if next_tail_len >= cur_len {
+        if next_tail_len >= rem.len() {
             break;
         }
-        rem = &rem[cur_len - next_tail_len..];
+        rem = &rem[rem.len() - next_tail_len..];
     }
-    Ok(String::new())
-}
-
-fn db_exists(
-    host: &SharedHost,
-    interp: &mut TclInterp,
-    db_id: DbId,
-    sql: &str,
-) -> TclResult<String> {
-    let _eval_guard = DbEvalScopeGuard::enter(host, db_id);
-    host.borrow_mut().clear_db_error(db_id);
-    let mut rem = sql;
-    while !rem.is_empty() {
-        if matches!(sqliters_syntax::parse_one(rem), Ok((None, _))) {
-            break;
-        }
-        let (conn, _) = checkout_db_conn(host, db_id)?;
-        let prep_res = {
-            let _interp_guard = enter_interp_scope(interp);
-            conn.prepare(rem)
-        };
-        let mut stmt = match prep_res {
-            Ok(s) => s,
-            Err(e) => {
-                drop(conn);
-                let msg = sqlite_err_text(&e);
-                host.borrow_mut()
-                    .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-                return Err(TclControl::Error(msg));
-            }
-        };
-        drop(conn);
-        if let Err(e) = bind_tcl_sql_parameters(&mut stmt, interp) {
-            let _ = stmt.finalize();
-            let msg = sqlite_err_text(&e);
-            host.borrow_mut()
-                .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-            return Err(TclControl::Error(msg));
-        }
-        let next_tail_len = stmt.tail().len();
-        let cur_len = rem.len();
-        let step_res = {
-            let _interp_guard = enter_interp_scope(interp);
-            stmt.step()
-        };
-        match step_res {
-            Ok(StepResult::Row(_)) => {
-                {
-                    let _interp_guard = enter_interp_scope(interp);
-                    let _ = stmt.finalize();
-                }
-                host.borrow_mut().clear_db_error(db_id);
-                return Ok("1".to_string());
-            }
-            Ok(StepResult::Done) => {
-                let fin_res = {
-                    let _interp_guard = enter_interp_scope(interp);
-                    stmt.finalize()
-                };
-                if let Err(e) = fin_res {
-                    let msg = sqlite_err_text(&e);
-                    host.borrow_mut().set_db_error(
-                        db_id,
-                        e.code as i32,
-                        e.extended_code,
-                        msg.clone(),
-                    );
-                    return Err(TclControl::Error(msg));
-                }
-            }
-            Err(e) => {
-                {
-                    let _interp_guard = enter_interp_scope(interp);
-                    let _ = stmt.finalize();
-                }
-                let msg = sqlite_err_text(&e);
-                host.borrow_mut()
-                    .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-                return Err(TclControl::Error(msg));
-            }
-        }
-        if next_tail_len >= cur_len {
-            break;
-        }
-        rem = &rem[cur_len - next_tail_len..];
-    }
-    Ok("0".to_string())
+    Ok(if exists { "0".to_owned() } else { String::new() })
 }
 
 fn run_sql_headless(
@@ -3690,6 +3696,9 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclRe
 
     let owner_db_id = rec.owner_db_id;
     let mode = rec.stmt.prepare_mode();
+    let extended = matches!(host.borrow().dbs.get(&owner_db_id),
+        Some(DbSlot::Present(db)) if db.extended_result_codes);
+    rec.stmt.set_c_nested_extended_codes(extended);
     let (reprepare_count, _) = rec.stmt.c_reprepare_status();
     let step_res = {
         let _interp_guard = enter_interp_scope(interp);
@@ -3731,7 +3740,11 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclRe
             if mode == PrepareMode::V1 && !matches!(e.code, ErrorCode::Busy | ErrorCode::Misuse) {
                 // The expired V1 early return leaves the connection diagnostic
                 // alone. An executed legacy error updates only db->errCode.
-                if !rec.stmt.c_v1_expired_before_run() {
+                if rec.stmt.c_nested_write_diagnostic() {
+                    host.borrow_mut().set_db_error(
+                        owner_db_id, e.code as i32, e.extended_code, sqlite_err_text(&e),
+                    );
+                } else if !rec.stmt.c_v1_expired_before_run() {
                     host.borrow_mut().set_db_step_status(owner_db_id, ErrorCode::Error as i32);
                 }
                 "SQLITE_ERROR".to_string()

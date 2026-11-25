@@ -5954,7 +5954,7 @@ fn group65_fk_two_direct_actions_and_one_nested_action_match_sqlite_counter() {
                  INSERT INTO grandchild VALUES(7);",
             ))
             .unwrap();
-            let count = |sql| db.query(sql, &[]).unwrap().rows[0].get_i64(0).unwrap();
+            let count = |sql: &str| db.query(sql, &[]).unwrap().rows[0].get_i64(0).unwrap();
 
             db.execute_batch("BEGIN; UPDATE parent SET k='6' WHERE k='007'").unwrap();
             assert_eq!(count("SELECT count(*) FROM branch_a WHERE k=6"), 1);
@@ -8183,4 +8183,8627 @@ fn group65_six_table_two_left_joins_keep_unqualified_nullable_sources_bound() {
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
         }
     }
+}
+
+#[test]
+fn group65_six_table_three_left_joins_keep_unqualified_nullable_sources_bound() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for cascade in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);
+                 ATTACH ':memory:' AS aux; ATTACH ':memory:' AS other; ATTACH ':memory:' AS third;
+                 ATTACH ':memory:' AS spare; ATTACH ':memory:' AS archive; ATTACH ':memory:' AS vault;"
+            )).unwrap();
+            for (schema, table, marker, has_second) in [
+                ("aux", "ta", 201, true), ("other", "tb", 302, false),
+                ("third", "tc", 403, cascade), ("spare", "td", 804, cascade),
+                ("archive", "te", 905, true), ("vault", "tf", 1006, true),
+            ] {
+                db.execute_batch(&format!(
+                    "CREATE TABLE {schema}.{table}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.{table} VALUES(1,1,{marker});"
+                )).unwrap();
+                if has_second {
+                    db.execute_batch(&format!("INSERT INTO {schema}.{table} VALUES(2,2,{})", 1000 + marker)).unwrap();
+                }
+            }
+            let second_key = if cascade { "b.p" } else { "a.p" };
+            let third_key = if cascade { "c.p" } else { "a.p" };
+            let sql = format!(
+                "SELECT a.marker,b.marker AS first_nullable,c.marker AS second_nullable,
+                        d.marker AS third_nullable,e.marker AS fifth_marker,f.marker+length(?1) AS sixth_marker
+                 FROM ta AS a LEFT JOIN tb AS b ON a.p=b.id LEFT JOIN tc AS c ON {second_key}=c.id
+                 LEFT JOIN td AS d ON {third_key}=d.id JOIN te AS e ON a.p=e.id JOIN tf AS f ON a.p=f.id"
+            );
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, first_b, rebound, reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let second_b = if rebound { Value::Integer(1602) } else { Value::Null };
+                let second_c = if rebound && cascade { Value::Integer(1403) } else { Value::Null };
+                let second_d = if rebound && cascade { Value::Integer(1804) } else { Value::Null };
+                assert_eq!(rows, [
+                    [201, first_b, 403, 804, 905, 1007].map(Value::Integer).to_vec(),
+                    vec![Value::Integer(1201), second_b, second_c, second_d,
+                         Value::Integer(1905), Value::Integer(2007)],
+                ]);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), [
+                    "marker", "first_nullable", "second_nullable", "third_nullable", "fifth_marker", "sixth_marker",
+                ]);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, 302, false, 0);
+            read(&mut modern, 302, false, 0);
+
+            db.execute_batch(
+                "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
+            ).unwrap();
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+            read(&mut modern, 602, true, 1);
+
+            db.execute_batch("CREATE TABLE other.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut modern, 602, true, 1);
+            db.execute_batch("ALTER TABLE vault.tf ADD COLUMN note TEXT").unwrap();
+            read(&mut modern, 602, true, 2);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_named_collation_alias_streams_covering_index_without_callbacks() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let sql = r#"SELECT y COLLATE "reverse sort" AS label FROM xy ORDER BY label"#;
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let connection = Connection::open_in_memory().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        connection.register_collation("reverse sort", move |left, right| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            right.cmp(left)
+        }).unwrap();
+        connection.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; CREATE TABLE xy(y);
+             INSERT INTO xy VALUES ('one'), ('two'), ('three');"
+        )).unwrap();
+        assert!(connection.select_uses_temp_sort(sql));
+        let collected = || connection.query(sql, &[]).unwrap().rows.iter()
+            .map(|row| row.get_str(0).unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(collected(), ["two", "three", "one"]);
+        assert!(calls.load(Ordering::Relaxed) > 0);
+
+        connection.execute(r#"CREATE INDEX xy_i2 ON xy(y COLLATE "reverse sort")"#).unwrap();
+        calls.store(0, Ordering::Relaxed);
+        assert!(!connection.select_uses_temp_sort(sql));
+        assert_eq!(collected(), ["two", "three", "one"]);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
+        assert!(connection.select_uses_temp_sort("SELECT y AS label FROM xy ORDER BY label"));
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_stock_binary_sort_counts_across_reset() {
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+
+    for (encoding, width) in [("UTF-8", 3100), ("UTF-16le", 1550), ("UTF-16be", 1550)] {
+        let path = std::env::temp_dir().join(format!("sqliters-strict-stock-sort-{encoding}-{}.db", std::process::id()));
+        let created = Command::new(c_p2a_helper()).arg(&path).arg(format!(
+            "PRAGMA page_size=512; PRAGMA encoding='{encoding}';
+             CREATE TABLE items(v TEXT,id INTEGER,bucket INT,PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<52)
+             INSERT INTO items SELECT printf('%02d',x%4)||substr(hex(zeroblob(1600)),1,{width}-2), x, x%5 FROM n;
+             PRAGMA integrity_check;"
+        )).output().unwrap();
+        assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+        assert_eq!(created.stdout, b"ok\n");
+        let before = std::fs::read(&path).unwrap();
+        let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+        db.execute_batch("PRAGMA cache_size=1; PRAGMA temp_store=FILE;").unwrap();
+
+        let sql = "SELECT id FROM items ORDER BY v COLLATE BINARY NULLS LAST,bucket DESC,id DESC";
+        let mut expected: Vec<i64> = (1..=52).collect();
+        expected.sort_by_key(|&id| (id % 4, -(id % 5), -id));
+        for v1 in [true, false] {
+            db.execute_batch("PRAGMA threads=0").unwrap();
+            let mut statement = if v1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
+            let StepResult::Row(first) = statement.step().unwrap() else { panic!("missing initial sorted row"); };
+            assert_eq!(first.get_i64(0), Some(expected[0]));
+            assert_eq!(statement.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+            db.execute_batch("PRAGMA threads=2").unwrap();
+            statement.reset().unwrap();
+            for &id in &expected {
+                let StepResult::Row(row) = statement.step().unwrap() else { panic!("missing row after reset"); };
+                assert_eq!(row.get_i64(0), Some(id));
+            }
+            assert!(matches!(statement.step().unwrap(), StepResult::Done));
+            assert_eq!(statement.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 2);
+            statement.finalize().unwrap();
+        }
+
+        let mut topn = db.prepare(&format!("{sql} LIMIT 7 OFFSET 2")).unwrap();
+        for &id in &expected[2..9] {
+            let StepResult::Row(row) = topn.step().unwrap() else { panic!("missing top-N row"); };
+            assert_eq!(row.get_i64(0), Some(id));
+        }
+        assert!(matches!(topn.step().unwrap(), StepResult::Done));
+        assert_eq!(topn.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 1);
+        topn.finalize().unwrap();
+        drop(db);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn group65_six_table_four_left_joins_keep_unqualified_nullable_sources_bound() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for inner_uses_nullable in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);
+                 ATTACH ':memory:' AS aux; ATTACH ':memory:' AS other; ATTACH ':memory:' AS third;
+                 ATTACH ':memory:' AS spare; ATTACH ':memory:' AS archive; ATTACH ':memory:' AS vault;"
+            )).unwrap();
+            for (schema, table, marker, has_second) in [
+                ("aux", "ta", 201, true), ("other", "tb", 302, false),
+                ("third", "tc", 403, false), ("spare", "td", 804, false),
+                ("archive", "te", 905, false), ("vault", "tf", 1006, true),
+            ] {
+                db.execute_batch(&format!(
+                    "CREATE TABLE {schema}.{table}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.{table} VALUES(1,1,{marker});"
+                )).unwrap();
+                if has_second {
+                    db.execute_batch(&format!("INSERT INTO {schema}.{table} VALUES(2,2,{})", 1000 + marker)).unwrap();
+                }
+            }
+            let key = if inner_uses_nullable { "b.p" } else { "a.p" };
+            let sql = format!(
+                "SELECT a.marker,b.marker AS first_nullable,c.marker AS second_nullable,
+                        d.marker AS third_nullable,e.marker AS fourth_nullable,f.marker+length(?1) AS sixth_marker
+                 FROM ta AS a LEFT JOIN tb AS b ON a.p=b.id LEFT JOIN tc AS c ON a.p=c.id
+                 LEFT JOIN td AS d ON a.p=d.id LEFT JOIN te AS e ON a.p=e.id JOIN tf AS f ON {key}=f.id"
+            );
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, first_b, rebound, reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let mut expected = vec![[201, first_b, 403, 804, 905, 1007].map(Value::Integer).to_vec()];
+                if rebound || !inner_uses_nullable {
+                    let second_b = if rebound { Value::Integer(1602) } else { Value::Null };
+                    expected.push(vec![Value::Integer(1201), second_b, Value::Null, Value::Null,
+                                       Value::Null, Value::Integer(2007)]);
+                }
+                assert_eq!(rows, expected);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), [
+                    "marker", "first_nullable", "second_nullable", "third_nullable", "fourth_nullable", "sixth_marker",
+                ]);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, 302, false, 0);
+            read(&mut modern, 302, false, 0);
+
+            db.execute_batch(
+                "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
+            ).unwrap();
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+            read(&mut modern, 602, true, 1);
+
+            db.execute_batch("CREATE TABLE other.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut modern, 602, true, 1);
+            db.execute_batch("ALTER TABLE vault.tf ADD COLUMN note TEXT").unwrap();
+            read(&mut modern, 602, true, 2);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_inherited_application_collation_streams_forward_covering_index() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let sql = "SELECT x FROM xy ORDER BY x ASC";
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        db.register_collation("reverse sort", move |left, right| {
+            count.fetch_add(1, Ordering::Relaxed);
+            right.cmp(left)
+        }).unwrap();
+        db.execute_batch(&format!(
+            r#"PRAGMA encoding='{encoding}'; CREATE TABLE xy(x COLLATE "reverse sort");
+               INSERT INTO xy VALUES ('one'), ('two'), ('three');"#
+        )).unwrap();
+        let read = |sql| db.query(sql, &[]).unwrap().rows.iter()
+            .map(|row| row.get_str(0).unwrap().to_owned()).collect::<Vec<_>>();
+
+        assert!(db.select_uses_temp_sort(sql));
+        assert_eq!(read(sql), ["two", "three", "one"]);
+        assert!(calls.load(Ordering::Relaxed) > 0);
+
+        db.execute("CREATE INDEX xy_i ON xy(x)").unwrap();
+        calls.store(0, Ordering::Relaxed);
+        assert!(!db.select_uses_temp_sort(sql));
+        assert_eq!(read(sql), ["two", "three", "one"]);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
+        assert_eq!(read("SELECT x FROM xy ORDER BY x DESC"), ["one", "three", "two"]);
+        assert_eq!(read("SELECT x FROM xy ORDER BY x COLLATE BINARY ASC"), ["one", "three", "two"]);
+
+        db.execute(r#"REINDEX "reverse sort""#).unwrap();
+        calls.store(0, Ordering::Relaxed);
+        assert_eq!(read(sql), ["two", "three", "one"]);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
+        assert!(db.remove_collation("reverse sort").unwrap());
+        assert_eq!(db.query(sql, &[]).unwrap_err().message, "no such collation sequence: reverse sort");
+    }
+}
+
+#[test]
+fn group64_explicit_order_application_collation_streams_forward_covering_index() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let sql = r#"SELECT x FROM xy ORDER BY x COLLATE "reverse sort" ASC"#;
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            right.cmp(left)
+        }).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; CREATE TABLE xy(x TEXT);
+             INSERT INTO xy VALUES ('one'), ('two'), ('three');"
+        )).unwrap();
+        let read = |sql| db.query(sql, &[]).unwrap().rows.iter()
+            .map(|row| row.get_str(0).unwrap().to_owned()).collect::<Vec<_>>();
+
+        assert!(db.select_uses_temp_sort(sql));
+        assert_eq!(read(sql), ["two", "three", "one"]);
+        assert!(calls.load(Ordering::Relaxed) > 0);
+
+        db.execute(r#"CREATE INDEX xy_i ON xy(x COLLATE "reverse sort")"#).unwrap();
+        calls.store(0, Ordering::Relaxed);
+        assert!(!db.select_uses_temp_sort(sql));
+        assert_eq!(read(sql), ["two", "three", "one"]);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
+        assert!(db.select_uses_temp_sort("SELECT x FROM xy ORDER BY x COLLATE BINARY ASC"));
+        assert_eq!(read("SELECT x FROM xy ORDER BY x COLLATE BINARY ASC"), ["one", "three", "two"]);
+
+        let observed = Arc::clone(&calls);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            left.cmp(right)
+        }).unwrap();
+        db.execute(r#"REINDEX "reverse sort""#).unwrap();
+        calls.store(0, Ordering::Relaxed);
+        assert!(!db.select_uses_temp_sort(sql));
+        assert_eq!(read(sql), ["one", "three", "two"]);
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
+        assert!(db.remove_collation("reverse sort").unwrap());
+        assert_eq!(db.query(sql, &[]).unwrap_err().message, "no such collation sequence: reverse sort");
+    }
+}
+
+#[test]
+fn group65_six_table_five_left_joins_keep_unqualified_nullable_sources_bound() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for cascade in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);
+                 ATTACH ':memory:' AS aux; ATTACH ':memory:' AS other; ATTACH ':memory:' AS third;
+                 ATTACH ':memory:' AS spare; ATTACH ':memory:' AS archive; ATTACH ':memory:' AS vault;"
+            )).unwrap();
+            for (schema, table, marker, has_second) in [
+                ("aux", "ta", 201, true), ("other", "tb", 302, false),
+                ("third", "tc", 403, cascade), ("spare", "td", 804, cascade),
+                ("archive", "te", 905, cascade), ("vault", "tf", 1006, cascade),
+            ] {
+                db.execute_batch(&format!(
+                    "CREATE TABLE {schema}.{table}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.{table} VALUES(1,1,{marker});"
+                )).unwrap();
+                if has_second {
+                    db.execute_batch(&format!("INSERT INTO {schema}.{table} VALUES(2,2,{})", 1000 + marker)).unwrap();
+                }
+            }
+            let [c_key, d_key, e_key, f_key] = if cascade {
+                ["b.p", "c.p", "d.p", "e.p"]
+            } else {
+                ["a.p"; 4]
+            };
+            let sql = format!(
+                "SELECT a.marker,b.marker AS first_nullable,c.marker AS second_nullable,
+                        d.marker AS third_nullable,e.marker AS fourth_nullable,f.marker+length(?1) AS fifth_nullable
+                 FROM ta AS a LEFT JOIN tb AS b ON a.p=b.id LEFT JOIN tc AS c ON {c_key}=c.id
+                 LEFT JOIN td AS d ON {d_key}=d.id LEFT JOIN te AS e ON {e_key}=e.id
+                 LEFT JOIN tf AS f ON {f_key}=f.id"
+            );
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, first_b, rebound, reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let second_b = if rebound { Value::Integer(1602) } else { Value::Null };
+                let mut second_row = vec![Value::Integer(1201), second_b];
+                second_row.extend([1403, 1804, 1905, 2007].map(|value| {
+                    if rebound && cascade { Value::Integer(value) } else { Value::Null }
+                }));
+                assert_eq!(rows, [
+                    [201, first_b, 403, 804, 905, 1007].map(Value::Integer).to_vec(),
+                    second_row,
+                ]);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), [
+                    "marker", "first_nullable", "second_nullable", "third_nullable", "fourth_nullable", "fifth_nullable",
+                ]);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, 302, false, 0);
+            read(&mut modern, 302, false, 0);
+
+            db.execute_batch(
+                "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
+            ).unwrap();
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+            read(&mut modern, 602, true, 1);
+
+            db.execute_batch("CREATE TABLE other.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut modern, 602, true, 1);
+            db.execute_batch("ALTER TABLE vault.tf ADD COLUMN note TEXT").unwrap();
+            read(&mut modern, 602, true, 2);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_pk_scan_counts_next_without_sorting() {
+    use sqliters_vdbe::vdbe::{SQLITE_STMTSTATUS_FULLSCAN_STEP, SQLITE_STMTSTATUS_SORT};
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let path = std::env::temp_dir().join(format!("sqliters-strict-pk-scan-{encoding}-{}.db", std::process::id()));
+        let created = Command::new(c_p2a_helper()).arg(&path).arg(format!(
+            "PRAGMA encoding='{encoding}';
+             CREATE TABLE items(id INTEGER,bucket INT,PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<12)
+             INSERT INTO items SELECT x,x%3 FROM n;
+             PRAGMA integrity_check;"
+        )).output().unwrap();
+        assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+        assert_eq!(created.stdout, b"ok\n");
+        let before = std::fs::read(&path).unwrap();
+        let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+
+        for v1 in [true, false] {
+            for (order, first) in [("bucket DESC,id ASC", 8), ("bucket ASC,id DESC", 6)] {
+                db.execute_batch("PRAGMA threads=0").unwrap();
+                let sql = format!("SELECT id FROM items ORDER BY {order} LIMIT 7 OFFSET 2");
+                let mut stmt = if v1 { db.prepare_v1(&sql).unwrap() } else { db.prepare(&sql).unwrap() };
+                let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing first row"); };
+                assert_eq!(row.get_i64(0), Some(first));
+                assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 2);
+                db.execute_batch("PRAGMA threads=2").unwrap();
+                stmt.reset().unwrap();
+                assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 2);
+                let mut rows = 0;
+                while matches!(stmt.step().unwrap(), StepResult::Row(_)) {
+                    rows += 1;
+                }
+                assert_eq!(rows, 7);
+                assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, true), 10);
+                assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 0);
+                assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 0);
+                stmt.finalize().unwrap();
+            }
+        }
+        drop(db);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn group65_seven_table_inner_joins_keep_unqualified_sources_bound() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for chain in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);
+                 ATTACH ':memory:' AS aux; ATTACH ':memory:' AS other;
+                 CREATE TEMP TABLE occupied(id INTEGER PRIMARY KEY);"
+            )).unwrap();
+            for (schema, table, marker) in [
+                ("aux", "ta", 201), ("other", "tb", 302), ("other", "tc", 303),
+                ("other", "td", 304), ("other", "te", 305), ("other", "tf", 306),
+                ("other", "tg", 307),
+            ] {
+                db.execute_batch(&format!(
+                    "CREATE TABLE {schema}.{table}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.{table} VALUES(1,1,{marker}),(2,2,{});",
+                    1000 + marker
+                )).unwrap();
+            }
+            let [c_key, d_key, e_key, f_key, g_key] = if chain {
+                ["b.p", "c.p", "d.p", "e.p", "f.p"]
+            } else {
+                ["a.p"; 5]
+            };
+            let sql = format!(
+                "SELECT a.marker AS first_marker,b.marker AS second_marker,c.marker AS third_marker,
+                        d.marker AS fourth_marker,e.marker AS fifth_marker,f.marker AS sixth_marker,
+                        g.marker+length(?1) AS seventh_marker
+                 FROM ta AS a INNER JOIN tb AS b ON a.p=b.id INNER JOIN tc AS c ON {c_key}=c.id
+                 INNER JOIN td AS d ON {d_key}=d.id INNER JOIN te AS e ON {e_key}=e.id
+                 INNER JOIN tf AS f ON {f_key}=f.id INNER JOIN tg AS g ON {g_key}=g.id"
+            );
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, last, reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let markers = [201, 302, 303, 304, 305, 306, last];
+                assert_eq!(rows, [
+                    markers.map(Value::Integer).to_vec(),
+                    markers.map(|marker| Value::Integer(1000 + marker)).to_vec(),
+                ]);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), [
+                    "first_marker", "second_marker", "third_marker", "fourth_marker",
+                    "fifth_marker", "sixth_marker", "seventh_marker",
+                ]);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, 308, 0);
+            read(&mut modern, 308, 0);
+
+            db.execute_batch("ALTER TABLE main.child ADD COLUMN note TEXT").unwrap();
+            read(&mut legacy, 308, 0);
+            read(&mut modern, 308, 0);
+
+            db.execute_batch(
+                "CREATE TEMP TABLE tg(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO temp.tg VALUES(1,1,607),(2,2,1607);"
+            ).unwrap();
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+            read(&mut modern, 608, 1);
+
+            db.execute_batch("CREATE TABLE main.after_shadow(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut modern, 608, 1);
+            db.execute_batch("ALTER TABLE other.tf ADD COLUMN note TEXT").unwrap();
+            read(&mut modern, 608, 2);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_mixed_stock_binary_sort_counts_across_reset() {
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let path = std::env::temp_dir().join(format!("sqliters-strict-mixed-sort-{}.db", std::process::id()));
+    let created = Command::new(c_p2a_helper()).arg(&path).arg(
+        "CREATE TABLE items(v TEXT,w TEXT,s TEXT,id INTEGER,bucket INT,
+                            PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+         INSERT INTO items VALUES ('a','b',NULL,1,0),('a','a','t',2,0),('b','a','t',3,1),
+                                  ('b','b','t',4,1),('b','b',NULL,5,2),('b','a','a',6,2),('a','b','t',7,0);
+         PRAGMA foreign_key_check; PRAGMA integrity_check;"
+    ).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert_eq!(created.stdout, b"ok\n");
+    let before = std::fs::read(&path).unwrap();
+
+    let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+    db.execute_batch("PRAGMA temp_store=FILE; PRAGMA threads=0").unwrap();
+    let caller = std::thread::current().id();
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let first = Arc::clone(&first_calls);
+    db.register_collation("app_first", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        first.fetch_add(1, Ordering::Relaxed);
+        right.cmp(left)
+    }).unwrap();
+    let second = Arc::clone(&second_calls);
+    db.register_collation("app_second", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        second.fetch_add(1, Ordering::Relaxed);
+        left.cmp(right)
+    }).unwrap();
+
+    for (sort, expected) in [
+        ("s COLLATE BINARY NULLS LAST,v COLLATE APP_FIRST,w COLLATE APP_SECOND DESC", [6, 4, 3, 7, 2, 5, 1]),
+        ("v COLLATE APP_FIRST,s COLLATE BINARY NULLS LAST,w COLLATE APP_SECOND DESC", [6, 4, 3, 5, 7, 2, 1]),
+        ("v COLLATE APP_FIRST,w COLLATE APP_SECOND DESC,s COLLATE BINARY NULLS LAST", [4, 5, 6, 3, 7, 1, 2]),
+    ] {
+        let sql = format!("SELECT id FROM items ORDER BY {sort},bucket DESC,id DESC");
+        for v1 in [true, false] {
+            let mut stmt = if v1 { db.prepare_v1(&sql).unwrap() } else { db.prepare(&sql).unwrap() };
+            let first_before = first_calls.load(Ordering::Relaxed);
+            let second_before = second_calls.load(Ordering::Relaxed);
+            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing first sorted row"); };
+            assert_eq!(row.get_i64(0), Some(expected[0]));
+            assert!(first_calls.load(Ordering::Relaxed) > first_before);
+            assert!(second_calls.load(Ordering::Relaxed) > second_before);
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+            for id in expected {
+                let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing row after reset"); };
+                assert_eq!(row.get_i64(0), Some(id));
+            }
+            assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 2);
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+            stmt.finalize().unwrap();
+        }
+    }
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn group65_seven_schema_inner_joins_track_each_used_schema() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+             INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);"
+        )).unwrap();
+        for (schema, table, marker) in [
+            ("aux", "ta", 201), ("other", "tb", 302), ("third", "tc", 403),
+            ("spare", "td", 804), ("archive", "te", 905), ("vault", "tf", 1006),
+            ("backup", "tg", 1107),
+        ] {
+            db.execute_batch(&format!(
+                "ATTACH ':memory:' AS {schema};
+                 CREATE TABLE {schema}.{table}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO {schema}.{table} VALUES(1,1,{marker}),(2,2,{});",
+                1000 + marker
+            )).unwrap();
+        }
+
+        let sql = "SELECT a.marker AS first_marker,b.marker AS second_marker,c.marker AS third_marker,
+                          d.marker AS fourth_marker,e.marker AS fifth_marker,f.marker AS sixth_marker,
+                          g.marker+length(?1) AS seventh_marker
+                   FROM ta AS a INNER JOIN tb AS b ON a.p=b.id INNER JOIN tc AS c ON b.p=c.id
+                   INNER JOIN td AS d ON c.p=d.id INNER JOIN te AS e ON d.p=e.id
+                   INNER JOIN tf AS f ON e.p=f.id INNER JOIN tg AS g ON f.p=g.id";
+        let mut legacy = db.prepare_v1(sql).unwrap();
+        let mut modern = db.prepare(sql).unwrap();
+        for stmt in [&mut legacy, &mut modern] {
+            stmt.bind_text(1, "猫").unwrap();
+        }
+        let read = |stmt: &mut sqliters::Statement, last, reprepares| {
+            let mut rows = Vec::new();
+            while let StepResult::Row(row) = stmt.step().unwrap() {
+                rows.push(row.values().to_vec());
+            }
+            rows.sort_by_key(|row| match row[0] {
+                Value::Integer(marker) => marker,
+                _ => panic!("expected an integer row marker"),
+            });
+            let markers = [201, 302, 403, 804, 905, 1006, last];
+            assert_eq!(rows, [
+                markers.map(Value::Integer).to_vec(),
+                markers.map(|marker| Value::Integer(1000 + marker)).to_vec(),
+            ]);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.c_reprepare_status().0, reprepares);
+            assert_eq!(stmt.column_names(), [
+                "first_marker", "second_marker", "third_marker", "fourth_marker",
+                "fifth_marker", "sixth_marker", "seventh_marker",
+            ]);
+            assert_eq!(stmt.sql(), sql);
+        };
+
+        read(&mut legacy, 1108, 0);
+        read(&mut modern, 1108, 0);
+        db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+        read(&mut legacy, 1108, 0);
+        read(&mut modern, 1108, 0);
+
+        db.execute_batch(
+            "CREATE TEMP TABLE tg(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+             INSERT INTO temp.tg VALUES(1,1,607),(2,2,1607);"
+        ).unwrap();
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+        legacy.finalize().unwrap();
+        read(&mut modern, 608, 1);
+
+        db.execute_batch("CREATE TABLE backup.after_shadow(id INTEGER PRIMARY KEY)").unwrap();
+        read(&mut modern, 608, 1);
+        db.execute_batch("ALTER TABLE vault.tf ADD COLUMN note TEXT").unwrap();
+        read(&mut modern, 608, 2);
+        modern.finalize().unwrap();
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_seven_table_single_left_preserves_nullable_bindings() {
+    let aliases = ["a", "b", "c", "d", "e", "f", "g"];
+    let schemas = ["aux", "other", "third", "spare", "archive", "vault", "backup"];
+    let markers = [201, 302, 403, 804, 905, 1006, 1107];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (nullable, filter) in [(1, false), (1, true), (3, false), (3, true), (6, false)] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);"
+            )).unwrap();
+            for (index, alias) in aliases.iter().copied().enumerate() {
+                let schema = schemas[index];
+                let marker = markers[index];
+                db.execute_batch(&format!(
+                    "ATTACH ':memory:' AS {schema};
+                     CREATE TABLE {schema}.t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.t{alias} VALUES(1,1,{marker});"
+                )).unwrap();
+                if index != nullable {
+                    db.execute_batch(&format!(
+                        "INSERT INTO {schema}.t{alias} VALUES(2,2,{})", 1000 + marker
+                    )).unwrap();
+                }
+            }
+
+            let mut sql = "SELECT a.marker AS a,b.marker AS b,c.marker AS c,d.marker AS d,
+                                  e.marker AS e,f.marker AS f,g.marker+0*length(?1) AS g
+                           FROM ta AS a".to_owned();
+            let nullable_alias = aliases[nullable];
+            for (index, alias) in aliases.iter().copied().enumerate().skip(1) {
+                let join_type = if index == nullable { "LEFT" } else { "INNER" };
+                let parent = if filter && index == nullable + 1 { nullable_alias } else { "a" };
+                sql.push_str(&format!(" {join_type} JOIN t{alias} AS {alias} ON {parent}.p={alias}.id"));
+            }
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, rebound, reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let mut expected_markers = markers;
+                if rebound {
+                    expected_markers[nullable] = 601 + nullable as i64;
+                }
+                let mut expected = vec![expected_markers.map(Value::Integer).to_vec()];
+                if rebound || !filter {
+                    let mut second = expected_markers.map(|marker| Value::Integer(1000 + marker));
+                    if !rebound {
+                        second[nullable] = Value::Null;
+                    }
+                    expected.push(second.to_vec());
+                }
+                assert_eq!(rows, expected);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), aliases);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            read(&mut legacy, false, 0);
+            read(&mut modern, false, 0);
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, false, 0);
+            read(&mut modern, false, 0);
+
+            db.execute_batch(&format!(
+                "CREATE TEMP TABLE t{nullable_alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO temp.t{nullable_alias} VALUES(1,1,{}),(2,2,{});",
+                601 + nullable, 1601 + nullable
+            )).unwrap();
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+            read(&mut modern, true, 1);
+
+            db.execute_batch(&format!(
+                "CREATE TABLE {}.after_shadow(id INTEGER PRIMARY KEY)", schemas[nullable]
+            )).unwrap();
+            read(&mut modern, true, 1);
+            db.execute_batch("ALTER TABLE aux.ta ADD COLUMN note TEXT").unwrap();
+            read(&mut modern, true, 2);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_mixed_stock_sort_preserves_count_after_workers_stop() {
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let path = std::env::temp_dir().join(format!("sqliters-strict-mixed-worker-reset-{}.db", std::process::id()));
+    let created = Command::new(c_p2a_helper()).arg(&path).arg(
+        "PRAGMA page_size=512;
+         CREATE TABLE items(v TEXT,w TEXT,s TEXT,id INTEGER,bucket INT,
+                            PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<52)
+         INSERT INTO items SELECT printf('%02d',x%4)||substr(hex(zeroblob(1600)),1,3098),
+                                  printf('%02d',x%3),printf('%02d',x%5),x,x%2 FROM n;
+         PRAGMA foreign_key_check; PRAGMA integrity_check;"
+    ).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert_eq!(created.stdout, b"ok\n");
+    let before = std::fs::read(&path).unwrap();
+
+    let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+    db.execute_batch("PRAGMA cache_size=1; PRAGMA temp_store=FILE").unwrap();
+    let caller = std::thread::current().id();
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let first_calls = Arc::clone(&worker_calls);
+    db.register_collation("app_first", move |left, right| {
+        if std::thread::current().id() != caller {
+            first_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        right.cmp(left)
+    }).unwrap();
+    let second_calls = Arc::clone(&worker_calls);
+    db.register_collation("app_second", move |left, right| {
+        if std::thread::current().id() != caller {
+            second_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        left.cmp(right)
+    }).unwrap();
+
+    let sql = "SELECT id FROM items ORDER BY v COLLATE APP_FIRST,s COLLATE BINARY,
+               w COLLATE APP_SECOND DESC,bucket DESC,id DESC";
+    let mut expected: Vec<i64> = (1..=52).collect();
+    expected.sort_by_key(|&id| (-(id % 4), id % 5, -(id % 3), -(id % 2), -id));
+    for v1 in [true, false] {
+        for change_while_active in [true, false] {
+            db.execute_batch("PRAGMA threads=2").unwrap();
+            let mut stmt = if v1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
+            let before_run = worker_calls.load(Ordering::Relaxed);
+            let StepResult::Row(first) = stmt.step().unwrap() else { panic!("missing first sorted row"); };
+            assert_eq!(first.get_i64(0), Some(expected[0]));
+            assert!(worker_calls.load(Ordering::Relaxed) > before_run);
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+            if change_while_active {
+                db.execute_batch("PRAGMA threads=0").unwrap();
+            }
+            stmt.reset().unwrap();
+            if !change_while_active {
+                db.execute_batch("PRAGMA threads=0").unwrap();
+            }
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+            let after_reset = worker_calls.load(Ordering::Relaxed);
+            for &id in &expected {
+                let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing row after reset"); };
+                assert_eq!(row.get_i64(0), Some(id));
+            }
+            assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+            assert_eq!(worker_calls.load(Ordering::Relaxed), after_reset);
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 2);
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+            stmt.finalize().unwrap();
+        }
+    }
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn group65_seven_table_two_left_preserves_nullable_bindings() {
+    let aliases = ["a", "b", "c", "d", "e", "f", "g"];
+    let schemas = ["aux", "other", "third", "spare", "archive", "vault", "backup"];
+    let markers = [201, 302, 403, 804, 905, 1006, 1107];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (lefts, chain, filtered) in [
+            ([1, 3], false, None), ([1, 3], true, None), ([1, 2], true, Some(1)),
+            ([3, 5], true, Some(5)), ([2, 4], false, Some(4)), ([5, 6], false, None),
+        ] {
+            let [first, second] = lefts;
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);"
+            )).unwrap();
+            for (index, alias) in aliases.iter().copied().enumerate() {
+                let schema = schemas[index];
+                let marker = markers[index];
+                db.execute_batch(&format!(
+                    "ATTACH ':memory:' AS {schema};
+                     CREATE TABLE {schema}.t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.t{alias} VALUES(1,1,{marker});"
+                )).unwrap();
+                if index != first && (index != second || chain) {
+                    db.execute_batch(&format!(
+                        "INSERT INTO {schema}.t{alias} VALUES(2,2,{})", 1000 + marker
+                    )).unwrap();
+                }
+            }
+
+            let mut sql = "SELECT a.marker AS a,b.marker AS b,c.marker AS c,d.marker AS d,
+                                  e.marker AS e,f.marker AS f,g.marker+0*length(?1) AS g
+                           FROM ta AS a".to_owned();
+            let filter_at = filtered.map(|source| {
+                let dependent = (source + 1..aliases.len()).find(|index| !lefts.contains(index)).unwrap();
+                (source, dependent)
+            });
+            for (index, alias) in aliases.iter().copied().enumerate().skip(1) {
+                let join_type = if lefts.contains(&index) { "LEFT" } else { "INNER" };
+                let parent = if chain && index == second {
+                    aliases[first]
+                } else if let Some((source, dependent)) = filter_at && index == dependent {
+                    aliases[source]
+                } else {
+                    "a"
+                };
+                sql.push_str(&format!(" {join_type} JOIN t{alias} AS {alias} ON {parent}.p={alias}.id"));
+            }
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, shadowed_first, shadowed_second, reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let mut expected_markers = markers;
+                if shadowed_first {
+                    expected_markers[first] = 601 + first as i64;
+                }
+                if shadowed_second {
+                    expected_markers[second] = 601 + second as i64;
+                }
+                let matched_second = if chain { shadowed_first } else { shadowed_second };
+                let mut expected = vec![expected_markers.map(Value::Integer).to_vec()];
+                if filtered.is_none_or(|slot| if slot == first { shadowed_first } else { matched_second }) {
+                    let mut second_row = expected_markers.map(|marker| Value::Integer(1000 + marker));
+                    if !shadowed_first {
+                        second_row[first] = Value::Null;
+                    }
+                    if !matched_second {
+                        second_row[second] = Value::Null;
+                    }
+                    expected.push(second_row.to_vec());
+                }
+                assert_eq!(rows, expected);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), aliases);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            read(&mut legacy, false, false, 0);
+            read(&mut modern, false, false, 0);
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, false, false, 0);
+            read(&mut modern, false, false, 0);
+
+            let create_shadow = |slot| {
+                let alias = aliases[slot];
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO temp.t{alias} VALUES(1,1,{}),(2,2,{});",
+                    601 + slot, 1601 + slot
+                )).unwrap();
+            };
+            create_shadow(second);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+            read(&mut modern, false, true, 1);
+            create_shadow(first);
+            read(&mut modern, true, true, 2);
+
+            db.execute_batch(&format!(
+                "CREATE TABLE {}.after_shadow(id INTEGER PRIMARY KEY)", schemas[second]
+            )).unwrap();
+            read(&mut modern, true, true, 2);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_temp_unary_alias_sort_reads_covering_index_before_sorting() {
+    assert_temp_alias_sort_reads_covering_index_before_sorting("x", "+shifted");
+}
+
+#[test]
+fn group64_temp_concat_alias_sort_reads_covering_index_before_sorting() {
+    assert_temp_alias_sort_reads_covering_index_before_sorting("(x || '')", "shifted");
+}
+
+fn assert_temp_alias_sort_reads_covering_index_before_sorting(projection: &str, sort_key: &str) {
+    use std::sync::{Arc, Mutex};
+
+    let asc_rows = [None, Some("two"), Some("three"), Some("one")];
+    let desc_rows = [Some("one"), Some("three"), Some("two"), None];
+    let asc_from_asc = [("three", "one"), ("two", "three")];
+    let desc_from_asc = [("three", "one"), ("two", "one"), ("two", "three")];
+    let asc_from_desc = [("one", "three"), ("three", "two")];
+    let desc_from_desc = [("one", "three"), ("one", "two"), ("three", "two")];
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for store in ["DEFAULT", "FILE", "MEMORY"] {
+            let db = Connection::open_in_memory().unwrap();
+            let pairs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let observed = Arc::clone(&pairs);
+            db.register_collation("reverse sort", move |left, right| {
+                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+                right.cmp(left)
+            }).unwrap();
+            db.execute_batch(&format!(
+                r#"PRAGMA encoding='{encoding}'; PRAGMA temp_store={store};
+                   CREATE TABLE same_name(x COLLATE "reverse sort");
+                   INSERT INTO main.same_name VALUES('main-z'), (NULL), ('main-a');
+                   CREATE INDEX main.same_ix ON same_name(x);
+                   CREATE TEMP TABLE same_name(x COLLATE "reverse sort", label TEXT);
+                   INSERT INTO temp.same_name
+                       VALUES('one','d'), (NULL,'c'), ('two','a'), ('three','b');"#
+            )).unwrap();
+
+            for (physical, asc_pairs, desc_pairs) in [
+                ("ASC", &asc_from_asc[..], &desc_from_asc[..]),
+                ("DESC", &asc_from_desc[..], &desc_from_desc[..]),
+            ] {
+                db.execute_batch(&format!(
+                    "CREATE INDEX temp.same_ix ON same_name(x {physical})"
+                )).unwrap();
+                for source in ["temp.same_name", "same_name"] {
+                    for (direction, expected, comparisons) in [
+                        ("ASC", &asc_rows[..], asc_pairs),
+                        ("DESC", &desc_rows[..], desc_pairs),
+                    ] {
+                        let sql = format!(
+                            r#"SELECT {projection} COLLATE "reverse sort" AS shifted
+                               FROM {source} ORDER BY {sort_key} {direction}"#
+                        );
+                        assert!(db.select_uses_temp_sort(&sql));
+                        let mut statement = db.prepare(&sql).unwrap();
+                        for _ in 0..2 {
+                            pairs.lock().unwrap().clear();
+                            let mut rows = Vec::new();
+                            while let StepResult::Row(row) = statement.step().unwrap() {
+                                rows.push(row.get_str(0).map(str::to_owned));
+                            }
+                            assert_eq!(
+                                rows.iter().map(|value| value.as_deref()).collect::<Vec<_>>(),
+                                expected, "{encoding} {store} {physical} {sql}"
+                            );
+                            let pairs_guard = pairs.lock().unwrap();
+                            let actual: Vec<_> = pairs_guard.iter()
+                                .map(|(left, right)| (left.as_str(), right.as_str())).collect();
+                            assert_eq!(actual, comparisons, "{encoding} {store} {physical} {sql}");
+                            drop(pairs_guard);
+                            statement.reset().unwrap();
+                        }
+                    }
+                }
+                db.execute_batch("DROP INDEX temp.same_ix").unwrap();
+            }
+
+            db.execute_batch("CREATE INDEX temp.same_ix ON same_name(x ASC)").unwrap();
+            let observed = Arc::clone(&pairs);
+            db.register_fallible_collation("reverse sort", move |left, right| {
+                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+                Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
+            }).unwrap();
+            pairs.lock().unwrap().clear();
+            let mut stmt = db.prepare(&format!(
+                r#"SELECT {projection} COLLATE "reverse sort" AS shifted
+                   FROM same_name ORDER BY {sort_key} ASC"#
+            )).unwrap();
+            let error = stmt.step().unwrap_err();
+            assert_eq!(error.code, ErrorCode::Error);
+            assert_eq!(error.message, "collation stopped");
+            assert_eq!(*pairs.lock().unwrap(), [("three".to_owned(), "one".to_owned())]);
+        }
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_mixed_topn_with_text_payload() {
+    use sqliters_vdbe::opcodes::{OP_OpenEphemeral, OP_Sort, OP_SorterOpen};
+    use sqliters_vdbe::vdbe::{SQLITE_STMTSTATUS_FULLSCAN_STEP, SQLITE_STMTSTATUS_SORT};
+
+    let path = std::env::temp_dir().join(format!("sqliters-strict-mixed-topn-text-{}.db", std::process::id()));
+    let created = Command::new(c_p2a_helper()).arg(&path).arg(
+        "CREATE TABLE items(v TEXT,w TEXT,s TEXT,id INTEGER,bucket INT,
+                            PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+         INSERT INTO items VALUES ('a','b',NULL,1,0),('a','a','t',2,0),('b','a','t',3,1),
+                                  ('b','b','t',4,1),('b','b',NULL,5,2),('b','a','a',6,2),('a','b','t',7,0);
+         PRAGMA foreign_key_check; PRAGMA integrity_check;"
+    ).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert_eq!(created.stdout, b"ok\n");
+    let before = std::fs::read(&path).unwrap();
+
+    let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+    db.execute_batch("PRAGMA temp_store=FILE").unwrap();
+    let caller = std::thread::current().id();
+    db.register_collation("app_first", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        right.cmp(left)
+    }).unwrap();
+    db.register_collation("app_second", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        left.cmp(right)
+    }).unwrap();
+
+    let sql = "SELECT id,w FROM items ORDER BY v COLLATE APP_FIRST,s COLLATE BINARY NULLS LAST,
+               w COLLATE APP_SECOND DESC,bucket DESC,id DESC LIMIT ?1 OFFSET ?2";
+    for v1 in [true, false] {
+        db.execute_batch("PRAGMA threads=2").unwrap();
+        let mut stmt = if v1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
+        let program = stmt.c_program_for_testing().expect("validated top-N program");
+        let open = program.fallible_limit_sort_open.expect("private top-N index");
+        assert_eq!(program.a_op[open].opcode, OP_OpenEphemeral);
+        assert!(program.a_op.iter().any(|op| op.opcode == OP_Sort));
+        assert!(!program.a_op.iter().any(|op| op.opcode == OP_SorterOpen));
+        stmt.bind(1, Value::Integer(7)).unwrap();
+        stmt.bind(2, Value::Integer(2)).unwrap();
+        let StepResult::Row(first) = stmt.step().unwrap() else { panic!("missing first top-N row"); };
+        assert_eq!((first.get_i64(0), first.get_str(1)), (Some(3), Some("a")));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 6);
+        db.execute_batch("PRAGMA threads=0").unwrap();
+        stmt.reset().unwrap();
+
+        stmt.bind(1, Value::Integer(0)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 6);
+        stmt.reset().unwrap();
+
+        stmt.bind(1, Value::Integer(-1)).unwrap();
+        stmt.bind(2, Value::Integer(0)).unwrap();
+        for (id, text) in [(6, "a"), (4, "b"), (3, "a"), (5, "b"), (7, "b"), (2, "a"), (1, "b")] {
+            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing row after top-N reset"); };
+            assert_eq!((row.get_i64(0), row.get_str(1)), (Some(id), Some(text)));
+        }
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 2);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, true), 12);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 0);
+        stmt.finalize().unwrap();
+    }
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn group65_seven_table_three_left_preserves_nullable_bindings() {
+    let aliases = ["a", "b", "c", "d", "e", "f", "g"];
+    let schemas = ["aux", "other", "third", "spare", "archive", "vault", "backup"];
+    let markers = [201, 302, 403, 804, 905, 1006, 1107];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (lefts, nullable_parents, filtered) in [
+            ([1, 3, 5], [None, None, None], None),
+            ([1, 3, 5], [None, Some(1), Some(3)], None),
+            ([1, 2, 3], [None, Some(1), Some(2)], Some(3)),
+            ([3, 4, 5], [None, Some(3), Some(3)], Some(5)),
+            ([2, 4, 5], [None, Some(2), None], Some(5)),
+            ([4, 5, 6], [None, Some(4), Some(5)], None),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);"
+            )).unwrap();
+            for (index, alias) in aliases.iter().copied().enumerate() {
+                let schema = schemas[index];
+                let marker = markers[index];
+                db.execute_batch(&format!(
+                    "ATTACH ':memory:' AS {schema};
+                     CREATE TABLE {schema}.t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.t{alias} VALUES(1,1,{marker});"
+                )).unwrap();
+                if lefts.iter().position(|&slot| slot == index).is_none_or(|slot| nullable_parents[slot].is_some()) {
+                    db.execute_batch(&format!(
+                        "INSERT INTO {schema}.t{alias} VALUES(2,2,{})", 1000 + marker
+                    )).unwrap();
+                }
+            }
+
+            let mut sql = "SELECT a.marker AS a,b.marker AS b,c.marker AS c,d.marker AS d,
+                                  e.marker AS e,f.marker AS f,g.marker+0*length(?1) AS g
+                           FROM ta AS a".to_owned();
+            let filter_at = filtered.map(|source| {
+                let dependent = (source + 1..aliases.len()).find(|index| !lefts.contains(index)).unwrap();
+                (source, dependent)
+            });
+            for (index, alias) in aliases.iter().copied().enumerate().skip(1) {
+                let (join_type, parent) = if let Some(slot) = lefts.iter().position(|&slot| slot == index) {
+                    ("LEFT", nullable_parents[slot].unwrap_or(0))
+                } else if let Some((source, dependent)) = filter_at && index == dependent {
+                    ("INNER", source)
+                } else {
+                    ("INNER", 0)
+                };
+                sql.push_str(&format!(" {join_type} JOIN t{alias} AS {alias} ON {}.p={alias}.id", aliases[parent]));
+            }
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, shadowed: [bool; 3], reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let mut expected_markers = markers;
+                let mut matched = [true; 7];
+                for (slot, index) in lefts.into_iter().enumerate() {
+                    let parent = nullable_parents[slot];
+                    if shadowed[slot] {
+                        expected_markers[index] = 601 + index as i64;
+                    }
+                    matched[index] = (shadowed[slot] || parent.is_some()) && parent.is_none_or(|parent| matched[parent]);
+                }
+                let mut expected = vec![expected_markers.map(Value::Integer).to_vec()];
+                if filtered.is_none_or(|index| matched[index]) {
+                    let second_row = expected_markers.into_iter().zip(matched).map(|(marker, has_match)| {
+                        if has_match { Value::Integer(1000 + marker) } else { Value::Null }
+                    }).collect::<Vec<_>>();
+                    expected.push(second_row);
+                }
+                assert_eq!(rows, expected);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), aliases);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            let mut shadowed = [false; 3];
+            read(&mut legacy, shadowed, 0);
+            read(&mut modern, shadowed, 0);
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, shadowed, 0);
+            read(&mut modern, shadowed, 0);
+
+            for (step, slot) in [2, 0, 1].into_iter().enumerate() {
+                let index = lefts[slot];
+                let alias = aliases[index];
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO temp.t{alias} VALUES(1,1,{}),(2,2,{});",
+                    601 + index, 1601 + index
+                )).unwrap();
+                if step == 0 {
+                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                    assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+                }
+                shadowed[slot] = true;
+                read(&mut modern, shadowed, (step + 1) as u32);
+            }
+            legacy.finalize().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE {}.after_shadow(id INTEGER PRIMARY KEY)", schemas[lefts[2]]
+            )).unwrap();
+            read(&mut modern, shadowed, 3);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_temp_literal_suffix_sorter_reprepares_with_covering_index() {
+    assert_temp_literal_suffix_sorter_reprepare(false, None);
+    assert_temp_literal_suffix_sorter_reprepare(false, Some(false));
+    assert_temp_literal_suffix_sorter_reprepare(false, Some(true));
+}
+
+#[test]
+fn group64_temp_literal_suffix_logical_desc_sorter_reprepares_with_ascending_index() {
+    assert_temp_literal_suffix_sorter_reprepare(true, None);
+    assert_temp_literal_suffix_sorter_reprepare(true, Some(false));
+    assert_temp_literal_suffix_sorter_reprepare(true, Some(true));
+}
+
+fn assert_temp_literal_suffix_sorter_reprepare(logical_desc: bool, nulls_last: Option<bool>) {
+    use sqliters::vdbe::opcodes::{OP_Concat, OP_Next, OP_OpenRead, OP_Rewind, OP_SorterOpen, OP_SorterSort};
+    use sqliters::vdbe::vdbeaux::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, P4};
+    use std::sync::{Arc, Mutex};
+
+    let direction = if logical_desc { "DESC" } else { "ASC" };
+    let nulls = match nulls_last {
+        None => "",
+        Some(false) => " NULLS FIRST",
+        Some(true) => " NULLS LAST",
+    };
+    let nulls_last = nulls_last.unwrap_or(logical_desc);
+    let desc_flag = if logical_desc { KEYINFO_ORDER_DESC } else { 0 };
+    let null_flag = if nulls_last != logical_desc { KEYINFO_ORDER_BIGNULL } else { 0 };
+    let sql = format!(
+        r#"SELECT (x || '!') COLLATE "reverse sort" AS shifted
+           FROM temp.same_name ORDER BY shifted {direction}{nulls}"#
+    );
+    let (nonnull, table_pairs, asc_pairs): (_, &[(&str, &str)], &[(&str, &str)]) = if logical_desc {
+        (
+            [Some("one!"), Some("three!"), Some("two!")],
+            &[("two!", "three!"), ("one!", "three!")],
+            &[("three!", "one!"), ("two!", "one!"), ("two!", "three!")],
+        )
+    } else {
+        (
+            [Some("two!"), Some("three!"), Some("one!")],
+            &[("two!", "three!"), ("one!", "two!"), ("one!", "three!")],
+            &[("three!", "one!"), ("two!", "three!")],
+        )
+    };
+    let [first, second, third] = nonnull;
+    let rows = if nulls_last {
+        [first, second, third, None]
+    } else {
+        [None, first, second, third]
+    };
+    let desc_pairs: &[(&str, &str)] = if logical_desc {
+        &[("one!", "three!"), ("one!", "two!"), ("three!", "two!")]
+    } else {
+        &[("one!", "three!"), ("three!", "two!")]
+    };
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        let pairs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let observed = Arc::clone(&pairs);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            right.cmp(left)
+        }).unwrap();
+        db.execute_batch(&format!(
+            r#"PRAGMA encoding='{encoding}';
+               CREATE TABLE same_name(x COLLATE "reverse sort");
+               INSERT INTO main.same_name VALUES('main-z'), (NULL), ('main-a');
+               CREATE INDEX main.same_ix ON same_name(x);
+               CREATE TEMP TABLE same_name(x COLLATE "reverse sort", label TEXT);
+               INSERT INTO temp.same_name
+                   VALUES('one','d'), (NULL,'c'), ('two','a'), ('three','b');"#
+        )).unwrap();
+
+        let mut stmt = db.prepare(&sql).unwrap();
+        for (ddl, physical_desc, reprepare) in [
+            (None, None, 0),
+            (Some("CREATE INDEX temp.same_ix ON same_name(x ASC)"), Some(false), 1),
+            (None, Some(false), 1),
+            (Some("DROP INDEX temp.same_ix"), None, 2),
+            (Some("CREATE INDEX temp.same_ix ON same_name(x ASC)"), Some(false), 3),
+            (Some("DROP INDEX temp.same_ix"), None, 4),
+            (Some("CREATE INDEX temp.same_ix ON same_name(x DESC)"), Some(true), 5),
+            (None, Some(true), 5),
+            (Some("DROP INDEX temp.same_ix"), None, 6),
+            (Some("CREATE INDEX temp.same_ix ON same_name(x ASC)"), Some(false), 7),
+        ] {
+            if let Some(ddl) = ddl {
+                db.execute_batch(ddl).unwrap();
+            }
+            pairs.lock().unwrap().clear();
+            let mut actual_rows = Vec::new();
+            while let StepResult::Row(row) = stmt.step().unwrap() {
+                actual_rows.push(row.get_str(0).map(str::to_owned));
+            }
+            assert_eq!(actual_rows.iter().map(|r| r.as_deref()).collect::<Vec<_>>(), rows);
+            let trace = pairs.lock().unwrap();
+            let actual_pairs: Vec<_> = trace.iter().map(|(a,b)| (a.as_str(), b.as_str())).collect();
+            let expected = match physical_desc {
+                None => table_pairs,
+                Some(false) => asc_pairs,
+                Some(true) => desc_pairs,
+            };
+            assert_eq!(actual_pairs, expected, "{encoding}: {ddl:?}");
+            drop(trace);
+            assert_eq!(stmt.c_reprepare_status().0, reprepare);
+            assert_eq!(stmt.machine_stmt_status(2, true), 1);
+            assert_eq!(stmt.machine_stmt_status(1, true), 3);
+            let program = stmt.c_program_for_testing().expect("expected TEMP suffix sorter");
+            assert_eq!(program.btree_mask, 1 << DatabaseId::TEMP.index());
+            let read = program.a_op.iter().find(|op| op.opcode == OP_OpenRead).unwrap();
+            assert_eq!(read.p3, 1);
+            match physical_desc {
+                Some(desc) => {
+                    let P4::KeyInfo(key) = &read.p4 else { panic!("expected covering index") };
+                    assert_eq!(key.a_sort_flags[0] & KEYINFO_ORDER_DESC != 0, desc);
+                }
+                None => assert!(matches!(read.p4, P4::Int32(1))),
+            }
+            for opcode in [OP_Rewind, OP_Next] {
+                assert!(program.a_op.iter().any(|op| op.opcode == opcode && op.p1 == read.p1));
+            }
+            let open = program.a_op.iter().find(|op| op.opcode == OP_SorterOpen).unwrap();
+            let P4::KeyInfo(sort_key) = &open.p4 else { panic!("expected sorter key") };
+            assert_eq!(
+                sort_key.a_sort_flags[0] & (KEYINFO_ORDER_DESC | KEYINFO_ORDER_BIGNULL),
+                desc_flag | null_flag
+            );
+            assert!(program.a_op.iter().any(|op| op.opcode == OP_Concat));
+            assert!(program.a_op.iter().any(|op| op.opcode == OP_SorterSort));
+            stmt.reset().unwrap();
+        }
+        stmt.finalize().unwrap();
+
+        for (physical, first) in [
+            (Some("ASC"), asc_pairs[0]),
+            (Some("DESC"), desc_pairs[0]),
+            (None, table_pairs[0]),
+        ] {
+            db.register_collation("reverse sort", |left, right| right.cmp(left)).unwrap();
+            db.execute_batch("DROP INDEX temp.same_ix").unwrap();
+            if let Some(physical) = physical {
+                db.execute_batch(&format!("CREATE INDEX temp.same_ix ON same_name(x {physical})")).unwrap();
+            }
+            let observed = Arc::clone(&pairs);
+            db.register_fallible_collation("reverse sort", move |left, right| {
+                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+                Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
+            }).unwrap();
+            pairs.lock().unwrap().clear();
+            let mut failed = db.prepare(&sql).unwrap();
+            assert!(failed.c_program_for_testing().is_some());
+            let error = failed.step().unwrap_err();
+            assert_eq!(error.code, ErrorCode::Error);
+            assert_eq!(error.message, "collation stopped");
+            assert_eq!(*pairs.lock().unwrap(), [(first.0.to_owned(), first.1.to_owned())]);
+        }
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_mixed_topn_with_integer_filter() {
+    use sqliters_vdbe::opcodes::{OP_Lt, OP_OpenEphemeral, OP_Sort, OP_SorterOpen};
+    use sqliters_vdbe::vdbe::{SQLITE_STMTSTATUS_FULLSCAN_STEP, SQLITE_STMTSTATUS_SORT};
+
+    let path = std::env::temp_dir().join(format!("sqliters-strict-mixed-topn-filter-{}.db", std::process::id()));
+    let created = Command::new(c_p2a_helper()).arg(&path).arg(
+        "CREATE TABLE parents(id INTEGER PRIMARY KEY);
+         INSERT INTO parents VALUES (1),(2);
+         CREATE TABLE items(v TEXT,w TEXT,s TEXT,p INTEGER REFERENCES parents(id),id INTEGER,bucket INT,
+                            PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+         INSERT INTO items VALUES ('a','b',NULL,1,1,0),('a','a','t',1,2,0),('b','a','t',2,3,1),
+                                  ('b','b','t',NULL,4,1),('b','b',NULL,2,5,2),('b','a','a',2,6,2),('a','b','t',2,7,0);
+         PRAGMA foreign_key_check; PRAGMA integrity_check;"
+    ).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert_eq!(created.stdout, b"ok\n");
+    let before = std::fs::read(&path).unwrap();
+
+    let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+    db.execute_batch("PRAGMA temp_store=FILE; PRAGMA foreign_keys=ON").unwrap();
+    let caller = std::thread::current().id();
+    db.register_collation("app_first", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        right.cmp(left)
+    }).unwrap();
+    db.register_collation("app_second", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        left.cmp(right)
+    }).unwrap();
+
+    let sql = "SELECT id,w FROM items WHERE p>=?1 ORDER BY v COLLATE APP_FIRST,s COLLATE BINARY NULLS LAST,
+               w COLLATE APP_SECOND DESC,bucket DESC,id DESC LIMIT ?2 OFFSET ?3";
+    for v1 in [true, false] {
+        db.execute_batch("PRAGMA threads=2").unwrap();
+        let mut stmt = if v1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
+        let program = stmt.c_program_for_testing().expect("validated filtered top-N program");
+        let open = program.fallible_limit_sort_open.expect("private top-N index");
+        assert_eq!(program.a_op[open].opcode, OP_OpenEphemeral);
+        assert!(program.a_op.iter().any(|op| op.opcode == OP_Lt));
+        assert!(program.a_op.iter().any(|op| op.opcode == OP_Sort));
+        assert!(!program.a_op.iter().any(|op| op.opcode == OP_SorterOpen));
+
+        stmt.bind(1, Value::Integer(2)).unwrap();
+        stmt.bind(2, Value::Integer(7)).unwrap();
+        stmt.bind(3, Value::Integer(1)).unwrap();
+        let StepResult::Row(first) = stmt.step().unwrap() else { panic!("missing first filtered row"); };
+        assert_eq!((first.get_i64(0), first.get_str(1)), (Some(3), Some("a")));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 6);
+        db.execute_batch("PRAGMA threads=0").unwrap();
+        stmt.reset().unwrap();
+
+        stmt.bind(1, Value::Integer(3)).unwrap();
+        stmt.bind(3, Value::Integer(0)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 12);
+        stmt.reset().unwrap();
+
+        stmt.bind(1, Value::Integer(2)).unwrap();
+        stmt.bind(2, Value::Integer(0)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 12);
+        stmt.reset().unwrap();
+
+        stmt.bind(2, Value::Integer(-1)).unwrap();
+        for (id, text) in [(6, "a"), (3, "a"), (5, "b"), (7, "b")] {
+            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing row after top-N reset"); };
+            assert_eq!((row.get_i64(0), row.get_str(1)), (Some(id), Some(text)));
+        }
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 3);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, true), 18);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 0);
+        stmt.finalize().unwrap();
+    }
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn group65_seven_table_four_left_preserves_nullable_bindings() {
+    let aliases = ["a", "b", "c", "d", "e", "f", "g"];
+    let schemas = ["aux", "other", "third", "spare", "archive", "vault", "backup"];
+    let markers = [201, 302, 403, 804, 905, 1006, 1107];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (lefts, nullable_parents, filtered) in [
+            ([1, 2, 3, 5], [None, None, None, None], [None, None]),
+            ([1, 2, 3, 5], [None, Some(1), Some(2), Some(3)], [Some(5), None]),
+            ([1, 2, 3, 5], [None, Some(1), Some(1), Some(3)], [Some(3), None]),
+            ([1, 2, 3, 5], [None, Some(1), None, Some(3)], [Some(1), Some(5)]),
+            ([3, 4, 5, 6], [None, Some(3), None, Some(5)], [None, None]),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);"
+            )).unwrap();
+            for (index, alias) in aliases.iter().copied().enumerate() {
+                let schema = schemas[index];
+                let marker = markers[index];
+                db.execute_batch(&format!(
+                    "ATTACH ':memory:' AS {schema};
+                     CREATE TABLE {schema}.t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.t{alias} VALUES(1,1,{marker});"
+                )).unwrap();
+                if lefts.iter().position(|&slot| slot == index).is_none_or(|slot| nullable_parents[slot].is_some()) {
+                    db.execute_batch(&format!(
+                        "INSERT INTO {schema}.t{alias} VALUES(2,2,{})", 1000 + marker
+                    )).unwrap();
+                }
+            }
+
+            let mut sql = "SELECT a.marker AS a,b.marker AS b,c.marker AS c,d.marker AS d,
+                                  e.marker AS e,f.marker AS f,g.marker+0*length(?1) AS g
+                           FROM ta AS a".to_owned();
+            let mut inner_parents = [0; 7];
+            for source in filtered.into_iter().flatten() {
+                let dependent = (source + 1..aliases.len())
+                    .find(|&index| !lefts.contains(&index) && inner_parents[index] == 0)
+                    .unwrap();
+                inner_parents[dependent] = source;
+            }
+            for (index, alias) in aliases.iter().copied().enumerate().skip(1) {
+                let (join_type, parent) = if let Some(slot) = lefts.iter().position(|&slot| slot == index) {
+                    ("LEFT", nullable_parents[slot].unwrap_or(0))
+                } else {
+                    ("INNER", inner_parents[index])
+                };
+                sql.push_str(&format!(" {join_type} JOIN t{alias} AS {alias} ON {}.p={alias}.id", aliases[parent]));
+            }
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, shadowed: [bool; 4], reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let mut expected_markers = markers;
+                let mut matched = [true; 7];
+                for (slot, index) in lefts.into_iter().enumerate() {
+                    let parent = nullable_parents[slot];
+                    if shadowed[slot] {
+                        expected_markers[index] = 601 + index as i64;
+                    }
+                    matched[index] = (shadowed[slot] || parent.is_some()) && parent.is_none_or(|parent| matched[parent]);
+                }
+                let mut expected = vec![expected_markers.map(Value::Integer).to_vec()];
+                if filtered.into_iter().flatten().all(|index| matched[index]) {
+                    let second_row = expected_markers.into_iter().zip(matched).map(|(marker, has_match)| {
+                        if has_match { Value::Integer(1000 + marker) } else { Value::Null }
+                    }).collect::<Vec<_>>();
+                    expected.push(second_row);
+                }
+                assert_eq!(rows, expected);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), aliases);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            let mut shadowed = [false; 4];
+            read(&mut legacy, shadowed, 0);
+            read(&mut modern, shadowed, 0);
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, shadowed, 0);
+            read(&mut modern, shadowed, 0);
+
+            for (step, slot) in [3, 0, 2, 1].into_iter().enumerate() {
+                let index = lefts[slot];
+                let alias = aliases[index];
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO temp.t{alias} VALUES(1,1,{}),(2,2,{});",
+                    601 + index, 1601 + index
+                )).unwrap();
+                if step == 0 {
+                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                    assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+                }
+                shadowed[slot] = true;
+                read(&mut modern, shadowed, (step + 1) as u32);
+            }
+            legacy.finalize().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE {}.after_shadow(id INTEGER PRIMARY KEY)", schemas[lefts[3]]
+            )).unwrap();
+            read(&mut modern, shadowed, 4);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group65_seven_table_five_left_preserves_nullable_bindings() {
+    let aliases = ["a", "b", "c", "d", "e", "f", "g"];
+    let schemas = ["aux", "other", "third", "spare", "archive", "vault", "backup"];
+    let markers = [201, 302, 403, 804, 905, 1006, 1107];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (lefts, nullable_parents, filtered) in [
+            ([1, 2, 3, 4, 5], [None, None, None, None, None], None),
+            ([1, 2, 3, 4, 5], [None, Some(1), Some(2), Some(3), Some(4)], Some(5)),
+            ([1, 2, 3, 5, 6], [None, Some(1), Some(1), Some(3), Some(2)], Some(3)),
+            ([1, 2, 3, 4, 5], [None, Some(1), None, Some(3), Some(4)], Some(5)),
+            ([2, 3, 4, 5, 6], [None, Some(2), None, Some(4), Some(5)], None),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);"
+            )).unwrap();
+            for (index, alias) in aliases.iter().copied().enumerate() {
+                let schema = schemas[index];
+                let marker = markers[index];
+                db.execute_batch(&format!(
+                    "ATTACH ':memory:' AS {schema};
+                     CREATE TABLE {schema}.t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.t{alias} VALUES(1,1,{marker});"
+                )).unwrap();
+                if lefts.iter().position(|&slot| slot == index).is_none_or(|slot| nullable_parents[slot].is_some()) {
+                    db.execute_batch(&format!(
+                        "INSERT INTO {schema}.t{alias} VALUES(2,2,{})", 1000 + marker
+                    )).unwrap();
+                }
+            }
+
+            let mut sql = "SELECT a.marker AS a,b.marker AS b,c.marker AS c,d.marker AS d,
+                                  e.marker AS e,f.marker AS f,g.marker+0*length(?1) AS g
+                           FROM ta AS a".to_owned();
+            let inner = (1..aliases.len()).find(|index| !lefts.contains(index)).unwrap();
+            assert!(filtered.is_none_or(|source| source < inner));
+            for (index, alias) in aliases.iter().copied().enumerate().skip(1) {
+                let (join_type, parent) = if let Some(slot) = lefts.iter().position(|&slot| slot == index) {
+                    ("LEFT", nullable_parents[slot].unwrap_or(0))
+                } else {
+                    ("INNER", filtered.unwrap_or(0))
+                };
+                sql.push_str(&format!(" {join_type} JOIN t{alias} AS {alias} ON {}.p={alias}.id", aliases[parent]));
+            }
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, shadowed: [bool; 5], reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let mut expected_markers = markers;
+                let mut matched = [true; 7];
+                for (slot, index) in lefts.into_iter().enumerate() {
+                    let parent = nullable_parents[slot];
+                    if shadowed[slot] {
+                        expected_markers[index] = 601 + index as i64;
+                    }
+                    matched[index] = (shadowed[slot] || parent.is_some()) && parent.is_none_or(|parent| matched[parent]);
+                }
+                let mut expected = vec![expected_markers.map(Value::Integer).to_vec()];
+                if filtered.is_none_or(|index| matched[index]) {
+                    let second_row = expected_markers.into_iter().zip(matched).map(|(marker, has_match)| {
+                        if has_match { Value::Integer(1000 + marker) } else { Value::Null }
+                    }).collect::<Vec<_>>();
+                    expected.push(second_row);
+                }
+                assert_eq!(rows, expected);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), aliases);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            let mut shadowed = [false; 5];
+            read(&mut legacy, shadowed, 0);
+            read(&mut modern, shadowed, 0);
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, shadowed, 0);
+            read(&mut modern, shadowed, 0);
+
+            for (step, slot) in [4, 0, 2, 3, 1].into_iter().enumerate() {
+                let index = lefts[slot];
+                let alias = aliases[index];
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO temp.t{alias} VALUES(1,1,{}),(2,2,{});",
+                    601 + index, 1601 + index
+                )).unwrap();
+                if step == 0 {
+                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                    assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+                }
+                shadowed[slot] = true;
+                read(&mut modern, shadowed, (step + 1) as u32);
+            }
+            legacy.finalize().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE {}.after_shadow(id INTEGER PRIMARY KEY)", schemas[lefts[4]]
+            )).unwrap();
+            read(&mut modern, shadowed, 5);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_mixed_topn_with_primary_prefix() {
+    use sqliters_vdbe::opcodes::{OP_IdxGT, OP_Next, OP_OpenEphemeral, OP_OpenRead, OP_SeekGE, OP_Sort};
+    use sqliters_vdbe::vdbe::{SQLITE_STMTSTATUS_FULLSCAN_STEP, SQLITE_STMTSTATUS_SORT};
+
+    let path = std::env::temp_dir().join(format!("sqliters-strict-mixed-topn-prefix-{}.db", std::process::id()));
+    let created = Command::new(c_p2a_helper()).arg(&path).arg(
+        "CREATE TABLE items(v TEXT,w TEXT,s TEXT,id INTEGER,bucket INT,
+                            PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+         INSERT INTO items VALUES ('a','b',NULL,1,0),('a','a','t',2,0),('b','a','t',3,1),
+                                  ('b','b','t',4,1),('b','b',NULL,5,2),('b','a','a',6,2),('a','b','t',7,0);
+         PRAGMA foreign_key_check; PRAGMA integrity_check;"
+    ).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert_eq!(created.stdout, b"ok\n");
+    let before = std::fs::read(&path).unwrap();
+
+    let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+    db.execute_batch("PRAGMA temp_store=FILE").unwrap();
+    let caller = std::thread::current().id();
+    db.register_collation("app_first", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        right.cmp(left)
+    }).unwrap();
+    db.register_collation("app_second", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        left.cmp(right)
+    }).unwrap();
+
+    for (v1, predicate) in [
+        (true, "bucket=?1"), (false, "bucket=?1"),
+        (true, "?1=bucket"), (false, "?1=bucket"),
+    ] {
+        let sql = format!("SELECT id,w FROM items WHERE {predicate}
+                           ORDER BY v COLLATE APP_FIRST,s COLLATE BINARY NULLS LAST,
+                           w COLLATE APP_SECOND DESC,bucket DESC,id DESC LIMIT ?2 OFFSET ?3");
+        db.execute_batch("PRAGMA threads=2").unwrap();
+        let mut stmt = if v1 { db.prepare_v1(&sql).unwrap() } else { db.prepare(&sql).unwrap() };
+        let program = stmt.c_program_for_testing().expect("validated primary-prefix top-N program");
+        let open = program.fallible_limit_sort_open.expect("private top-N index");
+        assert_eq!(program.a_op[open].opcode, OP_OpenEphemeral);
+        let read = program.a_op.iter().find(|op| op.opcode == OP_OpenRead).unwrap();
+        assert_eq!(read.p5, 0x02); // C OPFLAG_SEEKEQ
+        assert!(program.a_op.windows(2).any(|pair| pair[0].opcode == OP_SeekGE && pair[1].opcode == OP_IdxGT));
+        assert!(program.a_op.iter().any(|op| op.opcode == OP_Next && op.p1 == read.p1 && op.p5 == 0));
+        assert!(program.a_op.iter().any(|op| op.opcode == OP_Sort));
+
+        stmt.bind(1, Value::Integer(1)).unwrap();
+        stmt.bind(2, Value::Integer(7)).unwrap();
+        stmt.bind(3, Value::Integer(0)).unwrap();
+        let StepResult::Row(first) = stmt.step().unwrap() else { panic!("missing first prefix row"); };
+        assert_eq!((first.get_i64(0), first.get_str(1)), (Some(4), Some("b")));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 0);
+        db.execute_batch("PRAGMA threads=0").unwrap();
+        stmt.reset().unwrap();
+
+        stmt.bind(1, Value::Integer(2)).unwrap();
+        stmt.bind(2, Value::Integer(0)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+        stmt.reset().unwrap();
+
+        stmt.bind(1, Value::Integer(99)).unwrap();
+        stmt.bind(2, Value::Integer(7)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
+        stmt.reset().unwrap();
+
+        stmt.bind(1, Value::Integer(0)).unwrap();
+        stmt.bind(2, Value::Integer(-1)).unwrap();
+        stmt.bind(3, Value::Integer(1)).unwrap();
+        for (id, text) in [(2, "a"), (1, "b")] {
+            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing row after prefix rebind"); };
+            assert_eq!((row.get_i64(0), row.get_str(1)), (Some(id), Some(text)));
+        }
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 3);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, true), 0);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+        stmt.finalize().unwrap();
+    }
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn group65_seven_table_six_left_preserves_nullable_bindings() {
+    let aliases = ["a", "b", "c", "d", "e", "f", "g"];
+    let schemas = ["aux", "other", "third", "spare", "archive", "vault", "backup"];
+    let markers = [201, 302, 403, 804, 905, 1006, 1107];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for nullable_parents in [
+            [None, None, None, None, None, None],
+            [None, Some(1), Some(2), Some(3), Some(4), Some(5)],
+            [None, Some(1), Some(1), Some(3), Some(2), Some(5)],
+            [None, Some(1), None, Some(3), Some(4), Some(5)],
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);"
+            )).unwrap();
+            for (index, alias) in aliases.iter().copied().enumerate() {
+                let schema = schemas[index];
+                let marker = markers[index];
+                db.execute_batch(&format!(
+                    "ATTACH ':memory:' AS {schema};
+                     CREATE TABLE {schema}.t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.t{alias} VALUES(1,1,{marker});"
+                )).unwrap();
+                if index == 0 || nullable_parents[index - 1].is_some() {
+                    db.execute_batch(&format!(
+                        "INSERT INTO {schema}.t{alias} VALUES(2,2,{})", 1000 + marker
+                    )).unwrap();
+                }
+            }
+
+            let mut sql = "SELECT a.marker AS a,b.marker AS b,c.marker AS c,d.marker AS d,
+                                  e.marker AS e,f.marker AS f,g.marker+0*length(?1) AS g
+                           FROM ta AS a".to_owned();
+            for (index, alias) in aliases.iter().copied().enumerate().skip(1) {
+                let parent = aliases[nullable_parents[index - 1].unwrap_or(0)];
+                sql.push_str(&format!(" LEFT JOIN t{alias} AS {alias} ON {parent}.p={alias}.id"));
+            }
+            let mut legacy = db.prepare_v1(&sql).unwrap();
+            let mut modern = db.prepare(&sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let read = |stmt: &mut sqliters::Statement, shadowed: [bool; 6], reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let mut expected_markers = markers;
+                let mut matched = [true; 7];
+                for (slot, index) in (1..aliases.len()).enumerate() {
+                    let parent = nullable_parents[slot];
+                    if shadowed[slot] {
+                        expected_markers[index] = 601 + index as i64;
+                    }
+                    matched[index] = (shadowed[slot] || parent.is_some()) && parent.is_none_or(|parent| matched[parent]);
+                }
+                let second_row = expected_markers.into_iter().zip(matched).map(|(marker, has_match)| {
+                    if has_match { Value::Integer(1000 + marker) } else { Value::Null }
+                }).collect::<Vec<_>>();
+                assert_eq!(rows, [expected_markers.map(Value::Integer).to_vec(), second_row]);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), aliases);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            let mut shadowed = [false; 6];
+            read(&mut legacy, shadowed, 0);
+            read(&mut modern, shadowed, 0);
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, shadowed, 0);
+            read(&mut modern, shadowed, 0);
+
+            for (step, slot) in [5, 0, 2, 3, 1, 4].into_iter().enumerate() {
+                let index = slot + 1;
+                let alias = aliases[index];
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE t{alias}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO temp.t{alias} VALUES(1,1,{}),(2,2,{});",
+                    601 + index, 1601 + index
+                )).unwrap();
+                if step == 0 {
+                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                    assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+                }
+                shadowed[slot] = true;
+                read(&mut modern, shadowed, (step + 1) as u32);
+            }
+            legacy.finalize().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE {}.after_shadow(id INTEGER PRIMARY KEY)", schemas[6]
+            )).unwrap();
+            read(&mut modern, shadowed, 6);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group65_eight_table_inner_preserves_sparse_catalog_bindings() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for reversed in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(id INTEGER PRIMARY KEY,p INTEGER REFERENCES parent);
+                 INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1,1);"
+            )).unwrap();
+            let mut attached = ["aux", "other", "third", "spare", "archive", "vault", "backup", "reserve", "extra", "top"];
+            if reversed {
+                attached.reverse();
+            }
+            for schema in attached {
+                db.execute_batch(&format!("ATTACH ':memory:' AS {schema}")).unwrap();
+            }
+            for (schema, table, marker) in [
+                ("aux", "ta", 201), ("backup", "tb", 1102), ("top", "tc", 1403),
+                ("backup", "td", 1104), ("top", "te", 1405), ("backup", "tf", 1106),
+                ("top", "tg", 1407), ("backup", "th", 1108), ("top", "th", 1408),
+            ] {
+                db.execute_batch(&format!(
+                    "CREATE TABLE {schema}.{table}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.{table} VALUES(1,1,{marker});"
+                )).unwrap();
+                if table != "ta" {
+                    db.execute_batch(&format!(
+                        "INSERT INTO {schema}.{table} VALUES(2,2,{})", 1000 + marker
+                    )).unwrap();
+                }
+            }
+
+            let sql = "SELECT a.marker AS a,b.marker AS b,c.marker AS c,d.marker AS d,
+                              e.marker AS e,f.marker AS f,g.marker AS g,h.marker+0*length(?1) AS h
+                       FROM ta AS a INNER JOIN tb AS b ON a.p=b.id INNER JOIN tc AS c ON b.p=c.id
+                       INNER JOIN td AS d ON c.p=d.id INNER JOIN te AS e ON d.p=e.id
+                       INNER JOIN tf AS f ON e.p=f.id INNER JOIN tg AS g ON f.p=g.id
+                       INNER JOIN th AS h ON g.p=h.id";
+            let mut legacy = db.prepare_v1(sql).unwrap();
+            let mut modern = db.prepare(sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let last = if reversed { 1408 } else { 1108 };
+            let read = |stmt: &mut sqliters::Statement, shadowed, reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(marker) => marker,
+                    _ => panic!("expected an integer row marker"),
+                });
+                let first = if shadowed { 601 } else { 201 };
+                let markers = [first, 1102, 1403, 1104, 1405, 1106, 1407, last];
+                let mut expected = vec![markers.map(Value::Integer).to_vec()];
+                if shadowed {
+                    expected.push(markers.map(|marker| Value::Integer(1000 + marker)).to_vec());
+                }
+                assert_eq!(rows, expected);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+                assert_eq!(stmt.column_names(), ["a", "b", "c", "d", "e", "f", "g", "h"]);
+                assert_eq!(stmt.sql(), sql);
+            };
+
+            read(&mut legacy, false, 0);
+            read(&mut modern, false, 0);
+            db.execute_batch("CREATE TABLE main.extra(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, false, 0);
+            read(&mut modern, false, 0);
+            db.execute_batch(
+                "CREATE TEMP TABLE ta(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO temp.ta VALUES(1,1,601),(2,2,1601);"
+            ).unwrap();
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+            read(&mut modern, true, 1);
+
+            db.execute_batch("CREATE TABLE aux.after_shadow(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut modern, true, 1);
+            db.execute_batch("ALTER TABLE backup.tb ADD COLUMN note TEXT").unwrap();
+            read(&mut modern, true, 2);
+            modern.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_mixed_topn_with_prefix_and_threshold() {
+    use sqliters_vdbe::opcodes::{OP_Column, OP_Ge, OP_IdxGT, OP_Lt, OP_Next, OP_OpenEphemeral, OP_OpenRead, OP_SeekGE, OP_Sort};
+    use sqliters_vdbe::vdbe::{SQLITE_STMTSTATUS_FULLSCAN_STEP, SQLITE_STMTSTATUS_SORT};
+
+    let path = std::env::temp_dir().join(format!("sqliters-strict-mixed-topn-prefix-threshold-{}.db", std::process::id()));
+    let created = Command::new(c_p2a_helper()).arg(&path).arg(
+        "CREATE TABLE parents(id INTEGER PRIMARY KEY);
+         INSERT INTO parents VALUES (1),(2);
+         CREATE TABLE items(v TEXT,w TEXT,s TEXT,p INTEGER REFERENCES parents(id),id INTEGER,bucket INT,
+                            PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+         INSERT INTO items VALUES ('a','b',NULL,1,1,0),('a','a','t',1,2,0),('b','a','t',2,3,1),
+                                  ('b','b','t',NULL,4,1),('b','b',NULL,2,5,2),('b','a','a',2,6,2),('a','b','t',2,7,0);
+         PRAGMA foreign_key_check; PRAGMA integrity_check;"
+    ).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert_eq!(created.stdout, b"ok\n");
+    let before = std::fs::read(&path).unwrap();
+
+    let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+    db.execute_batch("PRAGMA temp_store=FILE; PRAGMA foreign_keys=ON").unwrap();
+    let caller = std::thread::current().id();
+    db.register_collation("app_first", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        right.cmp(left)
+    }).unwrap();
+    db.register_collation("app_second", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        left.cmp(right)
+    }).unwrap();
+
+    for (v1, op, jump, present, empty) in [
+        (true, ">=", OP_Lt, 2, 3), (false, ">=", OP_Lt, 2, 3),
+        (true, "<", OP_Ge, 3, 0), (false, "<", OP_Ge, 3, 0),
+    ] {
+        let sql = format!("SELECT id,w FROM items WHERE bucket=?1 AND p{op}?2
+                           ORDER BY v COLLATE APP_FIRST,s COLLATE BINARY NULLS LAST,
+                           w COLLATE APP_SECOND DESC,bucket DESC,id DESC LIMIT ?3 OFFSET ?4");
+        db.execute_batch("PRAGMA threads=2").unwrap();
+        let mut stmt = if v1 { db.prepare_v1(&sql).unwrap() } else { db.prepare(&sql).unwrap() };
+        let program = stmt.c_program_for_testing().expect("validated filtered primary-prefix top-N program");
+        let open = program.fallible_limit_sort_open.expect("private top-N index");
+        assert_eq!(program.a_op[open].opcode, OP_OpenEphemeral);
+        let read = program.a_op.iter().find(|op| op.opcode == OP_OpenRead).unwrap();
+        assert_eq!(read.p5, 0x02); // C OPFLAG_SEEKEQ
+        let residual = program.a_op.windows(4).find(|ops| {
+            ops[0].opcode == OP_SeekGE && ops[1].opcode == OP_IdxGT && ops[2].opcode == OP_Column && ops[3].opcode == jump
+        }).expect("key prefix followed by residual threshold");
+        let next = &program.a_op[residual[3].p2 as usize];
+        assert_eq!(next.opcode, OP_Next);
+        assert_eq!(next.p1, read.p1);
+        assert_eq!(next.p5, 0);
+        assert!(program.a_op.iter().any(|op| op.opcode == OP_Sort));
+
+        for (slot, value) in [(1, 1), (2, present), (3, 7), (4, 0)] {
+            stmt.bind(slot, Value::Integer(value)).unwrap();
+        }
+        let StepResult::Row(first) = stmt.step().unwrap() else { panic!("missing first prefix row"); };
+        assert_eq!((first.get_i64(0), first.get_str(1)), (Some(3), Some("a")));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, false), 0);
+        db.execute_batch("PRAGMA threads=0").unwrap();
+        stmt.reset().unwrap();
+
+        stmt.bind(1, Value::Integer(2)).unwrap();
+        stmt.bind(2, Value::Integer(empty)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
+        stmt.reset().unwrap();
+
+        stmt.bind(2, Value::Integer(present)).unwrap();
+        stmt.bind(3, Value::Integer(0)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
+        stmt.reset().unwrap();
+
+        stmt.bind(3, Value::Integer(-1)).unwrap();
+        stmt.bind(4, Value::Integer(1)).unwrap();
+        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing row after compound filter rebind"); };
+        assert_eq!((row.get_i64(0), row.get_str(1)), (Some(5), Some("b")));
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 3);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, true), 0);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+        stmt.finalize().unwrap();
+    }
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn group64_temp_literal_prefix_sorter_reprepares_with_ascending_index() {
+    assert_temp_literal_prefix_sorter_reprepare(false, None);
+    assert_temp_literal_prefix_sorter_reprepare(false, Some(false));
+    assert_temp_literal_prefix_sorter_reprepare(false, Some(true));
+    assert_temp_literal_prefix_sorter_reprepare(true, None);
+    assert_temp_literal_prefix_sorter_reprepare(true, Some(false));
+    assert_temp_literal_prefix_sorter_reprepare(true, Some(true));
+}
+
+fn assert_temp_literal_prefix_sorter_reprepare(logical_desc: bool, nulls_last: Option<bool>) {
+    use sqliters::vdbe::opcodes::{OP_Concat, OP_Next, OP_OpenRead, OP_Rewind, OP_SorterOpen, OP_SorterSort};
+    use sqliters::vdbe::vdbeaux::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, P4};
+    use std::sync::{Arc, Mutex};
+
+    let direction = if logical_desc { "DESC" } else { "ASC" };
+    let nulls = match nulls_last {
+        None => "",
+        Some(false) => " NULLS FIRST",
+        Some(true) => " NULLS LAST",
+    };
+    let nulls_last = nulls_last.unwrap_or(logical_desc);
+    let desc_flag = if logical_desc { KEYINFO_ORDER_DESC } else { 0 };
+    let null_flag = if nulls_last != logical_desc { KEYINFO_ORDER_BIGNULL } else { 0 };
+    let sql = format!(
+        r#"SELECT ('!' || x) COLLATE "reverse sort" AS shifted
+           FROM temp.same_name ORDER BY shifted {direction}{nulls}"#
+    );
+    let (nonnull, scan_pairs, asc_pairs): (_, &[(&str, &str)], &[(&str, &str)]) = if logical_desc {
+        (
+            [Some("!one"), Some("!three"), Some("!two")],
+            &[("!two", "!three"), ("!one", "!three")],
+            &[("!three", "!one"), ("!two", "!one"), ("!two", "!three")],
+        )
+    } else {
+        (
+            [Some("!two"), Some("!three"), Some("!one")],
+            &[("!two", "!three"), ("!one", "!two"), ("!one", "!three")],
+            &[("!three", "!one"), ("!two", "!three")],
+        )
+    };
+    let [first, second, third] = nonnull;
+    let rows = if nulls_last {
+        [first, second, third, None]
+    } else {
+        [None, first, second, third]
+    };
+    let desc_pairs: &[(&str, &str)] = if logical_desc {
+        &[("!one", "!three"), ("!one", "!two"), ("!three", "!two")]
+    } else {
+        &[("!one", "!three"), ("!three", "!two")]
+    };
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        let pairs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let observed = Arc::clone(&pairs);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            right.cmp(left)
+        }).unwrap();
+        db.execute_batch(&format!(
+            r#"PRAGMA encoding='{encoding}';
+               CREATE TABLE same_name(x COLLATE "reverse sort");
+               INSERT INTO main.same_name VALUES('main-z'), (NULL), ('main-a');
+               CREATE INDEX main.same_ix ON same_name(x);
+               CREATE TEMP TABLE same_name(x COLLATE "reverse sort", label TEXT);
+               INSERT INTO temp.same_name VALUES('one','d'), (NULL,'c'), ('two','a'), ('three','b');"#
+        )).unwrap();
+
+        let mut stmt = db.prepare(&sql).unwrap();
+        for (ddl, physical_desc, reprepare) in [
+            (None, None, 0),
+            (Some("CREATE INDEX temp.same_ix ON same_name(x ASC)"), Some(false), 1),
+            (None, Some(false), 1),
+            (Some("DROP INDEX temp.same_ix"), None, 2),
+            (Some("CREATE INDEX temp.same_ix ON same_name(x DESC)"), Some(true), 3),
+            (None, Some(true), 3),
+            (Some("DROP INDEX temp.same_ix; CREATE INDEX temp.same_ix ON same_name(x ASC)"), Some(false), 4),
+        ] {
+            if let Some(ddl) = ddl {
+                db.execute_batch(ddl).unwrap();
+            }
+            pairs.lock().unwrap().clear();
+            let mut actual_rows = Vec::new();
+            while let StepResult::Row(row) = stmt.step().unwrap() {
+                actual_rows.push(row.get_str(0).map(str::to_owned));
+            }
+            assert_eq!(actual_rows.iter().map(|row| row.as_deref()).collect::<Vec<_>>(), rows);
+            let expected = match physical_desc {
+                Some(false) => asc_pairs,
+                Some(true) => desc_pairs,
+                None => scan_pairs,
+            };
+            let trace = pairs.lock().unwrap();
+            let actual: Vec<_> = trace.iter().map(|(l,r)| (l.as_str(),r.as_str())).collect();
+            assert_eq!(actual, expected, "{encoding}: {ddl:?}");
+            drop(trace);
+            assert_eq!(stmt.c_reprepare_status().0, reprepare);
+            assert_eq!(stmt.machine_stmt_status(2, true), 1);
+            assert_eq!(stmt.machine_stmt_status(1, true), 3);
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.btree_mask, 1 << DatabaseId::TEMP.index());
+            let read = program.a_op.iter().find(|op| op.opcode == OP_OpenRead).unwrap();
+            assert_eq!(read.p3, 1);
+            match physical_desc {
+                Some(physical_desc) => {
+                    let P4::KeyInfo(key) = &read.p4 else { panic!("expected covering index") };
+                    let expected_flags = if physical_desc { KEYINFO_ORDER_DESC } else { 0 };
+                    assert_eq!(key.a_sort_flags[0], expected_flags);
+                }
+                None => assert!(matches!(read.p4, P4::Int32(1))),
+            }
+            for opcode in [OP_Rewind, OP_Next] {
+                assert!(program.a_op.iter().any(|op| op.opcode == opcode && op.p1 == read.p1));
+            }
+            let sorter = program.a_op.iter().find(|op| op.opcode == OP_SorterOpen).unwrap();
+            let P4::KeyInfo(key) = &sorter.p4 else { panic!("expected sorter key") };
+            assert_eq!(
+                key.a_sort_flags[0] & (KEYINFO_ORDER_DESC | KEYINFO_ORDER_BIGNULL),
+                desc_flag | null_flag
+            );
+            assert!(program.a_op.iter().any(|op| op.opcode == OP_Concat));
+            assert!(program.a_op.iter().any(|op| op.opcode == OP_SorterSort));
+            stmt.reset().unwrap();
+        }
+        stmt.finalize().unwrap();
+
+        for (physical, first) in [
+            (Some("ASC"), asc_pairs[0]),
+            (Some("DESC"), desc_pairs[0]),
+            (None, scan_pairs[0]),
+        ] {
+            db.register_collation("reverse sort", |left, right| right.cmp(left)).unwrap();
+            db.execute_batch("DROP INDEX temp.same_ix").unwrap();
+            if let Some(physical) = physical {
+                db.execute_batch(&format!("CREATE INDEX temp.same_ix ON same_name(x {physical})")).unwrap();
+            }
+            let observed = Arc::clone(&pairs);
+            db.register_fallible_collation("reverse sort", move |left, right| {
+                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+                Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
+            }).unwrap();
+            pairs.lock().unwrap().clear();
+            let mut failed = db.prepare(&sql).unwrap();
+            assert!(failed.c_program_for_testing().is_some());
+            let error = failed.step().unwrap_err();
+            assert_eq!(error.code, ErrorCode::Error);
+            assert_eq!(error.message, "collation stopped");
+            assert_eq!(*pairs.lock().unwrap(), [(first.0.to_owned(), first.1.to_owned())]);
+        }
+    }
+}
+
+#[test]
+fn group65_indexed_stock_minmax_keep_the_ordered_representative_type() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for descending in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            let direction = if descending { "DESC" } else { "ASC" };
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE groups(id INTEGER PRIMARY KEY);
+                 INSERT INTO groups VALUES(1),(2);
+                 CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES groups(id),
+                                   v,n COLLATE NOCASE,r COLLATE RTRIM);
+                 INSERT INTO fact VALUES(1,1,2,'z','z'),(2,1,2.0,'Z','z '),
+                                        (3,2,-1.0,'a','a'),(4,2,-1,'b','b');
+                 CREATE INDEX fact_group_v ON fact(grp,v {direction});
+                 CREATE INDEX fact_group_r ON fact(grp,r {direction});
+                 CREATE INDEX fact_value_n ON fact(n {direction});"
+            )).unwrap();
+
+            let max = db.query("SELECT max(v) FROM fact WHERE grp=1", &[]).unwrap();
+            assert!(match (descending, &max.rows[0].values()[0]) {
+                (false, Value::Real(n)) => n.to_bits() == 2.0f64.to_bits(),
+                (true, Value::Integer(2)) => true,
+                _ => false,
+            });
+            let min = db.query("SELECT min(v) FROM fact WHERE grp=2", &[]).unwrap();
+            assert!(match (descending, &min.rows[0].values()[0]) {
+                (false, Value::Real(n)) => n.to_bits() == (-1.0f64).to_bits(),
+                (true, Value::Integer(-1)) => true,
+                _ => false,
+            });
+            let nocase = db.query("SELECT max(n) FROM fact", &[]).unwrap();
+            let rtrim = db.query("SELECT max(r) FROM fact WHERE grp=1", &[]).unwrap();
+            assert_eq!(nocase.rows[0].get_str(0), Some(if descending { "z" } else { "Z" }));
+            assert_eq!(rtrim.rows[0].get_str(0), Some(if descending { "z" } else { "z " }));
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group65_paired_rtrim_extrema_follow_the_covering_index_order() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for rtrim_last in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE groups(id INTEGER PRIMARY KEY); INSERT INTO groups VALUES(1);
+                 CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES groups(id),v);
+                 INSERT INTO fact VALUES(1,1,'A'),(2,1,'A '),(3,1,'z'),(4,1,'z ');"
+            )).unwrap();
+            let collations = if rtrim_last { ["BINARY", "RTRIM"] } else { ["RTRIM", "BINARY"] };
+            for collation in collations {
+                db.execute_batch(&format!(
+                    "CREATE INDEX fact_{collation} ON fact(grp,v COLLATE {collation} DESC)"
+                )).unwrap();
+            }
+            let asc = db.query(
+                "SELECT grp,min(v COLLATE RTRIM),max(v COLLATE RTRIM) FROM fact GROUP BY grp ORDER BY grp",
+                &[],
+            ).unwrap();
+            let filtered = db.query(
+                "SELECT min(v COLLATE RTRIM),max(v COLLATE RTRIM) FROM fact WHERE grp=1",
+                &[],
+            ).unwrap();
+            let (lo, hi) = if rtrim_last { ("A", "z") } else { ("A ", "z ") };
+            assert_eq!(asc.rows[0].get_str(1), Some(lo));
+            assert_eq!(asc.rows[0].get_str(2), Some(hi));
+            assert_eq!(filtered.rows[0].get_str(0), Some(lo));
+            assert_eq!(filtered.rows[0].get_str(1), Some(hi));
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group65_datetime_rollover_uses_the_effective_calendar_day() {
+    use sqliters::{Connection, StepResult, Value};
+    let db = Connection::open_in_memory().unwrap();
+    let cases = [
+        ("datetime('2024-02-29 09:08:07.250','+1 year','floor')", Value::Text("2025-02-28 09:08:07".into())),
+        ("datetime('2024-02-29 09:08:07.250','+1 year','ceiling')", Value::Text("2025-03-01 09:08:07".into())),
+        ("datetime('2024-03-31T03:04:05.875','-1 month','floor')", Value::Text("2024-02-29 03:04:05".into())),
+        ("datetime('2023-01-31 00:15:12.125+14:00','+1 month','floor')", Value::Text("2023-02-28 10:15:12".into())),
+        ("datetime('2024-02-29 23:00:00.625-02:00','+1 year','floor')", Value::Text("2025-03-01 01:00:00".into())),
+        ("time('2024-02-29 09:08:07.250','+1 year','floor')", Value::Text("09:08:07".into())),
+        ("unixepoch('1970-01-31 00:00:00','+1 month','floor')", Value::Integer(5_011_200)),
+        ("date('2024-02-29','+1 year','floor')", Value::Text("2025-02-28".into())),
+    ];
+    for (expr, expected) in cases {
+        let sql = format!("SELECT {expr}");
+        for legacy in [false, true] {
+            let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+            assert!(
+                matches!(stmt.step().unwrap(), StepResult::Row(ref row) if row.values() == std::slice::from_ref(&expected)),
+                "{sql}"
+            );
+            assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+            stmt.finalize().unwrap();
+        }
+    }
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_strftime_iso_week_year_follows_thursday() {
+    use sqliters::{Connection, StepResult, Value};
+    let db = Connection::open_in_memory().unwrap();
+    for (date, text) in [
+        ("2021-01-01", "2020 20 53 5"),
+        ("2024-12-30", "2025 25 01 1"),
+        ("2000-01-01", "1999 99 52 6"),
+        ("-0001-01-04", "-001 -1 01 1"),
+        ("2025-01-01 00:30:00+03:00", "2025 25 01 2"),
+    ] {
+        let expected = Value::Text(text.into());
+        for legacy in [false, true] {
+            let sql = format!("SELECT strftime('%G %g %V %u', '{date}')");
+            let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+            assert!(
+                matches!(stmt.step().unwrap(), StepResult::Row(ref row) if row.values() == std::slice::from_ref(&expected)),
+                "{sql}",
+            );
+            assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+            stmt.finalize().unwrap();
+        }
+    }
+    let unknown = db.query("SELECT strftime('%G %Q','2024-02-29')", &[]).unwrap();
+    assert_eq!(unknown.rows[0].values(), [Value::Null]);
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_stock_minmax_on_composite_index_matches_text_and_real_prefixes() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for direction in ["ASC", "DESC"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE groups(id INTEGER PRIMARY KEY, key TEXT COLLATE NOCASE UNIQUE);
+                 INSERT INTO groups VALUES(1,'one'),(2,'two');
+                 CREATE TABLE fact(id INTEGER PRIMARY KEY, group_id INTEGER REFERENCES groups(id),
+                                   key TEXT COLLATE NOCASE REFERENCES groups(key), n, s COLLATE RTRIM);
+                 INSERT INTO fact VALUES(1,1,'one',2,'z'),(2,1,'ONE',2.0,'z '),
+                                        (3,2,'two',9,'outside');
+                 CREATE INDEX fact_n ON fact(group_id DESC, n {direction});
+                 CREATE INDEX fact_s ON fact(key DESC, s {direction});"
+            )).unwrap();
+
+            for constraint in ["group_id=1.0", "'1'=group_id", "group_id='1' COLLATE BINARY"] {
+                let max = db.query(&format!("SELECT max(n) FROM fact WHERE {constraint}"), &[]).unwrap();
+                assert!(match (direction, &max.rows[0].values()[0]) {
+                    ("ASC", Value::Real(n)) => n.to_bits() == 2.0f64.to_bits(),
+                    ("DESC", Value::Integer(2)) => true,
+                    _ => false,
+                });
+            }
+            for constraint in ["key='OnE'", "'One'=key", "'ONE' COLLATE NOCASE=key"] {
+                let min = db.query(&format!("SELECT min(s) FROM fact WHERE {constraint}"), &[]).unwrap();
+                let max = db.query(&format!("SELECT max(s) FROM fact WHERE {constraint}"), &[]).unwrap();
+                let (lo, hi) = if direction == "ASC" { ("z", "z ") } else { ("z ", "z") };
+                assert_eq!(min.rows[0].get_str(0), Some(lo));
+                assert_eq!(max.rows[0].get_str(0), Some(hi));
+            }
+            let binary = db.query("SELECT max(s) FROM fact WHERE key='ONE' COLLATE BINARY", &[]).unwrap();
+            assert_eq!(binary.rows[0].get_str(0), Some("z "));
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group65_civil_calendar_modifiers_preserve_signed_year_and_week() {
+    use sqliters::{Connection, Value};
+    let db = Connection::open_in_memory().unwrap();
+    for (sql, expected) in [
+        ("SELECT date('-0001-01-31','+1 month','floor')", "-0001-02-28"),
+        ("SELECT datetime('-0004-02-29 23:59:59.250','+1 year','floor')", "-0003-02-28 23:59:59"),
+        ("SELECT strftime('%U %W','2024-03-31','+1 day')", "13 14"),
+        ("SELECT strftime('%U %W','2021-01-01','weekday 2')", "01 01"),
+        ("SELECT strftime('%G-W%V-%u','-0050-12-31','+1 month','floor')", "-049-W05-3"),
+    ] {
+        let expected = Value::Text(expected.into());
+        let result = db.query(sql, &[]).unwrap();
+        assert_eq!(result.rows[0].values(), std::slice::from_ref(&expected), "{sql}");
+    }
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_strftime_week_and_hour_fields_accept_explicit_time_modifiers() {
+    use sqliters::{Connection, Value};
+    let db = Connection::open_in_memory().unwrap();
+    for (sql, expected) in [
+        ("SELECT strftime('%U %W %l',86400.25,'unixepoch','+1 day')", "00 00 12"),
+        ("SELECT strftime('%U %W %l',2451544.5,'julianday','+1 day')", "01 00 12"),
+        ("SELECT strftime('%l','2000-01-01 04:25:00','+1 day')", " 4"),
+        ("SELECT strftime('%l %P','2024-02-29 12:10:00','-3 hours')", " 9 am"),
+    ] {
+        let result = db.query(sql, &[]).unwrap();
+        assert_eq!(result.rows[0].values(), [Value::Text(expected.into())], "{sql}");
+    }
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_stock_minmax_on_composite_index_reuses_bound_equality() {
+    fn read(stmt: &mut sqliters::Statement) -> Value {
+        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected aggregate row") };
+        let value = row.values()[0].clone();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        stmt.reset().unwrap();
+        value
+    }
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for direction in ["ASC", "DESC"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY, label TEXT COLLATE NOCASE UNIQUE);
+                 INSERT INTO parent VALUES(1,'one'),(2,'two');
+                 CREATE TABLE fact(id INTEGER PRIMARY KEY, k INTEGER REFERENCES parent(id),
+                                   label TEXT COLLATE NOCASE REFERENCES parent(label), n, s COLLATE RTRIM);
+                 INSERT INTO fact VALUES(1,1,'one',2,'z'),(2,1,'ONE',2.0,'z '),(3,2,'two',9,'outside');
+                 CREATE INDEX fact_n ON fact(k DESC,n {direction});
+                 CREATE INDEX fact_s ON fact(label DESC,s {direction});"
+            )).unwrap();
+
+            for legacy in [false, true] {
+                let prepare = |sql| if legacy { db.prepare_v1(sql) } else { db.prepare(sql) }.unwrap();
+                let mut max = prepare("SELECT max(n) FROM fact WHERE k=?1");
+                assert!(matches!(read(&mut max), Value::Null));
+                max.bind(1, 1).unwrap();
+                for value in [read(&mut max), read(&mut max)] {
+                    assert!(match (direction, value) {
+                        ("ASC", Value::Real(n)) => n.to_bits() == 2.0f64.to_bits(),
+                        ("DESC", Value::Integer(2)) => true,
+                        _ => false,
+                    });
+                }
+                max.bind(1, "2").unwrap();
+                assert!(matches!(read(&mut max), Value::Integer(9)));
+                max.clear_bindings().unwrap();
+                assert!(matches!(read(&mut max), Value::Null));
+                max.finalize().unwrap();
+
+                let mut min = prepare("SELECT min(s) FROM fact WHERE label=?1");
+                min.bind(1, "OnE").unwrap();
+                let first = if direction == "ASC" { "z" } else { "z " };
+                assert!(matches!(read(&mut min), Value::Text(s) if s == first));
+                min.bind(1, "two").unwrap();
+                assert!(matches!(read(&mut min), Value::Text(s) if s == "outside"));
+                min.bind(1, Value::Null).unwrap();
+                assert!(matches!(read(&mut min), Value::Null));
+                min.finalize().unwrap();
+            }
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_strict_without_rowid_prefix_lt_topn_stops_at_fallible_comparison() {
+    use sqliters_vdbe::vdbe::{SQLITE_STMTSTATUS_FULLSCAN_STEP, SQLITE_STMTSTATUS_SORT};
+
+    let path = std::env::temp_dir().join(format!("sqliters-strict-prefix-lt-fallible-{}.db", std::process::id()));
+    let created = Command::new(c_p2a_helper()).arg(&path).arg(
+        "CREATE TABLE items(v TEXT,w TEXT,s TEXT,p INTEGER,id INTEGER,bucket INT,
+                            PRIMARY KEY(bucket DESC,id)) WITHOUT ROWID, STRICT;
+         INSERT INTO items VALUES ('b','a','t',1,1,2),('b','b','t',2,2,2),('b','c','t',1,3,2);
+         PRAGMA integrity_check;"
+    ).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    assert_eq!(created.stdout, b"ok\n");
+    let before = std::fs::read(&path).unwrap();
+
+    let db = Connection::open_with_flags(&path, sqliters::vfs::OpenFlags::READONLY).unwrap();
+    db.execute_batch("PRAGMA temp_store=FILE; PRAGMA threads=2").unwrap();
+    let caller = std::thread::current().id();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first = Arc::clone(&calls);
+    db.create_fallible_collation("app_first", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        first.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok(right.cmp(left))
+    }).unwrap();
+
+    let failure = SqliteError::new(ErrorCode::Error, "ordinary application comparison failure");
+    let callback_failure = failure.clone();
+    let armed = Arc::new(AtomicBool::new(false));
+    let callback_armed = Arc::clone(&armed);
+    let second = Arc::clone(&calls);
+    db.create_fallible_collation("app_second", move |left, right| {
+        assert_eq!(std::thread::current().id(), caller);
+        second.fetch_add(1, AtomicOrdering::Relaxed);
+        if callback_armed.swap(false, AtomicOrdering::Relaxed) {
+            return Err(callback_failure.clone());
+        }
+        Ok(left.cmp(right))
+    }).unwrap();
+
+    let sql = "SELECT id,w FROM items WHERE bucket=?1 AND p<?2
+               ORDER BY v COLLATE APP_FIRST,s COLLATE BINARY,w COLLATE APP_SECOND DESC,bucket DESC,id DESC
+               LIMIT ?3 OFFSET ?4";
+    for v1 in [true, false] {
+        let mut stmt = if v1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
+        let program = stmt.c_program_for_testing().expect("verified private top-N program");
+        assert!(program.fallible_limit_sort_open.is_some());
+        for (slot, value) in [(1, 2), (2, 3), (3, 7), (4, 0)] {
+            stmt.bind(slot, Value::Integer(value)).unwrap();
+        }
+        calls.store(0, AtomicOrdering::Relaxed);
+        armed.store(true, AtomicOrdering::Relaxed);
+        assert_eq!(stmt.step().unwrap_err(), failure);
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
+        assert!(!stmt.is_busy());
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+        assert_eq!(stmt.reset().unwrap_err(), failure);
+
+        for (id, text) in [(3, "c"), (2, "b"), (1, "a")] {
+            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing row after comparator reset"); };
+            assert_eq!((row.get_i64(0), row.get_str(1)), (Some(id), Some(text)));
+        }
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 1);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_FULLSCAN_STEP, true), 0);
+        stmt.finalize().unwrap();
+    }
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn group65_stock_minmax_reprepares_on_small_integer_class_changes() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(k INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1),(2);
+             CREATE TABLE fact(k INTEGER REFERENCES parent(k), v);
+             INSERT INTO fact VALUES(0,3),(0,3.0),(1,5),(1,5.0),(2,7);
+             CREATE INDEX fact_kv ON fact(k, v);"
+        )).unwrap();
+        for legacy in [false, true] {
+            let sql = "SELECT max(v) FROM fact WHERE k=?1";
+            let mut stmt = if legacy { db.prepare_v1(sql) } else { db.prepare(sql) }.unwrap();
+            let phases = [
+                (None, false, 0, None),
+                (Some(Value::Integer(0)), false, 1, Some(3.0)),
+                (Some(Value::Integer(1)), false, 1, Some(5.0)),
+                (None, false, 1, Some(5.0)),
+                (Some(Value::Real(1.0)), false, 2, Some(5.0)),
+                (Some(Value::Text("0".into())), false, 2, Some(3.0)),
+                (Some(Value::Integer(2)), false, 2, Some(7.0)),
+                (Some(Value::Null), false, 2, None),
+                (Some(Value::Integer(0)), false, 3, Some(3.0)),
+                (None, true, 4, None),
+                (None, true, 5, None),
+            ];
+            for (binding, clear, count, expected) in phases {
+                if let Some(binding) = binding {
+                    stmt.bind(1, binding).unwrap();
+                }
+                if clear {
+                    stmt.clear_bindings().unwrap();
+                }
+                let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected aggregate row") };
+                assert_eq!(row.get_f64(0), expected);
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status(), (if legacy { 0 } else { count }, false));
+            }
+            stmt.finalize().unwrap();
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_localtime_utc_and_schema_context_follow_sqlite() {
+    use sqliters::{Connection, ErrorCode, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let row = db
+        .query(
+            "SELECT datetime('2024-02-10 12:00:15.125Z',
+                    'localtime', 'localtime', 'utc', 'utc', 'subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        row.rows[0].values(),
+        [Value::Text("2024-02-10 12:00:15.125".into())]
+    );
+
+    db.execute_batch(
+        "CREATE TABLE sample(
+            stamp TEXT, modifier TEXT,
+            display TEXT GENERATED ALWAYS AS(strftime('%H',stamp,modifier)) STORED
+        )",
+    )
+    .unwrap();
+    let error = db
+        .execute("INSERT INTO sample VALUES('2024-02-10 12:00:00Z','localtime')")
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Error);
+    assert_eq!(
+        error.message,
+        "non-deterministic use of strftime() in a generated column"
+    );
+    db.execute_batch("INSERT INTO sample VALUES('invalid','localtime')")
+        .unwrap();
+    let row = db.query("SELECT display FROM sample", &[]).unwrap();
+    assert_eq!(row.rows.len(), 1);
+    assert_eq!(row.rows[0].values(), [Value::Null]);
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_stock_minmax_uses_bound_type_for_text_prefix_reprepare() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (collation, equivalent) in [("BINARY", "one"), ("NOCASE", "OnE"), ("RTRIM", "one ")] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(k TEXT COLLATE {collation} PRIMARY KEY);
+                 INSERT INTO parent VALUES('0'),('1'),('one');
+                 CREATE TABLE fact(k TEXT COLLATE {collation} REFERENCES parent(k), v);
+                 INSERT INTO fact VALUES('0',2),('0',2.0),('1',3),('1',3.0),('one',7),('one',7.0);
+                 CREATE INDEX fact_kv ON fact(k DESC, v);"
+            )).unwrap();
+            for legacy in [false, true] {
+                let sql = "SELECT max(v) FROM fact WHERE k=?1";
+                let mut stmt = if legacy { db.prepare_v1(sql) } else { db.prepare(sql) }.unwrap();
+                let phases = [
+                    (Some(Value::Text("one".into())), false, 0, Some(7.0)),
+                    (Some(Value::Text(equivalent.into())), false, 0, Some(7.0)),
+                    (Some(Value::Integer(1)), false, 1, Some(3.0)),
+                    (Some(Value::Text("1".into())), false, 2, Some(3.0)),
+                    (Some(Value::Integer(0)), false, 3, Some(2.0)),
+                    (Some(Value::Integer(1)), false, 3, Some(3.0)),
+                    (None, false, 3, Some(3.0)),
+                    (None, true, 4, None),
+                ];
+                for (binding, clear, count, expected) in phases {
+                    match binding {
+                        Some(Value::Text(value)) => { stmt.bind_text(1, &value).unwrap(); }
+                        Some(value) => { stmt.bind(1, value).unwrap(); }
+                        None => {}
+                    }
+                    if clear {
+                        stmt.clear_bindings().unwrap();
+                    }
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected aggregate row") };
+                    assert!(match (&row.values()[0], expected) {
+                        (Value::Null, None) => true,
+                        (Value::Real(actual), Some(expected)) => *actual == expected,
+                        _ => false,
+                    });
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                    assert_eq!(stmt.c_reprepare_status(), (if legacy { 0 } else { count }, false));
+                }
+                stmt.finalize().unwrap();
+            }
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group65_ambient_date_arguments_respect_schema_clock_rules() {
+    use sqliters::{Connection, ErrorCode, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let current = db
+        .query(
+            "SELECT typeof(unixepoch('subsec')), length(datetime('subsecond')),
+                    unixepoch('subsec') = unixepoch('subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        current.rows[0].values(),
+        [Value::Text("real".into()), Value::Integer(23), Value::Integer(1)]
+    );
+    db.execute_batch(
+        "CREATE TABLE clock_argument(
+            stamp TEXT,
+            span TEXT GENERATED ALWAYS AS(timediff(stamp,'2000-01-01')) STORED
+        )",
+    )
+    .unwrap();
+    let error = db
+        .execute("INSERT INTO clock_argument(stamp) VALUES('now')")
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Error);
+    assert_eq!(
+        error.message,
+        "non-deterministic use of timediff() in a generated column"
+    );
+    db.execute("INSERT INTO clock_argument(stamp) VALUES('invalid')")
+        .unwrap();
+    let row = db.query("SELECT span FROM clock_argument", &[]).unwrap();
+    assert_eq!(row.rows.len(), 1);
+    assert_eq!(row.rows[0].values(), [Value::Null]);
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_strftime_week_and_hour_fields_use_current_time() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT length(strftime('%U %W %l')),
+                    strftime('%W','subsecond','+1 day') =
+                        strftime('%W',date('now','+1 day')),
+                    CAST(strftime('%l','now','localtime') AS INTEGER) =
+                        CAST(strftime('%I','now','localtime') AS INTEGER)",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [Value::Integer(8), Value::Integer(1), Value::Integer(1)]
+    );
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_strftime_week_and_hour_fields_use_signed_calendar_dates() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT strftime('%U %W %l','-0004-02-29','start of month'),
+                    strftime('%U %W %l','-0001-01-01 12:00:00','localtime') =
+                        strftime('%U %W %l',datetime('-0001-01-01 12:00:00','localtime'))",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [Value::Text("04 05 12".into()), Value::Integer(1)]
+    );
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_stock_minmax_heap_group_keeps_final_all_null_row() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1),(7);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),v,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');"
+        )).unwrap();
+        for legacy in [false, true] {
+            for direction in ["ASC", "DESC"] {
+                for aggregate in ["min", "max"] {
+                    let sql = format!("SELECT grp,id,note,{aggregate}(v) FROM fact GROUP BY grp ORDER BY grp {direction}");
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    let order = if direction == "ASC" { [0, 1] } else { [1, 0] };
+                    for _ in 0..2 {
+                        for group in order {
+                            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                            assert_eq!(row.get_i64(0), Some(group));
+                            match (group, aggregate) {
+                                (0, _) => {
+                                    assert_eq!(row.get_i64(1), Some(7));
+                                    assert_eq!(row.get_str(2), Some("last"));
+                                    assert!(matches!(row.values()[3], Value::Null));
+                                }
+                                (_, "min") => {
+                                    assert_eq!(row.get_i64(1), Some(2));
+                                    assert!(matches!(row.values()[3], Value::Real(v) if v.to_bits() == (-4.0f64).to_bits()));
+                                }
+                                _ => {
+                                    assert_eq!(row.get_i64(1), Some(3));
+                                    assert!(matches!(row.values()[3], Value::Integer(5)));
+                                }
+                            }
+                        }
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                    }
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("SELECT grp,id,min(v) FROM fact WHERE grp=7 GROUP BY grp ORDER BY grp", &[]).unwrap().rows.is_empty());
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_packed_calendar_clock_accepts_sqlite_precision() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    for (modifier, expected) in [
+        ("+0001-02-03 01:02", Value::Text("2001-03-04 01:02:00".into())),
+        ("+0001-02-03 01:02:03", Value::Text("2001-03-04 01:02:03".into())),
+        ("+0001-02-03 01:02:03.5", Value::Text("2001-03-04 01:02:03".into())),
+        ("-0001-02-03 01:02", Value::Text("1998-10-28 22:58:00".into())),
+        ("+0001-02-03 01:02:", Value::Null),
+        ("+0001-02-03 01:02:03.", Value::Null),
+    ] {
+        let result = db
+            .query("SELECT datetime('2000-01-01', ?1)", &[Value::Text(modifier.into())])
+            .unwrap();
+        assert_eq!(result.rows[0].values(), [expected], "{modifier}");
+    }
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_stock_minmax_group_uses_descending_index_input_order() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),v,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');
+             CREATE INDEX fact_group_desc ON fact(grp DESC);"
+        )).unwrap();
+        for legacy in [false, true] {
+            for ascending in [false, true] {
+                let direction = if ascending { "ASC" } else { "DESC" };
+                let groups = if ascending { [0, 1] } else { [1, 0] };
+                for aggregate in ["min", "max"] {
+                    let sql = format!("SELECT grp,id,note,{aggregate}(v) FROM fact GROUP BY grp ORDER BY grp {direction}");
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    for group in groups {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(group));
+                        if group == 0 {
+                            assert_eq!(row.get_i64(1), Some(if ascending { 1 } else { 7 }));
+                            assert_eq!(row.get_str(2), Some(if ascending { "first" } else { "last" }));
+                            assert!(matches!(row.values()[3], Value::Null));
+                        } else {
+                            let expected = match (aggregate, ascending) {
+                                ("min", true) => (5, Value::Integer(-4)),
+                                ("min", false) => (2, Value::Real(-4.0)),
+                                ("max", true) => (6, Value::Real(5.0)),
+                                _ => (3, Value::Integer(5)),
+                            };
+                            assert_eq!(row.get_i64(1), Some(expected.0));
+                            assert!(match (&row.values()[3], expected.1) {
+                                (Value::Integer(actual), Value::Integer(wanted)) => *actual == wanted,
+                                (Value::Real(actual), Value::Real(wanted)) => actual.to_bits() == wanted.to_bits(),
+                                _ => false,
+                            });
+                        }
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_packed_calendar_clock_follows_modifier_order() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2000-01-01','subsec','+0001-02-03 01:02:03.500'),
+                    datetime('2000-01-31','+0001-01-00 01:02:03.500','floor'),
+                    datetime('2000-01-01','+1 day','+0001-02-03 01:02:03.500')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2001-03-04 01:02:03.500".into()),
+            Value::Text("2001-02-28 01:02:03".into()),
+            Value::Text("2001-03-05 01:02:03".into()),
+        ]
+    );
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_packed_calendar_clock_uses_sqlite_timezone_and_whitespace() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2000-01-01','+0001-02-03'||char(9)||'01:02:03.125'),
+                    datetime('2000-01-01','+0001-02-03 01:02:03.125+05:30'),
+                    datetime('2000-01-01','+0001-02-03 24:00'),
+                    datetime('2000-01-01','+0001-02-03 +01:02')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2001-03-04 01:02:03".into()),
+            Value::Text("2001-03-04 19:32:03".into()),
+            Value::Text("2001-03-04 00:00:00".into()),
+            Value::Null,
+        ]
+    );
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_stock_minmax_group_uses_ascending_index_input_order() {
+    let cases = [
+        ("min", "ASC", 7, 2, Value::Real(-4.0)),
+        ("max", "ASC", 7, 3, Value::Integer(5)),
+        ("min", "DESC", 1, 5, Value::Integer(-4)),
+        ("max", "DESC", 1, 6, Value::Real(5.0)),
+    ];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),v,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');
+             CREATE INDEX fact_group_asc ON fact(grp ASC);"
+        )).unwrap();
+        for legacy in [false, true] {
+            for (function, direction, null_id, extreme_id, extreme) in &cases {
+                let sql = format!("SELECT grp,id,note,{function}(v) FROM fact GROUP BY grp ORDER BY grp {direction}");
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                let groups = if *direction == "ASC" { [0, 1] } else { [1, 0] };
+                for group in groups {
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(0), Some(group));
+                    if group == 0 {
+                        assert_eq!(row.get_i64(1), Some(*null_id));
+                        assert!(matches!(row.values()[3], Value::Null));
+                    } else {
+                        assert_eq!(row.get_i64(1), Some(*extreme_id));
+                        assert!(match (&row.values()[3], extreme) {
+                            (Value::Integer(actual), Value::Integer(wanted)) => actual == wanted,
+                            (Value::Real(actual), Value::Real(wanted)) => actual.to_bits() == wanted.to_bits(),
+                            _ => false,
+                        });
+                    }
+                }
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_packed_calendar_accepts_five_digit_years_and_signed_dates() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2000-01-01','+00001-01-00 01:02:03.125'),
+                    datetime('-2000-02-28','+10000-01-00'),
+                    datetime('6000-02-28','-10000-01-00'),
+                    datetime('2000-01-01','+000001-01-00')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2001-02-01 01:02:03".into()),
+            Value::Text("8000-03-28 00:00:00".into()),
+            Value::Text("-4000-01-28 00:00:00".into()),
+            Value::Null,
+        ]
+    );
+    db.try_close().unwrap();
+}
+
+#[test]
+fn group65_packed_calendar_modifier_chain_accepts_julian_numbers() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime(2451544.5,'+0001-01-03 01:02:03.125','subsec'),
+                    datetime(2451545,'subsec','+0001-01-03 01:02:03.125'),
+                    datetime('2451544.5','+0001-01-03 01:02:03','+1 day'),
+                    datetime('2451544.5','+0001-01-03 25:00','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2001-02-04 01:02:03.125".into()),
+            Value::Text("2001-02-04 13:02:03.125".into()),
+            Value::Text("2001-02-05 01:02:03".into()),
+            Value::Null,
+        ]
+    );
+}
+
+#[test]
+fn group64_main_literal_prefix_ascending_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(false, None, true);
+}
+
+#[test]
+fn group64_main_literal_prefix_descending_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(true, None, true);
+}
+
+#[test]
+fn group64_main_literal_prefix_asc_nulls_last_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(false, Some(true), true);
+}
+
+#[test]
+fn group64_main_literal_prefix_desc_nulls_first_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(true, Some(false), true);
+}
+
+#[test]
+fn group64_main_literal_prefix_asc_nulls_first_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(false, Some(false), true);
+}
+
+#[test]
+fn group64_main_literal_prefix_desc_nulls_last_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(true, Some(true), true);
+}
+
+#[test]
+fn group64_main_literal_suffix_ascending_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(false, None, false);
+}
+
+#[test]
+fn group64_main_literal_suffix_descending_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(true, None, false);
+}
+
+#[test]
+fn group64_main_literal_suffix_asc_nulls_last_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(false, Some(true), false);
+}
+
+#[test]
+fn group64_main_literal_suffix_desc_nulls_first_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(true, Some(false), false);
+}
+
+#[test]
+fn group64_main_literal_suffix_asc_nulls_first_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(false, Some(false), false);
+}
+
+#[test]
+fn group64_main_literal_suffix_desc_nulls_last_sorter_preserves_held_callbacks() {
+    assert_main_literal_concat_sorter_preserves_held_callbacks(true, Some(true), false);
+}
+
+fn assert_main_literal_concat_sorter_preserves_held_callbacks(
+    descending: bool, nulls_last: Option<bool>, literal_on_left: bool,
+) {
+    use sqliters::vdbe::opcodes::{OP_Next, OP_OpenRead, OP_Rewind, OP_SorterOpen};
+    use sqliters::vdbe::vdbeaux::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, P4};
+    use std::sync::Mutex;
+
+    let direction = if descending { "DESC" } else { "ASC" };
+    let nulls = match nulls_last {
+        None => "",
+        Some(false) => " NULLS FIRST",
+        Some(true) => " NULLS LAST",
+    };
+    let nulls_last = nulls_last.unwrap_or(descending);
+    let desc_flag = if descending { KEYINFO_ORDER_DESC } else { 0 };
+    let null_flag = if nulls_last != descending { KEYINFO_ORDER_BIGNULL } else { 0 };
+    let (nonnull, expected_pairs): (_, &[(&str, &str)]) = if descending {
+        (["one", "three", "two"], &[("two", "three"), ("one", "three")])
+    } else {
+        (["two", "three", "one"], &[("two", "three"), ("one", "two"), ("one", "three")])
+    };
+    let project = |value: &str| if literal_on_left { format!("!{value}") } else { format!("{value}!") };
+    let [first, second, third] = nonnull.map(|value| Some(project(value)));
+    let expected_pairs: Vec<_> = expected_pairs.iter().map(|(l, r)| (project(l), project(r))).collect();
+    let rows = if nulls_last {
+        [first, second, third, None]
+    } else {
+        [None, first, second, third]
+    };
+    let expression = if literal_on_left { "'!' || x" } else { "x || '!'" };
+    let sql = format!(
+        r#"SELECT ({expression}) COLLATE "reverse sort" AS shifted
+           FROM main.same_name ORDER BY shifted {direction}{nulls}"#
+    );
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        let pairs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let observed = Arc::clone(&pairs);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            right.cmp(left)
+        }).unwrap();
+        db.execute_batch(&format!(
+            r#"PRAGMA encoding='{encoding}';
+               CREATE TABLE same_name(x COLLATE "reverse sort", label TEXT);
+               INSERT INTO main.same_name VALUES('one','d'), (NULL,'c'), ('two','a'), ('three','b');
+               CREATE TEMP TABLE same_name(x COLLATE "reverse sort", label TEXT);
+               INSERT INTO temp.same_name VALUES('temp-only','x');"#
+        )).unwrap();
+
+        let mut stmt = db.prepare(&sql).unwrap();
+        for (change, expect_sorter) in [
+            (None, true),
+            (Some("CREATE INDEX main.label_ix ON same_name(label)"), false),
+            (Some("DROP INDEX main.label_ix"), true),
+            (Some("PRAGMA temp_store=MEMORY"), false),
+            (Some("PRAGMA temp_store=DEFAULT"), true),
+        ] {
+            if let Some(change) = change {
+                db.execute_batch(change).unwrap();
+            }
+            pairs.lock().unwrap().clear();
+            let mut actual = Vec::new();
+            while let StepResult::Row(row) = stmt.step().unwrap() {
+                actual.push(row.get_str(0).map(str::to_owned));
+            }
+            assert_eq!(actual, rows);
+            assert_eq!(stmt.machine_stmt_status(2, true), u32::from(expect_sorter));
+            assert_eq!(stmt.machine_stmt_status(1, true), if expect_sorter { 3 } else { 0 });
+            if change.is_none() {
+                let program = stmt.c_program_for_testing().unwrap();
+                assert_eq!(program.btree_mask, 1 << DatabaseId::MAIN.index());
+                let read = program.a_op.iter().find(|op| op.opcode == OP_OpenRead).unwrap();
+                assert_eq!(read.p3, DatabaseId::MAIN.index() as i32);
+                assert!(matches!(read.p4, P4::Int32(1)));
+                for opcode in [OP_Rewind, OP_Next] {
+                    assert!(program.a_op.iter().any(|op| op.opcode == opcode && op.p1 == read.p1));
+                }
+                let sorter = program.a_op.iter().find(|op| op.opcode == OP_SorterOpen).unwrap();
+                let P4::KeyInfo(key) = &sorter.p4 else { panic!("expected sorter key") };
+                assert_eq!(key.a_sort_flags[0] & (KEYINFO_ORDER_DESC | KEYINFO_ORDER_BIGNULL), desc_flag | null_flag);
+            }
+            if expect_sorter {
+                assert_eq!(*pairs.lock().unwrap(), expected_pairs);
+            }
+            stmt.reset().unwrap();
+        }
+        stmt.finalize().unwrap();
+
+        let observed = Arc::clone(&pairs);
+        db.register_fallible_collation("reverse sort", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
+        }).unwrap();
+        pairs.lock().unwrap().clear();
+        let mut failed = db.prepare(&sql).unwrap();
+        assert!(failed.c_program_for_testing().is_some());
+        let error = failed.step().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Error);
+        assert_eq!(error.message, "collation stopped");
+        assert_eq!(*pairs.lock().unwrap(), [expected_pairs[0].clone()]);
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_uses_covering_index_record_order() {
+    let cases = [
+        ("min", "ASC", 4, 5, Value::Integer(-4)),
+        ("max", "ASC", 4, 3, Value::Integer(5)),
+        ("min", "DESC", 1, 2, Value::Real(-4.0)),
+        ("max", "DESC", 1, 6, Value::Real(5.0)),
+    ];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),v,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');
+             CREATE INDEX fact_group_cover ON fact(grp ASC,v ASC,note ASC);"
+        )).unwrap();
+        for legacy in [false, true] {
+            for (function, direction, null_id, extreme_id, extreme) in &cases {
+                let sql = format!("SELECT grp,id,note,{function}(v) FROM fact GROUP BY grp ORDER BY grp {direction}");
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                let groups = if *direction == "ASC" { [0, 1] } else { [1, 0] };
+                for group in groups {
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(0), Some(group));
+                    if group == 0 {
+                        assert_eq!(row.get_i64(1), Some(*null_id));
+                        assert!(matches!(row.values()[3], Value::Null));
+                    } else {
+                        assert_eq!(row.get_i64(1), Some(*extreme_id));
+                        assert!(match (&row.values()[3], extreme) {
+                            (Value::Integer(actual), Value::Integer(wanted)) => actual == wanted,
+                            (Value::Real(actual), Value::Real(wanted)) => actual.to_bits() == wanted.to_bits(),
+                            _ => false,
+                        });
+                    }
+                }
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_packed_calendar_uses_retained_day_until_normalized() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2023-02-29','+0001-00-00 01:02:03.125','subsec'),
+                    datetime('-0001-02-31 03:15:20.125','+0001-00-00 01:02:03.125','floor','subsec'),
+                    datetime('2023-02-31 12:15:20+02:00','+0001-00-00 01:02:03.125','subsec'),
+                    datetime('2023-02-29','+0 days','+0001-00-00 01:02:03.125','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2024-02-29 01:02:03.125".into()),
+            Value::Text("0000-02-29 04:17:23.250".into()),
+            Value::Text("2024-03-03 11:17:23.125".into()),
+            Value::Text("2024-03-01 01:02:03.125".into()),
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_uses_descending_argument_index_slot() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),v,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');
+             CREATE INDEX fact_group_cover ON fact(grp ASC,v DESC,note ASC);"
+        )).unwrap();
+        let cases = [("min", "ASC", 4, 5, -4), ("max", "ASC", 4, 3, 5),
+                     ("min", "DESC", 1, 2, -4), ("max", "DESC", 1, 6, 5)];
+        for (function, direction, null_id, extreme_id, number) in cases {
+            let sql = format!("SELECT grp,id,note,{function}(v) FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let ascending = direction == "ASC";
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                let groups = if ascending { [0, 1] } else { [1, 0] };
+                for _ in 0..2 {
+                    for group in groups {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(group));
+                        assert_eq!(row.get_i64(1), Some(if group == 0 { null_id } else { extreme_id }));
+                        match &row.values()[3] {
+                            Value::Null if group == 0 => {}
+                            Value::Integer(value) if group == 1 && ascending => assert_eq!(*value, number),
+                            Value::Real(value) if group == 1 && !ascending => assert_eq!(value.to_bits(), (number as f64).to_bits()),
+                            value => panic!("unexpected {function}({direction}) for group {group}: {value:?}"),
+                        }
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_packed_calendar_accepts_hour_24_inputs() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('24:00+02:00','+0001-00-00 01:02:03.125','subsec'),
+                    datetime('-0001-12-31 24:00','+0001-00-00 01:02:03.125','subsec'),
+                    datetime('-4713-11-24 24:00','+0000-00-01','subsec'),
+                    datetime('24:00','+0001-00-00 25:00','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2001-01-01 23:02:03.125".into()),
+            Value::Text("-0001-01-01 01:02:03.125".into()),
+            Value::Text("-4713-11-26 00:00:00.000".into()),
+            Value::Null,
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_noncovering_composite_index_order() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n COLLATE NOCASE,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,1,-4.0,-4.0,'real-min'),(3,1,5,5,'int-max'),
+                                    (4,0,NULL,NULL,'middle'),(5,1,-4,-4,'int-min'),(6,1,5.0,5.0,'real-max'),
+                                    (7,0,NULL,NULL,'last');
+             CREATE INDEX fact_group_pair ON fact(grp ASC,b ASC);"
+        )).unwrap();
+        let cases = [("min", "ASC", 7, 2, -4, true), ("max", "ASC", 7, 3, 5, false),
+                     ("min", "DESC", 1, 5, -4, false), ("max", "DESC", 1, 6, 5, true)];
+        for (function, direction, null_id, extreme_id, number, real) in cases {
+            for argument in ["b", "n"] {
+                let sql = format!("SELECT grp,id,note,{function}({argument}) FROM fact GROUP BY grp ORDER BY grp {direction}");
+                for legacy in [false, true] {
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    let groups = if direction == "ASC" { [0, 1] } else { [1, 0] };
+                    for _ in 0..2 {
+                        for group in groups {
+                            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                            assert_eq!(row.get_i64(0), Some(group));
+                            assert_eq!(row.get_i64(1), Some(if group == 0 { null_id } else { extreme_id }));
+                            match &row.values()[3] {
+                                Value::Null if group == 0 => {}
+                                Value::Integer(value) if group == 1 && !real => assert_eq!(*value, number),
+                                Value::Real(value) if group == 1 && real => assert_eq!(value.to_bits(), (number as f64).to_bits()),
+                                value => panic!("unexpected {function}({argument}) for group {group}: {value:?}"),
+                            }
+                        }
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                    }
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_packed_calendar_shifts_retained_year_limit_clock() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('9999-12-31 24:00','-0000-01-00 01:02:03.125'),
+                    datetime('9999-12-31 24:00+00:00','-0001-00-00','subsec'),
+                    datetime('9999-12-31 24:00','start of month','-0000-01-00 03:00','subsec'),
+                    datetime('9999-12-31 24:00+01:00','-0001-00-00','subsec'),
+                    datetime('9999-12-31 24:00','+0 days','-0000-01-00 03:00','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("9999-11-30 22:57:56".into()),
+            Value::Text("9999-01-01 00:00:00.000".into()),
+            Value::Text("9999-11-30 21:00:00.000".into()),
+            Value::Null,
+            Value::Null,
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_noncovering_descending_argument_order() {
+    let cases = [
+        ("b", "min", "ASC", 7, 2, -4, true),
+        ("b", "max", "ASC", 7, 3, 5, false),
+        ("b", "min", "DESC", 1, 5, -4, false),
+        ("b", "max", "DESC", 1, 6, 5, true),
+        ("n", "min", "ASC", 7, 3, -4, false),
+        ("n", "max", "ASC", 7, 6, 5, true),
+        ("n", "min", "DESC", 1, 2, -4, true),
+        ("n", "max", "DESC", 1, 5, 5, false),
+    ];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n COLLATE NOCASE,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,1,-4.0,-4.0,'real-min'),(3,1,5,-4,'int-max'),
+                                    (4,0,NULL,NULL,'middle'),(5,1,-4,5,'int-min'),(6,1,5.0,5.0,'real-max'),
+                                    (7,0,NULL,NULL,'last');
+             CREATE INDEX fact_group_pair ON fact(grp ASC,b DESC);"
+        )).unwrap();
+        for (argument, function, direction, null_id, extreme_id, number, real) in cases {
+            let sql = format!("SELECT grp,id,note,{function}({argument}) FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let groups = if direction == "ASC" { [0, 1] } else { [1, 0] };
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for _ in 0..2 {
+                    for group in groups {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(group));
+                        assert_eq!(row.get_i64(1), Some(if group == 0 { null_id } else { extreme_id }));
+                        match &row.values()[3] {
+                            Value::Null if group == 0 => {}
+                            Value::Integer(value) if group == 1 && !real => assert_eq!(*value, number),
+                            Value::Real(value) if group == 1 && real => assert_eq!(value.to_bits(), (number as f64).to_bits()),
+                            value => panic!("unexpected {function}({argument}) for group {group}: {value:?}"),
+                        }
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_packed_calendar_retains_text_date_with_auto() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('-0001-02-31 03:15:20.125','auto','+0001-00-00','floor'),
+                    datetime('-0001-02-31 03:15:20+02:00','auto','-0000-01-00 01:02:03.125','subsec'),
+                    datetime('9999-12-31 24:00','auto','-0000-01-00 01:02:03.125','subsec'),
+                    datetime('9999-12-31 24:00','-0000-01-00 01:02:03.125','auto','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("0000-02-29 03:15:20".into()),
+            Value::Text("-0001-02-03 00:13:16.875".into()),
+            Value::Text("9999-11-30 22:57:56.875".into()),
+            Value::Null,
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_reverses_noncovering_descending_group_key() {
+    let cases = [
+        ("b", "min", "ASC", 1, 5, -4, false),
+        ("b", "max", "ASC", 1, 6, 5, true),
+        ("b", "min", "DESC", 7, 2, -4, true),
+        ("b", "max", "DESC", 7, 3, 5, false),
+        ("n", "min", "ASC", 1, 3, -4, false),
+        ("n", "max", "ASC", 1, 6, 5, true),
+        ("n", "min", "DESC", 7, 2, -4, true),
+        ("n", "max", "DESC", 7, 5, 5, false),
+    ];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n COLLATE NOCASE,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,1,-4.0,-4.0,'real-min'),(3,1,5,-4,'int-max'),
+                                    (4,0,NULL,NULL,'middle'),(5,1,-4,5,'int-min'),(6,1,5.0,5.0,'real-max'),
+                                    (7,0,NULL,NULL,'last');
+             CREATE INDEX fact_group_pair ON fact(grp DESC,b ASC);"
+        )).unwrap();
+        for (argument, function, direction, null_id, extreme_id, number, real) in cases {
+            let sql = format!("SELECT grp,id,note,{function}({argument}) FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let groups = if direction == "ASC" { [0, 1] } else { [1, 0] };
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for _ in 0..2 {
+                    for group in groups {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(group));
+                        assert_eq!(row.get_i64(1), Some(if group == 0 { null_id } else { extreme_id }));
+                        match &row.values()[3] {
+                            Value::Null if group == 0 => {}
+                            Value::Integer(value) if group == 1 && !real => assert_eq!(*value, number),
+                            Value::Real(value) if group == 1 && real => assert_eq!(value.to_bits(), (number as f64).to_bits()),
+                            value => panic!("unexpected {function}({argument}) for group {group}: {value:?}"),
+                        }
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_date_and_datetime_retain_overflow_with_precision_flags() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT date('2023-02-29'), date('2023-02-29','subsec'),
+                    datetime('2023-02-31 13:14:15.123Z','auto','subsec'),
+                    datetime('-0001-02-31 03:15:20.125','subsec'),
+                    datetime('-0001-02-31 03:15:20+02:00','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-03-01".into()),
+            Value::Text("2023-02-29".into()),
+            Value::Text("2023-02-31 13:14:15.123".into()),
+            Value::Text("-0001-02-31 03:15:20.125".into()),
+            Value::Text("-0001-03-03 01:15:20.000".into()),
+        ]
+    );
+}
+
+#[test]
+fn group65_date_rollover_uses_original_month_overflow_in_sqlite() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2023-02-31 13:14:15.123+02:00','floor','subsec'),
+                    datetime('2023-02-31 13:14:15.123+02:00','subsec','ceiling'),
+                    date('-0001-02-31','floor','subsec'),
+                    datetime('2024-02-30 24:00','floor','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-02-28 11:14:15.123".into()),
+            Value::Text("2023-03-03 11:14:15.123".into()),
+            Value::Text("-0001-02-28".into()),
+            Value::Text("2024-03-02 00:00:00.000".into()),
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_noncovering_two_descending_keys() {
+    let cases = [
+        ("b", "min", "ASC", 1, 5, -4, false),
+        ("b", "max", "ASC", 1, 6, 5, true),
+        ("b", "min", "DESC", 7, 2, -4, true),
+        ("b", "max", "DESC", 7, 3, 5, false),
+        ("n", "min", "ASC", 1, 2, -4, true),
+        ("n", "max", "ASC", 1, 5, 5, false),
+        ("n", "min", "DESC", 7, 3, -4, false),
+        ("n", "max", "DESC", 7, 6, 5, true),
+    ];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n COLLATE NOCASE,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,1,-4.0,-4.0,'real-min'),(3,1,5,-4,'int-max'),
+                                    (4,0,NULL,NULL,'middle'),(5,1,-4,5,'int-min'),(6,1,5.0,5.0,'real-max'),
+                                    (7,0,NULL,NULL,'last');
+             CREATE INDEX fact_group_pair ON fact(grp DESC,b DESC);"
+        )).unwrap();
+        for (argument, function, direction, null_id, extreme_id, number, real) in cases {
+            let sql = format!("SELECT grp,id,note,{function}({argument}) FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let groups = if direction == "ASC" { [0, 1] } else { [1, 0] };
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for _ in 0..2 {
+                    for group in groups {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(group));
+                        assert_eq!(row.get_i64(1), Some(if group == 0 { null_id } else { extreme_id }));
+                        match &row.values()[3] {
+                            Value::Null if group == 0 => {}
+                            Value::Integer(value) if group == 1 && !real => assert_eq!(*value, number),
+                            Value::Real(value) if group == 1 && real => assert_eq!(value.to_bits(), (number as f64).to_bits()),
+                            value => panic!("unexpected {function}({argument}) for group {group}: {value:?}"),
+                        }
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_start_of_month_preserves_unmaterialized_calendar_in_sqlite() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT date('2023-02-29','start of month','subsec'),
+                    datetime('2023-02-31 13:14:15.123+02:00','start of month','subsec'),
+                    datetime('-0001-02-31','+0 days','subsec'),
+                    datetime('-0001-02-31','start of year','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-02-01".into()),
+            Value::Text("2023-03-01 00:00:00.000".into()),
+            Value::Text("-0001-03-03 00:00:00.000".into()),
+            Value::Text("-0001-01-01 00:00:00.000".into()),
+        ]
+    );
+}
+
+#[test]
+fn group65_strftime_distinguishes_retained_calendar_from_julian_day() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT strftime('%F %j %U %W','2023-02-29','subsec'),
+                    strftime('%F %j %U %W','2023-02-29','floor','subsec'),
+                    strftime('%F %j %U %W','-0001-02-31','auto','subsec'),
+                    strftime('%F %j %U %W','2023-02-31 13:14:15.123+02:00','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-02-29 060 09 09".into()),
+            Value::Text("2023-02-28 059 09 09".into()),
+            Value::Text("-001-02-31 062 09 09".into()),
+            Value::Text("2023-03-03 062 09 09".into()),
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_filtered_heap_representative() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1),(5);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),v,note TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last'),(8,5,-100,'group-excluded'),
+                                    (9,NULL,-100,'null-group-excluded');"
+        )).unwrap();
+        for (function, id) in [("min", 2), ("max", 3)] {
+            for direction in ["ASC", "DESC"] {
+                let sql = format!("SELECT grp,id,note,{function}(v) FROM fact WHERE grp<5 GROUP BY grp ORDER BY grp {direction}");
+                let groups = if direction == "ASC" { [0, 1] } else { [1, 0] };
+                for legacy in [false, true] {
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    for _ in 0..2 {
+                        for group in groups {
+                            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                            assert_eq!(row.get_i64(0), Some(group));
+                            assert_eq!(row.get_i64(1), Some(if group == 0 { 7 } else { id }));
+                            match &row.values()[3] {
+                                Value::Null if group == 0 => {}
+                                Value::Real(value) if function == "min" && group == 1 => assert_eq!(value.to_bits(), (-4.0_f64).to_bits()),
+                                Value::Integer(5) if function == "max" && group == 1 => {}
+                                value => panic!("unexpected {function} value for group {group}: {value:?}"),
+                            }
+                        }
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                    }
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_start_of_day_keeps_calendar_fields_before_julian_conversion() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT date('2023-02-29','start of day'),
+                    datetime('-0001-02-31 03:15:20.125','start of day','subsec'),
+                    datetime('2023-02-31 13:14:15.123+02:00','start of day','subsec'),
+                    datetime('24:00','start of day'),
+                    strftime('%F %j','2023-02-29','start of day')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-02-29".into()),
+            Value::Text("-0001-02-31 00:00:00.000".into()),
+            Value::Text("2023-03-03 00:00:00.000".into()),
+            Value::Text("2000-01-01 00:00:00".into()),
+            Value::Text("2023-02-29 060".into()),
+        ]
+    );
+}
+
+#[test]
+fn group65_initial_auto_preserves_sqlite_calendar_normalization_order() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2023-02-31 13:14:15.123','auto','floor','subsec'),
+                    date('2024-04-31','auto','start of day','subsec'),
+                    datetime('-0001-02-31 03:15:20+02:00','auto','subsec','ceiling'),
+                    datetime(2451544.5,'auto','floor','subsec'),
+                    datetime('2023-02-31','subsec','auto','floor')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-02-28 13:14:15.123".into()),
+            Value::Text("2024-04-31".into()),
+            Value::Text("-0001-03-03 01:15:20.000".into()),
+            Value::Text("2000-01-01 00:00:00.000".into()),
+            Value::Null,
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_covering_equality_prefix_order() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');
+             CREATE INDEX fact_group_cover ON fact(grp ASC,b ASC,memo ASC);"
+        )).unwrap();
+        for (function, selected_id, number) in [("min", 5, -4), ("max", 3, 5)] {
+            for direction in ["ASC", "DESC"] {
+                for parameter in ["?", "?1"] {
+                    let sql = format!("SELECT grp,id,memo,{function}(b) FROM fact WHERE grp={parameter} GROUP BY grp ORDER BY grp {direction}");
+                    for legacy in [false, true] {
+                        let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                        for (key, group, id) in [
+                            (Value::Integer(0), 0, 4),
+                            (Value::Text("0".into()), 0, 4),
+                            (Value::Integer(1), 1, selected_id),
+                            (Value::Real(1.0), 1, selected_id),
+                        ] {
+                            stmt.bind(1, key).unwrap();
+                            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                            assert_eq!(row.get_i64(0), Some(group));
+                            assert_eq!(row.get_i64(1), Some(id));
+                            match &row.values()[3] {
+                                Value::Null if group == 0 => {}
+                                Value::Integer(value) if group == 1 => assert_eq!(*value, number),
+                                value => panic!("unexpected {function} value for group {group}: {value:?}"),
+                            }
+                            assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                            stmt.reset().unwrap();
+                        }
+                        stmt.clear_bindings().unwrap();
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                        stmt.finalize().unwrap();
+                    }
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_end_of_period_matches_sqlite_retained_calendar() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2023-02-31 13:14:15.123','end of day','subsec'),
+                    datetime('2023-02-31 13:14:15.123+02:00','end of month','subsec'),
+                    datetime('-0001-02-31','end of month','subsec'),
+                    datetime(2451544.5,'end of year','subsec'),
+                    datetime('9999-12-31','end of month','subsec'),
+                    datetime('00:15+02:00','end of day','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-02-31 23:59:59.999".into()),
+            Value::Text("2023-03-31 23:59:59.999".into()),
+            Value::Text("-0001-02-28 23:59:59.999".into()),
+            Value::Text("2000-12-31 23:59:59.999".into()),
+            Value::Null,
+            Value::Text("2000-01-01 23:59:59.999".into()),
+        ]
+    );
+}
+
+#[test]
+fn group64_main_literal_prefix_asc_covering_index_preserves_held_callbacks() {
+    assert_main_literal_asc_covering_index_preserves_held_callbacks(true);
+}
+
+#[test]
+fn group64_main_literal_suffix_asc_covering_index_preserves_held_callbacks() {
+    assert_main_literal_asc_covering_index_preserves_held_callbacks(false);
+}
+
+#[test]
+fn group64_registered_binary_rowid_index_uses_active_comparator() {
+    let integrity_row = |db: &Connection| {
+        let mut stmt = db.prepare("PRAGMA main.integrity_check").unwrap();
+        let StepResult::Row(row) = stmt.step().unwrap() else {
+            panic!("missing integrity_check result");
+        };
+        row.get_str(0).unwrap().to_owned()
+    };
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for direction in ["ASC", "DESC"] {
+            for reverse_before_create in [false, true] {
+                let db = Connection::open_in_memory().unwrap();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let register_reverse = || {
+                    let observed = Arc::clone(&calls);
+                    db.register_collation("BINARY", move |left, right| {
+                        observed.fetch_add(1, AtomicOrdering::Relaxed);
+                        right.cmp(left)
+                    }).unwrap();
+                };
+                db.execute_batch(&format!(
+                    "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                     CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                     INSERT INTO parent VALUES(1);
+                     CREATE TABLE item(x TEXT, owner INTEGER REFERENCES parent(id));
+                     INSERT INTO item VALUES ('b',1), ('a',1), (NULL,1), ('c',1);"
+                )).unwrap();
+                if reverse_before_create {
+                    register_reverse();
+                }
+                db.execute(&format!(
+                    "CREATE INDEX main.item_ix ON item(x COLLATE BINARY {direction})"
+                )).unwrap();
+                assert_eq!(
+                    calls.load(AtomicOrdering::Relaxed) > 0,
+                    reverse_before_create,
+                    "{encoding} {direction}"
+                );
+                if !reverse_before_create {
+                    assert_eq!(integrity_row(&db), "ok");
+                    register_reverse();
+                    assert_ne!(integrity_row(&db), "ok");
+                    db.execute("REINDEX main.item_ix").unwrap();
+                }
+                for sql in [
+                    "INSERT INTO item VALUES ('d',1)",
+                    "UPDATE item SET x='e' WHERE rowid=2",
+                    "REINDEX main.item_ix",
+                ] {
+                    db.execute(sql).unwrap();
+                    calls.store(0, AtomicOrdering::Relaxed);
+                    assert_eq!(integrity_row(&db), "ok", "{encoding} {direction} {sql}");
+                    assert!(calls.load(AtomicOrdering::Relaxed) > 0);
+                }
+                let mut physical = db.prepare("SELECT x FROM main.item INDEXED BY item_ix").unwrap();
+                let mut values = Vec::new();
+                while let StepResult::Row(row) = physical.step().unwrap() {
+                    values.push(row.get_str(0).map(str::to_owned));
+                }
+                let ascending = [None, Some("e"), Some("d"), Some("c"), Some("b")];
+                let expected: Vec<_> = if direction == "ASC" {
+                    ascending.into_iter().map(|value| value.map(str::to_owned)).collect()
+                } else {
+                    ascending.into_iter().rev().map(|value| value.map(str::to_owned)).collect()
+                };
+                assert_eq!(values, expected, "{encoding} {direction}");
+                let mut fk = db.prepare("PRAGMA main.foreign_key_check").unwrap();
+                assert!(matches!(fk.step().unwrap(), StepResult::Done));
+            }
+        }
+    }
+}
+
+#[test]
+fn group64_registered_binary_integrity_keeps_each_index_cursor() {
+    use std::sync::Mutex;
+
+    let db = Connection::open_in_memory().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let register = || {
+        let observed = Arc::clone(&calls);
+        db.register_collation("BINARY", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            right.cmp(left)
+        }).unwrap();
+    };
+    register();
+    db.execute_batch(
+        "CREATE TABLE item(x COLLATE BINARY, y COLLATE BINARY);
+         INSERT INTO item VALUES ('a:one','b:pink'),(NULL,NULL),('a:two','b:oak'),
+             ('a:three','b:birch'),('a:a','b:lilac'),('a:Z','b:Oak'),
+             ('a:two','b:oak'),('a:','b:'),('a:tt','b:pear');
+         CREATE INDEX main.a_ix ON item(x COLLATE BINARY ASC);
+         CREATE INDEX main.b_ix ON item(y COLLATE BINARY DESC);
+         INSERT INTO item VALUES('a:longer-late','b:middle-late');"
+    ).unwrap();
+    let run = |stmt: &mut sqliters::Statement| {
+        calls.lock().unwrap().clear();
+        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("missing integrity row"); };
+        assert_eq!(row.get_str(0), Some("ok"));
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        std::mem::take(&mut *calls.lock().unwrap())
+    };
+    let mut full = db.prepare("PRAGMA main.integrity_check").unwrap();
+    let expected = run(&mut full);
+    assert_eq!(expected.len(), 52);
+    let mut groups = Vec::new();
+    for (left, right) in &expected {
+        let group = left.as_bytes()[0];
+        assert_eq!(group, right.as_bytes()[0]);
+        if groups.last() != Some(&group) {
+            groups.push(group);
+        }
+    }
+    assert_eq!(groups, b"ba".repeat(9));
+    full.reset().unwrap();
+    assert_eq!(run(&mut full), expected);
+    full.finalize().unwrap();
+
+    let mut v1 = db.prepare_v1("PRAGMA main.integrity_check(item)").unwrap();
+    assert_eq!(run(&mut v1), expected);
+    v1.finalize().unwrap();
+
+    for fault_group in [b'b', b'a'] {
+        let observed = Arc::clone(&calls);
+        db.register_fallible_collation("BINARY", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            if left.as_bytes()[0] == fault_group {
+                return Err(SqliteError::new(ErrorCode::Abort, "integrity comparison stopped"));
+            }
+            Ok(right.cmp(left))
+        }).unwrap();
+        calls.lock().unwrap().clear();
+        let mut failed = db.prepare("PRAGMA main.integrity_check").unwrap();
+        let error = failed.step().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Abort);
+        assert_eq!(error.message, "integrity comparison stopped");
+        let last = expected.iter().position(|(left, _)| left.as_bytes()[0] == fault_group).unwrap();
+        assert_eq!(*calls.lock().unwrap(), expected[..=last]);
+        drop(failed);
+        register();
+        let mut next = db.prepare("PRAGMA main.integrity_check").unwrap();
+        assert_eq!(run(&mut next), expected);
+    }
+}
+
+#[test]
+fn group64_registered_binary_integrity_reuses_cursor_with_nocase_index() {
+    use std::sync::Mutex;
+
+    let db = Connection::open_in_memory().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    db.register_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        right.cmp(left)
+    }).unwrap();
+    db.execute_batch(
+        "CREATE TABLE item(x COLLATE BINARY, y COLLATE NOCASE);
+         INSERT INTO item VALUES ('a:one','b:pink'),(NULL,NULL),('a:two','b:oak'),
+             ('a:three','b:birch'),('a:a','b:lilac'),('a:Z','b:Oak'),
+             ('a:two','b:oak'),('a:','b:'),('a:tt','b:pear');
+         CREATE INDEX main.a_ix ON item(x COLLATE BINARY ASC);
+         INSERT INTO item VALUES('a:longer-late','b:middle-late');"
+    ).unwrap();
+
+    let check = |sql| {
+        calls.lock().unwrap().clear();
+        let mut statement = db.prepare(sql).unwrap();
+        let StepResult::Row(row) = statement.step().unwrap() else {
+            panic!("missing integrity row");
+        };
+        assert_eq!(row.get_str(0), Some("ok"));
+        assert!(matches!(statement.step().unwrap(), StepResult::Done));
+        std::mem::take(&mut *calls.lock().unwrap())
+    };
+    let binary_only = check("PRAGMA main.integrity_check");
+    assert_eq!(binary_only.len(), 27);
+    db.execute("CREATE INDEX main.b_ix ON item(y COLLATE NOCASE DESC)").unwrap();
+    assert_eq!(check("PRAGMA main.integrity_check"), binary_only);
+    assert_eq!(check("PRAGMA main.integrity_check(item)"), binary_only);
+    assert!(check("PRAGMA main.quick_check(item)").is_empty());
+
+    let observed = Arc::clone(&calls);
+    db.register_fallible_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        Err(SqliteError::new(ErrorCode::Abort, "integrity comparison stopped"))
+    }).unwrap();
+    calls.lock().unwrap().clear();
+    let mut failed = db.prepare("PRAGMA main.integrity_check").unwrap();
+    let error = failed.step().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Abort);
+    assert_eq!(error.message, "integrity comparison stopped");
+    assert_eq!(*calls.lock().unwrap(), binary_only[..1]);
+}
+
+#[test]
+fn group64_registered_binary_reindex_rolls_back_prior_nocase_index() {
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+    use std::sync::Mutex;
+
+    let db = Connection::open_in_memory().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    db.register_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        right.cmp(left)
+    }).unwrap();
+    db.execute_batch(
+        "CREATE TABLE item(x COLLATE BINARY, y COLLATE NOCASE, owner);
+         INSERT INTO item VALUES ('a:one','b:pink',1),(NULL,NULL,1),('a:two','b:oak',1),
+             ('a:three','b:birch',1),('a:a','b:lilac',1),('a:Z','b:Oak',1),
+             ('a:two','b:oak',1),('a:','b:',1),('a:tt','b:pear',1);
+         CREATE INDEX main.a_ix ON item(x COLLATE BINARY ASC);
+         CREATE INDEX main.b_ix ON item(y COLLATE NOCASE DESC);
+         INSERT INTO item VALUES('a:longer-late','b:middle-late',1);"
+    ).unwrap();
+
+    let rebuild = |sql, sorts| {
+        calls.lock().unwrap().clear();
+        let mut statement = db.prepare(sql).unwrap();
+        assert!(matches!(statement.step().unwrap(), StepResult::Done));
+        assert_eq!(statement.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), sorts);
+        std::mem::take(&mut *calls.lock().unwrap())
+    };
+    let binary_comparisons = rebuild("REINDEX main.a_ix", 1);
+    assert_eq!(binary_comparisons.len(), 21);
+    assert_eq!(rebuild("REINDEX BINARY", 2), binary_comparisons);
+
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE item SET owner=2 WHERE rowid=1").unwrap();
+    let observed = Arc::clone(&calls);
+    db.register_fallible_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        Err(SqliteError::new(ErrorCode::Abort, "binary reindex collation stopped"))
+    }).unwrap();
+    calls.lock().unwrap().clear();
+    let mut failed = db.prepare("REINDEX BINARY").unwrap();
+    let error = failed.step().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Abort);
+    assert_eq!(error.message, "binary reindex collation stopped");
+    assert_eq!(failed.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
+    assert_eq!(*calls.lock().unwrap(), binary_comparisons[..1]);
+    drop(failed);
+
+    db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
+    db.execute("COMMIT").unwrap();
+    let mut row = db.prepare("SELECT owner FROM item NOT INDEXED WHERE rowid=1").unwrap();
+    let StepResult::Row(value) = row.step().unwrap() else { panic!("missing row"); };
+    assert_eq!(value.get_i64(0), Some(2));
+    row.finalize().unwrap();
+    let mut check = db.prepare("PRAGMA integrity_check").unwrap();
+    let StepResult::Row(value) = check.step().unwrap() else { panic!("missing integrity result"); };
+    assert_eq!(value.get_str(0), Some("ok"));
+    assert!(matches!(check.step().unwrap(), StepResult::Done));
+}
+
+#[test]
+fn group64_registered_binary_reindex_two_indexes_rolls_back_first_rebuild() {
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+    use std::sync::Mutex;
+
+    let db = Connection::open_in_memory().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    db.register_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        right.cmp(left)
+    }).unwrap();
+    db.execute_batch(
+        "CREATE TABLE item(x COLLATE BINARY, y COLLATE BINARY, owner);
+         INSERT INTO item VALUES ('a:one','b:pink',1),(NULL,NULL,1),('a:two','b:oak',1),
+             ('a:three','b:birch',1),('a:a','b:lilac',1),('a:Z','b:Oak',1),
+             ('a:two','b:oak',1),('a:','b:',1),('a:tt','b:pear',1);
+         CREATE INDEX main.a_ix ON item(x COLLATE BINARY ASC);
+         CREATE INDEX main.b_ix ON item(y COLLATE BINARY DESC);
+         INSERT INTO item VALUES('a:longer-late','b:middle-late',1);"
+    ).unwrap();
+
+    let rebuild = |sql, sorts| {
+        calls.lock().unwrap().clear();
+        let mut statement = db.prepare(sql).unwrap();
+        assert!(matches!(statement.step().unwrap(), StepResult::Done));
+        assert_eq!(statement.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), sorts);
+        std::mem::take(&mut *calls.lock().unwrap())
+    };
+    let first = rebuild("REINDEX main.b_ix", 1);
+    let second = rebuild("REINDEX main.a_ix", 1);
+    assert_eq!(rebuild("REINDEX BINARY", 2), [first.clone(), second.clone()].concat());
+
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE item SET owner=2 WHERE rowid=1").unwrap();
+    let observed = Arc::clone(&calls);
+    db.register_fallible_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        if left.starts_with("a:") && right.starts_with("a:") {
+            return Err(SqliteError::new(ErrorCode::Abort, "second reindex collation stopped"));
+        }
+        Ok(right.cmp(left))
+    }).unwrap();
+    calls.lock().unwrap().clear();
+    let mut failed = db.prepare("REINDEX BINARY").unwrap();
+    let error = failed.step().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Abort);
+    assert_eq!(error.message, "second reindex collation stopped");
+    assert_eq!(failed.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
+    assert_eq!(*calls.lock().unwrap(), [first, vec![second[0].clone()]].concat());
+    drop(failed);
+
+    db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
+    db.execute("COMMIT").unwrap();
+    let mut row = db.prepare("SELECT owner FROM item NOT INDEXED WHERE rowid=1").unwrap();
+    let StepResult::Row(value) = row.step().unwrap() else { panic!("missing row"); };
+    assert_eq!(value.get_i64(0), Some(2));
+    row.finalize().unwrap();
+    let mut check = db.prepare("PRAGMA integrity_check").unwrap();
+    let StepResult::Row(value) = check.step().unwrap() else { panic!("missing integrity result"); };
+    assert_eq!(value.get_str(0), Some("ok"));
+    assert!(matches!(check.step().unwrap(), StepResult::Done));
+}
+
+#[test]
+fn group64_registered_binary_reindex_collation_selects_single_matching_index() {
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+    use std::sync::Mutex;
+
+    let db = Connection::open_in_memory().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    db.register_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        right.cmp(left)
+    }).unwrap();
+    db.execute_batch(
+        "CREATE TABLE item(x COLLATE BINARY);
+         INSERT INTO item VALUES ('one'), (NULL), ('two'), ('three'),
+             ('a'), ('Z'), ('two'), (''), ('tt');
+         CREATE INDEX main.item_ix ON item(x COLLATE BINARY ASC);
+         CREATE TABLE binary(x TEXT COLLATE NOCASE PRIMARY KEY) WITHOUT ROWID;
+         INSERT INTO binary VALUES ('pear'), ('orange');"
+    ).unwrap();
+
+    let rebuild = |sql| {
+        calls.lock().unwrap().clear();
+        let mut statement = db.prepare(sql).unwrap();
+        assert!(matches!(statement.step().unwrap(), StepResult::Done));
+        assert_eq!(statement.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+        std::mem::take(&mut *calls.lock().unwrap())
+    };
+    let index_comparisons = rebuild("REINDEX main.item_ix");
+    assert_eq!(index_comparisons.len(), 17);
+    assert_eq!(rebuild("REINDEX BINARY"), index_comparisons);
+}
+
+#[test]
+fn group64_registered_binary_reindex_table_uses_single_index_sort() {
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+    use std::sync::Mutex;
+
+    let db = Connection::open_in_memory().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    db.register_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        right.cmp(left)
+    }).unwrap();
+    db.execute_batch(
+        "CREATE TABLE item(x COLLATE BINARY);
+         INSERT INTO item VALUES ('one'), (NULL), ('two'), ('three'),
+             ('a'), ('Z'), ('two'), (''), ('tt');
+         CREATE INDEX main.item_ix ON item(x COLLATE BINARY ASC);
+         CREATE TABLE other(x COLLATE BINARY);
+         INSERT INTO other VALUES ('pear'), ('orange');
+         CREATE INDEX main.other_ix ON other(x COLLATE BINARY ASC);"
+    ).unwrap();
+
+    let rebuild = |sql| {
+        calls.lock().unwrap().clear();
+        let mut statement = db.prepare(sql).unwrap();
+        assert!(matches!(statement.step().unwrap(), StepResult::Done));
+        assert_eq!(statement.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+        std::mem::take(&mut *calls.lock().unwrap())
+    };
+    let index_comparisons = rebuild("REINDEX main.item_ix");
+    assert_eq!(index_comparisons.len(), 17);
+    assert_eq!(rebuild("REINDEX main.item"), index_comparisons);
+    assert_eq!(rebuild("REINDEX item"), index_comparisons);
+}
+
+#[test]
+fn group64_registered_binary_named_reindex_uses_c_memory_sort() {
+    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+    use std::sync::Mutex;
+
+    let db = Connection::open_in_memory().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    db.register_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        right.cmp(left)
+    }).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         INSERT INTO parent VALUES(1),(2);
+         CREATE TABLE item(x COLLATE BINARY, owner INTEGER REFERENCES parent(id));
+         INSERT INTO item VALUES ('one',1), (NULL,1), ('two',1), ('three',1),
+             ('a',1), ('Z',1), ('two',1), ('',1), ('tt',1);
+         CREATE INDEX main.item_ix ON item(x COLLATE BINARY ASC);"
+    ).unwrap();
+    let expected = [
+        ("", "tt"), ("Z", "two"), ("two", "tt"), ("Z", "tt"), ("Z", ""),
+        ("three", "a"), ("two", "three"), ("two", "two"), ("three", "two"),
+        ("three", "tt"), ("three", "Z"), ("a", "Z"), ("one", "two"),
+        ("one", "two"), ("one", "tt"), ("one", "three"), ("one", "a"),
+    ];
+    let changes_before_reindex = db.changes();
+    let mut rebuild = db.prepare("REINDEX main.item_ix").unwrap();
+    for sorts in [1, 2] {
+        calls.lock().unwrap().clear();
+        assert!(matches!(rebuild.step().unwrap(), StepResult::Done));
+        let observed = calls.lock().unwrap();
+        assert!(observed.iter().map(|(left, right)| (left.as_str(), right.as_str())).eq(expected));
+        drop(observed);
+        assert_eq!(rebuild.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), sorts);
+        assert_eq!(db.changes(), changes_before_reindex);
+        rebuild.reset().unwrap();
+    }
+    assert_eq!(rebuild.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 2);
+    assert_eq!(rebuild.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+    rebuild.finalize().unwrap();
+
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE item SET owner=2 WHERE rowid=1").unwrap();
+    let observed = Arc::clone(&calls);
+    db.register_fallible_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        Err(SqliteError::new(ErrorCode::Abort, "reindex collation stopped"))
+    }).unwrap();
+    calls.lock().unwrap().clear();
+    let mut failed = db.prepare("REINDEX item_ix").unwrap();
+    let error = failed.step().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Abort);
+    assert_eq!(error.message, "reindex collation stopped");
+    assert_eq!(*calls.lock().unwrap(), [("".to_owned(), "tt".to_owned())]);
+    assert_eq!(failed.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+    drop(failed);
+    db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
+    db.execute("COMMIT").unwrap();
+    let mut row = db.prepare("SELECT owner FROM item NOT INDEXED WHERE rowid=1").unwrap();
+    let StepResult::Row(result) = row.step().unwrap() else { panic!("missing row"); };
+    assert_eq!(result.get_i64(0), Some(2));
+    row.finalize().unwrap();
+    let mut health = db.prepare("PRAGMA main.integrity_check").unwrap();
+    let StepResult::Row(result) = health.step().unwrap() else { panic!("missing integrity result"); };
+    assert_eq!(result.get_str(0), Some("ok"));
+    assert!(matches!(health.step().unwrap(), StepResult::Done));
+    let mut fk = db.prepare("PRAGMA main.foreign_key_check").unwrap();
+    assert!(matches!(fk.step().unwrap(), StepResult::Done));
+}
+
+#[test]
+fn group64_registered_binary_rowid_update_seeks_old_key_once() {
+    use std::sync::Mutex;
+
+    let db = Connection::open_in_memory().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    db.register_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        right.cmp(left)
+    }).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         INSERT INTO parent VALUES(1),(2);
+         CREATE TABLE item(x COLLATE BINARY, owner INTEGER REFERENCES parent(id));
+         INSERT INTO item VALUES ('one',1), (NULL,1), ('two',1), ('three',1),
+             ('a',1), ('Z',1), ('two',1), ('',1), ('tt',1);
+         CREATE INDEX main.item_ix ON item(x COLLATE BINARY ASC);"
+    ).unwrap();
+
+    for (sql, expected) in [
+        ("UPDATE item SET x='b' WHERE rowid=3",
+            &[("three", "two"), ("two", "two"), ("three", "b"), ("a", "b"), ("one", "b")][..]),
+        ("UPDATE item SET x=x WHERE rowid=3",
+            &[("three", "two"), ("two", "two"), ("three", "two"), ("two", "two")][..]),
+        ("UPDATE item SET owner=2 WHERE rowid=3", &[][..]),
+    ] {
+        db.execute("BEGIN").unwrap();
+        calls.lock().unwrap().clear();
+        let mut stmt = db.prepare(sql).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        let observed = calls.lock().unwrap();
+        assert!(observed.iter().map(|(left, right)| (left.as_str(), right.as_str())).eq(expected.iter().copied()));
+        drop(observed);
+        stmt.finalize().unwrap();
+        db.execute("ROLLBACK").unwrap();
+    }
+
+    let observed = Arc::clone(&calls);
+    db.register_fallible_collation("BINARY", move |left, right| {
+        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+        if right == "b" {
+            return Err(SqliteError::new(ErrorCode::Abort, "update collation stopped"));
+        }
+        Ok(right.cmp(left))
+    }).unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE item SET owner=2 WHERE rowid=1").unwrap();
+    calls.lock().unwrap().clear();
+    let mut stmt = db.prepare("UPDATE item SET x='b' WHERE rowid=3").unwrap();
+    let error = stmt.step().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Abort);
+    assert_eq!(error.message, "update collation stopped");
+    assert_eq!(*calls.lock().unwrap(), [
+        ("three".to_owned(), "two".to_owned()),
+        ("two".to_owned(), "two".to_owned()),
+        ("three".to_owned(), "b".to_owned()),
+    ]);
+    drop(stmt);
+    db.execute("COMMIT").unwrap();
+    let mut rows = db.prepare("SELECT x,owner FROM item NOT INDEXED WHERE rowid IN (1,3) ORDER BY rowid").unwrap();
+    for (text, owner) in [("one", 2), ("two", 1)] {
+        let StepResult::Row(row) = rows.step().unwrap() else { panic!("missing row"); };
+        assert_eq!(row.get_str(0), Some(text));
+        assert_eq!(row.get_i64(1), Some(owner));
+    }
+    assert!(matches!(rows.step().unwrap(), StepResult::Done));
+    let mut health = db.prepare("PRAGMA main.integrity_check").unwrap();
+    let StepResult::Row(row) = health.step().unwrap() else { panic!("missing integrity result"); };
+    assert_eq!(row.get_str(0), Some("ok"));
+    assert!(matches!(health.step().unwrap(), StepResult::Done));
+    let mut fk = db.prepare("PRAGMA main.foreign_key_check").unwrap();
+    assert!(matches!(fk.step().unwrap(), StepResult::Done));
+}
+
+#[test]
+fn group64_registered_binary_integrity_stops_on_first_callback_error() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for direction in ["ASC", "DESC"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE owner(id INTEGER PRIMARY KEY);
+                 INSERT INTO owner VALUES(1);
+                 CREATE TABLE item(x TEXT, owner REFERENCES owner(id));
+                 INSERT INTO item VALUES ('b',1), (NULL,1), ('a',1), ('c',1);
+                 CREATE INDEX main.item_ix ON item(x COLLATE BINARY {direction});"
+            )).unwrap();
+            let mut held = db.prepare("PRAGMA main.integrity_check").unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            db.register_fallible_collation("BINARY", move |_, _| {
+                observed.fetch_add(1, AtomicOrdering::Relaxed);
+                Err(SqliteError::new(ErrorCode::Abort, "integrity collation stopped"))
+            }).unwrap();
+            let mut quick = db.prepare("PRAGMA main.quick_check").unwrap();
+            let StepResult::Row(row) = quick.step().unwrap() else {
+                panic!("missing quick_check result");
+            };
+            assert_eq!(row.get_str(0), Some("ok"));
+            assert!(matches!(quick.step().unwrap(), StepResult::Done));
+            assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+            let error = held.step().unwrap_err();
+            assert_eq!(error.code, ErrorCode::Abort);
+            assert_eq!(error.message, "integrity collation stopped");
+            assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+            drop(held);
+
+            db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
+            let mut check = db.prepare("PRAGMA main.integrity_check").unwrap();
+            let StepResult::Row(row) = check.step().unwrap() else {
+                panic!("missing integrity_check result after restoring the comparator");
+            };
+            assert_eq!(row.get_str(0), Some("ok"));
+            assert!(matches!(check.step().unwrap(), StepResult::Done));
+            let mut fk = db.prepare("PRAGMA main.foreign_key_check").unwrap();
+            assert!(matches!(fk.step().unwrap(), StepResult::Done));
+        }
+    }
+}
+
+#[test]
+fn group64_registered_binary_create_index_stops_at_first_sort_comparison() {
+    use std::sync::Mutex;
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for direction in ["ASC", "DESC"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 INSERT INTO parent VALUES(1);
+                 CREATE TABLE item(x TEXT, owner INTEGER REFERENCES parent(id));
+                 INSERT INTO item VALUES ('one',1), (NULL,1), ('two',1), ('three',1),
+                 ('a',1), ('Z',1), ('two',1), ('',1);"
+            )).unwrap();
+            let pairs = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&pairs);
+            db.register_fallible_collation("BINARY", move |left, right| {
+                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+                Err(SqliteError::new(ErrorCode::Abort, "index collation stopped"))
+            }).unwrap();
+            let sql = format!("CREATE INDEX main.item_ix ON item(x COLLATE BINARY {direction})");
+            let error = db.execute(&sql).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Abort);
+            assert_eq!(error.message, "index collation stopped");
+            assert_eq!(*pairs.lock().unwrap(), [("two".to_owned(), String::new())]);
+
+            db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
+            let catalog = db.query("SELECT name FROM main.sqlite_schema WHERE type='index'", &[]).unwrap();
+            assert!(catalog.rows.is_empty());
+            assert_eq!(db.query("SELECT count(*) FROM item", &[]).unwrap().rows[0].get_i64(0), Some(8));
+            db.execute(&sql).unwrap();
+            assert_eq!(db.query("PRAGMA main.integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+            assert!(db.query("PRAGMA main.foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group64_registered_binary_create_index_rolls_back_first_catalog_callback_error() {
+    use std::sync::Mutex;
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for explicit in [false, true] {
+            for fail_type in [false, true] {
+                let db = Connection::open_in_memory().unwrap();
+                db.execute_batch(&format!(
+                    "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                     CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                     INSERT INTO parent VALUES(1);
+                     CREATE TABLE item(x TEXT, owner INTEGER REFERENCES parent(id));
+                     INSERT INTO item VALUES ('one',1), (NULL,1), ('two',1), ('three',1),
+                         ('a',1), ('Z',1), ('two',1), ('',1);"
+                )).unwrap();
+                if explicit {
+                    db.execute_batch("BEGIN; INSERT INTO parent VALUES(2)").unwrap();
+                }
+                let pairs = Arc::new(Mutex::new(Vec::new()));
+                let observed = Arc::clone(&pairs);
+                db.register_fallible_collation("BINARY", move |left, right| {
+                    observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+                    let failed = if fail_type {
+                        left == "table" && right == "index"
+                    } else {
+                        left == "parent" && right == "target_ix"
+                    };
+                    if failed {
+                        return Err(SqliteError::new(ErrorCode::Abort, "catalog collation stopped"));
+                    }
+                    let left = if fail_type && left == "parent" { "target_ix" } else { left };
+                    let right = if fail_type && right == "parent" { "target_ix" } else { right };
+                    Ok(right.cmp(left))
+                }).unwrap();
+                let sql = "CREATE INDEX main.target_ix ON item(x COLLATE BINARY ASC)";
+                let error = db.execute(sql).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Abort);
+                assert_eq!(error.message, "catalog collation stopped");
+                assert_eq!(db.is_autocommit(), !explicit);
+                {
+                    let pairs = pairs.lock().unwrap();
+                    let last = if fail_type { ("table", "index") } else { ("parent", "target_ix") };
+                    assert_eq!(pairs.last(), Some(&(last.0.to_owned(), last.1.to_owned())));
+                    assert_eq!(pairs.len(), if fail_type { 14 } else { 13 });
+                }
+                let catalog = db.query("SELECT name FROM main.sqlite_schema ORDER BY rowid", &[]).unwrap();
+                assert!(catalog.rows.iter().all(|row| row.get_str(0) != Some("target_ix")));
+                if explicit {
+                    db.execute("COMMIT").unwrap();
+                }
+                assert_eq!(db.query("SELECT count(*) FROM parent", &[]).unwrap().rows[0].get_i64(0),
+                    Some(if explicit { 2 } else { 1 }));
+                db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
+                db.execute(sql).unwrap();
+                assert_eq!(db.query("PRAGMA main.integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+                assert!(db.query("PRAGMA main.foreign_key_check", &[]).unwrap().rows.is_empty());
+            }
+        }
+    }
+}
+
+fn assert_main_literal_asc_covering_index_preserves_held_callbacks(literal_on_left: bool) {
+    use sqliters::vdbe::opcodes::{OP_Next, OP_OpenRead, OP_Rewind, OP_SorterOpen};
+    use sqliters::vdbe::vdbeaux::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, P4};
+    use std::sync::Mutex;
+
+    let expression = if literal_on_left { "'!' || x" } else { "x || '!'" };
+    let sql = format!(r#"SELECT ({expression}) COLLATE "reverse sort" AS shifted
+                         FROM main.same_name ORDER BY shifted ASC"#);
+    let project = |value: &str| if literal_on_left { format!("!{value}") } else { format!("{value}!") };
+    let rows = [None, Some(project("two")), Some(project("three")), Some(project("one"))];
+    let table_pairs: &[(&str, &str)] = &[("two", "three"), ("one", "two"), ("one", "three")];
+    let asc_pairs: &[(&str, &str)] = &[("three", "one"), ("two", "three")];
+    let desc_pairs: &[(&str, &str)] = &[("one", "three"), ("three", "two")];
+    let binary_pairs: &[(&str, &str)] = &[("three", "two"), ("one", "two"), ("one", "three")];
+    let binary_desc_pairs: &[(&str, &str)] = &[("two", "three"), ("two", "one"), ("three", "one")];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        let pairs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let observed = Arc::clone(&pairs);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            right.cmp(left)
+        }).unwrap();
+        db.execute_batch(&format!(
+            r#"PRAGMA encoding='{encoding}';
+               CREATE TABLE same_name(x COLLATE "reverse sort", label TEXT);
+               INSERT INTO main.same_name VALUES('one','d'), (NULL,'c'), ('two','a'), ('three','b');
+               CREATE TEMP TABLE same_name(x COLLATE "reverse sort", label TEXT);
+               INSERT INTO temp.same_name VALUES('temp-only','x');
+               CREATE INDEX temp.same_ix ON same_name(x ASC);"#
+        )).unwrap();
+
+        let mut stmt = db.prepare(&sql).unwrap();
+        for (change, expected_pairs) in [
+            (None, Some(table_pairs)),
+            (Some("CREATE INDEX main.same_ix ON same_name(x ASC)"), Some(asc_pairs)),
+            (None, Some(asc_pairs)),
+            (Some("PRAGMA temp_store=MEMORY"), None),
+            (Some("PRAGMA temp_store=DEFAULT"), Some(asc_pairs)),
+            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x DESC)"), Some(desc_pairs)),
+            (Some("PRAGMA temp_store=FILE"), None),
+            (Some("PRAGMA temp_store=DEFAULT"), Some(desc_pairs)),
+            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x COLLATE BINARY ASC)"), Some(binary_pairs)),
+            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x COLLATE BINARY DESC)"), Some(binary_desc_pairs)),
+            (Some("DROP INDEX main.same_ix"), Some(table_pairs)),
+        ] {
+            if let Some(change) = change {
+                db.execute_batch(change).unwrap();
+            }
+            pairs.lock().unwrap().clear();
+            let mut actual = Vec::new();
+            while let StepResult::Row(row) = stmt.step().unwrap() {
+                actual.push(row.get_str(0).map(str::to_owned));
+            }
+            assert_eq!(actual, rows);
+            assert_eq!(stmt.machine_stmt_status(2, true), u32::from(expected_pairs.is_some()));
+            assert_eq!(stmt.machine_stmt_status(1, true), if expected_pairs.is_some() { 3 } else { 0 });
+            if let Some(expected) = expected_pairs {
+                let expected: Vec<_> = expected.iter().map(|(l, r)| (project(l), project(r))).collect();
+                assert_eq!(*pairs.lock().unwrap(), expected, "{encoding}: {change:?}");
+            }
+            stmt.reset().unwrap();
+        }
+        stmt.finalize().unwrap();
+
+        for (column, index_collation, index_flags, expected_pairs) in [
+            ("x ASC", "reverse sort", 0, asc_pairs),
+            ("x DESC", "reverse sort", KEYINFO_ORDER_DESC, desc_pairs),
+            ("x COLLATE BINARY ASC", "BINARY", 0, binary_pairs),
+            ("x COLLATE BINARY DESC", "BINARY", KEYINFO_ORDER_DESC, binary_desc_pairs),
+        ] {
+            db.register_collation("reverse sort", |left, right| right.cmp(left)).unwrap();
+            db.execute_batch(&format!("CREATE INDEX main.same_ix ON same_name({column})")).unwrap();
+            let fresh = db.prepare(&sql).unwrap();
+            let program = fresh.c_program_for_testing().unwrap();
+            assert_eq!(program.btree_mask, 1 << DatabaseId::MAIN.index());
+            let read = program.a_op.iter().find(|op| op.opcode == OP_OpenRead).unwrap();
+            assert_eq!(read.p3, DatabaseId::MAIN.index() as i32);
+            let P4::KeyInfo(read_key) = &read.p4 else { panic!("expected covering index key") };
+            let actual_index_collation = read_key.a_coll[0].as_deref().map_or("BINARY", |collation| collation.name.as_str());
+            assert_eq!(actual_index_collation, index_collation);
+            assert_eq!(read_key.a_sort_flags[0], index_flags);
+            for opcode in [OP_Rewind, OP_Next] {
+                assert!(program.a_op.iter().any(|op| op.opcode == opcode && op.p1 == read.p1));
+            }
+            let sorter = program.a_op.iter().find(|op| op.opcode == OP_SorterOpen).unwrap();
+            let P4::KeyInfo(sort_key) = &sorter.p4 else { panic!("expected sorter key") };
+            assert_eq!(sort_key.a_sort_flags[0] & (KEYINFO_ORDER_DESC | KEYINFO_ORDER_BIGNULL), 0);
+            fresh.finalize().unwrap();
+
+            let observed = Arc::clone(&pairs);
+            db.register_fallible_collation("reverse sort", move |left, right| {
+                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+                Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
+            }).unwrap();
+            pairs.lock().unwrap().clear();
+            let mut failed = db.prepare(&sql).unwrap();
+            let error = failed.step().unwrap_err();
+            assert_eq!(error.code, ErrorCode::Error);
+            assert_eq!(error.message, "collation stopped");
+            let (left, right) = expected_pairs[0];
+            assert_eq!(*pairs.lock().unwrap(), [(project(left), project(right))]);
+            drop(failed);
+            db.execute_batch("DROP INDEX main.same_ix").unwrap();
+        }
+
+        let observed = Arc::clone(&pairs);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            right.cmp(left)
+        }).unwrap();
+        db.execute_batch(
+            r#"CREATE INDEX main.same_ix ON same_name(x COLLATE BINARY ASC);
+               CREATE TABLE main.desc_name(x COLLATE "reverse sort", label TEXT);
+               INSERT INTO main.desc_name SELECT x, label FROM main.same_name;
+               CREATE INDEX main.desc_ix ON desc_name(x COLLATE BINARY DESC);"#
+        ).unwrap();
+        let mut asc = db.prepare(&sql).unwrap();
+        let desc_sql = sql.replace("same_name", "desc_name");
+        let mut desc = db.prepare(&desc_sql).unwrap();
+        assert!(asc.c_program_for_testing().is_some() && desc.c_program_for_testing().is_some());
+
+        let binary_calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&binary_calls);
+        db.register_collation("BINARY", move |left, right| {
+            observed.fetch_add(1, AtomicOrdering::Relaxed);
+            left.cmp(right)
+        }).unwrap();
+        for (held, expected) in [(&mut asc, binary_pairs), (&mut desc, binary_desc_pairs)] {
+            let expected: Vec<_> = expected.iter().map(|(l, r)| (project(l), project(r))).collect();
+            for _ in 0..2 {
+                pairs.lock().unwrap().clear();
+                let mut actual = Vec::new();
+                while let StepResult::Row(row) = held.step().unwrap() {
+                    actual.push(row.get_str(0).map(str::to_owned));
+                }
+                assert_eq!(actual, rows);
+                assert!(held.c_program_for_testing().is_some());
+                assert_eq!(held.machine_stmt_status(2, true), 1);
+                assert_eq!(held.machine_stmt_status(1, true), 3);
+                assert_eq!(*pairs.lock().unwrap(), expected);
+                held.reset().unwrap();
+            }
+        }
+        asc.finalize().unwrap();
+        desc.finalize().unwrap();
+
+        let observed = Arc::clone(&pairs);
+        db.register_fallible_collation("reverse sort", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
+        }).unwrap();
+        for (query, (left, right)) in [(&sql, binary_pairs[0]), (&desc_sql, binary_desc_pairs[0])] {
+            pairs.lock().unwrap().clear();
+            let mut failed = db.prepare(query).unwrap();
+            let error = failed.step().unwrap_err();
+            assert_eq!(error.code, ErrorCode::Error);
+            assert_eq!(error.message, "collation stopped");
+            assert_eq!(*pairs.lock().unwrap(), [(project(left), project(right))]);
+        }
+        assert_eq!(binary_calls.load(AtomicOrdering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_covering_descending_equality_prefix() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');
+             CREATE INDEX fact_group_cover ON fact(grp ASC,b DESC,memo ASC);"
+        )).unwrap();
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT grp,id,memo,min(b) FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for (key, id) in [(Value::Integer(0), 4), (Value::Real(1.0), 5), (Value::Text("0".into()), 4)] {
+                    stmt.bind(1, key).unwrap();
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(1), Some(id));
+                    assert!(matches!((&row.values()[3], id), (Value::Null, 4) | (Value::Integer(-4), 5)));
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.clear_bindings().unwrap();
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_end_of_period_uses_calendar_at_each_modifier_step() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2023-02-31','end of month','+1 day','subsec'),
+                    datetime('-0001-02-31','+1 day','end of day','subsec'),
+                    datetime(2451544.5,'end of month','+1 day','subsec'),
+                    datetime('24:00','end of month','+1 day','subsec'),
+                    datetime('9999-12-31','end of month','-1 day','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-03-01 23:59:59.999".into()),
+            Value::Text("-0001-03-04 23:59:59.999".into()),
+            Value::Text("2000-02-01 23:59:59.999".into()),
+            Value::Text("2000-02-01 23:59:59.999".into()),
+            Value::Null,
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_covering_descending_group_equality_prefix() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');
+             CREATE INDEX fact_group_cover ON fact(grp DESC,b ASC,memo ASC);"
+        )).unwrap();
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT grp,id,memo,min(b) FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for (key, group, id) in [
+                    (Value::Integer(0), 0, 4),
+                    (Value::Real(1.0), 1, 5),
+                    (Value::Text("0".into()), 0, 4),
+                ] {
+                    stmt.bind(1, key).unwrap();
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(0), Some(group));
+                    assert_eq!(row.get_i64(1), Some(id));
+                    assert!(matches!((&row.values()[3], id), (Value::Null, 4) | (Value::Integer(-4), 5)));
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.bind(1, Value::Integer(7)).unwrap();
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_elapsed_modifiers_reset_sqlite_month_overflow_for_floor() {
+    use sqliters::{Connection, Value};
+
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime('2023-02-31','+1 day','floor','subsec'),
+                    datetime('2023-02-31','floor','+1 hour','floor','subsec'),
+                    datetime('2023-02-31','ceiling','+1 hour','floor','subsec'),
+                    datetime('-0001-02-31','+1 day','floor','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        [
+            Value::Text("2023-03-04 00:00:00.000".into()),
+            Value::Text("2023-02-28 01:00:00.000".into()),
+            Value::Text("2023-03-03 01:00:00.000".into()),
+            Value::Text("-0001-03-04 00:00:00.000".into()),
+        ]
+    );
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_covering_two_descending_key_equality() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last');
+             CREATE INDEX fact_group_cover ON fact(grp DESC,b DESC,memo ASC);"
+        )).unwrap();
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT grp,id,memo,max(b) FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for (key, group, id) in [
+                    (Value::Integer(0), 0, 4),
+                    (Value::Real(1.0), 1, 3),
+                    (Value::Text("0".into()), 0, 4),
+                ] {
+                    stmt.bind(1, key).unwrap();
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(0), Some(group));
+                    assert_eq!(row.get_i64(1), Some(id));
+                    assert!(matches!((&row.values()[3], id), (Value::Null, 4) | (Value::Integer(5), 3)));
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.clear_bindings().unwrap();
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_reads_noncovering_equality_prefix_in_index_order() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n COLLATE NOCASE,r COLLATE RTRIM,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,NULL,'first'),(2,1,-4.0,5,-4.0,'real-min'),(3,1,5,-8.0,9.0,'int-max'),
+                                    (4,0,NULL,NULL,NULL,'middle'),(5,1,-4,-8,9,'table-extreme'),(6,1,5.0,5,5,'real-max'),
+                                    (7,0,NULL,NULL,NULL,'last');
+             CREATE INDEX fact_group_pair ON fact(grp ASC,b ASC);"
+        )).unwrap();
+        for (aggregate, id, memo) in [("min(b)", 2, "real-min"), ("min(n)", 5, "table-extreme"), ("max(r)", 5, "table-extreme")] {
+            for direction in ["ASC", "DESC"] {
+                let sql = format!("SELECT grp,id,memo,{aggregate} FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+                for legacy in [false, true] {
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    for (key, group, rowid, note) in [
+                        (Value::Integer(0), 0, 7, "last"),
+                        (Value::Real(1.0), 1, id, memo),
+                        (Value::Text("0".into()), 0, 7, "last"),
+                    ] {
+                        stmt.bind(1, key).unwrap();
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(group));
+                        assert_eq!(row.get_i64(1), Some(rowid));
+                        assert_eq!(row.values()[2], Value::Text(note.into()));
+                        match (&row.values()[3], group, aggregate) {
+                            (Value::Null, 0, _) | (Value::Integer(-8), 1, "min(n)")
+                                | (Value::Integer(9), 1, "max(r)") => {}
+                            (Value::Real(value), 1, "min(b)") => assert_eq!(value.to_bits(), (-4.0_f64).to_bits()),
+                            value => panic!("unexpected group row aggregate: {value:?}"),
+                        }
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                    }
+                    stmt.clear_bindings().unwrap();
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_period_start_preserves_sqlite_pending_floor() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, expected) in [
+        ("'2023-02-31','start of month','floor','subsec'", "2023-01-29 00:00:00.000"),
+        ("'2023-02-31 13:14:15.123+02:00','start of month','floor','subsec'", "2023-02-26 00:00:00.000"),
+        ("'2023-02-31','floor','start of month','floor','subsec'", "2023-01-29 00:00:00.000"),
+        ("'-0001-02-31','start of year','floor','subsec'", "-0002-12-29 00:00:00.000"),
+        ("'24:00','start of day','floor','subsec'", "2000-01-01 00:00:00.000"),
+        ("'00:15:30.5+01:00','start of day','floor','subsec'", "2000-01-01 00:00:00.000"),
+        ("2451544.5,'start of day','floor','subsec'", "2000-01-01 00:00:00.000"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
+        let strftime_expected = expected.strip_prefix("-0").map_or_else(
+            || expected.to_owned(),
+            |digits| format!("-{digits}"),
+        );
+        assert_eq!(result.rows[0].get_str(1), Some(strftime_expected.as_str()), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_preserves_noncovering_descending_equality_prefix() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n COLLATE NOCASE,r COLLATE RTRIM,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,NULL,'first'),(2,1,-4.0,5,-4.0,'real-min'),(3,1,5,-8.0,9.0,'table-extreme'),
+                                    (4,0,NULL,NULL,NULL,'middle'),(5,1,-4,-8,9,'int-min'),(6,1,5.0,5,5,'real-max'),
+                                    (7,0,NULL,NULL,NULL,'last');
+             CREATE INDEX fact_group_pair ON fact(grp ASC,b DESC);"
+        )).unwrap();
+        for (aggregate, id, memo, number) in [
+            ("min(b)", 2, "real-min", -4.0_f64),
+            ("min(n)", 3, "table-extreme", -8.0_f64),
+            ("max(r)", 3, "table-extreme", 9.0_f64),
+        ] {
+            for direction in ["ASC", "DESC"] {
+                let sql = format!("SELECT grp,id,memo,{aggregate} FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+                for legacy in [false, true] {
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    for (key, group, rowid, note) in [
+                        (Value::Integer(0), 0, 7, "last"),
+                        (Value::Real(1.0), 1, id, memo),
+                        (Value::Text("0".into()), 0, 7, "last"),
+                    ] {
+                        stmt.bind(1, key).unwrap();
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(group));
+                        assert_eq!(row.get_i64(1), Some(rowid));
+                        assert_eq!(row.values()[2], Value::Text(note.into()));
+                        match (&row.values()[3], group) {
+                            (Value::Null, 0) => {}
+                            (Value::Real(value), 1) => assert_eq!(value.to_bits(), number.to_bits()),
+                            value => panic!("unexpected group row aggregate: {value:?}"),
+                        }
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                    }
+                    stmt.clear_bindings().unwrap();
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_handles_noncovering_descending_group_equality() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1),(2);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n COLLATE NOCASE,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,1,-4.0,5,'real-min'),(3,1,5,-8.0,'int-max'),
+                                    (4,0,NULL,NULL,'middle'),(5,1,-4,-8,'table-extreme'),(6,1,5.0,5,'real-max'),
+                                    (7,0,NULL,NULL,'last'),(8,2,8,-77,'other-group');
+             CREATE INDEX fact_group_pair ON fact(grp DESC,b ASC);"
+        )).unwrap();
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT grp,id,memo,min(n) FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for (key, group, rowid, note, extreme) in [
+                    (Value::Integer(0), 0, 7, "last", Value::Null),
+                    (Value::Integer(2), 2, 8, "other-group", Value::Integer(-77)),
+                    (Value::Real(1.0), 1, 5, "table-extreme", Value::Integer(-8)),
+                    (Value::Text("0".into()), 0, 7, "last", Value::Null),
+                ] {
+                    stmt.bind(1, key).unwrap();
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(0), Some(group));
+                    assert_eq!(row.get_i64(1), Some(rowid));
+                    assert_eq!(row.values()[2], Value::Text(note.into()));
+                    assert!(matches!((&row.values()[3], &extreme),
+                        (Value::Null, Value::Null) | (Value::Integer(-77), Value::Integer(-77))
+                        | (Value::Integer(-8), Value::Integer(-8))));
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.clear_bindings().unwrap();
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_integer_calendar_shifts_preserve_sqlite_floor_state() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, date, strftime) in [
+        ("'2023-01-31','+1 month','floor'", "2023-02-28 00:00:00", "2023-02-28 00:00:00.000"),
+        ("'2023-02-31','+1 month','floor','subsec'", "2023-03-31 00:00:00.000", "2023-03-31 00:00:00.000"),
+        ("'2023-02-31T23:59:59.9995+02:00','+1 month','floor','subsec'", "2023-04-03 21:59:59.999", "2023-04-03 21:59:59.999"),
+        ("'-0001-02-31','+1 month','floor','subsec'", "-0001-03-31 00:00:00.000", "-001-03-31 00:00:00.000"),
+        ("'9999-12-31T23:59:59.999','-1 month','floor','floor','subsec'", "9999-11-29 23:59:59.999", "9999-11-29 23:59:59.999"),
+        ("2451544.5,'+1 month','floor','subsec'", "2000-02-01 00:00:00.000", "2000-02-01 00:00:00.000"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(date), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(strftime), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_handles_noncovering_two_descending_key_equality() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1),(2);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,r COLLATE RTRIM,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,1,-4.0,-4.0,'real-min'),(3,1,5,9.0,'table-extreme'),
+                                    (4,0,NULL,NULL,'middle'),(5,1,-4,9,'int-min'),(6,1,5.0,5,'real-max'),
+                                    (7,0,NULL,NULL,'last'),(8,2,8,77,'other-group');
+             CREATE INDEX fact_group_pair ON fact(grp DESC,b DESC);"
+        )).unwrap();
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT grp,id,memo,max(r) FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for (key, group, rowid, note) in [
+                    (Value::Integer(0), 0, 7, "last"),
+                    (Value::Integer(2), 2, 8, "other-group"),
+                    (Value::Real(1.0), 1, 3, "table-extreme"),
+                    (Value::Text("0".into()), 0, 7, "last"),
+                ] {
+                    stmt.bind(1, key).unwrap();
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(0), Some(group));
+                    assert_eq!(row.get_i64(1), Some(rowid));
+                    assert_eq!(row.values()[2], Value::Text(note.into()));
+                    match (&row.values()[3], group) {
+                        (Value::Null, 0) | (Value::Integer(77), 2) => {}
+                        (Value::Real(value), 1) => assert_eq!(value.to_bits(), 9.0_f64.to_bits()),
+                        value => panic!("unexpected group aggregate: {value:?}"),
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.clear_bindings().unwrap();
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_fractional_calendar_shifts_round_like_sqlite_before_floor() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, date, strftime) in [
+        ("'2023-01-31','+1.5 months','floor','subsec'", "2023-03-15 00:00:00.000", "2023-03-15 00:00:00.000"),
+        ("'2023-01-31','-1.5 months','ceiling','subsec'", "2022-12-16 00:00:00.000", "2022-12-16 00:00:00.000"),
+        ("'2023-01-31','+0.0000000003 months','floor','subsec'", "2023-01-31 00:00:00.001", "2023-01-31 00:00:00.001"),
+        ("'2023-01-31','-0.0000000003 months','floor','subsec'", "2023-01-30 23:59:59.999", "2023-01-30 23:59:59.999"),
+        ("'2023-01-31','auto','+1e-10 years','floor','subsec'", "2023-01-31 00:00:00.003", "2023-01-31 00:00:00.003"),
+        ("'-0001-02-31','+1.5 months','floor','subsec'", "-0001-04-15 00:00:00.000", "-001-04-15 00:00:00.000"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(date), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(strftime), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_uses_partial_covering_index_only_for_proven_equality() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                    (4,0,NULL,'middle'),(5,1,-4,'int-min'),(6,1,5.0,'real-max'),
+                                    (7,0,NULL,'last'),(8,NULL,-9.0,'null-key-real'),(9,NULL,-9,'null-key-integer');
+             CREATE INDEX fact_group_cover ON fact(grp ASC,b ASC,memo ASC) WHERE grp IS NOT NULL;"
+        )).unwrap();
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT grp,id,memo,min(b) FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for (key, group, id, note) in [
+                    (Value::Integer(0), 0, 4, "middle"),
+                    (Value::Real(1.0), 1, 5, "int-min"),
+                    (Value::Text("0".into()), 0, 4, "middle"),
+                ] {
+                    stmt.bind(1, key).unwrap();
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(0), Some(group));
+                    assert_eq!(row.get_i64(1), Some(id));
+                    assert_eq!(row.values()[2], Value::Text(note.into()));
+                    assert!(matches!((&row.values()[3], group), (Value::Null, 0) | (Value::Integer(-4), 1)));
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.bind(1, Value::Null).unwrap();
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        for predicate in ["grp IS NULL", "grp IS ?1"] {
+            let sql = format!("SELECT grp,id,memo,min(b) FROM fact WHERE {predicate} GROUP BY grp ORDER BY grp");
+            let binds = if predicate.ends_with("?1") { &[Value::Null][..] } else { &[] };
+            let result = db.query(&sql, binds).unwrap();
+            assert_eq!(result.rows.len(), 1);
+            assert_eq!(result.rows[0].get_i64(1), Some(8));
+            assert!(matches!(&result.rows[0].values()[3], Value::Real(v) if v.to_bits() == (-9.0_f64).to_bits()));
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_elapsed_and_calendar_modifiers_apply_sqlite_floor_in_order() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, expected) in [
+        ("'2023-01-31','+1 month','+1 day','floor','subsec'", "2023-03-04 00:00:00.000"),
+        ("'2023-01-31','+1 day','+1 month','floor','subsec'", "2023-03-01 00:00:00.000"),
+        ("'2023-01-31','start of day','+1 months','floor','subsec'", "2023-02-28 00:00:00.000"),
+        ("'2023-01-31','+1 months','floor','+1 day','floor','subsec'", "2023-03-01 00:00:00.000"),
+        ("'2023-02-31','+1 months','start of month','floor','subsec'", "2023-03-01 00:00:00.000"),
+        ("'2023-02-31','auto','+1 hour','start of day','+1 month','floor','subsec'", "2023-04-03 00:00:00.000"),
+        ("'00:15:30.5+01:00','+1 months','start of month','floor','subsec'", "2000-01-01 00:00:00.000"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(expected), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_reads_table_rows_for_partial_equality_prefix() {
+    for (keys, null_id, tied_id, tied) in [
+        ("grp ASC,b ASC", 7, 2, Value::real(-4.0)),
+        ("grp ASC,b ASC,memo ASC", 4, 5, Value::Integer(-4)),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,1,-4.0,-4.0,'real-min'),
+                                    (3,1,5,5,'int-max'),(4,0,NULL,NULL,'middle'),
+                                    (5,1,-4,-4,'int-min'),(6,1,5.0,5.0,'real-max'),
+                                    (7,0,NULL,NULL,'last'),(8,NULL,-9.0,-9.0,'null-key');
+             CREATE INDEX fact_group ON fact({keys}) WHERE grp IS NOT NULL;"
+        )).unwrap();
+        let rows = db.query(
+            "SELECT grp,id,memo,min(n) FROM fact WHERE grp=0 GROUP BY grp ORDER BY grp",
+            &[],
+        ).unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_i64(1), Some(null_id));
+        assert_eq!(rows[0].values()[3], Value::Null);
+
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT grp,id,memo,min(n) FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                stmt.bind(1, Value::Real(1.0)).unwrap();
+                let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                assert_eq!(row.get_i64(1), Some(tied_id));
+                assert_eq!(row.values()[3], tied);
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.bind(1, Value::Null).unwrap();
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+                stmt.finalize().unwrap();
+            }
+        }
+        for predicate in ["grp IS NULL", "grp IS ?1"] {
+            let sql = format!("SELECT grp,id,memo,min(n) FROM fact WHERE {predicate} GROUP BY grp ORDER BY grp");
+            let binds = if predicate.ends_with("?1") { &[Value::Null][..] } else { &[] };
+            let result = db.query(&sql, binds).unwrap();
+            assert_eq!(result.rows.len(), 1);
+            assert_eq!(result.rows[0].get_i64(1), Some(8));
+            assert_eq!(result.rows[0].values()[3], Value::real(-9.0));
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_positional_clock_modifiers_keep_sqlite_floor_state() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, expected) in [
+        ("'2023-02-31','+01:02','floor','subsec'", "2023-02-28 01:02:00.000"),
+        ("'2023-02-31','-01:15','floor','subsec'", "2023-02-27 22:45:00.000"),
+        ("'2023-02-31','floor','+01:02','floor','subsec'", "2023-02-25 01:02:00.000"),
+        ("'2023-02-31','+24:00','floor','subsec'", "2023-02-28 00:00:00.000"),
+        ("'2023-02-31','+15:35:55.9995','floor','subsec'", "2023-02-28 15:35:55.999"),
+        ("'2023-02-31','+1 month','-01:02:03.456','floor','subsec'", "2023-03-30 22:57:56.544"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(expected), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_reads_table_for_full_three_key_equality_prefix() {
+    for leading in ["ASC", "DESC"] {
+        for trailing in ["ASC", "DESC"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+                 CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n,r,memo TEXT);
+                 INSERT INTO fact VALUES(1,0,NULL,NULL,NULL,'first'),(2,1,-10,-4.0,5.0,'real'),
+                                        (3,1,10,-4,5,'integer'),(4,0,NULL,NULL,NULL,'middle'),
+                                        (7,0,NULL,NULL,NULL,'last');
+                 CREATE INDEX fact_group ON fact(grp {leading},b {trailing},memo ASC);"
+            )).unwrap();
+            let (expected_id, min, max) = if trailing == "ASC" {
+                (2, Value::real(-4.0), Value::real(5.0))
+            } else {
+                (3, Value::Integer(-4), Value::Integer(5))
+            };
+            for (aggregate, expected) in [("min(n)", min), ("max(r)", max)] {
+                for direction in ["ASC", "DESC"] {
+                    let literal = format!("SELECT grp,id,memo,{aggregate} FROM fact WHERE grp=0 GROUP BY grp ORDER BY grp {direction}");
+                    let result = db.query(&literal, &[]).unwrap();
+                    assert_eq!(result.rows.len(), 1);
+                    assert_eq!(result.rows[0].get_i64(1), Some(4));
+                    assert_eq!(result.rows[0].values()[3], Value::Null);
+
+                    let sql = format!("SELECT grp,id,memo,{aggregate} FROM fact WHERE grp=?1 GROUP BY grp ORDER BY grp {direction}");
+                    for legacy in [false, true] {
+                        let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                        stmt.bind(1, Value::Text("0".into())).unwrap();
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected NULL group") };
+                        assert_eq!(row.get_i64(1), Some(4));
+                        assert_eq!(row.values()[3], Value::Null);
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+
+                        stmt.bind(1, Value::Real(1.0)).unwrap();
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected tied group") };
+                        assert_eq!(row.get_i64(1), Some(expected_id));
+                        assert_eq!(row.values()[3], expected);
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+
+                        stmt.clear_bindings().unwrap();
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.finalize().unwrap();
+                    }
+                }
+            }
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn group65_unixepoch_and_julianday_start_sqlite_floor_chains() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, expected) in [
+        ("0,'unixepoch','+1 month','floor','subsec'", "1970-02-01 00:00:00.000"),
+        ("0,'unixepoch','+01:02','floor','subsec'", "1970-01-01 01:02:00.000"),
+        ("0.125,'unixepoch','+1.25 months','floor','subsec'", "1970-02-08 12:00:00.125"),
+        ("1675123200,'unixepoch','+1.25 months','floor','subsec'", "2023-03-07 12:00:00.000"),
+        ("2459975.5,'julianday','+1 month','+1 day','floor','subsec'", "2023-03-04 00:00:00.000"),
+        ("'2459975.5','julianday','start of day','+1 month','floor','subsec'", "2023-02-28 00:00:00.000"),
+        ("'0','julianday','floor','+1 day','floor','subsec'", "-4713-11-25 12:00:00.000"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(expected), "{sql}");
+    }
+    let result = db.query("SELECT datetime(0,'unixepoch','auto','+1 month','floor')", &[]).unwrap();
+    assert!(matches!(result.rows[0].values()[0], Value::Null));
+}
+
+#[test]
+fn group65_stock_minmax_group_scans_covering_descending_leading_key_in_result_order() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                (4,0,NULL,'middle'),(5,1,-4,'int-min'),
+                                (6,1,5.0,'real-max'),(7,0,NULL,'last');
+         CREATE INDEX fact_group ON fact(grp DESC,b ASC,memo ASC);",
+    ).unwrap();
+
+    for (direction, null_id, min_id, min, max_id, max) in [
+        ("ASC", 1, 2, Value::real(-4.0), 6, Value::real(5.0)),
+        ("DESC", 4, 5, Value::Integer(-4), 3, Value::Integer(5)),
+    ] {
+        for (aggregate, id, value) in [("min", min_id, min), ("max", max_id, max)] {
+            let sql = format!("SELECT grp,id,memo,{aggregate}(b) FROM fact GROUP BY grp ORDER BY grp {direction}");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                let null_group = (0, null_id, Value::Null);
+                let tied_group = (1, id, value.clone());
+                let expected = if direction == "ASC" {
+                    [null_group, tied_group]
+                } else {
+                    [tied_group, null_group]
+                };
+                for _ in 0..2 {
+                    for (group, rowid, value) in &expected {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(*group));
+                        assert_eq!(row.get_i64(1), Some(*rowid));
+                        assert_eq!(&row.values()[3], value);
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_stock_minmax_group_scans_covering_two_descending_keys_in_result_order() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,'first'),(2,1,-4.0,'real-min'),(3,1,5,'int-max'),
+                                (4,0,NULL,'middle'),(5,1,-4,'int-min'),
+                                (6,1,5.0,'real-max'),(7,0,NULL,'last');
+         CREATE INDEX fact_group ON fact(grp DESC,b DESC,memo ASC);",
+    ).unwrap();
+
+    for (direction, null_id, min_id, min, max_id, max) in [
+        ("ASC", 1, 2, Value::real(-4.0), 6, Value::real(5.0)),
+        ("DESC", 4, 5, Value::Integer(-4), 3, Value::Integer(5)),
+    ] {
+        for (aggregate, id, value) in [("min", min_id, min), ("max", max_id, max)] {
+            let sql = format!("SELECT grp,id,memo,{aggregate}(b) FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let null_group = (0, null_id, Value::Null);
+            let tied_group = (1, id, value);
+            let expected = if direction == "ASC" { [null_group, tied_group] } else { [tied_group, null_group] };
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for (group, rowid, value) in &expected {
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.get_i64(0), Some(*group));
+                    assert_eq!(row.get_i64(1), Some(*rowid));
+                    assert_eq!(&row.values()[3], value);
+                }
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.finalize().unwrap();
+            }
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_weekday_modifier_keeps_sqlite_floor_state_and_wall_time() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, expected) in [
+        ("'2023-02-31','weekday 0','floor','subsec'", "2023-03-02 00:00:00.000"),
+        ("'2023-02-31','weekday -2','floor','subsec'", "2023-02-25 00:00:00.000"),
+        ("'2023-02-31','weekday -0','floor','subsec'", "2023-02-23 00:00:00.000"),
+        ("'2023-02-31','weekday 2e-0','floor','subsec'", "2023-02-25 00:00:00.000"),
+        ("'2023-02-31','+1 month','weekday 3','floor','subsec'", "2023-04-05 00:00:00.000"),
+        ("'00:15:30.5+01:00','weekday 0','floor','subsec'", "2000-01-02 00:15:30.500"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(expected), "{sql}");
+    }
+    let boundary = db.query(
+        "SELECT datetime(0,'julianday','weekday -2','+12 days','floor','subsec'),
+                datetime(0,'julianday','weekday -2','+1 month','floor','subsec'),
+                datetime(0,'julianday','weekday -2','start of month','+12 days','floor','subsec'),
+                datetime('-4713-11-18T12:00:00','+1 month','floor','subsec')",
+        &[],
+    ).unwrap();
+    assert_eq!(boundary.rows[0].get_str(0), Some("-4713-11-30 12:00:00.000"));
+    assert!(matches!(boundary.rows[0].values()[1], Value::Null));
+    assert!(matches!(boundary.rows[0].values()[2], Value::Null));
+    assert_eq!(boundary.rows[0].get_str(3), Some("-4713-12-18 12:00:00.000"));
+}
+
+#[test]
+fn group65_stock_minmax_group_reads_table_from_descending_value_key_in_result_order() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n,r,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,NULL,NULL,'first'),(2,1,-4.0,-4.0,-4.0,'real-min'),
+                                (3,1,5,5,5,'int-max'),(4,0,NULL,NULL,NULL,'middle'),
+                                (5,1,-4,-4,-4,'int-min'),(6,1,5.0,5.0,5.0,'real-max'),
+                                (7,0,NULL,NULL,NULL,'last');
+         CREATE INDEX fact_group ON fact(grp ASC,b DESC,memo ASC);",
+    ).unwrap();
+
+    for (direction, null_id, min_id, min, max_id, max) in [
+        ("ASC", 4, 5, Value::Integer(-4), 3, Value::Integer(5)),
+        ("DESC", 1, 2, Value::real(-4.0), 6, Value::real(5.0)),
+    ] {
+        for (aggregate, id, value) in [("min(n)", min_id, min), ("max(r)", max_id, max)] {
+            let sql = format!("SELECT grp,id,memo,{aggregate} FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let null_group = (0, null_id, Value::Null);
+            let tied_group = (1, id, value);
+            let expected = if direction == "ASC" { [null_group, tied_group] } else { [tied_group, null_group] };
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for _ in 0..2 {
+                    for (group, rowid, value) in &expected {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(*group));
+                        assert_eq!(row.get_i64(1), Some(*rowid));
+                        assert_eq!(&row.values()[3], value);
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_timezone_modifiers_keep_sqlite_floor_and_subsecond_state() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT length(datetime('24:00','utc','floor','subsec')),
+                    length(datetime('00:15:30.5+01:00','subsec','utc','floor')),
+                    datetime('24:00+00:00','subsec','utc','floor'),
+                    datetime('24:00+00:00','utc','start of day','floor','subsec'),
+                    round(julianday('2023-02-31T12:34:56Z','localtime')
+                        - julianday('2023-02-31T12:34:56Z','localtime','floor'),9)",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values()[0], Value::Integer(23));
+    assert_eq!(result.rows[0].values()[1], Value::Integer(19));
+    assert_eq!(result.rows[0].get_str(2), Some("2000-01-02 00:00:00.000"));
+    assert_eq!(result.rows[0].get_str(3), Some("2000-01-01 00:00:00.000"));
+    assert_eq!(result.rows[0].values()[4], Value::Real(3.0));
+}
+
+#[test]
+fn group65_stock_minmax_group_reads_table_from_descending_group_key_in_result_order() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n,r,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,NULL,NULL,'first'),(2,1,-4.0,-4.0,-4.0,'real-min'),
+                                (3,1,5,5,5,'int-max'),(4,0,NULL,NULL,NULL,'middle'),
+                                (5,1,-4,-4,-4,'int-min'),(6,1,5.0,5.0,5.0,'real-max'),
+                                (7,0,NULL,NULL,NULL,'last');
+         CREATE INDEX fact_group ON fact(grp DESC,b ASC,memo ASC);",
+    ).unwrap();
+
+    for (direction, null_id, min_id, min, max_id, max) in [
+        ("ASC", 1, 2, Value::real(-4.0), 6, Value::real(5.0)),
+        ("DESC", 4, 5, Value::Integer(-4), 3, Value::Integer(5)),
+    ] {
+        for (aggregate, id, value) in [("min(n)", min_id, min), ("max(r)", max_id, max)] {
+            let sql = format!("SELECT grp,id,memo,{aggregate} FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let null_group = (0, null_id, Value::Null);
+            let tied_group = (1, id, value);
+            let expected = if direction == "ASC" { [null_group, tied_group] } else { [tied_group, null_group] };
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for _ in 0..2 {
+                    for (group, rowid, value) in &expected {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(*group));
+                        assert_eq!(row.get_i64(1), Some(*rowid));
+                        assert_eq!(&row.values()[3], value);
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_stock_minmax_group_reads_table_from_two_descending_keys_in_result_order() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n,r,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,NULL,NULL,'first'),(2,1,-4.0,-4.0,-4.0,'real-min'),
+                                (3,1,5,5,5,'int-max'),(4,0,NULL,NULL,NULL,'middle'),
+                                (5,1,-4,-4,-4,'int-min'),(6,1,5.0,5.0,5.0,'real-max'),
+                                (7,0,NULL,NULL,NULL,'last');
+         CREATE INDEX fact_group ON fact(grp DESC,b DESC,memo ASC);",
+    ).unwrap();
+
+    for (direction, null_id, min_id, min, max_id, max) in [
+        ("ASC", 1, 2, Value::real(-4.0), 6, Value::real(5.0)),
+        ("DESC", 4, 5, Value::Integer(-4), 3, Value::Integer(5)),
+    ] {
+        for (aggregate, id, value) in [("min(n)", min_id, min), ("max(r)", max_id, max)] {
+            let sql = format!("SELECT grp,id,memo,{aggregate} FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let null_group = (0, null_id, Value::Null);
+            let tied_group = (1, id, value);
+            let expected = if direction == "ASC" { [null_group, tied_group] } else { [tied_group, null_group] };
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for _ in 0..2 {
+                    for (group, rowid, value) in &expected {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(*group));
+                        assert_eq!(row.get_i64(1), Some(*rowid));
+                        assert_eq!(&row.values()[3], value);
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_packed_calendar_modifiers_keep_sqlite_floor_and_wall_time() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, expected) in [
+        ("'2023-01-31', 'floor','+0000-01-00','floor','subsec'", "2023-02-28 00:00:00.000"),
+        ("'2023-01-31', 'floor','-0000-01-03','floor','subsec'", "2022-12-28 00:00:00.000"),
+        ("'2023-01-31', '+0000-01-02 01:30:00.123','start of day','floor','subsec'", "2023-03-02 00:00:00.000"),
+        ("'2020-02-29T07:08:09.9Z', '+0000-00-00 24:00','+1 day','floor','subsec'", "2020-03-01 07:08:09.900"),
+        ("'00:15:30.5+01:00', '-0000-01-03','floor','floor','subsec'", "1999-11-27 23:15:30.500"),
+        ("'00:15:30.5+01:00', '-0000-01-02 00:00:00.125','ceiling','subsec'", "1999-11-28 23:15:30.375"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(expected), "{sql}");
+    }
+    let invalid = db
+        .query("SELECT datetime('2023-01-31','+0000-12-00','floor')", &[])
+        .unwrap();
+    assert!(matches!(invalid.rows[0].values()[0], Value::Null));
+}
+
+#[test]
+fn group65_composed_calendar_modifiers_use_sqlite_civil_state() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, datetime, formatted) in [
+        ("'2023-02-31 03:04:05.123','weekday -5','start of month'", "2023-03-01 00:00:00", "2023-03-01 00:00.000"),
+        ("'2023-02-31 03:04:05.123','+1 month','start of month','subsec'", "2023-03-01 00:00:00.000", "2023-03-01 00:00.000"),
+        ("'2023-02-31 03:04:05.123','start of day','+1 month','subsec'", "2023-03-31 00:00:00.000", "2023-03-31 00:00.000"),
+        ("'2023-02-31 03:04:05.123','weekday -0','-02:03:04.125','subsec'", "2023-02-26 01:01:00.998", "2023-02-26 01:00.998"),
+        ("'2023-02-31 03:04:05.123','start of day','start of month','subsec'", "2023-02-01 00:00:00.000", "2023-02-01 00:00.000"),
+        ("'2023-02-31 03:04:05.123','-1 month','+1 year','subsec'", "2024-01-31 03:04:05.123", "2024-01-31 03:05.123"),
+
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(datetime), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(formatted), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_reads_table_from_two_ascending_keys_in_result_order() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n,r,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,NULL,NULL,'first'),(2,1,-4.0,-4.0,-4.0,'real-min'),
+                                (3,1,5,5,5,'int-max'),(4,0,NULL,NULL,NULL,'middle'),
+                                (5,1,-4,-4,-4,'int-min'),(6,1,5.0,5.0,5.0,'real-max'),
+                                (7,0,NULL,NULL,NULL,'last');
+         CREATE INDEX fact_group ON fact(grp ASC,b ASC,memo ASC);",
+    ).unwrap();
+
+    for (direction, null_id, min_id, min, max_id, max) in [
+        ("ASC", 4, 5, Value::Integer(-4), 3, Value::Integer(5)),
+        ("DESC", 1, 2, Value::real(-4.0), 6, Value::real(5.0)),
+    ] {
+        for (aggregate, id, value) in [("min(n)", min_id, min), ("max(r)", max_id, max)] {
+            let sql = format!("SELECT grp,id,memo,{aggregate} FROM fact GROUP BY grp ORDER BY grp {direction}");
+            let null_group = (0, null_id, Value::Null);
+            let tied_group = (1, id, value);
+            let expected = if direction == "ASC" { [null_group, tied_group] } else { [tied_group, null_group] };
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for _ in 0..2 {
+                    for (group, rowid, value) in &expected {
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), Some(*group));
+                        assert_eq!(row.get_i64(1), Some(*rowid));
+                        assert_eq!(&row.values()[3], value);
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_timezone_and_calendar_actions_compose_without_floor() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT length(datetime('2023-11-05 01:15:00.5','subsec','utc')),
+                    length(datetime('2023-11-05 01:15:00.5','utc','subsec')),
+                    length(datetime('2023-11-05 01:15:00.5','weekday -2','utc','subsec')),
+                    datetime('24:00+00:00','utc','subsec'),
+                    datetime('00:15:30.5+01:00','+01:15','utc','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values()[0], Value::Integer(19));
+    assert_eq!(result.rows[0].values()[1], Value::Integer(23));
+    assert_eq!(result.rows[0].values()[2], Value::Integer(23));
+    assert_eq!(result.rows[0].get_str(3), Some("2000-01-02 00:00:00.000"));
+    assert_eq!(result.rows[0].get_str(4), Some("2000-01-01 00:30:30.500"));
+}
+
+#[test]
+fn group65_single_weekday_and_clock_use_sqlite_civil_state() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, datetime, formatted) in [
+        ("'2023-02-31 03:04:05.123','weekday -0'", "2023-02-26 03:04:05", "2023-02-26 03:05.123"),
+        ("'2023-02-31 03:04:05.123','weekday 2e-0','subsec'", "2023-02-28 03:04:05.123", "2023-02-28 03:05.123"),
+        ("'2023-02-31 03:04:05.123','+01:30','subsec'", "2023-03-03 04:34:05.123", "2023-03-03 04:05.123"),
+        ("'2023-04-31T12:13:14.999Z','+01:30'", "2023-05-01 13:43:14", "2023-05-01 13:14.999"),
+        ("'2023-04-31T12:13:14.999Z','+24:00'", "2023-05-01 12:13:14", "2023-05-01 12:14.999"),
+        ("'00:15:30.5+01:00','weekday -0','subsec'", "1999-12-26 00:15:30.500", "1999-12-26 00:30.500"),
+
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(datetime), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(formatted), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_scalar_minmax_retains_last_null_row_from_full_equality_prefix() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,1,-4.0,-4.0,'real'),
+                                (3,0,NULL,NULL,'middle'),(4,1,-4,-4,'integer'),
+                                (5,0,NULL,NULL,'last');
+         CREATE INDEX fact_group ON fact(grp ASC,b ASC,memo ASC) WHERE grp IS NOT NULL;",
+    ).unwrap();
+    for aggregate in ["min(n)", "max(n)", "min(b COLLATE NOCASE)", "max(b COLLATE RTRIM)"] {
+        let template = format!("SELECT id,memo,{aggregate} FROM fact WHERE grp=?1");
+        let literal = db.query(&template.replace("?1", "0"), &[]).unwrap();
+        assert_eq!(literal.rows[0].values(), &[Value::Integer(3), Value::Text("middle".into()), Value::Null]);
+        for legacy in [false, true] {
+            let mut stmt = if legacy { db.prepare_v1(&template) } else { db.prepare(&template) }.unwrap();
+            for (key, expected) in [
+                (0, [Value::Integer(3), Value::Text("middle".into()), Value::Null]),
+                (1, [Value::Integer(4), Value::Text("integer".into()), Value::Integer(-4)]),
+                (7, [Value::Null, Value::Null, Value::Null]),
+            ] {
+                stmt.bind(1, Value::Integer(key)).unwrap();
+                let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected scalar aggregate row") };
+                assert_eq!(row.values(), &expected);
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+            }
+            stmt.finalize().unwrap();
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_single_calendar_shift_and_start_use_sqlite_input_calendar() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, datetime, formatted) in [
+        ("'2023-02-31 03:04:05.123','+1 month','subsec'", "2023-03-31 03:04:05.123", "2023-03-31 03:04:05.123"),
+        ("'2023-02-31 03:04:05.123','+1.25 months','subsec'", "2023-04-07 15:04:05.123", "2023-04-07 15:04:05.123"),
+        ("'2023-04-31T12:13:14.999Z','+1 month','subsec'", "2023-05-31 12:13:14.999", "2023-05-31 12:13:14.999"),
+        ("'00:15:30.5+01:00','start of day','subsec'", "2000-01-01 00:00:00.000", "2000-01-01 00:00:00.000"),
+        ("'00:15:30.5+01:00','start of month','subsec'", "2000-01-01 00:00:00.000", "2000-01-01 00:00:00.000"),
+        ("'00:15:30.5+01:00','start of year','subsec'", "2000-01-01 00:00:00.000", "2000-01-01 00:00:00.000"),
+        ("'00:15:30.5+01:00','-0000-01-02 00:00:00.125','subsec'", "1999-11-28 23:15:30.375", "1999-11-28 23:15:30.375"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(datetime), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(formatted), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_scalar_minmax_reprepares_for_small_integer_prefix_class_changes() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1),(2);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,n,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,NULL,'first'),(2,0,NULL,NULL,'last'),
+                                (3,1,3,3,'one'),(4,2,7,7,'two');
+         CREATE INDEX fact_group ON fact(grp ASC,b ASC,memo ASC) WHERE grp IS NOT NULL;",
+    ).unwrap();
+    for slot in ["?", "?1"] {
+        let sql = format!("SELECT id,memo,min(n) FROM fact WHERE grp={slot}");
+        for legacy in [false, true] {
+            let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+            for (value, id, reprepare) in [
+                (Value::Integer(0), Some(2), 1),
+                (Value::Integer(0), Some(2), 1),
+                (Value::Integer(1), Some(3), 1),
+                (Value::Real(1.0), Some(3), 2),
+                (Value::Text("1".into()), Some(3), 2),
+                (Value::Integer(1), Some(3), 3),
+                (Value::Integer(2), Some(4), 4),
+            ] {
+                stmt.bind(1, value).unwrap();
+                let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected scalar aggregate row") };
+                assert_eq!(row.get_i64(0), id);
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                assert_eq!(stmt.c_reprepare_status().0, if legacy { 0 } else { reprepare });
+                stmt.reset().unwrap();
+            }
+            stmt.clear_bindings().unwrap();
+            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected empty scalar aggregate row") };
+            assert_eq!(row.values(), &[Value::Null, Value::Null, Value::Null]);
+            assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+            assert_eq!(stmt.c_reprepare_status().0, if legacy { 0 } else { 5 });
+            stmt.finalize().unwrap();
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_datetime_blob_inputs_follow_sqlite_text_calendar() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, datetime, formatted) in [
+        ("CAST('2023-01-31' AS BLOB),'+1 day'", "2023-02-01 00:00:00", "2023-02-01 00:00:00.000"),
+        ("CAST('2023-01-31' AS BLOB),'+1 month','floor','subsec'", "2023-02-28 00:00:00.000", "2023-02-28 00:00:00.000"),
+        ("CAST('2023-02-31 12:34:56.123' AS BLOB),'subsec'", "2023-02-31 12:34:56.123", "2023-02-31 12:34:56.123"),
+        ("CAST('00:15:30.5+01:00' AS BLOB),'start of day'", "2000-01-01 00:00:00", "2000-01-01 00:00:00.000"),
+        ("CAST('2459975.5' AS BLOB)", "2023-01-31 00:00:00", "2023-01-31 00:00:00.000"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(datetime), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(formatted), "{sql}");
+    }
+    let invalid = db
+        .query("SELECT datetime(CAST('invalid' AS BLOB),'+1 day')", &[])
+        .unwrap();
+    assert!(matches!(invalid.rows[0].values()[0], Value::Null));
+}
+
+#[test]
+fn group65_numeric_julian_text_and_values_use_sqlite_modifier_state() {
+    let db = Connection::open_in_memory().unwrap();
+    for (arguments, datetime, formatted) in [
+        ("'2459975.5','+1 day'", "2023-02-01 00:00:00", "2023-02-01 00:00:00.000"),
+        ("'2459975.5','-0.25 days','subsec'", "2023-01-30 18:00:00.000", "2023-01-30 18:00:00.000"),
+        ("'2459975.5','start of day'", "2023-01-31 00:00:00", "2023-01-31 00:00:00.000"),
+        ("'2459975.5','start of month','subsec'", "2023-01-01 00:00:00.000", "2023-01-01 00:00:00.000"),
+        ("'2459975.5','floor'", "2023-01-31 00:00:00", "2023-01-31 00:00:00.000"),
+        ("2459975.5,'floor'", "2023-01-31 00:00:00", "2023-01-31 00:00:00.000"),
+        ("0,'floor'", "-4713-11-24 12:00:00", "-4713-11-24 12:00:00.000"),
+        ("'5373484.499990','ceiling','subsec'", "9999-12-31 23:59:59.136", "9999-12-31 23:59:59.136"),
+    ] {
+        let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+        let result = db.query(&sql, &[]).unwrap();
+        assert_eq!(result.rows[0].get_str(0), Some(datetime), "{sql}");
+        assert_eq!(result.rows[0].get_str(1), Some(formatted), "{sql}");
+    }
+}
+
+#[test]
+fn group65_stock_minmax_group_reads_rows_outside_unproven_partial_index() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0);
+         CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+         INSERT INTO fact VALUES(1,0,NULL,'first'),(2,0,NULL,'middle'),(3,0,NULL,'last'),
+                                (4,NULL,-9.0,'real'),(5,NULL,-9,'integer');
+         CREATE INDEX fact_group ON fact(grp ASC,b ASC,memo ASC) WHERE grp IS NOT NULL;",
+    ).unwrap();
+    let table_group = [Value::Integer(0), Value::Integer(3), Value::Text("last".into()), Value::Null];
+    let null_group = [Value::Null, Value::Integer(4), Value::Text("real".into()), Value::real(-9.0)];
+    for direction in ["ASC", "DESC"] {
+        let sql = format!("SELECT grp,id,memo,min(b) FROM fact GROUP BY grp ORDER BY grp {direction}");
+        let expected = if direction == "ASC" { [&null_group, &table_group] } else { [&table_group, &null_group] };
+        for legacy in [false, true] {
+            let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+            for _ in 0..2 {
+                for values in expected {
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                    assert_eq!(row.values(), values);
+                }
+                assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                stmt.reset().unwrap();
+            }
+            stmt.finalize().unwrap();
+        }
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_localtime_resets_invalid_raw_julian_state_like_sqlite() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime(-1,'localtime') = datetime('2000-01-01','localtime'),
+                    length(datetime('-1','subsec','localtime')),
+                    datetime(CAST('5373484.5' AS BLOB),'localtime','subsec')
+                        = datetime('2000-01-01','localtime','subsec'),
+                    datetime(1675123200.25,'localtime','utc','subsec')
+                        = datetime('2000-01-01','localtime','utc','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[Value::Integer(1), Value::Integer(19), Value::Integer(1), Value::Integer(1)]);
+}
+
+#[test]
+fn group65_utc_resets_invalid_raw_julian_state_like_sqlite() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT datetime(-1,'utc') IS datetime(0,'utc'),
+                    datetime(CAST('5373484.5' AS BLOB),'utc','localtime','subsec')
+                        IS datetime(0,'utc','localtime','subsec'),
+                    datetime('1675123200.25','utc','start of day','subsec')
+                        IS datetime(0,'utc','start of day','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[Value::Integer(1), Value::Integer(1), Value::Integer(1)]);
+}
+
+#[test]
+fn group65_stock_scalar_minmax_uses_probe_direction_and_null_fallback() {
+    for (keys, predicate) in [
+        ("grp ASC,b ASC,memo ASC", " WHERE grp IS NOT NULL"),
+        ("grp ASC,b DESC,memo ASC", ""),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES(1,0,NULL,'first'),(2,0,NULL,'last'),(3,0,NULL,'middle'),
+                                    (4,1,-4.0,'real'),(5,1,-4,'integer'),(6,1,5.0,'wide'),(7,1,5,'small'),
+                                    (8,1,NULL,'skip-null');
+             CREATE INDEX fact_group ON fact({keys}){predicate};"
+        )).unwrap();
+        for (name, null_id, extremum_id, extremum) in if keys.contains("b DESC") {
+            [("min", 3, 4, Value::real(-4.0)), ("max", 1, 7, Value::Integer(5))]
+        } else {
+            [("min", 1, 5, Value::Integer(-4)), ("max", 3, 6, Value::real(5.0))]
+        } {
+            let sql = format!("SELECT id,memo,{name}(b) FROM fact WHERE grp=?1");
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                for (group,rowid,want) in [
+                    (0, Some(null_id), Value::Null),
+                    (1, Some(extremum_id), extremum.clone()),
+                    (7, None, Value::Null),
+                ] {
+                    stmt.bind(1, group).unwrap();
+                    let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected scalar result") };
+                    assert_eq!(row.get_i64(0), rowid, "{keys}: {sql}, grp={group}");
+                    assert_eq!(row.values()[2], want, "{keys}: {sql}, grp={group}");
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER,memo TEXT);
+         INSERT INTO fact VALUES(1,7,'r'),(2,7,'m'),(3,7,'o');
+         CREATE INDEX fact_group ON fact(grp,grp,memo);"
+    ).unwrap();
+    for name in ["min", "max"] {
+        let sql = format!("SELECT id,memo,{name}(grp) FROM fact WHERE grp=7");
+        let mut stmt = db.prepare(&sql).unwrap();
+        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected scalar result") };
+        assert_eq!(row.get_i64(0), Some(2));
+        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+        stmt.finalize().unwrap();
+    }
+}
+
+#[test]
+fn group65_blob_clock_uses_sqlite_statement_time_and_schema_errors() {
+    let db = Connection::open_in_memory().unwrap();
+    let rows = db
+        .query(
+            "SELECT datetime(CAST('now' AS BLOB))=datetime('now'),
+                    time(CAST('subsecond' AS BLOB))=time('subsecond'),
+                    timediff(CAST('now' AS BLOB),'now')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows.rows[0].values()[0], Value::Integer(1));
+    assert_eq!(rows.rows[0].values()[1], Value::Integer(1));
+    assert_eq!(rows.rows[0].get_str(2), Some("+0000-00-00 00:00:00.000"));
+
+    for (schema, location) in [
+        ("CREATE TABLE fact(n,d GENERATED ALWAYS AS (datetime(CAST('now' AS BLOB))) STORED)",
+         "a generated column"),
+        ("CREATE TABLE fact(n); CREATE INDEX date_index ON fact(datetime(CAST('now' AS BLOB)))",
+         "an index"),
+        ("CREATE TABLE fact(n); CREATE INDEX date_index ON fact(n) WHERE datetime(CAST('now' AS BLOB)) IS NOT NULL",
+         "an index"),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(schema).unwrap();
+        let error = db.execute("INSERT INTO fact(n) VALUES(1)").unwrap_err();
+        assert_eq!(error.message, format!("non-deterministic use of datetime() in {location}"));
+        let count = db.query("SELECT count(*) FROM fact", &[]).unwrap();
+        assert_eq!(count.rows[0].values()[0], Value::Integer(0));
+    }
+}
+
+#[test]
+fn group65_datetime_blob_modifiers_use_sqlite_text_and_schema_state() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!("PRAGMA encoding='{encoding}'"))
+            .unwrap();
+        for (arguments, datetime, formatted) in [
+            (
+                "'2023-01-31', CAST('weekday -2' AS BLOB)",
+                "2023-01-31 00:00:00",
+                "2023-01-31 00:00:00.000",
+            ),
+            (
+                "'2023-01-31', CAST('+1 month' AS BLOB), CAST('floor' AS BLOB), CAST('subsec' AS BLOB)",
+                "2023-02-28 00:00:00.000",
+                "2023-02-28 00:00:00.000",
+            ),
+            (
+                "'2023-01-31', CAST('auto' AS BLOB), CAST('+1 month' AS BLOB), CAST('floor' AS BLOB)",
+                "2023-02-28 00:00:00",
+                "2023-02-28 00:00:00.000",
+            ),
+        ] {
+            let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
+            let result = db.query(&sql, &[]).unwrap();
+            assert_eq!(result.rows[0].get_str(0), Some(datetime), "{encoding} {sql}");
+            assert_eq!(result.rows[0].get_str(1), Some(formatted), "{encoding} {sql}");
+        }
+
+        db.execute_batch(
+            "CREATE TABLE fact(n, d GENERATED ALWAYS AS
+                (datetime('2023-01-31', CAST('localtime' AS BLOB))) STORED)",
+        )
+        .unwrap();
+        let error = db.execute("INSERT INTO fact(n) VALUES(1)").unwrap_err();
+        assert_eq!(
+            error.message,
+            "non-deterministic use of datetime() in a generated column"
+        );
+        let count = db.query("SELECT count(*) FROM fact", &[]).unwrap();
+        assert_eq!(count.rows[0].values()[0], Value::Integer(0));
+    }
+}
+
+#[test]
+fn group65_paired_stock_minmax_uses_the_final_accumulator_and_physical_scan_order() {
+    for (index, ascending, descending) in [
+        ("grp ASC,b ASC,memo ASC);", (9, 10, 6, false, false), (1, 2, 13, true, true)),
+        ("grp DESC,b DESC);", (1, 10, 13, false, true), (17, 2, 6, true, false)),
+        ("grp ASC,b ASC,memo ASC) WHERE grp IS NOT NULL;",
+            (17, 2, 6, true, false), (17, 2, 6, true, false)),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES (0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES
+               (1,0,NULL,'null-first'),(9,0,NULL,'null-middle'),(17,0,NULL,'null-last'),
+               (2,1,-4.0,'real-min'),(6,1,5,'int-max'),(10,1,-4,'int-min'),
+               (13,1,5.0,'real-max'),(16,1,NULL,'number-null');
+             CREATE INDEX fact_group ON fact({index}"
+        )).unwrap();
+        for (order, (null_id, min_id, max_id, min_real, max_real)) in [
+            ("ASC", ascending),
+            ("DESC", descending),
+        ] {
+            let min = if min_real { Value::real(-4.0) } else { Value::Integer(-4) };
+            let max = if max_real { Value::real(5.0) } else { Value::Integer(5) };
+            for (calls, id, first, last) in [
+                ("min(b),max(b)", max_id, min.clone(), max.clone()),
+                ("max(b),min(b)", min_id, max.clone(), min.clone()),
+            ] {
+                let sql = format!("SELECT grp,id,memo,{calls} FROM fact GROUP BY grp ORDER BY grp {order}");
+                let null_row = (0, null_id, Value::Null, Value::Null);
+                let range_row = (1, id, first, last);
+                let expected = if order == "ASC" { [null_row, range_row] } else { [range_row, null_row] };
+                for legacy in [false, true] {
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    for _ in 0..2 {
+                        for (group, id, first, last) in &expected {
+                            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                            assert_eq!(row.get_i64(0), Some(*group));
+                            assert_eq!(row.get_i64(1), Some(*id), "{index} {sql}");
+                            assert_eq!(&row.values()[3..], &[first.clone(), last.clone()]);
+                        }
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                    }
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_strftime_decodes_blob_format_in_database_encoding() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!("PRAGMA encoding='{encoding}'"))
+            .unwrap();
+        let result = db
+            .query(
+                "SELECT
+                    strftime(CAST('öl %Y dé' AS BLOB), '2023-01-31 01:34:56.123'),
+                    strftime(CAST('%l/%U/%W' AS BLOB), '2023-01-31 01:34:56.123'),
+                    strftime(CAST('after %% before %d' AS BLOB), '2023-01-31 01:34:56.123'),
+                    strftime(CAST('%Q' AS BLOB), '2023-01-31 01:34:56.123')",
+                &[],
+            )
+            .unwrap();
+        let row = &result.rows[0];
+        assert_eq!(row.get_str(0), Some("öl 2023 dé"), "{encoding}");
+        assert_eq!(row.get_str(1), Some(" 1/05/05"), "{encoding}");
+        assert_eq!(row.get_str(2), Some("after % before 31"), "{encoding}");
+        assert!(matches!(row.values()[3], Value::Null), "{encoding}");
+    }
+}
+
+#[test]
+fn group65_count_star_does_not_change_the_grouped_min_representative() {
+    for (index, ascending, descending) in [
+        ("grp ASC,b ASC,memo ASC);", (9, 10, false), (1, 2, true)),
+        ("grp DESC,b DESC);", (1, 10, false), (17, 2, true)),
+        ("grp ASC,b ASC,memo ASC) WHERE grp IS NOT NULL;", (17, 2, true), (17, 2, true)),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES (0),(1);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES
+               (1,0,NULL,'null-first'),(9,0,NULL,'null-middle'),(17,0,NULL,'null-last'),
+               (2,1,-4.0,'real-min'),(6,1,5,'int-max'),(10,1,-4,'int-min'),
+               (13,1,5.0,'real-max'),(16,1,NULL,'number-null');
+             CREATE INDEX fact_group ON fact({index}"
+        )).unwrap();
+        for (order, (null_id, min_id, min_real)) in [("ASC", ascending), ("DESC", descending)] {
+            let chosen = if min_real { Value::real(-4.0) } else { Value::Integer(-4) };
+            for count_first in [true, false] {
+                let (calls, headers) = if count_first {
+                    ("count(*) AS entries,min(b) AS low", ["g", "pick", "note", "entries", "low"])
+                } else {
+                    ("min(b) AS low,count(*) AS entries", ["g", "pick", "note", "low", "entries"])
+                };
+                let sql = format!(
+                    "SELECT grp AS g,id AS pick,memo AS note,{calls} FROM fact GROUP BY grp ORDER BY grp {order}"
+                );
+                let null_row = (0, null_id, Value::Null, Value::Integer(3));
+                let range_row = (1, min_id, chosen.clone(), Value::Integer(5));
+                let expected = if order == "ASC" { [null_row, range_row] } else { [range_row, null_row] };
+                for legacy in [false, true] {
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    assert_eq!(stmt.column_names(), headers);
+                    for _ in 0..2 {
+                        for (group, id, min, count) in &expected {
+                            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                            assert_eq!(row.get_i64(0), Some(*group));
+                            assert_eq!(row.get_i64(1), Some(*id), "{index} {sql}");
+                            let aggregate_values = if count_first { [count, min] } else { [min, count] };
+                            assert_eq!(&row.values()[3], aggregate_values[0]);
+                            assert_eq!(&row.values()[4], aggregate_values[1]);
+                        }
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                    }
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_strftime_stops_at_first_nul_in_text_or_blob_format() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!("PRAGMA encoding='{encoding}'"))
+            .unwrap();
+        let result = db
+            .query(
+                "SELECT
+                    strftime('%F' || char(0) || '%Q', '2023-01-31'),
+                    strftime(CAST('öl %l/%U/%W' || char(0) || ' suffix' AS BLOB),
+                             '2023-01-31 01:34:56.123'),
+                    strftime(char(0) || '%F', '2023-01-31'),
+                    strftime('%' || char(0) || 'F', '2023-01-31')",
+                &[],
+            )
+            .unwrap();
+        let row = &result.rows[0];
+        assert_eq!(row.get_str(0), Some("2023-01-31"), "{encoding}");
+        assert_eq!(row.get_str(1), Some("öl  1/05/05"), "{encoding}");
+        assert_eq!(row.get_str(2), Some(""), "{encoding}");
+        assert!(matches!(row.values()[3], Value::Null), "{encoding}");
+    }
+}
+
+#[test]
+fn group65_having_stock_count_filters_after_the_grouped_min_representative() {
+    for (index, ascending, descending) in [
+        ("grp ASC,b ASC,memo ASC);", (9, 10, false), (1, 2, true)),
+        ("grp DESC,b DESC);", (1, 10, false), (9, 2, true)),
+        ("grp ASC,b ASC,memo ASC) WHERE grp IS NOT NULL;", (9, 2, true), (9, 2, true)),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES (0),(1),(2),(3);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES
+               (1,0,NULL,'null-first'),(9,0,NULL,'null-last'),(6,1,7,'one'),
+               (2,2,-4.0,'real-min'),(10,2,-4,'int-min'),(13,2,5.0,'real-max');
+             CREATE INDEX fact_group ON fact({index}"
+        )).unwrap();
+        for (order, (null_id, min_id, min_real)) in [("ASC", ascending), ("DESC", descending)] {
+            let min = if min_real { Value::real(-4.0) } else { Value::Integer(-4) };
+            let mut rows = [
+                (0, 2, null_id, Value::Null),
+                (1, 1, 6, Value::Integer(7)),
+                (2, 3, min_id, min),
+            ];
+            if order == "DESC" {
+                rows.reverse();
+            }
+            for threshold in [0, 2, 3, 4] {
+                let sql = format!("SELECT grp AS g,id AS pick,memo AS note,min(b) AS low
+                    FROM fact GROUP BY grp HAVING count(*)>={threshold} ORDER BY grp {order}");
+                for legacy in [false, true] {
+                    let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                    assert_eq!(stmt.column_names(), ["g", "pick", "note", "low"]);
+                    for _ in 0..2 {
+                        for (group, _, id, min) in rows.iter().filter(|(_, count, _, _)| *count >= threshold) {
+                            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                            assert_eq!(row.get_i64(0), Some(*group));
+                            assert_eq!(row.get_i64(1), Some(*id), "{index} {sql}");
+                            assert_eq!(&row.values()[3], min);
+                        }
+                        assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                        stmt.reset().unwrap();
+                    }
+                    stmt.finalize().unwrap();
+                }
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_dates_stop_at_first_nul_when_reading_input_values() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!("PRAGMA encoding='{encoding}'"))
+            .unwrap();
+        let result = db
+            .query(
+                "SELECT
+                    datetime('2023-01-31' || char(0) || 'suffix', '+1 month', 'floor', 'subsec'),
+                    datetime(CAST('00:15:30.5+01:00' || char(0) AS BLOB), 'start of day', 'subsec'),
+                    unixepoch(CAST('1675123200' || char(0) || 'suffix' AS BLOB), 'auto'),
+                    timediff(CAST('now' || char(0) || 'suffix' AS BLOB), 'now')",
+                &[],
+            )
+            .unwrap();
+        let row = &result.rows[0];
+        assert_eq!(row.get_str(0), Some("2023-02-28 00:00:00.000"), "{encoding}");
+        assert_eq!(row.get_str(1), Some("2000-01-01 00:00:00.000"), "{encoding}");
+        assert_eq!(row.values()[2], Value::Integer(1_675_123_200), "{encoding}");
+        assert_eq!(row.get_str(3), Some("+0000-00-00 00:00:00.000"), "{encoding}");
+
+        db.execute_batch(
+            "CREATE TABLE fact(n, d GENERATED ALWAYS AS
+                (datetime(CAST('now' || char(0) || 'suffix' AS BLOB))) STORED)",
+        )
+        .unwrap();
+        let error = db.execute("INSERT INTO fact(n) VALUES(1)").unwrap_err();
+        assert_eq!(error.message, "non-deterministic use of datetime() in a generated column");
+        let count = db.query("SELECT count(*) FROM fact", &[]).unwrap();
+        assert_eq!(count.rows[0].values()[0], Value::Integer(0));
+    }
+}
+
+#[test]
+fn group65_grouped_max_sorts_completed_groups_without_reversing_the_input() {
+    for (keys, cover) in [
+        ("grp ASC,b ASC,memo ASC);", true),
+        ("grp DESC,b DESC);", false),
+        ("grp ASC,b ASC,memo ASC) WHERE grp IS NOT NULL;", false),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES (0),(1),(2),(3);
+             CREATE TABLE fact(id INTEGER PRIMARY KEY,grp INTEGER REFERENCES parent(id),b,memo TEXT);
+             INSERT INTO fact VALUES
+               (1,0,NULL,'null-first'),(9,0,NULL,'null-last'),(2,1,9.0,'z-real'),
+               (10,1,9,'a-int'),(13,1,4,'small'),(4,2,9.0,'second-group'),
+               (7,3,NULL,'other-null'),(20,NULL,9.0,'null-key');
+             CREATE INDEX fact_group ON fact({keys}"
+        )).unwrap();
+        for (maximum, group, order) in [
+            ("ASC", "ASC", [Some(0), Some(3), None, Some(1), Some(2)]),
+            ("ASC", "DESC", [Some(3), Some(0), Some(2), Some(1), None]),
+            ("DESC", "ASC", [None, Some(1), Some(2), Some(0), Some(3)]),
+            ("DESC", "DESC", [Some(2), Some(1), None, Some(3), Some(0)]),
+        ] {
+            let sql = format!(
+                "SELECT grp AS g,id AS pick,memo AS note,max(b) AS peak FROM fact
+                 GROUP BY grp ORDER BY peak {maximum},g {group}"
+            );
+            for legacy in [false, true] {
+                let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
+                assert_eq!(stmt.column_names(), ["g", "pick", "note", "peak"]);
+                for _ in 0..2 {
+                    for group in order {
+                        let (id, peak) = match group {
+                            Some(0) => (9, Value::Null),
+                            Some(1) if cover => (10, Value::Integer(9)),
+                            Some(1) => (2, Value::real(9.0)),
+                            Some(2) => (4, Value::real(9.0)),
+                            Some(3) => (7, Value::Null),
+                            None => (20, Value::real(9.0)),
+                            _ => unreachable!(),
+                        };
+                        let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected group row") };
+                        assert_eq!(row.get_i64(0), group, "{keys} {sql}");
+                        assert_eq!(row.get_i64(1), Some(id), "{keys} {sql}");
+                        assert_eq!(row.values()[3], peak, "{keys} {sql}");
+                    }
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+        }
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_date_modifiers_stop_at_first_nul_and_preserve_schema_errors() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!("PRAGMA encoding='{encoding}'"))
+            .unwrap();
+        let result = db
+            .query(
+                "SELECT
+                    datetime('2023-01-31', '+1 month' || char(0) || 'suffix',
+                             'floor' || char(0) || 'suffix', 'subsec'),
+                    strftime('%F %H:%M:%f', '2023-01-31',
+                             CAST('+1 month' || char(0) || 'suffix' AS BLOB),
+                             CAST('floor' || char(0) || 'suffix' AS BLOB)),
+                    unixepoch(1675123200, CAST('auto' || char(0) || 'suffix' AS BLOB))",
+                &[],
+            )
+            .unwrap();
+        let row = &result.rows[0];
+        assert_eq!(row.get_str(0), Some("2023-02-28 00:00:00.000"), "{encoding}");
+        assert_eq!(row.get_str(1), Some("2023-02-28 00:00:00.000"), "{encoding}");
+        assert_eq!(row.values()[2], Value::Integer(1_675_123_200), "{encoding}");
+
+        db.execute_batch(
+            "CREATE TABLE fact(n, d GENERATED ALWAYS AS
+                (datetime('2023-01-31', CAST('localtime' || char(0) || 'suffix' AS BLOB))) STORED)",
+        )
+        .unwrap();
+        let error = db.execute("INSERT INTO fact(n) VALUES(1)").unwrap_err();
+        assert_eq!(error.message, "non-deterministic use of datetime() in a generated column");
+        let count = db.query("SELECT count(*) FROM fact", &[]).unwrap();
+        assert_eq!(count.rows[0].values()[0], Value::Integer(0));
+    }
+}
+
+#[test]
+fn group65_strftime_week_and_hour_fields_accept_parsed_date_inputs() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!("PRAGMA encoding='{encoding}'"))
+            .unwrap();
+        let result = db
+            .query(
+                "SELECT
+                    strftime('%l/%U/%W','2459975.5','+1 day'),
+                    strftime(CAST('%l/%U/%W' AS BLOB), CAST('00:15:30.5+01:00' AS BLOB),
+                             'start of day','subsec'),
+                    strftime(CAST('%l/%U/%W' AS BLOB), CAST('2459975.5' AS BLOB),
+                             'weekday 2','subsec'),
+                    strftime('%l/%U/%W','invalid','+1 day')",
+                &[],
+            )
+            .unwrap();
+        let row = &result.rows[0];
+        assert_eq!(row.get_str(0), Some("12/05/05"), "{encoding}");
+        assert_eq!(row.get_str(1), Some("12/00/00"), "{encoding}");
+        assert_eq!(row.get_str(2), Some("12/05/05"), "{encoding}");
+        assert!(matches!(row.values()[3], Value::Null), "{encoding}");
+    }
+}
+
+#[test]
+fn group65_added_default_keeps_comment_span_and_text_float_token() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         INSERT INTO parent VALUES(1);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         INSERT INTO child VALUES(1,1);
+         ALTER TABLE child ADD COLUMN note TEXT DEFAULT ( /* metin */ 'café' /* tail */ );
+         ALTER TABLE child ADD COLUMN score TEXT DEFAULT ( /* start */ - /* sign */ 2.50e+1 /* tail */ );"
+    ).unwrap();
+
+    let schema = db.query("SELECT sql FROM sqlite_schema WHERE name='child'", &[]).unwrap();
+    assert_eq!(schema.rows[0][0], Value::Text(
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), note TEXT DEFAULT ( /* metin */ 'café' /* tail */ ), score TEXT DEFAULT ( /* start */ - /* sign */ 2.50e+1 /* tail */ ))".into()
+    ));
+    for pragma in ["PRAGMA table_info('child')", "PRAGMA table_xinfo('child')"] {
+        let metadata = db.query(pragma, &[]).unwrap();
+        assert_eq!(metadata.rows[2][4], Value::Text("/* metin */ 'café' /* tail */".into()));
+        assert_eq!(metadata.rows[3][4], Value::Text("/* start */ - /* sign */ 2.50e+1 /* tail */".into()));
+    }
+    for legacy in [false, true] {
+        let sql = "SELECT note,score FROM child";
+        let mut stmt = if legacy { db.prepare_v1(sql) } else { db.prepare(sql) }.unwrap();
+        for _ in 0..2 {
+            let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected existing row") };
+            assert_eq!(row.values(), &[Value::Text("café".into()), Value::Text("-2.50e+1".into())]);
+            assert!(matches!(stmt.step().unwrap(), StepResult::Done));
+            stmt.reset().unwrap();
+        }
+        stmt.finalize().unwrap();
+    }
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_localtime_recovers_distinct_sqlite_year_end_states() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('9999-12-31 24:00','subsec','localtime')
+                    = datetime('2000-01-01','localtime'),
+                datetime('9999-12-31 24:00+01:00','subsec','localtime')
+                    = datetime('2000-01-01','localtime','subsec'),
+                datetime(CAST('9999-12-31 23:59:59.999-00:01' AS BLOB),'localtime','subsec')
+                    = datetime('0000-01-01 00:00:00.999','localtime','subsec'),
+                datetime('9999-12-31 24:00') IS NULL,
+                datetime('9999-12-31 24:00Z+01:00','localtime') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[Value::Integer(1), Value::Integer(1),
+        Value::Integer(1), Value::Integer(1), Value::Integer(1)]);
+}
+
+#[test]
+fn group65_add_column_checks_autoincrement_shape_before_rejecting_primary_key() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         INSERT INTO parent VALUES(1);
+         CREATE TABLE child(id INTEGER PRIMARY KEY,pid INTEGER REFERENCES parent(id));"
+    ).unwrap();
+    for populate in [false, true] {
+        if populate {
+            db.execute_batch("INSERT INTO child VALUES(1,1)").unwrap();
+        }
+        for (definition, expected) in [
+            ("INT PRIMARY KEY AUTOINCREMENT", "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"),
+            ("TEXT PRIMARY KEY AUTOINCREMENT", "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"),
+            ("INTEGER(8) PRIMARY KEY AUTOINCREMENT", "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"),
+            ("INTEGER PRIMARY KEY DESC AUTOINCREMENT", "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"),
+            (r#"" INTEGER " PRIMARY KEY AUTOINCREMENT"#, "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"),
+            (r#""INTEGER" PRIMARY KEY AUTOINCREMENT"#, "Cannot add a PRIMARY KEY column"),
+            ("INTEGER PRIMARY KEY ASC AUTOINCREMENT", "Cannot add a PRIMARY KEY column"),
+            ("INTEGER UNIQUE", "Cannot add a UNIQUE column"),
+        ] {
+            let sql = format!("ALTER TABLE child ADD COLUMN extra {definition}");
+            let error = db.prepare(&sql).err().expect("DDL should fail during preparation");
+            assert_eq!(error.code, sqliters::ErrorCode::Error);
+            assert_eq!(error.message, expected);
+        }
+    }
+    let schema = db.query("PRAGMA table_info(child)", &[]).unwrap();
+    assert_eq!(schema.rows.len(), 2);
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_year_end_rollover_before_localtime_matches_sqlite_precision_state() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('9999-12-31 24:00','subsec','floor','localtime')
+                    = datetime('2000-01-01','localtime'),
+                datetime('9999-12-31 24:00','floor','subsec','localtime')
+                    = datetime('2000-01-01','localtime','subsec'),
+                datetime('9999-12-31 24:00+01:00','subsec','ceiling','localtime')
+                    = datetime('2000-01-01','localtime','subsec'),
+                datetime('9999-12-31 23:59:59.999-00:01','subsec','floor','localtime')
+                    = datetime('0000-01-01 00:00:00.999','localtime','subsec'),
+                datetime('9999-12-31 24:00','floor') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        &[Value::Integer(1), Value::Integer(1), Value::Integer(1),
+          Value::Integer(1), Value::Integer(1)]
+    );
+}
+
+#[test]
+fn group65_rename_table_preserves_forward_cte_bindings_in_views() {
+    let db = Connection::open_in_memory().unwrap();
+    let view_sql = "CREATE VIEW summary AS
+         WITH entries AS (SELECT parent.label FROM parent),
+              parent AS (SELECT 'cte' AS label),
+              physical AS (SELECT label FROM main.parent)
+         SELECT entries.label, physical.label FROM entries CROSS JOIN physical";
+    db.execute_batch(&format!(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY, label TEXT);
+         CREATE TABLE child(pid INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES (1, 'table');
+         INSERT INTO child VALUES (1);
+         {view_sql};"
+    ))
+    .unwrap();
+
+    let check_view = || {
+        let view = db.query("SELECT * FROM summary", &[]).unwrap();
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(
+            view.rows[0].values(),
+            &[Value::Text("cte".into()), Value::Text("table".into())]
+        );
+    };
+    check_view();
+    db.execute_batch("ALTER TABLE parent RENAME TO successor").unwrap();
+    check_view();
+    let sql = db
+        .query("SELECT sql FROM sqlite_schema WHERE name='summary'", &[])
+        .unwrap();
+    assert_eq!(sql.rows.len(), 1);
+    assert_eq!(
+        sql.rows[0].values(),
+        &[Value::Text(view_sql.replace("main.parent", "main.\"successor\""))]
+    );
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_year_end_duration_before_localtime_preserves_sqlite_timing() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('9999-12-31 24:00','subsec','-0.001 seconds','localtime')
+                    = datetime('2000-01-01','-0.001 seconds','localtime'),
+                datetime('9999-12-31 24:00Z','-1 hour','subsec','localtime')
+                    = datetime('2000-01-01','-1 hour','subsec','localtime'),
+                datetime('9999-12-31 24:00+01:00','subsec','-0.001 seconds','localtime')
+                    = datetime('2000-01-01','subsec','-0.001 seconds','localtime'),
+                datetime(CAST('9999-12-31 24:00-01:00' AS BLOB),'+1 day','localtime','subsec')
+                    = datetime('2000-01-01','+1 day','localtime','subsec'),
+                datetime('10000-01-01','-1 hour','localtime') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        &[Value::Integer(1), Value::Integer(1), Value::Integer(1),
+          Value::Integer(1), Value::Integer(1)]
+    );
+}
+
+#[test]
+fn group65_check_resolution_ignores_schema_qualifiers_during_rename() {
+    let db = Connection::open_in_memory().unwrap();
+    let invalid = "CREATE TABLE rejected(id INTEGER PRIMARY KEY,CHECK (main.rejected.absent>0))";
+    let error = db.prepare(invalid).err().expect("missing CHECK column");
+    assert_eq!(error.message, "no such column: rejected.absent");
+    assert_eq!(error.c_offset(), invalid.find("main.rejected").unwrap() as i64);
+
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY, memo TEXT CHECK (elsewhere.parent.id>0),
+                             CHECK (abs(temp.parent.id)<5));
+         CREATE TABLE child(pid INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES(1,'memo');
+         INSERT INTO child VALUES(1);
+         PRAGMA legacy_alter_table=ON;",
+    )
+    .unwrap();
+    let ddl = "ALTER TABLE parent RENAME TO successor";
+    let mut rename = db.prepare(ddl).unwrap();
+    let expected = "error in table successor after rename: no such column: parent.id";
+    let step = rename.step().unwrap_err();
+    assert_eq!(step.message, expected);
+    assert_eq!(step.c_offset(), -1);
+    assert_eq!(rename.reset().unwrap_err().message, expected);
+    rename.finalize().unwrap();
+
+    db.execute_batch("PRAGMA legacy_alter_table=OFF;").unwrap();
+    db.execute_batch(ddl).unwrap();
+    let catalog = db.query("SELECT sql FROM sqlite_schema WHERE name='successor'", &[]).unwrap();
+    let [Value::Text(sql)] = catalog.rows[0].values() else { panic!("table SQL") };
+    assert!(sql.contains("elsewhere.\"successor\".id"));
+    assert!(sql.contains("temp.\"successor\".id"));
+    let select = "SELECT elsewhere.successor.id FROM successor";
+    let error = db.prepare(select).err().expect("SELECT must resolve its schema");
+    assert_eq!(error.message, "no such column: elsewhere.successor.id");
+    assert_eq!(error.c_offset(), 7);
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+}
+
+#[test]
+fn group65_rename_table_follows_qualified_partial_index_predicate() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY, memo TEXT);
+         CREATE INDEX parent_idx ON parent(memo) WHERE elsewhere.parent.id>0;
+         INSERT INTO parent VALUES(1,'memo');
+         ALTER TABLE parent RENAME TO successor;",
+    )
+    .unwrap();
+    let catalog = db.query("SELECT sql FROM sqlite_schema WHERE name='parent_idx'", &[]).unwrap();
+    assert_eq!(catalog.rows[0].values(), &[Value::Text(
+        "CREATE INDEX parent_idx ON \"successor\"(memo) WHERE elsewhere.\"successor\".id>0".into()
+    )]);
+    let result = db.query("PRAGMA integrity_check", &[]).unwrap();
+    assert_eq!(result.rows[0].values(), &[Value::Text("ok".into())]);
+}
+
+#[test]
+fn group65_year_end_elapsed_keeps_the_julian_value_for_localtime() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('9999-12-31 23:00:00.000-01:00','-1 hour','localtime','subsec')
+                    IS datetime('9999-12-31 23:00:00.000Z','localtime','subsec'),
+                datetime(CAST('9999-12-31 23:59:59.999-00:01' AS BLOB),'+0 seconds','localtime','subsec')
+                    IS datetime('0000-01-01 00:00:00.999','localtime','subsec'),
+                datetime('9999-12-31 23:59:59.999-00:01','-1 minute','localtime','subsec')
+                    IS datetime('9999-12-31 23:59:59.999Z','localtime','subsec'),
+                datetime('9999-12-31 23:00:00.000-01:00','+0 seconds','localtime')
+                    IS datetime('0000-01-01','localtime')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        result.rows[0].values(),
+        &[Value::Integer(1), Value::Integer(1), Value::Integer(1), Value::Integer(1)]
+    );
+}
+
+#[test]
+fn group65_rename_column_preserves_identical_check_qualifiers() {
+    for legacy in [0, 1] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             PRAGMA legacy_alter_table={legacy};
+             ATTACH ':memory:' AS parent;
+             CREATE TABLE main.parent(parent INTEGER PRIMARY KEY, memo TEXT,
+                                      CHECK (parent.parent.parent>0));
+             CREATE TABLE main.child(pid INTEGER REFERENCES parent(parent));
+             CREATE TABLE temp.parent(parent INTEGER PRIMARY KEY, memo TEXT);
+             CREATE TABLE parent.parent(parent INTEGER PRIMARY KEY, memo TEXT);
+             INSERT INTO main.parent VALUES(1,'main');
+             INSERT INTO main.child VALUES(1);
+             INSERT INTO temp.parent VALUES(7,'temp');
+             INSERT INTO parent.parent VALUES(19,'attached');
+             ALTER TABLE main.parent RENAME COLUMN parent TO key_id;",
+        ))
+        .unwrap();
+        let catalog = db
+            .query("SELECT sql FROM main.sqlite_schema WHERE name='parent'", &[])
+            .unwrap();
+        let [Value::Text(sql)] = catalog.rows[0].values() else { panic!("table SQL") };
+        assert!(sql.contains("CHECK (parent.parent.key_id>0)"));
+        let rows = db.query("SELECT main.parent.key_id FROM main.parent", &[]).unwrap();
+        assert_eq!(rows.rows[0].values(), &[Value::Integer(1)]);
+        let rows = db.query("SELECT temp.parent.parent FROM temp.parent", &[]).unwrap();
+        assert_eq!(rows.rows[0].values(), &[Value::Integer(7)]);
+        let rows = db.query("SELECT parent.parent.parent FROM parent.parent", &[]).unwrap();
+        assert_eq!(rows.rows[0].values(), &[Value::Integer(19)]);
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_lower_julian_localtime_keeps_the_signed_clock() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                strftime('%f',0,'-0.001 seconds','localtime')
+                    IS printf('%06.3f',CAST(strftime('%S','0000-01-01','localtime') AS INT)-0.001),
+                strftime('%f',CAST('-4713-11-24 11:59:59.998' AS BLOB),'floor','localtime')
+                    IS printf('%06.3f',CAST(strftime('%S','0000-01-01','localtime') AS INT)-0.002),
+                time(0,'-0.101 seconds','localtime')
+                    IS strftime('%T',0,'-0.101 seconds','localtime','localtime'),
+                date(0,'-0.999 seconds','localtime')
+                    IS date('0000-01-01','localtime'),
+                strftime('%H:%M:%S','0000-01-01','localtime') <> '00:00:00'
+                    OR strftime('%V',0,'-0.002 seconds','localtime') = '53'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 5]);
+}
+
+#[test]
+fn group65_lower_julian_localtime_maps_the_retained_civil_year() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                coalesce(strftime('%Y','-4713-11-24 11:59:59.999','localtime'),'-4713') = '-4713',
+                coalesce(strftime('%Y',CAST('-4713-11-24 11:59:59.998+00:00' AS BLOB),
+                                                'subsec','localtime'),'-4713') = '-4713',
+                coalesce(strftime('%Y','-4713-11-24 11:59:59.998','floor','localtime'),
+                                                '-4713') <> '-4713',
+                coalesce(strftime('%Y','-4713-11-24 11:59:59.998+01:00','localtime'),
+                                                '-4713') <> '-4713'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_localtime_restarts_after_an_out_of_range_civil_year() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01','subsec','localtime') IS datetime('2000-01-01','localtime'),
+                datetime(CAST('-4714-12-31 24:00-01:00' AS BLOB),'subsec','localtime')
+                    IS datetime('2000-01-01','subsec','localtime'),
+                datetime('-4713-12-31 24:00','localtime') IS datetime('2000-01-01','localtime'),
+                datetime('-4713-12-31 24:01','localtime') IS NULL,
+                datetime('-4714-03-10+01:00','localtime') IS NULL,
+                datetime('-4714-01-01','subsec','localtime','localtime') IS datetime('2000-01-01','localtime')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 6]);
+}
+
+#[test]
+fn group65_utc_recovers_an_out_of_range_civil_year_at_the_c_phase() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','subsec','utc') IS datetime(0,'utc'),
+                datetime('-4714-01-01 00:00Z','utc') IS NULL,
+                datetime(CAST('-4714-01-01 00:00+01:00' AS BLOB),'utc','subsec')
+                    IS datetime('2000-01-01','utc','subsec'),
+                datetime('-4713-12-31 24:00Z','subsec','utc','localtime')
+                    IS datetime('2000-01-01','localtime')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_rename_column_reparses_partial_indexes_with_temp_binding() {
+    for (temp, predicate, diagnostic, v1_offset) in [
+        ("", "parent.parent.parent>0", None, -1),
+        (
+            "CREATE TABLE temp.parent(parent INTEGER PRIMARY KEY,memo TEXT);",
+            "parent.parent.parent>0",
+            Some("error in index sample after rename: no such column: parent.parent"),
+            -1,
+        ),
+        (
+            "CREATE TABLE temp.parent(parent INTEGER PRIMARY KEY,memo TEXT);",
+            "length(memo)>0",
+            None,
+            -1,
+        ),
+        (
+            "CREATE TABLE temp.parent(id INTEGER PRIMARY KEY,memo TEXT);",
+            "parent.parent.parent>0",
+            Some("error in index sample: no such column: parent.parent"),
+            42,
+        ),
+        (
+            "CREATE VIEW temp.parent AS SELECT 7 AS parent,'memo' AS memo;",
+            "parent.parent.parent>0",
+            Some("error in index sample: views may not be indexed"),
+            -1,
+        ),
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE main.parent(parent INTEGER PRIMARY KEY,memo TEXT);
+             CREATE TABLE main.child(pid INTEGER REFERENCES parent(parent));
+             CREATE INDEX main.sample ON parent(memo) WHERE {predicate};
+             INSERT INTO main.parent VALUES(1,'memo');
+             INSERT INTO main.child VALUES(1);
+             {temp}"
+        ))
+        .unwrap();
+        let mut rename = db
+            .prepare("ALTER TABLE main.parent RENAME COLUMN parent TO key_id")
+            .unwrap();
+        if let Some(message) = diagnostic {
+            let error = rename.step().unwrap_err();
+            assert_eq!(error.message, message);
+            assert_eq!(error.c_offset(), -1);
+            assert_eq!(rename.reset().unwrap_err().message, message);
+        } else {
+            assert_eq!(rename.step().unwrap(), StepResult::Done);
+            rename.reset().unwrap();
+        }
+        rename.finalize().unwrap();
+        if let Some(message) = diagnostic {
+            let mut legacy = db
+                .prepare_v1("ALTER TABLE main.parent RENAME COLUMN parent TO key_id")
+                .unwrap();
+            assert_eq!(legacy.step().unwrap_err().c_offset(), v1_offset);
+            let reset = legacy.reset().unwrap_err();
+            assert_eq!(reset.message, message);
+            assert_eq!(reset.c_offset(), -1);
+            legacy.finalize().unwrap();
+        }
+        let sql = db
+            .query("SELECT sql FROM main.sqlite_schema WHERE name='sample'", &[])
+            .unwrap();
+        let predicate = if temp.is_empty() { "parent.parent.key_id>0" } else { predicate };
+        assert_eq!(sql.rows[0].values(), &[Value::Text(format!(
+            "CREATE INDEX sample ON parent(memo) WHERE {predicate}"
+        ))]);
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn group65_localtime_applies_duration_after_clearing_an_earlier_civil_year() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','subsec','-0.001 seconds','localtime')
+                    IS datetime('2000-01-01','-0.001 seconds','localtime'),
+                datetime('-4714-01-01 00:00','-0.001 seconds','subsec','localtime')
+                    IS datetime('2000-01-01','-0.001 seconds','subsec','localtime'),
+                datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','-0.001 seconds','localtime')
+                    IS datetime('2000-01-01','subsec','-0.001 seconds','localtime'),
+                datetime('-4713-12-31 24:00','subsec','floor','localtime')
+                    IS datetime('2000-01-01','floor','localtime')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_localtime_applies_month_and_year_shifts_after_an_earlier_civil_year() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','subsec','+1 month','localtime')
+                    IS datetime('2000-01-01','+1 month','localtime'),
+                datetime('-4714-01-01 00:00','-0.25 years','subsec','localtime')
+                    IS datetime('2000-01-01','-0.25 years','subsec','localtime'),
+                datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','-2.5 months','localtime')
+                    IS datetime('2000-01-01','subsec','-2.5 months','localtime'),
+                datetime('-4713-12-31 24:00','subsec','-1 year','localtime')
+                    IS datetime('2000-01-01','-1 year','localtime')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_start_of_period_keeps_the_earlier_civil_year_until_localtime() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','start of day','subsec','localtime')
+                    IS datetime('2000-01-01','localtime'),
+                datetime('-4714-02-29 12:01Z','subsec','start of month','localtime','subsec')
+                    IS datetime('2000-01-01','localtime','subsec'),
+                datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'start of year','localtime')
+                    IS NULL,
+                datetime('-4713-12-31 24:00','start of year','subsec','localtime','localtime')
+                    IS datetime('2000-01-01','localtime')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_localtime_discards_clock_shift_at_invalid_civil_conversion() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','subsec','+02:15','localtime')
+                    IS datetime('2000-01-01','localtime'),
+                datetime('-4714-01-01 00:00Z','-00:00:00.002','subsec','localtime')
+                    IS datetime('2000-01-01','subsec','localtime'),
+                datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','+02:15','localtime')
+                    IS datetime('2000-01-01','subsec','+02:15','localtime'),
+                datetime('-4713-12-31 24:00','+00:00:00.001','localtime','subsec')
+                    IS datetime('2000-01-01','localtime','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_rename_column_reparses_unqualified_trigger_with_temp_binding() {
+    for legacy in [0, 1] {
+        for qualified in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            let on = if qualified { "main.parent" } else { "parent" };
+            db.execute_batch(&format!(
+                "PRAGMA foreign_keys=ON;
+                 PRAGMA legacy_alter_table={legacy};
+                 CREATE TABLE main.parent(parent INTEGER PRIMARY KEY,memo TEXT);
+                 CREATE TABLE main.child(pid INTEGER REFERENCES parent(parent));
+                 CREATE TABLE main.events(pid INTEGER,memo TEXT);
+                 CREATE TRIGGER main.audit AFTER INSERT ON {on} BEGIN
+                    INSERT INTO events VALUES(NEW.parent,NEW.memo);
+                 END;
+                 CREATE TABLE temp.parent(parent INTEGER PRIMARY KEY,memo TEXT);
+                 ALTER TABLE main.parent RENAME COLUMN parent TO key_id;"
+            ))
+            .unwrap();
+            let sql = db.query("SELECT sql FROM main.sqlite_schema WHERE name='audit'", &[]).unwrap();
+            let [Value::Text(trigger)] = sql.rows[0].values() else { panic!("trigger SQL") };
+            let expected = if qualified { "NEW.key_id" } else { "NEW.parent" };
+            assert!(trigger.contains(expected));
+            let dml = "INSERT INTO main.parent VALUES(1,'memo')";
+            if qualified {
+                db.execute_batch(dml).unwrap();
+                db.execute_batch("INSERT INTO main.child VALUES(1)").unwrap();
+                let row = db.query("SELECT pid,memo FROM main.events", &[]).unwrap();
+                assert_eq!(row.rows[0].values(), &[Value::Integer(1), Value::Text("memo".into())]);
+            } else {
+                let error = db.prepare(dml).err().expect("missing OLD trigger field");
+                assert_eq!(error.message, "no such column: NEW.parent");
+                assert_eq!(error.c_offset(), -1);
+            }
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA legacy_alter_table={legacy};
+             CREATE TABLE main.parent(parent INTEGER PRIMARY KEY,memo TEXT);
+             CREATE TABLE main.events(pid INTEGER,memo TEXT);
+             CREATE TRIGGER audit AFTER INSERT ON parent BEGIN INSERT INTO events VALUES(NEW.parent,NEW.memo); END;
+             CREATE TABLE temp.parent(id INTEGER PRIMARY KEY,memo TEXT);"
+        ))
+        .unwrap();
+        let mut rename = db.prepare_v1("ALTER TABLE main.parent RENAME COLUMN parent TO key_id").unwrap();
+        assert_eq!(rename.step().unwrap_err().c_offset(), 76);
+        let reset = rename.reset().unwrap_err();
+        assert_eq!(reset.c_offset(), -1);
+        assert_eq!(reset.message, if legacy == 1 { "SQL logic error" } else {
+            "error in trigger audit: no such column: NEW.parent"
+        });
+        rename.finalize().unwrap();
+    }
+}
+
+#[test]
+fn group65_end_of_day_or_year_keeps_the_earlier_civil_year_until_localtime() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','end of day','subsec','localtime')
+                    IS datetime('2000-01-01','localtime'),
+                datetime('-4714-02-29 12:01Z','subsec','end of year','localtime','subsec')
+                    IS datetime('2000-01-01','localtime','subsec'),
+                datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'end of year','localtime')
+                    IS NULL,
+                datetime('-4713-12-31 24:00','end of day','subsec','localtime','localtime')
+                    IS datetime('2000-01-01','localtime')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_localtime_uses_weekday_only_after_the_civil_date_is_reinitialized() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','subsec','weekday 2','localtime')
+                    IS datetime('2000-01-01','localtime'),
+                datetime('-4714-01-01 00:00Z','weekday -2','subsec','localtime')
+                    IS datetime('2000-01-01','subsec','localtime'),
+                datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','weekday 2','localtime')
+                    IS datetime('2000-01-01','subsec','weekday 2','localtime'),
+                datetime('-4713-12-31 24:00','weekday 6.0','localtime','subsec')
+                    IS datetime('2000-01-01','localtime','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_end_of_month_computes_the_next_civil_month_before_localtime() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','subsec','end of month','localtime')
+                    IS datetime('2000-01-01','localtime'),
+                strftime('%f','-4714-12-31 23:59:59.999Z','end of month','localtime')
+                    IS strftime('%f',0,'-0.001 seconds','localtime'),
+                datetime(CAST('-4714-12-31 00:00-02:00' AS BLOB),'end of month','localtime') IS NULL,
+                datetime('-4714-12-31 24:00','end of month','subsec','localtime')
+                    IS datetime('2000-01-01','localtime','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_drop_column_checks_trigger_against_the_rename_parse_binding() {
+    let cases = [
+        ("parent", "id INTEGER PRIMARY KEY,note TEXT,memo TEXT", "INSERT INTO events VALUES(NEW.id,NEW.memo)", None, -1),
+        ("main.parent", "id INTEGER PRIMARY KEY,note TEXT,memo TEXT", "INSERT INTO events VALUES(NEW.id,NEW.memo)",
+         Some("error in trigger audit after drop column: no such column: NEW.memo"), -1),
+        ("parent", "id INTEGER PRIMARY KEY,note TEXT", "INSERT INTO events VALUES(NEW.id,NEW.memo)",
+         Some("error in trigger audit: no such column: NEW.memo"), 83),
+        ("parent", "id INTEGER PRIMARY KEY,note TEXT,memo TEXT", "INSERT INTO events SELECT main.parent.id,main.parent.memo FROM main.parent",
+         Some("error in trigger audit after drop column: no such column: main.parent.memo"), 91),
+    ];
+    for (on, temp, body, message, offset) in cases {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE main.parent(id INTEGER PRIMARY KEY,note TEXT,memo TEXT);
+             CREATE TABLE main.child(pid INTEGER REFERENCES parent(id));
+             CREATE TABLE main.events(pid INTEGER,memo TEXT);
+             INSERT INTO main.parent VALUES(1,'kept','removed');
+             INSERT INTO main.child VALUES(1);
+             CREATE TRIGGER main.audit AFTER INSERT ON {on} BEGIN {body}; END;
+             CREATE TABLE temp.parent({temp});"
+        )).unwrap();
+        let mut drop = db.prepare_v1("ALTER TABLE main.parent DROP COLUMN memo").unwrap();
+        if let Some(message) = message {
+            assert_eq!(drop.step().unwrap_err().c_offset(), offset);
+            let error = drop.reset().unwrap_err();
+            assert_eq!(error.message, message);
+            assert_eq!(error.c_offset(), -1);
+        } else {
+            assert_eq!(drop.step().unwrap(), StepResult::Done);
+            drop.reset().unwrap();
+        }
+        drop.finalize().unwrap();
+        let kept = db.query("SELECT id,note FROM main.parent", &[]).unwrap();
+        assert_eq!(kept.rows[0].values(), &[Value::Integer(1), Value::Text("kept".into())]);
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        let write = db.prepare("INSERT INTO main.parent(id,note) VALUES(2,'second')");
+        if message.is_none() {
+            assert_eq!(write.err().unwrap().message, "no such column: NEW.memo");
+        } else {
+            let mut write = write.unwrap();
+            assert_eq!(write.step().unwrap(), StepResult::Done);
+            write.finalize().unwrap();
+        }
+    }
+}
+
+#[test]
+fn group65_localtime_uses_packed_day_shifts_only_after_civil_reinitialization() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','subsec','+0000-00-15','localtime')
+                    IS datetime('2000-01-01','localtime'),
+                datetime('-4714-01-01 00:00Z','-0000-00-30','subsec','localtime')
+                    IS datetime('2000-01-01','subsec','localtime'),
+                datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','+0000-00-15','localtime')
+                    IS datetime('2000-01-01','subsec','+0000-00-15','localtime'),
+                datetime('-4713-12-31 24:00','+0000-00-01','localtime','subsec')
+                    IS datetime('2000-01-01','localtime','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_packed_calendar_shift_can_reenter_the_civil_range_before_localtime() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-11-25 11:59:59.999','subsec','+0001-00-00','localtime')
+                    IS datetime('-4713-11-25 11:59:59.999','subsec','floor','localtime'),
+                datetime('-4714-01-01 00:00:00.001','subsec','+0000-01-00','localtime')
+                    IS datetime('2000-01-01','localtime'),
+                datetime(CAST('-4714-01-01 00:00:00.001-02:00' AS BLOB),'subsec','+0001-00-02','localtime')
+                    IS datetime('2000-01-01','subsec','+0001-00-02','localtime'),
+                datetime('-4714-12-15 00:30:01.002','+4800-00-01','localtime','subsec')
+                    IS datetime('0086-12-15 00:30:01.002','+1 days','localtime','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_packed_clock_recomputes_the_civil_date_before_localtime() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','subsec','+0000-01-00 02:15:36.452','localtime')
+                    IS datetime('2000-01-01','+02:15:36.452','localtime'),
+                datetime('-4714-11-25 11:59:59.999','+0001-00-00 00:00:00.001','subsec','localtime')
+                    IS datetime('-4713-11-25 11:59:59.999','+00:00:00.001','subsec','localtime'),
+                datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','+0001-00-02 02:15:36.452','localtime')
+                    IS datetime('2000-01-01','subsec','+0001-00-02 02:15:36.452','localtime'),
+                datetime('-4714-01-01 00:00','-0000-01-00 00:00:00.001','localtime','subsec')
+                    IS datetime('2000-01-01','-00:00:00.001','localtime','subsec')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_rollover_clears_an_earlier_civil_year_before_utc() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00Z','floor','utc')
+                    IS datetime('2000-01-01','floor','utc'),
+                datetime('-4714-12-31 23:59:59.999','subsec','ceiling','utc','subsec')
+                    IS datetime('2000-01-01','subsec','ceiling','utc','subsec'),
+                datetime(CAST('-4713-12-31 24:00-02:00' AS BLOB),'ceiling','utc','utc','subsec')
+                    IS datetime('2000-01-01','ceiling','utc','utc','subsec'),
+                datetime('-9999-12-31 24:00:00','floor','subsec','utc','localtime','subsecond')
+                    IS datetime('2000-01-01','floor','subsec','utc','localtime','subsecond')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_utc_applies_duration_after_clearing_an_earlier_civil_year() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00Z','+2 hours','utc')
+                    IS datetime('2000-01-01','+2 hours','utc'),
+                datetime('-4714-12-31 23:59:59.999','subsec','-0.001 seconds','utc','subsec')
+                    IS datetime('2000-01-01','subsec','-0.001 seconds','utc','subsec'),
+                datetime(CAST('-4713-12-31 24:00-02:00' AS BLOB),'-86400.5 seconds','utc','localtime','subsecond')
+                    IS datetime('2000-01-01','-86400.5 seconds','utc','localtime','subsecond'),
+                datetime('-9999-12-31 24:00:00','1e-3 SECONDS','subsec','utc')
+                    IS datetime('2000-01-01','1e-3 SECONDS','subsec','utc')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_named_table_xinfo_expires_after_the_first_execution_starts() {
+    let cx = Connection::open_in_memory().unwrap();
+    cx.execute_batch(
+        "CREATE TABLE specimen(
+            id INTEGER PRIMARY KEY,
+            ordinary INTEGER,
+            first_generated INTEGER AS (ordinary+1) VIRTUAL,
+            second_generated INTEGER AS (ordinary+2) STORED
+         );",
+    )
+    .unwrap();
+    for sql in [
+        "PRAGMA main.table_xinfo('specimen')",
+        "PRAGMA table_xinfo(specimen)",
+    ] {
+        let mut legacy = cx.prepare_v1(sql).unwrap();
+        legacy.reset().unwrap();
+        let StepResult::Row(first) = legacy.step().unwrap() else {
+            panic!("expected the first table_xinfo row");
+        };
+        assert_eq!(first.get(1), Some(&Value::text("id")));
+        legacy.reset().unwrap();
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
+        assert!(legacy.c_v1_expired_before_run());
+        assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+        legacy.finalize().unwrap();
+
+        let mut stmt = cx.prepare(sql).unwrap();
+        for execution in 0..2 {
+            let mut hidden = Vec::new();
+            while let StepResult::Row(row) = stmt.step().unwrap() {
+                hidden.push(row.get(6).unwrap().clone());
+            }
+            assert_eq!(
+                hidden,
+                [0, 0, 2, 3].map(Value::Integer)
+            );
+            assert_eq!(stmt.c_reprepare_status(), (execution, false));
+            stmt.reset().unwrap();
+        }
+        stmt.finalize().unwrap();
+    }
+    let mut control = cx.prepare_v1(
+        "SELECT name, hidden FROM pragma_table_xinfo('specimen', 'main') ORDER BY cid"
+    ).unwrap();
+    for _ in 0..2 {
+        let StepResult::Row(row) = control.step().unwrap() else {
+            panic!("expected the first table-valued result row");
+        };
+        assert_eq!(row.get(0), Some(&Value::text("id")));
+        control.reset().unwrap();
+    }
+}
+
+#[test]
+fn group65_utc_shifts_months_and_years_after_clearing_an_earlier_civil_year() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00Z','+1.5 months','utc')
+                    IS datetime('2000-01-01','+1.5 months','utc'),
+                datetime('-4714-12-31 23:59:59.999','subsec','-0.005 years','utc','subsec')
+                    IS datetime('2000-01-01','subsec','-0.005 years','utc','subsec'),
+                datetime(CAST('-4713-12-31 24:00-02:00' AS BLOB),'+2 years','utc','localtime','subsecond')
+                    IS datetime('2000-01-01','+2 years','utc','localtime','subsecond'),
+                datetime('-9999-12-31 24:00:00','+8000.5 years','utc')
+                    IS datetime('2000-01-01','utc')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_utc_computes_an_earlier_civil_year_after_start_of_period() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','start of year','utc','localtime')
+                    IS datetime('-4714-01-01 00:00','utc','localtime'),
+                datetime('-4714-12-31 23:59:59.999Z','subsec','START OF MONTH','utc')
+                    IS NULL,
+                strftime('%F|%f|%J|%s',CAST('-4713-12-31 24:00+00:00' AS BLOB),'subsec','start of day','utc','localtime','subsecond')
+                    IS strftime('%F|%f|%J|%s',CAST('-4713-12-31 24:00+00:00' AS BLOB),'subsec','utc','localtime','subsecond'),
+                datetime('-4714-01-01 06:07:08-05:30','start of day','utc','subsec') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_named_table_info_reprepares_or_expires_after_reset() {
+    let cx = Connection::open_in_memory().unwrap();
+    cx.execute_batch(
+        "CREATE TABLE specimen(
+            id INTEGER PRIMARY KEY,
+            projected INTEGER AS (id+1) VIRTUAL,
+            note TEXT DEFAULT 'seed',
+            stored INTEGER AS (id+2) STORED
+         );",
+    )
+    .unwrap();
+    for (sql, expected) in [
+        ("PRAGMA main.table_info('specimen')", &["id", "note"][..]),
+        ("PRAGMA table_info(specimen)", &["id", "note"][..]),
+        ("PRAGMA main.table_info('ordinary_missing')", &[][..]),
+    ] {
+        let mut legacy = cx.prepare_v1(sql).unwrap();
+        legacy.reset().unwrap();
+        if let Some(first) = expected.first() {
+            let StepResult::Row(row) = legacy.step().unwrap() else {
+                panic!("expected the first column");
+            };
+            assert_eq!(row.get(1), Some(&Value::text(*first)));
+        } else {
+            assert!(matches!(legacy.step().unwrap(), StepResult::Done));
+        }
+        legacy.reset().unwrap();
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
+        assert!(legacy.c_v1_expired_before_run());
+        assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+        legacy.finalize().unwrap();
+
+        let mut stmt = cx.prepare(sql).unwrap();
+        for execution in 0..2 {
+            let mut columns = Vec::new();
+            while let StepResult::Row(row) = stmt.step().unwrap() {
+                assert_eq!(row.len(), 6);
+                assert_eq!(row.get(0), Some(&Value::Integer(columns.len() as i64)));
+                columns.push(row.get(1).unwrap().clone());
+            }
+            assert_eq!(columns, expected.iter().map(|name| Value::text(*name)).collect::<Vec<_>>());
+            assert_eq!(stmt.c_reprepare_status(), (execution, false));
+            stmt.reset().unwrap();
+        }
+        stmt.finalize().unwrap();
+    }
+
+    let mut table_valued = cx.prepare(
+        "SELECT name FROM pragma_table_info('specimen', 'main') ORDER BY cid"
+    ).unwrap();
+    for _ in 0..2 {
+        let mut names = Vec::new();
+        while let StepResult::Row(row) = table_valued.step().unwrap() {
+            names.push(row.get(0).unwrap().clone());
+        }
+        assert_eq!(names, [Value::text("id"), Value::text("note")]);
+        assert_eq!(table_valued.c_reprepare_status(), (0, false));
+        table_valued.reset().unwrap();
+    }
+}
+
+#[test]
+fn group65_utc_computes_an_earlier_civil_year_after_end_of_day_or_year() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01 00:00','end of year','utc','localtime')
+                    IS datetime('-4714-01-01 00:00','utc','localtime'),
+                datetime('-4714-12-31 23:59:59.999Z','subsec','END OF YEAR','utc')
+                    IS NULL,
+                strftime('%F|%f|%J|%s',CAST('-4713-12-31 24:00+00:00' AS BLOB),'subsec','end of day','utc','localtime','subsecond')
+                    IS strftime('%F|%f|%J|%s',CAST('-4713-12-31 24:00+00:00' AS BLOB),'subsec','utc','localtime','subsecond'),
+                datetime('-4714-01-01 06:07:08-05:30','end of day','utc','subsec') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_utc_uses_the_month_end_julian_state_of_an_earlier_civil_date() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-02-31 12:34:56.789Z','subsec','end of month','utc','subsecond')
+                    IS datetime('2000-01-01','utc','subsecond'),
+                datetime('-4714-12-31 23:59:59.999','END OF MONTH','utc','localtime')
+                    IS datetime('-4713-01-01','-0.001 seconds','utc','localtime'),
+                strftime('%F|%f|%J|%s',CAST('-4714-12-01 02:00:00Z' AS BLOB),'subsec','end of month','utc','localtime','subsecond')
+                    IS strftime('%F|%f|%J|%s','-4713-01-01 00:00:00Z','subsec','-0.001 seconds','utc','localtime','subsecond'),
+                datetime('-4714-01-01 06:07:08-05:30','end of month','utc','subsec') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_qualified_table_info_preserves_run_once_in_temp_and_attached() {
+    let cx = Connection::open_in_memory().unwrap();
+    cx.execute_batch(
+        "CREATE TEMP TABLE local_data(
+            id INTEGER PRIMARY KEY,
+            given TEXT,
+            derived INTEGER AS (length(given)) VIRTUAL
+         );
+         ATTACH DATABASE ':memory:' AS attached;
+         CREATE TABLE attached.attached_only(
+            id INTEGER PRIMARY KEY,
+            given TEXT,
+            derived INTEGER AS (length(given)) STORED
+         );",
+    )
+    .unwrap();
+
+    for (sql, names) in [
+        ("PRAGMA temp.table_info('local_data')", &["id", "given"][..]),
+        ("PRAGMA attached.table_info('attached_only')", &["id", "given"][..]),
+        ("PRAGMA temp.table_info('ordinary_missing')", &[][..]),
+        ("PRAGMA attached.table_info('ordinary_missing')", &[][..]),
+    ] {
+        let mut legacy = cx.prepare_v1(sql).unwrap();
+        legacy.reset().unwrap();
+        if let Some(first_name) = names.first() {
+            let StepResult::Row(row) = legacy.step().unwrap() else {
+                panic!("expected the first column");
+            };
+            assert_eq!(row.get(1), Some(&Value::text(*first_name)));
+        } else {
+            assert!(matches!(legacy.step().unwrap(), StepResult::Done));
+        }
+        legacy.reset().unwrap();
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
+        assert!(legacy.c_v1_expired_before_run());
+        assert_eq!(legacy.c_reprepare_status().0, 0);
+        assert_eq!(legacy.finalize().unwrap_err().code, ErrorCode::Schema);
+
+        let mut current = cx.prepare(sql).unwrap();
+        let expected: Vec<_> = names.iter().map(|name| Value::text(*name)).collect();
+        for execution in 0..2 {
+            let mut columns = Vec::new();
+            while let StepResult::Row(row) = current.step().unwrap() {
+                columns.push(row.get(1).unwrap().clone());
+            }
+            assert_eq!(columns, expected);
+            assert_eq!(current.c_reprepare_status(), (execution, false));
+            current.reset().unwrap();
+        }
+        current.finalize().unwrap();
+    }
+    let mut table_valued = cx.prepare("SELECT name FROM pragma_table_info() ORDER BY cid").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(table_valued.step().unwrap(), StepResult::Done));
+        assert_eq!(table_valued.c_reprepare_status().0, 0);
+        table_valued.reset().unwrap();
+    }
+}
+
+#[test]
+fn group65_qualified_table_xinfo_expires_and_keeps_generated_markers() {
+    let cx = Connection::open_in_memory().unwrap();
+    cx.execute_batch(
+        "CREATE TEMP TABLE shared_meta(
+            id INTEGER PRIMARY KEY,
+            given TEXT,
+            derived INTEGER AS (length(given)) VIRTUAL
+         );
+         ATTACH DATABASE ':memory:' AS attached;
+         CREATE TABLE attached.shared_meta(
+            attached_label TEXT,
+            derived INTEGER AS (length(attached_label)) STORED
+         );",
+    )
+    .unwrap();
+
+    for (sql, expected) in [
+        (
+            "PRAGMA temp.table_xinfo('shared_meta')",
+            &[("id", 0), ("given", 0), ("derived", 2)][..],
+        ),
+        (
+            "PRAGMA attached.table_xinfo('shared_meta')",
+            &[("attached_label", 0), ("derived", 3)][..],
+        ),
+        ("PRAGMA temp.table_xinfo('ordinary_missing')", &[][..]),
+        ("PRAGMA attached.table_xinfo('ordinary_missing')", &[][..]),
+    ] {
+        let mut legacy = cx.prepare_v1(sql).unwrap();
+        legacy.reset().unwrap();
+        if let Some((first, _)) = expected.first() {
+            let StepResult::Row(row) = legacy.step().unwrap() else {
+                panic!("expected the first column");
+            };
+            assert_eq!(row.get(1), Some(&Value::text(*first)));
+        } else {
+            assert!(matches!(legacy.step().unwrap(), StepResult::Done));
+        }
+        legacy.reset().unwrap();
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
+        assert!(legacy.c_v1_expired_before_run());
+        assert_eq!(legacy.c_reprepare_status().0, 0);
+        assert_eq!(legacy.finalize().unwrap_err().code, ErrorCode::Schema);
+
+        let mut current = cx.prepare(sql).unwrap();
+        let expected: Vec<_> = expected.iter()
+            .map(|(name, hidden)| (Value::text(*name), Value::Integer(*hidden)))
+            .collect();
+        for execution in 0..2 {
+            let mut columns = Vec::new();
+            while let StepResult::Row(row) = current.step().unwrap() {
+                columns.push((row.get(1).unwrap().clone(), row.get(6).unwrap().clone()));
+            }
+            assert_eq!(columns, expected);
+            assert_eq!(current.c_reprepare_status(), (execution, false));
+            current.reset().unwrap();
+        }
+        current.finalize().unwrap();
+    }
+
+    let mut table_valued = cx.prepare(
+        "SELECT name,hidden FROM pragma_table_xinfo('shared_meta') ORDER BY cid"
+    ).unwrap();
+    for _ in 0..2 {
+        let mut markers = Vec::new();
+        while let StepResult::Row(row) = table_valued.step().unwrap() {
+            markers.push(row.get(1).unwrap().clone());
+        }
+        assert_eq!(markers, [0, 0, 2].map(Value::Integer));
+        assert_eq!(table_valued.c_reprepare_status().0, 0);
+        table_valued.reset().unwrap();
+    }
+}
+
+#[test]
+fn group65_utc_applies_weekday_after_the_earlier_date_clock_is_computed() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01T ','weekday -2','utc')
+                    IS datetime('2000-01-01 12:00','weekday -2','utc'),
+                datetime('-4714-02-31 12:34:56.789Z','subsec','weekday 6.0','utc','subsec')
+                    IS datetime('2000-01-01','utc','subsec'),
+                strftime('%F|%f|%J|%s',CAST('-4714-01-01 06:07:08-05:30' AS BLOB),'weekday -0','utc','localtime','subsecond')
+                    IS strftime('%F|%f|%J|%s','2000-01-01','weekday -0','utc','localtime','subsecond'),
+                datetime('-9999-12-31 24:00:00','weekday 1.5','utc') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_utc_applies_clock_shift_only_after_civil_fields_clear() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01T ','+02:15:36.452','utc')
+                    IS datetime('2000-01-01','utc'),
+                datetime('-4714-02-31 12:34:56.789Z','subsec','-00:00:00.001','utc','subsec')
+                    IS datetime('2000-01-01','utc','subsec'),
+                strftime('%F|%f|%J|%s',CAST('-4714-01-01 06:07:08-05:30' AS BLOB),'-00:00:00.001','utc','localtime','subsecond')
+                    IS strftime('%F|%f|%J|%s','2000-01-01','-00:00:00.001','utc','localtime','subsecond'),
+                datetime('-9999-12-31 24:00:00','+24:00:01','utc') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_utc_applies_packed_days_after_computing_the_earlier_date_clock() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01T ','+0000-00-15','utc')
+                    IS datetime('2000-01-01 12:00','+0000-00-15','utc'),
+                datetime('-4714-02-31 12:34:56.789Z','subsec','-0000-00-30','utc','subsec')
+                    IS datetime('2000-01-01','utc','subsec'),
+                strftime('%F|%f|%J|%s',CAST('-4714-01-01 06:07:08-05:30' AS BLOB),'+00000-00-01','utc','localtime','subsecond')
+                    IS strftime('%F|%f|%J|%s','2000-01-01','+00000-00-01','utc','localtime','subsecond'),
+                datetime('-9999-12-31 24:00:00','+0000-00-31','utc') IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_argumentless_table_metadata_keeps_columns_and_expires_after_first_run() {
+    let cx = Connection::open_in_memory().unwrap();
+    cx.execute_batch(
+        "CREATE TABLE ledger(ledger_key INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE local_data(local_key INTEGER PRIMARY KEY);
+         ATTACH DATABASE ':memory:' AS attached;
+         CREATE TABLE attached.archive(archive_key INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+    let columns = ["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"];
+    for (family, names) in [
+        ("table_info", &columns[..6]),
+        ("table_xinfo", &columns[..]),
+    ] {
+        for (index, schema) in ["", "main.", "temp.", "attached."].iter().enumerate() {
+            let sql = format!("PRAGMA {schema}{family}");
+            let mut legacy = cx.prepare_v1(&sql).unwrap();
+            let mut current = cx.prepare(&sql).unwrap();
+            assert_eq!(legacy.column_names(), names);
+            assert_eq!(current.column_names(), names);
+            cx.execute_batch(&format!(
+                "CREATE TABLE after_{family}_{index}(new_key INTEGER PRIMARY KEY)"
+            ))
+            .unwrap();
+
+            legacy.reset().unwrap();
+            assert!(matches!(legacy.step().unwrap(), StepResult::Done));
+            assert_eq!(legacy.column_names(), names);
+            legacy.reset().unwrap();
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
+            assert!(legacy.c_v1_expired_before_run());
+            assert_eq!(legacy.c_reprepare_status(), (0, false));
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+
+            for execution in 0..2 {
+                assert!(matches!(current.step().unwrap(), StepResult::Done));
+                assert_eq!(current.column_names(), names);
+                assert_eq!(current.c_reprepare_status(), (execution, false));
+                current.reset().unwrap();
+            }
+            current.finalize().unwrap();
+        }
+
+        let mut table_valued = cx.prepare(&format!("SELECT cid FROM pragma_{family}()")).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(table_valued.step().unwrap(), StepResult::Done));
+            assert_eq!(table_valued.c_reprepare_status(), (0, false));
+            table_valued.reset().unwrap();
+        }
+    }
+}
+
+#[test]
+fn group65_utc_applies_packed_calendar_remainders_after_civil_fields_clear() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-01-01T ','+0001-01-15','utc')
+                    IS datetime('2000-01-01 12:00','+0000-00-15','utc'),
+                datetime('-4714-02-31','subsec','-0002-08-01','utc','subsec')
+                    IS datetime('2000-01-01 12:00','-0000-00-01','utc','subsec'),
+                strftime('%F|%f|%J|%s',CAST('-4714-01-01 06:07:08-05:30' AS BLOB),'+00001-00-20','utc','localtime','subsecond')
+                    IS strftime('%F|%f|%J|%s','2000-01-01','+00001-00-20','utc','localtime','subsecond'),
+                datetime('-4714-01-01 06:07:08-05:30','+9999-11-30','utc')
+                    IS datetime('2000-01-01','utc')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+
+struct ScopedTempDir(PathBuf);
+
+impl ScopedTempDir {
+    fn new(prefix: &str) -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sqliters-{prefix}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn group65_packed_calendar_before_utc_uses_the_retained_civil_clock() {
+    let db = Connection::open_in_memory().unwrap();
+    let result = db
+        .query(
+            "SELECT
+                datetime('-4714-12-31 06:07:08.123','+0001-00-00','utc')
+                    IS datetime('-4713-12-31 06:07:08.123','utc'),
+                datetime('-4714-12-31 06:07:08.123Z','subsec','+0001-00-00','utc')
+                    IS '-4713-12-31 06:07:08.123',
+                date('-4714-12-31 06:07:08.123+00:00','+0002-02-01','utc')
+                    IS '-4711-03-04',
+                datetime('-4714-12-31 06:07:08.123Z','subsec','-0001-02-03','utc')
+                    IS datetime('2000-01-01','utc')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+}
+
+#[test]
+fn group65_fk_two_direct_actions_with_two_terminal_actions_match_sqlite_counter() {
+    let branch_a = "CREATE TABLE branch_a(k INTEGER UNIQUE
+        REFERENCES parent(k) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED);";
+    let branch_b = "CREATE TABLE branch_b(k INTEGER UNIQUE
+        REFERENCES parent(k) ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED);";
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (first, second) in [(branch_a, branch_b), (branch_b, branch_a)] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}';
+                 PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(k TEXT PRIMARY KEY) WITHOUT ROWID;
+                 {first}
+                 {second}
+                 CREATE TABLE tail_a(k INTEGER DEFAULT 10
+                     REFERENCES branch_a(k) ON UPDATE SET DEFAULT);
+                 CREATE TABLE tail_b(k INTEGER
+                     REFERENCES branch_b(k) ON UPDATE CASCADE);
+                 INSERT INTO parent VALUES('007'),('7'),('10');
+                 INSERT INTO branch_a VALUES(7),(10);
+                 INSERT INTO branch_b VALUES(7);
+                 INSERT INTO tail_a VALUES(7);
+                 INSERT INTO tail_b VALUES(7);",
+            ))
+            .unwrap();
+            let count = |sql: &str| db.query(sql, &[]).unwrap().rows[0].get_i64(0).unwrap();
+            let check_actions = || {
+                assert_eq!(count("SELECT count(*) FROM branch_a WHERE k=6"), 1);
+                assert_eq!(count("SELECT count(*) FROM branch_b WHERE k IS NULL"), 1);
+                assert_eq!(count("SELECT count(*) FROM tail_a WHERE k=10"), 1);
+                assert_eq!(count("SELECT count(*) FROM tail_b WHERE k IS NULL"), 1);
+                assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+            };
+
+            db.execute_batch("BEGIN; UPDATE parent SET k='6' WHERE k='007'").unwrap();
+            check_actions();
+            let error = db.execute("COMMIT").unwrap_err();
+            assert_eq!(error.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
+            assert!(!db.is_autocommit());
+            db.execute_batch("ROLLBACK").unwrap();
+            for table in ["parent", "branch_a", "branch_b", "tail_a", "tail_b"] {
+                assert_eq!(count(&format!("SELECT count(*) FROM {table} WHERE k=7")), 1);
+            }
+
+            db.execute("UPDATE parent SET k='6' WHERE k='7'").unwrap();
+            check_actions();
+            assert_eq!(
+                db.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0),
+                Some("ok"),
+            );
+        }
+    }
+}
+
+#[test]
+fn group65_writable_user_version_and_application_id_header_setters() {
+    let tmp = ScopedTempDir::new("header-setters");
+    for (idx, (enc, journal)) in [
+        ("UTF-8", "delete"),
+        ("UTF-8", "wal"),
+        ("UTF-16le", "delete"),
+        ("UTF-16be", "wal"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = tmp.path().join(format!("hdr_{idx}.sqlite"));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA encoding='{enc}'; PRAGMA page_size=512; PRAGMA journal_mode={journal};
+             CREATE TABLE stable(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO stable VALUES(1,'alpha'),(2,'bravo');
+             PRAGMA main.user_version=7; PRAGMA main.application_id=42;"
+        ))
+        .unwrap();
+        db.execute_batch("BEGIN; PRAGMA main.user_version=305419896; PRAGMA main.application_id=1414745938; ROLLBACK;")
+            .unwrap();
+        assert_eq!(db.query("PRAGMA main.user_version", &[]).unwrap().rows[0].get_i64(0), Some(7));
+        assert_eq!(db.query("PRAGMA main.application_id", &[]).unwrap().rows[0].get_i64(0), Some(42));
+        db.execute_batch("BEGIN; PRAGMA main.user_version=19; PRAGMA main.application_id=23; COMMIT;")
+            .unwrap();
+        drop(db);
+        let reopened = Connection::open(&path).unwrap();
+        assert_eq!(reopened.query("PRAGMA main.user_version", &[]).unwrap().rows[0].get_i64(0), Some(19));
+        assert_eq!(reopened.query("PRAGMA main.application_id", &[]).unwrap().rows[0].get_i64(0), Some(23));
+        assert_eq!(reopened.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+    }
+}
+
+#[test]
+fn group65_eight_table_four_schema_inner_preserves_sparse_catalog_bindings() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for reversed in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
+                 CREATE TABLE main.ta(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO main.ta VALUES(1,1,101);"
+            ))
+            .unwrap();
+            let mut attached = ["aux", "other", "third", "spare", "archive", "vault", "backup", "reserve", "extra", "top"];
+            if reversed {
+                attached.reverse();
+            }
+            for schema in attached {
+                db.execute_batch(&format!("ATTACH ':memory:' AS {schema}")).unwrap();
+            }
+            for (schema, table, marker) in [
+                ("aux", "tb", 202),
+                ("backup", "tc", 1103),
+                ("top", "td", 1404),
+                ("aux", "te", 205),
+                ("backup", "tf", 1106),
+                ("top", "tg", 1407),
+                ("backup", "th", 1108),
+                ("top", "th", 1408),
+            ] {
+                db.execute_batch(&format!(
+                    "CREATE TABLE {schema}.{table}(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                     INSERT INTO {schema}.{table} VALUES(1,1,{marker}),(2,2,{});",
+                    1000 + marker
+                ))
+                .unwrap();
+            }
+
+            let sql = "SELECT a.marker AS a,b.marker AS b,c.marker AS c,d.marker AS d,
+                              e.marker AS e,f.marker AS f,g.marker AS g,h.marker+0*length(?1) AS h
+                       FROM ta AS a INNER JOIN tb AS b ON a.p=b.id INNER JOIN tc AS c ON b.p=c.id
+                       INNER JOIN td AS d ON c.p=d.id INNER JOIN te AS e ON d.p=e.id
+                       INNER JOIN tf AS f ON e.p=f.id INNER JOIN tg AS g ON f.p=g.id
+                       INNER JOIN th AS h ON g.p=h.id";
+            let mut legacy = db.prepare_v1(sql).unwrap();
+            let mut modern = db.prepare(sql).unwrap();
+            for stmt in [&mut legacy, &mut modern] {
+                stmt.bind_text(1, "猫").unwrap();
+            }
+            let last = if reversed { 1408 } else { 1108 };
+            let read = |stmt: &mut sqliters::Statement, shadowed, reprepares| {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step().unwrap() {
+                    rows.push(row.values().to_vec());
+                }
+                let first = if shadowed { 601 } else { 101 };
+                let markers = [first, 202, 1103, 1404, 205, 1106, 1407, last];
+                let mut expected = vec![markers.map(Value::Integer).to_vec()];
+                if shadowed {
+                    expected.push(markers.map(|m| Value::Integer(1000 + m)).to_vec());
+                }
+                assert_eq!(rows, expected);
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, reprepares);
+            };
+
+            read(&mut legacy, false, 0);
+            read(&mut modern, false, 0);
+            db.execute_batch("CREATE TABLE spare.unrelated(id INTEGER PRIMARY KEY)").unwrap();
+            read(&mut legacy, false, 0);
+            read(&mut modern, false, 0);
+            db.execute_batch(
+                "CREATE TEMP TABLE ta(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
+                 INSERT INTO temp.ta VALUES(1,1,601),(2,2,1601);",
+            )
+            .unwrap();
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
+            legacy.finalize().unwrap();
+            read(&mut modern, true, 1);
+            db.execute_batch("ALTER TABLE backup.tc ADD COLUMN note TEXT").unwrap();
+            read(&mut modern, true, 2);
+            modern.finalize().unwrap();
+        }
+    }
+}
+
+#[test]
+fn group65_add_column_keeps_the_strict_virtual_type_check_diagnostic() {
+    let cx = Connection::open_in_memory().unwrap();
+    cx.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         INSERT INTO parent VALUES(1);
+         CREATE TABLE child(id INTEGER PRIMARY KEY,pid INTEGER REFERENCES parent(id),n INTEGER) STRICT;
+         INSERT INTO child VALUES(1,1,2);
+         CREATE TABLE marker(id INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+    const ADD: &str =
+        "ALTER TABLE child ADD COLUMN v INTEGER AS (abs(n)+0.25) VIRTUAL CHECK(v>0)";
+    for extended in [false, true] {
+        let expected = if extended {
+            sqliters::types::extended::SQLITE_CONSTRAINT_DATATYPE
+        } else {
+            ErrorCode::Constraint as i32
+        };
+        for legacy in [false, true] {
+            cx.execute_batch("BEGIN IMMEDIATE; INSERT INTO marker VALUES(7)")
+                .unwrap();
+            let mut stmt = if legacy { cx.prepare_v1(ADD) } else { cx.prepare(ADD) }.unwrap();
+            stmt.set_c_nested_extended_codes(extended);
+            let step = stmt.step().unwrap_err();
+            if legacy {
+                assert_eq!(step.code, ErrorCode::Error);
+                assert_eq!(step.message, "cannot store REAL value in INTEGER column child.v");
+                assert!(stmt.c_nested_write_diagnostic());
+            } else {
+                assert_eq!(step.code, ErrorCode::Constraint);
+                assert_eq!(step.extended_code, expected);
+                assert_eq!(step.message, "constraint failed");
+            }
+            assert_eq!(step.c_offset(), -1);
+            let reset = stmt.reset().unwrap_err();
+            assert_eq!(reset.extended_code, expected);
+            assert_eq!(reset.message, "constraint failed");
+            stmt.finalize().unwrap();
+            assert!(!cx.is_autocommit());
+            let state = cx
+                .query(
+                    "SELECT (SELECT count(*) FROM marker), (SELECT count(*) FROM pragma_table_xinfo('child'))",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(state.rows, vec![sqliters::Row::new(vec![Value::Integer(1), Value::Integer(3)])]);
+            cx.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+
+    let default = cx
+        .execute_batch("ALTER TABLE child ADD COLUMN bad INTEGER DEFAULT 'text'")
+        .unwrap_err();
+    assert_eq!(default.code, ErrorCode::Error);
+    assert_eq!(default.message, "type mismatch on DEFAULT");
+    cx.execute_batch("ALTER TABLE child ADD COLUMN v INTEGER AS (abs(n)+1) VIRTUAL NOT NULL")
+        .unwrap();
+    assert_eq!(cx.query("SELECT v FROM child", &[]).unwrap().rows, vec![sqliters::Row::new(vec![Value::Integer(3)])]);
+    assert!(cx.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    assert_eq!(cx.query("PRAGMA integrity_check", &[]).unwrap().rows, vec![sqliters::Row::new(vec![Value::text("ok")])]);
+}
+
+#[test]
+fn group65_unary_plus_single_bound_bit_or_limit_and_asc_nulls_last_sort() {
+    let db = Connection::open_in_memory().unwrap();
+    db.register_collation("REV_ASCII", |a, b| b.cmp(a)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, k TEXT) STRICT;
+         INSERT INTO items VALUES(1,'alpha'),(2,NULL),(3,'charlie'),(4,'bravo'),(5,NULL);",
+    )
+    .unwrap();
+
+    let mut limit_stmt = db
+        .prepare("SELECT id FROM items WHERE id >= 1 ORDER BY k COLLATE REV_ASCII LIMIT +(?1 | 1)")
+        .unwrap();
+    limit_stmt.bind(1, 2i64).unwrap();
+    let mut ids = Vec::new();
+    while let StepResult::Row(r) = limit_stmt.step().unwrap() {
+        ids.push(r.get_i64(0).unwrap());
+    }
+    assert_eq!(ids, vec![2, 5, 3]);
+    limit_stmt.finalize().unwrap();
+
+    let mut sort_stmt = db
+        .prepare("SELECT id FROM items ORDER BY k COLLATE REV_ASCII ASC NULLS LAST")
+        .unwrap();
+    let mut sorted = Vec::new();
+    while let StepResult::Row(r) = sort_stmt.step().unwrap() {
+        sorted.push(r.get_i64(0).unwrap());
+    }
+    assert_eq!(sorted, vec![3, 4, 1, 2, 5]);
+    assert_eq!(sort_stmt.machine_stmt_status(sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_SORT, false), 1);
+    sort_stmt.finalize().unwrap();
+}
+
+#[test]
+fn group65_self_fk_set_null_replace_and_trigger_enforce_foreign_keys() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE t_6166(
+             id INTEGER PRIMARY KEY,
+             a INTEGER,
+             b REAL REFERENCES t_6166(id) ON DELETE SET NULL,
+             c INTEGER
+         );
+         CREATE TABLE t_6215(
+             id INTEGER PRIMARY KEY,
+             a BLOB,
+             b REAL REFERENCES t_6215(id) ON DELETE SET NULL,
+             c TEXT
+         ) WITHOUT ROWID;
+         CREATE TABLE t_6287(
+             id INTEGER PRIMARY KEY,
+             a REAL REFERENCES t_6287(id) ON DELETE SET NULL,
+             b TEXT UNIQUE ON CONFLICT REPLACE
+         );
+         CREATE VIEW v_6287 AS SELECT id, a, b FROM t_6287;
+         CREATE TRIGGER v_6287_ii INSTEAD OF INSERT ON v_6287 BEGIN
+             INSERT INTO t_6287(id, a, b) VALUES(NEW.id, NEW.a, NEW.b);
+         END;",
+    )
+    .unwrap();
+
+    // 1. 6166 shape: REPLACE inside BEGIN + SAVEPOINT must reject dangling self-FK and not bump total_changes
+    db.execute_batch("BEGIN; INSERT INTO t_6166 VALUES(10, 1, 10.0, 1); SAVEPOINT s1;").unwrap();
+    let before_total = db.total_changes();
+    let err_6166 = db
+        .execute("REPLACE INTO t_6166(id, a, b, c) VALUES(NULL, 1, 2.0, 4)")
+        .unwrap_err();
+    assert_eq!(err_6166.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
+    assert_eq!(db.changes(), 0);
+    assert_eq!(db.total_changes(), before_total);
+    db.execute_batch("ROLLBACK TO s1; COMMIT;").unwrap();
+
+    // 2. 6215 shape: multi-row REPLACE ... RETURNING where earlier row is replaced leaving dangling self-FK
+    let mut st_6215 = db
+        .prepare("REPLACE INTO t_6215(id, a, b, c) VALUES(3, x'00', 3.0, 'ok'), (3, x'01', 99.0, 'bad') RETURNING id")
+        .unwrap();
+    let err_6215 = st_6215.step().unwrap_err();
+    assert_eq!(err_6215.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
+    assert_eq!(st_6215.reset().unwrap_err().extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
+    st_6215.finalize().unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM t_6215", &[]).unwrap().rows[0].get_i64(0), Some(0));
+
+    // 3. 6287 shape: UNIQUE ON CONFLICT REPLACE table, both via INSTEAD OF trigger and UPSERT RETURNING
+    let err_trig = db
+        .execute("REPLACE INTO v_6287(id, a, b) VALUES(9, 6.0, 'dup')")
+        .unwrap_err();
+    assert_eq!(err_trig.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
+    let err_upsert = db
+        .execute("INSERT INTO t_6287(id, a, b) VALUES(10, 53.0, 'u1') ON CONFLICT(id) DO NOTHING RETURNING id")
+        .unwrap_err();
+    assert_eq!(err_upsert.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
+
+    // Valid self-referential rows AND valid ON DELETE SET NULL action still succeed cleanly
+    db.execute_batch(
+        "INSERT INTO t_6287(id, a, b) VALUES(1, 1.0, 'k1'), (2, 1.0, 'k2');
+         REPLACE INTO v_6287(id, a, b) VALUES(3, 1.0, 'k2');
+         DELETE FROM t_6287 WHERE id = 1;",
+    )
+    .unwrap();
+    assert_eq!(
+        db.query("SELECT id, a FROM t_6287", &[]).unwrap().rows,
+        vec![sqliters::Row::new(vec![Value::Integer(3), Value::Null])]
+    );
+    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    assert_eq!(db.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+}
+
+#[test]
+fn group65_returning_vm_step_progress_cancel_and_forms() {
+    use sqliters::types::RowMutationOp;
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+    let is_on = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
+
+    // Part A: Terminal progress callback boundary (57, 60, 61 rollback vs 62 persist) across MEMORY, DELETE, WAL
+    let tmp = ScopedTempDir::new("returning-terminal");
+    for (j_idx, journal) in ["MEMORY", "DELETE", "WAL"].into_iter().enumerate() {
+        for mode in ["baseline", "terminal", "before-terminal"] {
+            let db = if journal == "MEMORY" {
+                Connection::open_in_memory().unwrap()
+            } else {
+                let p = tmp.path().join(format!("term_{j_idx}_{mode}.sqlite"));
+                let c = Connection::open(&p).unwrap();
+                c.execute_batch(&format!("PRAGMA journal_mode={journal};")).unwrap();
+                c
+            };
+            db.execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);",
+            )
+            .unwrap();
+            let cb_count = Arc::new(AtomicUsize::new(0));
+            let cancel_at = match mode {
+                "baseline" => usize::MAX,
+                "terminal" => 62,
+                "before-terminal" => 61,
+                _ => unreachable!(),
+            };
+            {
+                let cb_clone = Arc::clone(&cb_count);
+                db.progress_handler(
+                    1,
+                    Some(Box::new(move || {
+                        let n = cb_clone.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                        if !is_on && mode == "before-terminal" {
+                            return n == 2;
+                        }
+                        n == cancel_at
+                    })),
+                )
+                .unwrap();
+            }
+            let mut st = db
+                .prepare("INSERT INTO item VALUES(10,'one'),(20,'two') RETURNING k;")
+                .unwrap();
+            if is_on {
+                assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
+                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 57);
+                assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 57);
+                assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
+                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 60);
+                assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 60);
+                match mode {
+                    "baseline" => {
+                        assert_eq!(st.step().unwrap(), StepResult::Done);
+                        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 62);
+                        assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 62);
+                        st.reset().unwrap();
+                    }
+                    "terminal" => {
+                        let e = st.step().unwrap_err();
+                        assert_eq!(e.code, ErrorCode::Interrupt);
+                        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 62);
+                        assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 62);
+                        assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+                    }
+                    "before-terminal" => {
+                        let e = st.step().unwrap_err();
+                        assert_eq!(e.code, ErrorCode::Interrupt);
+                        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 61);
+                        assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 61);
+                        assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+                    }
+                    _ => unreachable!(),
+                }
+            } else if mode == "before-terminal" {
+                assert_eq!(st.step().unwrap_err().code, ErrorCode::Interrupt);
+                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 0);
+                assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+            } else {
+                assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
+                assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
+                assert_eq!(st.step().unwrap(), StepResult::Done);
+                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 0);
+                st.reset().unwrap();
+            }
+            st.finalize().unwrap();
+            db.progress_handler(0, None).unwrap();
+
+            let expected_rows = if mode == "before-terminal" { 0 } else { 2 };
+            assert_eq!(
+                db.query("SELECT count(*) FROM item", &[]).unwrap().rows[0].get_i64(0),
+                Some(expected_rows)
+            );
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+            assert_eq!(db.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+        }
+    }
+
+    // Part B: Constraint error terminal callback catch-up inside explicit BEGIN + V1 vs V2 step-2 interrupt
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         INSERT INTO parent VALUES(1);
+         CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);
+         INSERT INTO item VALUES(1,1,'a'),(2,1,'b'),(3,1,'c'),(4,1,'d'),(5,1,'e'),(6,1,'f');",
+    )
+    .unwrap();
+    db.execute_batch("BEGIN; INSERT INTO item VALUES(99, 1, 'keep');").unwrap();
+    let cb_err = Arc::new(AtomicUsize::new(0));
+    {
+        let cb_clone = Arc::clone(&cb_err);
+        db.progress_handler(
+            1,
+            Some(Box::new(move || {
+                cb_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                false
+            })),
+        )
+        .unwrap();
+    }
+    let mut dup = db
+        .prepare("INSERT INTO item(id, owner, value) VALUES(10, 1, 'ok'), (2, 1, 'dup') RETURNING id")
+        .unwrap();
+    let dup_err = dup.step().unwrap_err();
+    assert_eq!(dup_err.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_PRIMARYKEY);
+    if is_on {
+        let steps = dup.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+        assert_eq!(steps, 57);
+        assert_eq!(cb_err.load(AtomicOrdering::SeqCst) as u32, steps);
+    }
+    assert!(!db.is_autocommit());
+    assert_eq!(dup.reset().unwrap_err().extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_PRIMARYKEY);
+    dup.finalize().unwrap();
+    db.progress_handler(0, None).unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM item WHERE id=10", &[]).unwrap().rows[0].get_i64(0), Some(0));
+    assert_eq!(db.query("SELECT count(*) FROM item WHERE id=99", &[]).unwrap().rows[0].get_i64(0), Some(1));
+    db.execute_batch("COMMIT;").unwrap();
+
+    // V1 vs V2 interrupt on step 2 (after first ROW) when ON, or step 1 in OFF
+    for v1 in [true, false] {
+        let sql = "INSERT INTO item(id, owner, value) VALUES(20, 1, 'x'), (21, 1, 'y') RETURNING id";
+        let mut s = if v1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
+        if is_on {
+            assert!(matches!(s.step().unwrap(), StepResult::Row(_)));
+            let c2 = Arc::new(AtomicUsize::new(0));
+            let c2_clone = Arc::clone(&c2);
+            db.progress_handler(
+                1,
+                Some(Box::new(move || c2_clone.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 1)),
+            )
+            .unwrap();
+            let err = s.step().unwrap_err();
+            if v1 {
+                assert_eq!(err.code, ErrorCode::Error);
+            } else {
+                assert_eq!(err.code, ErrorCode::Interrupt);
+            }
+            assert_eq!(s.reset().unwrap_err().code, ErrorCode::Interrupt);
+            db.progress_handler(0, None).unwrap();
+        } else {
+            db.progress_handler(1, Some(Box::new(|| true))).unwrap();
+            let err = s.step().unwrap_err();
+            if v1 {
+                assert_eq!(err.code, ErrorCode::Error);
+            } else {
+                assert_eq!(err.code, ErrorCode::Interrupt);
+            }
+            assert_eq!(s.reset().unwrap_err().code, ErrorCode::Interrupt);
+            db.progress_handler(0, None).unwrap();
+        }
+        s.finalize().unwrap();
+        assert_eq!(db.query("SELECT count(*) FROM item WHERE id IN (20,21)", &[]).unwrap().rows[0].get_i64(0), Some(0));
+    }
+
+    // Part C: Other RETURNING forms (INSERT SELECT, UPSERT, REPLACE, view + INSTEAD OF trigger, UTF-16 fallback)
+    db.execute_batch(
+        "CREATE TABLE log_tbl(msg TEXT);
+         CREATE VIEW item_v AS SELECT id, owner, value FROM item;
+         CREATE TRIGGER item_v_ins INSTEAD OF INSERT ON item_v BEGIN
+             INSERT INTO log_tbl VALUES(NEW.value);
+         END;",
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO item(id, owner, value) SELECT 30, 1, 'sel1' UNION ALL SELECT 31, 1, 'sel2' RETURNING id",
+        "INSERT INTO item(id, owner, value) VALUES(30, 1, 'up1'), (32, 1, 'up2') ON CONFLICT(id) DO UPDATE SET value=excluded.value RETURNING id",
+        "REPLACE INTO item(id, owner, value) VALUES(31, 1, 'rep1'), (33, 1, 'rep2') RETURNING id",
+        "INSERT INTO item_v(id, owner, value) VALUES(40, 1, 'v1'), (41, 1, 'v2') RETURNING id",
+    ] {
+        let mut s = db.prepare(sql).unwrap();
+        assert!(matches!(s.step().unwrap(), StepResult::Row(_)));
+        let s1 = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+        assert!(matches!(s.step().unwrap(), StepResult::Row(_)));
+        let s2 = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+        assert_eq!(s.step().unwrap(), StepResult::Done);
+        let s3 = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+        if is_on {
+            assert!(s1 > 0 && s2 > s1 && s3 > s2, "expected live VM_STEP growth for {sql}: {s1} -> {s2} -> {s3}");
+        }
+        s.finalize().unwrap();
+    }
+
+    let u16_db = Connection::open_in_memory().unwrap();
+    u16_db.execute_batch("PRAGMA encoding='UTF-16le'; CREATE TABLE t16(id INTEGER PRIMARY KEY, v TEXT);").unwrap();
+    let hooks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let h = Arc::clone(&hooks);
+        u16_db
+            .update_hook(Some(Box::new(move |op, _, tbl, rowid| {
+                let kind = match op {
+                    RowMutationOp::Insert => "I",
+                    RowMutationOp::Update => "U",
+                    RowMutationOp::Delete => "D",
+                };
+                h.lock().unwrap().push(format!("{kind}:{tbl}:{rowid}"));
+            })))
+            .unwrap();
+    }
+    let res16 = u16_db
+        .query("INSERT INTO t16 VALUES(1, 'merhaba'), (2, 'dünya') RETURNING id, v", &[])
+        .unwrap();
+    assert_eq!(res16.rows.len(), 2);
+    assert_eq!(*hooks.lock().unwrap(), vec!["I:t16:1", "I:t16:2"]);
+}
+
+#[test]
+fn group65_create_index_progress_callbacks_cancel_and_returning_reprepare() {
+    use sqliters::types::RowMutationOp;
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+    let is_on = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
+
+    let schema = "PRAGMA foreign_keys=ON;
+        CREATE TABLE parent(id INTEGER PRIMARY KEY);
+        INSERT INTO parent VALUES(1);
+        CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);
+        INSERT INTO item VALUES(1,1,'start'),(2,1,'start'),(3,1,'start'),(4,1,'start'),(5,1,'start'),(6,1,'start');";
+    let statements = [
+        ("insert", 10i64, "INSERT INTO item(id,owner,value) VALUES(?1,1,'one'),(?2,1,'two') RETURNING id AS written,owner;", 35usize),
+        ("update", 1i64, "UPDATE item SET value='updated' WHERE id BETWEEN ?1 AND ?2 RETURNING id AS written,owner;", 26usize),
+        ("delete", 1i64, "DELETE FROM item WHERE id BETWEEN ?1 AND ?2 RETURNING id AS written,owner;", 17usize),
+    ];
+    let mut lines = Vec::new();
+    for (label, first, sql, expected_ddl_cb) in statements {
+        for api in 1..=2 {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(schema).unwrap();
+            let updates = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            {
+                let u = Arc::clone(&updates);
+                db.update_hook(Some(Box::new(move |op, _, tbl, rowid| {
+                    let act = match op {
+                        RowMutationOp::Insert => "Insert",
+                        RowMutationOp::Update => "Update",
+                        RowMutationOp::Delete => "Delete",
+                    };
+                    u.lock().unwrap().push(format!("{act}:{tbl}:{rowid}"));
+                })))
+                .unwrap();
+            }
+            let mut s = if api == 1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
+            let progress = Arc::new(AtomicUsize::new(0));
+            {
+                let p = Arc::clone(&progress);
+                db.progress_handler(
+                    4,
+                    Some(Box::new(move || {
+                        p.fetch_add(1, AtomicOrdering::SeqCst);
+                        false
+                    })),
+                )
+                .unwrap();
+            }
+            for pass in 0..3i64 {
+                if api == 2 && pass == 2 {
+                    let ddl_before = progress.load(AtomicOrdering::SeqCst);
+                    let changes_before = db.changes();
+                    db.execute("CREATE INDEX item_value ON item(value);").unwrap();
+                    assert_eq!(db.changes(), changes_before, "CREATE INDEX must not overwrite changes()");
+                    let ddl_delta = progress.load(AtomicOrdering::SeqCst) - ddl_before;
+                    if is_on {
+                        assert_eq!(ddl_delta, expected_ddl_cb, "CREATE INDEX callback mismatch for {label}");
+                    } else {
+                        assert_eq!(ddl_delta, match label { "insert" => 5, "update" => 3, _ => 1 });
+                    }
+                }
+                let id = first + pass * 2;
+                s.bind(1, id).unwrap();
+                s.bind(2, id + 1).unwrap();
+                let before_vm = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+                let cols = s.column_names().join(",");
+                lines.push(format!("{label}|{api}|{pass}|before|{before_vm}|{cols}"));
+                let step_limit = if pass == 0 { 1 } else { 3 };
+                for step_idx in 0..step_limit {
+                    let outcome = match s.step().unwrap() {
+                        StepResult::Row(r) => format!("{}:{}", r.get_i64(0).unwrap(), r.get_i64(1).unwrap()),
+                        StepResult::Done => "done".to_string(),
+                    };
+                    let observed = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+                    let prog = progress.load(AtomicOrdering::SeqCst);
+                    let upd = updates.lock().unwrap().join(",");
+                    lines.push(format!("{label}|{api}|{pass}|step{step_idx}|{outcome}|{observed}|{prog}|{upd}"));
+                    if pass == 1 && step_idx == 0 {
+                        let cleared = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, true);
+                        assert_eq!(observed, cleared);
+                        let after_clear = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+                        lines.push(format!("{label}|{api}|{pass}|clear|{cleared}|{after_clear}"));
+                    }
+                }
+                s.reset().unwrap();
+                let reset_vm = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+                let prog = progress.load(AtomicOrdering::SeqCst);
+                let upd = updates.lock().unwrap().join(",");
+                lines.push(format!("{label}|{api}|{pass}|reset|{reset_vm}|{prog}|{upd}"));
+            }
+            db.progress_handler(0, None).unwrap();
+            s.finalize().unwrap();
+            assert!(db.query("PRAGMA foreign_key_check;", &[]).unwrap().rows.is_empty());
+            assert_eq!(db.query("PRAGMA integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+        }
+    }
+    let ref_path = Path::new("/home/hakan/github/sqliters/target/perf-work/returning-c-ddl-progress.dqjS29g7/reference.txt");
+    if is_on && ref_path.is_file() {
+        let expected_lines: Vec<String> = fs::read_to_string(ref_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines, expected_lines);
+    }
+
+    let seed_ten_rows = |db: &Connection| {
+        db.execute_batch(schema).unwrap();
+        db.execute_batch("INSERT INTO item VALUES(10,1,'a'),(11,1,'b'),(12,1,'c'),(13,1,'d');").unwrap();
+    };
+    if is_on {
+        for (cancel_cb, should_persist, use_v1) in [(20usize, false, false), (33, false, false), (34, true, false), (35, true, true)] {
+            let db = Connection::open_in_memory().unwrap();
+            seed_ten_rows(&db);
+            let cnt = Arc::new(AtomicUsize::new(0));
+            {
+                let c = Arc::clone(&cnt);
+                db.progress_handler(
+                    4,
+                    Some(Box::new(move || c.fetch_add(1, AtomicOrdering::SeqCst) + 1 == cancel_cb)),
+                )
+                .unwrap();
+            }
+            let ddl = "CREATE INDEX item_value ON item(value);";
+            let mut st = if use_v1 { db.prepare_v1(ddl).unwrap() } else { db.prepare(ddl).unwrap() };
+            let err = st.step().unwrap_err();
+            if use_v1 {
+                assert_eq!(err.code, ErrorCode::Error);
+            } else {
+                assert_eq!(err.code, ErrorCode::Interrupt);
+            }
+            assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+            st.finalize().unwrap();
+            db.progress_handler(0, None).unwrap();
+            let idx_count = db
+                .query("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='item_value'", &[])
+                .unwrap()
+                .rows[0]
+                .get_i64(0)
+                .unwrap();
+            assert_eq!(idx_count, i64::from(should_persist), "cancel_cb={cancel_cb}");
+            assert_eq!(db.query("PRAGMA integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+        }
+    } else {
+        let db = Connection::open_in_memory().unwrap();
+        seed_ten_rows(&db);
+        let cnt = Arc::new(AtomicUsize::new(0));
+        {
+            let c = Arc::clone(&cnt);
+            db.progress_handler(4, Some(Box::new(move || c.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 1))).unwrap();
+        }
+        let mut st = db.prepare("CREATE INDEX item_value ON item(value);").unwrap();
+        assert_eq!(st.step().unwrap_err().code, ErrorCode::Interrupt);
+        assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+        st.finalize().unwrap();
+        db.progress_handler(0, None).unwrap();
+        assert_eq!(
+            db.query("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='item_value'", &[])
+                .unwrap()
+                .rows[0]
+                .get_i64(0),
+            Some(0)
+        );
+        assert_eq!(db.query("PRAGMA integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+    }
+
+    let db = Connection::open_in_memory().unwrap();
+    seed_ten_rows(&db);
+    db.execute_batch(
+        "ATTACH ':memory:' AS aux;
+         CREATE TABLE aux.t_aux(id INTEGER PRIMARY KEY, k TEXT);
+         INSERT INTO aux.t_aux VALUES(1,'x'),(2,'y');
+         CREATE TEMP TABLE t_tmp(id INTEGER PRIMARY KEY, k TEXT);
+         INSERT INTO t_tmp VALUES(1,'x'),(2,'y');
+         CREATE INDEX item_value ON item(value);
+         CREATE INDEX IF NOT EXISTS item_value ON item(value);
+         CREATE INDEX aux.idx_aux ON t_aux(k);
+         CREATE INDEX temp.idx_tmp ON t_tmp(k);",
+    )
+    .unwrap();
+    db.execute_batch("BEGIN; INSERT INTO item VALUES(99, 1, 'start');").unwrap();
+    let uniq_err = db.execute("CREATE UNIQUE INDEX item_uniq_val ON item(value);").unwrap_err();
+    assert_eq!(uniq_err.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_UNIQUE);
+    assert!(!db.is_autocommit());
+    db.execute_batch("COMMIT;").unwrap();
+    assert_eq!(db.query("PRAGMA main.integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+    assert_eq!(db.query("PRAGMA aux.integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+    assert_eq!(db.query("PRAGMA temp.integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
 }

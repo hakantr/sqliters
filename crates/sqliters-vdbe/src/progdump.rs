@@ -227,14 +227,25 @@ pub fn load(dump: &str, id: i64) -> Result<Option<Program>, String> {
     if a_op.len() != n_op {
         return Err("truncated dump".to_owned());
     }
+    let read_only = num::<i32>(head.get(6))? != 0;
+    let change_cnt_on = !read_only
+        && !a_op.iter().any(|o| {
+            matches!(
+                o.opcode,
+                crate::opcodes::OP_ParseSchema
+                    | crate::opcodes::OP_SetCookie
+                    | crate::opcodes::OP_Destroy
+            )
+        });
     Ok(Some(Program {
         a_op,
         n_mem: num(head.get(2))?,
         n_cursor: num(head.get(3))?,
         n_var: num(head.get(4))?,
         uses_stmt_journal: num::<i32>(head.get(5))? != 0,
-        read_only: num::<i32>(head.get(6))? != 0,
+        read_only,
         b_is_reader: num::<i32>(head.get(7))? != 0,
+        change_cnt_on,
         n_res_column: num(head.get(8))?,
         btree_mask: num(head.get(9))?,
         lock_mask: num(head.get(10))?,

@@ -403,6 +403,24 @@ pub trait VdbeHost {
     /// Destroys the savepoints nested inside savepoint `k`; then `release`: savepoint `k`
     /// too, else `db->nDeferredCons` / `nDeferredImmCons` come back from it.
     fn savepoint_close(&mut self, _k: usize, _release: bool) {}
+    /// `OP_CreateBtree`: allocate a new table (`flags == 1`) or index (`flags == 2`) root page.
+    fn create_btree(&mut self, _i_db: usize, _flags: i32) -> Result<Pgno> {
+        Err(internal("OP_CreateBtree is not supported on this host"))
+    }
+    /// `OP_SetCookie`: update header metadata cookie `i_cookie` of database `i_db`.
+    fn set_cookie(&mut self, _i_db: usize, _i_cookie: i32, _val: i32, _p5: u16) -> Result<()> {
+        Err(internal("OP_SetCookie is not supported on this host"))
+    }
+    /// `OP_ParseSchema`: run the nested catalog scan and reload schema of database `i_db`.
+    fn parse_schema(&mut self, _i_db: usize, _z_where: Option<&str>, _p5: u16) -> Result<()> {
+        Err(internal("OP_ParseSchema is not supported on this host"))
+    }
+    /// `OP_Expire` with `p1 == 0`: expire all prepared statements on the connection.
+    fn expire_prepared_statements(&mut self, _advisory: bool) {}
+    /// `OP_JournalMode` with `p3 == -1` (`PAGER_JOURNALMODE_QUERY`): current journal mode name.
+    fn journal_mode_name(&mut self, _i_db: usize) -> &'static str {
+        "delete"
+    }
 }
 
 /// `SAVEPOINT_BEGIN`, `SAVEPOINT_RELEASE`, `SAVEPOINT_ROLLBACK`
@@ -818,13 +836,15 @@ impl WinCtx {
     }
 }
 
-/// P4 operands bound to the connection when the program is made ready.
+/// Per-instruction operands and state owned by the virtual machine.
 #[derive(Clone, Default)]
 enum OpRt {
     #[default]
     None,
     Coll(Arc<CollRt>),
     KeyInfo(Arc<KeyInfoRt>),
+    LimitTextString8(Arc<Vec<u8>>),
+    LimitTextString(Arc<Vec<u8>>),
 }
 
 /// The run time of a trigger sub-program kept in the register `P3` of its `OP_Program`
@@ -2959,7 +2979,7 @@ fn unsupported(
         .chain(prog.p_program.iter().map(|program| program.a_op.as_slice()))
         .flat_map(|ops| ops.iter().map(move |op| (ops, op)));
     for (index, (ops, op)) in operations.enumerate() {
-        let ok = (op.opcode == OP_Expire && op.p1 != 0 && op.p2 == 1) || matches!(
+        let ok = (op.opcode == OP_Expire && ((op.p1 != 0 && op.p2 == 1) || (write && (op.p2 == 0 || op.p2 == 1)))) || matches!(
             op.opcode,
             OP_Init
                 | OP_Goto
@@ -3028,6 +3048,7 @@ fn unsupported(
                 | OP_Affinity
                 | OP_MakeRecord
                 | OP_Count
+                | OP_IntegrityCk
                 | OP_Transaction
                 | OP_ReadCookie
                 | OP_ReopenIdx
@@ -3138,12 +3159,26 @@ fn unsupported(
                     | OP_VNext
                     | OP_AutoCommit
                     | OP_Savepoint
+                    | OP_CreateBtree
+                    | OP_SetCookie
+                    | OP_ParseSchema
+                    | OP_JournalMode
             ));
         if !ok {
             return Some(format!("opcode {}", sqlite3_opcode_name(op.opcode)));
         }
         match op.opcode {
+            OP_CreateBtree if !matches!(op.p3, 1 | 2) => return Some("CreateBtree flags".to_owned()),
+            OP_ParseSchema if op.p5 != 0 || !matches!(op.p4, P4::Dynamic(_)) => {
+                return Some("ParseSchema full reload".to_owned());
+            }
+            OP_JournalMode if op.p3 != -1 => return Some("JournalMode change".to_owned()),
             OP_Transaction if op.p2 != 0 && !write => return Some("write transaction".to_owned()),
+            OP_IntegrityCk if op.p5 != 0 || op.p2 != 2
+                || !matches!(&op.p4, P4::IntArray(roots) if matches!(roots.as_slice(), [0, root] if *root > 1)) =>
+            {
+                return Some("integrity check root scope".to_owned());
+            }
             OP_IdxInsert if op.p5 & OPFLAG_PREFORMAT != 0 => return Some("OPFLAG_PREFORMAT (index)".to_owned()),
             OP_Function | OP_PureFunc => {
                 if let P4::FuncCtx(c) = &op.p4
@@ -3640,7 +3675,9 @@ impl Vdbe {
                             Some(c) if sort.is_some_and(|(_, _, _, binary_slot)| binary_slot == Some(field))
                                 && c.name.eq_ignore_ascii_case("BINARY") => {
                                 let (_, error, workers, _) = sort.expect("checked sort address");
-                                let registered = if c.enc != crate::vdbeaux::SQLITE_UTF8 {
+                                let registered = if c.enc != crate::vdbeaux::SQLITE_UTF8
+                                    || (workers && host.sorter_has_stock_collation(&c.name))
+                                {
                                     None
                                 } else if workers {
                                     Some(find_registered(&c.name, host, true)?)
@@ -4104,6 +4141,24 @@ impl Vdbe {
     /// the end (`Ok(false)`, `SQLITE_DONE`). On an error the statement has been halted
     /// (`sqlite3VdbeHalt`: its cursors are closed).
     pub fn exec<H: VdbeHost>(&mut self, host: &mut H) -> Result<bool> {
+        self.exec_with_success_progress(host, false)
+    }
+
+    /// Execute to the next boundary, leaving DONE's final progress check to the caller.
+    pub fn exec_defer_done_progress<H: VdbeHost>(&mut self, host: &mut H) -> Result<bool> {
+        self.exec_with_success_progress(host, true)
+    }
+
+    /// Finish the progress check after the caller has finalized the successful write.
+    pub fn complete_done_progress<H: VdbeHost>(&mut self, host: &mut H) -> Result<()> {
+        self.progress_check(host)
+    }
+
+    fn exec_with_success_progress<H: VdbeHost>(
+        &mut self,
+        host: &mut H,
+        defer_done_progress: bool,
+    ) -> Result<bool> {
         if self.halted {
             return Ok(false);
         }
@@ -4120,10 +4175,34 @@ impl Vdbe {
             u64::MAX
         };
         let mut r = self.exec_inner(host);
-        // vdbe_return: the progress handler once more, then the step counter
-        if (r.is_ok() || self.halted) && self.call_steps >= self.progress_limit && self.progress_ops != 0 {
+        if r.is_err() && !self.not_halted {
+            // abort_due_to_error: sqlite3VdbeHalt(p) runs before falling through to vdbe_return.
+            #[cfg(sqliters_dtrace)]
+            {
+                if sqliters_types::dtrace_enabled() && self.frames.is_empty() && self.tr_pc < self.cur_ops().len() && !self.halted {
+                    self.trace_op(self.tr_pc);
+                }
+            }
+            self.halt(host);
+        }
+        // vdbe_return: the progress handler once more, then the step counter.
+        // When `defer_done_progress` is true, terminal (`Ok(false)` / `Err`) progress checks
+        // are deferred until the caller commits or rolls back the write statement.
+        if (!defer_done_progress || matches!(r, Ok(true)))
+            && (r.is_ok() || self.halted)
+            && self.call_steps >= self.progress_limit
+            && self.progress_ops != 0
+        {
             if let Err(e) = self.progress_check(host) {
-                r = Err(e);
+                if let Err(orig) = &r {
+                    // vdbe.c:9498: `if( p->zErrMsg==0 )` preserves an earlier error message.
+                    r = Err(SqliteError::new(e.code, orig.message.clone()));
+                } else {
+                    if !self.halted && !self.not_halted {
+                        self.halt(host);
+                    }
+                    r = Err(e);
+                }
             }
         }
         self.a_counter[SQLITE_STMTSTATUS_VM_STEP] = self.a_counter[SQLITE_STMTSTATUS_VM_STEP].wrapping_add(self.call_steps as u32);
@@ -4133,18 +4212,7 @@ impl Vdbe {
                 Ok(true)
             }
             Ok(false) => Ok(false),
-            Err(e) if self.not_halted => Err(e),
-            Err(e) => {
-                // abort_due_to_error: sqlite3VdbeHalt(p)
-                #[cfg(sqliters_dtrace)]
-                {
-                    if sqliters_types::dtrace_enabled() && self.frames.is_empty() && self.tr_pc < self.cur_ops().len() && !self.halted {
-                        self.trace_op(self.tr_pc);
-                    }
-                }
-                self.halt(host);
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -4249,9 +4317,17 @@ impl Vdbe {
             match op.opcode {
                 OP_Goto => jump_check!(op.p2),
 
-                // vdbe.c:8386–8393. Global/immediate expiration remains outside
-                // the supported subset; runOnlyOnce PRAGMAs use this self/advisory form.
-                OP_Expire if op.p1 != 0 && op.p2 == 1 => self.expired_on_reset = true,
+                // vdbe.c:8386–8393: OP_Expire.
+                OP_Expire => {
+                    if op.p1 == 0 {
+                        host.expire_prepared_statements(op.p2 != 0);
+                    }
+                    if op.p2 != 0 {
+                        self.expired_on_reset = true;
+                    } else {
+                        self.expired = true;
+                    }
+                }
 
                 OP_Gosub => {
                     let m = &mut self.a_mem[op.p1 as usize];
@@ -4389,25 +4465,42 @@ impl Vdbe {
                 }
 
                 OP_String8 | OP_String => {
-                    let z = p4_text(&op.p4).unwrap_or(&[]);
+                    let (rewritten, z) = match &self.rt[pc] {
+                        OpRt::LimitTextString8(bytes) => (false, bytes.as_slice()),
+                        OpRt::LimitTextString(bytes) => (true, bytes.as_slice()),
+                        _ => (false, p4_text(&op.p4).unwrap_or(&[])),
+                    };
                     // sqlite3Strlen30(pOp->p4.z)
-                    let n = if op.opcode == OP_String8 {
+                    let n = if rewritten {
+                        z.len()
+                    } else if op.opcode == OP_String8 {
                         z.iter().position(|&b| b == 0).unwrap_or(z.len())
                     } else {
                         (op.p1.max(0) as usize).min(z.len())
                     };
-                    if n as i64 > i64::from(limit_length) {
+                    if !rewritten && n as i64 > i64::from(limit_length) {
                         return Err(too_big());
                     }
+                    let limit_literal = op.opcode == OP_String8 && self.cur_sub.is_none()
+                        && prog.fallible_limit_sort_open.is_some_and(|open| pc == open + 1);
                     let is_blob = op.p3 > 0 && self.a_mem[op.p3 as usize].i == i64::from(op.p5);
                     let encoding = host.text_encoding();
                     let m = &mut self.a_mem[op.p2 as usize];
                     m.z.clear();
-                    if op.opcode == OP_String8 && encoding != sqliters_types::TextEncoding::Utf8 {
+                    if !rewritten && op.opcode == OP_String8 && encoding != sqliters_types::TextEncoding::Utf8 {
                         m.z = crate::utf::translate_bytes(&z[..n], 1, encoding as u8);
-                        if m.z.len() as i64 > i64::from(limit_length) { return Err(too_big()); }
+                        if m.z.len() as i64 > i64::from(limit_length) {
+                            // C replaces P4 before the encoded length check and keeps OP_String8 on failure.
+                            if limit_literal {
+                                self.rt[pc] = OpRt::LimitTextString8(Arc::new(m.z.clone()));
+                            }
+                            return Err(too_big());
+                        }
                     } else {
                         m.z.extend_from_slice(&z[..n]);
+                    }
+                    if !rewritten && limit_literal {
+                        self.rt[pc] = OpRt::LimitTextString(Arc::new(m.z.clone()));
                     }
                     m.enc = encoding as u8;
                     m.flags = if is_blob { MEM_BLOB | MEM_TERM } else { MEM_STR | MEM_TERM };
@@ -4993,6 +5086,35 @@ impl Vdbe {
                     }
                 }
 
+                // P4 keeps the root payload directly. The first zero is C's
+                // partial-check marker and its row-count cell remains zero.
+                OP_IntegrityCk => {
+                    let P4::IntArray(roots) = &op.p4 else {
+                        return Err(internal("IntegrityCk without roots"));
+                    };
+                    let [0, root] = roots.as_slice() else {
+                        return Err(internal("unsupported IntegrityCk roots"));
+                    };
+                    if op.p5 != 0 || op.p2 != 2 || *root <= 1 {
+                        return Err(internal("unsupported IntegrityCk database"));
+                    }
+                    let budget = op.p1 as usize;
+                    let counts = op.p3 as usize;
+                    let errors_left = self.a_mem[budget].int_value();
+                    let report = host.btree(0).ok_or_else(|| internal("IntegrityCk without main b-tree"))?
+                        .integrity_check_report(&[*root], true, (errors_left + 1) as usize)?;
+                    self.a_mem[counts].set_int64(0);
+                    self.a_mem[counts + 1].set_int64(report.row_counts[0]);
+                    self.a_mem[budget + 1].set_null();
+                    if !report.messages.is_empty() {
+                        self.a_mem[budget].set_int64(errors_left - (report.messages.len() as i64 - 1));
+                        let message = report.messages.join("\n");
+                        self.a_mem[budget + 1].set_str(message.as_bytes());
+                        self.a_mem[budget + 1].change_encoding(host.text_encoding() as u8);
+                    }
+                    check_int!();
+                }
+
                 OP_IsNull => {
                     if self.a_mem[op.p1 as usize].flags & MEM_NULL != 0 {
                         jump!(op.p2);
@@ -5136,6 +5258,10 @@ impl Vdbe {
                                 pc_.a_row_ok = false;
                                 pc_.sz_row = 0;
                                 if pc_.a_offset[0] > 98307 || pc_.a_offset[0] > pc_.payload_size {
+                                    if a_op[0].p3 > 0 {
+                                        pc = (a_op[0].p3 - 1) as usize;
+                                        break 'col;
+                                    }
                                     return Err(corrupt());
                                 }
                             } else {
@@ -5197,6 +5323,9 @@ impl Vdbe {
                                     if pc_.a_offset[0] == 0 {
                                         i = 0;
                                         z_hdr = z_end_hdr;
+                                    } else if a_op[0].p3 > 0 {
+                                        pc = (a_op[0].p3 - 1) as usize;
+                                        break 'col;
                                     } else {
                                         return Err(corrupt());
                                     }
@@ -5754,6 +5883,42 @@ impl Vdbe {
                     let out = &mut self.a_mem[op.p2 as usize];
                     out.flags = MEM_INT;
                     out.i = i64::from(v as i32);
+                }
+
+                OP_SetCookie => {
+                    host.set_cookie(op.p1 as usize, op.p2, op.p3, op.p5)?;
+                    if op.p1 == 1 {
+                        // Ticket #1644: TEMP schema change expires other VMs, but not self.
+                        self.expired = false;
+                        self.expired_on_reset = false;
+                    }
+                }
+
+                OP_CreateBtree => {
+                    let pgno = host.create_btree(op.p1 as usize, op.p3)?;
+                    let out = &mut self.a_mem[op.p2 as usize];
+                    out.flags = MEM_INT;
+                    out.i = i64::from(pgno);
+                }
+
+                OP_ParseSchema => {
+                    let z_where = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned());
+                    self.park_cursors(host);
+                    let res = host.parse_schema(op.p1 as usize, z_where.as_deref(), op.p5);
+                    if res.is_ok() {
+                        self.unpark_cursors(host);
+                    }
+                    res?;
+                }
+
+                OP_JournalMode => {
+                    if op.p3 != -1 {
+                        return Err(internal("OP_JournalMode change is not ported"));
+                    }
+                    let mode = host.journal_mode_name(op.p1 as usize);
+                    let out = &mut self.a_mem[op.p2 as usize];
+                    out.set_str(mode.as_bytes());
+                    out.change_encoding(host.text_encoding() as u8);
                 }
 
                 OP_ReopenIdx | OP_OpenRead | OP_OpenWrite => {
@@ -7618,27 +7783,8 @@ fn fallible_sort_collation(
     collation: Arc<CollRt>,
     failure: &SortCallbackError,
 ) -> Result<CollRt> {
-    let Some(custom) = &collation.custom else {
-        return Err(internal("sort without its registered collation"));
-    };
-    let compare = Arc::clone(&custom.comparator);
-    let failure = Arc::clone(failure);
-    let mut collation = (*collation).clone();
-    collation.cmp = Arc::new(move |a, b| {
-        if failure.lock().unwrap().is_some() {
-            return 0;
-        }
-        let a = String::from_utf8_lossy(a);
-        let b = String::from_utf8_lossy(b);
-        match compare(&a, &b) {
-            Ok(order) => order as i32,
-            Err(error) => {
-                failure.lock().unwrap().get_or_insert(error);
-                0
-            }
-        }
-    });
-    Ok(collation)
+    collation.with_fallible_cmp(failure)
+        .ok_or_else(|| internal("sort without its registered collation"))
 }
 
 fn key_sort_orders(k: &KeyInfoRt) -> Vec<KeySortOrder> {

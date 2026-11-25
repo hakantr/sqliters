@@ -1135,7 +1135,8 @@ impl<'a> Parser<'a> {
                 let mut span_start = self.peek().offset;
                 let mut span_end = None;
                 let expr = if self.eat(TokenKind::Lp) {
-                    span_start = self.peek().offset;
+                    // The span begins after '(' even when comments precede the first expression token.
+                    span_start = self.prev_token_end();
                     let e = self.parse_expr()?;
                     span_end = Some(self.peek().offset);
                     self.expect(TokenKind::Rp)?;
@@ -2132,6 +2133,8 @@ impl<'a> Parser<'a> {
     fn parse_pragma_value(&mut self, name: &str) -> Result<PragmaValue> {
         let header_cookie = name.eq_ignore_ascii_case("user_version")
             || name.eq_ignore_ascii_case("application_id");
+        let check_pragma = name.eq_ignore_ascii_case("integrity_check")
+            || name.eq_ignore_ascii_case("quick_check");
         let keep_token_text = header_cookie || name.eq_ignore_ascii_case("max_page_count");
         let sign = if self.eat(TokenKind::Minus) {
             Some(-1i64)
@@ -2151,12 +2154,33 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_err_at(tok, "invalid PRAGMA value"));
         }
         // SQLite's PRAGMA grammar accepts numeric tokens, but excludes QNUMBER.
-        if header_cookie && matches!(tok.kind, TokenKind::Integer | TokenKind::Float)
+        if (header_cookie || check_pragma)
+            && matches!(tok.kind, TokenKind::Integer | TokenKind::Float)
             && tok.text.as_bytes().contains(&b'_')
         {
             return Err(self.syntax_err_at(tok, "invalid PRAGMA value"));
         }
         match tok.kind {
+            TokenKind::Integer | TokenKind::Float if check_pragma => {
+                self.advance();
+                // pragma.c reads the original number token with sqlite3GetInt32.
+                // A decimal or exponent after its initial digits does not affect
+                // the limit. parse.y carries a preceding minus separately.
+                let digits = if tok.kind == TokenKind::Float {
+                    tok.text.split(|ch: char| !ch.is_ascii_digit()).next().unwrap_or_default()
+                } else {
+                    tok.text
+                };
+                match parse_int_literal(digits) {
+                    Ok(Some(value)) if (0..=i64::from(i32::MAX)).contains(&value) =>
+                        Ok(PragmaValue::Integer(value)),
+                    _ => Ok(PragmaValue::String(if neg < 0 {
+                        format!("-{}", tok.text)
+                    } else {
+                        tok.text.to_owned()
+                    })),
+                }
+            }
             TokenKind::Integer if !keep_token_text => {
                 self.advance();
                 // parse.y nmnum is a token here, not an integer expression.
@@ -2184,13 +2208,19 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(PragmaValue::String(dequote(tok.text)))
             }
-            TokenKind::True if !keep_token_text => {
+            TokenKind::True if !keep_token_text && !check_pragma => {
                 self.advance();
                 Ok(PragmaValue::Integer(1))
             }
-            TokenKind::False if !keep_token_text => {
+            TokenKind::False if !keep_token_text && !check_pragma => {
                 self.advance();
                 Ok(PragmaValue::Integer(0))
+            }
+            TokenKind::QuotedId if check_pragma => {
+                // pragma.c cannot read a number from a quoted token. It passes
+                // the dequoted spelling to sqlite3LocateTable.
+                self.advance();
+                Ok(PragmaValue::String(dequote(tok.text)))
             }
             TokenKind::QuotedId | TokenKind::Id | TokenKind::True | TokenKind::False => {
                 self.advance();

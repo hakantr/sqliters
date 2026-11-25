@@ -239,6 +239,14 @@ impl<'a> UnpackedRecord<'a> {
         }
     }
 
+    #[doc(hidden)]
+    pub fn set_callback_error(
+        &mut self,
+        failure: Option<&'a Arc<std::sync::Mutex<Option<SqliteError>>>>,
+    ) {
+        self.sort_error = failure;
+    }
+
     /// `sqlite3VdbeFindCompare`
     pub fn find_compare(&mut self) {
         self.x_compare = RecordCompare::General;

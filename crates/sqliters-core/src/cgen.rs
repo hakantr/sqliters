@@ -146,6 +146,51 @@ pub(crate) fn registration_replaces_definition(
     BUILTIN_FUNCS.iter().any(exact_utf8)
 }
 
+/// The function catalog used when the legacy compiler needs C's function flags.
+pub(crate) struct FunctionHost<'a>(pub &'a FunctionRegistry);
+
+impl Host for FunctionHost<'_> {
+    fn find_collation(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    fn deleted_user_arities(&self, name: &str) -> Vec<i16> {
+        self.0.deleted_scalar_arities(name).iter()
+            .map(|arity| arity.map_or(-1, |argc| argc as i16))
+            .collect()
+    }
+
+    fn user_functions(&self, name: &str) -> Vec<Arc<FuncDef>> {
+        // The functions every connection of the reference build registers at open (FTS5,
+        // R-Tree, MATCH) are described by the generator's own table, with C's flags.
+        if CONNECTION_FUNCS.iter().any(|f| f.0.eq_ignore_ascii_case(name)) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (arity, flags) in self.0.scalar_overloads(name) {
+            out.push(Arc::new(FuncDef {
+                n_arg: arity.map_or(-1, |n| n as i16),
+                func_flags: self.0.c_like_flags(name, arity).unwrap_or_else(|| func_flags(flags)),
+                name: name.to_ascii_lowercase(),
+                user_data: -1,
+                x_finalize: false,
+                x_value: false,
+            }));
+        }
+        for (arity, flags, supports_window) in self.0.aggregate_overloads(name) {
+            out.push(Arc::new(FuncDef {
+                n_arg: arity.map_or(-1, |n| n as i16),
+                func_flags: self.0.c_like_flags(name, arity).unwrap_or_else(|| func_flags(flags)),
+                name: name.to_ascii_lowercase(),
+                user_data: -1,
+                x_finalize: true,
+                x_value: supports_window,
+            }));
+        }
+        out
+    }
+}
+
 impl Host for EngineHost<'_> {
     fn prepare_interrupt_pending(&self) -> bool {
         self.deferred_vtab_connect.is_some()
@@ -250,39 +295,11 @@ impl Host for EngineHost<'_> {
     }
 
     fn deleted_user_arities(&self, name: &str) -> Vec<i16> {
-        self.functions.deleted_scalar_arities(name).iter()
-            .map(|arity| arity.map_or(-1, |argc| argc as i16))
-            .collect()
+        FunctionHost(self.functions).deleted_user_arities(name)
     }
 
     fn user_functions(&self, name: &str) -> Vec<Arc<FuncDef>> {
-        // The functions every connection of the reference build registers at open (FTS5,
-        // R-Tree, MATCH) are described by the generator's own table, with C's flags.
-        if CONNECTION_FUNCS.iter().any(|f| f.0.eq_ignore_ascii_case(name)) {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (arity, flags) in self.functions.scalar_overloads(name) {
-            out.push(Arc::new(FuncDef {
-                n_arg: arity.map_or(-1, |n| n as i16),
-                func_flags: self.functions.c_like_flags(name, arity).unwrap_or_else(|| func_flags(flags)),
-                name: name.to_ascii_lowercase(),
-                user_data: -1,
-                x_finalize: false,
-                x_value: false,
-            }));
-        }
-        for (arity, flags, supports_window) in self.functions.aggregate_overloads(name) {
-            out.push(Arc::new(FuncDef {
-                n_arg: arity.map_or(-1, |n| n as i16),
-                func_flags: self.functions.c_like_flags(name, arity).unwrap_or_else(|| func_flags(flags)),
-                name: name.to_ascii_lowercase(),
-                user_data: -1,
-                x_finalize: true,
-                x_value: supports_window,
-            }));
-        }
-        out
+        FunctionHost(self.functions).user_functions(name)
     }
 
     fn find_collation(&self, name: &str) -> Option<String> {
@@ -611,6 +628,7 @@ pub(crate) struct SelectSchemaUse {
     pub has_like: bool,
     pub has_text_register_read: bool,
     pub sorter_owns_rows: bool,
+    pub smimask: u32,
 }
 
 pub(crate) fn program_has_like(p: &sqliters_vdbe::vdbeaux::Program) -> bool {
@@ -706,6 +724,7 @@ pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<Se
             is_reader: Some(p.b_is_reader),
             has_like: program_has_like(&p),
             has_text_register_read: text_register_read(&p),
+            smimask: p.smimask,
             sorter_owns_rows: p.group_sorter_owns_rows && p.explain == 0
                 && !inner.authorizer.is_some()
                 && inner.collations.get_custom("BINARY").is_none()
@@ -719,6 +738,7 @@ pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<Se
             has_like: false,
             has_text_register_read: false,
             sorter_owns_rows: false,
+            smimask: 0,
         }),
         PrepareResult::Unsupported(_) => None,
     }
@@ -757,6 +777,55 @@ pub(crate) fn c_prepare_while_interrupted(inner: &ConnectionInner, sql: &str) ->
 /// Probe the current schema without running optimizer callbacks or publishing prepare effects.
 pub(crate) fn c_prepare_diagnostic(inner: &ConnectionInner, sql: &str) -> PrepareResult {
     c_prepare_probe(inner, sql, false, None, &inner.functions).0
+}
+
+/// Resolve the stored CREATE INDEX in C's rename parse mode using the current schema.
+pub(crate) fn reparse_rename_index(
+    ctx: &crate::engine::ExecContext<'_>,
+    owner: sqliters_types::DatabaseId,
+    sql: &str,
+) -> Option<sqliters_types::Result<()>> {
+    let host = EngineHost {
+        bindings: PrepareBindings::Unbound,
+        function_list_authorization: None,
+        functions: ctx.functions,
+        collations: ctx.collations,
+        db_set: ctx.db_set,
+        busy_timeout: None,
+        wal_autocheckpoint: *ctx.wal_autocheckpoint_threshold,
+        default_locking_mode: i64::from(*ctx.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        schema_loaded: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: true,
+        deferred_vtab_connect: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut db = Db::new(&host);
+    db.a_db = database_infos(ctx.db_set);
+    db.flags ^= ctx.db_set.c_flags_toggled();
+    db.flags |= sqliters_codegen::consts::SQLITE_Comments;
+    if ctx.db_set.trusted_schema() {
+        db.flags |= SQLITE_TrustedSchema;
+    } else {
+        db.flags &= !SQLITE_TrustedSchema;
+    }
+    db.enc = match ctx.encoding() {
+        TextEncoding::Utf8 => 1,
+        TextEncoding::Utf16Le => 2,
+        TextEncoding::Utf16Be => 3,
+    };
+    let mut parse = sqliters_codegen::Parse::new(db, sql);
+    sqliters_codegen::schema::sqlite3_read_schema(&mut parse);
+    parse.init_i_db = owner.index();
+    parse.e_parse_mode = sqliters_codegen::consts::PARSE_MODE_RENAME as u8;
+    sqliters_codegen::tokenize::sqlite3_run_parser(&mut parse);
+    if parse.unsupported.is_some() {
+        return None;
+    }
+    Some(match parse.z_err_msg {
+        Some(message) => Err(SqliteError::with_extended(parse.rc, message)
+            .with_offset(usize::try_from(parse.err_byte_offset).unwrap_or(SqliteError::NO_OFFSET))),
+        None => Ok(()),
+    })
 }
 
 fn c_prepare_probe(
@@ -923,9 +992,13 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
     db.case_sensitive_like = inner.db_set.c_case_sensitive_like();
     db.schema_not_loaded = inner.db_set.c_prepare_unloaded();
     db.encoding_fixed = inner.db_set.c_encoding_fixed();
-    let ahead = inner.db_set.c_cookie_ahead();
-    db.a_db = inner
-        .db_set
+    db.a_db = database_infos(&inner.db_set);
+    db
+}
+
+pub(crate) fn database_infos(db_set: &crate::db_set::DatabaseSet) -> Vec<DbInfo> {
+    let ahead = db_set.c_cookie_ahead();
+    db_set
         .slots()
         .iter()
         .enumerate()
@@ -938,8 +1011,7 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
             i_generation: s.c_generation,
             file_format: s.btree.as_ref().map_or(4, |bt| (bt.pager().header().schema_format as u8).max(1)),
         })
-        .collect();
-    db
+        .collect()
 }
 
 /// True if the `SQLITERS_CG_SCHEMADUMP` environment variable is set.

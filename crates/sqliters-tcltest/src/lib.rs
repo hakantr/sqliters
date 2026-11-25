@@ -30,6 +30,15 @@ pub fn evaluate_test_script_in_root(
     test_name: &str,
     script: &str,
 ) -> TestFileReport {
+    struct RestoreLocaltimeFault(i32);
+    impl Drop for RestoreLocaltimeFault {
+        fn drop(&mut self) {
+            sqliters_vdbe::functions::set_test_localtime_fault(self.0);
+        }
+    }
+    let _restore_localtime_fault =
+        RestoreLocaltimeFault(sqliters_vdbe::functions::set_test_localtime_fault(0));
+
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
     let repo_root = resolve_repo_root(Path::new(&manifest_dir));
     let script_source_dir = repo_root.join(source_root_rel);

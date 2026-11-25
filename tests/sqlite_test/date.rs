@@ -1,5 +1,4 @@
 #[test]
-#[ignore = "1491/1748 subtests passed; pending: date edge cases"]
 fn test_date() {
     sqliters_tcltest::run_test_script(
         "date",

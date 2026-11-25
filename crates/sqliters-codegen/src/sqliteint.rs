@@ -1618,6 +1618,8 @@ pub struct Parse<'a> {
     pub p_trigger_prg: Vec<TriggerPrg>,
     /// `pToplevel != 0`: this Parse codes a trigger sub-program (see `trigger.rs`)
     pub is_nested_trigger: bool,
+    /// Trigger currently being coded by this Parse (`None` at top level)
+    pub current_trigger: Option<TriggerId>,
     /// Trigger steps built by the parser (`TriggerStep` objects; ids are index+1)
     pub tstep_pool: Vec<TriggerStep>,
     /// `trigger_cmd_list` values of the parser: lists of step ids (ids are index+1)
@@ -1745,6 +1747,7 @@ impl<'a> Parse<'a> {
             p_new_trigger: false,
             p_trigger_prg: Vec::new(),
             is_nested_trigger: false,
+            current_trigger: None,
             tstep_pool: Vec::new(),
             tstep_lists: Vec::new(),
             new_trigger: None,

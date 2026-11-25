@@ -93,8 +93,7 @@ pub fn file_sort_fits_default_pma<'a>(
     page_size: u32,
     enc: TextEncoding,
 ) -> bool {
-    let mut available = i64::from(page_size).saturating_mul(SQLITE_SORTER_PMASZ) as usize;
-    for record in records {
+    packed_sort_fits_default_pma(records.into_iter().map(|record| {
         let mut packed = 9usize; // Header length varint.
         for value in record {
             let bytes = match value {
@@ -110,6 +109,17 @@ pub fn file_sort_fits_default_pma<'a>(
             };
             packed = packed.saturating_add(9).saturating_add(bytes);
         }
+        packed
+    }), page_size)
+}
+
+#[doc(hidden)]
+pub fn packed_sort_fits_default_pma(
+    packed_records: impl IntoIterator<Item = usize>,
+    page_size: u32,
+) -> bool {
+    let mut available = i64::from(page_size).saturating_mul(SQLITE_SORTER_PMASZ) as usize;
+    for packed in packed_records {
         let allocation = packed.saturating_add(SZ_SORTER_RECORD as usize + 7) & !7;
         let Some(rest) = available.checked_sub(allocation) else { return false };
         available = rest;

@@ -1331,21 +1331,23 @@ pub fn sqlite3_create_index(
         if sqlite3_check_object_name(p, &z_name, "index", &tname) {
             return;
         }
-        let zdb = p.db.a_db[i_db].z_db_s_name.clone();
-        if !p.db.init_busy && crate::schema::sqlite3_find_table(p, &z_name, Some(&zdb)).nn() {
-            p.error_msg(format!("there is already a table named {z_name}"));
-            return;
-        }
-        if sqlite3_find_index(p, &z_name, Some(&zdb)).nn() {
-            if !if_not_exist {
-                p.error_msg(format!("index {z_name} already exists"));
-            } else if p.db.init_busy {
-                p.error_msg(""); // corruptSchema() will do the error
-            } else {
-                crate::build::sqlite3_code_verify_schema(p, i_db as i32);
-                crate::ddl::sqlite3_force_not_read_only(p);
+        if !p.in_rename_object() {
+            let zdb = p.db.a_db[i_db].z_db_s_name.clone();
+            if !p.db.init_busy && crate::schema::sqlite3_find_table(p, &z_name, Some(&zdb)).nn() {
+                p.error_msg(format!("there is already a table named {z_name}"));
+                return;
             }
-            return;
+            if sqlite3_find_index(p, &z_name, Some(&zdb)).nn() {
+                if !if_not_exist {
+                    p.error_msg(format!("index {z_name} already exists"));
+                } else if p.db.init_busy {
+                    p.error_msg(""); // corruptSchema() will do the error
+                } else {
+                    crate::build::sqlite3_code_verify_schema(p, i_db as i32);
+                    crate::ddl::sqlite3_force_not_read_only(p);
+                }
+                return;
+            }
         }
     } else {
         let n = p.tab(tab).p_index.len() + 1;
@@ -1457,6 +1459,11 @@ pub fn sqlite3_create_index(
         x.a_coll_static[i] = z_coll.is_none();
         x.az_coll[i] = z_coll.unwrap_or_else(|| "BINARY".to_owned());
         x.a_sort_order[i] = p.l(list).a[i].sort_flags & sort_order_mask;
+    }
+
+    // Rename reparsing needs name resolution and diagnostics, without building an index.
+    if p.in_rename_object() {
+        return;
     }
 
     // Append the table key to the end of the index. For WITHOUT ROWID tables (when pPk!=0)

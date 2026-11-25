@@ -11,8 +11,8 @@ use sqliters_syntax::{
     ColumnConstraint, ColumnRef, CommonTableExpr, ConflictAction, CreateIndexStmt, CreateTableStmt,
     Expr, FromClause, FunctionArgs, IndexedColumn, JoinClause, JoinConstraint, LimitClause,
     OrderByTerm, QualifiedName, ResultColumn, SelectBody, SelectCore, SelectStmt, Stmt,
-    TableConstraint, TableOrSubquery, TriggerTiming, WindowFrame, WindowFrameBound, WindowRef,
-    WindowSpec, parse_one,
+    TableConstraint, TableOrSubquery, TokenKind, TriggerTiming, WindowFrame, WindowFrameBound,
+    WindowRef, WindowSpec, parse_one, tokenize,
 };
 use sqliters_types::{
     Collation, CustomCollation, ErrorCode, ExecutionServices, KeySortOrder, Pgno, Result,
@@ -138,38 +138,32 @@ fn default_float_token_text(
         e = inner;
     }
     let neg = match e {
-        Expr::Float(_) => false,
+        Expr::Float(value) => value.is_sign_negative(),
         Expr::Unary {
             op: UnaryOp::Negate,
             expr: inner,
-        } if matches!(inner.as_ref(), Expr::Float(_)) => true,
+        } => match inner.as_ref() {
+            Expr::Float(value) => !value.is_sign_negative(),
+            _ => return None,
+        },
         _ => return None,
     };
-    let mut t = src?.trim_matches(|c: char| c.is_ascii_whitespace());
-    loop {
-        let stripped = t
-            .strip_prefix('+')
-            .or_else(|| t.strip_prefix('('))
-            .map(|r| r.trim_start_matches(|c: char| c.is_ascii_whitespace()));
-        match stripped {
-            Some(r) => t = r,
-            None => break,
-        }
-    }
-    if neg {
-        t = t
-            .strip_prefix('-')?
-            .trim_start_matches(|c: char| c.is_ascii_whitespace());
-    }
-    let t = t.trim_end_matches(|c: char| c.is_ascii_whitespace() || c == ')');
-    if t.is_empty()
-        || !t
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
-    {
+    // The stored span includes comments. The TEXT fallback uses the numeric token's spelling.
+    let tokens = tokenize(src?).ok()?;
+    if tokens.iter().filter(|token| token.kind == TokenKind::Minus).count() > 1 {
         return None;
     }
-    let tok: String = t.chars().filter(|&c| c != '_').collect();
+    let mut literals = tokens.iter().filter(|token| {
+        !matches!(
+            token.kind,
+            TokenKind::Plus | TokenKind::Minus | TokenKind::Lp | TokenKind::Rp | TokenKind::Eof
+        )
+    });
+    let token = literals.next()?;
+    if token.kind != TokenKind::Float || literals.next().is_some() {
+        return None;
+    }
+    let tok: String = token.text.chars().filter(|&c| c != '_').collect();
     Some(Value::Text(if neg { format!("-{tok}") } else { tok }))
 }
 
@@ -1037,7 +1031,7 @@ impl Schema {
 
     /// Re-binds all custom collation comparators on tables and indexes in this schema against `collations`.
     pub fn rebind_collations(&mut self, collations: &CollationRegistry) {
-        let has_custom = self.tables.iter().any(|t| {
+        let has_custom = collations.get_custom("BINARY").is_some() || self.tables.iter().any(|t| {
             t.without_rowid_pk_cols
                 .iter()
                 .any(|ic| ic.sort_order.custom_collation.is_some())
@@ -1090,6 +1084,68 @@ impl Schema {
     /// Loads the schema catalog from Page 1 (`sqlite_schema`).
     pub fn load(btree: &mut Btree) -> Result<Self> {
         Self::load_for_schema(btree, None)
+    }
+
+    /// CREATE INDEX's OP_ParseSchema selects the catalog rows by name and type
+    /// using the active BINARY collation and visits them in rowid order.
+    pub(crate) fn reparse_created_index(
+        &mut self,
+        btree: &mut Btree,
+        created_rowid: i64,
+        created_name: &str,
+        binary: &CustomCollation,
+    ) -> Result<()> {
+        let encoding = btree.encoding();
+        let mut created = None;
+        let mut parse_error = None;
+        for (rowid, record) in scan_table_incremental(btree, 1)? {
+            let columns = decode_record_with_encoding(&record, encoding)?;
+            let Some(name) = columns.get(1).and_then(Value::as_str) else { continue };
+            if !(binary.comparator)(name, created_name)?.is_eq() {
+                continue;
+            }
+            let Some(kind) = columns.first().and_then(Value::as_str) else { continue };
+            if !(binary.comparator)(kind, "index")?.is_eq() {
+                continue;
+            }
+            let root = columns.get(3).and_then(Value::as_i64)
+                .and_then(|value| Pgno::try_from(value).ok());
+            let sql = columns.get(4).and_then(Value::as_str).filter(|text| !text.is_empty());
+            if rowid == created_rowid
+                && let (Some(root), Some(sql)) = (root, sql)
+                && let Some(table) = columns.get(2).and_then(Value::as_str)
+                    .and_then(|name| self.tables.iter().find(|table| table.name.eq_ignore_ascii_case(name)))
+                && let Ok((Some(Stmt::CreateIndex(index)), tail)) = parse_one(sql)
+                && tail.trim().is_empty()
+            {
+                let mut index = build_index_schema_from_ast(&index, table, root)?;
+                index.schema_rowid = rowid;
+                index.name = name.to_owned();
+                index.raw_sql = Some(sql.to_owned());
+                created = Some(index);
+                continue;
+            }
+            if kind == "index" && sql.is_none()
+                && self.find_index(name).is_some_and(|index| Some(index.root_pgno) == root)
+            {
+                // Initialization only reattaches the root of a selected autoindex.
+                continue;
+            }
+            let message = if rowid == created_rowid {
+                format!("malformed database schema ({name})")
+            } else {
+                format!("malformed database schema ({name}) - {kind} {name} already exists")
+            };
+            parse_error.get_or_insert_with(|| SqliteError::corrupt(message));
+        }
+        if let Some(error) = parse_error {
+            return Err(error);
+        }
+        let index = created.ok_or_else(|| SqliteError::corrupt("database disk image is malformed"))?;
+        self.indexes.push(index);
+        self.schema_cookie = btree.pager().header().schema_cookie;
+        let _ = self.reload_stat1(btree);
+        Ok(())
     }
 
     /// Loads the schema catalog from Page 1 (`sqlite_schema`), validating views against
@@ -1782,7 +1838,7 @@ pub fn build_table_schema_from_ast(
                     reject_window_in_ddl_expr(expr)?;
                     checks.push(CheckSchema {
                         label: cname.clone().unwrap_or_else(|| expr_sql.clone()),
-                        expr: expr.clone(),
+                        expr: strip_schema_from_expr(expr),
                     });
                 }
                 ColumnConstraint::Generated { expr: e, stored: s } => {
@@ -2007,7 +2063,7 @@ pub fn build_table_schema_from_ast(
                 reject_window_in_ddl_expr(expr)?;
                 checks.push(CheckSchema {
                     label: cname.clone().unwrap_or_else(|| expr_sql.clone()),
-                    expr: expr.clone(),
+                    expr: strip_schema_from_expr(expr),
                 });
             }
             TableConstraint::ForeignKey {
@@ -2288,7 +2344,8 @@ pub fn build_index_schema_from_ast(
     })
 }
 
-fn strip_schema_from_expr(expr: &Expr) -> Expr {
+/// CHECK and partial-index predicates resolve column references against their own table.
+pub(crate) fn strip_schema_from_expr(expr: &Expr) -> Expr {
     match expr {
         Expr::Null
         | Expr::Bool(_)
@@ -2559,6 +2616,16 @@ pub fn rebind_index_collations(idx: &mut IndexSchema, collations: &CollationRegi
     }
     for ic in &mut idx.trailing_pk_cols {
         rebind_indexed_col_collation(ic, collations);
+    }
+    // A stock BINARY term has no stored custom descriptor until an application
+    // overrides it. Keep the rowid tie-breaker and other index forms unchanged.
+    if !idx.table_without_rowid && !idx.unique && idx.where_clause.is_none()
+        && let [key] = idx.columns.as_mut_slice()
+        && key.col_idx.is_some() && key.expr.is_none()
+        && key.sort_order.custom_collation.is_none()
+        && key.sort_order.collation == Collation::Binary
+    {
+        key.sort_order.custom_collation = collations.get_custom("BINARY");
     }
 }
 

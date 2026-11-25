@@ -1824,7 +1824,7 @@ fn dequote_number_partial(z_in: &[u8], b_hex: bool) -> String {
 /// that fits in 32 bits, return it. With `use_parse` a bound parameter is looked at as well:
 /// on a first prepare there is no bound value, so the result is `None`, but the statement is
 /// marked for re-preparation when the parameter is bound (`sqlite3VdbeReprepareOnBind`).
-pub fn sqlite3_expr_is_integer(p: &mut Parse, mut e: ExprId, mut use_parse: bool, _b_rsi: bool) -> Option<i32> {
+pub fn sqlite3_expr_is_integer(p: &mut Parse, mut e: ExprId, mut use_parse: bool, b_rsi: bool) -> Option<i32> {
     let mut i_sign = 1;
     loop {
         if e.is_null() {
@@ -1849,13 +1849,14 @@ pub fn sqlite3_expr_is_integer(p: &mut Parse, mut e: ExprId, mut use_parse: bool
             if (p.db.flags & SQLITE_EnableQPSG) != 0 {
                 break;
             }
-            // pVal = sqlite3VdbeGetBoundValue(pParse->pReprepare, ...) is NULL on a first prepare
             let i_var = x.i_column as i32;
-            // sqlite3VdbeReprepareOnBind(v, iVar, bRSI)
-            if i_var >= 32 {
-                p.v.expmask |= 0x8000_0000;
-            } else {
-                p.v.expmask |= 1u32 << (i_var - 1);
+            p.v.reprepare_on_bind_with_selectivity(i_var, b_rsi);
+            // The selectivity estimate reads the original type, without affinity.
+            if b_rsi
+                && let Some(sqliters_types::Value::Integer(value)) = p.db.host.bound_value(i_var as usize)
+                && value >= 0
+            {
+                return i32::try_from(value).ok();
             }
             return None;
         }

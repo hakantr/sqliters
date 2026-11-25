@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use sqliters_codegen::callback::{is_aggregate_def, sqlite3_find_function};
+use sqliters_codegen::consts::{SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG};
 use sqliters_syntax::{
     BinaryOp, BindParam, ColumnRef, CommonTableExpr, CompoundOp, ConflictAction, CurrentTimeKind,
     DeleteStmt, Expr, FromClause, FunctionArgs, IndexHint, InsertSource, InsertStmt,
@@ -22,8 +24,9 @@ use sqliters_vdbe::{
 };
 
 use crate::db_set::{DatabaseSet, ResolvedRelation};
+use crate::dml_c::{Walk, walk_expr};
 use crate::engine::{first_explicit_collate_in_expr, skip_unary_plus_for_collation};
-use crate::execution_context::{FunctionRegistry, step_clock_date_scalar};
+use crate::execution_context::{CollationRegistry, FunctionRegistry, step_clock_date_scalar};
 use crate::schema::{
     IndexSchema, IndexedColSchema, Schema, TableSchema, ViewSchema, fix_permanent_view_select,
     sqlite_log_est, sqlite_log_est_add,
@@ -1339,7 +1342,7 @@ fn extract_table_col_between(
     }
 }
 
-fn match_index_col_target(
+pub(crate) fn match_index_col_target(
     candidate: &Expr,
     ic: &IndexedColSchema,
     tbl: &TableSchema,
@@ -1385,6 +1388,241 @@ fn match_index_col_target(
     } else {
         None
     }
+}
+
+pub(crate) fn stock_extremum_arg<'e>(expr: &'e Expr, functions: &FunctionRegistry) -> Option<(bool, &'e Expr)> {
+    let Expr::FunctionCall {
+        name, distinct: false, args: FunctionArgs::Exprs(args), filter: None, over: None,
+    } = expr else {
+        return None;
+    };
+    let is_max = name.eq_ignore_ascii_case("max");
+    if (!is_max && !name.eq_ignore_ascii_case("min"))
+        || functions.scalar_mask_matches(name, Some(1))
+        || functions.find_scalar(name, 1).is_some()
+        || functions.find_aggregate(name, 1).is_some()
+    {
+        return None;
+    }
+    let [arg] = args.as_slice() else { return None };
+    Some((is_max, arg))
+}
+
+pub(crate) fn ordinary_extremum_index(
+    index: &IndexSchema,
+    collations: &CollationRegistry,
+    partial_where_proven: bool,
+) -> bool {
+    (index.where_clause.is_none() || partial_where_proven)
+        && ordinary_extremum_index_shape(index, collations)
+}
+
+pub(crate) fn ordinary_extremum_index_shape(index: &IndexSchema, collations: &CollationRegistry) -> bool {
+    !index.is_unordered()
+        && !index.stat1.as_ref().is_some_and(|stats| stats.has_stat1)
+        && index.columns.iter().all(|column| {
+            column.col_idx.is_some()
+                && column.sort_order.custom_collation.is_none()
+                && collations.get_custom(column.sort_order.collation_name()).is_none()
+        })
+}
+
+fn extremum_equality_prefix(
+    selection: &Expr,
+    prefix: &IndexedColSchema,
+    table: &TableSchema,
+    schema_name: &str,
+    alias: Option<&str>,
+) -> Option<Expr> {
+    let value = match_index_col_eq(selection, prefix, table, schema_name, alias).or_else(|| {
+        let Expr::Binary { left, op: BinaryOp::Eq, right } = selection else {
+            return None;
+        };
+        [(left.as_ref(), right.as_ref()), (right.as_ref(), left.as_ref())]
+            .into_iter()
+            .find_map(|(target, value)| {
+                let (Expr::Column(_), Expr::Collate { expr, collation }) = (target, value) else {
+                    return None;
+                };
+                // A COLLATE on the literal selects the same comparison as this index key.
+                if !prefix.sort_order.collation_name().eq_ignore_ascii_case(collation) {
+                    return None;
+                }
+                match_index_col_target(target, prefix, table, schema_name, alias)?;
+                let literal = expr.as_ref();
+                matches!(literal, Expr::Integer(_) | Expr::Float(_) | Expr::String(_))
+                    .then(|| literal.clone())
+            })
+    })?;
+    matches!(value, Expr::Integer(_) | Expr::Float(_) | Expr::String(_) | Expr::Bind(BindParam::Numbered(1)))
+        .then_some(value)
+}
+
+/// An ordered scan for a lone stock MIN or MAX on an ordinary rowid index.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ordered_extremum_index_scan(
+    tbl: &TableSchema,
+    schema_name: &str,
+    alias: Option<&str>,
+    selection: Option<&Expr>,
+    projection: &[ResultColumn],
+    schema: &Schema,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+) -> Option<(AccessPlan, bool)> {
+    let [ResultColumn::Expr { expr, .. }] = projection else { return None };
+    let (is_max, arg) = stock_extremum_arg(expr, functions)?;
+    if tbl.without_rowid || tbl.stat1.has_stat1 {
+        return None;
+    }
+    let inner = match arg {
+        Expr::Collate { expr, .. } => expr.as_ref(),
+        _ => arg,
+    };
+    if !matches!(inner, Expr::Column(_)) {
+        return None;
+    }
+    let mut ordered = schema.indexes_for_table(&tbl.name).into_iter().filter_map(|index| {
+        if !ordinary_extremum_index(&index, collations, false) {
+            return None;
+        }
+        let (key, equality) = match (selection, index.columns.as_slice()) {
+            (None, [key]) => (key, None),
+            (Some(selection), [prefix, key]) => {
+                let value = extremum_equality_prefix(selection, prefix, tbl, schema_name, alias)?;
+                (key, Some(value))
+            }
+            _ => return None,
+        };
+        match_index_col_target(arg, key, tbl, schema_name, alias)?;
+        let reverse = key.sort_order.desc != is_max;
+        let plan = if let Some(value) = equality {
+            AccessPlan::IndexSeek {
+                index,
+                prefix_exprs: vec![value],
+                is_covering: true,
+            }
+        } else {
+            AccessPlan::IndexFullScan { index, is_covering: true }
+        };
+        Some((plan, reverse))
+    });
+    let selected = ordered.next()?;
+    ordered.next().is_none().then_some(selected)
+}
+
+/// An indexed extremum whose equality prefix can use bound-value selectivity.
+pub(crate) fn small_int_bound_extremum_index(
+    stmt: Option<&Stmt>,
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+) -> bool {
+    let Some(Stmt::Select(select)) = stmt else { return false };
+    let SelectCore::Select {
+        distinct: false, projection, from: Some(from), selection: Some(selection), group_by,
+        having: None, windows,
+    } = &select.body.head else { return false };
+    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty()
+        || select.limit.is_some() || !from.joins.is_empty() || !group_by.is_empty() || !windows.is_empty()
+    {
+        return false;
+    }
+    let TableOrSubquery::Table { name, alias: None, indexed_by: None, table_args: None, .. } = &from.head
+    else { return false };
+    let Expr::Binary { left, op: BinaryOp::Eq, right } = selection else { return false };
+    if !matches!(left.as_ref(), Expr::Column(_)) || !matches!(right.as_ref(), Expr::Bind(BindParam::Numbered(1))) {
+        return false;
+    }
+    let Ok((DatabaseId::MAIN, table, schema_name)) = crate::engine::resolve_table_for_query_in_set(db_set, name)
+    else { return false };
+    let Some(slot) = db_set.slot(DatabaseId::MAIN) else { return false };
+    let Some((AccessPlan::IndexSeek { index, .. }, _)) = ordered_extremum_index_scan(
+        &table, &schema_name, None, Some(selection), projection, &slot.schema, functions, collations,
+    ) else { return false };
+    index.columns[0].col_idx.is_some_and(|column| {
+        matches!(table.columns[column].affinity, TypeAffinity::Integer | TypeAffinity::Text)
+    })
+}
+
+/// C walks equal-cost ordinary covering indexes in catalog order. A paired RTRIM
+/// extremum keeps the input representation chosen by that order.
+pub(crate) fn rtrim_extremum_pair_index(
+    select: &SelectStmt,
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+) -> Option<String> {
+    let SelectCore::Select {
+        distinct: false, projection, from: Some(from), selection, group_by, having: None, windows,
+    } = &select.body.head else {
+        return None;
+    };
+    let TableOrSubquery::Table { name, alias: None, indexed_by: None, table_args: None, .. } = &from.head else {
+        return None;
+    };
+    if !from.joins.is_empty() || !windows.is_empty() || !select.ctes.is_empty()
+        || !select.body.compounds.is_empty() || select.limit.is_some()
+        || name.schema.is_some() || collations.get_custom("RTRIM").is_some()
+        || db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder != 0
+    {
+        return None;
+    }
+    let (id, table, schema_name) = crate::engine::resolve_table_for_query_in_set(db_set, name).ok()?;
+    if id != DatabaseId::MAIN || table.without_rowid || table.stat1.has_stat1 {
+        return None;
+    }
+    let (group, pair) = match (group_by.as_slice(), projection.as_slice()) {
+        ([], [_, _]) if select.order_by.is_empty() => {
+            let (name, value) = extract_table_col_eq(selection.as_ref()?, &table, &schema_name, None)?;
+            if !matches!(value, Expr::Integer(_)) {
+                return None;
+            }
+            (name, projection.as_slice())
+        }
+        ([group @ Expr::Column(_)], [ResultColumn::Expr { expr, .. }, pair @ ..])
+            if expr == group && pair.len() == 2
+                && matches!(select.order_by.as_slice(), [term]
+                    if term.expr == *group && term.nulls_last.is_none()) =>
+        {
+            let name = match_single_table_col(group, &table, &schema_name, None)?;
+            if let Some(predicate) = selection {
+                let (filtered, _, bound) = extract_table_col_range(predicate, &table, &schema_name, None)?;
+                if !filtered.eq_ignore_ascii_case(&name) || !matches!(bound, Expr::Integer(_)) {
+                    return None;
+                }
+            }
+            (name, pair)
+        }
+        _ => return None,
+    };
+    let [ResultColumn::Expr { expr: min, .. }, ResultColumn::Expr { expr: max, .. }] = pair else {
+        return None;
+    };
+    let (false, min_arg) = stock_extremum_arg(min, functions)? else { return None };
+    let (true, max_arg) = stock_extremum_arg(max, functions)? else { return None };
+    let Expr::Collate { expr, collation } = min_arg else { return None };
+    if min_arg != max_arg || !collation.eq_ignore_ascii_case("RTRIM") {
+        return None;
+    }
+    let group_column = table.columns.iter().find(|column| column.name.eq_ignore_ascii_case(&group))?;
+    if group_column.affinity != TypeAffinity::Integer
+        || !group_column.collation_name().eq_ignore_ascii_case("BINARY")
+    {
+        return None;
+    }
+    let arg = match_single_table_col(expr, &table, &schema_name, None)?;
+    let schema = &db_set.slot(id)?.schema;
+    let indexes = crate::engine::ordered_table_indexes(&table, &schema.indexes_for_table(&table.name));
+    let mut candidates = indexes.into_iter().filter(|index| {
+        ordinary_extremum_index(index, collations, false)
+            && matches!(index.columns.as_slice(), [prefix, key]
+                if prefix.name.eq_ignore_ascii_case(&group) && key.name.eq_ignore_ascii_case(&arg)
+                    && prefix.sort_order.collation == Collation::Binary && !prefix.sort_order.desc
+                    && key.sort_order.desc)
+    });
+    let index = candidates.next()?;
+    candidates.next().map(|_| index.name)
 }
 
 fn match_index_col_eq(
@@ -2042,7 +2280,7 @@ pub fn expr_ast_equiv_for_table(
 
 /// Checks if `idx` covers all columns/expressions of `tbl` referenced anywhere in the query
 /// (`SELECT` projection, `WHERE` selection, `GROUP BY`, `HAVING`, `ORDER BY`).
-fn index_is_covering_for_query(
+pub(crate) fn index_is_covering_for_query(
     idx: &IndexSchema,
     tbl: &TableSchema,
     schema_name: &str,
@@ -3035,7 +3273,7 @@ pub fn try_compile_select_with_functions(
     schema: &Schema,
     functions: &FunctionRegistry,
 ) -> Result<Option<VdbeProgram>> {
-    try_compile_select_core(stmt, functions, false, |name| {
+    try_compile_select_core(stmt, functions, None, false, |name| {
         let Some(tbl) = resolve_main_table_for_compiler(name, schema)? else {
             return Ok(None);
         };
@@ -3051,9 +3289,18 @@ pub fn try_compile_select_in_db_set(
     db_set: &DatabaseSet,
     functions: &FunctionRegistry,
 ) -> Result<Option<VdbeProgram>> {
+    try_compile_select_in_db_set_with_collations(stmt, db_set, functions, None)
+}
+
+pub(crate) fn try_compile_select_in_db_set_with_collations(
+    stmt: &SelectStmt,
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+    collations: Option<&CollationRegistry>,
+) -> Result<Option<VdbeProgram>> {
     let reverse_unordered_selects =
         db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder != 0;
-    let res = try_compile_select_core(stmt, functions, reverse_unordered_selects, |name| {
+    let res = try_compile_select_core(stmt, functions, collations, reverse_unordered_selects, |name| {
         resolve_db_set_table_for_compiler(name, db_set)
     })?;
     if let Some(ref prog) = res
@@ -4594,6 +4841,7 @@ pub fn try_compile_update_in_db_set(
 fn try_compile_select_core<'a, F>(
     stmt: &SelectStmt,
     functions: &FunctionRegistry,
+    collations: Option<&'a CollationRegistry>,
     reverse_unordered_selects: bool,
     resolve_table: F,
 ) -> Result<Option<VdbeProgram>>
@@ -4692,6 +4940,7 @@ where
                     alias: alias.as_deref(),
                     indexed_by: indexed_by.as_ref(),
                     reverse_unordered_selects,
+                    collations,
                 },
                 projection,
                 selection.as_ref(),
@@ -4792,6 +5041,7 @@ struct SingleTableSource<'a> {
     alias: Option<&'a str>,
     indexed_by: Option<&'a IndexHint>,
     reverse_unordered_selects: bool,
+    collations: Option<&'a CollationRegistry>,
 }
 
 fn step_clock_projection(expr: &Expr, functions: &FunctionRegistry) -> Option<bool> {
@@ -4864,6 +5114,7 @@ fn compile_single_table_select(
         alias,
         indexed_by,
         reverse_unordered_selects,
+        collations,
     } = source;
     let mut prog = VdbeProgram::new();
     let init_addr = prog.emit(Instruction::new(Opcode::Init, 0, 0, 0));
@@ -4945,9 +5196,28 @@ fn compile_single_table_select(
     if matches!(indexed_by, Some(IndexHint::IndexedBy(_))) {
         return Ok(None);
     }
+    let named_order = if !tbl.without_rowid
+        && selection.is_none() && limit.is_none() && indexed_by.is_none()
+    {
+        let column_order = || {
+            named_collation_column_order_term(tbl, schema_name, alias, projection, order_by)
+        };
+        let order = match db_id {
+            DatabaseId::MAIN | DatabaseId::TEMP => {
+                named_collation_alias_order_term(db_id, projection, order_by).or_else(column_order)
+            }
+            _ => None,
+        };
+        order.filter(|(_, name)| collations.is_some_and(|registry| registry.has_collation(name)))
+    } else {
+        None
+    };
+    let plan_order = named_order.as_ref().map_or(order_by, |(term, _)| std::slice::from_ref(term));
+    // A quoted TEMP output alias has a resolved order expression even when the table
+    // has no column of that name.
+    let resolved_order = if db_id == DatabaseId::TEMP { plan_order } else { order_by };
     if selection.is_some_and(|w| expr_has_unresolved_double_quoted_col(w, tbl))
-        || order_by
-            .iter()
+        || resolved_order.iter()
             .any(|ob| expr_has_unresolved_double_quoted_col(&ob.expr, tbl))
         || limit.as_ref().is_some_and(|lim| {
             expr_has_unresolved_double_quoted_col(&lim.limit, tbl)
@@ -4969,7 +5239,7 @@ fn compile_single_table_select(
             projection: Some(projection),
             group_by: &[],
             having: None,
-            order_by,
+            order_by: plan_order,
             indexed_by,
             is_count_star_only: false,
         },
@@ -5091,9 +5361,19 @@ fn compile_single_table_select(
         covering_index: covering_binding,
     };
 
+    // Match the named order to the physical scan direction before omitting the sorter.
+    let named_index_direction = named_order.as_ref().and_then(|_| {
+        covering_named_index_scan_direction(&plan, tbl, schema_name, alias, plan_order).filter(
+            |&reverse| {
+                !reverse || db_id == DatabaseId::TEMP
+                    || matches!(projection, [ResultColumn::Expr { alias: None, .. }])
+            },
+        )
+    });
+    let reverse_named_index = named_index_direction == Some(true);
     // Optional Sorter setup for ORDER BY (elided when a natural ascending rowid scan,
     // `WITHOUT ROWID` primary B-Tree scan, or forward index scan already satisfies `ORDER BY`!)
-    let sorter_setup = if !order_by.is_empty() {
+    let sorter_setup = if !order_by.is_empty() && named_index_direction.is_none() {
         let mut sort_sources = Vec::with_capacity(order_by.len());
         let mut sort_orders = Vec::with_capacity(order_by.len());
         let mut resolved_exprs = Vec::with_capacity(order_by.len());
@@ -5214,8 +5494,9 @@ fn compile_single_table_select(
                 c
             };
             seek_advance_cursor = Some(icur);
-            let rewind = prog.emit(Instruction::new(Opcode::Rewind, icur, 0, 0));
-            jumps_after_scan.push(rewind);
+            let start = if reverse_named_index { Opcode::Last } else { Opcode::Rewind };
+            let scan_start = prog.emit(Instruction::new(start, icur, 0, 0));
+            jumps_after_scan.push(scan_start);
             let top = prog.current_addr();
             if !*is_covering {
                 if tbl.without_rowid {
@@ -5502,7 +5783,8 @@ fn compile_single_table_select(
         }
         AccessPlan::IndexFullScan { .. } => {
             let adv_cur = seek_advance_cursor.expect("index full scan cursor allocated");
-            prog.emit(Instruction::new(Opcode::Next, adv_cur, loop_top as i32, 0));
+            let step = if reverse_named_index { Opcode::Prev } else { Opcode::Next };
+            prog.emit(Instruction::new(step, adv_cur, loop_top as i32, 0));
         }
         AccessPlan::RowidSeek { .. } => {
             // Single point lookup: falls straight through!
@@ -6308,31 +6590,29 @@ fn compile_expr(
                     let eph_cur = prog.alloc_cursor();
                     prog.emit(Instruction::new(Opcode::OpenEphemeral, eph_cur, 1, 0));
                 }
-                let collation = match skip_unary_plus_for_collation(lhs_e) {
-                    Expr::Collate { collation, .. } => collation.as_str(),
-                    lhs => binding.map_or("BINARY", |binding| {
-                        infer_expr_collation_name(lhs, binding.tbl)
-                    }),
-                };
+                // The C parser rewrites a single constant with no outer COLLATE
+                // into equality. Other lists obtain their collation from the LHS.
+                let singleton_equality = list.len() == 1
+                    && !matches!(lhs_e.as_ref(), Expr::RowValue(_))
+                    && !matches!(&list[0], Expr::Collate { .. })
+                    && in_list_rhs_is_constant(&list[0], functions);
+                let lhs_collation = (!singleton_equality)
+                    .then(|| in_list_lhs_collation(lhs_e, binding));
+
                 let mut disj: Option<Expr> = None;
                 for item in list {
-                    // Unary plus suppresses the RHS affinity. A runtime IN list
-                    // also uses only the LHS collation (sqlite3ExprCodeIN).
+                    // Unary plus removes affinity but retains the value. Mask the
+                    // RHS collation only when this is still an IN list.
                     let rhs = Expr::Unary {
                         op: UnaryOp::Plus,
                         expr: Box::new(item.clone()),
                     };
-                    let rhs = if list.len() == 1
-                        && !matches!(item, Expr::Collate { .. })
-                        && crate::window::is_window_bound_constant(item)
-                    {
-                        // parse.y can simplify a single constant to ordinary equality.
-                        rhs
-                    } else {
-                        Expr::Collate {
+                    let rhs = match lhs_collation {
+                        Some(collation) => Expr::Collate {
                             expr: Box::new(rhs),
                             collation: collation.to_owned(),
-                        }
+                        },
+                        None => rhs,
                     };
                     let eq = Expr::Binary {
                         left: lhs_e.clone(),
@@ -6650,6 +6930,70 @@ fn compile_expr(
         }
     }
     Ok(())
+}
+
+// The singleton rewrite in parse.y uses sqlite3ExprIsConstant with a parse context.
+fn in_list_rhs_is_constant(expr: &Expr, functions: &FunctionRegistry) -> bool {
+    let mut is_constant = true;
+    let host = crate::cgen::FunctionHost(functions);
+    let mut parse = None;
+    let mut constant_function = |name: &str, argc: usize| {
+        let parse = parse.get_or_insert_with(|| {
+            sqliters_codegen::Parse::new(sqliters_codegen::Db::new(&host), "")
+        });
+        sqlite3_find_function(parse, name, argc as i32, 0).is_some_and(|def| {
+            !is_aggregate_def(&def)
+                && def.func_flags & (SQLITE_FUNC_CONSTANT | SQLITE_FUNC_SLOCHNG) != 0
+        })
+    };
+
+    walk_expr(expr, &mut |node| {
+        is_constant = is_constant && match node {
+            Expr::Column(_)
+            | Expr::Subquery(_)
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. }
+            | Expr::InTable { .. }
+            | Expr::Raise { .. } => false,
+            Expr::FunctionCall { name, args, filter, over, .. } => {
+                filter.is_none() && over.is_none() && match args {
+                    FunctionArgs::Exprs(args) => constant_function(name, args.len()),
+                    FunctionArgs::Star => false,
+                }
+            }
+            Expr::Like { op, escape, .. } => {
+                let name = match op {
+                    LikeOp::Like => "like",
+                    LikeOp::Glob => "glob",
+                    LikeOp::Regexp => "regexp",
+                    LikeOp::Match => "match",
+                };
+                constant_function(name, 2 + usize::from(escape.is_some()))
+            }
+            Expr::CurrentTimeKw(kind) => {
+                let name = match kind {
+                    CurrentTimeKind::Date => "current_date",
+                    CurrentTimeKind::Time => "current_time",
+                    CurrentTimeKind::Timestamp => "current_timestamp",
+                };
+                constant_function(name, 0)
+            }
+            _ => true,
+        };
+        Walk::Shallow
+    });
+    is_constant
+}
+
+fn in_list_lhs_collation<'a>(expr: &'a Expr, binding: Option<&TableBinding<'a>>) -> &'a str {
+    if let Some(name) = first_explicit_collate_in_expr(expr) {
+        return name;
+    }
+    let mut expr = skip_unary_plus_for_collation(expr);
+    while let Expr::Cast { expr: inner, .. } = expr {
+        expr = skip_unary_plus_for_collation(inner);
+    }
+    binding.map_or("BINARY", |b| infer_expr_collation_name(expr, b.tbl))
 }
 
 fn comparison_collation_p4(
@@ -8733,6 +9077,78 @@ pub fn explain_query_plan_in_db_set(stmt: &Stmt, db_set: &DatabaseSet) -> Result
     rows
 }
 
+// Resolve a simple ORDER BY alias to its projected expression with explicit
+// application collation, retaining that collation for index matching.
+fn named_collation_alias_order_term<'a>(
+    db_id: DatabaseId,
+    projection: &'a [ResultColumn],
+    order_by: &[OrderByTerm],
+) -> Option<(OrderByTerm, &'a str)> {
+    let [term] = order_by else { return None };
+    let Expr::Column(ColumnRef { schema: None, table: None, column, .. }) = &term.expr
+        else { return None };
+    let [ResultColumn::Expr {
+        expr: projected @ Expr::Collate { expr, collation }, alias: Some(alias), ..
+    }] = projection else { return None };
+    let indexable_expression = matches!(expr.as_ref(), Expr::Column(_))
+        || (db_id == DatabaseId::TEMP
+            && matches!(expr.as_ref(), Expr::Binary { op: BinaryOp::Concat, left, right }
+                if matches!(left.as_ref(), Expr::Column(ColumnRef { schema: None, table: None, .. }))
+                    && matches!(right.as_ref(), Expr::String(text) if text.is_empty())));
+    if (db_id != DatabaseId::TEMP && term.desc)
+        || term.nulls_last.is_some_and(|nulls_last| nulls_last != term.desc)
+        || !alias.eq_ignore_ascii_case(column)
+        || !indexable_expression
+        || Collation::from_name(collation).is_some()
+    {
+        return None;
+    }
+    Some((OrderByTerm { expr: projected.clone(), ..term.clone() }, collation))
+}
+
+fn named_collation_column_order_term<'a>(
+    tbl: &'a TableSchema,
+    schema_name: &str,
+    alias: Option<&str>,
+    projection: &[ResultColumn],
+    order_by: &'a [OrderByTerm],
+) -> Option<(OrderByTerm, &'a str)> {
+    let [term] = order_by else { return None };
+    let [ResultColumn::Expr { expr: projected @ Expr::Column(_), alias: None, .. }] = projection
+        else { return None };
+    if term.nulls_last.is_some_and(|nulls_last| nulls_last != term.desc) {
+        return None;
+    }
+    let (expr, explicit) = match &term.expr {
+        Expr::Collate { expr, collation } => (expr.as_ref(), Some(collation.as_str())),
+        expr => (expr, None),
+    };
+    let selected = match_single_table_col(projected, tbl, schema_name, alias)?;
+    let ordered = match_single_table_col(expr, tbl, schema_name, alias)?;
+    if !selected.eq_ignore_ascii_case(&ordered) {
+        return None;
+    }
+    let (_, column) = tbl.find_column(&ordered)?;
+    let collation = explicit.unwrap_or_else(|| column.collation_name());
+    Collation::from_name(collation).is_none().then(|| (term.clone(), collation))
+}
+
+fn covering_named_index_scan_direction(
+    plan: &AccessPlan,
+    tbl: &TableSchema,
+    schema_name: &str,
+    alias: Option<&str>,
+    order_by: &[OrderByTerm],
+) -> Option<bool> {
+    let AccessPlan::IndexFullScan { index, is_covering: true } = plan else {
+        return None;
+    };
+    if index.where_clause.is_some() {
+        return None;
+    }
+    index_order_by_direction(index, tbl, schema_name, alias, None, order_by, false)
+}
+
 fn plan_satisfies_order_by(
     plan: &AccessPlan,
     tbl: &TableSchema,
@@ -9395,12 +9811,13 @@ where
         };
 
         if let SelectCore::Select {
+            distinct,
             projection,
             from: Some(fc),
             selection,
             group_by,
             having,
-            ..
+            windows,
         } = &sel.body.head
         {
             if fc.joins.is_empty()
@@ -9505,6 +9922,20 @@ where
                             indexed_by.as_ref(),
                             selection.as_ref(),
                         )?;
+                        let named_order = if matches!(db_id, DatabaseId::MAIN | DatabaseId::TEMP) && !tbl.without_rowid
+                            && !distinct && !has_window && windows.is_empty()
+                            && group_by.is_empty() && having.is_none()
+                            && selection.is_none() && sel.limit.is_none() && indexed_by.is_none()
+                            && sel.ctes.is_empty() && sel.body.compounds.is_empty()
+                            && tbl.columns.iter().all(|column| column.generated.is_none())
+                        {
+                            named_collation_alias_order_term(db_id, projection, effective_order_by)
+                        } else {
+                            None
+                        };
+                        let plan_order = named_order.as_ref().map_or(effective_order_by, |(term, _)| {
+                            std::slice::from_ref(term)
+                        });
                         let plan = choose_access_plan_with_context(
                             &tbl,
                             sname,
@@ -9515,19 +9946,21 @@ where
                                 projection: Some(projection),
                                 group_by,
                                 having: having.as_ref(),
-                                order_by: effective_order_by,
+                                order_by: plan_order,
                                 indexed_by: indexed_by.as_ref(),
                                 is_count_star_only: is_pure_count_star_projection(projection),
                             },
                         );
-                        order_by_satisfied = plan_satisfies_order_by(
-                            &plan,
-                            &tbl,
-                            sname,
-                            alias.as_deref(),
-                            selection.as_ref(),
-                            effective_order_by,
-                        );
+                        order_by_satisfied = if named_order.is_some() {
+                            covering_named_index_scan_direction(
+                                &plan, &tbl, sname, alias.as_deref(), plan_order,
+                            ).is_some_and(|reverse| db_id == DatabaseId::TEMP || !reverse)
+                        } else {
+                            plan_satisfies_order_by(
+                                &plan, &tbl, sname, alias.as_deref(), selection.as_ref(),
+                                effective_order_by,
+                            )
+                        };
                         let disp = alias.as_deref().unwrap_or(&tbl.name);
                         emit_plan_nodes(scan_parent, &plan, disp, "", push_node);
                         emit_in_table_eqp_nodes(

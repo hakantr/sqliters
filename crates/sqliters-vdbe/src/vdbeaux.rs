@@ -332,6 +332,8 @@ pub struct Vdbe {
     pub min_write_file_format: u8,
     /// `expmask`: binding to these variables might invalidate the VM
     pub expmask: u32,
+    /// `smimask`: only transitions into or out of integer 0 or 1 invalidate the VM.
+    pub smimask: u32,
     /// `aColName` (`COLNAME_N` slots per result column) / `nResColumn` / `nResAlloc`
     pub a_col_name: Vec<Option<String>>,
     pub n_res_column: u16,
@@ -704,13 +706,20 @@ impl Vdbe {
         }
     }
 
-    /// `sqlite3VdbeReprepareOnBind(v, iVar, 0)`: configure SQL variable iVar so that binding a
-    /// new value to it signals that re-preparing the statement may result in a better query
-    /// plan (the `expmask` bit of the variable is set; `smimask` is not kept by this port,
-    /// its only setter passes bSmallint and is recorded where it is ported).
+    /// `sqlite3VdbeReprepareOnBind(v, iVar, 0)`: keep an unconditional bind dependency.
     pub fn reprepare_on_bind(&mut self, i_var: i32) {
+        self.reprepare_on_bind_with_selectivity(i_var, false);
+    }
+
+    /// `sqlite3VdbeReprepareOnBind(v, iVar, bSmallint)`.
+    pub fn reprepare_on_bind_with_selectivity(&mut self, i_var: i32, small_int: bool) {
         debug_assert!(i_var > 0);
         let m: u32 = if i_var >= 32 { 0x8000_0000 } else { 1u32 << (i_var - 1) };
+        if small_int {
+            self.smimask |= m & !self.expmask;
+        } else {
+            self.smimask &= !m;
+        }
         self.expmask |= m;
     }
 
@@ -757,11 +766,13 @@ impl Vdbe {
             p_program: self.p_program,
             min_write_file_format: self.min_write_file_format,
             expmask: self.expmask,
+            smimask: self.smimask,
             prep_flags: self.prep_flags,
             change_cnt_on: self.change_cnt_on,
             references_like: self.references_like,
             group_sorter_owns_rows: self.group_sorter_owns_rows,
             fallible_limit_sort_open: None,
+            nonnegative_sort_limit_parameter: None,
             fallible_file_sort_open: None,
             worker_file_sort: false,
             binary_sort_column: None,
@@ -823,6 +834,9 @@ pub struct Program {
     pub group_sorter_owns_rows: bool,
     /// Address of the checked ORDER BY LIMIT private index's OpenEphemeral.
     pub fallible_limit_sort_open: Option<usize>,
+    /// One-based LIMIT bind position checked before entering the private sort.
+    /// Signed INTEGER values and losslessly convertible TEXT and REAL are admitted.
+    pub nonnegative_sort_limit_parameter: Option<usize>,
     /// Address of a checked complete FILE ORDER BY SorterOpen.
     pub fallible_file_sort_open: Option<usize>,
     /// The validated private full sorter may use PMA workers.
@@ -849,6 +863,8 @@ pub struct Program {
     pub min_write_file_format: u8,
     /// `expmask`
     pub expmask: u32,
+    /// `smimask`
+    pub smimask: u32,
     /// `prepFlags`
     pub prep_flags: u8,
 }

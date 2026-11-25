@@ -11,7 +11,7 @@ use sqliters_types::{
     FunctionFlags, KeySortOrder, Result, RowMutationOp, RuntimeValue, SqliteError, TextEncoding,
     Value, enforce_result_subtype_contract, extended, strip_unsubscribed_subtypes,
 };
-use sqliters_vdbe::functions::is_datetime_now_text;
+use sqliters_vdbe::functions::is_datetime_current_value;
 use sqliters_vdbe::{
     AggregateAccumulator, AggregateKind, VmRuntimeContext, eval_scalar_function_rt_with_strict,
     validate_function_call,
@@ -644,11 +644,29 @@ impl FunctionRegistry {
         runtime_ctx: &VmRuntimeContext,
         strict_subtype: bool,
     ) -> Result<RuntimeValue> {
+        self.call_scalar_in_schema(name, args, runtime_ctx, strict_subtype, None)
+    }
+
+    pub(crate) fn call_scalar_in_schema(
+        &self,
+        name: &str,
+        args: &[RuntimeValue],
+        runtime_ctx: &VmRuntimeContext,
+        strict_subtype: bool,
+        datetime_location: Option<&str>,
+    ) -> Result<RuntimeValue> {
         if let Some(error) = self.masked_scalar_error(name, args.len()) {
             return Err(error);
         }
         if let Some(def) = self.find_scalar(name, args.len()) {
             return self.call_scalar_definition(def, args, runtime_ctx, strict_subtype);
+        }
+        if let Some(location) = datetime_location
+            && let Some(result) = sqliters_vdbe::functions::eval_pure_datetime(
+                name, args, runtime_ctx, location,
+            )
+        {
+            return result;
         }
         match eval_scalar_function_rt_with_strict(name, args, runtime_ctx, strict_subtype) {
             Ok(v) => Ok(v),
@@ -1280,8 +1298,9 @@ impl ExecutionServices for ExecutionContext<'_> {
         clock: &mut dyn FnMut() -> i64,
     ) -> Result<RuntimeValue> {
         if step_clock_date_scalar(name)
-            && matches!(args.first().map(|arg| &arg.value), Some(Value::Text(s))
-                if is_datetime_now_text(s))
+            && args.first().is_some_and(|arg| {
+                is_datetime_current_value(&arg.value, self.runtime.text_encoding)
+            })
             && self.functions.find_scalar(name, args.len()).is_none()
         {
             let runtime = VmRuntimeContext {

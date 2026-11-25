@@ -131,7 +131,9 @@ pub fn sqlite3_finish_coding(p: &mut Parse) {
 /// finished program out of the Parse.
 pub fn sqlite3_vdbe_make_ready(p: &mut Parse) -> Program {
     crate::trigger::finish_sub_programs(p);
-    p.v.expmask |= p.pending_expmask.take();
+    let unconditional = p.pending_expmask.take();
+    p.v.expmask |= unconditional;
+    p.v.smimask &= !unconditional;
     let v = std::mem::take(&mut p.v);
     v.make_ready(MakeReady {
         n_var: p.n_var,

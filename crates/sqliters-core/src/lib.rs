@@ -44,8 +44,8 @@ pub use sqliters_pager::{
 };
 use sqliters_pager::{PagerOpenOptions, TransactionState};
 use sqliters_syntax::{
-    BindParam, Expr, FromClause, FunctionArgs, InsertSource, ResultColumn, SelectCore, SelectStmt,
-    Stmt, TableOrSubquery, UpsertAction, WindowFrameBound, WindowRef, WindowSpec, parse_one,
+    BindParam, Expr, FromClause, FunctionArgs, InsertSource, PragmaValue, ResultColumn, SelectCore,
+    SelectStmt, Stmt, TableOrSubquery, UpsertAction, WindowFrameBound, WindowRef, WindowSpec, parse_one,
 };
 pub use sqliters_syntax::{ColumnRef, QualifiedName};
 pub use sqliters_types::{
@@ -956,10 +956,12 @@ pub(crate) enum RunningExec {
     },
     ReturningWrite {
         rows: std::vec::IntoIter<Vec<Value>>,
+        vm_steps: Option<vdbe_host::ReturningVmSteps>,
         abort_snapshot: WriteAbortSnapshot,
         /// `p->nChange` while the statement is suspended at a result row.
         pending_changes: Option<i64>,
     },
+    ParkedReturningWrite(Box<ParkedReturningWrite>),
     IncrementalVacuum {
         db_instance: SchemaInstanceId,
         remaining: u32,
@@ -976,6 +978,26 @@ pub(crate) enum RunningExec {
         vm: Box<sqliters_vdbe::vdbe::Vdbe>,
         last_busy: SqliteError,
     },
+}
+
+pub(crate) struct ParkedReturningWrite {
+    vm: Box<sqliters_vdbe::vdbe::Vdbe>,
+    function_generation: Option<u64>,
+    statement_savepoint: Option<usize>,
+    abort_snapshot: WriteAbortSnapshot,
+}
+
+impl ParkedReturningWrite {
+    fn returning_tail_tracker(&self) -> StmtTxTracker {
+        // The checked result tail cannot start another write or enter a subprogram.
+        // Its initial B-tree activity already belongs to the lease and abort snapshot.
+        StmtTxTracker {
+            prepared_function_generation: self.function_generation,
+            stmt_sp_slot: self.statement_savepoint,
+            exec_depth: 1,
+            ..StmtTxTracker::default()
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -2549,6 +2571,7 @@ impl ConnectionInner {
                         uri_enabled: shared.open_options.uri,
                         is_connection_readonly: shared.is_readonly,
                         runtime: &mut self.runtime,
+                        datetime_schema_location: None,
                         read_bindings: None,
                         interrupt_flag: &self.active_interrupt_flag,
                         functions: &self.functions,
@@ -2801,6 +2824,7 @@ impl ConnectionInner {
                         uri_enabled: shared.open_options.uri,
                         is_connection_readonly: shared.is_readonly,
                         runtime: &mut self.runtime,
+                        datetime_schema_location: None,
                         read_bindings: None,
                         interrupt_flag: &self.active_interrupt_flag,
                         functions: &self.functions,
@@ -2936,6 +2960,7 @@ impl ConnectionInner {
                             uri_enabled: shared.open_options.uri,
                             is_connection_readonly: shared.is_readonly,
                             runtime: &mut self.runtime,
+                            datetime_schema_location: None,
                             read_bindings: None,
                             interrupt_flag: &self.active_interrupt_flag,
                             functions: &self.functions,
@@ -3245,6 +3270,20 @@ impl ConnectionInner {
                 ActivityFinish::WriteCompleted { abort_snapshot, pending_changes },
                 shared,
             ),
+            RunningExec::ParkedReturningWrite(mut state) => {
+                let summary = self.activity.summary_excluding(hid, &self.db_set);
+                let pending_changes = state.vm.prog.change_cnt_on.then_some(state.vm.n_change);
+                let mut stmt_tx = state.returning_tail_tracker();
+                let mut expire_self_only = false;
+                self.with_exec_ctx(shared, summary, &mut stmt_tx, &mut expire_self_only, |ctx| {
+                    vdbe_host::halt_parked_write(ctx, &mut state.vm);
+                });
+                self.finish_activity(
+                    hid,
+                    ActivityFinish::WriteCompleted { abort_snapshot: state.abort_snapshot, pending_changes },
+                    shared,
+                )
+            }
             RunningExec::IncrementalVacuum { abort_snapshot, .. } => self.finish_activity(
                 hid,
                 ActivityFinish::WriteCompleted {
@@ -5167,8 +5206,10 @@ impl Connection {
     /// Installs or clears the periodic VM/engine progress callback (`sqlite3_progress_handler`).
     ///
     /// When `period_ops >= 1` and `handler` is `Some(cb)`, `cb` is invoked once every `period_ops`
-    /// VM/interpreter steps; returning `true` aborts the active statement with
-    /// [`ErrorCode::Interrupt`]. Passing `period_ops <= 0` or `None` disables the callback.
+    /// VM/interpreter steps. Returning `true` interrupts the active statement with
+    /// [`ErrorCode::Interrupt`]. A legacy C-style step can first report [`ErrorCode::Error`]
+    /// while retaining the interruption for reset or finalize.
+    /// Passing `period_ops <= 0` or `None` disables the callback.
     pub fn progress_handler(
         &self,
         period_ops: i32,
@@ -5622,6 +5663,13 @@ pub struct Statement {
     /// The `Vdbe` of the statement while it is not running: kept between executions
     /// (`sqlite3_reset` + `sqlite3_step` run the same `Vdbe` again, `sqlite3VdbeRewind`).
     c_machine_vm: Option<Box<sqliters_vdbe::vdbe::Vdbe>>,
+    engine_sort_operations: u32,
+    /// `Vdbe.aCounter` preserved across generated write executions (`VM_STEP`, `REPREPARE`, `SORT`, ...).
+    write_vm_counters: [u32; 9],
+    /// ORDER BY count recorded by the legacy executor for the current execution.
+    legacy_order_sort: Option<u32>,
+    /// The cached private sorter was bypassed for this execution's LIMIT binding.
+    bound_limit_sort_skipped: bool,
     /// Test oracle of the machine ([`Statement::set_c_program`]): the program C generated for
     /// this INSERT / UPDATE / DELETE, run by the machine in place of the engine's executor.
     c_machine_write: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
@@ -5638,11 +5686,14 @@ pub struct Statement {
     compiled_c_expire_seq: u64,
     compiled_slot_cookies: Vec<(SchemaInstanceId, u32, bool)>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
+    c_small_int_bind_mask: u32,
     expired: bool,
     c_v1_expired_before_run: bool,
     c_v1_retained_expiry_diagnostic: bool,
     c_v1_app_aggregate_diagnostic: bool,
     c_v1_write_exec_diagnostic: bool,
+    c_nested_write_diagnostic: bool,
+    c_nested_extended_codes: bool,
     // A bind-triggered generated reprepare may consider a scoped partial-index value.
     c_write_expired_by_binding: bool,
     c_reprepare_count: u32,
@@ -5808,6 +5859,26 @@ fn select_schema_use_of(inner: &ConnectionInner, stmt: &Stmt, sql: &str) -> Opti
     matches!(body, Stmt::Select(_)).then(|| cgen::select_schema_use(inner, sql)).flatten()
 }
 
+fn small_int_extremum_bind_mask(
+    inner: &ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, raw_sql: &str,
+) -> u32 {
+    let mask = usage.filter(|usage| usage.btree_mask.is_some()).map(|usage| usage.smimask & 1);
+    if mask == Some(0) || inner.authorizer.is_some()
+        || !(compiler::small_int_bound_extremum_index(stmt, &inner.db_set, &inner.functions, &inner.collations)
+            || engine::small_int_scalar_prefix_bound(stmt, &inner.db_set, &inner.functions, &inner.collations))
+    {
+        return 0;
+    }
+    if let Some(mask) = mask {
+        return mask;
+    }
+    // The schema-use probe can precede the initial catalog load on this connection.
+    match cgen::c_prepare_quiet(inner, raw_sql).0 {
+        sqliters_codegen::PrepareResult::Program(program) => program.smimask & 1,
+        _ => 0,
+    }
+}
+
 /// Preserve C's missing-collation and function diagnostics that legacy validation
 /// can defer or lose, including the original operator spelling and byte offset.
 fn check_c_prepare_error(
@@ -5955,6 +6026,7 @@ enum PreparedReadSchemas {
     Four([PreparedReadSchema; 4]),
     Five([PreparedReadSchema; 5]),
     Six([PreparedReadSchema; 6]),
+    Seven([PreparedReadSchema; 7]),
 }
 
 impl PreparedReadSchemas {
@@ -5966,6 +6038,7 @@ impl PreparedReadSchemas {
             Self::Four(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
             Self::Five(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
             Self::Six(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
+            Self::Seven(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
         }
     }
 
@@ -5983,6 +6056,7 @@ impl PreparedReadSchemas {
         let SelectCore::Select { from: Some(from), .. } = &select.body.head else {
             return None;
         };
+        let needs_unqualified_sources = from.joins.len() >= 6;
         let supported_types = match from.joins.as_slice() {
             [join] => matches!(join.join_type, JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full),
             [first, second] => matches!((first.join_type, second.join_type),
@@ -5991,8 +6065,9 @@ impl PreparedReadSchemas {
                 && from.joins.iter().any(|join| join.join_type == JoinType::Inner),
             [_, _, _, _] => from.joins.iter().all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Left))
                 && from.joins.iter().filter(|join| join.join_type == JoinType::Left).count() <= 2,
-            [_, _, _, _, _] => from.joins.iter().all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Left))
-                && from.joins.iter().filter(|join| join.join_type == JoinType::Left).count() <= 2,
+            [_, _, _, _, _] => from.joins.iter().all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Left)),
+            [_, _, _, _, _, _] => from.joins.iter().all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Left)),
+            [_, _, _, _, _, _, _] => from.joins.iter().all(|join| join.join_type == JoinType::Inner),
             _ => false,
         };
         if !supported_types
@@ -6006,6 +6081,9 @@ impl PreparedReadSchemas {
             let TableOrSubquery::Table { name, table_args: None, .. } = source else {
                 return None;
             };
+            if needs_unqualified_sources && name.schema.is_some() {
+                return None;
+            }
             let (db, db_set::RelationRef::Table(table)) = db_set.find_relation_ref_in_set(name).ok()?? else {
                 return None;
             };
@@ -6015,17 +6093,20 @@ impl PreparedReadSchemas {
             PreparedReadSchema::snapshot(db_set, db)
         };
         let left = read_schema(&from.head)?;
-        let mut sources = [left; 6];
+        let mut sources = [left; 8];
         for (source, join) in sources[1..].iter_mut().zip(&from.joins) {
             *source = read_schema(&join.right)?;
         }
         let sources = &sources[..=from.joins.len()];
-        let mut distinct = [left; 6];
+        let mut distinct = [left; 7];
         let mut distinct_count = 0;
         let mut mask = 0u32;
         for schema in sources.iter().copied() {
             let bit = 1 << schema.db_id.index();
             if mask & bit == 0 {
+                if from.joins.len() == 7 && distinct_count == 4 {
+                    return None;
+                }
                 distinct[distinct_count] = schema;
                 distinct_count += 1;
                 mask |= bit;
@@ -6053,6 +6134,7 @@ impl PreparedReadSchemas {
             [a, b, c, d] => Self::Four([a, b, c, d]),
             [a, b, c, d, e] => Self::Five([a, b, c, d, e]),
             [a, b, c, d, e, f] => Self::Six([a, b, c, d, e, f]),
+            [a, b, c, d, e, f, g] => Self::Seven([a, b, c, d, e, f, g]),
             _ => return None,
         };
         // Keep each independently resolved source when the interpreter resolves the AST again.
@@ -6367,6 +6449,8 @@ fn compile_parsed_stmt(
         });
     };
 
+    engine::validate_check_pragma_table(&stmt, db_set)?;
+
     if !has_authorizer
         && let Stmt::Select(select) = &mut stmt
         && engine::mixed_collation_table_scan(select, db_set, collations).is_some()
@@ -6376,6 +6460,15 @@ fn compile_parsed_stmt(
     {
         // The legacy compiler, fast read and engine all honor this access hint.
         *indexed_by = Some(sqliters_syntax::IndexHint::NotIndexed);
+    }
+
+    if !has_authorizer
+        && let Stmt::Select(select) = &mut stmt
+        && let Some(index) = compiler::rtrim_extremum_pair_index(select, db_set, functions, collations)
+        && let SelectCore::Select { from: Some(from), .. } = &mut select.body.head
+        && let TableOrSubquery::Table { indexed_by, .. } = &mut from.head
+    {
+        *indexed_by = Some(sqliters_syntax::IndexHint::IndexedBy(index));
     }
 
     let category = Some(classify_stmt_category(&stmt));
@@ -6395,7 +6488,7 @@ fn compile_parsed_stmt(
             {
                 compiled_fast_read = Some(Arc::new(fp));
             } else if let Some(prog) =
-                compiler::try_compile_select_in_db_set(sel, db_set, functions)?
+                compiler::try_compile_select_in_db_set_with_collations(sel, db_set, functions, Some(collations))?
             {
                 let mask = prog.referenced_db_mask();
                 if mask & !0b11 == 0 {
@@ -6940,8 +7033,23 @@ fn refine_prepare_error(
         }
         return prepare_name_error_offset(inner, sql, error, |_| true);
     }
+    // sqlite3TwoPartName reports the original token, before PRAGMA authorization.
+    if error.message.starts_with("unknown database ")
+        && matches!(stmt, Some(Stmt::Pragma { schema: Some(_), name, .. })
+            if name.eq_ignore_ascii_case("integrity_check") || name.eq_ignore_ascii_case("quick_check"))
+        && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
+            cgen::c_prepare_diagnostic(inner, sql)
+        && code == error.extended_code
+        && message.starts_with("unknown database ")
+        && let Ok(offset) = usize::try_from(offset)
+    {
+        return SqliteError::with_extended(code, message).with_offset(offset);
+    }
     if inner.authorizer.is_some() {
         return error;
+    }
+    if matches!(stmt, Some(Stmt::CreateTable(_))) && error.message.starts_with("no such column: ") {
+        return prepare_name_error_offset(inner, sql, error, |_| true);
     }
     let has_returning = match stmt {
         Some(Stmt::Insert(insert)) => !insert.returning.is_empty(),
@@ -7597,6 +7705,7 @@ impl ConnectionInner {
             uri_enabled: shared.open_options.uri,
             is_connection_readonly: shared.is_readonly,
             runtime: &mut self.runtime,
+            datetime_schema_location: None,
             read_bindings,
             interrupt_flag: &self.active_interrupt_flag,
             functions: prepared_functions.as_ref().unwrap_or(&self.functions),
@@ -8470,7 +8579,7 @@ impl Statement {
     fn c_bind_expmask(&self) -> u32 {
         if self.mode == PrepareMode::V1 || self.c_machine_fixed { return 0; }
         self.c_machine.as_ref().or(self.c_explain.as_ref()).or(self.c_machine_write.as_ref())
-            .map_or(0, |p| p.expmask)
+            .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask
     }
 
     fn c_bind_mask_bit(index_1_based: usize) -> u32 {
@@ -8481,12 +8590,16 @@ impl Statement {
     /// valid when the slot already holds the same typed integer.
     fn expire_for_binding(&mut self, index_1_based: usize, value: Option<&Value>) {
         let bit = Self::c_bind_mask_bit(index_1_based);
-        if self.c_bind_expmask() & bit != 0
-            && !matches!(
-                (&self.params[index_1_based - 1], value),
-                (Value::Integer(old), Some(Value::Integer(new))) if old == new
-            )
-        {
+        if self.c_bind_expmask() & bit == 0 {
+            return;
+        }
+        let old = &self.params[index_1_based - 1];
+        let changed = if self.c_small_int_bind_mask & bit != 0 {
+            matches!(old, Value::Integer(0 | 1)) != matches!(value, Some(Value::Integer(0 | 1)))
+        } else {
+            !matches!((old, value), (Value::Integer(old), Some(Value::Integer(new))) if old == new)
+        };
+        if changed {
             self.c_write_expired_by_binding |= !self.expired && self.c_machine_write.is_some();
             self.expired = true;
         }
@@ -8498,7 +8611,7 @@ impl Statement {
     /// UPDATE / DELETE inside the engine's write statement. `Err` names what the machine
     /// does not support yet; the statement is then unchanged.
     #[doc(hidden)]
-    pub fn set_c_program(&mut self, prog: sqliters_vdbe::vdbeaux::Program) -> std::result::Result<(), String> {
+    pub fn set_c_program(&mut self, mut prog: sqliters_vdbe::vdbeaux::Program) -> std::result::Result<(), String> {
         let write = match (self.category, self.stmt.as_ref()) {
             (Some(StmtCategory::Read), Some(Stmt::Select(_))) => false,
             (Some(StmtCategory::Write), Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))) => true,
@@ -8520,6 +8633,7 @@ impl Statement {
         self.compiled_read_schemas = None;
         self.c_machine_vm = None;
         if write {
+            prog.change_cnt_on = true;
             self.c_machine = None;
             self.c_machine_write = Some(Arc::new(prog));
         } else {
@@ -8529,20 +8643,67 @@ impl Statement {
         Ok(())
     }
 
-    /// `sqlite3_stmt_status(pStmt, op, resetFlg)` of a statement run by the port of C's
-    /// virtual machine; 0 otherwise.
     /// Current immutable generated program, for C program-equivalence probes.
     #[doc(hidden)]
     pub fn c_program_for_testing(&self) -> Option<&sqliters_vdbe::vdbeaux::Program> {
         self.c_machine.as_deref().or(self.c_explain.as_deref()).or(self.c_machine_write.as_deref())
     }
 
+    /// `sqlite3_stmt_status(pStmt, op, resetFlg)` for the available execution counters.
     #[doc(hidden)]
     pub fn machine_stmt_status(&mut self, op: usize, reset: bool) -> u32 {
-        if let StatementLifecycle::Running(RunningExec::Machine { vm, .. }) = &mut self.lifecycle {
-            return vm.stmt_status(op, reset);
+        if let StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) =
+            &mut self.lifecycle
+        {
+            let v = state.vm.stmt_status(op, reset);
+            if op == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT {
+                let extra = if reset {
+                    std::mem::take(&mut self.engine_sort_operations)
+                } else {
+                    self.engine_sort_operations
+                };
+                return v.wrapping_add(extra);
+            }
+            return v;
         }
-        self.c_machine_vm.as_mut().map_or(0, |vm| vm.stmt_status(op, reset))
+        let machine = if let StatementLifecycle::Running(RunningExec::Machine { vm, .. }) = &mut self.lifecycle {
+            vm.stmt_status(op, reset)
+        } else if let Some(vm) = self.c_machine_vm.as_mut() {
+            vm.stmt_status(op, reset)
+        } else if let Some(c) = self.write_vm_counters.get_mut(op) {
+            if reset { std::mem::take(c) } else { *c }
+        } else {
+            0
+        };
+        if op == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT {
+            let extra = if reset {
+                std::mem::take(&mut self.engine_sort_operations)
+            } else {
+                self.engine_sort_operations
+            };
+            return machine.wrapping_add(extra);
+        }
+        machine
+    }
+
+    /// The last completed execution's SORT count, when the machine recorded it.
+    #[doc(hidden)]
+    pub fn completed_machine_sort_count(&mut self) -> Option<u32> {
+        if self.bound_limit_sort_skipped || !matches!(self.lifecycle, StatementLifecycle::Halted { .. }) {
+            return None;
+        }
+        self.c_machine_vm.as_mut().map(|vm| {
+            vm.stmt_status(sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT, false)
+        })
+    }
+
+    /// The SORT count of a completed execution when its executor recorded it.
+    #[doc(hidden)]
+    pub fn completed_sort_count(&mut self) -> Option<u32> {
+        if !matches!(self.lifecycle, StatementLifecycle::Halted { .. }) {
+            return None;
+        }
+        self.legacy_order_sort.or_else(|| self.completed_machine_sort_count())
     }
 
     fn reprepare_machine_vm(&mut self, counters: [u32; 9]) {
@@ -8557,6 +8718,10 @@ impl Statement {
             *count = count.wrapping_add(1);
             vm
         });
+        if self.c_machine_vm.is_none() && self.c_machine_write.is_some() {
+            let count = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE];
+            *count = count.wrapping_add(1);
+        }
     }
 
     /// The first `sqlite3_step` of an execution on the machine.
@@ -8585,6 +8750,22 @@ impl Statement {
         let Some(prog) = mapped_program.or_else(|| self.c_machine.clone()) else {
             return MachineStart::Fallback(lease_cursors, read_instances);
         };
+        if !self.c_machine_fixed && prog.nonnegative_sort_limit_parameter.is_some_and(|index| {
+            let value = index.checked_sub(1).and_then(|slot| self.params.get(slot));
+            match value {
+                Some(Value::Integer(_)) => false,
+                Some(value @ (Value::Text(_) | Value::Real(_))) => {
+                    // Use the same lossless conversion as the LIMIT's MustBeInt opcode.
+                    let mut cell = sqliters_vdbe::vdbemem::Mem::from_value(value);
+                    !cell.must_be_integer()
+                }
+                _ => true,
+            }
+        }) {
+            // Keep the genuine statement counters but report that this run used the legacy path.
+            self.bound_limit_sort_skipped = true;
+            return MachineStart::Fallback(lease_cursors, read_instances);
+        }
         let mut vm = match self.c_machine_vm.take() {
             Some(vm) if Arc::ptr_eq(&vm.prog, &prog) => vm,
             Some(previous) if previous.prog.binary_sort_column.is_some()
@@ -8655,7 +8836,11 @@ impl Statement {
                     && let Some(prog) = if custom_sort {
                         vdbe_host::custom_sort_read_program(inner, self.stmt.as_ref(), &self.raw_sql, self.params.len())
                     } else {
-                        vdbe_host::machine_program(inner, self.stmt.as_ref(), &self.raw_sql, self.params.len()).ok().flatten()
+                        vdbe_host::strict_without_rowid_ordered_scan_program(
+                            inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(),
+                        ).or_else(|| vdbe_host::machine_program(
+                            inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(),
+                        ).ok().flatten())
                     }
                 {
                     self.c_machine = Some(prog);
@@ -8785,6 +8970,10 @@ impl Statement {
         );
         let result = if custom_sort.is_some() {
             Ok(custom_sort)
+        } else if let Some(ordered_scan) = vdbe_host::strict_without_rowid_ordered_scan_program(
+            inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param,
+        ) {
+            Ok(Some(ordered_scan))
         } else if let Some(point_read) = vdbe_host::without_rowid_point_read_program(
             inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param,
         ) {
@@ -8800,8 +8989,11 @@ impl Statement {
         } else if schema_use.is_some_and(|usage| usage.has_like) {
             vdbe_host::like_machine_program(inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values)
         } else if vdbe_host::exec_switch_on() {
+            let bound_values = bound_values.filter(|_| {
+                small_int_extremum_bind_mask(inner, artifacts.stmt.as_ref(), schema_use, raw_sql) != 0
+            });
             vdbe_host::machine_program_with_prepare(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, prepared_vtab,
+                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values, prepared_vtab,
             )
         } else {
             vdbe_host::locking_mode_table_read_program(
@@ -8848,6 +9040,7 @@ impl Statement {
                     Stmt::Insert(_)
                         | Stmt::Update(_)
                         | Stmt::Delete(_)
+                        | Stmt::CreateIndex(_)
                         | Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback { .. }
@@ -9161,7 +9354,9 @@ impl Statement {
                 .any(|s| !s.schema.stat1_rows.is_empty() || !s.c_stat_seen.is_empty())
         };
         if matches!(stmt_opt, Some(Stmt::AlterTable { .. }))
-            || (matches!(stmt_opt, Some(Stmt::CreateIndex(_))) && c_has_stats())
+            || (matches!(stmt_opt, Some(Stmt::CreateIndex(_)))
+                && !vdbe_host::exec_switch_on()
+                && c_has_stats())
         {
             let (r, _, _) = cgen::c_prepare_quiet(inner, &raw_sql);
             inner.db_set.c_alter_compiled =
@@ -9178,8 +9373,17 @@ impl Statement {
         }
 
         // Diagnostic switch SQLITERS_VDBE_EXEC: C's compile result of an INSERT / UPDATE /
-        // DELETE decides before the engine's prepare (C's error is the error of the prepare).
+        // DELETE / CREATE INDEX decides before the engine's prepare (C's error is the error of the prepare).
         let c_write = Self::c_write_of(shared, inner, stmt_opt.as_ref(), &raw_sql, None)?;
+        if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
+            let enc = inner.effective_encoding();
+            inner.db_set.ensure_temp_open(enc, inner.writable_schema)?;
+        }
+        for (i_db, t) in cgen::take_c_rowest_clamped() {
+            if let Some(slot) = inner.db_set.slot_mut(DatabaseId(i_db)) {
+                slot.c_rowest_tables.insert(t);
+            }
+        }
 
         let try_compile =
             |inner: &mut ConnectionInner, stmt_opt: Option<Stmt>| -> Result<CompiledArtifacts> {
@@ -9393,6 +9597,9 @@ impl Statement {
         let c_is_reader = c_explain.as_ref().or(c_machine.as_ref()).or(c_write.as_ref())
             .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
             .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
+        let c_small_int_bind_mask = small_int_extremum_bind_mask(
+            inner, artifacts.stmt.as_ref(), select_schema_use.as_ref(), &raw_sql,
+        );
         Ok(Self {
             shared: Arc::clone(shared),
             handle_id: Some(hid),
@@ -9414,6 +9621,10 @@ impl Statement {
             c_explain,
             c_machine,
             c_machine_vm: None,
+            engine_sort_operations: 0,
+            write_vm_counters: [0; 9],
+            legacy_order_sort: None,
+            bound_limit_sort_skipped: false,
             c_machine_write: c_write,
             c_machine_fixed: false,
             cached_read_vm: None,
@@ -9426,11 +9637,14 @@ impl Statement {
             compiled_c_expire_seq: inner.db_set.c_expire_seq(),
             compiled_slot_cookies: inner.snapshot_slot_cookies(),
             compiled_read_schemas,
+            c_small_int_bind_mask,
             expired: false,
             c_v1_expired_before_run: false,
             c_v1_retained_expiry_diagnostic: false,
             c_v1_app_aggregate_diagnostic: false,
             c_v1_write_exec_diagnostic: false,
+            c_nested_write_diagnostic: false,
+            c_nested_extended_codes: true,
             c_write_expired_by_binding: false,
             c_reprepare_count: 0,
             c_reprepare_after_schema_check: false,
@@ -9486,6 +9700,18 @@ impl Statement {
         !matches!(self.lifecycle, StatementLifecycle::Ready) && !self.c_v1_expired_before_run
     }
 
+    /// A C adapter supplies the connection error mask used by nested SQLite APIs.
+    #[doc(hidden)]
+    pub fn set_c_nested_extended_codes(&mut self, enabled: bool) {
+        self.c_nested_extended_codes = enabled;
+    }
+
+    /// The last legacy write step retained the nested API's connection message.
+    #[doc(hidden)]
+    pub fn c_nested_write_diagnostic(&self) -> bool {
+        self.c_nested_write_diagnostic
+    }
+
     fn c_v1_read_exec_diagnostic(&self, error: Option<&SqliteError>) -> bool {
         self.mode == PrepareMode::V1
             && self.category == Some(StmtCategory::Read)
@@ -9506,7 +9732,8 @@ impl Statement {
                 || self.c_v1_read_exec_diagnostic(last_error.as_ref())
                 || last_error.as_ref().is_some_and(|error| self.is_readonly_application_header_error(error))
                 || self.expired
-                    && last_error.as_ref().is_some_and(|error| error.code == ErrorCode::Schema))
+                    && (self.is_integrity_or_quick_check_pragma()
+                        || last_error.as_ref().is_some_and(|error| error.code == ErrorCode::Schema)))
     }
 
     /// Number of bind parameters in this statement (`sqlite3_bind_parameter_count`).
@@ -9982,6 +10209,9 @@ impl Statement {
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };
+        if let StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) = &self.lifecycle {
+            self.write_vm_counters = state.vm.a_counter;
+        }
         if let ConnectionState::Poisoned(ref p_err) = inner.state {
             let p_err = p_err.clone();
             let prev = std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready);
@@ -10041,6 +10271,7 @@ impl Statement {
         self.transfer_c_cleanup_diagnostic(inner, shared, ran, &result);
         self.c_v1_app_aggregate_diagnostic = false;
         self.c_v1_write_exec_diagnostic = false;
+        self.c_nested_write_diagnostic = false;
         result
     }
 
@@ -10259,7 +10490,19 @@ impl Statement {
                 } else {
                     None
                 };
-                Self::c_write_of(&shared, inner, parsed_stmt.as_ref(), &self.raw_sql, bound_partial)?
+                let _ = cgen::take_c_temp_opened();
+                let _ = cgen::take_c_rowest_clamped();
+                let res = Self::c_write_of(&shared, inner, parsed_stmt.as_ref(), &self.raw_sql, bound_partial)?;
+                if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
+                    let enc = inner.effective_encoding();
+                    inner.db_set.ensure_temp_open(enc, inner.writable_schema)?;
+                }
+                for (i_db, t) in cgen::take_c_rowest_clamped() {
+                    if let Some(slot) = inner.db_set.slot_mut(DatabaseId(i_db)) {
+                        slot.c_rowest_tables.insert(t);
+                    }
+                }
+                res
             };
             let mut schema_free_fallback = None;
             let mut row_case_fallback = None;
@@ -10357,6 +10600,9 @@ impl Statement {
             self.c_is_reader = c_explain.as_ref().or(c_machine.as_ref()).or(c_write.as_ref())
                 .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
                 .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
+            self.c_small_int_bind_mask = small_int_extremum_bind_mask(
+                inner, artifacts.stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
+            );
             self.stmt = artifacts.stmt;
             self.requires_schema = artifacts.requires_schema;
             self.category = artifacts.category;
@@ -10816,6 +11062,13 @@ impl Statement {
                 return Err(inner.legacy_c_step_error_with_diagnostic(diagnostic));
             }
         }
+        if self.expired && self.is_integrity_or_quick_check_pragma() {
+            match &result {
+                Ok(StepResult::Row(_)) => inner.c_connection_diagnostic_code = ErrorCode::Row,
+                Ok(StepResult::Done) => inner.c_connection_diagnostic_code = ErrorCode::Done,
+                Err(_) => {}
+            }
+        }
         inner.note_c_step_result(&result, self.category == Some(StmtCategory::Read));
         if self.mode == PrepareMode::V1
             && self.is_journal_mode_pragma()
@@ -10853,7 +11106,7 @@ impl Statement {
                 }
                 inner.transfer_c_read_error(Some(error));
             }
-            self.c_v1_write_exec_diagnostic = self.mode == PrepareMode::V1
+            self.c_v1_write_exec_diagnostic |= self.mode == PrepareMode::V1
                 && result.as_ref().is_err_and(|error| matches!(error.code, ErrorCode::Constraint | ErrorCode::TooBig));
             return result.map_err(|error| Self::write_step_error(inner, self.mode, error));
         }
@@ -10889,6 +11142,39 @@ impl Statement {
             && self.is_application_header_write()
             && matches!(self.stmt.as_ref(), Some(Stmt::Pragma { schema, .. })
                 if schema.as_deref().is_none_or(|name| name.eq_ignore_ascii_case("main")))
+    }
+
+    fn is_integrity_or_quick_check_pragma(&self) -> bool {
+        self.stmt.as_ref().is_some_and(engine::is_check_pragma)
+    }
+
+    fn is_table_info_pragma(&self) -> bool {
+        matches!(
+            self.stmt.as_ref(),
+            Some(Stmt::Pragma {
+                name,
+                value: None | Some(PragmaValue::Ident(_) | PragmaValue::String(_)),
+                ..
+            }) if name.eq_ignore_ascii_case("table_info") || name.eq_ignore_ascii_case("table_xinfo")
+        )
+    }
+
+    fn check_pragma_runs_once(&self, inner: &ConnectionInner) -> bool {
+        let Some(stmt @ Stmt::Pragma { schema, value, .. }) = self.stmt.as_ref() else {
+            return false;
+        };
+        if !engine::is_check_pragma(stmt) {
+            return false;
+        }
+        match value {
+            None => true,
+            Some(PragmaValue::Ident(table) | PragmaValue::String(table)) => {
+                let target = QualifiedName { schema: schema.clone(), name: table.clone() };
+                matches!(inner.db_set.find_relation_ref_in_set(&target),
+                    Ok(Some((_, db_set::RelationRef::Table(_) | db_set::RelationRef::CatalogTable))))
+            }
+            Some(PragmaValue::Integer(limit)) => (0..=i64::from(i32::MAX)).contains(limit),
+        }
     }
 
     fn is_journal_mode_pragma(&self) -> bool {
@@ -10956,8 +11242,10 @@ impl Statement {
         // Autoreset a completed execution while retaining its bindings.
         if let StatementLifecycle::Halted { last_error } = &self.lifecycle {
             if self.c_v1_write_exec_diagnostic || self.c_v1_read_exec_diagnostic(last_error.as_ref())
-                || self.mode == PrepareMode::V1 && last_error.as_ref()
-                    .is_some_and(|error| self.is_readonly_application_header_error(error))
+                || self.mode == PrepareMode::V1
+                    && (self.expired && !self.c_v1_expired_before_run && self.is_integrity_or_quick_check_pragma()
+                        || last_error.as_ref()
+                            .is_some_and(|error| self.is_readonly_application_header_error(error)))
             {
                 inner.transfer_c_read_error(last_error.as_ref());
             }
@@ -10967,6 +11255,7 @@ impl Statement {
         self.c_v1_retained_expiry_diagnostic = false;
         self.c_v1_app_aggregate_diagnostic = false;
         self.c_v1_write_exec_diagnostic = false;
+        self.c_nested_write_diagnostic = false;
 
         // Empty / comment-only SQL (`stmt.is_none()` with no parsed statement)
         if self.stmt.is_none() && matches!(parse_one(&self.raw_sql), Ok((None, _))) {
@@ -10975,6 +11264,8 @@ impl Statement {
         }
 
         if matches!(self.lifecycle, StatementLifecycle::Ready) {
+            self.legacy_order_sort = None;
+            self.bound_limit_sort_skipped = false;
             // vdbeapi.c:865–867: a fresh VM can discard an idle interrupt.
             inner.clear_idle_interrupt(shared);
             if let Some(ref mut cb) = inner.trace_hook
@@ -11280,12 +11571,20 @@ impl Statement {
         }
         // TEMP may change without expiring a held statement when the TEMP schema
         // is unopened. The private sort must still use the active storage policy.
-        if self.c_machine_vm.as_ref().is_some_and(|vm| vm.prog.binary_sort_column.is_none()
+        let mut serial_sort = None;
+        if let Some(vm) = self.c_machine_vm.as_ref().filter(|vm| vm.prog.binary_sort_column.is_none()
             && !vdbe_host::custom_sort_policy_matches(inner, &vm.prog, self.stmt.as_ref(), false))
         {
-            self.c_machine_vm = None;
+            if vm.prog.worker_file_sort && !self.c_machine_fixed && !self.expired {
+                serial_sort = vdbe_host::mixed_stock_without_rowid_serial_sort_program(
+                    inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(),
+                );
+            }
+            if serial_sort.is_none() {
+                self.c_machine_vm = None;
+            }
         }
-        let mut mapped_program = self.mapped_read_program(inner);
+        let mut mapped_program = serial_sort.or_else(|| self.mapped_read_program(inner));
         if mapped_program.is_none() && !self.uses_registered_builtin_memory_sort(inner)
             && (self.c_machine_fixed || !vdbe_host::registered_worker_file_sort(inner, self.stmt.as_ref(), false))
         {
@@ -11342,9 +11641,11 @@ impl Statement {
                         seq == inner.db_set.c_expire_seq() && self.compiled_c_expire_seq != seq
                     });
                 let header_write_expired = self.expired && self.is_application_header_write();
+                let read_pragma_expired = self.expired
+                    && (self.is_integrity_or_quick_check_pragma() || self.is_table_info_pragma());
                 if expired_before_run
                     && (prepared_function_list || flag_pragma_expired || function_expired
-                        || builtin_collation_expired || header_write_expired)
+                        || builtin_collation_expired || header_write_expired || read_pragma_expired)
                 {
                     // Legacy step leaves the connection diagnostic unchanged.
                     // Reset and finalize still return the statement's SQLITE_SCHEMA.
@@ -11456,6 +11757,10 @@ impl Statement {
                 }
             }
             StmtCategory::NoLockPragma => {
+                if self.is_table_info_pragma() {
+                    // The argumentless program expires itself without opening a read transaction.
+                    self.expired = true;
+                }
                 if self.mode == PrepareMode::V1 && self.is_journal_mode_pragma() {
                     // pragma.c emits OP_Expire before OP_JournalMode, even when
                     // execution later aborts before returning a result row.
@@ -11583,6 +11888,7 @@ impl Statement {
                                 );
                                 StatementLifecycle::Running(RunningExec::ReturningWrite {
                                     rows: iter,
+                                    vm_steps: None,
                                     abort_snapshot,
                                     pending_changes: None,
                                 })
@@ -12200,6 +12506,11 @@ impl Statement {
                     }
                 }
 
+                if self.check_pragma_runs_once(inner) || self.is_table_info_pragma() {
+                    // pragma.c emits OP_Expire(1, 1) before the PRAGMA body.
+                    // The current execution continues. The next step sees expiration.
+                    self.expired = true;
+                }
                 let stmt_ref = self.stmt.as_ref().expect("non-empty statement");
                 let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let prev_ts = inner.runtime.stmt_timestamp_ms;
@@ -12233,6 +12544,7 @@ impl Statement {
                         execute_read_body(ctx, stmt_ref, &self.params)
                     },
                 );
+                self.legacy_order_sort = stmt_tx.legacy_order_sort;
                 // `EXPLAIN <stmt>` of a statement C's code generator (the port) supports: the
                 // rows are C's listing.
                 let exec_res = match &self.c_explain {
@@ -12881,6 +13193,25 @@ impl Statement {
                 }
                 let mut expire_self_only = false;
                 let mut legacy_view_schema_changed = false;
+                let returning = match stmt_ref {
+                    Stmt::Insert(insert) => !insert.returning.is_empty(),
+                    Stmt::Update(update) => !update.returning.is_empty(),
+                    Stmt::Delete(delete) => !delete.returning.is_empty(),
+                    _ => false,
+                };
+                let step_live_vm = !self.c_machine_fixed
+                    && machine_write_ref.is_some_and(|program| {
+                        if returning {
+                            vdbe_host::has_parkable_returning_tail(program)
+                        } else {
+                            program.n_res_column == 0
+                        }
+                    });
+                let mut vm_steps = (returning && machine_write_ref.is_some() && !step_live_vm)
+                    .then(vdbe_host::ReturningVmSteps::default);
+                let prior_write_counters = self.write_vm_counters;
+                let mut parked_vm = None;
+                let mut engine_interrupted = false;
                 let exec_res = inner.with_exec_ctx(
                     shared,
                     summary,
@@ -12893,7 +13224,22 @@ impl Statement {
                                 ctx.runtime.stmt_timestamp_ms =
                                     Some(ctx.db_set.main_btree().pager().vfs().current_unix_millis());
                             }
-                            return vdbe_host::run_write(ctx, prog, (params_ref, param_text_encodings), raw_sql_ref);
+                            if step_live_vm {
+                                let mut vm = Box::new(vdbe_host::begin_write_vm(
+                                    ctx, prog, (params_ref, param_text_encodings), raw_sql_ref,
+                                )?);
+                                vm.a_counter = prior_write_counters;
+                                let step = vdbe_host::step_parked_write(ctx, &mut vm, false, raw_sql_ref);
+                                parked_vm = Some(vm);
+                                return step.map(|row| engine::QueryOutput {
+                                    rows: row.into_iter().collect(),
+                                    column_names: Vec::new(),
+                                });
+                            }
+                            return vdbe_host::run_write(
+                                ctx, prog, (params_ref, param_text_encodings), raw_sql_ref,
+                                vm_steps.as_mut(),
+                            );
                         }
                         if let Some(cookie) = legacy_view_cookie {
                             // Use the snapshot that normal view materialization will read.
@@ -12930,16 +13276,17 @@ impl Statement {
                         }
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt_ref)?;
                         engine::vtab_begin_for_dml(ctx, stmt_ref)?;
-                        ctx.stmt_tx.defer_returning_changes = match stmt_ref {
-                            Stmt::Insert(insert) => !insert.returning.is_empty(),
-                            Stmt::Update(update) => !update.returning.is_empty(),
-                            Stmt::Delete(delete) => !delete.returning.is_empty(),
-                            _ => false,
-                        };
-                        execute_write_body(ctx, stmt_ref, params_ref)
+                        ctx.stmt_tx.defer_returning_changes = returning;
+                        let result = execute_write_body(ctx, stmt_ref, params_ref);
+                        engine_interrupted = (returning || matches!(stmt_ref, Stmt::CreateIndex(_)))
+                            && result.as_ref().is_err_and(|error| error.code == ErrorCode::Interrupt)
+                            && !vdbe_host::exec_switch_on();
+                        result
                     },
                 );
                 inner.runtime.stmt_timestamp_ms = prev_ts;
+                self.engine_sort_operations =
+                    self.engine_sort_operations.wrapping_add(stmt_tx.sort_operations);
 
                 if self.c_prepared_default_cache.is_some() || self.c_prepared_auto_vacuum.is_some() { self.expired = true; }
                 let mut touched_write_instances =
@@ -13010,6 +13357,9 @@ impl Statement {
                         if stmt_tx.temp_ddl_expired {
                             self.compiled_c_expire_seq = inner.db_set.c_expire_seq();
                         }
+                        if stmt_tx.advisory_expired_all {
+                            inner.advisory_expire_generation += 1;
+                        }
                         if self.compiled_schema_generation != inner.schema_generation
                             || self.compiled_v1_expire_generation != inner.v1_expire_generation
                         {
@@ -13018,17 +13368,53 @@ impl Statement {
                             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
                         }
 
+                        if let Some(mut vm) = parked_vm {
+                            let mut rows = out.rows.into_iter();
+                            if let Some(row) = rows.next() {
+                                debug_assert!(rows.next().is_none());
+                                debug_assert_eq!(stmt_tx.exec_depth, 1);
+                                debug_assert!(stmt_tx.subprogram_stack.is_empty());
+                                self.lifecycle = StatementLifecycle::Running(
+                                    RunningExec::ParkedReturningWrite(Box::new(ParkedReturningWrite {
+                                        vm,
+                                        function_generation: stmt_tx.prepared_function_generation,
+                                        statement_savepoint: stmt_tx.stmt_sp_slot,
+                                        abort_snapshot,
+                                    })),
+                                );
+                                return Ok(StepResult::Row(Row::new(row)));
+                            }
+                            let completion = inner.finish_activity(
+                                hid,
+                                ActivityFinish::WriteCompleted {
+                                    abort_snapshot,
+                                    pending_changes: stmt_tx.pending_changes.take(),
+                                },
+                                shared,
+                            );
+                            return self.complete_parked_returning(inner, shared, &mut vm, completion);
+                        }
+                        if let Some(steps) = &vm_steps {
+                            debug_assert_eq!(steps.rows.len(), out.rows.len());
+                        }
                         let mut iter = out.rows.into_iter();
                         if let Some(first_row) = iter.next() {
                             // Keep write lease & transaction open while paused at `StepResult::Row`!
+                            let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
+                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                            *step_cnt = step_cnt.wrapping_add(delta);
                             self.lifecycle =
                                 StatementLifecycle::Running(RunningExec::ReturningWrite {
                                     rows: iter,
+                                    vm_steps,
                                     abort_snapshot,
                                     pending_changes: stmt_tx.pending_changes.take(),
                                 });
                             Ok(StepResult::Row(Row::new(first_row)))
                         } else {
+                            let terminal = vm_steps.as_ref().map_or(0, |steps| steps.terminal);
+                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                            *step_cnt = step_cnt.wrapping_add(terminal);
                             match inner.finish_activity(
                                 hid,
                                 ActivityFinish::WriteCompleted {
@@ -13051,9 +13437,34 @@ impl Statement {
                             }
                         }
                     }
-                    Err(err) => {
-                        let final_err =
+                    Err(mut err) => {
+                        let nested_error = stmt_tx.add_column_virtual_type_error.take();
+                        if nested_error.is_some() && !self.c_nested_extended_codes {
+                            // pragmaVtabNext returns sqlite3_finalize's masked code.
+                            err.extended_code = err.code as i32;
+                        }
+                        let mut vm_interrupted = vm_steps.as_ref().is_some_and(|steps| steps.interrupted)
+                            || (parked_vm.is_some() && err.code == ErrorCode::Interrupt);
+                        let executed = vm_steps.map_or(0, |steps| {
+                            steps.rows.into_iter().fold(steps.terminal, u32::wrapping_add)
+                        });
+                        {
+                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                            *step_cnt = step_cnt.wrapping_add(executed);
+                        }
+                        let mut final_err =
                             inner.abort_write_statement(hid, &err, abort_snapshot, shared);
+                        if let Some(mut vm) = parked_vm {
+                            if err.code != ErrorCode::Interrupt
+                                && !vm.not_halted
+                                && let Err(int_err) = vdbe_host::complete_parked_write_progress(inner, &mut vm)
+                            {
+                                vm_interrupted = int_err.code == ErrorCode::Interrupt;
+                                stmt_tx.fk_check_before_result = false;
+                                final_err = SqliteError::new(int_err.code, &final_err.message);
+                            }
+                            self.write_vm_counters = vm.a_counter;
+                        }
                         let retained = if self.mode == PrepareMode::V1
                             && stmt_tx.fk_check_before_result
                             && final_err.extended_code == extended::SQLITE_CONSTRAINT_FOREIGNKEY
@@ -13067,9 +13478,124 @@ impl Statement {
                         self.lifecycle = StatementLifecycle::Halted {
                             last_error: Some(retained),
                         };
+                        if self.mode == PrepareMode::V1
+                            && final_err == err
+                            && let Some(nested_error) = nested_error
+                        {
+                            // The legacy step preserves the nested connection message.
+                            // Reset/finalize later expose the outer VM's generic constraint.
+                            inner.transfer_c_read_error(Some(&nested_error));
+                            inner.c_connection_diagnostic_code = ErrorCode::Error;
+                            self.c_nested_write_diagnostic = true;
+                        }
+                        if self.mode == PrepareMode::V1
+                            && (vm_interrupted || engine_interrupted)
+                            && final_err.code == ErrorCode::Interrupt
+                            && inner.uses_default_interrupt_flag(shared)
+                        {
+                            // sqlite3Step returns SQLITE_ERROR for V1 while sqlite3_reset
+                            // and sqlite3_finalize use the interruption retained above.
+                            self.c_v1_write_exec_diagnostic = true;
+                            inner.c_connection_diagnostic_code = ErrorCode::Error;
+                            return Err(inner.legacy_c_step_error().with_conflict_effect(final_err.conflict_effect));
+                        }
+                        if self.mode == PrepareMode::V1
+                            && let Some(offset) = stmt_tx.legacy_schema_reparse_offset
+                            && final_err == err
+                        {
+                            // V1 step keeps the nested parser's connection offset.
+                            // Reset/finalize transfer the outer statement error.
+                            inner.c_error_byte_offset = i32::try_from(offset).unwrap_or(-1);
+                            return Err(final_err.with_offset(offset));
+                        }
                         Err(final_err)
                     }
                 }
+            }
+        }
+    }
+
+    fn complete_parked_returning(
+        &mut self,
+        inner: &mut ConnectionInner,
+        shared: &ConnectionShared,
+        vm: &mut sqliters_vdbe::vdbe::Vdbe,
+        completion: Result<()>,
+    ) -> Result<StepResult> {
+        let progress = vdbe_host::complete_parked_write_progress(inner, vm);
+        let interrupted = progress.as_ref().is_err_and(|error| error.code == ErrorCode::Interrupt);
+        self.write_vm_counters = vm.a_counter;
+        let result = progress.and(completion);
+        self.complete_parked_returning_step(inner, shared, result, interrupted)
+    }
+
+    fn complete_parked_returning_step(
+        &mut self,
+        inner: &mut ConnectionInner,
+        shared: &ConnectionShared,
+        result: Result<()>,
+        interrupted: bool,
+    ) -> Result<StepResult> {
+        self.lifecycle = StatementLifecycle::Halted {
+            last_error: result.as_ref().err().cloned(),
+        };
+        if interrupted && self.mode == PrepareMode::V1 && inner.uses_default_interrupt_flag(shared)
+            && let Err(error) = &result && error.code == ErrorCode::Interrupt
+        {
+            self.c_v1_write_exec_diagnostic = true;
+            inner.c_connection_diagnostic_code = ErrorCode::Error;
+            return Err(inner.legacy_c_step_error().with_conflict_effect(error.conflict_effect));
+        }
+        result.map(|()| StepResult::Done)
+    }
+
+    fn advance_parked_returning(
+        &mut self,
+        hid: HandleId,
+        shared: &ConnectionShared,
+        inner: &mut ConnectionInner,
+        mut state: Box<ParkedReturningWrite>,
+    ) -> Result<StepResult> {
+        let summary = inner.activity.summary_excluding(hid, &inner.db_set);
+        let prev_timestamp = inner.runtime.stmt_timestamp_ms;
+        if prev_timestamp.is_none() {
+            inner.runtime.stmt_timestamp_ms =
+                Some(inner.db_set.main_btree().pager().vfs().current_unix_millis());
+        }
+        let mut stmt_tx = state.returning_tail_tracker();
+        let mut expire_self_only = false;
+        let step = inner.with_exec_ctx(shared, summary, &mut stmt_tx, &mut expire_self_only, |ctx| {
+            vdbe_host::step_parked_write(ctx, &mut state.vm, true, &self.raw_sql)
+        });
+        inner.runtime.stmt_timestamp_ms = prev_timestamp;
+        match step {
+            Ok(Some(row)) => {
+                self.lifecycle = StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state));
+                Ok(StepResult::Row(Row::new(row)))
+            }
+            Ok(None) => {
+                let completion = inner.finish_activity(
+                    hid,
+                    ActivityFinish::WriteCompleted {
+                        abort_snapshot: state.abort_snapshot,
+                        pending_changes: stmt_tx.pending_changes.take(),
+                    },
+                    shared,
+                );
+                self.complete_parked_returning(inner, shared, &mut state.vm, completion)
+            }
+            Err(error) => {
+                let mut interrupted = error.code == ErrorCode::Interrupt;
+                let mut final_err = inner.abort_write_statement(hid, &error, state.abort_snapshot, shared);
+                if !interrupted
+                    && !state.vm.not_halted
+                    && let Err(int_err) = vdbe_host::complete_parked_write_progress(inner, &mut state.vm)
+                {
+                    interrupted = int_err.code == ErrorCode::Interrupt;
+                    final_err = SqliteError::new(int_err.code, &final_err.message);
+                }
+                self.write_vm_counters = state.vm.a_counter;
+                self.complete_parked_returning_step(inner, shared, Err(final_err), interrupted)
             }
         }
     }
@@ -13431,6 +13957,7 @@ impl Statement {
 
             RunningExec::ReturningWrite {
                 rows,
+                vm_steps,
                 abort_snapshot,
                 pending_changes,
             } => {
@@ -13440,12 +13967,29 @@ impl Statement {
                     self.lifecycle = StatementLifecycle::Halted {
                         last_error: Some(final_err.clone()),
                     };
+                    if self.mode == PrepareMode::V1
+                        && final_err.code == ErrorCode::Interrupt
+                        && inner.uses_default_interrupt_flag(shared)
+                    {
+                        self.c_v1_write_exec_diagnostic = true;
+                        inner.c_connection_diagnostic_code = ErrorCode::Error;
+                        return Err(inner.legacy_c_step_error().with_conflict_effect(final_err.conflict_effect));
+                    }
                     return Err(final_err);
                 }
 
                 if let Some(vals) = rows.next() {
+                    let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
+                    let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                    *step_cnt = step_cnt.wrapping_add(delta);
                     Ok(StepResult::Row(Row::new(vals)))
                 } else {
+                    let terminal = vm_steps.as_ref().map_or(0, |steps| {
+                        debug_assert!(steps.rows.is_empty());
+                        steps.terminal
+                    });
+                    let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                    *step_cnt = step_cnt.wrapping_add(terminal);
                     let snap = abort_snapshot.clone();
                     match inner.finish_activity(
                         hid,
@@ -13467,6 +14011,15 @@ impl Statement {
                         }
                     }
                 }
+            }
+
+            RunningExec::ParkedReturningWrite(_) => {
+                let StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) =
+                    std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready)
+                else {
+                    unreachable!("matched above");
+                };
+                self.advance_parked_returning(hid, shared, inner, state)
             }
 
             RunningExec::IncrementalVacuum {
@@ -15201,6 +15754,144 @@ mod tests {
     use super::*;
     use sqliters_vfs::MemoryVfs;
 
+    #[test]
+    fn write_returning_v1_cancellation_keeps_reset_error() {
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
+
+        let on = vdbe_host::exec_switch_on();
+        for mode in [PrepareMode::V1, PrepareMode::V2] {
+            for custom_interrupt in [false, true] {
+                let db = Connection::open_in_memory().unwrap();
+                db.execute_batch(
+                    "PRAGMA foreign_keys=ON;
+                     CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                     INSERT INTO parent VALUES(1);
+                     CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);",
+                ).unwrap();
+                if custom_interrupt {
+                    db.set_interrupt_flag(Some(Arc::new(AtomicBool::new(false)))).unwrap();
+                }
+                let mut stmt = db.prepare_with_mode(
+                    "INSERT INTO item VALUES(10,1,'valid'),(11,1,'valid') RETURNING id;",
+                    mode,
+                ).unwrap();
+                assert_eq!(stmt.c_program_for_testing().is_some(), on);
+                db.progress_handler(1, Some(Box::new(|| true))).unwrap();
+                let error = stmt.step().unwrap_err();
+                let legacy = mode == PrepareMode::V1 && !custom_interrupt;
+                assert_eq!(error.code, if legacy { ErrorCode::Error } else { ErrorCode::Interrupt });
+                assert_eq!(stmt.c_legacy_autoreset_transfers_diagnostic(), legacy);
+                assert_eq!(stmt.machine_stmt_status(VM_STEP, false), if on { 4 } else { 0 });
+
+                db.progress_handler(0, None).unwrap();
+                let reset = stmt.reset().unwrap_err();
+                assert_eq!((reset.code, reset.message.as_str()), (ErrorCode::Interrupt, "interrupted"));
+                assert_eq!(stmt.machine_stmt_status(VM_STEP, true), if on { 4 } else { 0 });
+                assert!(db.query("SELECT id FROM item", &[]).unwrap().rows.is_empty());
+                assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+                assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+                assert_eq!(stmt.step().unwrap(), StepResult::Done);
+                assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn write_returning_vm_drives_progress_at_public_boundaries() {
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
+        use std::sync::atomic::AtomicU32;
+
+        if !vdbe_host::exec_switch_on() {
+            return;
+        }
+
+        // The matching SQLite 3.54.1 program returns rows at steps 57 and 60.
+        // Step 61 is the final Next, and step 62 halts and commits.
+        for (cancel_at, terminal_steps, expected_rows) in [(0, 62, 2), (61, 61, 0), (62, 62, 2)] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);",
+            )
+            .unwrap();
+            let mut stmt = db.prepare(
+                "INSERT INTO item VALUES(10,'one'),(20,'two') RETURNING k;",
+            )
+            .unwrap();
+            let calls = Arc::new(AtomicU32::new(0));
+            let progress_count = Arc::clone(&calls);
+            db.progress_handler(1, Some(Box::new(move || {
+                let step = progress_count.fetch_add(1, Ordering::Relaxed) + 1;
+                cancel_at != 0 && step >= cancel_at
+            })))
+            .unwrap();
+            for (id, steps) in [(10, 57), (20, 60)] {
+                assert!(matches!(stmt.step().unwrap(), StepResult::Row(row) if row.get_i64(0) == Some(id)));
+                assert!(stmt.is_busy());
+                assert_eq!(stmt.machine_stmt_status(VM_STEP, false), steps);
+                assert_eq!(calls.load(Ordering::Relaxed), steps);
+            }
+            let terminal = stmt.step();
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, false), terminal_steps);
+            assert_eq!(calls.load(Ordering::Relaxed), terminal_steps);
+            db.progress_handler(0, None).unwrap();
+            if cancel_at == 0 {
+                assert_eq!(terminal.unwrap(), StepResult::Done);
+                stmt.reset().unwrap();
+            } else {
+                assert_eq!(terminal.unwrap_err().code, ErrorCode::Interrupt);
+                assert_eq!(stmt.reset().unwrap_err().code, ErrorCode::Interrupt);
+            }
+            assert!(db.is_autocommit());
+            let result = db.query("SELECT count(*) FROM item", &[]).unwrap();
+            assert_eq!(result.rows[0].get_i64(0), Some(expected_rows));
+            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn write_returning_vm_steps_follow_public_boundaries() {
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             INSERT INTO parent VALUES(1);
+             CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);
+             INSERT INTO item VALUES(1,1,'start'),(2,1,'start'),(3,1,'start'),
+                                    (4,1,'start'),(5,1,'start'),(6,1,'start');",
+        )
+        .unwrap();
+        let mut stmt = db.prepare(
+            "INSERT INTO item(id,owner,value) VALUES(?1,1,'one'),(?2,1,'two')
+             RETURNING id AS written,owner;",
+        ).unwrap();
+        let on = vdbe_host::exec_switch_on();
+        assert_eq!(stmt.c_program_for_testing().is_some(), on);
+        let expected = |number| if on { number } else { 0 };
+
+        stmt.bind(1, Value::Integer(10)).unwrap();
+        stmt.bind(2, Value::Integer(11)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+        assert_eq!(stmt.machine_stmt_status(VM_STEP, true), expected(78));
+        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);
+        assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), expected(4));
+        stmt.reset().unwrap();
+        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), expected(4));
+
+        stmt.bind(1, Value::Integer(12)).unwrap();
+        stmt.bind(2, Value::Integer(13)).unwrap();
+        assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), expected(82));
+        assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), expected(86));
+        assert_eq!(stmt.step().unwrap(), StepResult::Done);
+        assert_eq!(stmt.machine_stmt_status(VM_STEP, true), expected(88));
+        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);
+    }
+
     /// The direct point `UPDATE` / `DELETE` plans must be indistinguishable from the VDBE
     /// programs they shadow: same outcome and error per statement, same `changes()` /
     /// `total_changes()`, same progress-tick count, same table and index contents. One
@@ -16796,6 +17487,1112 @@ mod tests {
         }
     }
 
+    fn assert_main_check_pragma_lifecycle(cases: &[String], uses_comparator: bool) {
+        fn assert_connection_status(conn: &Connection, code: ErrorCode, message: &str, offset: i32) {
+            let session = conn.shared.enter().unwrap();
+            let inner = session.inner();
+            assert_eq!(inner.c_connection_diagnostic_code, code);
+            assert_eq!(inner.c_retained_error_message.as_deref().unwrap_or(code.as_str()), message);
+            assert_eq!(inner.c_error_byte_offset, offset);
+        }
+
+        fn run(conn: &Connection, stmt: &mut Statement) {
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_connection_status(conn, ErrorCode::Row, "another row available", -1);
+            assert_eq!(stmt.step().unwrap(), StepResult::Done);
+            assert_connection_status(conn, ErrorCode::Done, "no more rows available", -1);
+        }
+
+        let conn = Connection::open_in_memory().unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        conn.register_collation("BINARY", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            right.cmp(left)
+        }).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(x TEXT, y TEXT);
+             CREATE INDEX ix ON t(x);
+             CREATE INDEX iy ON t(y DESC);
+             INSERT INTO t VALUES ('a', 'one'), ('b', 'two'), ('c', 'three');"
+        ).unwrap();
+
+        for sql in cases {
+            calls.lock().unwrap().clear();
+            let mut legacy = conn.prepare_v1(sql).unwrap();
+            run(&conn, &mut legacy);
+            let pairs = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(!pairs.is_empty(), uses_comparator);
+            assert!(legacy.c_legacy_autoreset_transfers_diagnostic());
+            legacy.reset().unwrap();
+            assert_connection_status(&conn, ErrorCode::Ok, "not an error", -1);
+
+            let error = legacy.step().unwrap_err();
+            assert_eq!((error.extended_code, error.message.as_str(), error.c_offset()), (1, "not an error", -1));
+            assert!(legacy.c_v1_expired_before_run());
+            assert!(!legacy.c_cleanup_transfers_diagnostic());
+            let error = legacy.reset().unwrap_err();
+            assert_eq!((error.extended_code, error.message.as_str(), error.c_offset()), (17, "not an error", -1));
+            assert_connection_status(&conn, ErrorCode::Ok, "not an error", -1);
+
+            let prior = conn.prepare("SELECT absent FROM main.t").err().unwrap();
+            assert_eq!((prior.code, prior.message.as_str(), prior.offset),
+                (ErrorCode::Error, "no such column: absent", Some(7)));
+            for _ in 0..2 {
+                let error = legacy.step().unwrap_err();
+                assert_eq!((error.extended_code, error.message, error.offset), (1, prior.message.clone(), prior.offset));
+                assert_connection_status(&conn, ErrorCode::Error, "no such column: absent", 7);
+            }
+            let error = legacy.finalize().unwrap_err();
+            assert_eq!((error.extended_code, error.message, error.offset), (17, prior.message, prior.offset));
+            assert_connection_status(&conn, ErrorCode::Error, "no such column: absent", 7);
+            assert!(calls.lock().unwrap().is_empty());
+
+            let mut stmt = conn.prepare(sql).unwrap();
+            for reprepare_count in 0u32..3 {
+                assert_eq!(stmt.c_reprepare_status().0, reprepare_count.saturating_sub(1));
+                run(&conn, &mut stmt);
+                assert_eq!(stmt.c_reprepare_status(), (reprepare_count, false));
+                assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), pairs);
+                if reprepare_count < 2 {
+                    stmt.reset().unwrap();
+                    assert_eq!(stmt.c_reprepare_status(), (reprepare_count, false));
+                    assert_connection_status(&conn, ErrorCode::Ok, "not an error", -1);
+                }
+            }
+            stmt.finalize().unwrap();
+            assert_connection_status(&conn, ErrorCode::Ok, "not an error", -1);
+
+            let mut auto = conn.prepare_v1(sql).unwrap();
+            run(&conn, &mut auto);
+            let error = auto.step().unwrap_err();
+            assert_eq!((error.extended_code, error.message.as_str()), (1, "not an error"));
+            assert_connection_status(&conn, ErrorCode::Ok, "not an error", -1);
+            assert_eq!(auto.finalize().unwrap_err().extended_code, 17);
+        }
+
+        for sql in ["EXPLAIN PRAGMA main.integrity_check", "EXPLAIN PRAGMA main.quick_check", "SELECT 1"] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            for _ in 0..2 {
+                while let StepResult::Row(_) = stmt.step().unwrap() {}
+                stmt.reset().unwrap();
+                assert_eq!(stmt.c_reprepare_status().0, 0, "{sql}");
+            }
+            stmt.finalize().unwrap();
+        }
+    }
+
+    fn main_check_pragma_table_cases(pragma: &str) -> [String; 4] {
+        [
+            format!("PRAGMA main.{pragma}"),
+            format!("PRAGMA main.{pragma}(t)"),
+            format!("PRAGMA {pragma}"),
+            format!("PRAGMA {pragma}('t')"),
+        ]
+    }
+
+    #[test]
+    fn main_integrity_check_has_c_one_shot_prepare_lifecycle() {
+        assert_main_check_pragma_lifecycle(&main_check_pragma_table_cases("integrity_check"), true);
+    }
+
+    #[test]
+    fn main_quick_check_has_c_one_shot_prepare_lifecycle() {
+        assert_main_check_pragma_lifecycle(&main_check_pragma_table_cases("quick_check"), false);
+    }
+
+    #[test]
+    fn main_check_pragma_numeric_limit_has_c_one_shot_prepare_lifecycle() {
+        for (pragma, uses_comparator) in [("integrity_check", true), ("quick_check", false)] {
+            let mut cases = Vec::new();
+            for (arg, limit) in [
+                ("1", 1), ("+2", 2), ("0", 0), ("-0", 0), ("-2", 2),
+                ("2147483647", i64::from(i32::MAX)), ("-2147483647", i64::from(i32::MAX)),
+                ("0x7fffffff", i64::from(i32::MAX)), ("-0x7", 7), ("0007", 7),
+            ] {
+                for schema in ["main.", ""] {
+                    let sql = format!("PRAGMA {schema}{pragma}({arg})");
+                    let (stmt, _) = parse_one(&sql).unwrap();
+                    assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::Integer(n)), .. })
+                        if n == limit), "{sql}");
+                    cases.push(sql);
+                }
+            }
+            for arg in ["2147483648", "-2147483648", "0x80000000"] {
+                let sql = format!("PRAGMA main.{pragma}({arg})");
+                let (stmt, _) = parse_one(&sql).unwrap();
+                assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::String(name)), .. })
+                    if name == arg), "{sql}");
+            }
+            assert_main_check_pragma_lifecycle(&cases, uses_comparator);
+        }
+    }
+
+    #[test]
+    fn main_check_pragma_decimal_limit_has_c_one_shot_prepare_lifecycle() {
+        for (pragma, uses_comparator) in [("integrity_check", true), ("quick_check", false)] {
+            let mut cases = Vec::new();
+            for (arg, limit) in [
+                ("1.5", 1), ("-1.5", 1), ("+1.5", 1),
+                ("0.5", 0), ("-0.5", 0), ("00.9", 0),
+                ("2e2", 2), ("-2E-3", 2), ("+0e4", 0), ("1e+2", 1),
+                ("2147483647.9", i64::from(i32::MAX)),
+                ("-2147483647e9", i64::from(i32::MAX)), ("1.", 1),
+            ] {
+                for schema in ["main.", ""] {
+                    let sql = format!("PRAGMA {schema}{pragma}({arg})");
+                    let (stmt, _) = parse_one(&sql).unwrap();
+                    assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::Integer(n)), .. })
+                        if n == limit), "{sql}");
+                    cases.push(sql);
+                }
+            }
+            for (arg, name) in [
+                (".5", ".5"), ("-.5", "-.5"), ("+.5", ".5"),
+                ("2147483648.0", "2147483648.0"), ("-2147483648.0", "-2147483648.0"),
+                ("2147483648e-10", "2147483648e-10"),
+            ] {
+                let sql = format!("PRAGMA main.{pragma}({arg})");
+                let (stmt, _) = parse_one(&sql).unwrap();
+                assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::String(token)), .. })
+                    if token == name), "{sql}");
+            }
+            for arg in ["0.5_0", "1e1_0"] {
+                assert!(parse_one(&format!("PRAGMA main.{pragma}({arg})")).is_err());
+            }
+            assert_main_check_pragma_lifecycle(&cases, uses_comparator);
+        }
+    }
+
+    #[test]
+    fn main_check_pragma_resolves_missing_table_during_c_prepare() {
+        fn diagnostic(conn: &Connection) -> (ErrorCode, i32, Option<String>, TransactionState) {
+            let session = conn.shared.enter().unwrap();
+            let inner = session.inner();
+            (
+                inner.c_connection_diagnostic_code,
+                inner.c_error_byte_offset,
+                inner.c_retained_error_message.clone(),
+                inner.db_set.main_btree().transaction_state(),
+            )
+        }
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE item(x); INSERT INTO item VALUES (1);
+              CREATE TABLE ".5"(x); INSERT INTO ".5" VALUES (2);
+              CREATE TABLE "2147483648.0"(x); INSERT INTO "2147483648.0" VALUES (3);"#
+        ).unwrap();
+        for transaction in [false, true] {
+            if transaction {
+                conn.execute_batch("BEGIN; SELECT x FROM main.item;").unwrap();
+            }
+            let transaction_state = diagnostic(&conn).3;
+            for mode in [PrepareMode::V1, PrepareMode::V2] {
+                for pragma in ["integrity_check", "quick_check"] {
+                    for (schema, prefix) in [("main.", "main."), ("MAIN.", "main."), ("", "")] {
+                        for (arg, name) in [
+                            ("missing_table", "missing_table"), ("'missing name'", "missing name"),
+                            ("-.5", "-.5"), ("2147483648", "2147483648"), ("0x80000000", "0x80000000"),
+                        ] {
+                            let prior = conn.prepare("SELECT absent FROM main.item").err().unwrap();
+                            assert_eq!(prior.c_offset(), 7);
+                            let sql = format!("PRAGMA {schema}{pragma}({arg})");
+                            let err = conn.prepare_with_mode(&sql, mode).err().expect(&sql);
+                            let message = format!("no such table: {prefix}{name}");
+                            assert_eq!((err.extended_code, err.c_offset(), err.message.as_str()),
+                                (1, -1, message.as_str()), "{sql}");
+                            assert_eq!(diagnostic(&conn), (ErrorCode::Error, -1, Some(message), transaction_state));
+                            assert_eq!(conn.is_autocommit(), !transaction);
+
+                            let mut next = conn.prepare("SELECT x FROM main.item").unwrap();
+                            assert_eq!(diagnostic(&conn), (ErrorCode::Ok, -1, None, transaction_state));
+                            assert_eq!(next.step().unwrap(), StepResult::Row(Row::new(vec![Value::Integer(1)])));
+                            assert_eq!(next.step().unwrap(), StepResult::Done);
+                            next.finalize().unwrap();
+                            assert_eq!(diagnostic(&conn), (ErrorCode::Ok, -1, None, transaction_state));
+                        }
+                    }
+                    for arg in ["item", ".5", "2147483648.0", "1.5"] {
+                        let sql = format!("PRAGMA main.{pragma}({arg})");
+                        let mut stmt = conn.prepare_with_mode(&sql, mode).unwrap();
+                        assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                        assert_eq!(stmt.step().unwrap(), StepResult::Done);
+                        stmt.finalize().unwrap();
+                    }
+                }
+            }
+            if transaction {
+                conn.execute_batch("ROLLBACK").unwrap();
+                assert!(conn.is_autocommit());
+            }
+        }
+    }
+
+    #[test]
+    fn main_check_pragma_resolves_double_quoted_table_name() {
+        let conn = Connection::open_in_memory().unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        conn.register_collation("BINARY", move |left, right| {
+            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
+            right.cmp(left)
+        }).unwrap();
+        let names = ["4", "4.5", "-7", "+7", "", "a.b", "ordinary"];
+        for (index, name) in names.iter().enumerate() {
+            conn.execute_batch(&format!(
+                r#"CREATE TABLE "{name}"(x TEXT COLLATE NOCASE);
+                   CREATE INDEX i{index} ON "{name}"(x COLLATE BINARY);
+                   INSERT INTO "{name}" VALUES ('{index}:b'), ('{index}:a'), ('{index}:c');"#
+            )).unwrap();
+        }
+        let query = |sql: &str| {
+            calls.lock().unwrap().clear();
+            let output = conn.query(sql, &[]).unwrap();
+            assert_eq!(output.rows, [Row::new(vec![Value::Text("ok".into())])], "{sql}");
+            std::mem::take(&mut *calls.lock().unwrap())
+        };
+        let full = query("PRAGMA main.integrity_check");
+        for (index, name) in names.iter().enumerate() {
+            for (pragma, uses_comparator) in [("integrity_check", true), ("quick_check", false)] {
+                let double = format!(r#"PRAGMA main.{pragma}("{name}")"#);
+                let (stmt, _) = parse_one(&double).unwrap();
+                assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::String(n)), .. })
+                    if n == *name));
+                let observed = query(&double);
+                let single = format!("PRAGMA main.{pragma}('{name}')");
+                assert_eq!(observed, query(&single));
+                assert_eq!(!observed.is_empty(), uses_comparator);
+                let prefix = format!("{index}:");
+                assert!(observed.iter().all(|(left, right)| left.starts_with(&prefix) && right.starts_with(&prefix)));
+                assert!(observed.len() < full.len());
+            }
+        }
+        for value in ["4", "4.5"] {
+            assert_eq!(query(&format!("PRAGMA main.integrity_check({value})")), full);
+        }
+        for mode in [PrepareMode::V1, PrepareMode::V2] {
+            for pragma in ["integrity_check", "quick_check"] {
+                let sql = format!(r#"PRAGMA MAIN.{pragma}("7missing")"#);
+                let err = conn.prepare_with_mode(&sql, mode).err().expect(&sql);
+                assert_eq!((err.extended_code, err.c_offset(), err.message.as_str()),
+                    (1, -1, "no such table: main.7missing"));
+            }
+        }
+    }
+
+    #[test]
+    fn main_check_pragma_resolves_bracket_and_backtick_table_names() {
+        let conn = Connection::open_in_memory().unwrap();
+        let tick = char::from(96);
+        let escaped_name = format!("tick{tick}ed");
+        let names = ["4", "4.5", "-7", "+7", "", "a.b", "ordinary", escaped_name.as_str()];
+        for name in names {
+            conn.execute_batch(&format!(
+                r#"CREATE TABLE "{name}"(x); INSERT INTO "{name}" VALUES (1);"#
+            )).unwrap();
+        }
+        for pragma in ["integrity_check", "quick_check"] {
+            for name in names {
+                let escaped = name.replace(tick, &format!("{tick}{tick}"));
+                for arg in [format!("[{name}]"), format!("{tick}{escaped}{tick}")] {
+                    let sql = format!("PRAGMA MAIN.{pragma}({arg})");
+                    let (stmt, _) = parse_one(&sql).unwrap();
+                    assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::String(n)), .. })
+                        if n == name));
+                    for mode in [PrepareMode::V1, PrepareMode::V2] {
+                        let mut stmt = conn.prepare_with_mode(&sql, mode).unwrap();
+                        assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                        assert_eq!(stmt.step().unwrap(), StepResult::Done);
+                        stmt.finalize().unwrap();
+                    }
+                }
+            }
+            for arg in ["[7missing]".to_owned(), format!("{tick}7missing{tick}")] {
+                for mode in [PrepareMode::V1, PrepareMode::V2] {
+                    let sql = format!("PRAGMA MAIN.{pragma}({arg})");
+                    let err = conn.prepare_with_mode(&sql, mode).err().expect(&sql);
+                    assert_eq!((err.extended_code, err.c_offset(), err.message.as_str()),
+                        (1, -1, "no such table: main.7missing"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_temp_check_pragma_has_c_one_shot_prepare_lifecycle() {
+        fn rows(stmt: &mut Statement) {
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.step().unwrap(), StepResult::Done);
+        }
+
+        for storage in ["MEMORY", "FILE"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!(
+                r#"PRAGMA temp_store={storage};
+                   CREATE TABLE item(x); INSERT INTO main.item VALUES (9);
+                   CREATE TEMP TABLE item(x); INSERT INTO temp.item VALUES (1);
+                   CREATE TEMP TABLE "4"(x); INSERT INTO temp."4" VALUES (2);"#
+            )).unwrap();
+            for pragma in ["integrity_check", "quick_check"] {
+                for arg in ["", "(item)", r#"("4")"#] {
+                    let sql = format!("PRAGMA TEMP.{pragma}{arg}");
+                    let mut legacy = conn.prepare_v1(&sql).unwrap();
+                    rows(&mut legacy);
+                    legacy.reset().unwrap();
+                    let prior = conn.prepare("SELECT absent FROM temp.item").err().unwrap();
+                    assert_eq!(prior.c_offset(), 7);
+                    for _ in 0..2 {
+                        let step = legacy.step().unwrap_err();
+                        assert_eq!((step.extended_code, step.c_offset(), step.message.as_str()),
+                            (1, 7, prior.message.as_str()));
+                    }
+                    let reset = legacy.reset().unwrap_err();
+                    assert_eq!((reset.extended_code, reset.c_offset(), reset.message.as_str()),
+                        (17, 7, prior.message.as_str()));
+                    legacy.finalize().unwrap();
+
+                    let mut stmt = conn.prepare(&sql).unwrap();
+                    for count in 0..3 {
+                        rows(&mut stmt);
+                        assert_eq!(stmt.c_reprepare_status(), (count, false));
+                        stmt.reset().unwrap();
+                        assert_eq!(stmt.c_reprepare_status(), (count, false));
+                    }
+                    stmt.finalize().unwrap();
+                }
+                for mode in [PrepareMode::V1, PrepareMode::V2] {
+                    let missing = format!(r#"PRAGMA TEMP.{pragma}("7missing")"#);
+                    let error = conn.prepare_with_mode(&missing, mode).err().expect(&missing);
+                    assert_eq!((error.extended_code, error.c_offset(), error.message.as_str()),
+                        (1, -1, "no such table: temp.7missing"));
+                }
+            }
+            assert_eq!(conn.query("SELECT x FROM main.item", &[]).unwrap().rows,
+                [Row::new(vec![Value::Integer(9)])]);
+        }
+    }
+
+    #[test]
+    fn explicit_temp_check_numeric_limit_has_c_one_shot_prepare_lifecycle() {
+        fn temp_is_open(conn: &Connection) -> bool {
+            conn.shared.enter().unwrap().inner().db_set.is_temp_open()
+        }
+
+        for storage in ["MEMORY", "FILE"] {
+            for present in [false, true] {
+                for mode in [PrepareMode::V1, PrepareMode::V2] {
+                    for pragma in ["integrity_check", "quick_check"] {
+                        for limit in ["0", "1", "-2", "1.5"] {
+                            let conn = Connection::open_in_memory().unwrap();
+                            conn.execute_batch(&format!("PRAGMA temp_store={storage}")).unwrap();
+                            if present {
+                                conn.execute_batch(
+                                    r#"CREATE TEMP TABLE "4"(x); INSERT INTO temp."4" VALUES(1);"#
+                                ).unwrap();
+                            }
+                            assert_eq!(temp_is_open(&conn), present);
+                            let sql = format!("PRAGMA TEMP.{pragma}({limit})");
+                            let mut stmt = conn.prepare_with_mode(&sql, mode).unwrap();
+                            assert!(temp_is_open(&conn));
+                            for run in 0..3 {
+                                if mode == PrepareMode::V1 && run > 0 {
+                                    let step = stmt.step().unwrap_err();
+                                    assert_eq!((step.extended_code, step.c_offset(), step.message.as_str()),
+                                        (1, -1, "not an error"));
+                                    let reset = stmt.reset().unwrap_err();
+                                    assert_eq!((reset.extended_code, reset.c_offset(), reset.message.as_str()),
+                                        (17, -1, "not an error"));
+                                } else {
+                                    assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                                    assert_eq!(stmt.step().unwrap(), StepResult::Done);
+                                    stmt.reset().unwrap();
+                                }
+                                let count = if mode == PrepareMode::V1 { 0 } else { run };
+                                assert_eq!(stmt.c_reprepare_status(), (count, false));
+                            }
+                            stmt.finalize().unwrap();
+
+                            let quoted = format!(r#"PRAGMA TEMP.{pragma}("4")"#);
+                            if present {
+                                assert_eq!(conn.query(&quoted, &[]).unwrap().rows,
+                                    [Row::new(vec![Value::Text("ok".into())])]);
+                            } else {
+                                let error = conn.prepare_with_mode(&quoted, mode).err().expect(&quoted);
+                                assert_eq!((error.extended_code, error.c_offset(), error.message.as_str()),
+                                    (1, -1, "no such table: temp.4"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_attached_check_pragma_has_c_one_shot_prepare_lifecycle() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE item(x);
+            INSERT INTO item VALUES(9);
+            ATTACH ':memory:' AS Spare;
+            ATTACH ':memory:' AS Aux;
+            CREATE TABLE Aux.item(x);
+            CREATE TABLE Aux."4"(x);
+            INSERT INTO Aux.item VALUES(3);
+            "#
+        ).unwrap();
+
+        for pragma in ["integrity_check", "quick_check"] {
+            for arg in ["", "(item)", r#"("4")"#, "(0)", "(2)", "(-2)"] {
+                let sql = format!("PRAGMA aUx.{pragma}{arg}");
+                let mut legacy = conn.prepare_v1(&sql).unwrap();
+                assert_eq!(legacy.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                assert_eq!(legacy.step().unwrap(), StepResult::Done);
+                legacy.reset().unwrap();
+                for _ in 0..2 {
+                    let step = legacy.step().unwrap_err();
+                    assert_eq!((step.extended_code, step.c_offset(), step.message.as_str()),
+                        (1, -1, "not an error"));
+                    let reset = legacy.reset().unwrap_err();
+                    assert_eq!((reset.extended_code, reset.c_offset(), reset.message.as_str()),
+                        (17, -1, "not an error"));
+                }
+                legacy.finalize().unwrap();
+
+                let mut stmt = conn.prepare(&sql).unwrap();
+                for run in 0..3 {
+                    assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                    assert_eq!(stmt.c_reprepare_status(), (run, false));
+                    stmt.reset().unwrap();
+                    assert_eq!(stmt.c_reprepare_status(), (run, false));
+                }
+                stmt.finalize().unwrap();
+            }
+            for mode in [PrepareMode::V1, PrepareMode::V2] {
+                for (schema, arg, offset, message) in [
+                    ("AUX", "missing_table", -1, "no such table: Aux.missing_table"),
+                    ("Ghost", "item", 7, "unknown database Ghost"),
+                    (r#""Gh ost""#, "item", 7, r#"unknown database "Gh ost""#),
+                ] {
+                    let sql = format!("PRAGMA {schema}.{pragma}({arg})");
+                    let error = conn.prepare_with_mode(&sql, mode).err().expect(&sql);
+                    assert_eq!((error.extended_code, error.c_offset(), error.message.as_str()),
+                        (1, offset, message));
+                }
+            }
+        }
+        assert_eq!(conn.query("SELECT x FROM main.item", &[]).unwrap().rows,
+            [Row::new(vec![Value::Integer(9)])]);
+        assert_eq!(conn.query("SELECT x FROM Aux.item", &[]).unwrap().rows,
+            [Row::new(vec![Value::Integer(3)])]);
+    }
+
+    #[test]
+    fn unqualified_multi_schema_check_pragma_has_c_one_shot_prepare_lifecycle() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE same_name(x);
+            INSERT INTO same_name VALUES(9);
+            CREATE TABLE ".5"(x);
+            CREATE TEMP TABLE same_name(x);
+            INSERT INTO temp.same_name VALUES(1);
+            ATTACH ':memory:' AS Aux;
+            CREATE TABLE Aux.attach_tie(x);
+            ATTACH ':memory:' AS Spare;
+            CREATE TABLE Spare.attach_tie(x);
+            "#
+        ).unwrap();
+
+        for pragma in ["integrity_check", "quick_check"] {
+            for arg in ["", "(same_name)", "(attach_tie)", "(.5)", "(0)", "(-2)"] {
+                let sql = format!("PRAGMA {pragma}{arg}");
+                let mut legacy = conn.prepare_v1(&sql).unwrap();
+                assert_eq!(legacy.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                assert_eq!(legacy.step().unwrap(), StepResult::Done);
+                legacy.reset().unwrap();
+                for _ in 0..2 {
+                    let step = legacy.step().unwrap_err();
+                    assert_eq!((step.extended_code, step.c_offset(), step.message.as_str()),
+                        (1, -1, "not an error"));
+                    let reset = legacy.reset().unwrap_err();
+                    assert_eq!((reset.extended_code, reset.c_offset(), reset.message.as_str()),
+                        (17, -1, "not an error"));
+                }
+                legacy.finalize().unwrap();
+
+                let mut stmt = conn.prepare(&sql).unwrap();
+                for run in 0..3 {
+                    assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                    assert_eq!(stmt.c_reprepare_status(), (run, false));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+            for mode in [PrepareMode::V1, PrepareMode::V2] {
+                for (arg, name) in [
+                    ("missing_table", "missing_table"),
+                    (r#""7missing""#, "7missing"),
+                    (".6", ".6"),
+                    ("2147483648", "2147483648"),
+                ] {
+                    let sql = format!("PRAGMA {pragma}({arg})");
+                    let error = conn.prepare_with_mode(&sql, mode).err().expect(&sql);
+                    assert_eq!((error.extended_code, error.c_offset(), error.message.as_str()),
+                        (1, -1, format!("no such table: {name}").as_str()));
+                }
+            }
+        }
+        assert_eq!(conn.query("SELECT x FROM same_name", &[]).unwrap().rows,
+            [Row::new(vec![Value::Integer(1)])]);
+        assert_eq!(conn.query("SELECT x FROM main.same_name", &[]).unwrap().rows,
+            [Row::new(vec![Value::Integer(9)])]);
+    }
+
+    #[test]
+    fn check_pragma_resolves_catalog_aliases_by_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE main.m(x);
+             CREATE TEMP TABLE t(x);
+             ATTACH ':memory:' AS Aux;
+             CREATE TABLE Aux.a(x);"
+        ).unwrap();
+        for (schema, name, db_id) in [
+            (None, "sqlite_schema", DatabaseId::MAIN),
+            (None, "sqlite_master", DatabaseId::MAIN),
+            (None, "sqlite_temp_schema", DatabaseId::TEMP),
+            (None, "sqlite_temp_master", DatabaseId::TEMP),
+            (Some("TeMp"), "sqlite_master", DatabaseId::TEMP),
+            (Some("aUx"), "sqlite_schema", DatabaseId(2)),
+        ] {
+            let target = QualifiedName { schema: schema.map(str::to_owned), name: name.to_owned() };
+            let session = conn.shared.enter().unwrap();
+            assert_eq!(session.inner().db_set.resolve_catalog_table(&target).unwrap(), Some(db_id));
+        }
+
+        for pragma in ["integrity_check", "quick_check"] {
+            for (schema, name) in [
+                ("", "sqlite_schema"),
+                ("", "sqlite_temp_master"),
+                ("TeMp.", "sqlite_master"),
+                ("aUx.", "sqlite_schema"),
+            ] {
+                let sql = format!("PRAGMA {schema}{pragma}({name})");
+                let mut stmt = conn.prepare(&sql).unwrap();
+                for pass in 0..3 {
+                    assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                    assert_eq!(stmt.c_reprepare_status(), (pass, false));
+                    stmt.reset().unwrap();
+                }
+                stmt.finalize().unwrap();
+            }
+            for (schema, actual) in [("mAiN", "main"), ("aUx", "Aux")] {
+                for name in ["sqlite_temp_master", "sqlite_temp_schema"] {
+                    for mode in [PrepareMode::V1, PrepareMode::V2] {
+                        let sql = format!("PRAGMA {schema}.{pragma}({name})");
+                        let err = conn.prepare_with_mode(&sql, mode).err().expect(&sql);
+                        let message = format!("no such table: {actual}.{name}");
+                        assert_eq!((err.extended_code, err.c_offset(), err.message.as_str()),
+                            (1, -1, message.as_str()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_main_quick_check_executes_its_generated_program() {
+        use sqliters_vdbe::opcodes::{OP_IntegrityCk, OP_OpenRead};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+        use sqliters_vdbe::vdbeaux::P4;
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE t(x); INSERT INTO t VALUES (NULL),(1),(2.5),('text'),(x'0102');
+             CREATE TABLE typed(x REAL NOT NULL DEFAULT 17.5); INSERT INTO typed DEFAULT VALUES;"
+        ).unwrap();
+        let sql = "PRAGMA main.quick_check(t)";
+        for use_machine in [false, true] {
+            let _switch = if use_machine { vdbe_host::ForceMachine::on() }
+                else { vdbe_host::ForceMachine::off() };
+            let explain = db.prepare("EXPLAIN PRAGMA main.quick_check(t)").unwrap();
+            let program = explain.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 28);
+            let check = &program.a_op[4];
+            assert_eq!((check.opcode, check.p1, check.p2, check.p3, check.p5),
+                (OP_IntegrityCk, 1, 2, 8, 0));
+            assert_eq!(check.p4, P4::IntArray(vec![0, 2]));
+            let read = &program.a_op[12];
+            assert_eq!((read.opcode, read.p2, read.p3), (OP_OpenRead, 2, 0));
+            explain.finalize().unwrap();
+
+            let mut stmt = db.prepare(sql).unwrap();
+            assert_eq!(stmt.c_program_for_testing().is_some(), use_machine);
+            if let Some(program) = stmt.c_program_for_testing() {
+                assert_eq!(program.a_op.len(), 28);
+                assert_eq!(program.a_op[4].p4, P4::IntArray(vec![0, 2]));
+            }
+            for run in 0..3 {
+                assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0, use_machine);
+                assert_eq!(stmt.c_reprepare_status(), (run, false));
+                stmt.reset().unwrap();
+            }
+            stmt.finalize().unwrap();
+
+            for fallback in ["PRAGMA quick_check(t)", "PRAGMA main.integrity_check(t)",
+                             "PRAGMA main.quick_check(typed)"] {
+                let mut statement = db.prepare(fallback).unwrap();
+                assert!(statement.c_program_for_testing().is_none());
+                assert_eq!(statement.step().unwrap(),
+                    StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+                statement.finalize().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn text_main_quick_check_uses_the_generated_storage_type_check() {
+        use sqliters_vdbe::opcodes::OP_IsType;
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+        use sqliters_vdbe::vdbeaux::P4;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for declared in ["TEXT", "VARCHAR(17)", "CLOB"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared});
+                 INSERT INTO t VALUES (NULL),(1),(2.5),('text'),(x'0102');"
+            )).unwrap();
+            let types = db.query("SELECT typeof(x) FROM t ORDER BY rowid", &[]).unwrap();
+            assert_eq!(types.rows.iter().map(|row| row.get_str(0).unwrap()).collect::<Vec<_>>(),
+                ["null", "text", "text", "text", "blob"]);
+
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 33);
+            let op = &program.a_op[17];
+            assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5), (OP_IsType, 1, 22, 0, 0x1c));
+            assert_eq!(op.p4, P4::Int32(5));
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn numeric_main_quick_check_rechecks_text_after_affinity() {
+        use sqliters_vdbe::opcodes::{OP_Affinity, OP_IsType, OP_RealAffinity};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+        use sqliters_vdbe::vdbeaux::P4;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for declared in ["INT", "INTEGER", "NUMERIC"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared});
+                 INSERT INTO t VALUES (NULL),(1),('2.5'),('3.0'),('0x10'),('ordinary'),(x'0102');"
+            )).unwrap();
+            let types = db.query("SELECT typeof(x) FROM t ORDER BY rowid", &[]).unwrap();
+            assert_eq!(types.rows.iter().map(|row| row.get_str(0).unwrap()).collect::<Vec<_>>(),
+                ["null", "integer", "real", "integer", "text", "text", "blob"]);
+
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 36);
+            for (pc, p1, p3, p5) in [(17, 1, 0, 0x1b), (20, -1, 3, 0x1c)] {
+                let op = &program.a_op[pc];
+                assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5),
+                    (OP_IsType, p1, 25, p3, p5));
+                assert_eq!(op.p4, P4::Int32(5));
+            }
+            let op = &program.a_op[19];
+            assert_eq!((op.opcode, op.p1, op.p2, op.p3), (OP_Affinity, 3, 1, 0));
+            assert_eq!(op.p4, P4::Static("C"));
+            assert!(program.a_op.iter().all(|op| op.opcode != OP_RealAffinity));
+
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn real_main_quick_check_affinity_follows_the_column_load() {
+        use sqliters_vdbe::opcodes::{OP_Affinity, OP_Column, OP_IsType, OP_RealAffinity};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+        use sqliters_vdbe::vdbeaux::P4;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for declared in ["REAL", "FLOAT", "DOUBLE PRECISION"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared});
+                 INSERT INTO t VALUES (NULL),(1),('2.5'),('3.0'),('0x10'),('ordinary'),(x'0102');"
+            )).unwrap();
+            let values = db.query("SELECT x FROM t ORDER BY rowid", &[]).unwrap();
+            assert_eq!(values.rows, [
+                Row::new(vec![Value::Null]),
+                Row::new(vec![Value::Real(1.0)]),
+                Row::new(vec![Value::Real(2.5)]),
+                Row::new(vec![Value::Real(3.0)]),
+                Row::new(vec![Value::Text("0x10".into())]),
+                Row::new(vec![Value::Text("ordinary".into())]),
+                Row::new(vec![Value::Blob(vec![1, 2])]),
+            ]);
+
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 37);
+            for (pc, p1, p3, p5) in [(17, 1, 0, 0x1b), (21, -1, 3, 0x1c)] {
+                let op = &program.a_op[pc];
+                assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5),
+                    (OP_IsType, p1, 26, p3, p5));
+                assert_eq!(op.p4, P4::Int32(5));
+            }
+            let column = &program.a_op[18];
+            assert_eq!((column.opcode, column.p1, column.p2, column.p3), (OP_Column, 1, 0, 3));
+            let real = &program.a_op[19];
+            assert_eq!((real.opcode, real.p1, real.p2, real.p3, real.p5),
+                (OP_RealAffinity, 3, 0, 0, 0));
+            assert!(!real.p4.is_used());
+            let numeric = &program.a_op[20];
+            assert_eq!((numeric.opcode, numeric.p1, numeric.p2, numeric.p3), (OP_Affinity, 3, 1, 0));
+            assert_eq!(numeric.p4, P4::Static("C"));
+
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    #[allow(non_upper_case_globals)]
+    fn blob_main_quick_check_accepts_each_storage_class() {
+        use sqliters_vdbe::opcodes::{OP_Affinity, OP_Column, OP_IsType, OP_Next, OP_RealAffinity};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for declared in ["BLOB", "bLoB"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared});
+                 INSERT INTO t VALUES (NULL),(1),(2.5),('3.0'),(x'0102');
+                 CREATE TABLE sized(x BLOB(8) NOT NULL DEFAULT x'99'); INSERT INTO sized DEFAULT VALUES;"
+            )).unwrap();
+            let values = db.query("SELECT x FROM t ORDER BY rowid", &[]).unwrap();
+            assert_eq!(values.rows, [
+                Row::new(vec![Value::Null]),
+                Row::new(vec![Value::Integer(1)]),
+                Row::new(vec![Value::Real(2.5)]),
+                Row::new(vec![Value::Text("3.0".into())]),
+                Row::new(vec![Value::Blob(vec![1, 2])]),
+            ]);
+
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 28);
+            let column = &program.a_op[16];
+            assert_eq!((column.opcode, column.p1, column.p2, column.p3, column.p5),
+                (OP_Column, 1, 0, 3, 128));
+            assert_eq!(program.a_op[17].opcode, OP_Next);
+            assert!(program.a_op.iter().all(|op|
+                !matches!(op.opcode, OP_IsType | OP_Affinity | OP_RealAffinity)));
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+
+            let mut sized = db.prepare("PRAGMA main.quick_check(sized)").unwrap();
+            assert!(sized.c_program_for_testing().is_none());
+            assert_eq!(sized.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            sized.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn sized_blob_main_quick_check_uses_resolved_affinity() {
+        use sqliters_vdbe::opcodes::{OP_IsType, OP_Next};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for (declared, opcodes, type_tests) in [
+            ("BLOB(8)", 28, 0),
+            ("BLOB(32)", 28, 0),
+            ("bLoB ( 16 )", 28, 0),
+            ("opaque BLOB", 28, 0),
+            ("BLOB TEXT", 33, 1),
+            ("BLOB INT", 36, 2),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared});
+                 INSERT INTO t VALUES (NULL),(1),(2.5),('3.0'),(x'0102');"
+            )).unwrap();
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), opcodes);
+            assert_eq!(program.a_op.iter().filter(|op| op.opcode == OP_IsType).count(), type_tests);
+            if type_tests == 0 {
+                assert_eq!(program.a_op[17].opcode, OP_Next);
+            }
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn not_null_blob_main_quick_check_loads_real_values() {
+        use sqliters_vdbe::opcodes::{OP_Column, OP_IsType, OP_Next, OP_NotNull};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+        use sqliters_vdbe::vdbeaux::P4;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for declared in ["", "BLOB ", "BLOB(8) "] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared}NOT NULL);
+                 INSERT INTO t VALUES (0),(2.5),('3.0'),(x'0102');"
+            )).unwrap();
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 35);
+            let type_check = &program.a_op[17];
+            assert_eq!((type_check.opcode, type_check.p1, type_check.p2, type_check.p3, type_check.p5),
+                (OP_IsType, 1, 24, 0, 0x0d));
+            assert_eq!(type_check.p4, P4::Int32(5));
+            let column = &program.a_op[18];
+            assert_eq!((column.opcode, column.p1, column.p2, column.p3, column.p5),
+                (OP_Column, 1, 0, 3, 0));
+            let not_null = &program.a_op[19];
+            assert_eq!((not_null.opcode, not_null.p1, not_null.p2), (OP_NotNull, 3, 24));
+            assert_eq!(program.a_op[24].opcode, OP_Next);
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn not_null_text_main_quick_check_runs_both_checks() {
+        use sqliters_vdbe::opcodes::{OP_Column, OP_Goto, OP_IsType, OP_Next, OP_NotNull, OP_ResultRow};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+        use sqliters_vdbe::vdbeaux::P4;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for declared in ["TEXT", "VARCHAR(17)", "CLOB"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared} NOT NULL);
+                 INSERT INTO t VALUES (0),(2.5),('3.0'),(x'0102');"
+            )).unwrap();
+            let data = db.query("SELECT typeof(x) FROM t ORDER BY rowid", &[]).unwrap();
+            assert_eq!(data.rows.iter().map(|row| row.get_str(0).unwrap()).collect::<Vec<_>>(),
+                ["text", "text", "text", "blob"]);
+
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 38);
+            for (pc, target, mask) in [(17, 22, 0x0d), (22, 27, 0x1c)] {
+                let op = &program.a_op[pc];
+                assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5),
+                    (OP_IsType, 1, target, 0, mask));
+                assert_eq!(op.p4, P4::Int32(5));
+            }
+            assert_eq!(program.a_op[18].opcode, OP_Column);
+            assert_eq!((program.a_op[19].opcode, program.a_op[19].p2), (OP_NotNull, 22));
+            assert_eq!((program.a_op[21].opcode, program.a_op[21].p2), (OP_Goto, 24));
+            assert_eq!(program.a_op[24].opcode, OP_ResultRow);
+            assert_eq!(program.a_op[27].opcode, OP_Next);
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn not_null_numeric_main_quick_check_rechecks_text_after_loading() {
+        use sqliters_vdbe::opcodes::{OP_Affinity, OP_Column, OP_Goto, OP_IsType, OP_NotNull, OP_RealAffinity};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+        use sqliters_vdbe::vdbeaux::P4;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for declared in ["INT", "INTEGER", "NUMERIC"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared} NOT NULL);
+                 INSERT INTO t VALUES (0),(1),(2.5),('3.0'),('0x10'),('ordinary'),(x'0102');"
+            )).unwrap();
+            let data = db.query("SELECT typeof(x) FROM t ORDER BY rowid", &[]).unwrap();
+            assert_eq!(data.rows.iter().map(|row| row.get_str(0).unwrap()).collect::<Vec<_>>(),
+                ["integer", "integer", "real", "integer", "text", "text", "blob"]);
+
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 41);
+            for (pc, p1, p2, p3, mask) in [(17, 1, 22, 0, 0x0d), (22, 1, 30, 0, 0x1b),
+                                          (25, -1, 30, 3, 0x1c)] {
+                let op = &program.a_op[pc];
+                assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5), (OP_IsType, p1, p2, p3, mask));
+                assert_eq!(op.p4, P4::Int32(5));
+            }
+            assert_eq!((program.a_op[19].opcode, program.a_op[19].p2), (OP_NotNull, 22));
+            assert_eq!((program.a_op[21].opcode, program.a_op[21].p2), (OP_Goto, 27));
+            let column = &program.a_op[23];
+            assert_eq!((column.opcode, column.p1, column.p2, column.p3), (OP_Column, 1, 0, 3));
+            let affinity = &program.a_op[24];
+            assert_eq!((affinity.opcode, affinity.p1, affinity.p2), (OP_Affinity, 3, 1));
+            assert_eq!(affinity.p4, P4::Static("C"));
+            assert!(program.a_op.iter().all(|op| op.opcode != OP_RealAffinity));
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn not_null_real_main_quick_check_applies_real_affinity_twice() {
+        use sqliters_vdbe::opcodes::{OP_Affinity, OP_Column, OP_Goto, OP_IsType, OP_NotNull, OP_RealAffinity};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+        use sqliters_vdbe::vdbeaux::P4;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        for declared in ["REAL", "FLOAT", "DOUBLE PRECISION"] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(x {declared} NOT NULL);
+                 INSERT INTO t VALUES (0),(1),(2.5),('3.0'),('0x10'),('ordinary'),(x'0102');"
+            )).unwrap();
+            let data = db.query("SELECT typeof(x) FROM t ORDER BY rowid", &[]).unwrap();
+            assert_eq!(data.rows.iter().map(|row| row.get_str(0).unwrap()).collect::<Vec<_>>(),
+                ["real", "real", "real", "real", "text", "text", "blob"]);
+
+            let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+            let program = stmt.c_program_for_testing().unwrap();
+            assert_eq!(program.a_op.len(), 43);
+            for (pc, p1, p2, p3, mask) in [(17, 1, 23, 0, 0x0d), (23, 1, 32, 0, 0x1b),
+                                          (27, -1, 32, 3, 0x1c)] {
+                let op = &program.a_op[pc];
+                assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5), (OP_IsType, p1, p2, p3, mask));
+                assert_eq!(op.p4, P4::Int32(5));
+            }
+            for pc in [18, 24] {
+                let column = &program.a_op[pc];
+                assert_eq!((column.opcode, column.p1, column.p2, column.p3), (OP_Column, 1, 0, 3));
+                let real = &program.a_op[pc + 1];
+                assert_eq!((real.opcode, real.p1, real.p2, real.p3), (OP_RealAffinity, 3, 0, 0));
+            }
+            assert_eq!((program.a_op[20].opcode, program.a_op[20].p2), (OP_NotNull, 23));
+            assert_eq!((program.a_op[22].opcode, program.a_op[22].p2), (OP_Goto, 29));
+            let numeric = &program.a_op[26];
+            assert_eq!((numeric.opcode, numeric.p1, numeric.p2), (OP_Affinity, 3, 1));
+            assert_eq!(numeric.p4, P4::Static("C"));
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+            assert_eq!(stmt.c_reprepare_status(), (1, false));
+            stmt.finalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn blob_main_quick_check_runs_a_simple_check_on_the_cursor_row() {
+        use sqliters_vdbe::opcodes::{OP_Column, OP_Gt, OP_Integer};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE t(x BLOB CHECK (x > 0));
+             INSERT INTO t VALUES (NULL),(1),(2.5),('ordinary'),(x'0102');
+             CREATE TABLE outside(x BLOB CHECK (x >= 0));
+             INSERT INTO outside VALUES (1);"
+        ).unwrap();
+        let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+        let program = stmt.c_program_for_testing().unwrap();
+        assert_eq!(program.a_op.len(), 35);
+        let load = &program.a_op[17];
+        assert_eq!((load.opcode, load.p1, load.p2, load.p3), (OP_Column, 1, 0, 11));
+        let zero = &program.a_op[18];
+        assert_eq!((zero.opcode, zero.p1, zero.p2), (OP_Integer, 0, 12));
+        let compare = &program.a_op[19];
+        assert_eq!((compare.opcode, compare.p1, compare.p2, compare.p3, compare.p5),
+            (OP_Gt, 12, 24, 11, 81));
+        assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+        assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
+        stmt.reset().unwrap();
+        assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+        assert_eq!(stmt.c_reprepare_status(), (1, false));
+        stmt.finalize().unwrap();
+
+        let mut other = db.prepare("PRAGMA main.quick_check(outside)").unwrap();
+        assert!(other.c_program_for_testing().is_none());
+        assert_eq!(other.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+        other.finalize().unwrap();
+
+        db.execute_batch("PRAGMA ignore_check_constraints=ON;").unwrap();
+        let mut ignored = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+        assert_eq!(ignored.c_program_for_testing().unwrap().a_op.len(), 28);
+        assert_eq!(ignored.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+        ignored.finalize().unwrap();
+    }
+
+    #[test]
+    fn blob_main_quick_check_uses_the_record_header_for_check_is_not_null() {
+        use sqliters_vdbe::opcodes::{OP_Column, OP_Next, OP_NotNull};
+        use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+        let _switch = vdbe_host::ForceMachine::on();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE t(x BLOB CHECK (x IS NOT NULL));
+             INSERT INTO t VALUES (0),(1),(2.5),('3.0'),('0x10'),('ordinary'),(x'0102');"
+        ).unwrap();
+        let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
+        let program = stmt.c_program_for_testing().unwrap();
+        assert_eq!(program.a_op.len(), 34);
+        let load = &program.a_op[17];
+        assert_eq!((load.opcode, load.p1, load.p2, load.p3, load.p5), (OP_Column, 1, 0, 11, 128));
+        let not_null = &program.a_op[18];
+        assert_eq!((not_null.opcode, not_null.p1, not_null.p2), (OP_NotNull, 11, 23));
+        assert_eq!(program.a_op[23].opcode, OP_Next);
+        assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+        assert_eq!(stmt.step().unwrap(), StepResult::Done);
+        assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 52);
+        stmt.reset().unwrap();
+        assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
+        assert_eq!(stmt.c_reprepare_status(), (1, false));
+        stmt.finalize().unwrap();
+    }
+
     #[test]
     fn ignore_check_constraints_is_frozen_for_prepared_integrity_checks() {
         for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
@@ -17861,5 +19658,319 @@ mod c_parity_tests {
         assert_eq!(fields(&vfs, Path::new("/h2aux.db")), (4, 3));
         assert_eq!(fields(&vfs, path), (0, 0));
         assert!(conn.try_close().is_ok());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn group64_named_collation_reverse_covering_index_uses_last_and_prev() {
+    use sqliters_vdbe::Opcode;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for (physical, query_order, expected) in [
+            ("ASC", "DESC", [Some("one"), Some("three"), Some("two"), None]),
+            ("DESC", "ASC", [None, Some("two"), Some("three"), Some("one")]),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            let comparisons = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&comparisons);
+            db.register_collation("reverse sort", move |left, right| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                right.cmp(left)
+            }).unwrap();
+            db.execute_batch(&format!(
+                r#"PRAGMA encoding='{encoding}'; CREATE TABLE rq(x COLLATE "reverse sort");
+                   INSERT INTO rq VALUES ('one'), (NULL), ('two'), ('three');
+                   CREATE INDEX rq_i ON rq(x {physical});"#
+            )).unwrap();
+
+            for order_expression in ["x", r#"x COLLATE "reverse sort""#] {
+                let sql = format!("SELECT x FROM rq ORDER BY {order_expression} {query_order}");
+                let mut statement = db.prepare(&sql).unwrap();
+                let program = statement.compiled_vdbe.as_ref().unwrap();
+                let code: Vec<_> = program.ops.iter().map(|op| op.opcode).collect();
+                assert!(code.contains(&Opcode::OpenReadIndex));
+                assert!(code.contains(&Opcode::Last) && code.contains(&Opcode::Prev));
+                assert!(!code.contains(&Opcode::SorterOpen));
+                assert!(!db.select_uses_temp_sort(&sql));
+                comparisons.store(0, Ordering::Relaxed);
+                for _ in 0..2 {
+                    let mut rows = Vec::new();
+                    while let StepResult::Row(row) = statement.step().unwrap() {
+                        assert!(matches!(&statement.lifecycle, StatementLifecycle::Running(RunningExec::Vdbe { .. })));
+                        rows.push(row.get_str(0).map(str::to_owned));
+                    }
+                    assert_eq!(rows.iter().map(|row| row.as_deref()).collect::<Vec<_>>(), expected);
+                    assert_eq!(comparisons.load(Ordering::Relaxed), 0, "{encoding}: {sql}");
+                    statement.reset().unwrap();
+                }
+                println!("{encoding} {physical} {order_expression} {query_order}: Last/Prev, native cursor, zero comparisons");
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn group64_named_collation_desc_covering_index_uses_rewind_and_next() {
+    use sqliters_vdbe::Opcode;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        let comparisons = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&comparisons);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            right.cmp(left)
+        })
+        .unwrap();
+        db.execute_batch(&format!(
+            r#"PRAGMA encoding='{encoding}'; CREATE TABLE rq(x COLLATE "reverse sort");
+               INSERT INTO rq VALUES ('one'), (NULL), ('two'), ('three');
+               CREATE INDEX rq_i ON rq(x DESC);"#
+        ))
+        .unwrap();
+
+        for order_expression in ["x", r#"x COLLATE "reverse sort""#] {
+            let sql = format!("SELECT x FROM rq ORDER BY {order_expression} DESC");
+            let mut statement = db.prepare(&sql).unwrap();
+            let program = statement.compiled_vdbe.as_ref().unwrap();
+            let cursor = program.ops.iter()
+                .find(|op| op.opcode == Opcode::OpenReadIndex).unwrap().p1;
+            for opcode in [Opcode::Rewind, Opcode::Next] {
+                assert!(program.ops.iter().any(|op| op.opcode == opcode && op.p1 == cursor));
+            }
+            assert!(!program.ops.iter().any(|op| matches!(
+                op.opcode, Opcode::Last | Opcode::Prev | Opcode::SorterOpen
+            )));
+            assert!(!db.select_uses_temp_sort(&sql));
+            comparisons.store(0, Ordering::Relaxed);
+            for _ in 0..2 {
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = statement.step().unwrap() {
+                    assert!(matches!(
+                        &statement.lifecycle, StatementLifecycle::Running(RunningExec::Vdbe { .. })
+                    ));
+                    rows.push(row.get_str(0).map(str::to_owned));
+                }
+                assert_eq!(
+                    rows.iter().map(|row| row.as_deref()).collect::<Vec<_>>(),
+                    [Some("one"), Some("three"), Some("two"), None]
+                );
+                assert_eq!(comparisons.load(Ordering::Relaxed), 0, "{encoding}: {sql}");
+                statement.reset().unwrap();
+            }
+            println!("{encoding} {order_expression} DESC: Rewind/Next, native cursor, zero comparisons");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn group64_named_collation_temp_covering_index_uses_temp_cursor() {
+    use sqliters_vdbe::Opcode;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let db = Connection::open_in_memory().unwrap();
+        let comparisons = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&comparisons);
+        db.register_collation("reverse sort", move |left, right| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            right.cmp(left)
+        })
+        .unwrap();
+        db.execute_batch(&format!(
+            r#"PRAGMA encoding='{encoding}';
+               CREATE TABLE same_name(x COLLATE "reverse sort");
+               INSERT INTO main.same_name VALUES ('main-z'), (NULL), ('main-a');
+               CREATE INDEX main.same_ix ON same_name(x ASC);
+               CREATE TEMP TABLE same_name(x COLLATE "reverse sort");
+               INSERT INTO temp.same_name VALUES ('one'), (NULL), ('two'), ('three');"#
+        ))
+        .unwrap();
+
+        let temp_asc = [None, Some("two"), Some("three"), Some("one")];
+        let temp_desc = [Some("one"), Some("three"), Some("two"), None];
+        let main_asc = [None, Some("main-z"), Some("main-a")];
+        for physical_order in ["ASC", "DESC"] {
+            db.execute_batch(&format!(
+                "CREATE INDEX temp.same_ix ON same_name(x {physical_order})"
+            )).unwrap();
+            for (table, expected_db, query_order, expected) in [
+                ("same_name", DatabaseId::TEMP, "ASC", &temp_asc[..]),
+                ("same_name", DatabaseId::TEMP, "DESC", &temp_desc[..]),
+                ("temp.same_name", DatabaseId::TEMP, "ASC", &temp_asc[..]),
+                ("temp.same_name", DatabaseId::TEMP, "DESC", &temp_desc[..]),
+                ("main.same_name", DatabaseId::MAIN, "ASC", &main_asc[..]),
+            ] {
+                let reversed = expected_db == DatabaseId::TEMP && physical_order != query_order;
+                let forward_ops = [Opcode::Rewind, Opcode::Next];
+                let reverse_ops = [Opcode::Last, Opcode::Prev];
+                let (scan_ops, other_ops) = if reversed {
+                    (reverse_ops, forward_ops)
+                } else {
+                    (forward_ops, reverse_ops)
+                };
+                let shapes = [
+                    ("x", "x"),
+                    ("x", r#"x COLLATE "reverse sort""#),
+                    (r#"x COLLATE "reverse sort" AS label"#, "label"),
+                    (r#"x COLLATE "reverse sort" AS "new name""#, r#""new name""#),
+                ];
+                let queries = if expected_db == DatabaseId::TEMP { &shapes[..] } else { &shapes[..3] };
+                for (projection, order) in queries {
+                    let sql = format!("SELECT {projection} FROM {table} ORDER BY {order} {query_order}");
+                    let mut statement = db.prepare(&sql).unwrap();
+                    let program = statement.compiled_vdbe.as_ref().unwrap();
+                    assert_eq!(program.referenced_db_mask(), 1u16 << expected_db.index());
+                    let index_open = program.ops.iter()
+                        .find(|op| op.opcode == Opcode::OpenReadIndex).unwrap();
+                    assert_eq!(index_open.db, expected_db);
+                    for opcode in scan_ops {
+                        assert!(program.ops.iter().any(|op| op.opcode == opcode && op.p1 == index_open.p1));
+                    }
+                    assert!(!program.ops.iter().any(|op| {
+                        op.opcode == Opcode::SorterOpen || other_ops.contains(&op.opcode)
+                    }));
+                    assert!(!db.select_uses_temp_sort(&sql));
+                    comparisons.store(0, Ordering::Relaxed);
+                    for _ in 0..2 {
+                        let mut rows = Vec::new();
+                        while let StepResult::Row(row) = statement.step().unwrap() {
+                            assert!(matches!(
+                                &statement.lifecycle, StatementLifecycle::Running(RunningExec::Vdbe { .. })
+                            ));
+                            rows.push(row.get_str(0).map(str::to_owned));
+                        }
+                        assert_eq!(rows.iter().map(|row| row.as_deref()).collect::<Vec<_>>(), expected);
+                        assert_eq!(comparisons.load(Ordering::Relaxed), 0, "{encoding}: {sql}");
+                        statement.reset().unwrap();
+                    }
+                    println!(
+                        "{encoding} {physical_order} {sql}: {scan_ops:?} on DatabaseId({}), zero comparisons",
+                        expected_db.index()
+                    );
+                }
+            }
+            db.execute_batch("DROP INDEX temp.same_ix").unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn group64_named_collation_temp_concat_alias_reads_expression_index() {
+    use sqliters_vdbe::Opcode;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let asc = [None, Some("two"), Some("three"), Some("one"), Some("17"), Some("02")];
+    let desc = [Some("02"), Some("17"), Some("one"), Some("three"), Some("two"), None];
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for store in ["DEFAULT", "FILE", "MEMORY"] {
+            for physical in ["ASC", "DESC"] {
+                let db = Connection::open_in_memory().unwrap();
+                db.register_collation("reverse sort", |left, right| right.cmp(left)).unwrap();
+                db.execute_batch(&format!(
+                    r#"PRAGMA encoding='{encoding}'; PRAGMA temp_store={store};
+                       CREATE TABLE same_name(x COLLATE "reverse sort");
+                       INSERT INTO main.same_name VALUES('main-z'), (NULL), ('main-a');
+                       CREATE INDEX main.same_ix ON same_name(x);
+                       CREATE TEMP TABLE same_name(x COLLATE "reverse sort", label TEXT);
+                       INSERT INTO temp.same_name VALUES
+                           ('one','f'), (NULL,'e'), ('two','d'), ('three','c'), (17,'b'), ('02','a');
+                       CREATE INDEX temp.same_ix
+                           ON same_name((x || '') COLLATE "reverse sort" {physical});"#
+                )).unwrap();
+
+                let comparisons = Arc::new(AtomicUsize::new(0));
+                let seen = Arc::clone(&comparisons);
+                db.register_fallible_collation("reverse sort", move |_, _| {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    Err(SqliteError::new(ErrorCode::Error, "unused compare"))
+                }).unwrap();
+
+                for (table, alias) in [("temp.same_name", "shifted"), ("same_name", r#""new name""#)] {
+                    for (order, natural_nulls, expected) in [
+                        ("ASC", " NULLS FIRST", &asc[..]), ("DESC", " NULLS LAST", &desc[..]),
+                    ] {
+                        let scan_ops = if order == physical {
+                            [Opcode::Rewind, Opcode::Next]
+                        } else {
+                            [Opcode::Last, Opcode::Prev]
+                        };
+                        for nulls in ["", natural_nulls] {
+                            let sql = format!(
+                                r#"SELECT (x || '') COLLATE "reverse sort" AS {alias}
+                                   FROM {table} ORDER BY {alias} {order}{nulls}"#
+                            );
+                            let mut stmt = db.prepare(&sql).unwrap();
+                            let program = stmt.compiled_vdbe.as_ref().unwrap();
+                            assert_eq!(program.referenced_db_mask(), 1 << DatabaseId::TEMP.index());
+                            let open = program.ops.iter()
+                                .find(|op| op.opcode == Opcode::OpenReadIndex).unwrap();
+                            assert_eq!(open.db, DatabaseId::TEMP);
+                            assert_eq!(open.comment.as_deref(), Some("same_ix"));
+                            for opcode in scan_ops {
+                                assert!(program.ops.iter().any(|op| op.opcode == opcode && op.p1 == open.p1));
+                            }
+                            assert!(program.ops.iter().any(|op| {
+                                op.opcode == Opcode::Column && op.p1 == open.p1 && op.p2 == 0
+                            }));
+                            assert!(!program.ops.iter().any(|op| matches!(
+                                op.opcode, Opcode::SorterOpen | Opcode::Concat
+                            )));
+                            assert!(!db.select_uses_temp_sort(&sql));
+
+                            for _ in 0..2 {
+                                let mut actual = Vec::new();
+                                while let StepResult::Row(row) = stmt.step().unwrap() {
+                                    assert!(matches!(
+                                        &stmt.lifecycle, StatementLifecycle::Running(RunningExec::Vdbe { .. })
+                                    ));
+                                    actual.push(row.get_str(0).map(str::to_owned));
+                                }
+                                assert_eq!(actual.iter().map(|row| row.as_deref()).collect::<Vec<_>>(), expected);
+                                assert_eq!(comparisons.load(Ordering::Relaxed), 0);
+                                stmt.reset().unwrap();
+                            }
+                            println!(
+                                "{encoding} {store} {physical} {table} {order}{nulls}: expression index key, zero comparisons"
+                            );
+                        }
+                    }
+                }
+
+                let calls = Arc::new(AtomicUsize::new(0));
+                let seen = Arc::clone(&calls);
+                db.register_scalar_function("fail_text", 1, FunctionFlags::NONE, move |_| {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    Err(SqliteError::new(ErrorCode::Error, "scalar stopped"))
+                }).unwrap();
+                let error = db.query(
+                    r#"SELECT (fail_text(x) || '') COLLATE "reverse sort" AS shifted
+                       FROM temp.same_name ORDER BY shifted"#, &[],
+                ).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Error);
+                assert_eq!(error.message, "scalar stopped");
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                assert_eq!(comparisons.load(Ordering::Relaxed), 0);
+            }
+        }
     }
 }

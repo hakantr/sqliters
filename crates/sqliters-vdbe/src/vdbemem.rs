@@ -6,10 +6,10 @@
 //! bytes in the cell's encoding. UTF-16 execution is enabled for the supported LIKE read
 //! path; other programs retain their existing routing restrictions.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sqliters_types::fp::{REAL_TEXT_MAX, sqlite_atof_with_encoding, sqlite_atoi64, write_real_text};
-use sqliters_types::{RuntimeValue, TextEncoding, Value};
+use sqliters_types::{RuntimeValue, SqliteError, TextEncoding, Value};
 
 pub const MEM_UNDEFINED: u16 = 0x0000;
 pub const MEM_NULL: u16 = 0x0001;
@@ -74,6 +74,30 @@ impl CollRt {
             }),
             custom: Some(cc),
         }
+    }
+
+    /// Capture the first Rust callback failure for a caller that checks it
+    /// after each C-style record comparison.
+    #[doc(hidden)]
+    pub fn with_fallible_cmp(&self, failure: &Arc<Mutex<Option<SqliteError>>>) -> Option<Self> {
+        let compare = Arc::clone(&self.custom.as_ref()?.comparator);
+        let failure = Arc::clone(failure);
+        let mut collation = self.clone();
+        collation.cmp = Arc::new(move |a, b| {
+            if failure.lock().unwrap().is_some() {
+                return 0;
+            }
+            let a = String::from_utf8_lossy(a);
+            let b = String::from_utf8_lossy(b);
+            match compare(&a, &b) {
+                Ok(order) => order as i32,
+                Err(error) => {
+                    failure.lock().unwrap().get_or_insert(error);
+                    0
+                }
+            }
+        });
+        Some(collation)
     }
 
     /// The collation as the b-tree layer's index insert takes it.

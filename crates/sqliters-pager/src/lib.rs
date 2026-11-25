@@ -2739,14 +2739,6 @@ impl Pager {
 
     fn stage_journal_mode(&mut self, mode: JournalMode, single_target: bool) -> Result<Result<(JournalMode, bool)>> {
         let previous_mode = self.sql_journal_mode_after_busy.unwrap_or(self.journal_mode);
-        let touches_volatile_journal = matches!(mode, JournalMode::Memory | JournalMode::Off)
-            || matches!(previous_mode, JournalMode::Memory | JournalMode::Off);
-        let single_memory_wal_transition = single_target
-            && matches!(
-                (previous_mode, mode),
-                (JournalMode::Memory, JournalMode::Wal)
-                    | (JournalMode::Wal, JournalMode::Memory)
-            );
         // BtreeSetVersion also initializes and stages the first page of an
         // empty database until the single-target statement finishes.
         let defer_empty_wal_entry = self.page_count == 0
@@ -2757,10 +2749,6 @@ impl Pager {
             && self.db_kind == DatabaseKind::NamedDisk
             && (self.page_count > 0 || defer_empty_wal_entry)
             && self.pending_sql_journal_mode.is_none()
-            && (!touches_volatile_journal
-                || self.locking_mode == LockingMode::Normal
-                || single_memory_wal_transition
-                || defer_empty_wal_entry)
             && matches!(
                 (previous_mode, mode),
                 (JournalMode::Delete | JournalMode::Persist | JournalMode::Truncate
@@ -6682,7 +6670,9 @@ impl Pager {
     /// retained READER transaction (pager.c:2099, 2248). An ERROR pager
     /// can also hold an open journal, so require a retained reader snapshot.
     fn release_retained_delete_journal(&mut self, closing: bool) {
-        if self.journal_mode != JournalMode::Delete
+        let delete_mode = self.journal_mode == JournalMode::Delete
+            || (closing && self.sql_journal_mode_after_busy == Some(JournalMode::Delete));
+        if !delete_mode
             || !self.reader_snapshot_held
             || self.journal_started_in_tx
             || self.pager_error.is_some()
