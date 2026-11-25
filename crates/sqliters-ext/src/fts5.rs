@@ -55,6 +55,8 @@ struct TokenizerSpec {
     args: Arc<[String]>,
     loaded: Arc<std::sync::OnceLock<Tokenizer>>,
     detailed_errors: bool,
+    #[cfg(feature = "test-diagnostics")]
+    registry: std::sync::Weak<Fts5AuxRegistry>,
 }
 
 impl Default for TokenizerSpec {
@@ -65,7 +67,21 @@ impl Default for TokenizerSpec {
 
 impl TokenizerSpec {
     fn new(args: Vec<String>, detailed_errors: bool) -> Self {
-        Self { args: args.into(), loaded: Arc::default(), detailed_errors }
+        Self {
+            args: args.into(),
+            loaded: Arc::default(),
+            detailed_errors,
+            #[cfg(feature = "test-diagnostics")]
+            registry: std::sync::Weak::new(),
+        }
+    }
+
+    fn load(&self) -> std::result::Result<Tokenizer, TokenizerError> {
+        #[cfg(feature = "test-diagnostics")]
+        if let Some(registry) = self.registry.upgrade() {
+            return registry.load_test_tokenizer(&self.args);
+        }
+        Tokenizer::load(&self.args)
     }
 
     /// `sqlite3Fts5LoadTokenizer`: `args` is the dequoted word list of the `tokenize=` option
@@ -74,7 +90,7 @@ impl TokenizerSpec {
         if let Some(tokenizer) = self.loaded.get() {
             return Ok(tokenizer);
         }
-        let tokenizer = Tokenizer::load(&self.args).map_err(|error| {
+        let tokenizer = self.load().map_err(|error| {
             let message = if self.detailed_errors {
                 match error {
                     TokenizerError::NoSuch(name) => format!("no such tokenizer: {name}"),
@@ -551,11 +567,6 @@ impl Fts5Config {
         }
 
         let tokenizer = TokenizerSpec::new(b.tokenize_args.unwrap_or_default(), usage != Fts5ConfigUse::Diagnostic);
-        // The trigram module needs its pattern mode before the first xBestIndex.
-        let preload = tokenizer.args.first().is_some_and(|name| name.eq_ignore_ascii_case("trigram"));
-        if usage == Fts5ConfigUse::Create || usage == Fts5ConfigUse::Connect && preload {
-            tokenizer.get()?;
-        }
         let content_mode = match b.content {
             None => ContentMode::Normal,
             Some(s) if s.is_empty() => ContentMode::Contentless,
@@ -1626,6 +1637,21 @@ impl Fts5Module {
     pub fn new(aux_registry: Arc<Fts5AuxRegistry>) -> Self {
         Self { aux_registry }
     }
+
+    fn config(&self, table: &str, args: &[String], usage: Fts5ConfigUse) -> Result<Fts5Config> {
+        let mut cfg = Fts5Config::parse(table, args, usage)?;
+        cfg.locale_hdr = self.aux_registry.locale_hdr();
+        #[cfg(feature = "test-diagnostics")]
+        {
+            cfg.tokenizer.registry = Arc::downgrade(&self.aux_registry);
+        }
+        // The trigram module needs its pattern mode before the first xBestIndex.
+        let preload = cfg.tokenizer.args.first().is_some_and(|name| name.eq_ignore_ascii_case("trigram"));
+        if usage == Fts5ConfigUse::Create || preload {
+            cfg.tokenizer.get()?;
+        }
+        Ok(cfg)
+    }
 }
 
 impl VirtualTableModule for Fts5Module {
@@ -1648,8 +1674,7 @@ impl VirtualTableModule for Fts5Module {
     ) -> Result<Box<dyn VirtualTable>> {
         let tbl_name = ctx.table_name().to_owned();
         let db_name = ctx.db_name().to_owned();
-        let mut cfg = Fts5Config::parse(&tbl_name, args, Fts5ConfigUse::Create)?;
-        cfg.locale_hdr = self.aux_registry.locale_hdr();
+        let cfg = self.config(&tbl_name, args, Fts5ConfigUse::Create)?;
 
         let db_q = quote_ident(&db_name);
         let data_sq = quote_single(&format!("{tbl_name}_data"));
@@ -1729,8 +1754,7 @@ impl VirtualTableModule for Fts5Module {
         args: &[String],
     ) -> Result<Box<dyn VirtualTable>> {
         let tbl_name = ctx.table_name().to_owned();
-        let mut cfg = Fts5Config::parse(&tbl_name, args, Fts5ConfigUse::Connect)?;
-        cfg.locale_hdr = self.aux_registry.locale_hdr();
+        let cfg = self.config(&tbl_name, args, Fts5ConfigUse::Connect)?;
         ctx.declare_vtab(&cfg.declare_sql(&tbl_name))?;
         if cfg.content_mode == ContentMode::Normal {
             let _ = ctx.set_vtab_config(VTabConfigOption::ConstraintSupport);

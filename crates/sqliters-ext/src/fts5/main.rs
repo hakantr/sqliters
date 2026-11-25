@@ -1926,6 +1926,8 @@ struct RegInner {
 #[derive(Debug)]
 pub struct Fts5AuxRegistry {
     inner: Mutex<RegInner>,
+    #[cfg(feature = "test-diagnostics")]
+    test_origintext: std::sync::atomic::AtomicBool,
     /// `Fts5Global.aLocaleHdr`: the 16 bytes an `fts5_locale()` value of this connection
     /// starts with ("a 128-bit pseudo-random vector").
     locale_hdr: [u8; 16],
@@ -1962,6 +1964,8 @@ impl Default for Fts5AuxRegistry {
                 test_aux: std::collections::HashMap::new(),
             }),
             locale_hdr: new_locale_hdr(),
+            #[cfg(feature = "test-diagnostics")]
+            test_origintext: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -1979,6 +1983,37 @@ pub struct Fts5AuxTarget {
 impl Fts5AuxRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_origintext(&self) {
+        self.test_origintext.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "test-diagnostics")]
+    pub(super) fn load_test_tokenizer(
+        &self,
+        args: &[String],
+    ) -> std::result::Result<crate::fts5_tokenize::Tokenizer, crate::fts5_tokenize::TokenizerError> {
+        use crate::fts5_tokenize::Tokenizer;
+
+        if self.test_origintext.load(std::sync::atomic::Ordering::Relaxed) {
+            Tokenizer::load_with_origintext(args)
+        } else {
+            Tokenizer::load(args)
+        }
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn tokenize_for_testing(
+        &self,
+        spec: &[String],
+        text: &[u8],
+        emit: &mut dyn FnMut(&[u8], usize, usize),
+    ) -> Result<()> {
+        crate::fts5_tokenize::tokenize_registered_for_testing(spec, text, emit, |args| self.load_test_tokenizer(args))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RegInner> {

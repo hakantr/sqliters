@@ -338,6 +338,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_fts5_may_be_corrupt", "sqlite3_fts5_may_be_corrupt"),
     ("sqlite3_fts5_create_function", "sqlite3_fts5_create_function"),
     ("sqlite3_fts5_tokenize", "sqlite3_fts5_tokenize"),
+    ("sqlite3_fts5_register_origintext", "sqlite3_fts5_register_origintext"),
     ("sqlite3_fts5_register_str", "sqlite3_fts5_register_str"),
     (
         "sqlite3_fts5_drop_corrupt_table",
@@ -1839,6 +1840,7 @@ fn dispatch_host_builtin(
         "sqlite3_fts5_may_be_corrupt" => cmd_fts5_may_be_corrupt(host, invoked_name, args),
         "sqlite3_fts5_create_function" => cmd_fts5_create_function(host, invoked_name, args),
         "sqlite3_fts5_tokenize" => cmd_fts5_tokenize(host, invoked_name, args),
+        "sqlite3_fts5_register_origintext" => cmd_fts5_register_origintext(host, invoked_name, args),
         "sqlite3_fts5_register_str" => cmd_fts5_register_str(host, invoked_name, args),
         "sqlite3_fts5_drop_corrupt_table" => {
             cmd_fts5_drop_corrupt_table(host, interp, invoked_name, args)
@@ -6214,6 +6216,19 @@ fn cmd_fts5_tokenize(host: &SharedHost, invoked_name: &str, args: &[String]) -> 
     })
     .map_err(|err| TclControl::Error(err.message))?;
     Ok(format_list(&result))
+}
+
+fn cmd_fts5_register_origintext(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    let [db] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} DB\""
+        )));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)
+        .map_err(|_| TclControl::Error(String::new()))?;
+    conn.register_test_fts5_origintext()
+        .map_err(|error| TclControl::Error(format!("error: {}", sqlite_err_text(&error))))?;
+    Ok(String::new())
 }
 
 fn cmd_fts5_register_str(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {

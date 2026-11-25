@@ -67,6 +67,8 @@ pub(crate) enum Tokenizer {
     Ascii(Box<AsciiTokenizer>),
     Porter(Box<Tokenizer>),
     Trigram { fold: bool, fold_param: u8 },
+    #[cfg(feature = "test-diagnostics")]
+    OriginText { inner: Box<Tokenizer>, wrappers: usize },
 }
 
 /// `FTS5_READ_UTF8`: reads one code point at `*pos`, advancing it.
@@ -784,6 +786,20 @@ impl Tokenizer {
             .ok_or(TokenizerError::Constructor)
     }
 
+    /// `origintext` wraps the selected tokenizer and retains the original spelling.
+    #[cfg(feature = "test-diagnostics")]
+    pub(crate) fn load_with_origintext(args: &[String]) -> std::result::Result<Self, TokenizerError> {
+        let wrappers = args.iter().take_while(|name| name.eq_ignore_ascii_case("origintext")).count();
+        if wrappers != 0 && wrappers == args.len() {
+            return Err(TokenizerError::Constructor);
+        }
+        if wrappers == 0 {
+            return Self::load(args);
+        }
+        let inner = Self::load(&args[wrappers..]).map_err(|_| TokenizerError::Constructor)?;
+        Ok(Self::OriginText { inner: Box::new(inner), wrappers })
+    }
+
     /// Outer `None`: unknown tokenizer name; inner `None`: the constructor failed.
     fn create_named(name: &str, args: &[String]) -> Option<Option<Self>> {
         if name.eq_ignore_ascii_case("unicode61") {
@@ -868,6 +884,23 @@ impl Tokenizer {
             Self::Unicode61(u) => u.tokenize(text, cb),
             Self::Ascii(a) => a.tokenize(text, cb),
             Self::Trigram { fold, fold_param } => trigram_tokenize(*fold, *fold_param, text, cb),
+            #[cfg(feature = "test-diagnostics")]
+            Self::OriginText { inner, wrappers } => {
+                let mut buffer = Vec::new();
+                inner.tokenize(text, &mut |token, start, end| {
+                    if let Some(original) = text.get(start..end).filter(|original| *original != token) {
+                        buffer.clear();
+                        buffer.extend_from_slice(token);
+                        for _ in 0..*wrappers {
+                            buffer.push(0);
+                            buffer.extend_from_slice(original);
+                        }
+                        cb(&buffer, start, end);
+                    } else {
+                        cb(token, start, end);
+                    }
+                });
+            }
             Self::Porter(inner) => {
                 let mut buf: Vec<u8> = Vec::with_capacity(FTS5_PORTER_MAX_TOKEN + 64);
                 inner.tokenize(text, &mut |tok, s, e| {
@@ -889,12 +922,22 @@ pub fn fts5_tokenize_for_testing(
     text: &[u8],
     emit: &mut dyn FnMut(&[u8], usize, usize),
 ) -> sqliters_types::Result<()> {
+    tokenize_registered_for_testing(spec, text, emit, Tokenizer::load)
+}
+
+#[cfg(feature = "test-diagnostics")]
+pub(crate) fn tokenize_registered_for_testing(
+    spec: &[String],
+    text: &[u8],
+    emit: &mut dyn FnMut(&[u8], usize, usize),
+    load: impl FnOnce(&[String]) -> std::result::Result<Tokenizer, TokenizerError>,
+) -> sqliters_types::Result<()> {
     use sqliters_types::{ErrorCode, SqliteError};
 
     let tokenizer = if spec.is_empty() {
         Err(TokenizerError::NoSuch(String::new()))
     } else {
-        Tokenizer::load(spec)
+        load(spec)
     }
     .map_err(|err| {
         let message = match err {

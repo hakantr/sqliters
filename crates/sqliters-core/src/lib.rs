@@ -4336,8 +4336,21 @@ impl Connection {
         text: &[u8],
         emit: &mut dyn FnMut(&[u8], usize, usize),
     ) -> Result<()> {
-        self.shared.enter()?.inner().ensure_usable()?;
-        sqliters_ext::fts5_tokenize_for_testing(spec, text, emit)
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        inner.db_set.vtab_registry().fts5_aux_registry().tokenize_for_testing(spec, text, emit)
+    }
+
+    /// Register the `origintext` tokenizer for SQLite's Tcl fixture.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_fts5_origintext(&self) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        inner.db_set.vtab_registry().fts5_aux_registry().register_test_origintext();
+        Ok(())
     }
 
     /// Set the ORDER BY join-index test control for subsequently prepared statements.
