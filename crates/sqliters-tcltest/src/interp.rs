@@ -222,7 +222,13 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
     ("exit", "exit"),
 ];
 
-pub struct TclInterp {
+pub(crate) trait ScopedTclCommand {
+    fn name(&self) -> &str;
+    fn invoke(&mut self, interp: &mut TclInterp<'_>, args: &[String], bytearrays: &[bool])
+        -> TclResult<String>;
+}
+
+pub struct TclInterp<'scope> {
     frames: Vec<CallFrame>,
     current_frame: usize,
     pub procs: HashMap<String, TclProc>,
@@ -236,16 +242,28 @@ pub struct TclInterp {
     pub last_result_is_bytearray: bool,
     stdin_eof: bool,
     bg_children: Vec<Child>,
+    scoped_command: Option<&'scope mut dyn ScopedTclCommand>,
 }
 
-impl Drop for TclInterp {
+impl Drop for TclInterp<'_> {
     fn drop(&mut self) {
         self.channels.clear();
         self.kill_bg_children();
     }
 }
 
-impl TclInterp {
+struct ScopedInterpGuard<'eval, 'outer, 'scope> {
+    original: &'eval mut TclInterp<'outer>,
+    scoped: TclInterp<'scope>,
+}
+
+impl Drop for ScopedInterpGuard<'_, '_, '_> {
+    fn drop(&mut self) {
+        self.original.swap_state(&mut self.scoped);
+    }
+}
+
+impl<'scope> TclInterp<'scope> {
     pub(crate) fn new_dummy() -> Self {
         Self {
             frames: Vec::new(),
@@ -261,6 +279,7 @@ impl TclInterp {
             last_result_is_bytearray: false,
             stdin_eof: false,
             bg_children: Vec::new(),
+            scoped_command: None,
         }
     }
 
@@ -271,6 +290,36 @@ impl TclInterp {
                 let _ = child.wait();
             }
         }
+    }
+
+    /// Move the Tcl state between interpreters without moving a borrowed command
+    /// into a longer-lived scope.
+    pub(crate) fn swap_state(&mut self, other: &mut TclInterp<'_>) {
+        std::mem::swap(&mut self.frames, &mut other.frames);
+        std::mem::swap(&mut self.current_frame, &mut other.current_frame);
+        std::mem::swap(&mut self.procs, &mut other.procs);
+        std::mem::swap(&mut self.builtins, &mut other.builtins);
+        std::mem::swap(&mut self.cwd, &mut other.cwd);
+        std::mem::swap(&mut self.channels, &mut other.channels);
+        std::mem::swap(&mut self.next_chan_id, &mut other.next_chan_id);
+        std::mem::swap(&mut self.host, &mut other.host);
+        std::mem::swap(&mut self.script_path, &mut other.script_path);
+        std::mem::swap(&mut self.subprocess_mode, &mut other.subprocess_mode);
+        std::mem::swap(&mut self.last_result_is_bytearray, &mut other.last_result_is_bytearray);
+        std::mem::swap(&mut self.stdin_eof, &mut other.stdin_eof);
+        std::mem::swap(&mut self.bg_children, &mut other.bg_children);
+    }
+
+    pub(crate) fn with_scoped_command<R>(
+        &mut self,
+        command: &mut dyn ScopedTclCommand,
+        eval: impl FnOnce(&mut TclInterp<'_>) -> R,
+    ) -> R {
+        let mut scoped = TclInterp::new_dummy();
+        scoped.scoped_command = Some(command);
+        self.swap_state(&mut scoped);
+        let mut guard = ScopedInterpGuard { original: self, scoped };
+        eval(&mut guard.scoped)
     }
 
     pub fn new(cwd: PathBuf, host: Option<crate::harness::SharedHost>) -> Self {
@@ -314,6 +363,7 @@ impl TclInterp {
             last_result_is_bytearray: false,
             stdin_eof: false,
             bg_children: Vec::new(),
+            scoped_command: None,
         }
     }
 
@@ -968,12 +1018,19 @@ impl TclInterp {
         self.dispatch_command_with_types(words, &[])
     }
 
-    fn dispatch_command_with_types(&mut self, words: &[String], bytearrays: &[bool]) -> TclResult<String> {
+    pub(crate) fn dispatch_command_with_types(&mut self, words: &[String], bytearrays: &[bool]) -> TclResult<String> {
         let raw_cmd = words[0].as_str();
         let cmd = raw_cmd.strip_prefix("::").unwrap_or(raw_cmd);
         let args = &words[1..];
         let arg_types = bytearrays.get(1..).unwrap_or_default();
         self.last_result_is_bytearray = false;
+
+        if self.scoped_command.as_ref().is_some_and(|command| command.name() == cmd) {
+            let command = self.scoped_command.take().expect("matched scoped command");
+            let result = command.invoke(self, args, arg_types);
+            self.scoped_command = Some(command);
+            return result;
+        }
 
         // 1. User/tester.tcl defined procs take precedence over built-ins when overridden
         //    (e.g., `proc puts` in tester.tcl!)

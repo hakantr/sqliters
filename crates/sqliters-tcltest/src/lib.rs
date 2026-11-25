@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod expr;
+mod fts5_fixture;
 pub mod harness;
 pub mod interp;
 pub mod list;

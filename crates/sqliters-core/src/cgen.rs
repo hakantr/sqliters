@@ -506,7 +506,7 @@ impl Host for EngineHost<'_> {
         let Some(entry) = reg.get_connected(&db, &tab) else { return 0 };
         // fts5FindFunctionMethod(): the auxiliary functions of FTS5 (fts5FindAuxiliary())
         if entry.declared.find_function
-            && ["snippet", "highlight", "bm25", "fts5_get_locale"].iter().any(|f| f.eq_ignore_ascii_case(name))
+            && reg.fts5_aux_registry().has_auxiliary(name)
         {
             1
         } else {

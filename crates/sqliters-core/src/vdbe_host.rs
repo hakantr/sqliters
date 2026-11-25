@@ -2261,7 +2261,9 @@ macro_rules! host_common {
             // SQLITE_FUNC_EPHEM: the FuncDef xFindFunction of a virtual table returned
             // (sqlite3VtabOverloadFunction); FTS5's auxiliary functions run on the cursor
             // their first argument names (fts5ApiCallback)
-            if func.func_flags & 0x0010 != 0 && sqliters_ext::Fts5AuxRegistry::is_aux_function(&func.name) {
+            if func.func_flags & 0x0010 != 0
+                && self.dbs().vtab_registry().fts5_aux_registry().has_auxiliary(&func.name)
+            {
                 return self.fts5_aux(&func.name, args);
             }
             if func.name.eq_ignore_ascii_case("like") {

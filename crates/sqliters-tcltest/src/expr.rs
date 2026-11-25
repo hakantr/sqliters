@@ -235,14 +235,14 @@ pub fn eval_expr(interp: &mut TclInterp, src: &str) -> TclResult<ExprVal> {
     Ok(val)
 }
 
-struct ExprParser<'a> {
-    interp: &'a mut TclInterp,
+struct ExprParser<'a, 'scope> {
+    interp: &'a mut TclInterp<'scope>,
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
 
-impl<'a> ExprParser<'a> {
+impl<'a> ExprParser<'a, '_> {
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];

@@ -3489,3 +3489,5 @@ pub fn fts5_rowid_for_testing(args: &[sqliters_types::RuntimeValue]) -> Result<V
 mod main;
 mod vocab;
 pub use main::{Fts5AuxRegistry, Fts5AuxTarget};
+#[cfg(feature = "test-diagnostics")]
+pub use main::{Fts5TestAuxCallback, Fts5TestAuxContext};

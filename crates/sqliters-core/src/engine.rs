@@ -21949,8 +21949,8 @@ fn eval_expr_rt(
             }
             // xFindFunction: an auxiliary function of FTS5 whose first argument is a
             // column of a virtual table runs on the cursor that column names.
-            if sqliters_ext::Fts5AuxRegistry::is_aux_function(name)
-                && let Some(Expr::Column(cref)) = expr_list.first()
+            if let Some(Expr::Column(cref)) = expr_list.first()
+                && ctx.db_set.vtab_registry().fts5_aux_registry().has_auxiliary(name)
             {
                 // (only a table whose module answers xFindFunction — FTS5 — takes the call;
                 // on any other column the function is the overload stub)

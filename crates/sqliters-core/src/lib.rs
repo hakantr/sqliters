@@ -38,6 +38,9 @@ pub use sqliters_ext::{
     Fts5AuxRegistry, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
 };
+#[doc(hidden)]
+#[cfg(feature = "test-diagnostics")]
+pub use sqliters_ext::Fts5TestAuxContext;
 pub use sqliters_pager::{
     AutoVacuumMode, DatabaseHeader, JournalMode, LockingMode, WalCheckpointMode,
     WalCheckpointResult,
@@ -4299,6 +4302,29 @@ impl Connection {
     #[cfg(feature = "test-diagnostics")]
     pub fn register_test_fts5_structure(&self) -> Result<()> {
         self.register_module(Arc::new(sqliters_ext::Fts5StructureModule))
+    }
+
+    /// `fts5_api.xCreateFunction` for SQLite's Tcl fixture.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_fts5_auxiliary(
+        &self,
+        name: &str,
+        callback: impl for<'a> Fn(&mut Fts5TestAuxContext<'a>, &[Value]) -> Result<Value> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        if !inner.functions.has_scalar_name(name) && !inner.functions.has_aggregate_name(name) {
+            let label = name.to_owned();
+            inner.prepare_function_change(false)?;
+            inner.functions.register_scalar(name, None, FunctionFlags::NONE, move |_args| {
+                Err(SqliteError::new(ErrorCode::Error,
+                    format!("unable to use function {label} in the requested context")))
+            });
+        }
+        inner.db_set.vtab_registry().fts5_aux_registry().register_test_auxiliary(name, Arc::new(callback));
+        Ok(())
     }
 
     /// Run an FTS5 tokenizer directly, as SQLite's Tcl fixture does.

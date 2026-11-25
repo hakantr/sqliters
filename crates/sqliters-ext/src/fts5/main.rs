@@ -5,12 +5,18 @@
 #![forbid(unsafe_code)]
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use super::expr::{Fts5Expr, PoslistPopulator};
 use super::*;
 use crate::FTS5_INSTTOKEN_SUBTYPE;
 use crate::fts5_index::{PoslistReader, get_varint32, rc_only};
+
+#[cfg(feature = "test-diagnostics")]
+mod test_aux;
+#[cfg(feature = "test-diagnostics")]
+pub use test_aux::{Fts5TestAuxCallback, Fts5TestAuxContext};
 
 pub(super) const FTS5_PLAN_MATCH: i32 = 1;
 pub(super) const FTS5_PLAN_SOURCE: i32 = 2;
@@ -89,7 +95,7 @@ pub(super) enum ContentStmt {
 
 /// `Fts5Auxdata`.
 struct Auxdata {
-    aux: &'static str,
+    aux: Cow<'static, str>,
     ptr: Option<Box<dyn Any + Send + Sync>>,
 }
 
@@ -123,7 +129,7 @@ pub(super) struct CsrCore {
     z_rank: Option<String>,
     z_rank_args: Option<String>,
     /// `pRank` (the name of the auxiliary function) and `apRankArg[]`.
-    p_rank: Option<&'static str>,
+    p_rank: Option<Auxiliary>,
     ap_rank_arg: Vec<Value>,
     /// `pAux`: the auxiliary function being executed.
     p_aux: Option<&'static str>,
@@ -197,6 +203,26 @@ pub(super) fn find_auxiliary(name: &str) -> Option<&'static str> {
     ["snippet", "highlight", "bm25", "fts5_get_locale"]
         .into_iter()
         .find(|f| f.eq_ignore_ascii_case(name))
+}
+
+#[derive(Debug, Clone)]
+enum Auxiliary {
+    Builtin(&'static str),
+    #[cfg(feature = "test-diagnostics")]
+    Test(Arc<TestAuxiliary>),
+}
+
+#[cfg(feature = "test-diagnostics")]
+struct TestAuxiliary {
+    name: String,
+    callback: Arc<Fts5TestAuxCallback>,
+}
+
+#[cfg(feature = "test-diagnostics")]
+impl std::fmt::Debug for TestAuxiliary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestAuxiliary").field("name", &self.name).finish()
+    }
 }
 
 impl CsrCore {
@@ -370,7 +396,7 @@ impl CsrCore {
         );
         // (`fts5PrepareStatement`: a statement that calls an unknown function cannot be
         // prepared)
-        if find_auxiliary(&z_rank).is_none() && !ctx.sql_function_exists(&z_rank) {
+        if !self.aux_registry.has_auxiliary(&z_rank) && !ctx.sql_function_exists(&z_rank) {
             return Err(SqliteError::new(
                 ErrorCode::Error,
                 format!("no such function: {z_rank}"),
@@ -637,7 +663,7 @@ impl CsrCore {
             z_rank,
             i32::from(self.z_rank_args.is_some())
         );
-        match find_auxiliary(&z_rank) {
+        match self.aux_registry.find_registered_auxiliary(&z_rank) {
             Some(f) => {
                 self.p_rank = Some(f);
                 Ok(())
@@ -1171,9 +1197,9 @@ impl CsrCore {
                 if self.p_rank.is_none() {
                     self.find_rank_function(ctx)?;
                 }
-                let f = self.p_rank.unwrap_or(FTS5_DEFAULT_RANK);
+                let function = self.p_rank.clone().unwrap_or(Auxiliary::Builtin(FTS5_DEFAULT_RANK));
                 let args = self.ap_rank_arg.clone();
-                self.api_invoke(ctx, f, &args)
+                self.run_auxiliary(ctx, function, &args)
             } else {
                 Ok(Value::Null)
             }
@@ -1200,6 +1226,19 @@ impl CsrCore {
     // -----------------------------------------------------------------------------------
     // Fts5ExtensionApi
     // -----------------------------------------------------------------------------------
+
+    fn run_auxiliary(
+        &mut self, ctx: &mut dyn VTabHostContext, function: Auxiliary, args: &[Value],
+    ) -> Result<Value> {
+        match function {
+            Auxiliary::Builtin(name) => self.api_invoke(ctx, name, args),
+            #[cfg(feature = "test-diagnostics")]
+            Auxiliary::Test(function) => {
+                let mut api = Fts5TestAuxContext::new(self, ctx, &function.name);
+                (function.callback)(&mut api, args)
+            }
+        }
+    }
 
     /// `fts5ApiInvoke`.
     pub(super) fn api_invoke(
@@ -1593,6 +1632,11 @@ impl CsrCore {
     /// `fts5ApiSetAuxdata`.
     pub(super) fn api_set_auxdata(&mut self, ptr: Box<dyn Any + Send + Sync>) {
         let aux = self.p_aux.unwrap_or("");
+        self.set_auxdata(Cow::Borrowed(aux), ptr);
+    }
+
+    fn set_auxdata(&mut self, aux: impl Into<Cow<'static, str>>, ptr: Box<dyn Any + Send + Sync>) {
+        let aux = aux.into();
         match self.auxdata.iter_mut().find(|d| d.aux == aux) {
             Some(d) => d.ptr = Some(ptr),
             None => self.auxdata.insert(
@@ -1868,6 +1912,8 @@ struct RegInner {
     snaps: Vec<Option<(u32, Arc<SnapSet>)>>,
     /// The connected FTS5 tables (`sqlite3Fts5TableFromCsrid` for fts5vocab).
     tables: Vec<(std::sync::Weak<Mutex<Fts5SharedState>>, Arc<Fts5Config>)>,
+    #[cfg(feature = "test-diagnostics")]
+    test_aux: std::collections::HashMap<String, Arc<TestAuxiliary>>,
 }
 
 /// The FTS5 state of a connection the auxiliary functions reach cursors through
@@ -1907,6 +1953,8 @@ impl Default for Fts5AuxRegistry {
                 snap_serial: 0,
                 snaps: (0..FTS5_AUX_RING_SLOTS).map(|_| None).collect(),
                 tables: Vec::new(),
+                #[cfg(feature = "test-diagnostics")]
+                test_aux: std::collections::HashMap::new(),
             }),
             locale_hdr: new_locale_hdr(),
         }
@@ -2046,6 +2094,25 @@ impl Fts5AuxRegistry {
         find_auxiliary(name).is_some()
     }
 
+    fn find_registered_auxiliary(&self, name: &str) -> Option<Auxiliary> {
+        #[cfg(feature = "test-diagnostics")]
+        if let Some(function) = self.lock().test_aux.get(&name.to_ascii_lowercase()) {
+            return Some(Auxiliary::Test(Arc::clone(function)));
+        }
+        find_auxiliary(name).map(Auxiliary::Builtin)
+    }
+
+    pub fn has_auxiliary(&self, name: &str) -> bool {
+        self.find_registered_auxiliary(name).is_some()
+    }
+
+    #[cfg(feature = "test-diagnostics")]
+    #[doc(hidden)]
+    pub fn register_test_auxiliary(&self, name: &str, callback: Arc<Fts5TestAuxCallback>) {
+        let name = name.to_ascii_lowercase();
+        self.lock().test_aux.insert(name.clone(), Arc::new(TestAuxiliary { name, callback }));
+    }
+
     /// `fts5CursorFromCsrid(pGlobal, sqlite3_value_int64(argv[0]))`: the cursor the first
     /// argument of an auxiliary function names, or `None` ("no such cursor").
     pub fn resolve(&self, arg0: &Value) -> Option<Fts5AuxTarget> {
@@ -2058,13 +2125,15 @@ impl Fts5AuxRegistry {
             if *s != serial || row == 0 || row > set.rows.len() {
                 return None;
             }
+            let set = Arc::clone(set);
+            drop(g);
             let (db_name, table_name) = {
                 let c = set.core.lock().unwrap_or_else(|e| e.into_inner());
                 (c.db_name.clone(), c.tbl_name.clone())
             };
             return Some(Fts5AuxTarget {
                 core: Arc::clone(&set.core),
-                snap: Some((Arc::clone(set), row - 1)),
+                snap: Some((set, row - 1)),
                 db_name,
                 table_name,
             });
@@ -2103,7 +2172,7 @@ impl Fts5AuxRegistry {
         func: &str,
         args: &[Value],
     ) -> Result<Value> {
-        let Some(f) = find_auxiliary(func) else {
+        let Some(function) = self.find_registered_auxiliary(func) else {
             return Err(SqliteError::new(
                 ErrorCode::Error,
                 format!("no such function: {func}"),
@@ -2114,7 +2183,7 @@ impl Fts5AuxRegistry {
             let (rowid, blob, miss) = &set.rows[*row];
             core.set_replay(*rowid, blob, miss.as_deref());
         }
-        core.api_invoke(ctx, f, args)
+        core.run_auxiliary(ctx, function, args)
     }
 
     pub fn eval_fts5_source_id() -> Value {

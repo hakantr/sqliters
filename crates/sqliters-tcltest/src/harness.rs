@@ -123,29 +123,30 @@ struct TclBackupHandle {
 }
 
 thread_local! {
-    static INTERP_STACK: RefCell<Vec<TclInterp>> = const { RefCell::new(Vec::new()) };
+    static INTERP_STACK: RefCell<Vec<TclInterp<'static>>> = const { RefCell::new(Vec::new()) };
 }
 
-struct EnterInterpScopeGuard<'a> {
-    slot: &'a mut TclInterp,
+struct EnterInterpScopeGuard<'a, 'scope> {
+    slot: &'a mut TclInterp<'scope>,
 }
 
-fn enter_interp_scope<'a>(interp: &'a mut TclInterp) -> EnterInterpScopeGuard<'a> {
-    let real = std::mem::replace(interp, TclInterp::new_dummy());
+fn enter_interp_scope<'a, 'scope>(interp: &'a mut TclInterp<'scope>) -> EnterInterpScopeGuard<'a, 'scope> {
+    let mut real = TclInterp::new_dummy();
+    interp.swap_state(&mut real);
     INTERP_STACK.with(|stack| stack.borrow_mut().push(real));
     EnterInterpScopeGuard { slot: interp }
 }
 
-impl Drop for EnterInterpScopeGuard<'_> {
+impl Drop for EnterInterpScopeGuard<'_, '_> {
     fn drop(&mut self) {
-        if let Some(real) = INTERP_STACK.with(|stack| stack.borrow_mut().pop()) {
-            *self.slot = real;
+        if let Some(mut real) = INTERP_STACK.with(|stack| stack.borrow_mut().pop()) {
+            self.slot.swap_state(&mut real);
         }
     }
 }
 
 struct CheckoutInterpGuard {
-    interp: Option<TclInterp>,
+    interp: Option<TclInterp<'static>>,
 }
 
 impl Drop for CheckoutInterpGuard {
@@ -156,7 +157,7 @@ impl Drop for CheckoutInterpGuard {
     }
 }
 
-pub(crate) fn with_active_interp<R, F: FnOnce(&mut TclInterp) -> R>(f: F) -> Option<R> {
+pub(crate) fn with_active_interp<R, F: FnOnce(&mut TclInterp<'static>) -> R>(f: F) -> Option<R> {
     let popped = INTERP_STACK.with(|stack| stack.borrow_mut().pop())?;
     let mut guard = CheckoutInterpGuard {
         interp: Some(popped),
@@ -335,6 +336,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("load_static_extension", "load_static_extension"),
     ("sqlite3_declare_vtab", "sqlite3_declare_vtab"),
     ("sqlite3_fts5_may_be_corrupt", "sqlite3_fts5_may_be_corrupt"),
+    ("sqlite3_fts5_create_function", "sqlite3_fts5_create_function"),
     ("sqlite3_fts5_tokenize", "sqlite3_fts5_tokenize"),
     ("sqlite3_fts5_register_str", "sqlite3_fts5_register_str"),
     (
@@ -1835,6 +1837,7 @@ fn dispatch_host_builtin(
         "register_echo_module" => cmd_register_echo_module(host, invoked_name, args),
         "sqlite3_declare_vtab" => cmd_sqlite3_declare_vtab(host, invoked_name, args),
         "sqlite3_fts5_may_be_corrupt" => cmd_fts5_may_be_corrupt(host, invoked_name, args),
+        "sqlite3_fts5_create_function" => cmd_fts5_create_function(host, invoked_name, args),
         "sqlite3_fts5_tokenize" => cmd_fts5_tokenize(host, invoked_name, args),
         "sqlite3_fts5_register_str" => cmd_fts5_register_str(host, invoked_name, args),
         "sqlite3_fts5_drop_corrupt_table" => {
@@ -4574,7 +4577,7 @@ fn cmd_randstr(host: &SharedHost, args: &[String]) -> TclResult<String> {
     Ok(s)
 }
 
-fn value_to_tcl_arg_str(v: &Value) -> String {
+pub(crate) fn value_to_tcl_arg_str(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
@@ -4584,7 +4587,7 @@ fn value_to_tcl_arg_str(v: &Value) -> String {
     }
 }
 
-fn tcl_return_to_sqlite_value(res_str: &str, ret_type: &str, is_bytearray: bool) -> Value {
+pub(crate) fn tcl_return_to_sqlite_value(res_str: &str, ret_type: &str, is_bytearray: bool) -> Value {
     match ret_type {
         "integer" => parse_tcl_int(res_str.trim())
             .map(Value::Integer)
@@ -6165,6 +6168,21 @@ fn cmd_sqlite3_declare_vtab(
     host.borrow_mut()
         .set_db_error(db_id, misuse_code, misuse_code, msg.clone());
     Err(TclControl::Error(msg))
+}
+
+fn cmd_fts5_create_function(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    let [db, name, script] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} DB NAME SCRIPT\""
+        )));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)
+        .map_err(|_| TclControl::Error(String::new()))?;
+    let script = script.clone();
+    conn.register_test_fts5_auxiliary(name, move |context, args| {
+        crate::fts5_fixture::eval_auxiliary(context, &script, args)
+    }).map_err(|error| TclControl::Error(format!("error: {}", sqlite_err_text(&error))))?;
+    Ok(String::new())
 }
 
 fn cmd_fts5_tokenize(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
