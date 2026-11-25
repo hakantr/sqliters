@@ -1,6 +1,44 @@
 #![forbid(unsafe_code)]
 
 #[test]
+fn test_distinct2_join_scope() {
+    sqliters_tcltest::run_test_script(
+        "distinct2_join_scope",
+        r#"
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+execsql {
+  CREATE TABLE a(ax INTEGER); INSERT INTO a VALUES(1),(2);
+  CREATE TABLE b(by INTEGER); INSERT INTO b VALUES(10),(20);
+  CREATE TABLE c(cz INTEGER); INSERT INTO c VALUES(1);
+  CREATE TABLE p(x); INSERT INTO p VALUES(1);
+  CREATE TABLE q(x); INSERT INTO q VALUES(NULL),(2);
+  CREATE TABLE r(x); INSERT INTO r VALUES(1);
+}
+do_execsql_test inner-forward-left-target {
+  SELECT a.ax,b.by,c.cz FROM a JOIN b ON c.cz IS NULL LEFT JOIN c ON c.cz=a.ax ORDER BY 1,2,3;
+} {2 10 {} 2 20 {}}
+do_execsql_test inner-forward-correlated {
+  SELECT a.ax,b.by,c.cz FROM a JOIN b ON EXISTS (SELECT 1 WHERE c.cz=a.ax) JOIN c ON b.by=10 ORDER BY 1,2,3;
+} {1 10 1}
+do_catchsql_test left-forward {
+  SELECT a.ax FROM a LEFT JOIN b ON c.cz=a.ax JOIN c;
+} {1 {ON clause references tables to its right}}
+do_execsql_test natural-join-star-preserves-unrelated-column {
+  SELECT * FROM p JOIN q NATURAL JOIN r ORDER BY q.x;
+} {1 {} 1 2}
+do_catchsql_test unqualified-column-still-ambiguous {
+  SELECT x FROM p JOIN q NATURAL JOIN r;
+} {1 {ambiguous column name: x}}
+do_catchsql_test right-join-using-ambiguity {
+  SELECT p.x,q.x,r.x FROM p JOIN q RIGHT JOIN r USING(x);
+} {1 {ambiguous reference to x in USING()}}
+finish_test
+"#,
+    );
+}
+
+#[test]
 #[ignore = "46/49 subtests passed; pending: Tcl UDF"]
 fn test_distinct2() {
     sqliters_tcltest::run_test_script(

@@ -1881,7 +1881,7 @@ pub(crate) struct ScopedColumn {
     pub(crate) custom_collation: Option<String>,
     pub(crate) affinity: Option<TypeAffinity>,
     pub(crate) hidden_rowid: bool,
-    pub(crate) omit_from_star: bool,
+    pub(crate) using_rhs: bool,
     pub(crate) merged_using: bool,
     pub(crate) is_vtab: bool,
     pub(crate) hidden_vtab: bool,
@@ -1892,6 +1892,9 @@ pub(crate) struct ScopedColumn {
 impl ScopedColumn {
     #[inline]
     fn matches_qualifier(&self, schema_qual: Option<&str>, table_qual: Option<&str>) -> bool {
+        if schema_qual.is_none() && table_qual.is_none() && self.using_rhs {
+            return false;
+        }
         if let Some(sq) = schema_qual {
             let Some(ref sn) = self.schema_name else {
                 return false;
@@ -2035,9 +2038,6 @@ impl EvalRow {
                 continue;
             }
             if sc.name.eq_ignore_ascii_case(col_name) {
-                if schema_qual.is_none() && table_qual.is_none() && sc.merged_using {
-                    return sc.custom_collation.as_deref();
-                }
                 found = sc.custom_collation.as_deref();
                 count += 1;
             }
@@ -2081,9 +2081,6 @@ impl EvalRow {
                 continue;
             }
             if sc.name.eq_ignore_ascii_case(col_name) {
-                if schema_qual.is_none() && table_qual.is_none() && sc.merged_using {
-                    return Ok(Some(i));
-                }
                 if first_match.is_none() {
                     first_match = Some(i);
                 }
@@ -2182,6 +2179,12 @@ type RuntimeViewCache = Rc<
 >;
 type CatalogRefMap = Rc<RefCell<HashMap<(DatabaseId, String), usize>>>;
 
+struct JoinOnScope {
+    columns: Rc<[ScopedColumn]>,
+    required_columns: Cell<usize>,
+    outer: Option<Rc<JoinOnScope>>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct CteStore {
     /// Lexical stack of `WITH` scopes (`(scope_idx, cte_idx)`).
@@ -2204,6 +2207,8 @@ pub(crate) struct CteStore {
     nest_depth: usize,
     /// Per-query `Table.nTabRef` counter (`sqlite/src/select.c:6154`, max `65535`).
     tab_refs: CatalogRefMap,
+    /// Column dependencies of ON expressions currently being resolved.
+    join_on_scope: Option<Rc<JoinOnScope>>,
     /// Memoized view column & affinity resolution (`sqlite3ViewGetColumnNames`).
     static_view_cache: StaticViewCache,
     /// Memoized view column names & `(affinity, collation)` metadata for `static_view_scoped_cols`.
@@ -2300,6 +2305,7 @@ impl CteStore {
             expanded_tabs: Rc::clone(&self.expanded_tabs),
             nest_depth: next_nest,
             tab_refs: Rc::clone(&self.tab_refs),
+            join_on_scope: None,
             static_view_cache: Rc::clone(&self.static_view_cache),
             view_meta_cache: Rc::clone(&self.view_meta_cache),
             runtime_view_cache: Rc::clone(&self.runtime_view_cache),
@@ -2334,6 +2340,7 @@ impl CteStore {
             expanded_tabs: Rc::clone(&self.expanded_tabs),
             nest_depth: self.nest_depth,
             tab_refs: Rc::clone(&self.tab_refs),
+            join_on_scope: self.join_on_scope.clone(),
             static_view_cache: Rc::clone(&self.static_view_cache),
             view_meta_cache: Rc::clone(&self.view_meta_cache),
             runtime_view_cache: Rc::clone(&self.runtime_view_cache),
@@ -7109,7 +7116,7 @@ fn exec_recursive_cte(
                     custom_collation: None,
                     affinity: aff,
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -9988,9 +9995,6 @@ fn resolve_unique_col_idx_cref(cols: &[ScopedColumn], cref: &ColumnRef) -> Resul
             continue;
         }
         if sc.name.eq_ignore_ascii_case(&cref.column) {
-            if cref.schema.is_none() && cref.table.is_none() && sc.merged_using {
-                return Ok(Some(i));
-            }
             found.push(i);
         }
     }
@@ -10550,6 +10554,7 @@ fn eval_from_clause_inner(
         .joins
         .iter()
         .all(|j| !matches!(j.join_type, JoinType::Right | JoinType::Full));
+    let mut deferred_on = Vec::new();
 
     // Hoist a later unconstrained INNER/CROSS table `m > k` if an earlier table-valued
     // function `k` (`1 <= k < m`) references columns only provided by `m` (e.g.
@@ -10684,6 +10689,10 @@ fn eval_from_clause_inner(
                 }
                 return Ok(rows);
             }
+
+            if no_right_or_full_after_head {
+                deferred_on = plan_deferred_join_on(fc, &all_static_cols, outer_scopes, ctx, ctes);
+            }
         }
     }
 
@@ -10761,6 +10770,7 @@ fn eval_from_clause_inner(
         if let Some(first_join) = fc.joins.first()
             && matches!(first_join.join_type, JoinType::Inner | JoinType::Cross)
             && let Some(JoinConstraint::On(ref on_e)) = first_join.constraint
+            && !deferred_on.iter().any(|condition| condition.source == 0)
         {
             head_conjs.push(on_e);
         }
@@ -10968,6 +10978,14 @@ fn eval_from_clause_inner(
     }
 
     for (j_idx, join) in fc.joins.iter().enumerate() {
+        let without_on = deferred_on
+            .iter()
+            .any(|condition| condition.source == j_idx)
+            .then(|| JoinClause {
+                constraint: None,
+                ..join.clone()
+            });
+        let join = without_on.as_ref().unwrap_or(join);
         let right_is_vtab = tos_is_vtab_or_tvf(ctx.db_set, &join.right, ctes)
             && matches!(
                 join.join_type,
@@ -11178,6 +11196,20 @@ fn eval_from_clause_inner(
                 )?;
             }
             left_cols_fallback = next_merged_actual;
+        }
+
+        for condition in deferred_on.iter().filter(|condition| condition.target == j_idx) {
+            let mut kept = Vec::with_capacity(left_rows.len());
+            for row in left_rows {
+                let scopes = push_scope(outer_scopes, &row);
+                if eval_expr(ctx, condition.expr, params, &scopes, ctes, None)?
+                    .truthiness_with_encoding(ctx.encoding())
+                    == Some(true)
+                {
+                    kept.push(row);
+                }
+            }
+            left_rows = kept;
         }
 
         // Post-join WHERE pushdown whenever all remaining joins in `fc.joins[(j_idx + 1)..]`
@@ -11470,7 +11502,7 @@ fn vtab_scoped_cols(
                 Some(c.affinity)
             },
             hidden_rowid: false,
-            omit_from_star: declared.is_hidden(idx),
+            using_rhs: false,
             merged_using: false,
             is_vtab: true,
             hidden_vtab: declared.is_hidden(idx),
@@ -11490,7 +11522,7 @@ fn vtab_scoped_cols(
             custom_collation: None,
             affinity: Some(TypeAffinity::Integer),
             hidden_rowid: true,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: true,
             hidden_vtab: false,
@@ -15848,7 +15880,7 @@ fn eval_table_or_subquery(
                             custom_collation: None,
                             affinity: aff,
                             hidden_rowid: false,
-                            omit_from_star: false,
+                            using_rhs: false,
                             merged_using: false,
                             is_vtab: false,
                             hidden_vtab: false,
@@ -15891,7 +15923,7 @@ fn eval_table_or_subquery(
                             custom_collation: None,
                             affinity: aff,
                             hidden_rowid: false,
-                            omit_from_star: false,
+                            using_rhs: false,
                             merged_using: false,
                             is_vtab: false,
                             hidden_vtab: false,
@@ -15946,7 +15978,7 @@ fn eval_table_or_subquery(
                     custom_collation: c.custom_collation.clone(),
                     affinity: Some(c.affinity),
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -15966,7 +15998,7 @@ fn eval_table_or_subquery(
                     custom_collation: None,
                     affinity: Some(TypeAffinity::Integer),
                     hidden_rowid: true,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -16293,7 +16325,7 @@ fn eval_table_or_subquery(
                         custom_collation: None,
                         affinity: aff,
                         hidden_rowid: false,
-                        omit_from_star: false,
+                        using_rhs: false,
                         merged_using: false,
                         is_vtab: false,
                         hidden_vtab: false,
@@ -17290,22 +17322,30 @@ fn merge_join_scoped_columns(
 ) -> Vec<ScopedColumn> {
     let using_cols = compute_join_using_cols(left_cols, right_cols, join);
     let mut cols = Vec::with_capacity(left_cols.len() + right_cols.len());
-    for lc in left_cols {
-        let mut sc = lc.clone();
-        if !sc.hidden_rowid && using_cols.iter().any(|u| u.eq_ignore_ascii_case(&sc.name)) {
-            sc.merged_using = true;
+    cols.extend_from_slice(left_cols);
+    cols.extend_from_slice(right_cols);
+    for name in using_cols {
+        if let Some(left) = join_using_column_index(left_cols, &name, join.natural) {
+            cols[left].merged_using = true;
         }
-        cols.push(sc);
-    }
-    for rc in right_cols {
-        let mut sc = rc.clone();
-        if !sc.hidden_rowid && using_cols.iter().any(|u| u.eq_ignore_ascii_case(&sc.name)) {
-            sc.omit_from_star = true;
-            sc.merged_using = false;
+        if let Some(right) = join_using_column_index(right_cols, &name, join.natural) {
+            let right = &mut cols[left_cols.len() + right];
+            right.using_rhs = true;
+            right.merged_using = false;
         }
-        cols.push(sc);
     }
     cols
+}
+
+fn join_using_column_index(cols: &[ScopedColumn], name: &str, natural: bool) -> Option<usize> {
+    cols.iter()
+        .position(|column| matches_join_using_column(column, name, natural))
+}
+
+fn matches_join_using_column(column: &ScopedColumn, name: &str, natural: bool) -> bool {
+    !column.hidden_rowid
+        && (!natural || !column.hidden_vtab)
+        && column.name.eq_ignore_ascii_case(name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -17474,12 +17514,19 @@ fn apply_join(
         .map_or_else(|| right_cols_fallback.to_vec(), |r| r.cols.to_vec());
 
     let using_cols = compute_join_using_cols(&left_sample_cols, &right_sample_cols, join);
+    // SQLite keeps the first matching source column for the equality synthesized
+    // by USING, even if another visible column on the left has the same name.
+    let using_indices: Vec<_> = using_cols
+        .iter()
+        .map(|name| {
+            (
+                join_using_column_index(&left_sample_cols, name, join.natural),
+                join_using_column_index(&right_sample_cols, name, join.natural),
+            )
+        })
+        .collect();
     let merged_cols = merge_join_scoped_columns(&left_sample_cols, &right_sample_cols, join);
     let shared_merged_cols: Rc<[ScopedColumn]> = Rc::from(merged_cols.as_slice());
-    let left_is_using: Vec<bool> = left_sample_cols
-        .iter()
-        .map(|lc| !lc.hidden_rowid && using_cols.iter().any(|u| u.eq_ignore_ascii_case(&lc.name)))
-        .collect();
 
     let combine_rows = |l: Option<&EvalRow>, r: Option<&EvalRow>| -> EvalRow {
         let mut vals = Vec::with_capacity(merged_cols.len());
@@ -17490,20 +17537,17 @@ fn apply_join(
         } else {
             Vec::new()
         };
-        for (i, lc) in left_sample_cols.iter().enumerate() {
-            let mut val = l.map_or(Value::Null, |row| row.vals[i].clone());
-            let mut st = l.map_or(0, |row| row.subtypes.get(i).copied().unwrap_or(0));
-            if left_is_using[i]
-                && val.is_null()
-                && let Some(r_row) = r
-                && let Some((rv, _)) = r_row.lookup(None, &lc.name).ok().flatten()
-            {
-                val = rv;
-                st = 0;
-            }
-            vals.push(val);
+        for i in 0..left_sample_cols.len() {
+            vals.push(l.map_or(Value::Null, |row| row.vals[i].clone()));
             if has_subtypes {
-                subtypes.push(st);
+                subtypes.push(l.map_or(0, |row| row.subtypes.get(i).copied().unwrap_or(0)));
+            }
+        }
+        if l.is_none() && let Some(right_row) = r {
+            for &(left, right) in &using_indices {
+                if let (Some(left), Some(right)) = (left, right) {
+                    vals[left] = right_row.vals[right].clone();
+                }
             }
         }
         for j in 0..right_sample_cols.len() {
@@ -17614,9 +17658,7 @@ fn apply_join(
                 let mut candidate_opt: Option<EvalRow> = None;
                 let matches = if !using_cols.is_empty() {
                     let mut ok = true;
-                    for u in &using_cols {
-                        let l_idx = l.lookup_qual_idx(None, None, u)?;
-                        let r_idx = r.lookup_qual_idx(None, None, u)?;
+                    for &(l_idx, r_idx) in &using_indices {
                         let (lv, lcoll, laff, lcustom) = match l_idx {
                             Some(idx) => {
                                 let sc = &l.cols[idx];
@@ -17843,7 +17885,7 @@ fn schema_cols_for_tos(
                                 custom_collation: None,
                                 affinity: aff,
                                 hidden_rowid: false,
-                                omit_from_star: false,
+                                using_rhs: false,
                                 merged_using: false,
                                 is_vtab: false,
                                 hidden_vtab: false,
@@ -17891,7 +17933,7 @@ fn schema_cols_for_tos(
                     custom_collation: c.custom_collation.clone(),
                     affinity: Some(c.affinity),
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -17911,7 +17953,7 @@ fn schema_cols_for_tos(
                     custom_collation: None,
                     affinity: Some(TypeAffinity::Integer),
                     hidden_rowid: true,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -17945,7 +17987,7 @@ fn schema_cols_for_tos(
                             custom_collation: None,
                             affinity: aff,
                             hidden_rowid: false,
-                            omit_from_star: false,
+                            using_rhs: false,
                             merged_using: false,
                             is_vtab: false,
                             hidden_vtab: false,
@@ -17986,7 +18028,7 @@ pub(crate) fn expand_projection(
         match rc {
             ResultColumn::Star => {
                 for (slot_idx, sc) in sample_cols.iter().enumerate() {
-                    if sc.hidden_rowid || sc.omit_from_star {
+                    if sc.hidden_rowid || sc.hidden_vtab || sc.using_rhs {
                         continue;
                     }
                     let e = Expr::Column(ColumnRef {
@@ -19038,7 +19080,7 @@ pub(crate) fn build_table_scoped_columns_pub(
             custom_collation: c.custom_collation.clone(),
             affinity: Some(c.affinity),
             hidden_rowid: false,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -19058,7 +19100,7 @@ pub(crate) fn build_table_scoped_columns_pub(
             custom_collation: None,
             affinity: Some(TypeAffinity::Integer),
             hidden_rowid: true,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -19947,7 +19989,7 @@ fn static_view_scoped_cols(
                         custom_collation: None,
                         affinity: aff,
                         hidden_rowid: false,
-                        omit_from_star: false,
+                        using_rhs: false,
                         merged_using: false,
                         is_vtab: false,
                         hidden_vtab: false,
@@ -19971,7 +20013,7 @@ fn static_view_scoped_cols(
                         custom_collation: None,
                         affinity: aff,
                         hidden_rowid: false,
-                        omit_from_star: false,
+                        using_rhs: false,
                         merged_using: false,
                         is_vtab: false,
                         hidden_vtab: false,
@@ -20016,7 +20058,7 @@ fn static_view_scoped_cols(
                     custom_collation: None,
                     affinity: aff,
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -20098,7 +20140,7 @@ fn static_schema_cols_for_tos(
                                 custom_collation: None,
                                 affinity: aff,
                                 hidden_rowid: false,
-                                omit_from_star: false,
+                                using_rhs: false,
                                 merged_using: false,
                                 is_vtab: false,
                                 hidden_vtab: false,
@@ -20132,7 +20174,7 @@ fn static_schema_cols_for_tos(
                     custom_collation: c.custom_collation.clone(),
                     affinity: Some(c.affinity),
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -20152,7 +20194,7 @@ fn static_schema_cols_for_tos(
                     custom_collation: None,
                     affinity: Some(TypeAffinity::Integer),
                     hidden_rowid: true,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -20187,7 +20229,7 @@ fn static_schema_cols_for_tos(
                             custom_collation: None,
                             affinity: aff,
                             hidden_rowid: false,
-                            omit_from_star: false,
+                            using_rhs: false,
                             merged_using: false,
                             is_vtab: false,
                             hidden_vtab: false,
@@ -22833,7 +22875,7 @@ fn make_single_table_scope(
             custom_collation: c.custom_collation.clone(),
             affinity: Some(c.affinity),
             hidden_rowid: false,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -22850,7 +22892,7 @@ fn make_single_table_scope(
             custom_collation: None,
             affinity: Some(TypeAffinity::Integer),
             hidden_rowid: true,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -22876,7 +22918,7 @@ fn make_returning_table_scope(tbl: &TableSchema, rowid: i64, vals: &[Value]) -> 
             custom_collation: c.custom_collation.clone(),
             affinity: Some(c.affinity),
             hidden_rowid: false,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -22893,7 +22935,7 @@ fn make_returning_table_scope(tbl: &TableSchema, rowid: i64, vals: &[Value]) -> 
             custom_collation: None,
             affinity: Some(TypeAffinity::Integer),
             hidden_rowid: true,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -22918,7 +22960,7 @@ fn make_excluded_table_scope(tbl: &TableSchema, rowid: i64, vals: &[Value]) -> E
             custom_collation: c.custom_collation.clone(),
             affinity: Some(c.affinity),
             hidden_rowid: false,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -22935,7 +22977,7 @@ fn make_excluded_table_scope(tbl: &TableSchema, rowid: i64, vals: &[Value]) -> E
             custom_collation: None,
             affinity: Some(TypeAffinity::Integer),
             hidden_rowid: true,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -23555,7 +23597,7 @@ fn make_runtime_table_pseudo_scope(
                 // not a TK_COLUMN - it has no affinity (its collation is the column's).
                 affinity: None,
                 hidden_rowid: false,
-                omit_from_star: false,
+                using_rhs: false,
                 merged_using: false,
                 is_vtab: false,
                 hidden_vtab: false,
@@ -23578,7 +23620,7 @@ fn make_runtime_table_pseudo_scope(
                 custom_collation: None,
                 affinity: None,
                 hidden_rowid: true,
-                omit_from_star: false,
+                using_rhs: false,
                 merged_using: false,
                 is_vtab: false,
                 hidden_vtab: false,
@@ -23621,7 +23663,7 @@ fn make_runtime_view_pseudo_scope(
                 custom_collation: None,
                 affinity: None,
                 hidden_rowid: false,
-                omit_from_star: false,
+                using_rhs: false,
                 merged_using: false,
                 is_vtab: false,
                 hidden_vtab: false,
@@ -23667,7 +23709,7 @@ fn make_returning_view_scope(
             custom_collation: None,
             affinity: *aff,
             hidden_rowid: false,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -30055,7 +30097,7 @@ fn make_single_view_scope(
             custom_collation: None,
             affinity: *aff,
             hidden_rowid: false,
-            omit_from_star: false,
+            using_rhs: false,
             merged_using: false,
             is_vtab: false,
             hidden_vtab: false,
@@ -40728,7 +40770,7 @@ fn make_static_trigger_pseudo_scope(
                 custom_collation: None,
                 affinity: *aff,
                 hidden_rowid: false,
-                omit_from_star: false,
+                using_rhs: false,
                 merged_using: false,
                 is_vtab: false,
                 hidden_vtab: false,
@@ -40744,7 +40786,7 @@ fn make_static_trigger_pseudo_scope(
                 custom_collation: None,
                 affinity: Some(TypeAffinity::Integer),
                 hidden_rowid: true,
-                omit_from_star: false,
+                using_rhs: false,
                 merged_using: false,
                 is_vtab: false,
                 hidden_vtab: false,
@@ -40814,7 +40856,7 @@ fn resolve_trigger_step_target_scope_static(
                     custom_collation: c.custom_collation.clone(),
                     affinity: Some(c.affinity),
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -40845,7 +40887,7 @@ fn resolve_trigger_step_target_scope_static(
                     custom_collation: None,
                     affinity: aff,
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -40859,7 +40901,7 @@ fn resolve_trigger_step_target_scope_static(
                     custom_collation: None,
                     affinity: aff,
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -58002,6 +58044,95 @@ fn subst_order_by_aliases_static(
     }
 }
 
+fn validate_join_on(
+    expr: &Expr,
+    columns: &Rc<[ScopedColumn]>,
+    outer_scopes: &[EvalRow],
+    db_set: &DatabaseSet,
+    ctes: &CteStore,
+    functions: &FunctionRegistry,
+    visited_ctes: &mut Vec<(usize, usize)>,
+) -> Result<usize> {
+    let on_scope = Rc::new(JoinOnScope {
+        columns: Rc::clone(columns),
+        required_columns: Cell::new(0),
+        outer: ctes.join_on_scope.clone(),
+    });
+    let mut ctes = ctes.clone();
+    ctes.join_on_scope = Some(Rc::clone(&on_scope));
+    let row = EvalRow::new(Rc::clone(columns), vec![Value::Null; columns.len()]);
+    validate_expr_static(
+        expr,
+        &push_scope(outer_scopes, &row),
+        db_set,
+        &ctes,
+        functions,
+        false,
+        false,
+        visited_ctes,
+    )?;
+    Ok(on_scope.required_columns.get())
+}
+
+struct DeferredJoinOn<'a> {
+    source: usize,
+    target: usize,
+    expr: &'a Expr,
+}
+
+/// Schedule a forward-referencing inner ON expression when all its source
+/// columns are available. The target may be a LEFT JOIN, in which case this
+/// inner predicate filters its output, including any NULL-extended rows.
+fn plan_deferred_join_on<'a>(
+    from: &'a FromClause,
+    source_cols: &[Vec<ScopedColumn>],
+    outer_scopes: &[EvalRow],
+    ctx: &ExecContext<'_>,
+    ctes: &CteStore,
+) -> Vec<DeferredJoinOn<'a>> {
+    let may_defer = |join: &JoinClause| {
+        matches!(join.join_type, JoinType::Inner | JoinType::Cross)
+            && matches!(join.constraint, Some(JoinConstraint::On(_)))
+    };
+    let earlier_joins = &from.joins[..from.joins.len() - 1];
+    if !earlier_joins.iter().any(may_defer) {
+        return Vec::new();
+    }
+
+    let mut columns = source_cols[0].clone();
+    let mut join_widths = Vec::with_capacity(from.joins.len());
+    for (join, right) in from.joins.iter().zip(&source_cols[1..]) {
+        columns = merge_join_scoped_columns(&columns, right, join);
+        join_widths.push(columns.len());
+    }
+    let columns = Rc::from(columns);
+    let mut scratch = ctes.clone();
+    scratch.expanded_tabs = Rc::default();
+    scratch.tab_refs = Rc::default();
+    scratch.static_view_cache = Rc::default();
+    scratch.view_meta_cache = Rc::default();
+    let mut deferred = Vec::new();
+    for (source, join) in earlier_joins.iter().enumerate() {
+        if matches!(join.join_type, JoinType::Inner | JoinType::Cross)
+            && let Some(JoinConstraint::On(expr)) = &join.constraint
+            && let Ok(required) = validate_join_on(
+                expr,
+                &columns,
+                outer_scopes,
+                ctx.db_set,
+                &scratch,
+                ctx.functions,
+                &mut Vec::new(),
+            )
+            && required > join_widths[source]
+        {
+            let target = join_widths.partition_point(|&width| width < required);
+            deferred.push(DeferredJoinOn { source, target, expr });
+        }
+    }
+    deferred
+}
+
 fn validate_from_clause_static(
     fc: &FromClause,
     where_hint: Option<&Expr>,
@@ -58102,6 +58233,11 @@ fn validate_from_clause_static(
     };
     let mut cur_cols =
         validate_tvf_with_right_awareness(&fc.head, 0, &[], head_hint, visited_ctes)?;
+    let mut on_clauses = Vec::new();
+    let has_right_join = fc
+        .joins
+        .iter()
+        .any(|join| matches!(join.join_type, JoinType::Right | JoinType::Full));
 
     for (j_idx, join) in fc.joins.iter().enumerate() {
         let visible_left: &[ScopedColumn] = if matches!(
@@ -58130,13 +58266,9 @@ fn validate_from_clause_static(
 
         if let Some(JoinConstraint::Using(ref ucols)) = join.constraint {
             for u in ucols {
-                let in_left = cur_cols
-                    .iter()
-                    .any(|c| !c.hidden_rowid && c.name.eq_ignore_ascii_case(u));
-                let in_right = right_cols
-                    .iter()
-                    .any(|c| !c.hidden_rowid && c.name.eq_ignore_ascii_case(u));
-                if !in_left || !in_right {
+                if join_using_column_index(&cur_cols, u, false).is_none()
+                    || join_using_column_index(&right_cols, u, false).is_none()
+                {
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         format!("cannot join using column {u} - column not present in both tables"),
@@ -58145,27 +58277,52 @@ fn validate_from_clause_static(
             }
         }
 
-        let merged_cols = merge_join_scoped_columns(&cur_cols, &right_cols, join);
+        if has_right_join {
+            for name in compute_join_using_cols(&cur_cols, &right_cols, join) {
+                if cur_cols
+                    .iter()
+                    .filter(|column| {
+                        !column.using_rhs && matches_join_using_column(column, &name, join.natural)
+                    })
+                    .nth(1)
+                    .is_some()
+                {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        format!("ambiguous reference to {name} in USING()"),
+                    ));
+                }
+            }
+        }
+
+        cur_cols = merge_join_scoped_columns(&cur_cols, &right_cols, join);
         if let Some(JoinConstraint::On(ref on_expr)) = join.constraint {
-            let join_eval = EvalRow::new(
-                Rc::from(merged_cols.as_slice()),
-                vec![Value::Null; merged_cols.len()],
-            );
-            let join_scopes = push_scope(outer_scopes, &join_eval);
-            validate_expr_static(
-                on_expr,
-                &join_scopes,
+            on_clauses.push((on_expr, cur_cols.len(), join.join_type));
+        }
+    }
+
+    if !on_clauses.is_empty() {
+        let full_cols = Rc::from(cur_cols.as_slice());
+        for (expr, visible_columns, join_type) in on_clauses {
+            let required = validate_join_on(
+                expr,
+                &full_cols,
+                outer_scopes,
                 db_set,
                 ctes,
                 functions,
-                false,
-                false,
                 visited_ctes,
             )?;
+            if required > visible_columns
+                && (has_right_join || !matches!(join_type, JoinType::Inner | JoinType::Cross))
+            {
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    "ON clause references tables to its right",
+                ));
+            }
         }
-        cur_cols = merged_cols;
     }
-
     Ok(cur_cols)
 }
 
@@ -58336,7 +58493,7 @@ fn validate_tos_static(
                             custom_collation: None,
                             affinity: aff,
                             hidden_rowid: false,
-                            omit_from_star: false,
+                            using_rhs: false,
                             merged_using: false,
                             is_vtab: false,
                             hidden_vtab: false,
@@ -58377,7 +58534,7 @@ fn validate_tos_static(
                             custom_collation: None,
                             affinity: aff,
                             hidden_rowid: false,
-                            omit_from_star: false,
+                            using_rhs: false,
                             merged_using: false,
                             is_vtab: false,
                             hidden_vtab: false,
@@ -58428,7 +58585,7 @@ fn validate_tos_static(
                     custom_collation: c.custom_collation.clone(),
                     affinity: Some(c.affinity),
                     hidden_rowid: false,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -58448,7 +58605,7 @@ fn validate_tos_static(
                     custom_collation: None,
                     affinity: Some(TypeAffinity::Integer),
                     hidden_rowid: true,
-                    omit_from_star: false,
+                    using_rhs: false,
                     merged_using: false,
                     is_vtab: false,
                     hidden_vtab: false,
@@ -58485,7 +58642,7 @@ fn validate_tos_static(
                         custom_collation: None,
                         affinity: aff,
                         hidden_rowid: false,
-                        omit_from_star: false,
+                        using_rhs: false,
                         merged_using: false,
                         is_vtab: false,
                         hidden_vtab: false,
@@ -58915,7 +59072,20 @@ fn validate_expr_static_with_win_stage(
                 ));
             }
             for scope in scopes.iter().rev() {
-                if scope.lookup_cref_full(cref)?.is_some() {
+                if let Some(index) = scope.lookup_qual_idx(
+                    cref.schema.as_deref(),
+                    cref.table.as_deref(),
+                    &cref.column,
+                )? {
+                    let mut on_scope = ctes.join_on_scope.as_deref();
+                    while let Some(on) = on_scope {
+                        if Rc::ptr_eq(&on.columns, &scope.cols) {
+                            on.required_columns
+                                .set(on.required_columns.get().max(index + 1));
+                            break;
+                        }
+                        on_scope = on.outer.as_deref();
+                    }
                     return Ok(());
                 }
             }
