@@ -17257,6 +17257,41 @@ fn group65_engine_update_returning_counts_only_selected_case_then() {
 }
 
 #[test]
+fn group65_engine_update_returning_counts_else_only_on_fallthrough() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT);
+         INSERT INTO t VALUES (1,6),(2,3),(3,4),(4,5);",
+    ).unwrap();
+    db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+    let mut stmt = db.prepare(
+        "UPDATE t SET v = CASE WHEN v % 2 THEN v+5 ELSE v END WHERE v >= 3 RETURNING id,v;",
+    ).unwrap();
+
+    let expected = [(1, 6), (2, 8), (3, 4), (4, 10)];
+    let mut returned = Vec::new();
+    while let StepResult::Row(row) = stmt.step().unwrap() {
+        returned.push((row.get_i64(0).unwrap(), row.get_i64(1).unwrap()));
+    }
+    assert_eq!(stmt.last_execution_path(), "engine");
+    assert_eq!(returned, expected);
+
+    // All rows pass WHERE, so only CASE result-arm counts differ from a flat loop.
+    // C SQLite 3.54.1 reports 128 VM steps on this input.
+    assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 128);
+    stmt.finalize().unwrap();
+
+    let rows = db.query("SELECT id,v FROM t ORDER BY id", &[]).unwrap().rows;
+    let stored: Vec<_> = rows.iter()
+        .map(|row| (row.get_i64(0).unwrap(), row.get_i64(1).unwrap()))
+        .collect();
+    assert_eq!(stored, expected);
+}
+
+#[test]
 fn group65_bea52d9_v1_catalog_reader_lifecycle() {
     use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE;
 

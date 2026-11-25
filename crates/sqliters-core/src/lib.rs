@@ -13557,7 +13557,7 @@ impl Statement {
                                 !assignment.row_value && matches!(assignment.expr, Expr::Case { .. })
                             })
                         {
-                            ctx.stmt_tx.update_case_then_visits = Some(HashMap::new());
+                            ctx.stmt_tx.update_case_visits = Some(HashMap::new());
                         }
                         let result = execute_write_body(ctx, stmt_ref, params_ref);
                         engine_interrupted = (returning || is_create_index)
@@ -13587,7 +13587,7 @@ impl Statement {
                         n_rows,
                         returning_cols,
                         aborted,
-                        stmt_tx.update_case_then_visits.as_ref(),
+                        stmt_tx.update_case_visits.as_ref(),
                     );
                     let rem_ops = step0_ops.saturating_sub(4);
                     if aborted {

@@ -313,10 +313,11 @@ impl VList {
 // Vdbe: a program under construction
 // ---------------------------------------------------------------------------------------------
 
-/// Instructions emitted for a direct UPDATE SET CASE arm, including its exit jump.
+/// Instructions emitted for a direct UPDATE SET CASE result arm.
 #[derive(Debug, Clone, PartialEq)]
-pub struct UpdateCaseThenBlock {
+pub struct UpdateCaseBlock {
     pub column: usize,
+    /// THEN arms in source order, followed by the ELSE or implicit NULL arm.
     pub arm: usize,
     pub ops: std::ops::Range<usize>,
 }
@@ -326,7 +327,7 @@ pub struct UpdateCaseThenBlock {
 pub struct Vdbe {
     /// `aOp` / `nOp`
     pub a_op: Vec<VdbeOp>,
-    pub update_case_then_blocks: Vec<UpdateCaseThenBlock>,
+    pub update_case_blocks: Vec<UpdateCaseBlock>,
     /// `Parse.nLabel`: the *negative* of the number of labels issued
     pub n_label: i32,
     /// `Parse.aLabel[]`: address each label resolves to (-1 while unresolved)
@@ -758,7 +759,7 @@ impl Vdbe {
         }
         Program {
             a_op: self.a_op,
-            update_case_then_blocks: self.update_case_then_blocks,
+            update_case_blocks: self.update_case_blocks,
             n_mem,
             n_cursor,
             n_var,
@@ -821,7 +822,7 @@ pub struct MakeReady {
 pub struct Program {
     /// `aOp` / `nOp`: the instructions; all jump targets are addresses
     pub a_op: Vec<VdbeOp>,
-    pub update_case_then_blocks: Vec<UpdateCaseThenBlock>,
+    pub update_case_blocks: Vec<UpdateCaseBlock>,
     /// `nMem`: number of memory cells to allocate (`aMem[0..n_mem]`; cursors 1.. use the cells
     /// at the end, see `allocateCursor()`)
     pub n_mem: i32,

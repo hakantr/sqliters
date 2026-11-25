@@ -116,7 +116,7 @@ pub struct ActivitySummary {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct UpdateCaseThenVisits {
+pub(crate) struct UpdateCaseVisits {
     pub(crate) evaluations: usize,
     pub(crate) taken: Vec<usize>,
 }
@@ -131,8 +131,8 @@ pub struct StmtTxTracker {
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
     /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
-    /// Evaluations and selected THEN arms of each scalar UPDATE SET CASE, by column.
-    pub(crate) update_case_then_visits: Option<HashMap<usize, UpdateCaseThenVisits>>,
+    /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
+    pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
     /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
     pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
@@ -20474,7 +20474,7 @@ fn eval_expr(
     Ok(eval_expr_rt(ctx, expr, params, scopes, ctes, agg_group)?.value)
 }
 
-/// Evaluates a CASE once and reports the selected THEN arm, if any.
+/// Evaluates a CASE once and reports the selected THEN arm, or None for the fallback.
 #[allow(clippy::too_many_arguments)]
 fn eval_case_rt(
     ctx: &mut ExecContext<'_>,
@@ -28352,7 +28352,7 @@ fn apply_resolved_set_assignments_with_agg(
     for (col_idxs, is_row_value, val_expr) in resolved_assigns {
         if !*is_row_value {
             let column = col_idxs[0];
-            let value = if ctx.stmt_tx.update_case_then_visits.is_some()
+            let value = if ctx.stmt_tx.update_case_visits.is_some()
                 && ctx.stmt_tx.exec_depth == 1
                 && ctx.stmt_tx.subprogram_stack.is_empty()
                 && let Expr::Case { operand, branches, else_expr } = val_expr
@@ -28361,15 +28361,14 @@ fn apply_resolved_set_assignments_with_agg(
                     ctx, operand.as_deref(), branches, else_expr.as_deref(),
                     params, eval_scopes, dml_ctes, eval_agg,
                 )?;
-                if let Some(visits) = ctx.stmt_tx.update_case_then_visits.as_mut() {
-                    let entry = visits.entry(column).or_insert_with(|| UpdateCaseThenVisits {
+                if let Some(visits) = ctx.stmt_tx.update_case_visits.as_mut() {
+                    let entry = visits.entry(column).or_insert_with(|| UpdateCaseVisits {
                         evaluations: 0,
-                        taken: vec![0; branches.len()],
+                        taken: vec![0; branches.len() + 1],
                     });
                     entry.evaluations += 1;
-                    if let Some(arm) = arm
-                        && let Some(taken) = entry.taken.get_mut(arm)
-                    {
+                    let result_arm = arm.unwrap_or(branches.len());
+                    if let Some(taken) = entry.taken.get_mut(result_arm) {
                         *taken += 1;
                     }
                 }

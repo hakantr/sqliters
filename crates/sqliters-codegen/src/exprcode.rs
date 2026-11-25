@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
-use sqliters_vdbe::vdbeaux::{CollSeq, KeyInfo, P4, SubrtnSig, UpdateCaseThenBlock};
+use sqliters_vdbe::vdbeaux::{CollSeq, KeyInfo, P4, SubrtnSig, UpdateCaseBlock};
 
 use crate::build::sqlite3_may_abort;
 use crate::callback::*;
@@ -2035,6 +2035,7 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
             let e_list = p.e(e).x_list();
             let n_expr = p.l(e_list).a.len();
             let end_label = p.v.make_label();
+            let update_case = p.update_case_target.filter(|(root, _)| *root == e);
             let px = p.e(e).p_left;
             let mut p_test = ExprId::NULL;
             let mut op_compare = ExprId::NULL;
@@ -2062,9 +2063,9 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                 let ar = p.l(e_list).a[i + 1].p_expr;
                 sqlite3_expr_code(p, ar, target);
                 p.v.goto(end_label);
-                if let Some((root, column)) = p.update_case_target && root == e {
+                if let Some((_, column)) = update_case {
                     let end = p.v.current_addr() as usize;
-                    p.v.update_case_then_blocks.push(UpdateCaseThenBlock {
+                    p.v.update_case_blocks.push(UpdateCaseBlock {
                         column,
                         arm: i / 2,
                         ops: then_start..end,
@@ -2073,11 +2074,20 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                 p.v.resolve_label(next_case);
                 i += 2;
             }
+            let else_start = p.v.current_addr() as usize;
             if (n_expr & 1) != 0 {
                 let last = p.l(e_list).a[n_expr - 1].p_expr;
                 sqlite3_expr_code(p, last, target);
             } else {
                 p.v.add_op2(OP_Null, 0, target);
+            }
+            if let Some((_, column)) = update_case {
+                let end = p.v.current_addr() as usize;
+                p.v.update_case_blocks.push(UpdateCaseBlock {
+                    column,
+                    arm: i / 2,
+                    ops: else_start..end,
+                });
             }
             set_do_not_merge_flag_on_copy(p);
             p.v.resolve_label(end_label);
