@@ -123,6 +123,10 @@ pub struct StmtTxTracker {
     pub(crate) legacy_schema_reparse_offset: Option<usize>,
     /// The inner quick_check error from evaluating a STRICT virtual column.
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
+    /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
+    pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
+    /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
+    pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
     pub prepared_defer_fks: Option<bool>,
     /// CHECK elision is decided when the statement is prepared.
@@ -1437,7 +1441,8 @@ pub(crate) fn rollback_all_databases(
         }
     }
 
-    if reload_schemas_if_changed && *ctx.schema_changed_in_tx {
+    let had_late_drop = ctx.db_set.clear_late_drop_cookie_ahead().is_some();
+    if reload_schemas_if_changed && (*ctx.schema_changed_in_tx || had_late_drop) {
         // sqlite3RollbackAll(): schemaChange -> sqlite3ResetAllSchemasOfConnection()
         ctx.db_set.c_reset_all_schemas();
         for slot in ctx.db_set.slots_mut() {
@@ -25587,16 +25592,26 @@ fn autoinc_end(ctx: &mut ExecContext<'_>) -> Result<()> {
     }
     // Every table an INSERT was coded for has a counter, read from `sqlite_sequence`.
     let coded = std::mem::take(&mut ctx.stmt_tx.autoinc_coded);
-    for (db_id, name) in coded {
+    for (db_id, name) in &coded {
         if let Some(tbl) = ctx
             .db_set
-            .slot(db_id)
-            .and_then(|s| s.schema.find_user_table(&name).cloned())
+            .slot(*db_id)
+            .and_then(|s| s.schema.find_user_table(name).cloned())
         {
-            autoinc_counter(ctx, db_id, &tbl)?;
+            autoinc_counter(ctx, *db_id, &tbl)?;
         }
     }
-    let counters = std::mem::take(&mut ctx.stmt_tx.autoinc);
+    let mut raw_counters = std::mem::take(&mut ctx.stmt_tx.autoinc);
+    let mut counters = Vec::with_capacity(raw_counters.len());
+    for (db_id, name) in &coded {
+        if let Some(pos) = raw_counters
+            .iter()
+            .position(|c| c.db_id == *db_id && c.table_name.eq_ignore_ascii_case(name))
+        {
+            counters.push(raw_counters.remove(pos));
+        }
+    }
+    counters.append(&mut raw_counters);
     for c in counters {
         // `OP_Le memId+2, .., memId`: nothing to store when the counter did not grow — but
         // without a `sqlite_sequence` row `memId+2` is NULL and the comparison never skips.
@@ -38299,6 +38314,13 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
         }
         if slot.schema.find_index(&ci.name.name).is_some() {
             if ci.if_not_exists {
+                if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
+                    let r = tracker
+                        .advance(ctx.progress, 3, true)
+                        .and_then(|()| tracker.advance(ctx.progress, 2, false));
+                    ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+                    r?;
+                }
                 return Ok(());
             }
             return Err(SqliteError::new(
@@ -38319,6 +38341,16 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
     }
     if let Some(ref wc) = idx_preview.where_clause {
         validate_index_ddl_expr(wc, ctx.functions, "partial index WHERE clauses", false)?;
+    }
+    if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
+        // `Init` + `Transaction` + `Goto` (3 ops, jump checks interrupt), then 14 non-jump setup ops
+        // (`Noop`, `CreateBtree`, `OpenWrite`, `NewRowid`, `MakeRecord`, `Insert`, `Integer`, `Null`,
+        //  `MakeRecord`, `Insert`, `SorterOpen`, `OpenRead`, `Rewind` + 1).
+        let r = tracker
+            .advance(ctx.progress, 3, true)
+            .and_then(|()| tracker.advance(ctx.progress, 14, false));
+        ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+        r?;
     }
     let idx_root = ctx
         .db_set
@@ -38346,6 +38378,22 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
         )?
     };
     populate_index_btree(ctx, db_id, &tbl, &idx_schema, IndexRefillMode::Create)?;
+
+    // `Close` x 3 + `SetCookie` + `ParseSchema` (5 outer ops), then inner `OP_ParseSchema` scan
+    // before reloading the schema / committing, followed by `Expire` + `Halt` (2 outer ops).
+    if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
+        let step_res = tracker.advance(ctx.progress, 5, false);
+        ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+        step_res?;
+        if let Err(err) = crate::vdbe_host::run_parse_schema_progress(ctx, db_id, &ci.name.name) {
+            if err.code == ErrorCode::Interrupt
+                && let Some(ref mut t) = ctx.stmt_tx.engine_vm_tracker
+            {
+                t.interrupted = true;
+            }
+            return Err(err);
+        }
+    }
 
     let catalog_collation = if db_id == DatabaseId::MAIN
         && !ctx.db_set.writable_schema_effective()
@@ -38385,6 +38433,11 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
     *ctx.schema_generation += 1;
     *ctx.v1_expire_generation += 1;
     *ctx.schema_changed_in_tx = true;
+    if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
+        let r = tracker.advance(ctx.progress, 2, false);
+        ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+        r?;
+    }
     Ok(())
 }
 
@@ -38561,6 +38614,14 @@ fn populate_index_btree(
 
     let mut arena: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut descriptors: Vec<SorterKey> = Vec::with_capacity(1024);
+    let row_scan_ops = if tbl.without_rowid {
+        (idx_schema.columns.len().max(tbl.columns.len()) as u64) + 3
+    } else {
+        (n_key as u64) + 4
+    };
+    let mut scanned_rows = 0u64;
+    let has_create_tracker = matches!(mode, IndexRefillMode::Create)
+        && ctx.stmt_tx.engine_vm_tracker.is_some();
 
     if can_fast_scan
         && n_key <= 15
@@ -38783,8 +38844,13 @@ fn populate_index_btree(
                     len: rec_total as u32,
                     exact: u8::from(dig[0].1) | (u8::from(dig[1].1) << 1),
                 });
+                scanned_rows += 1;
                 if ctx.progress.interval() != 0 {
-                    ctx.progress.tick()?;
+                    if let Some(ref mut tracker) = ctx.stmt_tx.engine_vm_tracker {
+                        tracker.advance(ctx.progress, row_scan_ops, true)?;
+                    } else {
+                        ctx.progress.tick()?;
+                    }
                 }
                 Ok(())
             })?;
@@ -38822,8 +38888,13 @@ fn populate_index_btree(
                         len: rec_buf.len() as u32,
                         ..sk
                     });
+                    scanned_rows += 1;
                     if ctx.progress.interval() != 0 {
-                        ctx.progress.tick()?;
+                        if let Some(ref mut tracker) = ctx.stmt_tx.engine_vm_tracker {
+                            tracker.advance(ctx.progress, row_scan_ops, true)?;
+                        } else {
+                            ctx.progress.tick()?;
+                        }
                     }
                     has_row = bt.cursor_next(cid)?;
                 }
@@ -38849,6 +38920,14 @@ fn populate_index_btree(
                 &vals,
                 &[],
             )? {
+                scanned_rows += 1;
+                if ctx.progress.interval() != 0
+                    && let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take()
+                {
+                    let r = tracker.advance(ctx.progress, 3, true);
+                    ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+                    r?;
+                }
                 continue;
             }
             let mut keys =
@@ -38865,9 +38944,31 @@ fn populate_index_btree(
                 len: rec_buf.len() as u32,
                 ..sk
             });
+            scanned_rows += 1;
             if ctx.progress.interval() != 0 {
-                ctx.step_tick()?;
+                if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
+                    let r = tracker.advance(ctx.progress, row_scan_ops, true);
+                    ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+                    r?;
+                } else {
+                    ctx.step_tick()?;
+                }
             }
+        }
+    }
+    if has_create_tracker {
+        if scanned_rows == 0 {
+            // Empty table: `OP_Rewind` jumped directly to `OpenWrite idx` (`check_interrupt = true`).
+            if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
+                let r = tracker.advance(ctx.progress, 0, true);
+                ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+                r?;
+            }
+        } else if ctx.progress.interval() == 0
+            && let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take()
+        {
+            let _ = tracker.advance(ctx.progress, scanned_rows * row_scan_ops, false);
+            ctx.stmt_tx.engine_vm_tracker = Some(tracker);
         }
     }
 
@@ -38967,11 +39068,19 @@ fn refill_index_from_sorter(
             descriptors.iter().map(|record| (record.len as usize).saturating_add(9)),
             ctx.db_set.main_btree().pager().page_size(),
         );
-    if c_memory_sort && !matches!(mode, IndexRefillMode::Create) {
+    if matches!(mode, IndexRefillMode::Create) || c_memory_sort {
         // OP_SorterSort is counted when entered, even when the table supplied no records.
         ctx.stmt_tx.sort_operations = ctx.stmt_tx.sort_operations.wrapping_add(1);
     }
     if descriptors.is_empty() {
+        if matches!(mode, IndexRefillMode::Create)
+            && let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take()
+        {
+            // `OpenWrite idx` + `SorterSort` jumping to `addr1` on empty sorter.
+            let r = tracker.advance(ctx.progress, 2, true);
+            ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+            r?;
+        }
         return Ok(());
     }
 
@@ -39028,6 +39137,19 @@ fn refill_index_from_sorter(
         }
     }
 
+    if matches!(mode, IndexRefillMode::Create)
+        && let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take()
+    {
+        // `OpenWrite idx` + `SorterSort` (2 ops), plus `Goto` skipping `SorterCompare` on entry 0 when UNIQUE.
+        let r = if idx_schema.unique {
+            tracker.advance(ctx.progress, 3, true)
+        } else {
+            tracker.advance(ctx.progress, 2, false)
+        };
+        ctx.stmt_tx.engine_vm_tracker = Some(tracker);
+        r?;
+    }
+
     let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
         return Ok(());
     };
@@ -39035,38 +39157,62 @@ fn refill_index_from_sorter(
     let mut prev: Option<&[u8]> = None;
     let mut n_out = 0usize;
     let sorted: &[SorterKey] = descriptors;
+    let per_entry_ops = 3 + u64::from(bulk_seek_end);
+    let progress_active = ctx.progress.interval() != 0;
     // The loop of `sqlite3RefillIndex`: `OP_SorterCompare` (UNIQUE), `OP_SorterData`, insert.
     let mut next = || -> Result<Option<&[u8]>> {
         let Some(sk) = sorted.get(n_out) else {
             return Ok(None);
         };
         let rec = &arena[sk.off..sk.off + sk.len as usize];
-        if idx_schema.unique
-            && let Some(prev_rec) = prev
-            && !sqliters_types::raw_record_prefix_has_null(rec, n_key)?
-            && sqliters_types::compare_raw_records_with_encoding(
-                prev_rec,
-                rec,
-                Some(n_key),
-                key_orders,
-                enc,
-            )? == std::cmp::Ordering::Equal
-        {
-            if traced {
-                sqliters_types::dtrace!("TR|ridx|dup|n={}", n_out);
+        if idx_schema.unique && let Some(prev_rec) = prev {
+            if !sqliters_types::raw_record_prefix_has_null(rec, n_key)?
+                && sqliters_types::compare_raw_records_with_encoding(
+                    prev_rec,
+                    rec,
+                    Some(n_key),
+                    key_orders,
+                    enc,
+                )? == std::cmp::Ordering::Equal
+            {
+                if let Some(ref mut tracker) = ctx.stmt_tx.engine_vm_tracker {
+                    if !progress_active {
+                        let prior_compares = (n_out.saturating_sub(1)) as u64;
+                        let _ = tracker.advance(
+                            ctx.progress,
+                            (n_out as u64) * per_entry_ops + prior_compares,
+                            false,
+                        );
+                    }
+                    // `OP_SorterCompare` fallthrough + `OP_Halt(SQLITE_CONSTRAINT_UNIQUE)`.
+                    let _ = tracker.advance(ctx.progress, 2, false);
+                }
+                if traced {
+                    sqliters_types::dtrace!("TR|ridx|dup|n={}", n_out);
+                }
+                let ext_code = if idx_schema.origin == "pk" {
+                    extended::SQLITE_CONSTRAINT_PRIMARYKEY
+                } else {
+                    extended::SQLITE_CONSTRAINT_UNIQUE
+                };
+                return Err(SqliteError::constraint(
+                    ext_code,
+                    format_unique_index_failure(tbl, idx_schema),
+                ));
             }
-            let ext_code = if idx_schema.origin == "pk" {
-                extended::SQLITE_CONSTRAINT_PRIMARYKEY
-            } else {
-                extended::SQLITE_CONSTRAINT_UNIQUE
-            };
-            return Err(SqliteError::constraint(
-                ext_code,
-                format_unique_index_failure(tbl, idx_schema),
-            ));
+            if progress_active
+                && let Some(ref mut tracker) = ctx.stmt_tx.engine_vm_tracker
+            {
+                // `OP_SorterCompare` jump (`j2`) checks interrupt when non-duplicate.
+                tracker.advance(ctx.progress, 1, true)?;
+            }
         }
-        if ctx.progress.interval() != 0 {
-            ctx.progress.tick()?;
+        if progress_active {
+            if let Some(ref mut tracker) = ctx.stmt_tx.engine_vm_tracker {
+                tracker.advance(ctx.progress, per_entry_ops, true)?;
+            } else {
+                ctx.progress.tick()?;
+            }
         }
         prev = Some(rec);
         n_out += 1;
@@ -39078,6 +39224,16 @@ fn refill_index_from_sorter(
         while let Some(rec) = next()? {
             bt.insert_index_bulk(idx_schema.root_pgno, rec, &orders)?;
         }
+    }
+    if !progress_active
+        && let Some(ref mut tracker) = ctx.stmt_tx.engine_vm_tracker
+    {
+        let compare_ops = if idx_schema.unique {
+            (n_out.saturating_sub(1)) as u64
+        } else {
+            0
+        };
+        let _ = tracker.advance(ctx.progress, (n_out as u64) * per_entry_ops + compare_ops, false);
     }
     #[allow(unexpected_cfgs)]
     {
@@ -42765,26 +42921,41 @@ fn exec_alter_table(
             *ctx.v1_expire_generation += 1;
             *ctx.schema_changed_in_tx = true;
 
-            if !writable_schema && !legacy_mode {
-                validate_views_after_alter(ctx, db_id, "drop column", AlterTriggerBinding::DropColumn)?;
-            }
+            let post_reload_res: Result<()> = (|| {
+                if !writable_schema && !legacy_mode {
+                    validate_views_after_alter(ctx, db_id, "drop column", AlterTriggerBinding::DropColumn)?;
+                }
 
-            if !dropped_is_virtual {
-                let new_tbl = ctx
-                    .db_set
-                    .slot(db_id)
-                    .and_then(|s| s.schema.find_user_table(&tbl.name).cloned())
-                    .ok_or_else(|| {
-                        SqliteError::misuse("reloaded table missing after drop column")
-                    })?;
-                rewrite_physical_rows_for_drop_column(
-                    ctx,
-                    db_id,
-                    &tbl,
-                    &new_tbl,
-                    col_idx,
-                    legacy_ints,
-                )?;
+                if !dropped_is_virtual {
+                    let new_tbl = ctx
+                        .db_set
+                        .slot(db_id)
+                        .and_then(|s| s.schema.find_user_table(&tbl.name).cloned())
+                        .ok_or_else(|| {
+                            SqliteError::misuse("reloaded table missing after drop column")
+                        })?;
+                    rewrite_physical_rows_for_drop_column(
+                        ctx,
+                        db_id,
+                        &tbl,
+                        &new_tbl,
+                        col_idx,
+                        legacy_ints,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = post_reload_res {
+                if let Some(inst_id) = ctx.db_set.slot(db_id).map(|s| s.schema_instance_id) {
+                    ctx.stmt_tx.late_drop_failed = Some((
+                        inst_id,
+                        db_id.index(),
+                        tbl.name.clone(),
+                        col.name.clone(),
+                        new_sql,
+                    ));
+                }
+                return Err(err);
             }
             if let Some(inst_id) = ctx.db_set.slot(db_id).map(|s| s.schema_instance_id) {
                 ctx.db_set.invalidate_blobs_for_table(inst_id, &tbl.name);

@@ -1991,6 +1991,15 @@ fn parent_fk_counter_program(
         })
 }
 
+pub(crate) fn is_returning_dml(stmt: Option<&Stmt>) -> bool {
+    match stmt {
+        Some(Stmt::Insert(s)) => !s.returning.is_empty(),
+        Some(Stmt::Update(s)) => !s.returning.is_empty(),
+        Some(Stmt::Delete(s)) => !s.returning.is_empty(),
+        _ => false,
+    }
+}
+
 /// The route of an INSERT / UPDATE / DELETE (also with a WITH prefix): C's compile result —
 /// the program or C's error — decides before the engine's own prepare (diagnostic switch
 /// `SQLITERS_VDBE_EXEC`). The second value: C's `sqlite3Init()` loaded the schemas during the
@@ -2003,13 +2012,14 @@ pub(crate) fn machine_write_program(
 ) -> (WriteRoute, bool) {
     let use_codegen_switch = exec_switch_on();
     let standard_write = use_codegen_switch && inner.effective_encoding() == TextEncoding::Utf8;
+    let returning_scope = is_returning_dml(stmt);
     let scoped_text = !standard_write && text_register_write(stmt);
     let fk_scope = if !standard_write && inner.foreign_keys {
         crate::engine::parent_fk_counter_program_scope(stmt, &inner.db_set)
     } else {
         None
     };
-    if !use_codegen_switch && !scoped_text && fk_scope.is_none() {
+    if !use_codegen_switch && !returning_scope && !scoped_text && fk_scope.is_none() {
         return (WriteRoute::Engine, false);
     }
     if !matches!(
@@ -2058,7 +2068,7 @@ pub(crate) fn machine_write_program(
         trace("fallback: schema with an application-defined collation", raw_sql);
         return (WriteRoute::Engine, false);
     }
-    if !standard_write && !scoped_text && fk_scope.is_none() {
+    if !standard_write && !returning_scope && !scoped_text && fk_scope.is_none() {
         trace("fallback: UTF-16 database", raw_sql);
         return (WriteRoute::Engine, false);
     }
@@ -2077,8 +2087,10 @@ pub(crate) fn machine_write_program(
             let fk_program = fk_scope.is_some_and(|scope| {
                 parent_fk_counter_program(&p, &inner.collations, scope)
             });
+            let returning_program = returning_scope && has_parkable_returning_tail(&p);
             if p.explain != 0
                 || !(standard_write
+                    || returning_program
                     || scoped_text && text_register_write_program(&p, &inner.collations)
                     || fk_program)
             {
@@ -2086,6 +2098,8 @@ pub(crate) fn machine_write_program(
             }
             let unsupported = if fk_program {
                 sqliters_vdbe::vdbe::unsupported_reason_fk_action_write(&p, inner.effective_encoding() as u8)
+            } else if returning_program && !standard_write {
+                sqliters_vdbe::vdbe::unsupported_reason_returning_write(&p, inner.effective_encoding() as u8)
             } else {
                 sqliters_vdbe::vdbe::unsupported_reason_write(&p)
             };
@@ -3709,4 +3723,233 @@ pub(crate) fn halt(inner: &mut ConnectionInner, vm: &mut Vdbe) {
     // (closing a virtual-table cursor needs no statement context: the cursor is dropped)
     let mut host = MachineHost::new(inner);
     vm.halt(&mut host);
+}
+
+/// Exact per-call `nVmStep` and `nProgressLimit` tracker matching `sqlite3VdbeExec`
+/// (`sqlite/src/vdbe.c:939-943, 1135-1155, 9532-9541`) for `Engine`-executed writes
+/// (`CREATE INDEX` and `Engine` fallback `RETURNING`).
+#[derive(Debug, Clone)]
+pub(crate) struct EngineVmTracker {
+    i_prior: u32,
+    call_steps: u64,
+    period: u64,
+    limit: u64,
+    pub interrupted: bool,
+}
+
+impl EngineVmTracker {
+    pub fn new(i_prior: u32, period: u64) -> Self {
+        let limit = if period == 0 {
+            u64::MAX
+        } else {
+            period - (u64::from(i_prior) % period)
+        };
+        Self {
+            i_prior,
+            call_steps: 0,
+            period,
+            limit,
+            interrupted: false,
+        }
+    }
+
+    /// Starts a subsequent `sqlite3_step` call on the same active execution (`VdbeExec` entry).
+    pub fn begin_next_step_call(&mut self, period: u64) {
+        self.i_prior = self.total_counter();
+        self.call_steps = 0;
+        self.period = period;
+        self.limit = if period == 0 {
+            u64::MAX
+        } else {
+            period - (u64::from(self.i_prior) % period)
+        };
+        self.interrupted = false;
+    }
+
+    #[inline]
+    pub fn total_counter(&self) -> u32 {
+        self.i_prior.wrapping_add(self.call_steps as u32)
+    }
+
+    pub fn advance(
+        &mut self,
+        progress: &mut ProgressTracker,
+        ops: u64,
+        check_interrupt: bool,
+    ) -> Result<()> {
+        self.call_steps = self.call_steps.saturating_add(ops);
+        progress.add_ops(ops);
+        if check_interrupt && self.period != 0 {
+            while self.call_steps >= self.limit {
+                self.limit = self.limit.saturating_add(self.period);
+                if progress.invoke()? {
+                    self.interrupted = true;
+                    return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs C's `vdbe_return:` tail progress check (`while (nVmStep >= nProgressLimit)`).
+    pub fn finish_return(&mut self, progress: &mut ProgressTracker) -> Result<()> {
+        if self.period != 0 {
+            while self.call_steps >= self.limit {
+                self.limit = self.limit.saturating_add(self.period);
+                if progress.invoke()? {
+                    self.interrupted = true;
+                    return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs C's inner `OP_ParseSchema` catalog scan on a fresh inner `Vdbe` when a progress
+/// handler is installed (`build.c:366` / `vdbe.c:6483`), so progress callbacks and interrupts
+/// during `CREATE INDEX`'s `OP_ParseSchema` fire at exact C boundaries before commit.
+pub(crate) fn run_parse_schema_progress(
+    inner_ctx: &mut ExecContext<'_>,
+    db_id: DatabaseId,
+    index_name: &str,
+) -> Result<()> {
+    if inner_ctx.progress.interval() == 0 {
+        return Ok(());
+    }
+    let Some(slot_name) = inner_ctx.db_set.slot(db_id).map(|s| s.name.clone()) else {
+        return Ok(());
+    };
+    let escaped_db = slot_name.replace('"', "\"\"");
+    let escaped_idx = index_name.replace('\'', "''");
+    let z_sql = format!(
+        "SELECT*FROM\"{escaped_db}\".sqlite_master WHERE name='{escaped_idx}' AND type='index' ORDER BY rowid"
+    );
+    let no_host = sqliters_codegen::NoHost;
+    let mut db = sqliters_codegen::Db::new(&no_host);
+    db.enc = match inner_ctx.encoding() {
+        TextEncoding::Utf8 => 1,
+        TextEncoding::Utf16Le => 2,
+        TextEncoding::Utf16Be => 3,
+    };
+    db.flags ^= inner_ctx.db_set.c_flags_toggled();
+    db.a_db = crate::cgen::database_infos(inner_ctx.db_set);
+    let PrepareResult::Program(prog) = sqliters_codegen::prepare_parse_schema_select(db, &z_sql) else {
+        return Ok(());
+    };
+    let mut inner_vm = Vdbe::new(Arc::new(*prog));
+    inner_vm.rewind();
+    with_write_host(inner_ctx, |host| {
+        let mut read_host = WriteHost {
+            ctx: host.ctx,
+            encoding: host.encoding,
+            control: false,
+            sp_pos: 0,
+            read_stmt: true,
+        };
+        loop {
+            match inner_vm.exec(&mut read_host) {
+                Ok(true) => continue,
+                Ok(false) => break Ok(()),
+                Err(e) => {
+                    inner_vm.halt(&mut read_host);
+                    break Err(e);
+                }
+            }
+        }
+    })
+}
+
+/// Estimates the first-step (`ROW1`, empty `DONE`, or runtime abort) instruction count for an
+/// `Engine`-routed `RETURNING` DML statement (`authorizer`, custom collation, `mutation_trace`,
+/// or `open_blobs`), matching C's generated `Program` structure when available.
+pub(crate) fn estimate_engine_returning_step0(
+    inner: &ConnectionInner,
+    raw_sql: &str,
+    n_rows: usize,
+    n_cols: usize,
+    aborted: bool,
+) -> u64 {
+    use sqliters_vdbe::opcodes::*;
+    if let PrepareResult::Program(p) = crate::cgen::c_prepare_no_auth_quiet(inner, raw_sql)
+        && has_parkable_returning_tail(&p)
+    {
+        let row_op = p.a_op.iter().position(|op| op.opcode == OP_ResultRow).unwrap_or(0);
+        let rewind_at = row_op.saturating_sub(n_cols + 1);
+        let fk_at = rewind_at.saturating_sub(1);
+        let init_p2 = p.a_op.first().map_or(0, |op| op.p2.max(0) as usize);
+        let init_tail = p.a_op.len().saturating_sub(init_p2);
+
+        let is_skipped_in_loop = |ops: &[VdbeOp], idx: usize| {
+            let op = &ops[idx];
+            if (op.opcode == OP_Halt && op.p1 != 0) || (op.opcode == OP_FkCounter && op.p2 > 0) {
+                return true;
+            }
+            // Explicit PK rowid skips `NewRowid` after `NotNull r, pc+2`.
+            if op.opcode == OP_NewRowid
+                && idx > 0
+                && ops[idx - 1].opcode == OP_NotNull
+                && (ops[idx - 1].p2 as usize) > idx
+            {
+                return true;
+            }
+            false
+        };
+
+        // Collect all non-overlapping backward loops `(loop_start, loop_end)` inside `1..fk_at`.
+        let mut raw_loops: Vec<(usize, usize)> = Vec::new();
+        for (pc, op) in p.a_op.iter().enumerate().take(fk_at).skip(1) {
+            if op.opcode == OP_Goto || op.opcode == OP_Next {
+                let target = op.p2.max(0) as usize;
+                if target >= 1 && target < pc {
+                    raw_loops.push((target, pc));
+                }
+            }
+        }
+        raw_loops.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+        let mut loops: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in raw_loops {
+            if loops.last().is_none_or(|&(_, prev_e)| s > prev_e) {
+                loops.push((s, e));
+            }
+        }
+
+        let mut pre_tail = 1 + init_tail; // `OP_Init` at 0 + `init_p2..len`
+        let mut cursor = 1usize;
+        for (ls, le) in loops {
+            for idx in cursor..ls {
+                if !is_skipped_in_loop(&p.a_op, idx) && p.a_op[idx].opcode != OP_Halt {
+                    pre_tail += 1;
+                }
+            }
+            let mut loop_active = 0usize;
+            for idx in ls..=le {
+                if !is_skipped_in_loop(&p.a_op, idx) {
+                    loop_active += 1;
+                }
+            }
+            let extra_eof = usize::from(p.a_op[ls].opcode == OP_Yield);
+            pre_tail += n_rows * loop_active + extra_eof;
+            cursor = le + 1;
+        }
+        for idx in cursor..fk_at {
+            if !is_skipped_in_loop(&p.a_op, idx) && p.a_op[idx].opcode != OP_Halt {
+                pre_tail += 1;
+            }
+        }
+
+        if aborted {
+            return pre_tail as u64;
+        }
+        let tail = if n_rows > 0 { 2 + n_cols + 1 } else { 3 };
+        return (pre_tail + tail) as u64;
+    }
+    let per_row = (16 + n_cols as u64).max(18);
+    if aborted {
+        18 + (n_rows.max(1) as u64) * per_row
+    } else if n_rows > 0 {
+        19 + (n_rows as u64) * per_row + (n_cols as u64) + 1
+    } else {
+        23
+    }
 }

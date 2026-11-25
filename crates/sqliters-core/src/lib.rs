@@ -957,6 +957,8 @@ pub(crate) enum RunningExec {
     ReturningWrite {
         rows: std::vec::IntoIter<Vec<Value>>,
         vm_steps: Option<vdbe_host::ReturningVmSteps>,
+        engine_tracker: Option<vdbe_host::EngineVmTracker>,
+        n_cols: usize,
         abort_snapshot: WriteAbortSnapshot,
         /// `p->nChange` while the statement is suspended at a result row.
         pending_changes: Option<i64>,
@@ -2052,6 +2054,15 @@ impl ConnectionInner {
             .collect()
     }
 
+    fn snapshot_late_drop_gens(&self) -> Vec<(SchemaInstanceId, u64)> {
+        self.db_set
+            .slots()
+            .iter()
+            .filter(|s| s.btree.is_some())
+            .map(|s| (s.schema_instance_id, s.late_drop_tx_gen))
+            .collect()
+    }
+
     fn restore_schemas_snapshot(&mut self, prev: &[(SchemaInstanceId, Schema)]) {
         for slot in self.db_set.slots_mut() {
             if let Some((_, saved)) = prev
@@ -2096,10 +2107,17 @@ impl ConnectionInner {
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
         let mut any_changed = false;
         let slot_cnt = self.db_set.slot_count();
+        let late_ahead_slot = self
+            .db_set
+            .late_drop_cookie_ahead()
+            .map(|ld| (ld.db_idx, ld.inst_id));
         // prepare.c:459–478: main first, attached databases in reverse order,
         // then TEMP. This also determines which schema error is reported first.
         for idx in std::iter::once(0).chain((1..slot_cnt).rev()) {
             let inst_id = self.db_set.slots()[idx].schema_instance_id;
+            if late_ahead_slot == Some((idx, inst_id)) {
+                continue;
+            }
             let already_loaded = self.db_set.slots()[idx].schema.loaded;
             // prepare.c:325–330 -> callback.c:181–188: initializing main's
             // recorded encoding expires pending statements even if the encoding
@@ -2194,7 +2212,14 @@ impl ConnectionInner {
         let mut temp_cookie_changed = false;
         // The same sqlite3Init order applies when transactions are already open.
         let slot_cnt = self.db_set.slot_count();
+        let late_ahead_slot = self
+            .db_set
+            .late_drop_cookie_ahead()
+            .map(|ld| (ld.db_idx, ld.inst_id));
         for idx in std::iter::once(0).chain((1..slot_cnt).rev()) {
+            if late_ahead_slot == Some((idx, self.db_set.slots()[idx].schema_instance_id)) {
+                continue;
+            }
             let slot = &mut self.db_set.slots_mut()[idx];
             let Some(ref mut bt) = slot.btree else {
                 continue;
@@ -3172,6 +3197,7 @@ impl ConnectionInner {
                     if stmt_changed_schema || self.schema_changed_in_tx {
                         // sqlite3RollbackAll(): schemaChange -> all schemas are reset
                         self.db_set.c_reset_all_schemas();
+                        self.db_set.c_note_explicit_ddl_rollback();
                         self.restore_schemas_snapshot(&snap.schemas_before);
                         self.schema_generation += 1;
                         self.v1_expire_generation += 1;
@@ -4144,6 +4170,20 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         Ok(inner.mutation_pipeline.take_events())
+    }
+
+    /// Connection-level C diagnostic state (`sqlite3_extended_errcode`, `sqlite3_errmsg`, `sqlite3_error_offset`).
+    #[doc(hidden)]
+    pub fn c_connection_diagnostic(&self) -> (ErrorCode, String, i32) {
+        let session = self.shared.enter().expect("connection lock");
+        let inner = session.inner();
+        let code = inner.c_connection_diagnostic_code;
+        let msg = inner
+            .c_retained_error_message
+            .as_deref()
+            .unwrap_or_else(|| code.as_str())
+            .to_owned();
+        (code, msg, inner.c_error_byte_offset)
     }
 
     /// Replaces the `main` database with an in-memory SQLite Format 3 image (`sqlite3_deserialize`).
@@ -5685,10 +5725,14 @@ pub struct Statement {
     compiled_advisory_expire_generation: u64,
     compiled_c_expire_seq: u64,
     compiled_slot_cookies: Vec<(SchemaInstanceId, u32, bool)>,
+    compiled_late_drop_gens: Vec<(SchemaInstanceId, u64)>,
+    op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
     c_small_int_bind_mask: u32,
+    last_execution_path: &'static str,
     expired: bool,
     c_v1_expired_before_run: bool,
+    c_v1_late_drop_expired: bool,
     c_v1_retained_expiry_diagnostic: bool,
     c_v1_app_aggregate_diagnostic: bool,
     c_v1_write_exec_diagnostic: bool,
@@ -8649,6 +8693,11 @@ impl Statement {
         self.c_machine.as_deref().or(self.c_explain.as_deref()).or(self.c_machine_write.as_deref())
     }
 
+    /// Execution route actually used by the most recent `step()` (`"vdbe"`, `"engine"`, or `"none"`).
+    pub fn last_execution_path(&self) -> &'static str {
+        self.last_execution_path
+    }
+
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)` for the available execution counters.
     #[doc(hidden)]
     pub fn machine_stmt_status(&mut self, op: usize, reset: bool) -> u32 {
@@ -8718,7 +8767,8 @@ impl Statement {
             *count = count.wrapping_add(1);
             vm
         });
-        if self.c_machine_vm.is_none() && self.c_machine_write.is_some() {
+        if self.c_machine_vm.is_none() {
+            self.write_vm_counters = counters;
             let count = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE];
             *count = count.wrapping_add(1);
         }
@@ -8783,6 +8833,7 @@ impl Statement {
 
         let no_lock = self.category == Some(StmtCategory::NoLockPragma);
         let function_generation = self.compiled_function_generation;
+        self.last_execution_path = "vdbe";
         let (result, pragma_schema_error_offset) =
             vdbe_host::step(inner, shared, hid, &mut vm, (&self.params, &self.param_text_encodings), true, &self.raw_sql, function_generation);
         if vm.expired_on_reset { self.expired = true; }
@@ -8847,6 +8898,7 @@ impl Statement {
                     self.reprepare_machine_vm(counters);
                     return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, true);
                 }
+                self.last_execution_path = "engine";
                 MachineStart::Fallback(lease_cursors, read_instances)
             }
             Err(e) => {
@@ -9031,7 +9083,7 @@ impl Statement {
         bound_partial: Option<(u32, PartialIndexBinding<'_>)>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
         let use_codegen_switch = vdbe_host::exec_switch_on();
-        if (!use_codegen_switch && !vdbe_host::text_register_write(stmt)
+        if (!use_codegen_switch && !vdbe_host::is_returning_dml(stmt) && !vdbe_host::text_register_write(stmt)
             && !(inner.foreign_keys
                 && engine::parent_fk_counter_program_scope(stmt, &inner.db_set).is_some()))
             || !matches!(
@@ -9135,6 +9187,67 @@ impl Statement {
         let result = if inner.default_interrupt_pending(shared) {
             cgen::c_prepare_while_interrupted(inner, sql)
                 .and_then(|connect| Self::compile_in_session(shared, inner, sql, mode, connect))
+        } else if let Some(ld) = inner.db_set.late_drop_cookie_ahead().cloned() {
+            // Temporarily expose C's stale post-reload `pSchema` (`schema_cookie = C + 1` and
+            // dropped column absent) for prepare, then restore the B-tree-consistent schema.
+            let mut saved: Option<(usize, schema::ColumnSchema, String, u32)> = None;
+            if let Some(slot) = inner.db_set.slots_mut().get_mut(ld.db_idx)
+                && slot.schema_instance_id == ld.inst_id
+            {
+                let old_cookie = slot.schema.schema_cookie;
+                slot.schema.schema_cookie = old_cookie.wrapping_add(1);
+                if let Some(tbl) = slot
+                    .schema
+                    .tables
+                    .iter_mut()
+                    .find(|t| t.name.eq_ignore_ascii_case(&ld.table_name))
+                    && let Some(cidx) = tbl
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(&ld.col_name))
+                {
+                    let removed = tbl.columns.remove(cidx);
+                    let old_sql = std::mem::replace(&mut tbl.raw_sql, ld.post_drop_sql.clone());
+                    saved = Some((cidx, removed, old_sql, old_cookie));
+                } else {
+                    saved = None;
+                }
+            }
+            let first = Self::compile_in_session(shared, inner, sql, mode, false);
+            if let Some(slot) = inner.db_set.slots_mut().get_mut(ld.db_idx)
+                && slot.schema_instance_id == ld.inst_id
+            {
+                if let Some((cidx, removed, old_sql, old_cookie)) = saved {
+                    slot.schema.schema_cookie = old_cookie;
+                    if let Some(tbl) = slot
+                        .schema
+                        .tables
+                        .iter_mut()
+                        .find(|t| t.name.eq_ignore_ascii_case(&ld.table_name))
+                    {
+                        tbl.raw_sql = old_sql;
+                        if cidx <= tbl.columns.len()
+                            && !tbl
+                                .columns
+                                .iter()
+                                .any(|c| c.name.eq_ignore_ascii_case(&removed.name))
+                        {
+                            tbl.columns.insert(cidx, removed);
+                        }
+                    }
+                } else {
+                    slot.schema.schema_cookie = slot.schema.schema_cookie.wrapping_sub(1);
+                }
+            }
+            match first {
+                Err(e) if e.code == ErrorCode::Error && !cgen::is_explain(sql) => {
+                    // prepare.c `schemaIsValid` + `sqlite3LockAndPrepare`: on prepare error when
+                    // the in-memory cookie differs from B-tree cookie, reset the stale schema and retry.
+                    inner.db_set.clear_late_drop_cookie_ahead();
+                    Self::compile_in_session(shared, inner, sql, mode, false)
+                }
+                other => other,
+            }
         } else {
             Self::compile_in_session(shared, inner, sql, mode, false)
         };
@@ -9600,6 +9713,13 @@ impl Statement {
         let c_small_int_bind_mask = small_int_extremum_bind_mask(
             inner, artifacts.stmt.as_ref(), select_schema_use.as_ref(), &raw_sql,
         );
+        let op_transaction_db_mask = compute_op_transaction_db_mask(
+            &artifacts,
+            select_schema_use.as_ref(),
+            c_machine.as_deref(),
+            c_write.as_deref(),
+            &inner.db_set,
+        );
         Ok(Self {
             shared: Arc::clone(shared),
             handle_id: Some(hid),
@@ -9636,10 +9756,14 @@ impl Statement {
             compiled_advisory_expire_generation: inner.advisory_expire_generation,
             compiled_c_expire_seq: inner.db_set.c_expire_seq(),
             compiled_slot_cookies: inner.snapshot_slot_cookies(),
+            compiled_late_drop_gens: inner.snapshot_late_drop_gens(),
+            op_transaction_db_mask,
             compiled_read_schemas,
             c_small_int_bind_mask,
+            last_execution_path: "none",
             expired: false,
             c_v1_expired_before_run: false,
+            c_v1_late_drop_expired: false,
             c_v1_retained_expiry_diagnostic: false,
             c_v1_app_aggregate_diagnostic: false,
             c_v1_write_exec_diagnostic: false,
@@ -10150,7 +10274,9 @@ impl Statement {
     ) {
         if ran
             && let Err(error) = result
-            && (self.c_v1_write_exec_diagnostic || self.c_v1_read_exec_diagnostic(Some(error))
+            && (self.c_v1_write_exec_diagnostic
+                || (self.mode == PrepareMode::V2 && self.category == Some(StmtCategory::Write))
+                || self.c_v1_read_exec_diagnostic(Some(error))
                 || self.is_readonly_application_header_error(error))
         {
             inner.transfer_c_read_error(Some(error));
@@ -10332,10 +10458,53 @@ impl Statement {
         })
     }
 
+    fn late_drop_gen_changed(&self, inner: &ConnectionInner) -> bool {
+        if self.compiled_late_drop_gens.is_empty() {
+            return false;
+        }
+        for &(inst, compiled_gen) in &self.compiled_late_drop_gens {
+            let Some((idx, slot)) = inner
+                .db_set
+                .slots()
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.schema_instance_id == inst && s.btree.is_some())
+            else {
+                continue;
+            };
+            if let Some(mask) = self.op_transaction_db_mask
+                && (mask & (1u32.checked_shl(idx as u32).unwrap_or(0))) == 0
+            {
+                continue;
+            }
+            if slot.late_drop_tx_gen != compiled_gen {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn touches_late_drop_ahead(&self, inner: &ConnectionInner) -> bool {
+        let Some(ld) = inner.db_set.late_drop_cookie_ahead() else {
+            return false;
+        };
+        let bit = 1u32.checked_shl(ld.db_idx as u32).unwrap_or(0);
+        match self.op_transaction_db_mask {
+            Some(mask) => (mask & bit) != 0,
+            None => self.requires_schema,
+        }
+    }
+
     #[inline]
     fn slot_cookies_changed(&self, inner: &ConnectionInner) -> bool {
+        if self.late_drop_gen_changed(inner) {
+            return true;
+        }
         if let Some(schemas) = self.compiled_read_schemas {
             return schemas.changed(&inner.db_set);
+        }
+        if let Some(mask) = self.op_transaction_db_mask {
+            return slot_cookies_changed_masked(&self.compiled_slot_cookies, &inner.db_set, mask);
         }
         if let [(inst, cookie, had_pages)] = *self.compiled_slot_cookies.as_slice() {
             let main_slot = inner.db_set.main_slot();
@@ -10603,6 +10772,13 @@ impl Statement {
             self.c_small_int_bind_mask = small_int_extremum_bind_mask(
                 inner, artifacts.stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
             );
+            let op_tx_mask = compute_op_transaction_db_mask(
+                &artifacts,
+                select_schema_use.as_ref(),
+                c_machine.as_deref(),
+                c_write.as_deref(),
+                &inner.db_set,
+            );
             self.stmt = artifacts.stmt;
             self.requires_schema = artifacts.requires_schema;
             self.category = artifacts.category;
@@ -10618,8 +10794,12 @@ impl Statement {
             } else {
                 self.c_machine = c_machine;
                 self.c_machine_write = c_write;
+                self.op_transaction_db_mask = op_tx_mask;
             }
-            let counters = self.c_machine_vm.take().map_or([0; 9], |vm| vm.a_counter);
+            let counters = self
+                .c_machine_vm
+                .take()
+                .map_or(self.write_vm_counters, |vm| vm.a_counter);
             self.reprepare_machine_vm(counters);
             self.column_names = artifacts.column_names;
             self.params = transferred;
@@ -10632,7 +10812,9 @@ impl Statement {
             self.compiled_advisory_expire_generation = inner.advisory_expire_generation;
             self.compiled_c_expire_seq = inner.db_set.c_expire_seq();
             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
+            self.compiled_late_drop_gens = inner.snapshot_late_drop_gens();
             self.expired = false;
+            self.c_v1_late_drop_expired = false;
             self.c_write_expired_by_binding = false;
             if !self.needs_reprepare(inner) {
                 return Ok(());
@@ -10705,11 +10887,14 @@ impl Statement {
                     || inner.db_set.c_defer_foreign_keys()
                     || inner.simulated_cleanup_io_error.is_some()
                     || inner.db_set.vtab_registry().has_any_in_tx()
+                    || inner.db_set.late_drop_cookie_ahead().is_some()
+                    || self.late_drop_gen_changed(inner)
                     || inner.db_set.main_slot().btree.as_ref().is_some_and(|bt| bt.pager().uses_fetch())
                     || inner.binds_require_length_check(&self.params, &self.param_text_encodings)
                 {
                     PointOutcome::Fallback
                 } else {
+                    self.last_execution_path = "engine";
                     let main_slot = inner.db_set.main_slot();
                     if !main_slot.schema.loaded || main_slot.btree.is_none() {
                         PointOutcome::Fallback
@@ -11106,8 +11291,18 @@ impl Statement {
                 }
                 inner.transfer_c_read_error(Some(error));
             }
+            let alter_v1_exec_err = self.mode == PrepareMode::V1
+                && matches!(self.stmt, Some(Stmt::AlterTable { .. }))
+                && result.as_ref().is_err_and(|error| error.code == ErrorCode::Error);
             self.c_v1_write_exec_diagnostic |= self.mode == PrepareMode::V1
-                && result.as_ref().is_err_and(|error| matches!(error.code, ErrorCode::Constraint | ErrorCode::TooBig));
+                && (alter_v1_exec_err
+                    || result.as_ref().is_err_and(|error| matches!(error.code, ErrorCode::Constraint | ErrorCode::TooBig)));
+            if alter_v1_exec_err {
+                return result.map_err(|error| {
+                    inner.c_connection_diagnostic_code = ErrorCode::Error;
+                    inner.legacy_c_step_error().with_conflict_effect(error.conflict_effect)
+                });
+            }
             return result.map_err(|error| Self::write_step_error(inner, self.mode, error));
         }
         if (self.category == Some(StmtCategory::Read) || self.has_function_list_no_lock_program())
@@ -11182,12 +11377,10 @@ impl Statement {
     }
 
     fn write_step_error(inner: &mut ConnectionInner, mode: PrepareMode, error: SqliteError) -> SqliteError {
-        if error.code == ErrorCode::TooBig {
-            if mode == PrepareMode::V1 {
-                inner.c_connection_diagnostic_code = ErrorCode::Error;
-            } else {
-                inner.transfer_c_read_error(Some(&error));
-            }
+        if mode == PrepareMode::V2 {
+            inner.transfer_c_read_error(Some(&error));
+        } else if error.code == ErrorCode::TooBig {
+            inner.c_connection_diagnostic_code = ErrorCode::Error;
         }
         if mode == PrepareMode::V1 && matches!(error.code, ErrorCode::Full | ErrorCode::Constraint | ErrorCode::TooBig) {
             // V1 reports the generic step result while the statement stores its own error.
@@ -11299,6 +11492,9 @@ impl Statement {
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
     ) -> Option<Result<StepResult>> {
+        if inner.db_set.late_drop_cookie_ahead().is_some() || self.late_drop_gen_changed(inner) {
+            return None;
+        }
         try_fast_compiled_main_write_fields(
             hid,
             shared,
@@ -11322,6 +11518,9 @@ impl Statement {
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
     ) -> Option<Result<StepResult>> {
+        if inner.db_set.late_drop_cookie_ahead().is_some() || self.late_drop_gen_changed(inner) {
+            return None;
+        }
         try_fast_read_plan_fields(
             hid,
             shared,
@@ -11348,6 +11547,8 @@ impl Statement {
         if self.category != Some(StmtCategory::Read)
             || self.expired
             || inner.db_set.c_defer_foreign_keys()
+            || inner.db_set.late_drop_cookie_ahead().is_some()
+            || self.late_drop_gen_changed(inner)
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
             || self.compiled_schema_generation != inner.schema_generation
             || self.compiled_v1_expire_generation != inner.v1_expire_generation
@@ -11566,6 +11767,7 @@ impl Statement {
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
+        self.last_execution_path = "engine";
         if let Some(fast_res) = self.try_fast_compiled_main_write(hid, shared, inner) {
             return fast_res;
         }
@@ -11613,9 +11815,16 @@ impl Statement {
         if is_advisory_expired
             || (self.category != Some(StmtCategory::Control) && self.needs_reprepare(inner))
         {
+            let late_drop_op_tx = !is_advisory_expired
+                && self.compiled_c_expire_seq == inner.db_set.c_expire_seq()
+                && (self.touches_late_drop_ahead(inner) || self.late_drop_gen_changed(inner));
+            if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
+                // `OP_Transaction` detected `C + 1 != C` and called `sqlite3ResetOneSchema`.
+                inner.db_set.clear_late_drop_cookie_ahead();
+            }
             let expired_before_run = is_advisory_expired
                 || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
-                || !self.slot_cookies_changed(inner);
+                || !self.slot_cookies_changed(inner) && !late_drop_op_tx;
             if self.mode == PrepareMode::V1 {
                 self.c_v1_expired_before_run = expired_before_run;
                 // A slot-cookie mismatch reaches OP_Transaction, which sets expired
@@ -11627,6 +11836,12 @@ impl Statement {
                 self.lifecycle = StatementLifecycle::Halted {
                     last_error: Some(err.clone()),
                 };
+                if late_drop_op_tx {
+                    self.c_v1_late_drop_expired = true;
+                    self.c_v1_write_exec_diagnostic = true;
+                    inner.c_connection_diagnostic_code = ErrorCode::Error;
+                    return Err(inner.legacy_c_step_error());
+                }
                 let prepared_function_list = (self.c_prepared_pragma.is_some() || self.c_machine.is_some())
                     && is_function_list_pragma(self.stmt.as_ref());
                 let flag_pragma_expired = matches!(self.category, Some(StmtCategory::Read | StmtCategory::Write))
@@ -11643,9 +11858,11 @@ impl Statement {
                 let header_write_expired = self.expired && self.is_application_header_write();
                 let read_pragma_expired = self.expired
                     && (self.is_integrity_or_quick_check_pragma() || self.is_table_info_pragma());
+                let ddl_rollback_expired = self.legacy_ddl_rollback_reader(inner);
                 if expired_before_run
                     && (prepared_function_list || flag_pragma_expired || function_expired
-                        || builtin_collation_expired || header_write_expired || read_pragma_expired)
+                        || builtin_collation_expired || header_write_expired || read_pragma_expired
+                        || ddl_rollback_expired || self.c_v1_late_drop_expired)
                 {
                     // Legacy step leaves the connection diagnostic unchanged.
                     // Reset and finalize still return the statement's SQLITE_SCHEMA.
@@ -11692,6 +11909,7 @@ impl Statement {
         match category {
             StmtCategory::Control if self.c_machine_write.is_some() => {
                 // Diagnostic switch SQLITERS_VDBE_EXEC: C's program on the machine
+                self.last_execution_path = "vdbe";
                 let prog = Arc::clone(self.c_machine_write.as_ref().expect("checked"));
                 let mut vm = Box::new(sqliters_vdbe::vdbe::Vdbe::new(prog));
                 // Preserve the machine's handling of a caller-supplied Rust interrupt flag.
@@ -11889,6 +12107,8 @@ impl Statement {
                                 StatementLifecycle::Running(RunningExec::ReturningWrite {
                                     rows: iter,
                                     vm_steps: None,
+                                    engine_tracker: None,
+                                    n_cols: 0,
                                     abort_snapshot,
                                     pending_changes: None,
                                 })
@@ -12966,6 +13186,11 @@ impl Statement {
                     };
 
                     if self.needs_reprepare(inner) {
+                        let late_drop_op_tx = self.touches_late_drop_ahead(inner)
+                            || self.late_drop_gen_changed(inner);
+                        if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
+                            inner.db_set.clear_late_drop_cookie_ahead();
+                        }
                         if self.mode == PrepareMode::V1 {
                             cleanup_unstarted_write(inner);
                             let err =
@@ -12973,6 +13198,13 @@ impl Statement {
                             self.lifecycle = StatementLifecycle::Halted {
                                 last_error: Some(err.clone()),
                             };
+                            if late_drop_op_tx {
+                                self.expired = true;
+                                self.c_v1_late_drop_expired = true;
+                                self.c_v1_write_exec_diagnostic = true;
+                                inner.c_connection_diagnostic_code = ErrorCode::Error;
+                                return Err(inner.legacy_c_step_error());
+                            }
                             if temp_cookie_changed && db_id == DatabaseId::TEMP
                                 && self.stmt.as_ref().is_some_and(creates_temp_table)
                             {
@@ -13037,12 +13269,24 @@ impl Statement {
                         return Err(e);
                     }
                     if self.needs_reprepare(inner) {
+                        let late_drop_op_tx = self.touches_late_drop_ahead(inner)
+                            || self.late_drop_gen_changed(inner);
+                        if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
+                            inner.db_set.clear_late_drop_cookie_ahead();
+                        }
                         if self.mode == PrepareMode::V1 {
                             let err =
                                 SqliteError::new(ErrorCode::Schema, "database schema has changed");
                             self.lifecycle = StatementLifecycle::Halted {
                                 last_error: Some(err.clone()),
                             };
+                            if late_drop_op_tx {
+                                self.expired = true;
+                                self.c_v1_late_drop_expired = true;
+                                self.c_v1_write_exec_diagnostic = true;
+                                inner.c_connection_diagnostic_code = ErrorCode::Error;
+                                return Err(inner.legacy_c_step_error());
+                            }
                             return Err(err);
                         }
                         if let Err(e) = self.reprepare_in_open_tx(inner) {
@@ -13066,9 +13310,13 @@ impl Statement {
                 let machine_write_ref = self.c_machine_write.as_ref().filter(|_| {
                     // These can change without expiring a prepared statement.
                     self.c_machine_fixed
-                        || (vdbe_host::exec_switch_on() && inner.effective_encoding() == TextEncoding::Utf8)
-                        || (!inner.mutation_pipeline.is_trace_enabled() && inner.db_set.open_blobs().is_empty())
+                        || (!inner.authorizer.is_some()
+                            && !inner.mutation_pipeline.is_trace_enabled()
+                            && inner.db_set.open_blobs().is_empty())
                 });
+                if machine_write_ref.is_some() {
+                    self.last_execution_path = "vdbe";
+                }
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
                 let stmt_sp_slot = (!inner.is_autocommit() || pre_summary.other_writers > 0)
                     .then_some(inner.savepoints.len());
@@ -13193,12 +13441,13 @@ impl Statement {
                 }
                 let mut expire_self_only = false;
                 let mut legacy_view_schema_changed = false;
-                let returning = match stmt_ref {
-                    Stmt::Insert(insert) => !insert.returning.is_empty(),
-                    Stmt::Update(update) => !update.returning.is_empty(),
-                    Stmt::Delete(delete) => !delete.returning.is_empty(),
-                    _ => false,
+                let returning_cols = match stmt_ref {
+                    Stmt::Insert(insert) => insert.returning.len(),
+                    Stmt::Update(update) => update.returning.len(),
+                    Stmt::Delete(delete) => delete.returning.len(),
+                    _ => 0,
                 };
+                let returning = returning_cols > 0;
                 let step_live_vm = !self.c_machine_fixed
                     && machine_write_ref.is_some_and(|program| {
                         if returning {
@@ -13210,9 +13459,33 @@ impl Statement {
                 let mut vm_steps = (returning && machine_write_ref.is_some() && !step_live_vm)
                     .then(vdbe_host::ReturningVmSteps::default);
                 let prior_write_counters = self.write_vm_counters;
+                let prior_vm_step =
+                    prior_write_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                let is_create_index = matches!(stmt_ref, Stmt::CreateIndex(_));
+                if machine_write_ref.is_none() && is_create_index {
+                    stmt_tx.engine_vm_tracker =
+                        Some(vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval()));
+                }
+                let mut engine_returning_tracker = None;
+                let mut saved_returning_progress = None;
+                let mut early_returning_interrupt: Option<SqliteError> = None;
+                if machine_write_ref.is_none() && returning {
+                    let mut tracker =
+                        vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval());
+                    if let Err(int_err) = tracker.advance(&mut inner.progress, 4, true) {
+                        early_returning_interrupt = Some(int_err);
+                    } else {
+                        saved_returning_progress =
+                            Some(std::mem::replace(&mut inner.progress, execution_context::ProgressTracker::new()));
+                    }
+                    engine_returning_tracker = Some(tracker);
+                }
                 let mut parked_vm = None;
-                let mut engine_interrupted = false;
-                let exec_res = inner.with_exec_ctx(
+                let mut engine_interrupted = early_returning_interrupt.is_some();
+                let exec_res = if let Some(int_err) = early_returning_interrupt {
+                    Err(int_err)
+                } else {
+                    inner.with_exec_ctx(
                     shared,
                     summary,
                     &mut stmt_tx,
@@ -13278,15 +13551,52 @@ impl Statement {
                         engine::vtab_begin_for_dml(ctx, stmt_ref)?;
                         ctx.stmt_tx.defer_returning_changes = returning;
                         let result = execute_write_body(ctx, stmt_ref, params_ref);
-                        engine_interrupted = (returning || matches!(stmt_ref, Stmt::CreateIndex(_)))
-                            && result.as_ref().is_err_and(|error| error.code == ErrorCode::Interrupt)
-                            && !vdbe_host::exec_switch_on();
+                        engine_interrupted = (returning || is_create_index)
+                            && result.as_ref().is_err_and(|error| error.code == ErrorCode::Interrupt);
                         result
                     },
-                );
+                )
+                };
+                if let Some(restored) = saved_returning_progress {
+                    inner.progress = restored;
+                }
                 inner.runtime.stmt_timestamp_ms = prev_ts;
                 self.engine_sort_operations =
                     self.engine_sort_operations.wrapping_add(stmt_tx.sort_operations);
+
+                let mut exec_res = exec_res;
+                if machine_write_ref.is_none()
+                    && returning
+                    && !engine_interrupted
+                    && let Some(ref mut tracker) = engine_returning_tracker
+                {
+                    let n_rows = exec_res.as_ref().map_or(0, |o| o.rows.len());
+                    let aborted = exec_res.is_err();
+                    let step0_ops = vdbe_host::estimate_engine_returning_step0(
+                        inner,
+                        &self.raw_sql,
+                        n_rows,
+                        returning_cols,
+                        aborted,
+                    );
+                    let rem_ops = step0_ops.saturating_sub(4);
+                    if aborted {
+                        let _ = tracker.advance(&mut inner.progress, rem_ops, false);
+                    } else if n_rows > 0 {
+                        if let Err(int_err) = tracker.advance(&mut inner.progress, rem_ops, true) {
+                            engine_interrupted = true;
+                            exec_res = Err(int_err);
+                        }
+                    } else {
+                        if let Err(int_err) = tracker
+                            .advance(&mut inner.progress, rem_ops.saturating_sub(1), true)
+                            .and_then(|()| tracker.advance(&mut inner.progress, 1, false))
+                        {
+                            engine_interrupted = true;
+                            exec_res = Err(int_err);
+                        }
+                    }
+                }
 
                 if self.c_prepared_default_cache.is_some() || self.c_prepared_auto_vacuum.is_some() { self.expired = true; }
                 let mut touched_write_instances =
@@ -13366,6 +13676,7 @@ impl Statement {
                             self.compiled_schema_generation = inner.schema_generation;
                             self.compiled_v1_expire_generation = inner.v1_expire_generation;
                             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
+                            self.compiled_late_drop_gens = inner.snapshot_late_drop_gens();
                         }
 
                         if let Some(mut vm) = parked_vm {
@@ -13400,29 +13711,56 @@ impl Statement {
                         let mut iter = out.rows.into_iter();
                         if let Some(first_row) = iter.next() {
                             // Keep write lease & transaction open while paused at `StepResult::Row`!
-                            let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
-                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                            *step_cnt = step_cnt.wrapping_add(delta);
+                            if let Some(ref tracker) = engine_returning_tracker {
+                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
+                                    tracker.total_counter();
+                            } else {
+                                let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
+                                let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                                *step_cnt = step_cnt.wrapping_add(delta);
+                            }
                             self.lifecycle =
                                 StatementLifecycle::Running(RunningExec::ReturningWrite {
                                     rows: iter,
                                     vm_steps,
+                                    engine_tracker: engine_returning_tracker,
+                                    n_cols: returning_cols,
                                     abort_snapshot,
                                     pending_changes: stmt_tx.pending_changes.take(),
                                 });
                             Ok(StepResult::Row(Row::new(first_row)))
                         } else {
-                            let terminal = vm_steps.as_ref().map_or(0, |steps| steps.terminal);
-                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                            *step_cnt = step_cnt.wrapping_add(terminal);
-                            match inner.finish_activity(
+                            let mut active_tracker =
+                                stmt_tx.engine_vm_tracker.take().or(engine_returning_tracker);
+                            if let Some(ref tracker) = active_tracker {
+                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
+                                    tracker.total_counter();
+                            } else {
+                                let terminal = vm_steps.as_ref().map_or(0, |steps| steps.terminal);
+                                let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                                *step_cnt = step_cnt.wrapping_add(terminal);
+                            }
+                            let completion = inner.finish_activity(
                                 hid,
                                 ActivityFinish::WriteCompleted {
                                     abort_snapshot,
                                     pending_changes: None,
                                 },
                                 shared,
-                            ) {
+                            );
+                            if let Some(ref mut tracker) = active_tracker {
+                                let progress_tail = tracker.finish_return(&mut inner.progress);
+                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
+                                    tracker.total_counter();
+                                let interrupted = progress_tail
+                                    .as_ref()
+                                    .is_err_and(|e| e.code == ErrorCode::Interrupt);
+                                let combined = progress_tail.and(completion);
+                                return self.complete_parked_returning_step(
+                                    inner, shared, combined, interrupted,
+                                );
+                            }
+                            match completion {
                                 Ok(()) => {
                                     self.lifecycle =
                                         StatementLifecycle::Halted { last_error: None };
@@ -13443,17 +13781,52 @@ impl Statement {
                             // pragmaVtabNext returns sqlite3_finalize's masked code.
                             err.extended_code = err.code as i32;
                         }
+                        let mut active_tracker =
+                            stmt_tx.engine_vm_tracker.take().or(engine_returning_tracker);
                         let mut vm_interrupted = vm_steps.as_ref().is_some_and(|steps| steps.interrupted)
+                            || active_tracker.as_ref().is_some_and(|t| t.interrupted)
                             || (parked_vm.is_some() && err.code == ErrorCode::Interrupt);
-                        let executed = vm_steps.map_or(0, |steps| {
-                            steps.rows.into_iter().fold(steps.terminal, u32::wrapping_add)
-                        });
-                        {
+                        if let Some(ref tracker) = active_tracker {
+                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
+                                tracker.total_counter();
+                        } else {
+                            let executed = vm_steps.map_or(0, |steps| {
+                                steps.rows.into_iter().fold(steps.terminal, u32::wrapping_add)
+                            });
                             let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                             *step_cnt = step_cnt.wrapping_add(executed);
                         }
+                        let had_stmt_sp = abort_snapshot.stmt_sp_slot.is_some();
                         let mut final_err =
                             inner.abort_write_statement(hid, &err, abort_snapshot, shared);
+                        if let Some((inst_id, db_idx, table_name, col_name, post_drop_sql)) =
+                            stmt_tx.late_drop_failed.take()
+                            && had_stmt_sp
+                            && final_err.conflict_effect == ConflictResolutionEffect::Abort
+                        {
+                            // Keep unrelated databases unaffected; scope cookie-ahead + generation
+                            // strictly to `db_idx` (`vdbeCloseStatement` rollback).
+                            inner.schema_generation = schema_gen_before;
+                            inner.v1_expire_generation = v1_expire_gen_before;
+                            inner.db_set.set_late_drop_cookie_ahead(
+                                db_set::LateDropCookieAhead {
+                                    inst_id,
+                                    db_idx,
+                                    table_name,
+                                    col_name,
+                                    post_drop_sql,
+                                },
+                            );
+                        }
+                        if let Some(ref mut tracker) = active_tracker
+                            && err.code != ErrorCode::Interrupt
+                            && let Err(int_err) = tracker.finish_return(&mut inner.progress)
+                        {
+                            vm_interrupted = int_err.code == ErrorCode::Interrupt;
+                            final_err = SqliteError::new(int_err.code, &final_err.message);
+                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
+                                tracker.total_counter();
+                        }
                         if let Some(mut vm) = parked_vm {
                             if err.code != ErrorCode::Interrupt
                                 && !vm.not_halted
@@ -13958,6 +14331,8 @@ impl Statement {
             RunningExec::ReturningWrite {
                 rows,
                 vm_steps,
+                engine_tracker,
+                n_cols,
                 abort_snapshot,
                 pending_changes,
             } => {
@@ -13978,17 +14353,106 @@ impl Statement {
                     return Err(final_err);
                 }
 
+                let n_cols_val = *n_cols;
                 if let Some(vals) = rows.next() {
-                    let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
-                    let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                    *step_cnt = step_cnt.wrapping_add(delta);
+                    if let Some(tracker) = engine_tracker.as_mut() {
+                        // Sync with any intervening `machine_stmt_status(VM_STEP, true)` reset!
+                        let cur_cnt =
+                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                        if cur_cnt != tracker.total_counter() {
+                            *tracker = vdbe_host::EngineVmTracker::new(
+                                cur_cnt,
+                                inner.progress.interval(),
+                            );
+                        } else {
+                            tracker.begin_next_step_call(inner.progress.interval());
+                        }
+                        // `OP_Next` (1 op, jump check) + `n_cols` x `OP_Column` + `OP_ResultRow` (`vdbe_return:` check).
+                        let step_res = tracker
+                            .advance(&mut inner.progress, 1, true)
+                            .and_then(|()| {
+                                tracker.advance(&mut inner.progress, (n_cols_val as u64) + 1, true)
+                            });
+                        self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
+                            tracker.total_counter();
+                        if let Err(int_err) = step_res {
+                            let snap = abort_snapshot.clone();
+                            let final_err =
+                                inner.abort_write_statement(hid, &int_err, snap, shared);
+                            return self.complete_parked_returning_step(
+                                inner,
+                                shared,
+                                Err(final_err),
+                                true,
+                            );
+                        }
+                    } else {
+                        let delta =
+                            vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
+                        let step_cnt = &mut self.write_vm_counters
+                            [sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                        *step_cnt = step_cnt.wrapping_add(delta);
+                    }
                     Ok(StepResult::Row(Row::new(vals)))
                 } else {
+                    if let Some(mut tracker) = engine_tracker.take() {
+                        let cur_cnt =
+                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                        if cur_cnt != tracker.total_counter() {
+                            tracker = vdbe_host::EngineVmTracker::new(
+                                cur_cnt,
+                                inner.progress.interval(),
+                            );
+                        } else {
+                            tracker.begin_next_step_call(inner.progress.interval());
+                        }
+                        // Step 1: `OP_Next` EOF (1 op, checks interrupt BEFORE commit -> rollback!).
+                        if let Err(int_err) = tracker.advance(&mut inner.progress, 1, true) {
+                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
+                                tracker.total_counter();
+                            let snap = abort_snapshot.clone();
+                            let final_err =
+                                inner.abort_write_statement(hid, &int_err, snap, shared);
+                            return self.complete_parked_returning_step(
+                                inner,
+                                shared,
+                                Err(final_err),
+                                true,
+                            );
+                        }
+                        // Step 2: Commit (`WriteCompleted`)!
+                        let snap = abort_snapshot.clone();
+                        let completion = inner.finish_activity(
+                            hid,
+                            ActivityFinish::WriteCompleted {
+                                abort_snapshot: snap,
+                                pending_changes: pending_changes.take(),
+                            },
+                            shared,
+                        );
+                        // Step 3: `OP_Halt` (1 op) + `vdbe_return:` progress check AFTER commit!
+                        let progress_tail = tracker
+                            .advance(&mut inner.progress, 1, false)
+                            .and_then(|()| tracker.finish_return(&mut inner.progress));
+                        self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
+                            tracker.total_counter();
+                        let interrupted = progress_tail
+                            .as_ref()
+                            .is_err_and(|e| e.code == ErrorCode::Interrupt);
+                        let combined = progress_tail.and(completion);
+                        return self.complete_parked_returning_step(
+                            inner,
+                            shared,
+                            combined,
+                            interrupted,
+                        );
+                    }
                     let terminal = vm_steps.as_ref().map_or(0, |steps| {
                         debug_assert!(steps.rows.is_empty());
                         steps.terminal
                     });
-                    let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                    let step_cnt =
+                        &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                     *step_cnt = step_cnt.wrapping_add(terminal);
                     let snap = abort_snapshot.clone();
                     match inner.finish_activity(
@@ -14161,6 +14625,74 @@ impl Statement {
         }
         Ok(rows)
     }
+}
+
+fn compute_op_transaction_db_mask(
+    artifacts: &CompiledArtifacts,
+    usage: Option<&cgen::SelectSchemaUse>,
+    c_machine: Option<&sqliters_vdbe::vdbeaux::Program>,
+    c_write: Option<&sqliters_vdbe::vdbeaux::Program>,
+    db_set: &DatabaseSet,
+) -> Option<u32> {
+    if !artifacts.requires_schema
+        || matches!(
+            artifacts.category,
+            None | Some(StmtCategory::Control | StmtCategory::NoLockPragma)
+        )
+    {
+        return Some(0);
+    }
+    if let Some(prog) = c_machine.or(c_write) {
+        return Some(prog.btree_mask);
+    }
+    if let Some(mask) = usage.and_then(|u| u.btree_mask) {
+        return Some(mask);
+    }
+    if let Some(mask) = artifacts.read_db_mask(None) {
+        return Some(mask);
+    }
+    if artifacts.category == Some(StmtCategory::Write)
+        && let Some(Stmt::Insert(ins)) = artifacts.stmt.as_ref()
+        && ins.ctes.is_empty()
+        && ins.returning.is_empty()
+        && ins.upsert_clauses.is_empty()
+        && matches!(ins.source, sqliters_syntax::InsertSource::Values(_))
+        && let Ok(Some((db_id, db_set::ResolvedRelation::Table(tbl)))) =
+            db_set.find_relation_in_set(&ins.table)
+        && tbl.foreign_keys.is_empty()
+        && db_set.triggers_for_relation(db_id, &tbl.name).is_empty()
+    {
+        return Some(1u32.checked_shl(db_id.index() as u32).unwrap_or(0));
+    }
+    None
+}
+
+#[inline]
+fn slot_cookies_changed_masked(
+    compiled_slot_cookies: &[(SchemaInstanceId, u32, bool)],
+    db_set: &DatabaseSet,
+    mask: u32,
+) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    for &(inst, cookie, had_pages) in compiled_slot_cookies {
+        let Some((idx, slot)) = db_set
+            .slots()
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.schema_instance_id == inst && s.btree.is_some())
+        else {
+            continue;
+        };
+        if (mask & (1u32.checked_shl(idx as u32).unwrap_or(0))) == 0 {
+            continue;
+        }
+        if slot.schema.schema_cookie != cookie || slot.schema.had_pages != had_pages {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -15758,40 +16290,63 @@ mod tests {
     fn write_returning_v1_cancellation_keeps_reset_error() {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
 
-        let on = vdbe_host::exec_switch_on();
-        for mode in [PrepareMode::V1, PrepareMode::V2] {
-            for custom_interrupt in [false, true] {
-                let db = Connection::open_in_memory().unwrap();
-                db.execute_batch(
-                    "PRAGMA foreign_keys=ON;
-                     CREATE TABLE parent(id INTEGER PRIMARY KEY);
-                     INSERT INTO parent VALUES(1);
-                     CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);",
-                ).unwrap();
-                if custom_interrupt {
-                    db.set_interrupt_flag(Some(Arc::new(AtomicBool::new(false)))).unwrap();
-                }
-                let mut stmt = db.prepare_with_mode(
-                    "INSERT INTO item VALUES(10,1,'valid'),(11,1,'valid') RETURNING id;",
-                    mode,
-                ).unwrap();
-                assert_eq!(stmt.c_program_for_testing().is_some(), on);
-                db.progress_handler(1, Some(Box::new(|| true))).unwrap();
-                let error = stmt.step().unwrap_err();
-                let legacy = mode == PrepareMode::V1 && !custom_interrupt;
-                assert_eq!(error.code, if legacy { ErrorCode::Error } else { ErrorCode::Interrupt });
-                assert_eq!(stmt.c_legacy_autoreset_transfers_diagnostic(), legacy);
-                assert_eq!(stmt.machine_stmt_status(VM_STEP, false), if on { 4 } else { 0 });
+        for force_engine in [false, true] {
+            for mode in [PrepareMode::V1, PrepareMode::V2] {
+                for custom_interrupt in [false, true] {
+                    let db = Connection::open_in_memory().unwrap();
+                    db.execute_batch(
+                        "PRAGMA foreign_keys=ON;
+                         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                         INSERT INTO parent VALUES(1);
+                         CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);",
+                    )
+                    .unwrap();
+                    if force_engine {
+                        db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
+                            .unwrap();
+                    }
+                    if custom_interrupt {
+                        db.set_interrupt_flag(Some(Arc::new(AtomicBool::new(false))))
+                            .unwrap();
+                    }
+                    let mut stmt = db
+                        .prepare_with_mode(
+                            "INSERT INTO item VALUES(10,1,'valid'),(11,1,'valid') RETURNING id;",
+                            mode,
+                        )
+                        .unwrap();
+                    assert_eq!(stmt.c_program_for_testing().is_some(), !force_engine);
+                    db.progress_handler(1, Some(Box::new(|| true))).unwrap();
+                    let error = stmt.step().unwrap_err();
+                    let legacy = mode == PrepareMode::V1 && !custom_interrupt;
+                    assert_eq!(
+                        error.code,
+                        if legacy {
+                            ErrorCode::Error
+                        } else {
+                            ErrorCode::Interrupt
+                        }
+                    );
+                    assert_eq!(stmt.c_legacy_autoreset_transfers_diagnostic(), legacy);
+                    assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 4);
 
-                db.progress_handler(0, None).unwrap();
-                let reset = stmt.reset().unwrap_err();
-                assert_eq!((reset.code, reset.message.as_str()), (ErrorCode::Interrupt, "interrupted"));
-                assert_eq!(stmt.machine_stmt_status(VM_STEP, true), if on { 4 } else { 0 });
-                assert!(db.query("SELECT id FROM item", &[]).unwrap().rows.is_empty());
-                assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
-                assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
-                assert_eq!(stmt.step().unwrap(), StepResult::Done);
-                assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+                    db.progress_handler(0, None).unwrap();
+                    let reset = stmt.reset().unwrap_err();
+                    assert_eq!(
+                        (reset.code, reset.message.as_str()),
+                        (ErrorCode::Interrupt, "interrupted")
+                    );
+                    assert_eq!(stmt.machine_stmt_status(VM_STEP, true), 4);
+                    assert!(db.query("SELECT id FROM item", &[]).unwrap().rows.is_empty());
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+                    assert_eq!(stmt.step().unwrap(), StepResult::Done);
+                    assert_eq!(
+                        stmt.last_execution_path(),
+                        if force_engine { "engine" } else { "vdbe" }
+                    );
+                    assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+                }
             }
         }
     }
@@ -15801,51 +16356,62 @@ mod tests {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
         use std::sync::atomic::AtomicU32;
 
-        if !vdbe_host::exec_switch_on() {
-            return;
-        }
-
         // The matching SQLite 3.54.1 program returns rows at steps 57 and 60.
         // Step 61 is the final Next, and step 62 halts and commits.
-        for (cancel_at, terminal_steps, expected_rows) in [(0, 62, 2), (61, 61, 0), (62, 62, 2)] {
-            let db = Connection::open_in_memory().unwrap();
-            db.execute_batch(
-                "PRAGMA foreign_keys=ON;
-                 CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);",
-            )
-            .unwrap();
-            let mut stmt = db.prepare(
-                "INSERT INTO item VALUES(10,'one'),(20,'two') RETURNING k;",
-            )
-            .unwrap();
-            let calls = Arc::new(AtomicU32::new(0));
-            let progress_count = Arc::clone(&calls);
-            db.progress_handler(1, Some(Box::new(move || {
-                let step = progress_count.fetch_add(1, Ordering::Relaxed) + 1;
-                cancel_at != 0 && step >= cancel_at
-            })))
-            .unwrap();
-            for (id, steps) in [(10, 57), (20, 60)] {
-                assert!(matches!(stmt.step().unwrap(), StepResult::Row(row) if row.get_i64(0) == Some(id)));
-                assert!(stmt.is_busy());
-                assert_eq!(stmt.machine_stmt_status(VM_STEP, false), steps);
-                assert_eq!(calls.load(Ordering::Relaxed), steps);
+        // Verify BOTH the live VDBE path ("vdbe", in OFF and ON) AND the Engine fallback
+        // path ("engine", forced via an active authorizer callback).
+        for force_engine in [false, true] {
+            for (cancel_at, terminal_steps, expected_rows) in [(0, 62, 2), (61, 61, 0), (62, 62, 2)]
+            {
+                let db = Connection::open_in_memory().unwrap();
+                db.execute_batch(
+                    "PRAGMA foreign_keys=ON;
+                     CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);",
+                )
+                .unwrap();
+                if force_engine {
+                    db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
+                        .unwrap();
+                }
+                let mut stmt = db
+                    .prepare("INSERT INTO item VALUES(10,'one'),(20,'two') RETURNING k;")
+                    .unwrap();
+                let calls = Arc::new(AtomicU32::new(0));
+                let progress_count = Arc::clone(&calls);
+                db.progress_handler(
+                    1,
+                    Some(Box::new(move || {
+                        let step = progress_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        cancel_at != 0 && step >= cancel_at
+                    })),
+                )
+                .unwrap();
+                for (id, steps) in [(10, 57), (20, 60)] {
+                    assert!(matches!(stmt.step().unwrap(), StepResult::Row(row) if row.get_i64(0) == Some(id)));
+                    assert_eq!(
+                        stmt.last_execution_path(),
+                        if force_engine { "engine" } else { "vdbe" }
+                    );
+                    assert!(stmt.is_busy());
+                    assert_eq!(stmt.machine_stmt_status(VM_STEP, false), steps);
+                    assert_eq!(calls.load(Ordering::Relaxed), steps);
+                }
+                let terminal = stmt.step();
+                assert_eq!(stmt.machine_stmt_status(VM_STEP, false), terminal_steps);
+                assert_eq!(calls.load(Ordering::Relaxed), terminal_steps);
+                db.progress_handler(0, None).unwrap();
+                if cancel_at == 0 {
+                    assert_eq!(terminal.unwrap(), StepResult::Done);
+                    stmt.reset().unwrap();
+                } else {
+                    assert_eq!(terminal.unwrap_err().code, ErrorCode::Interrupt);
+                    assert_eq!(stmt.reset().unwrap_err().code, ErrorCode::Interrupt);
+                }
+                assert!(db.is_autocommit());
+                let result = db.query("SELECT count(*) FROM item", &[]).unwrap();
+                assert_eq!(result.rows[0].get_i64(0), Some(expected_rows));
+                assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
             }
-            let terminal = stmt.step();
-            assert_eq!(stmt.machine_stmt_status(VM_STEP, false), terminal_steps);
-            assert_eq!(calls.load(Ordering::Relaxed), terminal_steps);
-            db.progress_handler(0, None).unwrap();
-            if cancel_at == 0 {
-                assert_eq!(terminal.unwrap(), StepResult::Done);
-                stmt.reset().unwrap();
-            } else {
-                assert_eq!(terminal.unwrap_err().code, ErrorCode::Interrupt);
-                assert_eq!(stmt.reset().unwrap_err().code, ErrorCode::Interrupt);
-            }
-            assert!(db.is_autocommit());
-            let result = db.query("SELECT count(*) FROM item", &[]).unwrap();
-            assert_eq!(result.rows[0].get_i64(0), Some(expected_rows));
-            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
         }
     }
 
@@ -15853,43 +16419,53 @@ mod tests {
     fn write_returning_vm_steps_follow_public_boundaries() {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
 
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "PRAGMA foreign_keys=ON;
-             CREATE TABLE parent(id INTEGER PRIMARY KEY);
-             INSERT INTO parent VALUES(1);
-             CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);
-             INSERT INTO item VALUES(1,1,'start'),(2,1,'start'),(3,1,'start'),
-                                    (4,1,'start'),(5,1,'start'),(6,1,'start');",
-        )
-        .unwrap();
-        let mut stmt = db.prepare(
-            "INSERT INTO item(id,owner,value) VALUES(?1,1,'one'),(?2,1,'two')
-             RETURNING id AS written,owner;",
-        ).unwrap();
-        let on = vdbe_host::exec_switch_on();
-        assert_eq!(stmt.c_program_for_testing().is_some(), on);
-        let expected = |number| if on { number } else { 0 };
+        for force_engine in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 INSERT INTO parent VALUES(1);
+                 CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);
+                 INSERT INTO item VALUES(1,1,'start'),(2,1,'start'),(3,1,'start'),
+                                        (4,1,'start'),(5,1,'start'),(6,1,'start');",
+            )
+            .unwrap();
+            if force_engine {
+                db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
+                    .unwrap();
+            }
+            let mut stmt = db
+                .prepare(
+                    "INSERT INTO item(id,owner,value) VALUES(?1,1,'one'),(?2,1,'two')
+                     RETURNING id AS written,owner;",
+                )
+                .unwrap();
+            assert_eq!(stmt.c_program_for_testing().is_some(), !force_engine);
 
-        stmt.bind(1, Value::Integer(10)).unwrap();
-        stmt.bind(2, Value::Integer(11)).unwrap();
-        assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
-        assert_eq!(stmt.machine_stmt_status(VM_STEP, true), expected(78));
-        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);
-        assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
-        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), expected(4));
-        stmt.reset().unwrap();
-        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), expected(4));
+            stmt.bind(1, Value::Integer(10)).unwrap();
+            stmt.bind(2, Value::Integer(11)).unwrap();
+            assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+            assert_eq!(
+                stmt.last_execution_path(),
+                if force_engine { "engine" } else { "vdbe" }
+            );
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, true), 78);
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);
+            assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 4);
+            stmt.reset().unwrap();
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 4);
 
-        stmt.bind(1, Value::Integer(12)).unwrap();
-        stmt.bind(2, Value::Integer(13)).unwrap();
-        assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
-        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), expected(82));
-        assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
-        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), expected(86));
-        assert_eq!(stmt.step().unwrap(), StepResult::Done);
-        assert_eq!(stmt.machine_stmt_status(VM_STEP, true), expected(88));
-        assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);
+            stmt.bind(1, Value::Integer(12)).unwrap();
+            stmt.bind(2, Value::Integer(13)).unwrap();
+            assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 82);
+            assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 86);
+            assert_eq!(stmt.step().unwrap(), StepResult::Done);
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, true), 88);
+            assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);
+        }
     }
 
     /// The direct point `UPDATE` / `DELETE` plans must be indistinguishable from the VDBE

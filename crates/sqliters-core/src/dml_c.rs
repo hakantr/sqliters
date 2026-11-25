@@ -1806,7 +1806,7 @@ impl Analyzer<'_> {
                 .iter()
                 .any(|(d, n)| *d == db_id && n.eq_ignore_ascii_case(&tbl.name))
         {
-            self.autoinc.push((db_id, tbl.name.clone())); // autoIncBegin
+            self.autoinc.insert(0, (db_id, tbl.name.clone())); // autoIncBegin (LIFO pToplevel->pAinc)
         }
         let trigs = self.triggers_for(db_id, &tbl.name, TriggerEventKind::Insert, None);
         let has_trigger = !trigs.is_empty() || (top && !ins.returning.is_empty());

@@ -100,6 +100,18 @@ pub struct TempTriggerBinding {
     pub target_table_name: String,
 }
 
+/// Stale in-memory schema state left on a slot when `ALTER TABLE ... DROP COLUMN` fails
+/// inside an open transaction after `OP_ParseSchema` bumped the schema cookie and reloaded
+/// the modified table definition, followed by statement-journal rollback (`vdbeCloseStatement`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LateDropCookieAhead {
+    pub inst_id: SchemaInstanceId,
+    pub db_idx: usize,
+    pub table_name: String,
+    pub col_name: String,
+    pub post_drop_sql: String,
+}
+
 /// Default maximum page count per database (`SQLITE_MAX_PAGE_COUNT` in `sqliteLimit.h`).
 pub const SQLITE_MAX_PAGE_COUNT: u32 = 0xffff_fffe;
 
@@ -116,6 +128,9 @@ pub struct DbSlot {
     /// C's `Schema.iGeneration`: the number of times a loaded schema of this database was
     /// cleared (`sqlite3SchemaClear`); operand P4 of `OP_Transaction` in C's programs.
     pub c_generation: i32,
+    /// Monotonic counter incremented when a rolled-back late `DROP COLUMN` mutated this slot's
+    /// in-memory `Schema.iGeneration` without changing the surviving B-tree cookie.
+    pub late_drop_tx_gen: u64,
     /// C's `DB_SchemaLoaded` of this database as far as the engine can tell: a statement that
     /// reads the schema was prepared since the schema was last cleared.
     pub c_loaded: bool,
@@ -317,6 +332,7 @@ pub struct DatabaseSet {
     c_case_sensitive_like: bool,
     c_prepare_unloaded: bool,
     c_cookie_ahead: Option<usize>,
+    late_drop_cookie_ahead: Option<LateDropCookieAhead>,
     /// The ALTER TABLE statement being run compiled in C (the port of C's code generator gave
     /// a program): C's program then runs `renameTestSchema()` (see
     /// [`DbSlot::c_rowest_clamped`]) even when it fails later.
@@ -368,6 +384,7 @@ impl DatabaseSet {
                 schema: main_schema,
                 schema_instance_id: SchemaInstanceId(1),
                 c_generation: 0,
+                late_drop_tx_gen: 0,
                 c_loaded: false,
                 c_stat_dirty: false,
                 c_stat_seen: Default::default(),
@@ -388,6 +405,7 @@ impl DatabaseSet {
                 schema: Schema::default(),
                 schema_instance_id: SchemaInstanceId(2),
                 c_generation: 0,
+                late_drop_tx_gen: 0,
                 c_loaded: false,
                 c_stat_dirty: false,
                 c_stat_seen: Default::default(),
@@ -433,6 +451,7 @@ impl DatabaseSet {
             c_case_sensitive_like: false,
             c_prepare_unloaded: false,
             c_cookie_ahead: None,
+            late_drop_cookie_ahead: None,
             c_alter_compiled: false,
             c_analyzed: Vec::new(),
             c_encoding_fixed: false,
@@ -1024,9 +1043,43 @@ impl DatabaseSet {
     /// build.c:652–673: clearing schemas alone does not expire active VDBEs.
     pub fn c_clear_all_schemas(&mut self) {
         self.c_cookie_ahead = None;
+        self.late_drop_cookie_ahead = None;
         for slot in &mut self.slots {
             slot.c_clear_schema();
         }
+    }
+
+    /// Records stale in-memory schema state left on `state.db_idx` after a late `DROP COLUMN`
+    /// statement-journal rollback inside an open transaction.
+    pub fn set_late_drop_cookie_ahead(&mut self, state: LateDropCookieAhead) {
+        if let Some(slot) = self.slots.get_mut(state.db_idx)
+            && slot.schema_instance_id == state.inst_id
+        {
+            slot.late_drop_tx_gen = slot.late_drop_tx_gen.wrapping_add(1);
+            slot.c_generation += 1;
+        }
+        self.late_drop_cookie_ahead = Some(state);
+    }
+
+    /// Active stale late-`DROP COLUMN` state, if its database slot is still attached and open.
+    pub fn late_drop_cookie_ahead(&self) -> Option<&LateDropCookieAhead> {
+        let state = self.late_drop_cookie_ahead.as_ref()?;
+        self.slots
+            .get(state.db_idx)
+            .filter(|s| s.schema_instance_id == state.inst_id && s.btree.is_some())
+            .map(|_| state)
+    }
+
+    /// Clears stale late-`DROP COLUMN` state (`sqlite3ResetOneSchema` on cookie mismatch).
+    pub fn clear_late_drop_cookie_ahead(&mut self) -> Option<LateDropCookieAhead> {
+        let state = self.late_drop_cookie_ahead.take()?;
+        if let Some(slot) = self.slots.get_mut(state.db_idx)
+            && slot.schema_instance_id == state.inst_id
+        {
+            slot.late_drop_tx_gen = slot.late_drop_tx_gen.wrapping_add(1);
+        }
+        self.c_reparse_schema(state.db_idx);
+        Some(state)
     }
 
     /// `OP_ParseSchema` with P4==0 (ALTER TABLE, `renameReloadSchema()`): the schema of
@@ -2038,6 +2091,7 @@ impl DatabaseSet {
             schema,
             schema_instance_id: instance_id,
             c_generation: 0,
+            late_drop_tx_gen: 0,
             c_loaded: false,
             c_stat_dirty: false,
             c_stat_seen: Default::default(),

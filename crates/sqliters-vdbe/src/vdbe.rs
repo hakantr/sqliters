@@ -1040,6 +1040,11 @@ pub fn unsupported_reason_fk_action_write(prog: &Program, encoding: u8) -> Optio
     unsupported(prog, true, ReadKeyScope::ForeignKeyWrite, Some(encoding), true)
 }
 
+/// Physical and ephemeral keys of a checked `RETURNING` DML program across UTF-8 and UTF-16.
+pub fn unsupported_reason_returning_write(prog: &Program, encoding: u8) -> Option<String> {
+    unsupported(prog, true, ReadKeyScope::ReturningWrite, Some(encoding), true)
+}
+
 /// Allow BINARY UTF-16 sorter keys for the checked mapped and row CASE reads.
 pub fn unsupported_reason_mapped_read(prog: &Program) -> Option<String> {
     unsupported(prog, false, ReadKeyScope::BinarySorter, None, false)
@@ -1649,6 +1654,7 @@ enum ReadKeyScope {
     BinaryDistinct,
     BuiltinDistinct,
     ForeignKeyWrite,
+    ReturningWrite,
 }
 
 fn group_compare_width(prog: &Program, index: usize, op: &VdbeOp, key: &KeyInfo) -> Option<usize> {
@@ -3266,6 +3272,9 @@ fn unsupported(
                             && k.a_coll.len() == usize::from(k.n_all_field)
                             && k.a_coll.iter().flatten().all(|c| builtin_read_key_collation(c, k.enc)))
                         || (index >= prog.a_op.len() && fk_action_primary_key_set(ops, op, k)))
+            } else if key_scope == ReadKeyScope::ReturningWrite {
+                row_case_encoding == Some(k.enc)
+                    && k.a_coll.iter().flatten().all(|c| builtin_read_key_collation(c, k.enc))
             } else {
                 binary_sort || binary_group_compare || builtin_group || streamed_group
                     || distinct || physical_index || without_rowid_or_set

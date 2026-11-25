@@ -779,6 +779,43 @@ pub(crate) fn c_prepare_diagnostic(inner: &ConnectionInner, sql: &str) -> Prepar
     c_prepare_probe(inner, sql, false, None, &inner.functions).0
 }
 
+/// Like [`c_prepare_diagnostic`], but ignores `inner.authorizer` so `Engine` fallback paths can
+/// inspect C's opcode layout when an authorizer is installed.
+pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> PrepareResult {
+    let effects = take_c_pragma_effects();
+    let temp = take_c_temp_opened();
+    let rowest = take_c_rowest_clamped();
+    let quiet = C_QUIET.with(|c| c.replace(true));
+    let host = EngineHost {
+        bindings: PrepareBindings::Unbound,
+        function_list_authorization: None,
+        functions: &inner.functions,
+        collations: &inner.collations,
+        db_set: &inner.db_set,
+        busy_timeout: match inner.busy_policy {
+            crate::engine::BusyPolicy::TimeoutMs(ms) => i32::try_from(ms).ok().map(i64::from),
+            _ => Some(0),
+        },
+        wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
+        default_locking_mode: i64::from(
+            inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive,
+        ),
+        schema_loaded: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: true,
+        deferred_vtab_connect: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut db = make_db(inner, &host);
+    db.x_auth = false;
+    db.schema_not_loaded = false;
+    let (result, _) = sqliters_codegen::prepare_tail(db, sql);
+    C_QUIET.with(|c| c.set(quiet));
+    C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
+    C_TEMP_OPENED.with(|c| c.set(temp));
+    C_ROWEST.with(|c| *c.borrow_mut() = rowest);
+    result
+}
+
 /// Resolve the stored CREATE INDEX in C's rename parse mode using the current schema.
 pub(crate) fn reparse_rename_index(
     ctx: &crate::engine::ExecContext<'_>,

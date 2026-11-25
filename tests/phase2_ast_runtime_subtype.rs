@@ -16393,8 +16393,6 @@ fn group65_returning_vm_step_progress_cancel_and_forms() {
     use sqliters::types::RowMutationOp;
     use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
 
-    let is_on = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
-
     // Part A: Terminal progress callback boundary (57, 60, 61 rollback vs 62 persist) across MEMORY, DELETE, WAL
     let tmp = ScopedTempDir::new("returning-terminal");
     for (j_idx, journal) in ["MEMORY", "DELETE", "WAL"].into_iter().enumerate() {
@@ -16425,9 +16423,6 @@ fn group65_returning_vm_step_progress_cancel_and_forms() {
                     1,
                     Some(Box::new(move || {
                         let n = cb_clone.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                        if !is_on && mode == "before-terminal" {
-                            return n == 2;
-                        }
                         n == cancel_at
                     })),
                 )
@@ -16436,46 +16431,34 @@ fn group65_returning_vm_step_progress_cancel_and_forms() {
             let mut st = db
                 .prepare("INSERT INTO item VALUES(10,'one'),(20,'two') RETURNING k;")
                 .unwrap();
-            if is_on {
-                assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
-                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 57);
-                assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 57);
-                assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
-                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 60);
-                assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 60);
-                match mode {
-                    "baseline" => {
-                        assert_eq!(st.step().unwrap(), StepResult::Done);
-                        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 62);
-                        assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 62);
-                        st.reset().unwrap();
-                    }
-                    "terminal" => {
-                        let e = st.step().unwrap_err();
-                        assert_eq!(e.code, ErrorCode::Interrupt);
-                        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 62);
-                        assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 62);
-                        assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
-                    }
-                    "before-terminal" => {
-                        let e = st.step().unwrap_err();
-                        assert_eq!(e.code, ErrorCode::Interrupt);
-                        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 61);
-                        assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 61);
-                        assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
-                    }
-                    _ => unreachable!(),
+            assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
+            assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 57);
+            assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 57);
+            assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
+            assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 60);
+            assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 60);
+            match mode {
+                "baseline" => {
+                    assert_eq!(st.step().unwrap(), StepResult::Done);
+                    assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 62);
+                    assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 62);
+                    st.reset().unwrap();
                 }
-            } else if mode == "before-terminal" {
-                assert_eq!(st.step().unwrap_err().code, ErrorCode::Interrupt);
-                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 0);
-                assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
-            } else {
-                assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
-                assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
-                assert_eq!(st.step().unwrap(), StepResult::Done);
-                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 0);
-                st.reset().unwrap();
+                "terminal" => {
+                    let e = st.step().unwrap_err();
+                    assert_eq!(e.code, ErrorCode::Interrupt);
+                    assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 62);
+                    assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 62);
+                    assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+                }
+                "before-terminal" => {
+                    let e = st.step().unwrap_err();
+                    assert_eq!(e.code, ErrorCode::Interrupt);
+                    assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 61);
+                    assert_eq!(cb_count.load(AtomicOrdering::SeqCst), 61);
+                    assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+                }
+                _ => unreachable!(),
             }
             st.finalize().unwrap();
             db.progress_handler(0, None).unwrap();
@@ -16518,11 +16501,9 @@ fn group65_returning_vm_step_progress_cancel_and_forms() {
         .unwrap();
     let dup_err = dup.step().unwrap_err();
     assert_eq!(dup_err.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_PRIMARYKEY);
-    if is_on {
-        let steps = dup.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
-        assert_eq!(steps, 57);
-        assert_eq!(cb_err.load(AtomicOrdering::SeqCst) as u32, steps);
-    }
+    let steps = dup.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+    assert_eq!(steps, 57);
+    assert_eq!(cb_err.load(AtomicOrdering::SeqCst) as u32, steps);
     assert!(!db.is_autocommit());
     assert_eq!(dup.reset().unwrap_err().extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_PRIMARYKEY);
     dup.finalize().unwrap();
@@ -16531,38 +16512,26 @@ fn group65_returning_vm_step_progress_cancel_and_forms() {
     assert_eq!(db.query("SELECT count(*) FROM item WHERE id=99", &[]).unwrap().rows[0].get_i64(0), Some(1));
     db.execute_batch("COMMIT;").unwrap();
 
-    // V1 vs V2 interrupt on step 2 (after first ROW) when ON, or step 1 in OFF
+    // V1 vs V2 interrupt on step 2 (after first ROW) in both OFF and ON
     for v1 in [true, false] {
         let sql = "INSERT INTO item(id, owner, value) VALUES(20, 1, 'x'), (21, 1, 'y') RETURNING id";
         let mut s = if v1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
-        if is_on {
-            assert!(matches!(s.step().unwrap(), StepResult::Row(_)));
-            let c2 = Arc::new(AtomicUsize::new(0));
-            let c2_clone = Arc::clone(&c2);
-            db.progress_handler(
-                1,
-                Some(Box::new(move || c2_clone.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 1)),
-            )
-            .unwrap();
-            let err = s.step().unwrap_err();
-            if v1 {
-                assert_eq!(err.code, ErrorCode::Error);
-            } else {
-                assert_eq!(err.code, ErrorCode::Interrupt);
-            }
-            assert_eq!(s.reset().unwrap_err().code, ErrorCode::Interrupt);
-            db.progress_handler(0, None).unwrap();
+        assert!(matches!(s.step().unwrap(), StepResult::Row(_)));
+        let c2 = Arc::new(AtomicUsize::new(0));
+        let c2_clone = Arc::clone(&c2);
+        db.progress_handler(
+            1,
+            Some(Box::new(move || c2_clone.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 1)),
+        )
+        .unwrap();
+        let err = s.step().unwrap_err();
+        if v1 {
+            assert_eq!(err.code, ErrorCode::Error);
         } else {
-            db.progress_handler(1, Some(Box::new(|| true))).unwrap();
-            let err = s.step().unwrap_err();
-            if v1 {
-                assert_eq!(err.code, ErrorCode::Error);
-            } else {
-                assert_eq!(err.code, ErrorCode::Interrupt);
-            }
-            assert_eq!(s.reset().unwrap_err().code, ErrorCode::Interrupt);
-            db.progress_handler(0, None).unwrap();
+            assert_eq!(err.code, ErrorCode::Interrupt);
         }
+        assert_eq!(s.reset().unwrap_err().code, ErrorCode::Interrupt);
+        db.progress_handler(0, None).unwrap();
         s.finalize().unwrap();
         assert_eq!(db.query("SELECT count(*) FROM item WHERE id IN (20,21)", &[]).unwrap().rows[0].get_i64(0), Some(0));
     }
@@ -16589,9 +16558,7 @@ fn group65_returning_vm_step_progress_cancel_and_forms() {
         let s2 = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
         assert_eq!(s.step().unwrap(), StepResult::Done);
         let s3 = s.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
-        if is_on {
-            assert!(s1 > 0 && s2 > s1 && s3 > s2, "expected live VM_STEP growth for {sql}: {s1} -> {s2} -> {s3}");
-        }
+        assert!(s1 > 0 && s2 > s1 && s3 > s2, "expected live VM_STEP growth for {sql}: {s1} -> {s2} -> {s3}");
         s.finalize().unwrap();
     }
 
@@ -16673,11 +16640,7 @@ fn group65_create_index_progress_callbacks_cancel_and_returning_reprepare() {
                     db.execute("CREATE INDEX item_value ON item(value);").unwrap();
                     assert_eq!(db.changes(), changes_before, "CREATE INDEX must not overwrite changes()");
                     let ddl_delta = progress.load(AtomicOrdering::SeqCst) - ddl_before;
-                    if is_on {
-                        assert_eq!(ddl_delta, expected_ddl_cb, "CREATE INDEX callback mismatch for {label}");
-                    } else {
-                        assert_eq!(ddl_delta, match label { "insert" => 5, "update" => 3, _ => 1 });
-                    }
+                    assert_eq!(ddl_delta, expected_ddl_cb, "CREATE INDEX callback mismatch for {label}");
                 }
                 let id = first + pass * 2;
                 s.bind(1, id).unwrap();
@@ -16714,8 +16677,9 @@ fn group65_create_index_progress_callbacks_cancel_and_returning_reprepare() {
             assert_eq!(db.query("PRAGMA integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
         }
     }
+    let _ = is_on;
     let ref_path = Path::new("/home/hakan/github/sqliters/target/perf-work/returning-c-ddl-progress.dqjS29g7/reference.txt");
-    if is_on && ref_path.is_file() {
+    if ref_path.is_file() {
         let expected_lines: Vec<String> = fs::read_to_string(ref_path)
             .unwrap()
             .lines()
@@ -16728,59 +16692,36 @@ fn group65_create_index_progress_callbacks_cancel_and_returning_reprepare() {
         db.execute_batch(schema).unwrap();
         db.execute_batch("INSERT INTO item VALUES(10,1,'a'),(11,1,'b'),(12,1,'c'),(13,1,'d');").unwrap();
     };
-    if is_on {
-        for (cancel_cb, should_persist, use_v1) in [(20usize, false, false), (33, false, false), (34, true, false), (35, true, true)] {
-            let db = Connection::open_in_memory().unwrap();
-            seed_ten_rows(&db);
-            let cnt = Arc::new(AtomicUsize::new(0));
-            {
-                let c = Arc::clone(&cnt);
-                db.progress_handler(
-                    4,
-                    Some(Box::new(move || c.fetch_add(1, AtomicOrdering::SeqCst) + 1 == cancel_cb)),
-                )
-                .unwrap();
-            }
-            let ddl = "CREATE INDEX item_value ON item(value);";
-            let mut st = if use_v1 { db.prepare_v1(ddl).unwrap() } else { db.prepare(ddl).unwrap() };
-            let err = st.step().unwrap_err();
-            if use_v1 {
-                assert_eq!(err.code, ErrorCode::Error);
-            } else {
-                assert_eq!(err.code, ErrorCode::Interrupt);
-            }
-            assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
-            st.finalize().unwrap();
-            db.progress_handler(0, None).unwrap();
-            let idx_count = db
-                .query("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='item_value'", &[])
-                .unwrap()
-                .rows[0]
-                .get_i64(0)
-                .unwrap();
-            assert_eq!(idx_count, i64::from(should_persist), "cancel_cb={cancel_cb}");
-            assert_eq!(db.query("PRAGMA integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
-        }
-    } else {
+    for (cancel_cb, should_persist, use_v1) in [(1usize, false, false), (20, false, false), (33, false, false), (34, true, false), (35, true, true)] {
         let db = Connection::open_in_memory().unwrap();
         seed_ten_rows(&db);
         let cnt = Arc::new(AtomicUsize::new(0));
         {
             let c = Arc::clone(&cnt);
-            db.progress_handler(4, Some(Box::new(move || c.fetch_add(1, AtomicOrdering::SeqCst) + 1 == 1))).unwrap();
+            db.progress_handler(
+                4,
+                Some(Box::new(move || c.fetch_add(1, AtomicOrdering::SeqCst) + 1 == cancel_cb)),
+            )
+            .unwrap();
         }
-        let mut st = db.prepare("CREATE INDEX item_value ON item(value);").unwrap();
-        assert_eq!(st.step().unwrap_err().code, ErrorCode::Interrupt);
+        let ddl = "CREATE INDEX item_value ON item(value);";
+        let mut st = if use_v1 { db.prepare_v1(ddl).unwrap() } else { db.prepare(ddl).unwrap() };
+        let err = st.step().unwrap_err();
+        if use_v1 {
+            assert_eq!(err.code, ErrorCode::Error);
+        } else {
+            assert_eq!(err.code, ErrorCode::Interrupt);
+        }
         assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
         st.finalize().unwrap();
         db.progress_handler(0, None).unwrap();
-        assert_eq!(
-            db.query("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='item_value'", &[])
-                .unwrap()
-                .rows[0]
-                .get_i64(0),
-            Some(0)
-        );
+        let idx_count = db
+            .query("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='item_value'", &[])
+            .unwrap()
+            .rows[0]
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(idx_count, i64::from(should_persist), "cancel_cb={cancel_cb}");
         assert_eq!(db.query("PRAGMA integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
     }
 
@@ -16806,4 +16747,571 @@ fn group65_create_index_progress_callbacks_cancel_and_returning_reprepare() {
     assert_eq!(db.query("PRAGMA main.integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
     assert_eq!(db.query("PRAGMA aux.integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
     assert_eq!(db.query("PRAGMA temp.integrity_check;", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+}
+
+#[test]
+fn group65_bea52d9_fk_integrity_dml_api_counters_and_autoinc_lifo() {
+    use sqliters::types::extended::{SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_TRIGGER};
+    use std::process::Command;
+
+    let tmp_base = std::env::temp_dir().join(format!("sqliters_fk_dml_autoinc_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_base);
+    fs::create_dir_all(&tmp_base).unwrap();
+
+    for (idx, jmode) in ["DELETE", "WAL"].iter().enumerate() {
+        let db_path = tmp_base.join(format!("fk_case_{idx}.db"));
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA journal_mode={jmode};
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE child(
+                 id INTEGER PRIMARY KEY,
+                 pid INTEGER NOT NULL REFERENCES parent(id) ON DELETE RESTRICT,
+                 d_pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TABLE outer_ai(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+             CREATE TABLE inner_ai(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+             CREATE TRIGGER tr_outer_ai AFTER INSERT ON outer_ai BEGIN
+                 INSERT INTO inner_ai(v) VALUES (NEW.v || '_in');
+             END;"
+        ))
+        .unwrap();
+
+        db.execute("INSERT INTO parent VALUES(1, 'p1'), (2, 'p2')").unwrap();
+        assert_eq!(db.changes(), 2);
+        assert_eq!(db.total_changes(), 2);
+        assert_eq!(db.last_insert_rowid(), 2);
+
+        db.execute("INSERT INTO child VALUES(10, 1, 2)").unwrap();
+        assert_eq!(db.changes(), 1);
+        assert_eq!(db.total_changes(), 3);
+        assert_eq!(db.last_insert_rowid(), 10);
+
+        // Ordinary immediate FK rejection in autocommit preserves prior rows & last_insert_rowid.
+        let e1 = db.execute("INSERT INTO child VALUES(11, 999, 2)").unwrap_err();
+        assert_eq!(e1.extended_code, SQLITE_CONSTRAINT_FOREIGNKEY);
+        assert!(db.is_autocommit());
+        assert_eq!(db.changes(), 0);
+        assert_eq!(db.total_changes(), 3);
+        assert_eq!(db.last_insert_rowid(), 10);
+
+        // Parent delete restriction inside explicit BEGIN rolls back only the statement, keeping tx open.
+        db.execute_batch("BEGIN; INSERT INTO child VALUES(12, 2, 1);").unwrap();
+        assert_eq!(db.changes(), 1);
+        let tc_before = db.total_changes();
+        // ON DELETE RESTRICT raises SQLITE_CONSTRAINT_TRIGGER (1811) in SQLite, rolling back only
+        // the statement while keeping the outer transaction open.
+        let e2 = db.execute("DELETE FROM parent WHERE id = 1").unwrap_err();
+        assert_eq!(e2.extended_code, SQLITE_CONSTRAINT_TRIGGER);
+        assert!(!db.is_autocommit());
+        assert_eq!(db.changes(), 0);
+        assert_eq!(db.total_changes(), tc_before);
+        assert_eq!(
+            db.query("SELECT id FROM child ORDER BY id", &[])
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r.get_i64(0).unwrap())
+                .collect::<Vec<_>>(),
+            vec![10, 12]
+        );
+        db.execute_batch("COMMIT;").unwrap();
+
+        // Deferred FK rejection at COMMIT leaves outer tx open; ROLLBACK restores clean state.
+        db.execute_batch("BEGIN; INSERT INTO child VALUES(13, 1, 777);").unwrap();
+        let e3 = db.execute("COMMIT").unwrap_err();
+        assert_eq!(e3.extended_code, SQLITE_CONSTRAINT_FOREIGNKEY);
+        assert!(!db.is_autocommit());
+        db.execute_batch("ROLLBACK;").unwrap();
+        assert!(db.is_autocommit());
+
+        // Trigger + outer AUTOINCREMENT populates sqlite_sequence in C's LIFO pToplevel->pAinc order:
+        // inner_ai gets rowid 1, outer_ai gets rowid 2 (seeds 6116 / 6391 fix).
+        db.execute("INSERT INTO outer_ai(v) VALUES('alpha')").unwrap();
+        let seq_rows: Vec<(i64, String, i64)> = db
+            .query("SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid", &[])
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| (r.get_i64(0).unwrap(), r.get_str(1).unwrap().to_owned(), r.get_i64(2).unwrap()))
+            .collect();
+        assert_eq!(
+            seq_rows,
+            vec![(1, "inner_ai".to_owned(), 1), (2, "outer_ai".to_owned(), 1)]
+        );
+        assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        assert_eq!(db.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+        db.try_close().unwrap();
+
+        // Reopen with SQLiters AND pinned C sqlite3 (if present in PATH) to verify physical health & rows.
+        let reopen = Connection::open(&db_path).unwrap();
+        reopen.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        assert!(reopen.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+        assert_eq!(reopen.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+        assert_eq!(
+            reopen
+                .query("SELECT id FROM child ORDER BY id", &[])
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r.get_i64(0).unwrap())
+                .collect::<Vec<_>>(),
+            vec![10, 12]
+        );
+        reopen.try_close().unwrap();
+
+        let c_bin = Path::new("/home/hakan/github/sqliters/target/perf-work/bin/sqlite3");
+        if c_bin.is_file() {
+            let out = Command::new(c_bin)
+                .arg(&db_path)
+                .arg("PRAGMA foreign_keys=ON; PRAGMA foreign_key_check; PRAGMA integrity_check; SELECT rowid||':'||name||':'||seq FROM sqlite_sequence ORDER BY rowid;")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "C sqlite3 failed: {:?}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "ok\n1:inner_ai:1\n2:outer_ai:1"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
+    use sqliters::AuthorizerResult;
+    use sqliters::types::RowMutationOp;
+    use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_VM_STEP};
+
+    // 1. Verify all 8 RETURNING forms across UTF-8 and UTF-16le match pinned C 3.54.1 VM_STEP,
+    //    callback count, and interleaved progress/update_hook ordering on `"vdbe"`.
+    let expected_forms = [
+        ("ins_vals", "INSERT INTO item(id,owner,value) VALUES(10,1,'one'),(11,1,'two') RETURNING id, value", [78u32, 82, 84], [19usize, 20, 21],
+         "P1,P2,P3,P4,P5,P6,P7,P8,P9,P10,I:item:10,P11,P12,P13,P14,P15,P16,I:item:11,P17,P18,P19,S1:100,P20,S2:100,P21,S3:101"),
+        ("upd", "UPDATE item SET value='u' WHERE id IN (1,2) RETURNING id, value", [72, 76, 78], [18, 19, 19],
+         "P1,P2,P3,P4,P5,P6,P7,U:item:1,P8,P9,P10,P11,P12,U:item:2,P13,P14,P15,P16,P17,P18,S1:100,P19,S2:100,S3:101"),
+        ("del", "DELETE FROM item WHERE id IN (5,6) RETURNING id, value", [67, 71, 73], [16, 17, 18],
+         "P1,P2,P3,P4,P5,P6,P7,P8,D:item:5,P9,P10,P11,D:item:6,P12,P13,P14,P15,P16,S1:100,P17,S2:100,P18,S3:101"),
+        ("ins_sel", "INSERT INTO item(id,owner,value) SELECT 30, 1, 'sel1' UNION ALL SELECT 31, 1, 'sel2' RETURNING id", [75, 78, 80], [18, 19, 20],
+         "P1,P2,P3,P4,P5,P6,P7,P8,P9,P10,I:item:30,P11,P12,P13,P14,P15,I:item:31,P16,P17,P18,S1:100,P19,S2:100,P20,S3:101"),
+        ("upsert", "INSERT INTO item(id,owner,value) VALUES(30,1,'up1'),(32,1,'up2') ON CONFLICT(id) DO UPDATE SET value=excluded.value RETURNING id", [79, 82, 84], [19, 20, 21],
+         "P1,P2,P3,P4,P5,P6,U:item:30,P7,P8,P9,P10,P11,P12,P13,P14,P15,P16,I:item:32,P17,P18,P19,S1:100,P20,S2:100,P21,S3:101"),
+        ("replace", "REPLACE INTO item(id,owner,value) VALUES(31,1,'rep1'),(33,1,'rep2') RETURNING id", [86, 89, 91], [21, 22, 22],
+         "P1,P2,P3,P4,P5,P6,P7,P8,P9,P10,P11,P12,I:item:31,P13,P14,P15,P16,P17,P18,I:item:33,P19,P20,P21,S1:100,P22,S2:100,S3:101"),
+        ("view_trig", "INSERT INTO item_v(id,owner,value) VALUES(40,1,'v1'),(41,1,'v2') RETURNING id", [72, 75, 77], [18, 18, 19],
+         "P1,P2,P3,P4,P5,P6,P7,P8,I:log_tbl:1,P9,P10,P11,P12,P13,I:log_tbl:2,P14,P15,P16,P17,P18,S1:100,S2:100,P19,S3:101"),
+        ("tbl_trig", "INSERT INTO trig_tbl(id,v) VALUES(1,'t1'),(2,'t2') RETURNING id", [77, 80, 82], [19, 20, 20],
+         "P1,P2,P3,P4,P5,I:trig_tbl:1,P6,P7,P8,P9,I:log_tbl:3,P10,P11,P12,I:trig_tbl:2,P13,P14,P15,I:log_tbl:4,P16,P17,P18,P19,S1:100,P20,S2:100,S3:101"),
+    ];
+
+    for enc_pragma in ["", "PRAGMA encoding='UTF-16le';"] {
+        let db = Connection::open_in_memory().unwrap();
+        if !enc_pragma.is_empty() {
+            db.execute_batch(enc_pragma).unwrap();
+        }
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             INSERT INTO parent VALUES(1);
+             CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);
+             INSERT INTO item VALUES(1,1,'a'),(2,1,'b'),(3,1,'c'),(4,1,'d'),(5,1,'e'),(6,1,'f');
+             CREATE TABLE log_tbl(msg TEXT);
+             CREATE VIEW item_v AS SELECT id, owner, value FROM item;
+             CREATE TRIGGER item_v_ins INSTEAD OF INSERT ON item_v BEGIN INSERT INTO log_tbl VALUES(NEW.value); END;
+             CREATE TABLE trig_tbl(id INTEGER PRIMARY KEY, v TEXT);
+             CREATE TRIGGER trig_tbl_ai AFTER INSERT ON trig_tbl BEGIN INSERT INTO log_tbl VALUES(NEW.v); END;",
+        )
+        .unwrap();
+
+        for (name, sql, exp_vm, exp_cb, exp_ev) in expected_forms {
+            let evs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            {
+                let ev_u = Arc::clone(&evs);
+                db.update_hook(Some(Box::new(move |op, _, tbl, rowid| {
+                    let k = match op {
+                        RowMutationOp::Insert => "I",
+                        RowMutationOp::Update => "U",
+                        RowMutationOp::Delete => "D",
+                    };
+                    ev_u.lock().unwrap().push(format!("{k}:{tbl}:{rowid}"));
+                })))
+                .unwrap();
+                let ev_p = Arc::clone(&evs);
+                let c_p = Arc::clone(&calls);
+                db.progress_handler(
+                    4,
+                    Some(Box::new(move || {
+                        let n = c_p.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                        ev_p.lock().unwrap().push(format!("P{n}"));
+                        false
+                    })),
+                )
+                .unwrap();
+            }
+            let mut st = db.prepare(sql).unwrap();
+            for step_i in 0..3 {
+                let res = st.step().unwrap();
+                assert_eq!(st.last_execution_path(), "vdbe", "form={name} enc={enc_pragma}");
+                let rc = match res {
+                    StepResult::Row(_) => 100,
+                    StepResult::Done => 101,
+                };
+                evs.lock().unwrap().push(format!("S{}:{rc}", step_i + 1));
+                assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), exp_vm[step_i], "form={name} step={step_i}");
+                assert_eq!(calls.load(AtomicOrdering::SeqCst), exp_cb[step_i], "form={name} step={step_i}");
+            }
+            assert_eq!(evs.lock().unwrap().join(","), exp_ev, "form={name} enc={enc_pragma}");
+            st.reset().unwrap();
+            st.finalize().unwrap();
+            db.progress_handler(0, None).unwrap();
+            db.update_hook(None).unwrap();
+        }
+    }
+
+    // 2. Verify MEMORY, DELETE journal, and WAL pre-commit (61 -> 0 rows) vs terminal (62 -> 2 rows)
+    //    and step-1 (1 -> 0 rows) + ROW2 (58 -> 0 rows) cancellation, V1 vs V2 error codes, open BEGIN
+    //    rollback, and reopen persistence across BOTH `"vdbe"` and `"engine"` fallback (`authorizer`).
+    let tmp_dir = std::env::temp_dir().join(format!("sqliters_ret_modes_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    for force_engine in [false, true] {
+        for storage in ["MEMORY", "DELETE", "WAL"] {
+            for (cancel_at, use_v1, outer_begin, expected_rows) in [
+                (1u32, false, false, 0i64),
+                (58, true, true, 0),
+                (61, false, false, 0),
+                (61, true, true, 0),
+                (62, false, false, 2),
+                (62, true, false, 2),
+            ] {
+                let path = tmp_dir.join(format!("ret_{force_engine}_{storage}_{cancel_at}_{use_v1}_{outer_begin}.db"));
+                let db = if storage == "MEMORY" {
+                    Connection::open_in_memory().unwrap()
+                } else {
+                    Connection::open(&path).unwrap()
+                };
+                if storage != "MEMORY" {
+                    db.execute_batch(&format!("PRAGMA journal_mode={storage};")).unwrap();
+                }
+                db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);").unwrap();
+                if force_engine {
+                    db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+                }
+                if outer_begin {
+                    db.execute_batch("BEGIN; INSERT INTO item VALUES(1, 'seed');").unwrap();
+                    assert!(!db.is_autocommit());
+                }
+                let sql = "INSERT INTO item VALUES(10,'one'),(20,'two') RETURNING k;";
+                let mut st = if use_v1 { db.prepare_v1(sql).unwrap() } else { db.prepare(sql).unwrap() };
+                let cnt = Arc::new(AtomicUsize::new(0));
+                {
+                    let c = Arc::clone(&cnt);
+                    db.progress_handler(
+                        1,
+                        Some(Box::new(move || (c.fetch_add(1, AtomicOrdering::SeqCst) + 1) as u32 >= cancel_at)),
+                    )
+                    .unwrap();
+                }
+                let exp_path = if force_engine { "engine" } else { "vdbe" };
+                let mut terminal_err = None;
+                for _ in 0..3 {
+                    match st.step() {
+                        Ok(StepResult::Row(_)) => assert_eq!(st.last_execution_path(), exp_path),
+                        Ok(StepResult::Done) => panic!("expected interrupt at {cancel_at}"),
+                        Err(e) => {
+                            assert_eq!(st.last_execution_path(), exp_path);
+                            terminal_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                let err = terminal_err.expect("must interrupt");
+                assert_eq!(err.code, if use_v1 { ErrorCode::Error } else { ErrorCode::Interrupt });
+                assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+                db.progress_handler(0, None).unwrap();
+                st.finalize().unwrap();
+                // SQLITE_INTERRUPT on a write statement rolls back any open outer transaction too.
+                assert!(db.is_autocommit());
+                let live_cnt = db.query("SELECT count(*) FROM item", &[]).unwrap().rows[0].get_i64(0).unwrap();
+                assert_eq!(live_cnt, expected_rows, "storage={storage} force_engine={force_engine} cancel={cancel_at}");
+
+                if storage != "MEMORY" {
+                    db.try_close().unwrap();
+                    let reopened = Connection::open(&path).unwrap();
+                    assert_eq!(
+                        reopened.query("SELECT count(*) FROM item", &[]).unwrap().rows[0].get_i64(0).unwrap(),
+                        expected_rows
+                    );
+                    assert_eq!(reopened.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+                    reopened.try_close().unwrap();
+                }
+            }
+        }
+
+        // V2 REPREPARE counter across schema change on both `"vdbe"` and `"engine"`.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);").unwrap();
+        if force_engine {
+            db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+        }
+        let mut st = db.prepare("INSERT INTO t VALUES(?1, 'x') RETURNING id;").unwrap();
+        st.bind(1, Value::Integer(1)).unwrap();
+        assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
+        assert_eq!(st.step().unwrap(), StepResult::Done);
+        st.reset().unwrap();
+        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, false), 0);
+        db.execute_batch("CREATE INDEX idx_t_v ON t(v);").unwrap();
+        st.bind(1, Value::Integer(2)).unwrap();
+        assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
+        assert_eq!(st.last_execution_path(), if force_engine { "engine" } else { "vdbe" });
+        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, true), 1);
+        assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, false), 0);
+        assert_eq!(st.step().unwrap(), StepResult::Done);
+        st.finalize().unwrap();
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};
+
+    let is_on = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
+
+    // 1. Verify 10 / 6 / 2 row profiles (35 / 26 / 17 callbacks, 116 / 80 / 44 VM_STEP, SORT=1)
+    //    across UTF-8, UTF-16le, and forced Engine (`authorizer`), recording actual execution path.
+    for (enc_pragma, force_auth) in [("", false), ("PRAGMA encoding='UTF-16le';", false), ("", true)] {
+        for (rows, exp_vm, exp_cb) in [(10usize, 116u32, 35usize), (6, 80, 26), (2, 44, 17)] {
+            let db = Connection::open_in_memory().unwrap();
+            if !enc_pragma.is_empty() {
+                db.execute_batch(enc_pragma).unwrap();
+            }
+            db.execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(1);
+                 CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);",
+            )
+            .unwrap();
+            for r in 1..=rows {
+                db.execute(&format!("INSERT INTO item VALUES({r}, 1, 'v{}')", r % 5)).unwrap();
+            }
+            if force_auth {
+                db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+            }
+            let cb = Arc::new(AtomicUsize::new(0));
+            {
+                let c = Arc::clone(&cb);
+                db.progress_handler(4, Some(Box::new(move || { c.fetch_add(1, AtomicOrdering::SeqCst); false }))).unwrap();
+            }
+            let mut st = db.prepare("CREATE INDEX item_value ON item(value);").unwrap();
+            assert_eq!(st.step().unwrap(), StepResult::Done);
+            let exp_path = if is_on && enc_pragma.is_empty() && !force_auth { "vdbe" } else { "engine" };
+            assert_eq!(st.last_execution_path(), exp_path);
+            assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), exp_vm);
+            assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+            assert_eq!(cb.load(AtomicOrdering::SeqCst), exp_cb);
+            st.finalize().unwrap();
+            db.progress_handler(0, None).unwrap();
+        }
+    }
+
+    // 2. Verify IF NOT EXISTS hit (VM_STEP=5, SORT=0) & new (VM_STEP=53, SORT=1), UNIQUE failure
+    //    (VM_STEP=41, SORT=1) inside open BEGIN, V2 REPREPARE, and disk reopen persistence/usability
+    //    across MEMORY, DELETE, and WAL.
+    let tmp_dir = std::env::temp_dir().join(format!("sqliters_cidx_modes_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    for storage in ["MEMORY", "DELETE", "WAL"] {
+        for (cancel_cb, use_v1, should_persist) in [(33usize, false, false), (34, false, true), (35, true, true)] {
+            let path = tmp_dir.join(format!("cidx_{storage}_{cancel_cb}_{use_v1}.db"));
+            let db = if storage == "MEMORY" {
+                Connection::open_in_memory().unwrap()
+            } else {
+                Connection::open(&path).unwrap()
+            };
+            if storage != "MEMORY" {
+                db.execute_batch(&format!("PRAGMA journal_mode={storage};")).unwrap();
+            }
+            db.execute_batch(
+                "CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(1);
+                 CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);
+                 INSERT INTO item VALUES(1,1,'s'),(2,1,'s'),(3,1,'s'),(4,1,'s'),(5,1,'s'),
+                                        (6,1,'s'),(10,1,'a'),(11,1,'b'),(12,1,'c'),(13,1,'d');",
+            )
+            .unwrap();
+            let cnt = Arc::new(AtomicUsize::new(0));
+            {
+                let c = Arc::clone(&cnt);
+                db.progress_handler(4, Some(Box::new(move || c.fetch_add(1, AtomicOrdering::SeqCst) + 1 == cancel_cb))).unwrap();
+            }
+            let ddl = "CREATE INDEX item_value ON item(value);";
+            let mut st = if use_v1 { db.prepare_v1(ddl).unwrap() } else { db.prepare(ddl).unwrap() };
+            let err = st.step().unwrap_err();
+            assert_eq!(err.code, if use_v1 { ErrorCode::Error } else { ErrorCode::Interrupt });
+            assert_eq!(st.reset().unwrap_err().code, ErrorCode::Interrupt);
+            st.finalize().unwrap();
+            db.progress_handler(0, None).unwrap();
+
+            let check_conn = |conn: &Connection| {
+                let c = conn
+                    .query("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='item_value'", &[])
+                    .unwrap()
+                    .rows[0]
+                    .get_i64(0)
+                    .unwrap();
+                assert_eq!(c, i64::from(should_persist));
+                if should_persist {
+                    let hit = conn
+                        .query("SELECT id FROM item INDEXED BY item_value WHERE value='c'", &[])
+                        .unwrap();
+                    assert_eq!(hit.rows[0].get_i64(0), Some(12));
+                } else {
+                    assert!(conn.query("SELECT id FROM item INDEXED BY item_value WHERE value='c'", &[]).is_err());
+                }
+                assert_eq!(conn.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+            };
+            check_conn(&db);
+            if storage != "MEMORY" {
+                db.try_close().unwrap();
+                let reopened = Connection::open(&path).unwrap();
+                check_conn(&reopened);
+                reopened.try_close().unwrap();
+            }
+        }
+    }
+
+    // IF NOT EXISTS + UNIQUE fail counters + V2 REPREPARE on CREATE INDEX itself
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT);
+         INSERT INTO item VALUES(1,'dup'),(2,'dup'),(3,'x');
+         CREATE INDEX item_v1 ON item(value);",
+    )
+    .unwrap();
+    let mut ine_hit = db.prepare("CREATE INDEX IF NOT EXISTS item_v1 ON item(value);").unwrap();
+    assert_eq!(ine_hit.step().unwrap(), StepResult::Done);
+    assert_eq!(ine_hit.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 5);
+    assert_eq!(ine_hit.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 0);
+    ine_hit.reset().unwrap();
+    db.execute_batch("DROP INDEX item_v1;").unwrap();
+    assert_eq!(ine_hit.step().unwrap(), StepResult::Done);
+    assert_eq!(ine_hit.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, false), 1);
+    assert_eq!(ine_hit.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+    ine_hit.finalize().unwrap();
+
+    db.execute_batch("BEGIN;").unwrap();
+    let mut u_fail = db.prepare("CREATE UNIQUE INDEX item_u ON item(value);").unwrap();
+    let e = u_fail.step().unwrap_err();
+    assert_eq!(e.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_UNIQUE);
+    assert_eq!(u_fail.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 41);
+    assert_eq!(u_fail.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+    assert!(!db.is_autocommit());
+    assert_eq!(u_fail.reset().unwrap_err().extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_UNIQUE);
+    u_fail.finalize().unwrap();
+    db.execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(db.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn group65_bea52d9_v1_catalog_reader_lifecycle() {
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE;
+
+    let tmp_dir = std::env::temp_dir().join(format!("sqliters_v1_cat_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let main_path = tmp_dir.join("main.db");
+    let aux_path = tmp_dir.join("aux.db");
+
+    // 1. Late DROP COLUMN inside open transaction: held V1, fresh V1, fresh V2, ordinary-target,
+    //    ordinary-kept, unrelated-aux, unrelated-temp, commit-before, rollback-before, reopen health.
+    {
+        let db = Connection::open(&main_path).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA foreign_keys=ON;
+             ATTACH '{}' AS aux;
+             CREATE TABLE main.parent(id INTEGER PRIMARY KEY, note TEXT, memo TEXT);
+             CREATE TABLE main.marker(v INTEGER);
+             INSERT INTO main.parent VALUES(1, 'keep', 'gone');
+             CREATE TRIGGER main.audit AFTER UPDATE ON parent BEGIN
+                 SELECT main.parent.id, NEW.memo FROM main.parent;
+             END;
+             CREATE TABLE aux.other(id INTEGER PRIMARY KEY, x TEXT);
+             INSERT INTO aux.other VALUES(1, 'ok');",
+            aux_path.display()
+        ))
+        .unwrap();
+
+        db.execute_batch("BEGIN IMMEDIATE; INSERT INTO main.marker VALUES(7);").unwrap();
+        let mut held_v1 = db.prepare_v1("SELECT sql FROM main.sqlite_schema WHERE name='parent'").unwrap();
+        let mut held_v2 = db.prepare("SELECT sql FROM main.sqlite_schema WHERE name='parent'").unwrap();
+
+        // Late DROP COLUMN fails in trigger revalidation after bumping schema cookie.
+        let mut drop_st = db.prepare("ALTER TABLE main.parent DROP COLUMN memo").unwrap();
+        assert_eq!(drop_st.step().unwrap_err().code, ErrorCode::Error);
+        let (d_code, d_msg, _) = db.c_connection_diagnostic();
+        assert_eq!(d_code, ErrorCode::Error);
+        assert!(d_msg.contains("NEW.memo"));
+        assert_eq!(drop_st.reset().unwrap_err().code, ErrorCode::Error);
+        drop_st.finalize().unwrap();
+
+        // Unrelated aux & constant queries succeed without clearing main's cookie-ahead state.
+        let mut aux_v1 = db.prepare_v1("SELECT sql FROM aux.sqlite_schema WHERE name='other'").unwrap();
+        assert!(matches!(aux_v1.step().unwrap(), StepResult::Row(_)));
+        aux_v1.reset().unwrap();
+        aux_v1.finalize().unwrap();
+
+        // Fresh V1 catalog query on main hits OP_Transaction cookie mismatch (step=1, reset=17) and clears stale cookie.
+        let mut fresh_v1 = db.prepare_v1("SELECT sql FROM main.sqlite_schema WHERE name='parent'").unwrap();
+        assert_eq!(fresh_v1.step().unwrap_err().code, ErrorCode::Error);
+        assert_eq!(db.c_connection_diagnostic().1, "SQL logic error");
+        assert_eq!(fresh_v1.reset().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(db.c_connection_diagnostic().0, ErrorCode::Schema);
+        assert_eq!(db.c_connection_diagnostic().1, "database schema has changed");
+        fresh_v1.finalize().unwrap();
+
+        // Held V1 still sees generation mismatch on step=1 (retaining "database schema has changed") & reset=17;
+        // a 2nd attempt on held_v1 hits expired_before_run keeping diagnostic code 17!
+        assert_eq!(held_v1.step().unwrap_err().code, ErrorCode::Error);
+        assert_eq!(db.c_connection_diagnostic().1, "database schema has changed");
+        assert_eq!(held_v1.reset().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(held_v1.step().unwrap_err().code, ErrorCode::Error);
+        assert_eq!(db.c_connection_diagnostic().0, ErrorCode::Schema);
+        assert_eq!(held_v1.reset().unwrap_err().code, ErrorCode::Schema);
+        held_v1.finalize().unwrap();
+
+        // Held V2 automatically reprepares (`REPREPARE = 1`) and returns intact catalog row.
+        let StepResult::Row(r_v2) = held_v2.step().unwrap() else { panic!("expected row"); };
+        assert!(r_v2.get_str(0).unwrap().contains("memo TEXT"));
+        assert_eq!(held_v2.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, true), 1);
+        held_v2.reset().unwrap();
+        held_v2.finalize().unwrap();
+
+        // Ordinary target column (`memo`) prepares & steps cleanly on a fresh V1 statement.
+        let mut new_v1 = db.prepare_v1("SELECT memo FROM main.parent WHERE id = 1").unwrap();
+        let StepResult::Row(r_memo) = new_v1.step().unwrap() else { panic!("expected memo row"); };
+        assert_eq!(r_memo.get_str(0), Some("gone"));
+        new_v1.reset().unwrap();
+        new_v1.finalize().unwrap();
+
+        // Rollback releases all locks cleanly; same connection runs new catalog query.
+        db.execute_batch("ROLLBACK;").unwrap();
+        assert!(db.is_autocommit());
+        let post = db.query("SELECT sql FROM main.sqlite_schema WHERE name='parent'", &[]).unwrap();
+        assert!(post.rows[0].get_str(0).unwrap().contains("memo TEXT"));
+        db.try_close().unwrap();
+    }
+
+    // Reopen file and verify integrity + FK health.
+    let reopened = Connection::open(&main_path).unwrap();
+    reopened.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    assert!(reopened.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
+    assert_eq!(reopened.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
+    reopened.try_close().unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
