@@ -739,6 +739,7 @@ impl CsrCore {
                     "SELECT {} FROM {db_q}.{ext_q} T WHERE T.{rid_q}=?",
                     cols.join(", ")
                 );
+                let _lock = cfg.lock_guard();
                 let mut rows = ctx.query_sql(&sql, std::slice::from_ref(rowid))?;
                 Ok(if rows.is_empty() { None } else { Some(rows.swap_remove(0)) })
             }
@@ -845,6 +846,7 @@ impl CsrCore {
                 cols.join(", ")
             )
         };
+        let _lock = cfg.lock_guard();
         let rows = ctx.query_sql(
             &sql,
             &[

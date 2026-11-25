@@ -2137,3 +2137,87 @@ fn external_content_missing_row() {
         checks_after: &[],
     });
 }
+
+/// Tombstone allocation bounds (read + rebuild) and recursive content / vocab guards match C.
+#[test]
+fn tombstone_bounds_and_recursion_guards() {
+    run_case(&Case {
+        create: &[
+            r#"CREATE VIRTUAL TABLE x_read USING fts5(x, content='', contentless_delete=1);"#,
+            r#"CREATE VIRTUAL TABLE x_oom USING fts5(x, content='', contentless_delete=1);"#,
+            r#"CREATE VIRTUAL TABLE x_corrupt USING fts5(x, content='', contentless_delete=1);"#,
+            r#"CREATE VIRTUAL TABLE rc1 USING fts5(a, c=rc1);"#,
+            r#"CREATE VIRTUAL TABLE rc_a USING fts5(a, c=rc_b);"#,
+            r#"CREATE VIRTUAL TABLE rc_b USING fts5(a, c=rc_a);"#,
+            r#"CREATE VIRTUAL TABLE v_t3 USING fts5vocab(rowid, 'col');"#,
+            r#"CREATE VIRTUAL TABLE rowid USING fts5vocab(rowid, 'instance');"#,
+        ],
+        writes: &[
+            r#"INSERT INTO x_read(rowid, x) VALUES(1, 'a b c d e f g h'), (2, 'a b c d e f g h');"#,
+            r#"DELETE FROM x_read WHERE rowid = 1;"#,
+            r#"INSERT INTO x_oom(rowid, x) VALUES(1, 'a b c d e f g h'), (4294967296, 'a b c d e f g h');"#,
+            r#"DELETE FROM x_oom WHERE rowid = 1;"#,
+            r#"INSERT INTO x_corrupt(rowid, x) VALUES(1, 'a b c d e f g h'), (4294967296, 'a b c d e f g h');"#,
+            r#"DELETE FROM x_corrupt WHERE rowid = 1;"#,
+            r#"INSERT INTO rc1(a) VALUES('abc');"#,
+            r#"INSERT INTO rc_a(a) VALUES('abc');"#,
+        ],
+        image: &[],
+        checks: &[
+            (
+                r#"SELECT * FROM rc1;"#,
+                r#"ERR:recursively defined fts5 content table"#,
+            ),
+            (
+                r#"SELECT * FROM rc1('abc');"#,
+                r#"ERR:recursively defined fts5 content table"#,
+            ),
+            (
+                r#"SELECT * FROM rc1('abc') ORDER BY rank;"#,
+                r#"ERR:recursively defined fts5 content table"#,
+            ),
+            (
+                r#"SELECT * FROM rc_a;"#,
+                r#"ERR:recursively defined fts5 content table"#,
+            ),
+            (
+                r#"SELECT rowid + 1, rowid, * FROM v_t3 WHERE null > rowid;"#,
+                r#"ERR:SQL logic error"#,
+            ),
+            (
+                r#"CREATE VIRTUAL TABLE v_bad USING fts5vocab(rc1, 'unknown');"#,
+                r#"ERR:fts5vocab: unknown table type: 'unknown'"#,
+            ),
+        ],
+        post: &[
+            // 1) Read path: n_pg_tombstone = 268,435,475 (0x1000_0013 -> varint 818180808013, just above SQLITE_MAX_ALLOCATION_SIZE).
+            r#"UPDATE x_read_data SET block = X'00000000FF000001010102000101010101018181808080130102' WHERE id = 10;"#,
+            // 2) Rebuild OOM path: n_pg_tombstone = 268,435,456 (2^28 -> varint 8180808000).
+            r#"UPDATE x_oom_data SET block = X'00000000FF0000010101020001010101010181808080000102' WHERE id = 10;"#,
+            // 3) Rebuild missing-input path: n_pg_tombstone = 262,144 (2^18 -> varint 908000).
+            r#"UPDATE x_corrupt_data SET block = X'00000000FF000001010102000101010101019080000102' WHERE id = 10;"#,
+        ],
+        checks_after: &[
+            (
+                r#"SELECT rowid FROM x_read('c d e');"#,
+                r#"ERR:out of memory"#,
+            ),
+            (
+                r#"DELETE FROM x_oom WHERE rowid = 4294967296;"#,
+                r#"ERR:out of memory"#,
+            ),
+            (
+                r#"SELECT id FROM x_oom_docsize ORDER BY id;"#,
+                r#"4294967296"#,
+            ),
+            (
+                r#"DELETE FROM x_corrupt WHERE rowid = 4294967296;"#,
+                r#"ERR:fts5: corruption found reading blob 9007336693694465 from table "x_corrupt""#,
+            ),
+            (
+                r#"SELECT id FROM x_corrupt_docsize ORDER BY id;"#,
+                r#"4294967296"#,
+            ),
+        ],
+    });
+}

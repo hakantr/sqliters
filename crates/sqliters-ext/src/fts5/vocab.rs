@@ -1,9 +1,12 @@
 //! Cursor of `ext/fts5/fts5_vocab.c` (`fts5vocab` tables of type row / col / instance).
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::fts5_index::{
     FTS5INDEX_QUERY_NOTOKENDATA, FTS5INDEX_QUERY_SCAN, MultiIter, get_varint32, poslist_next64,
+    rc_only,
 };
 
 const FTS5_VOCAB_TERM_EQ: i32 = 0x0100;
@@ -11,10 +14,19 @@ const FTS5_VOCAB_TERM_GE: i32 = 0x0200;
 const FTS5_VOCAB_TERM_LE: i32 = 0x0400;
 const FTS5_VOCAB_COLUSED_MASK: i32 = 0xFF;
 
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 /// `Fts5VocabCursor`.
 #[derive(Debug)]
 pub(super) struct Fts5VocabCursor {
     pub(super) aux_registry: Arc<Fts5AuxRegistry>,
+    pub(super) busy: Arc<AtomicBool>,
     pub(super) target_db: Option<String>,
     pub(super) target_tbl: String,
     pub(super) vtype: VocabType,
@@ -41,12 +53,14 @@ pub(super) struct Fts5VocabCursor {
 impl Fts5VocabCursor {
     pub(super) fn new(
         aux_registry: Arc<Fts5AuxRegistry>,
+        busy: Arc<AtomicBool>,
         target_db: Option<String>,
         target_tbl: String,
         vtype: VocabType,
     ) -> Self {
         Self {
             aux_registry,
+            busy,
             target_db,
             target_tbl,
             vtype,
@@ -78,6 +92,12 @@ impl Fts5VocabCursor {
             .target_db
             .clone()
             .unwrap_or_else(|| ctx.db_name().to_owned());
+        if self.busy.load(Ordering::Relaxed) {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("recursive definition for {db}.{}", self.target_tbl),
+            ));
+        }
         let tbl_sq = quote_single(&self.target_tbl);
         let sql = format!(
             "SELECT t.{tbl_sq} FROM {}.{tbl_sq} AS t WHERE t.{tbl_sq} MATCH '*id'",
@@ -89,8 +109,21 @@ impl Fts5VocabCursor {
                 format!("no such fts5 table: {db}.{}", self.target_tbl),
             )
         };
-        let found = match ctx.query_sql(&sql, &[]) {
+        let probe = {
+            self.busy.store(true, Ordering::Relaxed);
+            let _guard = BusyGuard(&self.busy);
+            ctx.query_sql(&sql, &[])
+        };
+        let found = match probe {
             Ok(rows) => !rows.is_empty(),
+            Err(e)
+                if e.code == ErrorCode::Error
+                    && (e.message.starts_with("recursive definition for ")
+                        || e.message == "SQL logic error"
+                        || e.message.starts_with("unable to use function match")) =>
+            {
+                return Err(rc_only(e));
+            }
             Err(e) if e.code == ErrorCode::Error => false,
             Err(e) => return Err(e),
         };

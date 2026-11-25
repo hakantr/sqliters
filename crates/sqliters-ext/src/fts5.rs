@@ -2,7 +2,10 @@
 //! virtual table modules (`sqlite/ext/fts5/`).
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use crate::fts5_index::{
     Detail as IndexDetail, FTS5_CORRUPT, FTS5_CURRENT_VERSION, Fts5Index, IndexConfig,
@@ -124,6 +127,16 @@ struct Fts5Config {
     tokendata: bool,
     /// `pGlobal->aLocaleHdr` of the connection the table belongs to.
     locale_hdr: [u8; 16],
+    /// `pConfig->bLock`: non-zero while preparing/executing a content-table query.
+    b_lock: Arc<AtomicUsize>,
+}
+
+struct ConfigLockGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ConfigLockGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// `FTS5_MAX_PREFIX_INDEXES`.
@@ -538,7 +551,17 @@ impl Fts5Config {
             locale: b.locale,
             tokendata: b.tokendata,
             locale_hdr: [0; 16],
+            b_lock: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn lock_guard(&self) -> ConfigLockGuard<'_> {
+        self.b_lock.fetch_add(1, Ordering::Relaxed);
+        ConfigLockGuard(&self.b_lock)
+    }
+
+    fn is_locked(&self) -> bool {
+        self.b_lock.load(Ordering::Relaxed) > 0
     }
 
     /// `sqlite3Fts5IsLocaleValue`: a blob longer than the header that starts with it.
@@ -1766,6 +1789,7 @@ impl Fts5Table {
                     "SELECT {} FROM {db_q}.{ext_q} WHERE {rid_q} = ?1",
                     cols.join(", ")
                 );
+                let _lock = self.cfg.lock_guard();
                 let mut rows = ctx.query_sql(&sql, &[Value::Integer(rowid)])?;
                 Ok(rows.pop())
             }
@@ -2137,6 +2161,7 @@ impl Fts5Table {
                 a_col.push(i64::from(v));
             }
             if bad || i_off != blob.len() {
+                state.b_totals_valid = false;
                 return Err(SqliteError::with_extended(
                     FTS5_CORRUPT,
                     "database disk image is malformed",
@@ -2151,7 +2176,10 @@ impl Fts5Table {
             let res = state.index.contentless_delete(ctx, i_origin, rowid);
             // `p->nTotalRow--` follows the call whatever it returned
             state.n_total_row -= 1;
-            res?;
+            if let Err(e) = res {
+                state.b_totals_valid = false;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -2306,6 +2334,7 @@ impl Fts5Table {
                 for c in &self.cfg.columns {
                     cols.push(format!("T.{}", quote_ident(c)));
                 }
+                let _lock = self.cfg.lock_guard();
                 ctx.query_sql(
                     &format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", ")),
                     &[],
@@ -2647,6 +2676,12 @@ impl VirtualTable for Fts5Table {
 
     /// `fts5BestIndexMethod` (see [`Self::best_index_calls`]).
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        if self.cfg.is_locked() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "recursively defined fts5 content table",
+            ));
+        }
         let n_col = self.hidden_tbl_col();
         let rank_col = self.hidden_rank_col();
         let mut idx_flags = 0i32;
@@ -3262,6 +3297,7 @@ impl VirtualTableModule for Fts5VocabModule {
         let _ = ctx.set_vtab_config(VTabConfigOption::Innocuous);
         Ok(Box::new(Fts5VocabTable {
             aux_registry: Arc::clone(&self.aux_registry),
+            busy: Arc::new(AtomicBool::new(false)),
             target_db,
             target_tbl,
             vtype,
@@ -3274,20 +3310,24 @@ fn unquote_sql_token(s: &str) -> Result<String> {
 }
 
 fn parse_vocab_type(s: &str) -> Result<VocabType> {
-    match s {
-        "row" => Ok(VocabType::Row),
-        "col" => Ok(VocabType::Col),
-        "instance" => Ok(VocabType::Instance),
-        _ => Err(SqliteError::new(
+    if s.eq_ignore_ascii_case("row") {
+        Ok(VocabType::Row)
+    } else if s.eq_ignore_ascii_case("col") {
+        Ok(VocabType::Col)
+    } else if s.eq_ignore_ascii_case("instance") {
+        Ok(VocabType::Instance)
+    } else {
+        Err(SqliteError::new(
             ErrorCode::Error,
-            "fts5vocab: unknown table type",
-        )),
+            format!("fts5vocab: unknown table type: {}", quote_single(s)),
+        ))
     }
 }
 
 #[derive(Debug)]
 struct Fts5VocabTable {
     aux_registry: Arc<Fts5AuxRegistry>,
+    busy: Arc<AtomicBool>,
     target_db: Option<String>,
     target_tbl: String,
     vtype: VocabType,
@@ -3400,6 +3440,7 @@ impl VirtualTable for Fts5VocabTable {
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
         Ok(Box::new(vocab::Fts5VocabCursor::new(
             Arc::clone(&self.aux_registry),
+            Arc::clone(&self.busy),
             self.target_db.clone(),
             self.target_tbl.clone(),
             self.vtype,
