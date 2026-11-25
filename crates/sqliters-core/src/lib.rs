@@ -4353,6 +4353,19 @@ impl Connection {
         Ok(())
     }
 
+    /// Register SQLite's read-only `fts5tokenize` fixture module.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_fts5_tokenize_module(&self) -> Result<()> {
+        let registry = {
+            let session = self.shared.enter()?;
+            let inner = session.inner();
+            inner.ensure_usable()?;
+            inner.db_set.vtab_registry().fts5_aux_registry()
+        };
+        self.register_module(Arc::new(sqliters_ext::Fts5TokenizeModule::new(registry)))
+    }
+
     /// Pager bytes currently in use across the connection's databases.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

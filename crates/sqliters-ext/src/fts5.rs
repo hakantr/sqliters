@@ -3514,6 +3514,10 @@ pub use expr::fts5_expr_for_testing;
 mod test_structure;
 #[cfg(feature = "test-diagnostics")]
 pub use test_structure::Fts5StructureModule;
+#[cfg(feature = "test-diagnostics")]
+mod test_tokenize;
+#[cfg(feature = "test-diagnostics")]
+pub use test_tokenize::Fts5TokenizeModule;
 
 /// `fts5_decode` and `fts5_decode_none` from the test fixture.
 #[cfg(feature = "test-diagnostics")]

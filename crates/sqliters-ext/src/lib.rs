@@ -12,7 +12,7 @@ pub mod rtree;
 pub use fts5::{Fts5AuxRegistry, Fts5AuxTarget, Fts5Module, Fts5VocabModule};
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
-pub use fts5::{Fts5StructureModule, Fts5TestAuxCallback, Fts5TestAuxContext,
+pub use fts5::{Fts5StructureModule, Fts5TestAuxCallback, Fts5TestAuxContext, Fts5TokenizeModule,
     fts5_decode_for_testing, fts5_expr_for_testing,
     fts5_rowid_for_testing};
 #[doc(hidden)]
