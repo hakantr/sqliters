@@ -2218,6 +2218,15 @@ pub(crate) struct CteStore {
 }
 
 impl CteStore {
+    fn isolated_validation(&self) -> Self {
+        let mut scratch = self.clone();
+        scratch.expanded_tabs = Rc::default();
+        scratch.tab_refs = Rc::default();
+        scratch.static_view_cache = Rc::default();
+        scratch.view_meta_cache = Rc::default();
+        scratch
+    }
+
     fn record_expanded_tab(&self) {
         self.expanded_tabs.set(self.expanded_tabs.get() + 1);
     }
@@ -12732,6 +12741,24 @@ fn open_filtered_vtab_cursor_inner(
         }
         None
     };
+    let equality_rhs_usable = |expr: &Expr| {
+        if expr_can_eval_with_cols(expr, &[], cols, outer_scopes) {
+            return true;
+        }
+        // A scalar subquery does not need this cursor unless name resolution
+        // finds a reference to one of its columns inside the subquery.
+        matches!(expr, Expr::Subquery(_))
+            && validate_expr_column_dependencies(
+                expr,
+                &Rc::from(cols),
+                outer_scopes,
+                ctx.db_set,
+                &ctes.isolated_validation(),
+                ctx.functions,
+                &mut Vec::new(),
+            )
+            .is_ok_and(|columns| columns == 0)
+    };
 
     let or_as_in = if matches!(indexed_by, Some(IndexHint::NotIndexed)) {
         None
@@ -12859,7 +12886,11 @@ fn open_filtered_vtab_cursor_inner(
                                 .map(|f| f.2);
                             let rhs: &Expr = fixed_rhs.unwrap_or(&**right);
                             let usable = fixed_rhs.is_some()
-                                || expr_can_eval_with_cols(right, &[], cols, outer_scopes);
+                                || if vop == sqliters_types::VTabConstraintOp::Eq {
+                                    equality_rhs_usable(right)
+                                } else {
+                                    expr_can_eval_with_cols(right, &[], cols, outer_scopes)
+                                };
                             constraints.push(sqliters_types::VTabConstraint {
                                 i_column: col_i,
                                 op: vop,
@@ -12875,7 +12906,11 @@ fn open_filtered_vtab_cursor_inner(
                         } else if let Some(col_i) = resolve_vtab_col(right)
                             && let Some(vop) = map_bin_op(*op, true)
                         {
-                            let usable = expr_can_eval_with_cols(left, &[], cols, outer_scopes);
+                            let usable = if vop == sqliters_types::VTabConstraintOp::Eq {
+                                equality_rhs_usable(left)
+                            } else {
+                                expr_can_eval_with_cols(left, &[], cols, outer_scopes)
+                            };
                             constraints.push(sqliters_types::VTabConstraint {
                                 i_column: col_i,
                                 op: vop,
@@ -58044,7 +58079,7 @@ fn subst_order_by_aliases_static(
     }
 }
 
-fn validate_join_on(
+fn validate_expr_column_dependencies(
     expr: &Expr,
     columns: &Rc<[ScopedColumn]>,
     outer_scopes: &[EvalRow],
@@ -58106,16 +58141,12 @@ fn plan_deferred_join_on<'a>(
         join_widths.push(columns.len());
     }
     let columns = Rc::from(columns);
-    let mut scratch = ctes.clone();
-    scratch.expanded_tabs = Rc::default();
-    scratch.tab_refs = Rc::default();
-    scratch.static_view_cache = Rc::default();
-    scratch.view_meta_cache = Rc::default();
+    let scratch = ctes.isolated_validation();
     let mut deferred = Vec::new();
     for (source, join) in earlier_joins.iter().enumerate() {
         if matches!(join.join_type, JoinType::Inner | JoinType::Cross)
             && let Some(JoinConstraint::On(expr)) = &join.constraint
-            && let Ok(required) = validate_join_on(
+            && let Ok(required) = validate_expr_column_dependencies(
                 expr,
                 &columns,
                 outer_scopes,
@@ -58304,7 +58335,7 @@ fn validate_from_clause_static(
     if !on_clauses.is_empty() {
         let full_cols = Rc::from(cur_cols.as_slice());
         for (expr, visible_columns, join_type) in on_clauses {
-            let required = validate_join_on(
+            let required = validate_expr_column_dependencies(
                 expr,
                 &full_cols,
                 outer_scopes,

@@ -4266,6 +4266,13 @@ impl Connection {
         Ok(())
     }
 
+    /// Register SQLite's `fts5_structure` fixture module.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_fts5_structure(&self) -> Result<()> {
+        self.register_module(Arc::new(sqliters_ext::Fts5StructureModule))
+    }
+
     /// Run an FTS5 tokenizer directly, as SQLite's Tcl fixture does.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

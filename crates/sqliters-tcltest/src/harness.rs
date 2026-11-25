@@ -738,7 +738,7 @@ impl WindowAggregateInstance for Md5SumAcc {
     }
 }
 
-fn register_builtin_test_sql_functions(conn: &Connection) {
+fn register_builtin_test_extensions(conn: &Connection) {
     let _ = conn.create_aggregate_function(
         "md5sum",
         -1,
@@ -746,6 +746,7 @@ fn register_builtin_test_sql_functions(conn: &Connection) {
         || Box::new(Md5SumAcc(Vec::new())),
     );
     let _ = conn.register_test_fts5_expr_functions();
+    let _ = conn.register_test_fts5_structure();
 }
 
 impl SqliteTestHost {
@@ -878,7 +879,7 @@ impl SqliteTestHost {
     }
 
     fn register_new_db(&mut self, cmd_name: String, conn: Connection) -> (DbId, String) {
-        register_builtin_test_sql_functions(&conn);
+        register_builtin_test_extensions(&conn);
         let db_id = DbId(self.next_db_id);
         self.next_db_id += 1;
         let ptr_token = format!("0x{:x}", db_id.0);

@@ -3455,6 +3455,10 @@ mod auxfn;
 mod expr;
 #[cfg(feature = "test-diagnostics")]
 pub use expr::fts5_expr_for_testing;
+#[cfg(feature = "test-diagnostics")]
+mod test_structure;
+#[cfg(feature = "test-diagnostics")]
+pub use test_structure::Fts5StructureModule;
 mod main;
 mod vocab;
 pub use main::{Fts5AuxRegistry, Fts5AuxTarget};
