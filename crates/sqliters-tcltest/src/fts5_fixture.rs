@@ -1,13 +1,14 @@
 //! Tcl dispatch for the FTS5 test fixture's live auxiliary-function context.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
-use sqliters_core::Fts5TestAuxContext;
+use sqliters_core::{Fts5TestAuxContext, Fts5TestTokenizer, Fts5TokenSink, Fts5TokenizeMode};
 use sqliters_types::{ErrorCode, Result, SqliteError, Value};
 
 use crate::expr::{parse_tcl_bool, parse_tcl_int};
 use crate::harness::{
-    sqlite_err_name, tcl_return_to_sqlite_value, value_to_tcl_arg_str, with_active_interp,
+    enter_interp_scope, sqlite_err_name, tcl_return_to_sqlite_value, value_to_tcl_arg_str,
+    with_active_interp,
 };
 use crate::interp::{ScopedTclCommand, TclControl, TclInterp, TclResult, TclScalar};
 use crate::list::parse_list;
@@ -52,6 +53,11 @@ fn aux_error(message: impl Into<String>) -> SqliteError {
 
 fn tcl_error(error: SqliteError) -> TclControl {
     TclControl::Error(sqlite_err_name(error.extended_code).to_owned())
+}
+
+fn tokenize_in_scope<T>(interp: &mut TclInterp<'_>, operation: impl FnOnce() -> Result<T>) -> TclResult<T> {
+    let _bound = enter_interp_scope(interp);
+    operation().map_err(tcl_error)
 }
 
 fn int_arg(text: &str) -> TclResult<i32> {
@@ -182,11 +188,9 @@ impl<'cmd, 'cursor> AuxiliaryCommand<'cmd, 'cursor> {
     ) -> TclResult<String> {
         let words = parse_list(script).map_err(TclControl::Error)?;
         let mut tokens = Vec::new();
-        self.context
-            .tokenize(text.as_bytes(), &mut |token, start, end| {
+        tokenize_in_scope(interp, || self.context.tokenize(text.as_bytes(), &mut |token, start, end| {
                 tokens.push((String::from_utf8_lossy(token).into_owned(), start, end));
-            })
-            .map_err(tcl_error)?;
+            }))?;
         for (token, start, end) in tokens {
             let mut call = words.clone();
             call.extend([token, start.to_string(), end.to_string()]);
@@ -231,13 +235,14 @@ impl<'cmd, 'cursor> AuxiliaryCommand<'cmd, 'cursor> {
 }
 
 impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
-    fn name(&self) -> &str {
-        &self.name
+    fn accepts(&self, name: &str) -> bool {
+        self.name == name
     }
 
     fn invoke(
         &mut self,
         interp: &mut TclInterp<'_>,
+        _name: &str,
         args: &[String],
         types: &[bool],
     ) -> TclResult<String> {
@@ -252,21 +257,17 @@ impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
                 .map_err(tcl_error),
             ("xPhraseCount", []) => Ok(self.context.phrase_count().to_string()),
             ("xPhraseSize", [phrase]) => Ok(self.context.phrase_size(int_arg(phrase)?).to_string()),
-            ("xInstCount", []) => self
-                .context
-                .instance_count()
-                .map(|n| n.to_string())
-                .map_err(tcl_error),
+            ("xInstCount", []) => tokenize_in_scope(interp, || self.context.instance_count())
+                .map(|n| n.to_string()),
             ("xInst", [index]) => {
-                let (phrase, column, offset) =
-                    self.context.instance(int_arg(index)?).map_err(tcl_error)?;
+                let index = int_arg(index)?;
+                let (phrase, column, offset) = tokenize_in_scope(interp, || self.context.instance(index))?;
                 Ok(format!("{phrase} {column} {offset}"))
             }
-            ("xInstToken", [index, token]) => self
-                .context
-                .instance_token(int_arg(index)?, int_arg(token)?)
-                .map(optional_text)
-                .map_err(tcl_error),
+            ("xInstToken", [index, token]) => {
+                let (index, token) = (int_arg(index)?, int_arg(token)?);
+                tokenize_in_scope(interp, || self.context.instance_token(index, token)).map(optional_text)
+            }
             ("xQueryToken", [phrase, token]) => self
                 .context
                 .query_token(int_arg(phrase)?, int_arg(token)?)
@@ -277,11 +278,10 @@ impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
                 .column_total_size(int_arg(column)?)
                 .map(|n| n.to_string())
                 .map_err(tcl_error),
-            ("xColumnSize", [column]) => self
-                .context
-                .column_size(int_arg(column)?)
-                .map(|n| n.to_string())
-                .map_err(tcl_error),
+            ("xColumnSize", [column]) => {
+                let column = int_arg(column)?;
+                tokenize_in_scope(interp, || self.context.column_size(column)).map(|n| n.to_string())
+            }
             ("xColumnText", [column]) => self
                 .context
                 .column_text(int_arg(column)?)
@@ -297,10 +297,8 @@ impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
             }
             ("xTokenize", [text, script]) => self.tokenize(interp, text, script),
             ("xPhraseForeach", [phrase, column, offset, script]) => {
-                let rows = self
-                    .context
-                    .phrase_positions(int_arg(phrase)?)
-                    .map_err(tcl_error)?;
+                let phrase = int_arg(phrase)?;
+                let rows = tokenize_in_scope(interp, || self.context.phrase_positions(phrase))?;
                 self.foreach(
                     interp,
                     rows.into_iter().map(|(c, p)| (c, Some(p))),
@@ -310,10 +308,8 @@ impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
                 )
             }
             ("xPhraseColumnForeach", [phrase, column, script]) => {
-                let rows = self
-                    .context
-                    .phrase_columns(int_arg(phrase)?)
-                    .map_err(tcl_error)?;
+                let phrase = int_arg(phrase)?;
+                let rows = tokenize_in_scope(interp, || self.context.phrase_columns(phrase))?;
                 self.foreach(
                     interp,
                     rows.into_iter().map(|c| (c, None)),
@@ -347,5 +343,88 @@ impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
                 .to_string()),
             _ => Err(self.wrong_args("SUB-COMMAND")),
         }
+    }
+}
+
+pub(crate) fn create_tokenizer(script: &str, args: &[String]) -> Result<Arc<Fts5TestTokenizer>> {
+    let mut words = parse_list(script).map_err(aux_error)?;
+    words.extend_from_slice(args);
+    let callback = with_active_interp(|interp| {
+        let frame = interp.frame_idx_internal();
+        interp.set_frame_idx_internal(0);
+        let result = if words.is_empty() { Ok(String::new()) } else { interp.dispatch_command(&words) };
+        interp.set_frame_idx_internal(frame);
+        result.map_err(|error| aux_error(error.err_msg()))
+    }).unwrap_or_else(|| Err(aux_error("no active Tcl interpreter")))?;
+    Ok(Arc::new(move |mode, text, locale, emit| run_tokenizer(&callback, mode, text, locale, emit)))
+}
+
+fn run_tokenizer(
+    script: &str,
+    mode: Fts5TokenizeMode,
+    text: &[u8],
+    locale: Option<&[u8]>,
+    emit: &mut Fts5TokenSink<'_>,
+) -> Result<()> {
+    let mut words = parse_list(script).map_err(aux_error)?;
+    let flag = match mode {
+        Fts5TokenizeMode::Document => "document",
+        Fts5TokenizeMode::Query => "query",
+        Fts5TokenizeMode::PrefixQuery => "prefixquery",
+        Fts5TokenizeMode::Auxiliary => "aux",
+    };
+    words.push(flag.to_owned());
+    words.push(String::from_utf8_lossy(text).into_owned());
+    with_active_interp(|interp| {
+        let mut api = TokenizerCommands { emit, locale };
+        let frame = interp.frame_idx_internal();
+        interp.set_frame_idx_internal(0);
+        let result = interp.with_scoped_command(&mut api, |interp| interp.dispatch_command(&words));
+        interp.set_frame_idx_internal(frame);
+        result.map(|_| ()).map_err(|_| aux_error("SQL logic error"))
+    }).unwrap_or_else(|| Err(aux_error("no active Tcl interpreter")))
+}
+
+pub(crate) fn emit_token_args(args: &[String]) -> TclResult<(&str, usize, usize, bool)> {
+    let (colocated, text, start, end) = match args {
+        [text, start, end] => (false, text, start, end),
+        [option, text, start, end] if option.len() >= 2 && "-colocated".starts_with(option) => {
+            (true, text, start, end)
+        }
+        _ => return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_fts5_token ?-colocated? TEXT START END\"".to_owned(),
+        )),
+    };
+    let start = usize::try_from(int_arg(start)?).map_err(|_| TclControl::Error("SQLITE_RANGE".to_owned()))?;
+    let end = usize::try_from(int_arg(end)?).map_err(|_| TclControl::Error("SQLITE_RANGE".to_owned()))?;
+    Ok((text, start, end, colocated))
+}
+
+struct TokenizerCommands<'a, 'b> {
+    emit: &'a mut Fts5TokenSink<'b>,
+    locale: Option<&'a [u8]>,
+}
+
+impl ScopedTclCommand for TokenizerCommands<'_, '_> {
+    fn accepts(&self, name: &str) -> bool {
+        matches!(name, "sqlite3_fts5_token" | "sqlite3_fts5_locale")
+    }
+
+    fn invoke(
+        &mut self,
+        _interp: &mut TclInterp<'_>,
+        name: &str,
+        args: &[String],
+        _bytearrays: &[bool],
+    ) -> TclResult<String> {
+        if name == "sqlite3_fts5_locale" {
+            if !args.is_empty() {
+                return Err(TclControl::Error("wrong # args: should be \"sqlite3_fts5_locale\"".to_owned()));
+            }
+            return Ok(String::from_utf8_lossy(self.locale.unwrap_or_default()).into_owned());
+        }
+        let (text, start, end, colocated) = emit_token_args(args)?;
+        (self.emit)(text.as_bytes(), start, end, colocated);
+        Ok("SQLITE_OK".to_owned())
     }
 }

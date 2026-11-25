@@ -1,7 +1,7 @@
 //! The SQLite fixture's read-only `fts5tokenize` module.
 
 use super::{
-    Arc, ErrorCode, Fts5AuxRegistry, Result, SqliteError, Tokenizer, VTabConstraintOp,
+    Arc, ErrorCode, Fts5AuxRegistry, Fts5TokenizeMode, Result, SqliteError, Tokenizer, VTabConstraintOp,
     VTabHostContext, VTabIndexInfo, Value, VirtualCursor, VirtualTable, VirtualTableModule,
     cfg_dequote_word, fts5_value_bytes,
 };
@@ -86,6 +86,7 @@ struct TokenRow {
     token: String,
     start: i64,
     end: i64,
+    position: i64,
 }
 
 struct TokenizeCursor {
@@ -115,14 +116,15 @@ impl VirtualCursor for TokenizeCursor {
         }
         let bytes = args.first().and_then(fts5_value_bytes).unwrap_or_default();
         self.input = column_text(&bytes);
-        self.tokenizer.tokenize(&bytes, &mut |token, start, end| {
+        self.tokenizer.tokenize(Fts5TokenizeMode::Auxiliary, &bytes, None, &mut |token, start, end, colocated| {
+            let position = self.rows.last().map_or(0, |row| row.position + i64::from(!colocated));
             self.rows.push(TokenRow {
                 token: column_text(token),
                 start: start as i64,
                 end: end as i64,
+                position,
             });
-        });
-        Ok(())
+        })
     }
 
     fn next(&mut self) -> Result<()> {
@@ -143,7 +145,7 @@ impl VirtualCursor for TokenizeCursor {
             1 => Value::text(row.token.as_str()),
             2 => Value::Integer(row.start),
             3 => Value::Integer(row.end),
-            4 => Value::Integer(self.index as i64),
+            4 => Value::Integer(row.position),
             _ => Value::Null,
         })
     }

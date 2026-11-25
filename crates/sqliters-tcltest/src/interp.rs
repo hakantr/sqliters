@@ -223,8 +223,8 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
 ];
 
 pub(crate) trait ScopedTclCommand {
-    fn name(&self) -> &str;
-    fn invoke(&mut self, interp: &mut TclInterp<'_>, args: &[String], bytearrays: &[bool])
+    fn accepts(&self, name: &str) -> bool;
+    fn invoke(&mut self, interp: &mut TclInterp<'_>, name: &str, args: &[String], bytearrays: &[bool])
         -> TclResult<String>;
 }
 
@@ -1025,9 +1025,9 @@ impl<'scope> TclInterp<'scope> {
         let arg_types = bytearrays.get(1..).unwrap_or_default();
         self.last_result_is_bytearray = false;
 
-        if self.scoped_command.as_ref().is_some_and(|command| command.name() == cmd) {
+        if self.scoped_command.as_ref().is_some_and(|command| command.accepts(cmd)) {
             let command = self.scoped_command.take().expect("matched scoped command");
-            let result = command.invoke(self, args, arg_types);
+            let result = command.invoke(self, cmd, args, arg_types);
             self.scoped_command = Some(command);
             return result;
         }
@@ -2367,6 +2367,8 @@ impl<'scope> TclInterp<'scope> {
                     "digit" => val.chars().all(|c| c.is_ascii_digit()),
                     "alpha" => val.chars().all(|c| c.is_alphabetic()),
                     "alnum" => val.chars().all(|c| c.is_alphanumeric()),
+                    "upper" => val.chars().all(char::is_uppercase),
+                    "lower" => val.chars().all(char::is_lowercase),
                     "ascii" => val.is_ascii(),
                     "space" => val.chars().all(|c| c.is_whitespace()),
                     "xdigit" => val.chars().all(|c| c.is_ascii_hexdigit()),

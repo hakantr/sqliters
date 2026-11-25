@@ -94,6 +94,25 @@ enum ExprDisplay<'a> {
 /// `fts5ExprFunction` in SQLite's test fixture.
 #[cfg(feature = "test-diagnostics")]
 pub fn fts5_expr_for_testing(args: &[sqliters_types::RuntimeValue], tcl: bool) -> Result<Value> {
+    describe_fts5_expr(args, tcl, None)
+}
+
+#[cfg(feature = "test-diagnostics")]
+impl Fts5AuxRegistry {
+    #[doc(hidden)]
+    pub fn describe_fts5_expr(
+        self: &Arc<Self>, args: &[sqliters_types::RuntimeValue], tcl: bool,
+    ) -> Result<Value> {
+        describe_fts5_expr(args, tcl, Some(self))
+    }
+}
+
+#[cfg(feature = "test-diagnostics")]
+fn describe_fts5_expr(
+    args: &[sqliters_types::RuntimeValue],
+    tcl: bool,
+    registry: Option<&Arc<Fts5AuxRegistry>>,
+) -> Result<Value> {
     let Some((query, mut config)) = args.split_first() else {
         let name = if tcl { "fts5_expr_tcl" } else { "fts5_expr" };
         return Err(fts5_query_err(format!("wrong number of arguments to function {name}")));
@@ -114,8 +133,11 @@ pub fn fts5_expr_for_testing(args: &[sqliters_types::RuntimeValue], tcl: bool) -
     } else {
         ExprDisplay::Match
     };
-    let config = Fts5Config::parse("tbl", &config.iter().map(to_text).collect::<Vec<_>>(), Fts5ConfigUse::Diagnostic)?;
-    let expr = Fts5Expr::new(&config, false, config.columns.len(), &to_text(query))?;
+    let mut config = Fts5Config::parse("tbl", &config.iter().map(to_text).collect::<Vec<_>>(), Fts5ConfigUse::Diagnostic)?;
+    if let Some(registry) = registry {
+        config.tokenizer.registry = Arc::downgrade(registry);
+    }
+    let expr = Fts5Expr::new(&config, false, config.columns.len(), &to_text(query), None)?;
     let mut rendered = String::new();
     if expr.nodes[expr.root].has_next {
         expr.render_diagnostic_node(&config, expr.root, display, &mut rendered)?;
@@ -455,8 +477,9 @@ impl Fts5Expr {
         b_phrase_to_and: bool,
         i_col: usize,
         text: &str,
+        locale: Option<&[u8]>,
     ) -> Result<Self> {
-        let (mut parsed, _) = QueryParser::parse_query_opt(cfg, text, b_phrase_to_and)?;
+        let (mut parsed, _) = QueryParser::parse_query_opt(cfg, text, locale, b_phrase_to_and)?;
         // If the LHS of the MATCH expression was a user column, apply the implicit
         // column-filter.
         if i_col < cfg.columns.len() {
@@ -495,6 +518,13 @@ impl Fts5Expr {
             n_query_term,
             ..ExprTerm::default()
         }
+    }
+
+    fn phrase_term(&self, token: &QueryPhraseToken) -> ExprTerm {
+        let mut term = self.new_term(&token.raw);
+        term.b_prefix = token.is_prefix;
+        term.syn = token.synonyms.iter().rev().map(|bytes| self.new_term(bytes)).collect();
+        term
     }
 
     /// `fts5ExprAssignXNext` for a string node, then the FTS5_EOF rule of
@@ -549,7 +579,7 @@ impl Fts5Expr {
                     and.i_height = 1;
                     self.nodes.push(and);
                     for tok in &n.phrases[0].tokens {
-                        let term = self.new_term(&tok.raw);
+                        let term = self.phrase_term(tok);
                         let k = self.phrases.len();
                         let i_node = self.nodes.len();
                         self.phrases.push(ExprPhrase {
@@ -579,9 +609,7 @@ impl Fts5Expr {
                 for ph in &n.phrases {
                     let mut a_term: Vec<ExprTerm> = Vec::with_capacity(ph.tokens.len());
                     for tok in &ph.tokens {
-                        let mut t = self.new_term(&tok.raw);
-                        t.b_prefix = tok.is_prefix;
-                        a_term.push(t);
+                        a_term.push(self.phrase_term(tok));
                     }
                     if ph.anchored_start && let Some(t0) = a_term.first_mut() {
                         t0.b_first = true;
@@ -742,7 +770,7 @@ impl Fts5Expr {
             }
         }
         let z = String::from_utf8_lossy(&expr).into_owned();
-        Self::new(cfg, b_and, i_col, &z).map(Some)
+        Self::new(cfg, b_and, i_col, &z, None).map(Some)
     }
 
     /// `sqlite3Fts5ExprClonePhrase`: a new expression made of phrase `i_phrase` alone.
@@ -1757,6 +1785,7 @@ impl Fts5Expr {
         a_populator: &mut [PoslistPopulator],
         i_col: i32,
         text: &[u8],
+        locale: Option<&[u8]>,
     ) -> Result<()> {
         let mut i_off: i64 = (i64::from(i_col) << 32) - 1;
         let tokenizer = cfg.tokenizer.get()?;
@@ -1773,14 +1802,16 @@ impl Fts5Expr {
         let ap = self.ap_expr_phrase.clone();
         let phrases = &mut self.phrases;
         // fts5ExprPopulatePoslistsCb
-        tokenizer.tokenize(text, &mut |tok, _, _| {
+        tokenizer.tokenize(Fts5TokenizeMode::Document, text, locale, &mut |tok, _, _, colocated| {
             let n_token = tok.len();
             let mut n_query = n_token.min(FTS5_MAX_TOKEN_SIZE);
             if b_tokendata {
                 // fts5QueryTerm
                 n_query = tok[..n_query].iter().position(|&b| b == 0).unwrap_or(n_query);
             }
-            i_off += 1;
+            if !colocated {
+                i_off += 1;
+            }
             for (i, &k) in ap.iter().enumerate() {
                 if !a_populator[i].b_ok {
                     continue;
@@ -1810,8 +1841,7 @@ impl Fts5Expr {
                     }
                 }
             }
-        });
-        Ok(())
+        })
     }
 
     /// `fts5ExprClearPoslists`.

@@ -12,7 +12,7 @@ use crate::fts5_index::{
     get_varint32 as fts5_get_varint32,
     put_varint as fts5_put_varint, rc_only,
 };
-use crate::fts5_tokenize::{FTS5_MAX_TOKEN_SIZE, Tokenizer, TokenizerError, TokenizerPattern};
+use crate::fts5_tokenize::{FTS5_MAX_TOKEN_SIZE, Fts5TokenizeMode, Tokenizer, TokenizerError, TokenizerPattern};
 use sqliters_types::ShadowHint;
 use sqliters_types::real_to_text;
 use sqliters_types::{
@@ -110,11 +110,15 @@ impl TokenizerSpec {
 
     /// Invokes `cb` with the bytes of every token of a document column, truncated like
     /// `fts5StorageInsertCallback` does.
-    fn for_each_doc_token(&self, text: &[u8], mut cb: impl FnMut(&[u8])) -> Result<()> {
-        self.get()?.tokenize(text, &mut |tok, _, _| {
-            cb(&tok[..tok.len().min(FTS5_MAX_TOKEN_SIZE)]);
-        });
-        Ok(())
+    fn for_each_doc_token(
+        &self,
+        text: &[u8],
+        locale: Option<&[u8]>,
+        mut cb: impl FnMut(&[u8], bool),
+    ) -> Result<()> {
+        self.get()?.tokenize(Fts5TokenizeMode::Document, text, locale, &mut |tok, _, _, colocated| {
+            cb(&tok[..tok.len().min(FTS5_MAX_TOKEN_SIZE)], colocated);
+        })
     }
 }
 
@@ -629,15 +633,15 @@ impl Fts5Config {
 
     /// The text a column value is tokenized as (`sqlite3_value_text`, or the text part of
     /// an `fts5_locale()` value on a locale=1 table).
-    fn doc_text<'a>(&self, v: &'a Value) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+    fn doc_text<'a>(&self, v: &'a Value) -> Result<(Option<std::borrow::Cow<'a, [u8]>>, Option<&'a [u8]>)> {
         if self.locale
             && self.is_locale_value(v)
             && let Value::Blob(b) = v
         {
-            let (text, _) = self.decode_locale_value(b)?;
-            return Ok(Some(std::borrow::Cow::Borrowed(text)));
+            let (text, locale) = self.decode_locale_value(b)?;
+            return Ok((Some(std::borrow::Cow::Borrowed(text)), Some(locale)));
         }
-        Ok(fts5_value_bytes(v))
+        Ok((fts5_value_bytes(v), None))
     }
 
     fn declare_sql(&self, table_name: &str) -> String {
@@ -742,6 +746,7 @@ struct QueryPhraseToken {
     /// The token as the tokenizer produced it (at most `FTS5_MAX_TOKEN_SIZE` bytes).
     raw: Vec<u8>,
     is_prefix: bool,
+    synonyms: Vec<Vec<u8>>,
 }
 
 /// One phrase of a query (`Fts5ExprPhrase`).
@@ -871,6 +876,7 @@ fn fts5_query_err(msg: impl Into<String>) -> SqliteError {
 /// ```
 struct QueryParser<'a> {
     cfg: &'a Fts5Config,
+    locale: Option<&'a [u8]>,
     z: &'a [u8],
     pos: usize,
     tok: QTok,
@@ -890,10 +896,12 @@ impl<'a> QueryParser<'a> {
     fn parse_query_opt(
         cfg: &'a Fts5Config,
         text: &'a str,
+        locale: Option<&'a [u8]>,
         b_phrase_to_and: bool,
     ) -> Result<(FtsQueryExpr, Vec<QueryPhrase>)> {
         let mut p = Self {
             cfg,
+            locale,
             z: text.as_bytes(),
             pos: 0,
             tok: QTok::Eof,
@@ -1082,6 +1090,7 @@ impl<'a> QueryParser<'a> {
     fn string_then_colon(&self) -> bool {
         let mut look = Self {
             cfg: self.cfg,
+            locale: self.locale,
             z: self.z,
             pos: self.pos,
             tok: self.tok,
@@ -1268,12 +1277,15 @@ impl<'a> QueryParser<'a> {
                 self.advance()?;
             }
             self.stack = base + 1;
-            self.cfg.tokenizer.get()?.tokenize(&text, &mut |tok, _, _| {
-                phrase.tokens.push(QueryPhraseToken {
-                    raw: tok[..tok.len().min(FTS5_MAX_TOKEN_SIZE)].to_vec(),
-                    is_prefix: false,
-                });
-            });
+            let mode = if is_prefix { Fts5TokenizeMode::PrefixQuery } else { Fts5TokenizeMode::Query };
+            self.cfg.tokenizer.get()?.tokenize(mode, &text, self.locale, &mut |tok, _, _, colocated| {
+                let raw = tok[..tok.len().min(FTS5_MAX_TOKEN_SIZE)].to_vec();
+                if colocated && let Some(last) = phrase.tokens.last_mut() {
+                    last.synonyms.push(raw);
+                } else {
+                    phrase.tokens.push(QueryPhraseToken { raw, is_prefix: false, synonyms: Vec::new() });
+                }
+            })?;
             // The prefix flag always lands on the last term of the phrase so far.
             if let Some(last) = phrase.tokens.last_mut() {
                 last.is_prefix = is_prefix;
@@ -1309,6 +1321,7 @@ impl<'a> QueryParser<'a> {
         } else if self.tok == QTok::Str && {
             let mut look = Self {
                 cfg: self.cfg,
+                locale: self.locale,
                 z: self.z,
                 pos: self.pos,
                 tok: self.tok,
@@ -2023,7 +2036,7 @@ impl Fts5Table {
                 if delete && res.is_err() {
                     break;
                 }
-                let text = match col_vals.get(i_col) {
+                let (text, locale) = match col_vals.get(i_col) {
                     Some(v) => match self.cfg.doc_text(v) {
                         Ok(t) => t,
                         Err(e) => {
@@ -2031,13 +2044,15 @@ impl Fts5Table {
                             break;
                         }
                     },
-                    None => None,
+                    None => (None, None),
                 };
                 if let Some(text) = text {
                     let index = &mut state.index;
                     let col_arg = if delete { -1 } else { i_col as i32 };
-                    res = self.cfg.tokenizer.for_each_doc_token(&text, |tok| {
-                        sz_col += 1;
+                    res = self.cfg.tokenizer.for_each_doc_token(&text, locale, |tok, colocated| {
+                        if !colocated || sz_col == 0 {
+                            sz_col += 1;
+                        }
                         index.write(col_arg, sz_col - 1, tok);
                     });
                     if res.is_err() {
@@ -2510,8 +2525,10 @@ impl Fts5Table {
                     }
                     if let Some(text) = row.get(i + 1).and_then(fts5_value_bytes) {
                         let prefixes = &self.cfg.prefixes;
-                        self.cfg.tokenizer.for_each_doc_token(&text, |tok| {
-                            sz_col += 1;
+                        self.cfg.tokenizer.for_each_doc_token(&text, None, |tok, colocated| {
+                            if !colocated || sz_col == 0 {
+                                sz_col += 1;
+                            }
                             let (i_pos, i_col) = match detail {
                                 DetailMode::Full => ((sz_col - 1) as i32, i as i32),
                                 DetailMode::Col => (i as i32, 0),

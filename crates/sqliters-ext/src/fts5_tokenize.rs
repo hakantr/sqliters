@@ -7,6 +7,79 @@
 #![forbid(unsafe_code)]
 
 use crate::fts5_unicode::{cat_parse, is_diacritic, unicode_ascii, unicode_category, unicode_fold};
+use sqliters_types::Result;
+
+#[derive(Debug, Clone, Copy)]
+pub enum Fts5TokenizeMode {
+    Document,
+    Query,
+    PrefixQuery,
+    Auxiliary,
+}
+
+pub type Fts5TokenSink<'a> = dyn FnMut(&[u8], usize, usize, bool) + 'a;
+
+#[cfg(feature = "test-diagnostics")]
+pub type Fts5TestTokenizer = dyn Fn(Fts5TokenizeMode, &[u8], Option<&[u8]>, &mut Fts5TokenSink<'_>) -> Result<()>
+    + Send + Sync;
+
+#[cfg(feature = "test-diagnostics")]
+pub type Fts5TestTokenizerFactory = dyn Fn(&[String]) -> Result<std::sync::Arc<Fts5TestTokenizer>> + Send + Sync;
+
+#[cfg(feature = "test-diagnostics")]
+pub(crate) enum TokenizerParent {
+    Named(String),
+    Registered(std::sync::Arc<TokenizerRegistration>),
+}
+
+#[cfg(feature = "test-diagnostics")]
+pub(crate) struct TokenizerRegistration {
+    pub(crate) factory: std::sync::Arc<Fts5TestTokenizerFactory>,
+    pub(crate) parent: Option<TokenizerParent>,
+    pub(crate) locale_aware: bool,
+}
+
+#[cfg(feature = "test-diagnostics")]
+impl std::fmt::Debug for TokenizerRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenizerRegistration").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "test-diagnostics")]
+impl TokenizerRegistration {
+    pub(crate) fn instantiate(&self, args: &[String]) -> std::result::Result<Tokenizer, TokenizerError> {
+        let parent = match &self.parent {
+            Some(TokenizerParent::Named(name)) => Some(Tokenizer::load(std::slice::from_ref(name))?),
+            Some(TokenizerParent::Registered(registration)) => Some(registration.instantiate(&[])?),
+            None => None,
+        };
+        let tokenize = (self.factory)(args).map_err(|_| TokenizerError::Constructor)?;
+        Ok(Tokenizer::Registered(RegisteredTokenizer {
+            tokenize,
+            parent: parent.map(Box::new),
+            locale_aware: self.locale_aware,
+        }))
+    }
+}
+
+#[cfg(feature = "test-diagnostics")]
+#[derive(Clone)]
+pub(crate) struct RegisteredTokenizer {
+    pub(crate) tokenize: std::sync::Arc<Fts5TestTokenizer>,
+    pub(crate) parent: Option<Box<Tokenizer>>,
+    pub(crate) locale_aware: bool,
+}
+
+#[cfg(feature = "test-diagnostics")]
+impl std::fmt::Debug for RegisteredTokenizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredTokenizer")
+            .field("parent", &self.parent)
+            .field("locale_aware", &self.locale_aware)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Tokens longer than this many bytes are truncated by the FTS5 core before they are
 /// indexed or queried (`FTS5_MAX_TOKEN_SIZE`, fts5Int.h).
@@ -69,6 +142,8 @@ pub(crate) enum Tokenizer {
     Trigram { fold: bool, fold_param: u8 },
     #[cfg(feature = "test-diagnostics")]
     OriginText { inner: Box<Tokenizer>, wrappers: usize },
+    #[cfg(feature = "test-diagnostics")]
+    Registered(RegisteredTokenizer),
 }
 
 /// `FTS5_READ_UTF8`: reads one code point at `*pos`, advancing it.
@@ -773,6 +848,11 @@ fn trigram_tokenize(
 }
 
 impl Tokenizer {
+    #[cfg(feature = "test-diagnostics")]
+    pub(crate) fn is_builtin(name: &str) -> bool {
+        ["unicode61", "ascii", "trigram", "porter"].iter().any(|builtin| name.eq_ignore_ascii_case(builtin))
+    }
+
     /// `sqlite3Fts5LoadTokenizer`: `args[0]` is the tokenizer name (default `unicode61`),
     /// the rest are its arguments.
     pub(crate) fn load(args: &[String]) -> std::result::Result<Self, TokenizerError> {
@@ -878,16 +958,24 @@ impl Tokenizer {
         }
     }
 
-    /// Invokes `cb(token, start_byte, end_byte)` for every token of `text`, in order.
-    pub(crate) fn tokenize(&self, text: &[u8], cb: &mut dyn FnMut(&[u8], usize, usize)) {
+    /// Emits each token, its byte offsets, and whether it shares the previous position.
+    pub(crate) fn tokenize(
+        &self,
+        mode: Fts5TokenizeMode,
+        text: &[u8],
+        locale: Option<&[u8]>,
+        cb: &mut Fts5TokenSink<'_>,
+    ) -> Result<()> {
         match self {
-            Self::Unicode61(u) => u.tokenize(text, cb),
-            Self::Ascii(a) => a.tokenize(text, cb),
-            Self::Trigram { fold, fold_param } => trigram_tokenize(*fold, *fold_param, text, cb),
+            Self::Unicode61(u) => u.tokenize(text, &mut |token, start, end| cb(token, start, end, false)),
+            Self::Ascii(a) => a.tokenize(text, &mut |token, start, end| cb(token, start, end, false)),
+            Self::Trigram { fold, fold_param } => {
+                trigram_tokenize(*fold, *fold_param, text, &mut |token, start, end| cb(token, start, end, false));
+            }
             #[cfg(feature = "test-diagnostics")]
             Self::OriginText { inner, wrappers } => {
                 let mut buffer = Vec::new();
-                inner.tokenize(text, &mut |token, start, end| {
+                inner.tokenize(mode, text, None, &mut |token, start, end, colocated| {
                     if let Some(original) = text.get(start..end).filter(|original| *original != token) {
                         buffer.clear();
                         buffer.extend_from_slice(token);
@@ -895,23 +983,37 @@ impl Tokenizer {
                             buffer.push(0);
                             buffer.extend_from_slice(original);
                         }
-                        cb(&buffer, start, end);
+                        cb(&buffer, start, end, colocated);
                     } else {
-                        cb(token, start, end);
+                        cb(token, start, end, colocated);
                     }
-                });
+                })?;
+            }
+            #[cfg(feature = "test-diagnostics")]
+            Self::Registered(tokenizer) => {
+                let locale = locale.filter(|_| tokenizer.locale_aware);
+                if let Some(parent) = tokenizer.parent.as_deref() {
+                    let mut terms = Vec::new();
+                    parent.tokenize(mode, text, locale, &mut |token, _, _, _| terms.push(token.to_vec()))?;
+                    for term in terms {
+                        (tokenizer.tokenize)(mode, &term, locale, cb)?;
+                    }
+                } else {
+                    (tokenizer.tokenize)(mode, text, locale, cb)?;
+                }
             }
             Self::Porter(inner) => {
                 let mut buf: Vec<u8> = Vec::with_capacity(FTS5_PORTER_MAX_TOKEN + 64);
-                inner.tokenize(text, &mut |tok, s, e| {
+                inner.tokenize(mode, text, locale, &mut |tok, s, e, colocated| {
                     if porter_stem(tok, &mut buf) {
-                        cb(&buf, s, e);
+                        cb(&buf, s, e, colocated);
                     } else {
-                        cb(tok, s, e);
+                        cb(tok, s, e, colocated);
                     }
-                });
+                })?;
             }
         }
+        Ok(())
     }
 }
 
@@ -946,8 +1048,9 @@ pub(crate) fn tokenize_registered_for_testing(
         };
         SqliteError::new(ErrorCode::Error, message)
     })?;
-    tokenizer.tokenize(text, emit);
-    Ok(())
+    tokenizer.tokenize(Fts5TokenizeMode::Document, text, None, &mut |token, start, end, _| {
+        emit(token, start, end);
+    }).map_err(|_| SqliteError::new(ErrorCode::Error, "error in tokenizer.xTokenize()"))
 }
 
 #[cfg(test)]
@@ -958,9 +1061,9 @@ mod tests {
         let args: Vec<String> = spec.iter().map(|s| (*s).to_owned()).collect();
         let t = Tokenizer::load(&args).expect("tokenizer");
         let mut out = Vec::new();
-        t.tokenize(text.as_bytes(), &mut |tok, _, _| {
+        t.tokenize(Fts5TokenizeMode::Document, text.as_bytes(), None, &mut |tok, _, _, _| {
             out.push(String::from_utf8_lossy(tok).into_owned());
-        });
+        }).expect("tokenize");
         out
     }
 

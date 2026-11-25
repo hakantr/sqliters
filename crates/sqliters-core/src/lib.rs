@@ -40,7 +40,8 @@ pub use sqliters_ext::{
 };
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
-pub use sqliters_ext::Fts5TestAuxContext;
+pub use sqliters_ext::{Fts5TestAuxContext, Fts5TestTokenizer, Fts5TestTokenizerFactory,
+    Fts5TokenSink, Fts5TokenizeMode};
 pub use sqliters_pager::{
     AutoVacuumMode, DatabaseHeader, JournalMode, LockingMode, WalCheckpointMode,
     WalCheckpointResult,
@@ -4261,9 +4262,14 @@ impl Connection {
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
     pub fn register_test_fts5_sql_functions(&self) -> Result<()> {
+        let registry = {
+            let session = self.shared.enter()?;
+            session.inner().db_set.vtab_registry().fts5_aux_registry()
+        };
         for (name, tcl) in [("fts5_expr", false), ("fts5_expr_tcl", true)] {
+            let registry = Arc::clone(&registry);
             self.create_scalar_function(name, -1, FunctionFlags::NONE, move |args| {
-                sqliters_ext::fts5_expr_for_testing(args, tcl).map(RuntimeValue::plain)
+                registry.describe_fts5_expr(args, tcl).map(RuntimeValue::plain)
             })?;
         }
         for (name, detail_none) in [("fts5_decode", false), ("fts5_decode_none", true)] {
@@ -4364,6 +4370,23 @@ impl Connection {
             inner.db_set.vtab_registry().fts5_aux_registry()
         };
         self.register_module(Arc::new(sqliters_ext::Fts5TokenizeModule::new(registry)))
+    }
+
+    /// Register a Tcl fixture tokenizer on this connection.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_fts5_tokenizer(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        locale_aware: bool,
+        factory: Arc<Fts5TestTokenizerFactory>,
+    ) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        inner.db_set.vtab_registry().fts5_aux_registry()
+            .register_test_tokenizer(name, parent, locale_aware, factory)
     }
 
     /// Pager bytes currently in use across the connection's databases.

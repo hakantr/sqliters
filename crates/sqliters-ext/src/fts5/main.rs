@@ -12,6 +12,8 @@ use super::expr::{Fts5Expr, PoslistPopulator};
 use super::*;
 use crate::FTS5_INSTTOKEN_SUBTYPE;
 use crate::fts5_index::{PoslistReader, get_varint32, rc_only};
+#[cfg(feature = "test-diagnostics")]
+use crate::fts5_tokenize::{Fts5TestTokenizerFactory, TokenizerParent, TokenizerRegistration};
 
 #[cfg(feature = "test-diagnostics")]
 mod test_aux;
@@ -947,12 +949,13 @@ impl CsrCore {
                     if c == b'M' {
                         // fts5ExtractExprText: an fts5_locale() value is its text (the
                         // locale is for the tokenizer)
-                        let z_text = if cfg.is_locale_value(val)
+                        let (z_text, locale) = if cfg.is_locale_value(val)
                             && let Value::Blob(b) = val
                         {
-                            Some(std::borrow::Cow::Borrowed(cfg.decode_locale_value(b)?.0))
+                            let (text, locale) = cfg.decode_locale_value(b)?;
+                            (Some(std::borrow::Cow::Borrowed(text)), Some(locale))
                         } else {
-                            fts5_value_bytes(val)
+                            (fts5_value_bytes(val), None)
                         };
                         let z_text: &[u8] = z_text.as_deref().unwrap_or(b"");
                         let z_text = &z_text[..z_text.iter().position(|&b| b == 0).unwrap_or(z_text.len())];
@@ -967,7 +970,7 @@ impl CsrCore {
                             return self.special_match(&z_text[1..]);
                         }
                         let text = String::from_utf8_lossy(z_text).into_owned();
-                        let e = Fts5Expr::new(&cfg, false, i_col, &text)?;
+                        let e = Fts5Expr::new(&cfg, false, i_col, &text, locale)?;
                         p_expr = Fts5Expr::and(p_expr, Some(e));
                     } else {
                         let b_glob = c == b'G';
@@ -1360,8 +1363,9 @@ impl CsrCore {
                     for i in 0..cfg.columns.len() {
                         let z = self.text_from_stmt(i).unwrap_or_default();
                         let z = &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())];
+                        let locale = self.api_column_locale(ctx, i as i32)?;
                         self.with_expr(|e, ix| {
-                        e.populate_poslists(&cfg, ix, &mut a_populator, i as i32, z)
+                            e.populate_poslists(&cfg, ix, &mut a_populator, i as i32, z, locale.as_deref())
                         })?;
                     }
                 }
@@ -1604,12 +1608,15 @@ impl CsrCore {
                             let z = self.text_from_stmt(i).unwrap_or_default();
                             let z = &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())];
                             let mut n = 0i32;
-                            match cfg.tokenizer.get() {
-                                Ok(tokenizer) => tokenizer.tokenize(z, &mut |_, _, _| n += 1),
-                                Err(error) => {
-                                    res = Err(rc_only_keep_ext(error));
-                                    break;
-                                }
+                            let tokenized = self.api_column_locale(ctx, i as i32).and_then(|locale| {
+                                cfg.tokenizer.get()?.tokenize(Fts5TokenizeMode::Auxiliary, z, locale.as_deref(),
+                                    &mut |_, _, _, colocated| {
+                                        if !colocated { n += 1; }
+                                    })
+                            });
+                            if let Err(error) = tokenized {
+                                res = Err(rc_only_keep_ext(error));
+                                break;
                             }
                             self.a_column_size[i] = n;
                         }
@@ -1919,6 +1926,8 @@ struct RegInner {
     tables: Vec<(std::sync::Weak<Mutex<Fts5SharedState>>, Arc<Fts5Config>)>,
     #[cfg(feature = "test-diagnostics")]
     test_aux: std::collections::HashMap<String, Arc<TestAuxiliary>>,
+    #[cfg(feature = "test-diagnostics")]
+    test_tokenizers: std::collections::HashMap<String, Arc<TokenizerRegistration>>,
 }
 
 /// The FTS5 state of a connection the auxiliary functions reach cursors through
@@ -1962,6 +1971,8 @@ impl Default for Fts5AuxRegistry {
                 tables: Vec::new(),
                 #[cfg(feature = "test-diagnostics")]
                 test_aux: std::collections::HashMap::new(),
+                #[cfg(feature = "test-diagnostics")]
+                test_tokenizers: std::collections::HashMap::new(),
             }),
             locale_hdr: new_locale_hdr(),
             #[cfg(feature = "test-diagnostics")]
@@ -1988,7 +1999,38 @@ impl Fts5AuxRegistry {
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
     pub fn register_test_origintext(&self) {
+        self.lock().test_tokenizers.remove("origintext");
         self.test_origintext.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_tokenizer(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        locale_aware: bool,
+        factory: Arc<Fts5TestTokenizerFactory>,
+    ) -> Result<()> {
+        let mut registry = self.lock();
+        let parent = parent.map(|parent| {
+            if let Some(registered) = registry.test_tokenizers.get(&parent.to_ascii_lowercase()) {
+                Ok(TokenizerParent::Registered(Arc::clone(registered)))
+            } else if Tokenizer::is_builtin(parent)
+                || parent.eq_ignore_ascii_case("origintext")
+                    && self.test_origintext.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Ok(TokenizerParent::Named(parent.to_owned()))
+            } else {
+                Err(cfg_err(format!("no such tokenizer: {parent}")))
+            }
+        }).transpose()?;
+        registry.test_tokenizers.insert(name.to_ascii_lowercase(), Arc::new(TokenizerRegistration {
+            factory,
+            parent,
+            locale_aware,
+        }));
+        Ok(())
     }
 
     #[cfg(feature = "test-diagnostics")]
@@ -1996,7 +2038,12 @@ impl Fts5AuxRegistry {
         &self,
         args: &[String],
     ) -> std::result::Result<crate::fts5_tokenize::Tokenizer, crate::fts5_tokenize::TokenizerError> {
-        use crate::fts5_tokenize::Tokenizer;
+        if let Some((name, tokenizer_args)) = args.split_first() {
+            let registration = self.lock().test_tokenizers.get(&name.to_ascii_lowercase()).cloned();
+            if let Some(registration) = registration {
+                return registration.instantiate(tokenizer_args);
+            }
+        }
 
         if self.test_origintext.load(std::sync::atomic::Ordering::Relaxed) {
             Tokenizer::load_with_origintext(args)

@@ -126,11 +126,11 @@ thread_local! {
     static INTERP_STACK: RefCell<Vec<TclInterp<'static>>> = const { RefCell::new(Vec::new()) };
 }
 
-struct EnterInterpScopeGuard<'a, 'scope> {
+pub(crate) struct EnterInterpScopeGuard<'a, 'scope> {
     slot: &'a mut TclInterp<'scope>,
 }
 
-fn enter_interp_scope<'a, 'scope>(interp: &'a mut TclInterp<'scope>) -> EnterInterpScopeGuard<'a, 'scope> {
+pub(crate) fn enter_interp_scope<'a, 'scope>(interp: &'a mut TclInterp<'scope>) -> EnterInterpScopeGuard<'a, 'scope> {
     let mut real = TclInterp::new_dummy();
     interp.swap_state(&mut real);
     INTERP_STACK.with(|stack| stack.borrow_mut().push(real));
@@ -338,6 +338,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_declare_vtab", "sqlite3_declare_vtab"),
     ("sqlite3_fts5_may_be_corrupt", "sqlite3_fts5_may_be_corrupt"),
     ("sqlite3_fts5_create_function", "sqlite3_fts5_create_function"),
+    ("sqlite3_fts5_create_tokenizer", "sqlite3_fts5_create_tokenizer"),
+    ("sqlite3_fts5_token", "sqlite3_fts5_token"),
+    ("sqlite3_fts5_locale", "sqlite3_fts5_locale"),
     ("sqlite3_fts5_tokenize", "sqlite3_fts5_tokenize"),
     ("sqlite3_fts5_register_fts5tokenize", "sqlite3_fts5_register_fts5tokenize"),
     ("sqlite3_fts5_register_origintext", "sqlite3_fts5_register_origintext"),
@@ -1852,7 +1855,18 @@ fn dispatch_host_builtin(
         "sqlite3_db_status" => cmd_db_status(host, invoked_name, args),
         "sqlite3_fts5_may_be_corrupt" => cmd_fts5_may_be_corrupt(host, invoked_name, args),
         "sqlite3_fts5_create_function" => cmd_fts5_create_function(host, invoked_name, args),
-        "sqlite3_fts5_tokenize" => cmd_fts5_tokenize(host, invoked_name, args),
+        "sqlite3_fts5_create_tokenizer" => cmd_fts5_create_tokenizer(host, invoked_name, args),
+        "sqlite3_fts5_token" => {
+            crate::fts5_fixture::emit_token_args(args)?;
+            Err(TclControl::Error("sqlite3_fts5_token may only be used by tokenizer callback".to_owned()))
+        }
+        "sqlite3_fts5_locale" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error("wrong # args: should be \"sqlite3_fts5_locale\"".to_owned()));
+            }
+            Err(TclControl::Error("sqlite3_fts5_locale may only be used by tokenizer callback".to_owned()))
+        }
+        "sqlite3_fts5_tokenize" => cmd_fts5_tokenize(host, interp, invoked_name, args),
         "sqlite3_fts5_register_fts5tokenize" => cmd_fts5_register_tokenize_module(host, invoked_name, args),
         "sqlite3_fts5_register_origintext" => cmd_fts5_register_origintext(host, invoked_name, args),
         "sqlite3_fts5_register_str" => cmd_fts5_register_str(host, invoked_name, args),
@@ -6228,7 +6242,50 @@ fn cmd_fts5_create_function(host: &SharedHost, invoked_name: &str, args: &[Strin
     Ok(String::new())
 }
 
-fn cmd_fts5_tokenize(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+fn cmd_fts5_create_tokenizer(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    let [options @ .., db, name, script] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} ?OPTIONS? DB NAME SCRIPT\""
+        )));
+    };
+    let mut v2 = false;
+    let mut parent = None;
+    let mut version = 2;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let mut matches = ["-v2", "-parent", "-version"].into_iter().filter(|key| key.starts_with(option.as_str()));
+        let first = matches.next();
+        let ambiguous = matches.next().is_some();
+        match first.filter(|_| !ambiguous) {
+            Some("-v2") => v2 = true,
+            Some("-parent") => parent = Some(options.next().map(String::as_str).ok_or_else(|| {
+                TclControl::Error("option requires an argument: -parent".to_owned())
+            })?),
+            Some("-version") => {
+                let value = options.next().ok_or_else(|| TclControl::Error("option requires an argument: -version".to_owned()))?;
+                version = parse_tcl_int(value.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{value}\"")))?;
+            }
+            _ => {
+                let kind = if ambiguous { "ambiguous" } else { "bad" };
+                return Err(TclControl::Error(format!("{kind} OPTION \"{option}\": must be -v2, -parent, or -version")));
+            }
+        }
+    }
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db).map_err(|_| TclControl::Error(String::new()))?;
+    let registration_error = || TclControl::Error(format!(
+        "error in fts5_api.xCreateTokenizer{}()", if v2 { "_v2" } else { "" }
+    ));
+    if v2 && version > 2 {
+        return Err(registration_error());
+    }
+    let script = script.clone();
+    conn.register_test_fts5_tokenizer(name, parent, v2, Arc::new(move |args| {
+        crate::fts5_fixture::create_tokenizer(&script, args)
+    })).map_err(|_| registration_error())?;
+    Ok(String::new())
+}
+
+fn cmd_fts5_tokenize(host: &SharedHost, interp: &mut TclInterp<'_>, invoked_name: &str, args: &[String]) -> TclResult<String> {
     let (subst, db, spec, text) = match args {
         [db, spec, text] => (false, db, spec, text),
         [option, db, spec, text] if option == "-subst" => (true, db, spec, text),
@@ -6246,10 +6303,11 @@ fn cmd_fts5_tokenize(host: &SharedHost, invoked_name: &str, args: &[String]) -> 
     let spec = parse_list(spec).map_err(TclControl::Error)?;
     let text = text.as_bytes();
     let mut result = Vec::new();
+    let _interp = enter_interp_scope(interp);
     conn.tokenize_fts5_for_testing(&spec, text, &mut |token, start, end| {
         result.push(String::from_utf8_lossy(token).into_owned());
         if subst {
-            result.push(String::from_utf8_lossy(&text[start..end]).into_owned());
+            result.push(String::from_utf8_lossy(text.get(start..end).unwrap_or_default()).into_owned());
         } else {
             result.push(start.to_string());
             result.push(end.to_string());

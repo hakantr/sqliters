@@ -17,7 +17,8 @@ pub use fts5::{Fts5StructureModule, Fts5TestAuxCallback, Fts5TestAuxContext, Fts
     fts5_rowid_for_testing};
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
-pub use fts5_tokenize::fts5_tokenize_for_testing;
+pub use fts5_tokenize::{Fts5TestTokenizer, Fts5TestTokenizerFactory, Fts5TokenSink,
+    Fts5TokenizeMode, fts5_tokenize_for_testing};
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
 pub use fts5_unicode::{fts5_fold_for_testing, fts5_isalnum_for_testing};

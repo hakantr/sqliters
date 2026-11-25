@@ -224,12 +224,12 @@ fn highlight_function(
         Err(e) => hc.rc = Err(e),
     }
     if hc.rc.is_ok() {
-        hc.rc = core.api_column_locale(ctx, i_col).map(|_| ());
-    }
-    if hc.rc.is_ok() {
-        cfg.tokenizer.get().map_err(result_error_code)?.tokenize(cstr_all(&z_in), &mut |_, s, e| {
-            hc.token(core, ctx, s as i32, e as i32);
-        });
+        let locale = core.api_column_locale(ctx, i_col).map_err(result_error_code)?;
+        cfg.tokenizer.get().map_err(result_error_code)?.tokenize(
+            Fts5TokenizeMode::Auxiliary, cstr_all(&z_in), locale.as_deref(), &mut |_, s, e, colocated| {
+                if !colocated { hc.token(core, ctx, s as i32, e as i32); }
+            }
+        ).map_err(result_error_code)?;
     }
     if hc.b_open {
         let c = hc.z_close;
@@ -343,15 +343,18 @@ fn snippet_function(
                     break;
                 }
             };
-            if let Err(e) = core.api_column_locale(ctx, i) {
-                rc = Err(e);
-                break;
-            }
+            let locale = match core.api_column_locale(ctx, i) {
+                Ok(locale) => locale,
+                Err(e) => { rc = Err(e); break; }
+            };
             rc = Ok(());
             if let Some(doc) = z_doc.as_deref() {
                 let mut i_pos = 0i32;
                 // fts5SentenceFinderCb
-                cfg.tokenizer.get().map_err(result_error_code)?.tokenize(doc, &mut |_, i_start_off, _| {
+                cfg.tokenizer.get().map_err(result_error_code)?.tokenize(
+                    Fts5TokenizeMode::Auxiliary, doc, locale.as_deref(), &mut |_, start, _, colocated| {
+                    if colocated { return; }
+                    let i_start_off = start.min(doc.len());
                     if i_pos > 0 {
                         let mut c = 0u8;
                         let mut k = i_start_off as i64 - 1;
@@ -369,7 +372,7 @@ fn snippet_function(
                         a_first.push(0);
                     }
                     i_pos += 1;
-                });
+                }).map_err(result_error_code)?;
             }
             let n_docsize = match core.api_column_size(ctx, i) {
                 Ok(n) => n,
@@ -489,12 +492,12 @@ fn snippet_function(
             hc.iter = it;
         }
         if hc.rc.is_ok() {
-            hc.rc = core.api_column_locale(ctx, i_best_col).map(|_| ());
-        }
-        if hc.rc.is_ok() {
-            cfg.tokenizer.get().map_err(result_error_code)?.tokenize(zin, &mut |_, s, e| {
-                hc.token(core, ctx, s as i32, e as i32);
-            });
+            let locale = core.api_column_locale(ctx, i_best_col).map_err(result_error_code)?;
+            cfg.tokenizer.get().map_err(result_error_code)?.tokenize(
+                Fts5TokenizeMode::Auxiliary, zin, locale.as_deref(), &mut |_, s, e, colocated| {
+                    if !colocated { hc.token(core, ctx, s as i32, e as i32); }
+                }
+            ).map_err(result_error_code)?;
         }
         if hc.b_open {
             let c = hc.z_close;
