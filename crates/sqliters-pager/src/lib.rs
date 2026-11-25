@@ -1553,6 +1553,12 @@ impl Pager {
         self.cache.pagecount()
     }
 
+    /// Approximate pager and page-cache usage, as in `sqlite3PagerMemUsed`.
+    pub fn cache_memory_used(&self) -> u64 {
+        let page_size = u64::from(self.page_size());
+        std::mem::size_of::<Self>() as u64 + page_size + self.cache.memory_used()
+    }
+
     /// The cache serves the page size of the header (`sqlite3PagerSetPagesize` →
     /// `sqlite3PcacheSetPageSize`: a new, empty cache with the same `szCache` / `szSpill`).
     #[inline]

@@ -374,7 +374,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("tcl_variable_type", "noop_zero"),
     ("translate_selftest", "noop_zero"),
     ("testvfs", "testvfs"),
-    ("sqlite3_db_status", "noop_zero"),
+    ("sqlite3_db_status", "sqlite3_db_status"),
 ];
 
 /// Explicit harness capability table (`sqlite_options` / `ifcapable`).
@@ -1848,6 +1848,7 @@ fn dispatch_host_builtin(
         "register_tcl_module" => cmd_register_tcl_module(host, invoked_name, args),
         "register_echo_module" => cmd_register_echo_module(host, invoked_name, args),
         "sqlite3_declare_vtab" => cmd_sqlite3_declare_vtab(host, invoked_name, args),
+        "sqlite3_db_status" => cmd_db_status(host, invoked_name, args),
         "sqlite3_fts5_may_be_corrupt" => cmd_fts5_may_be_corrupt(host, invoked_name, args),
         "sqlite3_fts5_create_function" => cmd_fts5_create_function(host, invoked_name, args),
         "sqlite3_fts5_tokenize" => cmd_fts5_tokenize(host, invoked_name, args),
@@ -6191,6 +6192,23 @@ fn cmd_sqlite3_declare_vtab(
     host.borrow_mut()
         .set_db_error(db_id, misuse_code, misuse_code, msg.clone());
     Err(TclControl::Error(msg))
+}
+
+fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    let [db, parameter, reset] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} DB PARAMETER RESETFLAG\""
+        )));
+    };
+    let op = parameter.strip_prefix("SQLITE_").unwrap_or(parameter);
+    let op = op.strip_prefix("DBSTATUS_").unwrap_or(op);
+    if op != "CACHE_USED" && parse_tcl_int(parameter) != Some(1) {
+        return Ok("0".to_owned());
+    }
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    parse_tcl_bool(reset).map_err(TclControl::Error)?;
+    let bytes = conn.test_cache_memory_used().map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+    Ok(format!("0 {bytes} 0"))
 }
 
 fn cmd_fts5_create_function(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {

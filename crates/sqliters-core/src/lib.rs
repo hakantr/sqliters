@@ -4353,6 +4353,19 @@ impl Connection {
         Ok(())
     }
 
+    /// Pager bytes currently in use across the connection's databases.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_cache_memory_used(&self) -> Result<u64> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots().iter()
+            .filter_map(|slot| slot.btree.as_ref())
+            .map(|btree| btree.pager().cache_memory_used())
+            .sum())
+    }
+
     /// Set the ORDER BY join-index test control for subsequently prepared statements.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

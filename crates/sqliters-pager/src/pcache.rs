@@ -339,6 +339,11 @@ pub(crate) struct PageCache {
 }
 
 impl PageCache {
+    pub(crate) fn memory_used(&self) -> u64 {
+        let metadata = std::mem::size_of::<CachedPage>() + std::mem::size_of::<PgIdent>();
+        u64::from(self.n_page) * (u64::from(self.sz_page) + metadata as u64)
+    }
+
     /// `sqlite3PcacheOpen` + `pcache1Create` + `sqlite3PcacheSetCachesize(100)`.
     pub(crate) fn new(sz_page: u32, purgeable: bool) -> Self {
         let mut c = Self {
