@@ -23,7 +23,7 @@ use sqliters_vfs::{
 };
 
 use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int};
-use crate::interp::{TclControl, TclInterp, TclResult};
+use crate::interp::{TclControl, TclInterp, TclResult, TclScalar};
 use crate::list::{format_list, fpnum_compare, md5_hex, parse_list};
 use crate::regex::{Regex, glob_match};
 
@@ -2466,11 +2466,11 @@ fn bind_tcl_sql_parameters(stmt: &mut Statement, interp: &TclInterp) -> Result<(
             .or_else(|| raw_param.strip_prefix(':'))
             .or_else(|| raw_param.strip_prefix('@'))
         {
-            if let Ok(tcl_str) = interp.get_var(var_lookup) {
-                let bound_val = if raw_param.starts_with('@') {
-                    Value::Blob(tcl_str.into_bytes())
+            if let Ok(tcl_value) = interp.get_scalar(var_lookup) {
+                let bound_val = if tcl_value.bytearray || raw_param.starts_with('@') {
+                    Value::Blob(tcl_value.text.chars().map(|ch| ch as u8).collect())
                 } else {
-                    tcl_string_to_sqlite_value(&tcl_str)
+                    tcl_string_to_sqlite_value(&tcl_value.text)
                 };
                 // dbPrepareAndBind continues with NULL after sqlite3_bind_* returns TOOBIG.
                 if let Err(err) = stmt.bind(pidx, bound_val)
@@ -2711,12 +2711,12 @@ fn db_eval(
                                 if without_nulls && matches!(v, Value::Null) {
                                     let _ = interp.unset_var(&format!("{arr}({c})"), true);
                                 } else {
-                                    interp.set_array_entry(arr, c, value_to_tcl_str(v, &nv));
+                                    interp.set_array_scalar(arr, c, value_to_tcl_scalar(v, &nv));
                                 }
                             }
                         } else {
                             for (c, v) in cols.iter().zip(row.values().iter()) {
-                                let _ = interp.set_var(c, value_to_tcl_str(v, &nv));
+                                let _ = interp.set_scalar(c, value_to_tcl_scalar(v, &nv));
                             }
                         }
 
@@ -2838,15 +2838,19 @@ fn db_eval_first(
         match step_res {
             Ok(StepResult::Row(row)) => {
                 let result = if exists {
-                    "1".to_owned()
+                    "1".to_owned().into()
                 } else {
-                    row.get(0).map(|v| value_to_tcl_str(v, &nv)).unwrap_or_default()
+                    row.get(0).map_or_else(
+                        || String::new().into(),
+                        |value| value_to_tcl_scalar(value, &nv),
+                    )
                 };
                 // Like an early break from eval, a row retains the real counters
                 // on the reset statement for its next checkout.
                 let _ = release_eval_statement(host, interp, db_id, stmt);
                 host.borrow_mut().clear_db_error(db_id);
-                return Ok(result);
+                interp.last_result_is_bytearray = result.bytearray;
+                return Ok(result.text);
             }
             Ok(StepResult::Done) => {
                 publish_eval_sort(host, db_id, &mut stmt, None);
@@ -6304,6 +6308,17 @@ fn value_to_tcl_str(v: &Value, nullvalue: &str) -> String {
         Value::Real(r) => format_tcl_double(*r),
         Value::Text(s) => s.split('\0').next().unwrap_or("").to_string(),
         Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
+    if let Value::Blob(bytes) = value {
+        TclScalar {
+            text: bytes.iter().copied().map(char::from).collect(),
+            bytearray: true,
+        }
+    } else {
+        value_to_tcl_str(value, nullvalue).into()
     }
 }
 

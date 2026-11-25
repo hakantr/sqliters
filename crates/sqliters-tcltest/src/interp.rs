@@ -40,9 +40,21 @@ impl TclControl {
 pub type TclResult<T> = Result<T, TclControl>;
 
 #[derive(Debug, Clone)]
+pub(crate) struct TclScalar {
+    pub(crate) text: String,
+    pub(crate) bytearray: bool,
+}
+
+impl From<String> for TclScalar {
+    fn from(text: String) -> Self {
+        Self { text, bytearray: false }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum VarSlot {
-    Scalar(String),
-    Array(HashMap<String, String>),
+    Scalar(TclScalar),
+    Array(HashMap<String, TclScalar>),
     Link { frame_idx: usize, name: String },
 }
 
@@ -264,12 +276,12 @@ impl TclInterp {
     pub fn new(cwd: PathBuf, host: Option<crate::harness::SharedHost>) -> Self {
         let mut global = CallFrame::default();
         let mut platform = HashMap::new();
-        platform.insert("platform".to_string(), "unix".to_string());
-        platform.insert("os".to_string(), "Linux".to_string());
-        platform.insert("byteOrder".to_string(), "littleEndian".to_string());
-        platform.insert("wordSize".to_string(), "8".to_string());
-        platform.insert("pointerSize".to_string(), "8".to_string());
-        platform.insert("machine".to_string(), "x86_64".to_string());
+        platform.insert("platform".to_string(), "unix".to_string().into());
+        platform.insert("os".to_string(), "Linux".to_string().into());
+        platform.insert("byteOrder".to_string(), "littleEndian".to_string().into());
+        platform.insert("wordSize".to_string(), "8".to_string().into());
+        platform.insert("pointerSize".to_string(), "8".to_string().into());
+        platform.insert("machine".to_string(), "x86_64".to_string().into());
         global
             .vars
             .insert("tcl_platform".to_string(), VarSlot::Array(platform));
@@ -278,10 +290,10 @@ impl TclInterp {
             .insert("env".to_string(), VarSlot::Array(HashMap::new()));
         global
             .vars
-            .insert("errorInfo".to_string(), VarSlot::Scalar(String::new()));
+            .insert("errorInfo".to_string(), VarSlot::Scalar(String::new().into()));
         global
             .vars
-            .insert("errorCode".to_string(), VarSlot::Scalar("NONE".to_string()));
+            .insert("errorCode".to_string(), VarSlot::Scalar("NONE".to_string().into()));
 
         let mut builtins = HashMap::with_capacity(DEFAULT_TCL_BUILTINS.len());
         for &(name, target) in DEFAULT_TCL_BUILTINS {
@@ -374,6 +386,10 @@ impl TclInterp {
     }
 
     pub fn get_var(&self, raw_name: &str) -> Result<String, String> {
+        self.get_scalar(raw_name).map(|value| value.text)
+    }
+
+    pub(crate) fn get_scalar(&self, raw_name: &str) -> Result<TclScalar, String> {
         let (is_global, base, idx) = self.parse_var_ref(raw_name);
         let start_frame = if is_global { 0 } else { self.current_frame };
         let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
@@ -382,13 +398,13 @@ impl TclInterp {
         {
             if bname == "sqlite_pending_byte" {
                 return match idx {
-                    None => Ok(crate::harness::get_pending_byte_str(host_rc)),
+                    None => Ok(crate::harness::get_pending_byte_str(host_rc).into()),
                     Some(_) => Err(format!("can't read \"{raw_name}\": variable isn't array")),
                 };
             }
             if let Some(counter_val) = crate::harness::get_vfs_counter_str(host_rc, &bname) {
                 return match idx {
-                    None => Ok(counter_val),
+                    None => Ok(counter_val.into()),
                     Some(_) => Err(format!("can't read \"{raw_name}\": variable isn't array")),
                 };
             }
@@ -411,6 +427,10 @@ impl TclInterp {
     }
 
     pub fn set_var(&mut self, raw_name: &str, val: String) -> Result<String, String> {
+        self.set_scalar(raw_name, val.into()).map(|value| value.text)
+    }
+
+    pub(crate) fn set_scalar(&mut self, raw_name: &str, val: TclScalar) -> Result<TclScalar, String> {
         let (is_global, base, idx) = self.parse_var_ref(raw_name);
         let start_frame = if is_global { 0 } else { self.current_frame };
         let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
@@ -420,8 +440,8 @@ impl TclInterp {
             if bname == "sqlite_pending_byte" {
                 return match idx {
                     None => {
-                        crate::harness::set_pending_byte_str(&host_rc, &val)?;
-                        Ok(val)
+                        crate::harness::set_pending_byte_str(&host_rc, &val.text)?;
+                        Ok(val.text.into())
                     }
                     Some(_) => Err(format!("can't set \"{raw_name}\": variable isn't array")),
                 };
@@ -429,8 +449,8 @@ impl TclInterp {
             if crate::harness::is_vfs_counter_var(&bname) {
                 return match idx {
                     None => {
-                        crate::harness::set_vfs_counter_str(&host_rc, &bname, &val)?;
-                        Ok(val)
+                        crate::harness::set_vfs_counter_str(&host_rc, &bname, &val.text)?;
+                        Ok(val.text.into())
                     }
                     Some(_) => Err(format!("can't set \"{raw_name}\": variable isn't array")),
                 };
@@ -446,11 +466,11 @@ impl TclInterp {
                     && let Some(host) = &self.host
                 {
                     let host = host.borrow();
-                    if host.set_clock_seconds(&val).is_none() {
+                    if host.set_clock_seconds(&val.text).is_none() {
                         let seconds = host.clock_seconds().to_string();
                         self.frames[fidx]
                             .vars
-                            .insert(bname, VarSlot::Scalar(seconds));
+                            .insert(bname, VarSlot::Scalar(seconds.into()));
                         return Err(format!(
                             "can't set \"{raw_name}\": variable must have integer value"
                         ));
@@ -498,7 +518,7 @@ impl TclInterp {
             let seconds = host.borrow().clock_seconds().to_string();
             self.frames[fidx]
                 .vars
-                .insert(bname, VarSlot::Scalar(seconds));
+                .insert(bname, VarSlot::Scalar(seconds.into()));
             return Ok(());
         }
         match idx {
@@ -541,6 +561,10 @@ impl TclInterp {
     }
 
     pub fn set_array_entry(&mut self, arr_name: &str, key: &str, val: String) {
+        self.set_array_scalar(arr_name, key, val.into());
+    }
+
+    pub(crate) fn set_array_scalar(&mut self, arr_name: &str, key: &str, val: TclScalar) {
         let (is_global, base, _) = self.parse_var_ref(arr_name);
         let start_frame = if is_global { 0 } else { self.current_frame };
         let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
@@ -565,6 +589,7 @@ impl TclInterp {
         let len = bytes.len();
         let mut i = 0usize;
         let mut last_result = String::new();
+        self.last_result_is_bytearray = false;
 
         while i < len {
             // Skip command separators and whitespace
@@ -599,6 +624,7 @@ impl TclInterp {
 
             // Parse words of a single command
             let mut words: Vec<String> = Vec::new();
+            let mut bytearrays = Vec::new();
             while i < len {
                 // Skip horizontal whitespace (and backslash-newline)
                 while i < len {
@@ -627,25 +653,27 @@ impl TclInterp {
                     i += 3;
                 }
 
-                let (word, next_i) = self.parse_word(script, i)?;
+                let (word, next_i, bytearray) = self.parse_word(script, i)?;
                 i = next_i;
                 if expand {
                     let items = parse_list(&word).map_err(TclControl::Error)?;
                     words.extend(items);
+                    bytearrays.resize(words.len(), false);
                 } else {
                     words.push(word);
+                    bytearrays.push(bytearray);
                 }
             }
 
             if !words.is_empty() {
-                last_result = self.dispatch_command(&words)?;
+                last_result = self.dispatch_command_with_types(&words, &bytearrays)?;
             }
         }
 
         Ok(last_result)
     }
 
-    fn parse_word(&mut self, src: &str, mut i: usize) -> TclResult<(String, usize)> {
+    fn parse_word(&mut self, src: &str, mut i: usize) -> TclResult<(String, usize, bool)> {
         let bytes = src.as_bytes();
         let len = bytes.len();
 
@@ -682,11 +710,13 @@ impl TclInterp {
             } else {
                 raw.to_string()
             };
-            return Ok((val, i));
+            return Ok((val, i, false));
         }
 
         if bytes[i] == b'"' {
             i += 1;
+            let start = i;
+            let mut bytearray_end = None;
             let mut out = String::new();
             let mut closed = false;
             while i < len {
@@ -701,13 +731,11 @@ impl TclInterp {
                         out.push_str(&esc);
                         i = nxt;
                     }
-                    b'$' => {
-                        let (val, nxt) = self.subst_dollar(src, i, true)?;
-                        out.push_str(&val);
-                        i = nxt;
-                    }
-                    b'[' => {
-                        let (val, nxt) = self.subst_bracket(src, i, true)?;
+                    b'$' | b'[' => {
+                        let (val, nxt) = self.subst_word_component(src, i)?;
+                        if i == start && self.last_result_is_bytearray {
+                            bytearray_end = Some(nxt);
+                        }
                         out.push_str(&val);
                         i = nxt;
                     }
@@ -721,9 +749,11 @@ impl TclInterp {
             if !closed {
                 return Err(TclControl::Error("missing \"".to_string()));
             }
-            return Ok((out, i));
+            return Ok((out, i, bytearray_end == Some(i - 1)));
         }
 
+        let start = i;
+        let mut bytearray_end = None;
         let mut out = String::new();
         while i < len {
             let b = bytes[i];
@@ -739,13 +769,11 @@ impl TclInterp {
                     out.push_str(&esc);
                     i = nxt;
                 }
-                b'$' => {
-                    let (val, nxt) = self.subst_dollar(src, i, true)?;
-                    out.push_str(&val);
-                    i = nxt;
-                }
-                b'[' => {
-                    let (val, nxt) = self.subst_bracket(src, i, true)?;
+                b'$' | b'[' => {
+                    let (val, nxt) = self.subst_word_component(src, i)?;
+                    if i == start && self.last_result_is_bytearray {
+                        bytearray_end = Some(nxt);
+                    }
                     out.push_str(&val);
                     i = nxt;
                 }
@@ -756,7 +784,21 @@ impl TclInterp {
                 }
             }
         }
-        Ok((out, i))
+        Ok((out, i, bytearray_end == Some(i)))
+    }
+
+    fn subst_word_component(&mut self, src: &str, i: usize) -> TclResult<(String, usize)> {
+        if src.as_bytes()[i] == b'$' {
+            self.subst_dollar(src, i, true)
+        } else {
+            self.subst_bracket(src, i, true)
+        }
+    }
+
+    fn subst_scalar_var(&mut self, name: &str) -> TclResult<String> {
+        let value = self.get_scalar(name).map_err(TclControl::Error)?;
+        self.last_result_is_bytearray = value.bytearray;
+        Ok(value.text)
     }
 
     pub fn subst_dollar(
@@ -765,6 +807,7 @@ impl TclInterp {
         idx: usize,
         do_eval: bool,
     ) -> TclResult<(String, usize)> {
+        self.last_result_is_bytearray = false;
         // src.as_bytes()[idx] == b'$'
         let bytes = src.as_bytes();
         let len = bytes.len();
@@ -790,7 +833,7 @@ impl TclInterp {
             if !do_eval {
                 return Ok((String::new(), i));
             }
-            let val = self.get_var(name).map_err(TclControl::Error)?;
+            let val = self.subst_scalar_var(name)?;
             return Ok((val, i));
         }
 
@@ -858,14 +901,14 @@ impl TclInterp {
                 return Ok((String::new(), i));
             }
             let full = format!("{base_name}({key})");
-            let val = self.get_var(&full).map_err(TclControl::Error)?;
+            let val = self.subst_scalar_var(&full)?;
             return Ok((val, i));
         }
 
         if !do_eval {
             return Ok((String::new(), i));
         }
-        let val = self.get_var(base_name).map_err(TclControl::Error)?;
+        let val = self.subst_scalar_var(base_name)?;
         Ok((val, i))
     }
 
@@ -922,17 +965,20 @@ impl TclInterp {
     // -------------------------------------------------------------------------
 
     pub fn dispatch_command(&mut self, words: &[String]) -> TclResult<String> {
+        self.dispatch_command_with_types(words, &[])
+    }
+
+    fn dispatch_command_with_types(&mut self, words: &[String], bytearrays: &[bool]) -> TclResult<String> {
         let raw_cmd = words[0].as_str();
         let cmd = raw_cmd.strip_prefix("::").unwrap_or(raw_cmd);
         let args = &words[1..];
-        if cmd != "return" {
-            self.last_result_is_bytearray = false;
-        }
+        let arg_types = bytearrays.get(1..).unwrap_or_default();
+        self.last_result_is_bytearray = false;
 
         // 1. User/tester.tcl defined procs take precedence over built-ins when overridden
         //    (e.g., `proc puts` in tester.tcl!)
         if let Some(proc_def) = self.procs.get(cmd).cloned() {
-            return self.call_proc(cmd, &proc_def, args);
+            return self.call_proc(cmd, &proc_def, args, arg_types);
         }
 
         // 2. Host commands (`sqlite3`, `db`, `do_test`, `hexio_*`, etc.)
@@ -951,7 +997,7 @@ impl TclInterp {
         };
 
         match target {
-            "set" => self.cmd_set(args),
+            "set" => self.cmd_set(args, arg_types),
             "unset" | "unset_nocomplain" => self.cmd_unset(target == "unset_nocomplain", args),
             "incr" => self.cmd_incr(args),
             "append" => self.cmd_append(args),
@@ -967,7 +1013,7 @@ impl TclInterp {
             "switch" => self.cmd_switch(args),
             "break" => Err(TclControl::Break),
             "continue" => Err(TclControl::Continue),
-            "return" => self.cmd_return(args),
+            "return" => self.cmd_return(args, arg_types),
             "error" => {
                 let msg = args.first().cloned().unwrap_or_default();
                 Err(TclControl::Error(msg))
@@ -1053,7 +1099,7 @@ impl TclInterp {
         }
     }
 
-    fn call_proc(&mut self, _name: &str, proc_def: &TclProc, args: &[String]) -> TclResult<String> {
+    fn call_proc(&mut self, _name: &str, proc_def: &TclProc, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
         let mut frame = CallFrame::default();
         let min_args = proc_def
             .params
@@ -1072,7 +1118,10 @@ impl TclInterp {
             } else {
                 def_val.clone().unwrap_or_default()
             };
-            frame.vars.insert(pname.clone(), VarSlot::Scalar(val));
+            frame.vars.insert(pname.clone(), VarSlot::Scalar(TclScalar {
+                text: val,
+                bytearray: bytearrays.get(i).copied().unwrap_or(false),
+            }));
         }
 
         if proc_def.has_varargs {
@@ -1083,7 +1132,7 @@ impl TclInterp {
             };
             frame
                 .vars
-                .insert("args".to_string(), VarSlot::Scalar(format_list(rest)));
+                .insert("args".to_string(), VarSlot::Scalar(format_list(rest).into()));
         }
 
         let prev_frame = self.current_frame;
@@ -1114,16 +1163,19 @@ impl TclInterp {
     // Individual Built-in Commands
     // -------------------------------------------------------------------------
 
-    fn cmd_set(&mut self, args: &[String]) -> TclResult<String> {
-        match args.len() {
-            1 => self.get_var(&args[0]).map_err(TclControl::Error),
-            2 => self
-                .set_var(&args[0], args[1].clone())
-                .map_err(TclControl::Error),
-            _ => Err(TclControl::Error(
+    fn cmd_set(&mut self, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
+        let value = match args {
+            [name] => self.get_scalar(name),
+            [name, text] => self.set_scalar(name, TclScalar {
+                text: text.clone(),
+                bytearray: bytearrays.get(1).copied().unwrap_or(false),
+            }),
+            _ => return Err(TclControl::Error(
                 "wrong # args: should be \"set varName ?newValue?\"".to_string(),
             )),
-        }
+        }.map_err(TclControl::Error)?;
+        self.last_result_is_bytearray = value.bytearray;
+        Ok(value.text)
     }
 
     fn cmd_unset(&mut self, mut nocomplain: bool, args: &[String]) -> TclResult<String> {
@@ -1583,7 +1635,7 @@ impl TclInterp {
         Ok(String::new())
     }
 
-    fn cmd_return(&mut self, args: &[String]) -> TclResult<String> {
+    fn cmd_return(&mut self, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
         let mut code = 0i32;
         let mut i = 0;
         while i + 1 < args.len() && args[i].starts_with('-') {
@@ -1606,6 +1658,7 @@ impl TclInterp {
             }
         }
         let value = args.get(i).cloned().unwrap_or_default();
+        self.last_result_is_bytearray = bytearrays.get(i).copied().unwrap_or(false);
         Err(TclControl::Return { code, value })
     }
 
@@ -1627,8 +1680,11 @@ impl TclInterp {
         if let Some(var_name) = args.get(1)
             && !var_name.is_empty()
         {
-            self.set_var(var_name, val).map_err(TclControl::Error)?;
+            let bytearray = matches!(code, 0 | 2) && self.last_result_is_bytearray;
+            self.set_scalar(var_name, TclScalar { text: val, bytearray })
+                .map_err(TclControl::Error)?;
         }
+        self.last_result_is_bytearray = false;
         Ok(code.to_string())
     }
 
@@ -2307,7 +2363,7 @@ impl TclInterp {
                     )));
                 };
                 for kv in items.as_chunks::<2>().0 {
-                    map.insert(kv[0].clone(), kv[1].clone());
+                    map.insert(kv[0].clone(), kv[1].clone().into());
                 }
                 Ok(String::new())
             }
@@ -2320,7 +2376,7 @@ impl TclInterp {
                     keys.sort();
                     for k in keys {
                         out.push(k.clone());
-                        out.push(map[k].clone());
+                        out.push(map[k].text.clone());
                     }
                 }
                 Ok(format_list(&out))
