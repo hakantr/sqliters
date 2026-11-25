@@ -17215,6 +17215,77 @@ fn group65_engine_create_index_partial_scan_cancels_at_first_next() {
 }
 
 #[test]
+fn group65_engine_create_index_counts_expression_scan_rows() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};
+
+    // C SQLite 3.54.1 with the handler disabled and with period 4.
+    let input = "(1,2,7),(2,3,1),(3,4,6),(4,5,2)";
+    for (keys, values, condition, c_steps, c_callbacks, expected_rows) in [
+        (
+            &["(v*2+1)"][..], input, "", 72, 23,
+            &[(1, 5), (2, 7), (3, 9), (4, 11)][..],
+        ),
+        (
+            &["(v-1)"][..], input, "", 67, 21,
+            &[(1, 1), (2, 2), (3, 3), (4, 4)][..],
+        ),
+        (
+            &["(abs(v))"][..], "(1,-4,7),(2,2,1),(3,-1,6),(4,0,2)", "", 66, 21,
+            &[(4, 0), (3, 1), (2, 2), (1, 4)][..],
+        ),
+        (
+            &["(v+1)", "(v*w)"][..], "(1,2,7),(2,2,1),(3,4,6),(4,5,2)", "", 79, 24,
+            &[(2, 3), (1, 3), (3, 5), (4, 6)][..],
+        ),
+        (
+            &["(v*2+1)"][..], input, "WHERE v>=4", 61, 20,
+            &[(3, 9), (4, 11)][..],
+        ),
+    ] {
+        let index_keys = keys.join(",");
+        let first_key = keys[0];
+        for period in [0, 4] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT,w INT); INSERT INTO t VALUES {values};",
+            )).unwrap();
+            db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+            let mut stmt = db.prepare(&format!("CREATE INDEX ix ON t({index_keys}) {condition};")).unwrap();
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            if period != 0 {
+                let calls = Arc::clone(&callbacks);
+                db.progress_handler(period, Some(Box::new(move || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    false
+                }))).unwrap();
+            }
+            assert_eq!(stmt.step().unwrap(), StepResult::Done);
+            assert_eq!(stmt.last_execution_path(), "engine");
+            let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+            assert_eq!(steps, c_steps, "keys={index_keys} condition={condition:?} period={period}");
+            assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
+            let calls = callbacks.load(AtomicOrdering::SeqCst);
+            assert_eq!(calls, if period == 0 { 0 } else { c_callbacks },
+                "keys={index_keys} condition={condition:?} period={period}");
+            db.progress_handler(0, None).unwrap();
+            stmt.finalize().unwrap();
+
+            let result = db.query(&format!(
+                "SELECT id,{first_key} FROM t INDEXED BY ix {condition} ORDER BY {index_keys},id",
+            ), &[]).unwrap();
+            let indexed: Vec<_> = result.rows.iter()
+                .map(|row| (row.get_i64(0).unwrap(), row.get_i64(1).unwrap()))
+                .collect();
+            assert_eq!(indexed, expected_rows);
+            let check = db.query("PRAGMA integrity_check", &[]).unwrap();
+            assert_eq!(check.rows[0].get_str(0), Some("ok"));
+            eprintln!("keys={index_keys} condition={condition:?} period={period} C_VM_STEP={c_steps} Rust_VM_STEP={steps} callbacks={calls}");
+        }
+    }
+}
+
+#[test]
 fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
     use sqliters::AuthorizerResult;
     use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};

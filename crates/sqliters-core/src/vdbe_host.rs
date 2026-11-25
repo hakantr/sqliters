@@ -3810,11 +3810,11 @@ impl EngineVmTracker {
 pub(crate) struct CreateIndexSteps {
     pub(crate) entry: u64,
     pub(crate) setup: u64,
-    pub(crate) partial_scan: Option<PartialIndexScanSteps>,
+    pub(crate) scan: Option<CreateIndexScanSteps>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PartialIndexScanSteps {
+pub(crate) struct CreateIndexScanSteps {
     pub(crate) visit: u64,
     pub(crate) accepted_extra: u64,
 }
@@ -3838,7 +3838,7 @@ fn rejects_row_at(op: &VdbeOp, target: usize) -> bool {
         )
 }
 
-/// Counts the preparation and any straight-line partial-index filter of the generated program.
+/// Counts the preparation and straight-line index scan of the generated program.
 #[allow(non_upper_case_globals)]
 pub(crate) fn engine_create_index_steps(inner: &ConnectionInner, sql: &str) -> Option<CreateIndexSteps> {
     use sqliters_vdbe::opcodes::*;
@@ -3872,17 +3872,17 @@ pub(crate) fn engine_create_index_steps(inner: &ConnectionInner, sql: &str) -> O
     Some(CreateIndexSteps {
         entry: (startup.len() + 2) as u64,
         setup: setup_steps as u64,
-        partial_scan: partial_index_scan_steps(ops, setup_at + setup_steps, rewind, setup[sorter].p1),
+        scan: create_index_scan_steps(ops, setup_at + setup_steps, rewind, setup[sorter].p1),
     })
 }
 
 #[allow(non_upper_case_globals)]
-fn partial_index_scan_steps(
+fn create_index_scan_steps(
     ops: &[VdbeOp],
     start: usize,
     rewind: &VdbeOp,
     sorter_cursor: i32,
-) -> Option<PartialIndexScanSteps> {
+) -> Option<CreateIndexScanSteps> {
     use sqliters_vdbe::opcodes::*;
 
     let end = usize::try_from(rewind.p2).ok()?;
@@ -3890,7 +3890,7 @@ fn partial_index_scan_steps(
     if next.opcode != OP_Next || next.p1 != rewind.p1 || next.p2 != start as i32 {
         return None;
     }
-    // A constant true predicate may be removed entirely by the compiler.
+    // An unfiltered scan, including an optimized constant-true predicate, starts with the key.
     let filter = body.iter().position(|op| rejects_row_at(op, end - 1)).map_or(0, |pc| pc + 1);
     let accepted = &body[filter..];
     let insert = accepted.last()?;
@@ -3899,7 +3899,7 @@ fn partial_index_scan_steps(
     {
         return None;
     }
-    Some(PartialIndexScanSteps {
+    Some(CreateIndexScanSteps {
         // Predicate evaluation through the reject jump, plus Next for either outcome.
         visit: (filter + 1) as u64,
         accepted_extra: accepted.len() as u64,

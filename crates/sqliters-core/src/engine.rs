@@ -38735,8 +38735,10 @@ fn populate_index_btree(
     let mut scanned_rows = 0u64;
     let has_create_tracker = matches!(mode, IndexRefillMode::Create)
         && ctx.stmt_tx.engine_vm_tracker.is_some();
-    let partial_scan_steps = if has_create_tracker && idx_schema.where_clause.is_some() {
-        ctx.stmt_tx.create_index_steps.and_then(|steps| steps.partial_scan)
+    let compiled_scan_steps = if has_create_tracker
+        && (idx_schema.where_clause.is_some() || idx_schema.columns.iter().any(|column| column.expr.is_some()))
+    {
+        ctx.stmt_tx.create_index_steps.and_then(|steps| steps.scan)
     } else {
         None
     };
@@ -39024,7 +39026,7 @@ fn populate_index_btree(
     } else {
         // Buffering the rows is part of this scan. For a compiled scan count, the
         // row loop below drives progress at Next and replaces the buffer's ticks.
-        let saved_progress = partial_scan_steps.is_some()
+        let saved_progress = compiled_scan_steps.is_some()
             .then(|| std::mem::replace(ctx.progress, ProgressTracker::new()));
         let existing_rows = scan_table_raw_entries(ctx, db_id, tbl);
         if let Some(progress) = saved_progress {
@@ -39050,7 +39052,7 @@ fn populate_index_btree(
                 if ctx.progress.interval() != 0
                     && let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take()
                 {
-                    let steps = partial_scan_steps.map_or(3, |steps| steps.visit);
+                    let steps = compiled_scan_steps.map_or(3, |steps| steps.visit);
                     let r = tracker.advance(ctx.progress, steps, true);
                     ctx.stmt_tx.engine_vm_tracker = Some(tracker);
                     r?;
@@ -39074,7 +39076,7 @@ fn populate_index_btree(
             scanned_rows += 1;
             if ctx.progress.interval() != 0 {
                 if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
-                    let steps = partial_scan_steps
+                    let steps = compiled_scan_steps
                         .map_or(row_scan_ops, |steps| steps.visit + steps.accepted_extra);
                     let r = tracker.advance(ctx.progress, steps, true);
                     ctx.stmt_tx.engine_vm_tracker = Some(tracker);
@@ -39096,7 +39098,7 @@ fn populate_index_btree(
         } else if ctx.progress.interval() == 0
             && let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take()
         {
-            let steps = partial_scan_steps.map_or(scanned_rows * row_scan_ops, |steps| {
+            let steps = compiled_scan_steps.map_or(scanned_rows * row_scan_ops, |steps| {
                 scanned_rows * steps.visit + descriptors.len() as u64 * steps.accepted_extra
             });
             let _ = tracker.advance(ctx.progress, steps, false);
