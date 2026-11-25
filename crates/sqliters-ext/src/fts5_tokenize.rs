@@ -882,6 +882,31 @@ impl Tokenizer {
     }
 }
 
+/// Tokenize text for SQLite's `sqlite3_fts5_tokenize` fixture command.
+#[cfg(feature = "test-diagnostics")]
+pub fn fts5_tokenize_for_testing(
+    spec: &[String],
+    text: &[u8],
+    emit: &mut dyn FnMut(&[u8], usize, usize),
+) -> sqliters_types::Result<()> {
+    use sqliters_types::{ErrorCode, SqliteError};
+
+    let tokenizer = if spec.is_empty() {
+        Err(TokenizerError::NoSuch(String::new()))
+    } else {
+        Tokenizer::load(spec)
+    }
+    .map_err(|err| {
+        let message = match err {
+            TokenizerError::NoSuch(name) => format!("no such tokenizer: {name}"),
+            TokenizerError::Constructor => "error in tokenizer.xCreate()".to_owned(),
+        };
+        SqliteError::new(ErrorCode::Error, message)
+    })?;
+    tokenizer.tokenize(text, emit);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,6 +13,9 @@ pub use fts5::{Fts5AuxRegistry, Fts5AuxTarget, Fts5Module, Fts5VocabModule};
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
 pub use fts5::fts5_expr_for_testing;
+#[doc(hidden)]
+#[cfg(feature = "test-diagnostics")]
+pub use fts5_tokenize::fts5_tokenize_for_testing;
 
 /// `FTS5_INSTTOKEN_SUBTYPE`: the subtype `fts5_insttoken()` gives its result.
 pub const FTS5_INSTTOKEN_SUBTYPE: u8 = 73;

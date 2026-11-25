@@ -335,6 +335,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("load_static_extension", "load_static_extension"),
     ("sqlite3_declare_vtab", "sqlite3_declare_vtab"),
     ("sqlite3_fts5_may_be_corrupt", "sqlite3_fts5_may_be_corrupt"),
+    ("sqlite3_fts5_tokenize", "sqlite3_fts5_tokenize"),
     (
         "sqlite3_fts5_drop_corrupt_table",
         "sqlite3_fts5_drop_corrupt_table",
@@ -1832,6 +1833,7 @@ fn dispatch_host_builtin(
         "register_echo_module" => cmd_register_echo_module(host, invoked_name, args),
         "sqlite3_declare_vtab" => cmd_sqlite3_declare_vtab(host, invoked_name, args),
         "sqlite3_fts5_may_be_corrupt" => cmd_fts5_may_be_corrupt(host, invoked_name, args),
+        "sqlite3_fts5_tokenize" => cmd_fts5_tokenize(host, invoked_name, args),
         "sqlite3_fts5_drop_corrupt_table" => {
             cmd_fts5_drop_corrupt_table(host, interp, invoked_name, args)
         }
@@ -6156,6 +6158,37 @@ fn cmd_sqlite3_declare_vtab(
     host.borrow_mut()
         .set_db_error(db_id, misuse_code, misuse_code, msg.clone());
     Err(TclControl::Error(msg))
+}
+
+fn cmd_fts5_tokenize(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    let (subst, db, spec, text) = match args {
+        [db, spec, text] => (false, db, spec, text),
+        [option, db, spec, text] if option == "-subst" => (true, db, spec, text),
+        [option, ..] if args.len() == 4 => {
+            return Err(TclControl::Error(format!("unrecognized option: {option}")));
+        }
+        _ => {
+            return Err(TclControl::Error(format!(
+                "wrong # args: should be \"{invoked_name} ?-subst? DB NAME TEXT\""
+            )));
+        }
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)
+        .map_err(|_| TclControl::Error(String::new()))?;
+    let spec = parse_list(spec).map_err(TclControl::Error)?;
+    let text = text.as_bytes();
+    let mut result = Vec::new();
+    conn.tokenize_fts5_for_testing(&spec, text, &mut |token, start, end| {
+        result.push(String::from_utf8_lossy(token).into_owned());
+        if subst {
+            result.push(String::from_utf8_lossy(&text[start..end]).into_owned());
+        } else {
+            result.push(start.to_string());
+            result.push(end.to_string());
+        }
+    })
+    .map_err(|err| TclControl::Error(err.message))?;
+    Ok(format_list(&result))
 }
 
 fn cmd_fts5_may_be_corrupt(

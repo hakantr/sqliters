@@ -4266,6 +4266,19 @@ impl Connection {
         Ok(())
     }
 
+    /// Run an FTS5 tokenizer directly, as SQLite's Tcl fixture does.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn tokenize_fts5_for_testing(
+        &self,
+        spec: &[String],
+        text: &[u8],
+        emit: &mut dyn FnMut(&[u8], usize, usize),
+    ) -> Result<()> {
+        self.shared.enter()?.inner().ensure_usable()?;
+        sqliters_ext::fts5_tokenize_for_testing(spec, text, emit)
+    }
+
     /// Set the ORDER BY join-index test control for subsequently prepared statements.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
