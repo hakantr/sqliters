@@ -17076,6 +17076,56 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
 }
 
 #[test]
+fn group65_engine_create_index_counts_generated_setup() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+    // C SQLite 3.54.1 at the first Goto (progress cancellation) and at DONE
+    // on an empty table, where no row contributes to the scan count.
+    for (condition, c_at_goto, c_at_done) in [
+        ("", 3, 26),
+        ("WHERE v IS NOT NULL", 3, 26),
+        ("WHERE v IS NULL", 3, 26),
+        ("WHERE v >= w", 3, 26),
+        ("WHERE v >= 4", 4, 27),
+        ("WHERE v >= 4 AND v < 7", 5, 28),
+        ("WHERE 1", 3, 26),
+    ] {
+        for cancel in [true, false] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY,v INT,w INT);").unwrap();
+            db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+            let mut stmt = db.prepare(&format!("CREATE INDEX ix ON t(v) {condition}")).unwrap();
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let expected = if cancel {
+                let calls = Arc::clone(&callbacks);
+                db.progress_handler(1, Some(Box::new(move || {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    true
+                }))).unwrap();
+                assert_eq!(stmt.step().unwrap_err().code, ErrorCode::Interrupt);
+                c_at_goto
+            } else {
+                assert_eq!(stmt.step().unwrap(), StepResult::Done);
+                c_at_done
+            };
+            assert_eq!(stmt.last_execution_path(), "engine");
+            let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
+            assert_eq!(steps, expected, "condition={condition:?} cancel={cancel}");
+            assert_eq!(callbacks.load(AtomicOrdering::SeqCst), usize::from(cancel));
+            db.progress_handler(0, None).unwrap();
+            if cancel {
+                assert_eq!(stmt.reset().unwrap_err().code, ErrorCode::Interrupt);
+            }
+            stmt.finalize().unwrap();
+            let result = db.query("SELECT count(*) FROM sqlite_schema WHERE name='ix'", &[]).unwrap();
+            assert_eq!(result.rows[0].get_i64(0), Some(i64::from(!cancel)));
+            eprintln!("condition={condition:?} cancel={cancel} C_VM_STEP={expected} Rust_VM_STEP={steps}");
+        }
+    }
+}
+
+#[test]
 fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
     use sqliters::AuthorizerResult;
     use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};

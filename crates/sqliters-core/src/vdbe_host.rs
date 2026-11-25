@@ -3806,6 +3806,41 @@ impl EngineVmTracker {
     }
 }
 
+/// Counts the two preparation blocks of the generated CREATE INDEX program.
+#[allow(non_upper_case_globals)]
+pub(crate) fn engine_create_index_setup_steps(inner: &ConnectionInner, sql: &str) -> Option<(u64, u64)> {
+    use sqliters_vdbe::opcodes::*;
+
+    let PrepareResult::Program(program) = crate::cgen::c_prepare_no_auth_quiet(inner, sql) else {
+        return None;
+    };
+    let ops = &program.a_op;
+    let init = ops.first()?;
+    if init.opcode != OP_Init {
+        return None;
+    }
+    let init_at = usize::try_from(init.p2).ok()?;
+    let (goto, startup) = ops.get(init_at..)?.split_last()?;
+    if goto.opcode != OP_Goto || startup.first()?.opcode != OP_Transaction {
+        return None;
+    }
+    let setup_at = usize::try_from(goto.p2).ok()?;
+    let setup = ops.get(setup_at..init_at)?;
+    let sorter = setup.iter().position(|op| op.opcode == OP_SorterOpen)?;
+    let [open_read, rewind] = setup.get(sorter + 1..=sorter + 2)? else {
+        return None;
+    };
+    if open_read.opcode != OP_OpenRead || rewind.opcode != OP_Rewind || rewind.p1 != open_read.p1 {
+        return None;
+    }
+    let straight_line = |op: &VdbeOp| {
+        OPCODE_PROPERTY[op.opcode as usize] & OPFLG_JUMP == 0
+            && !matches!(op.opcode, OP_Halt | OP_Return | OP_Program)
+    };
+    startup.iter().chain(&setup[..=sorter + 1]).all(straight_line)
+        .then_some(((startup.len() + 2) as u64, (sorter + 3) as u64))
+}
+
 /// Runs C's inner `OP_ParseSchema` catalog scan on a fresh inner `Vdbe` when a progress
 /// handler is installed (`build.c:366` / `vdbe.c:6483`), so progress callbacks and interrupts
 /// during `CREATE INDEX`'s `OP_ParseSchema` fire at exact C boundaries before commit.

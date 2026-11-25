@@ -13463,6 +13463,8 @@ impl Statement {
                     prior_write_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                 let is_create_index = matches!(stmt_ref, Stmt::CreateIndex(_));
                 if machine_write_ref.is_none() && is_create_index {
+                    stmt_tx.create_index_setup_steps =
+                        vdbe_host::engine_create_index_setup_steps(inner, raw_sql_ref);
                     stmt_tx.engine_vm_tracker =
                         Some(vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval()));
                 }

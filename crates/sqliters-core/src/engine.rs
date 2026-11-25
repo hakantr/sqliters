@@ -137,6 +137,8 @@ pub struct StmtTxTracker {
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
     /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
+    /// CREATE INDEX steps through the startup Goto, then through the table Rewind.
+    pub(crate) create_index_setup_steps: Option<(u64, u64)>,
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
     pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
     /// Rows from the full table scan and rows retained by its WHERE clause.
@@ -38453,12 +38455,12 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
         validate_index_ddl_expr(wc, ctx.functions, "partial index WHERE clauses", false)?;
     }
     if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
-        // `Init` + `Transaction` + `Goto` (3 ops, jump checks interrupt), then 14 non-jump setup ops
-        // (`Noop`, `CreateBtree`, `OpenWrite`, `NewRowid`, `MakeRecord`, `Insert`, `Integer`, `Null`,
-        //  `MakeRecord`, `Insert`, `SorterOpen`, `OpenRead`, `Rewind` + 1).
+        // Goto checks for interrupts after initializing the constant registers.
+        // The next group sets up the catalog entry, sorter, and table cursor.
+        let (entry_steps, setup_steps) = ctx.stmt_tx.create_index_setup_steps.unwrap_or((3, 14));
         let r = tracker
-            .advance(ctx.progress, 3, true)
-            .and_then(|()| tracker.advance(ctx.progress, 14, false));
+            .advance(ctx.progress, entry_steps, true)
+            .and_then(|()| tracker.advance(ctx.progress, setup_steps, false));
         ctx.stmt_tx.engine_vm_tracker = Some(tracker);
         r?;
     }
