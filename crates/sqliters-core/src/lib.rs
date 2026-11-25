@@ -5946,9 +5946,9 @@ fn check_c_prepare_error(
                 || message.eq_ignore_ascii_case("wrong number of arguments to function regexp()")
                 || (code == ErrorCode::Error as i32
                     && matches!(stmt, Some(Stmt::Select(_)))
-                    && message.eq_ignore_ascii_case(
+                    && (message.eq_ignore_ascii_case(
                         "second argument to likelihood() must be a constant between 0.0 and 1.0",
-                    )) =>
+                    ) || message == "ON clause references tables to its right")) =>
         {
             Err(SqliteError::with_extended(code, message)
                 .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }))

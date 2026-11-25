@@ -847,6 +847,36 @@ fn test_rtree_constructor_diagnostics_match_c() {
 }
 
 #[test]
+fn test_rtree_right_join_on_scope_diagnostics_match_c() {
+    let setup = "CREATE VIRTUAL TABLE bounds USING rtree(id, lo, hi);
+        CREATE TABLE first(a);
+        CREATE TABLE second(b);
+        INSERT INTO bounds VALUES(1, 0, 5);";
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(setup).unwrap();
+    for condition in ["lo", "+lo"] {
+        let sql = format!(
+            "SELECT * FROM first JOIN second ON lo > b RIGHT JOIN bounds ON true WHERE {condition} = 0"
+        );
+        let expected = "ON clause references tables to its right";
+        let reference = Command::new(sqlite_ext_bin())
+            .args(["-init", "/dev/null", "-batch", "-bail", ":memory:"])
+            .arg(format!("{setup}\n{sql};"))
+            .output()
+            .expect("execute C SQLite R-Tree right join");
+        assert!(!reference.status.success());
+        let stderr = String::from_utf8(reference.stderr).unwrap();
+        assert!(stderr.lines().next().unwrap().ends_with(expected), "{stderr}");
+        assert_eq!(conn.query(&sql, &[]).unwrap_err().message, expected);
+    }
+    assert_differential_in_memory(
+        sqlite_ext_bin(),
+        setup,
+        "SELECT id FROM first JOIN second ON true RIGHT JOIN bounds ON lo > b WHERE lo = 0",
+    );
+}
+
+#[test]
 fn test_rtree_and_rtree_i32_splits_updates_deletes_and_differential_parity() {
     let ext_bin = sqlite_ext_bin();
     let mut sql = String::from(
