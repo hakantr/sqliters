@@ -224,6 +224,7 @@ enum StmtSlot {
 const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3", "sqlite3"),
     ("do_test", "do_test"),
+    ("set_test_counter", "set_test_counter"),
     ("source", "source"),
     ("ifcapable", "ifcapable"),
     ("capable", "capable"),
@@ -1417,6 +1418,15 @@ pub fn bootstrap_tester(
     let _ = interp.set_var("SQLITE_MAX_COMPOUND_SELECT", "500".to_string());
     let _ = interp.set_var("SQLITE_MAX_TRIGGER_DEPTH", "1000".to_string());
     let _ = interp.set_var("SQLITE_DEFAULT_FILE_FORMAT", "4".to_string());
+    for (counter, initial) in [
+        ("errors", "0"),
+        ("count", "0"),
+        ("fail_list", ""),
+        ("omit_list", ""),
+        ("warn_list", ""),
+    ] {
+        interp.set_array_entry("TC", counter, initial.to_owned());
+    }
     interp.set_array_entry("cmdlinearg", "soft-heap-limit", "0".to_string());
     interp.set_array_entry("cmdlinearg", "hard-heap-limit", "0".to_string());
     interp.set_array_entry("cmdlinearg", "maxerror", "1000".to_string());
@@ -1481,6 +1491,7 @@ fn dispatch_host_builtin(
     match builtin {
         "sqlite3" => open_db_cmd(host, interp, args),
         "do_test" => cmd_do_test(host, interp, args),
+        "set_test_counter" => cmd_set_test_counter(interp, args),
         "source" => cmd_source(host, interp, args),
         "ifcapable" => cmd_ifcapable(host, interp, args),
         "capable" => eval_capable_expr(host, interp, args.first().map_or("1", String::as_str))
@@ -2925,34 +2936,44 @@ fn cmd_do_test(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     let cmd = &args[1];
     let expected = &args[2];
 
+    interp.eval("incr ::TC(count)")?;
     let script = format!("{cmd};\n");
     let saved_frame = interp.frame_idx_internal();
     interp.set_frame_idx_internal(0);
     let eval_res = interp.eval(&script);
     interp.set_frame_idx_internal(saved_frame);
 
-    match eval_res {
+    let actual = match eval_res {
         Err(TclControl::FinishTest) => return Err(TclControl::FinishTest),
-        Err(e) => {
-            host.borrow_mut().report.failed.push(SubtestFailure {
-                name,
-                expected: expected.clone(),
-                actual: format!("TCL Error: {}", e.err_msg()),
-            });
+        Err(e) => format!("TCL Error: {}", e.err_msg()),
+        Ok(result) if check_expected(&result, expected) => {
+            host.borrow_mut().report.passed += 1;
+            return Ok(String::new());
         }
-        Ok(result) => {
-            if check_expected(&result, expected) {
-                host.borrow_mut().report.passed += 1;
-            } else {
-                host.borrow_mut().report.failed.push(SubtestFailure {
-                    name,
-                    expected: expected.clone(),
-                    actual: result,
-                });
-            }
-        }
-    }
+        Ok(result) => result,
+    };
+    host.borrow_mut().report.failed.push(SubtestFailure {
+        name: name.clone(),
+        expected: expected.clone(),
+        actual,
+    });
+    interp.eval("incr ::TC(errors)")?;
+    interp.dispatch_command(&["lappend".to_owned(), "::TC(fail_list)".to_owned(), name])?;
     Ok(String::new())
+}
+
+fn cmd_set_test_counter(interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
+    let Some((counter, values)) = args.split_first() else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"set_test_counter counter ?arg ...?\"".to_owned(),
+        ));
+    };
+    let name = format!("::TC({counter})");
+    if let Some(value) = values.first() {
+        interp.set_var(&name, value.clone()).map_err(TclControl::Error)?;
+        return Ok(value.clone());
+    }
+    interp.get_var(&name).map_err(TclControl::Error)
 }
 
 fn cmd_source(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
