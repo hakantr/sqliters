@@ -6328,9 +6328,7 @@ impl PreparedReadSchemas {
         // An interpreter join uses these same cursor roots when it starts the reads.
         let execution_mask = artifacts.read_db_mask(machine).unwrap_or_else(|| {
             prepared_read_roots(stmt, artifacts.requires_schema, db_set).iter().fold(0, |mask, spec| {
-                let db = match spec {
-                    LeaseCursorSpec::Table(db, _) | LeaseCursorSpec::Index(db, _, _) => *db,
-                };
+                let db = spec.db_id();
                 mask | (1 << db.index())
             })
         });
@@ -12673,9 +12671,7 @@ impl Statement {
                     &inner.db_set,
                 );
                 for spec in &specs {
-                    let db_id = match spec {
-                        LeaseCursorSpec::Table(id, _) | LeaseCursorSpec::Index(id, _, _) => *id,
-                    };
+                    let db_id = spec.db_id();
                     let Some(inst) = inner
                         .db_set
                         .slot(db_id)
@@ -12752,10 +12748,7 @@ impl Statement {
                             &inner.db_set,
                         );
                         for spec in &specs {
-                            let db_id = match spec {
-                                LeaseCursorSpec::Table(id, _)
-                                | LeaseCursorSpec::Index(id, _, _) => *id,
-                            };
+                            let db_id = spec.db_id();
                             let Some(inst) = inner
                                 .db_set
                                 .slot(db_id)
@@ -12827,6 +12820,7 @@ impl Statement {
                     Vec::with_capacity(specs.len());
                 for spec in specs {
                     match spec {
+                        LeaseCursorSpec::ReadTransaction(_) => {}
                         LeaseCursorSpec::Table(db_id, root) => {
                             let Some(slot) = inner.db_set.slot_mut(db_id) else {
                                 continue;

@@ -52168,8 +52168,18 @@ fn pragma_to_string(pv: &PragmaValue) -> String {
 /// `OP_Destroy` table-lock semantics match VDBE cursors.
 #[derive(Debug, Clone)]
 pub(crate) enum LeaseCursorSpec {
+    /// `OP_VOpen` needs a read transaction but does not open a catalog cursor.
+    ReadTransaction(DatabaseId),
     Table(DatabaseId, Pgno),
     Index(DatabaseId, Pgno, Vec<KeySortOrder>),
+}
+
+impl LeaseCursorSpec {
+    pub(crate) fn db_id(&self) -> DatabaseId {
+        match self {
+            Self::ReadTransaction(id) | Self::Table(id, _) | Self::Index(id, _, _) => *id,
+        }
+    }
 }
 
 /// Collects B-tree roots referenced by a `Read` statement (`SELECT` / `PRAGMA`) so interpreter
@@ -52435,9 +52445,9 @@ fn collect_table_root_spec(
     if let Some((db_id, ..)) = db_set.find_connected_vtab_in_set(name, true)
         && (db_id != DatabaseId::TEMP || db_set.is_temp_open())
         && db_set.slot(db_id).is_some_and(|sl| sl.btree.is_some())
-        && seen.insert((db_id, 1))
+        && seen.insert((db_id, 0))
     {
-        out.push(LeaseCursorSpec::Table(db_id, 1));
+        out.push(LeaseCursorSpec::ReadTransaction(db_id));
     }
 }
 
