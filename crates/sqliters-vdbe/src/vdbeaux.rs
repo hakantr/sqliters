@@ -313,11 +313,20 @@ impl VList {
 // Vdbe: a program under construction
 // ---------------------------------------------------------------------------------------------
 
+/// Instructions emitted for a direct UPDATE SET CASE arm, including its exit jump.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateCaseThenBlock {
+    pub column: usize,
+    pub arm: usize,
+    pub ops: std::ops::Range<usize>,
+}
+
 /// A prepared statement under construction (C's `Vdbe` in `VDBE_INIT_STATE`).
 #[derive(Debug, Clone, Default)]
 pub struct Vdbe {
     /// `aOp` / `nOp`
     pub a_op: Vec<VdbeOp>,
+    pub update_case_then_blocks: Vec<UpdateCaseThenBlock>,
     /// `Parse.nLabel`: the *negative* of the number of labels issued
     pub n_label: i32,
     /// `Parse.aLabel[]`: address each label resolves to (-1 while unresolved)
@@ -749,6 +758,7 @@ impl Vdbe {
         }
         Program {
             a_op: self.a_op,
+            update_case_then_blocks: self.update_case_then_blocks,
             n_mem,
             n_cursor,
             n_var,
@@ -811,6 +821,7 @@ pub struct MakeReady {
 pub struct Program {
     /// `aOp` / `nOp`: the instructions; all jump targets are addresses
     pub a_op: Vec<VdbeOp>,
+    pub update_case_then_blocks: Vec<UpdateCaseThenBlock>,
     /// `nMem`: number of memory cells to allocate (`aMem[0..n_mem]`; cursors 1.. use the cells
     /// at the end, see `allocateCursor()`)
     pub n_mem: i32,

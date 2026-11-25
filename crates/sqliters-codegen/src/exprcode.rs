@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
-use sqliters_vdbe::vdbeaux::{CollSeq, KeyInfo, P4, SubrtnSig};
+use sqliters_vdbe::vdbeaux::{CollSeq, KeyInfo, P4, SubrtnSig, UpdateCaseThenBlock};
 
 use crate::build::sqlite3_may_abort;
 use crate::callback::*;
@@ -2058,9 +2058,18 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                 }
                 let next_case = p.v.make_label();
                 sqlite3_expr_if_false(p, p_test, next_case, SQLITE_JUMPIFNULL);
+                let then_start = p.v.current_addr() as usize;
                 let ar = p.l(e_list).a[i + 1].p_expr;
                 sqlite3_expr_code(p, ar, target);
                 p.v.goto(end_label);
+                if let Some((root, column)) = p.update_case_target && root == e {
+                    let end = p.v.current_addr() as usize;
+                    p.v.update_case_then_blocks.push(UpdateCaseThenBlock {
+                        column,
+                        arm: i / 2,
+                        ops: then_start..end,
+                    });
+                }
                 p.v.resolve_label(next_case);
                 i += 2;
             }

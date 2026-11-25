@@ -1413,6 +1413,8 @@ pub struct Parse<'a> {
     /// An engine for executing database bytecode (`pVdbe`); `has_vdbe` is `pVdbe!=0`
     pub v: Vdbe,
     pub has_vdbe: bool,
+    /// Root SET expression and table column for recording UPDATE RETURNING CASE blocks.
+    pub(crate) update_case_target: Option<(ExprId, usize)>,
     /// Return code from execution
     pub rc: i32,
     /// Est number of iterations of a query (10*log2(N))
@@ -1651,6 +1653,7 @@ impl<'a> Parse<'a> {
             err_byte_offset,
             v: Vdbe::new(),
             has_vdbe: false,
+            update_case_target: None,
             rc: SQLITE_OK,
             n_query_loop: 0,
             nested: 0,

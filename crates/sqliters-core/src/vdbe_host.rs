@@ -10,6 +10,7 @@
 //! `vm: fallback: <reason> :: <sql>` on stderr for every prepared statement. Both variables are
 //! temporary port aids and go away at the switch-over.
 
+use std::collections::HashMap;
 use std::sync::{Arc, atomic::AtomicI32};
 
 use sqliters_btree::Btree;
@@ -3869,6 +3870,7 @@ pub(crate) fn estimate_engine_returning_step0(
     n_rows: usize,
     n_cols: usize,
     aborted: bool,
+    update_case_then_visits: Option<&HashMap<usize, crate::engine::UpdateCaseThenVisits>>,
 ) -> u64 {
     use sqliters_vdbe::opcodes::*;
     if let PrepareResult::Program(p) = crate::cgen::c_prepare_no_auth_quiet(inner, raw_sql)
@@ -3930,6 +3932,24 @@ pub(crate) fn estimate_engine_returning_step0(
             }
             let extra_eof = usize::from(p.a_op[ls].opcode == OP_Yield);
             pre_tail += n_rows * loop_active + extra_eof;
+            if !aborted && let Some(visits) = update_case_then_visits {
+                for block in &p.update_case_then_blocks {
+                    if block.ops.start < ls || block.ops.end > le + 1 {
+                        continue;
+                    }
+                    let Some(column) = visits.get(&block.column) else {
+                        continue;
+                    };
+                    // The existing estimate weights this loop by the returned row count.
+                    // Apply arm counts only when the recorded evaluations match that count.
+                    if column.evaluations == n_rows && let Some(&taken) = column.taken.get(block.arm) {
+                        let then_ops = block.ops.clone()
+                            .filter(|&pc| !is_skipped_in_loop(&p.a_op, pc))
+                            .count();
+                        pre_tail -= (n_rows - taken) * then_ops;
+                    }
+                }
+            }
             cursor = le + 1;
         }
         for idx in cursor..fk_at {

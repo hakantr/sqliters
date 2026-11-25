@@ -17219,6 +17219,44 @@ fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
 }
 
 #[test]
+fn group65_engine_update_returning_counts_only_selected_case_then() {
+    use sqliters::AuthorizerResult;
+    use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
+
+    for (input, expected_delta, short_expected, long_expected) in [
+        ("(1,2),(2,3),(3,4),(4,5)", 4, [8, 4, 10], [11, 4, 15]),
+        ("(1,2),(2,6),(3,4),(4,8)", 0, [6, 4, 8], [6, 4, 8]),
+        ("(1,2),(2,3),(3,5),(4,7)", 6, [8, 10, 12], [11, 15, 19]),
+    ] {
+        let run = |then_expr, expected| {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY,v INT); INSERT INTO t VALUES {input};",
+            )).unwrap();
+            db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
+            let mut stmt = db.prepare(&format!(
+                "UPDATE t SET v = CASE WHEN v % 2 THEN {then_expr} ELSE v END WHERE v >= 3 RETURNING id,v;",
+            )).unwrap();
+            let mut values = Vec::new();
+            while let StepResult::Row(row) = stmt.step().unwrap() {
+                values.push(row.get_i64(1).unwrap());
+            }
+            assert_eq!(stmt.last_execution_path(), "engine");
+            assert_eq!(values, expected);
+            stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false)
+        };
+
+        // C SQLite 3.54.1 reports deltas 108-104, 100-100, and 112-106.
+        // The second THEN body adds two opcodes per selected row. The shared
+        // scan and ELSE paths cancel out in this comparison.
+        let short_steps = run("v+5", short_expected);
+        let long_steps = run("v+5+v", long_expected);
+        assert_eq!(long_steps, short_steps + expected_delta, "input={input}");
+        eprintln!("input={input}: VM_STEP {short_steps} -> {long_steps}");
+    }
+}
+
+#[test]
 fn group65_bea52d9_v1_catalog_reader_lifecycle() {
     use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE;
 

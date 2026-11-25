@@ -115,6 +115,12 @@ pub struct ActivitySummary {
     pub other_vtab_cursors: [u64; 4],
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct UpdateCaseThenVisits {
+    pub(crate) evaluations: usize,
+    pub(crate) taken: Vec<usize>,
+}
+
 /// Per-statement tracking of `DatabaseId` slots locked or dirtied during a single execution.
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
@@ -125,6 +131,8 @@ pub struct StmtTxTracker {
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
     /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
+    /// Evaluations and selected THEN arms of each scalar UPDATE SET CASE, by column.
+    pub(crate) update_case_then_visits: Option<HashMap<usize, UpdateCaseThenVisits>>,
     /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
     pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
@@ -20466,6 +20474,89 @@ fn eval_expr(
     Ok(eval_expr_rt(ctx, expr, params, scopes, ctes, agg_group)?.value)
 }
 
+/// Evaluates a CASE once and reports the selected THEN arm, if any.
+#[allow(clippy::too_many_arguments)]
+fn eval_case_rt(
+    ctx: &mut ExecContext<'_>,
+    operand: Option<&Expr>,
+    branches: &[(Expr, Expr)],
+    else_expr: Option<&Expr>,
+    params: &[Value],
+    scopes: &[EvalRow],
+    ctes: &CteStore,
+    agg_group: Option<(&[EvalRow], &[EvalRow])>,
+) -> Result<(RuntimeValue, Option<usize>)> {
+    let row_base = if let Some(Expr::RowValue(members)) = operand {
+        let values = members.iter().map(|expr| eval_expr(ctx, expr, params, scopes, ctes, agg_group))
+            .collect::<Result<Vec<_>>>()?;
+        Some((members, values))
+    } else {
+        None
+    };
+    let op_val = if row_base.is_none() && let Some(oe) = operand {
+        Some(eval_expr(ctx, oe, params, scopes, ctes, agg_group)?)
+    } else {
+        None
+    };
+    let op_aff = operand
+        .and_then(|oe| infer_expr_affinity_in_scopes(oe, scopes, ctx.db_set, ctes));
+    for (arm, (we, te)) in branches.iter().enumerate() {
+        let cond_true = if let Some((left, values)) = &row_base {
+            let Expr::RowValue(right) = we else {
+                return Err(SqliteError::new(ErrorCode::Error, "row value misused"));
+            };
+            if left.len() != right.len() {
+                return Err(SqliteError::new(ErrorCode::Error, "row value misused"));
+            }
+            let mut matched = true;
+            for ((left, lhs), right) in left.iter().zip(values).zip(right) {
+                let rhs = eval_expr(ctx, right, params, scopes, ctes, agg_group)?;
+                let left_affinity = infer_expr_affinity_in_scopes(left, scopes, ctx.db_set, ctes);
+                let right_affinity = infer_expr_affinity_in_scopes(right, scopes, ctx.db_set, ctes);
+                let affinity = sqlite_compare_affinity(left_affinity, right_affinity);
+                let equal = eval_scalar_comparison_in_scopes(
+                    ctx, Opcode::Eq, left, lhs, right, &rhs, affinity, scopes,
+                )?.truthiness();
+                if equal == Some(false) {
+                    matched = false;
+                    break;
+                }
+                matched &= equal == Some(true);
+            }
+            matched
+        } else if let (Some(base), Some(oe)) = (&op_val, operand) {
+            let wv = eval_expr(ctx, we, params, scopes, ctes, agg_group)?;
+            let w_aff = infer_expr_affinity_in_scopes(we, scopes, ctx.db_set, ctes);
+            let comp_aff = sqlite_compare_affinity(op_aff, w_aff);
+            eval_scalar_comparison_in_scopes(
+                ctx,
+                Opcode::Eq,
+                oe,
+                base,
+                we,
+                &wv,
+                comp_aff,
+                scopes,
+            )?
+            .truthiness()
+                == Some(true)
+        } else {
+            eval_expr(ctx, we, params, scopes, ctes, agg_group)?
+                .truthiness_with_encoding(ctx.encoding())
+                == Some(true)
+        };
+        if cond_true {
+            return eval_expr_rt(ctx, te, params, scopes, ctes, agg_group)
+                .map(|value| (value, Some(arm)));
+        }
+    }
+    if let Some(el) = else_expr {
+        eval_expr_rt(ctx, el, params, scopes, ctes, agg_group).map(|value| (value, None))
+    } else {
+        Ok((RuntimeValue::null(), None))
+    }
+}
+
 fn eval_expr_rt(
     ctx: &mut ExecContext<'_>,
     expr: &Expr,
@@ -21249,77 +21340,10 @@ fn eval_expr_rt(
             operand,
             branches,
             else_expr,
-        } => {
-            let row_base = if let Some(Expr::RowValue(members)) = operand.as_deref() {
-                let values = members.iter().map(|expr| eval_expr(ctx, expr, params, scopes, ctes, agg_group))
-                    .collect::<Result<Vec<_>>>()?;
-                Some((members, values))
-            } else {
-                None
-            };
-            let op_val = if row_base.is_none() && let Some(oe) = operand {
-                Some(eval_expr(ctx, oe, params, scopes, ctes, agg_group)?)
-            } else {
-                None
-            };
-            let op_aff = operand
-                .as_ref()
-                .and_then(|oe| infer_expr_affinity_in_scopes(oe, scopes, ctx.db_set, ctes));
-            for (we, te) in branches {
-                let cond_true = if let Some((left, values)) = &row_base {
-                    let Expr::RowValue(right) = we else {
-                        return Err(SqliteError::new(ErrorCode::Error, "row value misused"));
-                    };
-                    if left.len() != right.len() {
-                        return Err(SqliteError::new(ErrorCode::Error, "row value misused"));
-                    }
-                    let mut matched = true;
-                    for ((left, lhs), right) in left.iter().zip(values).zip(right) {
-                        let rhs = eval_expr(ctx, right, params, scopes, ctes, agg_group)?;
-                        let left_affinity = infer_expr_affinity_in_scopes(left, scopes, ctx.db_set, ctes);
-                        let right_affinity = infer_expr_affinity_in_scopes(right, scopes, ctx.db_set, ctes);
-                        let affinity = sqlite_compare_affinity(left_affinity, right_affinity);
-                        let equal = eval_scalar_comparison_in_scopes(
-                            ctx, Opcode::Eq, left, lhs, right, &rhs, affinity, scopes,
-                        )?.truthiness();
-                        if equal == Some(false) {
-                            matched = false;
-                            break;
-                        }
-                        matched &= equal == Some(true);
-                    }
-                    matched
-                } else if let (Some(base), Some(oe)) = (&op_val, operand.as_ref()) {
-                    let wv = eval_expr(ctx, we, params, scopes, ctes, agg_group)?;
-                    let w_aff = infer_expr_affinity_in_scopes(we, scopes, ctx.db_set, ctes);
-                    let comp_aff = sqlite_compare_affinity(op_aff, w_aff);
-                    eval_scalar_comparison_in_scopes(
-                        ctx,
-                        Opcode::Eq,
-                        oe,
-                        base,
-                        we,
-                        &wv,
-                        comp_aff,
-                        scopes,
-                    )?
-                    .truthiness()
-                        == Some(true)
-                } else {
-                    eval_expr(ctx, we, params, scopes, ctes, agg_group)?
-                        .truthiness_with_encoding(ctx.encoding())
-                        == Some(true)
-                };
-                if cond_true {
-                    return eval_expr_rt(ctx, te, params, scopes, ctes, agg_group);
-                }
-            }
-            if let Some(el) = else_expr {
-                eval_expr_rt(ctx, el, params, scopes, ctes, agg_group)
-            } else {
-                Ok(RuntimeValue::null())
-            }
-        }
+        } => eval_case_rt(
+            ctx, operand.as_deref(), branches, else_expr.as_deref(),
+            params, scopes, ctes, agg_group,
+        ).map(|(value, _)| value),
         Expr::FunctionCall {
             name,
             distinct,
@@ -28327,8 +28351,33 @@ fn apply_resolved_set_assignments_with_agg(
     let eval_agg: Option<(&[EvalRow], &[EvalRow])> = agg_group.map(|g| (g, &[][..]));
     for (col_idxs, is_row_value, val_expr) in resolved_assigns {
         if !*is_row_value {
-            let v = eval_expr(ctx, val_expr, params, eval_scopes, dml_ctes, eval_agg)?;
-            apply_one(col_idxs[0], v);
+            let column = col_idxs[0];
+            let value = if ctx.stmt_tx.update_case_then_visits.is_some()
+                && ctx.stmt_tx.exec_depth == 1
+                && ctx.stmt_tx.subprogram_stack.is_empty()
+                && let Expr::Case { operand, branches, else_expr } = val_expr
+            {
+                let (value, arm) = eval_case_rt(
+                    ctx, operand.as_deref(), branches, else_expr.as_deref(),
+                    params, eval_scopes, dml_ctes, eval_agg,
+                )?;
+                if let Some(visits) = ctx.stmt_tx.update_case_then_visits.as_mut() {
+                    let entry = visits.entry(column).or_insert_with(|| UpdateCaseThenVisits {
+                        evaluations: 0,
+                        taken: vec![0; branches.len()],
+                    });
+                    entry.evaluations += 1;
+                    if let Some(arm) = arm
+                        && let Some(taken) = entry.taken.get_mut(arm)
+                    {
+                        *taken += 1;
+                    }
+                }
+                value.value
+            } else {
+                eval_expr(ctx, val_expr, params, eval_scopes, dml_ctes, eval_agg)?
+            };
+            apply_one(column, value);
         } else {
             let n = col_idxs.len();
             let mut inner = *val_expr;

@@ -13550,6 +13550,15 @@ impl Statement {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt_ref)?;
                         engine::vtab_begin_for_dml(ctx, stmt_ref)?;
                         ctx.stmt_tx.defer_returning_changes = returning;
+                        if returning
+                            && let Stmt::Update(update) = stmt_ref
+                            && update.from.is_none()
+                            && update.assignments.iter().any(|assignment| {
+                                !assignment.row_value && matches!(assignment.expr, Expr::Case { .. })
+                            })
+                        {
+                            ctx.stmt_tx.update_case_then_visits = Some(HashMap::new());
+                        }
                         let result = execute_write_body(ctx, stmt_ref, params_ref);
                         engine_interrupted = (returning || is_create_index)
                             && result.as_ref().is_err_and(|error| error.code == ErrorCode::Interrupt);
@@ -13578,6 +13587,7 @@ impl Statement {
                         n_rows,
                         returning_cols,
                         aborted,
+                        stmt_tx.update_case_then_visits.as_ref(),
                     );
                     let rem_ops = step0_ops.saturating_sub(4);
                     if aborted {

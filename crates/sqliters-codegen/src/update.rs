@@ -637,7 +637,16 @@ pub fn sqlite3_update(
                     p.v.add_op3(OP_Column, i_eph, n_off + j, k);
                 } else {
                     let x = p.l(changes).a[j as usize].p_expr;
+                    let track_case = p.b_returning
+                        && p.nested == 0
+                        && p.p_trigger_tab.is_null()
+                        && !is_view
+                        && x.nn()
+                        && p.e(x).op == TK_CASE;
+                    let saved_target = p.update_case_target;
+                    p.update_case_target = track_case.then_some((x, i as usize));
                     sqlite3_expr_code(p, x, k);
+                    p.update_case_target = saved_target;
                 }
             } else if 0 == (tmask & TRIGGER_BEFORE) || i > 31 || (newmask & (1u32 << i)) != 0 {
                 // This branch loads the value of a column that will not be changed into a
