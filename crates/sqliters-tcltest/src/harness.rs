@@ -3309,16 +3309,14 @@ fn cmd_db_filename(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclRes
 
 fn cmd_optimization_control(host: &SharedHost, args: &[String]) -> TclResult<String> {
     let [database, name, onoff] = args else {
-        return Ok("0".to_string());
-    };
-    let disabled = match (name.as_str(), onoff.as_str()) {
-        ("order-by-idx-join", "0") => true,
-        ("all", "1") => false,
-        _ => return Ok("0".to_string()),
+        return Err(TclControl::Error(
+            "wrong # args: should be \"optimization_control DB OPT BOOLEAN\"".to_owned(),
+        ));
     };
     let (_, connection, _) = resolve_db_conn_and_cmd_name(host, database)?;
+    let enabled = parse_tcl_bool(onoff).map_err(TclControl::Error)?;
     connection
-        .set_test_order_by_idx_join_disabled(disabled)
+        .set_test_optimization_control(name, enabled)
         .map(|mask| mask.to_string())
         .map_err(|err| TclControl::Error(sqlite_err_text(&err)))
 }

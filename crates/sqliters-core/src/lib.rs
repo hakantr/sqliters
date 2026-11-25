@@ -4419,20 +4419,46 @@ impl Connection {
             .sum())
     }
 
-    /// Set the ORDER BY join-index test control for subsequently prepared statements.
+    /// Replace the optimization test flags for subsequently prepared statements.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
-    pub fn set_test_order_by_idx_join_disabled(&self, disabled: bool) -> Result<u32> {
+    pub fn set_test_optimization_control(&self, names: &str, enabled: bool) -> Result<i32> {
+        use sqliters_codegen::consts::*;
+
+        const OPTIONS: &[(&str, u64)] = &[
+            ("all", SQLITE_AllOpts),
+            ("none", 0),
+            ("query-flattener", SQLITE_QueryFlattener),
+            ("groupby-order", SQLITE_GroupByOrder),
+            ("distinct-opt", SQLITE_DistinctOpt),
+            ("cover-idx-scan", SQLITE_CoverIdxScan),
+            ("order-by-idx-join", SQLITE_OrderByIdxJoin),
+            ("order-by-subquery", SQLITE_OrderBySubq),
+            ("transitive", SQLITE_Transitive),
+            ("omit-noop-join", SQLITE_OmitNoopJoin),
+            ("stat4", SQLITE_Stat4),
+            ("skip-scan", SQLITE_SkipScan),
+            ("push-down", SQLITE_PushDown),
+            ("balanced-merge", SQLITE_BalancedMerge),
+            ("propagate-const", SQLITE_PropagateConst),
+            ("one-pass", SQLITE_OnePass),
+            ("exists-to-join", SQLITE_ExistsToJoin),
+            ("count-of-view", SQLITE_CountOfView),
+        ];
+        let mask = OPTIONS.iter()
+            .filter(|(name, _)| names.contains(name))
+            .map(|(_, flag)| *flag as u32)
+            .reduce(|mask, flag| mask | flag)
+            .ok_or_else(|| {
+                let names = OPTIONS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(" ");
+                SqliteError::new(ErrorCode::Error, format!("unknown optimization - should be one of: {names}"))
+            })?;
+        let mask = if enabled { !mask } else { mask };
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
-        let mask = if disabled {
-            sqliters_codegen::consts::SQLITE_OrderByIdxJoin as u32
-        } else {
-            0
-        };
         inner.c_test_optimization_disable_mask = mask;
-        Ok(mask)
+        Ok(mask as i32)
     }
 
     /// Sets the maximum byte length passed to the sorter VFS's optional
