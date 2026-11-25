@@ -219,7 +219,7 @@ pub(crate) fn trace_hash(data: &[u8]) -> u64 {
 
 /// `FTS5_CORRUPT` = `SQLITE_CORRUPT_VTAB`: the extended result code of every corruption the
 /// module itself detects (`sqlite3_extended_errcode()`); the message is that of SQLITE_CORRUPT.
-pub(crate) const FTS5_CORRUPT: i32 = 11 | (1 << 8);
+pub(crate) const FTS5_CORRUPT: i32 = sqliters_types::extended::SQLITE_CORRUPT_VTAB;
 
 /// A statement the module steps on a shadow table hands back its result code only
 /// (`p->rc = sqlite3_reset(pStmt)`): the message of the failed statement is not kept, the
