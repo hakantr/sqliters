@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use sqliters_btree::Btree;
-use sqliters_pager::{AutoVacuumMode, LockingMode, PagerOpenOptions, TransactionState};
+use sqliters_pager::{AutoVacuumMode, LockingMode, PagerOpenOptions, TransactionState, WalCheckpointMode};
 use sqliters_syntax::{QualifiedName, TriggerTiming};
 use sqliters_types::{
     DatabaseId, DatabaseKind, ErrorCode, LockGeometry, Result, SQLITE_MAX_ATTACHED, SqliteError,
@@ -352,6 +352,8 @@ pub struct DatabaseSet {
     /// sqlite3.szMmap: inherited by subsequently attached/opened databases.
     pub(crate) mmap_limit: i64,
     sorter_mmap_limit: Option<Arc<AtomicI32>>,
+    #[cfg(feature = "test-diagnostics")]
+    pub(crate) wal_commit_events: Option<Vec<(String, u32)>>,
 }
 
 impl std::fmt::Debug for DatabaseSet {
@@ -461,11 +463,45 @@ impl DatabaseSet {
             next_auto_vacuum: None,
             mmap_limit: 0,
             sorter_mmap_limit: None,
+            #[cfg(feature = "test-diagnostics")]
+            wal_commit_events: None,
             xferopt_delta: std::sync::atomic::AtomicU64::new(0),
             open_blobs: std::collections::HashMap::new(),
             vtab_registry: crate::vtab::VTabRegistry::new(),
             ddl_cookie_depth: 0,
         }
+    }
+
+    pub(crate) fn process_wal_commits(
+        &mut self,
+        threshold: i32,
+        is_busy: impl Fn(usize, SchemaInstanceId) -> bool,
+    ) {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let Some(bt) = &mut slot.btree else { continue };
+            let frames = bt.pager_mut().take_wal_callback_frame_count();
+            if frames == 0 {
+                continue;
+            }
+            #[cfg(feature = "test-diagnostics")]
+            if let Some(events) = &mut self.wal_commit_events {
+                events.push((slot.name.clone(), frames));
+                continue;
+            }
+            if threshold > 0
+                && frames >= threshold as u32
+                && bt.transaction_state() == TransactionState::Open
+                && !is_busy(idx, slot.schema_instance_id)
+            {
+                let _ = bt.wal_checkpoint(WalCheckpointMode::Passive, None);
+            }
+        }
+    }
+
+    pub(crate) fn set_wal_autocheckpoint(&mut self, threshold: &mut i32, frames: i32) {
+        *threshold = frames.max(0);
+        #[cfg(feature = "test-diagnostics")]
+        { self.wal_commit_events = None; }
     }
 
     /// Returns immutable reference to the connection's virtual table registry.

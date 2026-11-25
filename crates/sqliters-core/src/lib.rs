@@ -2281,23 +2281,9 @@ impl ConnectionInner {
         if !self.is_autocommit() {
             return;
         }
-        let threshold = self.wal_autocheckpoint_threshold;
-        let slot_cnt = self.db_set.slot_count();
-        for idx in 0..slot_cnt {
-            let inst_id = self.db_set.slots()[idx].schema_instance_id;
-            let busy = self.activity.has_active_tx_on_instance(inst_id);
-            if let Some(ref mut bt) = self.db_set.slots_mut()[idx].btree {
-                let n_entry = bt.pager_mut().take_wal_callback_frame_count();
-                if n_entry > 0
-                    && threshold > 0
-                    && i64::from(n_entry) >= i64::from(threshold)
-                    && bt.transaction_state() == TransactionState::Open
-                    && !busy
-                {
-                    let _ = bt.wal_checkpoint(WalCheckpointMode::Passive, None);
-                }
-            }
-        }
+        self.db_set.process_wal_commits(self.wal_autocheckpoint_threshold, |_, instance| {
+            self.activity.has_active_tx_on_instance(instance)
+        });
     }
 
     fn wal_checkpoint_internal(
@@ -5528,8 +5514,31 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
-        inner.wal_autocheckpoint_threshold = if n_frames <= 0 { 0 } else { n_frames };
+        inner.db_set.set_wal_autocheckpoint(&mut inner.wal_autocheckpoint_threshold, n_frames);
         Ok(())
+    }
+
+    /// Observe committed WAL frames for the Tcl fixture. Installing an observer replaces
+    /// automatic checkpointing, just as registering a callback does in SQLite.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn set_test_wal_commit_observer(&self, observe: bool) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.wal_autocheckpoint_threshold = 0;
+        inner.db_set.wal_commit_events = observe.then(Vec::new);
+        Ok(())
+    }
+
+    /// Take post-commit events after the statement has returned and released the connection.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn take_test_wal_commit_events(&self) -> Result<Vec<(String, u32)>> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.wal_commit_events.as_mut().map_or_else(Vec::new, std::mem::take))
     }
 
     /// Returns the currently configured `wal_autocheckpoint` threshold (`0` when disabled).
@@ -7149,7 +7158,9 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
             PrepareEffect::BusyTimeout(n) => {
                 inner.busy_policy = if n > 0 { BusyPolicy::TimeoutMs(n as u64) } else { BusyPolicy::None };
             }
-            PrepareEffect::WalAutocheckpoint(n) => inner.wal_autocheckpoint_threshold = n,
+            PrepareEffect::WalAutocheckpoint(n) => {
+                inner.db_set.set_wal_autocheckpoint(&mut inner.wal_autocheckpoint_threshold, n);
+            }
             PrepareEffect::Encoding(enc) => {
                 let enc = match enc { 2 => TextEncoding::Utf16Le, 3 => TextEncoding::Utf16Be, _ => TextEncoding::Utf8 };
                 inner.set_prepared_connection_encoding(enc);

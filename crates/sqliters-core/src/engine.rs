@@ -4581,22 +4581,10 @@ pub(crate) fn maybe_run_wal_autocheckpoint_in_ctx(ctx: &mut ExecContext<'_>) {
     if !is_in_autocommit(ctx) {
         return;
     }
-    let threshold = *ctx.wal_autocheckpoint_threshold;
-    for (idx, slot) in ctx.db_set.slots_mut().iter_mut().enumerate() {
-        let Some(ref mut bt) = slot.btree else {
-            continue;
-        };
-        let n_entry = bt.pager_mut().take_wal_callback_frame_count();
+    ctx.db_set.process_wal_commits(*ctx.wal_autocheckpoint_threshold, |idx, _| {
         let bit = 1u16.checked_shl(idx as u32).unwrap_or(0);
-        if n_entry > 0
-            && threshold > 0
-            && i64::from(n_entry) >= i64::from(threshold)
-            && bt.transaction_state() == TransactionState::Open
-            && ((ctx.activity.other_read_db_mask | ctx.activity.other_write_db_mask) & bit) == 0
-        {
-            let _ = bt.wal_checkpoint(WalCheckpointMode::Passive, None);
-        }
-    }
+        (ctx.activity.other_read_db_mask | ctx.activity.other_write_db_mask) & bit != 0
+    });
 }
 
 fn is_in_autocommit(ctx: &ExecContext<'_>) -> bool {
@@ -50563,7 +50551,7 @@ fn exec_pragma(
         "WAL_AUTOCHECKPOINT" => {
             if let Some(pv) = value {
                 let raw = pragma_to_i64(pv).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                *ctx.wal_autocheckpoint_threshold = if raw > 0 { raw } else { 0 };
+                ctx.db_set.set_wal_autocheckpoint(ctx.wal_autocheckpoint_threshold, raw);
             }
             let effective = (*ctx.wal_autocheckpoint_threshold).max(0);
             return Ok(single_col(

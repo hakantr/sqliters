@@ -2717,10 +2717,7 @@ fn db_eval(
         let mut wrote_array_star = false;
 
         loop {
-            let step_res = {
-                let _interp_guard = enter_interp_scope(interp);
-                stmt.step()
-            };
+            let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt);
             // Tcl publishes SORT when stepping reaches a terminal result.
             if !matches!(&step_res, Ok(StepResult::Row(_))) {
                 // A datatype mismatch can halt before the planned sort runs.
@@ -2869,10 +2866,7 @@ fn db_eval_first(
         }
         let (conn, nv) = checkout_db_conn(host, db_id)?;
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem)?;
-        let step_res = {
-            let _interp_guard = enter_interp_scope(interp);
-            stmt.step()
-        };
+        let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt);
         match step_res {
             Ok(StepResult::Row(row)) => {
                 let result = if exists {
@@ -3759,14 +3753,12 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclRe
         Some(DbSlot::Present(db)) if db.extended_result_codes);
     rec.stmt.set_c_nested_extended_codes(extended);
     let (reprepare_count, _) = rec.stmt.c_reprepare_status();
-    let step_res = {
+    if rec.stmt.c_legacy_autoreset_transfers_diagnostic() {
         let _interp_guard = enter_interp_scope(interp);
-        if rec.stmt.c_legacy_autoreset_transfers_diagnostic() {
-            let reset = rec.stmt.reset();
-            cleanup_statement_result(host, owner_db_id, true, reset);
-        }
-        rec.stmt.step()
-    };
+        let reset = rec.stmt.reset();
+        cleanup_statement_result(host, owner_db_id, true, reset);
+    }
+    let step_res = step_with_wal_hook(host, interp, owner_db_id, &mut rec.stmt);
     rec.column_names = rec.stmt.column_names().to_vec();
 
     let (new_reprepare_count, after_schema_check) = rec.stmt.c_reprepare_status();
@@ -5220,18 +5212,70 @@ fn db_wal_hook_cmd(
     db_id: DbId,
     args: &[String],
 ) -> TclResult<String> {
-    let cb_meta = {
+    if args.len() > 1 {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{db_name} wal_hook ?SCRIPT?\""
+        )));
+    }
+    let (conn, cb_meta) = {
         let h = host.borrow();
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        Rc::clone(&db.cb_meta)
+        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let prev = cb_meta.borrow().wal_hook.clone();
+    let current = args.first().unwrap_or(&prev);
+    conn.set_test_wal_commit_observer(!current.is_empty())
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     if let Some(proc_arg) = args.first() {
         cb_meta.borrow_mut().wal_hook = proc_arg.clone();
     }
     Ok(prev)
+}
+
+fn step_with_wal_hook(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    db_id: DbId,
+    stmt: &mut Statement,
+) -> sqliters_types::Result<StepResult> {
+    let result = {
+        let _interp_guard = enter_interp_scope(interp);
+        stmt.step()
+    }?;
+    if !matches!(result, StepResult::Done) {
+        return Ok(result);
+    }
+    let (conn, meta) = {
+        let h = host.borrow();
+        let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
+            return Ok(result);
+        };
+        if db.cb_meta.borrow().wal_hook.is_empty() {
+            return Ok(result);
+        }
+        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+    };
+    // The pager has published the commit and the connection is available to nested SQL.
+    for (schema, frames) in conn.take_test_wal_commit_events()? {
+        let script = meta.borrow().wal_hook.clone();
+        if script.is_empty() {
+            break;
+        }
+        let mut words = parse_list(&script).unwrap_or_else(|_| vec![script]);
+        words.extend([schema, frames.to_string()]);
+        let callback = interp.eval(&format_list(&words));
+        if let Some(code) = callback.as_ref().ok().and_then(|text| parse_tcl_int(text)) {
+            if code != 0 {
+                let code = code as i32;
+                return Err(SqliteError::with_extended(code, ErrorCode::from_raw_primary(code).as_str()));
+            }
+        } else if let Err(error) = callback {
+            let _ = interp.eval(&format_list(&["bgerror".to_owned(), error.err_msg()]));
+        }
+    }
+    Ok(result)
 }
 
 fn db_incrblob_cmd(
