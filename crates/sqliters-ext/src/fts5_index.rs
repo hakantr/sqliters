@@ -8,7 +8,7 @@
 //! `Result` and stops at the first error.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
 use sqliters_types::{ErrorCode, Result, ShadowHint, SqliteError, VTabHostContext, Value};
@@ -532,6 +532,9 @@ pub(crate) struct Structure {
 /// `fts5StructureDecode`: (cookie, structure).
 pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
     let n_data = data.len();
+    if n_data < 7 {
+        return Err(corrupt());
+    }
     let cookie = get_u32(data, 0) as i32;
     let mut i = 4usize;
     let mut v2 = false;
@@ -557,6 +560,8 @@ pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
     ret.n_write_counter = wc;
     let mut n_segment = n_segment_total;
     let mut n_origin_cntr: u64 = 0;
+    // Every segment has at least one byte per serialized field.
+    let min_segment_bytes = if v2 { 8 } else { 3 };
     for i_lvl in 0..n_level as usize {
         if i >= n_data {
             return Err(corrupt());
@@ -565,10 +570,10 @@ pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
         i += n;
         let (n_total, n) = get_varint32(data, i);
         i += n;
-        if n_total < n_merge {
-            return Err(corrupt());
-        }
-        if n_total < 0 {
+        if n_total < n_merge
+            || !(0..=n_segment).contains(&n_total)
+            || n_total as usize > n_data.saturating_sub(i) / min_segment_bytes
+        {
             return Err(corrupt());
         }
         n_segment -= n_total;
@@ -621,7 +626,7 @@ pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
         }
         ret.a_level.push(lvl);
     }
-    if n_segment != 0 {
+    if n_segment != 0 || i > n_data {
         return Err(corrupt());
     }
     if v2 {
@@ -903,7 +908,7 @@ fn dlidx_lvl_prev(lvl: &mut DlidxLvl) -> bool {
 #[derive(Debug, Default)]
 struct TombstoneArray {
     n_tombstone: i32,
-    ap: Vec<Option<Data>>,
+    pages: HashMap<i32, Data>,
 }
 
 #[derive(Debug, Default)]
@@ -1926,11 +1931,10 @@ impl Fts5Index {
     fn seg_iter_alloc_tombstone(it: &mut SegIter) {
         let n_tomb = it.seg.n_pg_tombstone;
         if n_tomb > 0 {
-            let mut ap = Vec::with_capacity(n_tomb as usize);
-            ap.resize_with(n_tomb as usize, || None);
+            // The structure record supplies the page count. Cache only pages actually read.
             it.tomb = Some(Arc::new(Mutex::new(TombstoneArray {
                 n_tombstone: n_tomb,
-                ap,
+                pages: HashMap::new(),
             })));
         }
     }
@@ -2691,19 +2695,15 @@ impl Fts5Index {
         };
         let mut arr = arr.lock().unwrap_or_else(|e| e.into_inner());
         // Figure out which page the rowid might be present on.
-        let i_pg = (i_rowid % arr.n_tombstone as u64) as usize;
+        let n_tombstone = arr.n_tombstone;
+        let i_pg = (i_rowid % n_tombstone as u64) as i32;
         // If tombstone hash page iPg has not yet been loaded from the database, load it
         // now.
-        if arr.ap[i_pg].is_none() {
-            match self.data_read(ctx, tombstone_rowid(i_segid, i_pg as i32)) {
-                Ok(d) => arr.ap[i_pg] = Some(d),
-                Err(e) => return Err(e),
-            }
-        }
-        match arr.ap[i_pg].as_ref() {
-            Some(pg) => Ok(tombstone_query(pg, arr.n_tombstone, i_rowid)),
-            None => Ok(false),
-        }
+        let page = match arr.pages.entry(i_pg) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(self.data_read(ctx, tombstone_rowid(i_segid, i_pg))?),
+        };
+        Ok(tombstone_query(page, n_tombstone, i_rowid))
     }
 
     /// `fts5MultiIterNext`.
@@ -5258,3 +5258,49 @@ impl Fts5Index {
 
 mod read;
 pub(crate) use read::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structure_decode_checks_record_size_before_reserving_segments() {
+        let mut structure = Structure {
+            n_segment: 1,
+            a_level: vec![StructureLevel {
+                n_merge: 0,
+                a_seg: vec![StructureSegment {
+                    i_segid: 1,
+                    pgno_first: 1,
+                    pgno_last: 1,
+                    ..StructureSegment::default()
+                }],
+            }],
+            ..Structure::default()
+        };
+        for origin in [0, 1] {
+            structure.n_origin_cntr = origin;
+            let encoded = structure_encode(0, &structure);
+            assert_eq!(structure_decode(&encoded).unwrap(), (0, structure.clone()));
+            assert_eq!(
+                structure_decode(&encoded[..encoded.len() - 1]).unwrap_err().extended_code,
+                FTS5_CORRUPT,
+            );
+        }
+    }
+
+    #[test]
+    fn tombstone_cache_starts_without_allocating_page_slots() {
+        let mut iter = SegIter {
+            seg: StructureSegment {
+                n_pg_tombstone: 3,
+                ..StructureSegment::default()
+            },
+            ..SegIter::default()
+        };
+        Fts5Index::seg_iter_alloc_tombstone(&mut iter);
+        let tombstones = iter.tomb.as_ref().unwrap().lock().unwrap();
+        assert_eq!(tombstones.n_tombstone, 3);
+        assert_eq!(tombstones.pages.capacity(), 0);
+    }
+}
