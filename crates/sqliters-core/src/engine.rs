@@ -43472,10 +43472,14 @@ fn validate_single_trigger_definition(
                     &mut visited,
                 )?;
                 let step_scope = if let Some(ref fc) = upd.from {
+                    // renameResolveTrigger resolves the FROM clause in a SELECT over the
+                    // step's whole source list, the target first: its arguments and ON
+                    // clauses may name the target's columns.
+                    let from_scopes = push_scope(outer_scopes, &target_scope);
                     let from_cols = validate_from_clause_static(
                         fc,
                         None,
-                        outer_scopes,
+                        &from_scopes,
                         db_set,
                         &CteStore::for_schema_rename(),
                         functions,
@@ -47930,6 +47934,21 @@ fn collect_col_rename_edits_in_core(
                     edits,
                 );
             }
+            if let Some(fc) = from {
+                collect_tvf_arg_col_rename_edits(
+                    fc,
+                    view_db_id,
+                    target_db_id,
+                    target_tbl,
+                    old_col,
+                    new_col,
+                    ctes,
+                    &full_scopes,
+                    db_set,
+                    spans,
+                    edits,
+                );
+            }
             for g in group_by {
                 collect_col_rename_edits_in_expr(
                     g,
@@ -48046,6 +48065,35 @@ fn collect_col_rename_edits_in_window_spec(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// resolveSelectStep resolves the arguments of the table-valued functions of a FROM clause
+/// after its WHERE clause, in the name context of the whole FROM clause (`scopes` ends with
+/// the bindings of every FROM item), so an argument may name a column of any item.
+#[allow(clippy::too_many_arguments)]
+fn collect_tvf_arg_col_rename_edits(
+    fc: &FromClause,
+    view_db_id: DatabaseId,
+    target_db_id: DatabaseId,
+    target_tbl: &TableSchema,
+    old_col: &str,
+    new_col: &str,
+    ctes: &CteStore,
+    scopes: &[Vec<RenameColBinding>],
+    db_set: &DatabaseSet,
+    spans: &IdentSpanMap,
+    edits: &mut Vec<(TokenSpan, String)>,
+) {
+    for tos in std::iter::once(&fc.head).chain(fc.joins.iter().map(|j| &j.right)) {
+        if let TableOrSubquery::TableFunction { args, .. } = tos {
+            for a in args {
+                collect_col_rename_edits_in_expr(
+                    a, view_db_id, target_db_id, target_tbl, old_col, new_col, ctes, scopes,
+                    db_set, spans, edits,
+                );
+            }
+        }
+    }
+}
+
 fn collect_col_rename_edits_in_tos(
     tos: &TableOrSubquery,
     view_db_id: DatabaseId,
@@ -48173,24 +48221,10 @@ fn collect_col_rename_edits_in_tos(
         TableOrSubquery::TableFunction {
             schema,
             name,
-            args,
             alias,
+            ..
         } => {
-            for a in args {
-                collect_col_rename_edits_in_expr(
-                    a,
-                    view_db_id,
-                    target_db_id,
-                    target_tbl,
-                    old_col,
-                    new_col,
-                    ctes,
-                    outer_scopes,
-                    db_set,
-                    spans,
-                    edits,
-                );
-            }
+            // (the arguments: `collect_tvf_arg_col_rename_edits`, once the FROM clause is bound)
             let qn = QualifiedName {
                 schema: schema.clone(),
                 name: name.clone(),
@@ -49008,6 +49042,9 @@ fn rewrite_trigger_for_column_rename(
                 }
                 let mut step_scopes = outer_scopes.clone();
                 step_scopes.push(step_cols);
+                // renameResolveTrigger resolves the FROM clause of an UPDATE step through a
+                // copy (sqlite3SrcListDup), so its table-valued function arguments are not
+                // rewritten.
                 for asgn in &upd.assignments {
                     collect_col_rename_edits_in_expr(
                         &asgn.expr,
