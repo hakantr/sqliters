@@ -174,7 +174,11 @@ impl Host for FunctionHost<'_> {
     fn user_functions(&self, name: &str) -> Vec<Arc<FuncDef>> {
         // The functions every connection of the reference build registers at open (FTS5,
         // R-Tree, MATCH) are described by the generator's own table, with C's flags.
-        if CONNECTION_FUNCS.iter().any(|f| f.0.eq_ignore_ascii_case(name)) {
+        // The MATCH stub has those same flags in the registry. Include its definitions so
+        // the compiler can also see application replacements and additional arities.
+        if !name.eq_ignore_ascii_case("match")
+            && CONNECTION_FUNCS.iter().any(|f| f.0.eq_ignore_ascii_case(name))
+        {
             return Vec::new();
         }
         let mut out = Vec::new();

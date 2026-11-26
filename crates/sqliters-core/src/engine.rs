@@ -13308,24 +13308,28 @@ fn simple_vtab_scan_filter(expr: &Expr, allow_between: bool) -> bool {
 /// A single MATCH predicate whose operand can be resolved during prepare, while
 /// the actual comparison and any unconsumed predicate still run at execution.
 pub(crate) fn simple_vtab_match_filter(expr: &Expr) -> bool {
-    let Expr::Like {
-        expr,
-        pattern,
-        op: LikeOp::Match,
-        negated: false,
-        escape: None,
-    } = expr else {
-        return false;
-    };
     let value = |expr: &Expr| {
         matches!(expr, Expr::Bind(_) | Expr::Integer(_) | Expr::Float(_) | Expr::String(_)
             | Expr::Blob(_) | Expr::Bool(_) | Expr::Null)
     };
     let column = |expr: &Expr| matches!(expr, Expr::Column(_));
-    value(pattern) && (column(expr) || matches!(expr.as_ref(),
-        Expr::Binary { left, op: BinaryOp::Concat, right }
-            if (column(left) && value(right)) || (value(left) && column(right))
-    ))
+    match expr {
+        Expr::Like { expr, pattern, op: LikeOp::Match, negated: false, escape: None } => {
+            value(pattern) && (column(expr) || matches!(expr.as_ref(),
+                Expr::Binary { left, op: BinaryOp::Concat, right }
+                    if (column(left) && value(right)) || (value(left) && column(right))
+            ))
+        }
+        // A three-argument application MATCH is a scalar filter. Its arguments
+        // still contribute to the actual scan's used columns.
+        Expr::FunctionCall {
+            name, distinct: false, args: FunctionArgs::Exprs(args), filter: None, over: None,
+        } if name.eq_ignore_ascii_case("match") => {
+            matches!(args.as_slice(), [first, middle, last]
+                if value(first) && column(middle) && value(last))
+        }
+        _ => false,
+    }
 }
 
 struct VtabReadScan<'a> {
