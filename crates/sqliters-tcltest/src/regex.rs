@@ -360,7 +360,7 @@ impl Regex {
                 min,
                 max,
                 greedy,
-            } => self.match_repeat(inner, *min, *max, *greedy, tail, chars, pos, groups, 0),
+            } => self.match_repeat(inner, *min, *max, *greedy, tail, chars, pos, groups),
             Node::Literal(ch) => {
                 if pos < chars.len() && chars_eq(*ch, chars[pos], self.nocase) {
                     self.match_seq(tail, chars, pos + 1, groups)
@@ -427,99 +427,62 @@ impl Regex {
         chars: &[char],
         pos: usize,
         groups: &mut Vec<Option<(usize, usize)>>,
-        count: usize,
     ) -> Option<usize> {
-        if let Some(m) = max
-            && count == m
-        {
-            return self.match_seq(tail, chars, pos, groups);
+        enum Visit {
+            Repeat { position: usize, count: usize },
+            Tail { position: usize },
         }
 
-        if count < min {
-            let mut candidates = Vec::new();
-            self.collect_ends(inner, chars, pos, groups, &mut candidates);
-            let saved = groups.clone();
-            for (next_pos, grp_state) in candidates {
-                if next_pos == pos && count + 1 >= min {
-                    *groups = grp_state;
-                    if let Some(end) = self.match_seq(tail, chars, next_pos, groups) {
+        let initial_groups = groups.clone();
+        let mut pending = vec![(Visit::Repeat { position: pos, count: 0 }, initial_groups.clone())];
+        while let Some((visit, state)) = pending.pop() {
+            *groups = state;
+            let (position, count) = match visit {
+                Visit::Tail { position } => {
+                    if let Some(end) = self.match_seq(tail, chars, position, groups) {
                         return Some(end);
                     }
                     continue;
                 }
-                *groups = grp_state;
-                if let Some(end) = self.match_repeat(
-                    inner,
-                    min,
-                    max,
-                    greedy,
-                    tail,
-                    chars,
-                    next_pos,
-                    groups,
-                    count + 1,
-                ) {
+                Visit::Repeat { position, count } => (position, count),
+            };
+            if max == Some(count) {
+                if let Some(end) = self.match_seq(tail, chars, position, groups) {
                     return Some(end);
                 }
+                continue;
             }
-            *groups = saved;
-            return None;
-        }
 
-        let saved = groups.clone();
-        if greedy {
+            let can_finish = count >= min;
+            if can_finish {
+                if greedy {
+                    pending.push((Visit::Tail { position }, groups.clone()));
+                } else {
+                    let saved = groups.clone();
+                    if let Some(end) = self.match_seq(tail, chars, position, groups) {
+                        return Some(end);
+                    }
+                    *groups = saved;
+                }
+            }
+
             let mut candidates = Vec::new();
-            self.collect_ends(inner, chars, pos, groups, &mut candidates);
-            for (next_pos, grp_state) in candidates {
-                if next_pos == pos {
-                    continue;
-                }
-                *groups = grp_state;
-                if let Some(end) = self.match_repeat(
-                    inner,
-                    min,
-                    max,
-                    greedy,
-                    tail,
-                    chars,
-                    next_pos,
-                    groups,
-                    count + 1,
-                ) {
-                    return Some(end);
+            self.collect_ends(inner, chars, position, groups, &mut candidates);
+            // A heap-backed stack preserves the candidate order and the captures
+            // without adding a call frame for each repetition.
+            for (next, captures) in candidates.into_iter().rev() {
+                if next != position || !can_finish {
+                    let visit = if next == position && count + 1 >= min {
+                        Visit::Tail { position: next }
+                    } else {
+                        Visit::Repeat { position: next, count: count + 1 }
+                    };
+                    pending.push((visit, captures));
                 }
             }
-            *groups = saved;
-            self.match_seq(tail, chars, pos, groups)
-        } else {
-            if let Some(end) = self.match_seq(tail, chars, pos, groups) {
-                return Some(end);
-            }
-            *groups = saved.clone();
-            let mut candidates = Vec::new();
-            self.collect_ends(inner, chars, pos, groups, &mut candidates);
-            for (next_pos, grp_state) in candidates {
-                if next_pos == pos {
-                    continue;
-                }
-                *groups = grp_state;
-                if let Some(end) = self.match_repeat(
-                    inner,
-                    min,
-                    max,
-                    greedy,
-                    tail,
-                    chars,
-                    next_pos,
-                    groups,
-                    count + 1,
-                ) {
-                    return Some(end);
-                }
-            }
-            *groups = saved;
-            None
         }
+        *groups = initial_groups;
+        None
     }
 
     #[allow(clippy::type_complexity)]
