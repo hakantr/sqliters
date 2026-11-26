@@ -263,9 +263,19 @@ impl VfsFile for DurabilityFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TempTestDir;
     use sqliters_core::Connection;
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::Component;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     const FLAGS: OpenFlags = OpenFlags(OpenFlags::READWRITE.0 | OpenFlags::CREATE.0);
+    const CHILD_PHASE: &str = "SQLITERS_DURABILITY_TEST_CHILD_PHASE";
+    const CHILD_TEST: &str = "durability::tests::wal_recovery_after_child_exit";
+    const POWER_LOSS_EXIT: i32 = 255;
+    const LEDGER_DB: &str = "ledger.db";
 
     fn device() -> Arc<DurabilityVfs> {
         Arc::new(DurabilityVfs::new(LockGeometry::PRODUCTION, 512, 0))
@@ -284,8 +294,16 @@ mod tests {
         assert_eq!(check.rows[0].get_str(0), Some("ok"));
     }
 
-    fn wal_ledger(vfs: &Arc<DurabilityVfs>, path: &Path) -> Connection {
+    fn wal_ledger(vfs: &Arc<DurabilityVfs>, path: &Path, durable_wal_setup: bool) -> Connection {
         let db = Connection::open_with_vfs(vfs.clone(), Some(path), FLAGS).unwrap();
+        // The initial journal-mode change is a rollback transaction. EXTRA
+        // makes its journal unlink durable before the WAL workload begins.
+        db.execute_batch(if durable_wal_setup {
+            "PRAGMA synchronous=EXTRA;"
+        } else {
+            "PRAGMA synchronous=FULL;"
+        })
+        .unwrap();
         let mode = db.query("PRAGMA journal_mode=WAL", &[]).unwrap();
         assert_eq!(mode.rows[0].get_str(0), Some("wal"));
         db.execute_batch(
@@ -296,6 +314,77 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    fn export_stable_images(device: &DurabilityVfs, directory: &Path) -> io::Result<()> {
+        let mut state = active_device(&device.state).map_err(io::Error::other)?;
+        for (path, image) in &state.stable {
+            let mut parts = path.components();
+            let name = match (parts.next(), parts.next()) {
+                (Some(Component::Normal(name)), None) => name,
+                _ => return Err(io::Error::other("expected a simple durability image name")),
+            };
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(directory.join(name))?;
+            file.write_all(image)?;
+            file.sync_all()?;
+        }
+        state.lost = true;
+        Ok(())
+    }
+
+    fn run_power_loss_child(phase: &str) -> ! {
+        let (commit, durable_wal_setup) = match phase {
+            "pending" => (false, true),
+            "commit" => (true, true),
+            "retained" => (true, false),
+            _ => panic!("unexpected durability child phase: {phase:?}"),
+        };
+        let directory = std::env::current_dir().unwrap();
+        assert!(fs::read_dir(&directory).unwrap().next().is_none());
+        let vfs = device();
+        let writer = wal_ledger(&vfs, Path::new(LEDGER_DB), durable_wal_setup);
+        writer
+            .execute_batch("PRAGMA cache_spill=OFF; BEGIN; INSERT INTO ledger VALUES(2);")
+            .unwrap();
+        if commit {
+            writer.execute_batch("COMMIT;").unwrap();
+        }
+        assert_rows(&writer, &[1, 2]);
+
+        export_stable_images(&vfs, &directory).unwrap();
+        // Leave the real writer alive across loss so close cannot checkpoint or roll back.
+        std::process::exit(POWER_LOSS_EXIT);
+    }
+
+    fn assert_retained_journal_recovery(directory: &Path) {
+        let path = directory.join(LEDGER_DB);
+        let journal = directory.join("ledger.db-journal");
+        let wal = directory.join("ledger.db-wal");
+        assert!(journal.is_file());
+        let readonly = Connection::open_with_flags(&path, OpenFlags::READONLY).unwrap();
+        let error = readonly
+            .query("SELECT id FROM ledger ORDER BY id", &[])
+            .unwrap_err();
+        assert_eq!(error.extended_code, extended::SQLITE_READONLY_ROLLBACK);
+        assert_eq!(error.message, ErrorCode::ReadOnly.as_str());
+        drop(readonly);
+        assert!(journal.is_file());
+        assert!(wal.is_file());
+
+        let reader = Connection::open_with_flags(path, OpenFlags::READWRITE).unwrap();
+        let mode = reader.query("PRAGMA journal_mode", &[]).unwrap();
+        assert_eq!(mode.rows[0].get_str(0), Some("delete"));
+        let schema = reader
+            .query("SELECT name FROM sqlite_schema WHERE type='table'", &[])
+            .unwrap();
+        assert!(schema.rows.is_empty());
+        let check = reader.query("PRAGMA integrity_check", &[]).unwrap();
+        assert_eq!(check.rows[0].get_str(0), Some("ok"));
+        assert!(!journal.exists());
+        assert!(!wal.exists());
     }
 
     #[test]
@@ -353,7 +442,7 @@ mod tests {
     fn wal_recovery_keeps_committed_sql_rows_without_closing_the_writer() {
         let path = Path::new("ledger.db");
         let vfs = device();
-        let db = wal_ledger(&vfs, path);
+        let db = wal_ledger(&vfs, path, true);
         db.execute_batch("BEGIN; INSERT INTO ledger VALUES(2);")
             .unwrap();
         assert_rows(&db, &[1, 2]);
@@ -371,10 +460,70 @@ mod tests {
     }
 
     #[test]
+    fn wal_recovery_after_child_exit() {
+        if let Some(phase) = std::env::var_os(CHILD_PHASE) {
+            run_power_loss_child(phase.to_str().expect("valid durability child phase"));
+        }
+
+        let directory = TempTestDir::new("wal_durability_child");
+        for (phase, expected) in [
+            ("pending", Some(&[1][..])),
+            ("commit", Some(&[1, 2][..])),
+            ("retained", None),
+        ] {
+            let child_directory = directory.path.join(phase);
+            fs::create_dir(&child_directory).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD_TEST])
+                .env(CHILD_PHASE, phase)
+                .current_dir(&child_directory)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    child.wait().unwrap();
+                    panic!("durability child timed out in phase {phase}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let child = child.wait_with_output().unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(POWER_LOSS_EXIT),
+                "phase {phase}: stdout={:?}, stderr={:?}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+            assert!(
+                fs::metadata(child_directory.join("ledger.db-wal"))
+                    .unwrap()
+                    .len()
+                    > 32
+            );
+            if let Some(expected) = expected {
+                assert!(!child_directory.join("ledger.db-journal").exists());
+                let reader = Connection::open_with_flags(
+                    child_directory.join(LEDGER_DB),
+                    OpenFlags::READWRITE,
+                )
+                .unwrap();
+                assert_rows(&reader, expected);
+            } else {
+                assert_retained_journal_recovery(&child_directory);
+            }
+        }
+    }
+
+    #[test]
     fn failed_wal_sync_leaves_the_last_durable_commit() {
         let path = Path::new("ledger.db");
         let vfs = device();
-        let db = wal_ledger(&vfs, path);
+        let db = wal_ledger(&vfs, path, true);
         vfs.fail_sync(Path::new("ledger.db-wal"), 1).unwrap();
         let err = db
             .execute_batch("INSERT INTO ledger VALUES(2);")

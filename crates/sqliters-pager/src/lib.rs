@@ -3674,18 +3674,16 @@ impl Pager {
             }
         }
 
-        // The first successful read after a VACUUM lock error resolves the
-        // journal and compares the file version before WAL discovery.
-        // While the lock is unknown, recovery requires EXCLUSIVE first.
-        let (vacuum_recovered, vacuum_version_changed) = if self.vacuum_lock_error.is_some()
-            && self.wal.is_none()
-            && !retained_reader
-        {
-            let recovered = self.recover_hot_journal_under_shared_lock()?;
-            let version_changed = self.refresh_rollback_read_version(retained_reader)?;
-            (Some(recovered), Some(version_changed))
+        // sqlite3PagerSharedLock resolves the rollback journal and checks the
+        // file version before discovering an existing WAL. A hot journal can
+        // restore or truncate the database that the WAL would otherwise use.
+        let (recovered, version_changed) = if self.wal.is_none() {
+            let recover = !retained_reader
+                && (self.vacuum_lock_error.is_some() || (!self.immutable && !self.is_memdb_backing));
+            let recovered = recover && self.recover_hot_journal_under_shared_lock()?;
+            (recovered, self.refresh_rollback_read_version(retained_reader)?)
         } else {
-            (None, None)
+            (false, false)
         };
 
         // Pass 1 (`pagerOpenWalIfPresent`, `pager.c:3393-3421`):
@@ -3709,18 +3707,6 @@ impl Pager {
         }
 
         if self.wal.is_none() {
-            let recovered = if let Some(recovered) = vacuum_recovered {
-                recovered
-            } else if retained_reader || self.immutable || self.is_memdb_backing {
-                false
-            } else {
-                self.recover_hot_journal_under_shared_lock()?
-            };
-            let version_changed = if let Some(changed) = vacuum_version_changed {
-                changed
-            } else {
-                self.refresh_rollback_read_version(retained_reader)?
-            };
             let cached_header = !recovered && !version_changed && self.header_loaded && self.page_size_fixed
                 && self.cache.slot_of(1).is_some()
                 && (self.suppress_auto_wal
@@ -7507,7 +7493,7 @@ impl Pager {
         if self.readonly {
             return Err(SqliteError::with_extended(
                 extended::SQLITE_READONLY_ROLLBACK,
-                "unable to open database: hot journal requires write access for recovery",
+                ErrorCode::ReadOnly.as_str(),
             ));
         }
 
