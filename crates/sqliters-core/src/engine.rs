@@ -60917,6 +60917,7 @@ fn validate_expr_static_with_win_stage(
             let is_vtab_match = *op == LikeOp::Match
                 && escape.is_none()
                 && !functions.has_scalar_name("match")
+                && !functions.scalar_mask_matches(fname, Some(argc))
                 && expr_is_vtab_column_in_scopes(txt_e, scopes);
             if !is_vtab_match
                 && (matches!(op, LikeOp::Regexp | LikeOp::Match)

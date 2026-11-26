@@ -7670,7 +7670,7 @@ fn refine_prepare_error(
     inner: &mut ConnectionInner,
     stmt: Option<&Stmt>,
     sql: &str,
-    error: SqliteError,
+    mut error: SqliteError,
 ) -> SqliteError {
     if error.code != ErrorCode::Error {
         return error;
@@ -7678,6 +7678,29 @@ fn refine_prepare_error(
     if let Some(Stmt::Select(select)) = stmt {
         if let Some(diagnostic) = vdbe_host::scalar_when_row_subquery_error(inner, select, sql, &error.message) {
             return diagnostic;
+        }
+        // The AST stores a MATCH operator without its spelling. Recover an unambiguous
+        // token for the masked function diagnostic without preparing the virtual scan again.
+        let masked_match = inner.functions.scalar_mask_matches("match", Some(2))
+            && matches!(&select.body.head, SelectCore::Select {
+                selection: Some(Expr::Like { op: sqliters_syntax::LikeOp::Match, escape: None, .. }),
+                ..
+            });
+        let diagnostic = match error.message.as_str() {
+            "no such function: match" => Some(("no such function: ", "")),
+            "wrong number of arguments to function match()" => {
+                Some(("wrong number of arguments to function ", "()"))
+            }
+            _ => None,
+        };
+        if masked_match && let Some((prefix, suffix)) = diagnostic
+            && let Ok(tokens) = sqliters_syntax::tokenize(sql)
+        {
+            let mut matches = tokens.iter().filter(|token| token.kind == sqliters_syntax::TokenKind::Match);
+            if let (Some(token), None) = (matches.next(), matches.next()) {
+                error.message = format!("{prefix}{}{suffix}", token.text);
+                return error.with_offset(token.offset);
+            }
         }
         return prepare_name_error_offset(inner, sql, error, |_| true);
     }
