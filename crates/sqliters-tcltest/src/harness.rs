@@ -2378,7 +2378,11 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     let (mut opts, vfs) = {
         let mut h = host.borrow_mut();
         h.sqlite_initialized = true;
-        let vfs = match requested_vfs {
+        let uri_vfs = (uri || h.default_uri)
+            .then(|| Connection::uri_selected_vfs_name(raw_path))
+            .flatten();
+        let selected_vfs = uri_vfs.as_deref().or(requested_vfs);
+        let vfs = match selected_vfs {
             None | Some("") => h.disk_vfs(),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
             Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
@@ -2390,6 +2394,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     let mut base_flags = if readonly {
         OpenFlags::READONLY
     } else if create {
+            Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
         OpenFlags::READWRITE | OpenFlags::CREATE
     } else {
         OpenFlags::READWRITE

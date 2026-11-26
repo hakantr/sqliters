@@ -959,6 +959,22 @@ fn parse_uri_bool(v: &str) -> bool {
     t.parse::<i64>().is_ok_and(|n| n != 0)
 }
 
+fn uri_query_pairs(query: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    query.split('&').filter_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        Some((decode_uri_component(key), decode_uri_component(value)))
+    })
+}
+
+#[cfg(feature = "test-diagnostics")]
+pub(crate) fn uri_selected_vfs_name(uri: &str) -> Option<String> {
+    let path = uri.strip_prefix("file:")?.split('#').next()?;
+    let (_, query) = path.split_once('?')?;
+    uri_query_pairs(query)
+        .filter_map(|(key, value)| (key == "vfs").then_some(value))
+        .last()
+}
+
 /// Parses a filename or `file:` URI (`sqlite3ParseUri` in `sqlite/src/main.c:3150-3355`).
 pub(crate) fn parse_sqlite_uri(
     z_file: &str,
@@ -976,6 +992,7 @@ pub(crate) fn parse_sqlite_uri(
             create_if_missing: default_create && !is_conn_readonly,
             explicit_mode: false,
             immutable: false,
+            readonly_shm: false,
             enable_8_3_names: false,
             sqlite_memdb: false,
         });
@@ -989,10 +1006,10 @@ pub(crate) fn parse_sqlite_uri(
             create_if_missing: true,
             explicit_mode: false,
             immutable: false,
+            readonly_shm: false,
             enable_8_3_names: false,
             sqlite_memdb: false,
         });
-            readonly_shm: false,
     }
     if !uri_enabled || !z_file.starts_with("file:") {
         return Ok(ParsedOpenTarget {
@@ -1003,10 +1020,10 @@ pub(crate) fn parse_sqlite_uri(
             create_if_missing: default_create && !is_conn_readonly,
             explicit_mode: false,
             immutable: false,
+            readonly_shm: false,
             enable_8_3_names: false,
             sqlite_memdb: false,
         });
-            readonly_shm: false,
     }
 
     let rest = &z_file[5..];
@@ -1020,7 +1037,6 @@ pub(crate) fn parse_sqlite_uri(
         let (auth, path_rem) = match after_slashes.find('/') {
             Some(idx) => (&after_slashes[..idx], &after_slashes[idx..]),
             None => (after_slashes, ""),
-            readonly_shm: false,
         };
         if !auth.is_empty() && !auth.eq_ignore_ascii_case("localhost") {
             return Err(SqliteError::new(
@@ -1038,35 +1054,14 @@ pub(crate) fn parse_sqlite_uri(
     let mut explicit_mode = false;
     let mut mode_memory = false;
     let mut immutable = false;
+    let mut readonly_shm = None;
     let mut enable_8_3_names = false;
-    let mut sqlite_memdb = false;
+    let mut selected_vfs = None;
 
     if let Some(query) = query_opt {
-        for pair in query.split('&') {
-            if pair.is_empty() {
-                continue;
-            }
-            let (raw_k, raw_v) = match pair.split_once('=') {
-                Some((k, v)) => (k, v),
-                None => continue,
-            };
-            let key = decode_uri_component(raw_k);
-            let val = decode_uri_component(raw_v);
+        for (key, val) in uri_query_pairs(query) {
             match key.as_str() {
-                "vfs" => {
-    let mut readonly_shm = None;
-                    let known = matches!(
-                        val.as_str(),
-                        "unix" | "unix-none" | "unix-dotfile" | "unix-excl" | "memdb"
-                    ) || custom_vfs_name.is_some_and(|cv| cv == val);
-                    if !known {
-                        return Err(SqliteError::new(
-                            ErrorCode::Error,
-                            format!("no such vfs: {val}"),
-                        ));
-                    }
-                    sqlite_memdb = val == "memdb";
-                }
+                "vfs" => selected_vfs = Some(val),
                 "cache" => {
                     if val != "shared" && val != "private" {
                         return Err(SqliteError::new(
@@ -1120,14 +1115,14 @@ pub(crate) fn parse_sqlite_uri(
                 }
                 "immutable" => {
                     if parse_uri_bool(&val) {
-                "readonly_shm" => {
-                    // sqlite3_uri_parameter returns the first matching parameter.
-                    readonly_shm.get_or_insert_with(|| parse_uri_bool(&val));
-                }
                         immutable = true;
                         readonly = true;
                         create_if_missing = false;
                     }
+                }
+                "readonly_shm" => {
+                    // sqlite3_uri_parameter returns the first matching parameter.
+                    readonly_shm.get_or_insert_with(|| parse_uri_bool(&val));
                 }
                 "8_3_names" => {
                     enable_8_3_names = parse_uri_bool(&val);
@@ -1136,6 +1131,13 @@ pub(crate) fn parse_sqlite_uri(
             }
         }
     }
+    if let Some(name) = &selected_vfs
+        && !matches!(name.as_str(), "unix" | "unix-none" | "unix-dotfile" | "unix-excl" | "memdb")
+        && custom_vfs_name != Some(name.as_str())
+    {
+        return Err(SqliteError::new(ErrorCode::Error, format!("no such vfs: {name}")));
+    }
+    let sqlite_memdb = selected_vfs.as_deref() == Some("memdb");
 
     if mode_memory {
         return Ok(ParsedOpenTarget {
@@ -1146,9 +1148,9 @@ pub(crate) fn parse_sqlite_uri(
             create_if_missing: true,
             explicit_mode,
             immutable: false,
+            readonly_shm: false,
             enable_8_3_names,
             sqlite_memdb,
-            readonly_shm: false,
         });
     }
 
@@ -1162,9 +1164,9 @@ pub(crate) fn parse_sqlite_uri(
             create_if_missing: true,
             explicit_mode,
             immutable: false,
+            readonly_shm: false,
             enable_8_3_names,
             sqlite_memdb,
-            readonly_shm: false,
         });
     }
     if decoded_path.is_empty() {
@@ -1176,9 +1178,9 @@ pub(crate) fn parse_sqlite_uri(
             create_if_missing,
             explicit_mode,
             immutable,
+            readonly_shm: false,
             enable_8_3_names,
             sqlite_memdb,
-            readonly_shm: false,
         });
     }
 
@@ -1190,9 +1192,9 @@ pub(crate) fn parse_sqlite_uri(
         create_if_missing,
         explicit_mode,
         immutable,
+        readonly_shm: readonly_shm.unwrap_or_default(),
         enable_8_3_names,
         sqlite_memdb,
-        readonly_shm: readonly_shm.unwrap_or_default(),
     })
 }
 
@@ -1331,9 +1333,9 @@ fn exec_attach_database(
             lock_geometry: Some(ctx.db_set.lock_geometry()),
             db_kind: Some(DatabaseKind::NamedDisk),
             immutable: parsed.immutable,
+            readonly_shm: parsed.readonly_shm,
             ..PagerOpenOptions::default()
         };
-            readonly_shm: parsed.readonly_shm,
         if parsed.readonly {
             Btree::open_with_options(
                 vfs,

@@ -3481,6 +3481,13 @@ impl Connection {
         parse_sqlite_uri(uri, true, false, true, None).is_ok_and(|target| target.sqlite_memdb)
     }
 
+    /// Resolve the URI override before a fixture selects a VFS from its registry.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn uri_selected_vfs_name(uri: &str) -> Option<String> {
+        engine::uri_selected_vfs_name(uri)
+    }
+
     /// Opens or creates a SQLite Format 3 database (`":memory:"` -> [`DatabaseKind::Memory`],
     /// `""` -> isolated [`DatabaseKind::PrivateTemporary`], named path -> [`DatabaseKind::NamedDisk`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
