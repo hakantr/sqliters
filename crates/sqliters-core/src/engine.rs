@@ -44512,7 +44512,15 @@ fn rename_table_in_catalogue(
     *ctx.schema_changed_in_tx = true;
     if let Some(vrename) = vrename {
         // `OP_VRename`, then the schema is read again (`renameReloadSchema`).
-        vrename(ctx)?;
+        // OP_VRename enables legacy ALTER while the module renames its shadow tables.
+        // Only the outer rename validates the completed view and trigger catalogue.
+        let was_legacy = *ctx.legacy_alter_table;
+        *ctx.legacy_alter_table = true;
+        let rename_result = vrename(ctx);
+        if !was_legacy {
+            *ctx.legacy_alter_table = false;
+        }
+        rename_result?;
         // `renameReloadSchema`: the OP_SetCookie of this statement runs after OP_VRename
         // with the value compiled in before it — the cookie the statement started with,
         // plus one — whatever the ALTER TABLE statements of xRename set meanwhile.
