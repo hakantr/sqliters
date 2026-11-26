@@ -55,7 +55,7 @@ use sqliters_pager::{PagerOpenOptions, TransactionState};
 use sqliters_syntax::{
     BindParam, Expr, FromClause, FunctionArgs, InsertSource, PragmaValue, ResultColumn, SelectCore,
     SelectStmt, Stmt, TableOrSubquery, UpsertAction, WindowFrameBound, WindowRef, WindowSpec, parse_one,
-    parse_one_for_prepare,
+    parse_one_for_prepare, parse_one_for_prepare_limited,
 };
 pub use sqliters_syntax::{ColumnRef, QualifiedName};
 pub use sqliters_types::{
@@ -5090,6 +5090,16 @@ impl Connection {
         }
     }
 
+    /// Reads or changes `SQLITE_LIMIT_FUNCTION_ARG`, returning the previous limit.
+    /// A negative value leaves the limit unchanged. Existing statements keep their plan.
+    pub fn set_function_arg_limit(&self, limit: isize) -> usize {
+        let Ok(mut session) = self.shared.enter() else { return SQLITE_MAX_FUNCTION_ARG; };
+        if session.inner().ensure_usable().is_err() {
+            return SQLITE_MAX_FUNCTION_ARG;
+        }
+        session.inner_mut().db_set.set_function_arg_limit(limit)
+    }
+
     /// Configures the connection's hard `SQLITE_MAX_COLUMN` ceiling (`1..=32767`, default `2000`)
     /// and sets `SQLITE_LIMIT_COLUMN` to the same effective ceiling, returning the effective ceiling.
     pub fn set_max_column_ceiling(&self, ceiling: usize) -> usize {
@@ -9970,7 +9980,7 @@ impl Statement {
         let _ = cgen::take_c_temp_opened();
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
-        let (stmt_opt, tail) = match parse_one_for_prepare(sql) {
+        let (stmt_opt, tail) = match parse_one_for_prepare_limited(sql, inner.db_set.function_arg_limit()) {
             Ok(x) => x,
             Err(e) => {
                 if !cgen::is_explain(sql) {
@@ -11275,7 +11285,11 @@ impl Statement {
 
     fn recompile_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
         for _ in 0..SQLITE_MAX_SCHEMA_RETRY {
-            let parsed_stmt = parse_one_for_prepare(&self.raw_sql).ok().and_then(|(st, _)| st);
+            let parsed_stmt = match parse_one_for_prepare_limited(&self.raw_sql, inner.db_set.function_arg_limit()) {
+                Ok((stmt, _)) => stmt,
+                Err(_) if cgen::is_explain(&self.raw_sql) => None,
+                Err(error) => return Err(error),
+            };
             let select_schema_use = parsed_stmt.as_ref().and_then(|st| select_schema_use_of(inner, st, &self.raw_sql));
             let needs_schema = select_schema_use.as_ref().map_or_else(
                 || parsed_stmt.as_ref().is_some_and(stmt_loads_schema_on_prepare), |usage| usage.reads_schema,

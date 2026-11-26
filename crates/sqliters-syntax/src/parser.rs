@@ -38,21 +38,27 @@ impl IdentSpanMap {
 /// Parses a single SQL statement from the beginning of `sql`, returning `(Some(stmt), remaining_tail)`
 /// or `(None, "")` if `sql` contains only whitespace, comments, and/or empty semicolons.
 pub fn parse_one(sql: &str) -> Result<(Option<Stmt>, &str)> {
-    let (stmt, _spans, tail) = parse_one_inner(sql, false, false)?;
+    let (stmt, _spans, tail) = parse_one_inner(sql, false, false, SQLITE_MAX_FUNCTION_ARG)?;
     Ok((stmt, tail))
 }
 
 /// Parses a statement for preparation, where trigger body validation can consult the schema.
 #[doc(hidden)]
 pub fn parse_one_for_prepare(sql: &str) -> Result<(Option<Stmt>, &str)> {
-    let (stmt, _spans, tail) = parse_one_inner(sql, false, true)?;
+    parse_one_for_prepare_limited(sql, SQLITE_MAX_FUNCTION_ARG)
+}
+
+/// Parses application SQL with its connection's function argument limit.
+#[doc(hidden)]
+pub fn parse_one_for_prepare_limited(sql: &str, function_arg_limit: usize) -> Result<(Option<Stmt>, &str)> {
+    let (stmt, _spans, tail) = parse_one_inner(sql, false, true, function_arg_limit.min(SQLITE_MAX_FUNCTION_ARG))?;
     Ok((stmt, tail))
 }
 
 /// Parses a single SQL statement while recording the exact source [`TokenSpan`] of every parsed
 /// identifier in the returned [`IdentSpanMap`].
 pub fn parse_one_with_spans(sql: &str) -> Result<(Option<Stmt>, IdentSpanMap, &str)> {
-    parse_one_inner(sql, true, false)
+    parse_one_inner(sql, true, false, SQLITE_MAX_FUNCTION_ARG)
 }
 
 /// Returns the collation named by the root of one CREATE INDEX term.
@@ -75,6 +81,7 @@ fn parse_one_inner(
     sql: &str,
     track_spans: bool,
     defer_trigger_returning: bool,
+    function_arg_limit: usize,
 ) -> Result<(Option<Stmt>, IdentSpanMap, &str)> {
     let prefix_end = first_statement_end_offset(sql);
     let prefix = &sql[..prefix_end];
@@ -90,6 +97,7 @@ fn parse_one_inner(
             {
                 disambiguate_window_keywords(&mut head);
                 let mut hp = Parser::new(&prefix[..off], &head, false);
+                hp.function_arg_limit = function_arg_limit;
                 while hp.eat(TokenKind::Semi) {}
                 if !hp.at(TokenKind::Eof) {
                     match hp.parse_stmt() {
@@ -116,6 +124,7 @@ fn parse_one_inner(
     disambiguate_window_keywords(&mut tokens);
     let mut parser = Parser::new(prefix, &tokens, track_spans);
     parser.defer_trigger_returning = defer_trigger_returning;
+    parser.function_arg_limit = function_arg_limit;
     while parser.eat(TokenKind::Semi) {}
     if parser.at(TokenKind::Eof) {
         return Ok((None, IdentSpanMap::default(), ""));
@@ -215,6 +224,7 @@ struct Parser<'a> {
     tokens: &'a [Token<'a>],
     pos: usize,
     expr_depth: usize,
+    function_arg_limit: usize,
     max_param_idx: usize,
     named_params: HashMap<String, usize>,
     track_spans: bool,
@@ -231,6 +241,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             expr_depth: 0,
+            function_arg_limit: SQLITE_MAX_FUNCTION_ARG,
             max_param_idx: 0,
             named_params: HashMap::new(),
             track_spans,
@@ -299,6 +310,13 @@ impl<'a> Parser<'a> {
         } else {
             Err(self.syntax_err_at(tok, format!("near \"{}\": syntax error", tok.text)))
         }
+    }
+
+    fn check_function_arguments(&self, name: Token<'a>, count: usize) -> Result<()> {
+        if count > self.function_arg_limit {
+            return Err(self.syntax_err_at(name, format!("too many arguments on function {}", name.text)));
+        }
+        Ok(())
     }
 
     fn syntax_err_at(&self, tok: Token<'a>, msg: impl Into<String>) -> SqliteError {
@@ -3125,6 +3143,7 @@ impl<'a> Parser<'a> {
                         } else {
                             None
                         };
+                        self.check_function_arguments(kw, 2 + usize::from(escape.is_some()))?;
                         let op = match kw.kind {
                             TokenKind::Glob => LikeOp::Glob,
                             TokenKind::Regexp => LikeOp::Regexp,
@@ -3520,11 +3539,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         self.expect(TokenKind::Rp)?;
-                        if exprs.len() > SQLITE_MAX_FUNCTION_ARG {
-                            return Err(self.syntax_err_at(
-                                tok, format!("too many arguments on function {}", tok.text),
-                            ));
-                        }
+                        self.check_function_arguments(tok, exprs.len())?;
                         FunctionArgs::Exprs(exprs)
                     };
                     let filter = if self.eat(TokenKind::Filter) {

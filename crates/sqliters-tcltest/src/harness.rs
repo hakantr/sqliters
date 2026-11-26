@@ -4205,7 +4205,7 @@ fn cmd_sqlite3_limit(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclR
         }
         "SQLITE_LIMIT_COMPOUND_SELECT" | "4" => Ok("500".to_string()),
         "SQLITE_LIMIT_VDBE_OP" | "5" => Ok("250000000".to_string()),
-        "SQLITE_LIMIT_FUNCTION_ARG" | "6" => Ok("127".to_string()),
+        "SQLITE_LIMIT_FUNCTION_ARG" | "6" => Ok(conn.set_function_arg_limit(val as isize).to_string()),
         "SQLITE_LIMIT_LIKE_PATTERN_LENGTH" | "8" => Ok("50000".to_string()),
         "SQLITE_LIMIT_VARIABLE_NUMBER" | "9" => Ok("999".to_string()),
         "SQLITE_LIMIT_TRIGGER_DEPTH" | "10" => {
@@ -7097,6 +7097,7 @@ fn cmd_check_function_registration(host: &SharedHost, name: &str, args: &[String
         }
     }
     let maximum_name = format!("nullx{suffix}");
+    conn.set_function_arg_limit(isize::MAX);
     register_null_function(&conn, &maximum_name, sqliters_types::SQLITE_MAX_FUNCTION_ARG as i32, scalar, None)
         .map_err(|_| failed())?;
     Ok(String::new())

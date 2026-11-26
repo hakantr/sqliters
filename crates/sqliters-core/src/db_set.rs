@@ -16,7 +16,7 @@ use sqliters_btree::{AutoVacuumPagesCallback, Btree};
 use sqliters_pager::{AutoVacuumMode, LockingMode, PagerOpenOptions, TransactionState, WalCheckpointMode};
 use sqliters_syntax::{QualifiedName, TriggerTiming};
 use sqliters_types::{
-    DatabaseId, DatabaseKind, ErrorCode, LockGeometry, Result, SQLITE_MAX_ATTACHED, SqliteError,
+    DatabaseId, DatabaseKind, ErrorCode, LockGeometry, Result, SQLITE_MAX_ATTACHED, SQLITE_MAX_FUNCTION_ARG, SqliteError,
     TextEncoding,
 };
 use sqliters_vdbe::BtreeAccess;
@@ -292,6 +292,7 @@ pub struct DatabaseSet {
     expr_depth_limit: usize,
     max_column_ceiling: usize,
     column_limit: usize,
+    function_arg_limit: usize,
     trigger_steps_limit: usize,
     trigger_depth_limit: usize,
     /// `db->flags & SQLITE_CorruptRdOnly`: a statement failed with SQLITE_CORRUPT inside the
@@ -434,6 +435,7 @@ impl DatabaseSet {
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
             max_column_ceiling: SQLITE_MAX_COLUMN,
             column_limit: SQLITE_MAX_COLUMN,
+            function_arg_limit: SQLITE_MAX_FUNCTION_ARG,
             trigger_steps_limit: SQLITE_MAX_TRIGGER_STEPS,
             corrupt_rdonly: false,
             cache_spill: true,
@@ -775,6 +777,18 @@ impl DatabaseSet {
     #[inline]
     pub const fn column_limit(&self) -> usize {
         self.column_limit
+    }
+
+    pub const fn function_arg_limit(&self) -> usize {
+        self.function_arg_limit
+    }
+
+    pub fn set_function_arg_limit(&mut self, limit: isize) -> usize {
+        let previous = self.function_arg_limit;
+        if limit >= 0 {
+            self.function_arg_limit = (limit as usize).min(SQLITE_MAX_FUNCTION_ARG);
+        }
+        previous
     }
 
     /// Current hard `SQLITE_MAX_COLUMN` ceiling on this connection.
