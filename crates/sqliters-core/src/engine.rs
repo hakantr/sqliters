@@ -429,6 +429,26 @@ pub enum BusyPolicy {
     Custom(Box<dyn FnMut(u32) -> bool + Send>),
 }
 
+pub(crate) struct CheckpointBusy {
+    next_call: Option<u32>,
+    started: std::time::Instant,
+}
+
+impl CheckpointBusy {
+    pub(crate) fn new() -> Self {
+        Self { next_call: Some(0), started: std::time::Instant::now() }
+    }
+
+    fn call(&mut self, policy: &mut BusyPolicy) -> Result<bool> {
+        let Some(count) = self.next_call else {
+            return Ok(false);
+        };
+        let retry = policy.invoke_once_fallible(count, self.started)?;
+        self.next_call = retry.then_some(count.saturating_add(1));
+        Ok(retry)
+    }
+}
+
 impl BusyPolicy {
     #[inline]
     pub(crate) fn has_handler(&self) -> bool {
@@ -497,12 +517,13 @@ impl BusyPolicy {
         &mut self,
         btree: &mut Btree,
         mode: WalCheckpointMode,
+        busy: &mut CheckpointBusy,
     ) -> Result<WalCheckpointResult> {
         if mode > WalCheckpointMode::Passive && self.has_handler() {
-            let start = std::time::Instant::now();
             let mut panic_err: Option<SqliteError> = None;
             let res = {
-                let mut cb = |count: u32| match self.invoke_once_fallible(count, start) {
+                // sqlite3InvokeBusyHandler shares nBusy across write/read locks and schemas.
+                let mut cb = |_| match busy.call(self) {
                     Ok(v) => v,
                     Err(e) => {
                         panic_err = Some(e);
@@ -51856,6 +51877,7 @@ fn exec_pragma(
                 db_id.index()..db_id.index() + 1
             };
             let mut res = WalCheckpointResult::not_wal();
+            let mut busy = CheckpointBusy::new();
             for db_id in targets.map(DatabaseId) {
                 if db_id == DatabaseId::TEMP {
                     continue;
@@ -51892,7 +51914,7 @@ fn exec_pragma(
                 let checkpoint = if bt.pager().wal().is_none() {
                     WalCheckpointResult::not_wal()
                 } else {
-                    ctx.busy_policy.checkpoint_btree(bt, mode)?
+                    ctx.busy_policy.checkpoint_btree(bt, mode, &mut busy)?
                 };
                 res.busy |= checkpoint.busy;
                 // sqlite3Checkpoint reports the first schema's counters for an unqualified PRAGMA.

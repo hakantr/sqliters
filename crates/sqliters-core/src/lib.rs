@@ -2306,6 +2306,7 @@ impl ConnectionInner {
         };
 
         let mut final_res = WalCheckpointResult::not_wal();
+        let mut busy = engine::CheckpointBusy::new();
         for db_id in targets {
             if db_id == DatabaseId::TEMP {
                 continue;
@@ -2338,7 +2339,7 @@ impl ConnectionInner {
             if bt.pager().wal().is_none() {
                 continue;
             }
-            let r = self.busy_policy.checkpoint_btree(bt, mode)?;
+            let r = self.busy_policy.checkpoint_btree(bt, mode, &mut busy)?;
             final_res.busy |= r.busy;
             if final_res.n_log < 0 {
                 final_res.n_log = r.n_log;
