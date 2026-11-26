@@ -415,6 +415,102 @@ pub struct QueryResult {
     pub rows: Vec<Row>,
 }
 
+/// A callback's temporary access to its already-active SQL session.
+#[doc(hidden)]
+#[cfg(feature = "test-diagnostics")]
+pub trait ScopedScalarSql {
+    /// Execute one ordinary statement and report how much SQL was consumed.
+    fn execute_one(
+        &mut self,
+        sql: &str,
+        first_row_only: bool,
+        binding: &mut dyn FnMut(&str) -> Option<Value>,
+    ) -> Result<(usize, QueryResult)>;
+}
+
+#[cfg(feature = "test-diagnostics")]
+struct ScopedScalarSession<'a> {
+    shared: &'a Arc<ConnectionShared>,
+    inner: &'a mut ConnectionInner,
+}
+
+#[cfg(feature = "test-diagnostics")]
+impl ScopedScalarSql for ScopedScalarSession<'_> {
+    fn execute_one(
+        &mut self,
+        sql: &str,
+        first_row_only: bool,
+        binding: &mut dyn FnMut(&str) -> Option<Value>,
+    ) -> Result<(usize, QueryResult)> {
+        let (parsed, _) = parse_one_for_prepare(sql)?;
+        // DDL, mutable connection settings and raw handle control are outside
+        // this loan. Ordinary SQL still uses the real prepare and authorizer.
+        match parsed.as_ref() {
+            None | Some(Stmt::Select(_) | Stmt::Begin { .. } | Stmt::Commit
+                | Stmt::Rollback { savepoint: None }) => {}
+            Some(Stmt::Insert(insert)) if insert.returning.is_empty() => {}
+            Some(Stmt::Update(update)) if update.returning.is_empty() => {}
+            Some(Stmt::Delete(delete)) if delete.returning.is_empty() => {}
+            _ => return Err(SqliteError::new(ErrorCode::Locked, "database table is locked")),
+        }
+        let inner = &mut *self.inner;
+        inner.ensure_usable()?;
+        let mut stmt = Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2)?;
+        let consumed = sql.len() - stmt.tail().len();
+        let result = (|| {
+            let names = stmt.named_parameters().clone();
+            for (name, position) in names {
+                let value = execution_context::catch_callback_panic("SQL parameter binding", || {
+                    Ok(binding(&name))
+                })?;
+                if let Some(value) = value
+                    && let Err(error) = stmt.set_bound_value(position, value, inner.binding_settings())
+                {
+                    let error = Statement::positional_bind_error(inner, error);
+                    if error.code != ErrorCode::TooBig {
+                        return Err(error);
+                    }
+                }
+            }
+            let mut rows = Vec::new();
+            while let StepResult::Row(row) = stmt.step_in_session(self.shared, inner)? {
+                rows.push(row);
+                if first_row_only {
+                    break;
+                }
+            }
+            Ok(QueryResult {
+                column_names: stmt.column_names.clone(),
+                rows,
+            })
+        })();
+        let finalized = stmt.finalize_in_session(self.shared, inner);
+        let result = result?;
+        finalized?;
+        Ok((consumed, result))
+    }
+}
+
+#[cfg(feature = "test-diagnostics")]
+fn call_scoped_scalar_in_session(
+    shared: &Arc<ConnectionShared>,
+    inner: &mut ConnectionInner,
+    invocation: execution_context::ScopedScalarInvocation,
+    args: &[RuntimeValue],
+) -> Option<Result<RuntimeValue>> {
+    if inner.scoped_scalar_active {
+        return None;
+    }
+    inner.scoped_scalar_active = true;
+    inner.publish(shared);
+    let result = invocation.call(args, inner.strict_subtype, &mut ScopedScalarSession {
+        shared,
+        inner,
+    });
+    inner.scoped_scalar_active = false;
+    Some(result)
+}
+
 /// Outcome of [`Statement::step`] (`SQLITE_ROW` vs `SQLITE_DONE`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepResult {
@@ -1120,6 +1216,8 @@ pub(crate) struct ConnectionInner {
     pub(crate) authorizer: AuthorizerSlot,
     pub(crate) trace_hook: Option<TraceHookCallback>,
     pub(crate) strict_subtype: bool,
+    #[cfg(feature = "test-diagnostics")]
+    scoped_scalar_active: bool,
     pub(crate) explicit_tx: bool,
     pub(crate) implicit_savepoint_tx: bool,
     pub(crate) in_user_btree_tx: bool,
@@ -3848,6 +3946,8 @@ impl Connection {
             authorizer: AuthorizerSlot::default(),
             trace_hook: None,
             strict_subtype: true,
+            #[cfg(feature = "test-diagnostics")]
+            scoped_scalar_active: false,
             explicit_tx: false,
             implicit_savepoint_tx: false,
             in_user_btree_tx: false,
@@ -5230,14 +5330,49 @@ impl Connection {
         func: ScalarFunctionCallback,
         auxiliary_callback: Option<execution_context::ScalarAuxiliaryCallback>,
     ) -> Result<()> {
+        self.install_scalar_definition(name, arity, |registry| {
+            registry.register_scalar_with_runtime_flags(
+                name, arity, flags, runtime_flags, func, auxiliary_callback,
+            );
+        })
+    }
+
+    /// Registers a fixture callback that can borrow the active session at a supported call site.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_scoped_scalar_function(
+        &self,
+        name: &str,
+        num_args: i32,
+        flags: FunctionFlags,
+        callback: impl Fn(&[RuntimeValue], Option<&mut dyn ScopedScalarSql>) -> Result<RuntimeValue>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<()> {
+        let arity = Self::checked_function_arity(name, num_args)?;
+        let callback: execution_context::ScopedScalarCallback = Arc::new(callback);
+        let plain = Arc::clone(&callback);
+        self.install_scalar_definition(name, arity, |registry| {
+            registry.register_scalar_with_runtime_flags(
+                name, arity, flags, flags, Arc::new(move |args| plain(args, None)), None,
+            );
+            registry.attach_scoped_scalar(name, arity, callback);
+        })
+    }
+
+    fn install_scalar_definition(
+        &self,
+        name: &str,
+        arity: Option<usize>,
+        register: impl FnOnce(&mut FunctionRegistry),
+    ) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         let replacing = cgen::registration_replaces_definition(&inner.functions, name, arity);
         inner.prepare_function_change(replacing)?;
-        inner.functions.register_scalar_with_runtime_flags(
-            name, arity, flags, runtime_flags, func, auxiliary_callback,
-        );
+        register(&mut inner.functions);
         if replacing {
             inner.schema_generation += 1;
             inner.v1_expire_generation += 1;
@@ -14639,18 +14774,57 @@ impl Statement {
                     let encoding = inner.effective_encoding();
                     let rt_snapshot = vm.runtime_ctx;
                     let prepared_functions = inner.functions.function_registry_at(*function_generation);
-                    let mut services = ExecutionContext {
-                        interrupt_flag: &inner.active_interrupt_flag,
-                        runtime: &rt_snapshot,
-                        encoding,
-                        functions: prepared_functions.as_ref().unwrap_or(&inner.functions),
-                        collations: &inner.collations,
-                        progress: &mut inner.progress,
-                        strict_subtype: inner.strict_subtype,
-                    };
-                    vm.step_observing_scan(
-                        &mut inner.db_set, &mut services, scan_vm.as_ref().map(|_| &mut scan_events),
-                    )
+                    #[cfg(feature = "test-diagnostics")]
+                    let scoped_step = self.compiled_vdbe.as_ref().filter(|program| {
+                        use sqliters_vdbe::{Opcode, P4};
+                        let functions = prepared_functions.as_ref().unwrap_or(&inner.functions);
+                        !inner.scoped_scalar_active
+                            && program.read_only
+                            && program.num_cursors == 0
+                            && program.referenced_db_mask() == 0
+                            && !program.uses_step_clock(inner.db_set.main_btree().pager().db_kind())
+                            && (encoding == TextEncoding::Utf8
+                                || !program.ops.iter().any(|op| op.opcode == Opcode::Cast))
+                            && program.ops.iter().any(|op| {
+                                matches!(&op.p4, P4::Func { name, argc }
+                                    if functions.has_scoped_scalar(name, *argc))
+                            })
+                    }).map(|_| {
+                        // This program never holds a B-tree borrow. The normal
+                        // active statement lease stays registered while SQL runs.
+                        let functions = prepared_functions.as_ref().unwrap_or(&inner.functions).clone();
+                        let mut services = execution_context::ScopedReadServices {
+                            shared, inner, functions, runtime: rt_snapshot,
+                        };
+                        let result = vm.step_observing_scan(
+                            &mut execution_context::TablelessStorage, &mut services,
+                            scan_vm.as_ref().map(|_| &mut scan_events),
+                        );
+                        services.refresh_changes();
+                        vm.runtime_ctx.last_insert_rowid = services.runtime.last_insert_rowid;
+                        vm.runtime_ctx.last_changes = services.runtime.last_changes;
+                        vm.runtime_ctx.total_changes = services.runtime.total_changes;
+                        vm.runtime_ctx.nested_changes = services.runtime.nested_changes;
+                        result
+                    });
+                    #[cfg(not(feature = "test-diagnostics"))]
+                    let scoped_step = None;
+                    if let Some(result) = scoped_step {
+                        result
+                    } else {
+                        let mut services = ExecutionContext {
+                            interrupt_flag: &inner.active_interrupt_flag,
+                            runtime: &rt_snapshot,
+                            encoding,
+                            functions: prepared_functions.as_ref().unwrap_or(&inner.functions),
+                            collations: &inner.collations,
+                            progress: &mut inner.progress,
+                            strict_subtype: inner.strict_subtype,
+                        };
+                        vm.step_observing_scan(
+                            &mut inner.db_set, &mut services, scan_vm.as_ref().map(|_| &mut scan_events),
+                        )
+                    }
                 };
                 if let Some(scan_vm) = scan_vm {
                     scan_vm.record(scan_events);

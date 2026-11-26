@@ -21,7 +21,6 @@ use sqliters_syntax::{BinaryOp, SelectStmt, Stmt};
 use sqliters_types::{
     AggregateStepId, Collation, DatabaseId, ErrorCode, ExecutionServices, Result, RuntimeValue, SqliteError, TextEncoding, Value,
 };
-use sqliters_vdbe::functions::VmRuntimeContext;
 use sqliters_vdbe::vdbe::{
     ApplicationSortCollations, COLTYPE_ANY, COLTYPE_BLOB, COLTYPE_CUSTOM, COLTYPE_INT, COLTYPE_INTEGER, COLTYPE_REAL, COLTYPE_TEXT, TableColRt, TableRt, Vdbe,
     VdbeHost, unsupported_reason,
@@ -2157,14 +2156,11 @@ pub(crate) fn column_names(prog: &Program) -> Option<Vec<String>> {
 
 /// The connection as the machine sees it for one `sqlite3_step`.
 pub(crate) struct MachineHost<'a> {
-    pub db_set: &'a mut DatabaseSet,
-    pub functions: &'a FunctionRegistry,
-    pub collations: &'a CollationRegistry,
-    pub progress: &'a mut ProgressTracker,
-    pub runtime: &'a VmRuntimeContext,
-    pub interrupt_flag: &'a std::sync::atomic::AtomicBool,
+    inner: &'a mut ConnectionInner,
+    prepared_functions: Option<&'a FunctionRegistry>,
+    #[cfg(feature = "test-diagnostics")]
+    scoped_connection: Option<&'a Arc<crate::ConnectionShared>>,
     sort_worker_conn_id: Option<u64>,
-    pub strict_subtype: bool,
     pub encoding: TextEncoding,
 }
 
@@ -2172,36 +2168,33 @@ impl<'a> MachineHost<'a> {
     pub(crate) fn new(inner: &'a mut ConnectionInner) -> MachineHost<'a> {
         let encoding = inner.effective_encoding();
         MachineHost {
-            db_set: &mut inner.db_set,
-            functions: &inner.functions,
-            collations: &inner.collations,
-            progress: &mut inner.progress,
-            runtime: &inner.runtime,
-            interrupt_flag: &inner.active_interrupt_flag,
+            inner,
+            prepared_functions: None,
+            #[cfg(feature = "test-diagnostics")]
+            scoped_connection: None,
             sort_worker_conn_id: None,
-            strict_subtype: inner.strict_subtype,
             encoding,
         }
     }
 
     fn dbs(&mut self) -> &mut DatabaseSet {
-        self.db_set
+        &mut self.inner.db_set
     }
 
     fn colls(&self) -> &CollationRegistry {
-        self.collations
+        &self.inner.collations
     }
 
     fn prog(&mut self) -> &mut ProgressTracker {
-        self.progress
+        &mut self.inner.progress
     }
 
     fn prog_ref(&self) -> &ProgressTracker {
-        self.progress
+        &self.inner.progress
     }
 
     fn intr(&self) -> &std::sync::atomic::AtomicBool {
-        self.interrupt_flag
+        &self.inner.active_interrupt_flag
     }
 
     fn fts5_aux(&mut self, name: &str, _args: &[RuntimeValue]) -> Result<RuntimeValue> {
@@ -2211,14 +2204,27 @@ impl<'a> MachineHost<'a> {
 
     fn svc(&mut self) -> ExecutionContext<'_> {
         ExecutionContext {
-            interrupt_flag: self.interrupt_flag,
-            runtime: self.runtime,
+            interrupt_flag: &self.inner.active_interrupt_flag,
+            runtime: &self.inner.runtime,
             encoding: self.encoding,
-            functions: self.functions,
-            collations: self.collations,
-            progress: self.progress,
-            strict_subtype: self.strict_subtype,
+            functions: self.prepared_functions.unwrap_or(&self.inner.functions),
+            collations: &self.inner.collations,
+            progress: &mut self.inner.progress,
+            strict_subtype: self.inner.strict_subtype,
         }
+    }
+
+    #[cfg(feature = "test-diagnostics")]
+    fn call_scoped_function(
+        &mut self, func: &FuncDef, args: &[RuntimeValue],
+    ) -> Option<Result<RuntimeValue>> {
+        let shared = self.scoped_connection?;
+        if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0 {
+            return None;
+        }
+        let invocation = self.prepared_functions.unwrap_or(&self.inner.functions)
+            .scoped_scalar(&func.name, args.len())?;
+        crate::call_scoped_scalar_in_session(shared, self.inner, invocation, args)
     }
 }
 
@@ -2265,6 +2271,10 @@ macro_rules! host_common {
                 && self.dbs().vtab_registry().fts5_aux_registry().has_auxiliary(&func.name)
             {
                 return self.fts5_aux(&func.name, args);
+            }
+            #[cfg(feature = "test-diagnostics")]
+            if let Some(result) = self.call_scoped_function(func, args) {
+                return result;
             }
             if func.name.eq_ignore_ascii_case("like") {
                 let svc = self.svc();
@@ -2481,7 +2491,7 @@ impl VdbeHost for MachineHost<'_> {
 
     fn find_worker_sort_collation(&mut self, name: &str) -> Option<CollRt> {
         let conn_id = self.sort_worker_conn_id?;
-        let mut collation = self.collations.get_custom(name)?;
+        let mut collation = self.inner.collations.get_custom(name)?;
         let compare = Arc::clone(&collation.comparator);
         collation.comparator = Arc::new(move |left, right| {
             // Keep the connection gate's callback rules on a PMA thread too.
@@ -2493,42 +2503,42 @@ impl VdbeHost for MachineHost<'_> {
     }
 
     fn limit_length(&self) -> i32 {
-        self.runtime.effective_length_limit()
+        self.inner.runtime.effective_length_limit()
     }
 
     fn sorter_has_worker_table_key(&self, read: &VdbeOp, keys: &[VdbeOp]) -> bool {
-        self.db_set.main_slot().btree.as_ref()
+        self.inner.db_set.main_slot().btree.as_ref()
             .is_some_and(|btree| btree.transaction_state() != TransactionState::Open)
-            && has_worker_sort_table_key(self.db_set, self.encoding, read, keys)
+            && has_worker_sort_table_key(&self.inner.db_set, self.encoding, read, keys)
     }
 
     fn sorter_has_declared_unique_key(&self, root: u32, keys: &[VdbeOp]) -> bool {
-        self.db_set.main_slot().btree.as_ref()
+        self.inner.db_set.main_slot().btree.as_ref()
             .is_some_and(|btree| btree.transaction_state() != TransactionState::Open)
-            && has_declared_unique_sort_key(self.db_set, root, keys)
+            && has_declared_unique_sort_key(&self.inner.db_set, root, keys)
     }
 
     fn open_limit_sort_index(&mut self) -> Result<Btree> {
-        if self.db_set.temp_store().is_memory() {
+        if self.inner.db_set.temp_store().is_memory() {
             return self.open_ephemeral();
         }
         let opts = PagerOpenOptions {
-            lock_geometry: Some(self.db_set.lock_geometry()),
+            lock_geometry: Some(self.inner.db_set.lock_geometry()),
             ..PagerOpenOptions::default()
         };
-        let mut index = Btree::open_transient_index(Arc::clone(self.db_set.disk_vfs()), opts)?;
+        let mut index = Btree::open_transient_index(Arc::clone(self.inner.db_set.disk_vfs()), opts)?;
         index.begin_write()?;
         Ok(index)
     }
 
     fn text_encoding(&self) -> TextEncoding { self.encoding }
     fn btree(&mut self, i_db: usize) -> Option<&mut Btree> {
-        self.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut())
+        self.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut())
     }
 
     fn begin_read_trans(&mut self, i_db: usize) -> Result<(u32, i32)> {
-        let ahead = self.db_set.c_cookie_ahead();
-        let Some(slot) = self.db_set.slot(DatabaseId(i_db)) else {
+        let ahead = self.inner.db_set.c_cookie_ahead();
+        let Some(slot) = self.inner.db_set.slot(DatabaseId(i_db)) else {
             return Err(SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")));
         };
         // The engine's read step has begun the read transaction of every database the
@@ -2581,6 +2591,13 @@ impl WriteHost<'_, '_> {
 
     fn intr(&self) -> &std::sync::atomic::AtomicBool {
         self.ctx.interrupt_flag
+    }
+
+    #[cfg(feature = "test-diagnostics")]
+    fn call_scoped_function(
+        &mut self, _func: &FuncDef, _args: &[RuntimeValue],
+    ) -> Option<Result<RuntimeValue>> {
+        None
     }
 
     fn svc(&mut self) -> ExecutionContext<'_> {
@@ -3647,7 +3664,7 @@ pub(crate) fn halt_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
 /// (`sqlite3VdbeRewind`, the parameters are bound).
 pub(crate) fn step(
     inner: &mut ConnectionInner,
-    shared: &crate::ConnectionShared,
+    shared: &Arc<crate::ConnectionShared>,
     hid: crate::HandleId,
     vm: &mut Vdbe,
     params: (&[Value], &[Option<TextEncoding>]),
@@ -3694,12 +3711,20 @@ pub(crate) fn step(
         let prepared_functions = inner.functions.function_registry_at(function_generation);
         let mut host = MachineHost::new(inner);
         host.sort_worker_conn_id = vm.prog.worker_file_sort.then_some(shared.conn_id);
-        if let Some(registry) = &prepared_functions {
-            host.functions = registry;
+        host.prepared_functions = prepared_functions.as_ref();
+        #[cfg(feature = "test-diagnostics")]
+        {
+            // At a tableless scalar invocation there is no outer storage
+            // cursor or transaction borrowed by this bytecode program.
+            if vm.prog.read_only && vm.prog.n_cursor == 0
+                && !vm.prog.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction)
+            {
+                host.scoped_connection = Some(shared);
+            }
         }
         let r = vm.exec(&mut host);
         // (the engine's tick counter, `Connection::progress_op_count`)
-        host.progress.add_ops(vm.n_vm_step - steps_before);
+        host.prog().add_ops(vm.n_vm_step - steps_before);
         r
     };
     inner.runtime.stmt_timestamp_ms = prev_ts;

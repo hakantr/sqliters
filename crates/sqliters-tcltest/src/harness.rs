@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use sqliters_core::{
     AuthorizerResult, AutoVacuumPagesCallback, Backup, BackupStepResult, Blob, CloseError, Connection,
-    ConnectionOpenOptions, FunctionFlags, PrepareMode, Row, RowMutationOp, RuntimeValue, SchemaInstanceId, Statement,
+    ConnectionOpenOptions, FunctionFlags, PrepareMode, Row, RowMutationOp, RuntimeValue, SchemaInstanceId, ScopedScalarSql, Statement,
     StepResult, WalCheckpointMode, WindowAggregateInstance,
 };
 use sqliters_pager::{PAGER_STAT_HIT, PAGER_STAT_MISS, PAGER_STAT_SPILL, PAGER_STAT_WRITE};
@@ -27,7 +27,7 @@ use sqliters_vfs::{
 use sqliters_vfs::shm::WalShmEvent;
 
 use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int, parse_tcl_int128};
-use crate::interp::{TclControl, TclInterp, TclResult, TclScalar};
+use crate::interp::{ScopedTclCommand, TclControl, TclInterp, TclResult, TclScalar};
 use crate::list::{format_list, fpnum_compare, md5_hex, parse_list};
 use crate::regex::{Regex, glob_match};
 
@@ -5460,6 +5460,115 @@ fn parse_tcl_function_arity(value: &str) -> TclResult<i32> {
     Ok(count as i32)
 }
 
+struct ScopedScalarDb<'a> {
+    host: SharedHost,
+    db_id: DbId,
+    sql: &'a mut dyn ScopedScalarSql,
+}
+
+impl ScopedTclCommand for ScopedScalarDb<'_> {
+    fn accepts(&self, name: &str) -> bool {
+        self.host.borrow().cmd_table.get(name) == Some(&HostCmdTarget::Db(self.db_id))
+    }
+
+    fn shadows_script_command(&self) -> bool { false }
+
+    fn invoke(
+        &mut self,
+        interp: &mut TclInterp<'_>,
+        name: &str,
+        args: &[String],
+        _bytearrays: &[bool],
+    ) -> TclResult<String> {
+        let denied = || TclControl::Error(
+            "reentrant call into active Connection on the same thread".to_owned(),
+        );
+        let [method, sql] = args else {
+            if let [method] = args
+                && matches!(method.as_str(), "changes" | "total_changes" | "last_insert_rowid" | "errorcode" | "nullvalue")
+            {
+                return dispatch_db_method(&self.host, interp, name, self.db_id, args);
+            }
+            return Err(denied());
+        };
+        let flat = method == "eval";
+        let exists = method == "exists";
+        if !flat && !exists && !matches!(method.as_str(), "one" | "onecolumn") {
+            return Err(denied());
+        }
+        let nullvalue = {
+            let host = self.host.borrow();
+            let Some(DbSlot::Present(db)) = host.dbs.get(&self.db_id) else {
+                return Err(denied());
+            };
+            // The loan does not deliver Tcl WAL hooks during nested stepping.
+            if !db.cb_meta.borrow().wal_hook.is_empty() {
+                return Err(denied());
+            }
+            db.nullvalue.clone()
+        };
+        let _eval_guard = DbEvalScopeGuard::enter(&self.host, self.db_id);
+        self.host.borrow_mut().clear_db_error(self.db_id);
+        let mut rest = sql.as_str();
+        let mut flat_out = Vec::new();
+        while !rest.is_empty() {
+            let statement = {
+                let _interp_guard = enter_interp_scope(interp);
+                let mut bind = |name: &str| {
+                    with_active_interp(|interp| tcl_sql_parameter_value(interp, name)).flatten()
+                };
+                self.sql.execute_one(rest, !flat, &mut bind)
+            };
+            let (consumed, result) = statement.map_err(|error| {
+                eval_statement_error(&self.host, self.db_id, &error)
+            })?;
+            if !flat && let Some(row) = result.rows.first() {
+                let value = if exists {
+                    TclScalar::from("1".to_owned())
+                } else {
+                    row.get(0).map_or_else(
+                        || TclScalar::from(String::new()),
+                        |value| value_to_tcl_scalar(value, &nullvalue),
+                    )
+                };
+                interp.last_result_is_bytearray = value.bytearray;
+                return Ok(value.text);
+            }
+            if flat {
+                flat_out.extend(result.rows.iter().flat_map(|row| {
+                    row.values().iter().map(|value| value_to_tcl_scalar(value, &nullvalue).text)
+                }));
+            }
+            if consumed == 0 {
+                break;
+            }
+            rest = &rest[consumed..];
+        }
+        Ok(if exists { "0".to_owned() } else { format_list(&flat_out) })
+    }
+}
+
+fn eval_tcl_scalar(
+    script: &str,
+    db_id: DbId,
+    sql: Option<&mut dyn ScopedScalarSql>,
+) -> Option<(TclResult<String>, bool)> {
+    let Some(sql) = sql else {
+        return eval_global_in_active_interp(script);
+    };
+    with_active_interp(|interp| {
+        let host = interp.host.clone()?;
+        let saved_frame = interp.frame_idx_internal();
+        interp.set_frame_idx_internal(0);
+        interp.last_result_is_bytearray = false;
+        let mut command = ScopedScalarDb { host, db_id, sql };
+        let result = interp.with_scoped_command(&mut command, |interp| interp.eval(script));
+        let is_bytearray = interp.last_result_is_bytearray;
+        interp.set_frame_idx_internal(saved_frame);
+        Some((result, is_bytearray))
+    }).flatten()
+}
+
 fn db_function_cmd(
     host: &SharedHost,
     db_name: &str,
@@ -5519,13 +5628,13 @@ fn db_function_cmd(
     }
     let (conn, _) = checkout_db_conn(host, db_id)?;
     let cmd_words = parse_list(script_cmd).unwrap_or_else(|_| vec![script_cmd.clone()]);
-    conn.create_scalar_function(func_name, n_arg, flags, move |vals| {
+    conn.register_scoped_scalar_function(func_name, n_arg, flags, move |vals, sql| {
         let mut call_words = cmd_words.clone();
         for v in vals {
             call_words.push(value_to_tcl_arg_str(&v.value));
         }
         let call_line = format_list(&call_words);
-        let Some((eval_res, is_bytearray)) = eval_global_in_active_interp(&call_line) else {
+        let Some((eval_res, is_bytearray)) = eval_tcl_scalar(&call_line, db_id, sql) else {
             return Err(SqliteError::new(
                 ErrorCode::Error,
                 "no active Tcl interpreter for SQL function",

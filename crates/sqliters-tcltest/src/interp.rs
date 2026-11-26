@@ -448,6 +448,7 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
 
 pub(crate) trait ScopedTclCommand {
     fn accepts(&self, name: &str) -> bool;
+    fn shadows_script_command(&self) -> bool { true }
     fn invoke(&mut self, interp: &mut TclInterp<'_>, name: &str, args: &[String], bytearrays: &[bool])
         -> TclResult<String>;
 }
@@ -1378,7 +1379,9 @@ impl<'scope> TclInterp<'scope> {
         let arg_types = bytearrays.get(1..).unwrap_or_default();
         self.last_result_is_bytearray = false;
 
-        if self.scoped_command.as_ref().is_some_and(|command| command.accepts(cmd)) {
+        if self.scoped_command.as_ref().is_some_and(|command| {
+            command.accepts(cmd) && (command.shadows_script_command() || !self.procs.contains_key(cmd))
+        }) {
             let command = self.scoped_command.take().expect("matched scoped command");
             let result = command.invoke(self, cmd, args, arg_types);
             self.scoped_command = Some(command);
