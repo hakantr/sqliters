@@ -6116,6 +6116,23 @@ fn shadow_replace_direct(
     ordinary_only: bool,
 ) -> Result<i64> {
     if let Some(target) = shadow_locate(ctx, db_name, shadow_table, hint, true) {
+        if ctx.progress.is_enabled() && !ctx.authorizer.is_some()
+            && ctx.db_set.open_blobs().is_empty()
+        {
+            let db = quote_shadow_ident(db_name);
+            let table = quote_shadow_ident(shadow_table);
+            let sql = format!("INSERT OR REPLACE INTO {db}.{table} VALUES(?1, ?2)");
+            if let Some(program) = crate::cgen::prepare_shadow_write(ctx, &sql) {
+                let value = match cell {
+                    ShadowCell::Blob(bytes) => Value::Blob(bytes.to_vec()),
+                    ShadowCell::Int(value) => value.map_or(Value::Null, Value::Integer),
+                };
+                shadow_ensure_write(ctx, target.db_id)?;
+                let args = [rowid.map_or(Value::Null, Value::Integer), value];
+                crate::vdbe_host::run_shadow_write(ctx, program, &args)?;
+                return Ok(ctx.runtime.last_insert_rowid);
+            }
+        }
         shadow_ensure_write(ctx, target.db_id)?;
         let mut scratch = std::mem::take(&mut ctx.db_set.vtab_registry_mut().shadow_scratch);
         scratch.clear();
@@ -6333,6 +6350,17 @@ pub fn shadow_delete_counted_direct(
     ordinary_only: bool,
 ) -> Result<()> {
     if let Some(target) = shadow_locate(ctx, db_name, shadow_table, hint, true) {
+        if ctx.progress.is_enabled() && !ctx.authorizer.is_some()
+            && ctx.db_set.open_blobs().is_empty()
+        {
+            let db = quote_shadow_ident(db_name);
+            let table = quote_shadow_ident(shadow_table);
+            let sql = format!("DELETE FROM {db}.{table} WHERE rowid = ?1");
+            if let Some(program) = crate::cgen::prepare_shadow_write(ctx, &sql) {
+                shadow_ensure_write(ctx, target.db_id)?;
+                return crate::vdbe_host::run_shadow_write(ctx, program, &[Value::Integer(rowid)]);
+            }
+        }
         shadow_ensure_write(ctx, target.db_id)?;
         let Some(bt) = ctx
             .db_set

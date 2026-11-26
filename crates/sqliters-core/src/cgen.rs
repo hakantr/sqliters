@@ -1009,6 +1009,34 @@ fn c_prepare_impl(
     (r, tail, host.schema_loaded.get())
 }
 
+/// Compile a nested write to a shadow table for which the caller has already
+/// verified the storage shape, triggers, and foreign keys.
+pub(crate) fn prepare_shadow_write(ctx: &crate::engine::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
+    let host = EngineHost {
+        bindings: PrepareBindings::Unbound,
+        function_list_authorization: None,
+        functions: ctx.current_functions,
+        collations: ctx.collations,
+        db_set: ctx.db_set,
+        busy_timeout: None,
+        wal_autocheckpoint: *ctx.wal_autocheckpoint_threshold,
+        default_locking_mode: i64::from(*ctx.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        explain_file_control: false,
+        schema_loaded: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: true,
+        deferred_vtab_connect: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture: None,
+    };
+    let mut db = Db::new(&host);
+    db.enc = ctx.encoding() as u8;
+    db.flags ^= ctx.db_set.c_flags_toggled();
+    db.a_db = database_infos(ctx.db_set);
+    let PrepareResult::Program(program) = sqliters_codegen::prepare(db, sql) else { return None; };
+    (!program.uses_stmt_journal && sqliters_vdbe::vdbe::unsupported_reason_write(&program).is_none())
+        .then(|| Arc::new(*program))
+}
+
 /// The connection state the generator reads (`sqlite3 *db`).
 fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
     let mut db = Db::new(host);
