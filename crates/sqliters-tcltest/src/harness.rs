@@ -128,6 +128,7 @@ struct TclBackupHandle {
 
 thread_local! {
     static INTERP_STACK: RefCell<Vec<TclInterp<'static>>> = const { RefCell::new(Vec::new()) };
+    static FUNCTION_DESTRUCTOR_RESULTS: RefCell<Vec<Option<TclScalar>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) struct EnterInterpScopeGuard<'a, 'scope> {
@@ -182,11 +183,38 @@ pub(crate) fn eval_global_in_active_interp(script: &str) -> Option<(TclResult<St
     })
 }
 
+struct FunctionDestructorResultScope(usize);
+
+impl Drop for FunctionDestructorResultScope {
+    fn drop(&mut self) {
+        FUNCTION_DESTRUCTOR_RESULTS.with(|stack| stack.borrow_mut().truncate(self.0));
+    }
+}
+
+fn with_function_destructor_result(command: impl FnOnce() -> TclResult<String>) -> TclResult<String> {
+    let scope = FUNCTION_DESTRUCTOR_RESULTS.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let depth = stack.len();
+        stack.push(None);
+        FunctionDestructorResultScope(depth)
+    });
+    let result = command()?;
+    let destructor_result = FUNCTION_DESTRUCTOR_RESULTS.with(|stack| stack.borrow_mut()[scope.0].take());
+    match destructor_result {
+        Some(result) => {
+            let _ = with_active_interp(|interp| interp.last_result_is_bytearray = result.bytearray);
+            Ok(result.text)
+        }
+        None => Ok(result),
+    }
+}
+
 struct DbHandle {
     conn: Rc<Connection>,
     eval_statements: VecDeque<Statement>,
     eval_cache_limit: usize,
     last_sort: u32,
+    last_vmstep: u64,
     nullvalue: String,
     extended_result_codes: bool,
     last_errcode: i32,
@@ -2254,11 +2282,16 @@ fn dispatch_host_builtin(
             let _interp = enter_interp_scope(interp);
             cmd_create_collation_v2(host, invoked_name, args)
         }
-        "sqlite3_create_function" | "sqlite3_create_function_v2" => {
-            cmd_create_function_v2(host, invoked_name, args)
+        "sqlite3_create_function" => cmd_create_function_legacy(host, args),
+        "sqlite3_create_function_v2" => {
+            let _interp = enter_interp_scope(interp);
+            with_function_destructor_result(|| cmd_create_function_v2(host, invoked_name, args))
         }
         "sqlite_register_test_function" => cmd_register_test_function(host, invoked_name, args),
-        "sqlite_delete_function" => cmd_delete_function(host, invoked_name, args),
+        "sqlite_delete_function" => {
+            let _interp = enter_interp_scope(interp);
+            cmd_delete_function(host, invoked_name, args)
+        }
         "sqlite_delete_collation" => {
             let _interp = enter_interp_scope(interp);
             cmd_delete_collation(host, invoked_name, args)
@@ -2753,7 +2786,7 @@ fn dispatch_db_method(
     match sub {
         "close" => {
             let _interp = enter_interp_scope(interp);
-            db_close_cmd(host, db_name, db_id)
+            with_function_destructor_result(|| db_close_cmd(host, db_name, db_id))
         }
         "nullvalue" | "null" => {
             let mut h = host.borrow_mut();
@@ -2860,7 +2893,10 @@ fn dispatch_db_method(
         }
         "deserialize" => db_deserialize_cmd(host, db_name, db_id, &args[1..]),
         "config" => db_config_subcmd(host, db_name, db_id, &args[1..]),
-        "function" | "func" => db_function_cmd(host, db_name, db_id, &args[1..]),
+        "function" | "func" => {
+            let _interp = enter_interp_scope(interp);
+            with_function_destructor_result(|| db_function_cmd(host, db_name, db_id, &args[1..]))
+        }
         "collate" => {
             let _interp = enter_interp_scope(interp);
             db_collate_cmd(host, db_name, db_id, &args[1..])
@@ -5375,6 +5411,16 @@ pub(crate) fn tcl_return_to_sqlite_value(res_str: &str, ret_type: &str, is_bytea
     }
 }
 
+fn parse_tcl_function_arity(value: &str) -> TclResult<i32> {
+    let count = parse_tcl_int128(value.trim()).ok_or_else(|| {
+        TclControl::Error(format!("expected integer but got \"{value}\""))
+    })?;
+    if !(i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(&count) {
+        return Err(TclControl::Error("integer value too large to represent".to_owned()));
+    }
+    Ok(count as i32)
+}
+
 fn db_function_cmd(
     host: &SharedHost,
     db_name: &str,
@@ -5398,14 +5444,7 @@ fn db_function_cmd(
         };
         match option.as_str() {
             "-argcount" => {
-                let value = value()?;
-                let count = parse_tcl_int128(value.trim()).ok_or_else(|| {
-                    TclControl::Error(format!("expected integer but got \"{value}\""))
-                })?;
-                if !(i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(&count) {
-                    return Err(TclControl::Error("integer value too large to represent".to_owned()));
-                }
-                n_arg = count as i32;
+                n_arg = parse_tcl_function_arity(value()?)?;
                 if n_arg < 0 {
                     return Err(TclControl::Error(
                         "number of arguments must be non-negative".to_string(),
@@ -6700,9 +6739,8 @@ fn cmd_create_collation_v2(
     register_tcl_collation(&conn, col_name, comparator, Some(destructor))
 }
 
-fn cmd_create_function_v2(
+fn cmd_create_function_legacy(
     host: &SharedHost,
-    _invoked_name: &str,
     args: &[String],
 ) -> TclResult<String> {
     if args.len() < 5 {
@@ -6725,6 +6763,105 @@ fn cmd_create_function_v2(
         let _ = db_function_cmd(host, db_tok, db_id, &sub_args);
     }
     Ok("SQLITE_OK".to_string())
+}
+
+struct TclFunctionDestructor(String);
+
+impl Drop for TclFunctionDestructor {
+    fn drop(&mut self) {
+        let _ = with_active_interp(|interp| {
+            interp.last_result_is_bytearray = false;
+            if let Ok(text) = interp.eval(&self.0) {
+                FUNCTION_DESTRUCTOR_RESULTS.with(|stack| {
+                    if let Some(slot) = stack.borrow_mut().last_mut() {
+                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray });
+                    }
+                });
+            }
+        });
+    }
+}
+
+struct TestNullAggregate;
+
+impl WindowAggregateInstance for TestNullAggregate {
+    fn step(&mut self, _args: &[RuntimeValue]) -> Result<(), SqliteError> {
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> Result<RuntimeValue, SqliteError> {
+        Ok(RuntimeValue::null())
+    }
+}
+
+fn function_v2_choice<'a>(value: &str, kind: &str, choices: &[&'a str]) -> TclResult<&'a str> {
+    if let Some(exact) = choices.iter().copied().find(|choice| *choice == value) {
+        return Ok(exact);
+    }
+    let mut prefixes = choices.iter().copied().filter(|choice| choice.starts_with(value));
+    let first = prefixes.next();
+    if let Some(prefix) = first && prefixes.next().is_none() {
+        return Ok(prefix);
+    }
+    let (last, earlier) = choices.split_last().expect("function v2 option names");
+    let reason = if first.is_some() { "ambiguous" } else { "bad" };
+    Err(TclControl::Error(format!(
+        "{reason} {kind} \"{value}\": must be {}, or {last}", earlier.join(", "),
+    )))
+}
+
+fn cmd_create_function_v2(
+    host: &SharedHost,
+    invoked_name: &str,
+    args: &[String],
+) -> TclResult<String> {
+    let [database, name, arity, encoding, switches @ ..] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} DB NAME NARG ENC SWITCHES...\"",
+        )));
+    };
+    if switches.len() % 2 != 0 {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} DB NAME NARG ENC SWITCHES...\"",
+        )));
+    }
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, database)?;
+    let arity = parse_tcl_function_arity(arity)?;
+    let encoding = function_v2_choice(encoding, "encoding", &["utf8", "utf16", "utf16le", "utf16be", "any", "0"])?;
+    let mut scalar = false;
+    let mut step = false;
+    let mut finalize = false;
+    let mut destroy_script = None;
+    for pair in switches.chunks_exact(2) {
+        match function_v2_choice(&pair[0], "switch", &["-func", "-step", "-final", "-destroy"])? {
+            "-func" => scalar = true,
+            "-step" => step = true,
+            "-final" => finalize = true,
+            "-destroy" => destroy_script = Some(pair[1].clone()),
+            _ => unreachable!("validated function v2 switch"),
+        }
+    }
+    if !matches!(encoding, "utf8" | "0") {
+        return Err(TclControl::Error(format!("function encoding \"{encoding}\" requires encoding-specific registration")));
+    }
+
+    // C's test command installs empty handlers and runs only the destructor script.
+    // An owner is armed once Tcl parsing succeeds, even if SQLite rejects the registration.
+    let destructor = destroy_script.map(|script| Arc::new(TclFunctionDestructor(script)));
+    let result = match (scalar, step, finalize) {
+        (true, false, false) => conn.create_scalar_function(name, arity, FunctionFlags::NONE, move |_| {
+            let _owner = &destructor;
+            Ok(RuntimeValue::null())
+        }),
+        (false, true, true) => conn.create_aggregate_function(name, arity, FunctionFlags::NONE, move || {
+            let _owner = &destructor;
+            Box::new(TestNullAggregate)
+        }),
+        (false, false, false) => conn.unregister_scalar_function(name, arity).map(|_| ()),
+        _ => Err(SqliteError::misuse(ErrorCode::Misuse.as_str())),
+    };
+    result.map_err(|error| TclControl::Error(sqlite_err_name(error.extended_code).to_owned()))?;
+    Ok(String::new())
 }
 
 fn cmd_register_test_function(
