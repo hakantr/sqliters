@@ -1405,7 +1405,7 @@ impl EchoTestModule {
             let Some(first_row) = schema_rows.first() else {
                 return Err(SqliteError::new(
                     ErrorCode::Error,
-                    format!("no such table: {tbl}"),
+                    format!("vtable constructor failed: {this_name}"),
                 ));
             };
             let create_sql = first_row

@@ -809,7 +809,7 @@ impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
         let mut decl = self.declared.take().ok_or_else(|| {
             SqliteError::new(
                 ErrorCode::Error,
-                "vtable constructor did not declare schema",
+                format!("vtable constructor did not declare schema: {}", self.table_name),
             )
         })?;
         decl.config_risk_flags = self.config_risk_flags;
