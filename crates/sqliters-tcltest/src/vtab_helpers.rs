@@ -1976,15 +1976,19 @@ impl VirtualTable for EchoTestTable {
                     col_list.join(", "),
                     placeholders.join(", ")
                 );
-                ctx.execute_sql(&sql, &params)?;
-                let rid_rows = ctx.query_sql("SELECT last_insert_rowid()", &[])?;
-                returned_rowid = Some(
-                    rid_rows
-                        .first()
-                        .and_then(|r| r.first())
-                        .map_or(0, Value::to_integer_lossy),
-                );
-                Ok(())
+                match ctx.execute_sql(&sql, &params) {
+                    Ok(_) => {
+                        let rid_rows = ctx.query_sql("SELECT last_insert_rowid()", &[])?;
+                        returned_rowid = Some(
+                            rid_rows
+                                .first()
+                                .and_then(|r| r.first())
+                                .map_or(0, Value::to_integer_lossy),
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
             }
             VTabUpdateOperation::Update {
                 old_rowid,
@@ -2014,11 +2018,9 @@ impl VirtualTable for EchoTestTable {
             }
         };
 
-        if let Err(e) = dml_res {
-            return Err(SqliteError::new(
-                e.code,
-                format!("echo-vtab-error: {}", sqlite_err_text(&e)),
-            ));
+        if let Err(mut error) = dml_res {
+            error.message = format!("echo-vtab-error: {}", sqlite_err_text(&error));
+            return Err(error);
         }
 
         if let Ok(cnt_rows) = ctx.query_sql(
