@@ -2229,6 +2229,8 @@ pub(crate) struct CteStore {
     expanded_tabs: Rc<Cell<usize>>,
     /// Current nested `SELECT`/CTE/VIEW depth (`pParse->nNestSel`) during prepare-time static validation.
     nest_depth: usize,
+    /// Schema reparsing in SQLite's `PARSE_MODE_RENAME` during ALTER TABLE.
+    in_schema_rename: bool,
     /// Per-query `Table.nTabRef` counter (`sqlite/src/select.c:6154`, max `65535`).
     tab_refs: CatalogRefMap,
     /// Column dependencies of ON expressions currently being resolved.
@@ -2242,6 +2244,25 @@ pub(crate) struct CteStore {
 }
 
 impl CteStore {
+    fn for_schema_rename() -> Self {
+        Self { in_schema_rename: true, ..Self::default() }
+    }
+
+    fn validate_function_resolution(&self, name: &str, result: Result<()>) -> Result<()> {
+        match result {
+            // ALTER resolves references in stored SQL before a connection necessarily has
+            // the application's functions. Runtime preparation still resolves the call.
+            Err(error)
+                if self.in_schema_rename
+                    && error.code == ErrorCode::Error
+                    && error.message.strip_prefix("no such function: ") == Some(name) =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     fn isolated_validation(&self) -> Self {
         let mut scratch = self.clone();
         scratch.expanded_tabs = Rc::default();
@@ -2337,6 +2358,7 @@ impl CteStore {
             resolving_views,
             expanded_tabs: Rc::clone(&self.expanded_tabs),
             nest_depth: next_nest,
+            in_schema_rename: self.in_schema_rename,
             tab_refs: Rc::clone(&self.tab_refs),
             join_on_scope: None,
             static_view_cache: Rc::clone(&self.static_view_cache),
@@ -2372,6 +2394,7 @@ impl CteStore {
             resolving_views: self.resolving_views.clone(),
             expanded_tabs: Rc::clone(&self.expanded_tabs),
             nest_depth: self.nest_depth,
+            in_schema_rename: self.in_schema_rename,
             tab_refs: Rc::clone(&self.tab_refs),
             join_on_scope: self.join_on_scope.clone(),
             static_view_cache: Rc::clone(&self.static_view_cache),
@@ -40898,7 +40921,7 @@ fn validate_single_view_definition(
         db_id,
         view,
         db_set,
-        &CteStore::default(),
+        &CteStore::for_schema_rename(),
         functions,
         &mut visited,
     )?;
@@ -41208,7 +41231,7 @@ fn validate_single_trigger_definition(
                 target_db_id,
                 v,
                 db_set,
-                &CteStore::default(),
+                &CteStore::for_schema_rename(),
                 functions,
                 &mut visited,
             )?;
@@ -41242,7 +41265,7 @@ fn validate_single_trigger_definition(
     };
     let validate_expr = |expr: &Expr, scopes: &[EvalRow], visited: &mut Vec<(usize, usize)>| {
         validate_expr_static(
-            expr, scopes, db_set, &CteStore::default(), functions, false, false, visited,
+            expr, scopes, db_set, &CteStore::for_schema_rename(), functions, false, false, visited,
         )
         .map_err(|mut error| {
             if ident_spans.is_some() {
@@ -41259,7 +41282,7 @@ fn validate_single_trigger_definition(
             select,
             outer_scopes,
             db_set,
-            &CteStore::default(),
+            &CteStore::for_schema_rename(),
             functions,
             visited,
         )
@@ -41323,7 +41346,7 @@ fn validate_single_trigger_definition(
                                         ie,
                                         &target_scopes,
                                         db_set,
-                                        &CteStore::default(),
+                                        &CteStore::for_schema_rename(),
                                         functions,
                                         false,
                                         false,
@@ -41335,7 +41358,7 @@ fn validate_single_trigger_definition(
                                         &Expr::Column(cref),
                                         &target_scopes,
                                         db_set,
-                                        &CteStore::default(),
+                                        &CteStore::for_schema_rename(),
                                         functions,
                                         false,
                                         false,
@@ -41348,7 +41371,7 @@ fn validate_single_trigger_definition(
                                     tw,
                                     &target_scopes,
                                     db_set,
-                                    &CteStore::default(),
+                                    &CteStore::for_schema_rename(),
                                     functions,
                                     false,
                                     false,
@@ -41366,7 +41389,7 @@ fn validate_single_trigger_definition(
                                     &asgn.expr,
                                     &upsert_set_scopes,
                                     db_set,
-                                    &CteStore::default(),
+                                    &CteStore::for_schema_rename(),
                                     functions,
                                     false,
                                     false,
@@ -41378,7 +41401,7 @@ fn validate_single_trigger_definition(
                                     uw,
                                     &upsert_set_scopes,
                                     db_set,
-                                    &CteStore::default(),
+                                    &CteStore::for_schema_rename(),
                                     functions,
                                     false,
                                     false,
@@ -41403,7 +41426,7 @@ fn validate_single_trigger_definition(
                         None,
                         outer_scopes,
                         db_set,
-                        &CteStore::default(),
+                        &CteStore::for_schema_rename(),
                         functions,
                         &mut visited,
                     )?;
@@ -41422,7 +41445,7 @@ fn validate_single_trigger_definition(
                         w,
                         &step_scopes,
                         db_set,
-                        &CteStore::default(),
+                        &CteStore::for_schema_rename(),
                         functions,
                         false,
                         false,
@@ -41434,7 +41457,7 @@ fn validate_single_trigger_definition(
                         &asgn.expr,
                         &step_scopes,
                         db_set,
-                        &CteStore::default(),
+                        &CteStore::for_schema_rename(),
                         functions,
                         false,
                         false,
@@ -41456,7 +41479,7 @@ fn validate_single_trigger_definition(
                         w,
                         &step_scopes,
                         db_set,
-                        &CteStore::default(),
+                        &CteStore::for_schema_rename(),
                         functions,
                         false,
                         false,
@@ -59682,7 +59705,10 @@ fn validate_expr_static_with_win_stage(
                     || (matches!(op, LikeOp::Like | LikeOp::Glob)
                         && functions.has_scalar_name(fname)))
             {
-                functions.validate_call(fname, false, argc, false, false, false)?;
+                ctes.validate_function_resolution(
+                    fname,
+                    functions.validate_call(fname, false, argc, false, false, false),
+                )?;
             }
             validate_expr_static_with_win(
                 txt_e,
@@ -59982,14 +60008,15 @@ fn validate_expr_static_with_win_stage(
                     ));
                 }
             }
-            functions.validate_call(
+            let function_resolution = functions.validate_call(
                 name,
                 is_star,
                 arg_count,
                 *distinct,
                 filter.is_some(),
                 is_agg_fn || (allow_agg && !inside_agg),
-            )?;
+            );
+            ctes.validate_function_resolution(name, function_resolution)?;
             if is_agg_fn {
                 let owner_idx =
                     resolve_agg_owner_scope_idx(args, filter.as_deref(), scopes, db_set, ctes);
