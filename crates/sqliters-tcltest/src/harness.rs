@@ -1021,6 +1021,39 @@ fn register_builtin_test_extensions(conn: &Connection) {
         Ok(args[0].value.clone().with_subtype(args[1].value.to_integer_lossy() as u32))
     });
     let _ = conn.register_test_result_value_function("test_isolation", 2, test_value_isolation);
+    let _ = conn.register_test_auxiliary_function("test_auxdata", -1, test_auxiliary_data);
+}
+
+fn test_auxiliary_data(
+    args: &[RuntimeValue],
+    auxiliary_data: &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>,
+) -> sqliters_types::Result<RuntimeValue> {
+    if args.is_empty() {
+        return Ok(RuntimeValue::null());
+    }
+    let mut report = String::with_capacity(args.len() * 2 - 1);
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            report.push(if args[index - 1].value.is_null() { '\0' } else { ' ' });
+        }
+        if arg.value.is_null() {
+            report.push('\0');
+            continue;
+        }
+        let mut text = arg.value.to_text_lossy();
+        if let Some(end) = text.find('\0') {
+            text.truncate(end);
+        }
+        match auxiliary_data.get::<String>(index) {
+            Some(previous) => {
+                debug_assert_eq!(previous, &text);
+                report.push('1');
+            }
+            None => report.push('0'),
+        }
+        auxiliary_data.set(index, text);
+    }
+    Ok(Value::Text(report).into())
 }
 
 fn test_value_isolation(args: &[RuntimeValue]) -> sqliters_types::Result<RuntimeValue> {

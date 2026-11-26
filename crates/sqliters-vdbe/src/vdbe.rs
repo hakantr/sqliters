@@ -28,6 +28,7 @@ use sqliters_btree::Btree;
 use sqliters_btree::btcursor::{BTREE_AUXDELETE, BTREE_SEEK_EQ, BcParked, BtCursor, CURSOR_REQUIRESEEK};
 use sqliters_types::{ConflictResolutionEffect, ErrorCode, KeySortOrder, Pgno, Result, RuntimeValue, SqliteError, TextEncoding, Value};
 
+use crate::function_aux::{FunctionAuxData, FunctionAuxDataStore};
 use crate::opcodes::*;
 use crate::vdbeaux::{
     CollSeq, FuncDef, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, KeyInfo, P4, P4Vtab, Program, SubProgram, VdbeOp, int32_to_64,
@@ -115,6 +116,20 @@ pub trait VdbeHost {
         _context: u16,
     ) -> Result<RuntimeValue> {
         self.call_function(func, args)
+    }
+    /// Runs a scalar callback with the current instruction's auxiliary data.
+    #[doc(hidden)]
+    fn call_function_with_auxiliary_data(
+        &mut self,
+        func: &FuncDef,
+        args: &[RuntimeValue],
+        pure_context: Option<u16>,
+        _auxiliary_data: &mut FunctionAuxData<'_>,
+    ) -> Result<RuntimeValue> {
+        match pure_context {
+            Some(context) => self.call_pure_function(func, args, context),
+            None => self.call_function(func, args),
+        }
     }
     /// A fresh accumulator (`sqlite3_aggregate_context`) of aggregate function `func` called
     /// with `n_arg` arguments: its handle for the four calls below.
@@ -868,6 +883,7 @@ struct VdbeFrame {
     ap_csr: Vec<Option<Box<VdbeCursor>>>,
     a_agg: Vec<Option<AggCtx>>,
     a_rowset: Vec<Option<Box<RowSet>>>,
+    function_aux_data: FunctionAuxDataStore,
     a_frame: Vec<Option<Box<FrameRt>>>,
     rt: Vec<OpRt>,
     once: Vec<i32>,
@@ -916,6 +932,7 @@ pub struct Vdbe {
     /// Aggregate accumulators and row sets, by register
     a_agg: Vec<Option<AggCtx>>,
     a_rowset: Vec<Option<Box<RowSet>>>,
+    function_aux_data: FunctionAuxDataStore,
     /// P4 operands bound to the connection, by address
     rt: Vec<OpRt>,
     rt_ready: bool,
@@ -3571,6 +3588,7 @@ impl Vdbe {
             ephem: Vec::new(),
             a_agg: Vec::new(),
             a_rowset: Vec::new(),
+            function_aux_data: FunctionAuxDataStore::default(),
             rt: vec![OpRt::None; n_op],
             rt_ready: false,
             sort_callback_error,
@@ -3871,6 +3889,7 @@ impl Vdbe {
             }
         }
         self.a_rowset.clear();
+        self.function_aux_data.clear();
         self.halted = true;
     }
 
@@ -3979,6 +3998,7 @@ impl Vdbe {
             a_frame: std::mem::replace(&mut self.a_frame, a_frame),
             rt: std::mem::replace(&mut self.rt, rt),
             // "memset(pFrame->aOnce, 0, (pProgram->nOp + 7)/8)"
+            function_aux_data: std::mem::take(&mut self.function_aux_data),
             once: std::mem::replace(&mut self.once, vec![0; n_op]),
             pc,
             prog_p1: op.p1,
@@ -4015,6 +4035,7 @@ impl Vdbe {
         self.sub_rt.push((Arc::as_ptr(&f.sub) as usize, rt));
         self.once = f.once;
         self.cur_sub = f.parent_sub;
+        self.function_aux_data = f.function_aux_data;
         if self.a_frame.len() <= f.reg {
             self.a_frame.resize_with(f.reg + 1, || None);
         }
@@ -7470,11 +7491,12 @@ impl Vdbe {
                         out = value?;
                     } else {
                         let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc].iter().map(Mem::to_runtime_value).collect();
-                        let rv = if op.opcode == OP_PureFunc {
-                            host.call_pure_function(func, &args, op.p5)?
-                        } else {
-                            host.call_function(func, &args)?
-                        };
+                        let rv = host.call_function_with_auxiliary_data(
+                            func,
+                            &args,
+                            (op.opcode == OP_PureFunc).then_some(op.p5),
+                            &mut self.function_aux_data.for_call(pc, op.p1 as u32),
+                        )?;
                         out = mem_from_runtime(&rv);
                     }
                     // vdbeapi.c:sqlite3_result_text/value stores text in pCtx->enc.

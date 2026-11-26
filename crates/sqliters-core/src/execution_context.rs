@@ -77,6 +77,9 @@ where
 pub type ScalarFunctionCallback =
     Arc<dyn Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync>;
 
+pub(crate) type ScalarAuxiliaryCallback =
+    fn(&[RuntimeValue], &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>) -> Result<RuntimeValue>;
+
 /// Per-instance stateful accumulator trait for registered aggregate and window SQL functions
 /// (`xStep`, `xFinal`, optional `xValue`, and optional `xInverse` in `sqlite/src/vdbeapi.c`).
 pub trait WindowAggregateInstance: Send {
@@ -175,6 +178,7 @@ struct RegisteredScalar {
     definition: ScalarFunctionDef,
     // Invocation can preserve a copied value's subtype independently of planner metadata.
     runtime_flags: FunctionFlags,
+    auxiliary_callback: Option<ScalarAuxiliaryCallback>,
     introduced_at: u64,
 }
 
@@ -236,7 +240,7 @@ impl FunctionRegistry {
         flags: FunctionFlags,
         callback: ScalarFunctionCallback,
     ) {
-        self.register_scalar_with_runtime_flags(name, arity, flags, flags, callback);
+        self.register_scalar_with_runtime_flags(name, arity, flags, flags, callback, None);
     }
 
     pub(crate) fn register_scalar_with_runtime_flags(
@@ -246,6 +250,7 @@ impl FunctionRegistry {
         flags: FunctionFlags,
         runtime_flags: FunctionFlags,
         callback: ScalarFunctionCallback,
+        auxiliary_callback: Option<ScalarAuxiliaryCallback>,
     ) {
         self.user_modified = true;
         let key = name.to_ascii_uppercase();
@@ -264,11 +269,13 @@ impl FunctionRegistry {
         if let Some(existing) = overloads.iter_mut().find(|entry| entry.definition.arity == arity) {
             existing.definition = def;
             existing.runtime_flags = runtime_flags;
+            existing.auxiliary_callback = auxiliary_callback;
         } else {
             self.function_generation += 1;
             let entry = RegisteredScalar {
                 definition: def,
                 runtime_flags,
+                auxiliary_callback,
                 introduced_at: self.function_generation,
             };
             if entry.definition.name.eq_ignore_ascii_case("like") {
@@ -428,6 +435,10 @@ impl FunctionRegistry {
             .or_else(|| overloads.iter().find(|entry| entry.definition.arity.is_none()))
     }
 
+    pub(crate) fn scalar_uses_auxiliary_data(&self, name: &str, argc: usize) -> bool {
+        self.find_scalar_entry(name, argc).is_some_and(|entry| entry.auxiliary_callback.is_some())
+    }
+
     /// The (arity, flags) of every scalar function registered under `name` (any arity).
     pub fn scalar_overloads(&self, name: &str) -> Vec<(Option<usize>, FunctionFlags)> {
         with_ascii_upper_key(name, |k| self.scalars.get(k))
@@ -507,6 +518,23 @@ impl FunctionRegistry {
         let filtered = strip_unsubscribed_subtypes(entry.runtime_flags, args, &mut scratch);
         let result = catch_callback_panic(&def.name, || callback(filtered))?;
         enforce_result_subtype_contract(&def.name, entry.runtime_flags, strict_subtype, result)
+    }
+
+    pub(crate) fn call_scalar_with_auxiliary_data(
+        &self,
+        name: &str,
+        args: &[RuntimeValue],
+        strict_subtype: bool,
+        auxiliary_data: &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>,
+    ) -> Option<Result<RuntimeValue>> {
+        let entry = self.find_scalar_entry(name, args.len())?;
+        let callback = entry.auxiliary_callback?;
+        let mut scratch = Vec::new();
+        let filtered = strip_unsubscribed_subtypes(entry.runtime_flags, args, &mut scratch);
+        Some(catch_callback_panic(&entry.definition.name, || callback(filtered, auxiliary_data))
+            .and_then(|result| enforce_result_subtype_contract(
+                &entry.definition.name, entry.runtime_flags, strict_subtype, result,
+            )))
     }
 
     pub(crate) fn call_scalar_bound(
@@ -1332,6 +1360,17 @@ impl ExecutionServices for ExecutionContext<'_> {
     fn call_scalar(&mut self, name: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
         self.functions
             .call_scalar(name, args, self.runtime, self.strict_subtype)
+    }
+
+    fn call_scalar_with_auxiliary_data(
+        &mut self,
+        name: &str,
+        args: &[RuntimeValue],
+        auxiliary_data: &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>,
+    ) -> Option<Result<RuntimeValue>> {
+        self.functions.call_scalar_with_auxiliary_data(
+            name, args, self.strict_subtype, auxiliary_data,
+        )
     }
 
     fn call_scalar_with_step_clock(

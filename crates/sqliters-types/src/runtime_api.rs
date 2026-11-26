@@ -325,6 +325,17 @@ pub trait ExecutionServices {
     }
 
     /// Reads the current window value without consuming accumulator state (`xValue`).
+    /// Calls a scalar registered to receive its statement's auxiliary data.
+    #[doc(hidden)]
+    fn call_scalar_with_auxiliary_data(
+        &mut self,
+        _name: &str,
+        _args: &[RuntimeValue],
+        _auxiliary_data: &mut crate::function_aux::FunctionAuxData<'_>,
+    ) -> Option<Result<RuntimeValue>> {
+        None
+    }
+
     fn agg_value(&mut self, _id: AggregateStepId) -> Result<RuntimeValue> {
         Err(SqliteError::misuse(
             "aggregate value on unopened accumulator",

@@ -5152,7 +5152,7 @@ impl Connection {
         func: impl Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync + 'static,
     ) -> Result<()> {
         let arity = Self::checked_function_arity(name, num_args)?;
-        self.register_scalar_callback(name, arity, flags, flags, Arc::new(func))
+        self.register_scalar_callback(name, arity, flags, flags, Arc::new(func), None)
     }
 
     /// Registers a test fixture callback that copies values through `sqlite3_result_value`.
@@ -5173,6 +5173,29 @@ impl Connection {
             FunctionFlags::SUBTYPE | FunctionFlags::RESULT_SUBTYPE,
             Arc::new(func),
         )
+            None,
+        )
+    }
+
+    /// Registers a test fixture callback using the current instruction's auxiliary data.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_auxiliary_function(
+        &self,
+        name: &str,
+        num_args: i32,
+        callback: fn(
+            &[RuntimeValue],
+            &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>,
+        ) -> Result<RuntimeValue>,
+    ) -> Result<()> {
+        self.register_scalar_callback(
+            name,
+            Self::checked_function_arity(name, num_args)?,
+            FunctionFlags::NONE,
+            FunctionFlags::NONE,
+            Arc::new(|_| Err(SqliteError::new(ErrorCode::Internal, "missing SQL auxiliary data context"))),
+            Some(callback),
     }
 
     fn checked_function_arity(name: &str, num_args: i32) -> Result<Option<usize>> {
@@ -5191,12 +5214,15 @@ impl Connection {
         runtime_flags: FunctionFlags,
         func: ScalarFunctionCallback,
     ) -> Result<()> {
+        auxiliary_callback: Option<execution_context::ScalarAuxiliaryCallback>,
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         let replacing = cgen::registration_replaces_definition(&inner.functions, name, arity);
         inner.prepare_function_change(replacing)?;
-        inner.functions.register_scalar_with_runtime_flags(name, arity, flags, runtime_flags, func);
+        inner.functions.register_scalar_with_runtime_flags(
+            name, arity, flags, runtime_flags, func, auxiliary_callback,
+        );
         if replacing {
             inner.schema_generation += 1;
             inner.v1_expire_generation += 1;

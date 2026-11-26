@@ -6574,7 +6574,7 @@ fn compile_expr(
                 let singleton_equality = list.len() == 1
                     && !matches!(lhs_e.as_ref(), Expr::RowValue(_))
                     && !matches!(&list[0], Expr::Collate { .. })
-                    && in_list_rhs_is_constant(&list[0], functions);
+                    && expr_is_constant_at_prepare(&list[0], functions);
                 let lhs_collation = (!singleton_equality)
                     .then(|| in_list_lhs_collation(lhs_e, binding));
 
@@ -6895,12 +6895,20 @@ fn compile_expr(
             for (i, a) in expr_list.iter().enumerate() {
                 compile_expr(prog, a, binding, functions, arg_base + i as i32)?;
             }
-            prog.emit(
-                Instruction::new(Opcode::Function, arg_base, 0, dest).with_p4(P4::Func {
-                    name: name.clone(),
-                    argc: expr_list.len(),
-                }),
-            );
+            let mut call = Instruction::new(Opcode::Function, arg_base, 0, dest).with_p4(P4::Func {
+                name: name.clone(),
+                argc: expr_list.len(),
+            });
+            if functions.scalar_uses_auxiliary_data(name, expr_list.len()) {
+                let mut constant_mask = 0;
+                for (index, arg) in expr_list.iter().take(u32::BITS as usize).enumerate() {
+                    if expr_is_constant_at_prepare(arg, functions) {
+                        constant_mask |= 1 << index;
+                    }
+                }
+                call = call.with_function_auxiliary_data(constant_mask);
+            }
+            prog.emit(call);
         }
         Expr::Raise { .. } => {
             return Err(SqliteError::new(
@@ -6921,8 +6929,8 @@ fn compile_expr(
     Ok(())
 }
 
-// The singleton rewrite in parse.y uses sqlite3ExprIsConstant with a parse context.
-fn in_list_rhs_is_constant(expr: &Expr, functions: &FunctionRegistry) -> bool {
+// Both the singleton rewrite in parse.y and OP_Function's mask use sqlite3ExprIsConstant.
+fn expr_is_constant_at_prepare(expr: &Expr, functions: &FunctionRegistry) -> bool {
     let mut is_constant = true;
     let host = crate::cgen::FunctionHost(functions);
     let mut parse = None;

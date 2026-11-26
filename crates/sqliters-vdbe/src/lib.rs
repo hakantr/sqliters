@@ -15,6 +15,9 @@ pub mod vdbeaux_rt;
 pub mod vdbemem;
 pub mod vdbesort;
 
+#[doc(hidden)]
+pub use sqliters_types::function_aux;
+
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -26,6 +29,7 @@ use sqliters_types::{
     Pgno, Result, RuntimeValue, SqliteError, TextEncoding, TypeAffinity, Value,
     decode_record_with_encoding, encode_runtime_record_into, fallible_sort_by,
 };
+use sqliters_types::function_aux::FunctionAuxDataStore;
 
 pub use func_c::eval_registered_like;
 pub use functions::{
@@ -389,6 +393,8 @@ pub struct Instruction {
     pub comment: Option<String>,
 }
 
+const FUNCTION_AUXILIARY_DATA: u16 = 1;
+
 impl Instruction {
     pub fn new(opcode: Opcode, p1: i32, p2: i32, p3: i32) -> Self {
         Self {
@@ -410,6 +416,15 @@ impl Instruction {
 
     pub fn with_p5(mut self, p5: u16) -> Self {
         self.p5 = p5;
+        self
+    }
+
+    /// Marks this `Function` instruction and stores its 32-bit constant argument mask in P2.
+    #[doc(hidden)]
+    pub fn with_function_auxiliary_data(mut self, constant_mask: u32) -> Self {
+        debug_assert!(matches!(self.opcode, Opcode::Function));
+        self.p2 = constant_mask as i32;
+        self.p5 |= FUNCTION_AUXILIARY_DATA;
         self
     }
 
@@ -1101,6 +1116,7 @@ fn close_cursors_vec(cursors: &mut [CursorState], storage: &mut dyn BtreeAccess)
 pub struct VdbeVm {
     program: Arc<VdbeProgram>,
     pc: usize,
+    function_aux_data: FunctionAuxDataStore,
     halted: bool,
     regs: Vec<RuntimeValue>,
     cursors: Vec<CursorState>,
@@ -1142,6 +1158,7 @@ impl VdbeVm {
         Self {
             program,
             pc: 0,
+            function_aux_data: FunctionAuxDataStore::default(),
             halted: false,
             regs: vec![RuntimeValue::null(); n_regs],
             cursors,
@@ -1175,6 +1192,7 @@ impl VdbeVm {
         for c in &mut self.cursors {
             *c = CursorState::Closed;
         }
+        self.function_aux_data.clear();
         if self.cursors.len() < n_curs {
             self.cursors.resize_with(n_curs, || CursorState::Closed);
         }
@@ -1208,6 +1226,7 @@ impl VdbeVm {
             scratch.regs.resize(n_regs, RuntimeValue::null());
         }
         let n_curs = program.num_cursors + 2;
+        let mut function_aux_data = FunctionAuxDataStore::default();
         if scratch.cursors.len() < n_curs {
             scratch.cursors.resize_with(n_curs, || CursorState::Closed);
         }
@@ -1215,6 +1234,7 @@ impl VdbeVm {
         let mut halted = false;
         let res = step_ops(
             &program.ops,
+            &mut function_aux_data,
             &mut pc,
             &mut halted,
             &mut scratch.regs,
@@ -1224,6 +1244,7 @@ impl VdbeVm {
             &[],
             runtime_ctx,
             storage,
+        function_aux_data.clear();
             services,
             false,
         );
@@ -1248,6 +1269,7 @@ impl VdbeVm {
         self.close_cursors(storage);
         self.reset();
     }
+        self.function_aux_data.clear();
 
     pub fn reset(&mut self) {
         self.pc = 0;
@@ -1283,6 +1305,7 @@ impl VdbeVm {
                 .is_ok_and(|btree| self.program.uses_step_clock(btree.pager().db_kind()));
         match step_ops(
             &self.program.ops,
+            &mut self.function_aux_data,
             &mut self.pc,
             &mut self.halted,
             &mut self.regs,
@@ -1294,11 +1317,13 @@ impl VdbeVm {
             storage,
             services,
             step_clock,
+                self.function_aux_data.clear();
         ) {
             Ok(VmStep::Row(row)) => Ok(VmStep::Row(row)),
             Ok(VmStep::Done) => {
                 self.halted = true;
                 self.close_cursors(storage);
+                self.function_aux_data.clear();
                 Ok(VmStep::Done)
             }
             Err(err) => {
@@ -1313,6 +1338,7 @@ impl VdbeVm {
 #[allow(clippy::too_many_arguments)]
 fn step_ops(
     ops: &[Instruction],
+    function_aux_data: &mut FunctionAuxDataStore,
     pc: &mut usize,
     halted: &mut bool,
     regs: &mut [RuntimeValue],
@@ -1328,6 +1354,7 @@ fn step_ops(
     let mut local_ticks = 0u64;
     let res = step_ops_loop(
         ops,
+        function_aux_data,
         pc,
         halted,
         regs,
@@ -1350,6 +1377,7 @@ fn step_ops(
 #[allow(clippy::too_many_arguments)]
 fn step_ops_loop(
     ops: &[Instruction],
+    function_aux_data: &mut FunctionAuxDataStore,
     pc: &mut usize,
     halted: &mut bool,
     regs: &mut [RuntimeValue],
@@ -2294,14 +2322,20 @@ fn step_ops_loop(
                 regs[ins.p2 as usize] = eval_cast_rt_with_encoding(src, type_name, enc);
             }
             Opcode::Function => {
-                // p1 = first_arg_reg, p3 = dest_reg, p4 = Func { name, argc }
+                // p1 = first_arg_reg, p2 = auxiliary constant mask, p3 = dest_reg.
                 let start = ins.p1 as usize;
                 let dest = ins.p3 as usize;
                 let P4::Func { ref name, argc } = ins.p4 else {
                     return Err(SqliteError::misuse("Function missing P4::Func"));
                 };
                 let args = &regs[start..start + argc];
-                let res = if step_clock {
+                let res = if ins.p5 & FUNCTION_AUXILIARY_DATA != 0
+                    && let Some(result) = services.call_scalar_with_auxiliary_data(
+                        name, args, &mut function_aux_data.for_call(*pc, ins.p2 as u32),
+                    )
+                {
+                    result?
+                } else if step_clock {
                     let vfs = storage.btree_ref(DatabaseId::MAIN)?.pager().vfs();
                     let mut now = || {
                         *step_timestamp.get_or_insert_with(|| vfs.current_unix_millis())

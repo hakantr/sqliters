@@ -2298,6 +2298,25 @@ macro_rules! host_common {
             self.call_function(func, args)
         }
 
+        fn call_function_with_auxiliary_data(
+            &mut self,
+            func: &FuncDef,
+            args: &[RuntimeValue],
+            pure_context: Option<u16>,
+            auxiliary_data: &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>,
+        ) -> Result<RuntimeValue> {
+            let svc = self.svc();
+            if let Some(result) = svc.functions.call_scalar_with_auxiliary_data(
+                &func.name, args, svc.strict_subtype, auxiliary_data,
+            ) {
+                return result;
+            }
+            match pure_context {
+                Some(context) => self.call_pure_function(func, args, context),
+                None => self.call_function(func, args),
+            }
+        }
+
         fn agg_open(&mut self, func: &FuncDef, n_arg: usize) -> Result<usize> {
             Ok(self.svc().agg_open(&func.name, n_arg)?.0)
         }

@@ -36,6 +36,8 @@ pub mod bitvec;
 pub mod compile_options;
 pub mod error;
 pub mod fp;
+#[doc(hidden)]
+pub mod function_aux;
 pub mod json;
 pub mod limits;
 pub mod record;
