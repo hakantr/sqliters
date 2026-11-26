@@ -1191,6 +1191,16 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         *self.ctx.schema_generation
     }
 
+    fn read_cursor_trips(&self) -> u64 {
+        self.ctx
+            .db_set
+            .slots()
+            .iter()
+            .filter_map(|slot| slot.btree.as_ref())
+            .map(|bt| bt.read_trip_seq())
+            .sum()
+    }
+
     fn validate_ordinary_sql(&mut self, sql: &str) -> Result<()> {
         let (stmt, _) = parse_one(sql)?;
         match stmt {

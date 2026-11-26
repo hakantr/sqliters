@@ -1561,6 +1561,10 @@ struct EchoTestCursor {
     meta: Arc<EchoSharedMeta>,
     rows: Vec<Vec<Value>>,
     pos: usize,
+    /// `VTabHostContext::read_cursor_trips` when xFilter prepared the scan: echoFilter keeps
+    /// the statement (`pCur->pStmt`) and steps it in every xNext, so a rollback that trips
+    /// every cursor in between makes the next step fail.
+    trip_seq: u64,
 }
 
 fn append_to_echo_module(elem: &str) {
@@ -1953,6 +1957,7 @@ impl VirtualTable for EchoTestTable {
             meta: Arc::clone(&self.meta),
             rows: Vec::new(),
             pos: 0,
+            trip_seq: 0,
         }))
     }
 
@@ -2211,6 +2216,7 @@ impl VirtualCursor for EchoTestCursor {
 
         self.rows = ctx.query_sql(z_sql, args)?;
         self.pos = 0;
+        self.trip_seq = ctx.read_cursor_trips();
 
         if let Some(ref tbl) = backing
             && let Ok(cnt_rows) =
@@ -2237,6 +2243,24 @@ impl VirtualCursor for EchoTestCursor {
         check_echo_simulated_error("xNext", backing.as_deref())?;
         self.pos += 1;
         Ok(())
+    }
+
+    fn next_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        // echoNext: sqlite3_step(pCur->pStmt) while the statement is on a row; a step after a
+        // rollback tripped its cursor fails, and sqlite3_finalize returns that error
+        // (SQLITE_ABORT: the connection has no extended result codes).
+        if self.pos < self.rows.len() && ctx.read_cursor_trips() != self.trip_seq {
+            let backing = self
+                .meta
+                .backing_table
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            check_echo_simulated_error("xNext", backing.as_deref())?;
+            self.pos = self.rows.len();
+            return Err(SqliteError::new(ErrorCode::Abort, "query aborted"));
+        }
+        self.next()
     }
 
     fn eof(&self) -> bool {

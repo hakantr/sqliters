@@ -246,6 +246,9 @@ pub struct Btree {
     pub(crate) cursor_slots: Vec<cursor::CursorSlot>,
     pub(crate) free_cursor_slots: Vec<u32>,
     pub(crate) open_cursor_count: usize,
+    /// How many times every cursor of the Btree, readers included, has been tripped
+    /// (`sqlite3BtreeTripAllCursors` with writeOnly==0: a rollback that changed the schema).
+    read_trip_seq: u64,
     pub(crate) next_cursor_gen: u32,
     interrupt_flag: Option<Arc<AtomicBool>>,
     /// `PRAGMA secure_delete` state of this database (`BtShared.btsFlags & BTS_FAST_SECURE`):
@@ -371,6 +374,7 @@ impl Btree {
             cursor_slots: Vec::new(),
             free_cursor_slots: Vec::new(),
             open_cursor_count: 0,
+            read_trip_seq: 0,
             next_cursor_gen: 1,
             interrupt_flag: None,
             secure_delete: 0,

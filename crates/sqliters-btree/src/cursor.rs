@@ -851,7 +851,15 @@ impl Btree {
     /// - `write_only == true`: marks `writable` cursors `Fault(trip_code)`; saves `Valid` read-only
     ///   cursors to `RequireSeek`. If saving any read-only cursor fails with `err`, immediately
     ///   escalates ALL open cursors on this `Btree` to `Fault(err.extended_code)` and returns `Err(err)`.
+    /// See [`Self::trip_cursors`]: the number of times read cursors were tripped as well.
+    pub fn read_trip_seq(&self) -> u64 {
+        self.read_trip_seq
+    }
+
     pub fn trip_cursors(&mut self, trip_code: i32, write_only: bool) -> Result<()> {
+        if !write_only {
+            self.read_trip_seq += 1;
+        }
         if !self.bcs.is_empty() {
             self.bc_trip_parked(trip_code, write_only);
         }

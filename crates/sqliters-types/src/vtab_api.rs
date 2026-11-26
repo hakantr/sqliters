@@ -277,6 +277,12 @@ pub trait VTabHostContext {
     fn schema_generation(&self) -> u64 {
         0
     }
+    /// A counter that changes whenever a rollback has tripped every cursor of a database the
+    /// connection has open, readers included (`sqlite3BtreeTripAllCursors` with writeOnly==0):
+    /// a statement the module was stepping then fails at its next step.
+    fn read_cursor_trips(&self) -> u64 {
+        0
+    }
     /// Uses `SQLITE_PREPARE_NO_VTAB` semantics for counted SQL in this callback.
     fn restrict_counted_sql_to_ordinary_tables(&mut self) {}
 

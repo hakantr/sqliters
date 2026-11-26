@@ -16489,10 +16489,9 @@ pub(crate) fn try_open_live_vtab_select(
         {
             return Ok(None);
         }
-    } else if table_function || !sel.order_by.is_empty()
-        || !(module.eq_ignore_ascii_case("rtree") || module.eq_ignore_ascii_case("rtree_i32")
-            || ctx.stmt_tx.prepared_vtab_scalar_projections.is_some())
-    {
+    } else if table_function || !sel.order_by.is_empty() {
+        // (OP_VNext steps the module's cursor as rows are emitted: a module that reads a
+        // statement of its own sees what the statement's caller did in between)
         return Ok(None);
     }
     ctx.stmt_tx.exec_depth += 1;
@@ -17225,6 +17224,22 @@ fn try_exec_fast_single_vtab_select(
         order_by,
         limit,
     );
+    // A live scan of another module must be able to test the whole WHERE clause row by
+    // row: the scan cannot be handed back to the general path once xFilter has run
+    // (FTS5 and RTree consume their MATCH / box terms in xBestIndex first).
+    if suspend_cursor
+        && let Some(we) = pre_where_selection
+        && !ctx
+            .db_set
+            .vtab_registry()
+            .get_connected(&db_name, &vt_name)
+            .is_some_and(|e| {
+                ["fts5", "rtree", "rtree_i32"].iter().any(|m| e.module_name.eq_ignore_ascii_case(m))
+            })
+        && try_compile_fast_vtab_where_preds(we, params, &declared, &resolve_fast_col).is_none()
+    {
+        return Ok(FastSingleVtabOutcome::NotApplicable);
+    }
     ctx.stmt_tx.vtab_lazy_req = 1;
     let mode = if require_vtab_order { VtabScanMode::OpenOrdered } else { VtabScanMode::Open };
     let start = start_vtab_scan(
