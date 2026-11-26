@@ -21,6 +21,7 @@ fn stat_funcdef(name: &str, n_arg: i16) -> Arc<FuncDef> {
         user_data: 0,
         x_finalize: false,
         x_value: false,
+        vtab_scalar: None,
     })
 }
 

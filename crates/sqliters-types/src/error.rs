@@ -3,6 +3,38 @@
 
 use std::fmt;
 
+/// Extracts a human-readable message from a panic payload caught via `std::panic::catch_unwind`.
+pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "callback panicked".to_owned()
+    }
+}
+
+/// Converts a user callback panic into an SQLite error before it can unwind across database state.
+#[inline]
+pub fn catch_callback_panic<T, F>(label: &str, f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = panic_payload_message(payload.as_ref());
+            if message == "authorizer malfunction" {
+                return Err(SqliteError::new(ErrorCode::Error, message));
+            }
+            Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("{label} callback panicked: {message}"),
+            ))
+        }
+    }
+}
+
 /// Primary SQLite result codes (`SQLITE_OK`, `SQLITE_ERROR`, ..., `SQLITE_DONE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]

@@ -141,6 +141,7 @@ pub struct StmtTxTracker {
     pub(crate) rtree_rowid_join: Option<RtreeRowidJoinPlan>,
     /// The xBestIndex result from preparation of a simple virtual-table scan.
     pub(crate) prepared_vtab_scan: Option<Arc<PreparedVtabScan>>,
+    pub(crate) prepared_vtab_scalar_projections: Option<PreparedVtabScalarProjections>,
     /// Plan-based counts for the top-level simple SELECT scan.
     pub(crate) read_scan_vm_steps: Option<crate::vdbe_host::ReadScanVmSteps>,
     /// VM step increments at each row and at completion for a buffered SELECT.
@@ -9457,6 +9458,11 @@ fn exec_single_select_core_inner(
                     result_rows_with_sort.push((out_vals, sort_vals));
                 }
             } else {
+                let prepared_scalar_calls = (ctx.stmt_tx.top_core == core as *const SelectCore as usize)
+                    .then(|| ctx.stmt_tx.prepared_vtab_scalar_projections.clone())
+                    .flatten();
+                let bound_scalar = |column: usize| prepared_scalar_calls.as_ref()
+                    .and_then(|calls| calls.get(column)).and_then(Option::as_ref);
                 if filtered.is_empty() && !sample_cols.is_empty() {
                     // Validate projection & ORDER BY column resolution even when 0 rows match!
                     let dummy_row = EvalRow::new(
@@ -9475,8 +9481,12 @@ fn exec_single_select_core_inner(
                     let was_dummy = std::mem::replace(&mut ctx.stmt_tx.dummy_row_eval, true);
                     let dummy_res = (|| -> Result<()> {
                         let mut dummy_proj = Vec::with_capacity(expanded_proj.len());
-                        for (pe, _, _) in &expanded_proj {
-                            dummy_proj.push(eval_expr(ctx, pe, params, scopes, ctes, None)?);
+                        for (column, (pe, _, _)) in expanded_proj.iter().enumerate() {
+                            dummy_proj.push(if bound_scalar(column).is_some() {
+                                Value::Null
+                            } else {
+                                eval_expr(ctx, pe, params, scopes, ctes, None)?
+                            });
                         }
                         for ob in order_by {
                             let _ = eval_order_term_in_scope(
@@ -9506,14 +9516,16 @@ fn exec_single_select_core_inner(
                         &scope_buf
                     };
                     let mut out_vals = Vec::with_capacity(expanded_proj.len());
-                    for (pe, _, _) in &expanded_proj {
-                        if let Some(origins) = &mut bind_origins {
-                            let value = eval_expr_rt(ctx, pe, params, scopes, ctes, None)?;
-                            origins.push(value.is_from_bind());
-                            out_vals.push(value.value);
+                    for (column, (pe, _, _)) in expanded_proj.iter().enumerate() {
+                        let value = if let Some(callback) = bound_scalar(column) {
+                            eval_vtab_scalar_projection(ctx, callback, pe, params, scopes, ctes)?
                         } else {
-                            out_vals.push(eval_expr(ctx, pe, params, scopes, ctes, None)?);
+                            eval_expr_rt(ctx, pe, params, scopes, ctes, None)?
+                        };
+                        if let Some(origins) = &mut bind_origins {
+                            origins.push(value.is_from_bind());
                         }
+                        out_vals.push(value.value);
                     }
 
                     let mut sort_vals = Vec::with_capacity(order_by.len());
@@ -13396,8 +13408,111 @@ struct VtabReadScan<'a> {
     order_by: &'a [OrderByTerm],
 }
 
+/// One entry per explicit result column of the outer SELECT.
+pub(crate) type PreparedVtabScalarProjections = Arc<[Option<sqliters_types::VTabScalarFunction>]>;
+
+fn vtab_scalar_projection_sites<'a>(
+    stmt: Option<&'a Stmt>,
+    db_set: &'a DatabaseSet,
+    functions: &FunctionRegistry,
+) -> Option<Vec<Option<&'a dyn sqliters_types::VirtualTable>>> {
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let SelectCore::Select {
+        distinct: false, projection, from: Some(from), selection: None,
+        group_by, having: None, windows,
+    } = &select.body.head else { return None };
+    if !select.ctes.is_empty() || !select.body.compounds.is_empty()
+        || !group_by.is_empty() || !windows.is_empty()
+        || select.order_by.iter().any(|term| !matches!(&term.expr, Expr::Column(_) | Expr::Integer(_)))
+        || from.joins.iter().any(|join| {
+            !matches!(join.join_type, JoinType::Inner | JoinType::Cross)
+                || join.constraint.as_ref().is_some_and(|constraint| {
+                    !matches!(constraint, JoinConstraint::On(Expr::Binary {
+                        left, op: BinaryOp::Eq, right,
+                    }) if matches!(left.as_ref(), Expr::Column(_)) && matches!(right.as_ref(), Expr::Column(_)))
+                })
+        })
+    {
+        return None;
+    }
+    let mut receivers = Vec::with_capacity(projection.len());
+    for item in projection {
+        let ResultColumn::Expr { expr, .. } = item else { return None };
+        if expr_contains_subquery(expr) || expr_contains_window(expr) {
+            return None;
+        }
+        let operand = match expr {
+            Expr::Like { op: LikeOp::Glob, expr, escape: None, .. } => Some(expr.as_ref()),
+            Expr::FunctionCall {
+                name, distinct: false, args: FunctionArgs::Exprs(args), filter: None, over: None,
+            } if name.eq_ignore_ascii_case("glob") && args.len() == 2 => args.first(),
+            _ => None,
+        };
+        receivers.push(match operand {
+            Some(Expr::Column(column)) => Some(column),
+            _ => None,
+        });
+    }
+    if !receivers.iter().any(Option::is_some) {
+        return None;
+    }
+    let ctes = CteStore::default();
+    if core_is_aggregate_in_scope(&select.body.head, &[], &[], &[], db_set, &ctes, functions) {
+        return None;
+    }
+    let mut cols = Vec::new();
+    let mut owners = Vec::new();
+    for source in std::iter::once(&from.head).chain(from.joins.iter().map(|join| &join.right)) {
+        let TableOrSubquery::Table { name, table_args: None, indexed_by: None, .. } = source
+        else { return None };
+        let source_cols = static_schema_cols_for_tos(source, &[], db_set, &ctes, &mut Vec::new())?;
+        let table = db_set.find_connected_vtab_entry_in_set(name, false).and_then(|(_, _, entry)| {
+            match &entry.state {
+                crate::vtab::VTabInstanceState::Available(table) => Some(table.as_ref()),
+                _ => None,
+            }
+        });
+        owners.extend(std::iter::repeat_n(table, source_cols.len()));
+        cols.extend(source_cols);
+    }
+    let scope = EvalRow::new(Rc::from(cols), Vec::new());
+    let sites: Vec<_> = receivers.into_iter().map(|receiver| {
+        let column = receiver?;
+        let idx = scope.lookup_qual_idx(
+            column.schema.as_deref(), column.table.as_deref(), &column.column,
+        ).ok().flatten()?;
+        owners[idx]
+    }).collect();
+    sites.iter().any(Option::is_some).then_some(sites)
+}
+
+pub(crate) fn prepares_vtab_scalar_projections(
+    stmt: Option<&Stmt>, db_set: &DatabaseSet, functions: &FunctionRegistry,
+) -> bool {
+    vtab_scalar_projection_sites(stmt, db_set, functions).is_some()
+}
+
+pub(crate) fn prepare_vtab_scalar_projections(
+    stmt: Option<&Stmt>, db_set: &DatabaseSet, functions: &FunctionRegistry,
+) -> Result<Option<PreparedVtabScalarProjections>> {
+    let Some(sites) = vtab_scalar_projection_sites(stmt, db_set, functions) else {
+        return Ok(None);
+    };
+    let mut calls = Vec::with_capacity(sites.len());
+    for table in sites {
+        let callback = match table {
+            Some(table) => crate::vtab::catch_callback_panic("vtab xFindFunction", || {
+                Ok(table.has_scalar_overloads().then(|| table.find_function("glob", 2)).flatten())
+            })?.filter(|callback| callback.result_code() != 0),
+            None => None,
+        };
+        calls.push(callback);
+    }
+    Ok(calls.iter().any(Option::is_some).then(|| Arc::from(calls)))
+}
+
 fn engine_vtab_read<'a>(
-    stmt: Option<&'a Stmt>, db_set: &DatabaseSet, pattern: bool,
+    stmt: Option<&'a Stmt>, db_set: &DatabaseSet, pattern: bool, scalar_projections: bool,
 ) -> Option<VtabReadScan<'a>> {
     let Some(Stmt::Select(select)) = stmt else { return None };
     let SelectCore::Select {
@@ -13446,6 +13561,7 @@ fn engine_vtab_read<'a>(
         ResultColumn::Star => true,
         ResultColumn::TableStar { schema, table } => table.eq_ignore_ascii_case(eff_alias)
             && schema.as_deref().is_none_or(|schema| schema.eq_ignore_ascii_case(db_name)),
+        ResultColumn::Expr { expr, .. } if scalar_projections => resolves(expr),
         ResultColumn::Expr { expr, alias: None, .. } => operand(expr) && resolves(expr),
         _ => false,
     }) || !select.order_by.iter().all(|term| {
@@ -13463,11 +13579,11 @@ fn engine_vtab_read<'a>(
 }
 
 pub(crate) fn prepares_engine_vtab_read(stmt: Option<&Stmt>, db_set: &DatabaseSet) -> bool {
-    engine_vtab_read(stmt, db_set, false).is_some()
+    engine_vtab_read(stmt, db_set, false, false).is_some()
 }
 
 pub(crate) fn prepares_engine_vtab_pattern(stmt: Option<&Stmt>, db_set: &DatabaseSet) -> bool {
-    engine_vtab_read(stmt, db_set, true).is_some()
+    engine_vtab_read(stmt, db_set, true, false).is_some()
 }
 
 /// Keep the selected arguments of one generated xBestIndex call for a direct pattern scan.
@@ -13479,7 +13595,7 @@ pub(crate) fn prepare_c_vtab_pattern(
     use sqliters_vdbe::opcodes::{OP_Integer, OP_String, OP_String8, OP_VFilter, OP_VOpen};
     use sqliters_vdbe::vdbeaux::P4;
 
-    let read = engine_vtab_read(stmt, db_set, true)?;
+    let read = engine_vtab_read(stmt, db_set, true, false)?;
     let predicate = read.selection?;
     let (_, db_name, entry) = db_set.find_connected_vtab_entry_in_set(read.name, false)?;
     if db_name != capture.db_name || entry.table_name != capture.table_name
@@ -13562,7 +13678,9 @@ pub(crate) fn prepare_engine_vtab_scan(
 ) -> Result<Option<Arc<PreparedVtabScan>>> {
     let (name, alias, selection, projection, order_by, target_scan) = match stmt {
         Some(Stmt::Select(_)) => {
-            let Some(read) = engine_vtab_read(stmt, ctx.db_set, false) else { return Ok(None) };
+            let scalar_projections = prepares_vtab_scalar_projections(stmt, ctx.db_set, ctx.functions);
+            let Some(read) = engine_vtab_read(stmt, ctx.db_set, false, scalar_projections)
+            else { return Ok(None) };
             (read.name, read.alias, read.selection, Some(read.projection), read.order_by, false)
         }
         Some(Stmt::Update(upd)) if upd.ctes.is_empty() && upd.from.is_none()
@@ -15362,6 +15480,43 @@ enum FastVtabRowExpr {
     Rowid,
     Col(usize),
     Bm25(usize),
+    Scalar {
+        callback: sqliters_types::VTabScalarFunction,
+        args: [FastVtabScalarArg; 2],
+        negated: bool,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+enum FastVtabScalarArg {
+    Const(RuntimeValue),
+    Col(FastVtabColRef),
+}
+
+impl FastVtabScalarArg {
+    fn eval(
+        &self,
+        ctx: &mut ExecContext<'_>,
+        cursor: &mut dyn sqliters_types::VirtualCursor,
+        db_name: &str,
+        vt_name: &str,
+        rowid_alias_col: Option<usize>,
+        cached_rowid: &mut Option<i64>,
+    ) -> Result<RuntimeValue> {
+        match self {
+            Self::Const(value) => Ok(value.clone()),
+            Self::Col(col) => {
+                let value = FastVtabWherePred::read_col(
+                    *col, ctx, cursor, db_name, vt_name, rowid_alias_col, cached_rowid,
+                )?;
+                let subtype = match col {
+                    FastVtabColRef::Rowid => 0,
+                    FastVtabColRef::Col(index) => cursor.column_subtype(*index),
+                };
+                Ok(RuntimeValue::with_subtype(value, u32::from(subtype)))
+            }
+        }
+    }
 }
 
 impl FastVtabRowExpr {
@@ -15407,6 +15562,14 @@ impl FastVtabRowExpr {
                 } else {
                     Ok(v)
                 }
+            }
+            Self::Scalar { callback, args: [first, second], negated } => {
+                let args = [
+                    first.eval(ctx, cursor, db_name, vt_name, rowid_alias_col, cached_rowid)?,
+                    second.eval(ctx, cursor, db_name, vt_name, rowid_alias_col, cached_rowid)?,
+                ];
+                let value = callback.call(&args)?;
+                Ok(vtab_scalar_result(value, *negated, ctx.encoding()).value)
             }
             Self::Bm25(bidx) => {
                 // (evaluated where the expression stands; an ORDER BY term that is this
@@ -15859,7 +16022,8 @@ pub(crate) fn try_open_live_vtab_select(
             return Ok(None);
         }
     } else if table_function || !sel.order_by.is_empty()
-        || !(module.eq_ignore_ascii_case("rtree") || module.eq_ignore_ascii_case("rtree_i32"))
+        || !(module.eq_ignore_ascii_case("rtree") || module.eq_ignore_ascii_case("rtree_i32")
+            || ctx.stmt_tx.prepared_vtab_scalar_projections.is_some())
     {
         return Ok(None);
     }
@@ -16440,10 +16604,29 @@ fn try_exec_fast_single_vtab_select(
             }
         };
 
+    let scalar_calls = suspend_cursor.then(|| ctx.stmt_tx.prepared_vtab_scalar_projections.clone()).flatten();
+    let mut compile_scalar_arg = |expr: &Expr| -> Result<Option<FastVtabScalarArg>> {
+        if let Expr::Column(column) = expr {
+            return Ok(resolve_fast_col(column).map(FastVtabScalarArg::Col));
+        }
+        if eval_fast_vtab_const(expr, params).is_none() {
+            return Ok(None);
+        }
+        eval_expr_rt(ctx, expr, params, &[], ctes, None).map(FastVtabScalarArg::Const).map(Some)
+    };
     let mut proj_exprs = Vec::with_capacity(expanded_proj.len());
-    for (pe, _, _) in &expanded_proj {
-        let Some(compiled) = compile_row_expr(pe, &mut bm25_calls) else {
-            return Ok(FastSingleVtabOutcome::NotApplicable);
+    for (column, (pe, _, _)) in expanded_proj.iter().enumerate() {
+        let callback = scalar_calls.as_ref().and_then(|calls| calls.get(column)).and_then(Option::as_ref);
+        let compiled = if let Some(callback) = callback {
+            let (first, second, negated) = vtab_scalar_projection_operands(pe);
+            let (Some(first), Some(second)) = (compile_scalar_arg(first)?, compile_scalar_arg(second)?)
+            else { return Ok(FastSingleVtabOutcome::NotApplicable) };
+            FastVtabRowExpr::Scalar { callback: callback.clone(), args: [first, second], negated }
+        } else {
+            let Some(compiled) = compile_row_expr(pe, &mut bm25_calls) else {
+                return Ok(FastSingleVtabOutcome::NotApplicable);
+            };
+            compiled
         };
         proj_exprs.push(compiled);
     }
@@ -21932,6 +22115,40 @@ fn eval_expr(
     agg_group: Option<(&[EvalRow], &[EvalRow])>,
 ) -> Result<Value> {
     Ok(eval_expr_rt(ctx, expr, params, scopes, ctes, agg_group)?.value)
+}
+
+fn eval_vtab_scalar_projection(
+    ctx: &mut ExecContext<'_>,
+    callback: &sqliters_types::VTabScalarFunction,
+    expr: &Expr,
+    params: &[Value],
+    scopes: &[EvalRow],
+    ctes: &CteStore,
+) -> Result<RuntimeValue> {
+    let (first, second, negated) = vtab_scalar_projection_operands(expr);
+    let args = [
+        eval_expr_rt(ctx, first, params, scopes, ctes, None)?,
+        eval_expr_rt(ctx, second, params, scopes, ctes, None)?,
+    ];
+    let value = callback.call(&args)?;
+    Ok(vtab_scalar_result(value, negated, ctx.encoding()))
+}
+
+fn vtab_scalar_projection_operands(expr: &Expr) -> (&Expr, &Expr, bool) {
+    match expr {
+        // SQLite stores the value operand of an infix operation second in the argument list.
+        Expr::Like { expr, pattern, negated, .. } => (pattern.as_ref(), expr.as_ref(), *negated),
+        Expr::FunctionCall { args: FunctionArgs::Exprs(args), .. } => (&args[0], &args[1], false),
+        _ => unreachable!("prepared virtual scalar projection"),
+    }
+}
+
+fn vtab_scalar_result(value: RuntimeValue, negated: bool, encoding: TextEncoding) -> RuntimeValue {
+    if !negated {
+        return value;
+    }
+    value.value.truthiness_with_encoding(encoding)
+        .map_or_else(RuntimeValue::null, |truth| RuntimeValue::plain(Value::Integer(i64::from(!truth))))
 }
 
 /// Evaluates a CASE once and reports the selected THEN arm, or None for the fallback.

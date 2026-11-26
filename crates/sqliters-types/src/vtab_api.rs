@@ -1,7 +1,10 @@
 //! Core-independent virtual table traits and data structures (`sqlite/src/vtab.c`).
 #![forbid(unsafe_code)]
 
-use crate::{ErrorCode, Result, SqliteError, Value};
+use std::fmt;
+use std::sync::Arc;
+
+use crate::{ErrorCode, Result, RuntimeValue, SqliteError, Value};
 
 /// Security classification for a virtual table module (`SQLITE_VTAB_RISK_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -696,8 +699,63 @@ pub trait VTabIndexInfoCalls {
     fn collation(&mut self, i_cons: usize) -> String;
 }
 
+type VTabScalarCallback = dyn Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync;
+
+/// A scalar implementation selected by `xFindFunction` for a prepared call site.
+#[derive(Clone)]
+pub struct VTabScalarFunction {
+    result_code: i32,
+    callback: Arc<VTabScalarCallback>,
+}
+
+impl VTabScalarFunction {
+    /// `result_code` is the nonzero result of `xFindFunction`. A value at or above
+    /// `SQLITE_INDEX_CONSTRAINT_FUNCTION` can also be considered for a virtual scan constraint.
+    pub fn new(
+        result_code: i32,
+        callback: impl Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync + 'static,
+    ) -> Self {
+        Self { result_code, callback: Arc::new(callback) }
+    }
+
+    pub fn result_code(&self) -> i32 {
+        self.result_code
+    }
+
+    pub fn call(&self, args: &[RuntimeValue]) -> Result<RuntimeValue> {
+        crate::error::catch_callback_panic("vtab xFindFunction scalar", || (self.callback)(args))
+    }
+}
+
+impl fmt::Debug for VTabScalarFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VTabScalarFunction")
+            .field("result_code", &self.result_code)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for VTabScalarFunction {
+    fn eq(&self, other: &Self) -> bool {
+        self.result_code == other.result_code && Arc::ptr_eq(&self.callback, &other.callback)
+    }
+}
+
+impl Eq for VTabScalarFunction {}
+
 /// Connected virtual table instance (`sqlite3_vtab`).
 pub trait VirtualTable: Send + Sync {
+    /// Whether this instance implements [`Self::find_function`].
+    fn has_scalar_overloads(&self) -> bool {
+        false
+    }
+
+    /// Resolves the optional scalar implementation for a call on a column of this instance.
+    /// The prepared statement retains that implementation independently of later lookups.
+    fn find_function(&self, _name: &str, _n_arg: usize) -> Option<VTabScalarFunction> {
+        None
+    }
+
     /// Evaluates query constraints and populates `info` (`xBestIndex`).
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()>;
 

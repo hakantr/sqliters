@@ -17,39 +17,7 @@ use sqliters_vdbe::{
     validate_function_call,
 };
 
-/// Extracts a human-readable message from a panic payload caught via `std::panic::catch_unwind`.
-pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "callback panicked".to_owned()
-    }
-}
-
-/// Invokes a fallible user callback inside `std::panic::catch_unwind`, converting any panic into
-/// `Err(SqliteError::new(ErrorCode::Error, ...))` so panics never unwind across internal B-tree,
-/// sorter, VM, or connection state.
-#[inline]
-pub fn catch_callback_panic<T, F>(label: &str, f: F) -> Result<T>
-where
-    F: FnOnce() -> Result<T>,
-{
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(res) => res,
-        Err(payload) => {
-            let msg = panic_payload_message(payload.as_ref());
-            if msg == "authorizer malfunction" {
-                return Err(SqliteError::new(ErrorCode::Error, msg));
-            }
-            Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("{label} callback panicked: {msg}"),
-            ))
-        }
-    }
-}
+pub use sqliters_types::error::{catch_callback_panic, panic_payload_message};
 
 /// Invokes an infallible user callback inside `std::panic::catch_unwind`, converting any panic
 /// into `Err(SqliteError::new(ErrorCode::Error, ...))`.
@@ -58,19 +26,7 @@ pub fn catch_infallible_callback_panic<T, F>(label: &str, f: F) -> Result<T>
 where
     F: FnOnce() -> T,
 {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(val) => Ok(val),
-        Err(payload) => {
-            let msg = panic_payload_message(payload.as_ref());
-            if msg == "authorizer malfunction" {
-                return Err(SqliteError::new(ErrorCode::Error, msg));
-            }
-            Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("{label} callback panicked: {msg}"),
-            ))
-        }
-    }
+    catch_callback_panic(label, || Ok(f()))
 }
 
 /// Thread-safe callback type for registered scalar SQL functions.

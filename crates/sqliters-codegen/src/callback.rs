@@ -120,6 +120,7 @@ fn intern_func(p: &mut Parse, b: &BuiltinFunc) -> Arc<FuncDef> {
         user_data: b.3,
         x_finalize: b.4,
         x_value: b.5,
+        vtab_scalar: None,
     });
     p.a_func.push(f.clone());
     f

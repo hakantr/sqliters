@@ -2884,6 +2884,16 @@ impl<'scope> TclInterp<'scope> {
         }
     }
 
+    pub(crate) fn has_registered_command(&self, name: &str) -> bool {
+        let name = name.strip_prefix("::").unwrap_or(name);
+        self.procs.contains_key(name)
+            || self.builtins.contains_key(name)
+            || self.scoped_command.as_ref().is_some_and(|command| command.accepts(name))
+            || self.host.as_ref().is_some_and(|host| {
+                crate::harness::list_host_cmds(host).iter().any(|command| command == name)
+            })
+    }
+
     fn cmd_info(&mut self, args: &[String]) -> TclResult<String> {
         if args.is_empty() {
             return Err(TclControl::Error("wrong # args to info".to_string()));

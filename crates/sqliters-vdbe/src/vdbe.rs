@@ -7460,7 +7460,11 @@ impl Vdbe {
                     let p2 = op.p2 as usize;
                     let func = &ctx.p_func;
                     let mut out: Mem;
-                    if func.func_flags & SQLITE_FUNC_NEEDCOLL != 0 {
+                    if let Some(callback) = &func.vtab_scalar {
+                        let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc]
+                            .iter().map(Mem::to_runtime_value).collect();
+                        out = mem_from_runtime(callback.call(&args)?);
+                    } else if func.func_flags & SQLITE_FUNC_NEEDCOLL != 0 {
                         let coll = self.func_coll_seq(pc);
                         let argv = &self.a_mem[p2..p2 + argc];
                         if func.name.eq_ignore_ascii_case("nullif") {

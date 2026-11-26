@@ -84,7 +84,8 @@ pub use vtab_api::{
     SQLITE_INDEX_SCAN_HEX, SQLITE_INDEX_SCAN_UNIQUE,
     ShadowBlobRead, ShadowHint, VTabConfigOption, VTabConflictMode, VTabConstraint,
     VTabConstraintOp, VTabConstraintUsage, VTabHostContext, VTabIndexInfo, VTabIndexInfoCalls, VTabOrderBy,
-    VTabRiskFlags, VTabUpdateOperation, VirtualCursor, VirtualTable, VirtualTableModule,
+    VTabRiskFlags, VTabScalarFunction, VTabUpdateOperation, VirtualCursor, VirtualTable,
+    VirtualTableModule,
 };
 
 #[cfg(test)]

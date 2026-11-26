@@ -540,16 +540,28 @@ pub fn sqlite3_vtab_eponymous_table_init(p: &mut Parse, module: &VtabModule) -> 
     Some(tab)
 }
 
-/// `sqlite3VtabOverloadFunction(db, pDef, nArg, pExpr)`: the first parameter (pDef) is a
-/// function implementation. The second parameter (pExpr) is the first argument to this
-/// function. If pExpr is a column in a virtual table, then let the virtual table
-/// implementation have an opportunity to overload the function.
-///
-/// This routine is used to allow virtual table implementations to overload MATCH, LIKE, GLOB,
-/// and REGEXP operators.
-///
-/// Return either the pDef argument (indicating no change) or a new FuncDef structure that is
-/// marked as ephemeral using the SQLITE_FUNC_EPHEM flag.
+pub(crate) fn call_vtab_find_scalar(
+    p: &mut Parse,
+    id: u64,
+    n_arg: i32,
+    name: &str,
+) -> Option<(i32, Option<sqliters_types::VTabScalarFunction>)> {
+    let result = sqliters_types::error::catch_callback_panic("vtab xFindFunction", || {
+        p.db.host.vtab_find_scalar(id, n_arg, name)
+    });
+    match result {
+        Ok(result) => Some(result),
+        Err(error) => {
+            p.error_msg(error.message);
+            p.rc = error.extended_code;
+            p.err_byte_offset = error.offset.and_then(|offset| i32::try_from(offset).ok()).unwrap_or(-1);
+            None
+        }
+    }
+}
+
+/// `sqlite3VtabOverloadFunction`: offer the resolved virtual table column's module the call.
+/// A selected implementation is retained by the ephemeral function definition.
 pub fn sqlite3_vtab_overload_function(
     p: &mut Parse,
     def: std::sync::Arc<sqliters_vdbe::vdbeaux::FuncDef>,
@@ -579,8 +591,9 @@ pub fn sqlite3_vtab_overload_function(
     // Call the xFindFunction method on the virtual table implementation to see if the
     // implementation wants to overload this function. (Though undocumented, we have
     // historically always invoked xFindFunction with an all lower-case function name.)
-    let host = p.db.host;
-    let rc = host.vtab_find_function(id, n_arg, &def.name);
+    let Some((rc, callback)) = call_vtab_find_scalar(p, id, n_arg, &def.name) else {
+        return def;
+    };
     if rc == 0 {
         return def;
     }
@@ -588,6 +601,7 @@ pub fn sqlite3_vtab_overload_function(
     // Create a new ephemeral function definition for the overloaded function
     let mut new = (*def).clone();
     new.func_flags |= SQLITE_FUNC_EPHEM;
+    new.vtab_scalar = callback;
     std::sync::Arc::new(new)
 }
 

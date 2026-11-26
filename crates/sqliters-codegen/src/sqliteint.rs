@@ -1290,6 +1290,16 @@ pub trait Host {
     fn vtab_find_function(&self, _vtab_id: u64, _n_arg: i32, _name: &str) -> i32 {
         0
     }
+    /// The result of `xFindFunction`, including an owned implementation when the
+    /// module supplies one to retain at this call site.
+    fn vtab_find_scalar(
+        &self,
+        vtab_id: u64,
+        n_arg: i32,
+        name: &str,
+    ) -> sqliters_types::Result<(i32, Option<sqliters_types::VTabScalarFunction>)> {
+        Ok((self.vtab_find_function(vtab_id, n_arg, name), None))
+    }
 }
 
 /// A [`Host`] with no application-defined functions or collations.

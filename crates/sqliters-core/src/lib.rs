@@ -62,7 +62,7 @@ pub use sqliters_types::{
     AggregateStepId, CustomCollation, DatabaseId, ExecutionServices, FunctionFlags, MAX_DB_SLOTS,
     RowMutationEvent, RowMutationOp, RuntimeValue, SQLITE_MAX_ATTACHED, VTabConfigOption,
     VTabConflictMode, VTabConstraint, VTabConstraintOp, VTabConstraintUsage, VTabHostContext,
-    VTabIndexInfo, VTabOrderBy, VTabRiskFlags, VTabUpdateOperation, VirtualCursor, VirtualTable,
+    VTabIndexInfo, VTabOrderBy, VTabRiskFlags, VTabScalarFunction, VTabUpdateOperation, VirtualCursor, VirtualTable,
     VirtualTableModule,
 };
 use sqliters_types::{
@@ -6173,6 +6173,8 @@ pub struct Statement {
     rtree_rowid_join: Option<engine::RtreeRowidJoinPlan>,
     /// Prepared xBestIndex output for an Engine single virtual-table scan.
     prepared_vtab_scan: Option<Arc<engine::PreparedVtabScan>>,
+    /// Scalar overloads bound to the Engine SELECT's original result columns.
+    prepared_vtab_scalar_projections: Option<engine::PreparedVtabScalarProjections>,
     /// Parameter dependencies generated for an Engine LIKE/GLOB virtual-table scan.
     c_vtab_pattern_bind_mask: u32,
     /// Instruction schedule from the generated single-table SELECT scan.
@@ -6441,6 +6443,14 @@ fn check_c_prepare_error(
             .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
     }
     if !usage.is_some_and(|u| u.btree_mask.is_none()) {
+        return Ok(VtabReadPrepare::default());
+    }
+    // The selected executor prepares these call sites. A separate diagnostic compile
+    // would ask the same module to choose their implementations again.
+    if !inner.authorizer.is_some()
+        && !cgen::prepare_dump_requested(sql)
+        && engine::prepares_vtab_scalar_projections(stmt, &inner.db_set, &inner.functions)
+    {
         return Ok(VtabReadPrepare::default());
     }
     let engine_vtab = !vdbe_host::exec_switch_on()
@@ -9731,7 +9741,8 @@ impl Statement {
         }
         let engine_read = matches!(stmt, Some(Stmt::Select(_)))
             && !cgen::prepare_dump_requested(sql)
-            && engine::prepares_engine_vtab_read(stmt, &inner.db_set);
+            && (engine::prepares_engine_vtab_read(stmt, &inner.db_set)
+                || engine::prepares_vtab_scalar_projections(stmt, &inner.db_set, &inner.functions));
         if (!engine_read && !matches!(stmt, Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))))
             || inner.db_set.slots().iter().all(|slot| slot.schema.virtual_tables.is_empty())
         {
@@ -10391,6 +10402,11 @@ impl Statement {
         } else {
             None
         };
+        let prepared_vtab_scalar_projections = if c_machine.is_none() {
+            engine::prepare_vtab_scalar_projections(artifacts.stmt.as_ref(), &inner.db_set, &inner.functions)?
+        } else {
+            None
+        };
         apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, authorized_pragma.as_ref());
         if let Some(prog) = &c_write
             && artifacts.category != Some(StmtCategory::Control)
@@ -10438,6 +10454,7 @@ impl Statement {
             compiled_fast_read: artifacts.compiled_fast_read,
             rtree_rowid_join,
             prepared_vtab_scan,
+            prepared_vtab_scalar_projections,
             c_vtab_pattern_bind_mask: pattern_bind_mask,
             read_scan_vm_steps,
             c_explain,
@@ -11468,6 +11485,11 @@ impl Statement {
                 prepared_pattern
             } else if c_write.is_none() && c_machine.is_none() {
                 Self::prepare_engine_vtab_scan(&shared, inner, artifacts.stmt.as_ref(), &self.raw_sql)?
+            } else {
+                None
+            };
+            self.prepared_vtab_scalar_projections = if c_machine.is_none() {
+                engine::prepare_vtab_scalar_projections(artifacts.stmt.as_ref(), &inner.db_set, &inner.functions)?
             } else {
                 None
             };
@@ -13483,6 +13505,7 @@ impl Statement {
                     prepared_function_generation: Some(self.compiled_function_generation),
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
                     prepared_vtab_scan: self.prepared_vtab_scan.clone(),
+                    prepared_vtab_scalar_projections: self.prepared_vtab_scalar_projections.clone(),
                     rtree_rowid_join: self.rtree_rowid_join,
                     read_scan_vm_steps: self.read_scan_vm_steps,
                     ..StmtTxTracker::default()

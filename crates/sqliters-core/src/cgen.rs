@@ -17,7 +17,7 @@ use sqliters_codegen::vtab::{IndexInfo, IndexInfoHidden};
 use sqliters_codegen::{Db, DbInfo, Host, PrepareResult};
 use sqliters_types::{
     ErrorCode, FunctionFlags, SqliteError, TextEncoding, VTabConstraint, VTabConstraintOp, VTabIndexInfo, VTabIndexInfoCalls, VTabOrderBy,
-    VTabRiskFlags, Value,
+    VTabRiskFlags, VTabScalarFunction, Value,
 };
 use sqliters_vdbe::vdbeaux::{FuncDef, Program};
 
@@ -190,6 +190,7 @@ impl Host for FunctionHost<'_> {
                 user_data: -1,
                 x_finalize: false,
                 x_value: false,
+                vtab_scalar: None,
             }));
         }
         for (arity, flags, supports_window) in self.0.aggregate_overloads(name) {
@@ -200,6 +201,7 @@ impl Host for FunctionHost<'_> {
                 user_data: -1,
                 x_finalize: true,
                 x_value: supports_window,
+                vtab_scalar: None,
             }));
         }
         out
@@ -436,7 +438,12 @@ impl Host for EngineHost<'_> {
         let entry = reg.get_connected(&slot.name, table).or_else(|| if eponymous { reg.get_connected_eponymous(table) } else { None });
         let Some(entry) = entry else { return VtabConnect::Unsupported };
         let crate::vtab::VTabInstanceState::Available(vt) = &entry.state else { return VtabConnect::Unsupported };
-        let _ = vt;
+        let has_scalar_overloads = match crate::vtab::catch_callback_panic("vtab xFindFunction capability", || {
+            Ok(vt.has_scalar_overloads())
+        }) {
+            Ok(supported) => supported,
+            Err(error) => return VtabConnect::Err(error.message),
+        };
         // An address names the instance (C lists `vtab:%p`): the one of the registry entry (a
         // module's table object can have size zero)
         let id = (entry as *const crate::vtab::ConnectedVTabEntry) as usize as u64;
@@ -458,7 +465,7 @@ impl Host for EngineHost<'_> {
                     VTabRiskFlags::DirectOnly => sqliters_codegen::sqliteint::SQLITE_VTABRISK_High,
                     _ => sqliters_codegen::sqliteint::SQLITE_VTABRISK_Normal,
                 },
-                has_find_function: d.find_function,
+                has_find_function: d.find_function || has_scalar_overloads,
                 has_update: !entry.is_read_only && !entry.is_eponymous_only,
                 // xRename of the modules C's reference build has (fts5, rtree, geopoly have
                 // one; generate_series, json_each/json_tree, dbstat, the pragma tables do not)
@@ -543,18 +550,31 @@ impl Host for EngineHost<'_> {
         }
     }
 
-    fn vtab_find_function(&self, vtab_id: u64, _n_arg: i32, name: &str) -> i32 {
+    fn vtab_find_scalar(
+        &self,
+        vtab_id: u64,
+        n_arg: i32,
+        name: &str,
+    ) -> sqliters_types::Result<(i32, Option<VTabScalarFunction>)> {
         let found = self.vtabs.borrow().iter().find(|(i, _, _)| *i == vtab_id).map(|(_, d, t)| (d.clone(), t.clone()));
-        let Some((db, tab)) = found else { return 0 };
+        let Some((db, tab)) = found else { return Ok((0, None)) };
         let reg = self.db_set.vtab_registry();
-        let Some(entry) = reg.get_connected(&db, &tab) else { return 0 };
+        let Some(entry) = reg.get_connected(&db, &tab) else { return Ok((0, None)) };
+        if let crate::vtab::VTabInstanceState::Available(table) = &entry.state
+            && let Ok(arity) = usize::try_from(n_arg)
+            && let Some(callback) = table.find_function(name, arity)
+            && callback.result_code() != 0
+        {
+            return Ok((callback.result_code(), Some(callback)));
+        }
         // fts5FindFunctionMethod(): the auxiliary functions of FTS5 (fts5FindAuxiliary())
         if entry.declared.find_function
+            && entry.module_name.eq_ignore_ascii_case("fts5")
             && reg.fts5_aux_registry().has_auxiliary(name)
         {
-            1
+            Ok((1, None))
         } else {
-            0
+            Ok((0, None))
         }
     }
 

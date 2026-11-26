@@ -1364,10 +1364,10 @@ fn is_auxiliary_vtab_operator(p: &mut Parse, e: ExprId) -> (i32, u8, ExprId, Exp
             if let Some(vt) = vt
                 && vt.has_find_function
             {
-                let host = p.db.host;
                 let z = p.e(e).tok().to_owned();
-                let i = host.vtab_find_function(vt.id, 2, &z);
-                if i >= crate::vtab::SQLITE_INDEX_CONSTRAINT_FUNCTION {
+                if let Some((i, _)) = crate::vtab::call_vtab_find_scalar(p, vt.id, 2, &z)
+                    && i >= crate::vtab::SQLITE_INDEX_CONSTRAINT_FUNCTION
+                {
                     return (1, i as u8, col, p.l(list).a[1].p_expr);
                 }
             }

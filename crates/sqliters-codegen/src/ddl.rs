@@ -1210,6 +1210,7 @@ fn code_attach(
         user_data: 0,
         x_finalize: false,
         x_value: false,
+        vtab_scalar: None,
     });
     p.v.add_function_call(
         0,

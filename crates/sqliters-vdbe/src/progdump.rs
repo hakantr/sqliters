@@ -57,6 +57,7 @@ fn func(f: &[&str]) -> Result<FuncDef, String> {
         user_data: num(f.get(3))?,
         x_finalize: num::<i32>(f.get(4))? != 0,
         x_value: num::<i32>(f.get(5))? != 0,
+        vtab_scalar: None,
     })
 }
 

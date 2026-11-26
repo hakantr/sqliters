@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use sqliters_types::Value;
+use sqliters_types::{VTabScalarFunction, Value};
 
 use crate::opcodes::*;
 
@@ -78,8 +78,8 @@ impl KeyInfo {
     }
 }
 
-/// `struct FuncDef` as far as a program needs it: identity and flags. The machine finds the
-/// implementation by (`name`, `n_arg`) in the connection's function registry.
+/// `struct FuncDef` as far as a program needs it: identity, flags, and any scalar implementation
+/// selected by a virtual table. Ordinary calls use the connection's function registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncDef {
     /// `nArg`: number of arguments, -1 for any number
@@ -96,6 +96,8 @@ pub struct FuncDef {
     pub x_finalize: bool,
     /// `xValue!=0` (and `xInverse!=0`): usable as a window function
     pub x_value: bool,
+    /// The ephemeral implementation returned by the resolved table's `xFindFunction`.
+    pub vtab_scalar: Option<VTabScalarFunction>,
 }
 
 /// `struct sqlite3_context` as allocated by `sqlite3VdbeAddFunctionCall()` (`P4_FUNCCTX`).

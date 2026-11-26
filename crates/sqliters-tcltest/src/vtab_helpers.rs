@@ -10,7 +10,8 @@ use sqliters_core::{Connection, FunctionFlags, RuntimeValue};
 use sqliters_types::{
     ErrorCode, Result, SqliteError, VTabConfigOption, VTabConstraint, VTabConstraintOp,
     VTabConstraintUsage, VTabHostContext, VTabIndexInfo, VTabIndexInfoCalls, VTabOrderBy, VTabRiskFlags,
-    VTabUpdateOperation, Value, VirtualCursor, VirtualTable, VirtualTableModule, format_sqlite_real,
+    VTabScalarFunction, VTabUpdateOperation, Value, VirtualCursor, VirtualTable, VirtualTableModule,
+    format_sqlite_real,
 };
 
 use crate::expr::{parse_tcl_bool, parse_tcl_float, parse_tcl_int};
@@ -1782,6 +1783,29 @@ impl VirtualTableModule for EchoTestModule {
 }
 
 impl VirtualTable for EchoTestTable {
+    fn has_scalar_overloads(&self) -> bool {
+        true
+    }
+
+    fn find_function(&self, name: &str, _n_arg: usize) -> Option<VTabScalarFunction> {
+        const COMMAND: &str = "::echo_glob_overload";
+        if name != "glob"
+            || !with_active_interp(|interp| interp.has_registered_command(COMMAND)).unwrap_or(false)
+        {
+            return None;
+        }
+        Some(VTabScalarFunction::new(1, |args| {
+            let mut words = Vec::with_capacity(args.len() + 1);
+            words.push(COMMAND.to_owned());
+            words.extend(args.iter().map(|value| value_as_tcl_text(&value.value)));
+            let Some((result, _)) = eval_global_in_active_interp(&format_list(&words)) else {
+                return Err(SqliteError::new(ErrorCode::Error, "no active Tcl interpreter"));
+            };
+            result.map(|text| RuntimeValue::plain(Value::Text(text)))
+                .map_err(|error| SqliteError::new(ErrorCode::Error, error.err_msg()))
+        }))
+    }
+
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
         let backing = self
             .meta
