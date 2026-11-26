@@ -4418,6 +4418,22 @@ impl Connection {
             .sum())
     }
 
+    /// Reads or resets a pager cache counter across all databases in this connection.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_cache_stat(&self, which: usize, reset: bool) -> Result<u64> {
+        if which > sqliters_pager::PAGER_STAT_SPILL {
+            return Err(SqliteError::misuse("unknown pager cache counter"));
+        }
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots_mut().iter_mut()
+            .filter_map(|slot| slot.btree.as_mut())
+            .map(|btree| btree.pager_mut().cache_stat(which, reset))
+            .fold(0, u64::wrapping_add))
+    }
+
     /// Resolve a fixture B-tree handle without keeping the connection borrowed.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

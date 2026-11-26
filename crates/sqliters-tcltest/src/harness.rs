@@ -16,6 +16,7 @@ use sqliters_core::{
     ConnectionOpenOptions, FunctionFlags, PrepareMode, Row, RowMutationOp, RuntimeValue, SchemaInstanceId, Statement,
     StepResult, WalCheckpointMode, WindowAggregateInstance,
 };
+use sqliters_pager::{PAGER_STAT_HIT, PAGER_STAT_MISS, PAGER_STAT_SPILL, PAGER_STAT_WRITE};
 use sqliters_types::{DatabaseId, ErrorCode, LockGeometry, SqliteError, Value, extended, format_sqlite_real};
 use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
 use sqliters_vfs::{
@@ -6823,13 +6824,25 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
     };
     let op = parameter.strip_prefix("SQLITE_").unwrap_or(parameter);
     let op = op.strip_prefix("DBSTATUS_").unwrap_or(op);
-    if op != "CACHE_USED" && parse_tcl_int(parameter) != Some(1) {
+    let number = parse_tcl_int(parameter);
+    let cache_stat = match (op, number) {
+        ("CACHE_HIT", _) | (_, Some(7)) => Some(PAGER_STAT_HIT),
+        ("CACHE_MISS", _) | (_, Some(8)) => Some(PAGER_STAT_MISS),
+        ("CACHE_WRITE", _) | (_, Some(9)) => Some(PAGER_STAT_WRITE),
+        ("CACHE_SPILL", _) | (_, Some(12)) => Some(PAGER_STAT_SPILL),
+        _ => None,
+    };
+    if op != "CACHE_USED" && number != Some(1) && cache_stat.is_none() {
         return Ok("0".to_owned());
     }
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
-    parse_tcl_bool(reset).map_err(TclControl::Error)?;
-    let bytes = conn.test_cache_memory_used().map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
-    Ok(format!("0 {bytes} 0"))
+    let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+    let current = match cache_stat {
+        Some(which) => conn.test_cache_stat(which, reset),
+        None => conn.test_cache_memory_used(),
+    }
+    .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+    Ok(format!("0 {} 0", current & 0x7fff_ffff))
 }
 
 fn cmd_fts5_create_function(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
