@@ -2358,7 +2358,8 @@ impl CteStore {
             resolving_views,
             expanded_tabs: Rc::clone(&self.expanded_tabs),
             nest_depth: next_nest,
-            in_schema_rename: self.in_schema_rename,
+            // viewGetColumnNames resolves the view's columns in PARSE_MODE_NORMAL.
+            in_schema_rename: false,
             tab_refs: Rc::clone(&self.tab_refs),
             join_on_scope: None,
             static_view_cache: Rc::clone(&self.static_view_cache),
@@ -40916,10 +40917,13 @@ fn validate_single_view_definition(
     db_set: &DatabaseSet,
     functions: &FunctionRegistry,
 ) -> Result<()> {
+    let schema = db_set.slot(db_id).map_or("main", |slot| slot.name.as_str());
+    let select = prepare_fixed_view_select(db_id, schema, view)?;
     let mut visited = Vec::new();
-    let _ = resolve_view_columns_static(
-        db_id,
-        view,
+    // renameTestSchema resolves the stored view's SELECT directly in rename mode.
+    let _ = validate_select_stmt_static(
+        &select,
+        &[],
         db_set,
         &CteStore::for_schema_rename(),
         functions,
