@@ -43614,6 +43614,28 @@ fn validate_alter_trigger(
     })
 }
 
+/// The virtual tables a stored view or trigger reads, connected the way `renameTestSchema`
+/// resolves the object before the static check (see `connect_schema_view_vtabs`). The error is
+/// a connect or `unsafe use` failure; the caller reports it only when the static check of the
+/// same object passes, as a missing table aborts C's resolution where these do not.
+fn connect_alter_check_vtabs(
+    ctx: &mut ExecContext<'_>,
+    check_db: DatabaseId,
+    view: Option<&ViewSchema>,
+    trigger_sql: Option<&str>,
+) -> Option<SqliteError> {
+    let from_ddl = check_db != DatabaseId::TEMP;
+    if let Some(view) = view {
+        let schema = ctx.db_set.slot(check_db).map_or("main", |slot| slot.name.as_str());
+        let select = prepare_fixed_view_select(check_db, schema, view).ok()?;
+        return crate::vtab::connect_schema_view_vtabs(ctx, &select, from_ddl).err();
+    }
+    let Ok((Some(Stmt::CreateTrigger(trigger)), _)) = parse_one(trigger_sql?) else {
+        return None;
+    };
+    crate::vtab::connect_schema_trigger_vtabs(ctx, &trigger, from_ddl).err()
+}
+
 fn validate_views_before_alter(
     ctx: &mut ExecContext<'_>,
     target_db_id: DatabaseId,
@@ -43624,18 +43646,17 @@ fn validate_views_before_alter(
     if validation.writable_schema {
         return Ok(());
     }
-    let db_set = &*ctx.db_set;
     let functions = ctx.functions;
     enum AlterCheckObj {
         View(Box<ViewSchema>),
         Trigger(String, String),
     }
     let mut dbs = vec![target_db_id];
-    if target_db_id != DatabaseId::TEMP && db_set.is_temp_open() {
+    if target_db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open() {
         dbs.push(DatabaseId::TEMP);
     }
     for check_db in dbs {
-        let Some(slot) = db_set.slot(check_db) else {
+        let Some(slot) = ctx.db_set.slot(check_db) else {
             continue;
         };
         if slot.btree.is_none() {
@@ -43666,8 +43687,14 @@ fn validate_views_before_alter(
         for (_, obj) in objs {
             match obj {
                 AlterCheckObj::View(v) => {
-                    if let Err(e) = validate_single_view_definition(check_db, &v, db_set, functions)
-                    {
+                    // sqlite_rename_test resolves a view only outside legacy mode.
+                    let connect_error = (!validation.legacy_mode)
+                        .then(|| connect_alter_check_vtabs(ctx, check_db, Some(&v), None))
+                        .flatten();
+                    let cause = validate_single_view_definition(check_db, &v, ctx.db_set, functions)
+                        .err()
+                        .or(connect_error);
+                    if let Some(e) = cause {
                         if validation.legacy_mode {
                             return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
                         }
@@ -43678,11 +43705,20 @@ fn validate_views_before_alter(
                     }
                 }
                 AlterCheckObj::Trigger(tr_name, tr_sql) => {
+                    let connect_error = (!validation.legacy_mode)
+                        .then(|| connect_alter_check_vtabs(ctx, check_db, None, Some(&tr_sql)))
+                        .flatten();
                     if let Err(mut error) = validate_alter_trigger(
-                        check_db, &tr_name, &tr_sql, validation, None, db_set, functions,
+                        check_db, &tr_name, &tr_sql, validation, None, ctx.db_set, functions,
                     ) {
                         ctx.stmt_tx.legacy_schema_reparse_offset = error.offset.take();
                         return Err(error);
+                    }
+                    if let Some(cause) = connect_error {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("error in trigger {tr_name}: {}", cause.message),
+                        ));
                     }
                 }
             }
@@ -43697,18 +43733,17 @@ fn validate_views_after_alter(
     op_label: &str,
     trigger_binding: AlterTriggerBinding,
 ) -> Result<()> {
-    let db_set = &*ctx.db_set;
     let functions = ctx.functions;
     enum AlterCheckObj {
         View(Box<ViewSchema>),
         Trigger(String, String),
     }
     let mut dbs = vec![target_db_id];
-    if target_db_id != DatabaseId::TEMP && db_set.is_temp_open() {
+    if target_db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open() {
         dbs.push(DatabaseId::TEMP);
     }
     for check_db in dbs {
-        let Some(slot) = db_set.slot(check_db) else {
+        let Some(slot) = ctx.db_set.slot(check_db) else {
             continue;
         };
         if slot.btree.is_none() {
@@ -43730,8 +43765,11 @@ fn validate_views_after_alter(
         for (_, obj) in objs {
             match obj {
                 AlterCheckObj::View(v) => {
-                    if let Err(e) = validate_single_view_definition(check_db, &v, db_set, functions)
-                    {
+                    let connect_error = connect_alter_check_vtabs(ctx, check_db, Some(&v), None);
+                    let cause = validate_single_view_definition(check_db, &v, ctx.db_set, functions)
+                        .err()
+                        .or(connect_error);
+                    if let Some(e) = cause {
                         return Err(SqliteError::new(
                             ErrorCode::Error,
                             format!("error in view {} after {op_label}: {}", v.name, e.message),
@@ -43739,17 +43777,24 @@ fn validate_views_after_alter(
                     }
                 }
                 AlterCheckObj::Trigger(tr_name, tr_sql) => {
+                    let connect_error = connect_alter_check_vtabs(ctx, check_db, None, Some(&tr_sql));
                     if let Err(mut error) = validate_alter_trigger(
                         check_db,
                         &tr_name,
                         &tr_sql,
                         AlterValidation { legacy_mode: false, writable_schema: false, trigger_binding },
                         Some(op_label),
-                        db_set,
+                        ctx.db_set,
                         functions,
                     ) {
                         ctx.stmt_tx.legacy_schema_reparse_offset = error.offset.take();
                         return Err(error);
+                    }
+                    if let Some(cause) = connect_error {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("error in trigger {tr_name} after {op_label}: {}", cause.message),
+                        ));
                     }
                 }
             }

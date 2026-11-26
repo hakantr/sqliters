@@ -1706,6 +1706,44 @@ pub fn ensure_stmt_vtabs_connected(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Re
 struct VTabReferenceWalk {
     visited: Vec<(DatabaseId, String)>,
     ordinary_only: bool,
+    /// Resolving one stored view or trigger (`renameTestSchema`): the triggers of a DML step's
+    /// target are not part of it.
+    schema_object: bool,
+}
+
+/// `renameTestSchema` resolves a stored view with sqlite3SelectPrep: sqlite3LocateTable
+/// connects the eponymous and persistent virtual tables it reads, and selectExpander rejects a
+/// risky one when the view is not in TEMP (`fromDDL`). Nothing of the view is run.
+pub(crate) fn connect_schema_view_vtabs(
+    ctx: &mut ExecContext<'_>,
+    select: &SelectStmt,
+    from_ddl: bool,
+) -> Result<()> {
+    let mut walk = VTabReferenceWalk { schema_object: true, ..VTabReferenceWalk::default() };
+    ensure_select_vtabs_connected(ctx, select, None, from_ddl, &mut walk)
+}
+
+/// The same for a stored trigger (`renameResolveTrigger`): its WHEN clause and each step,
+/// without the triggers of the tables the steps write.
+pub(crate) fn connect_schema_trigger_vtabs(
+    ctx: &mut ExecContext<'_>,
+    trigger: &sqliters_syntax::CreateTriggerStmt,
+    from_ddl: bool,
+) -> Result<()> {
+    let mut walk = VTabReferenceWalk { schema_object: true, ..VTabReferenceWalk::default() };
+    if let Some(when) = &trigger.when_clause {
+        ensure_expr_vtabs_connected(ctx, when, None, from_ddl, &mut walk)?;
+    }
+    for step in &trigger.body {
+        let step_stmt = match step {
+            TriggerStep::Select(s) => Stmt::Select(s.clone()),
+            TriggerStep::Insert(i) => Stmt::Insert(i.clone()),
+            TriggerStep::Update(u) => Stmt::Update(u.clone()),
+            TriggerStep::Delete(d) => Stmt::Delete(d.clone()),
+        };
+        ensure_stmt_vtabs_connected_inner(ctx, &step_stmt, None, from_ddl, &mut walk)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_ordinary_vtab_statement(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Result<()> {
@@ -2027,7 +2065,7 @@ fn ensure_dml_triggers_vtabs_connected(
     modified_cols: Option<&[&str]>,
     visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
-    if !ctx.db_set.has_any_triggers() {
+    if visited_views.schema_object || !ctx.db_set.has_any_triggers() {
         return Ok(());
     }
     let Ok(Some((db_id, rel))) = ctx.db_set.find_relation_ref_in_set(target) else {
