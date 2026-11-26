@@ -732,10 +732,10 @@ impl Wal {
 
     fn retry_sleep_if_needed(&self, cnt: &mut u32) -> Result<()> {
         *cnt = cnt.saturating_add(1);
-        if *cnt >= WAL_RETRY_PROTOCOL_LIMIT {
+        if *cnt > WAL_RETRY_PROTOCOL_LIMIT {
             return Err(SqliteError::new(
                 ErrorCode::Protocol,
-                "locking protocol retry limit exceeded in walTryBeginRead",
+                ErrorCode::Protocol.as_str(),
             ));
         }
         let mut delay_us: u64 = 1;
@@ -743,7 +743,7 @@ impl Wal {
             let d = u64::from(*cnt - 9);
             delay_us = d.saturating_mul(d).saturating_mul(39);
         }
-        if *cnt >= 5 {
+        if *cnt > 5 {
             self.vfs.sleep(delay_us);
         }
         Ok(())
@@ -1020,39 +1020,49 @@ impl Wal {
         let mut init_write = match WalShm::acquire_owned_init_write(&shm) {
             Ok(g) => g,
             Err(e) if e.code == ErrorCode::Busy => {
-                return match shm.probe_recover_lock()? {
-                    ReadonlyHeaderProbe::WriterActiveRetry
-                    | ReadonlyHeaderProbe::ReadonlyRecovery => Ok((TryBeginOutcome::Retry, None)),
-                    ReadonlyHeaderProbe::BusyRecovery => Err(SqliteError::with_extended(
-                        extended::SQLITE_BUSY_RECOVERY,
-                        ErrorCode::Busy.as_str(),
-                    )),
-                };
+                return Self::retry_after_busy_header(&shm).map(|outcome| (outcome, None));
             }
             Err(other) => return Err(other),
         };
 
         let mut post_ckpt: Option<WalCkptInfoSnapshot> = None;
-        let res: Result<TryBeginOutcome> = match init_write.extend_and_try_read_header()? {
-            Some((live_hdr, info)) => {
-                if !self.hdr_valid || live_hdr != self.hdr {
-                    self.apply_loaded_header(live_hdr);
+        let res: Result<()> = (|| {
+            match init_write.extend_and_try_read_header()? {
+                Some((live_hdr, info)) => {
+                    if !self.hdr_valid || live_hdr != self.hdr {
+                        self.apply_loaded_header(live_hdr);
+                        *changed = true;
+                    }
+                    post_ckpt = Some(info);
+                }
+                None => {
+                    let recovered = self.recover_into_shm_from_init_write(&mut init_write)?;
+                    self.apply_loaded_header(recovered);
                     *changed = true;
                 }
-                post_ckpt = Some(info);
-                Ok(TryBeginOutcome::Ok)
             }
-            None => {
-                let recovered = self.recover_into_shm_from_init_write(&mut init_write)?;
-                self.apply_loaded_header(recovered);
-                *changed = true;
-                Ok(TryBeginOutcome::Ok)
-            }
-        };
+            Ok(())
+        })();
         let release_res = init_write.release();
+        if res.as_ref().is_err_and(|error| error.code == ErrorCode::Busy) {
+            release_res?;
+            return Self::retry_after_busy_header(&shm).map(|outcome| (outcome, None));
+        }
         res?;
         release_res?;
         Ok((TryBeginOutcome::Ok, post_ckpt))
+    }
+
+    fn retry_after_busy_header(shm: &WalShm) -> Result<TryBeginOutcome> {
+        match shm.probe_recover_lock()? {
+            ReadonlyHeaderProbe::WriterActiveRetry | ReadonlyHeaderProbe::ReadonlyRecovery => {
+                Ok(TryBeginOutcome::Retry)
+            }
+            ReadonlyHeaderProbe::BusyRecovery => Err(SqliteError::with_extended(
+                extended::SQLITE_BUSY_RECOVERY,
+                ErrorCode::Busy.as_str(),
+            )),
+        }
     }
 
     /// Validates private heap WAL-index under `SHARED WAL_READ_LOCK(0)` (`walBeginShmUnreliable`,
