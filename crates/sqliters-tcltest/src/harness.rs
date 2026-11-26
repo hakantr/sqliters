@@ -669,13 +669,13 @@ impl HarnessVfsFile {
             let result = match event {
                 WalShmEvent::Barrier => TestVfsEvent::ShmBarrier.call(&script, args),
                 WalShmEvent::Unmap if simulated => TestVfsEvent::ShmUnmap.call(&script, args),
-                WalShmEvent::Lock { slot, kind, acquire } if simulated => {
+                WalShmEvent::Lock { slot, count, kind, acquire } if simulated => {
                     let action = if acquire { "lock" } else { "unlock" };
                     let mode = match kind {
                         ShmLockKind::Shared => "shared",
                         ShmLockKind::Exclusive => "exclusive",
                     };
-                    let range = format!("{slot} 1 {action} {mode}");
+                    let range = format!("{slot} {count} {action} {mode}");
                     TestVfsEvent::ShmLock.call(&script, &[&name, &id, &range])
                 }
                 WalShmEvent::Map { region, extend } if simulated => {

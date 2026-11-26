@@ -11,6 +11,7 @@
 pub mod locks;
 pub mod mapping;
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -402,6 +403,17 @@ pub(crate) trait ShmBackend: Send + Sync {
     fn ensure_dms_ready(&self) -> Result<()>;
     fn lock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()>;
     fn unlock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()>;
+    fn supports_atomic_range_locks(&self) -> bool {
+        false
+    }
+    fn update_exclusive_range(
+        &self,
+        _connection_id: u64,
+        _range: Range<u8>,
+        _acquire: bool,
+    ) -> Result<()> {
+        Err(SqliteError::misuse("atomic WAL lock ranges are unsupported"))
+    }
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>>;
     fn barrier(&self) {
         shm_barrier();
@@ -413,7 +425,7 @@ pub(crate) trait ShmBackend: Send + Sync {
 #[derive(Clone, Copy)]
 #[doc(hidden)]
 pub enum WalShmEvent {
-    Lock { slot: u8, kind: ShmLockKind, acquire: bool },
+    Lock { slot: u8, count: u8, kind: ShmLockKind, acquire: bool },
     Map { region: u32, extend: bool },
     Barrier,
     Unmap,
@@ -443,13 +455,27 @@ impl ShmBackend for ObservedShmBackend {
     }
 
     fn lock_slot(&self, connection_id: u64, slot: u8, kind: ShmLockKind) -> Result<()> {
-        (self.call)(WalShmEvent::Lock { slot, kind, acquire: true })?;
+        (self.call)(WalShmEvent::Lock { slot, count: 1, kind, acquire: true })?;
         self.inner.lock_slot(connection_id, slot, kind)
     }
 
     fn unlock_slot(&self, connection_id: u64, slot: u8, kind: ShmLockKind) -> Result<()> {
-        (self.call)(WalShmEvent::Lock { slot, kind, acquire: false })?;
+        (self.call)(WalShmEvent::Lock { slot, count: 1, kind, acquire: false })?;
         self.inner.unlock_slot(connection_id, slot, kind)
+    }
+
+    fn supports_atomic_range_locks(&self) -> bool {
+        self.inner.supports_atomic_range_locks()
+    }
+
+    fn update_exclusive_range(&self, connection_id: u64, range: Range<u8>, acquire: bool) -> Result<()> {
+        (self.call)(WalShmEvent::Lock {
+            slot: range.start,
+            count: range.end - range.start,
+            kind: ShmLockKind::Exclusive,
+            acquire,
+        })?;
+        self.inner.update_exclusive_range(connection_id, range, acquire)
     }
 
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
@@ -2194,21 +2220,21 @@ impl WalShm {
     ) -> Result<u64> {
         let conn_id = self.verify_holds_exclusive(WAL_WRITE_LOCK)?;
         // Acquire `CKPT` then `RECOVER` WITHOUT locking `READ(0)` (`walIndexRecover`, `wal.c:1439`).
-        self.backend
-            .lock_slot(conn_id, WAL_CKPT_LOCK, ShmLockKind::Exclusive)?;
-        if let Err(err) = self
-            .backend
-            .lock_slot(conn_id, WAL_RECOVER_LOCK, ShmLockKind::Exclusive)
-        {
-            if let Err(uerr) =
-                self.backend
-                    .unlock_slot(conn_id, WAL_CKPT_LOCK, ShmLockKind::Exclusive)
+        if self.backend.supports_atomic_range_locks() {
+            self.backend.update_exclusive_range(conn_id, WAL_CKPT_LOCK..WAL_READ_LOCK_BASE, true)?;
+        } else {
+            self.backend
+                .lock_slot(conn_id, WAL_CKPT_LOCK, ShmLockKind::Exclusive)?;
+            if let Err(err) = self.backend.lock_slot(conn_id, WAL_RECOVER_LOCK, ShmLockKind::Exclusive)
             {
-                self.poison_connection(format!(
-                    "failed to roll back WAL_CKPT_LOCK on recovery entry failure: {uerr}"
-                ));
+                if let Err(uerr) = self.backend.unlock_slot(conn_id, WAL_CKPT_LOCK, ShmLockKind::Exclusive)
+                {
+                    self.poison_connection(format!(
+                        "failed to roll back WAL_CKPT_LOCK on recovery entry failure: {uerr}"
+                    ));
+                }
+                return Err(err);
             }
-            return Err(err);
         }
 
         let mut st = self.lock_state_guard()?;
@@ -2275,6 +2301,17 @@ impl WalShm {
 
     pub(crate) fn exit_recovery_to_writer_internal(&self, reader_slot: Option<u8>) -> Result<u64> {
         let conn_id = self.verify_holds_exclusive(WAL_RECOVER_LOCK)?;
+        if self.backend.supports_atomic_range_locks() {
+            if let Err(error) = self.backend.update_exclusive_range(conn_id, WAL_CKPT_LOCK..WAL_READ_LOCK_BASE, false) {
+                self.poison_connection(format!("failed exiting recovery locks: {error}"));
+                return Err(error);
+            }
+            let mut st = self.lock_state_guard()?;
+            st.record_unlock(WAL_RECOVER_LOCK, ShmLockKind::Exclusive);
+            st.record_unlock(WAL_CKPT_LOCK, ShmLockKind::Exclusive);
+            st.set_mode(WalLockMode::Writing { reader_slot });
+            return Ok(st.epoch());
+        }
         let mut first_err: Option<SqliteError> = None;
 
         for idx in [WAL_RECOVER_LOCK, WAL_CKPT_LOCK] {

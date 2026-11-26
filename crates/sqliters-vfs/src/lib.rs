@@ -849,6 +849,37 @@ impl shm::ShmBackend for MemShmSession {
         Ok(())
     }
 
+    fn supports_atomic_range_locks(&self) -> bool {
+        true
+    }
+
+    fn update_exclusive_range(
+        &self,
+        connection_id: u64,
+        range: std::ops::Range<u8>,
+        acquire: bool,
+    ) -> Result<()> {
+        let mut guard = self.node.inner.lock()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned MemShmNode"))?;
+        let kind = ShmLockKind::Exclusive;
+        if acquire {
+            for slot in range.clone() {
+                guard.locks.precheck_lock(connection_id, slot, kind)?;
+            }
+            for slot in range {
+                guard.locks.commit_lock(connection_id, slot, kind);
+            }
+        } else {
+            for slot in range.clone() {
+                guard.locks.precheck_unlock(connection_id, slot, kind)?;
+            }
+            for slot in range {
+                guard.locks.commit_unlock(connection_id, slot, kind);
+            }
+        }
+        Ok(())
+    }
+
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
         let _ = checked_region_byte_range(region, 1)?;
         let mut guard = self
