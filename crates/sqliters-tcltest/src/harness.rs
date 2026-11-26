@@ -545,12 +545,14 @@ struct TestVfsScript {
     prefix: String,
     open: bool,
     sync: bool,
+    write: bool,
 }
 
 #[derive(Clone, Copy)]
 enum TestVfsEvent {
     Open,
     Sync,
+    Write,
 }
 
 impl TestVfsEvent {
@@ -564,6 +566,7 @@ impl TestVfsEvent {
             let method = match self {
                 Self::Open if config.open => "xOpen",
                 Self::Sync if config.sync => "xSync",
+                Self::Write if config.write => "xWrite",
                 _ => return Ok(None),
             };
             if config.prefix.is_empty() {
@@ -628,6 +631,13 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> sqliters_types::Result<()> {
+        if let Some(script) = &self.script {
+            let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
+            let argv = [&*name, &self.file_id, &offset.to_string(), &buf.len().to_string()];
+            if TestVfsEvent::Write.call(script, &argv)?.as_deref() == Some("SQLITE_OMIT") {
+                return Ok(());
+            }
+        }
         self.inner.write_at(buf, offset)
     }
 
@@ -2355,6 +2365,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     };
     let mut io_version = 3;
     let mut make_default = false;
+    let mut no_shm = false;
     for option in options.chunks(2) {
         match option {
             [flag, value] if flag == "-default" => {
@@ -2365,6 +2376,17 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
                     .filter(|version| (1..=3).contains(version))
                     .ok_or_else(|| TclControl::Error(format!("invalid testvfs I/O version: {value}")))?
                     as i32;
+            }
+            [flag, value] if flag == "-noshm" => {
+                no_shm = parse_tcl_bool(value).map_err(TclControl::Error)?;
+            }
+            [flag, value] if flag == "-fullshm" => {
+                if !parse_tcl_bool(value).map_err(TclControl::Error)? {
+                    return Err(TclControl::Error(
+                        "testvfs shared-memory simulation is unsupported".to_owned(),
+                    ));
+                }
+                no_shm = false;
             }
             _ => return Err(TclControl::Error("unsupported testvfs options".to_owned())),
         }
@@ -2377,11 +2399,12 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         counters: Arc::clone(&h.vfs_counters),
         clock_seconds: Arc::clone(&h.clock_seconds),
         test_name: Some(name.clone()),
-        io_version,
+        io_version: if no_shm { 1 } else { io_version },
         script: Some(Arc::new(Mutex::new(TestVfsScript {
             prefix: String::new(),
             open: true,
             sync: true,
+            write: true,
         }))),
         device: None,
     });
@@ -2430,12 +2453,13 @@ fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclRe
             let methods = parse_list(list).map_err(TclControl::Error)?;
             if let Some(method) = methods
                 .iter()
-                .find(|method| !matches!(method.as_str(), "xOpen" | "xSync"))
+                .find(|method| !matches!(method.as_str(), "xOpen" | "xSync" | "xWrite"))
             {
                 return Err(TclControl::Error(format!("unsupported testvfs event: {method}")));
             }
             config.open = methods.iter().any(|method| method == "xOpen");
             config.sync = methods.iter().any(|method| method == "xSync");
+            config.write = methods.iter().any(|method| method == "xWrite");
             Ok(String::new())
         }
         _ => Err(TclControl::Error("unsupported testvfs method".to_owned())),
