@@ -5121,12 +5121,42 @@ impl Connection {
         } else {
             return Err(SqliteError::misuse("invalid function argument count"));
         };
+        self.register_scalar_callback(name, arity, flags, flags, Arc::new(func))
+    }
+
+    /// Registers a test fixture callback that copies values through `sqlite3_result_value`.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_result_value_function(
+        &self,
+        name: &str,
+        func: impl Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync + 'static,
+    ) -> Result<()> {
+        // A copied value carries its existing subtype without adding either flag to the
+        // SQLite function definition used by the compiler and PRAGMA function_list.
+        self.register_scalar_callback(
+            name,
+            None,
+            FunctionFlags::NONE,
+            FunctionFlags::SUBTYPE | FunctionFlags::RESULT_SUBTYPE,
+            Arc::new(func),
+        )
+    }
+
+    fn register_scalar_callback(
+        &self,
+        name: &str,
+        arity: Option<usize>,
+        flags: FunctionFlags,
+        runtime_flags: FunctionFlags,
+        func: ScalarFunctionCallback,
+    ) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         let replacing = cgen::registration_replaces_definition(&inner.functions, name, arity);
         inner.prepare_function_change(replacing)?;
-        inner.functions.register_scalar(name, arity, flags, func);
+        inner.functions.register_scalar_with_runtime_flags(name, arity, flags, runtime_flags, func);
         if replacing {
             inner.schema_generation += 1;
             inner.v1_expire_generation += 1;

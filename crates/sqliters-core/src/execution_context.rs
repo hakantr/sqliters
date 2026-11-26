@@ -173,6 +173,8 @@ fn with_ascii_upper_key<R>(name: &str, f: impl for<'k> FnOnce(&'k str) -> R) -> 
 #[derive(Debug, Clone)]
 struct RegisteredScalar {
     definition: ScalarFunctionDef,
+    // Invocation can preserve a copied value's subtype independently of planner metadata.
+    runtime_flags: FunctionFlags,
     introduced_at: u64,
 }
 
@@ -234,6 +236,17 @@ impl FunctionRegistry {
         flags: FunctionFlags,
         callback: ScalarFunctionCallback,
     ) {
+        self.register_scalar_with_runtime_flags(name, arity, flags, flags, callback);
+    }
+
+    pub(crate) fn register_scalar_with_runtime_flags(
+        &mut self,
+        name: &str,
+        arity: Option<usize>,
+        flags: FunctionFlags,
+        runtime_flags: FunctionFlags,
+        callback: ScalarFunctionCallback,
+    ) {
         self.user_modified = true;
         let key = name.to_ascii_uppercase();
         let registered_name = if key == "LIKE" { "like".to_owned() } else { name.to_owned() };
@@ -250,9 +263,14 @@ impl FunctionRegistry {
         let overloads = self.scalars.entry(key).or_default();
         if let Some(existing) = overloads.iter_mut().find(|entry| entry.definition.arity == arity) {
             existing.definition = def;
+            existing.runtime_flags = runtime_flags;
         } else {
             self.function_generation += 1;
-            let entry = RegisteredScalar { definition: def, introduced_at: self.function_generation };
+            let entry = RegisteredScalar {
+                definition: def,
+                runtime_flags,
+                introduced_at: self.function_generation,
+            };
             if entry.definition.name.eq_ignore_ascii_case("like") {
                 overloads.insert(0, entry);
             } else {
@@ -395,15 +413,19 @@ impl FunctionRegistry {
     /// over variadic `None`, matching `sqlite3FindFunction`).
     #[inline]
     pub fn find_scalar(&self, name: &str, argc: usize) -> Option<&ScalarFunctionDef> {
+        self.find_scalar_entry(name, argc).map(|entry| &entry.definition)
+    }
+
+    #[inline]
+    fn find_scalar_entry(&self, name: &str, argc: usize) -> Option<&RegisteredScalar> {
         if self.scalars.is_empty() {
             return None;
         }
         let overloads = with_ascii_upper_key(name, |k| self.scalars.get(k))?;
         overloads
             .iter()
-            .map(|entry| &entry.definition)
-            .find(|d| d.arity == Some(argc))
-            .or_else(|| overloads.iter().map(|entry| &entry.definition).find(|d| d.arity.is_none()))
+            .find(|entry| entry.definition.arity == Some(argc))
+            .or_else(|| overloads.iter().find(|entry| entry.definition.arity.is_none()))
     }
 
     /// The (arity, flags) of every scalar function registered under `name` (any arity).
@@ -467,9 +489,13 @@ impl FunctionRegistry {
     }
 
     fn call_scalar_definition(
-        &self, def: &ScalarFunctionDef, args: &[RuntimeValue], runtime_ctx: &VmRuntimeContext,
+        &self,
+        entry: &RegisteredScalar,
+        args: &[RuntimeValue],
+        runtime_ctx: &VmRuntimeContext,
         strict_subtype: bool,
     ) -> Result<RuntimeValue> {
+        let def = &entry.definition;
         if def.name.eq_ignore_ascii_case("like")
             && let Some(&mode) = self.c_like_modes.get(&def.arity)
         {
@@ -478,19 +504,19 @@ impl FunctionRegistry {
         }
         let callback = Arc::clone(&def.callback);
         let mut scratch = Vec::new();
-        let filtered = strip_unsubscribed_subtypes(def.flags, args, &mut scratch);
+        let filtered = strip_unsubscribed_subtypes(entry.runtime_flags, args, &mut scratch);
         let result = catch_callback_panic(&def.name, || callback(filtered))?;
-        enforce_result_subtype_contract(&def.name, def.flags, strict_subtype, result)
+        enforce_result_subtype_contract(&def.name, entry.runtime_flags, strict_subtype, result)
     }
 
     pub(crate) fn call_scalar_bound(
         &self, name: &str, arity: Option<usize>, args: &[RuntimeValue], runtime_ctx: &VmRuntimeContext,
         strict_subtype: bool,
     ) -> Result<RuntimeValue> {
-        if let Some(def) = with_ascii_upper_key(name, |k| self.scalars.get(k))
-            .and_then(|v| v.iter().map(|entry| &entry.definition).find(|f| f.arity == arity))
+        if let Some(entry) = with_ascii_upper_key(name, |k| self.scalars.get(k))
+            .and_then(|v| v.iter().find(|entry| entry.definition.arity == arity))
         {
-            return self.call_scalar_definition(def, args, runtime_ctx, strict_subtype);
+            return self.call_scalar_definition(entry, args, runtime_ctx, strict_subtype);
         }
         self.call_scalar(name, args, runtime_ctx, strict_subtype)
     }
@@ -675,8 +701,8 @@ impl FunctionRegistry {
         if let Some(error) = self.masked_scalar_error(name, args.len()) {
             return Err(error);
         }
-        if let Some(def) = self.find_scalar(name, args.len()) {
-            return self.call_scalar_definition(def, args, runtime_ctx, strict_subtype);
+        if let Some(entry) = self.find_scalar_entry(name, args.len()) {
+            return self.call_scalar_definition(entry, args, runtime_ctx, strict_subtype);
         }
         if let Some(location) = datetime_location
             && let Some(result) = sqliters_vdbe::functions::eval_pure_datetime(

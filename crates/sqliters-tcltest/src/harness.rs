@@ -358,6 +358,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ),
     ("sqlite3_create_function", "sqlite3_create_function"),
     ("sqlite3_create_function_v2", "sqlite3_create_function_v2"),
+    ("sqlite_register_test_function", "sqlite_register_test_function"),
     ("sqlite3_create_collation_v2", "sqlite3_create_collation_v2"),
     ("add_test_collate", "add_test_collate"),
     ("sqlite_delete_function", "sqlite_delete_function"),
@@ -2059,6 +2060,7 @@ fn dispatch_host_builtin(
         "sqlite3_create_function" | "sqlite3_create_function_v2" => {
             cmd_create_function_v2(host, invoked_name, args)
         }
+        "sqlite_register_test_function" => cmd_register_test_function(host, invoked_name, args),
         "sqlite_delete_function" => cmd_delete_function(host, invoked_name, args),
         "sqlite_delete_collation" => {
             let _interp = enter_interp_scope(interp);
@@ -6501,6 +6503,73 @@ fn cmd_create_function_v2(
         let _ = db_function_cmd(host, db_tok, db_id, &sub_args);
     }
     Ok("SQLITE_OK".to_string())
+}
+
+fn cmd_register_test_function(
+    host: &SharedHost,
+    invoked_name: &str,
+    args: &[String],
+) -> TclResult<String> {
+    let [database, name] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} DB FUNCTION-NAME"
+        )));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, database)?;
+    if name.len() > 255 {
+        return Err(TclControl::Error(ErrorCode::Misuse.as_str().to_owned()));
+    }
+    conn.register_test_result_value_function(name, test_function_result)
+        .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+    Ok(String::new())
+}
+
+fn test_function_result(mut args: &[RuntimeValue]) -> sqliters_types::Result<RuntimeValue> {
+    let mut result = RuntimeValue::null();
+    while let Some(([tag, arg], remaining)) = args.split_first_chunk::<2>() {
+        let text = tag.value.to_text_lossy();
+        let operation = text
+            .split('\0')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let value = &arg.value;
+        result = match operation.as_str() {
+            "int" => Value::Integer(i64::from(value.to_integer_lossy() as i32)).into(),
+            "int64" => Value::Integer(value.to_integer_lossy()).into(),
+            "double" => Value::real(value.to_real_lossy()).into(),
+            "null" => RuntimeValue::null(),
+            "string" if value.is_null() => RuntimeValue::null(),
+            "string" => {
+                let text = value.to_text_lossy();
+                Value::Text(text.split('\0').next().unwrap_or_default().to_owned()).into()
+            }
+            "value" => {
+                let index = value.to_integer_lossy() as i32;
+                if index == 0 {
+                    // The operation name has already been converted to TEXT.
+                    Value::Text(text).with_subtype(u32::from(tag.subtype))
+                } else {
+                    usize::try_from(index)
+                        .ok()
+                        .and_then(|index| args.get(index))
+                        .cloned()
+                        .ok_or_else(|| SqliteError::new(
+                            ErrorCode::Error,
+                            "test function value index out of range",
+                        ))?
+                }
+            }
+            _ => {
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    "first argument should be one of: int int64 string double null value",
+                ));
+            }
+        };
+        args = remaining;
+    }
+    Ok(result)
 }
 
 fn cmd_delete_function(
