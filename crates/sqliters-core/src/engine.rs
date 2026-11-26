@@ -139,7 +139,7 @@ pub struct StmtTxTracker {
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
     /// The prepared SELECT scans an RTree before probing an ordinary table by rowid.
     pub(crate) rtree_rowid_join: Option<RtreeRowidJoinPlan>,
-    /// The xBestIndex result from preparation of a simple virtual-table write.
+    /// The xBestIndex result from preparation of a simple virtual-table scan.
     pub(crate) prepared_vtab_scan: Option<Arc<PreparedVtabScan>>,
     /// Plan-based counts for the top-level simple SELECT scan.
     pub(crate) read_scan_vm_steps: Option<crate::vdbe_host::ReadScanVmSteps>,
@@ -13272,13 +13272,14 @@ enum VtabScanStart {
     Opened(Box<dyn sqliters_types::VirtualCursor>, u64),
 }
 
-fn simple_vtab_scan_filter(expr: &Expr) -> bool {
+fn simple_vtab_scan_filter(expr: &Expr, allow_between: bool) -> bool {
     let is_bound = |expr: &Expr| {
         matches!(expr, Expr::Bind(_)) || vtab_literal_rhs_value(expr).is_some()
     };
     match expr {
         Expr::Binary { left, op: BinaryOp::And, right } => {
-            simple_vtab_scan_filter(left) && simple_vtab_scan_filter(right)
+            simple_vtab_scan_filter(left, allow_between)
+                && simple_vtab_scan_filter(right, allow_between)
         }
         Expr::Binary {
             left, op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Ge
@@ -13288,25 +13289,95 @@ fn simple_vtab_scan_filter(expr: &Expr) -> bool {
             (matches!(left.as_ref(), Expr::Column(_)) && is_bound(right))
                 || (matches!(right.as_ref(), Expr::Column(_)) && is_bound(left))
         }
+        Expr::Between { expr, negated: false, low, high } if allow_between => {
+            matches!(expr.as_ref(), Expr::Column(_)) && is_bound(low) && is_bound(high)
+        }
         Expr::IsNull { expr, .. } => matches!(expr.as_ref(), Expr::Column(_)),
         _ => false,
     }
 }
 
-/// Prepare a single uncorrelated virtual-table scan used by an Engine DML statement.
+struct VtabReadScan<'a> {
+    name: &'a QualifiedName,
+    alias: Option<&'a str>,
+    projection: &'a [ResultColumn],
+    selection: Option<&'a Expr>,
+    order_by: &'a [OrderByTerm],
+}
+
+fn engine_vtab_read<'a>(stmt: Option<&'a Stmt>, db_set: &DatabaseSet) -> Option<VtabReadScan<'a>> {
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let SelectCore::Select {
+        from: Some(from), projection, selection, distinct: false,
+        group_by, having: None, windows,
+    } = &select.body.head else { return None };
+    let TableOrSubquery::Table { name, alias, table_args: None, indexed_by: None } = &from.head
+    else { return None };
+    let (_, db_name, entry) = db_set.find_connected_vtab_entry_in_set(name, false)?;
+    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || select.limit.is_some()
+        || !from.joins.is_empty() || !group_by.is_empty() || !windows.is_empty()
+        || selection.as_ref().is_some_and(|expr| !simple_vtab_scan_filter(expr, true))
+        || !matches!(db_set.find_relation_ref_in_set(name), Ok(None))
+    {
+        return None;
+    }
+    // RTree can prepare a generated instruction schedule for its live reads.
+    if entry.declared.find_function || entry.declared.table_schema.without_rowid
+        || entry.module_name.eq_ignore_ascii_case("rtree")
+        || entry.module_name.eq_ignore_ascii_case("rtree_i32")
+        || entry.declared.table_schema.columns.iter().any(|col| col.custom_collation.is_some())
+    {
+        return None;
+    }
+    let eff_alias = alias.as_deref().unwrap_or(&name.name);
+    let cols = vtab_scoped_cols(db_name, eff_alias, &entry.declared);
+    let resolves = |expr| expr_can_eval_with_cols(expr, &cols, &cols, &[]);
+    let operand = |expr: &Expr| matches!(expr,
+        Expr::Column(_) | Expr::Bind(_) | Expr::Integer(_) | Expr::Float(_)
+        | Expr::String(_) | Expr::Blob(_) | Expr::Bool(_) | Expr::Null
+    );
+    if !projection.iter().all(|item| match item {
+        ResultColumn::Star => true,
+        ResultColumn::TableStar { schema, table } => table.eq_ignore_ascii_case(eff_alias)
+            && schema.as_deref().is_none_or(|schema| schema.eq_ignore_ascii_case(db_name)),
+        ResultColumn::Expr { expr, alias: None, .. } => operand(expr) && resolves(expr),
+        _ => false,
+    }) || !select.order_by.iter().all(|term| {
+        term.nulls_last.is_none() && resolves(&term.expr)
+            && (matches!(term.expr, Expr::Column(_))
+                || matches!(&term.expr, Expr::Binary { left, op: BinaryOp::Concat, right }
+                    if operand(left.as_ref()) && operand(right.as_ref())))
+    }) || selection.as_ref().is_some_and(|expr| !resolves(expr)) {
+        return None;
+    }
+    Some(VtabReadScan {
+        name, alias: alias.as_deref(), projection, selection: selection.as_ref(),
+        order_by: &select.order_by,
+    })
+}
+
+pub(crate) fn prepares_engine_vtab_read(stmt: Option<&Stmt>, db_set: &DatabaseSet) -> bool {
+    engine_vtab_read(stmt, db_set).is_some()
+}
+
+/// Prepare a single uncorrelated virtual-table scan used by an Engine statement.
 pub(crate) fn prepare_engine_vtab_scan(
     ctx: &mut ExecContext<'_>, stmt: Option<&Stmt>,
 ) -> Result<Option<Arc<PreparedVtabScan>>> {
-    let (name, alias, selection, projection, target_scan) = match stmt {
+    let (name, alias, selection, projection, order_by, target_scan) = match stmt {
+        Some(Stmt::Select(_)) => {
+            let Some(read) = engine_vtab_read(stmt, ctx.db_set) else { return Ok(None) };
+            (read.name, read.alias, read.selection, Some(read.projection), read.order_by, false)
+        }
         Some(Stmt::Update(upd)) if upd.ctes.is_empty() && upd.from.is_none()
             && upd.returning.is_empty() && upd.indexed_by.is_none() =>
         {
-            (&upd.table, upd.alias.as_deref(), upd.selection.as_ref(), None, true)
+            (&upd.table, upd.alias.as_deref(), upd.selection.as_ref(), None, &[][..], true)
         }
         Some(Stmt::Delete(del)) if del.ctes.is_empty() && del.returning.is_empty()
             && del.indexed_by.is_none() =>
         {
-            (&del.table, del.alias.as_deref(), del.selection.as_ref(), Some(&del.returning[..]), true)
+            (&del.table, del.alias.as_deref(), del.selection.as_ref(), Some(&del.returning[..]), &[][..], true)
         }
         Some(Stmt::Insert(ins)) if ins.ctes.is_empty() && ins.returning.is_empty()
             && ins.upsert_clauses.is_empty() =>
@@ -13330,11 +13401,11 @@ pub(crate) fn prepare_engine_vtab_scan(
             }
             let TableOrSubquery::Table { name, alias, table_args: None, indexed_by: None }
                 = &from.head else { return Ok(None) };
-            (name, alias.as_deref(), selection.as_ref(), Some(projection.as_slice()), false)
+            (name, alias.as_deref(), selection.as_ref(), Some(projection.as_slice()), &[][..], false)
         }
         _ => return Ok(None),
     };
-    if selection.is_some_and(|expr| !simple_vtab_scan_filter(expr))
+    if selection.is_some_and(|expr| !simple_vtab_scan_filter(expr, matches!(stmt, Some(Stmt::Select(_)))))
         || ctx.db_set.find_virtual_table_in_set(name).is_none()
         || !matches!(ctx.db_set.find_relation_ref_in_set(name), Ok(None))
     {
@@ -13352,13 +13423,13 @@ pub(crate) fn prepare_engine_vtab_scan(
         .filter(|&idx| declared.is_hidden(idx)).collect();
     let query = projection.map(|projection| {
         SingleVtabQueryInfo::from_single_select(
-            projection, selection, None, &[], None, &[], &[], None,
+            projection, selection, None, &[], None, &[], order_by, None,
         )
     });
     ctx.stmt_tx.vtab_dml_scan = target_scan;
     let VtabScanStart::Planned(plan) = start_vtab_scan(
         ctx, &db_name, &table_name, &declared, eff_alias, &cols, &hidden_col_indices,
-        None, None, selection, None, &[], &[], &[], &CteStore::default(), &mut Vec::new(),
+        None, None, selection, None, order_by, &[], &[], &CteStore::default(), &mut Vec::new(),
         query.as_ref(), true,
     )? else {
         unreachable!("preparing a virtual-table scan")

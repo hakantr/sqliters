@@ -6043,7 +6043,7 @@ pub struct Statement {
     compiled_fast_read: Option<Arc<fast_read::FastReadPlan>>,
     /// Physical loop order selected for an Engine RTree/rowid join.
     rtree_rowid_join: Option<engine::RtreeRowidJoinPlan>,
-    /// Prepared xBestIndex output for the Engine's single DML virtual-table scan.
+    /// Prepared xBestIndex output for an Engine single virtual-table scan.
     prepared_vtab_scan: Option<Arc<engine::PreparedVtabScan>>,
     /// Instruction schedule from the generated single-table SELECT scan.
     read_scan_vm_steps: Option<vdbe_host::ReadScanVmSteps>,
@@ -6304,6 +6304,15 @@ fn check_c_prepare_error(
             .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
     }
     if !usage.is_some_and(|u| u.btree_mask.is_none()) {
+        return Ok(None);
+    }
+    if !vdbe_host::exec_switch_on()
+        && !inner.authorizer.is_some()
+        && !cgen::prepare_dump_requested(sql)
+        && engine::prepares_engine_vtab_read(stmt, &inner.db_set)
+    {
+        // The Engine prepares this scan after validation. Here C would invoke
+        // the planner again even though its program is not used.
         return Ok(None);
     }
     let (result, _, _) = match bound_pattern_values {
@@ -9534,15 +9543,20 @@ impl Statement {
         Ok(Some(prog))
     }
 
-    /// Prepare the Engine's virtual-table scan before starting its write transaction.
+    /// Prepare the Engine's virtual-table scan before any cursor or write is opened.
     fn prepare_engine_vtab_scan(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
         stmt: Option<&Stmt>,
+        sql: &str,
     ) -> Result<Option<Arc<engine::PreparedVtabScan>>> {
-        if vdbe_host::exec_switch_on()
-            || inner.authorizer.is_some()
-            || !matches!(stmt, Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)))
+        if vdbe_host::exec_switch_on() || inner.authorizer.is_some() {
+            return Ok(None);
+        }
+        let engine_read = matches!(stmt, Some(Stmt::Select(_)))
+            && !cgen::prepare_dump_requested(sql)
+            && engine::prepares_engine_vtab_read(stmt, &inner.db_set);
+        if (!engine_read && !matches!(stmt, Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))))
             || inner.db_set.slots().iter().all(|slot| slot.schema.virtual_tables.is_empty())
         {
             return Ok(None);
@@ -10194,8 +10208,8 @@ impl Statement {
         let read_scan_vm_steps = c_machine.is_none().then(|| {
             vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &raw_sql)
         }).flatten();
-        let prepared_vtab_scan = if c_write.is_none() {
-            Self::prepare_engine_vtab_scan(shared, inner, artifacts.stmt.as_ref())?
+        let prepared_vtab_scan = if c_write.is_none() && c_machine.is_none() {
+            Self::prepare_engine_vtab_scan(shared, inner, artifacts.stmt.as_ref(), &raw_sql)?
         } else {
             None
         };
@@ -11264,8 +11278,8 @@ impl Statement {
             self.read_scan_vm_steps = c_machine.is_none().then(|| {
                 vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &self.raw_sql)
             }).flatten();
-            self.prepared_vtab_scan = if c_write.is_none() {
-                Self::prepare_engine_vtab_scan(&shared, inner, artifacts.stmt.as_ref())?
+            self.prepared_vtab_scan = if c_write.is_none() && c_machine.is_none() {
+                Self::prepare_engine_vtab_scan(&shared, inner, artifacts.stmt.as_ref(), &self.raw_sql)?
             } else {
                 None
             };
@@ -13280,6 +13294,7 @@ impl Statement {
                 let mut stmt_tx = StmtTxTracker {
                     prepared_function_generation: Some(self.compiled_function_generation),
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
+                    prepared_vtab_scan: self.prepared_vtab_scan.clone(),
                     rtree_rowid_join: self.rtree_rowid_join,
                     read_scan_vm_steps: self.read_scan_vm_steps,
                     ..StmtTxTracker::default()
