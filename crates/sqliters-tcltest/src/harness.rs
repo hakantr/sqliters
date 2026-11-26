@@ -5147,86 +5147,64 @@ fn db_function_cmd(
     db_id: DbId,
     args: &[String],
 ) -> TclResult<String> {
+    let [func_name, options @ .., script_cmd] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{db_name} function NAME ?SWITCHES? SCRIPT\""
+        )));
+    };
     let mut n_arg: i32 = -1;
     let mut flags = FunctionFlags::default();
     let mut ret_type = "any".to_string();
-    let mut positional = Vec::new();
     let mut i = 0usize;
-    while i < args.len() {
-        if i + 1 < args.len() && args[i].starts_with('-') && positional.len() < 2 {
-            match args[i].as_str() {
-                "-argcount" => {
-                    if i + 2 >= args.len() {
-                        return Err(TclControl::Error(format!(
-                            "option requires an argument: \"{}\"",
-                            args[i]
-                        )));
-                    }
-                    let v = parse_tcl_int(args[i + 1].trim()).ok_or_else(|| {
-                        TclControl::Error(format!("expected integer but got \"{}\"", args[i + 1]))
-                    })?;
-                    if v < 0 {
-                        return Err(TclControl::Error(
-                            "number of arguments must be non-negative".to_string(),
-                        ));
-                    }
-                    n_arg = v as i32;
-                    i += 2;
+    while let Some(option) = options.get(i) {
+        let value = || {
+            options.get(i + 1).ok_or_else(|| {
+                TclControl::Error(format!("option requires an argument: {option}"))
+            })
+        };
+        match option.as_str() {
+            "-argcount" => {
+                let value = value()?;
+                let count = parse_tcl_int(value.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{value}\""))
+                })?;
+                if count < 0 {
+                    return Err(TclControl::Error(
+                        "number of arguments must be non-negative".to_string(),
+                    ));
                 }
-                "-deterministic" => {
-                    flags |= FunctionFlags::DETERMINISTIC;
-                    i += 1;
-                }
-                "-directonly" => {
-                    flags |= FunctionFlags::DIRECTONLY;
-                    i += 1;
-                }
-                "-innocuous" => {
-                    flags |= FunctionFlags::INNOCUOUS;
-                    i += 1;
-                }
-                "-returntype" => {
-                    if i + 2 >= args.len() {
-                        return Err(TclControl::Error(format!(
-                            "option requires an argument: \"{}\"",
-                            args[i]
-                        )));
-                    }
-                    let rt = args[i + 1].to_ascii_lowercase();
-                    match rt.as_str() {
-                        "integer" | "real" | "text" | "blob" | "numeric" | "any" => {
-                            ret_type = rt;
-                        }
-                        _ => {
-                            return Err(TclControl::Error(format!(
-                                "bad returntype \"{}\": must be integer, real, text, blob, numeric, or any",
-                                args[i + 1]
-                            )));
-                        }
-                    }
-                    i += 2;
-                }
-                other => {
-                    return Err(TclControl::Error(format!(
-                        "bad option \"{other}\": must be -argcount, -deterministic, -directonly, -innocuous, or -returntype"
-                    )));
-                }
+                n_arg = count as i32;
+                i += 1;
             }
-        } else {
-            positional.push(args[i].clone());
-            i += 1;
+            "-deterministic" => flags |= FunctionFlags::DETERMINISTIC,
+            "-directonly" => flags |= FunctionFlags::DIRECTONLY,
+            "-innocuous" => flags |= FunctionFlags::INNOCUOUS,
+            "-returntype" => {
+                let value = value()?;
+                let rt = value.to_ascii_lowercase();
+                match rt.as_str() {
+                    "integer" | "real" | "text" | "blob" | "numeric" | "any" => {
+                        ret_type = rt;
+                    }
+                    _ => {
+                        return Err(TclControl::Error(format!(
+                            "bad returntype \"{value}\": must be integer, real, text, blob, numeric, or any"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            other => {
+                return Err(TclControl::Error(format!(
+                    "bad option \"{other}\": must be -argcount, -deterministic, -directonly, -innocuous, or -returntype"
+                )));
+            }
         }
+        i += 1;
     }
-    if positional.len() != 2 {
-        return Err(TclControl::Error(format!(
-            "wrong # args: should be \"{db_name} function ?OPTIONS? NAME SCRIPT\""
-        )));
-    }
-    let func_name = positional[0].clone();
-    let script_cmd = positional[1].clone();
     let (conn, _) = checkout_db_conn(host, db_id)?;
-    let cmd_words = parse_list(&script_cmd).unwrap_or_else(|_| vec![script_cmd.clone()]);
-    conn.create_scalar_function(&func_name, n_arg, flags, move |vals| {
+    let cmd_words = parse_list(script_cmd).unwrap_or_else(|_| vec![script_cmd.clone()]);
+    conn.create_scalar_function(func_name, n_arg, flags, move |vals| {
         let mut call_words = cmd_words.clone();
         for v in vals {
             call_words.push(value_to_tcl_arg_str(&v.value));
@@ -6493,12 +6471,11 @@ fn cmd_create_function_v2(
         return Ok("SQLITE_OK".to_string());
     };
     if !func_proc.is_empty() {
-        let mut sub_args = Vec::new();
+        let mut sub_args = vec![fn_name.clone()];
         if n_arg >= 0 {
             sub_args.push("-argcount".to_string());
             sub_args.push(n_arg.to_string());
         }
-        sub_args.push(fn_name.clone());
         sub_args.push(func_proc);
         let _ = db_function_cmd(host, db_tok, db_id, &sub_args);
     }
