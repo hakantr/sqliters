@@ -4079,6 +4079,11 @@ impl Pager {
 
             if let Err(e) = self.wal.as_mut().unwrap().begin_write_transaction() {
                 self.abort_write_upgrade(acquired_read_here);
+                // A failed upgrade of the read acquired for this begin can be retried from
+                // a fresh snapshot. An already active reader still reports BUSY_SNAPSHOT.
+                if acquired_read_here && e.extended_code == extended::SQLITE_BUSY_SNAPSHOT {
+                    return Err(SqliteError::new(ErrorCode::Busy, ErrorCode::Busy.as_str()));
+                }
                 return Err(e);
             }
         } else {
