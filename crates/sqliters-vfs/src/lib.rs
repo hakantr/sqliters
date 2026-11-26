@@ -1863,15 +1863,11 @@ impl shm::ShmBackend for UnixShmSession {
             drop(detach_node);
 
             let shm_info = lookup_inode_info(shm_inode_key);
-            let mut deferred_shm_fds = Vec::new();
             {
-                let mut sg = shm_info.lock().map_err(|_| {
+                let mut inode = shm_info.lock().map_err(|_| {
                     SqliteError::new(ErrorCode::Internal, "poisoned shm inode mutex")
                 })?;
-                sg.has_active_shm_node = false;
-                if sg.n_lock == 0 {
-                    deferred_shm_fds = sg.take_pending_files();
-                }
+                inode.has_active_shm_node = false;
             }
 
             if Arc::strong_count(&self.node.backing) == 1
@@ -1880,7 +1876,17 @@ impl shm::ShmBackend for UnixShmSession {
             {
                 first_err = Some(e);
             }
-            if let Err(e) = close_files_outside_mutex(deferred_shm_fds)
+            let deferred_close = {
+                let mut inode = shm_info.lock().map_err(|_| {
+                    SqliteError::new(ErrorCode::Internal, "poisoned shm inode mutex")
+                })?;
+                if inode.n_lock == 0 && !inode.has_active_shm_node {
+                    close_unix_files(inode.take_pending_files())
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(e) = deferred_close
                 && first_err.is_none()
             {
                 first_err = Some(e);
@@ -1974,7 +1980,7 @@ fn maybe_prune_unix_inode(key: (u64, u64), info: &Arc<Mutex<UnixInodeInfo>>) {
 }
 
 #[cfg(unix)]
-fn close_files_outside_mutex(files: Vec<File>) -> Result<()> {
+fn close_unix_files(files: Vec<File>) -> Result<()> {
     let mut first_err: Option<SqliteError> = None;
     for f in files {
         if let Err(e) = sys::unix::close_file_fd(f)
@@ -1992,20 +1998,16 @@ fn close_files_outside_mutex(files: Vec<File>) -> Result<()> {
 #[cfg(unix)]
 fn safe_close_shm_fd(shm_inode_key: (u64, u64), file: File) -> Result<()> {
     let shm_info = lookup_inode_info(shm_inode_key);
-    let maybe_file = {
+    let res = {
         let mut guard = shm_info
             .lock()
             .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned shm inode mutex"))?;
         if guard.n_lock > 0 || guard.has_active_shm_node {
             guard.pending_close_fds.push(file);
-            None
+            Ok(())
         } else {
-            Some(file)
+            sys::unix::close_file_fd(file)
         }
-    };
-    let res = match maybe_file {
-        Some(f) => sys::unix::close_file_fd(f),
-        None => Ok(()),
     };
     maybe_prune_unix_inode(shm_inode_key, &shm_info);
     res
@@ -3077,7 +3079,6 @@ impl VfsFile for OsFile {
             }
             let fd = self.file_ref()?.as_raw_fd();
 
-            let mut deferred_fds_to_close: Vec<File> = Vec::new();
             let unlock_res = {
                 let mut inode = self
                     .inode_info
@@ -3121,8 +3122,10 @@ impl VfsFile for OsFile {
                     }
                     inode.n_lock = inode.n_lock.saturating_sub(1);
                     if inode.n_lock == 0 && !inode.has_active_shm_node {
-                        // Take deferred FDs out so they are closed OUTSIDE `UnixInodeInfo` mutex!
-                        deferred_fds_to_close = inode.take_pending_files();
+                        // Closing a descriptor releases process-wide POSIX locks. Keep lock
+                        // acquisition serialized until all descriptors have been closed.
+                        let closed = close_unix_files(inode.take_pending_files());
+                        res = res.and(closed);
                     }
                     *file_lock = LockLevel::NoLock;
                 }
@@ -3130,10 +3133,8 @@ impl VfsFile for OsFile {
             };
 
             drop(file_lock);
-            let close_res = close_files_outside_mutex(deferred_fds_to_close);
             maybe_prune_unix_inode(self.inode_key, &self.inode_info);
-            unlock_res?;
-            close_res
+            unlock_res
         }
         #[cfg(windows)]
         {
@@ -3275,8 +3276,7 @@ impl VfsFile for OsFile {
 
         #[cfg(unix)]
         if let Some(f) = self.file.take() {
-            let mut to_close_outside: Vec<File> = Vec::new();
-            {
+            let close_res = {
                 let mut inode = self
                     .inode_info
                     .lock()
@@ -3288,16 +3288,17 @@ impl VfsFile for OsFile {
                     } else {
                         inode.pending_close_fds.push(f);
                     }
+                    Ok(())
                 } else {
-                    to_close_outside = inode.take_pending_files();
-                    to_close_outside.push(f);
+                    let mut closed = inode.take_pending_files();
+                    closed.push(f);
                     if inode.n_open_handles == 0 && inode.shm_node.is_none() {
                         inode.lock_geometry = None;
                     }
+                    close_unix_files(closed)
                 }
-            }
-            // Close all non-deferred FDs OUTSIDE `UnixInodeInfo` mutex!
-            if let Err(e) = close_files_outside_mutex(to_close_outside)
+            };
+            if let Err(e) = close_res
                 && first_err.is_none()
             {
                 first_err = Some(e);
@@ -4085,10 +4086,9 @@ impl Vfs for OsVfs {
                 ));
             }
             let key = (meta.dev(), meta.ino());
-            let info = lookup_inode_info(key);
-
-            let mut maybe_rejected_file: Option<File> = None;
-            let mut geom_conflict_err: Option<SqliteError> = None;
+            // Register the handle before pruning can remove its inode from the table.
+            let mut table = inode_table().lock().unwrap_or_else(|e| e.into_inner());
+            let info = Arc::clone(table.entry(key).or_default());
             {
                 let mut guard = info
                     .lock()
@@ -4097,29 +4097,24 @@ impl Vfs for OsVfs {
                     && let Some(active_geom) = guard.lock_geometry
                     && active_geom != self.lock_geometry
                 {
-                    geom_conflict_err = Some(SqliteError::misuse(format!(
+                    let conflict = SqliteError::misuse(format!(
                         "conflicting LockGeometry on active inode {:?} ({:#x} vs {:#x})",
                         key,
                         active_geom.pending_byte_offset(),
                         self.lock_geometry.pending_byte_offset()
-                    )));
-                    if guard.n_lock > 0 {
+                    ));
+                    if guard.n_lock > 0 || guard.has_active_shm_node {
                         // Defer closing the rejected FD so we NEVER drop active POSIX locks!
                         guard.pending_close_fds.push(file);
                     } else {
-                        maybe_rejected_file = Some(file);
+                        let _ = sys::unix::close_file_fd(file);
                     }
-                    return finalize_unix_open_rejection(
-                        key,
-                        &info,
-                        maybe_rejected_file,
-                        geom_conflict_err.unwrap(),
-                    );
+                    return Err(conflict);
                 }
                 guard.lock_geometry = Some(self.lock_geometry);
                 guard.n_open_handles += 1;
             }
-            let _ = (maybe_rejected_file, geom_conflict_err);
+            drop(table);
             (file, key, info)
         };
 
@@ -4247,20 +4242,6 @@ impl Vfs for OsVfs {
             sys::windows::win_full_pathname(path)
         }
     }
-}
-
-#[cfg(unix)]
-fn finalize_unix_open_rejection<T>(
-    key: (u64, u64),
-    info: &Arc<Mutex<UnixInodeInfo>>,
-    file_to_close_now: Option<File>,
-    err: SqliteError,
-) -> Result<T> {
-    if let Some(f) = file_to_close_now {
-        let _ = sys::unix::close_file_fd(f);
-    }
-    maybe_prune_unix_inode(key, info);
-    Err(err)
 }
 
 fn fill_random_bytes(buf: &mut [u8]) {
