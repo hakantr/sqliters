@@ -13305,6 +13305,29 @@ fn simple_vtab_scan_filter(expr: &Expr, allow_between: bool) -> bool {
     }
 }
 
+/// A single MATCH predicate whose operand can be resolved during prepare, while
+/// the actual comparison and any unconsumed predicate still run at execution.
+pub(crate) fn simple_vtab_match_filter(expr: &Expr) -> bool {
+    let Expr::Like {
+        expr,
+        pattern,
+        op: LikeOp::Match,
+        negated: false,
+        escape: None,
+    } = expr else {
+        return false;
+    };
+    let value = |expr: &Expr| {
+        matches!(expr, Expr::Bind(_) | Expr::Integer(_) | Expr::Float(_) | Expr::String(_)
+            | Expr::Blob(_) | Expr::Bool(_) | Expr::Null)
+    };
+    let column = |expr: &Expr| matches!(expr, Expr::Column(_));
+    value(pattern) && (column(expr) || matches!(expr.as_ref(),
+        Expr::Binary { left, op: BinaryOp::Concat, right }
+            if (column(left) && value(right)) || (value(left) && column(right))
+    ))
+}
+
 struct VtabReadScan<'a> {
     name: &'a QualifiedName,
     alias: Option<&'a str>,
@@ -13339,7 +13362,9 @@ fn engine_vtab_read<'a>(
         {
             return None;
         }
-    } else if selection.as_ref().is_some_and(|expr| !simple_vtab_scan_filter(expr, true)) {
+    } else if selection.as_ref().is_some_and(|expr| {
+        !simple_vtab_scan_filter(expr, true) && !simple_vtab_match_filter(expr)
+    }) {
         return None;
     }
     // RTree can prepare a generated instruction schedule for its live reads.
@@ -13516,7 +13541,9 @@ pub(crate) fn prepare_engine_vtab_scan(
         }
         _ => return Ok(None),
     };
-    if selection.is_some_and(|expr| !simple_vtab_scan_filter(expr, matches!(stmt, Some(Stmt::Select(_)))))
+    let unsupported_dml_filter = !matches!(stmt, Some(Stmt::Select(_)))
+        && selection.is_some_and(|expr| !simple_vtab_scan_filter(expr, false));
+    if unsupported_dml_filter
         || ctx.db_set.find_virtual_table_in_set(name).is_none()
         || !matches!(ctx.db_set.find_relation_ref_in_set(name), Ok(None))
     {

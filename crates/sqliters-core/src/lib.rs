@@ -6430,7 +6430,7 @@ fn is_single_vtab_scan_select(
     };
     let max_scan_ops = match selection {
         None => 1,
-        Some(expr) if simple_filter(expr) => 1,
+        Some(expr) if simple_filter(expr) || engine::simple_vtab_match_filter(expr) => 1,
         Some(Expr::Binary { left, op: BinaryOp::Or, right })
             if column_equals_integer(left) && column_equals_integer(right) => 2,
         Some(Expr::InList { expr, list, negated: false })
