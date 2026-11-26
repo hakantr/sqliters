@@ -377,7 +377,11 @@ impl Rtree {
         match read {
             Err(e) => {
                 self.free_slot(idx);
-                return Err(e);
+                return Err(if e.extended_code == ErrorCode::Error as i32 {
+                    corrupt_vtab()
+                } else {
+                    e
+                });
             }
             Ok(ShadowBlobRead::Size(n)) if i_node > 0 && n == node_size => {}
             Ok(_) => {
