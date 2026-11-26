@@ -860,6 +860,9 @@ pub trait VirtualCursor: Send + Sync {
     /// per argument; only called when one of them is not 0.
     fn set_arg_subtypes(&mut self, _subtypes: &[u8]) {}
 
+    /// Ephemeral typed pointers passed as SQL NULL in the next `filter` argument list.
+    fn set_arg_pointers(&mut self, _pointers: &[Option<crate::RuntimePointer>]) {}
+
     /// Passes over rows without reading them: counts the row the cursor is on and steps
     /// (`xNext`), again and again, until `max` rows are counted or the cursor is at its end.
     /// The steps are exactly the `next_ctx` calls the caller would make. `None`: not

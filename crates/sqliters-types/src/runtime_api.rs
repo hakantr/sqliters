@@ -5,8 +5,11 @@
 //! or `Connection`, enabling both `sqliters-vdbe` and `sqliters-core` to share a single execution
 //! service boundary without introducing reverse crate edges.
 
+use std::any::Any;
 use std::cmp::Ordering;
+use std::fmt;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
+use std::sync::Arc;
 
 use crate::error::{ErrorCode, Result, SqliteError};
 use crate::value::Value;
@@ -53,8 +56,39 @@ impl DatabaseId {
     }
 }
 
-/// Ephemeral runtime SQL value pairing one of the 5 on-disk [`Value`] storage classes with an
-/// in-flight 8-bit `subtype` tag (`Mem.eSubtype` / `MEM_Subtype` in `sqlite/src/vdbeInt.h`).
+/// Owned payload of `sqlite3_result_pointer`. Both the tag and Rust type must match a lookup.
+#[derive(Clone)]
+pub struct RuntimePointer(Arc<RuntimePointerData>);
+
+struct RuntimePointerData {
+    tag: &'static str,
+    payload: Box<dyn Any + Send + Sync>,
+}
+
+impl RuntimePointer {
+    pub fn downcast_ref<T: Any>(&self, tag: &str) -> Option<&T> {
+        if self.0.tag == tag {
+            self.0.payload.downcast_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Debug for RuntimePointer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimePointer").field("tag", &self.0.tag).finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for RuntimePointer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Ephemeral SQL value with the [`Value`] storage class and its in-flight `subtype` tag
+/// (`Mem.eSubtype` / `MEM_Subtype` in `sqlite/src/vdbeInt.h`). A typed pointer is SQL NULL.
 ///
 /// `subtype` is **never** persisted into SQLite Format 3 records, B-trees, or sorter keys;
 /// reading from disk or sorter records always yields `subtype == 0`.
@@ -62,6 +96,7 @@ impl DatabaseId {
 pub struct RuntimeValue {
     pub value: Value,
     pub subtype: u8,
+    pointer: Option<RuntimePointer>,
 }
 
 impl Default for RuntimeValue {
@@ -75,7 +110,7 @@ impl RuntimeValue {
     /// Constructs a plain runtime value with `subtype == 0`.
     #[inline]
     pub const fn plain(value: Value) -> Self {
-        Self { value, subtype: 0 }
+        Self { value, subtype: 0, pointer: None }
     }
 
     /// Constructs a runtime value truncating `subtype` to its low 8 bits (`(subtype & 0xff) as u8`),
@@ -85,28 +120,49 @@ impl RuntimeValue {
         Self {
             value,
             subtype: (subtype & 0xff) as u8,
+            pointer: None,
+        }
+    }
+
+    /// Creates a typed pointer that has the SQL storage class NULL.
+    pub fn with_pointer<T: Any + Send + Sync>(tag: &'static str, payload: T) -> Self {
+        Self::from_pointer(RuntimePointer(Arc::new(RuntimePointerData {
+            tag,
+            payload: Box::new(payload),
+        })))
+    }
+
+    /// Rebuilds a runtime value from a pointer already held by the execution engine.
+    pub fn from_pointer(pointer: RuntimePointer) -> Self {
+        Self { value: Value::Null, subtype: b'p', pointer: Some(pointer) }
+    }
+
+    /// Returns the pointer carried by this value when its SQL representation still permits it.
+    pub fn pointer(&self) -> Option<&RuntimePointer> {
+        if self.subtype == b'p' && matches!(self.value, Value::Null) {
+            self.pointer.as_ref()
+        } else {
+            None
         }
     }
 
     /// Constructs a plain `NULL` runtime value (`subtype == 0`).
     #[inline]
     pub const fn null() -> Self {
-        Self {
-            value: Value::Null,
-            subtype: 0,
-        }
+        Self::plain(Value::Null)
     }
 
     /// Clears `subtype` to `0` in place (`OP_ClrSubtype`).
     #[inline]
     pub fn clear_subtype(&mut self) {
         self.subtype = 0;
+        self.pointer = None;
     }
 
     /// Consumes `self` and returns a copy with `subtype == 0`.
     #[inline]
     pub fn without_subtype(mut self) -> Self {
-        self.subtype = 0;
+        self.clear_subtype();
         self
     }
 
@@ -239,7 +295,11 @@ pub fn enforce_result_subtype_contract(
     strict_subtype: bool,
     result: RuntimeValue,
 ) -> Result<RuntimeValue> {
-    if result.subtype != 0 && !flags.contains(FunctionFlags::RESULT_SUBTYPE) && strict_subtype {
+    if result.subtype != 0
+        && result.pointer().is_none()
+        && !flags.contains(FunctionFlags::RESULT_SUBTYPE)
+        && strict_subtype
+    {
         return Err(SqliteError::new(
             ErrorCode::Error,
             format!("misuse of sqlite3_result_subtype() by {func_name}()"),
@@ -264,6 +324,17 @@ pub trait ExecutionServices {
     /// [`RuntimeValue`] output after enforcing `FunctionFlags::SUBTYPE` input filtering and
     /// `FunctionFlags::RESULT_SUBTYPE` strict validation.
     fn call_scalar(&mut self, name: &str, args: &[RuntimeValue]) -> Result<RuntimeValue>;
+
+    /// Calls a scalar registered to receive its statement's auxiliary data.
+    #[doc(hidden)]
+    fn call_scalar_with_auxiliary_data(
+        &mut self,
+        _name: &str,
+        _args: &[RuntimeValue],
+        _auxiliary_data: &mut crate::function_aux::FunctionAuxData<'_>,
+    ) -> Option<Result<RuntimeValue>> {
+        None
+    }
 
     /// Calls a scalar in a streaming read with an on-demand clock shared by this VM step.
     #[doc(hidden)]
@@ -325,17 +396,6 @@ pub trait ExecutionServices {
     }
 
     /// Reads the current window value without consuming accumulator state (`xValue`).
-    /// Calls a scalar registered to receive its statement's auxiliary data.
-    #[doc(hidden)]
-    fn call_scalar_with_auxiliary_data(
-        &mut self,
-        _name: &str,
-        _args: &[RuntimeValue],
-        _auxiliary_data: &mut crate::function_aux::FunctionAuxData<'_>,
-    ) -> Option<Result<RuntimeValue>> {
-        None
-    }
-
     fn agg_value(&mut self, _id: AggregateStepId) -> Result<RuntimeValue> {
         Err(SqliteError::misuse(
             "aggregate value on unopened accumulator",

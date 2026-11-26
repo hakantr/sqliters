@@ -158,31 +158,31 @@ fn get8(a: &[u8], d: usize) -> u64 {
 pub fn sqlite3_vdbe_serial_get(buf: &[u8], serial_type: u32, mem: &mut Mem) {
     match serial_type {
         10 => {
-            mem.flags = MEM_NULL | MEM_ZERO;
+            mem.set_flags(MEM_NULL | MEM_ZERO);
             mem.z.clear();
             mem.n_zero = 0;
         }
         11 | 0 => {
-            mem.flags = MEM_NULL;
+            mem.set_flags(MEM_NULL);
         }
         1..=6 => {
             mem.i = vdbe_record_decode_int(serial_type, buf, 0);
-            mem.flags = MEM_INT;
+            mem.set_flags(MEM_INT);
         }
         7 => {
             let r = f64::from_bits(get8(buf, 0));
             mem.r = r;
-            mem.flags = if r.is_nan() { MEM_NULL } else { MEM_REAL };
+            mem.set_flags(if r.is_nan() { MEM_NULL } else { MEM_REAL });
         }
         8 | 9 => {
             mem.i = i64::from(serial_type) - 8;
-            mem.flags = MEM_INT;
+            mem.set_flags(MEM_INT);
         }
         _ => {
             let n = ((serial_type - 12) / 2) as usize;
             mem.z.clear();
             mem.z.extend_from_slice(&buf[..n.min(buf.len())]);
-            mem.flags = if serial_type & 1 != 0 { MEM_STR } else { MEM_BLOB };
+            mem.set_flags(if serial_type & 1 != 0 { MEM_STR } else { MEM_BLOB });
         }
     }
 }

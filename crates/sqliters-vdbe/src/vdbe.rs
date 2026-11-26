@@ -3889,6 +3889,9 @@ impl Vdbe {
             }
         }
         self.a_rowset.clear();
+        for mem in &mut self.a_mem {
+            mem.clear_pointer();
+        }
         self.function_aux_data.clear();
         self.halted = true;
     }
@@ -3969,7 +3972,7 @@ impl Vdbe {
                 let n_mem = (sp.n_mem + sp.n_csr + i32::from(sp.n_csr == 0)).max(1) as usize;
                 let m = &mut self.a_mem[reg];
                 m.z.clear();
-                m.flags = MEM_BLOB;
+                m.set_flags(MEM_BLOB);
                 if let Some(r) = self.a_rowset.get_mut(reg) {
                     *r = None;
                 }
@@ -3995,10 +3998,10 @@ impl Vdbe {
             ap_csr: std::mem::replace(&mut self.ap_csr, ap_csr),
             a_agg: std::mem::replace(&mut self.a_agg, a_agg),
             a_rowset: std::mem::replace(&mut self.a_rowset, a_rowset),
+            function_aux_data: std::mem::take(&mut self.function_aux_data),
             a_frame: std::mem::replace(&mut self.a_frame, a_frame),
             rt: std::mem::replace(&mut self.rt, rt),
             // "memset(pFrame->aOnce, 0, (pProgram->nOp + 7)/8)"
-            function_aux_data: std::mem::take(&mut self.function_aux_data),
             once: std::mem::replace(&mut self.once, vec![0; n_op]),
             pc,
             prog_p1: op.p1,
@@ -4032,10 +4035,10 @@ impl Vdbe {
             a_frame: std::mem::replace(&mut self.a_frame, f.a_frame),
         });
         let rt = std::mem::replace(&mut self.rt, f.rt);
+        self.function_aux_data = f.function_aux_data;
         self.sub_rt.push((Arc::as_ptr(&f.sub) as usize, rt));
         self.once = f.once;
         self.cur_sub = f.parent_sub;
-        self.function_aux_data = f.function_aux_data;
         if self.a_frame.len() <= f.reg {
             self.a_frame.resize_with(f.reg + 1, || None);
         }
@@ -4082,7 +4085,7 @@ impl Vdbe {
         self.cache_ctr = 1;
         self.result_row = (0, 0);
         for m in &mut self.a_mem {
-            m.flags = MEM_UNDEFINED;
+            m.set_flags(MEM_UNDEFINED);
             m.z.clear();
         }
         self.halted = false;
@@ -4371,7 +4374,7 @@ impl Vdbe {
 
                 OP_Gosub => {
                     let m = &mut self.a_mem[op.p1 as usize];
-                    m.flags = MEM_INT;
+                    m.set_flags(MEM_INT);
                     m.i = pc as i64;
                     jump_check!(op.p2);
                 }
@@ -4386,7 +4389,7 @@ impl Vdbe {
                 OP_InitCoroutine => {
                     let m = &mut self.a_mem[op.p1 as usize];
                     m.i = i64::from(op.p3 - 1);
-                    m.flags = MEM_INT;
+                    m.set_flags(MEM_INT);
                     if op.p2 != 0 {
                         jump!(op.p2);
                     }
@@ -4401,7 +4404,7 @@ impl Vdbe {
 
                 OP_Yield => {
                     let m = &mut self.a_mem[op.p1 as usize];
-                    m.flags = MEM_INT;
+                    m.set_flags(MEM_INT);
                     let pc_dest = m.i as usize;
                     m.i = pc as i64;
                     pc = pc_dest;
@@ -4488,19 +4491,19 @@ impl Vdbe {
 
                 OP_Integer => {
                     let m = &mut self.a_mem[op.p2 as usize];
-                    m.flags = MEM_INT;
+                    m.set_flags(MEM_INT);
                     m.i = i64::from(op.p1);
                 }
 
                 OP_Int64 => {
                     let m = &mut self.a_mem[op.p2 as usize];
-                    m.flags = MEM_INT;
+                    m.set_flags(MEM_INT);
                     m.i = int32_to_64(op.p1, op.p3);
                 }
 
                 OP_Real => {
                     let m = &mut self.a_mem[op.p2 as usize];
-                    m.flags = MEM_REAL;
+                    m.set_flags(MEM_REAL);
                     m.r = f64::from_bits(int32_to_64(op.p1, op.p3) as u64);
                 }
 
@@ -4543,7 +4546,7 @@ impl Vdbe {
                         self.rt[pc] = OpRt::LimitTextString(Arc::new(m.z.clone()));
                     }
                     m.enc = encoding as u8;
-                    m.flags = if is_blob { MEM_BLOB | MEM_TERM } else { MEM_STR | MEM_TERM };
+                    m.set_flags(if is_blob { MEM_BLOB | MEM_TERM } else { MEM_STR | MEM_TERM });
                 }
 
                 OP_BeginSubrtn | OP_Null => {
@@ -4625,6 +4628,7 @@ impl Vdbe {
                         let out = &mut self.a_mem[p2];
                         *out = v;
                         if out.flags & MEM_SUBTYPE != 0 && op.p5 & 0x0002 != 0 {
+                            out.clear_pointer();
                             out.flags &= !MEM_SUBTYPE;
                         }
                         if n == 0 {
@@ -5407,7 +5411,7 @@ impl Vdbe {
                                 dest.z.clear();
                                 dest.z.extend_from_slice(&pc_.a_row[off..off + len]);
                                 dest.enc = encoding;
-                                dest.flags = if t & 1 != 0 { MEM_STR | MEM_TERM } else { MEM_BLOB };
+                                dest.set_flags(if t & 1 != 0 { MEM_STR | MEM_TERM } else { MEM_BLOB });
                             } else {
                                 sqlite3_vdbe_serial_get(&pc_.a_row[off.min(pc_.a_row.len())..], t, dest);
                             }
@@ -5427,7 +5431,7 @@ impl Vdbe {
                                     let len = ((t - 12) / 2) as usize;
                                     dest.z.clear();
                                     dest.z.resize(len, 0);
-                                    dest.flags = if t & 1 != 0 { MEM_STR } else { MEM_BLOB };
+                                    dest.set_flags(if t & 1 != 0 { MEM_STR } else { MEM_BLOB });
                                 } else {
                                     sqlite3_vdbe_serial_get(&[0u8; 8], t, dest);
                                 }
@@ -5465,7 +5469,7 @@ impl Vdbe {
                                     let c = pc_.p_cache.as_ref().map(|c| &c.p_c_value[..]).unwrap_or(&[]);
                                     dest.z.clear();
                                     dest.z.extend_from_slice(c);
-                                    dest.flags = if t & 1 != 0 { MEM_STR | MEM_TERM } else { MEM_BLOB };
+                                    dest.set_flags(if t & 1 != 0 { MEM_STR | MEM_TERM } else { MEM_BLOB });
                                     dest.enc = encoding;
                                 } else {
                                     let buf = sqlite3_vdbe_mem_from_btree(bt, &mut pc_.cur, off as u32, len)?;
@@ -5720,7 +5724,7 @@ impl Vdbe {
                     let out = &mut self.a_mem[op.p3 as usize];
                     std::mem::swap(&mut out.z, &mut z);
                     self.scratch = z;
-                    out.flags = MEM_BLOB;
+                    out.set_flags(MEM_BLOB);
                     if n_zero != 0 {
                         out.n_zero = n_zero as i32;
                         out.flags |= MEM_ZERO;
@@ -5732,7 +5736,7 @@ impl Vdbe {
                     let bt = btree_of!(pc_);
                     let n_entry = if op.p3 != 0 { bt.bc_row_count_est(&pc_.cur) } else { bt.bc_count(&mut pc_.cur)? };
                     let out = &mut self.a_mem[op.p2 as usize];
-                    out.flags = MEM_INT;
+                    out.set_flags(MEM_INT);
                     out.i = n_entry;
                     check_int!();
                 }
@@ -5921,7 +5925,7 @@ impl Vdbe {
                 OP_ReadCookie => {
                     let v = host.get_meta(op.p1 as usize, op.p3)?;
                     let out = &mut self.a_mem[op.p2 as usize];
-                    out.flags = MEM_INT;
+                    out.set_flags(MEM_INT);
                     out.i = i64::from(v as i32);
                 }
 
@@ -5937,7 +5941,7 @@ impl Vdbe {
                 OP_CreateBtree => {
                     let pgno = host.create_btree(op.p1 as usize, op.p3)?;
                     let out = &mut self.a_mem[op.p2 as usize];
-                    out.flags = MEM_INT;
+                    out.set_flags(MEM_INT);
                     out.i = i64::from(pgno);
                 }
 
@@ -6453,7 +6457,7 @@ impl Vdbe {
                     let v = c.seq_count;
                     c.seq_count += 1;
                     let out = &mut self.a_mem[op.p2 as usize];
-                    out.flags = MEM_INT;
+                    out.set_flags(MEM_INT);
                     out.i = v;
                 }
 
@@ -6514,7 +6518,7 @@ impl Vdbe {
                     pc_.deferred_moveto = false;
                     pc_.cache_status = CACHE_STALE;
                     let out = &mut self.a_mem[op.p2 as usize];
-                    out.flags = MEM_INT;
+                    out.set_flags(MEM_INT);
                     out.i = v;
                 }
 
@@ -6628,6 +6632,13 @@ impl Vdbe {
                     let i_query = self.a_mem[p3].i as i32;
                     let n_arg = self.a_mem[p3 + 1].i.max(0) as usize;
                     let args: Vec<Value> = self.a_mem[p3 + 2..p3 + 2 + n_arg].iter().map(Mem::to_value).collect();
+                    let mut pointers = Vec::new();
+                    for (i, mem) in self.a_mem[p3 + 2..p3 + 2 + n_arg].iter().enumerate() {
+                        if let Some(pointer) = mem.typed_pointer() {
+                            pointers.resize(n_arg, None);
+                            pointers[i] = Some(pointer.clone());
+                        }
+                    }
                     // the arguments that are ValueList pointers of OP_VInitIn: the values of
                     // their cursors (what sqlite3_vtab_in_first / _next return)
                     let mut in_lists: Vec<Option<Vec<Value>>> = vec![None; n_arg];
@@ -6636,6 +6647,7 @@ impl Vdbe {
                         let m = &self.a_mem[reg];
                         if m.flags & MEM_SUBTYPE != 0
                             && m.e_subtype == b'p'
+                            && m.typed_pointer().is_none()
                             && let Some(&(_, ci)) = self.value_lists.iter().find(|(r, _)| *r == reg)
                         {
                             let c = csr!(ci);
@@ -6670,6 +6682,7 @@ impl Vdbe {
                     if subtypes.iter().any(|&t| t != 0) {
                         vc.cur.set_arg_subtypes(&subtypes);
                     }
+                    vc.cur.set_arg_pointers(&pointers);
                     host.vtab_filter_in(&vc.vt, vc.cur.as_mut(), i_query, idx_str.as_deref(), &args, &in_lists)?;
                     let res = vc.cur.eof();
                     c.null_row = false;
@@ -6692,7 +6705,7 @@ impl Vdbe {
                             //  pDest->u.nZero = 0;" (the module leaves the result unset)
                             let m = &mut self.a_mem[p3];
                             m.set_null();
-                            m.flags = MEM_NULL | MEM_ZERO;
+                            m.set_flags(MEM_NULL | MEM_ZERO);
                             m.n_zero = 0;
                         } else {
                             let v = host.vtab_column(&vc.vt, vc.cur.as_mut(), op.p2 as usize)?;
@@ -6844,7 +6857,7 @@ impl Vdbe {
                     }
                     let out = &mut self.a_mem[op.p2 as usize];
                     sqlite3_vdbe_mem_from_btree_zero_offset(bt, &mut pc_.cur, n, &mut out.z)?;
-                    out.flags = MEM_BLOB;
+                    out.set_flags(MEM_BLOB);
                 }
 
                 OP_Rowid => {
@@ -6856,7 +6869,7 @@ impl Vdbe {
                         // "else if( pC->eCurType==CURTYPE_VTAB ){ rc = pModule->xRowid(pC->uc.pVCur, &v); }"
                         let v = host.vtab_rowid(&vc.vt, vc.cur.as_mut())?;
                         let out = &mut self.a_mem[p2];
-                        out.flags = MEM_INT;
+                        out.set_flags(MEM_INT);
                         out.i = v;
                     } else {
                         let v: i64;
@@ -6873,7 +6886,7 @@ impl Vdbe {
                             v = bt.bc_integer_key(&mut pc_.cur)?;
                         }
                         let out = &mut self.a_mem[p2];
-                        out.flags = MEM_INT;
+                        out.set_flags(MEM_INT);
                         out.i = v;
                     }
                 }
@@ -7163,7 +7176,7 @@ impl Vdbe {
                                 t.p_alt_cursor = Some(ci);
                             } else {
                                 let out = &mut self.a_mem[op.p2 as usize];
-                                out.flags = MEM_INT;
+                                out.set_flags(MEM_INT);
                                 out.i = rowid;
                             }
                         }
@@ -7292,7 +7305,7 @@ impl Vdbe {
                     let x = self.a_mem[op.p1 as usize].i;
                     let y = self.a_mem[op.p3 as usize].i;
                     let out = &mut self.a_mem[op.p2 as usize];
-                    out.flags = MEM_INT;
+                    out.set_flags(MEM_INT);
                     out.i = if x <= 0 {
                         // If the LIMIT is less than or equal to zero, loop forever. This is
                         // documented. But also, if the LIMIT+OFFSET exceeds 2^63 then also
@@ -7337,7 +7350,7 @@ impl Vdbe {
                         let ctx = self.agg_new(host, func, argc, pc)?;
                         self.a_agg[reg] = Some(ctx);
                         self.a_mem[reg].z.clear();
-                        self.a_mem[reg].flags = MEM_AGG;
+                        self.a_mem[reg].set_flags(MEM_AGG);
                     }
                     let p2 = op.p2 as usize;
                     let mut skip = false;
@@ -7515,7 +7528,9 @@ impl Vdbe {
                 }
 
                 OP_ClrSubtype => {
-                    self.a_mem[op.p1 as usize].flags &= !MEM_SUBTYPE;
+                    let mem = &mut self.a_mem[op.p1 as usize];
+                    mem.clear_pointer();
+                    mem.flags &= !MEM_SUBTYPE;
                 }
 
                 OP_GetSubtype => {
@@ -7535,8 +7550,12 @@ impl Vdbe {
                     };
                     let out = &mut self.a_mem[op.p2 as usize];
                     if null {
+                        out.clear_pointer();
                         out.flags &= !MEM_SUBTYPE;
                     } else {
+                        if v != b'p' {
+                            out.clear_pointer();
+                        }
                         out.flags |= MEM_SUBTYPE;
                         out.e_subtype = v;
                     }
@@ -7690,7 +7709,7 @@ impl Vdbe {
         if self.a_mem[reg].flags & MEM_BLOB == 0 || self.a_rowset[reg].is_none() {
             self.a_rowset[reg] = Some(Box::new(RowSet::new()));
             self.a_mem[reg].z.clear();
-            self.a_mem[reg].flags = MEM_BLOB;
+            self.a_mem[reg].set_flags(MEM_BLOB);
         }
         self.a_rowset[reg].get_or_insert_with(|| Box::new(RowSet::new()))
     }
@@ -7809,12 +7828,9 @@ fn p4_text(p4: &P4) -> Option<&[u8]> {
 
 /// `sqlite3_result_value` for a result the engine's function returned.
 fn mem_from_runtime(rv: &RuntimeValue) -> Mem {
-    let mut m = Mem::from_value(&rv.value);
-    if rv.subtype != 0 {
-        m.e_subtype = rv.subtype;
-        m.flags |= MEM_SUBTYPE;
-    }
-    m
+    let mut mem = Mem::null();
+    mem.set_from_runtime_value(rv);
+    mem
 }
 
 /// The key order of an ephemeral index as the b-tree layer's index insert takes it: C compares

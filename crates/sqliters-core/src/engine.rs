@@ -2020,10 +2020,10 @@ impl EvalRow {
     fn lookup_cref_rt(&self, cref: &ColumnRef) -> Result<Option<RuntimeValue>> {
         Ok(self
             .lookup_qual_idx(cref.schema.as_deref(), cref.table.as_deref(), &cref.column)?
-            .map(|idx| RuntimeValue {
-                value: self.vals[idx].clone(),
-                subtype: self.subtypes.get(idx).copied().unwrap_or(0),
-            }))
+            .map(|idx| RuntimeValue::with_subtype(
+                self.vals[idx].clone(),
+                u32::from(self.subtypes.get(idx).copied().unwrap_or(0)),
+            )))
     }
 
     #[inline]
@@ -12472,6 +12472,7 @@ struct InLoopVtabCursor {
     idx_str: Option<String>,
     plan_hint: u64,
     arg_subtypes: Vec<u8>,
+    arg_pointers: Vec<Option<sqliters_types::RuntimePointer>>,
     /// Every combination has been scanned.
     done: bool,
     /// The rest of the loop, read at once (`unlazy`).
@@ -12489,6 +12490,7 @@ impl InLoopVtabCursor {
         if !self.arg_subtypes.is_empty() {
             self.inner.set_arg_subtypes(&self.arg_subtypes);
         }
+        self.inner.set_arg_pointers(&self.arg_pointers);
         self.inner
             .filter(ctx, self.idx_num, self.idx_str.as_deref(), &self.argv)
     }
@@ -13502,6 +13504,7 @@ fn open_filtered_vtab_cursor_inner(
     let mut argv = Vec::with_capacity(max_argv);
     argv.resize(max_argv, Value::Null);
     let mut argv_subtypes: Vec<u8> = Vec::new();
+    let mut argv_pointers = Vec::new();
     let mut local_omits: Vec<&Expr> = Vec::new();
     for (ci, usage) in info.constraint_usage.iter().enumerate() {
         if usage.argv_index >= 1 {
@@ -13525,6 +13528,10 @@ fn open_filtered_vtab_cursor_inner(
                         if rv.subtype != 0 {
                             argv_subtypes.resize(max_argv, 0);
                             argv_subtypes[slot_idx] = rv.subtype;
+                        }
+                        if let Some(pointer) = rv.pointer() {
+                            argv_pointers.resize(max_argv, None);
+                            argv_pointers[slot_idx] = Some(pointer.clone());
                         }
                         rv.value
                     }
@@ -13652,6 +13659,7 @@ fn open_filtered_vtab_cursor_inner(
                 if !argv_subtypes.is_empty() {
                     cursor.set_arg_subtypes(&argv_subtypes);
                 }
+                cursor.set_arg_pointers(&argv_pointers);
                 crate::vtab::catch_callback_panic("vtab xFilter", || {
                     cursor.filter(&mut host_ctx, info.idx_num, info.idx_str.as_deref(), &argv)
                 })
@@ -13685,6 +13693,7 @@ fn open_filtered_vtab_cursor_inner(
                     idx_str: info.idx_str.clone(),
                     plan_hint: info.plan_hint,
                     arg_subtypes: argv_subtypes,
+                    arg_pointers: argv_pointers,
                     done: false,
                     buffered: None,
                     n_cols,
@@ -13712,6 +13721,7 @@ fn open_filtered_vtab_cursor_inner(
                 {
                     let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, db_name, vt_name);
                     cursor.set_plan_hint(info.plan_hint);
+                    cursor.set_arg_pointers(&argv_pointers);
                     crate::vtab::catch_callback_panic("vtab xFilter", || {
                         cursor.filter(&mut host_ctx, info.idx_num, info.idx_str.as_deref(), &argv)
                     })?;

@@ -911,30 +911,21 @@ impl VdbePool {
             Value::Null => {
                 let old = std::mem::replace(
                     dst,
-                    RuntimeValue {
-                        value: Value::Null,
-                        subtype,
-                    },
+                    RuntimeValue::with_subtype(Value::Null, u32::from(subtype)),
                 );
                 self.recycle_value(old.value);
             }
             Value::Integer(i) => {
                 let old = std::mem::replace(
                     dst,
-                    RuntimeValue {
-                        value: Value::Integer(*i),
-                        subtype,
-                    },
+                    RuntimeValue::with_subtype(Value::Integer(*i), u32::from(subtype)),
                 );
                 self.recycle_value(old.value);
             }
             Value::Real(r) => {
                 let old = std::mem::replace(
                     dst,
-                    RuntimeValue {
-                        value: Value::Real(*r),
-                        subtype,
-                    },
+                    RuntimeValue::with_subtype(Value::Real(*r), u32::from(subtype)),
                 );
                 self.recycle_value(old.value);
             }
@@ -949,10 +940,7 @@ impl VdbePool {
                     buf.push_str(s);
                     let old = std::mem::replace(
                         dst,
-                        RuntimeValue {
-                            value: Value::Text(buf),
-                            subtype,
-                        },
+                        RuntimeValue::with_subtype(Value::Text(buf), u32::from(subtype)),
                     );
                     self.recycle_value(old.value);
                 }
@@ -968,14 +956,21 @@ impl VdbePool {
                     buf.extend_from_slice(b);
                     let old = std::mem::replace(
                         dst,
-                        RuntimeValue {
-                            value: Value::Blob(buf),
-                            subtype,
-                        },
+                        RuntimeValue::with_subtype(Value::Blob(buf), u32::from(subtype)),
                     );
                     self.recycle_value(old.value);
                 }
             }
+        }
+    }
+
+    fn assign_cloned_runtime(&mut self, dst: &mut RuntimeValue, src: &RuntimeValue, clear_subtype: bool) {
+        if !clear_subtype && src.pointer().is_some() {
+            let old = std::mem::replace(dst, src.clone());
+            self.recycle_value(old.value);
+        } else {
+            let subtype = if clear_subtype { 0 } else { src.subtype };
+            self.assign_cloned_value(dst, &src.value, subtype);
         }
     }
 
@@ -1116,12 +1111,12 @@ fn close_cursors_vec(cursors: &mut [CursorState], storage: &mut dyn BtreeAccess)
 pub struct VdbeVm {
     program: Arc<VdbeProgram>,
     pc: usize,
-    function_aux_data: FunctionAuxDataStore,
     halted: bool,
     regs: Vec<RuntimeValue>,
     cursors: Vec<CursorState>,
     params: Vec<Value>,
     param_text_encodings: Vec<Option<TextEncoding>>,
+    function_aux_data: FunctionAuxDataStore,
     pool: VdbePool,
     pub runtime_ctx: VmRuntimeContext,
 }
@@ -1158,12 +1153,12 @@ impl VdbeVm {
         Self {
             program,
             pc: 0,
-            function_aux_data: FunctionAuxDataStore::default(),
             halted: false,
             regs: vec![RuntimeValue::null(); n_regs],
             cursors,
             params,
             param_text_encodings: Vec::new(),
+            function_aux_data: FunctionAuxDataStore::default(),
             pool: VdbePool::default(),
             runtime_ctx,
         }
@@ -1192,12 +1187,12 @@ impl VdbeVm {
         for c in &mut self.cursors {
             *c = CursorState::Closed;
         }
-        self.function_aux_data.clear();
         if self.cursors.len() < n_curs {
             self.cursors.resize_with(n_curs, || CursorState::Closed);
         }
         self.pool.copy_params_into(&mut self.params, params);
         self.param_text_encodings.clear();
+        self.function_aux_data.clear();
         self.pc = 0;
         self.halted = false;
         self.runtime_ctx = runtime_ctx;
@@ -1226,30 +1221,30 @@ impl VdbeVm {
             scratch.regs.resize(n_regs, RuntimeValue::null());
         }
         let n_curs = program.num_cursors + 2;
-        let mut function_aux_data = FunctionAuxDataStore::default();
         if scratch.cursors.len() < n_curs {
             scratch.cursors.resize_with(n_curs, || CursorState::Closed);
         }
         let mut pc = 0usize;
         let mut halted = false;
+        let mut function_aux_data = FunctionAuxDataStore::default();
         let res = step_ops(
             &program.ops,
-            &mut function_aux_data,
             &mut pc,
             &mut halted,
             &mut scratch.regs,
             &mut scratch.cursors,
             &mut scratch.pool,
+            &mut function_aux_data,
             params,
             &[],
             runtime_ctx,
             storage,
-        function_aux_data.clear();
             services,
             false,
         );
         close_cursors_vec(&mut scratch.cursors, storage);
         scratch.pool.clear_registers(&mut scratch.regs[..n_regs]);
+        function_aux_data.clear();
         match res {
             Ok(VmStep::Done) => Ok(()),
             Ok(VmStep::Row(_)) => Err(SqliteError::misuse(
@@ -1269,12 +1264,12 @@ impl VdbeVm {
         self.close_cursors(storage);
         self.reset();
     }
-        self.function_aux_data.clear();
 
     pub fn reset(&mut self) {
         self.pc = 0;
         self.halted = false;
         self.pool.clear_registers(&mut self.regs);
+        self.function_aux_data.clear();
         for c in &mut self.cursors {
             *c = CursorState::Closed;
         }
@@ -1305,19 +1300,18 @@ impl VdbeVm {
                 .is_ok_and(|btree| self.program.uses_step_clock(btree.pager().db_kind()));
         match step_ops(
             &self.program.ops,
-            &mut self.function_aux_data,
             &mut self.pc,
             &mut self.halted,
             &mut self.regs,
             &mut self.cursors,
             &mut self.pool,
+            &mut self.function_aux_data,
             &self.params,
             &self.param_text_encodings,
             &mut self.runtime_ctx,
             storage,
             services,
             step_clock,
-                self.function_aux_data.clear();
         ) {
             Ok(VmStep::Row(row)) => Ok(VmStep::Row(row)),
             Ok(VmStep::Done) => {
@@ -1329,6 +1323,7 @@ impl VdbeVm {
             Err(err) => {
                 self.halted = true;
                 self.close_cursors(storage);
+                self.function_aux_data.clear();
                 Err(err)
             }
         }
@@ -1338,12 +1333,12 @@ impl VdbeVm {
 #[allow(clippy::too_many_arguments)]
 fn step_ops(
     ops: &[Instruction],
-    function_aux_data: &mut FunctionAuxDataStore,
     pc: &mut usize,
     halted: &mut bool,
     regs: &mut [RuntimeValue],
     cursors: &mut Vec<CursorState>,
     pool: &mut VdbePool,
+    function_aux_data: &mut FunctionAuxDataStore,
     params: &[Value],
     param_text_encodings: &[Option<TextEncoding>],
     runtime_ctx: &mut VmRuntimeContext,
@@ -1354,12 +1349,12 @@ fn step_ops(
     let mut local_ticks = 0u64;
     let res = step_ops_loop(
         ops,
-        function_aux_data,
         pc,
         halted,
         regs,
         cursors,
         pool,
+        function_aux_data,
         params,
         param_text_encodings,
         runtime_ctx,
@@ -1377,12 +1372,12 @@ fn step_ops(
 #[allow(clippy::too_many_arguments)]
 fn step_ops_loop(
     ops: &[Instruction],
-    function_aux_data: &mut FunctionAuxDataStore,
     pc: &mut usize,
     halted: &mut bool,
     regs: &mut [RuntimeValue],
     cursors: &mut Vec<CursorState>,
     pool: &mut VdbePool,
+    function_aux_data: &mut FunctionAuxDataStore,
     params: &[Value],
     param_text_encodings: &[Option<TextEncoding>],
     runtime_ctx: &mut VmRuntimeContext,
@@ -2102,13 +2097,11 @@ fn step_ops_loop(
                     } else if s_idx < d_idx {
                         let (left, right) = regs.split_at_mut(d_idx);
                         let src_rv = &left[s_idx];
-                        let sub = if clear_subtype { 0 } else { src_rv.subtype };
-                        pool.assign_cloned_value(&mut right[0], &src_rv.value, sub);
+                        pool.assign_cloned_runtime(&mut right[0], src_rv, clear_subtype);
                     } else {
                         let (left, right) = regs.split_at_mut(s_idx);
                         let src_rv = &right[0];
-                        let sub = if clear_subtype { 0 } else { src_rv.subtype };
-                        pool.assign_cloned_value(&mut left[d_idx], &src_rv.value, sub);
+                        pool.assign_cloned_runtime(&mut left[d_idx], src_rv, clear_subtype);
                     }
                 }
             }
@@ -2775,10 +2768,7 @@ pub fn eval_cast_rt_with_encoding(
     };
     let out_val = eval_cast_with_encoding(rv.value, type_name, enc);
     if preserve_subtype {
-        RuntimeValue {
-            value: out_val,
-            subtype: rv.subtype,
-        }
+        RuntimeValue::with_subtype(out_val, u32::from(rv.subtype))
     } else {
         RuntimeValue::plain(out_val)
     }

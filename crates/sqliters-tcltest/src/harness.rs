@@ -2229,6 +2229,9 @@ fn dispatch_host_builtin(
         "register_tclvar_module" => cmd_register_tclvar_module(host, interp, invoked_name, args),
         "register_tcl_module" => cmd_register_tcl_module(host, invoked_name, args),
         "register_echo_module" => cmd_register_echo_module(host, invoked_name, args),
+        "register_cube_geom" | "register_circle_geom" | "register_box_geom" => {
+            cmd_register_rtree_geometry(host, invoked_name, args)
+        }
         "sqlite3_declare_vtab" => cmd_sqlite3_declare_vtab(host, invoked_name, args),
         "sqlite3_db_status" => cmd_db_status(host, invoked_name, args),
         "sqlite3_fts5_may_be_corrupt" => cmd_fts5_may_be_corrupt(host, invoked_name, args),
@@ -6888,6 +6891,31 @@ fn cmd_register_dbstat_vtab(
     Ok("SQLITE_OK".to_string())
 }
 
+fn cmd_register_rtree_geometry(
+    host: &SharedHost,
+    invoked_name: &str,
+    args: &[String],
+) -> TclResult<String> {
+    let takes_script = invoked_name == "register_box_geom";
+    if args.len() != (if takes_script { 2 } else { 1 }) {
+        let usage = if takes_script { "DB SCRIPT" } else { "DB" };
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} {usage}\""
+        )));
+    }
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    if takes_script {
+        return crate::rtree_helpers::register_box(&conn, &args[1])
+            .map_err(|e| TclControl::Error(sqlite_err_text(&e)));
+    }
+    let result = if invoked_name == "register_cube_geom" {
+        crate::rtree_helpers::register_cube(&conn)
+    } else {
+        crate::rtree_helpers::register_circle(&conn)
+    };
+    Ok(result.map_or_else(|e| sqlite_err_name(e.extended_code), |()| "SQLITE_OK").to_owned())
+}
+
 fn cmd_register_wholenumber_module(
     host: &SharedHost,
     invoked_name: &str,
@@ -7242,7 +7270,7 @@ pub(crate) fn sqlite_err_text(e: &SqliteError) -> String {
     }
 }
 
-fn format_tcl_double(r: f64) -> String {
+pub(crate) fn format_tcl_double(r: f64) -> String {
     if r.is_finite() && r != 0.0 && !(1e-4..1e15).contains(&r.abs()) {
         let s = format!("{r:.14e}");
         if let Some((mant, exp_str)) = s.split_once('e') {

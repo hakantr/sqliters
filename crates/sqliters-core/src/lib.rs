@@ -39,6 +39,7 @@ pub use sqliters_ext::{
     Fts5AuxRegistry, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
 };
+pub use sqliters_ext::rtree::{RTreeGeometryCallback, RTreeGeometryState, rtree_geometry_argument};
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
 pub use sqliters_ext::{Fts5TestAuxContext, Fts5TestTokenizer, Fts5TestTokenizerFactory,
@@ -237,10 +238,10 @@ fn register_builtin_extension_functions(
         Some(1),
         FunctionFlags::INNOCUOUS | FunctionFlags::RESULT_SUBTYPE,
         Arc::new(|args: &[RuntimeValue]| {
-            Ok(RuntimeValue {
-                value: args[0].value.clone(),
-                subtype: sqliters_ext::FTS5_INSTTOKEN_SUBTYPE,
-            })
+            Ok(RuntimeValue::with_subtype(
+                args[0].value.clone(),
+                u32::from(sqliters_ext::FTS5_INSTTOKEN_SUBTYPE),
+            ))
         }),
     );
 
@@ -5172,7 +5173,6 @@ impl Connection {
             FunctionFlags::NONE,
             FunctionFlags::SUBTYPE | FunctionFlags::RESULT_SUBTYPE,
             Arc::new(func),
-        )
             None,
         )
     }
@@ -5196,6 +5196,7 @@ impl Connection {
             FunctionFlags::NONE,
             Arc::new(|_| Err(SqliteError::new(ErrorCode::Internal, "missing SQL auxiliary data context"))),
             Some(callback),
+        )
     }
 
     fn checked_function_arity(name: &str, num_args: i32) -> Result<Option<usize>> {
@@ -5213,8 +5214,8 @@ impl Connection {
         flags: FunctionFlags,
         runtime_flags: FunctionFlags,
         func: ScalarFunctionCallback,
-    ) -> Result<()> {
         auxiliary_callback: Option<execution_context::ScalarAuxiliaryCallback>,
+    ) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;

@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use sqliters_types::fp::{REAL_TEXT_MAX, sqlite_atof_with_encoding, sqlite_atoi64, write_real_text};
-use sqliters_types::{RuntimeValue, SqliteError, TextEncoding, Value};
+use sqliters_types::{RuntimePointer, RuntimeValue, SqliteError, TextEncoding, Value};
 
 pub const MEM_UNDEFINED: u16 = 0x0000;
 pub const MEM_NULL: u16 = 0x0001;
@@ -187,6 +187,8 @@ pub struct Mem {
     pub n_zero: i32,
     /// `z` / `n`
     pub z: Vec<u8>,
+    /// Owned payload of a typed SQL NULL pointer.
+    pub(crate) pointer: Option<RuntimePointer>,
 }
 
 impl Mem {
@@ -199,7 +201,7 @@ impl Mem {
     /// `sqlite3VdbeMemSetNull`
     #[inline]
     pub fn set_null(&mut self) {
-        self.flags = MEM_NULL;
+        self.set_flags(MEM_NULL);
         self.z.clear();
     }
 
@@ -207,7 +209,7 @@ impl Mem {
     #[inline]
     pub fn set_int64(&mut self, val: i64) {
         self.i = val;
-        self.flags = MEM_INT;
+        self.set_flags(MEM_INT);
         self.z.clear();
     }
 
@@ -226,7 +228,7 @@ impl Mem {
     pub fn set_str(&mut self, z: &[u8]) {
         self.z.clear();
         self.z.extend_from_slice(z);
-        self.flags = MEM_STR;
+        self.set_flags(MEM_STR);
         self.enc = 1;
     }
 
@@ -235,15 +237,37 @@ impl Mem {
     pub fn set_blob(&mut self, z: &[u8]) {
         self.z.clear();
         self.z.extend_from_slice(z);
-        self.flags = MEM_BLOB;
+        self.set_flags(MEM_BLOB);
     }
 
     /// `sqlite3VdbeMemSetZeroBlob`
     pub fn set_zero_blob(&mut self, n: i32) {
         self.z.clear();
-        self.flags = MEM_BLOB | MEM_ZERO;
+        self.set_flags(MEM_BLOB | MEM_ZERO);
         self.n_zero = n.max(0);
         self.enc = 1;
+    }
+
+    #[inline]
+    pub(crate) fn set_flags(&mut self, flags: u16) {
+        self.pointer = None;
+        self.flags = flags;
+    }
+
+    pub(crate) fn clear_pointer(&mut self) {
+        if self.pointer.take().is_some() {
+            self.flags &= !(MEM_TERM | MEM_SUBTYPE);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn typed_pointer(&self) -> Option<&RuntimePointer> {
+        const POINTER_FLAGS: u16 = MEM_NULL | MEM_TERM | MEM_SUBTYPE;
+        if self.flags & (MEM_TYPE_MASK | MEM_TERM) == POINTER_FLAGS && self.e_subtype == b'p' {
+            self.pointer.as_ref()
+        } else {
+            None
+        }
     }
 
     /// `pMem->n`
@@ -378,7 +402,7 @@ impl Mem {
     /// `MemSetTypeFlag(p, f)`
     #[inline]
     pub fn set_type_flag(&mut self, f: u16) {
-        self.flags = (self.flags & !(MEM_TYPE_MASK | MEM_ZERO)) | f;
+        self.set_flags((self.flags & !(MEM_TYPE_MASK | MEM_ZERO)) | f);
     }
 
     /// `sqlite3VdbeIntegerAffinity`
@@ -634,11 +658,26 @@ impl Mem {
 
     /// The value as a function argument (`sqlite3_value` with its subtype).
     pub fn to_runtime_value(&self) -> RuntimeValue {
+        if let Some(pointer) = self.typed_pointer() {
+            return RuntimeValue::from_pointer(pointer.clone());
+        }
         let v = self.to_value();
         if self.flags & MEM_SUBTYPE != 0 {
             RuntimeValue::with_subtype(v, u32::from(self.e_subtype))
         } else {
             RuntimeValue::plain(v)
+        }
+    }
+
+    pub(crate) fn set_from_runtime_value(&mut self, value: &RuntimeValue) {
+        self.set_from_value(&value.value);
+        if value.subtype != 0 {
+            self.e_subtype = value.subtype;
+            self.flags |= MEM_SUBTYPE;
+        }
+        if let Some(pointer) = value.pointer() {
+            self.flags |= MEM_TERM;
+            self.pointer = Some(pointer.clone());
         }
     }
 

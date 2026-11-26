@@ -7,6 +7,7 @@ pub mod harness;
 pub mod interp;
 pub mod list;
 pub mod regex;
+mod rtree_helpers;
 pub mod vtab_helpers;
 
 use std::fs;

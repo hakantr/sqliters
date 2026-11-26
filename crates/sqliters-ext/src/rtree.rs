@@ -9,12 +9,13 @@
 //! (`<name>_node`, `<name>_rowid`, `<name>_parent`), the connection counters and the order
 //! of query results are those of C.
 
+use std::any::Any;
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
 
 use sqliters_types::{
-    ErrorCode, Result, ShadowBlobRead, ShadowHint, SqliteError, VTabConfigOption, VTabConflictMode,
+    ErrorCode, Result, RuntimePointer, RuntimeValue, ShadowBlobRead, ShadowHint, SqliteError, VTabConfigOption, VTabConflictMode,
     VTabConstraintOp, VTabHostContext, VTabIndexInfo, VTabRiskFlags, VTabUpdateOperation, Value,
     VirtualCursor, VirtualTable, VirtualTableModule, cmp_int_float,
 };
@@ -42,6 +43,7 @@ const RTREE_LT: u8 = 0x43;
 const RTREE_GE: u8 = 0x44;
 const RTREE_GT: u8 = 0x45;
 const RTREE_MATCH: u8 = 0x46;
+const RTREE_MATCH_POINTER: &str = "RtreeMatchArg";
 const RTREE_TRUE: u8 = 0x3f;
 const RTREE_FALSE: u8 = 0x40;
 
@@ -167,8 +169,7 @@ impl RtreeSearchPoint {
     }
 }
 
-/// `struct RtreeConstraint` (coordinate constraints only: the engine has no
-/// `sqlite3_rtree_geometry_callback` / `sqlite3_rtree_query_callback`).
+/// The numeric form of an RTree constraint.
 #[derive(Debug, Clone, Copy)]
 struct RtreeConstraint {
     i_coord: usize,
@@ -176,11 +177,55 @@ struct RtreeConstraint {
     r_value: f64,
 }
 
+/// Per-scan parameters and callback-owned state of a legacy RTree geometry function.
+pub struct RTreeGeometryState {
+    pub parameters: Vec<f64>,
+    pub user_data: Option<Box<dyn Any + Send + Sync>>,
+}
+
+/// A legacy `sqlite3_rtree_geometry_callback` implementation shared by its SQL invocations.
+pub type RTreeGeometryCallback = dyn Fn(&mut RTreeGeometryState, &[f64]) -> Result<bool> + Send + Sync;
+
+struct RtreeMatchArg {
+    callback: Arc<RTreeGeometryCallback>,
+    parameters: Vec<f64>,
+}
+
+/// The SQL function result used by RTree MATCH. Its ordinary SQL value is NULL.
+pub fn rtree_geometry_argument(
+    args: &[RuntimeValue],
+    callback: Arc<RTreeGeometryCallback>,
+) -> RuntimeValue {
+    RuntimeValue::with_pointer(RTREE_MATCH_POINTER, RtreeMatchArg {
+        callback,
+        parameters: args.iter().map(|arg| arg.value.to_real_lossy()).collect(),
+    })
+}
+
+struct RtreeGeometryConstraint {
+    callback: Arc<RTreeGeometryCallback>,
+    state: RTreeGeometryState,
+}
+
+impl fmt::Debug for RtreeGeometryConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtreeGeometryConstraint")
+            .field("parameters", &self.state.parameters)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+enum RtreeSearchConstraint {
+    Coordinate(RtreeConstraint),
+    Geometry(RtreeGeometryConstraint),
+}
+
 /// The search state of `struct RtreeCursor`.
 #[derive(Debug)]
 struct RtreeSearch {
     b_point: bool,
-    a_constraint: Vec<RtreeConstraint>,
+    a_constraint: Vec<RtreeSearchConstraint>,
     a_point: Vec<RtreeSearchPoint>,
     s_point: RtreeSearchPoint,
     a_node: [usize; RTREE_CACHE_SZ],
@@ -1897,19 +1942,25 @@ impl Rtree {
                 let off = 4 + bpc * i_cell;
                 let cell_data = &self.nodes[node].data[off..off + bpc];
                 let mut rejected = false;
-                if p.i_level == 1 {
-                    for c in &cur.a_constraint {
-                        if Self::leaf_rejects(c, e_int, cell_data) {
-                            rejected = true;
-                            break;
+                for constraint in &mut cur.a_constraint {
+                    rejected = match constraint {
+                        RtreeSearchConstraint::Coordinate(c) if p.i_level == 1 => {
+                            Self::leaf_rejects(c, e_int, cell_data)
                         }
-                    }
-                } else {
-                    for c in &cur.a_constraint {
-                        if Self::nonleaf_rejects(c, e_int, cell_data) {
-                            rejected = true;
-                            break;
+                        RtreeSearchConstraint::Coordinate(c) => {
+                            Self::nonleaf_rejects(c, e_int, cell_data)
                         }
+                        RtreeSearchConstraint::Geometry(c) => {
+                            let mut coords = [0.0; RTREE_MAX_COORDS];
+                            let coords = &mut coords[..self.n_dim2];
+                            for (dest, coord) in coords.iter_mut().zip(cell_data[8..].chunks_exact(4)) {
+                                *dest = Self::decode_coord(e_int, coord);
+                            }
+                            !(c.callback)(&mut c.state, coords)?
+                        }
+                    };
+                    if rejected {
+                        break;
                     }
                 }
                 i_cell += 1;
@@ -2005,6 +2056,7 @@ impl Rtree {
         idx_num: i32,
         idx_str: Option<&str>,
         argv: &[Value],
+        pointers: &[Option<RuntimePointer>],
     ) -> Result<()> {
         sqliters_types::dtrace!(
             "TR|rt|scan|idx={} str={} argc={}",
@@ -2050,12 +2102,21 @@ impl Rtree {
                 let i_coord = coord_ch.wrapping_sub(b'0') as usize;
                 let mut r_value = 0.0;
                 if op >= RTREE_MATCH {
-                    // A MATCH operator: the right-hand side must be the pointer value that a
-                    // geometry callback function returns (deserializeGeometry); there are no
-                    // such functions here, so this is the SQLITE_ERROR C returns for any
-                    // other value.
-                    self.search_node_release(root);
-                    return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+                    let Some(arg) = pointers.get(ii)
+                        .and_then(Option::as_ref)
+                        .and_then(|pointer| pointer.downcast_ref::<RtreeMatchArg>(RTREE_MATCH_POINTER))
+                    else {
+                        self.search_node_release(root);
+                        return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+                    };
+                    cur.a_constraint.push(RtreeSearchConstraint::Geometry(RtreeGeometryConstraint {
+                        callback: Arc::clone(&arg.callback),
+                        state: RTreeGeometryState {
+                            parameters: arg.parameters.clone(),
+                            user_data: None,
+                        },
+                    }));
+                    continue;
                 }
                 match value_numeric_type(arg) {
                     NumericArg::Int(i_val) => {
@@ -2084,11 +2145,11 @@ impl Rtree {
                     self.search_node_release(root);
                     return Err(corrupt_vtab());
                 }
-                cur.a_constraint.push(RtreeConstraint {
+                cur.a_constraint.push(RtreeSearchConstraint::Coordinate(RtreeConstraint {
                     i_coord,
                     op,
                     r_value,
-                });
+                }));
             }
             let lvl = (self.depth + 1) as u8;
             let loc = self.search_point_new(cur, 0.0, lvl);
@@ -2613,6 +2674,7 @@ impl VirtualTable for RTreeTable {
             pos: 0,
             lazy: false,
             search: None,
+            arg_pointers: Vec::new(),
         }))
     }
 
@@ -2724,6 +2786,7 @@ struct RTreeCursor {
     pos: usize,
     lazy: bool,
     search: Option<RtreeSearch>,
+    arg_pointers: Vec<Option<RuntimePointer>>,
 }
 
 impl RTreeCursor {
@@ -2769,6 +2832,11 @@ impl VirtualCursor for RTreeCursor {
         self.search.is_none()
     }
 
+    fn set_arg_pointers(&mut self, pointers: &[Option<RuntimePointer>]) -> () {
+        self.arg_pointers.clear();
+        self.arg_pointers.extend_from_slice(pointers);
+    }
+
     /// `rtreeFilter`
     fn filter(
         &mut self,
@@ -2780,12 +2848,13 @@ impl VirtualCursor for RTreeCursor {
         self.cells.clear();
         self.aux_rows.clear();
         self.pos = 0;
+        let pointers = std::mem::take(&mut self.arg_pointers);
         let mut rt = self.table.rt.lock().unwrap();
         if let Some(search) = self.search.take() {
             rt.return_search(search);
         }
         let mut search = rt.take_search();
-        if let Err(error) = rt.search_start(ctx, &mut search, idx_num, idx_str, argv) {
+        if let Err(error) = rt.search_start(ctx, &mut search, idx_num, idx_str, argv, &pointers) {
             rt.return_search(search);
             return Err(error);
         }

@@ -71,7 +71,7 @@ pub use record::{
 };
 pub use runtime_api::{
     AggregateStepId, DatabaseId, ExecutionServices, FunctionFlags, MAX_DB_SLOTS, RowMutationEvent,
-    RowMutationOp, RuntimeValue, SQLITE_MAX_ATTACHED, enforce_result_subtype_contract,
+    RowMutationOp, RuntimePointer, RuntimeValue, SQLITE_MAX_ATTACHED, enforce_result_subtype_contract,
     strip_unsubscribed_subtypes,
 };
 pub use value::{
