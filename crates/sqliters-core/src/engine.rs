@@ -41231,7 +41231,7 @@ fn validate_single_trigger_definition(
                 target_db_id,
                 v,
                 db_set,
-                &CteStore::for_schema_rename(),
+                &CteStore::default(),
                 functions,
                 &mut visited,
             )?;
