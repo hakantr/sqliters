@@ -21,7 +21,8 @@ use sqliters_types::{DatabaseId, ErrorCode, LockGeometry, SqliteError, TextEncod
 use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
 use sqliters_vdbe::vdbemem::{MEM_BLOB, MEM_STR, Mem};
 use sqliters_vfs::{
-    LockLevel, OpenFlags, OsVfs, ShmOpenOptions, SyncFlags, UNIX_EPOCH_JD_MS, Vfs, VfsFile, WalShm,
+    LockLevel, MemoryVfs, OpenFlags, OsVfs, ShmOpenOptions, SyncFlags, UNIX_EPOCH_JD_MS, Vfs,
+    VfsFile, WalShm,
 };
 
 use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int, parse_tcl_int128};
@@ -525,6 +526,7 @@ struct HarnessVfs {
     test_name: Option<String>,
     io_version: i32,
     script: Option<Arc<Mutex<TestVfsScript>>>,
+    wal_index_vfs: Option<Arc<MemoryVfs>>,
     device: Option<Arc<TestDevice>>,
 }
 
@@ -536,6 +538,7 @@ struct HarnessVfsFile {
     pragma_path: Option<PathBuf>,
     io_version: i32,
     script: Option<Arc<Mutex<TestVfsScript>>>,
+    wal_index_vfs: Option<Arc<MemoryVfs>>,
     file_id: String,
     device: Option<Arc<TestDevice>>,
 }
@@ -557,10 +560,13 @@ enum TestVfsEvent {
     Write,
     Read,
     Sleep,
+    ShmOpen,
 }
 
 impl TestVfsEvent {
-    const EVENTS: [Self; 5] = [Self::Open, Self::Sync, Self::Write, Self::Read, Self::Sleep];
+    const EVENTS: [Self; 6] = [
+        Self::Open, Self::Sync, Self::Write, Self::Read, Self::Sleep, Self::ShmOpen,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -569,6 +575,7 @@ impl TestVfsEvent {
             Self::Write => "xWrite",
             Self::Read => "xRead",
             Self::Sleep => "xSleep",
+            Self::ShmOpen => "xShmOpen",
         }
     }
 
@@ -726,6 +733,18 @@ impl VfsFile for HarnessVfsFile {
                 "disk I/O error",
             ));
         }
+        if let Some(vfs) = &self.wal_index_vfs
+            && let Some(path) = &self.pragma_path
+        {
+            if let Some(script) = &self.script {
+                TestVfsEvent::ShmOpen.call(script, &[&path.to_string_lossy()])?;
+            }
+            let index_file = vfs.open(
+                Some(path),
+                OpenFlags::MAIN_DB | OpenFlags::READWRITE | OpenFlags::CREATE,
+            )?;
+            return index_file.open_wal_shm_with_options(options);
+        }
         self.inner.open_wal_shm_with_options(options)
     }
 
@@ -827,6 +846,7 @@ impl Vfs for HarnessVfs {
             pragma_path: self.script.as_ref().and(path).map(Path::to_path_buf),
             io_version: self.io_version,
             script: self.script.clone(),
+            wal_index_vfs: self.wal_index_vfs.clone(),
             file_id,
             device: self.device.clone(),
         }))
@@ -994,6 +1014,7 @@ impl SqliteTestHost {
             test_name: None,
             io_version: 3,
             script: None,
+            wal_index_vfs: None,
             device: None,
         });
 
@@ -1548,6 +1569,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         test_name: None,
         io_version: 3,
         script: None,
+        wal_index_vfs: None,
         device: None,
     });
     Ok(old)
@@ -2368,6 +2390,7 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
             test_name: Some("devsym".to_owned()),
             io_version: 3,
             script: None,
+            wal_index_vfs: None,
             device: Some(Arc::new(TestDevice {
                 sector_size: AtomicU32::new(sector_size),
                 characteristics: AtomicU32::new(characteristics),
@@ -2411,6 +2434,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     let mut io_version = 3;
     let mut make_default = false;
     let mut no_shm = false;
+    let mut full_shm = false;
     for option in options.chunks(2) {
         match option {
             [flag, value] if flag == "-default" => {
@@ -2424,14 +2448,15 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             }
             [flag, value] if flag == "-noshm" => {
                 no_shm = parse_tcl_bool(value).map_err(TclControl::Error)?;
+                if no_shm {
+                    full_shm = false;
+                }
             }
             [flag, value] if flag == "-fullshm" => {
-                if !parse_tcl_bool(value).map_err(TclControl::Error)? {
-                    return Err(TclControl::Error(
-                        "testvfs shared-memory simulation is unsupported".to_owned(),
-                    ));
+                full_shm = parse_tcl_bool(value).map_err(TclControl::Error)?;
+                if full_shm {
+                    no_shm = false;
                 }
-                no_shm = false;
             }
             _ => return Err(TclControl::Error("unsupported testvfs options".to_owned())),
         }
@@ -2449,6 +2474,8 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             prefix: String::new(),
             events: TestVfsEvent::EVENTS.into_iter().fold(0, |mask, event| mask | event.mask()),
         }))),
+        wal_index_vfs: (!full_shm && !no_shm && io_version >= 2)
+            .then(|| Arc::new(MemoryVfs::with_lock_geometry(h.lock_geometry))),
         device: None,
     });
     h.named_vfs.insert(name.clone(), vfs);
