@@ -975,6 +975,7 @@ pub struct SqliteTestHost {
     last_vmstep: u64,
     fts5_may_be_corrupt: bool,
 }
+    result_text_count: Arc<AtomicI64>,
 
 pub type SharedHost = Rc<RefCell<SqliteTestHost>>;
 
@@ -1008,7 +1009,13 @@ impl WindowAggregateInstance for Md5SumAcc {
     }
 }
 
-fn register_builtin_test_extensions(conn: &Connection) {
+const NATIVE_UTF16: TextEncoding = if cfg!(target_endian = "little") {
+    TextEncoding::Utf16Le
+} else {
+    TextEncoding::Utf16Be
+};
+
+fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<AtomicI64>) {
     let _ = conn.create_aggregate_function(
         "md5sum",
         -1,
@@ -1023,6 +1030,29 @@ fn register_builtin_test_extensions(conn: &Connection) {
     let _ = conn.register_test_result_value_function("test_isolation", 2, test_value_isolation);
     let _ = conn.register_test_auxiliary_function("test_auxdata", -1, test_auxiliary_data);
 }
+    for (name, encoding) in [("test_destructor", TextEncoding::Utf8), ("test_destructor16", NATIVE_UTF16)] {
+        let count = Arc::clone(result_text_count);
+        let _ = conn.create_scalar_function(name, 1, FunctionFlags::NONE, move |args| {
+            // test_func.c increments on entry, even when the input is NULL.
+            count.fetch_add(1, Ordering::Relaxed);
+            if args[0].value.is_null() {
+                return Ok(RuntimeValue::null());
+            }
+            let text = args[0].value.to_text_lossy();
+            let end = text.find('\0').unwrap_or(text.len());
+            let mut bytes = Vec::new();
+            encoding.encode_into(&text[..end], &mut bytes);
+            let count = Arc::clone(&count);
+            Ok(RuntimeValue::with_owned_text(bytes, encoding, move |bytes| {
+                drop(bytes);
+                count.fetch_sub(1, Ordering::Relaxed);
+            }))
+        });
+    }
+    let count = Arc::clone(result_text_count);
+    let _ = conn.create_scalar_function("test_destructor_count", 0, FunctionFlags::NONE, move |_| {
+        Ok(Value::Integer(count.load(Ordering::Relaxed)).into())
+    });
 
 fn test_auxiliary_data(
     args: &[RuntimeValue],
@@ -1066,12 +1096,7 @@ fn test_value_isolation(args: &[RuntimeValue]) -> sqliters_types::Result<Runtime
         } else if input.flags & MEM_STR == 0 {
             input.stringify(false);
         }
-        let native_utf16 = if cfg!(target_endian = "little") {
-            TextEncoding::Utf16Le
-        } else {
-            TextEncoding::Utf16Be
-        };
-        for encoding in [native_utf16, TextEncoding::Utf8, native_utf16, TextEncoding::Utf8] {
+        for encoding in [NATIVE_UTF16, TextEncoding::Utf8, NATIVE_UTF16, TextEncoding::Utf8] {
             input.change_encoding(encoding as u8);
         }
     }
@@ -1144,6 +1169,7 @@ impl SqliteTestHost {
             last_vmstep: 0,
             fts5_may_be_corrupt: false,
         }))
+            result_text_count: Arc::new(AtomicI64::new(0)),
     }
 
     pub fn has_db(&self, name: &str) -> bool {
@@ -1223,7 +1249,7 @@ impl SqliteTestHost {
 
     fn register_new_db(&mut self, cmd_name: String, conn: Connection) -> (DbId, String) {
         self.sqlite_initialized = true;
-        register_builtin_test_extensions(&conn);
+        register_builtin_test_extensions(&conn, &self.result_text_count);
         let db_id = DbId(self.next_db_id);
         self.next_db_id += 1;
         let ptr_token = format!("0x{:x}", db_id.0);

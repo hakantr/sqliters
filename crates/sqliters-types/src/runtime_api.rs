@@ -12,7 +12,7 @@ use std::ops::{BitAnd, BitOr, BitOrAssign};
 use std::sync::Arc;
 
 use crate::error::{ErrorCode, Result, SqliteError};
-use crate::value::Value;
+use crate::value::{TextEncoding, Value};
 
 /// Maximum number of attached databases per connection (`SQLITE_MAX_ATTACHED` in `sqliteLimit.h`).
 pub const SQLITE_MAX_ATTACHED: usize = 10;
@@ -87,16 +87,70 @@ impl PartialEq for RuntimePointer {
     }
 }
 
+/// External bytes supplied through `sqlite3_result_text` or `sqlite3_result_text16`.
+#[doc(hidden)]
+pub struct OwnedResultText {
+    bytes: Vec<u8>,
+    encoding: TextEncoding,
+    destructor: Option<Box<dyn FnOnce(Vec<u8>) + Send + Sync>>,
+}
+
+impl OwnedResultText {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn encoding(&self) -> TextEncoding {
+        self.encoding
+    }
+}
+
+impl fmt::Debug for OwnedResultText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedResultText")
+            .field("encoding", &self.encoding)
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for OwnedResultText {
+    fn drop(&mut self) {
+        if let Some(destructor) = self.destructor.take() {
+            destructor(std::mem::take(&mut self.bytes));
+        }
+    }
+}
+
 /// Ephemeral SQL value with the [`Value`] storage class and its in-flight `subtype` tag
 /// (`Mem.eSubtype` / `MEM_Subtype` in `sqlite/src/vdbeInt.h`). A typed pointer is SQL NULL.
 ///
 /// `subtype` is **never** persisted into SQLite Format 3 records, B-trees, or sorter keys;
 /// reading from disk or sorter records always yields `subtype == 0`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct RuntimeValue {
     pub value: Value,
     pub subtype: u8,
     pointer: Option<RuntimePointer>,
+    owned_text: Option<Box<OwnedResultText>>,
+}
+
+impl Clone for RuntimeValue {
+    fn clone(&self) -> Self {
+        // sqlite3VdbeMemCopy copies text bytes without transferring their external owner.
+        Self {
+            value: self.value.clone(),
+            subtype: self.subtype,
+            pointer: self.pointer.clone(),
+            owned_text: None,
+        }
+    }
+}
+
+impl PartialEq for RuntimeValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.subtype == other.subtype && self.pointer == other.pointer
+    }
 }
 
 impl Default for RuntimeValue {
@@ -110,7 +164,7 @@ impl RuntimeValue {
     /// Constructs a plain runtime value with `subtype == 0`.
     #[inline]
     pub const fn plain(value: Value) -> Self {
-        Self { value, subtype: 0, pointer: None }
+        Self { value, subtype: 0, pointer: None, owned_text: None }
     }
 
     /// Constructs a runtime value truncating `subtype` to its low 8 bits (`(subtype & 0xff) as u8`),
@@ -121,6 +175,48 @@ impl RuntimeValue {
             value,
             subtype: (subtype & 0xff) as u8,
             pointer: None,
+            owned_text: None,
+        }
+    }
+
+    /// Constructs a text result and takes ownership of the external allocation.
+    #[doc(hidden)]
+    pub fn with_owned_text(
+        bytes: Vec<u8>,
+        encoding: TextEncoding,
+        destructor: impl FnOnce(Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
+        let owner = Box::new(OwnedResultText {
+            bytes,
+            encoding,
+            destructor: Some(Box::new(destructor)),
+        });
+        let mut value = Self::plain(Value::Text(encoding.decode_bytes(owner.bytes())));
+        value.owned_text = Some(owner);
+        value
+    }
+
+    #[doc(hidden)]
+    pub fn take_owned_text(&mut self) -> Option<Box<OwnedResultText>> {
+        self.owned_text.take()
+    }
+
+    /// Produces the SQL column of a result row without releasing an external text owner.
+    #[doc(hidden)]
+    #[inline]
+    pub fn take_result_value(&mut self) -> Value {
+        if self.owned_text.is_some() {
+            // SQLite keeps the register and its owner alive while SQLITE_ROW is visible.
+            self.value.clone()
+        } else {
+            std::mem::take(self).value
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn release_owned_text_for_encoding(&mut self, encoding: TextEncoding) {
+        if self.owned_text.as_ref().is_some_and(|owner| owner.encoding() != encoding) {
+            self.owned_text = None;
         }
     }
 
@@ -134,7 +230,7 @@ impl RuntimeValue {
 
     /// Rebuilds a runtime value from a pointer already held by the execution engine.
     pub fn from_pointer(pointer: RuntimePointer) -> Self {
-        Self { value: Value::Null, subtype: b'p', pointer: Some(pointer) }
+        Self { value: Value::Null, subtype: b'p', pointer: Some(pointer), owned_text: None }
     }
 
     /// Returns the pointer carried by this value when its SQL representation still permits it.

@@ -3891,6 +3891,7 @@ impl Vdbe {
         self.a_rowset.clear();
         for mem in &mut self.a_mem {
             mem.clear_pointer();
+            mem.owned_text = None;
         }
         self.function_aux_data.clear();
         self.halted = true;
@@ -7434,7 +7435,7 @@ impl Vdbe {
                                     None => RuntimeValue::plain(Value::Null),
                                 }
                             };
-                            mem_from_runtime(&v)
+                            mem_from_runtime(v)
                         }
                         None => Mem::null(),
                     };
@@ -7510,7 +7511,7 @@ impl Vdbe {
                             (op.opcode == OP_PureFunc).then_some(op.p5),
                             &mut self.function_aux_data.for_call(pc, op.p1 as u32),
                         )?;
-                        out = mem_from_runtime(&rv);
+                        out = mem_from_runtime(rv);
                     }
                     // vdbeapi.c:sqlite3_result_text/value stores text in pCtx->enc.
                     let encoding = host.text_encoding();
@@ -7519,6 +7520,7 @@ impl Vdbe {
                             out.z.clear();
                             encoding.encode_into(&text, &mut out.z);
                             out.enc = encoding as u8;
+                            out.owned_text = None;
                         }
                     }
                     if out.too_big(limit_length) {
@@ -7826,10 +7828,21 @@ fn p4_text(p4: &P4) -> Option<&[u8]> {
     }
 }
 
-/// `sqlite3_result_value` for a result the engine's function returned.
-fn mem_from_runtime(rv: &RuntimeValue) -> Mem {
+/// Transfers a callback result's external owner to the destination register.
+fn mem_from_runtime(mut rv: RuntimeValue) -> Mem {
     let mut mem = Mem::null();
-    mem.set_from_runtime_value(rv);
+    if let Some(owner) = rv.take_owned_text() {
+        mem.set_str(owner.bytes());
+        mem.enc = owner.encoding() as u8;
+        mem.flags |= MEM_TERM;
+        if rv.has_subtype() {
+            mem.e_subtype = rv.subtype;
+            mem.flags |= MEM_SUBTYPE;
+        }
+        mem.owned_text = Some(owner);
+    } else {
+        mem.set_from_runtime_value(&rv);
+    }
     mem
 }
 

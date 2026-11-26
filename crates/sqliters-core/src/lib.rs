@@ -10771,7 +10771,7 @@ impl Statement {
                 read_instances,
                 ..
             }) => {
-                vm.close_cursors(&mut inner.db_set);
+                vm.reset_with_btree(&mut inner.db_set);
                 self.cached_read_vm = Some(vm);
                 inner.finish_activity(
                     hid,

@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use sqliters_types::fp::{REAL_TEXT_MAX, sqlite_atof_with_encoding, sqlite_atoi64, write_real_text};
+use sqliters_types::runtime_api::OwnedResultText;
 use sqliters_types::{RuntimePointer, RuntimeValue, SqliteError, TextEncoding, Value};
 
 pub const MEM_UNDEFINED: u16 = 0x0000;
@@ -171,7 +172,7 @@ pub fn builtin_coll(name: &str) -> Option<CollRt> {
 }
 
 /// `struct sqlite3_value` / `Mem`.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Mem {
     /// `flags`: some combination of `MEM_*`
     pub flags: u16,
@@ -189,6 +190,25 @@ pub struct Mem {
     pub z: Vec<u8>,
     /// Owned payload of a typed SQL NULL pointer.
     pub(crate) pointer: Option<RuntimePointer>,
+    /// External allocation installed by sqlite3_result_text.
+    pub(crate) owned_text: Option<Box<OwnedResultText>>,
+}
+
+impl Clone for Mem {
+    fn clone(&self) -> Self {
+        // The copied `z` buffer has its own storage. Only a move transfers the destructor.
+        Self {
+            flags: self.flags,
+            enc: self.enc,
+            e_subtype: self.e_subtype,
+            i: self.i,
+            r: self.r,
+            n_zero: self.n_zero,
+            z: self.z.clone(),
+            pointer: self.pointer.clone(),
+            owned_text: None,
+        }
+    }
 }
 
 impl Mem {
@@ -251,6 +271,7 @@ impl Mem {
     #[inline]
     pub(crate) fn set_flags(&mut self, flags: u16) {
         self.pointer = None;
+        self.owned_text = None;
         self.flags = flags;
     }
 
@@ -301,6 +322,7 @@ impl Mem {
 
     /// `vdbeMemRenderNum` + the tail of `sqlite3VdbeMemStringify(pMem, enc, bForce)`.
     pub fn stringify(&mut self, b_force: bool) {
+        self.owned_text = None;
         if self.flags & (MEM_INT | MEM_INT_REAL) != 0 {
             self.z.clear();
             write_i64(&mut self.z, self.i);
@@ -326,6 +348,7 @@ impl Mem {
             self.z = crate::utf::translate_bytes(&self.z, self.enc, encoding);
             self.enc = encoding;
             self.flags |= MEM_TERM;
+            self.owned_text = None;
         }
     }
 
@@ -402,7 +425,9 @@ impl Mem {
     /// `MemSetTypeFlag(p, f)`
     #[inline]
     pub fn set_type_flag(&mut self, f: u16) {
-        self.set_flags((self.flags & !(MEM_TYPE_MASK | MEM_ZERO)) | f);
+        self.pointer = None;
+        // MemSetTypeFlag changes the type while retaining the previous allocation.
+        self.flags = (self.flags & !(MEM_TYPE_MASK | MEM_ZERO)) | f;
     }
 
     /// `sqlite3VdbeIntegerAffinity`

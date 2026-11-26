@@ -907,6 +907,7 @@ impl VdbePool {
 
     #[inline]
     fn assign_cloned_value(&mut self, dst: &mut RuntimeValue, src: &Value, subtype: u8) {
+        drop(dst.take_owned_text());
         match src {
             Value::Null => {
                 let old = std::mem::replace(
@@ -1314,17 +1315,14 @@ impl VdbeVm {
             step_clock,
         ) {
             Ok(VmStep::Row(row)) => Ok(VmStep::Row(row)),
-            Ok(VmStep::Done) => {
+            result => {
                 self.halted = true;
                 self.close_cursors(storage);
+                for register in &mut self.regs {
+                    drop(register.take_owned_text());
+                }
                 self.function_aux_data.clear();
-                Ok(VmStep::Done)
-            }
-            Err(err) => {
-                self.halted = true;
-                self.close_cursors(storage);
-                self.function_aux_data.clear();
-                Err(err)
+                result
             }
         }
     }
@@ -2025,7 +2023,7 @@ fn step_ops_loop(
                 let row: Vec<Value> = if ins.p5 != 0 {
                     let mut out = Vec::with_capacity(count);
                     for rv in &mut regs[start..start + count] {
-                        out.push(std::mem::replace(rv, RuntimeValue::null()).value);
+                        out.push(rv.take_result_value());
                     }
                     out
                 } else {
@@ -2322,7 +2320,7 @@ fn step_ops_loop(
                     return Err(SqliteError::misuse("Function missing P4::Func"));
                 };
                 let args = &regs[start..start + argc];
-                let res = if ins.p5 & FUNCTION_AUXILIARY_DATA != 0
+                let mut res = if ins.p5 & FUNCTION_AUXILIARY_DATA != 0
                     && let Some(result) = services.call_scalar_with_auxiliary_data(
                         name, args, &mut function_aux_data.for_call(*pc, ins.p2 as u32),
                     )
@@ -2337,6 +2335,7 @@ fn step_ops_loop(
                 } else {
                     services.call_scalar(name, args)?
                 };
+                res.release_owned_text_for_encoding(runtime_ctx.text_encoding);
                 fast_poll = services.fast_interrupt_and_no_progress();
                 regs[dest] = res;
             }
