@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use sqliters_core::{
@@ -517,6 +517,7 @@ struct HarnessVfs {
     clock_seconds: Arc<AtomicI32>,
     test_name: Option<String>,
     io_version: i32,
+    script: Option<Arc<Mutex<TestVfsScript>>>,
 }
 
 struct HarnessVfsFile {
@@ -526,6 +527,73 @@ struct HarnessVfsFile {
     closed: AtomicBool,
     pragma_path: Option<PathBuf>,
     io_version: i32,
+    script: Option<Arc<Mutex<TestVfsScript>>>,
+    file_id: String,
+}
+
+struct TestVfsScript {
+    prefix: String,
+    open: bool,
+    sync: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TestVfsEvent {
+    Open,
+    Sync,
+}
+
+impl TestVfsEvent {
+    fn call(
+        self,
+        script: &Mutex<TestVfsScript>,
+        args: &[&str],
+    ) -> sqliters_types::Result<Option<String>> {
+        let (prefix, method) = {
+            let config = script.lock().unwrap_or_else(|error| error.into_inner());
+            let method = match self {
+                Self::Open if config.open => "xOpen",
+                Self::Sync if config.sync => "xSync",
+                _ => return Ok(None),
+            };
+            if config.prefix.is_empty() {
+                return Ok(None);
+            }
+            (config.prefix.clone(), method)
+        };
+        let mut words = parse_list(&prefix).unwrap_or_else(|_| vec![prefix]);
+        words.push(method.to_owned());
+        words.extend(args.iter().map(|value| (*value).to_owned()));
+        let Some((result, _)) = eval_global_in_active_interp(&format_list(&words)) else {
+            return Ok(None);
+        };
+        let text = match result {
+            Ok(text) => text,
+            Err(error) => {
+                let _ = eval_global_in_active_interp(&format_list(&["bgerror", &error.err_msg()]));
+                return Ok(None);
+            }
+        };
+        const CODES: [i32; 7] = [
+            ErrorCode::Error as i32,
+            ErrorCode::IoErr as i32,
+            ErrorCode::Locked as i32,
+            ErrorCode::Busy as i32,
+            ErrorCode::ReadOnly as i32,
+            extended::SQLITE_READONLY_CANTINIT,
+            ErrorCode::NotFound as i32,
+        ];
+        if text == "SQLITE_OK" {
+            Ok(None)
+        } else if let Some(code) = CODES.into_iter().find(|&code| sqlite_err_name(code) == text) {
+            Err(SqliteError::with_extended(
+                code,
+                ErrorCode::from_raw_primary(code).as_str(),
+            ))
+        } else {
+            Ok(Some(text))
+        }
+    }
 }
 
 impl HarnessVfsFile {
@@ -558,6 +626,16 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn sync(&self, flags: SyncFlags) -> sqliters_types::Result<()> {
+        if let Some(script) = &self.script {
+            let flags = match flags {
+                SyncFlags::Normal => "normal",
+                SyncFlags::Full => "full",
+                SyncFlags::DataOnly => "normal|dataonly",
+                SyncFlags::FullDataOnly => "full|dataonly",
+            };
+            let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
+            TestVfsEvent::Sync.call(script, &[&name, &self.file_id, flags])?;
+        }
         self.inner.sync(flags)?;
         self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         if matches!(flags, SyncFlags::Full | SyncFlags::FullDataOnly) {
@@ -672,6 +750,14 @@ impl Vfs for HarnessVfs {
         path: Option<&Path>,
         flags: OpenFlags,
     ) -> sqliters_types::Result<Box<dyn VfsFile>> {
+        let file_id = if let Some(script) = &self.script {
+            let name = path.map(Path::to_string_lossy).unwrap_or_default();
+            TestVfsEvent::Open
+                .call(script, &[&name, ""])?
+                .unwrap_or_else(|| "anon".to_owned())
+        } else {
+            String::new()
+        };
         let file = self.inner.open(path, flags)?;
         self.counters
             .open_file_count
@@ -696,6 +782,8 @@ impl Vfs for HarnessVfs {
             closed: AtomicBool::new(false),
             pragma_path: self.test_name.as_ref().and(path).map(Path::to_path_buf),
             io_version: self.io_version,
+            script: self.script.clone(),
+            file_id,
         }))
     }
 
@@ -751,7 +839,7 @@ pub struct SqliteTestHost {
     vfs_counters: Arc<HarnessVfsCounters>,
     clock_seconds: Arc<AtomicI32>,
     disk_vfs: Arc<dyn Vfs>,
-    named_vfs: HashMap<String, Arc<dyn Vfs>>,
+    named_vfs: HashMap<String, Arc<HarnessVfs>>,
     default_test_vfs: Option<String>,
     pub report: TestFileReport,
     pub sqlite_test_dir: PathBuf,
@@ -832,6 +920,7 @@ impl SqliteTestHost {
             clock_seconds: Arc::clone(&clock_seconds),
             test_name: None,
             io_version: 3,
+            script: None,
         });
 
         Rc::new(RefCell::new(Self {
@@ -903,7 +992,7 @@ impl SqliteTestHost {
         self.default_test_vfs
             .as_ref()
             .and_then(|name| self.named_vfs.get(name))
-            .cloned()
+            .map(|vfs| vfs.clone() as Arc<dyn Vfs>)
             .unwrap_or_else(|| Arc::clone(&self.disk_vfs))
     }
 
@@ -1369,6 +1458,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         clock_seconds: Arc::clone(&h.clock_seconds),
         test_name: None,
         io_version: 3,
+        script: None,
     });
     Ok(old)
 }
@@ -2039,7 +2129,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         let vfs = match requested_vfs {
             None | Some("") => h.disk_vfs(),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
-            Some(name) => h.named_vfs.get(name).cloned()
+            Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
         };
         (h.open_options(), vfs)
@@ -2056,24 +2146,19 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         base_flags = OpenFlags(base_flags.0 | OpenFlags::URI.0);
     }
 
-    let conn = if raw_path.is_empty() {
-        Connection::open_with_vfs_and_options(vfs, None, base_flags, opts)
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+    let path = if raw_path.is_empty() {
+        None
     } else if raw_path == ":memory:" {
-        Connection::open_with_vfs_and_options(
-            vfs,
-            Some(Path::new(":memory:")),
-            OpenFlags(base_flags.0 | OpenFlags::MEMORY.0),
-            opts,
-        )
-        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+        base_flags = base_flags | OpenFlags::MEMORY;
+        Some(PathBuf::from(raw_path))
     } else if uri && raw_path.starts_with("file:") {
-        let resolved_uri = resolve_file_uri_in_cwd(raw_path, &interp.cwd);
-        Connection::open_with_vfs_and_options(vfs, Some(Path::new(&resolved_uri)), base_flags, opts)
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+        Some(PathBuf::from(resolve_file_uri_in_cwd(raw_path, &interp.cwd)))
     } else {
-        let resolved = interp.resolve_path(raw_path);
-        Connection::open_with_vfs_and_options(vfs, Some(&resolved), base_flags, opts)
+        Some(interp.resolve_path(raw_path))
+    };
+    let conn = {
+        let _interp = enter_interp_scope(interp);
+        Connection::open_with_vfs_and_options(vfs, path.as_deref(), base_flags, opts)
             .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
     };
     let _ = conn.set_working_dir(Some(interp.cwd.clone()));
@@ -2135,6 +2220,11 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         clock_seconds: Arc::clone(&h.clock_seconds),
         test_name: Some(name.clone()),
         io_version,
+        script: Some(Arc::new(Mutex::new(TestVfsScript {
+            prefix: String::new(),
+            open: true,
+            sync: true,
+        }))),
     });
     h.named_vfs.insert(name.clone(), vfs);
     if make_default {
@@ -2145,16 +2235,52 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
 }
 
 fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclResult<String> {
-    if args.len() != 1 || args[0] != "delete" {
-        return Err(TclControl::Error("unsupported testvfs method".to_owned()));
+    if let [action] = args && action == "delete" {
+        let mut h = host.borrow_mut();
+        h.named_vfs.remove(name);
+        if h.default_test_vfs.as_deref() == Some(name) {
+            h.default_test_vfs = None;
+        }
+        h.cmd_table.remove(name);
+        return Ok(String::new());
     }
-    let mut h = host.borrow_mut();
-    h.named_vfs.remove(name);
-    if h.default_test_vfs.as_deref() == Some(name) {
-        h.default_test_vfs = None;
+    let vfs = host
+        .borrow()
+        .named_vfs
+        .get(name)
+        .cloned()
+        .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?;
+    let mut config = vfs
+        .script
+        .as_ref()
+        .expect("named VFS script configuration")
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match args.split_first() {
+        Some((action, rest)) if action == "script" => {
+            if let [prefix] = rest {
+                config.prefix.clone_from(prefix);
+            } else if !rest.is_empty() {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{name} script ?SCRIPT?\""
+                )));
+            }
+            Ok(config.prefix.clone())
+        }
+        Some((action, [list])) if action == "filter" => {
+            let methods = parse_list(list).map_err(TclControl::Error)?;
+            if let Some(method) = methods
+                .iter()
+                .find(|method| !matches!(method.as_str(), "xOpen" | "xSync"))
+            {
+                return Err(TclControl::Error(format!("unsupported testvfs event: {method}")));
+            }
+            config.open = methods.iter().any(|method| method == "xOpen");
+            config.sync = methods.iter().any(|method| method == "xSync");
+            Ok(String::new())
+        }
+        _ => Err(TclControl::Error("unsupported testvfs method".to_owned())),
     }
-    h.cmd_table.remove(name);
-    Ok(String::new())
 }
 
 fn dispatch_db_method(
@@ -3751,13 +3877,16 @@ fn cmd_reset_db(host: &SharedHost, interp: &mut TclInterp) -> TclResult<String> 
         (h.open_options(), h.disk_vfs())
     };
     let db_path = interp.resolve_path("test.db");
-    let conn = Connection::open_with_vfs_and_options(
-        vfs,
-        Some(&db_path),
-        OpenFlags::READWRITE | OpenFlags::CREATE,
-        opts,
-    )
-    .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    let conn = {
+        let _interp = enter_interp_scope(interp);
+        Connection::open_with_vfs_and_options(
+            vfs,
+            Some(&db_path),
+            OpenFlags::READWRITE | OpenFlags::CREATE,
+            opts,
+        )
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+    };
     let _ = conn.set_working_dir(Some(interp.cwd.clone()));
     let _ = conn.set_enable_test_functions(true);
 
