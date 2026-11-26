@@ -2737,7 +2737,7 @@ impl<'scope> TclInterp<'scope> {
                 let p = self.resolve_path(args.get(1).map_or("", String::as_str));
                 Ok(if p.is_dir() { "1" } else { "0" }.to_string())
             }
-            "executable" => {
+            op if op.starts_with("exe") && "executable".starts_with(op) => {
                 let p = self.resolve_path(args.get(1).map_or("", String::as_str));
                 #[cfg(unix)]
                 {

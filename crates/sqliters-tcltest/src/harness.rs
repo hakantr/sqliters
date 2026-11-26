@@ -1479,6 +1479,10 @@ pub fn bootstrap_tester(
     interp.set_array_entry("cmdlinearg", "maxerror", "1000".to_string());
     interp.set_array_entry("cmdlinearg", "verbose", "0".to_string());
     interp.set_array_entry("cmdlinearg", "testdir", String::new());
+    let fixture_home = std::env::current_exe().ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| temp_dir.to_path_buf());
+    interp.set_array_entry("cmdlinearg", "TESTFIXTURE_HOME", fixture_home.to_string_lossy().into_owned());
     interp.set_array_entry("G", "savepoint6_iterations", "100".to_string());
 
     for &(cap, enabled) in PHASE1_CAPABILITY_TABLE {
