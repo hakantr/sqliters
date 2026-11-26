@@ -398,6 +398,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ),
     ("sqlite3_create_function", "sqlite3_create_function"),
     ("sqlite3_create_function_v2", "sqlite3_create_function_v2"),
+    ("abuse_create_function", "abuse_create_function"),
     ("sqlite_register_test_function", "sqlite_register_test_function"),
     ("sqlite3_create_collation_v2", "sqlite3_create_collation_v2"),
     ("add_test_collate", "add_test_collate"),
@@ -458,6 +459,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("default_cksum", true),
     ("descidx", true),
     ("dirsync", cfg!(unix)),
+    ("direct_read", true),
     ("diskio", true),
     ("explain", true),
     ("expr_depth", true),
@@ -2328,6 +2330,7 @@ fn dispatch_host_builtin(
             let _interp = enter_interp_scope(interp);
             with_function_destructor_result(|| cmd_create_function_v2(host, invoked_name, args))
         }
+        "abuse_create_function" => cmd_check_function_registration(host, invoked_name, args),
         "sqlite_register_test_function" => cmd_register_test_function(host, invoked_name, args),
         "sqlite_delete_function" => {
             let _interp = enter_interp_scope(interp);
@@ -7042,7 +7045,19 @@ fn cmd_create_function_v2(
     // C's test command installs empty handlers and runs only the destructor script.
     // An owner is armed once Tcl parsing succeeds, even if SQLite rejects the registration.
     let destructor = destroy_script.map(|script| Arc::new(TclFunctionDestructor(script)));
-    let result = match (scalar, step, finalize) {
+    register_null_function(&conn, name, arity, (scalar, step, finalize), destructor)
+        .map_err(|error| TclControl::Error(sqlite_err_name(error.extended_code).to_owned()))?;
+    Ok(String::new())
+}
+
+fn register_null_function(
+    conn: &Connection,
+    name: &str,
+    arity: i32,
+    callbacks: (bool, bool, bool),
+    destructor: Option<Arc<TclFunctionDestructor>>,
+) -> sqliters_types::Result<()> {
+    match callbacks {
         (true, false, false) => conn.create_scalar_function(name, arity, FunctionFlags::NONE, move |_| {
             let _owner = &destructor;
             Ok(RuntimeValue::null())
@@ -7053,8 +7068,37 @@ fn cmd_create_function_v2(
         }),
         (false, false, false) => conn.unregister_scalar_function(name, arity).map(|_| ()),
         _ => Err(SqliteError::misuse(ErrorCode::Misuse.as_str())),
+    }
+}
+
+fn cmd_check_function_registration(host: &SharedHost, name: &str, args: &[String]) -> TclResult<String> {
+    let [database] = args else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{name} DB\"")));
     };
-    result.map_err(|error| TclControl::Error(sqlite_err_name(error.extended_code).to_owned()))?;
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, database)?;
+    let failed = || TclControl::Error("sqlite3_create_function abused test failed".to_owned());
+    let scalar = (true, false, false);
+    let suffix = "_123456789".repeat(25);
+    let oversized_name = format!("funcxx{suffix}");
+    for (name, arity, callbacks) in [
+        ("tx", 1, (true, true, true)),
+        ("tx", 1, (true, true, false)),
+        ("tx", 1, (true, false, true)),
+        ("tx", 1, (false, false, true)),
+        ("tx", 1, (false, true, false)),
+        ("tx", -2, scalar),
+        ("tx", 32768, scalar),
+        (&oversized_name, 1, scalar),
+    ] {
+        if !register_null_function(&conn, name, arity, callbacks, None)
+            .is_err_and(|error| error.code == ErrorCode::Misuse)
+        {
+            return Err(failed());
+        }
+    }
+    let maximum_name = format!("nullx{suffix}");
+    register_null_function(&conn, &maximum_name, sqliters_types::SQLITE_MAX_FUNCTION_ARG as i32, scalar, None)
+        .map_err(|_| failed())?;
     Ok(String::new())
 }
 
