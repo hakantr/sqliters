@@ -230,6 +230,79 @@ pub(crate) fn rc_only(mut e: SqliteError) -> SqliteError {
     e
 }
 
+/// `fts5IndexPrepareStmt` / `fts5StorageGetStmt` preparing an internal statement with
+/// SQLITE_PREPARE_NO_VTAB: a failure with SQLITE_ERROR — a shadow table removed, or a trigger
+/// on it that reads a virtual table or a missing table — counts as corruption and is a plain
+/// SQLITE_CORRUPT. Nothing is run.
+pub(crate) fn prepare_internal_stmt(ctx: &mut dyn VTabHostContext, sql: &str) -> Result<()> {
+    match ctx.validate_ordinary_sql(sql) {
+        Err(e) if e.code == ErrorCode::Error => {
+            Err(SqliteError::new(ErrorCode::Corrupt, "database disk image is malformed"))
+        }
+        other => other,
+    }
+}
+
+/// The internal statements FTS5 prepares on first use and keeps until the table is
+/// disconnected (`Fts5Index.pWriter`.., `Fts5Storage.aStmt[]`), by slot.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StmtCache {
+    prepared: u32,
+    /// The schema generation each prepared statement was last (re)prepared against.
+    schema_gen: [u64; 8],
+}
+
+impl StmtCache {
+    /// A table connected anew has nothing prepared.
+    pub(crate) fn clear(&mut self) {
+        self.prepared = 0;
+    }
+
+    /// The use of statement `slot`: the first one prepares it as `prepare_internal_stmt`
+    /// says. A later one steps the cached statement, which sqlite3_step prepares again when
+    /// the schema has changed since; when that fails the step reports SQLITE_ERROR without a
+    /// message, and the next use tries again.
+    pub(crate) fn prepare(
+        &mut self,
+        slot: usize,
+        ctx: &mut dyn VTabHostContext,
+        sql: &str,
+    ) -> Result<()> {
+        let bit = 1u32 << slot;
+        let now = ctx.schema_generation();
+        if self.prepared & bit == 0 {
+            prepare_internal_stmt(ctx, sql)?;
+            self.prepared |= bit;
+            self.schema_gen[slot] = now;
+        } else if self.schema_gen[slot] != now {
+            match ctx.validate_ordinary_sql(sql) {
+                Err(e) => return Err(rc_only(e)),
+                Ok(()) => self.schema_gen[slot] = now,
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether statement `slot` has been prepared.
+    pub(crate) fn is_prepared(&self, slot: usize) -> bool {
+        self.prepared & (1u32 << slot) != 0
+    }
+
+    /// Records a statement prepared by its caller (FTS5_STMT_SCAN keeps its own error).
+    pub(crate) fn mark_prepared(&mut self, slot: usize, ctx: &dyn VTabHostContext) {
+        self.prepared |= 1u32 << slot;
+        self.schema_gen[slot] = ctx.schema_generation();
+    }
+}
+
+// The slots of the statements `Fts5Index` keeps prepared from their first use.
+const IDX_STMT_WRITER: usize = 0; // pWriter
+const IDX_STMT_DELETER: usize = 1; // pDeleter
+const IDX_STMT_IDX_DELETER: usize = 2; // pIdxDeleter
+const IDX_STMT_IDX_SELECT: usize = 3; // pIdxSelect
+const IDX_STMT_IDX_WRITER: usize = 4; // pIdxWriter
+const IDX_STMT_DELETE_FROM_IDX: usize = 5; // pDeleteFromIdx
+
 fn corrupt() -> SqliteError {
     SqliteError::with_extended(FTS5_CORRUPT, "database disk image is malformed")
 }
@@ -1299,6 +1372,10 @@ pub(crate) struct Fts5Index {
     sql_idx_secure_delete: String,
     sql_config_version: String,
     sql_config_select: String,
+    /// `pWriter`: `REPLACE INTO %_data(id, block) VALUES(?,?)`.
+    sql_data_write: String,
+    /// The `IDX_STMT_*` statements prepared so far (C's lazily prepared statement handles).
+    stmts: StmtCache,
     db_name: String,
 }
 
@@ -1341,6 +1418,8 @@ impl Fts5Index {
             sql_idx_secure_delete: String::new(),
             sql_config_version: String::new(),
             sql_config_select: String::new(),
+            sql_data_write: String::new(),
+            stmts: StmtCache::default(),
             db_name: String::new(),
         };
         ix.set_names(db_name, tbl_name);
@@ -1379,6 +1458,9 @@ impl Fts5Index {
             "REPLACE INTO {db_q}.{config_q} VALUES ('version', {FTS5_CURRENT_VERSION_SECUREDELETE})"
         );
         self.sql_config_select = format!("SELECT k, v FROM {db_q}.{config_q}");
+        self.sql_data_write = format!("REPLACE INTO {db_q}.{data_q}(id, block) VALUES(?,?)");
+        // A renamed table is connected anew (renameReloadSchema): nothing is prepared yet.
+        self.stmts.clear();
     }
 
     fn corrupt_rowid(&self, i_rowid: i64) -> SqliteError {
@@ -1415,7 +1497,13 @@ impl Fts5Index {
         self.n_read += 1;
         sqliters_types::dtrace!("TR|f5q|rd|k={}", i_rowid);
         let mut b = Vec::new();
-        if ctx.shadow_blob_get(&self.data_tbl, &mut self.data_rd_hint, i_rowid, 1, &mut b)? {
+        // "All the reasons [sqlite3_blob_open] might return SQLITE_ERROR - missing table,
+        // missing row, non-blob/text in block column - indicate backing store corruption."
+        let found = match ctx.shadow_blob_get(&self.data_tbl, &mut self.data_rd_hint, i_rowid, 1, &mut b) {
+            Err(e) if e.code == ErrorCode::Error => false,
+            other => other?,
+        };
+        if found {
             Ok(Data::from_blob(b))
         } else {
             Err(self.corrupt_rowid(i_rowid))
@@ -1447,6 +1535,7 @@ impl Fts5Index {
             data.len(),
             trace_hash(data)
         );
+        self.stmts.prepare(IDX_STMT_WRITER, ctx, &self.sql_data_write)?;
         self.write_gen = self.write_gen.wrapping_add(1);
         ctx.shadow_replace_blob(&self.data_tbl, &mut self.data_hint, Some(i_rowid), data)
             .map_err(rc_only)?;
@@ -1461,6 +1550,7 @@ impl Fts5Index {
         i_last: i64,
     ) -> Result<()> {
         sqliters_types::dtrace!("TR|f5|d|tbl=data k1={} k2={}", i_first, i_last);
+        self.stmts.prepare(IDX_STMT_DELETER, ctx, &self.sql_data_delete)?;
         self.write_gen = self.write_gen.wrapping_add(1);
         ctx.execute_sql_counted(
             &self.sql_data_delete,
@@ -1486,6 +1576,7 @@ impl Fts5Index {
             self.data_delete(ctx, t1, t2)?;
         }
         sqliters_types::dtrace!("TR|f5|d|tbl=idx segid={}", i_segid);
+        self.stmts.prepare(IDX_STMT_IDX_DELETER, ctx, &self.sql_idx_delete)?;
         self.idx_cache.remove(&i_segid);
         ctx.execute_sql_counted(&self.sql_idx_delete, &[Value::Integer(i64::from(i_segid))])
             .map_err(rc_only)?;
@@ -1503,7 +1594,8 @@ impl Fts5Index {
         i_cookie: i32,
     ) -> Result<()> {
         self.config.set_defaults();
-        let rows = ctx.query_sql(&self.sql_config_select, &[])?;
+        // (prepared on every load with sqlite3_prepare_v2; a failure is its result code)
+        let rows = ctx.query_sql(&self.sql_config_select, &[]).map_err(rc_only)?;
         let mut i_version = 0i32;
         for r in &rows {
             let (Some(k), Some(v)) = (r.first(), r.get(1)) else {
@@ -2458,6 +2550,8 @@ impl Fts5Index {
         term: &[u8],
     ) -> Result<Option<i64>> {
         let observed_args = || [Value::Integer(i64::from(i_segid)), Value::Blob(term.to_vec())];
+        // fts5IdxSelectStmt; the step of the cached statement reports its result code only
+        self.stmts.prepare(IDX_STMT_IDX_SELECT, ctx, &self.sql_idx_select)?;
         if ctx.observes_progress()
             && let Some(row) = ctx.observe_shadow_lookup(&self.sql_idx_select, &observed_args())?
         {
@@ -2468,14 +2562,16 @@ impl Fts5Index {
             if let Some(hit) = ctx.shadow_wr_seek(&self.idx_tbl, i64::from(i_segid), term, true)? {
                 return Ok(hit.and_then(|r| r.get(2).map(Value::to_integer_lossy)));
             }
-            let rows = ctx.query_sql(&self.sql_idx_select, &observed_args())?;
+            let rows = ctx.query_sql(&self.sql_idx_select, &observed_args()).map_err(rc_only)?;
             return Ok(rows
                 .first()
                 .and_then(|r| r.first())
                 .map(Value::to_integer_lossy));
         }
         if !self.idx_cache.contains_key(&i_segid) {
-            let rows = ctx.query_sql(&self.sql_idx_scan, &[Value::Integer(i64::from(i_segid))])?;
+            let rows = ctx
+                .query_sql(&self.sql_idx_scan, &[Value::Integer(i64::from(i_segid))])
+                .map_err(rc_only)?;
             let mut v: Vec<(Vec<u8>, i64)> = Vec::with_capacity(rows.len());
             let mut all_blobs = true;
             for mut r in rows {
@@ -2490,13 +2586,15 @@ impl Fts5Index {
             }
             if !all_blobs {
                 // terms of another storage class do not compare like blobs: ask the table
-                let rows = ctx.query_sql(
-                    &self.sql_idx_select,
-                    &[
-                        Value::Integer(i64::from(i_segid)),
-                        Value::Blob(term.to_vec()),
-                    ],
-                )?;
+                let rows = ctx
+                    .query_sql(
+                        &self.sql_idx_select,
+                        &[
+                            Value::Integer(i64::from(i_segid)),
+                            Value::Blob(term.to_vec()),
+                        ],
+                    )
+                    .map_err(rc_only)?;
                 return Ok(rows
                     .first()
                     .and_then(|r| r.first())
@@ -3358,6 +3456,8 @@ impl Fts5Index {
             let Some(out) = st.a_level.get(i_lvl + 1).and_then(|l| l.a_seg.last()) else {
                 return Err(corrupt());
             };
+            // fts5WriteInit prepares pIdxWriter
+            self.stmts.prepare(IDX_STMT_IDX_WRITER, ctx, &self.sql_idx_insert)?;
             writer = self.write_init(out.i_segid);
             writer.writer.pgno = out.pgno_last + 1;
             writer.i_bt_page = 0;
@@ -3375,6 +3475,8 @@ impl Fts5Index {
             if i_lvl == st.a_level.len() - 1 {
                 st.a_level.push(StructureLevel::default());
             }
+            // fts5WriteInit prepares pIdxWriter
+            self.stmts.prepare(IDX_STMT_IDX_WRITER, ctx, &self.sql_idx_insert)?;
             writer = self.write_init(i_segid);
             // Add the new segment to the output level
             let mut seg = StructureSegment {
@@ -3644,6 +3746,7 @@ impl Fts5Index {
     ) -> Result<()> {
         if i_pgno != 1 {
             sqliters_types::dtrace!("TR|f5|d|tbl=idx segid={} pgno={}", i_segid, i_pgno);
+            self.stmts.prepare(IDX_STMT_DELETE_FROM_IDX, ctx, &self.sql_idx_secure_delete)?;
             self.idx_cache.remove(&i_segid);
             ctx.execute_sql_counted(
                 &self.sql_idx_secure_delete,
@@ -4072,6 +4175,8 @@ impl Fts5Index {
     ) -> Result<()> {
         // If the version number has not been set to SECUREDELETE, do so now.
         if self.config.i_version != FTS5_CURRENT_VERSION_SECUREDELETE {
+            // (a statement of its own, prepared and finalized here)
+            prepare_internal_stmt(ctx, &self.sql_config_version)?;
             ctx.execute_sql_counted(&self.sql_config_version, &[])
                 .map_err(rc_only)?;
             sqliters_types::dtrace!("TR|f5|w|tbl=config k=version v=5");
@@ -4122,6 +4227,8 @@ impl Fts5Index {
             let pgsz = i64::from(self.config.pgsz);
             let detail = self.config.detail;
             let b_secure_delete = self.config.secure_delete;
+            // fts5WriteInit prepares pIdxWriter
+            self.stmts.prepare(IDX_STMT_IDX_WRITER, ctx, &self.sql_idx_insert)?;
             let mut writer = self.write_init(i_segid);
 
             // Begin scanning through hash table entries. This loop runs once for each
@@ -5126,11 +5233,8 @@ impl Fts5Index {
             q_ident(&self.idx_tbl),
             seg.i_segid
         );
-        let rows = match ctx.query_sql(&sql, &[]) {
-            Ok(r) => r,
-            Err(e) if e.code == ErrorCode::Error => return Err(corrupt()),
-            Err(e) => return Err(e),
-        };
+        prepare_internal_stmt(ctx, &sql)?;
+        let rows = ctx.query_sql(&sql, &[]).map_err(rc_only)?;
         // Iterate through the b-tree hierarchy.
         for r in rows {
             let idx_term: Vec<u8> = match r.get(1) {

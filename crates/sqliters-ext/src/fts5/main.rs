@@ -1539,6 +1539,11 @@ impl CsrCore {
             self.docsize_tbl = name;
         }
         sqliters_types::dtrace!("TR|f5q|docsize|rowid={}", i_rowid);
+        {
+            let mut guard = self.lock_state();
+            let st = &mut *guard;
+            st.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &st.sql_lookup_docsize)?;
+        }
         let mut buf = std::mem::take(&mut self.docsize_buf);
         let found =
             ctx.shadow_blob_get(&self.docsize_tbl, &mut self.docsize_hint, i_rowid, 1, &mut buf);
@@ -1546,7 +1551,8 @@ impl CsrCore {
             Ok(f) => f,
             Err(e) => {
                 self.docsize_buf = buf;
-                return Err(e);
+                // (the step of FTS5_STMT_LOOKUP_DOCSIZE: its result code only)
+                return Err(rc_only(e));
             }
         };
         let mut b_corrupt = true;

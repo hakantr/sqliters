@@ -10,8 +10,20 @@ use std::sync::{
 use crate::fts5_index::{
     Detail as IndexDetail, FTS5_CORRUPT, FTS5_CURRENT_VERSION, Fts5Index, IndexConfig,
     get_varint32 as fts5_get_varint32,
-    put_varint as fts5_put_varint, rc_only,
+    put_varint as fts5_put_varint, rc_only, StmtCache,
 };
+
+// The `Fts5Storage.aStmt[]` statements prepared lazily and kept until xDisconnect
+// (fts5StorageGetStmt). A failed preparation of INSERT_CONTENT .. REPLACE_CONFIG is
+// SQLITE_CORRUPT; SCAN keeps its error.
+const STG_STMT_INSERT_CONTENT: usize = 0;
+const STG_STMT_REPLACE_CONTENT: usize = 1;
+const STG_STMT_DELETE_CONTENT: usize = 2;
+const STG_STMT_REPLACE_DOCSIZE: usize = 3;
+const STG_STMT_DELETE_DOCSIZE: usize = 4;
+const STG_STMT_LOOKUP_DOCSIZE: usize = 5;
+const STG_STMT_REPLACE_CONFIG: usize = 6;
+const STG_STMT_SCAN: usize = 7;
 use crate::fts5_tokenize::{FTS5_MAX_TOKEN_SIZE, Fts5TokenizeMode, Tokenizer, TokenizerError, TokenizerPattern};
 use sqliters_types::ShadowHint;
 use sqliters_types::real_to_text;
@@ -1516,6 +1528,39 @@ struct Fts5SharedState {
     sql_replace_config: String,
     sql_insert_content: String,
     sql_replace_content: String,
+    sql_delete_content: String,
+    /// FTS5_STMT_REPLACE_DOCSIZE, FTS5_STMT_DELETE_DOCSIZE, FTS5_STMT_LOOKUP_DOCSIZE.
+    sql_replace_docsize: String,
+    sql_delete_docsize: String,
+    sql_lookup_docsize: String,
+    /// The `STG_STMT_*` statements prepared so far.
+    stmts: StmtCache,
+}
+
+/// FTS5_STMT_SCAN (`SELECT <exprlist> FROM <content> AS T`), shared by rebuild and the
+/// integrity check. A first preparation that fails keeps its error — with its message only
+/// when the caller passes an error-message output (`with_message`) — and leaves the
+/// statement unprepared; the step of a prepared scan reports its result code only.
+fn storage_scan(
+    stmts: &mut StmtCache,
+    ctx: &mut dyn VTabHostContext,
+    sql: &str,
+    with_message: bool,
+) -> Result<Vec<Vec<Value>>> {
+    if stmts.is_prepared(STG_STMT_SCAN) {
+        stmts.prepare(STG_STMT_SCAN, ctx, sql)?;
+        return ctx.query_sql(sql, &[]).map_err(rc_only);
+    }
+    if let Err(e) = ctx.validate_ordinary_sql(sql) {
+        return Err(if with_message { e } else { rc_only(e) });
+    }
+    // A first scan that fails may still have failed to prepare (an unknown function in an
+    // external content view): it keeps its error and stays unprepared.
+    let rows = ctx
+        .query_sql(sql, &[])
+        .map_err(|e| if with_message { e } else { rc_only(e) })?;
+    stmts.mark_prepared(STG_STMT_SCAN, ctx);
+    Ok(rows)
 }
 
 fn index_detail(d: DetailMode) -> IndexDetail {
@@ -1553,6 +1598,11 @@ impl Fts5SharedState {
             sql_replace_config: String::new(),
             sql_insert_content: String::new(),
             sql_replace_content: String::new(),
+            sql_delete_content: String::new(),
+            sql_replace_docsize: String::new(),
+            sql_delete_docsize: String::new(),
+            sql_lookup_docsize: String::new(),
+            stmts: StmtCache::default(),
         };
         st.set_names(db_name, tbl_name, cfg);
         st
@@ -1580,6 +1630,13 @@ impl Fts5SharedState {
         let binds = binds.join(",");
         self.sql_insert_content = format!("INSERT INTO {db_q}.{content_q} VALUES({binds})");
         self.sql_replace_content = format!("REPLACE INTO {db_q}.{content_q} VALUES({binds})");
+        self.sql_delete_content = format!("DELETE FROM {db_q}.{content_q} WHERE id=?");
+        let origin = if cfg.contentless_delete { ",?" } else { "" };
+        self.sql_replace_docsize = format!("REPLACE INTO {db_q}.{docsize_q} VALUES(?,?{origin})");
+        self.sql_delete_docsize = format!("DELETE FROM {db_q}.{docsize_q} WHERE id=?");
+        let origin = if cfg.contentless_delete { ",origin" } else { "" };
+        self.sql_lookup_docsize = format!("SELECT sz{origin} FROM {db_q}.{docsize_q} WHERE id=?");
+        self.stmts.clear();
     }
 
     /// `fts5StorageLoadTotals(p, 1)`.
@@ -1638,10 +1695,12 @@ impl Fts5SharedState {
             Some(v) => v.clone(),
             None => Value::Integer(i_val),
         };
+        self.stmts.prepare(STG_STMT_REPLACE_CONFIG, ctx, &self.sql_replace_config)?;
         ctx.execute_sql_counted(
             &self.sql_replace_config,
             &[Value::Text(key.to_owned()), bound],
-        )?;
+        )
+        .map_err(rc_only)?;
         if val.is_some() {
             let i_new = self.index.config.i_cookie.wrapping_add(1);
             self.index.set_cookie(ctx, i_new)?;
@@ -1933,6 +1992,7 @@ impl Fts5Table {
         if !self.cfg.columnsize {
             return Err(SqliteError::new(ErrorCode::Mismatch, "datatype mismatch"));
         }
+        state.stmts.prepare(STG_STMT_REPLACE_DOCSIZE, ctx, &state.sql_replace_docsize)?;
         if self.cfg.contentless_delete {
             let origin = state
                 .docsize_origin_binding
@@ -1946,6 +2006,7 @@ impl Fts5Table {
         } else {
             let docsize = state.shadows.docsize.clone();
             ctx.shadow_replace_int(&docsize, &mut state.docsize_hint, None, None)
+                .map_err(rc_only)
         }
     }
 
@@ -1979,11 +2040,12 @@ impl Fts5Table {
         // The rowid is bound as it was given (`sqlite3_bind_value(pInsert, 1, apVal[1])`):
         // NULL lets the INSERT choose one.
         let rid = content_rowid_from_value(new_rowid)?;
-        let sql = if replace {
-            &state.sql_replace_content
+        let (stmt, sql) = if replace {
+            (STG_STMT_REPLACE_CONTENT, &state.sql_replace_content)
         } else {
-            &state.sql_insert_content
+            (STG_STMT_INSERT_CONTENT, &state.sql_insert_content)
         };
+        state.stmts.prepare(stmt, ctx, sql)?;
         sqliters_types::dtrace!("TR|f5|w|tbl=content replace={}", u8::from(replace));
         let content = state.shadows.content.clone();
         // the C module reports the bare result code of the %_content insert
@@ -2025,6 +2087,7 @@ impl Fts5Table {
     ) -> Result<()> {
         if self.cfg.columnsize {
             sqliters_types::dtrace!("TR|f5|w|tbl=docsize k={} n={}", rowid, buf.len());
+            state.stmts.prepare(STG_STMT_REPLACE_DOCSIZE, ctx, &state.sql_replace_docsize)?;
             if self.cfg.contentless_delete {
                 let origin = state.index.get_origin(ctx)?;
                 state.docsize_origin_binding = Some(origin);
@@ -2216,6 +2279,7 @@ impl Fts5Table {
         // Delete the %_docsize record
         if self.cfg.columnsize {
             sqliters_types::dtrace!("TR|f5|d|tbl=docsize k={}", rowid);
+            state.stmts.prepare(STG_STMT_DELETE_DOCSIZE, ctx, &state.sql_delete_docsize)?;
             let docsize = state.shadows.docsize.clone();
             ctx.shadow_delete_counted(&docsize, &mut state.docsize_hint, rowid)
                 .map_err(rc_only)?;
@@ -2223,6 +2287,7 @@ impl Fts5Table {
         // Delete the %_content record
         if self.cfg.has_content_table() {
             sqliters_types::dtrace!("TR|f5|d|tbl=content k={}", rowid);
+            state.stmts.prepare(STG_STMT_DELETE_CONTENT, ctx, &state.sql_delete_content)?;
             let content = state.shadows.content.clone();
             ctx.shadow_delete_counted(&content, &mut state.content_hint, rowid)
                 .map_err(rc_only)?;
@@ -2242,7 +2307,8 @@ impl Fts5Table {
         // Look up the origin of the document in the %_docsize table. Store this in stack
         // variable iOrigin.
         let mut i_origin: i64 = 0;
-        if let Some(row) = ctx.shadow_get_rowid(&state.shadows.docsize, rowid)? {
+        state.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &state.sql_lookup_docsize)?;
+        if let Some(row) = ctx.shadow_get_rowid(&state.shadows.docsize, rowid).map_err(rc_only)? {
             let n_cols = self.cfg.columns.len();
             let blob: &[u8] = match row.get(1) {
                 Some(Value::Blob(b)) => b,
@@ -2417,15 +2483,14 @@ impl Fts5Table {
         self.storage_delete_all(state, ctx)?;
         state.load_totals(ctx)?;
         // FTS5_STMT_SCAN: `SELECT <exprlist> FROM <content> AS T`
+        // (xUpdate sets pConfig->pzErrmsg: a failed first preparation keeps its message)
         let db_q = quote_ident(ctx.db_name());
         let src_rows = match &self.cfg.content_mode {
             ContentMode::Normal => {
                 let content_q = quote_ident(&state.shadows.content);
                 let projection = self.cfg.content_scan_projection();
-                ctx.query_sql(
-                    &format!("SELECT {projection} FROM {db_q}.{content_q} AS T"),
-                    &[],
-                )?
+                let sql = format!("SELECT {projection} FROM {db_q}.{content_q} AS T");
+                storage_scan(&mut state.stmts, ctx, &sql, true)?
             }
             ContentMode::External { table, rowid_col } => {
                 let ext_q = quote_ident(table);
@@ -2435,10 +2500,8 @@ impl Fts5Table {
                     cols.push(format!("T.{}", quote_ident(c)));
                 }
                 let _lock = self.cfg.lock_guard();
-                ctx.query_sql(
-                    &format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", ")),
-                    &[],
-                )?
+                let sql = format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", "));
+                storage_scan(&mut state.stmts, ctx, &sql, true)?
             }
             ContentMode::Contentless => Vec::new(),
         };
@@ -2488,11 +2551,8 @@ impl Fts5Table {
                 ContentMode::Normal => {
                     let content_q = quote_ident(&state.shadows.content);
                     let projection = self.cfg.content_scan_projection();
-                    ctx.query_sql(
-                        &format!("SELECT {projection} FROM {db_q}.{content_q} AS T"),
-                        &[],
-                    )
-                    .map_err(rc_only)?
+                    let sql = format!("SELECT {projection} FROM {db_q}.{content_q} AS T");
+                    storage_scan(&mut state.stmts, ctx, &sql, false)?
                 }
                 ContentMode::External { table, rowid_col } => {
                     let ext_q = quote_ident(table);
@@ -2501,11 +2561,8 @@ impl Fts5Table {
                     for c in &self.cfg.columns {
                         cols.push(format!("T.{}", quote_ident(c)));
                     }
-                    ctx.query_sql(
-                        &format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", ")),
-                        &[],
-                    )
-                    .map_err(rc_only)?
+                    let sql = format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", "));
+                    storage_scan(&mut state.stmts, ctx, &sql, false)?
                 }
                 ContentMode::Contentless => Vec::new(),
             };
@@ -2515,7 +2572,9 @@ impl Fts5Table {
                 let mut a_col_size: Vec<i64> = Vec::new();
                 if self.cfg.columnsize {
                     // sqlite3Fts5StorageDocsize
-                    let stored = ctx.shadow_get_rowid(&state.shadows.docsize, i_rowid)?;
+                    state.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &state.sql_lookup_docsize)?;
+                    let stored =
+                        ctx.shadow_get_rowid(&state.shadows.docsize, i_rowid).map_err(rc_only)?;
                     let blob: Option<Vec<u8>> = stored.and_then(|r| match r.into_iter().nth(1) {
                         Some(Value::Blob(b)) => Some(b),
                         Some(Value::Text(t)) => Some(t.into_bytes()),

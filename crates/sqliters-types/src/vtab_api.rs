@@ -272,6 +272,11 @@ pub trait VTabHostContext {
     fn validate_ordinary_sql(&mut self, _sql: &str) -> Result<()> {
         Ok(())
     }
+    /// A counter of the connection that changes whenever its schema may have changed: a
+    /// statement prepared before a change is prepared again when it is next stepped.
+    fn schema_generation(&self) -> u64 {
+        0
+    }
     /// Uses `SQLITE_PREPARE_NO_VTAB` semantics for counted SQL in this callback.
     fn restrict_counted_sql_to_ordinary_tables(&mut self) {}
 

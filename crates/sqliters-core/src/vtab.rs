@@ -986,6 +986,10 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         crate::engine::execute_internal_vtab_sql(self.ctx, sql, params)
     }
 
+    fn schema_generation(&self) -> u64 {
+        *self.ctx.schema_generation
+    }
+
     fn validate_ordinary_sql(&mut self, sql: &str) -> Result<()> {
         let (stmt, _) = parse_one(sql)?;
         match stmt {
