@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use sqliters_core::{
     AuthorizerResult, AutoVacuumPagesCallback, Backup, BackupStepResult, Blob, CloseError, Connection,
@@ -325,6 +325,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_shutdown", "sqlite3_shutdown"),
     ("sqlite3_initialize", "sqlite3_initialize"),
     ("sqlite3_config_uri", "sqlite3_config_uri"),
+    ("sqlite3_simulate_device", "sqlite3_simulate_device"),
     ("autoinstall_test_functions", "noop_zero"),
     ("install_malloc_faultsim", "noop_zero"),
     ("database_never_corrupt", "noop_zero"),
@@ -519,6 +520,7 @@ struct HarnessVfs {
     test_name: Option<String>,
     io_version: i32,
     script: Option<Arc<Mutex<TestVfsScript>>>,
+    device: Option<Arc<TestDevice>>,
 }
 
 struct HarnessVfsFile {
@@ -530,6 +532,12 @@ struct HarnessVfsFile {
     io_version: i32,
     script: Option<Arc<Mutex<TestVfsScript>>>,
     file_id: String,
+    device: Option<Arc<TestDevice>>,
+}
+
+struct TestDevice {
+    sector_size: AtomicU32,
+    characteristics: AtomicU32,
 }
 
 struct TestVfsScript {
@@ -697,11 +705,17 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn device_characteristics(&self) -> u32 {
-        self.inner.device_characteristics()
+        self.device.as_ref().map_or_else(
+            || self.inner.device_characteristics(),
+            |device| device.characteristics.load(Ordering::Relaxed),
+        )
     }
 
     fn sector_size(&self) -> u32 {
-        self.inner.sector_size()
+        self.device.as_ref().map_or_else(
+            || self.inner.sector_size(),
+            |device| device.sector_size.load(Ordering::Relaxed),
+        )
     }
 
     fn pragma_file_control(&self, name: &str, value: Option<&str>) -> sqliters_types::Result<Option<String>> {
@@ -781,10 +795,11 @@ impl Vfs for HarnessVfs {
             counters: Arc::clone(&self.counters),
             pending_dir_sync: AtomicBool::new(needs_dir_sync),
             closed: AtomicBool::new(false),
-            pragma_path: self.test_name.as_ref().and(path).map(Path::to_path_buf),
+            pragma_path: self.script.as_ref().and(path).map(Path::to_path_buf),
             io_version: self.io_version,
             script: self.script.clone(),
             file_id,
+            device: self.device.clone(),
         }))
     }
 
@@ -924,6 +939,7 @@ impl SqliteTestHost {
             test_name: None,
             io_version: 3,
             script: None,
+            device: None,
         });
 
         Rc::new(RefCell::new(Self {
@@ -1466,6 +1482,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         test_name: None,
         io_version: 3,
         script: None,
+        device: None,
     });
     Ok(old)
 }
@@ -1573,6 +1590,10 @@ pub fn bootstrap_tester(
     let _ = interp.set_var("tcl_precision", "15".to_string());
     let _ = interp.set_var("bitmask_size", "64".to_string());
     let _ = interp.set_var("SQLITE_MAX_ATTACHED", "10".to_string());
+    let _ = interp.set_var(
+        "SQLITE_MAX_PAGE_SIZE",
+        sqliters_types::SQLITE_MAX_PAGE_SIZE.to_string(),
+    );
     let _ = interp.set_var("SQLITE_MAX_EXPR_DEPTH", "1000".to_string());
     let _ = interp.set_var("SQLITE_MAX_VARIABLE_NUMBER", "999".to_string());
     let _ = interp.set_var("SQLITE_MAX_COLUMN", "2000".to_string());
@@ -1678,6 +1699,7 @@ fn dispatch_host_builtin(
             host.default_uri = enabled;
             Ok("SQLITE_OK".to_owned())
         }
+        "sqlite3_simulate_device" => cmd_simulate_device(host, args),
         "do_test" => cmd_do_test(host, interp, args),
         "set_test_counter" => cmd_set_test_counter(interp, args),
         "source" => cmd_source(host, interp, args),
@@ -2220,6 +2242,85 @@ fn is_supported_default_vfs_name(name: &str) -> bool {
     }
 }
 
+fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    const CHARACTERISTICS: &[(&str, u32)] = &[
+        ("atomic", 0x01),
+        ("atomic512", 0x02),
+        ("atomic1k", 0x04),
+        ("atomic2k", 0x08),
+        ("atomic4k", 0x10),
+        ("atomic8k", 0x20),
+        ("atomic16k", 0x40),
+        ("atomic32k", 0x80),
+        ("atomic64k", 0x100),
+        ("sequential", sqliters_vfs::IOCAP_SEQUENTIAL),
+        ("safe_append", sqliters_vfs::IOCAP_SAFE_APPEND),
+        ("powersafe_overwrite", sqliters_vfs::IOCAP_POWERSAFE_OVERWRITE),
+        ("batch-atomic", 0x4000),
+    ];
+    let mut sector_size = 512;
+    let mut characteristics = 0;
+    for option in args.chunks(2) {
+        let [flag, value] = option else {
+            return Err(TclControl::Error(format!(
+                "Option requires an argument: \"{}\"", option[0]
+            )));
+        };
+        if flag.len() >= 2 && "-sectorsize".starts_with(flag) {
+            let size = parse_tcl_int(value)
+                .and_then(|size| i32::try_from(size).ok())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{value}\"")))?;
+            sector_size = u32::try_from(size).unwrap_or(512);
+        } else if flag.len() >= 2 && "-characteristics".starts_with(flag) {
+            for name in parse_list(value).map_err(TclControl::Error)? {
+                let lowercase = name.to_ascii_lowercase();
+                if let Some((_, bit)) = CHARACTERISTICS.iter().find(|(name, _)| *name == lowercase) {
+                    characteristics |= *bit;
+                    continue;
+                }
+                let mut candidates = CHARACTERISTICS
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(&lowercase));
+                match (candidates.next(), candidates.next()) {
+                    (Some((_, bit)), None) => characteristics |= *bit,
+                    _ => {
+                        return Err(TclControl::Error(format!("invalid device characteristic: {name}")));
+                    }
+                }
+            }
+        } else {
+            return Err(TclControl::Error(format!(
+                "Bad option: \"{flag}\" - must be \"-characteristics\" or \"-sectorsize\""
+            )));
+        }
+    }
+    let mut host = host.borrow_mut();
+    if let Some(device) = host
+        .named_vfs
+        .get("devsym")
+        .filter(|vfs| vfs.lock_geometry() == host.lock_geometry)
+        .and_then(|vfs| vfs.device.as_ref())
+    {
+        device.sector_size.store(sector_size, Ordering::Relaxed);
+        device.characteristics.store(characteristics, Ordering::Relaxed);
+    } else {
+        let vfs = Arc::new(HarnessVfs {
+            inner: OsVfs::with_lock_geometry(host.lock_geometry),
+            counters: Arc::clone(&host.vfs_counters),
+            clock_seconds: Arc::clone(&host.clock_seconds),
+            test_name: Some("devsym".to_owned()),
+            io_version: 3,
+            script: None,
+            device: Some(Arc::new(TestDevice {
+                sector_size: AtomicU32::new(sector_size),
+                characteristics: AtomicU32::new(characteristics),
+            })),
+        });
+        host.named_vfs.insert("devsym".to_owned(), vfs);
+    }
+    Ok(String::new())
+}
+
 fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
     let Some((name, options)) = args.split_first() else {
         return Err(TclControl::Error(
@@ -2256,6 +2357,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             open: true,
             sync: true,
         }))),
+        device: None,
     });
     h.named_vfs.insert(name.clone(), vfs);
     if make_default {
