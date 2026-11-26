@@ -2401,7 +2401,7 @@ impl RTreeTable {
         }
 
         // rtreeQueryStat1
-        let n_row_est = rtree_query_stat1(ctx, &q_db, &db_name, &table_name);
+        let n_row_est = rtree_query_stat1(ctx, &q_db, &table_name)?;
 
         let mut write_aux_sql = String::new();
         let mut write_rowid_upsert_sql = String::new();
@@ -2461,32 +2461,26 @@ impl RTreeTable {
 fn rtree_query_stat1(
     ctx: &mut dyn VTabHostContext,
     q_db: &str,
-    db_name: &str,
     table_name: &str,
-) -> i64 {
+) -> Result<i64> {
     // sqlite3_table_column_metadata(db, zDb, "sqlite_stat1", ...) != SQLITE_OK
-    let has_stat1 = ctx
-        .query_sql(
-            &format!(
-                "SELECT 1 FROM {q_db}.sqlite_schema WHERE name='sqlite_stat1' AND type='table'"
-            ),
-            &[],
-        )
-        .map(|rows| !rows.is_empty())
-        .unwrap_or(false);
+    let tables = ctx.query_sql(
+        &format!("SELECT type, name FROM {q_db}.sqlite_schema"),
+        &[],
+    )?;
+    let has_stat1 = tables.iter().any(|row| {
+        matches!(row.as_slice(), [Value::Text(kind), Value::Text(name)]
+            if kind == "table" && name.eq_ignore_ascii_case("sqlite_stat1"))
+    });
     if !has_stat1 {
-        return RTREE_DEFAULT_ROWEST;
+        return Ok(RTREE_DEFAULT_ROWEST);
     }
-    let _ = db_name;
-    let mut n_row = RTREE_MIN_ROWEST;
-    if let Ok(rows) = ctx.query_sql(
+    let rows = ctx.query_sql(
         &format!("SELECT stat FROM {q_db}.sqlite_stat1 WHERE tbl = ?1"),
         &[Value::Text(format!("{table_name}_rowid"))],
-    ) && let Some(v) = rows.first().and_then(|r| r.first())
-    {
-        n_row = value_to_i64(v);
-    }
-    n_row.max(RTREE_MIN_ROWEST)
+    )?;
+    let n_row = rows.first().and_then(|r| r.first()).map_or(RTREE_MIN_ROWEST, value_to_i64);
+    Ok(n_row.max(RTREE_MIN_ROWEST))
 }
 
 impl VirtualTable for RTreeTable {

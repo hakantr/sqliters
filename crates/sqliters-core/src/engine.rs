@@ -40327,6 +40327,13 @@ fn ensure_stat1_table_and_clear(
     clear_idx: Option<&str>,
 ) -> Result<Option<TableSchema>> {
     ctx.ensure_write_db(db_id, true)?;
+    if ctx.db_set.slot(db_id).is_some_and(|slot| {
+        slot.schema.find_virtual_table("sqlite_stat1").is_some()
+            || slot.schema.find_view("sqlite_stat1").is_some()
+    }) {
+        // ANALYZE must not insert a second catalog entry for an existing statistics object.
+        return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+    }
     let existing = ctx
         .db_set
         .slot(db_id)
