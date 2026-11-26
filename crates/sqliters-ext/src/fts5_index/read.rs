@@ -1830,6 +1830,12 @@ impl Fts5Index {
 
     /// `fts5IndexDataVersion`: `PRAGMA data_version` of the database the table is in.
     pub(super) fn index_data_version(&mut self, ctx: &mut dyn VTabHostContext) -> Result<i64> {
+        if let Some(row) = ctx.observe_shadow_lookup(&self.sql_data_version, &[])? {
+            return Ok(row
+                .as_ref()
+                .and_then(|values| values.first())
+                .map_or(0, Value::to_integer_lossy));
+        }
         let rows = ctx.query_sql(&self.sql_data_version, &[])?;
         Ok(rows
             .first()

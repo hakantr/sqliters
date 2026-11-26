@@ -2255,6 +2255,7 @@ macro_rules! host_common {
                 2 => h.schema_format,
                 6 => h.user_version as u32,
                 8 => h.application_id as u32,
+                15 => bt.data_version(),
                 _ => return Err(SqliteError::new(ErrorCode::Internal, "vdbe: OP_ReadCookie of this cookie is not ported")),
             })
         }
