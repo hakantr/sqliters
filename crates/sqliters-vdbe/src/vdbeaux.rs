@@ -358,6 +358,8 @@ pub struct Vdbe {
     pub references_like: bool,
     /// A simple GROUP BY completes its input scan before emitting sorter results.
     pub group_sorter_owns_rows: bool,
+    #[cfg(feature = "test-diagnostics")]
+    pub window_input_sorters: Vec<i32>,
     /// `Parse.nTempReg` / `Parse.nRangeReg` are reset by [`Vdbe::end_coroutine`]; the code
     /// generator reads this flag after the call and clears its pools (C does it through
     /// `v->pParse`).
@@ -784,6 +786,8 @@ impl Vdbe {
             change_cnt_on: self.change_cnt_on,
             references_like: self.references_like,
             group_sorter_owns_rows: self.group_sorter_owns_rows,
+            #[cfg(feature = "test-diagnostics")]
+            window_input_sorters: self.window_input_sorters,
             fallible_limit_sort_open: None,
             nonnegative_sort_limit_parameter: None,
             fallible_file_sort_open: None,
@@ -846,6 +850,9 @@ pub struct Program {
     pub references_like: bool,
     /// A simple GROUP BY completes its input scan before emitting sorter results.
     pub group_sorter_owns_rows: bool,
+    /// Sorters for ORDER BY clauses generated as input to a window stage.
+    #[cfg(feature = "test-diagnostics")]
+    pub window_input_sorters: Vec<i32>,
     /// Address of the checked ORDER BY LIMIT private index's OpenEphemeral.
     pub fallible_limit_sort_open: Option<usize>,
     /// One-based LIMIT bind position checked before entering the private sort.

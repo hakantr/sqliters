@@ -2325,7 +2325,7 @@ fn execute_single_window_stage(
         }
 
         if !input_already_ordered && (!stage.partition_by.is_empty() || !stage.order_by.is_empty()) {
-            let mut perm: Vec<usize> = (0..n_total).collect();
+            let mut perm = window_sort_permutation(ctx, n_total)?;
             let has_p = !part_metas.is_empty();
             let has_o = !order_metas.is_empty();
             if all_infallible {
@@ -2442,7 +2442,7 @@ fn execute_single_window_stage(
 
     // Stably sort `(items, keys)` ONLY when `PARTITION BY` or `ORDER BY` is non-empty!
     if !stage.partition_by.is_empty() || !stage.order_by.is_empty() {
-        let mut perm: Vec<usize> = (0..n_total).collect();
+        let mut perm = window_sort_permutation(ctx, n_total)?;
         if all_infallible {
             perm.sort_by(|&ia, &ib| {
                 let (pa, oa) = &keys[ia];
@@ -2528,6 +2528,15 @@ fn execute_single_window_stage(
     }
 
     Ok(())
+}
+
+fn window_sort_permutation(ctx: &mut ExecContext<'_>, len: usize) -> Result<Vec<usize>> {
+    let mut perm = Vec::new();
+    let capacity = if ctx.db_set.take_window_sort_reserve_fault() { usize::MAX } else { len };
+    perm.try_reserve_exact(capacity)
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+    perm.extend(0..len);
+    Ok(perm)
 }
 
 fn apply_permutation_in_place<T>(slice: &mut [T], perm: &[usize]) {

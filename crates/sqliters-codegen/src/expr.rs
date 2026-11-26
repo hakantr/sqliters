@@ -916,6 +916,8 @@ pub fn sqlite3_select_dup(p: &mut Parse, dup: SelectId, flags: i32) -> SelectId 
             p_win: WindowId::NULL,
             p_win_defn: WindowId::NULL,
             sel_id: old.sel_id,
+            #[cfg(feature = "test-diagnostics")]
+            window_input: old.window_input,
         };
         let id = p.new_select(n);
         let defn = crate::window::sqlite3_window_list_dup(p, old.p_win_defn);

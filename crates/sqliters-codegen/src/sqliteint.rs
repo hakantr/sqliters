@@ -410,6 +410,8 @@ pub struct Select {
     pub p_win: WindowId,
     /// List of named window definitions
     pub p_win_defn: WindowId,
+    #[cfg(feature = "test-diagnostics")]
+    pub window_input: bool,
 }
 
 /// `struct SelectDest`

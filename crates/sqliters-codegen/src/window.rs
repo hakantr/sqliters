@@ -480,6 +480,8 @@ pub fn sqlite3_window_rewrite(p: &mut Parse, sel: SelectId) -> i32 {
         }
 
         let sub = sqlite3_select_new(p, sublist, src, wh, group_by, having, sort, 0, ExprId::NULL);
+        #[cfg(feature = "test-diagnostics")]
+        { p.sm(sub).window_input = true; }
         let new_src = crate::build::sqlite3_src_list_append(p, SrcListId::NULL, None, None);
         p.sm(sel).p_src = new_src;
         if new_src.nn() && crate::build::sqlite3_src_item_attach_subquery(p, new_src, 0, sub, false) {

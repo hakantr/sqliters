@@ -4644,6 +4644,17 @@ impl Connection {
         Ok(())
     }
 
+    /// Arms one window-input sorter reservation in this connection.
+    #[cfg(feature = "test-diagnostics")]
+    #[doc(hidden)]
+    pub fn fail_next_window_sort_reserve_for_testing(&self) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.db_set.fail_next_window_sort_reserve = true;
+        Ok(())
+    }
+
     /// Reloads the in-memory schema catalog from Page 1 (`sqlite_schema`).
     pub fn reload_schema(&self) -> Result<()> {
         let mut session = self.shared.enter()?;

@@ -10,7 +10,7 @@ license.workspace = true
 workspace = true
 
 [features]
-test-diagnostics = ["sqliters-ext/test-diagnostics"]
+test-diagnostics = ["sqliters-ext/test-diagnostics", "sqliters-codegen/test-diagnostics"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

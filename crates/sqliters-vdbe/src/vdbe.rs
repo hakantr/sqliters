@@ -105,6 +105,11 @@ pub trait VdbeHost {
     fn find_worker_sort_collation(&mut self, name: &str) -> Option<CollRt> {
         self.find_collation(name)
     }
+    #[cfg(feature = "test-diagnostics")]
+    #[doc(hidden)]
+    fn take_window_sort_reserve_fault(&mut self) -> bool {
+        false
+    }
     /// `pFunc->xSFunc(pCtx, argc, argv)` of a scalar function.
     fn call_function(&mut self, func: &FuncDef, args: &[RuntimeValue]) -> Result<RuntimeValue>;
     /// Preserves the call context of OP_PureFunc when the host supports it.
@@ -7151,6 +7156,12 @@ impl Vdbe {
                         return Err(internal("not a sorter"));
                     };
                     s.set_mmap_limit(host.sorter_mmap_limit());
+                    #[cfg(feature = "test-diagnostics")]
+                    s.write_checked_with_reserve_fault(&self.a_mem[op.p2 as usize].z, || {
+                        self.frames.is_empty() && prog.window_input_sorters.contains(&op.p1)
+                            && host.take_window_sort_reserve_fault()
+                    })?;
+                    #[cfg(not(feature = "test-diagnostics"))]
                     s.write_checked(&self.a_mem[op.p2 as usize].z)?;
                 }
 

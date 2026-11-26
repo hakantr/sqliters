@@ -355,6 +355,8 @@ pub struct DatabaseSet {
     pub(crate) mmap_limit: i64,
     sorter_mmap_limit: Option<Arc<AtomicI32>>,
     #[cfg(feature = "test-diagnostics")]
+    pub(crate) fail_next_window_sort_reserve: bool,
+    #[cfg(feature = "test-diagnostics")]
     pub(crate) wal_commit_events: Option<Vec<(String, u32)>>,
 }
 
@@ -467,6 +469,8 @@ impl DatabaseSet {
             next_auto_vacuum: None,
             mmap_limit: 0,
             sorter_mmap_limit: None,
+            #[cfg(feature = "test-diagnostics")]
+            fail_next_window_sort_reserve: false,
             #[cfg(feature = "test-diagnostics")]
             wal_commit_events: None,
             xferopt_delta: std::sync::atomic::AtomicU64::new(0),
@@ -1253,6 +1257,13 @@ impl DatabaseSet {
 
     pub(crate) fn set_sorter_mmap_limit(&mut self, limit: i32) {
         self.share_sorter_mmap_limit().store(limit, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_window_sort_reserve_fault(&mut self) -> bool {
+        #[cfg(feature = "test-diagnostics")]
+        { std::mem::take(&mut self.fail_next_window_sort_reserve) }
+        #[cfg(not(feature = "test-diagnostics"))]
+        { false }
     }
 
     /// Current `PRAGMA temp_store` mode.

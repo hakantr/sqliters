@@ -158,6 +158,8 @@ pub fn sqlite3_select_new(
         p_with: WithId::NULL,
         p_win: WindowId::NULL,
         p_win_defn: WindowId::NULL,
+        #[cfg(feature = "test-diagnostics")]
+        window_input: false,
     })
 }
 
@@ -4862,6 +4864,10 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
     // If there is an ORDER BY clause, then we need to sort the results and send them to the
     // callback one by one. tag-select-0900
     if s_sort.p_order_by.nn() {
+        #[cfg(feature = "test-diagnostics")]
+        if p.s(sel).window_input && (s_sort.sort_flags & SORTFLAG_USE_SORTER) != 0 {
+            p.v.window_input_sorters.push(s_sort.i_e_cursor);
+        }
         let n = p.l(e_list).n_expr();
         generate_sort_tail(p, sel, &mut s_sort, n, dest);
     }

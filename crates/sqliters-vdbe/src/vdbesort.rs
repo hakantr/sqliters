@@ -1051,6 +1051,19 @@ impl VdbeSorter {
     }
 
     pub(crate) fn write_checked(&mut self, val: &[u8]) -> SqlResult<()> {
+        self.write_checked_with_reserve_fault(val, || false)
+    }
+
+    pub(crate) fn write_checked_with_reserve_fault(
+        &mut self,
+        val: &[u8],
+        fail_first_reserve: impl FnOnce() -> bool,
+    ) -> SqlResult<()> {
+        let no_mem = |_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str());
+        let mut record = Vec::new();
+        let capacity = if self.largest_pma_record == 0 && fail_first_reserve() { usize::MAX } else { val.len() };
+        record.try_reserve_exact(capacity).map_err(no_mem)?;
+        record.extend_from_slice(val);
         // (the typeMask bookkeeping selects among comparators that give the same order)
         let n_req = val.len() as i64 + SZ_SORTER_RECORD;
         let n_pma = val.len() as i64 + sqlite3_varint_len(val.len() as u64) as i64;
@@ -1066,13 +1079,14 @@ impl VdbeSorter {
                 self.i_memory = 0;
             }
         }
+        self.list.try_reserve(1).map_err(no_mem)?;
         self.sz_pma += n_pma;
         self.largest_pma_record = self.largest_pma_record.max(n_pma as usize);
         if self.use_a_memory {
             // ROUND8(nReq)
             self.i_memory += (n_req + 7) & !7;
         }
-        self.list.push(val.to_vec());
+        self.list.push(record);
         Ok(())
     }
 

@@ -2470,6 +2470,11 @@ macro_rules! host_common {
             self.dbs().sorter_mmap_limit()
         }
 
+        #[cfg(feature = "test-diagnostics")]
+        fn take_window_sort_reserve_fault(&mut self) -> bool {
+            self.dbs().take_window_sort_reserve_fault()
+        }
+
         fn share_sorter_mmap_limit(&mut self) -> Option<Arc<AtomicI32>> {
             Some(self.dbs().share_sorter_mmap_limit())
         }
