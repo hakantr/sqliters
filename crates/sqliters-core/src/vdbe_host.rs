@@ -2793,7 +2793,7 @@ impl VdbeHost for WriteHost<'_, '_> {
     fn vtab_open(&mut self, vt: &P4Vtab) -> Result<Box<dyn sqliters_types::VirtualCursor>> {
         let db = self.vtab_db(vt)?;
         let reg = self.ctx.db_set.vtab_registry_mut();
-        let table = reg.checkout_vtab_instance(&db, &vt.name)?;
+        let table = reg.checkout_vtab_by_p4(&db, &vt.name, vt.id)?;
         let r = crate::vtab::catch_callback_panic("vtab xOpen", || table.open());
         self.ctx.db_set.vtab_registry_mut().restore_vtab(&db, &vt.name, table);
         let mut cur = r?;
@@ -2848,7 +2848,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             // "if( pTab->u.vtab.p==0 ) break;"
             return Ok(None);
         }
-        let mut table = self.ctx.db_set.vtab_registry_mut().checkout_vtab_instance(&db, &vt.name)?;
+        let mut table = self.ctx.db_set.vtab_registry_mut().checkout_vtab_by_p4(&db, &vt.name, vt.id)?;
         let r = {
             let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
             crate::vtab::catch_callback_panic("vtab xIntegrity", || table.integrity(&mut host_ctx, &db, &vt.name, is_quick))

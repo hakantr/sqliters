@@ -339,6 +339,9 @@ pub struct DatabaseSet {
     /// a program): C's program then runs `renameTestSchema()` (see
     /// [`DbSlot::c_rowest_clamped`]) even when it fails later.
     pub c_alter_compiled: bool,
+    /// The ALTER TABLE statement being run has rewritten the catalogue and read it again
+    /// (C's `OP_ParseSchema` with P4==0, before the after-rename checks).
+    pub c_alter_reparsed: bool,
     c_analyzed: Vec<usize>,
     c_encoding_fixed: bool,
     /// Number of times C would have run `sqlite3ExpirePreparedStatements(db, 0)` (`OP_Expire`
@@ -461,6 +464,7 @@ impl DatabaseSet {
             c_cookie_ahead: None,
             late_drop_cookie_ahead: None,
             c_alter_compiled: false,
+            c_alter_reparsed: false,
             c_analyzed: Vec::new(),
             c_encoding_fixed: false,
             c_expire_seq: 0,
@@ -1088,6 +1092,7 @@ impl DatabaseSet {
     /// [`Self::c_note_cookie_ahead`].
     pub fn c_apply_cookie_ahead(&mut self) {
         if let Some(i_db) = self.c_cookie_ahead.take() {
+            self.c_vtab_schema_clear(i_db);
             for i in [i_db, 1] {
                 if let Some(slot) = self.slots.get_mut(i)
                     && slot.c_loaded
@@ -1124,6 +1129,18 @@ impl DatabaseSet {
         for slot in &mut self.slots {
             slot.c_clear_schema();
         }
+        self.vtab_registry.retire_schemas(None);
+    }
+
+    /// `sqlite3SchemaClear` of database `i_db` and of temp (`sqlite3ResetOneSchema`, and
+    /// `OP_ParseSchema` with P4==0 on both): the virtual tables of those schemas are
+    /// connected anew by their next use (see `VTabRegistry::retire_schemas`).
+    pub fn c_vtab_schema_clear(&mut self, i_db: usize) {
+        let names: Vec<String> = [i_db, 1]
+            .iter()
+            .filter_map(|&i| self.slots.get(i).map(|slot| slot.name.clone()))
+            .collect();
+        self.vtab_registry.retire_schemas(Some(&names));
     }
 
     /// Records stale in-memory schema state left on `state.db_idx` after a late `DROP COLUMN`
@@ -1162,6 +1179,7 @@ impl DatabaseSet {
     /// `OP_ParseSchema` with P4==0 (ALTER TABLE, `renameReloadSchema()`): the schema of
     /// database `i_db` is cleared and read again, then the same for the temp database.
     pub fn c_reparse_schema(&mut self, i_db: usize) {
+        self.c_vtab_schema_clear(i_db);
         let rev = self.c_flags_toggled & 0x1000 != 0;
         for i in [i_db, 1] {
             if let Some(slot) = self.slots.get_mut(i)

@@ -168,6 +168,15 @@ pub struct ConnectedVTabEntry {
     /// `in_tx` is set; meaningful only while it is). Transaction callbacks fan out in this
     /// order, as C SQLite walks `db->aVTrans`.
     pub tx_seq: u64,
+    /// Identifies the instance within the registry (assigned by `insert_connected`), also
+    /// after a schema clear has retired it in favour of a new instance of the same table.
+    pub instance_id: u64,
+    /// While the instance is checked out: the address of its box (see `restore_vtab`).
+    pub busy_addr: usize,
+    /// What a `P4_VTAB` operand names the instance by (C: the VTable address, `vtab:%p`):
+    /// the address of the module's table object, fixed for the instance's life and kept when
+    /// a schema clear retires it, so a running statement still reaches it.
+    pub p4_id: u64,
 }
 
 impl ConnectedVTabEntry {
@@ -184,6 +193,13 @@ impl ConnectedVTabEntry {
 #[inline(always)]
 fn name_eq_ignore_case(a: &str, b: &str) -> bool {
     a == b || a.eq_ignore_ascii_case(b)
+}
+
+/// The heap address of a checked-out instance: it identifies the instance while its box is
+/// out of the registry.
+#[inline]
+fn vt_box_addr(vt: &Box<dyn VirtualTable>) -> usize {
+    std::ptr::from_ref::<dyn VirtualTable>(&**vt).cast::<()>() as usize
 }
 
 const MAX_SUB_SQL_CACHE_ENTRIES: usize = 128;
@@ -213,9 +229,16 @@ pub struct VTabRegistry {
     sub_sql_cache: HashMap<String, Arc<Stmt>>,
     fts5_aux: Arc<Fts5AuxRegistry>,
     /// Recycled name buffer for [`Self::take_active_tx_vtabs`] (carries no state).
-    tx_names_scratch: Vec<(u64, String, String)>,
+    tx_names_scratch: Vec<(u64, u64, String, String)>,
     /// Next [`ConnectedVTabEntry::tx_seq`] to hand out.
     next_tx_seq: u64,
+    /// Instances whose schema was cleared (`sqlite3SchemaClear` -> `vtabDisconnectAll`) while
+    /// they were checked out or part of the open transaction: no lookup by name finds them,
+    /// they still take the callbacks of that transaction, and they are disconnected once
+    /// released (`sqlite3VtabUnlock`).
+    retired: Vec<ConnectedVTabEntry>,
+    /// Last [`ConnectedVTabEntry::instance_id`] handed out.
+    next_instance_id: u64,
     pub trusted_schema: bool,
     pub defensive_mode: bool,
     /// The `SQLITE_WriteSchema` flag bit (see `DatabaseSet::writable_schema_flag`).
@@ -256,6 +279,8 @@ impl VTabRegistry {
             fts5_aux: Arc::clone(&fts5_aux),
             tx_names_scratch: Vec::new(),
             next_tx_seq: 0,
+            retired: Vec::new(),
+            next_instance_id: 0,
             trusted_schema: true,
             defensive_mode: false,
             writable_schema_flag: false,
@@ -411,11 +436,30 @@ impl VTabRegistry {
     /// The entry the port of C's code generator named by its address (`P4_VTAB` operand id,
     /// see `cgen.rs` `vtab_connect`), else the first connected table of that name.
     pub fn get_connected_by_id(&self, table_name: &str, id: u64) -> Option<&ConnectedVTabEntry> {
-        let bucket = self.get_bucket(table_name)?;
+        let bucket = self.get_bucket(table_name);
         bucket
+            .and_then(|b| b.iter().find(|e| e.p4_id == id))
+            .or_else(|| self.retired.iter().find(|e| e.p4_id == id))
+            .or_else(|| bucket?.iter().find(|e| name_eq_ignore_case(&e.table_name, table_name)))
+    }
+
+    /// [`Self::checkout_vtab_instance`] of the instance a `P4_VTAB` operand names (a retired
+    /// one included), else of the current table of that name.
+    pub fn checkout_vtab_by_p4(
+        &mut self,
+        db_name: &str,
+        table_name: &str,
+        id: u64,
+    ) -> Result<Box<dyn VirtualTable>> {
+        if let Some(instance) = self
+            .retired
             .iter()
-            .find(|e| (*e as *const ConnectedVTabEntry) as usize as u64 == id)
-            .or_else(|| bucket.iter().find(|e| name_eq_ignore_case(&e.table_name, table_name)))
+            .find(|e| e.p4_id == id)
+            .map(|e| e.instance_id)
+        {
+            return self.checkout_vtab_by_id(instance, table_name);
+        }
+        self.checkout_vtab_instance(db_name, table_name)
     }
 
     /// Returns a reference to a connected virtual table entry if present.
@@ -453,7 +497,37 @@ impl VTabRegistry {
     }
 
     /// Inserts a newly created or connected virtual table entry.
-    pub fn insert_connected(&mut self, entry: ConnectedVTabEntry) {
+    pub fn insert_connected(&mut self, mut entry: ConnectedVTabEntry) {
+        self.next_instance_id += 1;
+        entry.instance_id = self.next_instance_id;
+        entry.p4_id = match &entry.state {
+            VTabInstanceState::Available(vt) if std::mem::size_of_val(&**vt) > 0 => {
+                vt_box_addr(vt) as u64
+            }
+            // (a module's table object can have size zero: its address names nothing)
+            _ => 0xF000_0000_0000_0000 | entry.instance_id,
+        };
+        // The statement that connects the table anew (sqlite3LockAndPrepare, or the
+        // reprepare of a statement that held the old VTable) releases the old one: the new
+        // instance is connected first, then the retired one is disconnected.
+        if !self.retired.is_empty() {
+            let mut i = 0;
+            while i < self.retired.len() {
+                let old = &self.retired[i];
+                if !old.in_tx
+                    && matches!(old.state, VTabInstanceState::Available(_))
+                    && name_eq_ignore_case(&old.table_name, &entry.table_name)
+                    && name_eq_ignore_case(&old.db_name, &entry.db_name)
+                {
+                    let mut old = self.retired.swap_remove(i);
+                    if let VTabInstanceState::Available(ref mut vt) = old.state {
+                        let _ = vt.disconnect();
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
         let key = entry.table_name.to_ascii_lowercase();
         let bucket = self.connected.entry(key).or_default();
         if let Some(slot) = bucket
@@ -517,13 +591,107 @@ impl VTabRegistry {
 
     /// Invalidates shadow-table caches across all currently available virtual table instances.
     pub fn invalidate_all_shadow_caches(&mut self) {
-        for bucket in self.connected.values_mut() {
-            for entry in bucket.iter_mut() {
-                if let VTabInstanceState::Available(ref mut vt) = entry.state {
-                    vt.invalidate_shadow_cache();
-                }
+        for entry in self.connected.values_mut().flatten().chain(self.retired.iter_mut()) {
+            if let VTabInstanceState::Available(ref mut vt) = entry.state {
+                vt.invalidate_shadow_cache();
             }
         }
+    }
+
+    /// `sqlite3SchemaClear` of the databases named in `db_names` (every database when
+    /// `None`): `sqlite3VtabClear` -> `vtabDisconnectAll` takes each table's VTable off the
+    /// Table object, so the next statement that uses the table connects it anew.
+    /// `sqlite3VtabUnlock` disconnects the old VTable once nothing references it: the open
+    /// transaction, a running callback and the prepared statements that used it (which the
+    /// next use of the table prepares again). The old instance is therefore disconnected
+    /// when the table is next connected (see `insert_connected`), or when the connection
+    /// closes or detaches the database. An eponymous table belongs to its module
+    /// (`Module.pEpoTab`), not to a schema, and stays.
+    pub fn retire_schemas(&mut self, db_names: Option<&[String]>) {
+        if self.connected.is_empty() {
+            return;
+        }
+        let in_scope = |db: &str| {
+            db_names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(db)))
+        };
+        let mut removed = Vec::new();
+        self.connected.retain(|_, bucket| {
+            let mut i = 0;
+            while i < bucket.len() {
+                if !bucket[i].is_eponymous && in_scope(&bucket[i].db_name) {
+                    removed.push(bucket.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            !bucket.is_empty()
+        });
+        self.retired.extend(removed);
+    }
+
+    /// The entry of instance `id`, current or retired.
+    fn entry_by_id_mut(&mut self, id: u64) -> Option<&mut ConnectedVTabEntry> {
+        if let Some(pos) = self.retired.iter().position(|e| e.instance_id == id) {
+            return self.retired.get_mut(pos);
+        }
+        self.connected
+            .values_mut()
+            .flatten()
+            .find(|e| e.instance_id == id)
+    }
+
+    /// [`Self::checkout_vtab_instance`] of instance `id` (a transaction callback).
+    pub fn checkout_vtab_by_id(
+        &mut self,
+        id: u64,
+        table_name: &str,
+    ) -> Result<Box<dyn VirtualTable>> {
+        let entry = self.entry_by_id_mut(id).ok_or_else(|| {
+            SqliteError::new(ErrorCode::Error, format!("no such table: {table_name}"))
+        })?;
+        let prev = std::mem::replace(&mut entry.state, VTabInstanceState::Busy);
+        match prev {
+            VTabInstanceState::Available(vt) => {
+                entry.busy_addr = vt_box_addr(&vt);
+                Ok(vt)
+            }
+            VTabInstanceState::Busy => Err(SqliteError::new(
+                ErrorCode::Locked,
+                format!("virtual table \"{table_name}\" is locked"),
+            )),
+        }
+    }
+
+    /// Puts instance `id` back after [`Self::checkout_vtab_by_id`].
+    pub fn restore_vtab_by_id(&mut self, id: u64, vt: Box<dyn VirtualTable>) {
+        if let Some(entry) = self.entry_by_id_mut(id) {
+            entry.state = VTabInstanceState::Available(vt);
+        }
+    }
+
+    /// Instance `id` leaves the transaction (xCommit / xRollback done). A retired instance
+    /// is still referenced by the statements that used it, see `retire_schemas`.
+    pub fn leave_tx_by_id(&mut self, id: u64) {
+        if let Some(entry) = self.entry_by_id_mut(id) {
+            entry.in_tx = false;
+        }
+    }
+
+    /// `(instance_id, db_name, table_name)` of the tables in the current transaction, retired
+    /// ones included, in the order in which they joined it.
+    pub fn active_tx_instances(&self) -> Vec<(u64, String, String)> {
+        let mut active: Vec<&ConnectedVTabEntry> = self
+            .connected
+            .values()
+            .flatten()
+            .chain(self.retired.iter())
+            .filter(|e| e.in_tx)
+            .collect();
+        active.sort_unstable_by_key(|e| e.tx_seq);
+        active
+            .into_iter()
+            .map(|e| (e.instance_id, e.db_name.clone(), e.table_name.clone()))
+            .collect()
     }
 
     /// Disconnects all connected virtual tables belonging to `db_name` (e.g. on `DETACH` or schema reload).
@@ -540,6 +708,14 @@ impl VTabRegistry {
             }
             !bucket.is_empty()
         });
+        let mut i = 0;
+        while i < self.retired.len() {
+            if self.retired[i].db_name.eq_ignore_ascii_case(db_name) {
+                removed_entries.push(self.retired.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
         for mut entry in removed_entries {
             if let VTabInstanceState::Available(ref mut vt) = entry.state {
                 let _ = vt.disconnect();
@@ -551,11 +727,10 @@ impl VTabRegistry {
     pub fn disconnect_all(&mut self) {
         let drained: Vec<Vec<ConnectedVTabEntry>> =
             self.connected.drain().map(|(_, b)| b).collect();
-        for bucket in drained {
-            for mut entry in bucket {
-                if let VTabInstanceState::Available(ref mut vt) = entry.state {
-                    let _ = vt.disconnect();
-                }
+        let retired = std::mem::take(&mut self.retired);
+        for mut entry in drained.into_iter().flatten().chain(retired) {
+            if let VTabInstanceState::Available(ref mut vt) = entry.state {
+                let _ = vt.disconnect();
             }
         }
     }
@@ -573,7 +748,10 @@ impl VTabRegistry {
         })?;
         let prev = std::mem::replace(&mut entry.state, VTabInstanceState::Busy);
         match prev {
-            VTabInstanceState::Available(vt) => Ok(vt),
+            VTabInstanceState::Available(vt) => {
+                entry.busy_addr = vt_box_addr(&vt);
+                Ok(vt)
+            }
             VTabInstanceState::Busy => Err(SqliteError::new(
                 ErrorCode::Locked,
                 format!("virtual table \"{table_name}\" is locked"),
@@ -598,6 +776,7 @@ impl VTabRegistry {
         let prev = std::mem::replace(&mut entry.state, VTabInstanceState::Busy);
         match prev {
             VTabInstanceState::Available(vt) => {
+                entry.busy_addr = vt_box_addr(&vt);
                 let decl = Arc::clone(&entry.declared);
                 let risk = entry.effective_risk_flags();
                 Ok((vt, decl, risk))
@@ -609,9 +788,22 @@ impl VTabRegistry {
         }
     }
 
-    /// Restores a previously checked-out `Box<dyn VirtualTable>` back into its slot.
+    /// Restores a previously checked-out `Box<dyn VirtualTable>` back into its slot. An
+    /// instance retired while it was checked out goes back to its retired entry.
     #[inline]
     pub fn restore_vtab(&mut self, db_name: &str, table_name: &str, vt: Box<dyn VirtualTable>) {
+        if !self.retired.is_empty() {
+            let addr = vt_box_addr(&vt);
+            if let Some(pos) = self.retired.iter().position(|e| {
+                matches!(e.state, VTabInstanceState::Busy)
+                    && e.busy_addr == addr
+                    && name_eq_ignore_case(&e.table_name, table_name)
+                    && name_eq_ignore_case(&e.db_name, db_name)
+            }) {
+                self.retired[pos].state = VTabInstanceState::Available(vt);
+                return;
+            }
+        }
         if let Some(entry) = self.get_connected_mut(db_name, table_name) {
             entry.state = VTabInstanceState::Available(vt);
         }
@@ -620,7 +812,8 @@ impl VTabRegistry {
     /// Returns `true` if any connected virtual table is currently participating in a transaction (`in_tx`).
     #[inline]
     pub fn has_any_in_tx(&self) -> bool {
-        !self.connected.is_empty() && self.connected.values().flatten().any(|e| e.in_tx)
+        (!self.connected.is_empty() && self.connected.values().flatten().any(|e| e.in_tx))
+            || self.retired.iter().any(|e| e.in_tx)
     }
 
     /// Marks `(db_name, table_name)` as participating in the current transaction, after the
@@ -643,6 +836,7 @@ impl VTabRegistry {
             .connected
             .values()
             .flatten()
+            .chain(self.retired.iter())
             .filter(|e| e.in_tx)
             .collect();
         active.sort_unstable_by_key(|e| e.tx_seq);
@@ -656,31 +850,38 @@ impl VTabRegistry {
     /// table_name)` written into a buffer recycled between calls so the per-statement savepoint
     /// fan-out does not allocate. Hand the vector back with [`Self::recycle_tx_vtab_names`]
     /// when done.
-    pub fn take_active_tx_vtabs(&mut self) -> Vec<(u64, String, String)> {
+    pub fn take_active_tx_vtabs(&mut self) -> Vec<(u64, u64, String, String)> {
         let mut out = std::mem::take(&mut self.tx_names_scratch);
         let mut n = 0usize;
-        for e in self.connected.values().flatten().filter(|e| e.in_tx) {
-            if let Some((seq, db_name, table_name)) = out.get_mut(n) {
+        for e in self
+            .connected
+            .values()
+            .flatten()
+            .chain(self.retired.iter())
+            .filter(|e| e.in_tx)
+        {
+            if let Some((seq, id, db_name, table_name)) = out.get_mut(n) {
                 *seq = e.tx_seq;
+                *id = e.instance_id;
                 db_name.clear();
                 db_name.push_str(&e.db_name);
                 table_name.clear();
                 table_name.push_str(&e.table_name);
             } else {
-                out.push((e.tx_seq, e.db_name.clone(), e.table_name.clone()));
+                out.push((e.tx_seq, e.instance_id, e.db_name.clone(), e.table_name.clone()));
             }
             n += 1;
         }
         out.truncate(n);
         if n > 1 {
-            out.sort_unstable_by_key(|(seq, _, _)| *seq);
+            out.sort_unstable_by_key(|(seq, _, _, _)| *seq);
         }
         out
     }
 
     /// Returns a vector obtained from [`Self::take_active_tx_vtabs`] for reuse.
     #[inline]
-    pub fn recycle_tx_vtab_names(&mut self, names: Vec<(u64, String, String)>) {
+    pub fn recycle_tx_vtab_names(&mut self, names: Vec<(u64, u64, String, String)>) {
         self.tx_names_scratch = names;
     }
 
@@ -1420,6 +1621,9 @@ pub fn ensure_vtab_connected(
             state: VTabInstanceState::Available(vt_box),
             in_tx: false,
             tx_seq: 0,
+            instance_id: 0,
+            busy_addr: 0,
+            p4_id: 0,
         };
         ctx.db_set.vtab_registry_mut().insert_connected(entry);
         return Ok(Some((db_name, vt_def.name, declared, effective_risk)));
@@ -1462,6 +1666,9 @@ pub fn ensure_vtab_connected(
                 state: VTabInstanceState::Available(vt_box),
                 in_tx: false,
                 tx_seq: 0,
+                instance_id: 0,
+                busy_addr: 0,
+                p4_id: 0,
             };
             ctx.db_set.vtab_registry_mut().insert_connected(entry);
             return Ok(Some((db_name, mod_name, declared, effective_risk)));
@@ -2713,23 +2920,22 @@ pub fn vtab_perform_update_with_nochange(
     res
 }
 
-/// Invokes `VirtualTable::sync` on all virtual tables participating in the current transaction.
+/// Invokes `VirtualTable::sync` on all virtual tables participating in the current transaction
+/// (retired instances included: `db->aVTrans` still holds them).
 pub fn vtab_sync_all(ctx: &mut ExecContext<'_>) -> Result<()> {
-    let active = ctx.db_set.vtab_registry().active_tx_vtabs();
-    for (db_name, table_name) in active {
+    let active = ctx.db_set.vtab_registry().active_tx_instances();
+    for (id, db_name, table_name) in active {
         let mut vt = ctx
             .db_set
             .vtab_registry_mut()
-            .checkout_vtab_instance(&db_name, &table_name)?;
+            .checkout_vtab_by_id(id, &table_name)?;
         let res = {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             host_ctx.syncing = true;
             let result = catch_callback_panic("vtab xSync", || vt.sync(&mut host_ctx));
             result.and_then(|()| host_ctx.sync_error.map_or(Ok(()), Err))
         };
-        ctx.db_set
-            .vtab_registry_mut()
-            .restore_vtab(&db_name, &table_name, vt);
+        ctx.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
         res?;
     }
     Ok(())
@@ -2737,13 +2943,13 @@ pub fn vtab_sync_all(ctx: &mut ExecContext<'_>) -> Result<()> {
 
 /// Invokes `VirtualTable::commit` on all virtual tables participating in the current transaction.
 pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
-    let active = ctx.db_set.vtab_registry().active_tx_vtabs();
+    let active = ctx.db_set.vtab_registry().active_tx_instances();
     let mut first_err: Option<SqliteError> = None;
-    for (db_name, table_name) in active {
+    for (id, db_name, table_name) in active {
         let Ok(mut vt) = ctx
             .db_set
             .vtab_registry_mut()
-            .checkout_vtab_instance(&db_name, &table_name)
+            .checkout_vtab_by_id(id, &table_name)
         else {
             continue;
         };
@@ -2751,16 +2957,9 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             catch_callback_panic("vtab xCommit", || vt.commit(&mut host_ctx))
         };
-        ctx.db_set
-            .vtab_registry_mut()
-            .restore_vtab(&db_name, &table_name, vt);
-        if let Some(entry) = ctx
-            .db_set
-            .vtab_registry_mut()
-            .get_connected_mut(&db_name, &table_name)
-        {
-            entry.in_tx = false;
-        }
+        let registry = ctx.db_set.vtab_registry_mut();
+        registry.restore_vtab_by_id(id, vt);
+        registry.leave_tx_by_id(id);
         if let Err(e) = res
             && first_err.is_none()
         {
@@ -2775,12 +2974,12 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
 
 /// Invokes `VirtualTable::rollback` on all virtual tables participating in the current transaction.
 pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
-    let active = ctx.db_set.vtab_registry().active_tx_vtabs();
-    for (db_name, table_name) in active {
+    let active = ctx.db_set.vtab_registry().active_tx_instances();
+    for (id, db_name, table_name) in active {
         let Ok(mut vt) = ctx
             .db_set
             .vtab_registry_mut()
-            .checkout_vtab_instance(&db_name, &table_name)
+            .checkout_vtab_by_id(id, &table_name)
         else {
             continue;
         };
@@ -2788,16 +2987,9 @@ pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             let _ = catch_callback_panic("vtab xRollback", || vt.rollback(&mut host_ctx));
         }
-        ctx.db_set
-            .vtab_registry_mut()
-            .restore_vtab(&db_name, &table_name, vt);
-        if let Some(entry) = ctx
-            .db_set
-            .vtab_registry_mut()
-            .get_connected_mut(&db_name, &table_name)
-        {
-            entry.in_tx = false;
-        }
+        let registry = ctx.db_set.vtab_registry_mut();
+        registry.restore_vtab_by_id(id, vt);
+        registry.leave_tx_by_id(id);
     }
 }
 
@@ -2815,11 +3007,11 @@ pub fn vtab_savepoint_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
     let idx = idx.wrapping_sub(vtab_tx_savepoint_offset(ctx));
     let active = ctx.db_set.vtab_registry_mut().take_active_tx_vtabs();
     let mut result = Ok(());
-    for (_, db_name, table_name) in &active {
+    for (_, id, db_name, table_name) in &active {
         let mut vt = match ctx
             .db_set
             .vtab_registry_mut()
-            .checkout_vtab_instance(db_name, table_name)
+            .checkout_vtab_by_id(*id, table_name)
         {
             Ok(vt) => vt,
             Err(e) => {
@@ -2832,9 +3024,7 @@ pub fn vtab_savepoint_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
             catch_callback_panic("vtab xSavepoint", || vt.savepoint(&mut host_ctx, idx))
                 .map_err(vtab_savepoint_hook_error)
         };
-        ctx.db_set
-            .vtab_registry_mut()
-            .restore_vtab(db_name, table_name, vt);
+        ctx.db_set.vtab_registry_mut().restore_vtab_by_id(*id, vt);
         if let Err(e) = res {
             result = Err(e);
             break;
@@ -2854,11 +3044,11 @@ pub fn vtab_release_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
     let idx = idx.wrapping_sub(vtab_tx_savepoint_offset(ctx));
     let active = ctx.db_set.vtab_registry_mut().take_active_tx_vtabs();
     let mut result = Ok(());
-    for (_, db_name, table_name) in &active {
+    for (_, id, db_name, table_name) in &active {
         let mut vt = match ctx
             .db_set
             .vtab_registry_mut()
-            .checkout_vtab_instance(db_name, table_name)
+            .checkout_vtab_by_id(*id, table_name)
         {
             Ok(vt) => vt,
             Err(e) => {
@@ -2871,9 +3061,7 @@ pub fn vtab_release_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
             catch_callback_panic("vtab xRelease", || vt.release(&mut host_ctx, idx))
                 .map_err(vtab_savepoint_hook_error)
         };
-        ctx.db_set
-            .vtab_registry_mut()
-            .restore_vtab(db_name, table_name, vt);
+        ctx.db_set.vtab_registry_mut().restore_vtab_by_id(*id, vt);
         if let Err(e) = res {
             result = Err(e);
             break;
@@ -2886,20 +3074,18 @@ pub fn vtab_release_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
 /// Invokes `VirtualTable::rollback_to` on all virtual tables participating in the current transaction.
 pub fn vtab_rollback_to_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
     let idx = idx.wrapping_sub(vtab_tx_savepoint_offset(ctx));
-    let active = ctx.db_set.vtab_registry().active_tx_vtabs();
-    for (db_name, table_name) in active {
+    let active = ctx.db_set.vtab_registry().active_tx_instances();
+    for (id, db_name, table_name) in active {
         let mut vt = ctx
             .db_set
             .vtab_registry_mut()
-            .checkout_vtab_instance(&db_name, &table_name)?;
+            .checkout_vtab_by_id(id, &table_name)?;
         let res = {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             catch_callback_panic("vtab xRollbackTo", || vt.rollback_to(&mut host_ctx, idx))
                 .map_err(vtab_savepoint_hook_error)
         };
-        ctx.db_set
-            .vtab_registry_mut()
-            .restore_vtab(&db_name, &table_name, vt);
+        ctx.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
         res?;
     }
     Ok(())
@@ -4289,6 +4475,9 @@ mod tests {
             state: VTabInstanceState::Available(Box::new(NullTable)),
             in_tx: false,
             tx_seq: 0,
+            instance_id: 0,
+            busy_addr: 0,
+            p4_id: 0,
         }
     }
 
@@ -4322,7 +4511,7 @@ mod tests {
                 let taken = reg.take_active_tx_vtabs();
                 let got: Vec<(String, String)> = taken
                     .iter()
-                    .map(|(_, db_name, table_name)| (db_name.clone(), table_name.clone()))
+                    .map(|(_, _, db_name, table_name)| (db_name.clone(), table_name.clone()))
                     .collect();
                 assert_eq!(got, want, "round {round}");
                 reg.recycle_tx_vtab_names(taken);
@@ -4338,7 +4527,7 @@ mod tests {
             let taken = reg.take_active_tx_vtabs();
             let got: Vec<(String, String)> = taken
                 .iter()
-                .map(|(_, db_name, table_name)| (db_name.clone(), table_name.clone()))
+                .map(|(_, _, db_name, table_name)| (db_name.clone(), table_name.clone()))
                 .collect();
             assert_eq!(got, want, "round {round}");
             reg.recycle_tx_vtab_names(taken);

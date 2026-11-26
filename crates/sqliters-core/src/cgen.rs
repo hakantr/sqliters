@@ -446,7 +446,7 @@ impl Host for EngineHost<'_> {
         };
         // An address names the instance (C lists `vtab:%p`): the one of the registry entry (a
         // module's table object can have size zero)
-        let id = (entry as *const crate::vtab::ConnectedVTabEntry) as usize as u64;
+        let id = entry.p4_id;
         let mut ids = self.vtabs.borrow_mut();
         if !ids.iter().any(|(i, _, _)| *i == id) {
             ids.push((id, entry.db_name.clone(), entry.table_name.clone()));

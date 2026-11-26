@@ -4480,7 +4480,15 @@ fn execute_write_body_inner(
                 .map(|(id, _)| id.index())
                 .or_else(|| c_vtab_db(ctx.db_set, table));
             let c_compiled = std::mem::take(&mut ctx.db_set.c_alter_compiled);
+            ctx.db_set.c_alter_reparsed = false;
             if let Err(e) = exec_alter_table(ctx, table, action) {
+                // The schema was read again before the check that failed: C's OP_ParseSchema
+                // has cleared it, and with it the virtual tables of the database and temp.
+                if std::mem::take(&mut ctx.db_set.c_alter_reparsed)
+                    && let Some(i) = c_db
+                {
+                    ctx.db_set.c_vtab_schema_clear(i);
+                }
                 // C's RENAME COLUMN / DROP COLUMN program runs renameTestSchema() first: when
                 // it fails afterwards, the schema is not reloaded and the effect of that test
                 // on C's live tables stays (DbSlot::c_rowest_clamped)
@@ -4495,6 +4503,7 @@ fn execute_write_body_inner(
                 }
                 return Err(e);
             }
+            ctx.db_set.c_alter_reparsed = false;
             // C's ALTER TABLE ends with OP_ParseSchema (P4==0) on the database and on temp
             if let Some(i) = c_db {
                 ctx.db_set.c_reparse_schema(i);
@@ -39527,6 +39536,9 @@ fn exec_create_virtual_table(
             state: crate::vtab::VTabInstanceState::Available(vt),
             in_tx: false,
             tx_seq: 0,
+            instance_id: 0,
+            busy_addr: 0,
+            p4_id: 0,
         });
     // vtab.c `sqlite3VtabCallCreate`: the new table joins the transaction (`addToVTrans`)
     // without an xBegin call.
@@ -44599,6 +44611,7 @@ fn rename_table_in_catalogue(
                     format!("error in table {new_name} after rename"),
                 ));
             };
+            ctx.db_set.c_alter_reparsed = true;
             let _ = validate_table_and_indexes_static_after_alter(
                 db_id,
                 new_name,
@@ -44610,6 +44623,7 @@ fn rename_table_in_catalogue(
             )?;
         }
         if !legacy_mode {
+            ctx.db_set.c_alter_reparsed = true;
             validate_views_after_alter(ctx, db_id, "rename", AlterTriggerBinding::CatalogOwner)?;
         }
     }
@@ -45229,6 +45243,7 @@ fn exec_alter_table(
             *ctx.schema_changed_in_tx = true;
 
             if !writable_schema {
+                ctx.db_set.c_alter_reparsed = true;
                 let _ = validate_table_and_indexes_static_after_alter(
                     db_id,
                     &tbl.name,
@@ -45239,6 +45254,7 @@ fn exec_alter_table(
                     "rename",
                 )?;
                 if !legacy_mode {
+                    ctx.db_set.c_alter_reparsed = true;
                     validate_views_after_alter(ctx, db_id, "rename", AlterTriggerBinding::RenameColumn)?;
                 }
             }
@@ -45328,6 +45344,8 @@ fn exec_alter_table(
                     })
                     .unwrap_or_default();
 
+                ctx.db_set.c_alter_reparsed = true;
+
                 let _ = validate_table_and_indexes_static_after_alter(
                     db_id,
                     &tbl.name,
@@ -45386,6 +45404,7 @@ fn exec_alter_table(
 
             let post_reload_res: Result<()> = (|| {
                 if !writable_schema && !legacy_mode {
+                    ctx.db_set.c_alter_reparsed = true;
                     validate_views_after_alter(ctx, db_id, "drop column", AlterTriggerBinding::DropColumn)?;
                 }
 

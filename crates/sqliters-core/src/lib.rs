@@ -2287,6 +2287,9 @@ impl ConnectionInner {
                 let reloaded = !prev_loaded
                     || prev_cookie != slot.schema.schema_cookie
                     || prev_had_pages != slot.schema.had_pages;
+                // Another connection changed the schema: OP_Transaction / schemaIsValid find
+                // the cookie changed and call sqlite3ResetOneSchema.
+                let cookie_changed = prev_loaded && prev_cookie != slot.schema.schema_cookie;
                 // prepare.c sqlite3InitOne executes a schema SELECT. Its successful
                 // autocommit reader halt clears DeferFKs even during outer prepare.
                 let schema_select_finished = load_res.is_ok() || load_res.as_ref().is_err_and(|e|
@@ -2299,6 +2302,9 @@ impl ConnectionInner {
                 }
                 load_res?;
                 end_res?;
+                if cookie_changed {
+                    self.db_set.c_vtab_schema_clear(idx);
+                }
                 if reloaded { any_changed = true; }
             } else {
                 if sets_text_encoding { self.restore_main_schema_encoding(); }
@@ -2312,11 +2318,15 @@ impl ConnectionInner {
                 if idx == 0 && bt.pager().page_count() > 0 {
                     self.connection_encoding = bt.encoding();
                 }
+                let cookie_changed = prev_loaded && prev_cookie != slot.schema.schema_cookie;
                 if !prev_loaded
                     || prev_cookie != slot.schema.schema_cookie
                     || prev_had_pages != slot.schema.had_pages
                 {
                     any_changed = true;
+                }
+                if cookie_changed {
+                    self.db_set.c_vtab_schema_clear(idx);
                 }
             }
             for name in &self.db_set.slots()[idx].schema.c_collation_entries {
@@ -2374,6 +2384,7 @@ impl ConnectionInner {
                 || slot.schema.had_pages != has_pages
                 || slot.schema.schema_cookie != cur_cookie
             {
+                let cookie_changed = slot.schema.loaded && slot.schema.schema_cookie != cur_cookie;
                 slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot.name)?;
                 if idx == 0 && has_pages {
                     self.connection_encoding = bt.encoding();
@@ -2382,6 +2393,10 @@ impl ConnectionInner {
                     self.collations.note_entry(name);
                 }
                 any_changed = true;
+                if cookie_changed {
+                    // (sqlite3ResetOneSchema, as in refresh_schemas)
+                    self.db_set.c_vtab_schema_clear(idx);
+                }
             }
         }
         if any_changed {
