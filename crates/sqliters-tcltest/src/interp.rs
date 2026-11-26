@@ -3416,7 +3416,7 @@ impl<'scope> TclInterp<'scope> {
         let mut matches = Vec::new();
         for pat in &args[i..] {
             let (search_dir, file_pat, prefix) = if let Some(slash) = pat.rfind('/') {
-                let d = self.resolve_path(&pat[..slash]);
+                let d = self.resolve_path(&pat[..=slash]);
                 (d, &pat[slash + 1..], Some(&pat[..=slash]))
             } else {
                 (dir.clone(), pat.as_str(), None)
@@ -3424,6 +3424,9 @@ impl<'scope> TclInterp<'scope> {
             if let Ok(entries) = fs::read_dir(&search_dir) {
                 for entry in entries.flatten() {
                     let fname = entry.file_name().to_string_lossy().into_owned();
+                    if fname.starts_with('.') && !file_pat.starts_with('.') {
+                        continue;
+                    }
                     if glob_match(file_pat, &fname, false) {
                         if tails {
                             matches.push(fname);

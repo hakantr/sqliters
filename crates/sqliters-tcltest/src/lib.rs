@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod durability;
 pub mod expr;
+mod fs_metadata_fixture;
 mod fts5_fixture;
 pub mod harness;
 pub mod interp;

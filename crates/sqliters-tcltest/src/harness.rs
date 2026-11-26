@@ -374,6 +374,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("register_schema_module", "register_schema_module"),
     ("register_tclvar_module", "register_tclvar_module"),
     ("register_echo_module", "register_echo_module"),
+    ("register_fs_module", "register_fs_module"),
     ("register_tcl_module", "register_tcl_module"),
     ("register_cube_geom", "register_cube_geom"),
     ("register_circle_geom", "register_circle_geom"),
@@ -2319,6 +2320,15 @@ fn dispatch_host_builtin(
         "register_tclvar_module" => cmd_register_tclvar_module(host, interp, invoked_name, args),
         "register_tcl_module" => cmd_register_tcl_module(host, invoked_name, args),
         "register_echo_module" => cmd_register_echo_module(host, invoked_name, args),
+        "register_fs_module" => {
+            let [database] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            };
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, database)?;
+            crate::fs_metadata_fixture::register(&conn, &interp.cwd)
+                .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+            Ok(String::new())
+        }
         "register_cube_geom" | "register_circle_geom" | "register_box_geom" | "register_box_query" => {
             cmd_register_rtree_geometry(host, invoked_name, args)
         }
