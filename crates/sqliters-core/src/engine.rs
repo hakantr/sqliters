@@ -2252,6 +2252,8 @@ pub(crate) struct CteStore {
     nest_depth: usize,
     /// Schema reparsing in SQLite's `PARSE_MODE_RENAME` during ALTER TABLE.
     in_schema_rename: bool,
+    /// Preparation of SQL stored in a non-TEMP trigger.
+    in_persistent_trigger: bool,
     /// Per-query `Table.nTabRef` counter (`sqlite/src/select.c:6154`, max `65535`).
     tab_refs: CatalogRefMap,
     /// Column dependencies of ON expressions currently being resolved.
@@ -2267,6 +2269,14 @@ pub(crate) struct CteStore {
 impl CteStore {
     fn in_persistent_view(&self) -> Option<bool> {
         self.resolving_views.last().map(|(owner, _)| *owner != DatabaseId::TEMP)
+    }
+
+    fn in_persistent_sql(&self) -> bool {
+        self.in_persistent_view().unwrap_or(self.in_persistent_trigger)
+    }
+
+    fn for_trigger_body(in_persistent_trigger: bool) -> Self {
+        Self { in_persistent_trigger, ..Self::default() }
     }
 
     fn for_schema_rename() -> Self {
@@ -2385,6 +2395,7 @@ impl CteStore {
             nest_depth: next_nest,
             // viewGetColumnNames resolves the view's columns in PARSE_MODE_NORMAL.
             in_schema_rename: false,
+            in_persistent_trigger: self.in_persistent_trigger,
             tab_refs: Rc::clone(&self.tab_refs),
             join_on_scope: None,
             static_view_cache: Rc::clone(&self.static_view_cache),
@@ -2421,6 +2432,7 @@ impl CteStore {
             expanded_tabs: Rc::clone(&self.expanded_tabs),
             nest_depth: self.nest_depth,
             in_schema_rename: self.in_schema_rename,
+            in_persistent_trigger: self.in_persistent_trigger,
             tab_refs: Rc::clone(&self.tab_refs),
             join_on_scope: self.join_on_scope.clone(),
             static_view_cache: Rc::clone(&self.static_view_cache),
@@ -53801,6 +53813,7 @@ pub(crate) fn validate_and_infer_columns(
                 count_changes,
                 &mut coded_triggers,
                 0,
+                false,
             )?;
             reject_raise_in_top_level_insert(ins, db_set)?;
             Ok(cols)
@@ -53820,6 +53833,7 @@ pub(crate) fn validate_and_infer_columns(
                 count_changes,
                 &mut coded_triggers,
                 0,
+                false,
             )?;
             reject_raise_in_top_level_update(upd, db_set)?;
             Ok(cols)
@@ -53839,6 +53853,7 @@ pub(crate) fn validate_and_infer_columns(
                 count_changes,
                 &mut coded_triggers,
                 0,
+                false,
             )?;
             reject_raise_in_top_level_delete(del, db_set)?;
             Ok(cols)
@@ -54305,7 +54320,7 @@ fn validate_matching_triggers_static(
 ) -> Result<()> {
     let matching =
         db_set.matching_triggers(target_db_id, target_name, timing, event_kind, modified_cols);
-    for (_trig_db_id, trig_inst, trig) in matching {
+    for (trig_db_id, trig_inst, trig) in matching {
         let key = (trig_inst, trig.schema_rowid, orconf);
         if coded_triggers.contains(&key) {
             continue;
@@ -54320,13 +54335,14 @@ fn validate_matching_triggers_static(
         let pseudo_scope =
             make_static_trigger_pseudo_scope(&trig.event, col_specs, has_hidden_rowid);
         let outer = std::slice::from_ref(&pseudo_scope);
+        let in_persistent_trigger = trig_db_id != DatabaseId::TEMP;
         let mut visited = Vec::new();
         if let Some(ref w) = trig.when_clause {
             validate_expr_static(
                 w,
                 outer,
                 db_set,
-                &CteStore::default(),
+                &CteStore::for_trigger_body(in_persistent_trigger),
                 functions,
                 false,
                 false,
@@ -54340,7 +54356,7 @@ fn validate_matching_triggers_static(
                         sel,
                         outer,
                         db_set,
-                        &CteStore::default(),
+                        &CteStore::for_trigger_body(in_persistent_trigger),
                         functions,
                         &mut visited,
                     )?;
@@ -54360,6 +54376,7 @@ fn validate_matching_triggers_static(
                         false,
                         coded_triggers,
                         trig_depth + 1,
+                        in_persistent_trigger,
                     )?;
                 }
                 TriggerStep::Update(upd) => {
@@ -54377,6 +54394,7 @@ fn validate_matching_triggers_static(
                         false,
                         coded_triggers,
                         trig_depth + 1,
+                        in_persistent_trigger,
                     )?;
                 }
                 TriggerStep::Delete(del) => {
@@ -54393,6 +54411,7 @@ fn validate_matching_triggers_static(
                         false,
                         coded_triggers,
                         trig_depth + 1,
+                        in_persistent_trigger,
                     )?;
                 }
             }
@@ -54740,6 +54759,7 @@ fn validate_insert_static_inner(
     count_changes: bool,
     coded_triggers: &mut Vec<(SchemaInstanceId, i64, Option<ConflictAction>)>,
     trig_depth: usize,
+    in_persistent_trigger: bool,
 ) -> Result<Vec<String>> {
     validate_cte_scope_static(&ins.ctes)?;
     let target = resolve_dml_target_in_set(
@@ -54751,7 +54771,8 @@ fn validate_insert_static_inner(
         None,
         !ins.returning.is_empty(),
     )?;
-    let dml_ctes = CteStore::default().with_scope_at(&ins.ctes, outer_scopes.len());
+    let dml_ctes = CteStore::for_trigger_body(in_persistent_trigger)
+        .with_scope_at(&ins.ctes, outer_scopes.len());
     let mut visited = Vec::new();
 
     match target {
@@ -55315,6 +55336,7 @@ fn validate_update_static_inner(
     count_changes: bool,
     coded_triggers: &mut Vec<(SchemaInstanceId, i64, Option<ConflictAction>)>,
     trig_depth: usize,
+    in_persistent_trigger: bool,
 ) -> Result<Vec<String>> {
     validate_cte_scope_static(&upd.ctes)?;
     let mod_col_names = collect_set_assignment_col_names(&upd.assignments);
@@ -55327,7 +55349,8 @@ fn validate_update_static_inner(
         Some(&mod_col_names),
         !upd.returning.is_empty(),
     )?;
-    let dml_ctes = CteStore::default().with_scope_at(&upd.ctes, outer_scopes.len());
+    let dml_ctes = CteStore::for_trigger_body(in_persistent_trigger)
+        .with_scope_at(&upd.ctes, outer_scopes.len());
     let mut visited = Vec::new();
 
     match target {
@@ -55884,6 +55907,7 @@ fn validate_delete_static_inner(
     count_changes: bool,
     coded_triggers: &mut Vec<(SchemaInstanceId, i64, Option<ConflictAction>)>,
     trig_depth: usize,
+    in_persistent_trigger: bool,
 ) -> Result<Vec<String>> {
     validate_cte_scope_static(&del.ctes)?;
     let target = resolve_dml_target_in_set(
@@ -55895,7 +55919,8 @@ fn validate_delete_static_inner(
         None,
         !del.returning.is_empty(),
     )?;
-    let dml_ctes = CteStore::default().with_scope_at(&del.ctes, outer_scopes.len());
+    let dml_ctes = CteStore::for_trigger_body(in_persistent_trigger)
+        .with_scope_at(&del.ctes, outer_scopes.len());
     let mut visited = Vec::new();
 
     match target {
@@ -59761,7 +59786,7 @@ fn validate_expr_static_with_win_stage(
                 LikeOp::Match => "match",
             };
             let argc = if escape.is_some() { 3 } else { 2 };
-            if *op == LikeOp::Match && ctes.in_persistent_view() == Some(true) {
+            if *op == LikeOp::Match && ctes.in_persistent_sql() {
                 validate_stored_function("MATCH", argc, functions, db_set.trusted_schema())?;
             }
             let is_vtab_match = *op == LikeOp::Match
@@ -59889,7 +59914,7 @@ fn validate_expr_static_with_win_stage(
                 FunctionArgs::Star => (true, 0),
                 FunctionArgs::Exprs(es) => (false, es.len()),
             };
-            if ctes.in_persistent_view() == Some(true) {
+            if ctes.in_persistent_sql() {
                 validate_stored_function(name, arg_count, functions, db_set.trusted_schema())?;
             }
             if let Some(over_ref) = over {
