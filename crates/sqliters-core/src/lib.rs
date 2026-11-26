@@ -5142,13 +5142,14 @@ impl Connection {
     pub fn register_test_result_value_function(
         &self,
         name: &str,
+        num_args: i32,
         func: impl Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync + 'static,
     ) -> Result<()> {
         // A copied value carries its existing subtype without adding either flag to the
         // SQLite function definition used by the compiler and PRAGMA function_list.
         self.register_scalar_callback(
             name,
-            Self::checked_function_arity(name, -1)?,
+            Self::checked_function_arity(name, num_args)?,
             FunctionFlags::NONE,
             FunctionFlags::SUBTYPE | FunctionFlags::RESULT_SUBTYPE,
             Arc::new(func),

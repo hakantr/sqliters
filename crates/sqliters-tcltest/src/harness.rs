@@ -17,8 +17,9 @@ use sqliters_core::{
     StepResult, WalCheckpointMode, WindowAggregateInstance,
 };
 use sqliters_pager::{PAGER_STAT_HIT, PAGER_STAT_MISS, PAGER_STAT_SPILL, PAGER_STAT_WRITE};
-use sqliters_types::{DatabaseId, ErrorCode, LockGeometry, SqliteError, Value, extended, format_sqlite_real};
+use sqliters_types::{DatabaseId, ErrorCode, LockGeometry, SqliteError, TextEncoding, Value, extended, format_sqlite_real};
 use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+use sqliters_vdbe::vdbemem::{MEM_BLOB, MEM_STR, Mem};
 use sqliters_vfs::{
     LockLevel, OpenFlags, OsVfs, ShmOpenOptions, SyncFlags, UNIX_EPOCH_JD_MS, Vfs, VfsFile, WalShm,
 };
@@ -941,6 +942,29 @@ fn register_builtin_test_extensions(conn: &Connection) {
     let _ = conn.create_scalar_function("test_setsubtype", 2, FunctionFlags::RESULT_SUBTYPE, |args| {
         Ok(args[0].value.clone().with_subtype(args[1].value.to_integer_lossy() as u32))
     });
+    let _ = conn.register_test_result_value_function("test_isolation", 2, test_value_isolation);
+}
+
+fn test_value_isolation(args: &[RuntimeValue]) -> sqliters_types::Result<RuntimeValue> {
+    let first = &args[0].value;
+    if !first.is_null() {
+        let mut input = Mem::from_value(first);
+        if input.flags & MEM_BLOB != 0 {
+            input.expand_blob();
+            input.flags |= MEM_STR;
+        } else if input.flags & MEM_STR == 0 {
+            input.stringify(false);
+        }
+        let native_utf16 = if cfg!(target_endian = "little") {
+            TextEncoding::Utf16Le
+        } else {
+            TextEncoding::Utf16Be
+        };
+        for encoding in [native_utf16, TextEncoding::Utf8, native_utf16, TextEncoding::Utf8] {
+            input.change_encoding(encoding as u8);
+        }
+    }
+    Ok(args[1].clone())
 }
 
 impl SqliteTestHost {
@@ -6483,7 +6507,7 @@ fn cmd_register_test_function(
         )));
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, database)?;
-    conn.register_test_result_value_function(name, test_function_result)
+    conn.register_test_result_value_function(name, -1, test_function_result)
         .map_err(|error| TclControl::Error(error.code.as_str().to_owned()))?;
     Ok(String::new())
 }
