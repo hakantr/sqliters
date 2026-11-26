@@ -2030,7 +2030,8 @@ impl VirtualTable for EchoTestTable {
         })
         .unwrap_or(false);
         if sync_fail {
-            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+            // The echo fixture returns -1 without setting sqlite3_vtab.zErrMsg.
+            return Err(SqliteError::with_extended(-1, "unknown error"));
         }
         Ok(())
     }

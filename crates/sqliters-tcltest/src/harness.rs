@@ -1322,7 +1322,7 @@ impl SqliteTestHost {
 
     fn db_result_code(&self, db_id: DbId, code: i32, extended_code: i32) -> i32 {
         match self.dbs.get(&db_id) {
-            Some(DbSlot::Present(h)) if h.extended_result_codes => extended_code & 0x7fff_ffff,
+            Some(DbSlot::Present(h)) if h.extended_result_codes => extended_code,
             Some(DbSlot::Present(_)) => extended_code & 0xff,
             _ => code,
         }
@@ -2088,14 +2088,7 @@ fn dispatch_host_builtin(
                 let h = host.borrow();
                 h.resolve_db_id(dbn)
                     .and_then(|id| match h.dbs.get(&id) {
-                        Some(DbSlot::Present(db)) => {
-                            let mask = if db.extended_result_codes {
-                                0x7fff_ffff
-                            } else {
-                                0xff
-                            };
-                            Some(db.last_extended_errcode & mask)
-                        }
+                        Some(DbSlot::Present(db)) => Some(h.db_result_code(id, db.last_errcode, db.last_extended_errcode)),
                         _ => None,
                     })
                     .unwrap_or(0)
@@ -2824,12 +2817,7 @@ fn dispatch_db_method(
             let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
                 return Err(TclControl::Error(format!("unknown db {db_name}")));
             };
-            let mask = if db.extended_result_codes {
-                0x7fff_ffff
-            } else {
-                0xff
-            };
-            Ok((db.last_extended_errcode & mask).to_string())
+            Ok(h.db_result_code(db_id, db.last_errcode, db.last_extended_errcode).to_string())
         }
         "complete" => {
             let sql = args.get(1).map_or("", String::as_str);
