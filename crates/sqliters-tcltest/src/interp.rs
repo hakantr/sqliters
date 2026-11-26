@@ -286,6 +286,7 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
     ("namespace", "namespace"),
     ("encoding", "encoding"),
     ("after", "after"),
+    ("vwait", "vwait"),
     ("pid", "pid"),
     ("exec", "exec"),
     ("exit", "exit"),
@@ -295,6 +296,18 @@ pub(crate) trait ScopedTclCommand {
     fn accepts(&self, name: &str) -> bool;
     fn invoke(&mut self, interp: &mut TclInterp<'_>, name: &str, args: &[String], bytearrays: &[bool])
         -> TclResult<String>;
+}
+
+struct TimerEvent {
+    id: u64,
+    due: Instant,
+    script: String,
+}
+
+struct VariableWatch {
+    name: String,
+    element: Option<String>,
+    fired: bool,
 }
 
 pub struct TclInterp<'scope> {
@@ -311,6 +324,9 @@ pub struct TclInterp<'scope> {
     pub last_result_is_bytearray: bool,
     stdin_eof: bool,
     bg_children: Vec<Child>,
+    timers: Vec<TimerEvent>,
+    next_timer_id: u64,
+    variable_watches: Vec<VariableWatch>,
     scoped_command: Option<&'scope mut dyn ScopedTclCommand>,
 }
 
@@ -348,6 +364,9 @@ impl<'scope> TclInterp<'scope> {
             last_result_is_bytearray: false,
             stdin_eof: false,
             bg_children: Vec::new(),
+            timers: Vec::new(),
+            next_timer_id: 0,
+            variable_watches: Vec::new(),
             scoped_command: None,
         }
     }
@@ -377,6 +396,9 @@ impl<'scope> TclInterp<'scope> {
         std::mem::swap(&mut self.last_result_is_bytearray, &mut other.last_result_is_bytearray);
         std::mem::swap(&mut self.stdin_eof, &mut other.stdin_eof);
         std::mem::swap(&mut self.bg_children, &mut other.bg_children);
+        std::mem::swap(&mut self.timers, &mut other.timers);
+        std::mem::swap(&mut self.next_timer_id, &mut other.next_timer_id);
+        std::mem::swap(&mut self.variable_watches, &mut other.variable_watches);
     }
 
     pub(crate) fn with_scoped_command<R>(
@@ -432,6 +454,9 @@ impl<'scope> TclInterp<'scope> {
             last_result_is_bytearray: false,
             stdin_eof: false,
             bg_children: Vec::new(),
+            timers: Vec::new(),
+            next_timer_id: 0,
+            variable_watches: Vec::new(),
             scoped_command: None,
         }
     }
@@ -576,7 +601,8 @@ impl<'scope> TclInterp<'scope> {
                 };
             }
         }
-        match idx {
+        let watch = (fidx == 0 && !self.variable_watches.is_empty()).then(|| bname.clone());
+        let result = match idx {
             None => {
                 if matches!(self.frames[fidx].vars.get(&bname), Some(VarSlot::Array(_))) {
                     return Err(format!("can't set \"{raw_name}\": variable is array"));
@@ -614,7 +640,11 @@ impl<'scope> TclInterp<'scope> {
                     _ => Err(format!("can't set \"{raw_name}\": variable isn't array")),
                 }
             }
+        };
+        if result.is_ok() && let Some(name) = watch {
+            self.signal_variable_write(&name, idx);
         }
+        result
     }
 
     pub fn unset_var(&mut self, raw_name: &str, nocomplain: bool) -> Result<(), String> {
@@ -643,14 +673,22 @@ impl<'scope> TclInterp<'scope> {
         }
         match idx {
             None => {
-                if self.frames[fidx].vars.remove(&bname).is_none() && !nocomplain {
+                if self.frames[fidx].vars.remove(&bname).is_some() {
+                    if fidx == 0 {
+                        self.signal_variable_write(&bname, None);
+                    }
+                } else if !nocomplain {
                     return Err(format!("can't unset \"{raw_name}\": no such variable"));
                 }
                 Ok(())
             }
             Some(k) => {
                 if let Some(VarSlot::Array(map)) = self.frames[fidx].vars.get_mut(&bname) {
-                    if map.entries.remove(k).is_none() && !nocomplain {
+                    if map.entries.remove(k).is_some() {
+                        if fidx == 0 {
+                            self.signal_variable_write(&bname, Some(k));
+                        }
+                    } else if !nocomplain {
                         return Err(format!(
                             "can't unset \"{raw_name}\": no such element in array"
                         ));
@@ -1216,6 +1254,7 @@ impl<'scope> TclInterp<'scope> {
             "namespace" => self.cmd_namespace(args),
             "encoding" => Ok("utf-8".to_string()),
             "after" => self.cmd_after(args),
+            "vwait" => self.cmd_vwait(args),
             "pid" => Ok(std::process::id().to_string()),
             "exec" => self.cmd_exec(args),
             "exit" => self.cmd_exit(args),
@@ -3570,13 +3609,75 @@ impl<'scope> TclInterp<'scope> {
     }
 
     fn cmd_after(&mut self, args: &[String]) -> TclResult<String> {
-        if args.len() == 1
-            && let Some(ms) = parse_tcl_int(&args[0])
-            && ms > 0
-        {
-            std::thread::sleep(Duration::from_millis((ms as u64).min(100)));
+        match args {
+            [sub, tail @ ..] if sub == "cancel" && !tail.is_empty() => {
+                let target = tail.join(" ");
+                if let Some(index) = self.timers.iter().position(|timer| {
+                    target == format!("after#{}", timer.id) || target == timer.script
+                }) {
+                    self.timers.remove(index);
+                }
+                Ok(String::new())
+            }
+            [delay, script @ ..] => {
+                let millis = parse_tcl_int(delay).ok_or_else(|| {
+                    TclControl::Error(format!("bad argument \"{delay}\": expected a timer delay"))
+                })?;
+                let delay = Duration::from_millis(millis.max(0) as u64);
+                if script.is_empty() {
+                    std::thread::sleep(delay);
+                    return Ok(String::new());
+                }
+                let due = Instant::now().checked_add(delay).ok_or_else(|| {
+                    TclControl::Error("timer delay is too large".to_owned())
+                })?;
+                let id = self.next_timer_id;
+                self.next_timer_id += 1;
+                self.timers.push(TimerEvent { id, due, script: script.join(" ") });
+                Ok(format!("after#{id}"))
+            }
+            [] => Err(TclControl::Error("wrong # args: should be \"after option ?arg ...?\"".to_owned())),
         }
-        Ok(String::new())
+    }
+
+    fn signal_variable_write(&mut self, name: &str, element: Option<&str>) {
+        for watch in &mut self.variable_watches {
+            if name == watch.name && watch.element.as_deref().is_none_or(|key| {
+                element.is_none_or(|changed| changed == key)
+            }) {
+                watch.fired = true;
+            }
+        }
+    }
+
+    fn cmd_vwait(&mut self, args: &[String]) -> TclResult<String> {
+        let [variable] = args else {
+            return Err(TclControl::Error("wrong # args: should be \"vwait name\"".to_owned()));
+        };
+        let (_, name, element) = self.parse_var_ref(variable);
+        let index = self.variable_watches.len();
+        self.variable_watches.push(VariableWatch {
+            name: name.to_owned(),
+            element: element.map(str::to_owned),
+            fired: false,
+        });
+        let result = loop {
+            if self.variable_watches[index].fired {
+                break Ok(String::new());
+            }
+            let Some((index, _)) = self.timers.iter().enumerate().min_by_key(|(_, timer)| (timer.due, timer.id)) else {
+                break Err(TclControl::Error(format!("can't wait for variable \"{variable}\": would wait forever")));
+            };
+            let timer = self.timers.remove(index);
+            std::thread::sleep(timer.due.saturating_duration_since(Instant::now()));
+            let saved_frame = std::mem::replace(&mut self.current_frame, 0);
+            if let Err(error) = self.eval(&timer.script) {
+                let _ = self.eval(&format_list(&["bgerror", &error.err_msg()]));
+            }
+            self.current_frame = saved_frame;
+        };
+        self.variable_watches.pop();
+        result
     }
 
     fn cmd_exec(&mut self, args: &[String]) -> TclResult<String> {
