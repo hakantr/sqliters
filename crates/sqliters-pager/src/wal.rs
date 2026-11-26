@@ -2003,10 +2003,21 @@ impl Wal {
         let mut last_commit_frame = 0u32;
         let mut last_commit_npage = 0u32;
         let mut last_commit_cksum = file_hdr.cksum;
-        let mut candidate_pgnos: Vec<Pgno> = Vec::with_capacity(i_last_frame as usize);
+        let page_len = sz_page as usize;
+        let no_memory = || SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str());
+        #[cfg(feature = "test-diagnostics")]
+        if self.b_shm_unreliable
+            && self.shm_options.readonly_shm
+            && sqliters_types::test_diagnostics::take_wal_recovery_allocation_fault()
+        {
+            return Err(no_memory());
+        }
+        let mut page_buf = Vec::new();
+        page_buf.try_reserve_exact(page_len).map_err(|_| no_memory())?;
+        page_buf.resize(page_len, 0);
 
+        let mut candidate_pgnos: Vec<Pgno> = Vec::with_capacity(i_last_frame as usize);
         let mut frame_hdr = [0u8; WAL_FRAME_HDRSIZE];
-        let mut page_buf = vec![0u8; sz_page as usize];
 
         for i_frame in 1..=i_last_frame {
             let offset = wal_frame_offset(i_frame, sz_page);
