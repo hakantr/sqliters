@@ -1,6 +1,8 @@
 //! `sqliters-tcltest`: Pure safe Rust SQLite `testfixture` / TCL test suite runner.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod durability;
 pub mod expr;
 mod fts5_fixture;
 pub mod harness;
