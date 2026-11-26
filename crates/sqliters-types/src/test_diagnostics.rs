@@ -6,31 +6,42 @@ use std::rc::Rc;
 pub type LogCallback = Rc<dyn Fn(i32, &str)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WalRecoveryAllocationFault {
+pub enum WalAllocationSite {
+    ReadOnlyRecovery,
+    CheckpointIndex,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalAllocationFault {
     Idle,
-    Armed,
-    Hit,
+    Armed(WalAllocationSite),
+    Hit(WalAllocationSite),
 }
 
 thread_local! {
-    static WAL_RECOVERY_ALLOCATION: Cell<WalRecoveryAllocationFault> =
-        const { Cell::new(WalRecoveryAllocationFault::Idle) };
+    static WAL_ALLOCATION: Cell<WalAllocationFault> =
+        const { Cell::new(WalAllocationFault::Idle) };
 }
 
-/// Arm one readonly WAL frame workspace reservation and return the previous hit.
-pub fn configure_wal_recovery_allocation_fault(armed: bool) -> bool {
-    let next = if armed {
-        WalRecoveryAllocationFault::Armed
-    } else {
-        WalRecoveryAllocationFault::Idle
-    };
-    WAL_RECOVERY_ALLOCATION.with(|state| state.replace(next) == WalRecoveryAllocationFault::Hit)
+/// Arms one actual workspace reservation and returns the previous hit at that site.
+pub fn configure_wal_allocation_fault(site: WalAllocationSite, armed: bool) -> bool {
+    WAL_ALLOCATION.with(|state| {
+        if armed {
+            state.replace(WalAllocationFault::Armed(site)) == WalAllocationFault::Hit(site)
+        } else {
+            let previous = state.get();
+            if previous == WalAllocationFault::Armed(site) || previous == WalAllocationFault::Hit(site) {
+                state.set(WalAllocationFault::Idle);
+            }
+            previous == WalAllocationFault::Hit(site)
+        }
+    })
 }
 
-pub fn take_wal_recovery_allocation_fault() -> bool {
-    WAL_RECOVERY_ALLOCATION.with(|state| {
-        if state.get() == WalRecoveryAllocationFault::Armed {
-            state.set(WalRecoveryAllocationFault::Hit);
+pub fn take_wal_allocation_fault(site: WalAllocationSite) -> bool {
+    WAL_ALLOCATION.with(|state| {
+        if state.get() == WalAllocationFault::Armed(site) {
+            state.set(WalAllocationFault::Hit(site));
             true
         } else {
             false

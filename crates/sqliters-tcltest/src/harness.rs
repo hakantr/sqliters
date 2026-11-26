@@ -364,6 +364,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_simulate_device", "sqlite3_simulate_device"),
     ("test_sqlite3_log", "test_sqlite3_log"),
     ("test_wal_recovery_alloc_fail", "test_wal_recovery_alloc_fail"),
+    ("test_wal_checkpoint_alloc_fail", "test_wal_checkpoint_alloc_fail"),
     ("autoinstall_test_functions", "noop_zero"),
     ("install_malloc_faultsim", "noop_zero"),
     ("database_never_corrupt", "noop_zero"),
@@ -2108,14 +2109,20 @@ fn dispatch_host_builtin(
         }
         "sqlite3_simulate_device" => cmd_simulate_device(host, args),
         "test_sqlite3_log" => cmd_test_sqlite3_log(host, invoked_name, args),
-        "test_wal_recovery_alloc_fail" => {
+        command @ ("test_wal_recovery_alloc_fail" | "test_wal_checkpoint_alloc_fail") => {
+            use sqliters_types::test_diagnostics::{WalAllocationSite, configure_wal_allocation_fault};
             let [armed] = args else {
                 return Err(TclControl::Error(format!(
                     "wrong # args: should be \"{invoked_name} BOOLEAN\""
                 )));
             };
             let armed = parse_tcl_bool(armed).map_err(TclControl::Error)?;
-            let hit = sqliters_types::test_diagnostics::configure_wal_recovery_allocation_fault(armed);
+            let site = if command == "test_wal_recovery_alloc_fail" {
+                WalAllocationSite::ReadOnlyRecovery
+            } else {
+                WalAllocationSite::CheckpointIndex
+            };
+            let hit = configure_wal_allocation_fault(site, armed);
             Ok(u8::from(hit).to_string())
         }
         "do_test" => cmd_do_test(host, interp, args),

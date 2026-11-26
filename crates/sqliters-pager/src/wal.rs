@@ -2008,7 +2008,9 @@ impl Wal {
         #[cfg(feature = "test-diagnostics")]
         if self.b_shm_unreliable
             && self.shm_options.readonly_shm
-            && sqliters_types::test_diagnostics::take_wal_recovery_allocation_fault()
+            && sqliters_types::test_diagnostics::take_wal_allocation_fault(
+                sqliters_types::test_diagnostics::WalAllocationSite::ReadOnlyRecovery,
+            )
         {
             return Err(no_memory());
         }
@@ -2543,6 +2545,45 @@ impl Wal {
             .as_ref()
             .ok_or_else(|| SqliteError::corrupt("missing -wal file during checkpoint backfill"))?;
 
+        let allocation_error = |_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str());
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(sz_page as usize).map_err(allocation_error)?;
+        buf.resize(sz_page as usize, 0u8);
+        let mut latest_by_pgno: HashMap<Pgno, u32> = HashMap::new();
+        #[cfg(feature = "test-diagnostics")]
+        if sqliters_types::test_diagnostics::take_wal_allocation_fault(
+            sqliters_types::test_diagnostics::WalAllocationSite::CheckpointIndex,
+        ) {
+            return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()));
+        }
+        latest_by_pgno.try_reserve(1).map_err(allocation_error)?;
+
+        // Build deduplicated `(pgno, latest_frame)` list over `(start_backfill, mx_safe_frame]`
+        // sorted in ascending `pgno` order (`walIteratorInit` / `walIteratorNext`, `wal.c:1833-2099`)!
+        //
+        // The iterator covers the whole log after `nBackfill` (up to `hdr.mxFrame`) and yields,
+        // per page, its newest frame; `walCheckpoint` then skips a page whose newest frame lies
+        // beyond `mxSafeFrame` (`if( iFrame<=nBackfill || iFrame>mxSafeFrame || iDbpage>mxPage )
+        // continue;`). An older frame of that page inside the safe range is not copied either:
+        // the next checkpoint writes the page once, with its newest content.
+        let iter_last = self.hdr.mx_frame.max(mx_safe_frame);
+        for fno in (start_backfill + 1)..=iter_last {
+            let pgno = ckpt_guard.read_frame_pgno(fno)?;
+            if pgno == 0 {
+                continue;
+            }
+            if let Some(previous) = latest_by_pgno.get_mut(&pgno) {
+                *previous = fno;
+            } else {
+                latest_by_pgno.try_reserve(1).map_err(allocation_error)?;
+                latest_by_pgno.insert(pgno, fno);
+            }
+        }
+        let mut ordered_pages: Vec<(Pgno, u32)> = Vec::new();
+        ordered_pages.try_reserve_exact(latest_by_pgno.len()).map_err(allocation_error)?;
+        ordered_pages.extend(latest_by_pgno);
+        ordered_pages.sort_unstable_by_key(|&(pgno, _)| pgno);
+
         ckpt_guard.set_backfill_attempted(mx_safe_frame)?;
         if let Some(sflags) = sync_flags {
             wal_fd.sync(sflags)?;
@@ -2568,26 +2609,6 @@ impl Wal {
             let _ = db_file.size_hint(n_req);
         }
 
-        // Build deduplicated `(pgno, latest_frame)` list over `(start_backfill, mx_safe_frame]`
-        // sorted in ascending `pgno` order (`walIteratorInit` / `walIteratorNext`, `wal.c:1833-2099`)!
-        //
-        // The iterator covers the whole log after `nBackfill` (up to `hdr.mxFrame`) and yields,
-        // per page, its newest frame; `walCheckpoint` then skips a page whose newest frame lies
-        // beyond `mxSafeFrame` (`if( iFrame<=nBackfill || iFrame>mxSafeFrame || iDbpage>mxPage )
-        // continue;`). An older frame of that page inside the safe range is not copied either:
-        // the next checkpoint writes the page once, with its newest content.
-        let iter_last = self.hdr.mx_frame.max(mx_safe_frame);
-        let mut latest_by_pgno: HashMap<Pgno, u32> = HashMap::new();
-        for fno in (start_backfill + 1)..=iter_last {
-            let pgno = ckpt_guard.read_frame_pgno(fno)?;
-            if pgno > 0 {
-                latest_by_pgno.insert(pgno, fno);
-            }
-        }
-        let mut ordered_pages: Vec<(Pgno, u32)> = latest_by_pgno.into_iter().collect();
-        ordered_pages.sort_unstable_by_key(|&(pgno, _)| pgno);
-
-        let mut buf = vec![0u8; sz_page as usize];
         for (pgno, fno) in ordered_pages {
             if let Some(flag) = interrupt_flag
                 && flag.load(Ordering::SeqCst)
