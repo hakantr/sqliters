@@ -1031,6 +1031,15 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
     let _ = conn.register_test_result_value_function("test_isolation", 2, test_value_isolation);
     let _ = conn.register_test_auxiliary_function("test_auxdata", -1, test_auxiliary_data);
     for (name, encoding) in [("test_destructor", TextEncoding::Utf8), ("test_destructor16", NATIVE_UTF16)] {
+    let _ = conn.create_scalar_function("test_frombind", -1, FunctionFlags::NONE, |args| {
+        let mut mask = 0;
+        for (index, value) in args.iter().take(63).enumerate() {
+            if value.is_from_bind() {
+                mask |= 1_i64 << index;
+            }
+        }
+        Ok(Value::Integer(mask).into())
+    });
         let count = Arc::clone(result_text_count);
         let _ = conn.create_scalar_function(name, 1, FunctionFlags::NONE, move |args| {
             // test_func.c increments on entry, even when the input is NULL.

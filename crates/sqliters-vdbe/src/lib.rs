@@ -908,6 +908,7 @@ impl VdbePool {
     #[inline]
     fn assign_cloned_value(&mut self, dst: &mut RuntimeValue, src: &Value, subtype: u8) {
         drop(dst.take_owned_text());
+        dst.set_from_bind(false);
         match src {
             Value::Null => {
                 let old = std::mem::replace(
@@ -972,6 +973,7 @@ impl VdbePool {
         } else {
             let subtype = if clear_subtype { 0 } else { src.subtype };
             self.assign_cloned_value(dst, &src.value, subtype);
+            dst.set_from_bind(src.is_from_bind());
         }
     }
 
@@ -2078,7 +2080,9 @@ fn step_ops_loop(
                 let encoding = param_text_encodings.get(idx).copied().flatten()
                     .unwrap_or(runtime_ctx.text_encoding);
                 runtime_ctx.check_bound_value_limit(src, encoding)?;
-                pool.assign_cloned_value(&mut regs[ins.p2 as usize], src, 0);
+                let dst = &mut regs[ins.p2 as usize];
+                pool.assign_cloned_value(dst, src, 0);
+                dst.set_from_bind(true);
             }
             Opcode::Copy => {
                 let src = ins.p1 as usize;
@@ -2289,8 +2293,11 @@ fn step_ops_loop(
                 let start = ins.p1 as usize;
                 if let P4::Affinity(ref affs) = ins.p4 {
                     for (i, &aff) in affs.iter().enumerate() {
-                        let v = std::mem::replace(&mut regs[start + i].value, Value::Null);
-                        regs[start + i] = RuntimeValue::plain(aff.apply(v));
+                        let reg = &mut regs[start + i];
+                        let from_bind = reg.is_from_bind();
+                        let v = std::mem::replace(&mut reg.value, Value::Null);
+                        *reg = RuntimeValue::plain(aff.apply(v));
+                        reg.set_from_bind(from_bind);
                     }
                 }
             }
@@ -2752,7 +2759,7 @@ pub fn eval_cast(val: Value, type_name: &str) -> Value {
 ///   converting `Text`/`Blob` invokes `MemSetTypeFlag` which clears `MEM_TypeMask` (`MEM_Subtype`).
 /// - `CAST(... AS BLOB | INTEGER | REAL)` always clears `MEM_Subtype` (`subtype = 0`).
 pub fn eval_cast_rt_with_encoding(
-    rv: RuntimeValue,
+    mut rv: RuntimeValue,
     type_name: &str,
     enc: TextEncoding,
 ) -> RuntimeValue {
@@ -2765,12 +2772,12 @@ pub fn eval_cast_rt_with_encoding(
         TypeAffinity::Numeric => matches!(rv.value, Value::Integer(_) | Value::Real(_)),
         TypeAffinity::Blob | TypeAffinity::Integer | TypeAffinity::Real => false,
     };
-    let out_val = eval_cast_with_encoding(rv.value, type_name, enc);
-    if preserve_subtype {
-        RuntimeValue::with_subtype(out_val, u32::from(rv.subtype))
-    } else {
-        RuntimeValue::plain(out_val)
+    let value = std::mem::replace(&mut rv.value, Value::Null);
+    rv.value = eval_cast_with_encoding(value, type_name, enc);
+    if !preserve_subtype {
+        rv.clear_subtype();
     }
+    rv
 }
 
 pub fn eval_cast_with_encoding(val: Value, type_name: &str, enc: TextEncoding) -> Value {

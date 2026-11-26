@@ -1972,6 +1972,7 @@ pub(crate) struct EvalRow {
     pub(crate) cols: Rc<[ScopedColumn]>,
     pub(crate) vals: Vec<Value>,
     pub(crate) subtypes: Rc<[u8]>,
+    bind_origins: Option<Rc<[bool]>>,
     /// Precomputed window function outputs for `WIN_SLOT_SCHEMA` slots on this row.
     pub(crate) win_vals: Rc<[RuntimeValue]>,
     /// Active group rows when this scope represents an aggregated `SELECT` (`SF_Aggregate`).
@@ -1987,6 +1988,7 @@ impl Default for EvalRow {
             cols: Rc::from([]),
             vals: Vec::new(),
             subtypes: Rc::from([]),
+            bind_origins: None,
             win_vals: Rc::from([]),
             agg_group_rows: None,
             qualified_only: false,
@@ -2003,6 +2005,7 @@ impl EvalRow {
             cols,
             vals,
             subtypes: Rc::from([]),
+            bind_origins: None,
             win_vals: Rc::from([]),
             agg_group_rows: None,
             qualified_only: false,
@@ -2015,6 +2018,7 @@ impl EvalRow {
             cols,
             vals,
             subtypes,
+            bind_origins: None,
             win_vals: Rc::from([]),
             agg_group_rows: None,
             qualified_only: false,
@@ -2036,10 +2040,15 @@ impl EvalRow {
     fn lookup_cref_rt(&self, cref: &ColumnRef) -> Result<Option<RuntimeValue>> {
         Ok(self
             .lookup_qual_idx(cref.schema.as_deref(), cref.table.as_deref(), &cref.column)?
-            .map(|idx| RuntimeValue::with_subtype(
-                self.vals[idx].clone(),
-                u32::from(self.subtypes.get(idx).copied().unwrap_or(0)),
-            )))
+            .map(|idx| {
+                let mut value = RuntimeValue::with_subtype(
+                    self.vals[idx].clone(),
+                    u32::from(self.subtypes.get(idx).copied().unwrap_or(0)),
+                );
+                value.set_from_bind(self.bind_origins.as_ref()
+                    .is_some_and(|origins| origins.get(idx) == Some(&true)));
+                value
+            }))
     }
 
     #[inline]
@@ -7667,7 +7676,7 @@ fn exec_single_select_core(
     // (`vtab_fn_agg`: see `StmtTxTracker`; it belongs to the SELECT being run)
     let saved = std::mem::replace(&mut ctx.stmt_tx.vtab_fn_agg, false);
     let saved_cols = std::mem::replace(&mut ctx.stmt_tx.agg_order_cols, agg_order_cols);
-    let res = exec_single_select_core_inner(ctx, core, order_by, limit, params, outer_scopes, ctes);
+    let res = exec_single_select_core_inner(ctx, core, order_by, limit, params, outer_scopes, ctes, None);
     ctx.stmt_tx.vtab_fn_agg = saved;
     ctx.stmt_tx.agg_order_cols = saved_cols;
     res
@@ -8427,6 +8436,7 @@ pub(crate) fn registered_builtin_memory_sort(
         ).is_some_and(|name| registered_memory_sort_builtin(name, encoding, collations))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_single_select_core_inner(
     ctx: &mut ExecContext<'_>,
     core: &SelectCore,
@@ -8435,6 +8445,7 @@ fn exec_single_select_core_inner(
     params: &[Value],
     outer_scopes: &[EvalRow],
     ctes: &CteStore,
+    mut bind_origins: Option<&mut Vec<bool>>,
 ) -> Result<QueryOutput> {
     match core {
         SelectCore::Values(expr_rows) => {
@@ -8722,6 +8733,8 @@ fn exec_single_select_core_inner(
                                 &mut omitted_vtab_conjuncts,
                                 Some(&single_qinfo),
                                 None,
+                                !*distinct && order_by.is_empty() && group_by.is_empty()
+                                    && having.is_none() && windows.is_empty(),
                             )?
                             }
                         },
@@ -9392,7 +9405,13 @@ fn exec_single_select_core_inner(
                     };
                     let mut out_vals = Vec::with_capacity(expanded_proj.len());
                     for (pe, _, _) in &expanded_proj {
-                        out_vals.push(eval_expr(ctx, pe, params, scopes, ctes, None)?);
+                        if let Some(origins) = &mut bind_origins {
+                            let value = eval_expr_rt(ctx, pe, params, scopes, ctes, None)?;
+                            origins.push(value.is_from_bind());
+                            out_vals.push(value.value);
+                        } else {
+                            out_vals.push(eval_expr(ctx, pe, params, scopes, ctes, None)?);
+                        }
                     }
 
                     let mut sort_vals = Vec::with_capacity(order_by.len());
@@ -10988,6 +11007,7 @@ fn eval_from_clause_inner(
         omitted_conjuncts,
         reverse_info.as_ref(),
         from_materialization.as_mut(),
+        false,
     ) {
         Ok(rows) => rows,
         Err(head_err) if head_is_vtab && vtab_rotations_left > 0 => {
@@ -11225,6 +11245,7 @@ fn eval_from_clause_inner(
                     omitted_conjuncts,
                     None,
                     None,
+                    false,
                 )?;
             } else {
                 let mut combined_out = Vec::new();
@@ -11242,6 +11263,7 @@ fn eval_from_clause_inner(
                         omitted_conjuncts,
                         None,
                         None,
+                        false,
                     )?;
                     let r_cols_actual = if !right_cols_fallback.is_empty() {
                         right_cols_fallback.clone()
@@ -11300,6 +11322,7 @@ fn eval_from_clause_inner(
                 omitted_conjuncts,
                 reverse_info.as_ref().filter(|_| reverse_scans == ReverseJoinScans::Both),
                 from_materialization.as_mut(),
+                false,
             )?;
             let right_cols_actual: Vec<ScopedColumn> = right_rows
                 .first()
@@ -16201,6 +16224,7 @@ fn eval_table_or_subquery(
     omitted_conjuncts: &mut Vec<Expr>,
     vtab_query_info: Option<&SingleVtabQueryInfo<'_>>,
     from_materialization: Option<&mut FromCteMaterialization>,
+    sole_coroutine_source: bool,
 ) -> Result<Vec<EvalRow>> {
     match tos {
         TableOrSubquery::TableFunction {
@@ -16767,7 +16791,33 @@ fn eval_table_or_subquery(
         TableOrSubquery::Subquery { query, alias } => {
             let nested_ctes = ctes.enter_nested_select(ctx.db_set.expr_depth_limit())?;
             let sub_meta = infer_select_stmt_meta(query, outer_scopes, ctx.db_set, &nested_ctes);
-            let sub_out = exec_select(ctx, query, params, outer_scopes, &nested_ctes)?;
+            let mut bind_origins = Vec::new();
+            // A plain tableless SELECT used as the only source streams its result registers
+            // through C's co-routine. Preserve the actual projected origins on this path.
+            let sub_out = if sole_coroutine_source
+                && query.ctes.is_empty()
+                && query.body.compounds.is_empty()
+                && query.order_by.is_empty()
+                && query.limit.is_none()
+                && let SelectCore::Select {
+                    distinct: false, projection, from: None, selection: None,
+                    group_by, having: None, windows,
+                } = &query.body.head
+                && group_by.is_empty()
+                && windows.is_empty()
+                && projection.iter().all(|column| matches!(column, ResultColumn::Expr { expr, .. }
+                    if crate::compiler::expr_is_table_independent(expr)
+                        && !crate::compiler::expr_contains_aggregate_with_functions(expr, ctx.functions)))
+            {
+                exec_single_select_core_inner(
+                    ctx, &query.body.head, &[], None, params, outer_scopes, &nested_ctes,
+                    Some(&mut bind_origins),
+                )?
+            } else {
+                exec_select(ctx, query, params, outer_scopes, &nested_ctes)?
+            };
+            let bind_origins: Option<Rc<[bool]>> = bind_origins.iter().any(|origin| *origin)
+                .then(|| bind_origins.into());
             let disambig_names = disambiguate_view_column_names(&sub_out.column_names);
             let cols: Rc<[ScopedColumn]> = disambig_names
                 .into_iter()
@@ -16804,7 +16854,11 @@ fn eval_table_or_subquery(
             Ok(sub_out
                 .rows
                 .into_iter()
-                .map(|vals| EvalRow::new(Rc::clone(&cols), vals))
+                .map(|vals| {
+                    let mut row = EvalRow::new(Rc::clone(&cols), vals);
+                    row.bind_origins = bind_origins.clone();
+                    row
+                })
                 .collect())
         }
     }
@@ -21166,7 +21220,11 @@ fn eval_expr_rt(
                 CurrentTimeKind::Timestamp => format_utc_timestamp(ts_ms),
             })))
         }
-        Expr::Bind(bp) => Ok(RuntimeValue::plain(ctx.bound_value(bp, params)?.clone())),
+        Expr::Bind(bp) => {
+            let mut value = RuntimeValue::plain(ctx.bound_value(bp, params)?.clone());
+            value.set_from_bind(true);
+            Ok(value)
+        }
         Expr::Column(cref) => {
             if cref.schema.as_deref() == Some(WIN_SLOT_SCHEMA) {
                 if let Ok(idx) = cref.column.parse::<usize>()
@@ -23498,6 +23556,7 @@ fn make_excluded_table_scope(tbl: &TableSchema, rowid: i64, vals: &[Value]) -> E
         cols: cols.into(),
         vals: row_vals,
         subtypes: Rc::from([]),
+        bind_origins: None,
         win_vals: Rc::from([]),
         agg_group_rows: None,
         qualified_only: true,
@@ -24148,6 +24207,7 @@ fn make_runtime_table_pseudo_scope(
         cols: cols.into(),
         vals,
         subtypes: Rc::from([]),
+        bind_origins: None,
         win_vals: Rc::from([]),
         agg_group_rows: None,
         qualified_only: true,
@@ -24196,6 +24256,7 @@ fn make_runtime_view_pseudo_scope(
         cols: cols.into(),
         vals,
         subtypes: Rc::from([]),
+        bind_origins: None,
         win_vals: Rc::from([]),
         agg_group_rows: None,
         qualified_only: true,
@@ -41341,6 +41402,7 @@ fn make_static_trigger_pseudo_scope(
         cols: pseudo_cols.into(),
         vals: vec![Value::Null; n],
         subtypes: Rc::from([]),
+        bind_origins: None,
         win_vals: Rc::from([]),
         agg_group_rows: None,
         qualified_only: true,
@@ -41675,6 +41737,7 @@ fn validate_single_trigger_definition(
                         cols: excl_cols.into(),
                         vals: vec![Value::Null; excl_n],
                         subtypes: Rc::from([]),
+                        bind_origins: None,
                         win_vals: Rc::from([]),
                         agg_group_rows: None,
                         qualified_only: true,

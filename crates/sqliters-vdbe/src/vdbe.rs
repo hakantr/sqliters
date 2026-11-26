@@ -7839,6 +7839,9 @@ fn mem_from_runtime(mut rv: RuntimeValue) -> Mem {
             mem.e_subtype = rv.subtype;
             mem.flags |= MEM_SUBTYPE;
         }
+        if rv.is_from_bind() {
+            mem.flags |= MEM_FROM_BIND;
+        }
         mem.owned_text = Some(owner);
     } else {
         mem.set_from_runtime_value(&rv);

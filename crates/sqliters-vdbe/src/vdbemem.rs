@@ -683,19 +683,22 @@ impl Mem {
 
     /// The value as a function argument (`sqlite3_value` with its subtype).
     pub fn to_runtime_value(&self) -> RuntimeValue {
-        if let Some(pointer) = self.typed_pointer() {
-            return RuntimeValue::from_pointer(pointer.clone());
-        }
-        let v = self.to_value();
-        if self.flags & MEM_SUBTYPE != 0 {
-            RuntimeValue::with_subtype(v, u32::from(self.e_subtype))
+        let mut value = if let Some(pointer) = self.typed_pointer() {
+            RuntimeValue::from_pointer(pointer.clone())
+        } else if self.flags & MEM_SUBTYPE != 0 {
+            RuntimeValue::with_subtype(self.to_value(), u32::from(self.e_subtype))
         } else {
-            RuntimeValue::plain(v)
-        }
+            RuntimeValue::plain(self.to_value())
+        };
+        value.set_from_bind(self.flags & MEM_FROM_BIND != 0);
+        value
     }
 
     pub(crate) fn set_from_runtime_value(&mut self, value: &RuntimeValue) {
         self.set_from_value(&value.value);
+        if value.is_from_bind() {
+            self.flags |= MEM_FROM_BIND;
+        }
         if value.subtype != 0 {
             self.e_subtype = value.subtype;
             self.flags |= MEM_SUBTYPE;

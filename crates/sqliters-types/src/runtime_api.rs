@@ -133,6 +133,7 @@ pub struct RuntimeValue {
     pub subtype: u8,
     pointer: Option<RuntimePointer>,
     owned_text: Option<Box<OwnedResultText>>,
+    from_bind: bool,
 }
 
 impl Clone for RuntimeValue {
@@ -143,6 +144,7 @@ impl Clone for RuntimeValue {
             subtype: self.subtype,
             pointer: self.pointer.clone(),
             owned_text: None,
+            from_bind: self.from_bind,
         }
     }
 }
@@ -164,7 +166,7 @@ impl RuntimeValue {
     /// Constructs a plain runtime value with `subtype == 0`.
     #[inline]
     pub const fn plain(value: Value) -> Self {
-        Self { value, subtype: 0, pointer: None, owned_text: None }
+        Self { value, subtype: 0, pointer: None, owned_text: None, from_bind: false }
     }
 
     /// Constructs a runtime value truncating `subtype` to its low 8 bits (`(subtype & 0xff) as u8`),
@@ -176,7 +178,21 @@ impl RuntimeValue {
             subtype: (subtype & 0xff) as u8,
             pointer: None,
             owned_text: None,
+            from_bind: false,
         }
+    }
+
+    /// Marks a runtime value read from a bound parameter register (`MEM_FromBind`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_from_bind(&mut self, from_bind: bool) {
+        self.from_bind = from_bind;
+    }
+
+    /// Returns whether the current value retains its SQL parameter origin.
+    #[inline]
+    pub fn is_from_bind(&self) -> bool {
+        self.from_bind
     }
 
     /// Constructs a text result and takes ownership of the external allocation.
@@ -230,7 +246,13 @@ impl RuntimeValue {
 
     /// Rebuilds a runtime value from a pointer already held by the execution engine.
     pub fn from_pointer(pointer: RuntimePointer) -> Self {
-        Self { value: Value::Null, subtype: b'p', pointer: Some(pointer), owned_text: None }
+        Self {
+            value: Value::Null,
+            subtype: b'p',
+            pointer: Some(pointer),
+            owned_text: None,
+            from_bind: false,
+        }
     }
 
     /// Returns the pointer carried by this value when its SQL representation still permits it.
