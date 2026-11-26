@@ -3635,9 +3635,8 @@ impl Connection {
         Self::open_with_options(path, flags, ConnectionOpenOptions::default())
     }
 
-    /// Opens an existing disk database in read-only `immutable` mode (`file:...?immutable=1`):
-    /// skips OS file locking and `-shm` creation while still replaying any existing `-wal` frames
-    /// into a private heap-backed WAL index.
+    /// Opens an existing disk database without OS file locking or `-shm`
+    /// creation. Existing `-wal` frames are read into a private heap-backed index.
     pub fn open_immutable(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_immutable_with_options(path, ConnectionOpenOptions::default())
     }
@@ -3719,8 +3718,6 @@ impl Connection {
                     parsed.enable_8_3_names,
                 );
             }
-            let mut pager_opts = effective_options.to_pager_options(DatabaseKind::NamedDisk);
-            pager_opts.immutable = parsed.immutable;
             let effective_flags = if parsed.readonly {
                 OpenFlags::READONLY
             } else if parsed.create_if_missing {
@@ -3728,12 +3725,11 @@ impl Connection {
             } else {
                 OpenFlags::READWRITE
             };
-            pager_opts.readonly_shm = parsed.readonly_shm;
-            let btree = Btree::open_with_options(
+            let btree = parsed.open_named_btree(
                 parsed.named_vfs(&disk_vfs),
-                Some(Path::new(&parsed.path)),
+                Path::new(&parsed.path),
                 effective_flags,
-                pager_opts,
+                effective_options.to_pager_options(DatabaseKind::NamedDisk),
             )?;
             return Self::from_btree_with_disk_vfs(
                 btree,
@@ -3826,8 +3822,6 @@ impl Connection {
                     parsed.enable_8_3_names,
                 );
             }
-            let mut pager_opts = effective_options.to_pager_options(DatabaseKind::NamedDisk);
-            pager_opts.immutable = parsed.immutable;
             let effective_flags = if parsed.readonly {
                 OpenFlags::READONLY
             } else if parsed.create_if_missing {
@@ -3835,12 +3829,11 @@ impl Connection {
             } else {
                 OpenFlags::READWRITE
             };
-            pager_opts.readonly_shm = parsed.readonly_shm;
-            let btree = Btree::open_with_options(
+            let btree = parsed.open_named_btree(
                 parsed.named_vfs(&vfs),
-                Some(Path::new(&parsed.path)),
+                Path::new(&parsed.path),
                 effective_flags,
-                pager_opts,
+                effective_options.to_pager_options(DatabaseKind::NamedDisk),
             )?;
             return Self::from_btree_with_disk_vfs(
                 btree,

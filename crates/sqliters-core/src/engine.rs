@@ -914,6 +914,22 @@ impl ParsedOpenTarget {
             Arc::clone(default)
         }
     }
+
+    pub(crate) fn open_named_btree(
+        &self,
+        vfs: Arc<dyn Vfs>,
+        path: &Path,
+        flags: OpenFlags,
+        mut options: PagerOpenOptions,
+    ) -> Result<Btree> {
+        options.immutable = self.immutable;
+        options.readonly_shm = self.readonly_shm;
+        let mut btree = Btree::open_with_options(vfs, Some(path), flags, options)?;
+        if self.immutable {
+            btree.pager_mut().use_immutable_uri_snapshot();
+        }
+        Ok(btree)
+    }
 }
 
 fn decode_uri_component(s: &str) -> String {
@@ -1340,14 +1356,12 @@ fn exec_attach_database(
             default_page_size: ctx.db_set.attach_page_size(),
             lock_geometry: Some(ctx.db_set.lock_geometry()),
             db_kind: Some(DatabaseKind::NamedDisk),
-            immutable: parsed.immutable,
-            readonly_shm: parsed.readonly_shm,
             ..PagerOpenOptions::default()
         };
         if parsed.readonly {
-            Btree::open_with_options(
+            parsed.open_named_btree(
                 vfs,
-                Some(&full_path),
+                &full_path,
                 OpenFlags::READONLY | OpenFlags::MAIN_DB,
                 opts,
             )
@@ -1356,16 +1370,15 @@ fn exec_attach_database(
             if parsed.create_if_missing {
                 primary_flags = primary_flags | OpenFlags::CREATE;
             }
-            match Btree::open_with_options(Arc::clone(&vfs), Some(&full_path), primary_flags, opts)
-            {
+            match parsed.open_named_btree(Arc::clone(&vfs), &full_path, primary_flags, opts) {
                 Ok(bt) => Ok(bt),
                 Err(e)
                     if !parsed.explicit_mode
                         && matches!(e.code, ErrorCode::CantOpen | ErrorCode::ReadOnly) =>
                 {
-                    Btree::open_with_options(
+                    parsed.open_named_btree(
                         vfs,
-                        Some(&full_path),
+                        &full_path,
                         OpenFlags::READONLY | OpenFlags::MAIN_DB,
                         opts,
                     )

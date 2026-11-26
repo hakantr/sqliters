@@ -336,6 +336,7 @@ pub struct Pager {
 
     readonly: bool,
     immutable: bool,
+    immutable_uri: bool,
     readonly_shm: bool,
     persist_wal: bool,
     suppress_auto_wal: bool,
@@ -690,6 +691,7 @@ impl Pager {
             wal: None,
             readonly,
             immutable: options.immutable,
+            immutable_uri: false,
             readonly_shm: options.readonly_shm,
             persist_wal: options.persist_wal,
             suppress_auto_wal: false,
@@ -963,6 +965,13 @@ impl Pager {
     #[inline]
     pub const fn is_immutable(&self) -> bool {
         self.immutable
+    }
+
+    /// Use SQLite's main-file snapshot for an immutable URI database.
+    #[doc(hidden)]
+    pub fn use_immutable_uri_snapshot(&mut self) {
+        debug_assert!(self.immutable && self.state == TransactionState::Open && self.wal.is_none());
+        self.immutable_uri = true;
     }
 
     #[inline]
@@ -3686,10 +3695,12 @@ impl Pager {
             (false, false)
         };
 
+        // C treats immutable URI files as temp-file readers in both
+        // SharedLock and sqlite3PagerOpenWal, so neither pass attaches WAL.
+        let discover_wal = !self.suppress_auto_wal && !self.immutable_uri;
         // Pass 1 (`pagerOpenWalIfPresent`, `pager.c:3393-3421`):
         // Check `<db>-wal` under the database's `SHARED` lock before Page 1.
-        if self.wal.is_none() && self.db_kind == DatabaseKind::NamedDisk && !self.suppress_auto_wal
-        {
+        if self.wal.is_none() && self.db_kind == DatabaseKind::NamedDisk && discover_wal {
             let wpath = self.wal_path.clone().expect("NamedDisk has wal_path");
             if self.vfs.exists(&wpath)? {
                 let db_bytes = self.db_file()?.file_size()?;
@@ -3709,7 +3720,7 @@ impl Pager {
         if self.wal.is_none() {
             let cached_header = !recovered && !version_changed && self.header_loaded && self.page_size_fixed
                 && self.cache.slot_of(1).is_some()
-                && (self.suppress_auto_wal
+                && (!discover_wal
                     || (!self.header.is_wal() && self.journal_mode != JournalMode::Wal));
             if cached_header && (retained_reader || self.uses_temp_file_semantics()) {
                 self.has_held_shared_lock = true;
@@ -3733,7 +3744,7 @@ impl Pager {
                 return Ok(());
             }
             if file_len == 0 {
-                if !self.suppress_auto_wal && self.journal_mode == JournalMode::Wal {
+                if discover_wal && self.journal_mode == JournalMode::Wal {
                     self.open_wal_under_shared_lock()?;
                 } else {
                     if recovered || self.page_count != 0 {
@@ -3781,7 +3792,10 @@ impl Pager {
                 // Pass 2 (`lockBtree`, `btree.c:3371-3386`):
                 // If `.db` Page 1 has `read_version == 2` (or `journal_mode == Wal`), attach WAL,
                 // discard pre-WAL Page 1, and re-read Page 1 under the WAL snapshot below!
-                if !self.suppress_auto_wal
+                if self.immutable_uri && disk_hdr.is_wal() {
+                    self.apply_default_wal_synchronous_if_unset();
+                }
+                if discover_wal
                     && self.db_kind == DatabaseKind::NamedDisk
                     && (disk_hdr.is_wal() || self.journal_mode == JournalMode::Wal)
                 {
