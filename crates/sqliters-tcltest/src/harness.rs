@@ -322,8 +322,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_enable_shared_cache", "noop_zero"),
     ("sqlite3_config_memstatus", "noop_zero"),
     ("sqlite3_memdebug_settitle", "noop_zero"),
-    ("sqlite3_shutdown", "noop_zero"),
-    ("sqlite3_initialize", "noop_zero"),
+    ("sqlite3_shutdown", "sqlite3_shutdown"),
+    ("sqlite3_initialize", "sqlite3_initialize"),
+    ("sqlite3_config_uri", "sqlite3_config_uri"),
     ("autoinstall_test_functions", "noop_zero"),
     ("install_malloc_faultsim", "noop_zero"),
     ("database_never_corrupt", "noop_zero"),
@@ -841,6 +842,8 @@ pub struct SqliteTestHost {
     disk_vfs: Arc<dyn Vfs>,
     named_vfs: HashMap<String, Arc<HarnessVfs>>,
     default_test_vfs: Option<String>,
+    sqlite_initialized: bool,
+    default_uri: bool,
     pub report: TestFileReport,
     pub sqlite_test_dir: PathBuf,
     pub source_roots: Vec<PathBuf>,
@@ -942,6 +945,8 @@ impl SqliteTestHost {
             disk_vfs,
             named_vfs: HashMap::new(),
             default_test_vfs: None,
+            sqlite_initialized: true,
+            default_uri: false,
             report: TestFileReport {
                 file_name: file_name.to_string(),
                 passed: 0,
@@ -984,6 +989,7 @@ impl SqliteTestHost {
             default_page_size: self.default_page_size,
             lock_geometry: self.lock_geometry,
             temp_store_memory: false,
+            uri: self.default_uri,
             ..ConnectionOpenOptions::default()
         }
     }
@@ -1034,6 +1040,7 @@ impl SqliteTestHost {
     }
 
     fn register_new_db(&mut self, cmd_name: String, conn: Connection) -> (DbId, String) {
+        self.sqlite_initialized = true;
         register_builtin_test_extensions(&conn);
         let db_id = DbId(self.next_db_id);
         self.next_db_id += 1;
@@ -1648,6 +1655,29 @@ fn dispatch_host_builtin(
 ) -> TclResult<String> {
     match builtin {
         "sqlite3" => open_db_cmd(host, interp, args),
+        "sqlite3_initialize" | "sqlite3_shutdown" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name}\""
+                )));
+            }
+            host.borrow_mut().sqlite_initialized = invoked_name == "sqlite3_initialize";
+            Ok("SQLITE_OK".to_owned())
+        }
+        "sqlite3_config_uri" => {
+            let [setting] = args else {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} BOOL\""
+                )));
+            };
+            let enabled = parse_tcl_bool(setting).map_err(TclControl::Error)?;
+            let mut host = host.borrow_mut();
+            if host.sqlite_initialized {
+                return Ok("SQLITE_MISUSE".to_owned());
+            }
+            host.default_uri = enabled;
+            Ok("SQLITE_OK".to_owned())
+        }
         "do_test" => cmd_do_test(host, interp, args),
         "set_test_counter" => cmd_set_test_counter(interp, args),
         "source" => cmd_source(host, interp, args),
@@ -2125,7 +2155,8 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     }
 
     let (mut opts, vfs) = {
-        let h = host.borrow();
+        let mut h = host.borrow_mut();
+        h.sqlite_initialized = true;
         let vfs = match requested_vfs {
             None | Some("") => h.disk_vfs(),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
@@ -2134,7 +2165,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         };
         (h.open_options(), vfs)
     };
-    opts.uri = uri;
+    opts.uri |= uri;
     let mut base_flags = if readonly {
         OpenFlags::READONLY
     } else if create {
@@ -2151,7 +2182,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     } else if raw_path == ":memory:" {
         base_flags = base_flags | OpenFlags::MEMORY;
         Some(PathBuf::from(raw_path))
-    } else if uri && raw_path.starts_with("file:") {
+    } else if opts.uri && raw_path.starts_with("file:") {
         Some(PathBuf::from(resolve_file_uri_in_cwd(raw_path, &interp.cwd)))
     } else {
         Some(interp.resolve_path(raw_path))
