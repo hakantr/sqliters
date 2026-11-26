@@ -597,6 +597,27 @@ impl TestDevice {
 struct TestVfsScript {
     prefix: String,
     events: u32,
+    full_fault: TestVfsFullFault,
+}
+
+#[derive(Default)]
+struct TestVfsFullFault {
+    countdown: Option<(i32, bool)>,
+    hits: u64,
+}
+
+/// The C test VFS checks its FULL counter after a successful script callback
+/// for xOpen, xWrite and xSync, even if those events are filtered out.
+fn check_test_vfs_full_fault(script: &Mutex<TestVfsScript>) -> sqliters_types::Result<()> {
+    let mut config = script.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((remaining, persistent)) = &mut config.full_fault.countdown {
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 || (*remaining < 0 && *persistent) {
+            config.full_fault.hits += 1;
+            return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -754,6 +775,7 @@ impl VfsFile for HarnessVfsFile {
             if TestVfsEvent::Write.call(script, &argv)?.as_deref() == Some("SQLITE_OMIT") {
                 return Ok(());
             }
+            check_test_vfs_full_fault(script)?;
         }
         self.inner.write_at(buf, offset)
     }
@@ -776,6 +798,7 @@ impl VfsFile for HarnessVfsFile {
             };
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
             TestVfsEvent::Sync.call(script, &[&name, &self.file_id, flags])?;
+            check_test_vfs_full_fault(script)?;
         }
         self.inner.sync(flags)?;
         self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
@@ -911,9 +934,11 @@ impl Vfs for HarnessVfs {
     ) -> sqliters_types::Result<Box<dyn VfsFile>> {
         let file_id = if let Some(script) = &self.script {
             let name = path.map(Path::to_string_lossy).unwrap_or_default();
-            TestVfsEvent::Open
+            let id = TestVfsEvent::Open
                 .call(script, &[&name, ""])?
-                .unwrap_or_else(|| "anon".to_owned())
+                .unwrap_or_else(|| "anon".to_owned());
+            check_test_vfs_full_fault(script)?;
+            id
         } else {
             String::new()
         };
@@ -2668,6 +2693,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         script: Some(Arc::new(Mutex::new(TestVfsScript {
             prefix: String::new(),
             events: TestVfsEvent::EVENTS.into_iter().fold(0, |mask, event| mask | event.mask()),
+            full_fault: TestVfsFullFault::default(),
         }))),
         wal_index_vfs: (!full_shm && !no_shm && io_version >= 2)
             .then(|| Arc::new(MemoryVfs::with_lock_geometry(h.lock_geometry))),
@@ -2730,6 +2756,26 @@ fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclRe
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     match args.split_first() {
+        Some((action, rest)) if action.len() >= 2 && "fullerr".starts_with(action.as_str()) => {
+            let previous = std::mem::take(&mut config.full_fault);
+            match rest {
+                [] => {}
+                [count, persistent] => {
+                    let count = parse_tcl_int128(count)
+                        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{count}\"")))?;
+                    let int_limit = i128::from(u32::MAX);
+                    if !(-int_limit..=int_limit).contains(&count) {
+                        return Err(TclControl::Error("integer value too large to represent".to_owned()));
+                    }
+                    let persistent = parse_tcl_bool(persistent).map_err(TclControl::Error)?;
+                    config.full_fault.countdown = Some((count as i32, persistent));
+                }
+                _ => return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{name} fullerr ?CNT PERSIST?\""
+                ))),
+            }
+            Ok(previous.hits.to_string())
+        }
         Some((action, rest)) if action == "script" => {
             if let [prefix] = rest {
                 config.prefix.clone_from(prefix);
