@@ -1948,11 +1948,11 @@ impl VirtualTable for EchoTestTable {
             return Err(SqliteError::new(ErrorCode::Error, "no backing table"));
         };
 
-        let mut returned_rowid = None;
-        let dml_res: Result<()> = match op {
+        // The echo module steps a nested SQL statement, including its change counters.
+        let dml_res = match op {
             VTabUpdateOperation::Delete { old_rowid } => {
                 let sql = format!("DELETE FROM {} WHERE rowid = ?1", quote_sql_str(&tbl));
-                ctx.execute_sql(&sql, &[old_rowid]).map(|_| ())
+                ctx.execute_sql_counted(&sql, &[old_rowid]).map(|_| None)
             }
             VTabUpdateOperation::Insert { new_rowid, values } => {
                 let mut col_list = Vec::new();
@@ -1976,19 +1976,8 @@ impl VirtualTable for EchoTestTable {
                     col_list.join(", "),
                     placeholders.join(", ")
                 );
-                match ctx.execute_sql(&sql, &params) {
-                    Ok(_) => {
-                        let rid_rows = ctx.query_sql("SELECT last_insert_rowid()", &[])?;
-                        returned_rowid = Some(
-                            rid_rows
-                                .first()
-                                .and_then(|r| r.first())
-                                .map_or(0, Value::to_integer_lossy),
-                        );
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
-                }
+                ctx.execute_sql_counted(&sql, &params)
+                    .map(|_| Some(ctx.last_insert_rowid()))
             }
             VTabUpdateOperation::Update {
                 old_rowid,
@@ -2014,14 +2003,14 @@ impl VirtualTable for EchoTestTable {
                     sets.join(", "),
                     params.len()
                 );
-                ctx.execute_sql(&sql, &params).map(|_| ())
+                ctx.execute_sql_counted(&sql, &params).map(|_| None)
             }
         };
 
-        if let Err(mut error) = dml_res {
+        let returned_rowid = dml_res.map_err(|mut error| {
             error.message = format!("echo-vtab-error: {}", sqlite_err_text(&error));
-            return Err(error);
-        }
+            error
+        })?;
 
         if let Ok(cnt_rows) = ctx.query_sql(
             &format!("SELECT count(*) FROM {}", quote_sql_str(&tbl)),
