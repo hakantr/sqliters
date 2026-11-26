@@ -21,9 +21,10 @@ use sqliters_types::{DatabaseId, ErrorCode, LockGeometry, SqliteError, TextEncod
 use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
 use sqliters_vdbe::vdbemem::{MEM_BLOB, MEM_STR, Mem};
 use sqliters_vfs::{
-    LockLevel, MemoryVfs, OpenFlags, OsVfs, ShmOpenOptions, SyncFlags, UNIX_EPOCH_JD_MS, Vfs,
-    VfsFile, WalShm,
+    LockLevel, MemoryVfs, OpenFlags, OsVfs, SHM_CHUNK_SIZE, ShmLockKind, ShmOpenOptions,
+    SyncFlags, UNIX_EPOCH_JD_MS, Vfs, VfsFile, WalShm,
 };
+use sqliters_vfs::shm::WalShmEvent;
 
 use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int, parse_tcl_int128};
 use crate::interp::{TclControl, TclInterp, TclResult, TclScalar};
@@ -561,11 +562,16 @@ enum TestVfsEvent {
     Read,
     Sleep,
     ShmOpen,
+    ShmLock,
+    ShmMap,
+    ShmBarrier,
+    ShmUnmap,
 }
 
 impl TestVfsEvent {
-    const EVENTS: [Self; 6] = [
+    const EVENTS: [Self; 10] = [
         Self::Open, Self::Sync, Self::Write, Self::Read, Self::Sleep, Self::ShmOpen,
+        Self::ShmLock, Self::ShmMap, Self::ShmBarrier, Self::ShmUnmap,
     ];
 
     fn name(self) -> &'static str {
@@ -576,6 +582,10 @@ impl TestVfsEvent {
             Self::Read => "xRead",
             Self::Sleep => "xSleep",
             Self::ShmOpen => "xShmOpen",
+            Self::ShmLock => "xShmLock",
+            Self::ShmMap => "xShmMap",
+            Self::ShmBarrier => "xShmBarrier",
+            Self::ShmUnmap => "xShmUnmap",
         }
     }
 
@@ -631,6 +641,41 @@ impl TestVfsEvent {
 }
 
 impl HarnessVfsFile {
+    fn observe_wal_index(&self, shm: WalShm, simulated: bool) -> WalShm {
+        let Some(script) = self.script.clone() else {
+            return shm;
+        };
+        let name = if simulated {
+            self.pragma_path.as_deref().map(Path::to_string_lossy)
+                .unwrap_or_default().into_owned()
+        } else {
+            String::new()
+        };
+        let id = self.file_id.clone();
+        shm.with_events(move |event| {
+            let args = &[name.as_str(), id.as_str()];
+            let result = match event {
+                WalShmEvent::Barrier => TestVfsEvent::ShmBarrier.call(&script, args),
+                WalShmEvent::Unmap if simulated => TestVfsEvent::ShmUnmap.call(&script, args),
+                WalShmEvent::Lock { slot, kind, acquire } if simulated => {
+                    let action = if acquire { "lock" } else { "unlock" };
+                    let mode = match kind {
+                        ShmLockKind::Shared => "shared",
+                        ShmLockKind::Exclusive => "exclusive",
+                    };
+                    let range = format!("{slot} 1 {action} {mode}");
+                    TestVfsEvent::ShmLock.call(&script, &[&name, &id, &range])
+                }
+                WalShmEvent::Map { region, extend } if simulated => {
+                    let pos = format!("{region} {SHM_CHUNK_SIZE} {}", u8::from(extend));
+                    TestVfsEvent::ShmMap.call(&script, &[&name, &id, &pos])
+                }
+                _ => return Ok(()),
+            };
+            result.map(|_| ())
+        })
+    }
+
     fn mark_closed(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.counters
@@ -743,9 +788,11 @@ impl VfsFile for HarnessVfsFile {
                 Some(path),
                 OpenFlags::MAIN_DB | OpenFlags::READWRITE | OpenFlags::CREATE,
             )?;
-            return index_file.open_wal_shm_with_options(options);
+            let shm = index_file.open_wal_shm_with_options(options)?;
+            return Ok(self.observe_wal_index(shm, true));
         }
-        self.inner.open_wal_shm_with_options(options)
+        let shm = self.inner.open_wal_shm_with_options(options)?;
+        Ok(self.observe_wal_index(shm, false))
     }
 
     fn supports_wal_shm(&self) -> bool {

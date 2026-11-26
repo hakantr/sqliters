@@ -403,8 +403,74 @@ pub(crate) trait ShmBackend: Send + Sync {
     fn lock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()>;
     fn unlock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()>;
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>>;
+    fn barrier(&self) {
+        shm_barrier();
+    }
     fn mapped_region_count(&self) -> Result<u32>;
     fn close_session(&self, connection_id: u64, delete_on_last: bool) -> Result<()>;
+}
+
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub enum WalShmEvent {
+    Lock { slot: u8, kind: ShmLockKind, acquire: bool },
+    Map { region: u32, extend: bool },
+    Barrier,
+    Unmap,
+}
+
+struct ObservedShmBackend {
+    inner: Arc<dyn ShmBackend>,
+    call: Box<dyn Fn(WalShmEvent) -> Result<()> + Send + Sync>,
+}
+
+impl ShmBackend for ObservedShmBackend {
+    #[cfg(unix)]
+    fn unix_backing(&self, db_fd: std::os::fd::RawFd) -> Option<&crate::sys::unix::SysShmBacking> {
+        self.inner.unix_backing(db_fd)
+    }
+
+    fn is_readonly(&self) -> bool {
+        self.inner.is_readonly()
+    }
+
+    fn dms_state(&self) -> ShmDmsState {
+        self.inner.dms_state()
+    }
+
+    fn ensure_dms_ready(&self) -> Result<()> {
+        self.inner.ensure_dms_ready()
+    }
+
+    fn lock_slot(&self, connection_id: u64, slot: u8, kind: ShmLockKind) -> Result<()> {
+        (self.call)(WalShmEvent::Lock { slot, kind, acquire: true })?;
+        self.inner.lock_slot(connection_id, slot, kind)
+    }
+
+    fn unlock_slot(&self, connection_id: u64, slot: u8, kind: ShmLockKind) -> Result<()> {
+        (self.call)(WalShmEvent::Lock { slot, kind, acquire: false })?;
+        self.inner.unlock_slot(connection_id, slot, kind)
+    }
+
+    fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
+        (self.call)(WalShmEvent::Map { region, extend })?;
+        self.inner.map_region(region, extend)
+    }
+
+    fn barrier(&self) {
+        let _ = (self.call)(WalShmEvent::Barrier);
+        self.inner.barrier();
+    }
+
+    fn mapped_region_count(&self) -> Result<u32> {
+        self.inner.mapped_region_count()
+    }
+
+    fn close_session(&self, connection_id: u64, delete_on_last: bool) -> Result<()> {
+        let callback = (self.call)(WalShmEvent::Unmap);
+        let close = self.inner.close_session(connection_id, delete_on_last);
+        callback.and(close)
+    }
 }
 
 /// Safe per-connection WAL-index handle bound to an open `.db` file's verified identity.
@@ -447,6 +513,19 @@ impl WalShm {
             closed_or_poisoned: AtomicBool::new(false),
             region0: Mutex::new(None),
         }
+    }
+
+    /// Observe actual calls made against this handle by a test VFS.
+    #[doc(hidden)]
+    pub fn with_events(
+        mut self,
+        call: impl Fn(WalShmEvent) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.backend = Arc::new(ObservedShmBackend {
+            inner: Arc::clone(&self.backend),
+            call: Box::new(call),
+        });
+        self
     }
 
     /// Keep this session open while comparing and probing its Unix backing.
@@ -1079,7 +1158,7 @@ impl WalShm {
             return Ok(None);
         };
 
-        let Some(hdr) = Self::try_read_header_from_chunk(chunk0)? else {
+        let Some(hdr) = self.try_read_header_from_chunk(chunk0)? else {
             return Ok(None);
         };
         let ckpt = self.read_ckpt_info_from_chunk(chunk0)?;
@@ -1090,9 +1169,9 @@ impl WalShm {
     /// `shm_barrier()`, copy 2, then byte equality + `isInit` + checksum + version verification.
     /// `Ok(None)` means "dirty/uninitialized header"; an unsupported version is `Err(CantOpen)`.
     #[inline]
-    fn try_read_header_from_chunk(chunk0: &ShmChunk) -> Result<Option<WalIndexHeaderData>> {
+    fn try_read_header_from_chunk(&self, chunk0: &ShmChunk) -> Result<Option<WalIndexHeaderData>> {
         let copy1 = Self::load_raw_header_copy(chunk0, WALINDEX_HDR_COPY1_OFFSET)?;
-        shm_barrier();
+        self.backend.barrier();
         let copy2 = Self::load_raw_header_copy(chunk0, WALINDEX_HDR_COPY2_OFFSET)?;
         match WalIndexHeaderData::decode_verified_pair(&copy1, &copy2) {
             Ok(h) => Ok(Some(h)),
@@ -1163,7 +1242,7 @@ impl WalShm {
         expected_mark: Option<u32>,
         expected_hdr: &WalIndexHeaderData,
     ) -> Result<bool> {
-        shm_barrier();
+        self.backend.barrier();
         if let Some(exp_mark) = expected_mark {
             let live_mark = self.read_slot_mark_internal(slot)?;
             if live_mark != exp_mark {
@@ -1175,7 +1254,7 @@ impl WalShm {
         let Some(chunk0) = region0.as_ref() else {
             return Ok(false);
         };
-        let Some(live_hdr) = Self::try_read_header_from_chunk(chunk0)? else {
+        let Some(live_hdr) = self.try_read_header_from_chunk(chunk0)? else {
             return Ok(false);
         };
         Ok(live_hdr == *expected_hdr)
@@ -1206,7 +1285,7 @@ impl WalShm {
             .ok_or_else(|| SqliteError::corrupt("WAL-index region 0 is not mapped"))?;
         let n_backfill = chunk0.load_u32(WAL_CKPT_NBACKFILL_OFFSET, Ordering::Acquire)?;
 
-        shm_barrier();
+        self.backend.barrier();
         let live_mark = chunk0.load_u32(
             WAL_CKPT_READMARK_OFFSET + usize::from(slot) * 4,
             Ordering::Acquire,
@@ -1214,7 +1293,7 @@ impl WalShm {
         if live_mark != expected_mark {
             return Ok((n_backfill, false));
         }
-        let Some(live_hdr) = Self::try_read_header_from_chunk(chunk0)? else {
+        let Some(live_hdr) = self.try_read_header_from_chunk(chunk0)? else {
             return Ok((n_backfill, false));
         };
         Ok((n_backfill, live_hdr == *expected_hdr))
@@ -1484,7 +1563,7 @@ impl WalShm {
         };
 
         let copy1 = Self::load_raw_header_copy(chunk0, WALINDEX_HDR_COPY1_OFFSET)?;
-        shm_barrier();
+        self.backend.barrier();
         let copy2 = Self::load_raw_header_copy(chunk0, WALINDEX_HDR_COPY2_OFFSET)?;
         WalIndexHeaderData::decode_verified_pair(&copy1, &copy2)
     }
@@ -1525,7 +1604,7 @@ impl WalShm {
         // Binding publish contract (`walIndexWriteHdr`, `wal.c:983-985`):
         // write second copy (`48..96`) -> `shm_barrier()` -> write first copy (`0..48`).
         Self::store_raw_header_copy(&chunk0, WALINDEX_HDR_COPY2_OFFSET, &encoded)?;
-        shm_barrier();
+        self.backend.barrier();
         Self::store_raw_header_copy(&chunk0, WALINDEX_HDR_COPY1_OFFSET, &encoded)?;
         shm_barrier();
         Ok(normalized)
