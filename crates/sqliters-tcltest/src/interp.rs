@@ -3,12 +3,13 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int, parse_tcl_int128};
@@ -140,6 +141,132 @@ pub struct TclProc {
     pub body: String,
 }
 
+enum PipeOutput {
+    Direct(BufReader<ChildStdout>),
+    Async(PipeReader),
+}
+
+struct PipeReader {
+    chunks: Receiver<Vec<u8>>,
+    bytes: VecDeque<u8>,
+    ended: bool,
+    waiting_for_line: bool,
+}
+
+impl PipeOutput {
+    fn into_async(self) -> Self {
+        let Self::Direct(mut reader) = self else {
+            return self;
+        };
+        let (sender, chunks) = mpsc::sync_channel(8);
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if sender.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self::Async(PipeReader {
+            chunks,
+            bytes: VecDeque::new(),
+            ended: false,
+            waiting_for_line: false,
+        })
+    }
+
+    fn read_line(&mut self, blocking: bool) -> (Vec<u8>, bool, bool) {
+        match self {
+            Self::Direct(reader) => {
+                let mut line = Vec::new();
+                let eof = reader.read_until(b'\n', &mut line).unwrap_or(0) == 0;
+                (line, eof, false)
+            }
+            Self::Async(reader) => reader.line(blocking),
+        }
+    }
+
+    fn read_bytes(&mut self, count: Option<usize>, blocking: bool) -> (Vec<u8>, bool) {
+        match self {
+            Self::Direct(reader) => {
+                let mut bytes = Vec::new();
+                if let Some(count) = count {
+                    bytes.resize(count, 0);
+                    let n = reader.read(&mut bytes).unwrap_or(0);
+                    bytes.truncate(n);
+                    (bytes, n < count)
+                } else {
+                    let _ = reader.read_to_end(&mut bytes);
+                    (bytes, true)
+                }
+            }
+            Self::Async(reader) => {
+                let count = count.unwrap_or(usize::MAX);
+                while reader.bytes.len() < count && reader.receive(blocking) {}
+                let len = count.min(reader.bytes.len());
+                reader.waiting_for_line = false;
+                (reader.bytes.drain(..len).collect(), reader.ended && len < count)
+            }
+        }
+    }
+}
+
+impl PipeReader {
+    fn receive(&mut self, blocking: bool) -> bool {
+        if self.ended {
+            return false;
+        }
+        let chunk = if blocking {
+            self.chunks.recv().map_err(|_| TryRecvError::Disconnected)
+        } else {
+            self.chunks.try_recv()
+        };
+        match chunk {
+            Ok(bytes) => {
+                self.bytes.extend(bytes);
+                self.waiting_for_line = false;
+                true
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.ended = true;
+                false
+            }
+            Err(TryRecvError::Empty) => false,
+        }
+    }
+
+    fn readable(&mut self) -> bool {
+        if self.bytes.is_empty() || self.waiting_for_line {
+            self.receive(false);
+        }
+        self.ended || (!self.bytes.is_empty() && !self.waiting_for_line)
+    }
+
+    fn line(&mut self, blocking: bool) -> (Vec<u8>, bool, bool) {
+        let mut offset = 0;
+        loop {
+            if let Some(i) = self.bytes.iter().skip(offset).position(|b| *b == b'\n') {
+                return (self.bytes.drain(..offset + i + 1).collect(), false, false);
+            }
+            offset = self.bytes.len();
+            if !self.receive(blocking) {
+                if self.ended {
+                    return (self.bytes.drain(..).collect(), offset == 0, false);
+                }
+                self.waiting_for_line = true;
+                return (Vec::new(), false, true);
+            }
+        }
+    }
+}
+
 enum OpenChannel {
     File {
         file: fs::File,
@@ -149,7 +276,8 @@ enum OpenChannel {
     Pipe {
         child: Child,
         stdin: Option<ChildStdin>,
-        stdout: Option<BufReader<ChildStdout>>,
+        stdout: Option<PipeOutput>,
+        blocking: bool,
         binary: bool,
         eof: bool,
     },
@@ -327,6 +455,7 @@ pub struct TclInterp<'scope> {
     timers: Vec<TimerEvent>,
     next_timer_id: u64,
     variable_watches: Vec<VariableWatch>,
+    readable_events: Vec<(String, String)>,
     scoped_command: Option<&'scope mut dyn ScopedTclCommand>,
 }
 
@@ -367,6 +496,7 @@ impl<'scope> TclInterp<'scope> {
             timers: Vec::new(),
             next_timer_id: 0,
             variable_watches: Vec::new(),
+            readable_events: Vec::new(),
             scoped_command: None,
         }
     }
@@ -399,6 +529,7 @@ impl<'scope> TclInterp<'scope> {
         std::mem::swap(&mut self.timers, &mut other.timers);
         std::mem::swap(&mut self.next_timer_id, &mut other.next_timer_id);
         std::mem::swap(&mut self.variable_watches, &mut other.variable_watches);
+        std::mem::swap(&mut self.readable_events, &mut other.readable_events);
     }
 
     pub(crate) fn with_scoped_command<R>(
@@ -457,6 +588,7 @@ impl<'scope> TclInterp<'scope> {
             timers: Vec::new(),
             next_timer_id: 0,
             variable_watches: Vec::new(),
+            readable_events: Vec::new(),
             scoped_command: None,
         }
     }
@@ -1245,7 +1377,7 @@ impl<'scope> TclInterp<'scope> {
             "close" => self.cmd_close(args),
             "flush" => self.cmd_flush(args),
             "fconfigure" => self.cmd_fconfigure(args),
-            "fileevent" => Ok(String::new()),
+            "fileevent" => self.cmd_fileevent(args),
             "eof" => self.cmd_eof(args),
             "seek" => self.cmd_seek(args),
             "tell" => self.cmd_tell(args),
@@ -3169,7 +3301,7 @@ impl<'scope> TclInterp<'scope> {
                 .spawn()
                 .map_err(|e| TclControl::Error(e.to_string()))?;
             let stdin = child.stdin.take();
-            let stdout = child.stdout.take().map(BufReader::new);
+            let stdout = child.stdout.take().map(|out| PipeOutput::Direct(BufReader::new(out)));
             let id = format!("file{}", self.next_chan_id);
             self.next_chan_id += 1;
             self.channels.insert(
@@ -3178,6 +3310,7 @@ impl<'scope> TclInterp<'scope> {
                     child,
                     stdin,
                     stdout,
+                    blocking: true,
                     binary,
                     eof: false,
                 },
@@ -3230,6 +3363,9 @@ impl<'scope> TclInterp<'scope> {
         let chan_id = &args[0];
         if args.len() == 2 {
             let opt = args[1].as_str();
+            if opt == "-blocking" && let Some(OpenChannel::Pipe { blocking, .. }) = self.channels.get(chan_id) {
+                return Ok(u8::from(*blocking).to_string());
+            }
             if let Some(ch) = self.channels.get(chan_id)
                 && (opt == "-translation" || opt == "-encoding")
             {
@@ -3251,6 +3387,14 @@ impl<'scope> TclInterp<'scope> {
                 && let Some(ch) = self.channels.get_mut(chan_id)
             {
                 ch.set_binary(val.eq_ignore_ascii_case("binary"));
+            }
+            if opt == "-blocking"
+                && let Some(OpenChannel::Pipe { blocking, stdout, .. }) = self.channels.get_mut(chan_id)
+            {
+                *blocking = parse_tcl_bool(val).map_err(TclControl::Error)?;
+                if !*blocking {
+                    *stdout = stdout.take().map(PipeOutput::into_async);
+                }
             }
             i += 2;
         }
@@ -3368,6 +3512,7 @@ impl<'scope> TclInterp<'scope> {
         let chan = args[0].as_str();
         let mut content = String::new();
         let mut hit_eof = false;
+        let mut would_block = false;
 
         if chan == "stdin" {
             if self.subprocess_mode {
@@ -3416,24 +3561,16 @@ impl<'scope> TclInterp<'scope> {
                 }
                 OpenChannel::Pipe {
                     stdout: Some(sout),
+                    blocking,
                     eof,
                     ..
                 } => {
-                    let mut line = String::new();
-                    match sout.read_line(&mut line) {
-                        Ok(0) | Err(_) => {
-                            *eof = true;
-                            hit_eof = true;
-                        }
-                        Ok(_) => {
-                            if line.ends_with("\r\n") {
-                                line.truncate(line.len() - 2);
-                            } else if line.ends_with('\n') {
-                                line.pop();
-                            }
-                            content = line;
-                        }
-                    }
+                    let (line, ended, pending) = sout.read_line(*blocking);
+                    *eof = ended;
+                    hit_eof = ended;
+                    would_block = pending;
+                    let line = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(&line);
+                    content = String::from_utf8_lossy(line).into_owned();
                 }
                 OpenChannel::Pipe {
                     stdout: None, eof, ..
@@ -3445,7 +3582,7 @@ impl<'scope> TclInterp<'scope> {
         }
 
         if let Some(var) = args.get(1) {
-            if hit_eof {
+            if hit_eof || would_block {
                 self.set_var(var, String::new())
                     .map_err(TclControl::Error)?;
                 Ok("-1".to_string())
@@ -3523,21 +3660,12 @@ impl<'scope> TclInterp<'scope> {
                 }
                 OpenChannel::Pipe {
                     stdout: Some(sout),
+                    blocking,
                     eof,
                     ..
                 } => {
-                    if let Some(n_str) = args.get(i + 1) {
-                        let n = parse_tcl_int(n_str).unwrap_or(0).max(0) as usize;
-                        buf.resize(n, 0);
-                        let k = sout.read(&mut buf).unwrap_or(0);
-                        if k < n {
-                            *eof = true;
-                        }
-                        buf.truncate(k);
-                    } else {
-                        let _ = sout.read_to_end(&mut buf);
-                        *eof = true;
-                    }
+                    let count = args.get(i + 1).map(|s| parse_tcl_int(s).unwrap_or(0).max(0) as usize);
+                    (buf, *eof) = sout.read_bytes(count, *blocking);
                 }
                 OpenChannel::Pipe {
                     stdout: None, eof, ..
@@ -3565,6 +3693,7 @@ impl<'scope> TclInterp<'scope> {
                 return crate::harness::incrblob_close(host_rc, id);
             }
             if let Some(mut ch) = self.channels.remove(id) {
+                self.readable_events.retain(|(channel, _)| channel != id);
                 ch.close_bounded();
             }
         }
@@ -3650,6 +3779,43 @@ impl<'scope> TclInterp<'scope> {
         }
     }
 
+    fn cmd_fileevent(&mut self, args: &[String]) -> TclResult<String> {
+        let ([channel, event] | [channel, event, _]) = args else {
+            return Err(TclControl::Error(
+                "wrong # args: should be \"fileevent channelId event ?script?\"".to_owned(),
+            ));
+        };
+        if event != "readable" {
+            return Ok(String::new());
+        }
+        let old = self.readable_events.iter().position(|(id, _)| id == channel);
+        let Some(script) = args.get(2) else {
+            return Ok(old.map(|i| self.readable_events[i].1.clone()).unwrap_or_default());
+        };
+        if let Some(i) = old {
+            self.readable_events.remove(i);
+        }
+        if !script.is_empty()
+            && let Some(OpenChannel::Pipe { stdout, .. }) = self.channels.get_mut(channel)
+        {
+            *stdout = stdout.take().map(PipeOutput::into_async);
+            self.readable_events.push((channel.clone(), script.clone()));
+        }
+        Ok(String::new())
+    }
+
+    fn next_readable_event(&mut self) -> Option<(String, String)> {
+        for (channel, script) in &self.readable_events {
+            if let Some(OpenChannel::Pipe { stdout: Some(PipeOutput::Async(reader)), .. }) =
+                self.channels.get_mut(channel)
+                && reader.readable()
+            {
+                return Some((channel.clone(), script.clone()));
+            }
+        }
+        None
+    }
+
     fn cmd_vwait(&mut self, args: &[String]) -> TclResult<String> {
         let [variable] = args else {
             return Err(TclControl::Error("wrong # args: should be \"vwait name\"".to_owned()));
@@ -3665,13 +3831,28 @@ impl<'scope> TclInterp<'scope> {
             if self.variable_watches[index].fired {
                 break Ok(String::new());
             }
-            let Some((index, _)) = self.timers.iter().enumerate().min_by_key(|(_, timer)| (timer.due, timer.id)) else {
+            let timer = self.timers.iter().enumerate()
+                .min_by_key(|(_, timer)| (timer.due, timer.id))
+                .map(|(index, timer)| (index, timer.due.saturating_duration_since(Instant::now())));
+            let (channel, script) = if let Some((index, delay)) = timer && delay.is_zero() {
+                (None, self.timers.remove(index).script)
+            } else if let Some((channel, script)) = self.next_readable_event() {
+                (Some(channel), script)
+            } else if !self.readable_events.is_empty() {
+                let poll_delay = Duration::from_millis(4);
+                std::thread::sleep(timer.map_or(poll_delay, |(_, delay)| delay.min(poll_delay)));
+                continue;
+            } else if let Some((_, delay)) = timer {
+                std::thread::sleep(delay);
+                continue;
+            } else {
                 break Err(TclControl::Error(format!("can't wait for variable \"{variable}\": would wait forever")));
             };
-            let timer = self.timers.remove(index);
-            std::thread::sleep(timer.due.saturating_duration_since(Instant::now()));
             let saved_frame = std::mem::replace(&mut self.current_frame, 0);
-            if let Err(error) = self.eval(&timer.script) {
+            if let Err(error) = self.eval(&script) {
+                if let Some(channel) = channel {
+                    self.readable_events.retain(|(id, _)| *id != channel);
+                }
                 let _ = self.eval(&format_list(&["bgerror", &error.err_msg()]));
             }
             self.current_frame = saved_frame;

@@ -464,6 +464,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("view", true),
     ("vtab", true),
     ("wal", true),
+    ("setlk_timeout", false),
     ("windowfunc", true),
     ("xfer_opt", true),
     // Explicitly disabled (out of scope):
