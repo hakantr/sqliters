@@ -346,6 +346,12 @@ pub trait VfsFile: Send + Sync {
     /// Returns the current file size in bytes (`xFileSize`).
     fn file_size(&self) -> Result<u64>;
 
+    /// Reads the file size for an optional operation that can proceed without it.
+    #[doc(hidden)]
+    fn best_effort_file_size(&self) -> Result<u64> {
+        self.file_size()
+    }
+
     /// Upgrades the file lock to `level` (`xLock`).
     fn lock(&self, level: LockLevel) -> Result<()>;
 

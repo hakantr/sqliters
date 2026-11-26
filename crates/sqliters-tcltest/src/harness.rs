@@ -558,6 +558,49 @@ struct HarnessVfsCounters {
     fullsync_count: AtomicI64,
     open_file_count: AtomicI64,
     opentemp_count: AtomicI64,
+    io_fault: Mutex<HarnessIoFault>,
+}
+
+#[derive(Default)]
+struct HarnessIoFault {
+    pending: i64,
+    persist: i64,
+    hit: i64,
+    hardhit: i64,
+}
+
+impl HarnessIoFault {
+    fn counter(&mut self, name: &str) -> Option<&mut i64> {
+        match name {
+            "sqlite_io_error_pending" => Some(&mut self.pending),
+            "sqlite_io_error_persist" => Some(&mut self.persist),
+            "sqlite_io_error_hit" => Some(&mut self.hit),
+            "sqlite_io_error_hardhit" => Some(&mut self.hardhit),
+            _ => None,
+        }
+    }
+}
+
+impl HarnessVfsCounters {
+    fn check_io_fault(&self, code: i32, hard: bool) -> sqliters_types::Result<()> {
+        let mut fault = self.io_fault.lock().unwrap_or_else(|error| error.into_inner());
+        let failed = if fault.persist != 0 && fault.hit != 0 {
+            true
+        } else if fault.pending > 0 {
+            fault.pending -= 1;
+            fault.pending == 0
+        } else {
+            false
+        };
+        if failed {
+            fault.hit = fault.hit.saturating_add(1);
+            if hard {
+                fault.hardhit = fault.hardhit.saturating_add(1);
+            }
+            return Err(SqliteError::with_extended(code, ErrorCode::IoErr.as_str()));
+        }
+        Ok(())
+    }
 }
 
 struct HarnessVfs {
@@ -715,6 +758,12 @@ impl TestVfsEvent {
 }
 
 impl HarnessVfsFile {
+    fn file_size_with_fault(&self, hard: bool) -> sqliters_types::Result<u64> {
+        let result = self.inner.file_size();
+        self.counters.check_io_fault(extended::SQLITE_IOERR_FSTAT, hard)?;
+        result
+    }
+
     fn observe_wal_index(&self, shm: WalShm, simulated: bool) -> WalShm {
         let Some(script) = self.script.clone() else {
             return shm;
@@ -771,6 +820,7 @@ impl VfsFile for HarnessVfsFile {
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
             TestVfsEvent::Read.call(script, &[&name, &self.file_id])?;
         }
+        self.counters.check_io_fault(extended::SQLITE_IOERR_READ, true)?;
         self.inner.read_at(buf, offset)
     }
 
@@ -783,6 +833,7 @@ impl VfsFile for HarnessVfsFile {
             }
             check_test_vfs_full_fault(script)?;
         }
+        self.counters.check_io_fault(extended::SQLITE_IOERR_WRITE, true)?;
         self.inner.write_at(buf, offset)
     }
 
@@ -806,6 +857,7 @@ impl VfsFile for HarnessVfsFile {
             TestVfsEvent::Sync.call(script, &[&name, &self.file_id, flags])?;
             check_test_vfs_full_fault(script)?;
         }
+        self.counters.check_io_fault(extended::SQLITE_IOERR_FSYNC, true)?;
         self.inner.sync(flags)?;
         self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         if matches!(flags, SyncFlags::Full | SyncFlags::FullDataOnly) {
@@ -818,7 +870,11 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn file_size(&self) -> sqliters_types::Result<u64> {
-        self.inner.file_size()
+        self.file_size_with_fault(true)
+    }
+
+    fn best_effort_file_size(&self) -> sqliters_types::Result<u64> {
+        self.file_size_with_fault(false)
     }
 
     fn lock(&self, level: LockLevel) -> sqliters_types::Result<()> {
@@ -961,6 +1017,7 @@ impl Vfs for HarnessVfs {
         } else {
             String::new()
         };
+        self.counters.check_io_fault(ErrorCode::IoErr as i32, true)?;
         let file = self.inner.open(path, flags)?;
         self.counters
             .open_file_count
@@ -994,6 +1051,7 @@ impl Vfs for HarnessVfs {
 
     fn delete(&self, path: &Path, sync_dir: bool) -> sqliters_types::Result<()> {
         self.run_delete_callback(path, sync_dir)?;
+        self.counters.check_io_fault(extended::SQLITE_IOERR_DELETE, true)?;
         let existed = path.exists();
         self.inner.delete(path, sync_dir)?;
         if cfg!(unix) && sync_dir && existed {
@@ -1004,6 +1062,7 @@ impl Vfs for HarnessVfs {
 
     fn delete_existing(&self, path: &Path, sync_dir: bool) -> sqliters_types::Result<()> {
         self.run_delete_callback(path, sync_dir)?;
+        self.counters.check_io_fault(extended::SQLITE_IOERR_DELETE, true)?;
         self.inner.delete_existing(path, sync_dir)?;
         if cfg!(unix) && sync_dir {
             self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
@@ -1012,6 +1071,7 @@ impl Vfs for HarnessVfs {
     }
 
     fn exists(&self, path: &Path) -> sqliters_types::Result<bool> {
+        self.counters.check_io_fault(extended::SQLITE_IOERR_ACCESS, true)?;
         self.inner.exists(path)
     }
 
@@ -1799,6 +1859,10 @@ pub(crate) fn is_vfs_counter_var(name: &str) -> bool {
             | "sqlite_fullsync_count"
             | "sqlite_open_file_count"
             | "sqlite_opentemp_count"
+            | "sqlite_io_error_pending"
+            | "sqlite_io_error_persist"
+            | "sqlite_io_error_hit"
+            | "sqlite_io_error_hardhit"
     )
 }
 
@@ -1829,6 +1893,13 @@ pub(crate) fn get_vfs_counter_str(host: &SharedHost, name: &str) -> Option<Strin
                 .load(Ordering::Relaxed)
                 .to_string(),
         ),
+        _ if name.starts_with("sqlite_io_error_") => h
+            .vfs_counters
+            .io_fault
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .counter(name)
+            .map(|value| value.to_string()),
         _ => None,
     }
 }
@@ -1842,7 +1913,17 @@ pub(crate) fn set_vfs_counter_str(host: &SharedHost, name: &str, raw: &str) -> R
         "sqlite_fullsync_count" => h.vfs_counters.fullsync_count.store(val, Ordering::Relaxed),
         "sqlite_open_file_count" => h.vfs_counters.open_file_count.store(val, Ordering::Relaxed),
         "sqlite_opentemp_count" => h.vfs_counters.opentemp_count.store(val, Ordering::Relaxed),
-        _ => {}
+        _ => {
+            if let Some(counter) = h
+                .vfs_counters
+                .io_fault
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .counter(name)
+            {
+                *counter = val;
+            }
+        }
     }
     Ok(())
 }
@@ -8461,7 +8542,72 @@ proc faultsim_test_result {args} {
 }
 
 proc do_malloc_test {args} {}
-proc do_ioerr_test {args} {}
+# Sweep the supported native VFS operations for ordinary SQL. Only a hit at
+# an actual fault boundary earns a case. A clean no-hit attempt stops the sweep.
+proc fixture_ioerr_disarm {} {
+  set ::sqlite_io_error_persist 0
+  set ::sqlite_io_error_pending 0
+  set ::sqlite_io_error_hit 0
+  set ::sqlite_io_error_hardhit 0
+}
+
+proc fixture_ioerr_sweep {testname settings} {
+  array set opts $settings
+  for {set n $opts(-start)} {$opts(-count) > 0} {incr n} {
+    incr opts(-count) -1
+    if {[lsearch -exact $opts(-exclude) $n] >= 0} { continue }
+    set ::TN $n
+    catch {db close}
+    catch {db2 close}
+    forcedelete test.db test.db-journal test.db-wal test.db-shm
+    forcedelete test2.db test2.db-journal test2.db-wal test2.db-shm
+    sqlite3 db test.db
+    set ::DB [sqlite3_connection_pointer db]
+    sqlite3_extended_result_codes $::DB $opts(-erc)
+    eval $opts(-tclprep)
+    if {$opts(-sqlprep) ne {}} {db eval $opts(-sqlprep)}
+    set ::sqlite_io_error_pending $n
+    set ::sqlite_io_error_persist $opts(-persist)
+    set failed [catch {
+      eval $opts(-tclbody)
+      if {$opts(-sqlbody) ne {}} {db eval $opts(-sqlbody)}
+    } message]
+    set hits $::sqlite_io_error_hit
+    set hardhits $::sqlite_io_error_hardhit
+    fixture_ioerr_disarm
+    if {$opts(-cleanup) ne {}} {eval $opts(-cleanup)}
+    if {$hits == 0} {
+      if {$failed} {error "$testname.$n failed without an injected I/O error: $message"}
+      break
+    }
+    set accepted [expr {$failed == 1 || ($failed == 0 && $hardhits == 0)}]
+    do_test $testname.$n.3 [list set result $accepted] 1
+  }
+}
+
+proc do_ioerr_test {testname args} {
+  fixture_ioerr_disarm
+  array set opts {
+    -start 1 -count 100000000 -exclude {} -persist 1 -erc 0
+    -tclprep {} -sqlprep {} -tclbody {} -sqlbody {} -cleanup {}
+    -cksum 0 -ckrefcount 0 -restoreprng 0
+  }
+  foreach {option value} $args {
+    if {![info exists opts($option)]} {error "unsupported do_ioerr_test option: $option"}
+  }
+  array set opts $args
+  if {$opts(-cksum) || $opts(-ckrefcount)} {
+    error {do_ioerr_test checksum and pager-reference checks are unavailable}
+  }
+  if {$opts(-restoreprng)} {error {do_ioerr_test PRNG restore is unavailable}}
+  set failed [catch {fixture_ioerr_sweep $testname [array get opts]} message]
+  fixture_ioerr_disarm
+  if {$failed} {
+    catch {db close}
+    catch {db2 close}
+    error $message
+  }
+}
 
 proc faultsim_save {args} { uplevel [linsert $args 0 db_save] }
 proc faultsim_save_and_close {args} { uplevel [linsert $args 0 db_save_and_close] }

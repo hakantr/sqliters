@@ -6270,7 +6270,7 @@ impl Pager {
             let target_size =
                 u64::from(effective_disk_pages) * u64::from(self.header.page_size);
             if let Some(f) = self.file.as_deref()
-                && f.file_size().is_ok_and(|sz| sz > target_size)
+                && f.best_effort_file_size().is_ok_and(|sz| sz > target_size)
                 && let Err(error) = f.truncate(target_size)
             {
                 if let Some(failure) = vacuum_cleanup_failure
