@@ -6039,6 +6039,8 @@ pub struct Statement {
     category: Option<StmtCategory>,
     compiled_vdbe: Option<Arc<VdbeProgram>>,
     compiled_fast_read: Option<Arc<fast_read::FastReadPlan>>,
+    /// Physical loop order selected for an Engine RTree/rowid join.
+    rtree_rowid_join: Option<engine::RtreeRowidJoinPlan>,
     /// `EXPLAIN <stmt>` only: the program C's code generator builds for the statement, when
     /// the port of the generator supports it (its listing is what `EXPLAIN` returns).
     c_explain: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
@@ -10108,6 +10110,9 @@ impl Statement {
             Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), select_schema_use.as_ref(), None, prepared_vtab)?
                 .or_else(|| schema_free_fallback.into_inner())
         };
+        let rtree_rowid_join = c_machine.is_none().then(|| {
+            engine::prepare_rtree_rowid_join(inner, artifacts.stmt.as_ref(), &raw_sql)
+        }).flatten();
         apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, authorized_pragma.as_ref());
         if let Some(prog) = &c_write
             && artifacts.category != Some(StmtCategory::Control)
@@ -10153,6 +10158,7 @@ impl Statement {
             category: artifacts.category,
             compiled_vdbe: artifacts.compiled_vdbe,
             compiled_fast_read: artifacts.compiled_fast_read,
+            rtree_rowid_join,
             c_explain,
             c_machine,
             c_machine_vm: None,
@@ -11156,6 +11162,9 @@ impl Statement {
                 Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), select_schema_use.as_ref(), Some(&self.params), prepared_vtab)?
                     .or(schema_free_fallback)
             };
+            self.rtree_rowid_join = c_machine.is_none().then(|| {
+                engine::prepare_rtree_rowid_join(inner, artifacts.stmt.as_ref(), &self.raw_sql)
+            }).flatten();
             if let Some(prog) = &c_write
                 && artifacts.category != Some(StmtCategory::Control)
             {
@@ -13159,6 +13168,7 @@ impl Statement {
                 let mut stmt_tx = StmtTxTracker {
                     prepared_function_generation: Some(self.compiled_function_generation),
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
+                    rtree_rowid_join: self.rtree_rowid_join,
                     ..StmtTxTracker::default()
                 };
                 let stmt_timestamp_ms = inner.runtime.stmt_timestamp_ms;

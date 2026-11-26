@@ -137,6 +137,8 @@ pub struct StmtTxTracker {
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
     /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
+    /// The prepared SELECT scans an RTree before probing an ordinary table by rowid.
+    pub(crate) rtree_rowid_join: Option<RtreeRowidJoinPlan>,
     /// Instruction counts from the generated CREATE INDEX program.
     pub(crate) create_index_steps: Option<crate::vdbe_host::CreateIndexSteps>,
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
@@ -8740,7 +8742,15 @@ fn exec_single_select_core_inner(
                         },
                     }
                 }
-                Some(fc) => {
+                Some(fc) => 'join_rows: {
+                    if top_level && let Some(plan) = ctx.stmt_tx.rtree_rowid_join
+                        && let Some(rows) = eval_rtree_rowid_join(
+                            ctx, fc, plan, pre_where_selection.as_deref(), params, ctes,
+                            &mut omitted_vtab_conjuncts,
+                        )?
+                    {
+                        break 'join_rows rows;
+                    }
                     let reverse_scans = if !*distinct
                         && group_by.is_empty()
                         && having.is_none()
@@ -10670,6 +10680,229 @@ fn reverse_plain_join_scans(
     } else {
         ReverseJoinScans::None
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RtreeRowidJoinPlan {
+    rtree_on_left: bool,
+    bounds_count: usize,
+}
+
+/// Use the same physical loop order and equality seek selected by SQLite's planner.
+pub(crate) fn prepare_rtree_rowid_join(
+    inner: &crate::ConnectionInner,
+    stmt: Option<&Stmt>,
+    sql: &str,
+) -> Option<RtreeRowidJoinPlan> {
+    use sqliters_vdbe::opcodes::{
+        OP_Function, OP_Integer, OP_OpenRead, OP_PureFunc, OP_Rowid, OP_SeekRowid, OP_VColumn,
+        OP_VFilter, OP_VNext, OP_VOpen,
+    };
+    use sqliters_vdbe::vdbeaux::P4;
+
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let SelectCore::Select {
+        from: Some(from), distinct: false, projection, group_by, having: None, windows, ..
+    } = &select.body.head else { return None };
+    let [join] = from.joins.as_slice() else { return None };
+    if inner.authorizer.is_some()
+        || !select.ctes.is_empty()
+        || !select.body.compounds.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || !group_by.is_empty()
+        || !windows.is_empty()
+        || join.join_type != JoinType::Inner
+        || join.natural
+        || matches!(join.constraint, Some(JoinConstraint::Using(_)))
+        || projection.iter().any(|column| {
+            matches!(column, ResultColumn::Expr { expr, .. } if !matches!(expr, Expr::Column(_)))
+        })
+    {
+        return None;
+    }
+    let TableOrSubquery::Table { name: left, table_args: None, indexed_by: None, .. } = &from.head
+    else { return None };
+    let TableOrSubquery::Table { name: right, table_args: None, indexed_by: None, .. } = &join.right
+    else { return None };
+    let rtree = |name| {
+        inner.db_set.find_connected_vtab_entry_in_set(name, false).filter(|(_, _, entry)| {
+            entry.module_name.eq_ignore_ascii_case("rtree")
+                || entry.module_name.eq_ignore_ascii_case("rtree_i32")
+        })
+    };
+    let (rtree_on_left, rtree, ordinary) = match (rtree(left), rtree(right)) {
+        (Some((_, _, rtree)), None) => (true, rtree, right),
+        (None, Some((_, _, rtree))) => (false, rtree, left),
+        _ => return None,
+    };
+    let (db, table) = inner.db_set.find_user_table_in_set(ordinary)?;
+    if table.without_rowid || table.rowid_alias_col.is_none() {
+        return None;
+    }
+
+    let (sqliters_codegen::PrepareResult::Program(program), _, _) =
+        crate::cgen::c_prepare_quiet(inner, sql)
+    else { return None };
+    let ops = &program.a_op;
+    let find_one = |opcode| {
+        let mut found = ops.iter().enumerate().filter(|(_, op)| op.opcode == opcode);
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    };
+    let (_, vopen) = find_one(OP_VOpen)?;
+    let (_, open) = find_one(OP_OpenRead)?;
+    let (filter_pc, filter) = find_one(OP_VFilter)?;
+    let (seek_pc, seek) = find_one(OP_SeekRowid)?;
+    let (next_pc, next) = find_one(OP_VNext)?;
+    let (strategy, argc) = (ops.get(filter_pc.checked_sub(2)?)?, ops.get(filter_pc - 1)?);
+    let key = ops.get(seek_pc.checked_sub(1)?)?;
+    if matches!(&vopen.p4, P4::Vtab(vtab) if vtab.name.eq_ignore_ascii_case(&rtree.table_name))
+        && open.p2 == table.root_pgno as i32
+        && open.p3 == db.index() as i32
+        && vopen.p1 == filter.p1
+        && vopen.p1 == next.p1
+        && strategy.opcode == OP_Integer && strategy.p1 == 2 && strategy.p2 == filter.p3
+        && argc.opcode == OP_Integer && argc.p1 > 0 && argc.p2 == filter.p3 + 1
+        && matches!(&filter.p4, P4::Dynamic(bounds)
+            if bounds.len() == 2 * argc.p1 as usize
+                && bounds.chunks_exact(2).all(|pair| matches!(pair[0], b'B' | b'D')))
+        && filter_pc < seek_pc && seek_pc < next_pc
+        && seek.p1 == open.p1
+        && seek.p2 == next_pc as i32
+        && next.p2 > filter_pc as i32 && next.p2 < seek_pc as i32
+        && key.p1 == vopen.p1
+        && ((key.opcode == OP_VColumn && key.p2 == 0 && key.p3 == seek.p3)
+            || (key.opcode == OP_Rowid && key.p2 == seek.p3))
+        && !ops[..seek_pc].iter().chain(&ops[next_pc + 1..])
+            .any(|op| op.opcode == OP_Function || op.opcode == OP_PureFunc)
+    {
+        Some(RtreeRowidJoinPlan { rtree_on_left, bounds_count: argc.p1 as usize })
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_rtree_rowid_join(
+    ctx: &mut ExecContext<'_>,
+    from: &FromClause,
+    plan: RtreeRowidJoinPlan,
+    selection: Option<&Expr>,
+    params: &[Value],
+    ctes: &CteStore,
+    omitted: &mut Vec<Expr>,
+) -> Result<Option<Vec<EvalRow>>> {
+    let [join] = from.joins.as_slice() else { return Ok(None) };
+    let (rtree, ordinary) = if plan.rtree_on_left {
+        (&from.head, &join.right)
+    } else {
+        (&join.right, &from.head)
+    };
+    let TableOrSubquery::Table { name, alias, .. } = rtree else { return Ok(None) };
+    let TableOrSubquery::Table { name: table_name, alias: table_alias, .. } = ordinary
+    else { return Ok(None) };
+    let Some((db, table)) = ctx.db_set.find_user_table_in_set(table_name)
+    else { return Ok(None) };
+    let Some(primary_key) = table.rowid_alias_col else { return Ok(None) };
+    let ordinary_key = Expr::Column(ColumnRef {
+        schema: table_name.schema.clone(),
+        table: Some(table_alias.clone().unwrap_or_else(|| table_name.name.clone())),
+        column: table.columns[primary_key].name.clone(),
+        double_quoted: false,
+    });
+    let Some((_, db_name, vt_name, declared)) = resolve_vtab_for_query(ctx, name, false)?
+    else { return Ok(None) };
+    let rtree_alias = alias.as_deref().unwrap_or(&name.name);
+    let rtree_cols: Rc<[ScopedColumn]> = vtab_scoped_cols(&db_name, rtree_alias, &declared).into();
+    let Some(ordinary_cols) = static_schema_cols_for_tos(
+        ordinary, &[], ctx.db_set, ctes, &mut Vec::new(),
+    ) else { return Ok(None) };
+    let cols: Rc<[ScopedColumn]> = if plan.rtree_on_left {
+        rtree_cols.iter().chain(&ordinary_cols).cloned().collect()
+    } else {
+        ordinary_cols.iter().chain(rtree_cols.iter()).cloned().collect()
+    };
+    let mut where_terms = Vec::new();
+    if let Some(selection) = selection {
+        split_where_conjuncts(selection, &mut where_terms);
+    }
+    let mut terms = Vec::new();
+    if let Some(JoinConstraint::On(on)) = &join.constraint {
+        split_where_conjuncts(on, &mut terms);
+    }
+    terms.extend(&where_terms);
+    let bounds = terms.iter().copied().filter(|term| {
+        matches!(term, Expr::Binary { left, op: BinaryOp::Le | BinaryOp::Ge, right }
+            if (matches!(left.as_ref(), Expr::Column(_)) && eval_fast_vtab_const(right, params).is_some())
+                || (matches!(right.as_ref(), Expr::Column(_)) && eval_fast_vtab_const(left, params).is_some()))
+            && expr_can_eval_with_cols(term, &rtree_cols, &cols, &[])
+    }).collect::<Vec<_>>();
+    if bounds.len() != plan.bounds_count {
+        return Ok(None);
+    }
+    let Some(bounds) = combine_and_exprs(None, &bounds) else { return Ok(None) };
+    let hidden_cols: Vec<_> = (0..declared.table_schema.columns.len())
+        .filter(|&i| declared.is_hidden(i)).collect();
+    let mut consumed_bounds = Vec::new();
+    // Open the ordinary read transaction even when the virtual scan has no matches.
+    ctx.ensure_read_db(db, true)?;
+    ctx.stmt_tx.vtab_lazy_req = 1;
+    let (mut cursor, col_used) = open_filtered_vtab_cursor_inner(
+        ctx, &db_name, &vt_name, &declared, rtree_alias, &rtree_cols, &hidden_cols,
+        None, None, Some(&bounds), None, &[], params, &[], ctes, &mut consumed_bounds, None,
+    )?;
+    ctx.stmt_tx.vtab_lazy_on = false;
+    ctx.stmt_tx.vtab_order_consumed = false;
+
+    // Keep the RTree cursor on its current row during the key seek and scalar checks.
+    let rows = crate::vtab::catch_callback_panic("vtab scan", || {
+        let mut rows = Vec::new();
+        while !cursor.eof() {
+            ctx.step_tick()?;
+            let rowid = vtab_cursor_rowid(ctx, &mut *cursor, &db_name, &vt_name)?;
+            let point = Expr::Binary {
+                left: Box::new(ordinary_key.clone()),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Integer(rowid)),
+            };
+            let ordinary_rows = eval_table_or_subquery(
+                ctx, ordinary, Some(&point), None, &[], params, &[], ctes, &mut Vec::new(),
+                None, None, false,
+            )?;
+            if let Some(ordinary_row) = ordinary_rows.into_iter().find(|row| {
+                row.vals.get(primary_key) == Some(&Value::Integer(rowid))
+            }) {
+                let rtree_row = vtab_row_from_cursor(
+                    ctx, &mut *cursor, &db_name, &vt_name, &declared, &rtree_cols, col_used,
+                )?;
+                let (mut vals, rest) = if plan.rtree_on_left {
+                    (rtree_row.vals, ordinary_row.vals)
+                } else {
+                    (ordinary_row.vals, rtree_row.vals)
+                };
+                vals.extend(rest);
+                let row = EvalRow::new(Rc::clone(&cols), vals);
+                let mut keep = true;
+                for &term in &terms {
+                    if !consumed_bounds.iter().any(|bound| bound == term)
+                        && eval_expr(ctx, term, params, std::slice::from_ref(&row), ctes, None)?
+                            .truthiness_with_encoding(ctx.encoding()) != Some(true)
+                    {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep {
+                    rows.push(row);
+                }
+            }
+            vtab_cursor_next(ctx, &mut *cursor, &db_name, &vt_name)?;
+        }
+        Ok(rows)
+    })?;
+    omitted.extend(where_terms.into_iter().cloned());
+    Ok(Some(rows))
 }
 
 #[allow(clippy::too_many_arguments)]
