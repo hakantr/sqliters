@@ -3014,7 +3014,8 @@ fn checkout_eval_statement(
 }
 
 fn eval_statement_error(host: &SharedHost, db_id: DbId, error: &SqliteError) -> TclControl {
-    let message = sqlite_err_text(error);
+    // SQL functions can return an explicit empty diagnostic.
+    let message = error.message.clone();
     host.borrow_mut().set_db_error(db_id, error.code as i32, error.extended_code, message.clone());
     TclControl::Error(message)
 }
@@ -3122,16 +3123,7 @@ fn db_eval(
             };
             let stmt = match prep_res {
                 Ok(s) => s,
-                Err(e) => {
-                    let msg = sqlite_err_text(&e);
-                    host.borrow_mut().set_db_error(
-                        db_id,
-                        e.code as i32,
-                        e.extended_code,
-                        msg.clone(),
-                    );
-                    return Err(TclControl::Error(msg));
-                }
+                Err(e) => return Err(eval_statement_error(host, db_id, &e)),
             };
             drop(conn);
             let fin_res = {
@@ -3139,10 +3131,7 @@ fn db_eval(
                 stmt.finalize()
             };
             if let Err(e) = fin_res {
-                let msg = sqlite_err_text(&e);
-                host.borrow_mut()
-                    .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-                return Err(TclControl::Error(msg));
+                return Err(eval_statement_error(host, db_id, &e));
             }
             break;
         }
@@ -3211,12 +3200,8 @@ fn db_eval(
                             Err(TclControl::Break) => {
                                 let fin_res = release_eval_statement(host, interp, db_id, stmt);
                                 if let Err(fin_err) = fin_res {
-                                    let msg = sqlite_err_text(&fin_err);
                                     host.borrow_mut().set_db_error(
-                                        db_id,
-                                        fin_err.code as i32,
-                                        fin_err.extended_code,
-                                        msg,
+                                        db_id, fin_err.code as i32, fin_err.extended_code, fin_err.message,
                                     );
                                 } else {
                                     host.borrow_mut().clear_db_error(db_id);
@@ -3227,12 +3212,8 @@ fn db_eval(
                                 // Release the statement while preserving Tcl body control/error priority.
                                 let fin_res = release_eval_statement(host, interp, db_id, stmt);
                                 if let Err(fin_err) = fin_res {
-                                    let msg = sqlite_err_text(&fin_err);
                                     host.borrow_mut().set_db_error(
-                                        db_id,
-                                        fin_err.code as i32,
-                                        fin_err.extended_code,
-                                        msg,
+                                        db_id, fin_err.code as i32, fin_err.extended_code, fin_err.message,
                                     );
                                 } else if !matches!(ctrl, TclControl::Error(_)) {
                                     host.borrow_mut().clear_db_error(db_id);
@@ -3261,28 +3242,14 @@ fn db_eval(
                         let _ = stmt.finalize();
                     }
                     flush_xferopt_delta(host, interp, db_id);
-                    let msg = sqlite_err_text(&step_err);
-                    host.borrow_mut().set_db_error(
-                        db_id,
-                        step_err.code as i32,
-                        step_err.extended_code,
-                        msg.clone(),
-                    );
-                    return Err(TclControl::Error(msg));
+                    return Err(eval_statement_error(host, db_id, &step_err));
                 }
             }
         }
 
         let fin_res = release_eval_statement(host, interp, db_id, stmt);
         if let Err(fin_err) = fin_res {
-            let msg = sqlite_err_text(&fin_err);
-            host.borrow_mut().set_db_error(
-                db_id,
-                fin_err.code as i32,
-                fin_err.extended_code,
-                msg.clone(),
-            );
-            return Err(TclControl::Error(msg));
+            return Err(eval_statement_error(host, db_id, &fin_err));
         }
         host.borrow_mut().clear_db_error(db_id);
 
@@ -4304,19 +4271,18 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclRe
                 // alone. An executed legacy error updates only db->errCode.
                 if rec.stmt.c_nested_write_diagnostic() {
                     host.borrow_mut().set_db_error(
-                        owner_db_id, e.code as i32, e.extended_code, sqlite_err_text(&e),
+                        owner_db_id, e.code as i32, e.extended_code, e.message,
                     );
                 } else if !rec.stmt.c_v1_expired_before_run() {
                     host.borrow_mut().set_db_step_status(owner_db_id, ErrorCode::Error as i32);
                 }
                 "SQLITE_ERROR".to_string()
             } else {
-                let msg = sqlite_err_text(&e);
                 let eff = host.borrow_mut().set_db_error(
                     owner_db_id,
                     e.code as i32,
                     e.extended_code,
-                    msg,
+                    e.message,
                 );
                 sqlite_err_name(eff).to_string()
             }
@@ -4346,7 +4312,7 @@ fn cleanup_statement_result(
         }
         Err(e) => {
             let result = if transfer {
-                host.borrow_mut().set_db_error(db_id, e.code as i32, e.extended_code, sqlite_err_text(&e))
+                host.borrow_mut().set_db_error(db_id, e.code as i32, e.extended_code, e.message)
             } else {
                 host.borrow().db_result_code(db_id, e.code as i32, e.extended_code)
             };

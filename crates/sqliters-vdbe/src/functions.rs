@@ -63,7 +63,7 @@ use sqliters_types::json::{
 };
 use sqliters_types::{
     AggregateStepId, Collation, ErrorCode, FunctionFlags, Result, RuntimeValue, SQLITE_SOURCE_ID,
-    SQLITE_VERSION, SqliteError, TextEncoding, Value, enforce_result_subtype_contract,
+    SQLITE_VERSION, SqliteError, TextEncoding, Value, enforce_result_subtype_contract, extended,
     format_sqlite_real, strip_unsubscribed_subtypes,
 };
 
@@ -302,18 +302,32 @@ fn eval_scalar_function_rt_upper(
         }
         "TEST_ERROR" if ctx.enable_test_functions => {
             check_arity_rt(name, filtered, 1, 2)?;
-            let msg = if filtered[0].value.is_null() {
-                String::new()
-            } else {
-                filtered[0].value.to_text_lossy()
+            let raw_code = filtered.get(1).map(|arg| arg.value.to_integer_lossy() as i32);
+            let message = match (&filtered[0].value, raw_code) {
+                // sqlite3_result_error_code replaces a NULL result with sqlite3ErrStr(rc).
+                (Value::Null, Some(code)) => match code {
+                    extended::SQLITE_ABORT_ROLLBACK => "abort due to ROLLBACK",
+                    100 => ErrorCode::Row.as_str(),
+                    101 => ErrorCode::Done.as_str(),
+                    _ => match code & 0xff {
+                        2 | 16 | 22 | 24 | 29..=255 => "unknown error",
+                        primary => ErrorCode::from_raw_primary(primary).as_str(),
+                    },
+                }.to_owned(),
+                (Value::Null, None) => String::new(),
+                (value, _) => {
+                    let mut text = value.to_text_lossy();
+                    if let Some(end) = text.find('\0') {
+                        text.truncate(end);
+                    }
+                    text
+                }
             };
-            let err = if filtered.len() == 2 {
-                let raw_code = filtered[1].value.to_integer_lossy() as i32;
-                SqliteError::with_extended(raw_code, msg)
-            } else {
-                SqliteError::new(ErrorCode::Error, msg)
+            return match raw_code {
+                Some(code) if code <= 0 => Ok(Value::Text(message).into()),
+                Some(code) => Err(SqliteError::with_extended(code, message)),
+                None => Err(SqliteError::new(ErrorCode::Error, message)),
             };
-            return Err(err);
         }
         "COALESCE" | "IFNULL" => {
             let min = 2;
