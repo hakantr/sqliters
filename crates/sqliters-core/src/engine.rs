@@ -139,6 +139,10 @@ pub struct StmtTxTracker {
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
     /// The prepared SELECT scans an RTree before probing an ordinary table by rowid.
     pub(crate) rtree_rowid_join: Option<RtreeRowidJoinPlan>,
+    /// Plan-based counts for the top-level simple SELECT scan.
+    pub(crate) read_scan_vm_steps: Option<crate::vdbe_host::ReadScanVmSteps>,
+    /// VM step increments at each row and at completion for a buffered SELECT.
+    pub(crate) buffered_scan_vm_steps: Option<Vec<u32>>,
     /// Instruction counts from the generated CREATE INDEX program.
     pub(crate) create_index_steps: Option<crate::vdbe_host::CreateIndexSteps>,
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
@@ -8895,6 +8899,10 @@ fn exec_single_select_core_inner(
             // 2. Filter via WHERE
             let mut filtered = Vec::with_capacity(source_rows.len());
             if let Some(ref where_expr) = resolved_where {
+                let mut vm = ctx.stmt_tx.read_scan_vm_steps
+                    .filter(|steps| top_level && !steps.virtual_table)
+                    .map(crate::vdbe_host::ReadScanVm::new);
+                let mut vm_steps = Vec::new();
                 for r in source_rows {
                     ctx.step_tick()?;
                     let scope_buf;
@@ -8905,9 +8913,24 @@ fn exec_single_select_core_inner(
                         &scope_buf
                     };
                     let v = eval_expr(ctx, where_expr, params, scopes, ctes, None)?;
+                    if let Some(vm) = &mut vm {
+                        vm.tested();
+                    }
                     if v.truthiness_with_encoding(ctx.encoding()) == Some(true) {
                         filtered.push(r);
+                        if let Some(vm) = &mut vm {
+                            vm.emitted();
+                            vm_steps.push(vm.take());
+                        }
                     }
+                    if let Some(vm) = &mut vm {
+                        vm.advanced();
+                    }
+                }
+                if let Some(mut vm) = vm {
+                    vm.halted();
+                    vm_steps.push(vm.take());
+                    ctx.stmt_tx.buffered_scan_vm_steps = Some(vm_steps);
                 }
             } else {
                 filtered = source_rows;
@@ -15078,6 +15101,18 @@ where
             }
         }
     };
+    let column_operand = |expr: &Expr| {
+        match expr {
+            Expr::Column(cref) => resolve_col(cref).map(|col| (col, true)),
+            Expr::Unary { op: UnaryOp::Plus, expr } => {
+                let Expr::Column(cref) = expr.as_ref() else { return None };
+                let col = resolve_col(cref)?;
+                // Unary + keeps the rowid value and removes its comparison affinity.
+                matches!(col, FastVtabColRef::Rowid).then_some((col, false))
+            }
+            _ => None,
+        }
+    };
     let mut conjs = Vec::new();
     split_where_conjuncts(residual_where, &mut conjs);
     let mut preds = Vec::with_capacity(conjs.len());
@@ -15096,8 +15131,7 @@ where
                     BinaryOp::IsNot => Opcode::IsNot,
                     _ => return None,
                 };
-                if let Expr::Column(cref) = left.as_ref()
-                    && let Some(fcol) = resolve_col(cref)
+                if let Some((fcol, has_affinity)) = column_operand(left)
                     && let Some(rhs_val) = eval_fast_vtab_const(right, params)
                 {
                     let (c_aff, c_coll) = col_meta(fcol);
@@ -15105,12 +15139,11 @@ where
                         col: fcol,
                         vdbe_op,
                         rhs: rhs_val,
-                        comp_aff: sqlite_compare_affinity(c_aff, None),
+                        comp_aff: sqlite_compare_affinity(c_aff.filter(|_| has_affinity), None),
                         coll: c_coll,
                         col_on_left: true,
                     });
-                } else if let Expr::Column(cref) = right.as_ref()
-                    && let Some(fcol) = resolve_col(cref)
+                } else if let Some((fcol, has_affinity)) = column_operand(right)
                     && let Some(lhs_val) = eval_fast_vtab_const(left, params)
                 {
                     let (c_aff, c_coll) = col_meta(fcol);
@@ -15118,7 +15151,7 @@ where
                         col: fcol,
                         vdbe_op,
                         rhs: lhs_val,
-                        comp_aff: sqlite_compare_affinity(None, c_aff),
+                        comp_aff: sqlite_compare_affinity(None, c_aff.filter(|_| has_affinity)),
                         coll: c_coll,
                         col_on_left: false,
                     });
@@ -15211,9 +15244,14 @@ pub(crate) struct LiveRtreeSelect {
     limit: i64,
     offset: usize,
     advance: bool,
+    vm: Option<crate::vdbe_host::ReadScanVm>,
 }
 
 impl LiveRtreeSelect {
+    pub(crate) fn take_vm_steps(&mut self) -> u32 {
+        self.vm.as_mut().map_or(0, crate::vdbe_host::ReadScanVm::take)
+    }
+
     pub(crate) fn step(&mut self, ctx: &mut ExecContext<'_>) -> Result<Option<Vec<Value>>> {
         if self.limit == 0 {
             return Ok(None);
@@ -15222,6 +15260,9 @@ impl LiveRtreeSelect {
             let cursor = &mut *self.cursor;
             let (db, table) = (&self.db_name, &self.vt_name);
             if self.advance {
+                if let Some(vm) = &mut self.vm {
+                    vm.advanced();
+                }
                 vtab_cursor_next(ctx, cursor, db, table)?;
             }
             let enc = ctx.encoding();
@@ -15235,6 +15276,9 @@ impl LiveRtreeSelect {
                         break;
                     }
                 }
+                if let Some(vm) = &mut self.vm {
+                    vm.tested();
+                }
                 if matches && self.offset == 0 {
                     let mut values = Vec::with_capacity(self.projection.len());
                     for expr in &self.projection {
@@ -15246,13 +15290,22 @@ impl LiveRtreeSelect {
                     if self.limit > 0 {
                         self.limit -= 1;
                     }
+                    if let Some(vm) = &mut self.vm {
+                        vm.emitted();
+                    }
                     self.advance = true;
                     return Ok(Some(values));
                 }
                 if matches {
                     self.offset -= 1;
                 }
+                if let Some(vm) = &mut self.vm {
+                    vm.advanced();
+                }
                 vtab_cursor_next(ctx, cursor, db, table)?;
+            }
+            if let Some(vm) = &mut self.vm {
+                vm.halted();
             }
             Ok(None)
         })
@@ -16057,6 +16110,9 @@ fn try_exec_fast_single_vtab_select(
             limit: lim_val,
             offset: off_val,
             advance: false,
+            vm: ctx.stmt_tx.read_scan_vm_steps
+                .filter(|steps| steps.virtual_table)
+                .map(crate::vdbe_host::ReadScanVm::new),
         }), col_names));
     }
     // The cursor delivers the rows in ORDER BY order: no sorter (C: `orderByConsumed`).

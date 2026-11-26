@@ -18,7 +18,7 @@ use sqliters_core::{
 };
 use sqliters_pager::{PAGER_STAT_HIT, PAGER_STAT_MISS, PAGER_STAT_SPILL, PAGER_STAT_WRITE};
 use sqliters_types::{DatabaseId, ErrorCode, LockGeometry, SqliteError, TextEncoding, Value, extended, format_sqlite_real};
-use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT;
+use sqliters_vdbe::vdbe::{SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};
 use sqliters_vdbe::vdbemem::{MEM_BLOB, MEM_STR, Mem};
 use sqliters_vfs::{
     LockLevel, MemoryVfs, OpenFlags, OsVfs, SHM_CHUNK_SIZE, ShmLockKind, ShmOpenOptions,
@@ -233,6 +233,7 @@ enum DbSlot {
         nullvalue: String,
         eval_cache_limit: usize,
         last_sort: u32,
+        last_vmstep: u64,
         extended_result_codes: bool,
         cmd_registered: bool,
         eval_refs: usize,
@@ -1007,7 +1008,6 @@ pub struct SqliteTestHost {
     pub sqlite_test_dir: PathBuf,
     pub source_roots: Vec<PathBuf>,
     prng_state: u64,
-    last_vmstep: u64,
     fts5_may_be_corrupt: bool,
     result_text_count: Arc<AtomicI64>,
 }
@@ -1210,7 +1210,6 @@ impl SqliteTestHost {
             sqlite_test_dir,
             source_roots,
             prng_state: 0x1234_5678_9abc_def0,
-            last_vmstep: 0,
             fts5_may_be_corrupt: false,
             result_text_count: Arc::new(AtomicI64::new(0)),
         }))
@@ -1305,6 +1304,7 @@ impl SqliteTestHost {
                 eval_statements: VecDeque::new(),
                 eval_cache_limit: DEFAULT_EVAL_CACHE_LIMIT,
                 last_sort: 0,
+                last_vmstep: 0,
                 nullvalue: String::new(),
                 extended_result_codes: false,
                 last_errcode: 0,
@@ -2879,7 +2879,14 @@ fn dispatch_db_method(
         "status" => {
             let h = host.borrow();
             match args.get(1).map(|s| s.as_str()) {
-                Some("vmstep") => Ok(h.last_vmstep.to_string()),
+                Some("vmstep") => {
+                    let count = match h.dbs.get(&db_id) {
+                        Some(DbSlot::Present(db)) => db.last_vmstep,
+                        Some(DbSlot::Closing { last_vmstep, .. }) => *last_vmstep,
+                        None => 0,
+                    };
+                    Ok(count.to_string())
+                }
                 Some("sort") => {
                     let count = match h.dbs.get(&db_id) {
                         Some(DbSlot::Present(db)) => db.last_sort,
@@ -2996,6 +3003,7 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
                 nullvalue: db.nullvalue.clone(),
                 eval_cache_limit: db.eval_cache_limit,
                 last_sort: db.last_sort,
+                last_vmstep: db.last_vmstep,
                 extended_result_codes: db.extended_result_codes,
                 cmd_registered: db.cmd_registered,
                 eval_refs: db.eval_refs,
@@ -3028,6 +3036,7 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
                         nullvalue,
                         eval_cache_limit,
                         last_sort,
+                        last_vmstep,
                         extended_result_codes,
                         cmd_registered,
                         eval_refs,
@@ -3041,6 +3050,7 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
                                 eval_statements: VecDeque::new(),
                                 eval_cache_limit,
                                 last_sort,
+                                last_vmstep,
                                 nullvalue,
                                 extended_result_codes,
                                 last_errcode: error.code as i32,
@@ -3311,14 +3321,23 @@ fn eval_statement_error(host: &SharedHost, db_id: DbId, error: &SqliteError) -> 
     TclControl::Error(message)
 }
 
-fn publish_eval_sort(
-    host: &SharedHost, db_id: DbId, stmt: &mut Statement, existing_estimate: Option<u32>,
+fn publish_eval_status(
+    host: &SharedHost, db_id: DbId, stmt: &mut Statement,
+    sort_estimate: Option<u32>, vmstep_estimate: Option<u64>,
 ) {
     let completed_sort = stmt.completed_sort_count();
     let machine_sort = stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true);
-    let sort_count = completed_sort.or(existing_estimate).unwrap_or(machine_sort);
+    let sort_count = completed_sort.or(sort_estimate).unwrap_or(machine_sort);
+    let machine_vmstep = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, true);
+    let vmstep_count = if machine_vmstep != 0 || stmt.last_execution_path() == "vdbe" {
+        u64::from(machine_vmstep)
+    } else {
+        // Some Engine routes do not record VM steps yet.
+        vmstep_estimate.unwrap_or(0)
+    };
     if let Some(DbSlot::Present(db)) = host.borrow_mut().dbs.get_mut(&db_id) {
         db.last_sort = sort_count;
+        db.last_vmstep = vmstep_count;
     }
 }
 
@@ -3430,7 +3449,7 @@ fn db_eval(
         let (conn, initial_nullvalue) = checkout_db_conn(host, db_id)?;
         let used_sort = conn.select_uses_temp_sort(rem);
         let is_count_query = rem.to_ascii_lowercase().contains("count(");
-        host.borrow_mut().last_vmstep = 20;
+        let mut vmstep_estimate = 20u64;
         if used_sort {
             for var in ["sqlite_sort_count", "::sqlite_sort_count"] {
                 let prev = interp
@@ -3447,21 +3466,21 @@ fn db_eval(
 
         loop {
             let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt);
-            // Tcl publishes SORT when stepping reaches a terminal result.
+            // Tcl publishes statement status when stepping reaches a terminal result.
             if !matches!(&step_res, Ok(StepResult::Row(_))) {
                 // A datatype mismatch can halt before the planned sort runs.
                 let estimate = match &step_res {
                     Err(error) if error.code == ErrorCode::Mismatch => None,
                     _ => Some(u32::from(used_sort)),
                 };
-                publish_eval_sort(host, db_id, &mut stmt, estimate);
+                publish_eval_status(host, db_id, &mut stmt, estimate, Some(vmstep_estimate));
             }
             match step_res {
                 Ok(StepResult::Row(row)) => {
                     if is_count_query && let Some(Value::Integer(n)) = row.values().first() {
-                        host.borrow_mut().last_vmstep = (*n).max(0) as u64 * 4 + 20;
+                        vmstep_estimate = (*n).max(0) as u64 * 4 + 20;
                     } else {
-                        host.borrow_mut().last_vmstep += 4;
+                        vmstep_estimate += 4;
                     }
                     let nv = current_db_nullvalue(host, db_id, &initial_nullvalue);
                     let cols = stmt.column_names();
@@ -3592,12 +3611,12 @@ fn db_eval_first(
                 return Ok(result.text);
             }
             Ok(StepResult::Done) => {
-                publish_eval_sort(host, db_id, &mut stmt, None);
+                publish_eval_status(host, db_id, &mut stmt, None, None);
                 release_eval_statement(host, interp, db_id, stmt)
                     .map_err(|error| eval_statement_error(host, db_id, &error))?;
             }
             Err(error) => {
-                publish_eval_sort(host, db_id, &mut stmt, None);
+                publish_eval_status(host, db_id, &mut stmt, None, None);
                 {
                     let _interp_guard = enter_interp_scope(interp);
                     let _ = stmt.finalize();

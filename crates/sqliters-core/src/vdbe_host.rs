@@ -3746,6 +3746,233 @@ pub(crate) fn halt(inner: &mut ConnectionInner, vm: &mut Vdbe) {
     vm.halt(&mut host);
 }
 
+/// Instruction costs of a generated single-cursor scan with one optional rejection branch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadScanVmSteps {
+    pub(crate) virtual_table: bool,
+    start: u32,
+    test: u32,
+    emit: u32,
+    advance: u32,
+    halt: u32,
+}
+
+impl ReadScanVmSteps {
+    pub(crate) fn prepare(
+        inner: &ConnectionInner, stmt: Option<&sqliters_syntax::Stmt>, sql: &str,
+    ) -> Option<Self> {
+        use sqliters_syntax::{
+            BinaryOp, Expr, FunctionArgs, ResultColumn, SelectCore, Stmt, TableOrSubquery, UnaryOp,
+        };
+        use sqliters_vdbe::opcodes::*;
+
+        let Some(Stmt::Select(select)) = stmt else { return None };
+        let SelectCore::Select {
+            distinct: false, from: Some(from), selection: Some(selection), projection,
+            group_by, having: None, windows,
+        } = &select.body.head else { return None };
+        if inner.authorizer.is_some()
+            || !select.ctes.is_empty()
+            || !select.body.compounds.is_empty()
+            || !select.order_by.is_empty()
+            || select.limit.is_some()
+            || !from.joins.is_empty()
+            || !group_by.is_empty()
+            || !windows.is_empty()
+            || projection.iter().any(|column| {
+                matches!(column, ResultColumn::Expr { expr, .. } if !matches!(expr, Expr::Column(_)))
+            })
+        {
+            return None;
+        }
+        let TableOrSubquery::Table { name, table_args: None, indexed_by: None, .. } = &from.head
+        else { return None };
+        let (virtual_table, ordinary_source, expected_branch) = if let Some((_, _, entry)) =
+            inner.db_set.find_connected_vtab_entry_in_set(name, false)
+        {
+            if !entry.module_name.eq_ignore_ascii_case("rtree")
+                && !entry.module_name.eq_ignore_ascii_case("rtree_i32")
+            {
+                return None;
+            }
+            let Expr::Binary { left, op: BinaryOp::Eq, right } = selection else { return None };
+            let classify_rowid = |expr: &Expr| {
+                let (operand, unary_plus) = match expr {
+                    Expr::Unary { op: UnaryOp::Plus, expr } => (expr.as_ref(), true),
+                    _ => (expr, false),
+                };
+                matches!(operand, Expr::Column(column)
+                    if entry.declared.table_schema.is_implicit_rowid_name(&column.column))
+                    .then_some(unary_plus)
+            };
+            let unary_plus = if matches!(right.as_ref(), Expr::Integer(_) | Expr::Bind(_)) {
+                classify_rowid(left)?
+            } else if matches!(left.as_ref(), Expr::Integer(_) | Expr::Bind(_)) {
+                classify_rowid(right)?
+            } else {
+                return None;
+            };
+            (true, None, unary_plus.then_some(OP_Ne))
+        } else {
+            let Expr::FunctionCall {
+                args: FunctionArgs::Exprs(args), distinct: false, filter: None, over: None, ..
+            } = selection else { return None };
+            let literal = |expr: &Expr| matches!(expr,
+                Expr::Integer(_) | Expr::Float(_) | Expr::String(_) | Expr::Blob(_)
+                | Expr::Bool(_) | Expr::Null | Expr::Bind(_)
+            );
+            if !args.iter().all(|arg| {
+                literal(arg) || matches!(arg, Expr::Column(_))
+                    || matches!(arg, Expr::Unary { op: UnaryOp::Negate | UnaryOp::Plus, expr }
+                        if literal(expr))
+            }) {
+                return None;
+            }
+            let (db, table) = inner.db_set.find_user_table_in_set(name)?;
+            if table.without_rowid {
+                return None;
+            }
+            (false, Some((db, table.root_pgno)), Some(OP_IfNot))
+        };
+
+        let (PrepareResult::Program(program), _, _) = crate::cgen::c_prepare_quiet(inner, sql)
+        else { return None };
+        let ops = &program.a_op;
+        let init = ops.first()?;
+        let init_tail = usize::try_from(init.p2).ok()?;
+        let halt = init_tail.checked_sub(1)?;
+        let advance = halt.checked_sub(1)?;
+        let (open_code, entry_code, advance_code) = if virtual_table {
+            (OP_VOpen, OP_VFilter, OP_VNext)
+        } else {
+            (OP_OpenRead, OP_Rewind, OP_Next)
+        };
+        let entry = ops.iter().position(|op| op.opcode == entry_code)?;
+        let body = entry + 1;
+        let open = ops.get(1)?;
+        let step_loop = ops.get(advance)?;
+        let init_end = ops.last()?;
+        if init.opcode != OP_Init || init_tail >= ops.len() || body >= advance
+            || open.opcode != open_code || open.p1 != ops[entry].p1
+            || ordinary_source.is_some_and(|(db, root)| {
+                open.p2 != root as i32 || open.p3 != db.index() as i32
+            })
+            || ops[entry].p2 != halt as i32 || ops[halt].opcode != OP_Halt
+            || step_loop.opcode != advance_code || step_loop.p1 != open.p1
+            || step_loop.p2 != body as i32
+            || init_end.opcode != OP_Goto || init_end.p2 != 1
+        {
+            return None;
+        }
+        let load = |opcode| matches!(opcode,
+            OP_Integer | OP_Int64 | OP_Real | OP_Null | OP_String8 | OP_String | OP_Blob
+            | OP_Variable | OP_Cast | OP_Explain | OP_ReleaseReg | OP_Noop
+        );
+        if !ops[2..entry].iter().all(|op| load(op.opcode))
+            || !ops[init_tail..ops.len() - 1].iter()
+                .all(|op| op.opcode == OP_Transaction || load(op.opcode))
+        {
+            return None;
+        }
+
+        let accepted = if let Some(branch) = expected_branch {
+            let check = body + ops[body..advance].iter().position(|op| op.opcode == branch)?;
+            if ops[check].p2 != advance as i32 || !ops[body..check].iter().all(|op| {
+                load(op.opcode) || matches!(op.opcode,
+                    OP_Column | OP_Rowid | OP_RealAffinity | OP_Copy | OP_SCopy | OP_Function
+                )
+            }) {
+                return None;
+            }
+            check + 1
+        } else {
+            body
+        };
+        let result = advance - 1;
+        if accepted > result || ops[result].opcode != OP_ResultRow
+            || !ops[accepted..result].iter().all(|op| {
+                load(op.opcode) || matches!(op.opcode,
+                    OP_Column | OP_VColumn | OP_Rowid | OP_RealAffinity | OP_Copy | OP_SCopy
+                )
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            virtual_table,
+            start: (1 + ops.len() - init_tail + entry) as u32,
+            test: (accepted - body) as u32,
+            emit: (advance - accepted) as u32,
+            advance: (halt - advance) as u32,
+            halt: (init_tail - halt) as u32,
+        })
+    }
+}
+
+/// Operations visited since the previous result of a SELECT scan.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadScanVm {
+    steps: ReadScanVmSteps,
+    pending: u32,
+}
+
+impl ReadScanVm {
+    pub(crate) fn new(steps: ReadScanVmSteps) -> Self {
+        Self { steps, pending: steps.start }
+    }
+
+    /// Check that the legacy reader has the same visit and rejection loop.
+    pub(crate) fn for_legacy(
+        steps: Option<ReadScanVmSteps>, program: &sqliters_vdbe::VdbeProgram,
+    ) -> Option<Self> {
+        use sqliters_vdbe::Opcode;
+
+        let steps = steps.filter(|steps| !steps.virtual_table)?;
+        let ops = &program.ops;
+        let one = |opcode| {
+            let mut found = ops.iter().enumerate().filter(|(_, op)| op.opcode == opcode);
+            let first = found.next()?;
+            found.next().is_none().then_some(first)
+        };
+        let (rewind, entry) = one(Opcode::Rewind)?;
+        let (test, reject) = one(Opcode::JumpIfFalse)?;
+        let (row, _) = one(Opcode::ResultRow)?;
+        let (next, advance) = one(Opcode::Next)?;
+        (rewind < test && test < row && row < next
+            && entry.p2 == next as i32 + 1
+            && reject.p2 == next as i32
+            && advance.p2 == rewind as i32 + 1
+            && advance.p1 == entry.p1)
+            .then(|| Self::new(steps))
+    }
+
+    pub(crate) fn record(&mut self, events: sqliters_vdbe::ReadScanEvents) {
+        self.pending = self.pending
+            .wrapping_add(self.steps.test.wrapping_mul(events.tests))
+            .wrapping_add(self.steps.advance.wrapping_mul(events.advances));
+    }
+
+    pub(crate) fn tested(&mut self) {
+        self.pending = self.pending.wrapping_add(self.steps.test);
+    }
+
+    pub(crate) fn emitted(&mut self) {
+        self.pending = self.pending.wrapping_add(self.steps.emit);
+    }
+
+    pub(crate) fn advanced(&mut self) {
+        self.pending = self.pending.wrapping_add(self.steps.advance);
+    }
+
+    pub(crate) fn halted(&mut self) {
+        self.pending = self.pending.wrapping_add(self.steps.halt);
+    }
+
+    pub(crate) fn take(&mut self) -> u32 {
+        std::mem::take(&mut self.pending)
+    }
+}
+
 /// Exact per-call `nVmStep` and `nProgressLimit` tracker matching `sqlite3VdbeExec`
 /// (`sqlite/src/vdbe.c:939-943, 1135-1155, 9532-9541`) for `Engine`-executed writes
 /// (`CREATE INDEX` and `Engine` fallback `RETURNING`).

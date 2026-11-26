@@ -937,6 +937,7 @@ pub(crate) struct WriteAbortSnapshot {
 pub(crate) enum RunningExec {
     Vdbe {
         vm: VdbeVm,
+        scan_vm: Option<vdbe_host::ReadScanVm>,
         read_instances: SmallInstVec,
         function_generation: u64,
     },
@@ -945,6 +946,7 @@ pub(crate) enum RunningExec {
     },
     MaterializedRead {
         rows: std::vec::IntoIter<Vec<Value>>,
+        vm_steps: Option<std::vec::IntoIter<u32>>,
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
@@ -6041,6 +6043,8 @@ pub struct Statement {
     compiled_fast_read: Option<Arc<fast_read::FastReadPlan>>,
     /// Physical loop order selected for an Engine RTree/rowid join.
     rtree_rowid_join: Option<engine::RtreeRowidJoinPlan>,
+    /// Instruction schedule from the generated single-table SELECT scan.
+    read_scan_vm_steps: Option<vdbe_host::ReadScanVmSteps>,
     /// `EXPLAIN <stmt>` only: the program C's code generator builds for the statement, when
     /// the port of the generator supports it (its listing is what `EXPLAIN` returns).
     c_explain: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
@@ -10113,6 +10117,9 @@ impl Statement {
         let rtree_rowid_join = c_machine.is_none().then(|| {
             engine::prepare_rtree_rowid_join(inner, artifacts.stmt.as_ref(), &raw_sql)
         }).flatten();
+        let read_scan_vm_steps = c_machine.is_none().then(|| {
+            vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &raw_sql)
+        }).flatten();
         apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, authorized_pragma.as_ref());
         if let Some(prog) = &c_write
             && artifacts.category != Some(StmtCategory::Control)
@@ -10159,6 +10166,7 @@ impl Statement {
             compiled_vdbe: artifacts.compiled_vdbe,
             compiled_fast_read: artifacts.compiled_fast_read,
             rtree_rowid_join,
+            read_scan_vm_steps,
             c_explain,
             c_machine,
             c_machine_vm: None,
@@ -11165,6 +11173,9 @@ impl Statement {
             self.rtree_rowid_join = c_machine.is_none().then(|| {
                 engine::prepare_rtree_rowid_join(inner, artifacts.stmt.as_ref(), &self.raw_sql)
             }).flatten();
+            self.read_scan_vm_steps = c_machine.is_none().then(|| {
+                vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &self.raw_sql)
+            }).flatten();
             if let Some(prog) = &c_write
                 && artifacts.category != Some(StmtCategory::Control)
             {
@@ -12068,7 +12079,10 @@ impl Statement {
         };
         vm.set_param_text_encodings(&self.param_text_encodings);
         self.lifecycle = StatementLifecycle::Running(RunningExec::Vdbe {
-            vm, read_instances, function_generation: self.compiled_function_generation,
+            vm,
+            scan_vm: vdbe_host::ReadScanVm::for_legacy(self.read_scan_vm_steps, prog),
+            read_instances,
+            function_generation: self.compiled_function_generation,
         });
         Some(self.advance_running_in_session(hid, shared, inner))
     }
@@ -12875,7 +12889,12 @@ impl Statement {
                         };
                         vm.set_param_text_encodings(&self.param_text_encodings);
                         self.lifecycle = StatementLifecycle::Running(RunningExec::Vdbe {
-                            vm, read_instances, function_generation: self.compiled_function_generation,
+                            vm,
+                            scan_vm: vdbe_host::ReadScanVm::for_legacy(
+                                self.read_scan_vm_steps, prog_final,
+                            ),
+                            read_instances,
+                            function_generation: self.compiled_function_generation,
                         });
                         return self.advance_running_in_session(hid, shared, inner);
                     }
@@ -13169,6 +13188,7 @@ impl Statement {
                     prepared_function_generation: Some(self.compiled_function_generation),
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
                     rtree_rowid_join: self.rtree_rowid_join,
+                    read_scan_vm_steps: self.read_scan_vm_steps,
                     ..StmtTxTracker::default()
                 };
                 let stmt_timestamp_ms = inner.runtime.stmt_timestamp_ms;
@@ -13247,6 +13267,15 @@ impl Statement {
                         if !self.preserve_prepared_column_names && !out.column_names.is_empty() {
                             self.column_names = out.column_names;
                         }
+                        let mut vm_steps = stmt_tx.buffered_scan_vm_steps.take()
+                            .filter(|steps| steps.len() == out.rows.len().saturating_add(1))
+                            .map(Vec::into_iter);
+                        if let Some(ops) = vm_steps.as_mut().and_then(Iterator::next) {
+                            let counter = &mut self.write_vm_counters[
+                                sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP
+                            ];
+                            *counter = counter.wrapping_add(ops);
+                        }
                         let mut iter = out.rows.into_iter();
                         if let Some(first_row) = iter.next() {
                             // A row of a scan that streams from an r-tree is out: C's cursor
@@ -13258,6 +13287,7 @@ impl Statement {
                             self.lifecycle =
                                 StatementLifecycle::Running(RunningExec::MaterializedRead {
                                     rows: iter,
+                                    vm_steps,
                                     lease_cursors,
                                     read_instances,
                                 });
@@ -14449,7 +14479,7 @@ impl Statement {
                 fin_res?;
                 Ok(StepResult::Done)
             }
-            RunningExec::Vdbe { vm, read_instances, function_generation } => {
+            RunningExec::Vdbe { vm, scan_vm, read_instances, function_generation } => {
                 // `db->nChange`, `db->nTotalChange` and `db->lastRowid` belong to the
                 // connection: statements that ran since this one last returned a row have
                 // moved them, and this statement goes on from their values.
@@ -14458,6 +14488,7 @@ impl Statement {
                 vm.runtime_ctx.total_changes = inner.runtime.total_changes;
                 vm.runtime_ctx.nested_changes = inner.runtime.nested_changes;
                 vm.runtime_ctx.length_limit = inner.runtime.length_limit;
+                let mut scan_events = sqliters_vdbe::ReadScanEvents::default();
                 let step_res = {
                     let encoding = inner.effective_encoding();
                     let rt_snapshot = vm.runtime_ctx;
@@ -14471,8 +14502,22 @@ impl Statement {
                         progress: &mut inner.progress,
                         strict_subtype: inner.strict_subtype,
                     };
-                    vm.step(&mut inner.db_set, &mut services)
+                    vm.step_observing_scan(
+                        &mut inner.db_set, &mut services, scan_vm.as_ref().map(|_| &mut scan_events),
+                    )
                 };
+                if let Some(scan_vm) = scan_vm {
+                    scan_vm.record(scan_events);
+                    match &step_res {
+                        Ok(VmStep::Row(_)) => scan_vm.emitted(),
+                        Ok(VmStep::Done) => scan_vm.halted(),
+                        Err(_) => {}
+                    }
+                    let counter = &mut self.write_vm_counters[
+                        sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP
+                    ];
+                    *counter = counter.wrapping_add(scan_vm.take());
+                }
                 match step_res {
                     Ok(VmStep::Row(vals)) => {
                         let rt_changed = inner.runtime.last_insert_rowid
@@ -14579,6 +14624,10 @@ impl Statement {
                     inner.activity.update_instances(hid, read_instances, &[]);
                     result
                 });
+                let counter = &mut self.write_vm_counters[
+                    sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP
+                ];
+                *counter = counter.wrapping_add(scan.take_vm_steps());
                 let error = match stepped {
                     Ok(Some(values)) => return Ok(StepResult::Row(Row::new(values))),
                     Ok(None) => None,
@@ -14606,6 +14655,7 @@ impl Statement {
 
             RunningExec::MaterializedRead {
                 rows,
+                vm_steps,
                 lease_cursors,
                 read_instances,
             } => {
@@ -14679,6 +14729,12 @@ impl Statement {
                     }
                 }
 
+                if let Some(ops) = vm_steps.as_mut().and_then(Iterator::next) {
+                    let counter = &mut self.write_vm_counters[
+                        sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP
+                    ];
+                    *counter = counter.wrapping_add(ops);
+                }
                 if let Some(vals) = rows.next() {
                     Ok(StepResult::Row(Row::new(vals)))
                 } else if let Some(e) = self.deferred_error.take() {
@@ -16022,6 +16078,7 @@ fn try_fast_read_plan_fields(
                     let first = iter.next().expect("Rows has >= 2 elements");
                     *lifecycle = StatementLifecycle::Running(RunningExec::MaterializedRead {
                         rows: iter,
+                        vm_steps: None,
                         lease_cursors,
                         read_instances,
                     });

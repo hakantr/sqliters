@@ -1110,6 +1110,14 @@ fn close_cursors_vec(cursors: &mut [CursorState], storage: &mut dyn BtreeAccess)
     }
 }
 
+/// Runtime loop events for a verified single-scan read.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ReadScanEvents {
+    pub tests: u32,
+    pub advances: u32,
+}
+
 /// Stateful VDBE virtual machine executing a [`VdbeProgram`] step-by-step (`sqlite3_step`).
 pub struct VdbeVm {
     program: Arc<VdbeProgram>,
@@ -1244,6 +1252,7 @@ impl VdbeVm {
             storage,
             services,
             false,
+            None,
         );
         close_cursors_vec(&mut scratch.cursors, storage);
         scratch.pool.clear_registers(&mut scratch.regs[..n_regs]);
@@ -1293,6 +1302,17 @@ impl VdbeVm {
         storage: &mut dyn BtreeAccess,
         services: &mut dyn ExecutionServices,
     ) -> Result<VmStep> {
+        self.step_observing_scan(storage, services, None)
+    }
+
+    /// Observe the WHERE branch and advance of a prepared single-cursor SELECT.
+    #[doc(hidden)]
+    pub fn step_observing_scan(
+        &mut self,
+        storage: &mut dyn BtreeAccess,
+        services: &mut dyn ExecutionServices,
+        scan: Option<&mut ReadScanEvents>,
+    ) -> Result<VmStep> {
         if self.halted {
             return Ok(VmStep::Done);
         }
@@ -1315,6 +1335,7 @@ impl VdbeVm {
             storage,
             services,
             step_clock,
+            scan,
         ) {
             Ok(VmStep::Row(row)) => Ok(VmStep::Row(row)),
             result => {
@@ -1345,6 +1366,7 @@ fn step_ops(
     storage: &mut dyn BtreeAccess,
     services: &mut dyn ExecutionServices,
     step_clock: bool,
+    scan: Option<&mut ReadScanEvents>,
 ) -> Result<VmStep> {
     let mut local_ticks = 0u64;
     let res = step_ops_loop(
@@ -1362,6 +1384,7 @@ fn step_ops(
         services,
         step_clock,
         &mut local_ticks,
+        scan,
     );
     if local_ticks != 0 {
         services.add_ticks_without_handler(local_ticks);
@@ -1385,6 +1408,7 @@ fn step_ops_loop(
     services: &mut dyn ExecutionServices,
     step_clock: bool,
     local_ticks: &mut u64,
+    mut scan: Option<&mut ReadScanEvents>,
 ) -> Result<VmStep> {
     let mut step_timestamp = None;
     let empty_orders: Arc<[KeySortOrder]> = Arc::from([]);
@@ -1559,6 +1583,9 @@ fn step_ops_loop(
                 }
             }
             Opcode::Next => {
+                if let Some(events) = scan.as_deref_mut() {
+                    events.advances = events.advances.wrapping_add(1);
+                }
                 let cid = ins.p1 as usize;
                 let loop_target = ins.p2 as usize;
                 match &mut cursors[cid] {
@@ -2263,6 +2290,9 @@ fn step_ops_loop(
                 }
             }
             Opcode::JumpIfFalse => {
+                if let Some(events) = scan.as_deref_mut() {
+                    events.tests = events.tests.wrapping_add(1);
+                }
                 // Jump when false, or when NULL if p3 != 0 (`jumpIfNull` flag in SQLite `OP_IfNot`!)
                 match truthiness(&regs[ins.p1 as usize].value, storage) {
                     Some(false) => next_pc = ins.p2 as usize,
