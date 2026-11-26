@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int};
+use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int, parse_tcl_int128};
 use crate::list::{
     collapse_backslash_newlines, format_list, is_tcl_list_space, parse_backslash_escape, parse_list,
 };
@@ -1262,18 +1262,20 @@ impl<'scope> TclInterp<'scope> {
             ));
         }
         let delta = if args.len() == 2 {
-            parse_tcl_int(args[1].trim()).ok_or_else(|| {
+            parse_tcl_int128(args[1].trim()).ok_or_else(|| {
                 TclControl::Error(format!("expected integer but got \"{}\"", args[1]))
             })?
         } else {
             1
         };
         let cur = match self.get_var(&args[0]) {
-            Ok(s) => parse_tcl_int(s.trim())
+            Ok(s) => parse_tcl_int128(s.trim())
                 .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{s}\"")))?,
             Err(_) => 0,
         };
-        let next = cur.wrapping_add(delta).to_string();
+        let next = cur.checked_add(delta)
+            .ok_or_else(|| TclControl::Error("integer value too large to represent".to_owned()))?
+            .to_string();
         self.set_var(&args[0], next).map_err(TclControl::Error)
     }
 
