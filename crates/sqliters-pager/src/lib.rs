@@ -4459,6 +4459,67 @@ impl Pager {
             )));
         }
 
+        if self.journal_sector_size > self.header.page_size
+            && !(pgno <= self.db_size && self.cache.slot_of(pgno)
+                .is_some_and(|slot| self.cache.flags(slot) & PGHDR_WRITEABLE != 0))
+        {
+            return self.mark_sector_writable(pgno);
+        }
+        self.mark_single_page_writable(pgno)
+    }
+
+    /// Keep neighbouring pages writable together when a sector covers several database pages.
+    /// `pagerWriteLargeSector` applies to WAL as well as rollback journals.
+    fn mark_sector_writable(&mut self, pgno: Pgno) -> Result<u32> {
+        let target = self.ensure_page_cached(pgno)?;
+        self.cache.pcache1_fetch_hit(target);
+        self.cache.fetch_finish(target);
+        let spill_flags = self.do_not_spill;
+        self.do_not_spill |= SPILLFLAG_NOSYNC;
+        let pages_per_sector = self.journal_sector_size / self.header.page_size;
+        let first = ((pgno - 1) & !(pages_per_sector - 1)) + 1;
+        let last = if pgno > self.db_size {
+            pgno
+        } else {
+            self.db_size.min(first.saturating_add(pages_per_sector - 1))
+        };
+        let lock_page = self.lock_byte_page();
+        let result = (|| {
+            let mut need_sync = false;
+            for page in first..=last {
+                if page == lock_page {
+                    continue;
+                }
+                let slot = if page == pgno || !self.tx_journaled.test(page) {
+                    Some(self.mark_single_page_writable(page)?)
+                } else {
+                    self.cache.slot_of(page)
+                };
+                need_sync |= slot.is_some_and(|slot| self.cache.flags(slot) & PGHDR_NEED_SYNC != 0);
+                if page != pgno && self.transient_pin == page {
+                    self.release_transient();
+                }
+            }
+            if need_sync {
+                for page in first..=last {
+                    if let Some(slot) = self.cache.slot_of(page) {
+                        *self.cache.flags_mut(slot) |= PGHDR_NEED_SYNC;
+                    }
+                }
+            }
+            Ok(target)
+        })();
+        self.do_not_spill = spill_flags;
+        if result.is_ok() && self.cache.n_ref(target) == 1 {
+            self.release_transient();
+            self.transient_pin = pgno;
+        } else {
+            self.cache.release(target);
+        }
+        result
+    }
+
+    fn mark_single_page_writable(&mut self, pgno: Pgno) -> Result<u32> {
         // Ensure page is loaded into cache BEFORE opening journal so read errors leave state clean
         let slot = self.ensure_page_cached(pgno)?;
         let fl0 = self.cache.flags(slot);
