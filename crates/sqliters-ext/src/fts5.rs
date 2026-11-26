@@ -3280,10 +3280,9 @@ impl VirtualTable for Fts5Table {
         for suf in suffixes {
             let old_s = quote_ident(&format!("{old_name}_{suf}"));
             let new_s = quote_ident(&format!("{new_name}_{suf}"));
-            ctx.execute_sql(
-                &format!("ALTER TABLE {db_q}.{old_s} RENAME TO {new_s}"),
-                &[],
-            )?;
+            // fts5StorageRenameOne supplies no error-message output to sqlite3_exec.
+            ctx.execute_sql(&format!("ALTER TABLE {db_q}.{old_s} RENAME TO {new_s}"), &[])
+                .map_err(rc_only)?;
         }
         let db_name = ctx.db_name().to_owned();
         st.set_names(&db_name, new_name, &self.cfg);
