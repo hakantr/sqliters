@@ -3058,7 +3058,11 @@ impl VirtualTable for Fts5Table {
                     )))
                 }
             }
-            Err(e) => Err(e),
+            // OP_VCheck discards the callback's message when it returns an error code.
+            Err(mut e) => {
+                e.message = e.code.as_str().to_owned();
+                Err(e)
+            }
         }
     }
 

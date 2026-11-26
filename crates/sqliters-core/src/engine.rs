@@ -49303,16 +49303,17 @@ fn exec_integrity_check(
             let is_rtree = vt.module_name.eq_ignore_ascii_case("rtree");
             let is_rtree_i32 = vt.module_name.eq_ignore_ascii_case("rtree_i32");
             if vt.module_name.eq_ignore_ascii_case("fts5") {
-                // pragma.c: OP_VCheck -> xIntegrity, only for a table this connection has
-                // already connected (`pTab->u.vtab.p!=0`).
                 if ctx
                     .db_set
                     .vtab_registry()
-                    .get_connected(&slot_name, &vt.name)
+                    .get_module(&vt.module_name)
                     .is_none()
                 {
                     continue;
                 }
+                // pragma.c resolves the table with sqlite3ViewGetColumnNames before
+                // emitting OP_VCheck, including on a freshly opened connection.
+                crate::vtab::ensure_vtab_connected(ctx, cur_id, &vt.name, false)?;
                 let Ok(mut inst) = ctx
                     .db_set
                     .vtab_registry_mut()
