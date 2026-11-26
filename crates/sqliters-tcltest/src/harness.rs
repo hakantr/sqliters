@@ -7722,7 +7722,49 @@ proc test_restore_config_pagecache {} {
   reset_db
 }
 
-proc do_faultsim_test {args} {}
+# Run fault types explicitly installed by a test through FAULTSIM. Allocator
+# fault types are unavailable until the corresponding injection hooks exist.
+proc do_faultsim_test {name args} {
+  if {![array exists ::FAULTSIM]} { return }
+  array set opts {-start 1 -end 0 -prep {} -body {} -test {} -install {} -uninstall {}}
+  set opts(-faults) [array names ::FAULTSIM]
+  array set opts $args
+  set faults {}
+  foreach pattern $opts(-faults) {
+    set faults [concat $faults [array names ::FAULTSIM $pattern]]
+  }
+  foreach method [lsort -unique $faults] {
+    array unset hook
+    array set hook {-injectinstall {} -injectuninstall {} -injecterrlist {}}
+    array set hook $::FAULTSIM($method)
+    proc fixture_faultsim_result {testrc testresult testnfail testerrlist} $opts(-test)
+    eval $hook(-injectinstall)
+    eval $opts(-install)
+    for {set trial $opts(-start)} {$opts(-end)==0 || $trial<=$opts(-end)} {incr trial} {
+      eval $opts(-prep)
+      eval $hook(-injectstart) $trial
+      set rc [catch $opts(-body) result]
+      set hits [eval $hook(-injectstop)]
+      set check [list fixture_faultsim_result $rc $result $hits $hook(-injecterrlist)]
+      set checkrc [catch $check message]
+      if {$checkrc==0} { set message ok }
+      do_test $name-$method.$trial [list list $checkrc $message] {0 ok}
+      if {$hits==0} { break }
+    }
+    eval $opts(-uninstall)
+    eval $hook(-injectuninstall)
+  }
+}
+
+proc faultsim_test_result {args} {
+  upvar 1 testrc rc testresult result testnfail hits testerrlist injected_errors
+  set outcome [list $rc $result]
+  set allowed [concat $args $injected_errors]
+  if {($hits==0 && $outcome != [lindex $allowed 0]) || [lsearch -exact $allowed $outcome]<0} {
+    error "nfail=$hits rc=$rc result=$result list=$allowed"
+  }
+}
+
 proc do_malloc_test {args} {}
 proc do_ioerr_test {args} {}
 
