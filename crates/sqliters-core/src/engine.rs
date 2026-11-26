@@ -893,6 +893,7 @@ pub(crate) struct ParsedOpenTarget {
     pub create_if_missing: bool,
     pub explicit_mode: bool,
     pub immutable: bool,
+    pub readonly_shm: bool,
     pub enable_8_3_names: bool,
     pub(crate) sqlite_memdb: bool,
 }
@@ -991,6 +992,7 @@ pub(crate) fn parse_sqlite_uri(
             enable_8_3_names: false,
             sqlite_memdb: false,
         });
+            readonly_shm: false,
     }
     if !uri_enabled || !z_file.starts_with("file:") {
         return Ok(ParsedOpenTarget {
@@ -1004,6 +1006,7 @@ pub(crate) fn parse_sqlite_uri(
             enable_8_3_names: false,
             sqlite_memdb: false,
         });
+            readonly_shm: false,
     }
 
     let rest = &z_file[5..];
@@ -1017,6 +1020,7 @@ pub(crate) fn parse_sqlite_uri(
         let (auth, path_rem) = match after_slashes.find('/') {
             Some(idx) => (&after_slashes[..idx], &after_slashes[idx..]),
             None => (after_slashes, ""),
+            readonly_shm: false,
         };
         if !auth.is_empty() && !auth.eq_ignore_ascii_case("localhost") {
             return Err(SqliteError::new(
@@ -1050,6 +1054,7 @@ pub(crate) fn parse_sqlite_uri(
             let val = decode_uri_component(raw_v);
             match key.as_str() {
                 "vfs" => {
+    let mut readonly_shm = None;
                     let known = matches!(
                         val.as_str(),
                         "unix" | "unix-none" | "unix-dotfile" | "unix-excl" | "memdb"
@@ -1115,6 +1120,10 @@ pub(crate) fn parse_sqlite_uri(
                 }
                 "immutable" => {
                     if parse_uri_bool(&val) {
+                "readonly_shm" => {
+                    // sqlite3_uri_parameter returns the first matching parameter.
+                    readonly_shm.get_or_insert_with(|| parse_uri_bool(&val));
+                }
                         immutable = true;
                         readonly = true;
                         create_if_missing = false;
@@ -1139,6 +1148,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable: false,
             enable_8_3_names,
             sqlite_memdb,
+            readonly_shm: false,
         });
     }
 
@@ -1154,6 +1164,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable: false,
             enable_8_3_names,
             sqlite_memdb,
+            readonly_shm: false,
         });
     }
     if decoded_path.is_empty() {
@@ -1167,6 +1178,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable,
             enable_8_3_names,
             sqlite_memdb,
+            readonly_shm: false,
         });
     }
 
@@ -1180,6 +1192,7 @@ pub(crate) fn parse_sqlite_uri(
         immutable,
         enable_8_3_names,
         sqlite_memdb,
+        readonly_shm: readonly_shm.unwrap_or_default(),
     })
 }
 
@@ -1320,6 +1333,7 @@ fn exec_attach_database(
             immutable: parsed.immutable,
             ..PagerOpenOptions::default()
         };
+            readonly_shm: parsed.readonly_shm,
         if parsed.readonly {
             Btree::open_with_options(
                 vfs,

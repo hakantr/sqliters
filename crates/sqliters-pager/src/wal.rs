@@ -644,7 +644,12 @@ impl Wal {
         if let Some(ref existing) = self.shm {
             return Ok(Arc::clone(existing));
         }
-        let opened = db_file.open_wal_shm_with_options(self.shm_options)?;
+        let opened = db_file.open_wal_shm_with_options(self.shm_options).map_err(|mut error| {
+            if error.code == ErrorCode::CantOpen {
+                error.message = ErrorCode::CantOpen.as_str().to_owned();
+            }
+            error
+        })?;
         if opened.is_readonly() {
             self.read_only_flags |= WAL_SHM_RDONLY;
         }

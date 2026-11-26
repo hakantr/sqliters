@@ -3621,6 +3621,7 @@ impl Connection {
             } else {
                 OpenFlags::READWRITE
             };
+            pager_opts.readonly_shm = parsed.readonly_shm;
             let btree = Btree::open_with_options(
                 parsed.named_vfs(&disk_vfs),
                 Some(Path::new(&parsed.path)),
@@ -3727,6 +3728,7 @@ impl Connection {
             } else {
                 OpenFlags::READWRITE
             };
+            pager_opts.readonly_shm = parsed.readonly_shm;
             let btree = Btree::open_with_options(
                 parsed.named_vfs(&vfs),
                 Some(Path::new(&parsed.path)),
