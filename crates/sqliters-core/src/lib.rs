@@ -944,6 +944,12 @@ pub(crate) enum RunningExec {
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
+    LiveRtreeRead {
+        scan: Box<engine::LiveRtreeSelect>,
+        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
+        read_instances: SmallInstVec,
+        stmt_timestamp_ms: Option<i64>,
+    },
     /// Diagnostic switch `SQLITERS_VDBE_EXEC`: the statement is suspended at a result row of
     /// the port of C's virtual machine (`sqlite3_step` returned `SQLITE_ROW`).
     Machine {
@@ -991,6 +997,11 @@ pub(crate) enum RunningExec {
         vm: Box<sqliters_vdbe::vdbe::Vdbe>,
         last_busy: SqliteError,
     },
+}
+
+enum EngineReadStart {
+    Materialized(QueryOutput),
+    LiveRtree(Box<engine::LiveRtreeSelect>, Vec<String>),
 }
 
 pub(crate) struct ParkedReturningWrite {
@@ -1592,31 +1603,31 @@ impl Drop for ConnectionShared {
             match item {
                 PendingDrop::Statement { handle_id, running } => {
                     if let Some(boxed_run) = running {
-                        match *boxed_run {
+                        let lease_cursors = match *boxed_run {
                             RunningExec::Vdbe { mut vm, .. } => {
                                 vm.close_cursors(&mut inner.db_set);
+                                Vec::new()
                             }
                             RunningExec::Machine { mut vm, lease_cursors, .. } => {
                                 vdbe_host::halt(inner, &mut vm);
-                                for (inst, cid) in lease_cursors {
-                                    if let Some(slot) = inner.db_set.slot_by_instance_mut(inst)
-                                        && let Some(ref mut bt) = slot.btree
-                                    {
-                                        bt.close_cursor(cid);
-                                    }
-                                }
+                                lease_cursors
+                            }
+                            RunningExec::LiveRtreeRead { scan, lease_cursors, .. } => {
+                                drop(scan);
+                                lease_cursors
                             }
                             RunningExec::MaterializedRead { lease_cursors, .. }
                             | RunningExec::FastSingleTextArena { lease_cursors, .. } => {
-                                for (inst, cid) in lease_cursors {
-                                    if let Some(slot) = inner.db_set.slot_by_instance_mut(inst)
-                                        && let Some(ref mut bt) = slot.btree
-                                    {
-                                        bt.close_cursor(cid);
-                                    }
-                                }
+                                lease_cursors
                             }
-                            _ => {}
+                            _ => Vec::new(),
+                        };
+                        for (inst, cid) in lease_cursors {
+                            if let Some(slot) = inner.db_set.slot_by_instance_mut(inst)
+                                && let Some(ref mut bt) = slot.btree
+                            {
+                                bt.close_cursor(cid);
+                            }
                         }
                     }
                     inner.activity.remove(handle_id);
@@ -3268,6 +3279,14 @@ impl ConnectionInner {
                 },
                 shared,
             ),
+            RunningExec::LiveRtreeRead { scan, lease_cursors, read_instances, .. } => {
+                drop(scan);
+                self.finish_activity(
+                    hid,
+                    ActivityFinish::ReadDone { lease_cursors, read_instances },
+                    shared,
+                )
+            }
             RunningExec::MaterializedRead {
                 lease_cursors,
                 read_instances,
@@ -13103,6 +13122,7 @@ impl Statement {
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
                     ..StmtTxTracker::default()
                 };
+                let stmt_timestamp_ms = inner.runtime.stmt_timestamp_ms;
                 let exec_res = inner.with_exec_ctx_and_bindings(
                     shared,
                     summary,
@@ -13114,17 +13134,22 @@ impl Statement {
                     }),
                     |ctx| {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt_ref)?;
-                        execute_read_body(ctx, stmt_ref, &self.params)
+                        let live = engine::try_open_live_rtree_select(ctx, stmt_ref, &self.params);
+                        engine::note_corrupt_in_transaction(ctx, &live);
+                        if let Some((scan, names)) = live? {
+                            return Ok(EngineReadStart::LiveRtree(scan, names));
+                        }
+                        execute_read_body(ctx, stmt_ref, &self.params).map(EngineReadStart::Materialized)
                     },
                 );
                 self.legacy_order_sort = stmt_tx.legacy_order_sort;
                 // `EXPLAIN <stmt>` of a statement C's code generator (the port) supports: the
                 // rows are C's listing.
                 let exec_res = match &self.c_explain {
-                    Some(prog) => Ok(engine::QueryOutput {
+                    Some(prog) => Ok(EngineReadStart::Materialized(engine::QueryOutput {
                         column_names: explain_column_names(prog.explain),
                         rows: c_list_rows(prog, inner.effective_encoding()),
-                    }),
+                    })),
                     None => exec_res,
                 };
                 inner.runtime.stmt_timestamp_ms = prev_ts;
@@ -13137,6 +13162,23 @@ impl Statement {
                 {
                     inner.in_user_btree_tx = true;
                 }
+
+                let exec_res = match exec_res {
+                    Ok(EngineReadStart::LiveRtree(scan, names)) => {
+                        if !self.preserve_prepared_column_names && !names.is_empty() {
+                            self.column_names = names;
+                        }
+                        self.lifecycle = StatementLifecycle::Running(RunningExec::LiveRtreeRead {
+                            scan,
+                            lease_cursors,
+                            read_instances,
+                            stmt_timestamp_ms,
+                        });
+                        return self.advance_running_in_session(hid, shared, inner);
+                    }
+                    Ok(EngineReadStart::Materialized(out)) => Ok(out),
+                    Err(e) => Err(e),
+                };
 
                 // A scan the engine stepped row by row failed after it had produced rows:
                 // they come out first (`sqlite3_step` returned SQLITE_ROW for each of
@@ -14454,6 +14496,64 @@ impl Statement {
             }
 
             RunningExec::Machine { .. } => self.machine_advance(hid, shared, inner),
+
+            RunningExec::LiveRtreeRead { scan, lease_cursors, read_instances, stmt_timestamp_ms } => {
+                let stepped = inner.check_any_interrupted().and_then(|()| {
+                    let summary = inner.activity.summary_excluding(hid, &inner.db_set);
+                    let prev_ts = inner.runtime.stmt_timestamp_ms;
+                    inner.runtime.stmt_timestamp_ms = *stmt_timestamp_ms;
+                    let mut expire_self_only = false;
+                    let mut stmt_tx = StmtTxTracker {
+                        prepared_function_generation: Some(self.compiled_function_generation),
+                        prepared_ignore_checks: Some(self.compiled_ignore_checks),
+                        exec_depth: 1,
+                        ..StmtTxTracker::default()
+                    };
+                    let result = inner.with_exec_ctx_and_bindings(
+                        shared,
+                        summary,
+                        &mut stmt_tx,
+                        &mut expire_self_only,
+                        Some(engine::ReadBindings {
+                            values: &self.params,
+                            text_encodings: &self.param_text_encodings,
+                        }),
+                        |ctx| {
+                            let result = scan.step(ctx);
+                            engine::note_corrupt_in_transaction(ctx, &result);
+                            result
+                        },
+                    );
+                    inner.runtime.stmt_timestamp_ms = prev_ts;
+                    let extra_read = mask_to_instances(&inner.db_set, stmt_tx.read_db_mask);
+                    merge_instances(read_instances, &extra_read);
+                    inner.activity.update_instances(hid, read_instances, &[]);
+                    result
+                });
+                let error = match stepped {
+                    Ok(Some(values)) => return Ok(StepResult::Row(Row::new(values))),
+                    Ok(None) => None,
+                    Err(error) => Some(error),
+                };
+                let lease_cursors = std::mem::take(lease_cursors);
+                let read_instances = std::mem::take(read_instances);
+                let finish = if error.is_none() {
+                    ActivityFinish::ReadDone { lease_cursors, read_instances }
+                } else {
+                    ActivityFinish::ReadAborted { lease_cursors, read_instances }
+                };
+                // Release the virtual cursor before ending the read activity.
+                self.lifecycle = StatementLifecycle::Halted { last_error: error.clone() };
+                let cleanup = inner.finish_activity(hid, finish, shared);
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                if let Err(error) = cleanup {
+                    self.lifecycle = StatementLifecycle::Halted { last_error: Some(error.clone()) };
+                    return Err(error);
+                }
+                Ok(StepResult::Done)
+            }
 
             RunningExec::MaterializedRead {
                 rows,

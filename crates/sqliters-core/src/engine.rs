@@ -8632,9 +8632,11 @@ fn exec_single_select_core_inner(
                         outer_scopes,
                         ctes,
                         &mut omitted_vtab_conjuncts,
+                        false,
                     )? {
                         FastSingleVtabOutcome::Completed(out) => return Ok(out),
                         FastSingleVtabOutcome::FallbackRows(rows) => rows,
+                        FastSingleVtabOutcome::LiveRtree(..) => unreachable!("buffered SELECT"),
                         FastSingleVtabOutcome::NotApplicable => match try_exec_lazy_single_vtab_select(
                             ctx,
                             core,
@@ -8650,6 +8652,7 @@ fn exec_single_select_core_inner(
                         )? {
                             FastSingleVtabOutcome::Completed(out) => return Ok(out),
                             FastSingleVtabOutcome::FallbackRows(rows) => rows,
+                            FastSingleVtabOutcome::LiveRtree(..) => unreachable!("buffered SELECT"),
                             FastSingleVtabOutcome::NotApplicable => {
                             let mut single_qinfo = SingleVtabQueryInfo::from_single_select(
                                 projection,
@@ -14419,6 +14422,7 @@ enum FastSingleVtabOutcome {
     NotApplicable,
     Completed(QueryOutput),
     FallbackRows(Vec<EvalRow>),
+    LiveRtree(Box<LiveRtreeSelect>, Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14818,6 +14822,101 @@ fn eval_fast_vtab_const(expr: &Expr, params: &[Value]) -> Option<Value> {
     }
 }
 
+/// A plain Engine RTree query paused on the result most recently returned to the caller.
+pub(crate) struct LiveRtreeSelect {
+    cursor: Box<dyn sqliters_types::VirtualCursor>,
+    db_name: String,
+    vt_name: String,
+    rowid_alias_col: Option<usize>,
+    predicates: Vec<FastVtabWherePred>,
+    projection: Vec<FastVtabRowExpr>,
+    limit: i64,
+    offset: usize,
+    advance: bool,
+}
+
+impl LiveRtreeSelect {
+    pub(crate) fn step(&mut self, ctx: &mut ExecContext<'_>) -> Result<Option<Vec<Value>>> {
+        if self.limit == 0 {
+            return Ok(None);
+        }
+        crate::vtab::catch_callback_panic("vtab scan", || {
+            let cursor = &mut *self.cursor;
+            let (db, table) = (&self.db_name, &self.vt_name);
+            if self.advance {
+                vtab_cursor_next(ctx, cursor, db, table)?;
+            }
+            let enc = ctx.encoding();
+            while !cursor.eof() {
+                ctx.step_tick()?;
+                let mut rowid = None;
+                let mut matches = true;
+                for pred in &self.predicates {
+                    if !pred.matches(ctx, cursor, db, table, self.rowid_alias_col, &mut rowid, enc)? {
+                        matches = false;
+                        break;
+                    }
+                }
+                if matches && self.offset == 0 {
+                    let mut values = Vec::with_capacity(self.projection.len());
+                    for expr in &self.projection {
+                        values.push(expr.eval(
+                            ctx, cursor, db, table, self.rowid_alias_col, &mut rowid,
+                            &[], &mut [], &mut None,
+                        )?);
+                    }
+                    if self.limit > 0 {
+                        self.limit -= 1;
+                    }
+                    self.advance = true;
+                    return Ok(Some(values));
+                }
+                if matches {
+                    self.offset -= 1;
+                }
+                vtab_cursor_next(ctx, cursor, db, table)?;
+            }
+            Ok(None)
+        })
+    }
+}
+
+pub(crate) fn try_open_live_rtree_select(
+    ctx: &mut ExecContext<'_>,
+    stmt: &Stmt,
+    params: &[Value],
+) -> Result<Option<(Box<LiveRtreeSelect>, Vec<String>)>> {
+    let Stmt::Select(sel) = stmt else {
+        return Ok(None);
+    };
+    if !sel.ctes.is_empty() || !sel.body.compounds.is_empty() || !sel.order_by.is_empty() {
+        return Ok(None);
+    }
+    let core = &sel.body.head;
+    let SelectCore::Select { from: Some(from), selection, .. } = core else {
+        return Ok(None);
+    };
+    let TableOrSubquery::Table { name, table_args: None, .. } = &from.head else {
+        return Ok(None);
+    };
+    if !from.joins.is_empty()
+        || !ctx.db_set.find_connected_vtab_entry_in_set(name, false).is_some_and(|(_, _, entry)| {
+            entry.module_name.eq_ignore_ascii_case("rtree")
+                || entry.module_name.eq_ignore_ascii_case("rtree_i32")
+        })
+    {
+        return Ok(None);
+    }
+    let result = try_exec_fast_single_vtab_select(
+        ctx, core, from, selection.as_ref(), &[], sel.limit.as_ref(), params, &[],
+        &CteStore::default(), &mut Vec::new(), true,
+    )?;
+    match result {
+        FastSingleVtabOutcome::LiveRtree(scan, columns) => Ok(Some((scan, columns))),
+        _ => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_exec_fast_single_vtab_select(
     ctx: &mut ExecContext<'_>,
@@ -14830,6 +14929,7 @@ fn try_exec_fast_single_vtab_select(
     outer_scopes: &[EvalRow],
     ctes: &CteStore,
     omitted_vtab_conjuncts: &mut Vec<Expr>,
+    suspend_rtree: bool,
 ) -> Result<FastSingleVtabOutcome> {
     let SelectCore::Select {
         distinct,
@@ -14843,7 +14943,7 @@ fn try_exec_fast_single_vtab_select(
     else {
         return Ok(FastSingleVtabOutcome::NotApplicable);
     };
-    if ctx.functions.has_user_functions()
+    if (ctx.functions.has_user_functions() && !suspend_rtree)
         || *distinct
         || !windows.is_empty()
         || !group_by.is_empty()
@@ -14978,6 +15078,9 @@ fn try_exec_fast_single_vtab_select(
         ctes,
         ctx.functions,
     );
+    if suspend_rtree && is_agg {
+        return Ok(FastSingleVtabOutcome::NotApplicable);
+    }
 
     let enc = ctx.encoding();
     let rowid_alias_col = declared.table_schema.rowid_alias_col;
@@ -15386,6 +15489,12 @@ fn try_exec_fast_single_vtab_select(
         };
         proj_exprs.push(compiled);
     }
+    // Check before xFilter that the live plan can evaluate any residual WHERE terms.
+    if suspend_rtree && (!bm25_calls.is_empty() || pre_where_selection.is_some_and(|expr| {
+        try_compile_fast_vtab_where_preds(expr, params, &declared, &resolve_fast_col).is_none()
+    })) {
+        return Ok(FastSingleVtabOutcome::NotApplicable);
+    }
 
     let mut sort_exprs = Vec::with_capacity(order_by.len());
     let mut sort_specs = Vec::with_capacity(order_by.len());
@@ -15550,6 +15659,21 @@ fn try_exec_fast_single_vtab_select(
             preds
         }
     };
+    if suspend_rtree {
+        ctx.stmt_tx.vtab_lazy_on = false;
+        ctx.stmt_tx.vtab_order_consumed = false;
+        return Ok(FastSingleVtabOutcome::LiveRtree(Box::new(LiveRtreeSelect {
+            cursor,
+            db_name,
+            vt_name,
+            rowid_alias_col,
+            predicates: residual_preds,
+            projection: proj_exprs,
+            limit: lim_val,
+            offset: off_val,
+            advance: false,
+        }), col_names));
+    }
     // The cursor delivers the rows in ORDER BY order: no sorter (C: `orderByConsumed`).
     if std::mem::take(&mut ctx.stmt_tx.vtab_order_consumed) {
         sort_specs.clear();
