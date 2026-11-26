@@ -544,9 +544,7 @@ struct TestDevice {
 
 struct TestVfsScript {
     prefix: String,
-    open: bool,
-    sync: bool,
-    write: bool,
+    events: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -554,29 +552,39 @@ enum TestVfsEvent {
     Open,
     Sync,
     Write,
+    Read,
 }
 
 impl TestVfsEvent {
+    const EVENTS: [Self; 4] = [Self::Open, Self::Sync, Self::Write, Self::Read];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Open => "xOpen",
+            Self::Sync => "xSync",
+            Self::Write => "xWrite",
+            Self::Read => "xRead",
+        }
+    }
+
+    fn mask(self) -> u32 {
+        1 << self as u8
+    }
+
     fn call(
         self,
         script: &Mutex<TestVfsScript>,
         args: &[&str],
     ) -> sqliters_types::Result<Option<String>> {
-        let (prefix, method) = {
+        let prefix = {
             let config = script.lock().unwrap_or_else(|error| error.into_inner());
-            let method = match self {
-                Self::Open if config.open => "xOpen",
-                Self::Sync if config.sync => "xSync",
-                Self::Write if config.write => "xWrite",
-                _ => return Ok(None),
-            };
-            if config.prefix.is_empty() {
+            if config.events & self.mask() == 0 || config.prefix.is_empty() {
                 return Ok(None);
             }
-            (config.prefix.clone(), method)
+            config.prefix.clone()
         };
         let mut words = parse_list(&prefix).unwrap_or_else(|_| vec![prefix]);
-        words.push(method.to_owned());
+        words.push(self.name().to_owned());
         words.extend(args.iter().map(|value| (*value).to_owned()));
         let Some((result, _)) = eval_global_in_active_interp(&format_list(&words)) else {
             return Ok(None);
@@ -628,6 +636,10 @@ impl Drop for HarnessVfsFile {
 
 impl VfsFile for HarnessVfsFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> sqliters_types::Result<usize> {
+        if let Some(script) = &self.script {
+            let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
+            TestVfsEvent::Read.call(script, &[&name, &self.file_id])?;
+        }
         self.inner.read_at(buf, offset)
     }
 
@@ -2404,9 +2416,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         io_version: if no_shm { 1 } else { io_version },
         script: Some(Arc::new(Mutex::new(TestVfsScript {
             prefix: String::new(),
-            open: true,
-            sync: true,
-            write: true,
+            events: TestVfsEvent::EVENTS.into_iter().fold(0, |mask, event| mask | event.mask()),
         }))),
         device: None,
     });
@@ -2452,16 +2462,13 @@ fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclRe
             Ok(config.prefix.clone())
         }
         Some((action, [list])) if action == "filter" => {
-            let methods = parse_list(list).map_err(TclControl::Error)?;
-            if let Some(method) = methods
-                .iter()
-                .find(|method| !matches!(method.as_str(), "xOpen" | "xSync" | "xWrite"))
-            {
-                return Err(TclControl::Error(format!("unsupported testvfs event: {method}")));
+            let mut events = 0;
+            for method in parse_list(list).map_err(TclControl::Error)? {
+                let event = TestVfsEvent::EVENTS.into_iter().find(|event| event.name() == method)
+                    .ok_or_else(|| TclControl::Error(format!("unsupported testvfs event: {method}")))?;
+                events |= event.mask();
             }
-            config.open = methods.iter().any(|method| method == "xOpen");
-            config.sync = methods.iter().any(|method| method == "xSync");
-            config.write = methods.iter().any(|method| method == "xWrite");
+            config.events = events;
             Ok(String::new())
         }
         _ => Err(TclControl::Error("unsupported testvfs method".to_owned())),
