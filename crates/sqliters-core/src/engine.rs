@@ -8682,7 +8682,7 @@ fn exec_single_select_core_inner(
                     )? {
                         FastSingleVtabOutcome::Completed(out) => return Ok(out),
                         FastSingleVtabOutcome::FallbackRows(rows) => rows,
-                        FastSingleVtabOutcome::LiveRtree(..) => unreachable!("buffered SELECT"),
+                        FastSingleVtabOutcome::LiveVtab(..) => unreachable!("buffered SELECT"),
                         FastSingleVtabOutcome::NotApplicable => match try_exec_lazy_single_vtab_select(
                             ctx,
                             core,
@@ -8698,7 +8698,7 @@ fn exec_single_select_core_inner(
                         )? {
                             FastSingleVtabOutcome::Completed(out) => return Ok(out),
                             FastSingleVtabOutcome::FallbackRows(rows) => rows,
-                            FastSingleVtabOutcome::LiveRtree(..) => unreachable!("buffered SELECT"),
+                            FastSingleVtabOutcome::LiveVtab(..) => unreachable!("buffered SELECT"),
                             FastSingleVtabOutcome::NotApplicable => {
                             let mut single_qinfo = SingleVtabQueryInfo::from_single_select(
                                 projection,
@@ -15080,7 +15080,7 @@ enum FastSingleVtabOutcome {
     NotApplicable,
     Completed(QueryOutput),
     FallbackRows(Vec<EvalRow>),
-    LiveRtree(Box<LiveRtreeSelect>, Vec<String>),
+    LiveVtab(Box<LiveVtabSelect>, Vec<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15490,8 +15490,8 @@ fn eval_fast_vtab_const(expr: &Expr, params: &[Value]) -> Option<Value> {
     }
 }
 
-/// A plain Engine RTree query paused on the result most recently returned to the caller.
-pub(crate) struct LiveRtreeSelect {
+/// An Engine virtual table scan paused on the result most recently returned to the caller.
+pub(crate) struct LiveVtabSelect {
     cursor: Box<dyn sqliters_types::VirtualCursor>,
     db_name: String,
     vt_name: String,
@@ -15504,7 +15504,7 @@ pub(crate) struct LiveRtreeSelect {
     vm: Option<crate::vdbe_host::ReadScanVm>,
 }
 
-impl LiveRtreeSelect {
+impl LiveVtabSelect {
     pub(crate) fn take_vm_steps(&mut self) -> u32 {
         self.vm.as_mut().map_or(0, crate::vdbe_host::ReadScanVm::take)
     }
@@ -15569,11 +15569,11 @@ impl LiveRtreeSelect {
     }
 }
 
-pub(crate) fn try_open_live_rtree_select(
+pub(crate) fn try_open_live_vtab_select(
     ctx: &mut ExecContext<'_>,
     stmt: &Stmt,
     params: &[Value],
-) -> Result<Option<(Box<LiveRtreeSelect>, Vec<String>)>> {
+) -> Result<Option<(Box<LiveVtabSelect>, Vec<String>)>> {
     let Stmt::Select(sel) = stmt else {
         return Ok(None);
     };
@@ -15584,14 +15584,34 @@ pub(crate) fn try_open_live_rtree_select(
     let SelectCore::Select { from: Some(from), selection, .. } = core else {
         return Ok(None);
     };
-    let TableOrSubquery::Table { name, table_args: None, .. } = &from.head else {
+    if !from.joins.is_empty() {
+        return Ok(None);
+    }
+    let function_name;
+    let (name, table_function) = match &from.head {
+        TableOrSubquery::Table { name, table_args: None, .. } => (name, false),
+        TableOrSubquery::TableFunction { schema, name, args, .. }
+            if args.len() == 1 && selection.is_none() =>
+        {
+            function_name = QualifiedName { schema: schema.clone(), name: name.clone() };
+            (&function_name, true)
+        }
+        _ => return Ok(None),
+    };
+    let Some((_, _, entry)) = ctx.db_set.find_connected_vtab_entry_in_set(name, false) else {
         return Ok(None);
     };
-    if !from.joins.is_empty()
-        || !ctx.db_set.find_connected_vtab_entry_in_set(name, false).is_some_and(|(_, _, entry)| {
-            entry.module_name.eq_ignore_ascii_case("rtree")
-                || entry.module_name.eq_ignore_ascii_case("rtree_i32")
-        })
+    let module = &entry.module_name;
+    if module.eq_ignore_ascii_case("fts5") {
+        // Preserve the live MATCH cursor between rows so a write in the caller
+        // can trip it and xNext can reseek. A sort still uses the buffered path.
+        if !table_function
+            && !matches!(selection, Some(Expr::Like { op: LikeOp::Match, negated: false, .. }))
+        {
+            return Ok(None);
+        }
+    } else if table_function
+        || !(module.eq_ignore_ascii_case("rtree") || module.eq_ignore_ascii_case("rtree_i32"))
     {
         return Ok(None);
     }
@@ -15602,7 +15622,7 @@ pub(crate) fn try_open_live_rtree_select(
     );
     ctx.stmt_tx.exec_depth -= 1;
     match result? {
-        FastSingleVtabOutcome::LiveRtree(scan, columns) => Ok(Some((scan, columns))),
+        FastSingleVtabOutcome::LiveVtab(scan, columns) => Ok(Some((scan, columns))),
         _ => Ok(None),
     }
 }
@@ -15619,7 +15639,7 @@ fn try_exec_fast_single_vtab_select(
     outer_scopes: &[EvalRow],
     ctes: &CteStore,
     omitted_vtab_conjuncts: &mut Vec<Expr>,
-    suspend_rtree: bool,
+    suspend_cursor: bool,
 ) -> Result<FastSingleVtabOutcome> {
     let SelectCore::Select {
         distinct,
@@ -15633,7 +15653,7 @@ fn try_exec_fast_single_vtab_select(
     else {
         return Ok(FastSingleVtabOutcome::NotApplicable);
     };
-    if (ctx.functions.has_user_functions() && !suspend_rtree)
+    if (ctx.functions.has_user_functions() && !suspend_cursor)
         || *distinct
         || !windows.is_empty()
         || !group_by.is_empty()
@@ -15768,7 +15788,7 @@ fn try_exec_fast_single_vtab_select(
         ctes,
         ctx.functions,
     );
-    if suspend_rtree && is_agg {
+    if suspend_cursor && is_agg {
         return Ok(FastSingleVtabOutcome::NotApplicable);
     }
 
@@ -16179,9 +16199,9 @@ fn try_exec_fast_single_vtab_select(
         };
         proj_exprs.push(compiled);
     }
-    // The RTree module consumes a single direct MATCH. Other predicates need to be
-    // evaluable by the fast path if the module leaves them for the Engine.
-    if suspend_rtree && (!bm25_calls.is_empty() || pre_where_selection.is_some_and(|expr| {
+    // The module consumes a direct MATCH. Other predicates need to be evaluable by
+    // the fast path if the module leaves them for the Engine.
+    if suspend_cursor && (!bm25_calls.is_empty() || pre_where_selection.is_some_and(|expr| {
         let direct_match = matches!(expr,
             Expr::Like { expr, op: LikeOp::Match, negated: false, escape: None, .. }
                 if matches!(expr.as_ref(), Expr::Column(column) if resolve_fast_col(column).is_some())
@@ -16354,10 +16374,10 @@ fn try_exec_fast_single_vtab_select(
             preds
         }
     };
-    if suspend_rtree {
+    if suspend_cursor {
         ctx.stmt_tx.vtab_lazy_on = false;
         ctx.stmt_tx.vtab_order_consumed = false;
-        return Ok(FastSingleVtabOutcome::LiveRtree(Box::new(LiveRtreeSelect {
+        return Ok(FastSingleVtabOutcome::LiveVtab(Box::new(LiveVtabSelect {
             cursor,
             db_name,
             vt_name,

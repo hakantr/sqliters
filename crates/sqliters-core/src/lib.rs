@@ -950,8 +950,8 @@ pub(crate) enum RunningExec {
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
-    LiveRtreeRead {
-        scan: Box<engine::LiveRtreeSelect>,
+    LiveVtabRead {
+        scan: Box<engine::LiveVtabSelect>,
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
         stmt_timestamp_ms: Option<i64>,
@@ -1007,7 +1007,7 @@ pub(crate) enum RunningExec {
 
 enum EngineReadStart {
     Materialized(QueryOutput),
-    LiveRtree(Box<engine::LiveRtreeSelect>, Vec<String>),
+    LiveVtab(Box<engine::LiveVtabSelect>, Vec<String>),
 }
 
 pub(crate) struct ParkedReturningWrite {
@@ -1618,7 +1618,7 @@ impl Drop for ConnectionShared {
                                 vdbe_host::halt(inner, &mut vm);
                                 lease_cursors
                             }
-                            RunningExec::LiveRtreeRead { scan, lease_cursors, .. } => {
+                            RunningExec::LiveVtabRead { scan, lease_cursors, .. } => {
                                 drop(scan);
                                 lease_cursors
                             }
@@ -3285,7 +3285,7 @@ impl ConnectionInner {
                 },
                 shared,
             ),
-            RunningExec::LiveRtreeRead { scan, lease_cursors, read_instances, .. } => {
+            RunningExec::LiveVtabRead { scan, lease_cursors, read_instances, .. } => {
                 drop(scan);
                 self.finish_activity(
                     hid,
@@ -13311,10 +13311,10 @@ impl Statement {
                     }),
                     |ctx| {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt_ref)?;
-                        let live = engine::try_open_live_rtree_select(ctx, stmt_ref, &self.params);
+                        let live = engine::try_open_live_vtab_select(ctx, stmt_ref, &self.params);
                         engine::note_corrupt_in_transaction(ctx, &live);
                         if let Some((scan, names)) = live? {
-                            return Ok(EngineReadStart::LiveRtree(scan, names));
+                            return Ok(EngineReadStart::LiveVtab(scan, names));
                         }
                         execute_read_body(ctx, stmt_ref, &self.params).map(EngineReadStart::Materialized)
                     },
@@ -13341,11 +13341,11 @@ impl Statement {
                 }
 
                 let exec_res = match exec_res {
-                    Ok(EngineReadStart::LiveRtree(scan, names)) => {
+                    Ok(EngineReadStart::LiveVtab(scan, names)) => {
                         if !self.preserve_prepared_column_names && !names.is_empty() {
                             self.column_names = names;
                         }
-                        self.lifecycle = StatementLifecycle::Running(RunningExec::LiveRtreeRead {
+                        self.lifecycle = StatementLifecycle::Running(RunningExec::LiveVtabRead {
                             scan,
                             lease_cursors,
                             read_instances,
@@ -14700,7 +14700,7 @@ impl Statement {
 
             RunningExec::Machine { .. } => self.machine_advance(hid, shared, inner),
 
-            RunningExec::LiveRtreeRead { scan, lease_cursors, read_instances, stmt_timestamp_ms } => {
+            RunningExec::LiveVtabRead { scan, lease_cursors, read_instances, stmt_timestamp_ms } => {
                 let stepped = inner.check_any_interrupted().and_then(|()| {
                     let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                     let prev_ts = inner.runtime.stmt_timestamp_ms;
