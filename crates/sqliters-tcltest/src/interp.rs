@@ -438,6 +438,8 @@ struct VariableWatch {
     fired: bool,
 }
 
+const FUNCTION_ARGUMENT_LIMIT_VAR: &str = "SQLITE_MAX_FUNCTION_ARG";
+
 pub struct TclInterp<'scope> {
     frames: Vec<CallFrame>,
     current_frame: usize,
@@ -546,6 +548,12 @@ impl<'scope> TclInterp<'scope> {
 
     pub fn new(cwd: PathBuf, host: Option<crate::harness::SharedHost>) -> Self {
         let mut global = CallFrame::default();
+        if host.is_some() {
+            global.vars.insert(
+                FUNCTION_ARGUMENT_LIMIT_VAR.to_owned(),
+                VarSlot::Scalar(sqliters_types::SQLITE_MAX_FUNCTION_ARG.to_string().into()),
+            );
+        }
         let mut platform = TclArray::default();
         platform.insert("platform".to_string(), "unix".to_string().into());
         platform.insert("os".to_string(), "Linux".to_string().into());
@@ -714,6 +722,10 @@ impl<'scope> TclInterp<'scope> {
         if fidx == 0
             && let Some(host_rc) = self.host.clone()
         {
+            if bname == FUNCTION_ARGUMENT_LIMIT_VAR {
+                let reason = if idx.is_none() { "linked variable is read-only" } else { "variable isn't array" };
+                return Err(format!("can't set \"{raw_name}\": {reason}"));
+            }
             if bname == "sqlite_pending_byte" {
                 return match idx {
                     None => {
@@ -783,6 +795,14 @@ impl<'scope> TclInterp<'scope> {
         let (is_global, base, idx) = self.parse_var_ref(raw_name);
         let start_frame = if is_global { 0 } else { self.current_frame };
         let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
+        if fidx == 0 && bname == FUNCTION_ARGUMENT_LIMIT_VAR && self.host.is_some() {
+            // Tcl_LinkVar restores a linked variable when it is unset.
+            return if idx.is_none() || nocomplain {
+                Ok(())
+            } else {
+                Err(format!("can't unset \"{raw_name}\": variable isn't array"))
+            };
+        }
         if fidx == 0 && bname == "sqlite_pending_byte" && self.host.is_some() {
             return match idx {
                 None => Err(format!(

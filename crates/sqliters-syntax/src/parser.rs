@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use sqliters_types::{ErrorCode, Result, SQLITE_MAX_EXPR_DEPTH, SqliteError};
+use sqliters_types::{ErrorCode, Result, SQLITE_MAX_EXPR_DEPTH, SQLITE_MAX_FUNCTION_ARG, SqliteError};
 
 use crate::ast::*;
 use crate::complete::first_statement_end_offset;
@@ -3524,6 +3524,11 @@ impl<'a> Parser<'a> {
                             }
                         }
                         self.expect(TokenKind::Rp)?;
+                        if exprs.len() > SQLITE_MAX_FUNCTION_ARG {
+                            return Err(self.syntax_err_at(
+                                tok, format!("too many arguments on function {}", tok.text),
+                            ));
+                        }
                         FunctionArgs::Exprs(exprs)
                     };
                     let filter = if self.eat(TokenKind::Filter) {
