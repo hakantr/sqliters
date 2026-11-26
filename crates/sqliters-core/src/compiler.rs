@@ -3636,11 +3636,6 @@ fn try_compile_insert_core(
         }
     }
 
-    let has_rowid_expr = seen_rowid
-        || tbl
-            .rowid_alias_col
-            .is_some_and(|ipk| tbl.columns[ipk].default_expr.is_some());
-
     // Storage form of integral values in REAL-affinity columns for this statement.
     if tbl.strict && tbl.has_real_col() && !indexes.is_empty() {
         return Ok(None);
@@ -3748,11 +3743,6 @@ fn try_compile_insert_core(
             if !seen_col[ci] {
                 if tbl.rowid_alias_col == Some(ci) {
                     prog.emit(Instruction::new(Opcode::Null, 0, col_base + ci as i32, 0));
-                    if let Some(ref de) = col.default_expr
-                        && compile_expr(&mut prog, de, None, functions, rid_reg).is_err()
-                    {
-                        return Ok(None);
-                    }
                 } else if let Some(ref de) = col.default_expr {
                     if compile_expr(&mut prog, de, None, functions, col_base + ci as i32).is_err() {
                         return Ok(None);
@@ -3777,7 +3767,7 @@ fn try_compile_insert_core(
         }
 
         // 3. Coerce explicit rowid (`OP_MustBeInt`) before `NOT NULL` checks.
-        if has_rowid_expr {
+        if seen_rowid {
             let j_skip_mbi = prog.emit(Instruction::new(Opcode::IsNull, rid_reg, 0, 0));
             prog.emit(Instruction::new(Opcode::MustBeInt, rid_reg, 0, 0));
             let after_mbi = prog.current_addr();
@@ -3801,13 +3791,13 @@ fn try_compile_insert_core(
         }
 
         // 6. Finalize rowid (`SeekRowid` PK check if explicit with indexes, single-pass `Insert` unique check if no indexes, or `NewRowid` if NULL/omitted).
-        let defer_dup_check_to_insert = has_rowid_expr && icurs.is_empty();
+        let defer_dup_check_to_insert = seen_rowid && icurs.is_empty();
         if defer_dup_check_to_insert {
             let j_ready = prog.emit(Instruction::new(Opcode::NotNull, rid_reg, 0, 0));
             prog.emit(Instruction::new(Opcode::NewRowid, tcur, rid_reg, 0));
             let ready_addr = prog.current_addr();
             prog.patch_p2(j_ready, ready_addr);
-        } else if has_rowid_expr {
+        } else if seen_rowid {
             let j_alloc = prog.emit(Instruction::new(Opcode::IsNull, rid_reg, 0, 0));
             let j_seek_miss = prog.emit(Instruction::new(Opcode::SeekRowid, tcur, 0, rid_reg));
             prog.emit(
@@ -3971,19 +3961,8 @@ fn try_compile_insert_core(
         let mut rowid_src: Option<InsertValSource> = None;
         let mut col_srcs: Vec<InsertValSource> = vec![InsertValSource::Null; n_cols];
         for (ci, col) in tbl.columns.iter().enumerate() {
-            if !seen_col[ci] {
-                if tbl.rowid_alias_col == Some(ci) {
-                    if let Some(ref de) = col.default_expr {
-                        if let Some(s) =
-                            expr_to_insert_val_source(de, false, &mut has_builtin_jsonb)
-                        {
-                            rowid_src = Some(s);
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                } else if let Some(ref de) = col.default_expr {
+            if !seen_col[ci] && tbl.rowid_alias_col != Some(ci) {
+                if let Some(ref de) = col.default_expr {
                     if let Some(s) =
                         expr_to_insert_val_source(de, allow_builtin_jsonb, &mut has_builtin_jsonb)
                     {

@@ -31561,6 +31561,18 @@ fn eval_insert_source_row(
     }
 }
 
+fn insert_column_uses_default(ins: &InsertStmt, table: &TableSchema, index: usize) -> bool {
+    let column = &table.columns[index];
+    // SQLite fills the INTEGER PRIMARY KEY from the rowid, including for DEFAULT VALUES.
+    if table.rowid_alias_col == Some(index) || column.generated.is_some() {
+        return false;
+    }
+    matches!(ins.source, InsertSource::DefaultValues)
+        || ins.columns.as_ref().is_some_and(|columns| {
+            !columns.iter().any(|name| name.eq_ignore_ascii_case(&column.name))
+        })
+}
+
 #[inline(never)]
 #[allow(clippy::type_complexity)]
 fn prepare_table_insert_row_before(
@@ -31573,10 +31585,12 @@ fn prepare_table_insert_row_before(
 ) -> Result<(Option<i64>, Vec<Value>, Option<Box<EvalRow>>)> {
     let mut explicit_rowid: Option<i64> = None;
     let mut col_vals = Vec::with_capacity(p.tbl.columns.len());
-    for col in &p.tbl.columns {
+    for (index, col) in p.tbl.columns.iter().enumerate() {
         let def = match &col.default_expr {
-            Some(de) => eval_expr(ctx, de, params, &[], &CteStore::default(), None)?,
-            None => Value::Null,
+            Some(de) if insert_column_uses_default(ins, &p.tbl, index) => {
+                eval_expr(ctx, de, params, &[], &CteStore::default(), None)?
+            }
+            _ => Value::Null,
         };
         col_vals.push(def);
     }
@@ -41927,24 +41941,6 @@ fn validate_table_and_indexes_static_after_alter(
     let tbl_scope = make_static_table_scope(&new_tbl, slot_name, None);
     let mut visited = Vec::new();
     for col in &new_tbl.columns {
-        if let Some(ref de) = col.default_expr {
-            validate_expr_static(
-                de,
-                &[],
-                db_set,
-                &CteStore::default(),
-                functions,
-                false,
-                false,
-                &mut visited,
-            )
-            .map_err(|e| {
-                SqliteError::new(
-                    ErrorCode::Error,
-                    format!("error in table {tbl_name} after {op_label}: {}", e.message),
-                )
-            })?;
-        }
         if let Some((ref ge, _)) = col.generated {
             validate_expr_static(
                 ge,
@@ -47834,7 +47830,7 @@ fn check_add_column_definition(
                     return err("cannot use DEFAULT on a generated column".to_owned());
                 }
                 crate::window::reject_window_in_ddl_expr(e)?;
-                if !add_column_default_is_constant_or_function(e) {
+                if !column_default_is_constant_or_function(e) {
                     return err(format!(
                         "default value of column [{}] is not constant",
                         cdef.name
@@ -47887,43 +47883,38 @@ fn check_add_column_definition(
 
 /// `sqlite3ExprIsConstantOrFunction` for a DEFAULT clause: no column or identifier reference,
 /// no bound parameter, no subquery.
-fn add_column_default_is_constant_or_function(expr: &Expr) -> bool {
-    fn has_bind(expr: &Expr) -> bool {
-        match expr {
-            Expr::Bind(_) => true,
-            Expr::Unary { expr, .. }
-            | Expr::Collate { expr, .. }
-            | Expr::IsNull { expr, .. }
-            | Expr::Cast { expr, .. } => has_bind(expr),
-            Expr::Binary { left, right, .. } => has_bind(left) || has_bind(right),
-            Expr::Between {
-                expr, low, high, ..
-            } => has_bind(expr) || has_bind(low) || has_bind(high),
-            Expr::InList { expr, list, .. } => has_bind(expr) || list.iter().any(has_bind),
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => has_bind(expr) || has_bind(pattern) || escape.as_deref().is_some_and(has_bind),
-            Expr::Case {
-                operand,
-                branches,
-                else_expr,
-            } => {
-                operand.as_deref().is_some_and(has_bind)
-                    || branches.iter().any(|(w, t)| has_bind(w) || has_bind(t))
-                    || else_expr.as_deref().is_some_and(has_bind)
+fn column_default_is_constant_or_function(expr: &Expr) -> bool {
+    let is_constant = column_default_is_constant_or_function;
+    match expr {
+        Expr::Null | Expr::Bool(_) | Expr::Integer(_) | Expr::Float(_)
+        | Expr::String(_) | Expr::Blob(_) | Expr::CurrentTimeKw(_) => true,
+        Expr::Bind(_) | Expr::Column(_) | Expr::OversizedHex(_) | Expr::Raise { .. }
+        | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+        | Expr::InTable { .. } => false,
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => is_constant(expr),
+        Expr::Binary { left, right, .. } => is_constant(left) && is_constant(right),
+        Expr::Between { expr, low, high, .. } => {
+            is_constant(expr) && is_constant(low) && is_constant(high)
+        }
+        Expr::InList { expr, list, .. } => is_constant(expr) && list.iter().all(is_constant),
+        Expr::Like { expr, pattern, escape, .. } => {
+            is_constant(expr) && is_constant(pattern) && escape.as_deref().is_none_or(is_constant)
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_none_or(is_constant)
+                && branches.iter().all(|(when, then)| is_constant(when) && is_constant(then))
+                && else_expr.as_deref().is_none_or(is_constant)
+        }
+        Expr::RowValue(elems) => elems.iter().all(is_constant),
+        Expr::FunctionCall { args, filter, over, .. } => {
+            // The CREATE walker does not resolve function names or overloads.
+            filter.is_none() && over.is_none() && match args {
+                FunctionArgs::Star => true,
+                FunctionArgs::Exprs(args) => args.iter().all(is_constant),
             }
-            Expr::RowValue(elems) => elems.iter().any(has_bind),
-            Expr::FunctionCall {
-                args: FunctionArgs::Exprs(es),
-                ..
-            } => es.iter().any(has_bind),
-            _ => false,
         }
     }
-    crate::compiler::expr_is_table_independent(expr) && !has_bind(expr)
 }
 
 /// `sqlite3ValueFromExpr(db, pDflt, SQLITE_UTF8, SQLITE_AFF_BLOB, &pVal)` yields a value
@@ -53173,6 +53164,18 @@ pub(crate) fn validate_and_infer_columns(
                     ));
                 }
             }
+            for column in &ct.columns {
+                for constraint in &column.constraints {
+                    if let sqliters_syntax::ColumnConstraint::Default(expr) = constraint
+                        && !column_default_is_constant_or_function(expr)
+                    {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("default value of column [{}] is not constant", column.name),
+                        ));
+                    }
+                }
+            }
             let (tbl_preview, auto_idxs) = build_table_schema_from_ast(ct, 2)?;
             if tbl_preview.columns.len() > db_set.column_limit() {
                 return Err(SqliteError::new(
@@ -53193,18 +53196,6 @@ pub(crate) fn validate_and_infer_columns(
             let tbl_scope = make_static_table_scope(&tbl_preview, slot_name, None);
             let mut visited = Vec::new();
             for col in &tbl_preview.columns {
-                if let Some(ref de) = col.default_expr {
-                    validate_expr_static(
-                        de,
-                        &[],
-                        db_set,
-                        &CteStore::default(),
-                        functions,
-                        false,
-                        false,
-                        &mut visited,
-                    )?;
-                }
                 if let Some((ref ge, _)) = col.generated {
                     validate_expr_static(
                         ge,
@@ -54877,6 +54868,23 @@ fn table_may_use_replace(
             .any(|i| i.unique && i.conflict == ConflictAction::Replace)
 }
 
+fn default_expression_error(mut error: SqliteError) -> SqliteError {
+    let function = [
+        "no such function: ",
+        "wrong number of arguments to function ",
+        "misuse of aggregate function ",
+        "misuse of window function ",
+    ]
+    .into_iter()
+    .find_map(|prefix| error.message.strip_prefix(prefix));
+    if let Some(name) = function {
+        let name = name.strip_suffix("()").unwrap_or(name);
+        // DEFAULT skips ordinary name resolution in C and resolves its function in expr.c.
+        error.message = format!("unknown function: {name}()");
+    }
+    error
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn validate_insert_static_inner(
@@ -55073,6 +55081,12 @@ fn validate_insert_static_inner(
             };
 
             match &ins.source {
+                InsertSource::DefaultValues if ins.columns.is_some() => {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        format!("0 values for {expected_width} columns"),
+                    ));
+                }
                 InsertSource::DefaultValues => {}
                 InsertSource::Values(expr_rows) => {
                     for erow in expr_rows {
@@ -55155,6 +55169,24 @@ fn validate_insert_static_inner(
                             ),
                         ));
                     }
+                }
+            }
+
+            for (index, column) in tbl.columns.iter().enumerate() {
+                if let Some(default) = &column.default_expr
+                    && insert_column_uses_default(ins, &tbl, index)
+                {
+                    validate_expr_static(
+                        default,
+                        &[],
+                        db_set,
+                        &CteStore::for_trigger_body(db_id != DatabaseId::TEMP),
+                        functions,
+                        false,
+                        false,
+                        &mut visited,
+                    )
+                    .map_err(default_expression_error)?;
                 }
             }
 
