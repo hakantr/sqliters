@@ -3898,6 +3898,17 @@ impl OsVfs {
     }
 }
 
+fn native_open_error(error: std::io::Error, path: Option<&Path>) -> SqliteError {
+    let message = if error.kind() == ErrorKind::PermissionDenied {
+        ErrorCode::CantOpen.as_str().to_owned()
+    } else if let Some(path) = path {
+        format!("{}: {error}", path.display())
+    } else {
+        error.to_string()
+    };
+    SqliteError::new(ErrorCode::CantOpen, message)
+}
+
 impl Vfs for OsVfs {
     fn name(&self) -> &str {
         if cfg!(unix) {
@@ -4089,25 +4100,15 @@ impl Vfs for OsVfs {
                     OpenOptions::new()
                         .read(true)
                         .open(&target_path)
-                        .map_err(|e| SqliteError::new(ErrorCode::CantOpen, e.to_string()))?
+                        .map_err(|error| native_open_error(error, None))?
                 }
-                Err(err) => {
-                    return Err(SqliteError::new(
-                        ErrorCode::CantOpen,
-                        format!("{}: {}", target_path.display(), err),
-                    ));
-                }
+                Err(error) => return Err(native_open_error(error, Some(&target_path))),
             }
         } else {
             OpenOptions::new()
                 .read(true)
                 .open(&target_path)
-                .map_err(|err| {
-                    SqliteError::new(
-                        ErrorCode::CantOpen,
-                        format!("{}: {}", target_path.display(), err),
-                    )
-                })?
+                .map_err(|error| native_open_error(error, Some(&target_path)))?
         };
 
         #[cfg(unix)]

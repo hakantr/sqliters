@@ -512,6 +512,8 @@ impl Drop for ScopedInterpGuard<'_, '_, '_> {
     }
 }
 
+const TCL_VERSION: &str = "8.6";
+
 impl<'scope> TclInterp<'scope> {
     pub(crate) fn new_dummy() -> Self {
         Self {
@@ -589,6 +591,10 @@ impl<'scope> TclInterp<'scope> {
                 VarSlot::Scalar(sqliters_types::SQLITE_MAX_FUNCTION_ARG.to_string().into()),
             );
         }
+        global.vars.insert(
+            "tcl_version".to_owned(),
+            VarSlot::Scalar(TCL_VERSION.to_owned().into()),
+        );
         let mut platform = TclArray::default();
         platform.insert("platform".to_string(), "unix".to_string().into());
         platform.insert("os".to_string(), "Linux".to_string().into());
@@ -2970,7 +2976,7 @@ impl<'scope> TclInterp<'scope> {
             }
             "script" => Ok(self.script_path.clone()),
             "nameofexec" => Ok(resolve_testfixture_binary().to_string_lossy().into_owned()),
-            "patchlevel" | "tclversion" => Ok("8.6".to_string()),
+            "patchlevel" | "tclversion" => Ok(TCL_VERSION.to_owned()),
             _ => Ok(String::new()),
         }
     }
@@ -3206,11 +3212,11 @@ impl<'scope> TclInterp<'scope> {
                 };
                 Ok(if ok { "1" } else { "0" }.to_string())
             }
-            "attributes" => {
+            op if op.starts_with("att") && "attributes".starts_with(op) => {
                 let p = self.resolve_path(args.get(1).map_or("", String::as_str));
                 if args.len() == 3 {
                     match args[2].as_str() {
-                        "-permissions" | "-permission" => {
+                        opt if opt.starts_with("-p") && "-permissions".starts_with(opt) => {
                             #[cfg(unix)]
                             {
                                 use std::os::unix::fs::PermissionsExt;
@@ -3236,7 +3242,7 @@ impl<'scope> TclInterp<'scope> {
                 let mut i = 2;
                 while i + 1 < args.len() {
                     match args[i].as_str() {
-                        "-permissions" | "-permission" => {
+                        opt if opt.starts_with("-p") && "-permissions".starts_with(opt) => {
                             let raw_perm = args[i + 1].trim();
                             let mode_opt = if let Some(rest) = raw_perm
                                 .strip_prefix("0o")
@@ -4480,7 +4486,12 @@ fn tcl_format(fmt: &str, args: &[String]) -> Result<String, String> {
             }
             'o' => {
                 let v = parse_tcl_int(raw_arg.trim()).unwrap_or(0) as u64;
-                format!("{v:o}")
+                if let Some(precision) = prec {
+                    zero_pad = false;
+                    format!("{v:0precision$o}")
+                } else {
+                    format!("{v:o}")
+                }
             }
             'f' | 'F' => {
                 let v = parse_tcl_float(raw_arg.trim()).unwrap_or(0.0);
