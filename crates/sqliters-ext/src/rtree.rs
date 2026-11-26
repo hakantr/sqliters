@@ -179,7 +179,6 @@ struct RtreeConstraint {
 /// The search state of `struct RtreeCursor`.
 #[derive(Debug)]
 struct RtreeSearch {
-    at_eof: bool,
     b_point: bool,
     a_constraint: Vec<RtreeConstraint>,
     a_point: Vec<RtreeSearchPoint>,
@@ -190,7 +189,6 @@ struct RtreeSearch {
 impl RtreeSearch {
     fn new() -> Self {
         Self {
-            at_eof: false,
             b_point: false,
             a_constraint: Vec::new(),
             a_point: Vec::new(),
@@ -518,22 +516,35 @@ impl Rtree {
         Ok(())
     }
 
-    /// `nodeRelease`
-    fn node_release(&mut self, ctx: &mut dyn VTabHostContext, node: usize) -> Result<()> {
+    /// Drops one reference and reports whether the node has to be recycled.
+    fn node_unref(&mut self, node: usize) -> bool {
         if node == NIL {
-            return Ok(());
+            return false;
         }
         let n = &mut self.nodes[node];
         debug_assert!(n.n_ref > 0);
         n.n_ref -= 1;
         if n.n_ref != 0 {
-            return Ok(());
+            return false;
         }
         self.n_node_ref -= 1;
         if n.i_node == 1 {
             self.depth = -1;
         }
-        let parent = n.parent;
+        true
+    }
+
+    fn recycle_node(&mut self, node: usize) {
+        self.node_hash_delete(node);
+        self.free_slot(node);
+    }
+
+    /// `nodeRelease`
+    fn node_release(&mut self, ctx: &mut dyn VTabHostContext, node: usize) -> Result<()> {
+        if !self.node_unref(node) {
+            return Ok(());
+        }
+        let parent = self.nodes[node].parent;
         let mut rc = Ok(());
         if parent != NIL {
             rc = self.node_release(ctx, parent);
@@ -541,8 +552,7 @@ impl Rtree {
         if rc.is_ok() {
             rc = self.node_write(ctx, node);
         }
-        self.node_hash_delete(node);
-        self.free_slot(node);
+        self.recycle_node(node);
         rc
     }
 
@@ -1653,6 +1663,15 @@ impl Rtree {
     // Search (xFilter / xNext)
     // ------------------------------------------------------------------------------------
 
+    /// Scan nodes are acquired without parents and cannot be changed while referenced.
+    fn search_node_release(&mut self, node: usize) {
+        if self.node_unref(node) {
+            debug_assert_eq!(self.nodes[node].parent, NIL);
+            debug_assert!(!self.nodes[node].dirty);
+            self.recycle_node(node);
+        }
+    }
+
     /// `rtreeSearchPointFirst`
     #[inline(always)]
     fn search_first(cur: &RtreeSearch) -> Option<RtreeSearchPoint> {
@@ -1682,19 +1701,12 @@ impl Rtree {
     }
 
     /// `rtreeSearchPointSwap`
-    fn search_point_swap(
-        &mut self,
-        ctx: &mut dyn VTabHostContext,
-        p: &mut RtreeSearch,
-        i: usize,
-        j: usize,
-    ) {
+    fn search_point_swap(&mut self, p: &mut RtreeSearch, i: usize, j: usize) {
         p.a_point.swap(i, j);
         let (i, j) = (i + 1, j + 1);
         if i < RTREE_CACHE_SZ {
             if j >= RTREE_CACHE_SZ {
-                let _ = self.node_release(ctx, p.a_node[i]);
-                p.a_node[i] = NIL;
+                self.search_node_release(std::mem::replace(&mut p.a_node[i], NIL));
             } else {
                 p.a_node.swap(i, j);
             }
@@ -1720,13 +1732,7 @@ impl Rtree {
     }
 
     /// `rtreeEnqueue`: push a new element onto the priority queue; returns its slot.
-    fn enqueue(
-        &mut self,
-        ctx: &mut dyn VTabHostContext,
-        cur: &mut RtreeSearch,
-        r_score: f64,
-        i_level: u8,
-    ) -> usize {
+    fn enqueue(&mut self, cur: &mut RtreeSearch, r_score: f64, i_level: u8) -> usize {
         let mut i = cur.a_point.len();
         // (C leaves id / eWithin / iCell of the new slot unset; the caller fills them.)
         cur.a_point.push(RtreeSearchPoint {
@@ -1741,20 +1747,14 @@ impl Rtree {
             if Self::search_point_compare(&cur.a_point[i], &cur.a_point[j]) >= 0 {
                 break;
             }
-            self.search_point_swap(ctx, cur, j, i);
+            self.search_point_swap(cur, j, i);
             i = j;
         }
         i
     }
 
     /// `rtreeSearchPointNew`
-    fn search_point_new(
-        &mut self,
-        ctx: &mut dyn VTabHostContext,
-        cur: &mut RtreeSearch,
-        r_score: f64,
-        i_level: u8,
-    ) -> PointLoc {
+    fn search_point_new(&mut self, cur: &mut RtreeSearch, r_score: f64, i_level: u8) -> PointLoc {
         let first = Self::search_first(cur);
         let better = match first {
             None => true,
@@ -1762,14 +1762,14 @@ impl Rtree {
         };
         if better {
             if cur.b_point {
-                let slot = self.enqueue(ctx, cur, r_score, i_level);
+                let slot = self.enqueue(cur, r_score, i_level);
                 let ii = slot + 1;
+                let node = std::mem::replace(&mut cur.a_node[0], NIL);
                 if ii < RTREE_CACHE_SZ {
-                    cur.a_node[ii] = cur.a_node[0];
+                    cur.a_node[ii] = node;
                 } else {
-                    let _ = self.node_release(ctx, cur.a_node[0]);
+                    self.search_node_release(node);
                 }
-                cur.a_node[0] = NIL;
                 cur.a_point[slot] = cur.s_point;
             }
             cur.s_point.r_score = r_score;
@@ -1777,17 +1777,14 @@ impl Rtree {
             cur.b_point = true;
             PointLoc::SPoint
         } else {
-            PointLoc::APoint(self.enqueue(ctx, cur, r_score, i_level))
+            PointLoc::APoint(self.enqueue(cur, r_score, i_level))
         }
     }
 
     /// `rtreeSearchPointPop`: remove the search point with the lowest current score.
-    fn search_point_pop(&mut self, ctx: &mut dyn VTabHostContext, p: &mut RtreeSearch) {
+    fn search_point_pop(&mut self, p: &mut RtreeSearch) {
         let i = usize::from(!p.b_point);
-        if p.a_node[i] != NIL {
-            let _ = self.node_release(ctx, p.a_node[i]);
-            p.a_node[i] = NIL;
-        }
+        self.search_node_release(std::mem::replace(&mut p.a_node[i], NIL));
         if p.b_point {
             p.b_point = false;
         } else if !p.a_point.is_empty() {
@@ -1807,13 +1804,13 @@ impl Rtree {
                 let k = j + 1;
                 if k < n && Self::search_point_compare(&p.a_point[k], &p.a_point[j]) < 0 {
                     if Self::search_point_compare(&p.a_point[k], &p.a_point[i]) < 0 {
-                        self.search_point_swap(ctx, p, i, k);
+                        self.search_point_swap(p, i, k);
                         i = k;
                     } else {
                         break;
                     }
                 } else if Self::search_point_compare(&p.a_point[j], &p.a_point[i]) < 0 {
-                    self.search_point_swap(ctx, p, i, j);
+                    self.search_point_swap(p, i, j);
                     i = j;
                 } else {
                     break;
@@ -1890,11 +1887,9 @@ impl Rtree {
         let bpc = self.bytes_per_cell;
         loop {
             let Some(p) = Self::search_first(cur) else {
-                cur.at_eof = true;
                 return Ok(());
             };
             if p.i_level == 0 {
-                cur.at_eof = false;
                 return Ok(());
             }
             let node = self.node_of_first_search_point(ctx, cur)?;
@@ -1958,9 +1953,9 @@ impl Rtree {
                     cur.a_point[0].i_cell = i_cell as u8;
                 }
                 if i_cell >= n_cell {
-                    self.search_point_pop(ctx, cur);
+                    self.search_point_pop(cur);
                 }
-                let loc = self.search_point_new(ctx, cur, 0.0, x_level);
+                let loc = self.search_point_new(cur, 0.0, x_level);
                 let np = match loc {
                     PointLoc::SPoint => &mut cur.s_point,
                     PointLoc::APoint(i) => &mut cur.a_point[i],
@@ -1983,21 +1978,19 @@ impl Rtree {
             }
             if !pushed {
                 // Every remaining cell was rejected: p->iCell>=nCell.
-                self.search_point_pop(ctx, cur);
+                self.search_point_pop(cur);
             }
         }
     }
 
     /// `resetCursor`: release the nodes the cursor holds.
-    fn search_reset(&mut self, ctx: &mut dyn VTabHostContext, cur: &mut RtreeSearch) {
-        for ii in 0..RTREE_CACHE_SZ {
-            let _ = self.node_release(ctx, cur.a_node[ii]);
-            cur.a_node[ii] = NIL;
+    fn search_reset(&mut self, cur: &mut RtreeSearch) {
+        for node in &mut cur.a_node {
+            self.search_node_release(std::mem::replace(node, NIL));
         }
         cur.a_point.clear();
         cur.a_constraint.clear();
         cur.b_point = false;
-        cur.at_eof = false;
     }
 
     /// `rtreeFilter`, positioned on the first row (or at EOF).
@@ -2030,7 +2023,7 @@ impl Rtree {
                 None
             };
             if let Some((leaf, i_node)) = found {
-                let loc = self.search_point_new(ctx, cur, 0.0, 0);
+                let loc = self.search_point_new(cur, 0.0, 0);
                 debug_assert!(matches!(loc, PointLoc::SPoint));
                 cur.a_node[0] = leaf;
                 cur.s_point.id = i_node;
@@ -2038,8 +2031,6 @@ impl Rtree {
                 let i_cell = self.node_rowid_index(leaf, i_rowid)?;
                 cur.s_point.i_cell = i_cell as u8;
                 sqliters_types::dtrace!("TR|rt|push|lvl=0 id={} cell={} at=-1", i_node, i_cell);
-            } else {
-                cur.at_eof = true;
             }
             Ok(())
         } else {
@@ -2059,7 +2050,7 @@ impl Rtree {
                     // geometry callback function returns (deserializeGeometry); there are no
                     // such functions here, so this is the SQLITE_ERROR C returns for any
                     // other value.
-                    let _ = self.node_release(ctx, root);
+                    self.search_node_release(root);
                     return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
                 }
                 match value_numeric_type(arg) {
@@ -2086,7 +2077,7 @@ impl Rtree {
                 }
                 if i_coord >= self.n_dim2 && op != RTREE_TRUE && op != RTREE_FALSE {
                     // (Cannot come from rtreeBestIndex; C would read past the cell.)
-                    let _ = self.node_release(ctx, root);
+                    self.search_node_release(root);
                     return Err(corrupt_vtab());
                 }
                 cur.a_constraint.push(RtreeConstraint {
@@ -2096,7 +2087,7 @@ impl Rtree {
                 });
             }
             let lvl = (self.depth + 1) as u8;
-            let loc = self.search_point_new(ctx, cur, 0.0, lvl);
+            let loc = self.search_point_new(cur, 0.0, lvl);
             debug_assert!(matches!(loc, PointLoc::SPoint));
             cur.s_point.id = 1;
             cur.s_point.i_cell = 0;
@@ -2105,6 +2096,29 @@ impl Rtree {
             sqliters_types::dtrace!("TR|rt|push|lvl={} id=1 cell=0 at=-1", lvl);
             self.step_to_leaf(ctx, cur)
         }
+    }
+
+    /// Reads the current leaf for `rtreeColumn` or `rtreeRowid`.
+    fn search_cell(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        cur: &mut RtreeSearch,
+    ) -> Result<Option<RtreeCell>> {
+        let Some(point) = Self::search_first(cur) else {
+            return Ok(None);
+        };
+        let node = self.node_of_first_search_point(ctx, cur)?;
+        let cell = usize::from(point.i_cell);
+        if cell >= ncell(&self.nodes[node].data) {
+            return Err(SqliteError::new(ErrorCode::Abort, "query aborted"));
+        }
+        Ok(Some(self.node_get_cell(node, cell)))
+    }
+
+    /// `rtreeNext`
+    fn search_next(&mut self, ctx: &mut dyn VTabHostContext, cur: &mut RtreeSearch) -> Result<()> {
+        self.search_point_pop(cur);
+        self.step_to_leaf(ctx, cur)
     }
 
     /// Runs a whole scan (`rtreeFilter`, then `rtreeColumn` / `rtreeRowid` / `rtreeNext` until
@@ -2124,24 +2138,14 @@ impl Rtree {
         };
         let res = (|| {
             self.search_start(ctx, &mut cur, idx_num, idx_str, argv)?;
-            while !cur.at_eof {
-                let Some(p) = Self::search_first(&cur) else {
-                    break;
-                };
-                let node = self.node_of_first_search_point(ctx, &mut cur)?;
-                if p.i_cell as usize >= ncell(&self.nodes[node].data) {
-                    return Err(SqliteError::new(ErrorCode::Abort, "query aborted"));
-                }
-                let cell = self.node_get_cell(node, p.i_cell as usize);
+            while let Some(cell) = self.search_cell(ctx, &mut cur)? {
                 sqliters_types::dtrace!("TR|rt|row|id={}", cell.rowid);
                 out.push(cell);
-                // rtreeNext
-                self.search_point_pop(ctx, &mut cur);
-                self.step_to_leaf(ctx, &mut cur)?;
+                self.search_next(ctx, &mut cur)?;
             }
             Ok(())
         })();
-        self.search_reset(ctx, &mut cur);
+        self.search_reset(&mut cur);
         self.search_pool = Some(cur);
         if res.is_err() && self.n_node_ref != 0 {
             self.reset_nodes();
