@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use sqliters_core::{
     AuthorizerResult, AutoVacuumPagesCallback, Backup, BackupStepResult, Blob, CloseError, Connection,
@@ -344,6 +344,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("register_tclvar_module", "register_tclvar_module"),
     ("register_echo_module", "register_echo_module"),
     ("register_tcl_module", "register_tcl_module"),
+    ("register_cube_geom", "register_cube_geom"),
+    ("register_circle_geom", "register_circle_geom"),
+    ("register_box_geom", "register_box_geom"),
     ("load_static_extension", "load_static_extension"),
     ("sqlite3_declare_vtab", "sqlite3_declare_vtab"),
     ("sqlite3_fts5_may_be_corrupt", "sqlite3_fts5_may_be_corrupt"),
@@ -545,8 +548,17 @@ struct HarnessVfsFile {
 }
 
 struct TestDevice {
-    sector_size: AtomicU32,
-    characteristics: AtomicU32,
+    sector_size: AtomicI32,
+    characteristics: AtomicI32,
+}
+
+impl TestDevice {
+    fn new(sector_size: i32, characteristics: i32) -> Self {
+        Self {
+            sector_size: AtomicI32::new(sector_size),
+            characteristics: AtomicI32::new(characteristics),
+        }
+    }
 }
 
 struct TestVfsScript {
@@ -800,17 +812,15 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn device_characteristics(&self) -> u32 {
-        self.device.as_ref().map_or_else(
-            || self.inner.device_characteristics(),
-            |device| device.characteristics.load(Ordering::Relaxed),
-        )
+        self.device.as_ref()
+            .and_then(|device| u32::try_from(device.characteristics.load(Ordering::Relaxed)).ok())
+            .unwrap_or_else(|| self.inner.device_characteristics())
     }
 
     fn sector_size(&self) -> u32 {
-        self.device.as_ref().map_or_else(
-            || self.inner.sector_size(),
-            |device| device.sector_size.load(Ordering::Relaxed),
-        )
+        self.device.as_ref()
+            .and_then(|device| u32::try_from(device.sector_size.load(Ordering::Relaxed)).ok())
+            .unwrap_or_else(|| self.inner.sector_size())
     }
 
     fn pragma_file_control(&self, name: &str, value: Option<&str>) -> sqliters_types::Result<Option<String>> {
@@ -2369,7 +2379,7 @@ fn is_supported_default_vfs_name(name: &str) -> bool {
 }
 
 fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> {
-    const CHARACTERISTICS: &[(&str, u32)] = &[
+    const CHARACTERISTICS: &[(&str, i32)] = &[
         ("atomic", 0x01),
         ("atomic512", 0x02),
         ("atomic1k", 0x04),
@@ -2379,9 +2389,9 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
         ("atomic16k", 0x40),
         ("atomic32k", 0x80),
         ("atomic64k", 0x100),
-        ("sequential", sqliters_vfs::IOCAP_SEQUENTIAL),
-        ("safe_append", sqliters_vfs::IOCAP_SAFE_APPEND),
-        ("powersafe_overwrite", sqliters_vfs::IOCAP_POWERSAFE_OVERWRITE),
+        ("sequential", sqliters_vfs::IOCAP_SEQUENTIAL as i32),
+        ("safe_append", sqliters_vfs::IOCAP_SAFE_APPEND as i32),
+        ("powersafe_overwrite", sqliters_vfs::IOCAP_POWERSAFE_OVERWRITE as i32),
         ("batch-atomic", 0x4000),
     ];
     let mut sector_size = 512;
@@ -2396,7 +2406,7 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
             let size = parse_tcl_int(value)
                 .and_then(|size| i32::try_from(size).ok())
                 .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{value}\"")))?;
-            sector_size = u32::try_from(size).unwrap_or(512);
+            sector_size = if size >= 0 { size } else { 512 };
         } else if flag.len() >= 2 && "-characteristics".starts_with(flag) {
             for name in parse_list(value).map_err(TclControl::Error)? {
                 let lowercase = name.to_ascii_lowercase();
@@ -2438,10 +2448,7 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
             io_version: 3,
             script: None,
             wal_index_vfs: None,
-            device: Some(Arc::new(TestDevice {
-                sector_size: AtomicU32::new(sector_size),
-                characteristics: AtomicU32::new(characteristics),
-            })),
+            device: Some(Arc::new(TestDevice::new(sector_size, characteristics))),
         });
         host.named_vfs.insert("devsym".to_owned(), vfs);
     }
@@ -2523,7 +2530,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         }))),
         wal_index_vfs: (!full_shm && !no_shm && io_version >= 2)
             .then(|| Arc::new(MemoryVfs::with_lock_geometry(h.lock_geometry))),
-        device: None,
+        device: Some(Arc::new(TestDevice::new(-1, -1))),
     });
     h.named_vfs.insert(name.clone(), vfs);
     if make_default {
@@ -2549,6 +2556,32 @@ fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclRe
         .get(name)
         .cloned()
         .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?;
+    if let Some((action, rest)) = args.split_first()
+        && let Some(device) = &vfs.device
+    {
+        match (action.as_str(), rest) {
+            ("devchar", [] | [_]) => return testvfs_devchar(device, rest.first()),
+            ("devchar", _) => {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{name} devchar ?ATTR-LIST?\""
+                )));
+            }
+            ("sectorsize", [] | [_]) => {
+                if let [size] = rest {
+                    let size = parse_tcl_int(size).and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{size}\"")))?;
+                    device.sector_size.store(size, Ordering::Relaxed);
+                }
+                return Ok(device.sector_size.load(Ordering::Relaxed).to_string());
+            }
+            ("sectorsize", _) => {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{name} sectorsize ?VALUE?\""
+                )));
+            }
+            _ => {}
+        }
+    }
     let mut config = vfs
         .script
         .as_ref()
@@ -2578,6 +2611,49 @@ fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclRe
         }
         _ => Err(TclControl::Error("unsupported testvfs method".to_owned())),
     }
+}
+
+fn testvfs_devchar(device: &TestDevice, values: Option<&String>) -> TclResult<String> {
+    const FLAGS: &[(&str, i32)] = &[
+        ("default", -1),
+        ("atomic", 0x01),
+        ("atomic512", 0x02),
+        ("atomic1k", 0x04),
+        ("atomic2k", 0x08),
+        ("atomic4k", 0x10),
+        ("atomic8k", 0x20),
+        ("atomic16k", 0x40),
+        ("atomic32k", 0x80),
+        ("atomic64k", 0x100),
+        ("sequential", sqliters_vfs::IOCAP_SEQUENTIAL as i32),
+        ("safe_append", sqliters_vfs::IOCAP_SAFE_APPEND as i32),
+        ("undeletable_when_open", sqliters_vfs::IOCAP_UNDELETABLE_WHEN_OPEN as i32),
+        ("powersafe_overwrite", sqliters_vfs::IOCAP_POWERSAFE_OVERWRITE as i32),
+        ("immutable", 0x2000),
+    ];
+    if let Some(values) = values {
+        let names = parse_list(values).map_err(TclControl::Error)?;
+        let mut mask = 0x10000000;
+        for name in &names {
+            let exact = FLAGS.iter().find(|(flag, _)| *flag == name.as_str());
+            let mut prefixes = FLAGS.iter().filter(|(flag, _)| flag.starts_with(name.as_str()));
+            let matched = exact.or_else(|| {
+                let first = prefixes.next();
+                if name.is_empty() || prefixes.next().is_some() { None } else { first }
+            });
+            let Some((_, flag)) = matched else {
+                return Err(TclControl::Error(format!("invalid device characteristic: {name}")));
+            };
+            if *flag < 0 && names.len() > 1 {
+                return Err(TclControl::Error(format!("bad flags: {values}")));
+            }
+            mask |= *flag;
+        }
+        device.characteristics.store(mask, Ordering::Relaxed);
+    }
+    let mask = device.characteristics.load(Ordering::Relaxed);
+    Ok(format_list(&FLAGS.iter().filter_map(|(name, flag)| (mask & flag != 0).then_some(*name))
+        .collect::<Vec<_>>()))
 }
 
 fn dispatch_db_method(
