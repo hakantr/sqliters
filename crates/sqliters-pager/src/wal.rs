@@ -1696,13 +1696,9 @@ impl Wal {
         if is_commit && self.truncate_on_commit && self.mx_wal_size >= 0 {
             let min_bytes = wal_frame_offset(i_frame + n_extra + 1, page_size);
             let target_sz = (self.mx_wal_size as u64).max(min_bytes);
-            let wal_fd = self.wal_file.as_ref().expect("checked Some");
-            // `walLimitSize` (`wal.c:2483`): "If an error occurs while doing so, ignore it."
             // The commit frame is already written and synced here; failing now would report
             // a failed COMMIT for a transaction the next recovery brings back.
-            if wal_fd.file_size().is_ok_and(|sz| sz > target_sz) {
-                let _ = wal_fd.truncate(target_sz);
-            }
+            self.limit_size(target_sz);
             self.truncate_on_commit = false;
         }
 
@@ -2186,6 +2182,26 @@ impl Wal {
         #[cfg(feature = "test-diagnostics")]
         self.log_recovery(&published);
         Ok(published)
+    }
+
+    /// `walLimitSize` (`wal.c:2483`): truncates the WAL file to `n_max` bytes when it is
+    /// larger. The limit is optional, so a failed size probe or truncation is logged ("cannot
+    /// limit WAL size") with its result code and never returned.
+    fn limit_size(&self, n_max: u64) {
+        let Some(ref wal_fd) = self.wal_file else {
+            return;
+        };
+        let rx = wal_fd
+            .file_size()
+            .and_then(|sz| if sz > n_max { wal_fd.truncate(n_max) } else { Ok(()) });
+        #[cfg(feature = "test-diagnostics")]
+        if let Err(e) = rx {
+            sqliters_types::test_diagnostics::log(e.extended_code, || {
+                format!("cannot limit WAL size: {}", self.wal_path.display())
+            });
+        }
+        #[cfg(not(feature = "test-diagnostics"))]
+        let _ = rx;
     }
 
     #[cfg(feature = "test-diagnostics")]
@@ -2890,13 +2906,9 @@ impl Wal {
                         };
                         if !persist_wal {
                             is_delete = true;
-                        } else if self.mx_wal_size >= 0
-                            && let Some(ref wal_fd) = self.wal_file
-                        {
-                            // `walLimitSize(pWal, 0)`: errors are ignored here as well.
-                            if wal_fd.file_size().is_ok_and(|sz| sz > 0) {
-                                let _ = wal_fd.truncate(0);
-                            }
+                        } else if self.mx_wal_size >= 0 {
+                            // Zero bytes: the journal_size_limit could leave a torn WAL file.
+                            self.limit_size(0);
                         }
                     }
                     Ok(_) => {}
