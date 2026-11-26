@@ -14,7 +14,7 @@ use crate::interp::{ScopedTclCommand, TclControl, TclInterp, TclResult, TclScala
 use crate::list::parse_list;
 
 mod matchinfo;
-pub(crate) use matchinfo::evaluate as eval_matchinfo;
+pub(crate) use matchinfo::{MatchinfoAllocationFault, evaluate as eval_matchinfo};
 
 static NEXT_COMMAND: AtomicU64 = AtomicU64::new(0);
 

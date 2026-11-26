@@ -110,6 +110,7 @@ struct DbCallbackMeta {
     trace: String,
     trace_v2: String,
     wal_hook: String,
+    matchinfo_allocation: Option<Arc<crate::fts5_fixture::MatchinfoAllocationFault>>,
 }
 
 struct TclIncrblobChannel {
@@ -390,6 +391,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_fts5_tokenize", "sqlite3_fts5_tokenize"),
     ("sqlite3_fts5_register_fts5tokenize", "sqlite3_fts5_register_fts5tokenize"),
     ("sqlite3_fts5_register_matchinfo", "sqlite3_fts5_register_matchinfo"),
+    ("fts5_test_matchinfo_alloc_fail", "fts5_test_matchinfo_alloc_fail"),
     ("sqlite3_fts5_register_origintext", "sqlite3_fts5_register_origintext"),
     ("sqlite3_fts5_register_str", "sqlite3_fts5_register_str"),
     (
@@ -2378,6 +2380,7 @@ fn dispatch_host_builtin(
         "sqlite3_fts5_tokenize" => cmd_fts5_tokenize(host, interp, invoked_name, args),
         "sqlite3_fts5_register_fts5tokenize" => cmd_fts5_register_tokenize_module(host, invoked_name, args),
         "sqlite3_fts5_register_matchinfo" => cmd_fts5_register_matchinfo(host, invoked_name, args),
+        "fts5_test_matchinfo_alloc_fail" => cmd_fts5_matchinfo_alloc_fail(host, invoked_name, args),
         "sqlite3_fts5_register_origintext" => cmd_fts5_register_origintext(host, invoked_name, args),
         "sqlite3_fts5_register_str" => cmd_fts5_register_str(host, invoked_name, args),
         "sqlite3_fts5_drop_corrupt_table" => {
@@ -7569,11 +7572,36 @@ fn cmd_fts5_register_matchinfo(host: &SharedHost, invoked_name: &str, args: &[St
             "wrong # args: should be \"{invoked_name} DB\""
         )));
     };
-    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)
+    let (db_id, conn, _) = resolve_db_conn_and_cmd_name(host, db)
         .map_err(|_| TclControl::Error(String::new()))?;
-    conn.register_test_fts5_auxiliary("matchinfo", crate::fts5_fixture::eval_matchinfo)
-        .map_err(|error| TclControl::Error(sqlite_err_name(error.extended_code).to_owned()))?;
+    let allocation = Arc::new(crate::fts5_fixture::MatchinfoAllocationFault::default());
+    let callback_allocation = Arc::clone(&allocation);
+    conn.register_test_fts5_auxiliary("matchinfo", move |context, args| {
+        crate::fts5_fixture::eval_matchinfo(context, args, &callback_allocation)
+    })
+    .map_err(|error| TclControl::Error(sqlite_err_name(error.extended_code).to_owned()))?;
+    if let Some(DbSlot::Present(db)) = host.borrow().dbs.get(&db_id) {
+        db.cb_meta.borrow_mut().matchinfo_allocation = Some(allocation);
+    }
     Ok(String::new())
+}
+
+fn cmd_fts5_matchinfo_alloc_fail(host: &SharedHost, name: &str, args: &[String]) -> TclResult<String> {
+    let [db, armed] = args else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{name} DB BOOLEAN\""
+        )));
+    };
+    let armed = parse_tcl_bool(armed).map_err(TclControl::Error)?;
+    let h = host.borrow();
+    let Some(DbSlot::Present(db_handle)) = h.resolve_db_id(db).and_then(|id| h.dbs.get(&id)) else {
+        return Err(TclControl::Error(format!("not a database: {db}")));
+    };
+    let meta = db_handle.cb_meta.borrow();
+    let Some(allocation) = &meta.matchinfo_allocation else {
+        return Err(TclControl::Error("matchinfo is not registered".to_owned()));
+    };
+    Ok(u8::from(allocation.configure(armed)).to_string())
 }
 
 fn cmd_fts5_register_tokenize_module(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {

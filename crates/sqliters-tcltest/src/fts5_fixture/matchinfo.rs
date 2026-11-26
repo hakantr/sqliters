@@ -1,7 +1,38 @@
 //! SQLite's FTS5 test-fixture `matchinfo()` auxiliary function.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use sqliters_core::Fts5TestAuxContext;
 use sqliters_types::{ErrorCode, Result, SQLITE_MAX_LENGTH, SqliteError, Value};
+
+#[derive(Default)]
+pub(crate) struct MatchinfoAllocationFault(AtomicU8);
+
+impl MatchinfoAllocationFault {
+    const IDLE: u8 = 0;
+    const ARMED: u8 = 1;
+    const HIT: u8 = 2;
+
+    pub(crate) fn configure(&self, armed: bool) -> bool {
+        let next = if armed { Self::ARMED } else { Self::IDLE };
+        self.0.swap(next, Ordering::Relaxed) == Self::HIT
+    }
+
+    fn reserve_values(&self, count: usize) -> Result<Vec<u32>> {
+        let no_mem = || SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str());
+        if count != 0
+            && self
+                .0
+                .compare_exchange(Self::ARMED, Self::HIT, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Err(no_mem());
+        }
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).map_err(|_| no_mem())?;
+        Ok(values)
+    }
+}
 
 #[derive(Clone)]
 struct Matchinfo {
@@ -13,7 +44,11 @@ struct Matchinfo {
 }
 
 impl Matchinfo {
-    fn new(context: &mut Fts5TestAuxContext<'_>, format: String) -> Result<Self> {
+    fn new(
+        context: &mut Fts5TestAuxContext<'_>,
+        format: String,
+        allocation: &MatchinfoAllocationFault,
+    ) -> Result<Self> {
         let columns = context.column_count() as usize;
         let phrases = context.phrase_count() as usize;
         let mut sections = Vec::new();
@@ -38,10 +73,7 @@ impl Matchinfo {
                 .ok_or_else(|| SqliteError::new(ErrorCode::TooBig, ErrorCode::TooBig.as_str()))?;
             sections.push((flag, length));
         }
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(total)
-            .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+        let mut values = allocation.reserve_values(total)?;
         values.resize(total, 0);
         let mut remaining = values.as_mut_slice();
         for &(flag, length) in &sections {
@@ -164,14 +196,18 @@ fn longest_sequences(context: &mut Fts5TestAuxContext<'_>, output: &mut [u32]) -
     Ok(())
 }
 
-pub(crate) fn evaluate(context: &mut Fts5TestAuxContext<'_>, args: &[Value]) -> Result<Value> {
+pub(crate) fn evaluate(
+    context: &mut Fts5TestAuxContext<'_>,
+    args: &[Value],
+    allocation: &MatchinfoAllocationFault,
+) -> Result<Value> {
     let format = args
         .first()
         .map_or_else(|| "pcx".to_owned(), Value::to_text_lossy);
     let format = format.split('\0').next().unwrap_or_default();
     let mut data = match context.auxdata::<Matchinfo>(true) {
         Some(previous) if previous.format.eq_ignore_ascii_case(format) => previous,
-        _ => Matchinfo::new(context, format.to_owned())?,
+        _ => Matchinfo::new(context, format.to_owned(), allocation)?,
     };
     let result = data.update_row(context).map(|()| {
         Value::Blob(
