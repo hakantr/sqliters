@@ -47,10 +47,6 @@ const RTREE_MATCH_POINTER: &str = "RtreeMatchArg";
 const RTREE_TRUE: u8 = 0x3f;
 const RTREE_FALSE: u8 = 0x40;
 
-// Values for eWithin
-const PARTLY_WITHIN: u8 = 1;
-const FULLY_WITHIN: u8 = 2;
-
 /// `SQLITE_CORRUPT_VTAB`, with the text `sqlite3ErrStr` gives for it.
 #[cold]
 #[inline(never)]
@@ -153,7 +149,7 @@ struct RtreeSearchPoint {
     r_score: f64,
     id: i64,
     i_level: u8,
-    e_within: u8,
+    e_within: RTreeWithin,
     i_cell: u8,
 }
 
@@ -163,7 +159,7 @@ impl RtreeSearchPoint {
             r_score: 0.0,
             id: 0,
             i_level: 0,
-            e_within: 0,
+            e_within: RTreeWithin::Not,
             i_cell: 0,
         }
     }
@@ -177,18 +173,62 @@ struct RtreeConstraint {
     r_value: f64,
 }
 
-/// Per-scan parameters and callback-owned state of a legacy RTree geometry function.
+/// Per-scan RTree callback parameters and callback-owned state.
 pub struct RTreeGeometryState {
     pub parameters: Vec<f64>,
+    pub sql_parameters: Vec<Value>,
     pub user_data: Option<Box<dyn Any + Send + Sync>>,
 }
 
 /// A legacy `sqlite3_rtree_geometry_callback` implementation shared by its SQL invocations.
 pub type RTreeGeometryCallback = dyn Fn(&mut RTreeGeometryState, &[f64]) -> Result<bool> + Send + Sync;
 
+/// Whether the candidate is within the query geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RTreeWithin {
+    Not,
+    Partly,
+    Fully,
+}
+
+/// Position and score of one candidate in a scored RTree query.
+pub struct RTreeQueryInfo<'a> {
+    pub coordinates: &'a [f64],
+    pub queue_counts: &'a [u32],
+    pub level: u8,
+    pub max_level: u8,
+    pub rowid: i64,
+    pub parent_score: f64,
+    pub parent_within: RTreeWithin,
+    pub score: f64,
+    pub within: RTreeWithin,
+}
+
+/// A score-producing `sqlite3_rtree_query_callback` implementation.
+pub type RTreeQueryCallback = dyn Fn(
+    &mut dyn VTabHostContext, &mut RTreeGeometryState, &mut RTreeQueryInfo<'_>,
+) -> Result<()> + Send + Sync;
+
+#[derive(Clone)]
+enum RtreeMatchCallback {
+    Legacy(Arc<RTreeGeometryCallback>),
+    Query(Arc<RTreeQueryCallback>),
+}
+
 struct RtreeMatchArg {
-    callback: Arc<RTreeGeometryCallback>,
+    callback: RtreeMatchCallback,
     parameters: Vec<f64>,
+    sql_parameters: Vec<Value>,
+}
+
+impl RtreeMatchArg {
+    fn with_args(args: &[RuntimeValue], callback: RtreeMatchCallback) -> RuntimeValue {
+        RuntimeValue::with_pointer(RTREE_MATCH_POINTER, Self {
+            callback,
+            parameters: args.iter().map(|arg| arg.value.to_real_lossy()).collect(),
+            sql_parameters: args.iter().map(|arg| arg.value.clone()).collect(),
+        })
+    }
 }
 
 /// The SQL function result used by RTree MATCH. Its ordinary SQL value is NULL.
@@ -196,15 +236,18 @@ pub fn rtree_geometry_argument(
     args: &[RuntimeValue],
     callback: Arc<RTreeGeometryCallback>,
 ) -> RuntimeValue {
-    RuntimeValue::with_pointer(RTREE_MATCH_POINTER, RtreeMatchArg {
-        callback,
-        parameters: args.iter().map(|arg| arg.value.to_real_lossy()).collect(),
-    })
+    RtreeMatchArg::with_args(args, RtreeMatchCallback::Legacy(callback))
+}
+
+/// The scored SQL function result used by RTree MATCH.
+pub fn rtree_query_argument(args: &[RuntimeValue], callback: Arc<RTreeQueryCallback>) -> RuntimeValue {
+    RtreeMatchArg::with_args(args, RtreeMatchCallback::Query(callback))
 }
 
 struct RtreeGeometryConstraint {
-    callback: Arc<RTreeGeometryCallback>,
+    callback: RtreeMatchCallback,
     state: RTreeGeometryState,
+    rowid: i64,
 }
 
 impl fmt::Debug for RtreeGeometryConstraint {
@@ -230,6 +273,8 @@ struct RtreeSearch {
     s_point: RtreeSearchPoint,
     a_node: [usize; RTREE_CACHE_SZ],
     aux_row: Option<Vec<Value>>,
+    queue_counts: [u32; RTREE_MAX_DEPTH + 2],
+    max_level: u8,
 }
 
 impl RtreeSearch {
@@ -241,6 +286,8 @@ impl RtreeSearch {
             s_point: RtreeSearchPoint::zero(),
             a_node: [NIL; RTREE_CACHE_SZ],
             aux_row: None,
+            queue_counts: [0; RTREE_MAX_DEPTH + 2],
+            max_level: 0,
         }
     }
 }
@@ -1778,7 +1825,7 @@ impl Rtree {
             r_score,
             id: 0,
             i_level,
-            e_within: 0,
+            e_within: RTreeWithin::Not,
             i_cell: 0,
         });
         while i > 0 {
@@ -1795,6 +1842,7 @@ impl Rtree {
     /// `rtreeSearchPointNew`
     fn search_point_new(&mut self, cur: &mut RtreeSearch, r_score: f64, i_level: u8) -> PointLoc {
         let first = Self::search_first(cur);
+        cur.queue_counts[i_level as usize] += 1;
         let better = match first {
             None => true,
             Some(f) => f.r_score > r_score || (f.r_score == r_score && f.i_level > i_level),
@@ -1825,8 +1873,10 @@ impl Rtree {
         let i = usize::from(!p.b_point);
         self.search_node_release(std::mem::replace(&mut p.a_node[i], NIL));
         if p.b_point {
+            p.queue_counts[p.s_point.i_level as usize] -= 1;
             p.b_point = false;
         } else if !p.a_point.is_empty() {
+            p.queue_counts[p.a_point[0].i_level as usize] -= 1;
             let n = p.a_point.len() - 1;
             p.a_point[0] = p.a_point[n];
             p.a_point.truncate(n);
@@ -1941,9 +1991,10 @@ impl Rtree {
             while i_cell < n_cell {
                 let off = 4 + bpc * i_cell;
                 let cell_data = &self.nodes[node].data[off..off + bpc];
-                let mut rejected = false;
+                let mut score = -1.0;
+                let mut within = RTreeWithin::Fully;
                 for constraint in &mut cur.a_constraint {
-                    rejected = match constraint {
+                    let rejected = match constraint {
                         RtreeSearchConstraint::Coordinate(c) if p.i_level == 1 => {
                             Self::leaf_rejects(c, e_int, cell_data)
                         }
@@ -1956,18 +2007,45 @@ impl Rtree {
                             for (dest, coord) in coords.iter_mut().zip(cell_data[8..].chunks_exact(4)) {
                                 *dest = Self::decode_coord(e_int, coord);
                             }
-                            !(c.callback)(&mut c.state, coords)?
+                            match &c.callback {
+                                RtreeMatchCallback::Legacy(callback) => {
+                                    score = 0.0;
+                                    !callback(&mut c.state, coords)?
+                                }
+                                RtreeMatchCallback::Query(callback) => {
+                                    if p.i_level == 1 {
+                                        c.rowid = self.node_get_rowid(node, i_cell);
+                                    }
+                                    let mut info = RTreeQueryInfo {
+                                        coordinates: coords,
+                                        queue_counts: &cur.queue_counts[..=cur.max_level as usize],
+                                        level: p.i_level - 1,
+                                        max_level: cur.max_level,
+                                        rowid: c.rowid,
+                                        parent_score: p.r_score,
+                                        parent_within: p.e_within,
+                                        score: p.r_score,
+                                        within: p.e_within,
+                                    };
+                                    callback(ctx, &mut c.state, &mut info)?;
+                                    within = within.min(info.within);
+                                    if info.score < score || score < 0.0 {
+                                        score = info.score;
+                                    }
+                                    info.within == RTreeWithin::Not
+                                }
+                            }
                         }
                     };
                     if rejected {
+                        within = RTreeWithin::Not;
                         break;
                     }
                 }
                 i_cell += 1;
-                if rejected {
+                if within == RTreeWithin::Not {
                     continue;
                 }
-                // (eWithin stays FULLY_WITHIN: only the callback constraints lower it.)
                 let x_level = p.i_level - 1;
                 let (x_id, x_cell);
                 if x_level != 0 {
@@ -2000,12 +2078,13 @@ impl Rtree {
                 if i_cell >= n_cell {
                     self.search_point_pop(cur);
                 }
-                let loc = self.search_point_new(cur, 0.0, x_level);
+                let score = if score < 0.0 { 0.0 } else { score };
+                let loc = self.search_point_new(cur, score, x_level);
                 let np = match loc {
                     PointLoc::SPoint => &mut cur.s_point,
                     PointLoc::APoint(i) => &mut cur.a_point[i],
                 };
-                np.e_within = FULLY_WITHIN;
+                np.e_within = within;
                 np.id = x_id;
                 np.i_cell = x_cell;
                 sqliters_types::dtrace!(
@@ -2037,6 +2116,8 @@ impl Rtree {
         cur.a_constraint.clear();
         cur.b_point = false;
         cur.aux_row = None;
+        cur.queue_counts.fill(0);
+        cur.max_level = 0;
     }
 
     fn take_search(&mut self) -> RtreeSearch {
@@ -2083,7 +2164,7 @@ impl Rtree {
                 debug_assert!(matches!(loc, PointLoc::SPoint));
                 cur.a_node[0] = leaf;
                 cur.s_point.id = i_node;
-                cur.s_point.e_within = PARTLY_WITHIN;
+                cur.s_point.e_within = RTreeWithin::Partly;
                 let i_cell = self.node_rowid_index(leaf, i_rowid)?;
                 cur.s_point.i_cell = i_cell as u8;
                 sqliters_types::dtrace!("TR|rt|push|lvl=0 id={} cell={} at=-1", i_node, i_cell);
@@ -2110,11 +2191,13 @@ impl Rtree {
                         return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
                     };
                     cur.a_constraint.push(RtreeSearchConstraint::Geometry(RtreeGeometryConstraint {
-                        callback: Arc::clone(&arg.callback),
+                        callback: arg.callback.clone(),
                         state: RTreeGeometryState {
                             parameters: arg.parameters.clone(),
+                            sql_parameters: arg.sql_parameters.clone(),
                             user_data: None,
                         },
+                        rowid: 0,
                     }));
                     continue;
                 }
@@ -2152,11 +2235,12 @@ impl Rtree {
                 }));
             }
             let lvl = (self.depth + 1) as u8;
+            cur.max_level = lvl;
             let loc = self.search_point_new(cur, 0.0, lvl);
             debug_assert!(matches!(loc, PointLoc::SPoint));
             cur.s_point.id = 1;
             cur.s_point.i_cell = 0;
-            cur.s_point.e_within = PARTLY_WITHIN;
+            cur.s_point.e_within = RTreeWithin::Partly;
             cur.a_node[0] = root;
             sqliters_types::dtrace!("TR|rt|push|lvl={} id=1 cell=0 at=-1", lvl);
             self.step_to_leaf(ctx, cur)

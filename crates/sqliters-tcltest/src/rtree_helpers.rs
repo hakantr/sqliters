@@ -3,8 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqliters_core::{Connection, RTreeGeometryCallback, RTreeGeometryState, rtree_geometry_argument};
-use sqliters_types::{ErrorCode, FunctionFlags, Result, SqliteError};
+use sqliters_core::{
+    Connection, RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo,
+    RTreeWithin, rtree_geometry_argument, rtree_query_argument,
+};
+use sqliters_types::{ErrorCode, FunctionFlags, Result, SqliteError, VTabHostContext, Value, parse_leading_f64};
 
 use crate::harness::{eval_global_in_active_interp, format_tcl_double};
 use crate::list::{format_list, parse_list};
@@ -21,6 +24,18 @@ fn register(
     let callback: Arc<RTreeGeometryCallback> = Arc::new(callback);
     conn.register_scalar_function(name, -1, FunctionFlags::NONE, move |args| {
         Ok(rtree_geometry_argument(args, Arc::clone(&callback)))
+    })
+}
+
+fn register_query(
+    conn: &Connection,
+    name: &str,
+    callback: impl Fn(&mut dyn VTabHostContext, &mut RTreeGeometryState, &mut RTreeQueryInfo<'_>) -> Result<()>
+        + Send + Sync + 'static,
+) -> Result<()> {
+    let callback: Arc<RTreeQueryCallback> = Arc::new(callback);
+    conn.register_scalar_function(name, -1, FunctionFlags::NONE, move |args| {
+        Ok(rtree_query_argument(args, Arc::clone(&callback)))
     })
 }
 
@@ -41,29 +56,125 @@ pub(crate) fn register_cube(conn: &Connection) -> Result<()> {
     })
 }
 
-pub(crate) fn register_circle(conn: &Connection) -> Result<()> {
-    register(conn, "circle", |state, coords| {
-        let [cx, cy, radius] = state.parameters.as_slice() else {
-            return Err(logic_error());
-        };
-        let &[xmin, xmax, ymin, ymax] = coords else {
-            return Err(logic_error());
-        };
-        if *radius < 0.0 {
-            return Err(logic_error());
-        }
-        for x in [xmin, xmax] {
-            for y in [ymin, ymax] {
-                let dx = x - cx;
-                let dy = y - cy;
-                if dx * dx + dy * dy < radius * radius {
-                    return Ok(true);
-                }
+fn circle_hits([xmin, xmax, ymin, ymax]: [f64; 4], cx: f64, cy: f64, radius: f64) -> usize {
+    let mut n_inside = 0;
+    for x in [xmin, xmax] {
+        for y in [ymin, ymax] {
+            let dx = x - cx;
+            let dy = y - cy;
+            if dx * dx + dy * dy < radius * radius {
+                n_inside += 1;
             }
         }
-        Ok((xmin <= *cx && xmax >= *cx && ymin <= cy + radius && ymax >= cy - radius)
-            || (xmin <= cx + radius && xmax >= cx - radius && ymin <= *cy && ymax >= *cy))
-    })
+    }
+    if n_inside == 0 && ((xmin <= cx && xmax >= cx && ymin <= cy + radius && ymax >= cy - radius)
+        || (xmin <= cx + radius && xmax >= cx - radius && ymin <= cy && ymax >= cy))
+    {
+        n_inside = 1;
+    }
+    n_inside
+}
+
+#[derive(Default)]
+struct ScoredCircle {
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    score_type: i32,
+}
+
+impl ScoredCircle {
+    fn from_parameters(state: &RTreeGeometryState) -> Result<Self> {
+        let circle = match state.parameters.as_slice() {
+            &[cx, cy, radius, score_type] => Self { cx, cy, radius, score_type: score_type as i32 },
+            [_] => {
+                let mut circle = Self::default();
+                let text = match &state.sql_parameters[0] {
+                    Value::Text(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                    Value::Blob(bytes) => String::from_utf8_lossy(bytes),
+                    _ => std::borrow::Cow::Borrowed(""),
+                };
+                for word in text.split('\0').next().unwrap_or_default().split(' ') {
+                    let Some((field, value)) = word.split_once(':') else { continue; };
+                    match field {
+                        "x" => circle.cx = parse_leading_f64(value),
+                        "y" => circle.cy = parse_leading_f64(value),
+                        "r" => circle.radius = parse_leading_f64(value),
+                        "e" => circle.score_type = parse_leading_f64(value) as i32,
+                        _ => {}
+                    }
+                }
+                circle
+            }
+            _ => return Err(logic_error()),
+        };
+        if circle.radius < 0.0 {
+            return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()));
+        }
+        Ok(circle)
+    }
+}
+
+fn qcircle(state: &mut RTreeGeometryState, query: &mut RTreeQueryInfo<'_>) -> Result<()> {
+    let bounds: [f64; 4] = query.coordinates.try_into().map_err(|_| logic_error())?;
+    if state.user_data.is_none() {
+        state.user_data = Some(Box::new(ScoredCircle::from_parameters(state)?));
+    }
+    let circle = state.user_data.as_deref().and_then(|state| state.downcast_ref::<ScoredCircle>())
+        .ok_or_else(logic_error)?;
+    let mut n_inside = circle_hits(bounds, circle.cx, circle.cy, circle.radius);
+    let level = f64::from(query.level);
+    query.score = match circle.score_type {
+        1 => level,
+        2 => 100.0 - level,
+        3 if query.level == 1 => {
+            let [xmin, xmax, ymin, ymax] = bounds;
+            let score = 1.0 - (xmax - xmin) * (ymax - ymin) / 40000.0;
+            if score < 0.01 { 0.01 } else { score }
+        }
+        3 => 0.0,
+        score_type => {
+            if query.rowid & 1 != 0 {
+                n_inside = 0;
+            }
+            if score_type == 4 { level } else { 100.0 - level }
+        }
+    };
+    query.within = match n_inside {
+        0 => RTreeWithin::Not,
+        4 => RTreeWithin::Fully,
+        _ => RTreeWithin::Partly,
+    };
+    Ok(())
+}
+
+fn breadthfirstsearch(state: &mut RTreeGeometryState, query: &mut RTreeQueryInfo<'_>) -> Result<()> {
+    let &[bx0, bx1, by0, by1] = state.parameters.as_slice() else { return Err(logic_error()); };
+    let &[x0, x1, y0, y1, ..] = query.coordinates else { return Err(logic_error()); };
+    query.score = 100.0 - f64::from(query.level);
+    query.within = if query.parent_within == RTreeWithin::Fully
+        || (x0 >= bx0 && x1 <= bx1 && y0 >= by0 && y1 <= by1)
+    {
+        RTreeWithin::Fully
+    } else if x1 >= bx0 && x0 <= bx1 && y1 >= by0 && y0 <= by1 {
+        RTreeWithin::Partly
+    } else {
+        RTreeWithin::Not
+    };
+    Ok(())
+}
+
+pub(crate) fn register_circle(conn: &Connection) -> Result<()> {
+    register(conn, "circle", |state, coords| {
+        let &[cx, cy, radius] = state.parameters.as_slice() else { return Err(logic_error()); };
+        let bounds = coords.try_into().map_err(|_| logic_error())?;
+        if radius < 0.0 {
+            return Err(logic_error());
+        }
+        Ok(circle_hits(bounds, cx, cy, radius) != 0)
+    })?;
+    register_query(conn, "Qcircle", |_, state, query| qcircle(state, query))?;
+    register_query(conn, "breadthfirstsearch", |_, state, query| breadthfirstsearch(state, query))
 }
 
 fn next_callback_id() -> String {

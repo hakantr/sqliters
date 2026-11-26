@@ -39,7 +39,10 @@ pub use sqliters_ext::{
     Fts5AuxRegistry, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
 };
-pub use sqliters_ext::rtree::{RTreeGeometryCallback, RTreeGeometryState, rtree_geometry_argument};
+pub use sqliters_ext::rtree::{
+    RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo, RTreeWithin,
+    rtree_geometry_argument, rtree_query_argument,
+};
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
 pub use sqliters_ext::{Fts5TestAuxContext, Fts5TestTokenizer, Fts5TestTokenizerFactory,
