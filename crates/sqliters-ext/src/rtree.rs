@@ -2624,6 +2624,7 @@ impl VirtualTable for RTreeTable {
         ctx: &mut dyn VTabHostContext,
         op: VTabUpdateOperation,
     ) -> Result<Option<i64>> {
+        ctx.restrict_counted_sql_to_ordinary_tables();
         let mut rt = self.rt.lock().unwrap();
         let res = match &op {
             VTabUpdateOperation::Delete { old_rowid } => rt.rtree_update(ctx, old_rowid, None),

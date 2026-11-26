@@ -240,6 +240,8 @@ pub trait VTabHostContext {
     fn validate_ordinary_sql(&mut self, _sql: &str) -> Result<()> {
         Ok(())
     }
+    /// Uses `SQLITE_PREPARE_NO_VTAB` semantics for counted SQL in this callback.
+    fn restrict_counted_sql_to_ordinary_tables(&mut self) {}
 
     /// Reads the bytes of the blob (or text) stored in column `col_idx` of row `rowid` of a
     /// rowid shadow table into `out` (cleared first) — one row lookup, like

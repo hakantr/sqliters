@@ -784,6 +784,7 @@ pub struct CoreVTabHostContext<'a, 'b, 'c> {
     /// For an UPDATE: `true` for every column the statement does not assign
     /// (`sqlite3_value_nochange`).
     pub nochange_cols: Vec<bool>,
+    ordinary_counted_sql: bool,
 }
 
 impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
@@ -800,6 +801,7 @@ impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
             nochange_unread: false,
             conflict_mode: VTabConflictMode::Abort,
             nochange_cols: Vec::new(),
+            ordinary_counted_sql: false,
         }
     }
 
@@ -924,12 +926,14 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
 
     fn validate_ordinary_sql(&mut self, sql: &str) -> Result<()> {
         let (stmt, _) = parse_one(sql)?;
-        let Some(stmt) = stmt else { return Ok(()) };
-        let mut visited_views = VTabReferenceWalk {
-            ordinary_only: true,
-            ..VTabReferenceWalk::default()
-        };
-        ensure_stmt_vtabs_connected_inner(self.ctx, &stmt, None, false, &mut visited_views)
+        match stmt {
+            Some(stmt) => validate_ordinary_vtab_statement(self.ctx, &stmt),
+            None => Ok(()),
+        }
+    }
+
+    fn restrict_counted_sql_to_ordinary_tables(&mut self) {
+        self.ordinary_counted_sql = true;
     }
 
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
@@ -1025,7 +1029,12 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql_counted(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
-        crate::engine::execute_internal_vtab_sql_counted(self.ctx, sql, params)
+        crate::engine::execute_internal_vtab_sql_counted_mode(
+            self.ctx,
+            sql,
+            params,
+            self.ordinary_counted_sql,
+        )
     }
 
     fn flush_vtab_pending(&mut self, db_name: Option<&str>, table: &str) -> Result<()> {
@@ -1151,6 +1160,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             hint,
             rowid,
             blob,
+            self.ordinary_counted_sql,
         )
     }
 
@@ -1169,6 +1179,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             hint,
             rowid,
             value,
+            self.ordinary_counted_sql,
         )
     }
 
@@ -1185,6 +1196,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             shadow_table,
             hint,
             rowid,
+            self.ordinary_counted_sql,
         )
     }
 }
@@ -1570,6 +1582,14 @@ pub fn ensure_stmt_vtabs_connected(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Re
 struct VTabReferenceWalk {
     visited: Vec<(DatabaseId, String)>,
     ordinary_only: bool,
+}
+
+pub(crate) fn validate_ordinary_vtab_statement(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Result<()> {
+    let mut visited_views = VTabReferenceWalk {
+        ordinary_only: true,
+        ..VTabReferenceWalk::default()
+    };
+    ensure_stmt_vtabs_connected_inner(ctx, stmt, None, false, &mut visited_views)
 }
 
 struct CteScope<'a> {

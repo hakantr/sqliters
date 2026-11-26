@@ -4931,7 +4931,7 @@ pub fn execute_internal_vtab_sql(
     sql: &str,
     params: &[Value],
 ) -> Result<usize> {
-    execute_internal_vtab_sql_impl(ctx, sql, params, false)
+    execute_internal_vtab_sql_impl(ctx, sql, params, false, false)
 }
 
 /// [`execute_internal_vtab_sql`] for a statement the module steps the way a C module steps a
@@ -4943,7 +4943,16 @@ pub fn execute_internal_vtab_sql_counted(
     sql: &str,
     params: &[Value],
 ) -> Result<usize> {
-    execute_internal_vtab_sql_impl(ctx, sql, params, true)
+    execute_internal_vtab_sql_counted_mode(ctx, sql, params, false)
+}
+
+pub(crate) fn execute_internal_vtab_sql_counted_mode(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+    ordinary_only: bool,
+) -> Result<usize> {
+    execute_internal_vtab_sql_impl(ctx, sql, params, true, ordinary_only)
 }
 
 /// A nested module statement that changed `n` rows has halted (`sqlite3VdbeSetChanges`):
@@ -5014,9 +5023,25 @@ fn execute_internal_vtab_sql_impl(
     sql: &str,
     params: &[Value],
     counted: bool,
+    ordinary_only: bool,
 ) -> Result<usize> {
     ctx.db_set.vtab_registry_mut().internal_sql_depth += 1;
     let prepared_functions = std::mem::replace(&mut ctx.functions, ctx.current_functions);
+    let prepare = |ctx: &mut ExecContext<'_>, stmt: &Stmt| {
+        if ordinary_only {
+            crate::vtab::validate_ordinary_vtab_statement(ctx, stmt).map_err(|e| {
+                // RTree's persistent shadow statements return the result of sqlite3_reset
+                // from xUpdate without supplying the nested preparation message.
+                if e.code == ErrorCode::Error {
+                    SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str())
+                } else {
+                    e
+                }
+            })
+        } else {
+            crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt)
+        }
+    };
     let res = (|| match ctx
         .db_set
         .vtab_registry_mut()
@@ -5024,7 +5049,7 @@ fn execute_internal_vtab_sql_impl(
     {
         crate::vtab::CachedSubSql::Empty => Ok(0),
         crate::vtab::CachedSubSql::Single(stmt_arc) => {
-            crate::vtab::ensure_stmt_vtabs_connected(ctx, &stmt_arc)?;
+            prepare(ctx, &stmt_arc)?;
             let prev_last_changes = ctx.runtime.last_changes;
             let prev_total_changes = ctx.runtime.total_changes;
             let prev_last_rowid = ctx.runtime.last_insert_rowid;
@@ -5066,7 +5091,7 @@ fn execute_internal_vtab_sql_impl(
                 let Some(stmt) = opt_stmt else {
                     continue;
                 };
-                crate::vtab::ensure_stmt_vtabs_connected(ctx, &stmt)?;
+                prepare(ctx, &stmt)?;
                 let prev_last_changes = ctx.runtime.last_changes;
                 let prev_total_changes = ctx.runtime.total_changes;
                 let prev_last_rowid = ctx.runtime.last_insert_rowid;
@@ -6016,6 +6041,7 @@ fn shadow_replace_direct(
     hint: &mut sqliters_types::ShadowHint,
     rowid: Option<i64>,
     cell: ShadowCell<'_>,
+    ordinary_only: bool,
 ) -> Result<i64> {
     if let Some(target) = shadow_locate(ctx, db_name, shadow_table, hint, true) {
         shadow_ensure_write(ctx, target.db_id)?;
@@ -6091,7 +6117,7 @@ fn shadow_replace_direct(
         ShadowCell::Blob(b) => Value::Blob(b.to_vec()),
         ShadowCell::Int(v) => v.map_or(Value::Null, Value::Integer),
     };
-    execute_internal_vtab_sql_counted(ctx, &sql, &[key, val])?;
+    execute_internal_vtab_sql_counted_mode(ctx, &sql, &[key, val], ordinary_only)?;
     Ok(rowid.unwrap_or(ctx.runtime.last_insert_rowid))
 }
 
@@ -6190,6 +6216,7 @@ pub fn shadow_replace_blob_direct(
     hint: &mut sqliters_types::ShadowHint,
     rowid: Option<i64>,
     blob: &[u8],
+    ordinary_only: bool,
 ) -> Result<i64> {
     shadow_replace_direct(
         ctx,
@@ -6198,6 +6225,7 @@ pub fn shadow_replace_blob_direct(
         hint,
         rowid,
         ShadowCell::Blob(blob),
+        ordinary_only,
     )
 }
 
@@ -6209,6 +6237,7 @@ pub fn shadow_replace_int_direct(
     hint: &mut sqliters_types::ShadowHint,
     rowid: Option<i64>,
     value: Option<i64>,
+    ordinary_only: bool,
 ) -> Result<i64> {
     shadow_replace_direct(
         ctx,
@@ -6217,6 +6246,7 @@ pub fn shadow_replace_int_direct(
         hint,
         rowid,
         ShadowCell::Int(value),
+        ordinary_only,
     )
 }
 
@@ -6228,6 +6258,7 @@ pub fn shadow_delete_counted_direct(
     shadow_table: &str,
     hint: &mut sqliters_types::ShadowHint,
     rowid: i64,
+    ordinary_only: bool,
 ) -> Result<()> {
     if let Some(target) = shadow_locate(ctx, db_name, shadow_table, hint, true) {
         shadow_ensure_write(ctx, target.db_id)?;
@@ -6256,7 +6287,7 @@ pub fn shadow_delete_counted_direct(
     let db_q = quote_shadow_ident(db_name);
     let tbl_q = quote_shadow_ident(shadow_table);
     let sql = format!("DELETE FROM {db_q}.{tbl_q} WHERE rowid = ?1");
-    execute_internal_vtab_sql_counted(ctx, &sql, &[Value::Integer(rowid)])?;
+    execute_internal_vtab_sql_counted_mode(ctx, &sql, &[Value::Integer(rowid)], ordinary_only)?;
     Ok(())
 }
 
