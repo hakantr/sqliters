@@ -184,6 +184,7 @@ struct RtreeSearch {
     a_point: Vec<RtreeSearchPoint>,
     s_point: RtreeSearchPoint,
     a_node: [usize; RTREE_CACHE_SZ],
+    aux_row: Option<Vec<Value>>,
 }
 
 impl RtreeSearch {
@@ -194,6 +195,7 @@ impl RtreeSearch {
             a_point: Vec::new(),
             s_point: RtreeSearchPoint::zero(),
             a_node: [NIL; RTREE_CACHE_SZ],
+            aux_row: None,
         }
     }
 }
@@ -1544,14 +1546,6 @@ impl Rtree {
         old: &Value,
         values: Option<&[Value]>,
     ) -> Result<Option<i64>> {
-        if self.n_node_ref != 0 || ctx.vtab_cursor_positioned() {
-            // Unable to write to the btree while another cursor is reading from it, since
-            // the write might do a rebalance which would disrupt the read cursor. (C's
-            // cursor holds node references — `nNodeRef` — while it is positioned on a row;
-            // here the scan has run to its end inside xFilter, and the host tells whether a
-            // statement is still handing out the rows of such a scan.)
-            return Err(locked_vtab());
-        }
         let mut cell = RtreeCell::zero();
         let mut have_rowid = false;
         let mut rc: Result<()> = Ok(());
@@ -1991,6 +1985,16 @@ impl Rtree {
         cur.a_point.clear();
         cur.a_constraint.clear();
         cur.b_point = false;
+        cur.aux_row = None;
+    }
+
+    fn take_search(&mut self) -> RtreeSearch {
+        self.search_pool.take().unwrap_or_else(RtreeSearch::new)
+    }
+
+    fn return_search(&mut self, mut cur: RtreeSearch) {
+        self.search_reset(&mut cur);
+        self.search_pool = Some(cur);
     }
 
     /// `rtreeFilter`, positioned on the first row (or at EOF).
@@ -2117,27 +2121,19 @@ impl Rtree {
 
     /// `rtreeNext`
     fn search_next(&mut self, ctx: &mut dyn VTabHostContext, cur: &mut RtreeSearch) -> Result<()> {
+        cur.aux_row = None;
         self.search_point_pop(cur);
         self.step_to_leaf(ctx, cur)
     }
 
-    /// Runs a whole scan (`rtreeFilter`, then `rtreeColumn` / `rtreeRowid` / `rtreeNext` until
-    /// EOF) and collects the cells in the order the cursor returns them.
-    fn search_collect(
+    /// Drains a positioned scan in the order the cursor returns its rows.
+    fn collect_cells(
         &mut self,
         ctx: &mut dyn VTabHostContext,
-        idx_num: i32,
-        idx_str: Option<&str>,
-        argv: &[Value],
+        mut cur: RtreeSearch,
         out: &mut Vec<RtreeCell>,
     ) -> Result<()> {
-        // (The queue and constraint buffers of the last scan are reused.)
-        let mut cur = match self.search_pool.take() {
-            Some(c) => c,
-            None => RtreeSearch::new(),
-        };
         let res = (|| {
-            self.search_start(ctx, &mut cur, idx_num, idx_str, argv)?;
             while let Some(cell) = self.search_cell(ctx, &mut cur)? {
                 sqliters_types::dtrace!("TR|rt|row|id={}", cell.rowid);
                 out.push(cell);
@@ -2145,12 +2141,28 @@ impl Rtree {
             }
             Ok(())
         })();
-        self.search_reset(&mut cur);
-        self.search_pool = Some(cur);
-        if res.is_err() && self.n_node_ref != 0 {
-            self.reset_nodes();
-        }
+        self.return_search(cur);
         res
+    }
+
+    fn collect_aux_rows(
+        &self,
+        ctx: &mut dyn VTabHostContext,
+        cells: &[RtreeCell],
+        out: &mut Vec<Vec<Value>>,
+    ) -> Result<()> {
+        if self.n_aux > 0 {
+            out.reserve(cells.len());
+            for cell in cells {
+                let mut row = ctx
+                    .shadow_get_rowid(&self.rowid_tbl, cell.rowid)?
+                    .unwrap_or_default();
+                row.drain(..row.len().min(2));
+                row.resize(self.n_aux, Value::Null);
+                out.push(row);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2231,7 +2243,6 @@ impl VirtualTableModule for RTreeModule {
 struct RTreeTable {
     rt: Arc<Mutex<Rtree>>,
     n_dim2: usize,
-    n_aux: usize,
     coord_int: bool,
     /// `nRowEst` (fixed when the table is connected).
     n_row_est: i64,
@@ -2481,7 +2492,6 @@ impl RTreeTable {
         Ok(Self {
             rt: Arc::new(Mutex::new(rt)),
             n_dim2,
-            n_aux,
             coord_int,
             n_row_est,
         })
@@ -2601,6 +2611,8 @@ impl VirtualTable for RTreeTable {
             cells: Vec::new(),
             aux_rows: Vec::new(),
             pos: 0,
+            lazy: false,
+            search: None,
         }))
     }
 
@@ -2618,11 +2630,8 @@ impl VirtualTable for RTreeTable {
 
     /// `rtreeRollback`
     fn rollback(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<()> {
-        let mut rt = self.rt.lock().unwrap();
-        rt.in_wr_trans = false;
-        if rt.n_node_ref != 0 {
-            rt.reset_nodes();
-        }
+        // Open cursors retain their cached nodes across RTree transaction end.
+        self.rt.lock().unwrap().in_wr_trans = false;
         Ok(())
     }
 
@@ -2634,6 +2643,11 @@ impl VirtualTable for RTreeTable {
     ) -> Result<Option<i64>> {
         ctx.restrict_counted_sql_to_ordinary_tables();
         let mut rt = self.rt.lock().unwrap();
+        // Check before entering xUpdate or clearing any nodes left by a failed write.
+        // A live scan owns node references; a buffered Engine scan is tracked by the host.
+        if rt.n_node_ref != 0 || ctx.vtab_cursor_positioned() {
+            return Err(locked_vtab());
+        }
         let res = match &op {
             VTabUpdateOperation::Delete { old_rowid } => rt.rtree_update(ctx, old_rowid, None),
             VTabUpdateOperation::Insert { values, .. } => {
@@ -2692,8 +2706,7 @@ impl VirtualTable for RTreeTable {
 
     /// `rtreeDestroy`: "DROP TABLE node; DROP TABLE rowid; DROP TABLE parent" in this order.
     fn destroy(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
-        let mut rt = self.rt.lock().unwrap();
-        rt.reset_nodes();
+        let rt = self.rt.lock().unwrap();
         let q_db = quote_ident(&rt.db_name);
         for suffix in ["node", "rowid", "parent"] {
             let q_tbl = quote_ident(&format!("{}_{suffix}", rt.name));
@@ -2703,18 +2716,55 @@ impl VirtualTable for RTreeTable {
     }
 }
 
-/// `struct RtreeCursor`. The host drains a cursor right after `xFilter`, so the scan runs to
-/// its end inside `filter` — with C's priority queue, which decides the order of the rows —
-/// and the cells are handed out from a list.
+/// `struct RtreeCursor`. A host can step the priority queue or request buffered rows.
 struct RTreeCursor {
     table: RTreeTable,
     cells: Vec<RtreeCell>,
     aux_rows: Vec<Vec<Value>>,
     pos: usize,
+    lazy: bool,
+    search: Option<RtreeSearch>,
+}
+
+impl RTreeCursor {
+    fn cell_column(cell: &RtreeCell, col_idx: usize, coord_int: bool) -> Value {
+        if col_idx == 0 {
+            return Value::Integer(cell.rowid);
+        }
+        if coord_int {
+            Value::Integer(i64::from(cell.i(col_idx - 1)))
+        } else {
+            Value::Real(f64::from(cell.f(col_idx - 1)))
+        }
+    }
+
+    fn missing_host() -> SqliteError {
+        SqliteError::new(
+            ErrorCode::Internal,
+            "RTree cursor used without its host context",
+        )
+    }
+}
+
+impl Drop for RTreeCursor {
+    fn drop(&mut self) {
+        if let Some(search) = self.search.take() {
+            self.table
+                .rt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .return_search(search);
+        }
+    }
 }
 
 impl VirtualCursor for RTreeCursor {
-    /// `rtreeFilter` (+ every `rtreeNext` of the scan)
+    fn set_lazy(&mut self, lazy: bool) -> bool {
+        self.lazy = lazy;
+        true
+    }
+
+    /// `rtreeFilter`
     fn filter(
         &mut self,
         ctx: &mut dyn VTabHostContext,
@@ -2726,56 +2776,66 @@ impl VirtualCursor for RTreeCursor {
         self.aux_rows.clear();
         self.pos = 0;
         let mut rt = self.table.rt.lock().unwrap();
-        rt.search_collect(ctx, idx_num, idx_str, argv, &mut self.cells)?;
-        if self.table.n_aux > 0 {
-            // rtreeColumn: "SELECT * FROM x_rowid WHERE rowid=?1" for the row of the cursor.
-            self.aux_rows.reserve(self.cells.len());
-            let n_aux = self.table.n_aux;
-            for cell in &self.cells {
-                let mut aux = match ctx.shadow_get_rowid(&rt.rowid_tbl, cell.rowid)? {
-                    Some(mut row) => {
-                        if row.len() >= 2 {
-                            row.drain(..2);
-                        } else {
-                            row.clear();
-                        }
-                        row
-                    }
-                    None => Vec::new(),
-                };
-                aux.resize(n_aux, Value::Null);
-                self.aux_rows.push(aux);
-            }
+        if let Some(search) = self.search.take() {
+            rt.return_search(search);
         }
-        Ok(())
+        let mut search = rt.take_search();
+        if let Err(error) = rt.search_start(ctx, &mut search, idx_num, idx_str, argv) {
+            rt.return_search(search);
+            return Err(error);
+        }
+        if self.lazy {
+            self.search = Some(search);
+            return Ok(());
+        }
+        rt.collect_cells(ctx, search, &mut self.cells)?;
+        rt.collect_aux_rows(ctx, &self.cells, &mut self.aux_rows)
+    }
+
+    fn unlazy(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.lazy = false;
+        let Some(search) = self.search.take() else {
+            return Ok(());
+        };
+        let mut rt = self.table.rt.lock().unwrap();
+        rt.collect_cells(ctx, search, &mut self.cells)?;
+        rt.collect_aux_rows(ctx, &self.cells, &mut self.aux_rows)
     }
 
     fn next(&mut self) -> Result<()> {
+        if self.search.is_some() {
+            return Err(Self::missing_host());
+        }
         self.pos += 1;
         Ok(())
     }
 
+    fn next_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        let Some(search) = self.search.as_mut() else {
+            return self.next();
+        };
+        self.table.rt.lock().unwrap().search_next(ctx, search)
+    }
+
     fn eof(&self) -> bool {
-        self.pos >= self.cells.len()
+        match self.search.as_ref() {
+            Some(search) => Rtree::search_first(search).is_none(),
+            None => self.pos >= self.cells.len(),
+        }
     }
 
     /// `rtreeColumn`
     fn column(&self, col_idx: usize) -> Result<Value> {
+        if self.search.is_some() {
+            return Err(Self::missing_host());
+        }
         let Some(cell) = self.cells.get(self.pos) else {
             return Ok(Value::Null);
         };
-        if col_idx == 0 {
-            return Ok(Value::Integer(cell.rowid));
+        if col_idx <= self.table.n_dim2 {
+            return Ok(Self::cell_column(cell, col_idx, self.table.coord_int));
         }
-        let coord_idx = col_idx - 1;
-        if coord_idx < self.table.n_dim2 {
-            return Ok(if self.table.coord_int {
-                Value::Integer(i64::from(cell.i(coord_idx)))
-            } else {
-                Value::Real(f64::from(cell.f(coord_idx)))
-            });
-        }
-        let aux_idx = coord_idx - self.table.n_dim2;
+        let aux_idx = col_idx - self.table.n_dim2 - 1;
         Ok(self
             .aux_rows
             .get(self.pos)
@@ -2784,9 +2844,43 @@ impl VirtualCursor for RTreeCursor {
             .unwrap_or(Value::Null))
     }
 
+    fn column_ctx(&mut self, ctx: &mut dyn VTabHostContext, col_idx: usize) -> Result<Value> {
+        let Some(search) = self.search.as_mut() else {
+            return self.column(col_idx);
+        };
+        let mut rt = self.table.rt.lock().unwrap();
+        let Some(cell) = rt.search_cell(ctx, search)? else {
+            return Ok(Value::Null);
+        };
+        if col_idx <= self.table.n_dim2 {
+            return Ok(Self::cell_column(&cell, col_idx, self.table.coord_int));
+        }
+        if search.aux_row.is_none() {
+            search.aux_row = ctx.shadow_get_rowid(&rt.rowid_tbl, cell.rowid)?;
+        }
+        let aux_idx = col_idx - self.table.n_dim2 - 1;
+        Ok(search
+            .aux_row
+            .as_ref()
+            .and_then(|row| row.get(2 + aux_idx))
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
     /// `rtreeRowid`
     fn rowid(&self) -> Result<i64> {
+        if self.search.is_some() {
+            return Err(Self::missing_host());
+        }
         Ok(self.cells.get(self.pos).map_or(0, |c| c.rowid))
+    }
+
+    fn rowid_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<i64> {
+        let Some(search) = self.search.as_mut() else {
+            return self.rowid();
+        };
+        let mut rt = self.table.rt.lock().unwrap();
+        Ok(rt.search_cell(ctx, search)?.map_or(0, |cell| cell.rowid))
     }
 }
 

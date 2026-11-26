@@ -2790,8 +2790,10 @@ impl VdbeHost for WriteHost<'_, '_> {
         crate::vtab::catch_callback_panic("vtab xFilter", || cur.filter_c(&mut host_ctx, idx_num, idx_str, args, in_lists))
     }
 
-    fn vtab_rowid(&mut self, _vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) -> Result<i64> {
-        crate::vtab::catch_callback_panic("vtab xRowid", || cur.rowid())
+    fn vtab_rowid(&mut self, vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) -> Result<i64> {
+        let db = self.vtab_db(vt)?;
+        let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
+        crate::vtab::catch_callback_panic("vtab xRowid", || cur.rowid_ctx(&mut host_ctx))
     }
 
     fn vtab_integrity(&mut self, vt: &P4Vtab, schema: &str, is_quick: bool) -> Result<Option<String>> {

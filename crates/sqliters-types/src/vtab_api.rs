@@ -815,8 +815,8 @@ pub trait VirtualCursor: Send + Sync {
     fn set_fetch_mask(&mut self, _mask: u64) {}
 
     /// Asks the cursor to work row by row: `filter` only positions it on the first row and
-    /// the host then calls [`Self::next_ctx`] / [`Self::column_ctx`] while it is on a row, as
-    /// `OP_VFilter` / `OP_VNext` / `OP_VColumn` do. Returns whether the cursor supports it
+    /// the host then calls [`Self::next_ctx`], [`Self::column_ctx`] and [`Self::rowid_ctx`]
+    /// while it is on a row. Returns whether the cursor supports it
     /// (a cursor that does not keeps answering from what `filter` read).
     fn set_lazy(&mut self, _lazy: bool) -> bool {
         false
@@ -868,4 +868,9 @@ pub trait VirtualCursor: Send + Sync {
 
     /// Returns the 64-bit rowid for the current row (`xRowid`).
     fn rowid(&self) -> Result<i64>;
+
+    /// [`Self::rowid`] with access to the host for cursors that read their shadow tables.
+    fn rowid_ctx(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<i64> {
+        self.rowid()
+    }
 }

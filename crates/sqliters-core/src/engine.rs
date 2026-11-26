@@ -12566,15 +12566,15 @@ impl sqliters_types::VirtualCursor for InLoopVtabCursor {
                     let mut vals = Vec::with_capacity(self.n_cols);
                     let mut subtypes: Option<Vec<u8>> = None;
                     for col_idx in 0..self.n_cols {
-                        vals.push(self.inner.column(col_idx)?);
+                        vals.push(self.inner.column_ctx(ctx, col_idx)?);
                         let st = self.inner.column_subtype(col_idx);
                         if st != 0 {
                             subtypes.get_or_insert_with(|| vec![0u8; self.n_cols])[col_idx] = st;
                         }
                     }
-                    let rowid = if self.has_rowid { self.inner.rowid()? } else { 0 };
+                    let rowid = if self.has_rowid { self.inner.rowid_ctx(ctx)? } else { 0 };
                     rows.push((rowid, vals, subtypes));
-                    self.inner.next()?;
+                    self.inner.next_ctx(ctx)?;
                 }
                 if !self.advance() {
                     break;
@@ -12641,6 +12641,13 @@ impl sqliters_types::VirtualCursor for InLoopVtabCursor {
         match self.buffered.as_ref() {
             Some(b) => b.rowid(),
             None => self.inner.rowid(),
+        }
+    }
+
+    fn rowid_ctx(&mut self, ctx: &mut dyn sqliters_types::VTabHostContext) -> Result<i64> {
+        match self.buffered.as_ref() {
+            Some(b) => b.rowid(),
+            None => self.inner.rowid_ctx(ctx),
         }
     }
 }
@@ -13704,6 +13711,17 @@ fn vtab_cursor_column(
     cursor.column_ctx(&mut host, col_idx)
 }
 
+#[inline]
+fn vtab_cursor_rowid(
+    ctx: &mut ExecContext<'_>,
+    cursor: &mut dyn sqliters_types::VirtualCursor,
+    db_name: &str,
+    vt_name: &str,
+) -> Result<i64> {
+    let mut host = crate::vtab::CoreVTabHostContext::new(ctx, db_name, vt_name);
+    cursor.rowid_ctx(&mut host)
+}
+
 /// The row a virtual-table cursor is on, as [`materialize_open_vtab_cursor`] builds it.
 fn vtab_row_from_cursor(
     ctx: &mut ExecContext<'_>,
@@ -13731,7 +13749,7 @@ fn vtab_row_from_cursor(
         }
     }
     if !declared.table_schema.without_rowid {
-        let rowid = cursor.rowid()?;
+        let rowid = vtab_cursor_rowid(ctx, cursor, db_name, vt_name)?;
         if let Some(pk_idx) = declared.table_schema.rowid_alias_col
             && vals.get(pk_idx).is_some_and(Value::is_null)
         {
@@ -14472,7 +14490,7 @@ impl FastVtabRowExpr {
                 let rid = match *cached_rowid {
                     Some(r) => r,
                     None => {
-                        let r = cursor.rowid()?;
+                        let r = vtab_cursor_rowid(ctx, cursor, db_name, vt_name)?;
                         *cached_rowid = Some(r);
                         r
                     }
@@ -14485,7 +14503,7 @@ impl FastVtabRowExpr {
                     let rid = match *cached_rowid {
                         Some(r) => r,
                         None => {
-                            let r = cursor.rowid()?;
+                            let r = vtab_cursor_rowid(ctx, cursor, db_name, vt_name)?;
                             *cached_rowid = Some(r);
                             r
                         }
@@ -14571,7 +14589,7 @@ impl FastVtabWherePred {
                 let rid = match *cached_rowid {
                     Some(r) => r,
                     None => {
-                        let r = cursor.rowid()?;
+                        let r = vtab_cursor_rowid(ctx, cursor, db_name, vt_name)?;
                         *cached_rowid = Some(r);
                         r
                     }
@@ -14584,7 +14602,7 @@ impl FastVtabWherePred {
                     let rid = match *cached_rowid {
                         Some(r) => r,
                         None => {
-                            let r = cursor.rowid()?;
+                            let r = vtab_cursor_rowid(ctx, cursor, db_name, vt_name)?;
                             *cached_rowid = Some(r);
                             r
                         }
@@ -15267,7 +15285,7 @@ fn try_exec_fast_single_vtab_select(
                             let rid = match cached_rowid {
                                 Some(r) => r,
                                 None => {
-                                    let r = cursor.rowid()?;
+                                    let r = vtab_cursor_rowid(ctx, &mut *cursor, &db_name, &vt_name)?;
                                     cached_rowid = Some(r);
                                     r
                                 }
@@ -15280,7 +15298,7 @@ fn try_exec_fast_single_vtab_select(
                                 let rid = match cached_rowid {
                                     Some(r) => r,
                                     None => {
-                                        let r = cursor.rowid()?;
+                                        let r = vtab_cursor_rowid(ctx, &mut *cursor, &db_name, &vt_name)?;
                                         cached_rowid = Some(r);
                                         r
                                     }
