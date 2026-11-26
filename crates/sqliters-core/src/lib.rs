@@ -9435,14 +9435,27 @@ impl Statement {
         {
             return Ok(None);
         }
-        // (C connects the virtual tables a statement names while it prepares it; the port of
-        // the generator reaches them through the engine's connected instances)
-        if use_codegen_switch && let Some(st) = stmt {
-            let _ = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
-                crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
-            });
+        let compile = |inner: &mut ConnectionInner| {
+            // C connects the virtual tables named by the statement during preparation.
+            if use_codegen_switch && let Some(st) = stmt {
+                let _ = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+                    crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
+                });
+            }
+            vdbe_host::machine_write_program(inner, stmt, raw_sql, bound_partial)
+        };
+        let (mut route, mut loaded) = compile(inner);
+        // sqlite3LocateTable sets checkSchema on a missing table. An external connection
+        // may already have created that table in WAL while this catalog was idle.
+        if matches!(&route, vdbe_host::WriteRoute::Error { code, message, .. }
+            if *code == ErrorCode::Error as i32 && message.starts_with("no such table: "))
+            && inner.db_set.slots().iter().any(|slot| {
+                slot.btree.as_ref().is_some_and(|bt| bt.transaction_state() == TransactionState::Open)
+            })
+            && inner.ensure_schemas_loaded_for_prepare(true)?
+        {
+            (route, loaded) = compile(inner);
         }
-        let (route, loaded) = vdbe_host::machine_write_program(inner, stmt, raw_sql, bound_partial);
         match route {
             vdbe_host::WriteRoute::Engine => Ok(None),
             vdbe_host::WriteRoute::Program(p) => Ok(Some(p)),
