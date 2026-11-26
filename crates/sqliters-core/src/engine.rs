@@ -14054,12 +14054,24 @@ fn start_vtab_scan(
     }
 
     let mut vtab_order_by = Vec::new();
+    let order_projection = vtab_query_info.and_then(|info| info.plan_ctx).map(|(projection, _)| projection);
     for ob in order_by_hint {
         if ob.nulls_last.is_some() {
             vtab_order_by.clear();
             break;
         }
-        if let Some(col_i) = resolve_vtab_col(&ob.expr) {
+        // A bare output alias takes precedence over a virtual table's column name.
+        let expr = match (&ob.expr, order_projection) {
+            (Expr::Column(col), Some(projection)) if col.schema.is_none() && col.table.is_none() => {
+                projection.iter().find_map(|result| match result {
+                    ResultColumn::Expr { expr, alias: Some(alias), .. }
+                        if alias.eq_ignore_ascii_case(&col.column) => Some(expr),
+                    _ => None,
+                }).unwrap_or(&ob.expr)
+            }
+            _ => &ob.expr,
+        };
+        if let Some(col_i) = resolve_vtab_col(expr) {
             vtab_order_by.push(sqliters_types::VTabOrderBy {
                 i_column: col_i,
                 desc: ob.desc,
@@ -15751,7 +15763,7 @@ pub(crate) fn try_open_live_vtab_select(
     let Stmt::Select(sel) = stmt else {
         return Ok(None);
     };
-    if !sel.ctes.is_empty() || !sel.body.compounds.is_empty() || !sel.order_by.is_empty() {
+    if !sel.ctes.is_empty() || !sel.body.compounds.is_empty() {
         return Ok(None);
     }
     let core = &sel.body.head;
@@ -15778,20 +15790,26 @@ pub(crate) fn try_open_live_vtab_select(
     let module = &entry.module_name;
     if module.eq_ignore_ascii_case("fts5") {
         // Preserve the live MATCH cursor between rows so a write in the caller
-        // can trip it and xNext can reseek. A sort still uses the buffered path.
+        // can trip it and xNext can reseek. FTS5 consumes ascending rowid order.
         if !table_function
             && !matches!(selection, Some(Expr::Like { op: LikeOp::Match, negated: false, .. }))
         {
             return Ok(None);
         }
-    } else if table_function
+        if !sel.order_by.is_empty() && !matches!(sel.order_by.as_slice(), [order]
+            if !order.desc && order.nulls_last.is_none()
+                && matches!(&order.expr, Expr::Column(col) if col.column.eq_ignore_ascii_case("rowid")))
+        {
+            return Ok(None);
+        }
+    } else if table_function || !sel.order_by.is_empty()
         || !(module.eq_ignore_ascii_case("rtree") || module.eq_ignore_ascii_case("rtree_i32"))
     {
         return Ok(None);
     }
     ctx.stmt_tx.exec_depth += 1;
     let result = try_exec_fast_single_vtab_select(
-        ctx, core, from, selection.as_ref(), &[], sel.limit.as_ref(), params, &[],
+        ctx, core, from, selection.as_ref(), &sel.order_by, sel.limit.as_ref(), params, &[],
         &CteStore::default(), &mut Vec::new(), true,
     );
     ctx.stmt_tx.exec_depth -= 1;
@@ -16450,6 +16468,12 @@ fn try_exec_fast_single_vtab_select(
         };
         sort_exprs.push(se);
     }
+    // An output alias can change what even a bare ORDER BY rowid refers to.
+    if suspend_cursor && !order_by.is_empty()
+        && !matches!(sort_exprs.as_slice(), [FastVtabRowExpr::Rowid])
+    {
+        return Ok(FastSingleVtabOutcome::NotApplicable);
+    }
 
     let (lim_val, off_val) = match limit {
         None => (-1i64, 0usize),
@@ -16507,6 +16531,10 @@ fn try_exec_fast_single_vtab_select(
         omitted_vtab_conjuncts,
         Some(&qinfo),
     )?;
+
+    if suspend_cursor && !order_by.is_empty() && !ctx.stmt_tx.vtab_order_consumed {
+        return Ok(FastSingleVtabOutcome::NotApplicable);
+    }
 
     let residual_preds = match pre_where_selection
         .and_then(|we| strip_omitted_conjuncts_cow(we, omitted_vtab_conjuncts))
