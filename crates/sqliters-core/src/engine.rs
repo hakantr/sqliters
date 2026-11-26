@@ -139,6 +139,8 @@ pub struct StmtTxTracker {
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
     /// The prepared SELECT scans an RTree before probing an ordinary table by rowid.
     pub(crate) rtree_rowid_join: Option<RtreeRowidJoinPlan>,
+    /// The xBestIndex result from preparation of a simple virtual-table write.
+    pub(crate) prepared_vtab_scan: Option<Arc<PreparedVtabScan>>,
     /// Plan-based counts for the top-level simple SELECT scan.
     pub(crate) read_scan_vm_steps: Option<crate::vdbe_host::ReadScanVmSteps>,
     /// VM step increments at each row and at completion for a buffered SELECT.
@@ -3675,6 +3677,16 @@ fn vtab_where_is_one_row(
     else {
         return false;
     };
+    if ctx.stmt_tx.exec_depth == 0
+        && let Some(prepared) = ctx.stmt_tx.prepared_vtab_scan.as_ref()
+        && prepared.target_scan
+        && prepared.db_name == db_name
+        && prepared.table_name == vt_name
+    {
+        return prepared.index.idx_flags & sqliters_types::SQLITE_INDEX_SCAN_UNIQUE != 0
+            && !prepared.index.constraint_usage.iter().zip(&prepared.input.constraints)
+                .any(|(usage, constraint)| usage.argv_index > 0 && constraint.in_values);
+    }
     let eff_alias = alias.unwrap_or(target.name.as_str());
     let Some(plan) = plan_vtab_scan_static(
         ctx.db_set,
@@ -13242,6 +13254,117 @@ fn vtab_engine_grouping_order(
     (if rowid_used { 3 } else { 2 }, Some(grouping))
 }
 
+#[derive(Debug)]
+pub(crate) struct PreparedVtabScan {
+    db_name: String,
+    table_name: String,
+    target_scan: bool,
+    input: sqliters_types::VTabIndexInfo,
+    rhs_values: Vec<Option<Value>>,
+    distinct: i32,
+    grouping_order: Option<Vec<sqliters_types::VTabOrderBy>>,
+    index: sqliters_types::VTabIndexInfo,
+}
+
+enum VtabScanStart {
+    Planned(Arc<PreparedVtabScan>),
+    Opened(Box<dyn sqliters_types::VirtualCursor>, u64),
+}
+
+fn simple_vtab_scan_filter(expr: &Expr) -> bool {
+    let is_bound = |expr: &Expr| {
+        matches!(expr, Expr::Bind(_)) || vtab_literal_rhs_value(expr).is_some()
+    };
+    match expr {
+        Expr::Binary { left, op: BinaryOp::And, right } => {
+            simple_vtab_scan_filter(left) && simple_vtab_scan_filter(right)
+        }
+        Expr::Binary {
+            left, op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Ge
+                | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Is | BinaryOp::IsNot,
+            right,
+        } => {
+            (matches!(left.as_ref(), Expr::Column(_)) && is_bound(right))
+                || (matches!(right.as_ref(), Expr::Column(_)) && is_bound(left))
+        }
+        Expr::IsNull { expr, .. } => matches!(expr.as_ref(), Expr::Column(_)),
+        _ => false,
+    }
+}
+
+/// Prepare a single uncorrelated virtual-table scan used by an Engine DML statement.
+pub(crate) fn prepare_engine_vtab_scan(
+    ctx: &mut ExecContext<'_>, stmt: Option<&Stmt>,
+) -> Result<Option<Arc<PreparedVtabScan>>> {
+    let (name, alias, selection, projection, target_scan) = match stmt {
+        Some(Stmt::Update(upd)) if upd.ctes.is_empty() && upd.from.is_none()
+            && upd.returning.is_empty() && upd.indexed_by.is_none() =>
+        {
+            (&upd.table, upd.alias.as_deref(), upd.selection.as_ref(), None, true)
+        }
+        Some(Stmt::Delete(del)) if del.ctes.is_empty() && del.returning.is_empty()
+            && del.indexed_by.is_none() =>
+        {
+            (&del.table, del.alias.as_deref(), del.selection.as_ref(), Some(&del.returning[..]), true)
+        }
+        Some(Stmt::Insert(ins)) if ins.ctes.is_empty() && ins.returning.is_empty()
+            && ins.upsert_clauses.is_empty() =>
+        {
+            let InsertSource::Select(sel) = &ins.source else { return Ok(None) };
+            if !sel.ctes.is_empty() || !sel.body.compounds.is_empty()
+                || !sel.order_by.is_empty() || sel.limit.is_some()
+            {
+                return Ok(None);
+            }
+            let SelectCore::Select {
+                distinct: false, projection, from: Some(from), selection, group_by,
+                having: None, windows,
+            } = &sel.body.head else { return Ok(None) };
+            if !from.joins.is_empty() || !group_by.is_empty() || !windows.is_empty()
+                || core_has_window(&sel.body.head, &[])
+                || projection.iter().any(|item| matches!(item, ResultColumn::Expr { expr, alias, .. }
+                    if alias.is_some() || expr_contains_subquery(expr) || expr_contains_aggregate(expr)))
+            {
+                return Ok(None);
+            }
+            let TableOrSubquery::Table { name, alias, table_args: None, indexed_by: None }
+                = &from.head else { return Ok(None) };
+            (name, alias.as_deref(), selection.as_ref(), Some(projection.as_slice()), false)
+        }
+        _ => return Ok(None),
+    };
+    if selection.is_some_and(|expr| !simple_vtab_scan_filter(expr))
+        || ctx.db_set.find_virtual_table_in_set(name).is_none()
+        || !matches!(ctx.db_set.find_relation_ref_in_set(name), Ok(None))
+    {
+        return Ok(None);
+    }
+    let Some((_, db_name, table_name, declared)) = resolve_vtab_for_query(ctx, name, false)?
+    else { return Ok(None) };
+    // UPDATE of a module with unread no-change cells uses an assignment-dependent colUsed mask.
+    if target_scan && projection.is_none() && declared.nochange_unread {
+        return Ok(None);
+    }
+    let eff_alias = alias.unwrap_or(&name.name);
+    let cols = vtab_scoped_cols(&db_name, eff_alias, &declared);
+    let hidden_col_indices: Vec<_> = (0..declared.table_schema.columns.len())
+        .filter(|&idx| declared.is_hidden(idx)).collect();
+    let query = projection.map(|projection| {
+        SingleVtabQueryInfo::from_single_select(
+            projection, selection, None, &[], None, &[], &[], None,
+        )
+    });
+    ctx.stmt_tx.vtab_dml_scan = target_scan;
+    let VtabScanStart::Planned(plan) = start_vtab_scan(
+        ctx, &db_name, &table_name, &declared, eff_alias, &cols, &hidden_col_indices,
+        None, None, selection, None, &[], &[], &[], &CteStore::default(), &mut Vec::new(),
+        query.as_ref(), true,
+    )? else {
+        unreachable!("preparing a virtual-table scan")
+    };
+    Ok(Some(plan))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_filtered_vtab_cursor_inner(
     ctx: &mut ExecContext<'_>,
@@ -13262,6 +13385,37 @@ fn open_filtered_vtab_cursor_inner(
     omitted_conjuncts: &mut Vec<Expr>,
     vtab_query_info: Option<&SingleVtabQueryInfo<'_>>,
 ) -> Result<(Box<dyn sqliters_types::VirtualCursor>, u64)> {
+    let VtabScanStart::Opened(cursor, col_used) = start_vtab_scan(
+        ctx, db_name, vt_name, declared, eff_alias, cols, hidden_col_indices, tvf_args,
+        indexed_by, where_hint, unusable_where_hint, order_by_hint, params, outer_scopes,
+        ctes, omitted_conjuncts, vtab_query_info, false,
+    )? else {
+        unreachable!("opening a virtual-table scan")
+    };
+    Ok((cursor, col_used))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_vtab_scan(
+    ctx: &mut ExecContext<'_>,
+    db_name: &str,
+    vt_name: &str,
+    declared: &crate::vtab::VTabDeclaredSchema,
+    eff_alias: &str,
+    cols: &[ScopedColumn],
+    hidden_col_indices: &[usize],
+    tvf_args: Option<&[Expr]>,
+    indexed_by: Option<&IndexHint>,
+    where_hint: Option<&Expr>,
+    unusable_where_hint: Option<&Expr>,
+    order_by_hint: &[OrderByTerm],
+    params: &[Value],
+    outer_scopes: &[EvalRow],
+    ctes: &CteStore,
+    omitted_conjuncts: &mut Vec<Expr>,
+    vtab_query_info: Option<&SingleVtabQueryInfo<'_>>,
+    plan_only: bool,
+) -> Result<VtabScanStart> {
     let resolve_vtab_col = |e: &Expr| -> Option<i32> {
         let Expr::Column(cref) = e else {
             return None;
@@ -13710,15 +13864,34 @@ fn open_filtered_vtab_cursor_inner(
 
     let mut info = sqliters_types::VTabIndexInfo::new(constraints, vtab_order_by);
     info.col_used = col_used;
+    let planned_input = plan_only.then(|| info.clone());
+    let prepared_index = ctx.stmt_tx.prepared_vtab_scan.as_ref().filter(|prepared| {
+        !plan_only
+            && ctx.stmt_tx.exec_depth == 1
+            && !ctx.in_trigger_program()
+            && ctx.db_set.vtab_registry().internal_sql_depth == 0
+            && prepared.target_scan == ctx.stmt_tx.vtab_dml_scan
+            && prepared.db_name == db_name
+            && prepared.table_name == vt_name
+            && prepared.input == info
+            && prepared.distinct == distinct
+            && prepared.grouping_order == grouping_order
+            && prepared.rhs_values.iter().enumerate().all(|(i, rhs)| *rhs == rhs_value(i))
+    }).map(|prepared| prepared.index.clone());
 
     let vt = ctx
         .db_set
         .vtab_registry_mut()
         .checkout_vtab_instance(db_name, vt_name)?;
-    let best_res = crate::vtab::catch_callback_panic("vtab xBestIndex", || {
-        vt.best_index_engine(&mut info, &rhs_value, distinct, grouping_order.as_deref())
-    });
-    let open_res = if best_res.is_ok() {
+    let best_res = if let Some(index) = prepared_index {
+        info = index;
+        Ok(())
+    } else {
+        crate::vtab::catch_callback_panic("vtab xBestIndex", || {
+            vt.best_index_engine(&mut info, &rhs_value, distinct, grouping_order.as_deref())
+        })
+    };
+    let open_res = if !plan_only && best_res.is_ok() {
         Some(crate::vtab::catch_callback_panic("vtab xOpen", || {
             vt.open()
         }))
@@ -13735,6 +13908,18 @@ fn open_filtered_vtab_cursor_inner(
             e
         }
     })?;
+    if let Some(input) = planned_input {
+        return Ok(VtabScanStart::Planned(Arc::new(PreparedVtabScan {
+            db_name: db_name.to_owned(),
+            table_name: vt_name.to_owned(),
+            target_scan: ctx.stmt_tx.vtab_dml_scan,
+            rhs_values: (0..input.constraints.len()).map(rhs_value).collect(),
+            distinct,
+            grouping_order,
+            input,
+            index: info,
+        })));
+    }
     let mut cursor = open_res.expect("checked best_res")?;
 
     // where.c `sqlite3WhereBegin`: "Special case: a WHERE clause that is constant. Evaluate
@@ -13771,7 +13956,7 @@ fn open_filtered_vtab_cursor_inner(
                 ctx.stmt_tx.vtab_lazy_req = 0;
                 ctx.stmt_tx.vtab_lazy_on = false;
                 ctx.stmt_tx.vtab_order_consumed = false;
-                return Ok((
+                return Ok(VtabScanStart::Opened(
                     Box::new(BufferedVtabCursor {
                         rows: Vec::new(),
                         pos: 0,
@@ -14001,7 +14186,7 @@ fn open_filtered_vtab_cursor_inner(
                 ctx.stmt_tx.vtab_lazy_on = true;
                 ctx.stmt_tx.vtab_order_consumed = false;
                 res?;
-                return Ok((Box::new(lc), col_used));
+                return Ok(VtabScanStart::Opened(Box::new(lc), col_used));
             }
             let mut rows: Vec<(i64, Vec<Value>, Option<Vec<u8>>)> = Vec::new();
             let mut odo = vec![0usize; in_loops.len()];
@@ -14066,7 +14251,7 @@ fn open_filtered_vtab_cursor_inner(
         }
     }
 
-    Ok((cursor, col_used))
+    Ok(VtabScanStart::Opened(cursor, col_used))
 }
 
 /// `OP_VNext` on a cursor that may read its shadow tables as it steps.

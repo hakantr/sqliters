@@ -6043,6 +6043,8 @@ pub struct Statement {
     compiled_fast_read: Option<Arc<fast_read::FastReadPlan>>,
     /// Physical loop order selected for an Engine RTree/rowid join.
     rtree_rowid_join: Option<engine::RtreeRowidJoinPlan>,
+    /// Prepared xBestIndex output for the Engine's single DML virtual-table scan.
+    prepared_vtab_scan: Option<Arc<engine::PreparedVtabScan>>,
     /// Instruction schedule from the generated single-table SELECT scan.
     read_scan_vm_steps: Option<vdbe_host::ReadScanVmSteps>,
     /// `EXPLAIN <stmt>` only: the program C's code generator builds for the statement, when
@@ -9097,6 +9099,7 @@ impl Statement {
         Ok(session.inner_mut().with_default_exec_ctx(&self.shared, ActivitySummary::default(), |ctx| {
             ctx.stmt_tx.prepared_recursive_triggers = Some(self.compiled_recursive_triggers);
             ctx.stmt_tx.prepared_defer_fks = Some(self.compiled_defer_fks);
+            ctx.stmt_tx.prepared_vtab_scan = self.prepared_vtab_scan.clone();
             engine::statement_journal_flags(ctx, stmt).0.uses_stmt_journal()
         }))
     }
@@ -9476,6 +9479,24 @@ impl Statement {
             artifacts.column_names = names;
         }
         Ok(Some(prog))
+    }
+
+    /// Prepare the Engine's virtual-table scan before starting its write transaction.
+    fn prepare_engine_vtab_scan(
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+        stmt: Option<&Stmt>,
+    ) -> Result<Option<Arc<engine::PreparedVtabScan>>> {
+        if vdbe_host::exec_switch_on()
+            || inner.authorizer.is_some()
+            || !matches!(stmt, Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)))
+            || inner.db_set.slots().iter().all(|slot| slot.schema.virtual_tables.is_empty())
+        {
+            return Ok(None);
+        }
+        inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+            engine::prepare_engine_vtab_scan(ctx, stmt)
+        })
     }
 
     /// Diagnostic switch `SQLITERS_VDBE_EXEC`: an INSERT / UPDATE / DELETE is compiled by the
@@ -10120,6 +10141,11 @@ impl Statement {
         let read_scan_vm_steps = c_machine.is_none().then(|| {
             vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &raw_sql)
         }).flatten();
+        let prepared_vtab_scan = if c_write.is_none() {
+            Self::prepare_engine_vtab_scan(shared, inner, artifacts.stmt.as_ref())?
+        } else {
+            None
+        };
         apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, authorized_pragma.as_ref());
         if let Some(prog) = &c_write
             && artifacts.category != Some(StmtCategory::Control)
@@ -10166,6 +10192,7 @@ impl Statement {
             compiled_vdbe: artifacts.compiled_vdbe,
             compiled_fast_read: artifacts.compiled_fast_read,
             rtree_rowid_join,
+            prepared_vtab_scan,
             read_scan_vm_steps,
             c_explain,
             c_machine,
@@ -11176,6 +11203,11 @@ impl Statement {
             self.read_scan_vm_steps = c_machine.is_none().then(|| {
                 vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &self.raw_sql)
             }).flatten();
+            self.prepared_vtab_scan = if c_write.is_none() {
+                Self::prepare_engine_vtab_scan(&shared, inner, artifacts.stmt.as_ref())?
+            } else {
+                None
+            };
             if let Some(prog) = &c_write
                 && artifacts.category != Some(StmtCategory::Control)
             {
@@ -13796,6 +13828,7 @@ impl Statement {
                     .then_some(inner.savepoints.len());
                 let top_level_sql = inner.trace_hook.is_some().then(|| self.raw_sql.clone());
                 let mut stmt_tx = StmtTxTracker {
+                    prepared_vtab_scan: self.prepared_vtab_scan.clone(),
                     prepared_defer_fks: Some(self.compiled_defer_fks),
                     prepared_function_generation: Some(self.compiled_function_generation),
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
