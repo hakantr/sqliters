@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use sqliters_btree::{Btree, RootPageMove, VacuumCommitFailure, commit_btrees_two_phase};
+use sqliters_btree::{Btree, CursorId, RootPageMove, VacuumCommitFailure, commit_btrees_two_phase};
 use sqliters_pager::{
     AutoVacuumMode, JournalMode, LockingMode, PagerOpenOptions, TransactionState,
     VacuumErrorCleanup, WalCheckpointMode, WalCheckpointResult,
@@ -13432,6 +13432,181 @@ struct VtabReadScan<'a> {
 /// One entry per explicit result column of the outer SELECT.
 pub(crate) type PreparedVtabScalarProjections = Arc<[Option<sqliters_types::VTabScalarFunction>]>;
 
+#[derive(Clone, Copy)]
+enum VtabJoinColumn {
+    Virtual(FastVtabColRef),
+    Ordinary(usize),
+    OrdinaryRowid,
+}
+
+enum VtabJoinOperand {
+    Column(VtabJoinColumn),
+    Literal(Expr),
+}
+
+enum VtabJoinProjection {
+    Operand(VtabJoinOperand),
+    Glob { args: [VtabJoinOperand; 2], negated: bool },
+}
+
+struct VtabRowidJoinShape {
+    ordinary: DatabaseId,
+    root: Pgno,
+    ordinary_real: Vec<bool>,
+    virtual_name: QualifiedName,
+    virtual_alias: String,
+    virtual_used: Vec<String>,
+    key: FastVtabColRef,
+    projections: Vec<VtabJoinProjection>,
+    names: Vec<String>,
+}
+
+pub(crate) struct PreparedVtabRowidJoin {
+    shape: VtabRowidJoinShape,
+    scan: Arc<PreparedVtabScan>,
+}
+
+impl PreparedVtabRowidJoin {
+    pub(crate) fn owns_ordinary_cursor(&self, db: DatabaseId, root: Pgno) -> bool {
+        db == self.shape.ordinary && root == self.shape.root
+    }
+}
+
+fn live_vtab_rowid_join_shape(
+    stmt: Option<&Stmt>, db_set: &DatabaseSet, functions: &FunctionRegistry,
+) -> Option<VtabRowidJoinShape> {
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let SelectCore::Select {
+        distinct: false, from: Some(from), selection: None,
+        projection, group_by, having: None, windows,
+    } = &select.body.head else { return None };
+    let [join] = from.joins.as_slice() else { return None };
+    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty()
+        || !group_by.is_empty() || !windows.is_empty() || join.join_type != JoinType::Cross
+        || projection.iter().any(|result| !matches!(result, ResultColumn::Expr { .. }))
+        || join.natural || select.limit.as_ref().is_some_and(|limit| {
+            eval_fast_vtab_const(&limit.limit, &[]).is_none()
+                || limit.offset.as_ref().is_some_and(|offset| eval_fast_vtab_const(offset, &[]).is_none())
+        })
+    {
+        return None;
+    }
+    let Some(JoinConstraint::On(Expr::Binary { left, op: BinaryOp::Eq, right })) = &join.constraint
+    else { return None };
+    let TableOrSubquery::Table { name: virtual_name, alias, table_args: None, indexed_by: None } = &from.head
+    else { return None };
+    let TableOrSubquery::Table { name: ordinary_name, table_args: None, indexed_by: None, .. } = &join.right
+    else { return None };
+    let (_, db_name, entry) = db_set.find_connected_vtab_entry_in_set(virtual_name, false)?;
+    if entry.declared.table_schema.without_rowid || entry.declared.find_function
+        || entry.declared.table_schema.columns.iter().any(|col| col.custom_collation.is_some())
+    {
+        return None;
+    }
+    let (ordinary, table) = db_set.find_user_table_in_set(ordinary_name)?;
+    if table.without_rowid || table.root_pgno <= 1 || table.rowid_alias_col.is_none()
+        || table.columns.iter().any(|col| col.generated.is_some() || col.default_expr.is_some())
+    {
+        return None;
+    }
+    let ctes = CteStore::default();
+    if core_is_aggregate_in_scope(&select.body.head, &[], &[], &[], db_set, &ctes, functions) {
+        return None;
+    }
+    let virtual_alias = alias.as_deref().unwrap_or(&virtual_name.name);
+    let mut cols = vtab_scoped_cols(db_name, virtual_alias, &entry.declared);
+    let virtual_count = cols.len();
+    cols.extend(static_schema_cols_for_tos(&join.right, &[], db_set, &ctes, &mut Vec::new())?);
+    let scope = EvalRow::new(Rc::from(cols), Vec::new());
+    let classify_column = |expr: &Expr| {
+        let Expr::Column(col) = expr else { return None };
+        let index = scope.lookup_qual_idx(col.schema.as_deref(), col.table.as_deref(), &col.column)
+            .ok().flatten()?;
+        if index < virtual_count {
+            let virtual_col = if scope.cols[index].hidden_rowid {
+                FastVtabColRef::Rowid
+            } else {
+                FastVtabColRef::Col(index)
+            };
+            Some(VtabJoinColumn::Virtual(virtual_col))
+        } else {
+            let ordinary_col = index - virtual_count;
+            Some(if scope.cols[index].hidden_rowid || Some(ordinary_col) == table.rowid_alias_col {
+                VtabJoinColumn::OrdinaryRowid
+            } else {
+                VtabJoinColumn::Ordinary(ordinary_col)
+            })
+        }
+    };
+    let key = match (classify_column(left), classify_column(right)) {
+        (Some(VtabJoinColumn::Virtual(key)), Some(VtabJoinColumn::OrdinaryRowid))
+        | (Some(VtabJoinColumn::OrdinaryRowid), Some(VtabJoinColumn::Virtual(key))) => key,
+        _ => return None,
+    };
+    let mut virtual_used = Vec::new();
+    let mut note_column = |col| {
+        if let VtabJoinColumn::Virtual(FastVtabColRef::Col(index)) = col {
+            virtual_used.push(scope.cols[index].name.clone());
+        }
+    };
+    note_column(VtabJoinColumn::Virtual(key));
+    let mut classify_operand = |expr: &Expr| {
+        if let Some(col) = classify_column(expr) {
+            note_column(col);
+            return Some(VtabJoinOperand::Column(col));
+        }
+        eval_fast_vtab_const(expr, &[]).map(|_| VtabJoinOperand::Literal(expr.clone()))
+    };
+    let (names, expanded) = expand_projection(projection, &scope.cols).ok()?;
+    let projections = expanded.iter().map(|(expr, _, _)| {
+        let operands = match expr {
+            Expr::Like { op: LikeOp::Glob, escape: None, .. } => Some(vtab_scalar_projection_operands(expr)),
+            Expr::FunctionCall {
+                name, distinct: false, args: FunctionArgs::Exprs(args), filter: None, over: None,
+            } if name.eq_ignore_ascii_case("glob") && args.len() == 2 => Some(vtab_scalar_projection_operands(expr)),
+            _ => None,
+        };
+        if let Some((first, second, negated)) = operands {
+            return Some(VtabJoinProjection::Glob {
+                args: [classify_operand(first)?, classify_operand(second)?], negated,
+            });
+        }
+        classify_operand(expr).map(VtabJoinProjection::Operand)
+    }).collect::<Option<Vec<_>>>()?;
+    Some(VtabRowidJoinShape {
+        ordinary, root: table.root_pgno,
+        ordinary_real: table.columns.iter().map(|col| col.affinity == TypeAffinity::Real).collect(),
+        virtual_name: virtual_name.clone(), virtual_alias: virtual_alias.to_owned(),
+        virtual_used, key, projections, names,
+    })
+}
+
+pub(crate) fn prepares_live_vtab_rowid_join(
+    stmt: Option<&Stmt>, db_set: &DatabaseSet, functions: &FunctionRegistry,
+) -> bool {
+    live_vtab_rowid_join_shape(stmt, db_set, functions).is_some()
+}
+
+pub(crate) fn prepare_live_vtab_rowid_join(
+    ctx: &mut ExecContext<'_>, stmt: Option<&Stmt>,
+) -> Result<Option<Arc<PreparedVtabRowidJoin>>> {
+    let Some(shape) = live_vtab_rowid_join_shape(stmt, ctx.db_set, ctx.functions) else {
+        return Ok(None);
+    };
+    let Some((_, db, name, declared)) = resolve_vtab_for_query(ctx, &shape.virtual_name, false)? else {
+        return Ok(None);
+    };
+    let cols = vtab_scoped_cols(&db, &shape.virtual_alias, &declared);
+    let hidden: Vec<_> = (0..declared.table_schema.columns.len()).filter(|&i| declared.is_hidden(i)).collect();
+    let qinfo = SingleVtabQueryInfo { col_names: shape.virtual_used.clone(), ..Default::default() };
+    let VtabScanStart::Planned(scan) = start_vtab_scan(
+        ctx, &db, &name, &declared, &shape.virtual_alias, &cols, &hidden,
+        None, None, None, None, &[], &[], &[], &CteStore::default(), &mut Vec::new(),
+        Some(&qinfo), true,
+    )? else { unreachable!("preparing virtual outer scan") };
+    Ok(Some(Arc::new(PreparedVtabRowidJoin { shape, scan })))
+}
+
 fn vtab_scalar_projection_sites<'a>(
     stmt: Option<&'a Stmt>,
     db_set: &'a DatabaseSet,
@@ -15918,6 +16093,7 @@ fn eval_fast_vtab_const(expr: &Expr, params: &[Value]) -> Option<Value> {
 
 pub(crate) enum EngineReadRows {
     VirtualTable(Box<LiveVtabSelect>),
+    VirtualRowidJoin(Box<LiveVtabRowidJoin>),
     ScalarProjection(Box<StagedScalarProjection>),
 }
 
@@ -15925,6 +16101,7 @@ impl EngineReadRows {
     pub(crate) fn step(&mut self, ctx: &mut ExecContext<'_>) -> Result<Option<Vec<Value>>> {
         match self {
             Self::VirtualTable(scan) => scan.step(ctx),
+            Self::VirtualRowidJoin(scan) => crate::vtab::catch_callback_panic("vtab scan", || scan.step(ctx)),
             Self::ScalarProjection(projection) => projection.step(ctx),
         }
     }
@@ -15932,9 +16109,167 @@ impl EngineReadRows {
     pub(crate) fn take_vm_steps(&mut self) -> u32 {
         match self {
             Self::VirtualTable(scan) => scan.take_vm_steps(),
-            Self::ScalarProjection(_) => 0,
+            Self::VirtualRowidJoin(_) | Self::ScalarProjection(_) => 0,
         }
     }
+}
+
+pub(crate) struct LiveVtabRowidJoin {
+    plan: Arc<PreparedVtabRowidJoin>,
+    outer: Option<Box<dyn sqliters_types::VirtualCursor>>,
+    outer_db: String,
+    outer_table: String,
+    outer_rowid_alias: Option<usize>,
+    ordinary: (SchemaInstanceId, CursorId),
+    callbacks: Option<PreparedVtabScalarProjections>,
+    limit: i64,
+    offset: usize,
+    advance: bool,
+}
+
+impl LiveVtabRowidJoin {
+    fn ordinary_btree<'a>(&self, ctx: &'a mut ExecContext<'_>) -> Result<&'a mut Btree> {
+        ctx.db_set.slot_by_instance_mut(self.ordinary.0).and_then(|slot| slot.btree.as_mut())
+            .ok_or_else(|| SqliteError::new(ErrorCode::Schema, "database schema has changed"))
+    }
+
+    fn next_outer(&mut self, ctx: &mut ExecContext<'_>) -> Result<()> {
+        vtab_cursor_next(ctx, &mut **self.outer.as_mut().expect("opened outer cursor"),
+            &self.outer_db, &self.outer_table)
+    }
+
+    fn read_virtual(
+        &mut self, ctx: &mut ExecContext<'_>, column: FastVtabColRef, rowid: &mut Option<i64>,
+    ) -> Result<RuntimeValue> {
+        FastVtabScalarArg::Col(column).eval(
+            ctx, &mut **self.outer.as_mut().expect("opened outer cursor"),
+            &self.outer_db, &self.outer_table, self.outer_rowid_alias, rowid,
+        )
+    }
+
+    fn read_operand(
+        &mut self, ctx: &mut ExecContext<'_>, operand: &VtabJoinOperand,
+        ordinary_rowid: i64, outer_rowid: &mut Option<i64>,
+    ) -> Result<RuntimeValue> {
+        match operand {
+            VtabJoinOperand::Literal(expr) => {
+                let params = ctx.read_bindings.map_or(&[][..], |bindings| bindings.values);
+                eval_expr_rt(ctx, expr, params, &[], &CteStore::default(), None)
+            }
+            VtabJoinOperand::Column(VtabJoinColumn::Virtual(column)) => {
+                self.read_virtual(ctx, *column, outer_rowid)
+            }
+            VtabJoinOperand::Column(VtabJoinColumn::OrdinaryRowid) => {
+                Ok(RuntimeValue::plain(Value::Integer(ordinary_rowid)))
+            }
+            VtabJoinOperand::Column(VtabJoinColumn::Ordinary(index)) => {
+                let value = self.ordinary_btree(ctx)?.cursor_column(self.ordinary.1, *index)?
+                    .unwrap_or(Value::Null);
+                let value = match value {
+                    Value::Integer(value) if self.plan.shape.ordinary_real[*index] => Value::real(value as f64),
+                    value => value,
+                };
+                Ok(RuntimeValue::plain(value))
+            }
+        }
+    }
+
+    fn step(&mut self, ctx: &mut ExecContext<'_>) -> Result<Option<Vec<Value>>> {
+        if self.limit == 0 || self.outer.is_none() {
+            return Ok(None);
+        }
+        if self.advance {
+            self.next_outer(ctx)?;
+        }
+        let plan = Arc::clone(&self.plan);
+        while self.outer.as_ref().is_some_and(|cursor| !cursor.eof()) {
+            ctx.step_tick()?;
+            let mut outer_rowid = None;
+            let key = self.read_virtual(ctx, plan.shape.key, &mut outer_rowid)?.value;
+            if let Some(rowid) = eval_rowid_target_int(key)
+                && self.ordinary_btree(ctx)?.cursor_seek_rowid(self.ordinary.1, rowid)?
+            {
+                if self.offset == 0 {
+                    let mut result = Vec::with_capacity(plan.shape.projections.len());
+                    for (index, expr) in plan.shape.projections.iter().enumerate() {
+                        let value = match expr {
+                            VtabJoinProjection::Operand(operand) => {
+                                self.read_operand(ctx, operand, rowid, &mut outer_rowid)?
+                            }
+                            VtabJoinProjection::Glob { args: [first, second], negated } => {
+                                let args = [
+                                    self.read_operand(ctx, first, rowid, &mut outer_rowid)?,
+                                    self.read_operand(ctx, second, rowid, &mut outer_rowid)?,
+                                ];
+                                let callback = self.callbacks.as_ref().and_then(|calls| calls.get(index))
+                                    .and_then(Option::as_ref);
+                                let value = match callback {
+                                    Some(callback) => callback.call(&args)?,
+                                    None => ctx.call_scalar_rt("glob", &args)?,
+                                };
+                                vtab_scalar_result(value, *negated, ctx.encoding())
+                            }
+                        };
+                        result.push(value.value);
+                    }
+                    if self.limit > 0 { self.limit -= 1; }
+                    self.advance = true;
+                    return Ok(Some(result));
+                }
+                self.offset -= 1;
+            }
+            self.next_outer(ctx)?;
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn open_live_vtab_rowid_join(
+    ctx: &mut ExecContext<'_>,
+    stmt: &Stmt,
+    plan: Arc<PreparedVtabRowidJoin>,
+    ordinary: (SchemaInstanceId, CursorId),
+    params: &[Value],
+) -> Result<(Box<LiveVtabRowidJoin>, Vec<String>)> {
+    let Stmt::Select(select) = stmt else { unreachable!("prepared SELECT join") };
+    let ctes = CteStore::default();
+    let (limit, offset) = match &select.limit {
+        Some(limit) => eval_select_limit_offset(ctx, limit, params, &[], &ctes)?,
+        None => (-1, 0),
+    };
+    let mut outer = None;
+    let mut outer_db = String::new();
+    let mut outer_table = String::new();
+    let mut outer_rowid_alias = None;
+    if limit != 0 {
+        let Some((_, db, name, declared)) = resolve_vtab_for_query(ctx, &plan.shape.virtual_name, false)?
+        else { return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed")) };
+        let cols = vtab_scoped_cols(&db, &plan.shape.virtual_alias, &declared);
+        let hidden: Vec<_> = (0..declared.table_schema.columns.len()).filter(|&i| declared.is_hidden(i)).collect();
+        let qinfo = SingleVtabQueryInfo { col_names: plan.shape.virtual_used.clone(), ..Default::default() };
+        let saved_plan = ctx.stmt_tx.prepared_vtab_scan.replace(Arc::clone(&plan.scan));
+        ctx.stmt_tx.exec_depth += 1;
+        ctx.stmt_tx.vtab_lazy_req = 1;
+        let result = open_filtered_vtab_cursor_inner(
+            ctx, &db, &name, &declared, &plan.shape.virtual_alias, &cols, &hidden,
+            None, None, None, None, &[], params, &[], &ctes, &mut Vec::new(), Some(&qinfo),
+        );
+        ctx.stmt_tx.vtab_lazy_on = false;
+        ctx.stmt_tx.vtab_order_consumed = false;
+        ctx.stmt_tx.exec_depth -= 1;
+        ctx.stmt_tx.prepared_vtab_scan = saved_plan;
+        let (cursor, _) = result?;
+        outer = Some(cursor);
+        outer_db = db;
+        outer_table = name;
+        outer_rowid_alias = declared.table_schema.rowid_alias_col;
+    }
+    let names = plan.shape.names.clone();
+    Ok((Box::new(LiveVtabRowidJoin {
+        plan, outer, outer_db, outer_table, outer_rowid_alias, ordinary,
+        callbacks: ctx.stmt_tx.prepared_vtab_scalar_projections.clone(),
+        limit, offset, advance: false,
+    }), names))
 }
 
 struct StagedScalarCall {

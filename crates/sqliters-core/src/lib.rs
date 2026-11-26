@@ -6188,6 +6188,8 @@ pub struct Statement {
     prepared_vtab_scan: Option<Arc<engine::PreparedVtabScan>>,
     /// Scalar overloads bound to the Engine SELECT's original result columns.
     prepared_vtab_scalar_projections: Option<engine::PreparedVtabScalarProjections>,
+    /// A virtual outer cursor joined to an ordinary rowid seek in the Engine.
+    prepared_vtab_rowid_join: Option<Arc<engine::PreparedVtabRowidJoin>>,
     /// Parameter dependencies generated for an Engine LIKE/GLOB virtual-table scan.
     c_vtab_pattern_bind_mask: u32,
     /// Instruction schedule from the generated single-table SELECT scan.
@@ -6469,7 +6471,9 @@ fn check_c_prepare_error(
     let engine_vtab = !vdbe_host::exec_switch_on()
         && !inner.authorizer.is_some()
         && !cgen::prepare_dump_requested(sql);
-    if engine_vtab && engine::prepares_engine_vtab_read(stmt, &inner.db_set) {
+    if engine_vtab && (engine::prepares_engine_vtab_read(stmt, &inner.db_set)
+        || engine::prepares_live_vtab_rowid_join(stmt, &inner.db_set, &inner.functions))
+    {
         // The Engine prepares this scan after validation. Here C would invoke
         // the planner again even though its program is not used.
         return Ok(VtabReadPrepare::default());
@@ -9767,6 +9771,20 @@ impl Statement {
         })
     }
 
+    fn prepare_live_vtab_rowid_join(
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+        stmt: Option<&Stmt>,
+        sql: &str,
+    ) -> Result<Option<Arc<engine::PreparedVtabRowidJoin>>> {
+        if vdbe_host::exec_switch_on() || inner.authorizer.is_some() || cgen::prepare_dump_requested(sql) {
+            return Ok(None);
+        }
+        inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+            engine::prepare_live_vtab_rowid_join(ctx, stmt)
+        })
+    }
+
     /// Diagnostic switch `SQLITERS_VDBE_EXEC`: an INSERT / UPDATE / DELETE is compiled by the
     /// port of C's code generator before the engine prepares it. C's program is returned (the
     /// machine runs it); C's compile error is the error of the prepare; `None` leaves the
@@ -10416,6 +10434,11 @@ impl Statement {
         } else {
             None
         };
+        let prepared_vtab_rowid_join = if c_machine.is_none() {
+            Self::prepare_live_vtab_rowid_join(shared, inner, artifacts.stmt.as_ref(), &raw_sql)?
+        } else {
+            None
+        };
         let prepared_vtab_scalar_projections = if c_machine.is_none() {
             engine::prepare_vtab_scalar_projections(artifacts.stmt.as_ref(), &inner.db_set, &inner.functions)?
         } else {
@@ -10469,6 +10492,7 @@ impl Statement {
             rtree_rowid_join,
             prepared_vtab_scan,
             prepared_vtab_scalar_projections,
+            prepared_vtab_rowid_join,
             c_vtab_pattern_bind_mask: pattern_bind_mask,
             read_scan_vm_steps,
             c_explain,
@@ -11503,6 +11527,11 @@ impl Statement {
                 prepared_pattern
             } else if c_write.is_none() && c_machine.is_none() {
                 Self::prepare_engine_vtab_scan(&shared, inner, artifacts.stmt.as_ref(), &self.raw_sql)?
+            } else {
+                None
+            };
+            self.prepared_vtab_rowid_join = if c_machine.is_none() {
+                Self::prepare_live_vtab_rowid_join(&shared, inner, artifacts.stmt.as_ref(), &self.raw_sql)?
             } else {
                 None
             };
@@ -13414,6 +13443,7 @@ impl Statement {
 
                 let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> =
                     Vec::with_capacity(specs.len());
+                let mut join_ordinary_cursor = None;
                 for spec in specs {
                     match spec {
                         LeaseCursorSpec::ReadTransaction(_) => {}
@@ -13427,7 +13457,11 @@ impl Statement {
                             };
                             let page_cnt = bt.pager().page_count();
                             let cid = bt.open_table_cursor(root, false);
-                            if page_cnt >= root
+                            if self.prepared_vtab_rowid_join.as_ref().is_some_and(|plan| {
+                                plan.owns_ordinary_cursor(db_id, root)
+                            }) {
+                                join_ordinary_cursor = Some((inst, cid));
+                            } else if page_cnt >= root
                                 && let Err(e) = bt.cursor_first(cid)
                             {
                                 lease_cursors.push((inst, cid));
@@ -13540,6 +13574,16 @@ impl Statement {
                     }),
                     |ctx| {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt_ref)?;
+                        if let Some(plan) = &self.prepared_vtab_rowid_join
+                            && let Some(ordinary) = join_ordinary_cursor
+                        {
+                            let joined = engine::open_live_vtab_rowid_join(
+                                ctx, stmt_ref, Arc::clone(plan), ordinary, &self.params,
+                            );
+                            engine::note_corrupt_in_transaction(ctx, &joined);
+                            let (scan, names) = joined?;
+                            return Ok(EngineReadStart::Rows(engine::EngineReadRows::VirtualRowidJoin(scan), names));
+                        }
                         let live = engine::try_open_live_vtab_select(ctx, stmt_ref, &self.params);
                         engine::note_corrupt_in_transaction(ctx, &live);
                         if let Some((scan, names)) = live? {
