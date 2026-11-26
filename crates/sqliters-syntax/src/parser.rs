@@ -1032,7 +1032,6 @@ impl<'a> Parser<'a> {
     fn parse_column_def(&mut self) -> Result<ColumnDef> {
         let name = self.parse_nm()?;
         let mut type_start: Option<usize> = None;
-        let mut type_token_count = 0usize;
 
         // Read zero or more type words plus optional `(N)` or `(N, M)` precision
         while !self.at(TokenKind::Comma)
@@ -1046,38 +1045,35 @@ impl<'a> Parser<'a> {
                 if type_start.is_none() {
                     type_start = Some(lp_off);
                 }
-                type_token_count += 1;
                 while !self.at(TokenKind::Rp) && !self.at(TokenKind::Eof) {
                     self.advance();
                 }
                 self.expect(TokenKind::Rp)?;
-                type_token_count += 1;
                 break;
-            } else if Self::can_be_ident(self.peek().kind) || self.at(TokenKind::Null) {
-                if self.at(TokenKind::Null) {
-                    break;
-                }
+            } else if Self::can_be_ident(self.peek().kind) || self.at(TokenKind::StringLiteral) {
                 let tok = self.advance();
                 if type_start.is_none() {
                     type_start = Some(tok.offset);
                 }
-                type_token_count += 1;
             } else {
                 break;
             }
         }
 
-        let type_name = match type_start {
-            Some(start) => {
-                let raw = self.sql[start..self.prev_token_end()].trim();
-                if type_token_count == 1 {
-                    dequote(raw)
-                } else {
-                    raw.to_owned()
-                }
+        let type_name = type_start.map_or_else(String::new, |start| {
+            let raw = self.sql[start..self.prev_token_end()].trim();
+            let bytes = raw.as_bytes();
+            let is_quote = |byte| matches!(byte, b'"' | b'\'' | b'[' | b'`');
+            // sqlite3AddColumn uses sqlite3DequoteToken before looking up standard types.
+            if bytes.len() >= 3
+                && is_quote(bytes[0])
+                && !bytes[1..bytes.len() - 1].iter().copied().any(is_quote)
+                && let Some(name) = raw.get(1..raw.len() - 1)
+            {
+                return name.to_owned();
             }
-            None => String::new(),
-        };
+            raw.to_owned()
+        });
         let mut constraints = Vec::new();
         let mut default_src: Option<String> = None;
         while self.is_column_constraint_start() || self.at(TokenKind::Null) {

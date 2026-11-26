@@ -2,6 +2,7 @@
 //! and `sqlite/src/prepare.c`.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -39,7 +40,7 @@ pub struct CheckSchema {
 /// in build.c): a type that is exactly one of the standard type names (in any letter case) is
 /// stored as a code, not as text, and reads back in its canonical upper-case spelling
 /// (`PRAGMA table_info`, `sqlite3_column_decltype`, the column list of `CREATE TABLE ... AS`).
-/// Every other type keeps the text of the declaration.
+/// Custom types use sqlite3Dequote on the full type token.
 pub(crate) fn canonical_std_type_name(decl: &str) -> String {
     const STD: [&str; 6] = ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"];
     for t in STD {
@@ -47,7 +48,26 @@ pub(crate) fn canonical_std_type_name(decl: &str) -> String {
             return t.to_owned();
         }
     }
-    decl.to_owned()
+    dequote_declared_type(decl).into_owned()
+}
+
+fn dequote_declared_type(decl: &str) -> Cow<'_, str> {
+    let quote = match decl.as_bytes().first() {
+        Some(b'[') => ']',
+        Some(b'"') => '"',
+        Some(b'\'') => '\'',
+        Some(b'`') => '`',
+        _ => return Cow::Borrowed(decl),
+    };
+    let mut chars = decl[1..].chars().peekable();
+    let mut name = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == quote && chars.next_if_eq(&quote).is_none() {
+            break;
+        }
+        name.push(ch);
+    }
+    Cow::Owned(name)
 }
 
 #[derive(Debug, Clone)]
@@ -1940,7 +1960,7 @@ pub fn build_table_schema_from_ast(
             // the rowid alias for the parser, which does not know yet whether WITHOUT ROWID
             // follows. For a WITHOUT ROWID table `convertToWithoutRowidTable` creates the
             // PRIMARY KEY index at the end of the statement, after every UNIQUE index.
-            let ipk_shape = !pk_desc && cdef.type_name.trim().eq_ignore_ascii_case("INTEGER");
+            let ipk_shape = !pk_desc && cdef.type_name.eq_ignore_ascii_case("INTEGER");
             if !ct.without_rowid && ipk_shape {
                 rowid_alias_col = Some(col_idx);
                 rowid_pk_conflict = pk_conflict;
@@ -2019,7 +2039,7 @@ pub fn build_table_schema_from_ast(
                 // collation of the column).
                 let ipk_ci = if resolved.len() == 1 {
                     resolved[0].col_idx.filter(|&ci| {
-                        columns[ci].type_name.trim().eq_ignore_ascii_case("INTEGER")
+                        ct.columns[ci].type_name.eq_ignore_ascii_case("INTEGER")
                     })
                 } else {
                     None
@@ -2487,24 +2507,32 @@ pub fn resolve_column_affinity(
     strict: bool,
 ) -> Result<TypeAffinity> {
     if !strict {
-        return Ok(TypeAffinity::from_declared_type(type_name));
+        let declaration = dequote_declared_type(type_name);
+        // An explicitly quoted empty type reaches sqlite3AffinityType and has NUMERIC affinity.
+        return Ok(if !type_name.is_empty() && declaration.trim().is_empty() {
+            TypeAffinity::Numeric
+        } else {
+            TypeAffinity::from_declared_type(&declaration)
+        });
     }
-    let trimmed = type_name.trim();
-    if trimmed.is_empty() {
+    if type_name.is_empty() {
         return Err(SqliteError::new(
             ErrorCode::Error,
             format!("missing datatype for {tbl_name}.{col_name}"),
         ));
     }
-    match trimmed.to_ascii_uppercase().as_str() {
+    match type_name.to_ascii_uppercase().as_str() {
         "INT" | "INTEGER" => Ok(TypeAffinity::Integer),
         "REAL" => Ok(TypeAffinity::Real),
         "TEXT" => Ok(TypeAffinity::Text),
         "BLOB" | "ANY" => Ok(TypeAffinity::Blob),
-        _ => Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("unknown datatype for {tbl_name}.{col_name}: \"{trimmed}\""),
-        )),
+        _ => {
+            let decl = dequote_declared_type(type_name);
+            Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("unknown datatype for {tbl_name}.{col_name}: \"{decl}\""),
+            ))
+        }
     }
 }
 

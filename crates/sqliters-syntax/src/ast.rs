@@ -281,6 +281,8 @@ pub struct CreateTableStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub name: String,
+    /// Type token after SQLite's initial token dequote. A quoted custom type may still
+    /// contain source quotes so that it stays distinct from an exact standard type.
     pub type_name: String,
     pub constraints: Vec<ColumnConstraint>,
     /// Source text of the (last) DEFAULT value as C keeps it (`sqlite3AddDefaultValue`: the span
