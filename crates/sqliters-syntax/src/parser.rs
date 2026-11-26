@@ -698,6 +698,34 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_virtual_table_args(&mut self) -> Result<Vec<String>> {
+        let mut args = Vec::new();
+        let mut depth = 0usize;
+        let mut start = None;
+        loop {
+            let token = self.peek();
+            match token.kind {
+                TokenKind::Eof => return Err(self.syntax_err_at(token, "near \"\": syntax error")),
+                TokenKind::Comma | TokenKind::Rp if depth == 0 => {
+                    // sqlite3VtabArgExtend takes the span from the first to the last token.
+                    if let Some(start) = start.take() {
+                        args.push(self.sql[start..self.prev_token_end()].to_owned());
+                    }
+                    self.advance();
+                    if token.kind == TokenKind::Rp {
+                        return Ok(args);
+                    }
+                    continue;
+                }
+                TokenKind::Lp => depth += 1,
+                TokenKind::Rp => depth -= 1,
+                _ => {}
+            }
+            start.get_or_insert(token.offset);
+            self.advance();
+        }
+    }
+
     fn parse_create(&mut self, stmt_start: usize) -> Result<Stmt> {
         self.expect(TokenKind::Create)?;
         let temp = self.eat(TokenKind::Temp);
@@ -715,33 +743,8 @@ impl<'a> Parser<'a> {
             let (name, name_offset) = self.parse_qualified_name_with_offset()?;
             self.expect(TokenKind::Using)?;
             let module_name = self.parse_nm()?;
-            let args = if self.at(TokenKind::Lp) {
-                let lp_tok = self.expect(TokenKind::Lp)?;
-                let mut depth = 1usize;
-                let rp_tok = loop {
-                    let tok = self.peek();
-                    match tok.kind {
-                        TokenKind::Lp => {
-                            self.advance();
-                            depth += 1;
-                        }
-                        TokenKind::Rp => {
-                            let rp = self.advance();
-                            depth -= 1;
-                            if depth == 0 {
-                                break rp;
-                            }
-                        }
-                        TokenKind::Eof => {
-                            return Err(self.syntax_err_at(tok, "near \"\": syntax error"));
-                        }
-                        _ => {
-                            self.advance();
-                        }
-                    }
-                };
-                let inner_sql = &self.sql[lp_tok.offset + lp_tok.text.len()..rp_tok.offset];
-                split_vtab_raw_args(inner_sql)
+            let args = if self.eat(TokenKind::Lp) {
+                self.parse_virtual_table_args()?
             } else {
                 Vec::new()
             };
