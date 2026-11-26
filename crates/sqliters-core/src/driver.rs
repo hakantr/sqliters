@@ -8,7 +8,7 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use sqliters_syntax::{
     AlterTableAction, BinaryOp, ColumnRef, CommonTableExpr, CreateIndexStmt, CreateTableStmt,
-    CreateTriggerStmt, CreateViewStmt, DeleteStmt, Expr, FkAction, FromClause, FunctionArgs,
+    CreateTriggerStmt, CreateViewStmt, DeleteStmt, Expr, FkAction, FromClause,
     InsertSource, InsertStmt, JoinConstraint, LikeOp, PragmaValue, QualifiedName, ResultColumn,
     SelectCore, SelectStmt, SetAssignment, Stmt, TableOrSubquery, TriggerEvent, TriggerStep,
     UpdateStmt, UpsertAction, WindowFrameBound, WindowRef, WindowSpec,
@@ -2310,10 +2310,8 @@ impl<'a> AuthWalkCtx<'a> {
                     Some(&name.to_ascii_lowercase()),
                     None,
                 )?;
-                if let FunctionArgs::Exprs(es) = args {
-                    for a in es {
-                        self.authorize_expr(a, ctes, scopes)?;
-                    }
+                for a in args.all_exprs_mut() {
+                    self.authorize_expr(a, ctes, scopes)?;
                 }
                 if let Some(f) = filter {
                     self.authorize_expr(f, ctes, scopes)?;

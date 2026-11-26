@@ -10,7 +10,7 @@ use sqliters_ext::{
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeModule,
 };
 use sqliters_syntax::{
-    Expr, FromClause, FunctionArgs, InsertSource, JoinConstraint, PragmaValue, QualifiedName,
+    Expr, FromClause, InsertSource, JoinConstraint, PragmaValue, QualifiedName,
     ResultColumn, SelectCore, SelectStmt, Stmt, TableOrSubquery, TriggerStep, WindowRef, dequote,
     parse_one,
 };
@@ -1529,10 +1529,7 @@ fn expr_may_reference_relation(expr: &Expr) -> bool {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            let args_ref = match args {
-                FunctionArgs::Exprs(es) => es.iter().any(expr_may_reference_relation),
-                _ => false,
-            };
+            let args_ref = args.all_exprs().any(expr_may_reference_relation);
             args_ref
                 || filter.as_deref().is_some_and(expr_may_reference_relation)
                 || match over {
@@ -2531,16 +2528,14 @@ fn ensure_expr_vtabs_connected(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for a in es {
-                    ensure_expr_vtabs_connected(
-                        ctx,
-                        a,
-                        cte_names,
-                        in_view_or_trigger,
-                        visited_views,
-                    )?;
-                }
+            for a in args.all_exprs() {
+                ensure_expr_vtabs_connected(
+                    ctx,
+                    a,
+                    cte_names,
+                    in_view_or_trigger,
+                    visited_views,
+                )?;
             }
             if let Some(f) = filter {
                 ensure_expr_vtabs_connected(ctx, f, cte_names, in_view_or_trigger, visited_views)?;

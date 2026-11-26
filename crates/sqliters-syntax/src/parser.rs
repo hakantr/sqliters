@@ -3532,15 +3532,22 @@ impl<'a> Parser<'a> {
                             let _ = self.eat(TokenKind::All);
                         }
                         let mut exprs = Vec::new();
-                        loop {
-                            exprs.push(self.parse_expr()?);
-                            if !self.eat(TokenKind::Comma) {
-                                break;
+                        if !self.at(TokenKind::Order) {
+                            loop {
+                                exprs.push(self.parse_expr()?);
+                                if !self.eat(TokenKind::Comma) {
+                                    break;
+                                }
                             }
                         }
+                        let order_by = self.parse_optional_order_by()?;
                         self.expect(TokenKind::Rp)?;
                         self.check_function_arguments(tok, exprs.len())?;
-                        FunctionArgs::Exprs(exprs)
+                        if order_by.is_empty() {
+                            FunctionArgs::Exprs(exprs)
+                        } else {
+                            FunctionArgs::Ordered { exprs, order_by }
+                        }
                     };
                     let filter = if self.eat(TokenKind::Filter) {
                         self.expect(TokenKind::Lp)?;

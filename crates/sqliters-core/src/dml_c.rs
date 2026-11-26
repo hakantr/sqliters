@@ -366,10 +366,8 @@ pub(crate) fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr) -> Walk) {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for x in es {
-                    walk_expr(x, f);
-                }
+            for x in args.all_exprs() {
+                walk_expr(x, f);
             }
             if let Some(x) = filter {
                 walk_expr(x, f);
@@ -599,10 +597,8 @@ fn walk_select_shallow_subs<'a>(sel: &'a SelectStmt, out: &mut Vec<&'a SelectStm
                 }
             }
             Expr::FunctionCall { args, filter, .. } => {
-                if let FunctionArgs::Exprs(es) = args {
-                    for x in es {
-                        ex(x, out);
-                    }
+                for x in args.all_exprs() {
+                    ex(x, out);
                 }
                 if let Some(x) = filter {
                     ex(x, out);
@@ -2245,10 +2241,7 @@ fn collect_node(x: &Expr, abort: &mut bool) {
         Expr::FunctionCall {
             name, args, over, ..
         } => {
-            let (nargs, star) = match args {
-                FunctionArgs::Star => (0, true),
-                FunctionArgs::Exprs(es) => (es.len(), false),
-            };
+            let (nargs, star) = (args.exprs().len(), matches!(args, FunctionArgs::Star));
             if over.is_some() {
                 // window.c:1523 (frame bound checks) — not modelled exactly: assume it.
                 *abort = true;
@@ -2335,10 +2328,8 @@ fn collect_expr<'a>(e: &'a Expr, abort: &mut bool, subs: &mut Vec<&'a SelectStmt
                 }
             }
             Expr::FunctionCall { args, filter, .. } => {
-                if let FunctionArgs::Exprs(es) = args {
-                    for x in es {
-                        subs_of(x, out);
-                    }
+                for x in args.all_exprs() {
+                    subs_of(x, out);
                 }
                 if let Some(x) = filter {
                     subs_of(x, out);

@@ -10,7 +10,7 @@ use sqliters_btree::Btree;
 use sqliters_syntax::FkAction;
 use sqliters_syntax::{
     ColumnConstraint, ColumnRef, CommonTableExpr, ConflictAction, CreateIndexStmt, CreateTableStmt,
-    Expr, FromClause, FunctionArgs, IndexedColumn, JoinClause, JoinConstraint, LimitClause,
+    Expr, FromClause, IndexedColumn, JoinClause, JoinConstraint, LimitClause,
     OrderByTerm, QualifiedName, ResultColumn, SelectBody, SelectCore, SelectStmt, Stmt,
     TableConstraint, TableOrSubquery, TokenKind, TriggerTiming, WindowFrame, WindowFrameBound,
     WindowRef, WindowSpec, parse_one, tokenize,
@@ -2486,12 +2486,7 @@ pub(crate) fn strip_schema_from_expr(expr: &Expr) -> Expr {
         } => Expr::FunctionCall {
             name: name.clone(),
             distinct: *distinct,
-            args: match args {
-                FunctionArgs::Star => FunctionArgs::Star,
-                FunctionArgs::Exprs(es) => {
-                    FunctionArgs::Exprs(es.iter().map(strip_schema_from_expr).collect())
-                }
-            },
+            args: args.map_exprs(strip_schema_from_expr),
             filter: filter.as_ref().map(|f| Box::new(strip_schema_from_expr(f))),
             over: over.clone(),
         },
@@ -3271,10 +3266,8 @@ fn validate_expr_no_params(expr: &Expr) -> Result<()> {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    validate_expr_no_params(e)?;
-                }
+            for e in args.all_exprs() {
+                validate_expr_no_params(e)?;
             }
             if let Some(f) = filter {
                 validate_expr_no_params(f)?;
@@ -3877,21 +3870,9 @@ fn fix_expr_with_ctes(
             filter,
             over,
         } => {
-            let fixed_args = match args {
-                FunctionArgs::Star => FunctionArgs::Star,
-                FunctionArgs::Exprs(es) => {
-                    let mut out = Vec::with_capacity(es.len());
-                    for e in es {
-                        out.push(fix_expr_with_ctes(
-                            view_name,
-                            db_schema_name,
-                            e,
-                            in_scope_ctes,
-                        )?);
-                    }
-                    FunctionArgs::Exprs(out)
-                }
-            };
+            let fixed_args = args.try_map_exprs(|e| {
+                fix_expr_with_ctes(view_name, db_schema_name, e, in_scope_ctes)
+            })?;
             let fixed_filter = match filter {
                 Some(f) => Some(Box::new(fix_expr_with_ctes(
                     view_name,

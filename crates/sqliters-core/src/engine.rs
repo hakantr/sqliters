@@ -6803,12 +6803,7 @@ fn count_table_refs_in_expr(expr: &Expr, target: &str) -> usize {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            let a_cnt = match args {
-                FunctionArgs::Star => 0,
-                FunctionArgs::Exprs(es) => {
-                    es.iter().map(|e| count_table_refs_in_expr(e, target)).sum()
-                }
-            };
+            let a_cnt = args.all_exprs().map(|e| count_table_refs_in_expr(e, target)).sum::<usize>();
             let o_cnt = match over {
                 Some(WindowRef::Spec(ws)) => count_table_refs_in_window_spec(ws, target),
                 _ => 0,
@@ -10088,10 +10083,10 @@ fn collect_minmax_aggregates(
         Expr::FunctionCall {
             name,
             distinct,
-            args: FunctionArgs::Exprs(es),
+            args,
             filter,
             over: None,
-        } if es.len() == 1
+        } if args.exprs().len() == 1
             && functions.find_scalar(name, 1).is_none()
             && (name.eq_ignore_ascii_case("MIN") || name.eq_ignore_ascii_case("MAX")) =>
         {
@@ -10100,7 +10095,7 @@ fn collect_minmax_aggregates(
             } else {
                 AggregateKind::Max
             };
-            let arg = &es[0];
+            let arg = &args.exprs()[0];
             let filter = filter.as_deref();
             let unfiltered_column = match arg {
                 Expr::Column(cref) if filter.is_none() => {
@@ -10133,10 +10128,8 @@ fn collect_minmax_aggregates(
             name, args, filter, over, ..
         } => {
             if over.is_some() || !is_aggregate_function_call(name, args, functions) {
-                if let FunctionArgs::Exprs(es) = args {
-                    for a in es {
-                        collect_minmax_aggregates(a, sample_cols, functions, out);
-                    }
+                for a in args.all_exprs() {
+                    collect_minmax_aggregates(a, sample_cols, functions, out);
                 }
                 if let Some(f) = filter {
                     collect_minmax_aggregates(f, sample_cols, functions, out);
@@ -10449,12 +10442,7 @@ fn expr_can_eval_with_cols(
             if over.is_some() || expr_contains_aggregate(expr) || filter.is_some() {
                 return false;
             }
-            match args {
-                FunctionArgs::Star => true,
-                FunctionArgs::Exprs(es) => es
-                    .iter()
-                    .all(|a| expr_can_eval_with_cols(a, avail_cols, full_scope_cols, outer_scopes)),
-            }
+            args.all_exprs().all(|a| expr_can_eval_with_cols(a, avail_cols, full_scope_cols, outer_scopes))
         }
         Expr::Case {
             operand,
@@ -12404,10 +12392,8 @@ impl<'a> SingleVtabQueryInfo<'a> {
                 if name.eq_ignore_ascii_case("highlight") || name.eq_ignore_ascii_case("snippet") {
                     self.has_fts5_text_aux = true;
                 }
-                if let FunctionArgs::Exprs(es) = args {
-                    for a in es {
-                        self.collect_expr(a);
-                    }
+                for a in args.all_exprs() {
+                    self.collect_expr(a);
                 }
                 if let Some(fe) = filter {
                     self.collect_expr(fe);
@@ -20285,10 +20271,7 @@ pub(crate) fn first_explicit_collate_in_expr(expr: &Expr) -> Option<&str> {
         } => first_explicit_collate_in_expr(e)
             .or_else(|| first_explicit_collate_in_expr(pattern))
             .or_else(|| escape.as_deref().and_then(first_explicit_collate_in_expr)),
-        Expr::FunctionCall { args, .. } => match args {
-            FunctionArgs::Star => None,
-            FunctionArgs::Exprs(es) => es.iter().find_map(first_explicit_collate_in_expr),
-        },
+        Expr::FunctionCall { args, .. } => args.exprs().iter().find_map(first_explicit_collate_in_expr),
         Expr::Case {
             operand,
             branches,
@@ -20767,16 +20750,9 @@ fn subst_order_by_aliases_in_expr(
         } => Expr::FunctionCall {
             name: name.clone(),
             distinct: *distinct,
-            args: match args {
-                FunctionArgs::Star => FunctionArgs::Star,
-                FunctionArgs::Exprs(es) => FunctionArgs::Exprs(
-                    es.iter()
-                        .map(|e| {
-                            subst_order_by_aliases_in_expr(e, proj_vals, expanded_proj, scopes)
-                        })
-                        .collect(),
-                ),
-            },
+            args: args.map_exprs(|e| {
+                subst_order_by_aliases_in_expr(e, proj_vals, expanded_proj, scopes)
+            }),
             filter: filter.as_ref().map(|e| {
                 Box::new(subst_order_by_aliases_in_expr(
                     e,
@@ -21675,14 +21651,9 @@ fn subst_active_aliases_in_expr(
         } => Expr::FunctionCall {
             name: name.clone(),
             distinct: *distinct,
-            args: match args {
-                FunctionArgs::Star => FunctionArgs::Star,
-                FunctionArgs::Exprs(es) => FunctionArgs::Exprs(
-                    es.iter()
-                        .map(|e| subst_active_aliases_in_expr(e, active_aliases, db_set, ctes))
-                        .collect(),
-                ),
-            },
+            args: args.map_exprs(|e| {
+                subst_active_aliases_in_expr(e, active_aliases, db_set, ctes)
+            }),
             filter: filter.as_ref().map(|fe| {
                 Box::new(subst_active_aliases_in_expr(
                     fe,
@@ -22697,6 +22668,118 @@ fn eval_case_rt(
     }
 }
 
+fn ordered_function_error(name: &str) -> SqliteError {
+    SqliteError::new(
+        ErrorCode::Error,
+        format!("ORDER BY may not be used with non-aggregate {name}()"),
+    )
+}
+
+#[derive(Clone)]
+struct OrderedAggregateRow {
+    keys: Vec<Value>,
+    args: Vec<RuntimeValue>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ordered_aggregate_arguments(
+    ctx: &mut ExecContext<'_>,
+    args: &FunctionArgs,
+    filter: Option<&Expr>,
+    params: &[Value],
+    group: &[EvalRow],
+    outer: &[EvalRow],
+    ctes: &CteStore,
+    distinct: Option<&KeySortOrder>,
+    preserve_subtype: bool,
+) -> Result<Vec<OrderedAggregateRow>> {
+    let enc = ctx.encoding();
+    let columns = group.first().map_or(&[][..], |row| &row.cols[..]);
+    let specs = args
+        .ordering()
+        .iter()
+        .map(|term| {
+            let nulls_last = term.nulls_last.unwrap_or(term.desc);
+            if let Some(name) = infer_expr_custom_collation_from_cols(&term.expr, columns) {
+                ctx.collations
+                    .resolve_key_sort_order(&name, term.desc, nulls_last)
+            } else {
+                Ok(KeySortOrder {
+                    desc: term.desc,
+                    nulls_last,
+                    collation: infer_expr_collation_from_cols(&term.expr, columns),
+                    custom_collation: None,
+                })
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let shared_key =
+        matches!((args.exprs(), args.ordering()), ([arg], [term]) if arg == &term.expr);
+    let mut rows: Vec<OrderedAggregateRow> = Vec::new();
+    'input: for row in group {
+        let scopes = push_scope(outer, row);
+        if let Some(filter) = filter
+            && eval_expr(ctx, filter, params, &scopes, ctes, None)?.truthiness_with_encoding(enc)
+                != Some(true)
+        {
+            continue;
+        }
+        let (keys, mut payload) = if shared_key {
+            let value = eval_expr_rt(ctx, &args.exprs()[0], params, &scopes, ctes, None)?;
+            (vec![value.value.clone()], vec![value])
+        } else {
+            let keys = args
+                .ordering()
+                .iter()
+                .map(|term| eval_expr(ctx, &term.expr, params, &scopes, ctes, None))
+                .collect::<Result<Vec<_>>>()?;
+            let payload = args
+                .exprs()
+                .iter()
+                .map(|arg| eval_expr_rt(ctx, arg, params, &scopes, ctes, None))
+                .collect::<Result<Vec<_>>>()?;
+            (keys, payload)
+        };
+        if !preserve_subtype {
+            for value in &mut payload {
+                value.subtype = 0;
+            }
+        }
+        let candidate = OrderedAggregateRow {
+            keys,
+            args: payload,
+        };
+        if let Some(spec) = distinct {
+            for previous in &mut rows {
+                if candidate.args[0]
+                    .value
+                    .cmp_sqlite_fallible(&previous.args[0].value, spec, enc)?
+                    .is_eq()
+                {
+                    // A shared one-column index overwrites its key. A separate DISTINCT
+                    // index filters input before its independently keyed sorter inserts it.
+                    if shared_key {
+                        *previous = candidate;
+                    }
+                    continue 'input;
+                }
+            }
+        }
+        rows.push(candidate);
+    }
+    fallible_sort_by(&mut rows, |a, b| {
+        for ((a, b), spec) in a.keys.iter().zip(&b.keys).zip(&specs) {
+            let order = compare_single_value(a, b, spec, enc)?;
+            if !order.is_eq() {
+                return Ok(order);
+            }
+        }
+        Ok(Ordering::Equal)
+    })?;
+    Ok(rows)
+}
+
 fn eval_expr_rt(
     ctx: &mut ExecContext<'_>,
     expr: &Expr,
@@ -23498,17 +23581,11 @@ fn eval_expr_rt(
                     .is_some_and(|(instance, _)| instance != ctx.db_set.temp_schema_instance_id())
             });
             if in_stored_sql {
-                let argc = match args {
-                    FunctionArgs::Star => 0,
-                    FunctionArgs::Exprs(args) => args.len(),
-                };
+                let argc = args.exprs().len();
                 validate_stored_function(name, argc, ctx.functions, ctx.db_set.trusted_schema())?;
             }
             if over.is_some() {
-                let (star_args, expr_list) = match args {
-                    FunctionArgs::Star => (true, &[][..]),
-                    FunctionArgs::Exprs(es) => (false, es.as_slice()),
-                };
+                let (star_args, expr_list) = (matches!(args, FunctionArgs::Star), args.exprs());
                 let _ = classify_and_validate_window_fn(
                     name,
                     star_args,
@@ -23530,7 +23607,8 @@ fn eval_expr_rt(
 
             // Check if this is an aggregate call (`count(*)` and 0-arg `count()` are both `CountStar`)
             let is_count_zero = name.eq_ignore_ascii_case("COUNT")
-                && matches!(args, FunctionArgs::Exprs(es) if es.is_empty())
+                && !matches!(args, FunctionArgs::Star)
+                && args.exprs().is_empty()
                 && ctx.functions.find_scalar(name, 0).is_none();
             let is_star = matches!(args, FunctionArgs::Star) || is_count_zero;
             let upper = name.to_ascii_uppercase();
@@ -23544,7 +23622,8 @@ fn eval_expr_rt(
             }
             let agg_kind_opt = if is_star {
                 AggregateKind::from_name(name, true)
-            } else if let FunctionArgs::Exprs(es) = args {
+            } else {
+                let es = args.exprs();
                 if ctx.functions.find_scalar(name, es.len()).is_some()
                     || ctx.functions.find_aggregate(name, es.len()).is_some()
                     || ((upper == "MIN" || upper == "MAX") && es.len() != 1)
@@ -23553,25 +23632,27 @@ fn eval_expr_rt(
                 } else {
                     AggregateKind::from_name(name, false)
                 }
-            } else {
-                None
             };
 
             if let Some(agg_kind) = agg_kind_opt {
+                if !args.ordering().is_empty() && *distinct && args.exprs().len() != 1 {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "DISTINCT aggregates must have exactly one argument",
+                    ));
+                }
                 if is_count_zero && *distinct {
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         "DISTINCT aggregates must have exactly one argument",
                     ));
                 }
-                if let FunctionArgs::Exprs(es) = args {
-                    for ae in es {
-                        if let Some(wname) = first_window_function_name_in_expr(ae) {
-                            return Err(SqliteError::new(
-                                ErrorCode::Error,
-                                format!("misuse of window function {wname}()"),
-                            ));
-                        }
+                for ae in args.all_exprs() {
+                    if let Some(wname) = first_window_function_name_in_expr(ae) {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("misuse of window function {wname}()"),
+                        ));
                     }
                 }
                 if let Some(fe) = filter
@@ -23608,15 +23689,15 @@ fn eval_expr_rt(
                         format!("misuse of aggregate function {name}()"),
                     ));
                 };
-                let (arg_coll, custom_spec_opt) = match args {
-                    FunctionArgs::Exprs(es) if es.len() == 1 => {
+                let (arg_coll, custom_spec_opt) = match args.exprs() {
+                    [arg] => {
                         let ref_cols = group_rows.first().map_or(&[][..], |r| &r.cols[..]);
-                        let custom = infer_expr_custom_collation_from_cols(&es[0], ref_cols)
+                        let custom = infer_expr_custom_collation_from_cols(arg, ref_cols)
                             .map(|cname| {
                                 ctx.collations.resolve_key_sort_order(&cname, false, false)
                             })
                             .transpose()?;
-                        (infer_expr_collation_from_cols(&es[0], ref_cols), custom)
+                        (infer_expr_collation_from_cols(arg, ref_cols), custom)
                     }
                     _ => (Collation::Binary, None),
                 };
@@ -23633,8 +23714,8 @@ fn eval_expr_rt(
                                 continue;
                             }
                         }
-                        if let FunctionArgs::Exprs(es) = args {
-                            let val = eval_expr(ctx, &es[0], params, &row_scopes, ctes, None)?;
+                        if let [arg] = args.exprs() {
+                            let val = eval_expr(ctx, arg, params, &row_scopes, ctes, None)?;
                             if val.is_null() {
                                 continue;
                             }
@@ -23658,6 +23739,34 @@ fn eval_expr_rt(
                 }
                 let agg_flags = agg_kind.function_flags();
                 let preserve_arg_subtype = agg_flags.contains(FunctionFlags::SUBTYPE);
+                // C never schedules the ordered input table for min/max.
+                if !args.ordering().is_empty()
+                    && !matches!(agg_kind, AggregateKind::Min | AggregateKind::Max)
+                {
+                    let arg_spec = custom_spec_opt.clone().unwrap_or(KeySortOrder {
+                        desc: false,
+                        nulls_last: false,
+                        collation: arg_coll,
+                        custom_collation: None,
+                    });
+                    let ordered_rows = ordered_aggregate_arguments(
+                        ctx,
+                        args,
+                        filter.as_deref(),
+                        params,
+                        group_rows,
+                        base_outer,
+                        ctes,
+                        distinct.then_some(&arg_spec),
+                        preserve_arg_subtype,
+                    )?;
+                    let mut acc = AggregateAccumulator::new_with_collation(agg_kind, false, arg_coll)
+                        .with_encoding(enc);
+                    for row in ordered_rows {
+                        acc.step_rt(&row.args)?;
+                    }
+                    return acc.finalize_rt();
+                }
                 let mut custom_distinct_seen: Vec<Value> = Vec::new();
                 let mut acc = AggregateAccumulator::new_with_collation(
                     agg_kind,
@@ -23675,7 +23784,8 @@ fn eval_expr_rt(
                     }
                     if is_star {
                         acc.step_rt(&[])?;
-                    } else if let FunctionArgs::Exprs(es) = args {
+                    } else {
+                        let es = args.exprs();
                         let mut a_vals = Vec::with_capacity(es.len());
                         for ae in es {
                             let mut rv = eval_expr_rt(ctx, ae, params, &row_scopes, ctes, None)?;
@@ -23708,8 +23818,8 @@ fn eval_expr_rt(
                 return acc.finalize_rt();
             }
 
-            if let FunctionArgs::Exprs(es) = args
-                && ctx.functions.find_scalar(name, es.len()).is_none()
+            let es = args.exprs();
+            if !is_star && ctx.functions.find_scalar(name, es.len()).is_none()
                 && let Some(def) = ctx.functions.find_aggregate(name, es.len())
             {
                 if *distinct && es.len() != 1 {
@@ -23787,43 +23897,61 @@ fn eval_expr_rt(
                     }
                 };
                 let enc = ctx.encoding();
-                for gr in group_rows {
-                    let row_scopes = push_scope(base_outer, gr);
-                    if let Some(f_expr) = filter {
-                        let fv = eval_expr(ctx, f_expr, params, &row_scopes, ctes, None)?;
-                        if fv.truthiness_with_encoding(ctx.encoding()) != Some(true) {
-                            continue;
-                        }
+                if !args.ordering().is_empty() {
+                    let ordered_rows = ordered_aggregate_arguments(
+                        ctx,
+                        args,
+                        filter.as_deref(),
+                        params,
+                        group_rows,
+                        base_outer,
+                        ctes,
+                        distinct.then_some(&arg_spec),
+                        flags.contains(FunctionFlags::SUBTYPE),
+                    )?;
+                    for row in ordered_rows {
+                        ctx.publish();
+                        catch_callback_panic("aggregate step callback", || inst.step(&row.args))?;
                     }
-                    let mut a_vals = Vec::with_capacity(es.len());
-                    for ae in es {
-                        let mut rv = eval_expr_rt(ctx, ae, params, &row_scopes, ctes, None)?;
-                        if !flags.contains(sqliters_types::FunctionFlags::SUBTYPE) {
-                            rv.subtype = 0;
-                        }
-                        a_vals.push(rv);
-                    }
-                    if *distinct && let Some(first) = a_vals.first() {
-                        if first.value.is_null() {
-                            continue;
-                        }
-                        let mut is_dup = false;
-                        for prev in &distinct_seen {
-                            if prev
-                                .cmp_sqlite_fallible(&first.value, &arg_spec, enc)?
-                                .is_eq()
-                            {
-                                is_dup = true;
-                                break;
+                } else {
+                    for gr in group_rows {
+                        let row_scopes = push_scope(base_outer, gr);
+                        if let Some(f_expr) = filter {
+                            let fv = eval_expr(ctx, f_expr, params, &row_scopes, ctes, None)?;
+                            if fv.truthiness_with_encoding(ctx.encoding()) != Some(true) {
+                                continue;
                             }
                         }
-                        if is_dup {
-                            continue;
+                        let mut a_vals = Vec::with_capacity(es.len());
+                        for ae in es {
+                            let mut rv = eval_expr_rt(ctx, ae, params, &row_scopes, ctes, None)?;
+                            if !flags.contains(sqliters_types::FunctionFlags::SUBTYPE) {
+                                rv.subtype = 0;
+                            }
+                            a_vals.push(rv);
                         }
-                        distinct_seen.push(first.value.clone());
+                        if *distinct && let Some(first) = a_vals.first() {
+                            if first.value.is_null() {
+                                continue;
+                            }
+                            let mut is_dup = false;
+                            for prev in &distinct_seen {
+                                if prev
+                                    .cmp_sqlite_fallible(&first.value, &arg_spec, enc)?
+                                    .is_eq()
+                                {
+                                    is_dup = true;
+                                    break;
+                                }
+                            }
+                            if is_dup {
+                                continue;
+                            }
+                            distinct_seen.push(first.value.clone());
+                        }
+                        ctx.publish();
+                        catch_callback_panic("aggregate step callback", || inst.step(&a_vals))?;
                     }
-                    ctx.publish();
-                    catch_callback_panic("aggregate step callback", || inst.step(&a_vals))?;
                 }
                 ctx.publish();
                 let out = catch_callback_panic("aggregate finalize callback", || inst.finalize())?;
@@ -23840,10 +23968,10 @@ fn eval_expr_rt(
                 return Ok(out);
             }
 
-            let (star_args, expr_list) = match args {
-                FunctionArgs::Star => (true, &[][..]),
-                FunctionArgs::Exprs(es) => (false, es.as_slice()),
-            };
+            if !args.ordering().is_empty() {
+                return Err(ordered_function_error(name));
+            }
+            let (star_args, expr_list) = (matches!(args, FunctionArgs::Star), args.exprs());
             {
                 let _tf_guard =
                     sqliters_vdbe::TestFunctionsScope::enter(ctx.runtime.enable_test_functions);
@@ -27101,10 +27229,8 @@ fn mark_expr_new_col_refs(expr: &Expr, tbl: &TableSchema, mask: &mut u32) {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for a in es {
-                    mark_expr_new_col_refs(a, tbl, mask);
-                }
+            for a in args.all_exprs() {
+                mark_expr_new_col_refs(a, tbl, mask);
             }
             if let Some(f) = filter {
                 mark_expr_new_col_refs(f, tbl, mask);
@@ -30272,10 +30398,8 @@ fn validate_collations_in_expr(expr: &Expr, collations: &CollationRegistry) -> R
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    validate_collations_in_expr(e, collations)?;
-                }
+            for e in args.all_exprs() {
+                validate_collations_in_expr(e, collations)?;
             }
             if let Some(fe) = filter {
                 validate_collations_in_expr(fe, collations)?;
@@ -31041,10 +31165,7 @@ fn expr_mentions_implicit_rowid(expr: &Expr, tbl: &TableSchema) -> bool {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            let args_r = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => es.iter().any(|e| expr_mentions_implicit_rowid(e, tbl)),
-            };
+            let args_r = args.all_exprs().any(|e| expr_mentions_implicit_rowid(e, tbl));
             let over_r = match over {
                 Some(WindowRef::Spec(ws)) => {
                     ws.partition_by
@@ -31129,10 +31250,7 @@ pub(crate) fn expr_mentions_column(expr: &Expr, pred: &dyn Fn(&ColumnRef) -> boo
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            let args_r = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => es.iter().any(|e| expr_mentions_column(e, pred)),
-            };
+            let args_r = args.all_exprs().any(|e| expr_mentions_column(e, pred));
             let over_r = match over {
                 Some(WindowRef::Spec(ws)) => {
                     ws.partition_by
@@ -41943,10 +42061,7 @@ fn validate_index_ddl_expr(
             ..
         } => {
             let fn_lower = name.to_ascii_lowercase();
-            let args = match fn_args {
-                FunctionArgs::Exprs(v) => v.as_slice(),
-                FunctionArgs::Star => &[][..],
-            };
+            let args = fn_args.exprs();
             // (A generated column may call the date functions; C objects to 'now' only when
             // the column is computed.)
             if context_label != "generated columns"
@@ -45735,17 +45850,15 @@ fn collect_self_table_qualifier_edits_in_expr(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    collect_self_table_qualifier_edits_in_expr(
-                        e,
-                        schema_name,
-                        old_tbl,
-                        new_tbl,
-                        spans,
-                        edits,
-                    );
-                }
+            for e in args.all_exprs() {
+                collect_self_table_qualifier_edits_in_expr(
+                    e,
+                    schema_name,
+                    old_tbl,
+                    new_tbl,
+                    spans,
+                    edits,
+                );
             }
             if let Some(f) = filter {
                 collect_self_table_qualifier_edits_in_expr(
@@ -46841,21 +46954,19 @@ fn collect_table_rename_edits_in_expr(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    collect_table_rename_edits_in_expr(
-                        e,
-                        view_db_id,
-                        target_db_id,
-                        old_tbl,
-                        new_tbl,
-                        cte_names,
-                        scopes,
-                        db_set,
-                        spans,
-                        edits,
-                    );
-                }
+            for e in args.all_exprs() {
+                collect_table_rename_edits_in_expr(
+                    e,
+                    view_db_id,
+                    target_db_id,
+                    old_tbl,
+                    new_tbl,
+                    cte_names,
+                    scopes,
+                    db_set,
+                    spans,
+                    edits,
+                );
             }
             if let Some(f) = filter {
                 collect_table_rename_edits_in_expr(
@@ -48329,22 +48440,20 @@ fn collect_col_rename_edits_in_expr(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    collect_col_rename_edits_in_expr(
-                        e,
-                        view_db_id,
-                        target_db_id,
-                        target_tbl,
-                        old_col,
-                        new_col,
-                        ctes,
-                        scopes,
-                        db_set,
-                        spans,
-                        edits,
-                    );
-                }
+            for e in args.all_exprs() {
+                collect_col_rename_edits_in_expr(
+                    e,
+                    view_db_id,
+                    target_db_id,
+                    target_tbl,
+                    old_col,
+                    new_col,
+                    ctes,
+                    scopes,
+                    db_set,
+                    spans,
+                    edits,
+                );
             }
             if let Some(f) = filter {
                 collect_col_rename_edits_in_expr(
@@ -49606,6 +49715,7 @@ fn column_default_is_constant_or_function(expr: &Expr) -> bool {
             filter.is_none() && over.is_none() && match args {
                 FunctionArgs::Star => true,
                 FunctionArgs::Exprs(args) => args.iter().all(is_constant),
+                FunctionArgs::Ordered { .. } => false,
             }
         }
     }
@@ -54555,10 +54665,8 @@ fn collect_expr_roots_rec(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    collect_expr_roots_rec(e, db_set, cte_stack, view_stack, seen, out);
-                }
+            for e in args.all_exprs() {
+                collect_expr_roots_rec(e, db_set, cte_stack, view_stack, seen, out);
             }
             if let Some(f) = filter {
                 collect_expr_roots_rec(f, db_set, cte_stack, view_stack, seen, out);
@@ -58842,18 +58950,16 @@ fn collect_agg_col_scope_refs(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for a in es {
-                    collect_agg_col_scope_refs(
-                        a,
-                        scopes,
-                        excluded_cols,
-                        db_set,
-                        ctes,
-                        saw_any,
-                        refs_scope,
-                    );
-                }
+            for a in args.all_exprs() {
+                collect_agg_col_scope_refs(
+                    a,
+                    scopes,
+                    excluded_cols,
+                    db_set,
+                    ctes,
+                    saw_any,
+                    refs_scope,
+                );
             }
             if let Some(fe) = filter {
                 collect_agg_col_scope_refs(
@@ -59101,18 +59207,16 @@ fn resolve_agg_owner_scope_idx(
     let mut saw_any = false;
     let mut refs_scope = vec![false; scopes.len()];
     let mut excluded_cols = Vec::new();
-    if let FunctionArgs::Exprs(es) = args {
-        for ae in es {
-            collect_agg_col_scope_refs(
-                ae,
-                scopes,
-                &mut excluded_cols,
-                db_set,
-                ctes,
-                &mut saw_any,
-                &mut refs_scope,
-            );
-        }
+    for ae in args.all_exprs() {
+        collect_agg_col_scope_refs(
+            ae,
+            scopes,
+            &mut excluded_cols,
+            db_set,
+            ctes,
+            &mut saw_any,
+            &mut refs_scope,
+        );
     }
     if let Some(fe) = filter {
         collect_agg_col_scope_refs(
@@ -59155,8 +59259,7 @@ fn expr_has_agg_owned_by_target(
             ..
         } => {
             if let Some(wref) = over {
-                if let FunctionArgs::Exprs(es) = args
-                    && es.iter().any(|ae| {
+                if args.all_exprs().any(|ae| {
                         expr_has_agg_owned_by_target(
                             ae, target_idx, cur_scopes, defs, db_set, ctes, functions,
                         )
@@ -59199,10 +59302,7 @@ fn expr_has_agg_owned_by_target(
                 return false;
             }
 
-            let (is_star, arg_count) = match args {
-                FunctionArgs::Star => (true, 0),
-                FunctionArgs::Exprs(es) => (false, es.len()),
-            };
+            let (is_star, arg_count) = (matches!(args, FunctionArgs::Star), args.exprs().len());
             let is_agg_fn = if !is_star && functions.find_scalar(name, arg_count).is_some() {
                 false
             } else if functions.has_aggregate_name(name) {
@@ -59222,8 +59322,7 @@ fn expr_has_agg_owned_by_target(
             {
                 return true;
             }
-            if let FunctionArgs::Exprs(es) = args
-                && es.iter().any(|ae| {
+            if args.all_exprs().any(|ae| {
                     expr_has_agg_owned_by_target(
                         ae, target_idx, cur_scopes, defs, db_set, ctes, functions,
                     )
@@ -59597,17 +59696,15 @@ fn validate_subquery_from_tables_in_expr_static(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for ae in es {
-                    validate_subquery_from_tables_in_expr_static(
-                        ae,
-                        outer_scopes,
-                        db_set,
-                        ctes,
-                        functions,
-                        visited_ctes,
-                    )?;
-                }
+            for ae in args.all_exprs() {
+                validate_subquery_from_tables_in_expr_static(
+                    ae,
+                    outer_scopes,
+                    db_set,
+                    ctes,
+                    functions,
+                    visited_ctes,
+                )?;
             }
             if let Some(fe) = filter {
                 validate_subquery_from_tables_in_expr_static(
@@ -59798,11 +59895,9 @@ fn first_regular_agg_in_order_by(
             ..
         } => {
             if let Some(wref) = over {
-                if let FunctionArgs::Exprs(es) = args {
-                    for e in es {
-                        if let Some(found) = first_regular_agg_in_order_by(e, defs, functions) {
-                            return Some(found);
-                        }
+                for e in args.all_exprs() {
+                    if let Some(found) = first_regular_agg_in_order_by(e, defs, functions) {
+                        return Some(found);
                     }
                 }
                 if let Some(fe) = filter
@@ -59825,10 +59920,7 @@ fn first_regular_agg_in_order_by(
                 }
                 return None;
             }
-            let (is_star, arg_count) = match args {
-                FunctionArgs::Star => (true, 0),
-                FunctionArgs::Exprs(es) => (false, es.len()),
-            };
+            let (is_star, arg_count) = (matches!(args, FunctionArgs::Star), args.exprs().len());
             let is_agg = if !is_star && functions.find_scalar(name, arg_count).is_some() {
                 false
             } else if functions.find_aggregate(name, arg_count).is_some() {
@@ -59845,11 +59937,9 @@ fn first_regular_agg_in_order_by(
             if is_agg {
                 return Some(name.clone());
             }
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    if let Some(found) = first_regular_agg_in_order_by(e, defs, functions) {
-                        return Some(found);
-                    }
+            for e in args.all_exprs() {
+                if let Some(found) = first_regular_agg_in_order_by(e, defs, functions) {
+                    return Some(found);
                 }
             }
             if let Some(fe) = filter
@@ -60137,21 +60227,9 @@ fn subst_order_by_aliases_static(
         } => Expr::FunctionCall {
             name: name.clone(),
             distinct: *distinct,
-            args: match args {
-                FunctionArgs::Star => FunctionArgs::Star,
-                FunctionArgs::Exprs(es) => FunctionArgs::Exprs(
-                    es.iter()
-                        .map(|e| {
-                            subst_order_by_aliases_static(
-                                e,
-                                expanded_proj,
-                                sample_cols,
-                                outer_scopes,
-                            )
-                        })
-                        .collect(),
-                ),
-            },
+            args: args.map_exprs(|e| {
+                subst_order_by_aliases_static(e, expanded_proj, sample_cols, outer_scopes)
+            }),
             filter: filter.as_ref().map(|e| {
                 Box::new(subst_order_by_aliases_static(
                     e,
@@ -61770,14 +61848,14 @@ fn validate_expr_static_with_win_stage(
             filter,
             over,
         } => {
-            let (is_star, arg_count) = match args {
-                FunctionArgs::Star => (true, 0),
-                FunctionArgs::Exprs(es) => (false, es.len()),
-            };
+            let (is_star, arg_count) = (matches!(args, FunctionArgs::Star), args.exprs().len());
             if ctes.in_persistent_sql() {
                 validate_stored_function(name, arg_count, functions, db_set.trusted_schema())?;
             }
             if let Some(over_ref) = over {
+                if !args.ordering().is_empty() {
+                    return Err(ordered_function_error(name));
+                }
                 let fn_kind = classify_and_validate_window_fn(
                     name, is_star, arg_count, *distinct, functions,
                 )?;
@@ -61805,21 +61883,19 @@ fn validate_expr_static_with_win_stage(
                 } else {
                     scopes
                 };
-                if let FunctionArgs::Exprs(es) = args {
-                    for ae in es {
-                        validate_expr_static_with_win(
-                            ae,
-                            win_sub_scopes,
-                            db_set,
-                            ctes,
-                            functions,
-                            allow_agg && !inside_agg,
-                            false,
-                            false,
-                            resolved_defs,
-                            visited_ctes,
-                        )?;
-                    }
+                for ae in args.all_exprs() {
+                    validate_expr_static_with_win(
+                        ae,
+                        win_sub_scopes,
+                        db_set,
+                        ctes,
+                        functions,
+                        allow_agg && !inside_agg,
+                        false,
+                        false,
+                        resolved_defs,
+                        visited_ctes,
+                    )?;
                 }
                 if let Some(fe) = filter {
                     validate_expr_static_with_win(
@@ -61903,21 +61979,19 @@ fn validate_expr_static_with_win_stage(
                         format!("wrong number of arguments to function {name}()"),
                     ));
                 }
-                if let FunctionArgs::Exprs(es) = args {
-                    for ae in es {
-                        validate_expr_static_with_win(
-                            ae,
-                            scopes,
-                            db_set,
-                            ctes,
-                            functions,
-                            false,
-                            true,
-                            false,
-                            resolved_defs,
-                            visited_ctes,
-                        )?;
-                    }
+                for ae in args.all_exprs() {
+                    validate_expr_static_with_win(
+                        ae,
+                        scopes,
+                        db_set,
+                        ctes,
+                        functions,
+                        false,
+                        true,
+                        false,
+                        resolved_defs,
+                        visited_ctes,
+                    )?;
                 }
                 if let Some(fe) = filter {
                     validate_expr_static_with_win(
@@ -61961,6 +62035,9 @@ fn validate_expr_static_with_win_stage(
                 is_agg_fn || (allow_agg && !inside_agg),
             );
             ctes.validate_function_resolution(name, function_resolution)?;
+            if !args.ordering().is_empty() && !is_agg_fn {
+                return Err(ordered_function_error(name));
+            }
             if is_agg_fn {
                 let owner_idx =
                     resolve_agg_owner_scope_idx(args, filter.as_deref(), scopes, db_set, ctes);
@@ -61968,21 +62045,19 @@ fn validate_expr_static_with_win_stage(
                 if let Some(s) = child_scopes.get_mut(owner_idx) {
                     s.agg_group_rows = None;
                 }
-                if let FunctionArgs::Exprs(es) = args {
-                    for ae in es {
-                        validate_expr_static_with_win(
-                            ae,
-                            &child_scopes,
-                            db_set,
-                            ctes,
-                            functions,
-                            false,
-                            true,
-                            false,
-                            resolved_defs,
-                            visited_ctes,
-                        )?;
-                    }
+                for ae in args.all_exprs() {
+                    validate_expr_static_with_win(
+                        ae,
+                        &child_scopes,
+                        db_set,
+                        ctes,
+                        functions,
+                        false,
+                        true,
+                        false,
+                        resolved_defs,
+                        visited_ctes,
+                    )?;
                 }
                 if let Some(fe) = filter {
                     validate_expr_static_with_win(
@@ -62321,10 +62396,8 @@ fn reject_raise_in_top_level_expr(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    reject_raise_in_top_level_expr(e, db_set, ctes, visited_views)?;
-                }
+            for e in args.all_exprs() {
+                reject_raise_in_top_level_expr(e, db_set, ctes, visited_views)?;
             }
             if let Some(f) = filter {
                 reject_raise_in_top_level_expr(f, db_set, ctes, visited_views)?;

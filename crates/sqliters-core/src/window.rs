@@ -51,11 +51,9 @@ pub fn first_window_function_name_in_expr(expr: &Expr) -> Option<&str> {
             if over.is_some() {
                 return Some(name.as_str());
             }
-            if let FunctionArgs::Exprs(es) = args {
-                for a in es {
-                    if let Some(found) = first_window_function_name_in_expr(a) {
-                        return Some(found);
-                    }
+            for a in args.all_exprs() {
+                if let Some(found) = first_window_function_name_in_expr(a) {
+                    return Some(found);
                 }
             }
             if let Some(fe) = filter
@@ -224,10 +222,7 @@ fn expr_references_agg_in_defs(expr: &Expr, defs: &[(String, ResolvedWindowSpec)
             {
                 return true;
             }
-            let in_args = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => es.iter().any(|e| expr_references_agg_in_defs(e, defs)),
-            };
+            let in_args = args.all_exprs().any(|e| expr_references_agg_in_defs(e, defs));
             in_args
                 || filter
                     .as_deref()
@@ -517,11 +512,9 @@ fn collect_resolved_specs_in_expr(
                 out.push(spec);
                 return true;
             }
-            if let FunctionArgs::Exprs(es) = args {
-                for a in es {
-                    if !collect_resolved_specs_in_expr(a, defs, out) {
-                        return false;
-                    }
+            for a in args.all_exprs() {
+                if !collect_resolved_specs_in_expr(a, defs, out) {
+                    return false;
                 }
             }
             if let Some(fe) = filter
@@ -679,12 +672,7 @@ fn expr_only_references_partition_terms(expr: &Expr, partition_by: &[Expr]) -> b
             if over.is_some() || filter.is_some() || expr_contains_aggregate(expr) {
                 return false;
             }
-            match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => es
-                    .iter()
-                    .all(|a| expr_only_references_partition_terms(a, partition_by)),
-            }
+            args.all_exprs().all(|a| expr_only_references_partition_terms(a, partition_by))
         }
         Expr::RowValue(es) => es
             .iter()
@@ -1261,10 +1249,7 @@ fn check_aliased_win_inner(
             over,
             ..
         } => {
-            let arg_count = match args {
-                FunctionArgs::Star => 0,
-                FunctionArgs::Exprs(es) => es.len(),
-            };
+            let arg_count = args.exprs().len();
             let is_star = matches!(args, FunctionArgs::Star);
             let is_agg = if over.is_some()
                 || (!is_star && functions.find_scalar(name, arg_count).is_some())
@@ -1284,16 +1269,14 @@ fn check_aliased_win_inner(
             };
             // Inside an aggregate or window function call, `NC_AllowWin` is cleared!
             let child_allow = allow_here && over.is_none() && !is_agg;
-            if let FunctionArgs::Exprs(es) = args {
-                for a in es {
-                    check_aliased_win_inner(
-                        a,
-                        window_aliases,
-                        sample_cols,
-                        child_allow,
-                        functions,
-                    )?;
-                }
+            for a in args.all_exprs() {
+                check_aliased_win_inner(
+                    a,
+                    window_aliases,
+                    sample_cols,
+                    child_allow,
+                    functions,
+                )?;
             }
             if let Some(fe) = filter {
                 check_aliased_win_inner(fe, window_aliases, sample_cols, false, functions)?;
@@ -1476,10 +1459,7 @@ pub(crate) fn collect_and_rewrite_window_calls(
             filter,
             over: Some(over_ref),
         } => {
-            let (is_star, raw_args) = match args {
-                FunctionArgs::Star => (true, &[][..]),
-                FunctionArgs::Exprs(es) => (false, es.as_slice()),
-            };
+            let (is_star, raw_args) = (matches!(args, FunctionArgs::Star), args.exprs());
             // Nested window calls inside args / filter / OVER are forbidden!
             for ae in raw_args {
                 if let Some(nested) = first_window_function_name_in_expr(ae) {
@@ -1568,10 +1548,7 @@ pub(crate) fn collect_and_rewrite_window_calls(
             over: None,
         } => {
             // Regular aggregate calls cannot contain window functions (`windowerr-2.1`: `SELECT sum(sum(a) OVER ())`)
-            let arg_count = match args {
-                FunctionArgs::Star => 0,
-                FunctionArgs::Exprs(es) => es.len(),
-            };
+            let arg_count = args.exprs().len();
             let is_star = matches!(args, FunctionArgs::Star);
             let is_agg = if !is_star && functions.find_scalar(name, arg_count).is_some() {
                 false
@@ -1588,14 +1565,12 @@ pub(crate) fn collect_and_rewrite_window_calls(
                 }
             };
             if is_agg {
-                if let FunctionArgs::Exprs(es) = args {
-                    for ae in es {
-                        if let Some(nested) = first_window_function_name_in_expr(ae) {
-                            return Err(SqliteError::new(
-                                ErrorCode::Error,
-                                format!("misuse of window function {nested}()"),
-                            ));
-                        }
+                for ae in args.all_exprs() {
+                    if let Some(nested) = first_window_function_name_in_expr(ae) {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("misuse of window function {nested}()"),
+                        ));
                     }
                 }
                 if let Some(fe) = filter
@@ -1608,22 +1583,9 @@ pub(crate) fn collect_and_rewrite_window_calls(
                 }
                 return Ok(expr.clone());
             }
-            let new_args = match args {
-                FunctionArgs::Star => FunctionArgs::Star,
-                FunctionArgs::Exprs(es) => {
-                    let mut out = Vec::with_capacity(es.len());
-                    for ae in es {
-                        out.push(collect_and_rewrite_window_calls(
-                            ae,
-                            resolved_defs,
-                            functions,
-                            alias_subst,
-                            out_calls,
-                        )?);
-                    }
-                    FunctionArgs::Exprs(out)
-                }
-            };
+            let new_args = args.try_map_exprs(|e| {
+                collect_and_rewrite_window_calls(e, resolved_defs, functions, alias_subst, out_calls)
+            })?;
             let new_filter = match filter {
                 Some(fe) => Some(Box::new(collect_and_rewrite_window_calls(
                     fe,
@@ -2186,10 +2148,7 @@ fn expr_uses_win_slot(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_uses_win_slot)
         }
         Expr::FunctionCall { args, filter, .. } => {
-            let in_args = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => es.iter().any(expr_uses_win_slot),
-            };
+            let in_args = args.all_exprs().any(expr_uses_win_slot);
             in_args || filter.as_deref().is_some_and(expr_uses_win_slot)
         }
         Expr::RowValue(elems) => elems.iter().any(expr_uses_win_slot),

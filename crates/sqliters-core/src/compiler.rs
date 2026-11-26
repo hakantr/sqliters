@@ -2643,12 +2643,7 @@ fn expr_covered_by_index_with_mode(
             if !over_ok {
                 return false;
             }
-            let args_ok = match args {
-                FunctionArgs::Star => true,
-                FunctionArgs::Exprs(es) => es
-                    .iter()
-                    .all(|e| covered(e)),
-            };
+            let args_ok = args.all_exprs().all(|e| covered(e));
             let filter_ok = filter
                 .as_deref()
                 .is_none_or(|f| covered(f));
@@ -2872,10 +2867,7 @@ pub fn expr_is_table_independent(expr: &Expr) -> bool {
                 return false;
             }
             let _ = name;
-            match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => es.iter().all(expr_is_table_independent),
-            }
+            args.all_exprs().all(expr_is_table_independent)
         }
     }
 }
@@ -2895,7 +2887,7 @@ pub(crate) fn is_aggregate_function_call(
                 || functions.has_aggregate_name(name)
                 || AggregateKind::from_name(name, true).is_some()
         }
-        FunctionArgs::Exprs(es) => {
+        FunctionArgs::Exprs(es) | FunctionArgs::Ordered { exprs: es, .. } => {
             if functions.find_scalar(name, es.len()).is_some() {
                 false
             } else if functions.find_aggregate(name, es.len()).is_some()
@@ -2926,12 +2918,7 @@ pub fn expr_contains_aggregate_with_functions(expr: &Expr, functions: &FunctionR
             ..
         } => {
             if let Some(wref) = over {
-                let in_args = match args {
-                    FunctionArgs::Star => false,
-                    FunctionArgs::Exprs(es) => es
-                        .iter()
-                        .any(|e| expr_contains_aggregate_with_functions(e, functions)),
-                };
+                let in_args = args.all_exprs().any(|e| expr_contains_aggregate_with_functions(e, functions));
                 let in_over = match wref {
                     WindowRef::Name(_) => false,
                     WindowRef::Spec(ws) => {
@@ -2955,12 +2942,7 @@ pub fn expr_contains_aggregate_with_functions(expr: &Expr, functions: &FunctionR
             filter
                 .as_deref()
                 .is_some_and(|e| expr_contains_aggregate_with_functions(e, functions))
-                || match args {
-                    FunctionArgs::Star => false,
-                    FunctionArgs::Exprs(es) => es
-                        .iter()
-                        .any(|e| expr_contains_aggregate_with_functions(e, functions)),
-                }
+                || args.all_exprs().any(|e| expr_contains_aggregate_with_functions(e, functions))
         }
         Expr::Unary { expr, .. }
         | Expr::Collate { expr, .. }
@@ -3086,10 +3068,7 @@ pub fn expr_contains_subquery(expr: &Expr) -> bool {
             name.eq_ignore_ascii_case("rtreecheck")
                 || over.is_some()
                 || filter.as_deref().is_some_and(expr_contains_subquery)
-                || match args {
-                    FunctionArgs::Star => false,
-                    FunctionArgs::Exprs(es) => es.iter().any(expr_contains_subquery),
-                }
+                || args.all_exprs().any(expr_contains_subquery)
         }
         _ => false,
     }
@@ -3115,6 +3094,20 @@ pub fn expr_column_label(expr: &Expr) -> String {
             FunctionArgs::Exprs(es) => {
                 let inner: Vec<String> = es.iter().map(expr_column_label).collect();
                 format!("{name}({})", inner.join(","))
+            }
+            FunctionArgs::Ordered { exprs, order_by } => {
+                let inner: Vec<_> = exprs.iter().map(expr_column_label).collect();
+                let ordering: Vec<_> = order_by.iter().map(|term| {
+                    let mut label = expr_column_label(&term.expr);
+                    if term.desc { label.push_str(" DESC"); }
+                    match term.nulls_last {
+                        Some(true) => label.push_str(" NULLS LAST"),
+                        Some(false) => label.push_str(" NULLS FIRST"),
+                        None => {}
+                    }
+                    label
+                }).collect();
+                format!("{name}({} ORDER BY {})", inner.join(","), ordering.join(","))
             }
         },
         Expr::Cast { expr, type_name } => {
@@ -6195,12 +6188,7 @@ fn expr_uses_select_alias(
                     .is_some_and(|e| expr_uses_select_alias(e, expanded, tbl))
         }
         Expr::FunctionCall { args, filter, .. } => {
-            let in_args = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => {
-                    es.iter().any(|e| expr_uses_select_alias(e, expanded, tbl))
-                }
-            };
+            let in_args = args.all_exprs().any(|e| expr_uses_select_alias(e, expanded, tbl));
             in_args
                 || filter
                     .as_ref()
@@ -6752,10 +6740,14 @@ fn compile_expr(
                     format!("misuse of window function {name}()"),
                 ));
             }
-            let (star_args, expr_list) = match args {
-                FunctionArgs::Star => (true, Vec::new()),
-                FunctionArgs::Exprs(es) => (false, es.clone()),
-            };
+            if !args.ordering().is_empty() {
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    format!("ORDER BY may not be used with non-aggregate {name}()"),
+                ));
+            }
+            let star_args = matches!(args, FunctionArgs::Star);
+            let expr_list = args.exprs().to_vec();
             functions.validate_call(
                 name,
                 star_args,
@@ -6955,7 +6947,7 @@ fn expr_is_constant_at_prepare(expr: &Expr, functions: &FunctionRegistry) -> boo
             Expr::FunctionCall { name, args, filter, over, .. } => {
                 filter.is_none() && over.is_none() && match args {
                     FunctionArgs::Exprs(args) => constant_function(name, args.len()),
-                    FunctionArgs::Star => false,
+                    FunctionArgs::Star | FunctionArgs::Ordered { .. } => false,
                 }
             }
             Expr::Like { op, escape, .. } => {
@@ -7136,6 +7128,7 @@ fn is_pure_count_star_projection(projection: &[ResultColumn]) -> bool {
         } if name.eq_ignore_ascii_case("count") => match args {
             FunctionArgs::Star => true,
             FunctionArgs::Exprs(es) => es.is_empty(),
+            FunctionArgs::Ordered { .. } => false,
         },
         _ => false,
     }
@@ -7661,10 +7654,7 @@ fn expr_has_agg_for_explain(expr: &Expr) -> bool {
             {
                 return true;
             }
-            if let FunctionArgs::Exprs(es) = args {
-                return es.iter().any(expr_has_agg_for_explain);
-            }
-            false
+            args.all_exprs().any(expr_has_agg_for_explain)
         }
         Expr::Unary { expr: e, .. }
         | Expr::Collate { expr: e, .. }
@@ -7774,12 +7764,7 @@ fn expr_needs_ephemeral_in_db_set(
             if over.is_some() {
                 return true;
             }
-            let args_ephem = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => es
-                    .iter()
-                    .any(|e| expr_needs_ephemeral_in_db_set(e, ctes, db_set, depth + 1)),
-            };
+            let args_ephem = args.all_exprs().any(|e| expr_needs_ephemeral_in_db_set(e, ctes, db_set, depth + 1));
             args_ephem
                 || filter
                     .as_deref()
@@ -8383,12 +8368,9 @@ fn expr_reads_target(
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            let args_r = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::Exprs(es) => es.iter().any(|e| {
-                    expr_reads_target(e, ctes, target_db_id, target_tbl_name, db_set, depth + 1)
-                }),
-            };
+            let args_r = args.all_exprs().any(|e| {
+                expr_reads_target(e, ctes, target_db_id, target_tbl_name, db_set, depth + 1)
+            });
             args_r
                 || filter.as_deref().is_some_and(|f| {
                     expr_reads_target(f, ctes, target_db_id, target_tbl_name, db_set, depth + 1)
@@ -8711,10 +8693,8 @@ fn emit_explain_expr_literals(prog: &mut VdbeProgram, expr: &Expr) {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    emit_explain_expr_literals(prog, e);
-                }
+            for e in args.all_exprs() {
+                emit_explain_expr_literals(prog, e);
             }
             if let Some(f) = filter {
                 emit_explain_expr_literals(prog, f);

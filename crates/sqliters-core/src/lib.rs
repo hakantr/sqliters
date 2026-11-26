@@ -53,7 +53,7 @@ pub use sqliters_pager::{
 };
 use sqliters_pager::{PagerOpenOptions, TransactionState};
 use sqliters_syntax::{
-    BindParam, Expr, FromClause, FunctionArgs, InsertSource, PragmaValue, ResultColumn, SelectCore,
+    BindParam, Expr, FromClause, InsertSource, PragmaValue, ResultColumn, SelectCore,
     SelectStmt, Stmt, TableOrSubquery, UpsertAction, WindowFrameBound, WindowRef, WindowSpec, parse_one,
     parse_one_for_prepare, parse_one_for_prepare_limited,
 };
@@ -7352,12 +7352,7 @@ fn expr_references_temp_catalog(expr: &Expr, db_set: &DatabaseSet) -> bool {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            let args_ref = match args {
-                FunctionArgs::Exprs(es) => {
-                    es.iter().any(|e| expr_references_temp_catalog(e, db_set))
-                }
-                _ => false,
-            };
+            let args_ref = args.all_exprs().any(|e| expr_references_temp_catalog(e, db_set));
             args_ref
                 || filter
                     .as_ref()
@@ -17242,9 +17237,15 @@ fn collect_expr_params(expr: &Expr, max_idx: &mut usize, named: &mut HashMap<Str
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for a in es {
-                    collect_expr_params(a, max_idx, named);
+            for a in args.all_exprs() {
+                collect_expr_params(a, max_idx, named);
+            }
+            // The parser counts variables even in an ORDER BY ignored by a zero-argument call.
+            if let sqliters_syntax::FunctionArgs::Ordered { exprs, order_by } = args
+                && exprs.is_empty()
+            {
+                for term in order_by {
+                    collect_expr_params(&term.expr, max_idx, named);
                 }
             }
             if let Some(f) = filter {

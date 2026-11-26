@@ -780,6 +780,83 @@ pub enum LikeOp {
 pub enum FunctionArgs {
     Star,
     Exprs(Vec<Expr>),
+    Ordered {
+        exprs: Vec<Expr>,
+        order_by: Vec<OrderByTerm>,
+    },
+}
+
+impl FunctionArgs {
+    pub fn exprs(&self) -> &[Expr] {
+        match self {
+            Self::Star => &[],
+            Self::Exprs(exprs) | Self::Ordered { exprs, .. } => exprs,
+        }
+    }
+
+    pub fn ordering(&self) -> &[OrderByTerm] {
+        match self {
+            Self::Ordered { exprs, order_by } if !exprs.is_empty() => order_by,
+            _ => &[],
+        }
+    }
+
+    pub fn all_exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.exprs()
+            .iter()
+            .chain(self.ordering().iter().map(|term| &term.expr))
+    }
+
+    pub fn all_exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let (exprs, order_by): (&mut [Expr], &mut [OrderByTerm]) = match self {
+            Self::Star => (&mut [], &mut []),
+            Self::Exprs(exprs) => (exprs, &mut []),
+            Self::Ordered { exprs, order_by } => {
+                if exprs.is_empty() {
+                    (exprs, &mut [])
+                } else {
+                    (exprs, order_by)
+                }
+            }
+        };
+        exprs
+            .iter_mut()
+            .chain(order_by.iter_mut().map(|term| &mut term.expr))
+    }
+
+    pub fn map_exprs(&self, mut map: impl FnMut(&Expr) -> Expr) -> Self {
+        self.try_map_exprs(|expr| Ok::<_, std::convert::Infallible>(map(expr)))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    pub fn try_map_exprs<E>(
+        &self,
+        mut map: impl FnMut(&Expr) -> Result<Expr, E>,
+    ) -> Result<Self, E> {
+        if matches!(self, Self::Star) {
+            return Ok(Self::Star);
+        }
+        let exprs = self
+            .exprs()
+            .iter()
+            .map(&mut map)
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Self::Ordered { order_by, .. } = self {
+            let order_by = order_by
+                .iter()
+                .map(|term| {
+                    Ok(OrderByTerm {
+                        expr: map(&term.expr)?,
+                        desc: term.desc,
+                        nulls_last: term.nulls_last,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Self::Ordered { exprs, order_by })
+        } else {
+            Ok(Self::Exprs(exprs))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

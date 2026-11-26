@@ -4,7 +4,7 @@
 
 use sqliters_syntax::{
     ColumnRef, CommonTableExpr, ConflictAction, CreateTriggerStmt, DeleteStmt, Expr, FromClause,
-    FunctionArgs, IndexedColumn, InsertSource, InsertStmt, JoinClause, JoinConstraint, LimitClause,
+    IndexedColumn, InsertSource, InsertStmt, JoinClause, JoinConstraint, LimitClause,
     OrderByTerm, QualifiedName, ResultColumn, SelectBody, SelectCore, SelectStmt, SetAssignment,
     TableOrSubquery, TriggerEvent, TriggerStep, TriggerTiming, UpdateStmt, UpsertAction,
     UpsertClause, UpsertTarget, WindowFrame, WindowFrameBound, WindowRef, WindowSpec,
@@ -644,10 +644,8 @@ fn validate_trig_expr_no_params(expr: &Expr) -> Result<()> {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    validate_trig_expr_no_params(e)?;
-                }
+            for e in args.all_exprs() {
+                validate_trig_expr_no_params(e)?;
             }
             if let Some(f) = filter {
                 validate_trig_expr_no_params(f)?;
@@ -929,10 +927,8 @@ fn replace_bind_in_expr(expr: &mut Expr) {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    replace_bind_in_expr(e);
-                }
+            for e in args.all_exprs_mut() {
+                replace_bind_in_expr(e);
             }
             if let Some(f) = filter {
                 replace_bind_in_expr(f);
@@ -1702,21 +1698,9 @@ fn fix_trig_expr(
             filter,
             over,
         } => {
-            let fixed_args = match args {
-                FunctionArgs::Star => FunctionArgs::Star,
-                FunctionArgs::Exprs(es) => {
-                    let mut out = Vec::with_capacity(es.len());
-                    for e in es {
-                        out.push(fix_trig_expr(
-                            trigger_name,
-                            db_schema_name,
-                            e,
-                            in_scope_ctes,
-                        )?);
-                    }
-                    FunctionArgs::Exprs(out)
-                }
-            };
+            let fixed_args = args.try_map_exprs(|e| {
+                fix_trig_expr(trigger_name, db_schema_name, e, in_scope_ctes)
+            })?;
             let fixed_filter = match filter {
                 Some(f) => Some(Box::new(fix_trig_expr(
                     trigger_name,
@@ -1928,7 +1912,7 @@ pub fn expr_contains_raise(expr: &Expr) -> bool {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            matches!(args, FunctionArgs::Exprs(es) if es.iter().any(expr_contains_raise))
+            args.all_exprs().any(expr_contains_raise)
                 || filter.as_deref().is_some_and(expr_contains_raise)
                 || matches!(over, Some(WindowRef::Spec(ws)) if window_spec_contains_raise(ws))
         }
@@ -2193,10 +2177,8 @@ fn check_expr_no_oversized_hex(expr: &Expr) -> Result<()> {
         Expr::FunctionCall {
             args, filter, over, ..
         } => {
-            if let FunctionArgs::Exprs(es) = args {
-                for e in es {
-                    check_expr_no_oversized_hex(e)?;
-                }
+            for e in args.all_exprs() {
+                check_expr_no_oversized_hex(e)?;
             }
             if let Some(f) = filter {
                 check_expr_no_oversized_hex(f)?;
