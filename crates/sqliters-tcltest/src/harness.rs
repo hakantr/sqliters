@@ -1036,7 +1036,6 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
     });
     let _ = conn.register_test_result_value_function("test_isolation", 2, test_value_isolation);
     let _ = conn.register_test_auxiliary_function("test_auxdata", -1, test_auxiliary_data);
-    for (name, encoding) in [("test_destructor", TextEncoding::Utf8), ("test_destructor16", NATIVE_UTF16)] {
     let _ = conn.create_scalar_function("test_frombind", -1, FunctionFlags::NONE, |args| {
         let mut mask = 0;
         for (index, value) in args.iter().take(63).enumerate() {
@@ -1046,6 +1045,7 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
         }
         Ok(Value::Integer(mask).into())
     });
+    for (name, encoding) in [("test_destructor", TextEncoding::Utf8), ("test_destructor16", NATIVE_UTF16)] {
         let count = Arc::clone(result_text_count);
         let _ = conn.create_scalar_function(name, 1, FunctionFlags::NONE, move |args| {
             // test_func.c increments on entry, even when the input is NULL.
@@ -2399,6 +2399,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         let selected_vfs = uri_vfs.as_deref().or(requested_vfs);
         let vfs = match selected_vfs {
             None | Some("") => h.disk_vfs(),
+            Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
             Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
@@ -2409,7 +2410,6 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     let mut base_flags = if readonly {
         OpenFlags::READONLY
     } else if create {
-            Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
         OpenFlags::READWRITE | OpenFlags::CREATE
     } else {
         OpenFlags::READWRITE
