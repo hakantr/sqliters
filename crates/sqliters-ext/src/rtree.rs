@@ -2420,6 +2420,29 @@ impl RTreeTable {
             write_aux_sql.push_str(" WHERE rowid=?1");
         }
 
+        // rtreeSqlInit prepares these persistent statements with SQLITE_PREPARE_NO_VTAB.
+        // Validate their trigger programs before registering the connected virtual table.
+        let rowid_write = if n_aux == 0 {
+            format!("INSERT OR REPLACE INTO {q_db}.{q_rowid} VALUES(?1, ?2)")
+        } else {
+            write_rowid_upsert_sql.clone()
+        };
+        for sql in [
+            format!("INSERT OR REPLACE INTO {q_db}.{q_node} VALUES(?1, ?2)"),
+            format!("DELETE FROM {q_db}.{q_node} WHERE nodeno = ?1"),
+            format!("SELECT nodeno FROM {q_db}.{q_rowid} WHERE rowid = ?1"),
+            rowid_write,
+            format!("DELETE FROM {q_db}.{q_rowid} WHERE rowid = ?1"),
+            format!("SELECT parentnode FROM {q_db}.{q_parent} WHERE nodeno = ?1"),
+            format!("INSERT OR REPLACE INTO {q_db}.{q_parent} VALUES(?1, ?2)"),
+            format!("DELETE FROM {q_db}.{q_parent} WHERE nodeno = ?1"),
+        ] {
+            ctx.validate_ordinary_sql(&sql)?;
+        }
+        if n_aux > 0 {
+            ctx.validate_ordinary_sql(&write_aux_sql)?;
+        }
+
         let rt = Rtree {
             db_name,
             name: table_name,

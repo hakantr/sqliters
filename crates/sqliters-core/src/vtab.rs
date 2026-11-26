@@ -922,6 +922,16 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         crate::engine::execute_internal_vtab_sql(self.ctx, sql, params)
     }
 
+    fn validate_ordinary_sql(&mut self, sql: &str) -> Result<()> {
+        let (stmt, _) = parse_one(sql)?;
+        let Some(stmt) = stmt else { return Ok(()) };
+        let mut visited_views = VTabReferenceWalk {
+            ordinary_only: true,
+            ..VTabReferenceWalk::default()
+        };
+        ensure_stmt_vtabs_connected_inner(self.ctx, &stmt, None, false, &mut visited_views)
+    }
+
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let result = crate::engine::query_internal_vtab_sql(self.ctx, sql, params);
         if let Err(error) = &result
@@ -1552,8 +1562,14 @@ pub fn ensure_stmt_vtabs_connected(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Re
         _ => {}
     }
 
-    let mut visited_views = Vec::new();
+    let mut visited_views = VTabReferenceWalk::default();
     ensure_stmt_vtabs_connected_inner(ctx, stmt, None, false, &mut visited_views)
+}
+
+#[derive(Default)]
+struct VTabReferenceWalk {
+    visited: Vec<(DatabaseId, String)>,
+    ordinary_only: bool,
 }
 
 struct CteScope<'a> {
@@ -1577,7 +1593,7 @@ fn ensure_stmt_vtabs_connected_inner(
     stmt: &Stmt,
     cte_names: Option<&CteScope<'_>>,
     in_view_or_trigger: bool,
-    visited_views: &mut Vec<(DatabaseId, String)>,
+    visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
     match stmt {
         Stmt::Explain { stmt: inner, .. } => ensure_stmt_vtabs_connected_inner(
@@ -1674,6 +1690,18 @@ fn ensure_stmt_vtabs_connected_inner(
                             visited_views,
                         )?;
                     }
+                    if visited_views.ordinary_only {
+                        let modified_cols: Vec<&str> = assignments.iter()
+                            .flat_map(|assignment| assignment.columns.iter().map(String::as_str))
+                            .collect();
+                        ensure_dml_triggers_vtabs_connected(
+                            ctx,
+                            &ins.table,
+                            TriggerEventKind::Update,
+                            Some(&modified_cols),
+                            visited_views,
+                        )?;
+                    }
                 }
             }
             for rc in &ins.returning {
@@ -1691,6 +1719,7 @@ fn ensure_stmt_vtabs_connected_inner(
                 ctx,
                 &ins.table,
                 TriggerEventKind::Insert,
+                None,
                 visited_views,
             )?;
             Ok(())
@@ -1744,10 +1773,16 @@ fn ensure_stmt_vtabs_connected_inner(
                     )?;
                 }
             }
+            let modified_cols = visited_views.ordinary_only.then(|| {
+                upd.assignments.iter()
+                    .flat_map(|assignment| assignment.columns.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+            });
             ensure_dml_triggers_vtabs_connected(
                 ctx,
                 &upd.table,
                 TriggerEventKind::Update,
+                modified_cols.as_deref(),
                 visited_views,
             )?;
             Ok(())
@@ -1787,6 +1822,7 @@ fn ensure_stmt_vtabs_connected_inner(
                 ctx,
                 &del.table,
                 TriggerEventKind::Delete,
+                None,
                 visited_views,
             )?;
             Ok(())
@@ -1844,7 +1880,8 @@ fn ensure_dml_triggers_vtabs_connected(
     ctx: &mut ExecContext<'_>,
     target: &QualifiedName,
     event: TriggerEventKind,
-    visited_views: &mut Vec<(DatabaseId, String)>,
+    modified_cols: Option<&[&str]>,
+    visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
     if !ctx.db_set.has_any_triggers() {
         return Ok(());
@@ -1859,17 +1896,17 @@ fn ensure_dml_triggers_vtabs_connected(
     };
     let triggers = ctx.db_set.triggers_for_relation(db_id, &rel_name);
     for (trig_db_id, tr) in triggers {
-        if !tr.matches_event_and_columns(event, None) {
+        if !tr.matches_event_and_columns(event, modified_cols) {
             continue;
         }
         let trig_visit_key = (
             trig_db_id,
             format!("__trigger__:{}", tr.name.to_ascii_lowercase()),
         );
-        if visited_views.contains(&trig_visit_key) {
+        if visited_views.visited.contains(&trig_visit_key) {
             continue;
         }
-        visited_views.push(trig_visit_key);
+        visited_views.visited.push(trig_visit_key);
         if let Some(ref w) = tr.when_clause {
             ensure_expr_vtabs_connected(ctx, w, None, true, visited_views)?;
         }
@@ -1892,7 +1929,7 @@ fn ensure_qname_vtab_connected(
     cte_names: Option<&CteScope<'_>>,
     allow_eponymous: bool,
     in_view_or_trigger: bool,
-    visited_views: &mut Vec<(DatabaseId, String)>,
+    visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
     if qname.schema.is_none() {
         for scope in std::iter::successors(cte_names, |scope| scope.parent) {
@@ -1909,11 +1946,18 @@ fn ensure_qname_vtab_connected(
             }
         }
     }
+    let missing_table = || SqliteError::new(
+        ErrorCode::Error,
+        format!("no such table: {}", qname.display_name()),
+    );
+    if visited_views.ordinary_only && ctx.db_set.find_virtual_table_in_set(qname).is_some() {
+        return Err(missing_table());
+    }
     if let Ok(Some((db_id, rel))) = ctx.db_set.find_relation_ref_in_set(qname) {
         match rel {
             RelationRef::CatalogTable => return Ok(()),
             RelationRef::Table(tbl) => {
-                if ctx.db_set.vtab_registry().internal_sql_depth == 0
+                if !visited_views.ordinary_only && ctx.db_set.vtab_registry().internal_sql_depth == 0
                     && ctx.db_set.is_shadow_table_metadata(db_id, &tbl.name)
                 {
                     vtab_on_user_shadow_access(ctx)?;
@@ -1922,19 +1966,22 @@ fn ensure_qname_vtab_connected(
             }
             RelationRef::View(v) => {
                 let v_key = (db_id, v.name.to_ascii_lowercase());
-                if !visited_views.contains(&v_key) {
+                if !visited_views.visited.contains(&v_key) {
                     let v_select = v.select.clone();
-                    visited_views.push(v_key.clone());
+                    visited_views.visited.push(v_key.clone());
                     let res =
                         ensure_select_vtabs_connected(ctx, &v_select, None, true, visited_views);
-                    if let Some(pos) = visited_views.iter().rposition(|k| k == &v_key) {
-                        visited_views.remove(pos);
+                    if let Some(pos) = visited_views.visited.iter().rposition(|k| k == &v_key) {
+                        visited_views.visited.remove(pos);
                     }
                     res?;
                 }
                 return Ok(());
             }
         }
+    }
+    if visited_views.ordinary_only {
+        return Err(missing_table());
     }
     if let Some((db_id, vt_name, vt_mod, vt_args)) = ctx
         .db_set
@@ -1986,7 +2033,7 @@ fn ensure_select_vtabs_connected(
     sel: &SelectStmt,
     cte_names: Option<&CteScope<'_>>,
     in_view_or_trigger: bool,
-    visited_views: &mut Vec<(DatabaseId, String)>,
+    visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
     let scope = CteScope::new(cte_names, &sel.ctes);
     let active_ctes = scope.as_ref().or(cte_names);
@@ -2035,7 +2082,7 @@ fn ensure_select_core_vtabs_connected(
     core: &SelectCore,
     cte_names: Option<&CteScope<'_>>,
     in_view_or_trigger: bool,
-    visited_views: &mut Vec<(DatabaseId, String)>,
+    visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
     match core {
         SelectCore::Select {
@@ -2114,7 +2161,7 @@ fn ensure_from_vtabs_connected(
     from: &FromClause,
     cte_names: Option<&CteScope<'_>>,
     in_view_or_trigger: bool,
-    visited_views: &mut Vec<(DatabaseId, String)>,
+    visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
     ensure_tos_vtabs_connected(
         ctx,
@@ -2149,7 +2196,7 @@ fn ensure_tos_vtabs_connected(
     tos: &TableOrSubquery,
     cte_names: Option<&CteScope<'_>>,
     in_view_or_trigger: bool,
-    visited_views: &mut Vec<(DatabaseId, String)>,
+    visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
     match tos {
         TableOrSubquery::Table {
@@ -2207,7 +2254,7 @@ fn ensure_expr_vtabs_connected(
     expr: &Expr,
     cte_names: Option<&CteScope<'_>>,
     in_view_or_trigger: bool,
-    visited_views: &mut Vec<(DatabaseId, String)>,
+    visited_views: &mut VTabReferenceWalk,
 ) -> Result<()> {
     if !expr_may_reference_relation(expr) {
         return Ok(());

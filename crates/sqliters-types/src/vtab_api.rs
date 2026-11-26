@@ -236,6 +236,10 @@ pub trait VTabHostContext {
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize>;
     /// Executes an internal SQL query within the active connection/transaction context and returns all rows.
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>>;
+    /// Validates relation references in an internal statement prepared with `SQLITE_PREPARE_NO_VTAB`.
+    fn validate_ordinary_sql(&mut self, _sql: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Reads the bytes of the blob (or text) stored in column `col_idx` of row `rowid` of a
     /// rowid shadow table into `out` (cleared first) — one row lookup, like
