@@ -6673,6 +6673,7 @@ fn cmd_load_static_extension(
             .to_ascii_lowercase();
         let res: sqliters_types::Result<()> = match base.as_str() {
             "wholenumber" => conn.register_module(Arc::new(crate::vtab_helpers::WholenumberModule)),
+            "qpvtab" => conn.register_module(Arc::new(crate::vtab_helpers::QpVtabModule)),
             "series" | "generate_series" => {
                 conn.register_module(Arc::new(sqliters_core::GenerateSeriesModule))
             }

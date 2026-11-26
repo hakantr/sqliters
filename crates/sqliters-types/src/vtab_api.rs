@@ -682,6 +682,19 @@ pub trait VirtualTable: Send + Sync {
     /// Evaluates query constraints and populates `info` (`xBestIndex`).
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()>;
 
+    /// Engine xBestIndex with the literal RHS lookup and grouping metadata available to the
+    /// planner. The grouping order, when present, is separate from the explicit query order
+    /// in `info.order_by`.
+    fn best_index_engine(
+        &self,
+        info: &mut VTabIndexInfo,
+        _rhs_value: &dyn Fn(usize) -> Option<Value>,
+        _distinct: i32,
+        _grouping_order: Option<&[VTabOrderBy]>,
+    ) -> Result<()> {
+        self.best_index(info)
+    }
+
     /// [`Self::best_index`] as the SQL compiler that is a port of C's code generator calls
     /// it: with access to the `sqlite3_vtab_*()` calls of `xBestIndex`. A module that makes
     /// such calls overrides this method.

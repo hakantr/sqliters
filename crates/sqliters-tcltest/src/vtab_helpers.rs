@@ -1,15 +1,16 @@
 //! Pure safe Rust test virtual table modules and static test extensions for `sqliters-tcltest`
-//! (`wholenumber`, `strdup`, `randomjson`, `eval`, `schema`, `tclvar`, `tcl`, `echo`).
+//! (`wholenumber`, `qpvtab`, `strdup`, `randomjson`, `eval`, `schema`, `tclvar`, `tcl`, `echo`).
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use sqliters_core::{Connection, FunctionFlags, RuntimeValue};
 use sqliters_types::{
-    ErrorCode, Result, SqliteError, VTabConfigOption, VTabConstraintOp, VTabConstraintUsage,
-    VTabHostContext, VTabIndexInfo, VTabRiskFlags, VTabUpdateOperation, Value, VirtualCursor,
-    VirtualTable, VirtualTableModule, format_sqlite_real,
+    ErrorCode, Result, SqliteError, VTabConfigOption, VTabConstraint, VTabConstraintOp,
+    VTabConstraintUsage, VTabHostContext, VTabIndexInfo, VTabIndexInfoCalls, VTabOrderBy, VTabRiskFlags,
+    VTabUpdateOperation, Value, VirtualCursor, VirtualTable, VirtualTableModule, format_sqlite_real,
 };
 
 use crate::expr::{parse_tcl_bool, parse_tcl_float, parse_tcl_int};
@@ -65,6 +66,242 @@ fn value_as_tcl_text(v: &Value) -> String {
         Value::Real(r) => format_sqlite_real(*r),
         Value::Text(s) => s.clone(),
         Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+/// `qpvtab` (`sqlite/ext/misc/qpvtab.c`) exposes the actual xBestIndex inputs as rows.
+pub struct QpVtabModule;
+
+struct QpVtabTable;
+
+#[derive(Default)]
+struct QpVtabCursor {
+    plan: String,
+    offset: usize,
+    flags: i32,
+}
+
+const QPVTAB_COLUMNS: [&str; 13] = [
+    "vn", "ix", "cn", "op", "ux", "rhs", "a", "b", "c", "d", "e", "flags", "",
+];
+const QPVTAB_FIRST_VALUE: i32 = 6;
+const QPVTAB_FLAGS: i32 = 11;
+
+impl VirtualTableModule for QpVtabModule {
+    fn name(&self) -> &str {
+        "qpvtab"
+    }
+
+    fn is_eponymous(&self) -> bool {
+        true
+    }
+
+    fn is_eponymous_only(&self) -> bool {
+        true
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn create(
+        &self,
+        _ctx: &mut dyn VTabHostContext,
+        _args: &[String],
+    ) -> Result<Box<dyn VirtualTable>> {
+        Err(SqliteError::new(ErrorCode::Error, "no such module: qpvtab"))
+    }
+
+    fn connect(
+        &self,
+        ctx: &mut dyn VTabHostContext,
+        _args: &[String],
+    ) -> Result<Box<dyn VirtualTable>> {
+        ctx.declare_vtab(
+            "CREATE TABLE x(vn TEXT, ix INT, cn TEXT, op INT, ux BOOLEAN, rhs TEXT, a, b, c, d, e, flags INT HIDDEN)",
+        )?;
+        Ok(Box::new(QpVtabTable))
+    }
+}
+
+fn qpvtab_constraint_column(constraint: &VTabConstraint) -> i32 {
+    match constraint.op {
+        VTabConstraintOp::Limit | VTabConstraintOp::Offset => QPVTAB_FLAGS + 1,
+        _ => constraint.i_column,
+    }
+}
+
+fn qpvtab_column_name(index: i32) -> &'static str {
+    if index < 0 {
+        return "rowid";
+    }
+    QPVTAB_COLUMNS.get(index as usize).copied().unwrap_or_default()
+}
+
+fn qpvtab_append_rhs(plan: &mut String, rhs: Value) -> Result<()> {
+    match rhs {
+        Value::Null => plan.push_str("NULL"),
+        Value::Integer(n) => {
+            let _ = write!(plan, "{n}");
+        }
+        Value::Real(_) => {
+            let text = sqliters_vdbe::printf::sqlite_printf(b"%!f", &[rhs])
+                .map_err(|_| SqliteError::new(ErrorCode::TooBig, "string or blob too big"))?;
+            plan.push_str(&String::from_utf8_lossy(&text));
+        }
+        Value::Text(text) => {
+            let text = text.split('\0').next().unwrap_or_default().replace('\n', " ");
+            plan.push_str(&quote_sql_str(&text));
+        }
+        Value::Blob(bytes) => {
+            plan.push_str("x'");
+            for b in bytes {
+                let _ = write!(plan, "{b:02x}");
+            }
+            plan.push('\'');
+        }
+    }
+    Ok(())
+}
+
+impl QpVtabTable {
+    fn plan(
+        info: &mut VTabIndexInfo,
+        mut rhs_value: impl FnMut(usize) -> Option<Value>,
+        distinct: impl FnOnce() -> i32,
+        grouping_order: Option<&[VTabOrderBy]>,
+    ) -> Result<()> {
+        let mut plan = String::new();
+        let _ = writeln!(plan, "nConstraint,{},,,,", info.constraints.len());
+        for (i, constraint) in info.constraints.iter().enumerate() {
+            let rhs = rhs_value(i);
+            if constraint.i_column == QPVTAB_FLAGS
+                && constraint.usable
+                && let Some(rhs) = rhs.as_ref()
+            {
+                info.idx_num = rhs.to_integer_lossy() as i32;
+                info.order_by_consumed |= info.idx_num & 2 != 0;
+            }
+            let name = qpvtab_column_name(qpvtab_constraint_column(constraint));
+            let op = constraint.op.c_code();
+            let usable = u8::from(constraint.usable);
+            let _ = write!(plan, "aConstraint,{i},{name},{op},{usable},");
+            if let Some(rhs) = rhs {
+                qpvtab_append_rhs(&mut plan, rhs)?;
+            }
+            plan.push('\n');
+        }
+        let mut arg = 0;
+        for (constraint, usage) in info.constraints.iter().zip(&mut info.constraint_usage) {
+            let column = qpvtab_constraint_column(constraint);
+            if constraint.usable && column >= QPVTAB_FIRST_VALUE {
+                arg += 1;
+                usage.argv_index = arg;
+                usage.omit = column <= QPVTAB_FLAGS || info.idx_num & 4 != 0;
+            }
+        }
+        let order_by = grouping_order.unwrap_or(&info.order_by);
+        let _ = writeln!(plan, "nOrderBy,{},,,,", order_by.len());
+        for (i, order) in order_by.iter().enumerate() {
+            let name = qpvtab_column_name(order.i_column);
+            let desc = u8::from(order.desc);
+            let _ = writeln!(plan, "aOrderBy,{i},{name},{desc},,");
+        }
+        let distinct = distinct();
+        let _ = writeln!(plan, "sqlite3_vtab_distinct,{distinct},,,,");
+        let _ = writeln!(plan, "idxFlags,{},,,,", info.idx_flags as i32);
+        let _ = writeln!(plan, "colUsed,{},,,,", info.col_used as i32);
+        let _ = writeln!(plan, "idxNum,{},,,,", info.idx_num);
+        let _ = writeln!(
+            plan,
+            "orderByConsumed,{},,,,",
+            u8::from(info.order_by_consumed)
+        );
+        info.estimated_cost = 10.0;
+        info.estimated_rows = 10;
+        info.idx_str = Some(plan);
+        info.need_to_free_idx_str = true;
+        Ok(())
+    }
+}
+
+impl VirtualTable for QpVtabTable {
+    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        Self::plan(info, |_| None, || 0, None)
+    }
+
+    fn best_index_engine(
+        &self,
+        info: &mut VTabIndexInfo,
+        rhs_value: &dyn Fn(usize) -> Option<Value>,
+        distinct: i32,
+        grouping_order: Option<&[VTabOrderBy]>,
+    ) -> Result<()> {
+        Self::plan(info, rhs_value, || distinct, grouping_order)
+    }
+
+    fn best_index_calls(
+        &self,
+        info: &mut VTabIndexInfo,
+        calls: &mut dyn VTabIndexInfoCalls,
+    ) -> Result<()> {
+        let distinct = calls.distinct();
+        Self::plan(info, |i| calls.rhs_value(i), || distinct, None)
+    }
+
+    fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+        Ok(Box::new(QpVtabCursor::default()))
+    }
+}
+
+impl VirtualCursor for QpVtabCursor {
+    fn filter(
+        &mut self,
+        _ctx: &mut dyn VTabHostContext,
+        idx_num: i32,
+        idx_str: Option<&str>,
+        _args: &[Value],
+    ) -> Result<()> {
+        self.plan.clear();
+        self.plan.push_str(idx_str.unwrap_or_default());
+        self.offset = 0;
+        self.flags = idx_num;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<()> {
+        let rest = &self.plan[self.offset..];
+        self.offset += rest.find('\n').map_or(rest.len(), |len| len + 1);
+        Ok(())
+    }
+
+    fn eof(&self) -> bool {
+        self.offset >= self.plan.len()
+    }
+
+    fn column(&self, col: usize) -> Result<Value> {
+        Ok(match col {
+            0..=5 if !self.eof() => {
+                let row = self.plan[self.offset..].split('\n').next().unwrap_or_default();
+                let field = row.splitn(6, ',').nth(col).unwrap_or_default();
+                if field.is_empty() {
+                    Value::Null
+                } else if matches!(col, 1 | 3 | 4) {
+                    Value::Integer(field.parse().unwrap_or(0))
+                } else {
+                    Value::Text(field.to_owned())
+                }
+            }
+            6..=10 if self.flags & 1 != 0 => Value::Integer(col as i64 - 5),
+            6..=10 => Value::Text(QPVTAB_COLUMNS[col].to_owned()),
+            11 => Value::Integer(i64::from(self.flags)),
+            _ => Value::Null,
+        })
+    }
+
+    fn rowid(&self) -> Result<i64> {
+        // C's rowid is the byte position of this row in idxStr.
+        Ok(self.offset as i64)
     }
 }
 

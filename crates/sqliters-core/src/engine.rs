@@ -8664,6 +8664,7 @@ fn exec_single_select_core_inner(
                                 input_order,
                                 limit,
                             );
+                            single_qinfo.distinct = *distinct;
                             single_qinfo.allow_local_exists_covering = !*distinct
                                 && !has_proj_aliases
                                 && order_by.is_empty()
@@ -11747,6 +11748,8 @@ struct SingleVtabQueryInfo<'a> {
     has_star: bool,
     has_fts5_text_aux: bool,
     col_names: Vec<String>,
+    distinct: bool,
+    group_by: &'a [Expr],
     /// For a plain single-table SELECT (no GROUP BY / HAVING / window): the result columns and
     /// ORDER BY terms, so that a base table is planned with the same context the VDBE compiler
     /// gives the planner (covering-index scans, ORDER BY through an index) — i.e. the rows come
@@ -11766,13 +11769,13 @@ impl<'a> SingleVtabQueryInfo<'a> {
         projection: &'a [ResultColumn],
         selection: Option<&Expr>,
         pre_where_selection: Option<&Expr>,
-        group_by: &[Expr],
+        group_by: &'a [Expr],
         having: Option<&Expr>,
         windows: &[(String, WindowSpec)],
         order_by: &'a [OrderByTerm],
         limit: Option<&LimitClause>,
     ) -> Self {
-        let mut info = Self::default();
+        let mut info = Self { group_by, ..Self::default() };
         for rc in projection {
             match rc {
                 ResultColumn::Star | ResultColumn::TableStar { .. } => info.has_star = true,
@@ -12854,6 +12857,94 @@ fn eval_vtab_scan(
     materialize_open_vtab_cursor(ctx, &mut *cursor, declared, cols, col_used)
 }
 
+/// The literal values xBestIndex can know without executing the RHS expression.
+fn vtab_literal_rhs_value(expr: &Expr) -> Option<Value> {
+    match expr {
+        Expr::Bind(_) => None,
+        Expr::Bool(value) => Some(Value::Integer(i64::from(*value))),
+        Expr::Cast { expr, type_name } => {
+            Some(sqliters_vdbe::eval_cast(vtab_literal_rhs_value(expr)?, type_name))
+        }
+        Expr::Unary { op: UnaryOp::Plus, expr } => vtab_literal_rhs_value(expr),
+        Expr::Unary { op: UnaryOp::Negate, expr } => {
+            let value = sqliters_vdbe::eval_cast(vtab_literal_rhs_value(expr)?, "NUMERIC");
+            Some(match value {
+                Value::Integer(i) => i.checked_neg().map_or_else(
+                    || Value::real(-(i as f64)),
+                    Value::Integer,
+                ),
+                Value::Real(r) => Value::real(-r),
+                other => other,
+            })
+        }
+        _ => eval_fast_vtab_const(expr, &[]),
+    }
+}
+
+fn vtab_engine_grouping_order(
+    query: Option<&SingleVtabQueryInfo<'_>>,
+    declared: &crate::vtab::VTabDeclaredSchema,
+    order_by_hint: &[OrderByTerm],
+    order_by: &[sqliters_types::VTabOrderBy],
+    resolve_col: impl Fn(&Expr) -> Option<i32>,
+) -> (i32, Option<Vec<sqliters_types::VTabOrderBy>>) {
+    use sqliters_types::VTabOrderBy;
+    let Some(query) = query else {
+        return (0, None);
+    };
+    let ascending = |i_column| VTabOrderBy { i_column, desc: false };
+    if !query.group_by.is_empty() {
+        let grouping: Option<Vec<_>> = query.group_by.iter().map(|expr| {
+            resolve_col(expr).map(ascending)
+        }).collect();
+        let Some(grouping) = grouping else {
+            return (0, Some(Vec::new()));
+        };
+        let order_matches = grouping.len() == order_by.len()
+            && grouping.iter().zip(order_by).all(|(a, b)| a.i_column == b.i_column);
+        return if order_matches {
+            (0, Some(order_by.to_vec()))
+        } else {
+            (1, Some(grouping))
+        };
+    }
+    if !query.distinct {
+        return (0, None);
+    }
+    if !order_by_hint.is_empty() {
+        let distinct = if order_by.len() == order_by_hint.len() { 3 } else { 0 };
+        return (distinct, None);
+    }
+    let Some((projection, _)) = query.plan_ctx else {
+        return (0, None);
+    };
+    let mut grouping = Vec::new();
+    for result in projection {
+        match result {
+            ResultColumn::Star | ResultColumn::TableStar { .. } => {
+                grouping.extend((0..declared.table_schema.columns.len())
+                    .filter(|&i| !declared.is_hidden(i))
+                    .map(|i| ascending(i as i32)));
+            }
+            ResultColumn::Expr { expr, .. } => {
+                if let Some(column) = resolve_col(expr) {
+                    if column < 0 {
+                        return (0, None);
+                    }
+                    grouping.push(ascending(column));
+                } else if vtab_literal_rhs_value(expr).is_none() {
+                    return (0, None);
+                }
+            }
+        }
+    }
+    if grouping.is_empty() {
+        return (0, None);
+    }
+    let rowid_used = query.col_names.iter().any(|name| declared.table_schema.is_implicit_rowid_name(name));
+    (if rowid_used { 3 } else { 2 }, Some(grouping))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_filtered_vtab_cursor_inner(
     ctx: &mut ExecContext<'_>,
@@ -12944,7 +13035,6 @@ fn open_filtered_vtab_cursor_inner(
     // `column IN (list)` constraints: (index into `constraints`, column, the list).
     let mut in_lists: Vec<(usize, i32, &[Expr])> = Vec::new();
     // Borrowed from the hints: only conjuncts the module asks to omit are cloned.
-    let null_rhs = Expr::Null;
     let mut rhs_exprs: Vec<Option<&Expr>> = Vec::new();
     let mut source_conjuncts: Vec<Option<&Expr>> = Vec::new();
     // `x BETWEEN a AND b` is offered as the two constraints x>=a and x<=b; when the module
@@ -13122,7 +13212,8 @@ fn open_filtered_vtab_cursor_inner(
                                 usable: true,
                                 in_values: false,
                             });
-                            rhs_exprs.push(Some(&null_rhs));
+                            // IS NULL has no RHS in xBestIndex. The runtime argument is NULL.
+                            rhs_exprs.push(None);
                             source_conjuncts.push(Some(conj));
                         }
                     }
@@ -13315,6 +13406,10 @@ fn open_filtered_vtab_cursor_inner(
     }
 
     let col_used = compute_vtab_col_used(declared, tvf_args, hidden_col_indices, vtab_query_info);
+    let (distinct, grouping_order) = vtab_engine_grouping_order(
+        vtab_query_info, declared, order_by_hint, &vtab_order_by, resolve_vtab_col,
+    );
+    let rhs_value = |i| rhs_exprs.get(i).copied().flatten().and_then(vtab_literal_rhs_value);
 
     let mut info = sqliters_types::VTabIndexInfo::new(constraints, vtab_order_by);
     info.col_used = col_used;
@@ -13323,8 +13418,9 @@ fn open_filtered_vtab_cursor_inner(
         .db_set
         .vtab_registry_mut()
         .checkout_vtab_instance(db_name, vt_name)?;
-    let best_res =
-        crate::vtab::catch_callback_panic("vtab xBestIndex", || vt.best_index(&mut info));
+    let best_res = crate::vtab::catch_callback_panic("vtab xBestIndex", || {
+        vt.best_index_engine(&mut info, &rhs_value, distinct, grouping_order.as_deref())
+    });
     let open_res = if best_res.is_ok() {
         Some(crate::vtab::catch_callback_panic("vtab xOpen", || {
             vt.open()
