@@ -3274,7 +3274,8 @@ impl VirtualTable for Fts5Table {
         if self.cfg.columnsize {
             suffixes.push("docsize");
         }
-        if self.cfg.has_content_table() {
+        // Only FTS5_CONTENT_NORMAL: a contentless_unindexed table keeps its %_content name.
+        if matches!(self.cfg.content_mode, ContentMode::Normal) {
             suffixes.push("content");
         }
         for suf in suffixes {
