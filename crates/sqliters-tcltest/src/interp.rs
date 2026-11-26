@@ -440,6 +440,7 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
     ("encoding", "encoding"),
     ("after", "after"),
     ("vwait", "vwait"),
+    ("update", "update"),
     ("pid", "pid"),
     ("exec", "exec"),
     ("exit", "exit"),
@@ -463,6 +464,11 @@ struct VariableWatch {
     fired: bool,
 }
 
+struct SqlThreadJob {
+    variable: String,
+    result: Receiver<TclResult<String>>,
+}
+
 const FUNCTION_ARGUMENT_LIMIT_VAR: &str = "SQLITE_MAX_FUNCTION_ARG";
 
 pub struct TclInterp<'scope> {
@@ -483,6 +489,7 @@ pub struct TclInterp<'scope> {
     next_timer_id: u64,
     variable_watches: Vec<VariableWatch>,
     readable_events: Vec<(String, String)>,
+    sql_threads: Vec<SqlThreadJob>,
     scoped_command: Option<&'scope mut dyn ScopedTclCommand>,
 }
 
@@ -524,6 +531,7 @@ impl<'scope> TclInterp<'scope> {
             next_timer_id: 0,
             variable_watches: Vec::new(),
             readable_events: Vec::new(),
+            sql_threads: Vec::new(),
             scoped_command: None,
         }
     }
@@ -557,6 +565,7 @@ impl<'scope> TclInterp<'scope> {
         std::mem::swap(&mut self.next_timer_id, &mut other.next_timer_id);
         std::mem::swap(&mut self.variable_watches, &mut other.variable_watches);
         std::mem::swap(&mut self.readable_events, &mut other.readable_events);
+        std::mem::swap(&mut self.sql_threads, &mut other.sql_threads);
     }
 
     pub(crate) fn with_scoped_command<R>(
@@ -622,6 +631,7 @@ impl<'scope> TclInterp<'scope> {
             next_timer_id: 0,
             variable_watches: Vec::new(),
             readable_events: Vec::new(),
+            sql_threads: Vec::new(),
             scoped_command: None,
         }
     }
@@ -1491,6 +1501,7 @@ impl<'scope> TclInterp<'scope> {
             "encoding" => Ok("utf-8".to_string()),
             "after" => self.cmd_after(args),
             "vwait" => self.cmd_vwait(args),
+            "update" => self.cmd_update(args),
             "pid" => Ok(std::process::id().to_string()),
             "exec" => self.cmd_exec(args),
             "exit" => self.cmd_exit(args),
@@ -3976,6 +3987,88 @@ impl<'scope> TclInterp<'scope> {
         None
     }
 
+    pub(crate) fn spawn_sql_thread(
+        &mut self,
+        variable: String,
+        script: String,
+        sqlite_test_dir: PathBuf,
+        source_roots: Vec<PathBuf>,
+    ) -> TclResult<String> {
+        let cwd = self.cwd.clone();
+        let (send, result) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("sqlite-tcl-worker".to_owned())
+            .spawn(move || {
+                let host = crate::harness::SqliteTestHost::new_shared_with_roots(
+                    "sqlthread", sqlite_test_dir, source_roots,
+                );
+                let mut worker = TclInterp::new(cwd, Some(host));
+                let output = worker.eval(&script);
+                drop(worker);
+                let _ = send.send(output);
+            })
+            .map_err(|error| TclControl::Error(error.to_string()))?;
+        self.sql_threads.push(SqlThreadJob { variable, result });
+        Ok(String::new())
+    }
+
+    fn next_sql_thread_event(&mut self) -> Option<(String, TclResult<String>)> {
+        for (index, job) in self.sql_threads.iter().enumerate() {
+            let result = match job.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => {
+                    Err(TclControl::Error("SQL worker terminated without a result".to_owned()))
+                }
+            };
+            return Some((self.sql_threads.remove(index).variable, result));
+        }
+        None
+    }
+
+    fn dispatch_ready_event(&mut self) -> bool {
+        let now = Instant::now();
+        let timer = self.timers.iter().enumerate()
+            .filter(|(_, timer)| timer.due <= now)
+            .min_by_key(|(_, timer)| (timer.due, timer.id))
+            .map(|(index, _)| index);
+        let (channel, script) = if let Some(index) = timer {
+            (None, self.timers.remove(index).script)
+        } else if let Some((variable, result)) = self.next_sql_thread_event() {
+            let saved_frame = std::mem::replace(&mut self.current_frame, 0);
+            let value = result.unwrap_or_else(|error| {
+                let value = error.err_msg();
+                let _ = self.eval(&format_list(&["bgerror", &value]));
+                value
+            });
+            let _ = self.set_var(&variable, value);
+            self.current_frame = saved_frame;
+            return true;
+        } else if let Some((channel, script)) = self.next_readable_event() {
+            (Some(channel), script)
+        } else {
+            return false;
+        };
+        let saved_frame = std::mem::replace(&mut self.current_frame, 0);
+        if let Err(error) = self.eval(&script) {
+            if let Some(channel) = channel {
+                self.readable_events.retain(|(id, _)| *id != channel);
+            }
+            let _ = self.eval(&format_list(&["bgerror", &error.err_msg()]));
+        }
+        self.current_frame = saved_frame;
+        true
+    }
+
+    fn cmd_update(&mut self, args: &[String]) -> TclResult<String> {
+        match args {
+            [] => while self.dispatch_ready_event() {},
+            [flag] if flag == "idletasks" => {},
+            _ => return Err(TclControl::Error("wrong # args: should be \"update ?idletasks?\"".to_owned())),
+        }
+        Ok(String::new())
+    }
+
     fn cmd_vwait(&mut self, args: &[String]) -> TclResult<String> {
         let [variable] = args else {
             return Err(TclControl::Error("wrong # args: should be \"vwait name\"".to_owned()));
@@ -3991,31 +4084,19 @@ impl<'scope> TclInterp<'scope> {
             if self.variable_watches[index].fired {
                 break Ok(String::new());
             }
-            let timer = self.timers.iter().enumerate()
-                .min_by_key(|(_, timer)| (timer.due, timer.id))
-                .map(|(index, timer)| (index, timer.due.saturating_duration_since(Instant::now())));
-            let (channel, script) = if let Some((index, delay)) = timer && delay.is_zero() {
-                (None, self.timers.remove(index).script)
-            } else if let Some((channel, script)) = self.next_readable_event() {
-                (Some(channel), script)
-            } else if !self.readable_events.is_empty() {
+            if self.dispatch_ready_event() {
+                continue;
+            }
+            let now = Instant::now();
+            let timer = self.timers.iter().map(|timer| timer.due.saturating_duration_since(now)).min();
+            if !self.readable_events.is_empty() || !self.sql_threads.is_empty() {
                 let poll_delay = Duration::from_millis(4);
-                std::thread::sleep(timer.map_or(poll_delay, |(_, delay)| delay.min(poll_delay)));
-                continue;
-            } else if let Some((_, delay)) = timer {
+                std::thread::sleep(timer.map_or(poll_delay, |delay| delay.min(poll_delay)));
+            } else if let Some(delay) = timer {
                 std::thread::sleep(delay);
-                continue;
             } else {
                 break Err(TclControl::Error(format!("can't wait for variable \"{variable}\": would wait forever")));
-            };
-            let saved_frame = std::mem::replace(&mut self.current_frame, 0);
-            if let Err(error) = self.eval(&script) {
-                if let Some(channel) = channel {
-                    self.readable_events.retain(|(id, _)| *id != channel);
-                }
-                let _ = self.eval(&format_list(&["bgerror", &error.err_msg()]));
             }
-            self.current_frame = saved_frame;
         };
         self.variable_watches.pop();
         result

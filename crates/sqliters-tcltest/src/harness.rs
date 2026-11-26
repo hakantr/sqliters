@@ -256,6 +256,8 @@ enum StmtSlot {
 
 const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3", "sqlite3"),
+    ("run_thread_tests", "run_thread_tests"),
+    ("sqlthread", "sqlthread"),
     ("do_test", "do_test"),
     ("set_test_counter", "set_test_counter"),
     ("source", "source"),
@@ -1924,6 +1926,26 @@ fn dispatch_host_builtin(
 ) -> TclResult<String> {
     match builtin {
         "sqlite3" => open_db_cmd(host, interp, args),
+        "run_thread_tests" => {
+            if args.len() > 1 {
+                return Err(TclControl::Error("wrong # args: should be \"run_thread_tests ?print_warning?\"".to_owned()));
+            }
+            interp.set_var("::run_thread_tests_called", "1".to_owned()).map_err(TclControl::Error)?;
+            Ok("1".to_owned())
+        }
+        "sqlthread" => {
+            let [method, variable, script] = args else {
+                return Err(TclControl::Error("wrong # args: should be \"sqlthread spawn VARNAME SCRIPT\"".to_owned()));
+            };
+            if method != "spawn" {
+                return Err(TclControl::Error(format!("unknown sqlthread option \"{method}\"")));
+            }
+            let (sqlite_test_dir, roots) = {
+                let host = host.borrow();
+                (host.sqlite_test_dir.clone(), host.source_roots.clone())
+            };
+            interp.spawn_sql_thread(variable.clone(), script.clone(), sqlite_test_dir, roots)
+        }
         "sqlite3_initialize" | "sqlite3_shutdown" => {
             if !args.is_empty() {
                 return Err(TclControl::Error(format!(
