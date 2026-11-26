@@ -236,6 +236,20 @@ pub trait VTabHostContext {
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize>;
     /// Executes an internal SQL query within the active connection/transaction context and returns all rows.
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>>;
+
+    fn observes_progress(&self) -> bool {
+        false
+    }
+
+    /// Run a module's ordinary lookup to its first row when progress is observed.
+    /// The outer `None` leaves execution to the module's direct lookup.
+    fn observe_shadow_lookup(
+        &mut self,
+        _sql: &str,
+        _params: &[Value],
+    ) -> Result<Option<Option<Vec<Value>>>> {
+        Ok(None)
+    }
     /// Executes ordinary SQL in the transaction currently being synchronized by xSync.
     #[doc(hidden)]
     fn execute_sync_sql(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Vec<Value>>> {

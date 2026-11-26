@@ -5275,6 +5275,21 @@ pub fn shadow_get_rowid_direct(
     if let Some(db_id) = ctx.db_set.find_db_id(db_name) {
         let check_schema = ctx.db_set.slot(db_id).is_some_and(|s| !s.schema.loaded);
         ctx.ensure_read_db(db_id, check_schema)?;
+        if ctx.progress.is_enabled() && !ctx.authorizer.is_some()
+            && ctx.db_set.slot(db_id).and_then(|slot| slot.schema.find_table(shadow_table))
+                .is_some_and(|table| {
+                    !table.without_rowid && table.root_pgno > 0
+                        && table.find_column("rowid").is_none_or(|(col, _)| table.rowid_alias_col == Some(col))
+                        && table.columns.iter().all(|col| col.generated.is_none() && col.default_expr.is_none())
+                })
+        {
+            let db = quote_shadow_ident(db_name);
+            let table = quote_shadow_ident(shadow_table);
+            let sql = format!("SELECT * FROM {db}.{table} WHERE rowid = ?1");
+            if let Some(program) = crate::cgen::prepare_shadow_program(ctx, &sql) {
+                return crate::vdbe_host::run_shadow_row_lookup(ctx, program, &[Value::Integer(rowid)]);
+            }
+        }
         if let Some(slot) = ctx.db_set.slot_mut(db_id)
             && let Some(tbl_info) = slot
                 .schema
@@ -6122,7 +6137,7 @@ fn shadow_replace_direct(
             let db = quote_shadow_ident(db_name);
             let table = quote_shadow_ident(shadow_table);
             let sql = format!("INSERT OR REPLACE INTO {db}.{table} VALUES(?1, ?2)");
-            if let Some(program) = crate::cgen::prepare_shadow_write(ctx, &sql) {
+            if let Some(program) = crate::cgen::prepare_shadow_program(ctx, &sql) {
                 let value = match cell {
                     ShadowCell::Blob(bytes) => Value::Blob(bytes.to_vec()),
                     ShadowCell::Int(value) => value.map_or(Value::Null, Value::Integer),
@@ -6356,7 +6371,7 @@ pub fn shadow_delete_counted_direct(
             let db = quote_shadow_ident(db_name);
             let table = quote_shadow_ident(shadow_table);
             let sql = format!("DELETE FROM {db}.{table} WHERE rowid = ?1");
-            if let Some(program) = crate::cgen::prepare_shadow_write(ctx, &sql) {
+            if let Some(program) = crate::cgen::prepare_shadow_program(ctx, &sql) {
                 shadow_ensure_write(ctx, target.db_id)?;
                 return crate::vdbe_host::run_shadow_write(ctx, program, &[Value::Integer(rowid)]);
             }

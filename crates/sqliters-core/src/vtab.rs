@@ -1013,6 +1013,24 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         result
     }
 
+    fn observes_progress(&self) -> bool {
+        self.ctx.progress.is_enabled() && !self.ctx.authorizer.is_some()
+    }
+
+    fn observe_shadow_lookup(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Option<Option<Vec<Value>>>> {
+        if self.observes_progress()
+            && let Some(program) = crate::cgen::prepare_shadow_program(self.ctx, sql)
+            && program.read_only
+        {
+            return crate::vdbe_host::run_shadow_row_lookup(self.ctx, program, params).map(Some);
+        }
+        Ok(None)
+    }
+
     fn execute_sync_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let locked = || SqliteError::new(ErrorCode::Locked, "database table is locked");
         if !self.syncing || self.ctx.authorizer.is_some() || *self.ctx.writable_schema {

@@ -3504,6 +3504,30 @@ pub(crate) fn run_shadow_write(
     result
 }
 
+/// Step the nested shadow lookup to its first row. The storage module resets a
+/// successful lookup at SQLITE_ROW, so the read does not step through OP_Halt.
+pub(crate) fn run_shadow_row_lookup(
+    ctx: &mut ExecContext<'_>,
+    prog: Arc<Program>,
+    params: &[Value],
+) -> Result<Option<Vec<Value>>> {
+    let encoding = ctx.encoding();
+    let mut vm = Vdbe::new(prog);
+    vm.rewind();
+    for (index, value) in params.iter().enumerate() {
+        vm.bind(index + 1, value);
+    }
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
+    let result = vm.exec(&mut host).map(|has_row| {
+        has_row.then(|| vm.result_row().iter().map(Mem::to_value).collect())
+    });
+    if vm.not_halted {
+        vm.halt(&mut host);
+    }
+    host.ctx.progress.add_ops(vm.n_vm_step);
+    result
+}
+
 fn finish_write_vm(
     host: &mut WriteHost<'_, '_>,
     vm: &mut Vdbe,

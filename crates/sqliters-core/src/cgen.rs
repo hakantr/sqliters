@@ -1009,9 +1009,9 @@ fn c_prepare_impl(
     (r, tail, host.schema_loaded.get())
 }
 
-/// Compile a nested write to a shadow table for which the caller has already
-/// verified the storage shape, triggers, and foreign keys.
-pub(crate) fn prepare_shadow_write(ctx: &crate::engine::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
+/// Compile a nested statement over an ordinary shadow table. For writes the
+/// caller has also verified the storage shape, triggers, and foreign keys.
+pub(crate) fn prepare_shadow_program(ctx: &crate::engine::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
@@ -1033,8 +1033,12 @@ pub(crate) fn prepare_shadow_write(ctx: &crate::engine::ExecContext<'_>, sql: &s
     db.flags ^= ctx.db_set.c_flags_toggled();
     db.a_db = database_infos(ctx.db_set);
     let PrepareResult::Program(program) = sqliters_codegen::prepare(db, sql) else { return None; };
-    (!program.uses_stmt_journal && sqliters_vdbe::vdbe::unsupported_reason_write(&program).is_none())
-        .then(|| Arc::new(*program))
+    let unsupported = if program.read_only {
+        sqliters_vdbe::vdbe::unsupported_reason(&program)
+    } else {
+        sqliters_vdbe::vdbe::unsupported_reason_write(&program)
+    };
+    (!program.uses_stmt_journal && unsupported.is_none()).then(|| Arc::new(*program))
 }
 
 /// The connection state the generator reads (`sqlite3 *db`).

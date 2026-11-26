@@ -504,16 +504,16 @@ impl Fts5Index {
         i_segid: i32,
         term: &[u8],
     ) -> Result<Option<i64>> {
+        let args = || [Value::Integer(i64::from(i_segid)), Value::Blob(term.to_vec())];
+        if ctx.observes_progress()
+            && let Some(row) = ctx.observe_shadow_lookup(&self.sql_idx_next_select, &args())?
+        {
+            return Ok(row.and_then(|r| r.first().map(Value::to_integer_lossy)));
+        }
         if let Some(hit) = ctx.shadow_wr_seek(&self.idx_tbl, i64::from(i_segid), term, false)? {
             return Ok(hit.and_then(|r| r.get(2).map(Value::to_integer_lossy)));
         }
-        let rows = ctx.query_sql(
-            &self.sql_idx_next_select,
-            &[
-                Value::Integer(i64::from(i_segid)),
-                Value::Blob(term.to_vec()),
-            ],
-        )?;
+        let rows = ctx.query_sql(&self.sql_idx_next_select, &args())?;
         Ok(rows
             .first()
             .and_then(|r| r.first())
