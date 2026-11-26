@@ -2826,7 +2826,8 @@ pub fn eval_rtreenode(
     let n_dim2 = n_dim_usize * 2;
     let bytes_per_cell = 8 + 8 * n_dim_usize;
     let n_cell = read_u16_be(&bytes[2..4]) as usize;
-    if bytes.len() < 4 + n_cell * bytes_per_cell {
+    // sqlite3_str_finish returns NULL if no cell populated the string accumulator.
+    if n_cell == 0 || bytes.len() < 4 + n_cell * bytes_per_cell {
         return Ok(Value::Null);
     }
 
