@@ -2,7 +2,8 @@
 //! variable/array/upvar frames, procedures, and standard built-in commands.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, hash_map::Entry};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -54,8 +55,76 @@ impl From<String> for TclScalar {
 #[derive(Debug, Clone)]
 enum VarSlot {
     Scalar(TclScalar),
-    Array(HashMap<String, TclScalar>),
+    Array(TclArray),
     Link { frame_idx: usize, name: String },
+}
+
+#[derive(Debug, Clone)]
+struct TclArrayEntry {
+    value: TclScalar,
+    chain_order: usize,
+}
+
+/// Reproduces Tcl 8.6's variable enumeration order without using its hash for lookups.
+#[derive(Debug, Clone)]
+struct TclArray {
+    entries: HashMap<String, TclArrayEntry>,
+    bucket_count: usize,
+    next_order: usize,
+}
+
+impl Default for TclArray {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bucket_count: 4,
+            next_order: 0,
+        }
+    }
+}
+
+impl TclArray {
+    fn insert(&mut self, key: String, value: TclScalar) {
+        match self.entries.entry(key) {
+            Entry::Occupied(mut entry) => entry.get_mut().value = value,
+            Entry::Vacant(entry) => {
+                let chain_order = self.next_order;
+                self.next_order += 1;
+                entry.insert(TclArrayEntry { value, chain_order });
+                if self.entries.len() >= 3 * self.bucket_count {
+                    self.bucket_count *= 4;
+                    // RebuildTable prepends entries to their new buckets, reversing the
+                    // entries that stay together. A new bucket has only one old bucket.
+                    for entry in self.entries.values_mut() {
+                        entry.chain_order = chain_order - entry.chain_order;
+                    }
+                }
+            }
+        }
+    }
+
+    fn matching_entries(&self, pattern: &str) -> Vec<(&str, &TclScalar)> {
+        let mut matches: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| glob_match(pattern, key, false))
+            .collect();
+        matches.sort_by_cached_key(|(key, entry)| {
+            let hash = key.bytes().fold(0u32, |hash, byte| {
+                if byte == 0 {
+                    // Tcl's UTF-8 string representation encodes NUL as C0 80.
+                    hash.wrapping_mul(81).wrapping_add(0xc0 * 9 + 0x80)
+                } else {
+                    hash.wrapping_mul(9).wrapping_add(u32::from(byte))
+                }
+            });
+            (hash as usize & (self.bucket_count - 1), Reverse(entry.chain_order))
+        });
+        matches
+            .into_iter()
+            .map(|(key, entry)| (key.as_str(), &entry.value))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -324,7 +393,7 @@ impl<'scope> TclInterp<'scope> {
 
     pub fn new(cwd: PathBuf, host: Option<crate::harness::SharedHost>) -> Self {
         let mut global = CallFrame::default();
-        let mut platform = HashMap::new();
+        let mut platform = TclArray::default();
         platform.insert("platform".to_string(), "unix".to_string().into());
         platform.insert("os".to_string(), "Linux".to_string().into());
         platform.insert("byteOrder".to_string(), "littleEndian".to_string().into());
@@ -336,7 +405,7 @@ impl<'scope> TclInterp<'scope> {
             .insert("tcl_platform".to_string(), VarSlot::Array(platform));
         global
             .vars
-            .insert("env".to_string(), VarSlot::Array(HashMap::new()));
+            .insert("env".to_string(), VarSlot::Array(TclArray::default()));
         global
             .vars
             .insert("errorInfo".to_string(), VarSlot::Scalar(String::new().into()));
@@ -466,8 +535,9 @@ impl<'scope> TclInterp<'scope> {
                 Err(format!("can't read \"{raw_name}\": variable is array"))
             }
             (Some(VarSlot::Array(map)), Some(k)) => map
+                .entries
                 .get(k)
-                .cloned()
+                .map(|entry| entry.value.clone())
                 .ok_or_else(|| format!("can't read \"{raw_name}\": no such element in array")),
             (Some(VarSlot::Scalar(_)), Some(_)) => {
                 Err(format!("can't read \"{raw_name}\": variable isn't array"))
@@ -535,7 +605,7 @@ impl<'scope> TclInterp<'scope> {
                 let entry = self.frames[fidx]
                     .vars
                     .entry(bname)
-                    .or_insert_with(|| VarSlot::Array(HashMap::new()));
+                    .or_insert_with(|| VarSlot::Array(TclArray::default()));
                 match entry {
                     VarSlot::Array(map) => {
                         map.insert(k.to_string(), val.clone());
@@ -580,7 +650,7 @@ impl<'scope> TclInterp<'scope> {
             }
             Some(k) => {
                 if let Some(VarSlot::Array(map)) = self.frames[fidx].vars.get_mut(&bname) {
-                    if map.remove(k).is_none() && !nocomplain {
+                    if map.entries.remove(k).is_none() && !nocomplain {
                         return Err(format!(
                             "can't unset \"{raw_name}\": no such element in array"
                         ));
@@ -605,7 +675,7 @@ impl<'scope> TclInterp<'scope> {
         match (self.frames.get(fidx).and_then(|f| f.vars.get(&bname)), idx) {
             (Some(VarSlot::Scalar(_)), None) => true,
             (Some(VarSlot::Array(_)), None) => true,
-            (Some(VarSlot::Array(map)), Some(k)) => map.contains_key(k),
+            (Some(VarSlot::Array(map)), Some(k)) => map.entries.contains_key(k),
             _ => false,
         }
     }
@@ -621,9 +691,9 @@ impl<'scope> TclInterp<'scope> {
         let slot = self.frames[fidx]
             .vars
             .entry(bname)
-            .or_insert_with(|| VarSlot::Array(HashMap::new()));
+            .or_insert_with(|| VarSlot::Array(TclArray::default()));
         if !matches!(slot, VarSlot::Array(_)) {
-            *slot = VarSlot::Array(HashMap::new());
+            *slot = VarSlot::Array(TclArray::default());
         }
         if let VarSlot::Array(map) = slot {
             map.insert(key.to_string(), val);
@@ -2405,7 +2475,7 @@ impl<'scope> TclInterp<'scope> {
             }
             "size" => {
                 let sz = match self.frames[fidx].vars.get(&bname) {
-                    Some(VarSlot::Array(m)) => m.len(),
+                    Some(VarSlot::Array(map)) => map.entries.len(),
                     _ => 0,
                 };
                 Ok(sz.to_string())
@@ -2421,7 +2491,7 @@ impl<'scope> TclInterp<'scope> {
                 let slot = self.frames[fidx]
                     .vars
                     .entry(bname)
-                    .or_insert_with(|| VarSlot::Array(HashMap::new()));
+                    .or_insert_with(|| VarSlot::Array(TclArray::default()));
                 let VarSlot::Array(map) = slot else {
                     return Err(TclControl::Error(format!(
                         "can't array set \"{arr_name}\": variable isn't array"
@@ -2436,12 +2506,8 @@ impl<'scope> TclInterp<'scope> {
                 let pat = args.get(2).map_or("*", String::as_str);
                 let mut out = Vec::new();
                 if let Some(VarSlot::Array(map)) = self.frames[fidx].vars.get(&bname) {
-                    let mut keys: Vec<&String> =
-                        map.keys().filter(|k| glob_match(pat, k, false)).collect();
-                    keys.sort();
-                    for k in keys {
-                        out.push(k.clone());
-                        out.push(map[k].text.clone());
+                    for (key, value) in map.matching_entries(pat) {
+                        out.extend([key, value.text.as_str()]);
                     }
                 }
                 Ok(format_list(&out))
@@ -2453,19 +2519,14 @@ impl<'scope> TclInterp<'scope> {
                     .map_or("*", String::as_str);
                 let mut out = Vec::new();
                 if let Some(VarSlot::Array(map)) = self.frames[fidx].vars.get(&bname) {
-                    for k in map.keys() {
-                        if glob_match(pat, k, false) {
-                            out.push(k.clone());
-                        }
-                    }
-                    out.sort();
+                    out.extend(map.matching_entries(pat).into_iter().map(|(key, _)| key));
                 }
                 Ok(format_list(&out))
             }
             "unset" => {
                 if let Some(pat) = args.get(2) {
                     if let Some(VarSlot::Array(map)) = self.frames[fidx].vars.get_mut(&bname) {
-                        map.retain(|k, _| !glob_match(pat, k, false));
+                        map.entries.retain(|k, _| !glob_match(pat, k, false));
                     }
                 } else {
                     self.frames[fidx].vars.remove(&bname);
