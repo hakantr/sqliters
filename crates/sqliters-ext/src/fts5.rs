@@ -1882,7 +1882,18 @@ impl Fts5Table {
 
     /// The row `FTS5_STMT_LOOKUP` / `LOOKUP2` finds for `rowid`: one value per user column
     /// and, for a locale=1 table with its own content, the `l<N>` value of each.
+    /// sqlite3Fts5StorageFindDeleteRow and fts5StorageDeleteFromIndex prepare and step the
+    /// lookup without an error-message output: a failure reports its result code only.
     fn read_saved_row(
+        &self,
+        state: &Fts5SharedState,
+        ctx: &mut dyn VTabHostContext,
+        rowid: i64,
+    ) -> Result<Option<SavedRow>> {
+        self.read_saved_row_inner(state, ctx, rowid).map_err(rc_only)
+    }
+
+    fn read_saved_row_inner(
         &self,
         state: &Fts5SharedState,
         ctx: &mut dyn VTabHostContext,
@@ -1957,10 +1968,11 @@ impl Fts5Table {
         }
         if self.cfg.unindexed_content && self.cfg.locale {
             // C prepares `INSERT INTO %_content VALUES(...)` without the l<N> columns for a
-            // contentless_unindexed=1 + locale=1 table and reports the failure as corruption;
-            // no row can be written to such a table by either engine.
-            return Err(SqliteError::with_extended(
-                FTS5_CORRUPT,
+            // contentless_unindexed=1 + locale=1 table; fts5StorageGetStmt turns the failed
+            // prepare into a plain SQLITE_CORRUPT. No row can be written to such a table by
+            // either engine, so the statement is never prepared successfully.
+            return Err(SqliteError::new(
+                ErrorCode::Corrupt,
                 "database disk image is malformed",
             ));
         }
@@ -2470,6 +2482,7 @@ impl Fts5Table {
         if b_use_cksum {
             // Generate the expected index checksum based on the contents of the %_content
             // table. This block also checks that the %_docsize records match the content.
+            // (sqlite3Fts5StorageIntegrity prepares the scan without an error-message output)
             let db_q = quote_ident(ctx.db_name());
             let src_rows = match &self.cfg.content_mode {
                 ContentMode::Normal => {
@@ -2478,7 +2491,8 @@ impl Fts5Table {
                     ctx.query_sql(
                         &format!("SELECT {projection} FROM {db_q}.{content_q} AS T"),
                         &[],
-                    )?
+                    )
+                    .map_err(rc_only)?
                 }
                 ContentMode::External { table, rowid_col } => {
                     let ext_q = quote_ident(table);
@@ -2490,7 +2504,8 @@ impl Fts5Table {
                     ctx.query_sql(
                         &format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", ")),
                         &[],
-                    )?
+                    )
+                    .map_err(rc_only)?
                 }
                 ContentMode::Contentless => Vec::new(),
             };
