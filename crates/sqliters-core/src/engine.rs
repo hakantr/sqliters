@@ -1617,13 +1617,13 @@ fn pager_commit_failure(
     ctx: &mut ExecContext<'_>,
     error: SqliteError,
 ) -> (SqliteError, CommitFailureDisposition) {
-    if matches!(error.code, ErrorCode::IoErr | ErrorCode::Full) {
-        // Keep the commit error if rollback also encounters an error.
-        let _ = rollback_failed_commit(ctx);
-        (error, CommitFailureDisposition::RolledBack)
-    } else {
-        (error, CommitFailureDisposition::LeaveOpen)
+    // sqlite3VdbeHalt leaves a COMMIT ready to retry only for SQLITE_BUSY.
+    if error.extended_code == ErrorCode::Busy as i32 {
+        return (error, CommitFailureDisposition::LeaveOpen);
     }
+    // Keep the commit error if rollback also encounters an error.
+    let _ = rollback_failed_commit(ctx);
+    (error, CommitFailureDisposition::RolledBack)
 }
 
 /// Full 6-step multi-database commit coordinator (`vdbeCommit` in `sqlite/src/vdbeaux.c:2940-3190`).
