@@ -16462,6 +16462,15 @@ impl Drop for Statement {
 // AST Bind Parameter Discovery
 // ============================================================================
 
+#[doc(hidden)]
+#[cfg(feature = "test-diagnostics")]
+pub fn test_sql_parameter_metadata(stmt: &Stmt) -> (usize, HashMap<String, usize>) {
+    let mut max_idx = 0;
+    let mut named = HashMap::new();
+    collect_stmt_params(stmt, &mut max_idx, &mut named);
+    (max_idx, named)
+}
+
 fn collect_stmt_params(stmt: &Stmt, max_idx: &mut usize, named: &mut HashMap<String, usize>) {
     match stmt {
         Stmt::Explain { stmt: inner, .. } => collect_stmt_params(inner, max_idx, named),

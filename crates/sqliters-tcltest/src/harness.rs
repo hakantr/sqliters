@@ -347,6 +347,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("register_cube_geom", "register_cube_geom"),
     ("register_circle_geom", "register_circle_geom"),
     ("register_box_geom", "register_box_geom"),
+    ("register_box_query", "register_box_query"),
     ("load_static_extension", "load_static_extension"),
     ("sqlite3_declare_vtab", "sqlite3_declare_vtab"),
     ("sqlite3_fts5_may_be_corrupt", "sqlite3_fts5_may_be_corrupt"),
@@ -974,8 +975,8 @@ pub struct SqliteTestHost {
     prng_state: u64,
     last_vmstep: u64,
     fts5_may_be_corrupt: bool,
-}
     result_text_count: Arc<AtomicI64>,
+}
 
 pub type SharedHost = Rc<RefCell<SqliteTestHost>>;
 
@@ -1029,7 +1030,6 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
     });
     let _ = conn.register_test_result_value_function("test_isolation", 2, test_value_isolation);
     let _ = conn.register_test_auxiliary_function("test_auxdata", -1, test_auxiliary_data);
-}
     for (name, encoding) in [("test_destructor", TextEncoding::Utf8), ("test_destructor16", NATIVE_UTF16)] {
         let count = Arc::clone(result_text_count);
         let _ = conn.create_scalar_function(name, 1, FunctionFlags::NONE, move |args| {
@@ -1053,6 +1053,7 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
     let _ = conn.create_scalar_function("test_destructor_count", 0, FunctionFlags::NONE, move |_| {
         Ok(Value::Integer(count.load(Ordering::Relaxed)).into())
     });
+}
 
 fn test_auxiliary_data(
     args: &[RuntimeValue],
@@ -1168,8 +1169,8 @@ impl SqliteTestHost {
             prng_state: 0x1234_5678_9abc_def0,
             last_vmstep: 0,
             fts5_may_be_corrupt: false,
-        }))
             result_text_count: Arc::new(AtomicI64::new(0)),
+        }))
     }
 
     pub fn has_db(&self, name: &str) -> bool {
@@ -2255,7 +2256,7 @@ fn dispatch_host_builtin(
         "register_tclvar_module" => cmd_register_tclvar_module(host, interp, invoked_name, args),
         "register_tcl_module" => cmd_register_tcl_module(host, invoked_name, args),
         "register_echo_module" => cmd_register_echo_module(host, invoked_name, args),
-        "register_cube_geom" | "register_circle_geom" | "register_box_geom" => {
+        "register_cube_geom" | "register_circle_geom" | "register_box_geom" | "register_box_query" => {
             cmd_register_rtree_geometry(host, invoked_name, args)
         }
         "sqlite3_declare_vtab" => cmd_sqlite3_declare_vtab(host, invoked_name, args),
@@ -3178,6 +3179,17 @@ fn current_db_nullvalue(host: &SharedHost, db_id: DbId, fallback: &str) -> Strin
     }
 }
 
+pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<Value> {
+    let lookup = name.strip_prefix(['$', ':', '@'])?;
+    Some(match interp.get_scalar(lookup) {
+        Ok(value) if value.bytearray || name.starts_with('@') => {
+            Value::Blob(value.text.chars().map(|ch| ch as u8).collect())
+        }
+        Ok(value) => tcl_string_to_sqlite_value(&value.text),
+        Err(_) => Value::Null,
+    })
+}
+
 fn bind_tcl_sql_parameters(stmt: &mut Statement, interp: &TclInterp) -> Result<(), SqliteError> {
     let named_list: Vec<(String, usize)> = stmt
         .named_parameters()
@@ -3185,26 +3197,12 @@ fn bind_tcl_sql_parameters(stmt: &mut Statement, interp: &TclInterp) -> Result<(
         .map(|(k, &v)| (k.clone(), v))
         .collect();
     for (raw_param, pidx) in named_list {
-        if let Some(var_lookup) = raw_param
-            .strip_prefix('$')
-            .or_else(|| raw_param.strip_prefix(':'))
-            .or_else(|| raw_param.strip_prefix('@'))
+        // dbPrepareAndBind continues with NULL after sqlite3_bind_* returns TOOBIG.
+        if let Some(value) = tcl_sql_parameter_value(interp, &raw_param)
+            && let Err(err) = stmt.bind(pidx, value)
+            && err.code != ErrorCode::TooBig
         {
-            if let Ok(tcl_value) = interp.get_scalar(var_lookup) {
-                let bound_val = if tcl_value.bytearray || raw_param.starts_with('@') {
-                    Value::Blob(tcl_value.text.chars().map(|ch| ch as u8).collect())
-                } else {
-                    tcl_string_to_sqlite_value(&tcl_value.text)
-                };
-                // dbPrepareAndBind continues with NULL after sqlite3_bind_* returns TOOBIG.
-                if let Err(err) = stmt.bind(pidx, bound_val)
-                    && err.code != ErrorCode::TooBig
-                {
-                    return Err(err);
-                }
-            } else {
-                stmt.bind(pidx, Value::Null)?;
-            }
+            return Err(err);
         }
     }
     Ok(())
@@ -6922,22 +6920,22 @@ fn cmd_register_rtree_geometry(
     invoked_name: &str,
     args: &[String],
 ) -> TclResult<String> {
-    let takes_script = invoked_name == "register_box_geom";
+    let takes_script = matches!(invoked_name, "register_box_geom" | "register_box_query");
     if args.len() != (if takes_script { 2 } else { 1 }) {
         let usage = if takes_script { "DB SCRIPT" } else { "DB" };
         return Err(TclControl::Error(format!(
             "wrong # args: should be \"{invoked_name} {usage}\""
         )));
     }
-    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
-    if takes_script {
-        return crate::rtree_helpers::register_box(&conn, &args[1])
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)));
-    }
-    let result = if invoked_name == "register_cube_geom" {
-        crate::rtree_helpers::register_cube(&conn)
-    } else {
-        crate::rtree_helpers::register_circle(&conn)
+    let (_, conn, db_name) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    let result = match invoked_name {
+        "register_box_geom" => return crate::rtree_helpers::register_box(&conn, &args[1])
+            .map_err(|e| TclControl::Error(sqlite_err_text(&e))),
+        "register_box_query" => return crate::rtree_helpers::register_box_query(&conn, db_name, &args[1])
+            .map(|_| String::new())
+            .map_err(|e| TclControl::Error(sqlite_err_text(&e))),
+        "register_cube_geom" => crate::rtree_helpers::register_cube(&conn),
+        _ => crate::rtree_helpers::register_circle(&conn),
     };
     Ok(result.map_or_else(|e| sqlite_err_name(e.extended_code), |()| "SQLITE_OK").to_owned())
 }
@@ -7321,7 +7319,7 @@ fn value_to_tcl_str(v: &Value, nullvalue: &str) -> String {
     }
 }
 
-fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
+pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
     if let Value::Blob(bytes) = value {
         TclScalar {
             text: bytes.iter().copied().map(char::from).collect(),

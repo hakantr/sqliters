@@ -15013,11 +15013,13 @@ pub(crate) fn try_open_live_rtree_select(
     {
         return Ok(None);
     }
+    ctx.stmt_tx.exec_depth += 1;
     let result = try_exec_fast_single_vtab_select(
         ctx, core, from, selection.as_ref(), &[], sel.limit.as_ref(), params, &[],
         &CteStore::default(), &mut Vec::new(), true,
-    )?;
-    match result {
+    );
+    ctx.stmt_tx.exec_depth -= 1;
+    match result? {
         FastSingleVtabOutcome::LiveRtree(scan, columns) => Ok(Some((scan, columns))),
         _ => Ok(None),
     }
@@ -15595,9 +15597,14 @@ fn try_exec_fast_single_vtab_select(
         };
         proj_exprs.push(compiled);
     }
-    // Check before xFilter that the live plan can evaluate any residual WHERE terms.
+    // The RTree module consumes a single direct MATCH. Other predicates need to be
+    // evaluable by the fast path if the module leaves them for the Engine.
     if suspend_rtree && (!bm25_calls.is_empty() || pre_where_selection.is_some_and(|expr| {
-        try_compile_fast_vtab_where_preds(expr, params, &declared, &resolve_fast_col).is_none()
+        let direct_match = matches!(expr,
+            Expr::Like { expr, op: LikeOp::Match, negated: false, escape: None, .. }
+                if matches!(expr.as_ref(), Expr::Column(column) if resolve_fast_col(column).is_some())
+        );
+        !direct_match && try_compile_fast_vtab_where_preds(expr, params, &declared, &resolve_fast_col).is_none()
     })) {
         return Ok(FastSingleVtabOutcome::NotApplicable);
     }

@@ -5,11 +5,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sqliters_core::{
     Connection, RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo,
-    RTreeWithin, rtree_geometry_argument, rtree_query_argument,
+    RTreeWithin, rtree_geometry_argument, rtree_query_argument, test_sql_parameter_metadata,
 };
-use sqliters_types::{ErrorCode, FunctionFlags, Result, SqliteError, VTabHostContext, Value, parse_leading_f64};
+use sqliters_syntax::{Stmt, parse_one};
+use sqliters_types::{
+    ErrorCode, FunctionFlags, Result, SQLITE_MAX_VARIABLE_NUMBER, SqliteError, VTabHostContext,
+    Value, parse_leading_f64,
+};
 
-use crate::harness::{eval_global_in_active_interp, format_tcl_double};
+use crate::expr::parse_tcl_float;
+use crate::harness::{
+    eval_global_in_active_interp, format_tcl_double, sqlite_err_text, tcl_sql_parameter_value,
+    value_to_tcl_scalar, with_active_interp,
+};
+use crate::interp::{ScopedTclCommand, TclControl, TclInterp, TclResult};
 use crate::list::{format_list, parse_list};
 
 fn logic_error() -> SqliteError {
@@ -247,4 +256,99 @@ pub(crate) fn register_box(conn: &Connection, proc: &str) -> Result<String> {
         }))
     })?;
     Ok(context_id)
+}
+
+/// The active RTree callback can read ordinary SQL through its borrowed connection context.
+struct QueryConnection<'a> {
+    name: &'a str,
+    host: &'a mut dyn VTabHostContext,
+}
+
+impl ScopedTclCommand for QueryConnection<'_> {
+    fn accepts(&self, name: &str) -> bool {
+        name == self.name
+    }
+
+    fn invoke(
+        &mut self,
+        interp: &mut TclInterp<'_>,
+        _name: &str,
+        args: &[String],
+        _bytearrays: &[bool],
+    ) -> TclResult<String> {
+        let wrong_args = || TclControl::Error(format!("wrong # args: should be \"{} one SQL\"", self.name));
+        let [method, sql] = args else { return Err(wrong_args()); };
+        if !matches!(method.as_str(), "one" | "onecolumn") {
+            return Err(wrong_args());
+        }
+        let sql_error = |error| TclControl::Error(sqlite_err_text(&error));
+        let (statement, tail) = parse_one(sql).map_err(sql_error)?;
+        let Some(statement @ Stmt::Select(_)) = statement else { return Err(wrong_args()); };
+        if parse_one(tail).map_err(sql_error)?.0.is_some() {
+            return Err(wrong_args());
+        }
+        self.host.validate_ordinary_sql(sql).map_err(sql_error)?;
+        let (count, named) = test_sql_parameter_metadata(&statement);
+        if count > SQLITE_MAX_VARIABLE_NUMBER {
+            return Err(TclControl::Error("variable number out of range".to_owned()));
+        }
+        let mut bindings = vec![Value::Null; count];
+        for (name, index) in named {
+            if let Some(value) = tcl_sql_parameter_value(interp, &name) {
+                bindings[index - 1] = value;
+            }
+        }
+        let query = sql[..sql.len() - tail.len()].trim_end().trim_end_matches(';');
+        let sql = format!("SELECT * FROM (\n{query}\n) LIMIT 1");
+        let rows = self.host.query_sql(&sql, &bindings).map_err(sql_error)?;
+        let value = rows.first().and_then(|row| row.first()).unwrap_or(&Value::Null);
+        let value = value_to_tcl_scalar(value, "");
+        interp.last_result_is_bytearray = value.bytearray;
+        Ok(value.text)
+    }
+}
+
+fn within_name(within: RTreeWithin) -> &'static str {
+    match within {
+        RTreeWithin::Not => "not",
+        RTreeWithin::Partly => "partly",
+        RTreeWithin::Fully => "fully",
+    }
+}
+
+pub(crate) fn register_box_query(conn: &Connection, db_name: String, proc: &str) -> Result<()> {
+    let db_name = db_name.strip_prefix("::").unwrap_or(&db_name).to_owned();
+    let proc = parse_list(proc).map_err(|_| logic_error())?;
+    register_query(conn, "qbox", move |host, state, query| {
+        let queue = format_list(&query.queue_counts.iter().map(u32::to_string).collect::<Vec<_>>());
+        let fields = format_list(&[
+            "aParam".to_owned(), double_list(&state.parameters),
+            "aCoord".to_owned(), double_list(query.coordinates),
+            "anQueue".to_owned(), queue,
+            "iLevel".to_owned(), query.level.to_string(),
+            "mxLevel".to_owned(), query.max_level.to_string(),
+            "iRowid".to_owned(), query.rowid.to_string(),
+            "rParentScore".to_owned(), format_tcl_double(query.parent_score),
+            "eParentWithin".to_owned(), within_name(query.parent_within).to_owned(),
+        ]);
+        let mut words = proc.clone();
+        words.push(fields);
+        let result = with_active_interp(|interp| {
+            let frame = interp.frame_idx_internal();
+            interp.set_frame_idx_internal(0);
+            let mut connection = QueryConnection { name: &db_name, host };
+            let result = interp.with_scoped_command(&mut connection, |interp| interp.dispatch_command(&words));
+            interp.set_frame_idx_internal(frame);
+            result
+        }).ok_or_else(logic_error)?.map_err(|_| logic_error())?;
+        let result = parse_list(&result).map_err(|_| logic_error())?;
+        let [within, score] = result.as_slice() else { return Err(logic_error()); };
+        query.score = parse_tcl_float(score.trim()).filter(|score| !score.is_nan()).ok_or_else(logic_error)?;
+        // test_rtreedoc.c's box_query updates eParentWithin after the callback.
+        query.parent_within = [RTreeWithin::Not, RTreeWithin::Partly, RTreeWithin::Fully]
+            .into_iter()
+            .find(|value| !within.is_empty() && within_name(*value).starts_with(within.as_str()))
+            .ok_or_else(logic_error)?;
+        Ok(())
+    })
 }
