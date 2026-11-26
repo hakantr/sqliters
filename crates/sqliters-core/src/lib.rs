@@ -6283,6 +6283,7 @@ fn check_c_prepare_error(
     stmt: Option<&Stmt>,
     usage: Option<&cgen::SelectSchemaUse>,
     sql: &str,
+    bound_pattern_values: Option<&[Value]>,
 ) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
     let write_target = match stmt {
         Some(Stmt::Insert(insert)) => Some(&insert.table),
@@ -6305,7 +6306,10 @@ fn check_c_prepare_error(
     if !usage.is_some_and(|u| u.btree_mask.is_none()) {
         return Ok(None);
     }
-    let (result, _, _) = cgen::c_prepare_quiet(inner, sql);
+    let (result, _, _) = match bound_pattern_values {
+        Some(values) => cgen::c_prepare_bound(inner, sql, values),
+        None => cgen::c_prepare_quiet(inner, sql),
+    };
     apply_codegen_pragma_effects(inner)?;
     match result {
         sqliters_codegen::PrepareResult::Error { code, message, offset }
@@ -6342,7 +6346,7 @@ fn is_single_vtab_scan_select(
     stmt: Option<&Stmt>,
     prog: &sqliters_vdbe::vdbeaux::Program,
 ) -> bool {
-    use sqliters_syntax::ast::{BinaryOp, Expr, ResultColumn, SelectCore, TableOrSubquery};
+    use sqliters_syntax::ast::{BinaryOp, Expr, LikeOp, ResultColumn, SelectCore, TableOrSubquery};
     use sqliters_vdbe::opcodes::{OP_VFilter, OP_VInitIn, OP_VNext, OP_VOpen};
     use sqliters_vdbe::vdbeaux::P4;
 
@@ -6360,17 +6364,39 @@ fn is_single_vtab_scan_select(
     } = &select.body.head else {
         return false;
     };
-    let operand = |expr: &Expr| {
-        matches!(expr, Expr::Column(_) | Expr::Integer(_) | Expr::Bool(_) | Expr::Null)
-    };
+    fn operand(expr: &Expr) -> bool {
+        matches!(expr,
+            Expr::Column(_) | Expr::Bind(_) | Expr::Integer(_) | Expr::Float(_)
+            | Expr::String(_) | Expr::Blob(_) | Expr::Bool(_) | Expr::Null
+        )
+    }
+    fn simple_filter(expr: &Expr) -> bool {
+        match expr {
+            Expr::Binary { left, op: BinaryOp::And, right } => {
+                simple_filter(left) && simple_filter(right)
+            }
+            Expr::Binary {
+                left, op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                    | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Is | BinaryOp::IsNot,
+                right,
+            } => operand(left) && operand(right),
+            Expr::Between { expr, negated: false, low, high } => {
+                matches!(expr.as_ref(), Expr::Column(_)) && operand(low) && operand(high)
+            }
+            Expr::IsNull { expr, .. } => matches!(expr.as_ref(), Expr::Column(_)),
+            Expr::Like {
+                expr, op: LikeOp::Like | LikeOp::Glob, negated: false, pattern, escape: None,
+            } => matches!(expr.as_ref(), Expr::Column(_)) && operand(pattern),
+            _ => false,
+        }
+    }
     let column_equals_integer = |expr: &Expr| {
         matches!(expr, Expr::Binary { left, op: BinaryOp::Eq, right }
             if matches!(&**left, Expr::Column(_)) && matches!(&**right, Expr::Integer(_)))
     };
     let max_scan_ops = match selection {
         None => 1,
-        Some(Expr::Binary { left, op: BinaryOp::Eq | BinaryOp::Is | BinaryOp::IsNot, right })
-            if operand(left) && operand(right) => 1,
+        Some(expr) if simple_filter(expr) => 1,
         Some(Expr::Binary { left, op: BinaryOp::Or, right })
             if column_equals_integer(left) && column_equals_integer(right) => 2,
         Some(Expr::InList { expr, list, negated: false })
@@ -6378,7 +6404,10 @@ fn is_single_vtab_scan_select(
                 && matches!(&list[..], [Expr::Integer(_), Expr::Integer(_)]) => 1,
         _ => return false,
     };
-    select.ctes.is_empty()
+    prog.read_only
+        && prog.explain == 0
+        && prog.p_program.is_empty()
+        && select.ctes.is_empty()
         && select.body.compounds.is_empty()
         && select.limit.is_none()
         && from.joins.is_empty()
@@ -6387,12 +6416,15 @@ fn is_single_vtab_scan_select(
         && having.is_none()
         && windows.is_empty()
         && projection.iter().all(|rc| {
-            matches!(rc, ResultColumn::Expr { expr, .. } if operand(expr))
+            matches!(rc, ResultColumn::Star | ResultColumn::TableStar { .. })
+                || matches!(rc, ResultColumn::Expr { expr, .. } if operand(expr))
         })
         && select.order_by.iter().all(|term| {
-            matches!(term.expr, Expr::Column(_)) && term.nulls_last.is_none()
+            term.nulls_last.is_none()
+                && (matches!(term.expr, Expr::Column(_))
+                    || matches!(&term.expr, Expr::Binary { left, op: BinaryOp::Concat, right }
+                        if operand(left) && operand(right)))
         })
-        && prog.n_var == 0
         && {
             let mut opens = prog.a_op.iter().filter(|op| op.opcode == OP_VOpen);
             let Some(open) = opens.next() else { return false };
@@ -6412,6 +6444,27 @@ fn is_single_vtab_scan_select(
                     op.opcode == OP_VInitIn || (op.opcode == OP_VNext && op.p1 != open.p1)
                 })
         }
+}
+
+fn vtab_pattern_bind_mask(stmt: Option<&Stmt>) -> u32 {
+    use sqliters_syntax::ast::{BinaryOp, BindParam, Expr, LikeOp, SelectCore};
+
+    fn filter_mask(expr: &Expr) -> u32 {
+        match expr {
+            Expr::Binary { left, op: BinaryOp::And, right } => filter_mask(left) | filter_mask(right),
+            Expr::Like { op: LikeOp::Like | LikeOp::Glob, pattern, .. } => match pattern.as_ref() {
+                Expr::Bind(BindParam::Anonymous(slot) | BindParam::Numbered(slot)
+                    | BindParam::Named(_, slot)) => Statement::c_bind_mask_bit(*slot),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    let Some(Stmt::Select(select)) = stmt else { return 0 };
+    let SelectCore::Select { selection: Some(selection), .. } = &select.body.head
+    else { return 0 };
+    filter_mask(selection)
 }
 
 fn apply_select_schema_use(artifacts: &mut CompiledArtifacts, usage: Option<&cgen::SelectSchemaUse>) {
@@ -9836,7 +9889,7 @@ impl Statement {
         }
 
         let prepared_vtab =
-            check_c_prepare_error(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
+            check_c_prepare_error(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, None)?;
 
         if c_first_load {
             // sqlite3Init() -> sqlite3AnalysisLoad() on fresh schema objects
@@ -11037,8 +11090,16 @@ impl Statement {
             if parsed_stmt.as_ref().is_some_and(creates_temp_table) {
                 inner.db_set.c_mark_schemas_loaded();
             }
+            let bound_pattern_values = self.c_machine.as_ref().filter(|program| {
+                self.mode == PrepareMode::V2
+                    && !self.c_machine_fixed
+                    && !cgen::prepare_dump_requested(&self.raw_sql)
+                    && is_single_vtab_scan_select(parsed_stmt.as_ref(), program)
+                    && program.expmask & vtab_pattern_bind_mask(parsed_stmt.as_ref()) != 0
+            }).map(|_| self.params.as_slice());
             let prepared_vtab = check_c_prepare_error(
                 inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
+                bound_pattern_values,
             )?;
             let (parsed_stmt, c_explain) = match parsed_stmt {
                 None if cgen::is_explain(&self.raw_sql) => match cgen::c_explain_bound(inner, &self.raw_sql, &self.params) {
