@@ -3711,12 +3711,10 @@ pub(crate) fn step(
     (row, pragma_schema_error_offset)
 }
 
-/// The keys (`engine::vtab_cursor_key`) of the virtual tables `vm` keeps a cursor positioned
-/// on while it is suspended at a row.
+/// The keys (`engine::vtab_cursor_key`) of positioned cursors that need the host's write guard.
 pub(crate) fn positioned_vtab_keys(inner: &ConnectionInner, vm: &Vdbe) -> Vec<u64> {
     let reg = inner.db_set.vtab_registry();
-    vm.positioned_vtabs()
-        .iter()
+    vm.positioned_vtabs_needing_write_guard()
         .filter_map(|vt| reg.get_connected_by_id(&vt.name, vt.id).map(|e| crate::engine::vtab_cursor_key(&e.db_name, &vt.name)))
         .collect()
 }

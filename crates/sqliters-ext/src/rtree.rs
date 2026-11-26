@@ -2764,6 +2764,11 @@ impl VirtualCursor for RTreeCursor {
         true
     }
 
+    fn needs_host_write_guard(&self) -> bool {
+        // xUpdate checks n_node_ref for a live search. Buffered rows have no node references.
+        self.search.is_none()
+    }
+
     /// `rtreeFilter`
     fn filter(
         &mut self,

@@ -409,9 +409,8 @@ pub trait VTabHostContext {
     /// `sqlite3_set_last_insert_rowid(db, rowid)`.
     fn set_last_insert_rowid(&mut self, _rowid: i64) {}
 
-    /// Whether another statement of the connection that is still running has a cursor of
-    /// this virtual table positioned on a row (it is a scan that has returned a row and has
-    /// neither reached its end nor been reset).
+    /// Whether the host is tracking another statement's positioned cursor on this table.
+    /// A statement that has buffered its result rows can keep this guard until it finishes.
     fn vtab_cursor_positioned(&self) -> bool {
         false
     }
@@ -820,6 +819,12 @@ pub trait VirtualCursor: Send + Sync {
     /// (a cursor that does not keeps answering from what `filter` read).
     fn set_lazy(&mut self, _lazy: bool) -> bool {
         false
+    }
+
+    /// Whether the host should register this positioned cursor when checking for writes.
+    /// A live scan whose table checks its own read references can use those directly.
+    fn needs_host_write_guard(&self) -> bool {
+        true
     }
 
     /// Takes back [`Self::set_lazy`] on a filtered cursor that has not been stepped: the

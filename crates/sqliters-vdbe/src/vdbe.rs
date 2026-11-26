@@ -3623,16 +3623,26 @@ impl Vdbe {
         }
     }
 
-    /// The virtual tables the statement has an open cursor on that is not at its end (an r-tree
-    /// refuses writes while such a cursor exists: `rtreeUpdate`, SQLITE_LOCKED_VTAB).
-    pub fn positioned_vtabs(&self) -> Vec<Arc<P4Vtab>> {
+    fn positioned_vtab_cursors(&self) -> impl Iterator<Item = &VCursor> {
         self.ap_csr
             .iter()
             .flatten()
             .filter_map(|c| c.vcur.as_ref())
             .filter(|v| !v.cur.eof())
+    }
+
+    /// The virtual tables the statement has an open cursor on that has a current row.
+    pub fn positioned_vtabs(&self) -> Vec<Arc<P4Vtab>> {
+        self.positioned_vtab_cursors()
             .map(|v| Arc::clone(&v.vt))
             .collect()
+    }
+
+    /// The positioned virtual tables whose cursors rely on the host's write guard.
+    pub fn positioned_vtabs_needing_write_guard(&self) -> impl Iterator<Item = &P4Vtab> {
+        self.positioned_vtab_cursors()
+            .filter(|v| v.cur.needs_host_write_guard())
+            .map(|v| v.vt.as_ref())
     }
 
     /// The row `OP_ResultRow` produced (`sqlite3_column_*`).
