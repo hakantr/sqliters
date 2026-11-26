@@ -579,12 +579,13 @@ enum TestVfsEvent {
     ShmMap,
     ShmBarrier,
     ShmUnmap,
+    Truncate,
 }
 
 impl TestVfsEvent {
-    const EVENTS: [Self; 10] = [
+    const EVENTS: [Self; 11] = [
         Self::Open, Self::Sync, Self::Write, Self::Read, Self::Sleep, Self::ShmOpen,
-        Self::ShmLock, Self::ShmMap, Self::ShmBarrier, Self::ShmUnmap,
+        Self::ShmLock, Self::ShmMap, Self::ShmBarrier, Self::ShmUnmap, Self::Truncate,
     ];
 
     fn name(self) -> &'static str {
@@ -599,6 +600,7 @@ impl TestVfsEvent {
             Self::ShmMap => "xShmMap",
             Self::ShmBarrier => "xShmBarrier",
             Self::ShmUnmap => "xShmUnmap",
+            Self::Truncate => "xTruncate",
         }
     }
 
@@ -725,6 +727,10 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn truncate(&self, size: u64) -> sqliters_types::Result<()> {
+        if let Some(script) = &self.script {
+            let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
+            TestVfsEvent::Truncate.call(script, &[&name, &self.file_id])?;
+        }
         self.inner.truncate(size)
     }
 
