@@ -1011,7 +1011,7 @@ impl Wal {
                 ReadonlyHeaderProbe::WriterActiveRetry => Ok((TryBeginOutcome::Retry, None)),
                 ReadonlyHeaderProbe::BusyRecovery => Err(SqliteError::with_extended(
                     extended::SQLITE_BUSY_RECOVERY,
-                    "database is being recovered by another process",
+                    ErrorCode::Busy.as_str(),
                 )),
             };
         }
@@ -1025,7 +1025,7 @@ impl Wal {
                     | ReadonlyHeaderProbe::ReadonlyRecovery => Ok((TryBeginOutcome::Retry, None)),
                     ReadonlyHeaderProbe::BusyRecovery => Err(SqliteError::with_extended(
                         extended::SQLITE_BUSY_RECOVERY,
-                        "database is being recovered by another process",
+                        ErrorCode::Busy.as_str(),
                     )),
                 };
             }
