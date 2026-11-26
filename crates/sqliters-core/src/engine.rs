@@ -13353,6 +13353,14 @@ struct PreparedVtabPattern {
 enum VtabScanStart {
     Planned(Arc<PreparedVtabScan>),
     Opened(Box<dyn sqliters_types::VirtualCursor>, u64),
+    OrderNotConsumed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VtabScanMode {
+    Plan,
+    Open,
+    OpenOrdered,
 }
 
 fn simple_vtab_scan_filter(expr: &Expr, allow_between: bool) -> bool {
@@ -13588,7 +13596,7 @@ pub(crate) fn prepare_live_vtab_rowid_join(
     let VtabScanStart::Planned(scan) = start_vtab_scan(
         ctx, &db, &name, &declared, &shape.virtual_alias, &cols, &hidden,
         None, None, None, None, &[], &[], &[], &CteStore::default(), &mut Vec::new(),
-        Some(&qinfo), true,
+        Some(&qinfo), VtabScanMode::Plan,
     )? else { unreachable!("preparing virtual outer scan") };
     Ok(Some(Arc::new(PreparedVtabRowidJoin { shape, scan })))
 }
@@ -13928,7 +13936,7 @@ pub(crate) fn prepare_engine_vtab_scan(
     let VtabScanStart::Planned(plan) = start_vtab_scan(
         ctx, &db_name, &table_name, &declared, eff_alias, &cols, &hidden_col_indices,
         None, None, selection, None, order_by, &[], &[], &CteStore::default(), &mut Vec::new(),
-        query.as_ref(), true,
+        query.as_ref(), VtabScanMode::Plan,
     )? else {
         unreachable!("preparing a virtual-table scan")
     };
@@ -13958,7 +13966,7 @@ fn open_filtered_vtab_cursor_inner(
     let VtabScanStart::Opened(cursor, col_used) = start_vtab_scan(
         ctx, db_name, vt_name, declared, eff_alias, cols, hidden_col_indices, tvf_args,
         indexed_by, where_hint, unusable_where_hint, order_by_hint, params, outer_scopes,
-        ctes, omitted_conjuncts, vtab_query_info, false,
+        ctes, omitted_conjuncts, vtab_query_info, VtabScanMode::Open,
     )? else {
         unreachable!("opening a virtual-table scan")
     };
@@ -13984,8 +13992,9 @@ fn start_vtab_scan(
     ctes: &CteStore,
     omitted_conjuncts: &mut Vec<Expr>,
     vtab_query_info: Option<&SingleVtabQueryInfo<'_>>,
-    plan_only: bool,
+    mode: VtabScanMode,
 ) -> Result<VtabScanStart> {
+    let plan_only = mode == VtabScanMode::Plan;
     let resolve_vtab_col = |e: &Expr| -> Option<i32> {
         let Expr::Column(cref) = e else {
             return None;
@@ -14497,7 +14506,9 @@ fn start_vtab_scan(
             vt.best_index_engine(&mut info, &rhs_value, distinct, grouping_order.as_deref())
         })
     };
-    let open_res = if !plan_only && best_res.is_ok() {
+    let order_not_consumed = mode == VtabScanMode::OpenOrdered
+        && (!info.order_by_consumed || info.order_by.len() != order_by_hint.len());
+    let open_res = if !plan_only && best_res.is_ok() && !order_not_consumed {
         Some(crate::vtab::catch_callback_panic("vtab xOpen", || {
             vt.open()
         }))
@@ -14514,6 +14525,10 @@ fn start_vtab_scan(
             e
         }
     })?;
+    if order_not_consumed {
+        ctx.stmt_tx.vtab_lazy_req = 0;
+        return Ok(VtabScanStart::OrderNotConsumed);
+    }
     if let Some(input) = planned_input {
         return Ok(VtabScanStart::Planned(Arc::new(PreparedVtabScan {
             db_name: db_name.to_owned(),
@@ -16457,16 +16472,15 @@ pub(crate) fn try_open_live_vtab_select(
     };
     let module = &entry.module_name;
     if module.eq_ignore_ascii_case("fts5") {
-        // Preserve the live MATCH cursor between rows so a write in the caller
-        // can trip it and xNext can reseek. FTS5 consumes ascending rowid order.
+        // Unsorted MATCH cursors reseek after writes. A rank-sorted cursor
+        // retains the module's order and reads content only as rows are emitted.
         if !table_function
             && !matches!(selection, Some(Expr::Like { op: LikeOp::Match, negated: false, .. }))
         {
             return Ok(None);
         }
         if !sel.order_by.is_empty() && !matches!(sel.order_by.as_slice(), [order]
-            if !order.desc && order.nulls_last.is_none()
-                && matches!(&order.expr, Expr::Column(col) if col.column.eq_ignore_ascii_case("rowid")))
+            if order.nulls_last.is_none() && matches!(order.expr, Expr::Column(_)))
         {
             return Ok(None);
         }
@@ -17156,11 +17170,18 @@ fn try_exec_fast_single_vtab_select(
         };
         sort_exprs.push(se);
     }
-    // An output alias can change what even a bare ORDER BY rowid refers to.
-    if suspend_cursor && !order_by.is_empty()
-        && !matches!(sort_exprs.as_slice(), [FastVtabRowExpr::Rowid])
-    {
-        return Ok(FastSingleVtabOutcome::NotApplicable);
+    // Check what the executor resolved, since an output alias can shadow either name.
+    let require_vtab_order = suspend_cursor && !order_by.is_empty();
+    if require_vtab_order {
+        let supported = match sort_exprs.as_slice() {
+            [FastVtabRowExpr::Rowid] => true,
+            [FastVtabRowExpr::Col(idx)] => declared.is_hidden(*idx)
+                && declared.table_schema.columns[*idx].name.eq_ignore_ascii_case("rank"),
+            _ => false,
+        };
+        if !supported {
+            return Ok(FastSingleVtabOutcome::NotApplicable);
+        }
     }
 
     let (lim_val, off_val) = match limit {
@@ -17200,7 +17221,8 @@ fn try_exec_fast_single_vtab_select(
         limit,
     );
     ctx.stmt_tx.vtab_lazy_req = 1;
-    let (mut cursor, col_used) = open_filtered_vtab_cursor_inner(
+    let mode = if require_vtab_order { VtabScanMode::OpenOrdered } else { VtabScanMode::Open };
+    let start = start_vtab_scan(
         ctx,
         &db_name,
         &vt_name,
@@ -17218,7 +17240,13 @@ fn try_exec_fast_single_vtab_select(
         ctes,
         omitted_vtab_conjuncts,
         Some(&qinfo),
+        mode,
     )?;
+    let (mut cursor, col_used) = match start {
+        VtabScanStart::Opened(cursor, col_used) => (cursor, col_used),
+        VtabScanStart::OrderNotConsumed => return Ok(FastSingleVtabOutcome::NotApplicable),
+        VtabScanStart::Planned(_) => unreachable!("opening fast virtual-table scan"),
+    };
 
     if suspend_cursor && !order_by.is_empty() && !ctx.stmt_tx.vtab_order_consumed {
         return Ok(FastSingleVtabOutcome::NotApplicable);
