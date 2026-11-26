@@ -51,6 +51,16 @@ struct EngineHost<'a> {
     deferred_vtab_connect: Option<&'a std::cell::Cell<bool>>,
     /// The virtual-table instances handed to the generator: id -> (database, table)
     vtabs: std::cell::RefCell<Vec<(u64, String, String)>>,
+    vtab_index_capture: Option<&'a std::cell::RefCell<Vec<CapturedVtabIndex>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CapturedVtabIndex {
+    pub(crate) db_name: String,
+    pub(crate) table_name: String,
+    pub(crate) input: VTabIndexInfo,
+    pub(crate) output: VTabIndexInfo,
+    pub(crate) rhs: Vec<Option<Value>>,
 }
 
 /// `SQLITE_INDEX_CONSTRAINT_*` -> the engine's operator.
@@ -488,10 +498,29 @@ impl Host for EngineHost<'_> {
         v.estimated_rows = info.estimated_rows;
         v.idx_flags = info.idx_flags as u32;
         v.col_used = info.col_used;
+        let capture_input = self.vtab_index_capture.map(|capture| (capture, v.clone()));
         let r = {
             let mut calls = CallsAdapter { h: hidden };
             vt.best_index_calls(&mut v, &mut calls)
         };
+        if let Some((capture, input)) = capture_input {
+            let rhs = input.constraints.iter().enumerate().map(|(index, constraint)| {
+                if matches!(constraint.op, VTabConstraintOp::Ge | VTabConstraintOp::Lt) {
+                    hidden.rhs_value(index as i32).1
+                } else {
+                    None
+                }
+            }).collect();
+            capture.borrow_mut().push(
+                CapturedVtabIndex {
+                    db_name: db,
+                    table_name: tab,
+                    input,
+                    output: v.clone(),
+                    rhs,
+                },
+            );
+        }
         for (u, cu) in info.a_constraint_usage.iter_mut().zip(v.constraint_usage.iter()) {
             u.argv_index = cu.argv_index as i32;
             u.omit = cu.omit;
@@ -584,7 +613,23 @@ pub(crate) fn c_prepare_quiet(inner: &ConnectionInner, sql: &str) -> (PrepareRes
 /// Run C's parser and code generator over one statement (`sqlite3Prepare`).
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
 pub(crate) fn c_prepare(inner: &ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions, None)
+    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions, None, None)
+}
+
+/// Prepare a single virtual-table read and retain its actual xBestIndex result for Engine.
+pub(crate) fn c_prepare_vtab_pattern(
+    inner: &ConnectionInner, sql: &str, values: Option<&[Value]>,
+) -> (PrepareResult, Option<CapturedVtabIndex>) {
+    let capture = std::cell::RefCell::new(Vec::new());
+    let bindings = values.map_or(PrepareBindings::Unbound, PrepareBindings::Read);
+    let quiet = C_QUIET.with(|c| c.replace(true));
+    let (result, _, _) = c_prepare_impl(
+        inner, sql, false, bindings, None, false, None, &inner.functions, None, Some(&capture),
+    );
+    C_QUIET.with(|c| c.set(quiet));
+    let mut plans = capture.into_inner();
+    let selected = if plans.len() == 1 { plans.pop() } else { None };
+    (result, selected)
 }
 
 /// Compile only after the engine's direct PRAGMA authorization returned its decision.
@@ -594,7 +639,7 @@ pub(crate) fn c_prepare_authorized_function_list(
     let quiet = C_QUIET.with(|c| c.replace(true));
     let result = c_prepare_impl(
         inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions,
-        Some(authorization),
+        Some(authorization), None,
     ).0;
     C_QUIET.with(|c| c.set(quiet));
     result
@@ -602,7 +647,7 @@ pub(crate) fn c_prepare_authorized_function_list(
 
 /// Recompile with the old statement's parameter values (pParse->pReprepare).
 pub(crate) fn c_prepare_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, None, &inner.functions, None)
+    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, None, &inner.functions, None, None)
 }
 
 pub(crate) fn c_prepare_bound_partial_index(
@@ -611,14 +656,14 @@ pub(crate) fn c_prepare_bound_partial_index(
     root: u32,
     binding: PartialIndexBinding<'_>,
 ) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::PartialIndex { root, binding }, None, false, None, &inner.functions, None)
+    c_prepare_impl(inner, sql, false, PrepareBindings::PartialIndex { root, binding }, None, false, None, &inner.functions, None, None)
 }
 
 pub(crate) fn c_prepare_table_scan(
     inner: &ConnectionInner, sql: &str, values: Option<&[Value]>, root: u32,
 ) -> PrepareResult {
     let bindings = values.map_or(PrepareBindings::Unbound, PrepareBindings::Read);
-    c_prepare_impl(inner, sql, false, bindings, None, false, Some(root), &inner.functions, None).0
+    c_prepare_impl(inner, sql, false, bindings, None, false, Some(root), &inner.functions, None, None).0
 }
 
 pub(crate) fn c_explain_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> CExplain {
@@ -816,6 +861,7 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture: None,
     };
     let mut db = make_db(inner, &host);
     db.x_auth = false;
@@ -848,6 +894,7 @@ pub(crate) fn reparse_rename_index(
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture: None,
     };
     let mut db = Db::new(&host);
     db.a_db = database_infos(ctx.db_set);
@@ -890,7 +937,7 @@ fn c_prepare_probe(
     let rowest = take_c_rowest_clamped();
     let quiet = C_QUIET.with(|c| c.replace(true));
     let (result, _, reads_schema) = c_prepare_impl(
-        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, None, functions, None,
+        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, None, functions, None, None,
     );
     C_QUIET.with(|c| c.set(quiet));
     C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
@@ -909,6 +956,7 @@ fn c_prepare_impl(
     table_scan_root: Option<u32>,
     functions: &FunctionRegistry,
     function_list_authorization: Option<FunctionListAuthorization>,
+    vtab_index_capture: Option<&std::cell::RefCell<Vec<CapturedVtabIndex>>>,
 ) -> (PrepareResult, usize, bool) {
     let interrupted = deferred_vtab_connect.is_some();
     let host = EngineHost {
@@ -925,6 +973,7 @@ fn c_prepare_impl(
         suppress_vtab_callbacks,
         deferred_vtab_connect,
         vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture,
     };
     if schema_dump_on() && !C_QUIET.with(std::cell::Cell::get) && sql.contains("/*#schemadump*/") {
         // Verification aid: the schema objects as the generator loads them, on stderr.

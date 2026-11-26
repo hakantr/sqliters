@@ -6045,6 +6045,8 @@ pub struct Statement {
     rtree_rowid_join: Option<engine::RtreeRowidJoinPlan>,
     /// Prepared xBestIndex output for an Engine single virtual-table scan.
     prepared_vtab_scan: Option<Arc<engine::PreparedVtabScan>>,
+    /// Parameter dependencies generated for an Engine LIKE/GLOB virtual-table scan.
+    c_vtab_pattern_bind_mask: u32,
     /// Instruction schedule from the generated single-table SELECT scan.
     read_scan_vm_steps: Option<vdbe_host::ReadScanVmSteps>,
     /// `EXPLAIN <stmt>` only: the program C's code generator builds for the statement, when
@@ -6276,6 +6278,13 @@ fn small_int_extremum_bind_mask(
     }
 }
 
+#[derive(Default)]
+struct VtabReadPrepare {
+    machine: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
+    engine: Option<Arc<engine::PreparedVtabScan>>,
+    pattern_bind_mask: u32,
+}
+
 /// Preserve C's missing-collation and function diagnostics that legacy validation
 /// can defer or lose, including the original operator spelling and byte offset.
 fn check_c_prepare_error(
@@ -6284,7 +6293,7 @@ fn check_c_prepare_error(
     usage: Option<&cgen::SelectSchemaUse>,
     sql: &str,
     bound_pattern_values: Option<&[Value]>,
-) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
+) -> Result<VtabReadPrepare> {
     let write_target = match stmt {
         Some(Stmt::Insert(insert)) => Some(&insert.table),
         Some(Stmt::Update(update)) => Some(&update.table),
@@ -6304,25 +6313,32 @@ fn check_c_prepare_error(
             .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
     }
     if !usage.is_some_and(|u| u.btree_mask.is_none()) {
-        return Ok(None);
+        return Ok(VtabReadPrepare::default());
     }
-    if !vdbe_host::exec_switch_on()
+    let engine_vtab = !vdbe_host::exec_switch_on()
         && !inner.authorizer.is_some()
-        && !cgen::prepare_dump_requested(sql)
-        && engine::prepares_engine_vtab_read(stmt, &inner.db_set)
-    {
+        && !cgen::prepare_dump_requested(sql);
+    if engine_vtab && engine::prepares_engine_vtab_read(stmt, &inner.db_set) {
         // The Engine prepares this scan after validation. Here C would invoke
         // the planner again even though its program is not used.
-        return Ok(None);
+        return Ok(VtabReadPrepare::default());
     }
-    let (result, _, _) = match bound_pattern_values {
-        Some(values) => cgen::c_prepare_bound(inner, sql, values),
-        None => cgen::c_prepare_quiet(inner, sql),
+    let capture_pattern = engine_vtab && inner.effective_encoding() == TextEncoding::Utf8
+        && engine::prepares_engine_vtab_pattern(stmt, &inner.db_set);
+    let (result, captured) = if capture_pattern {
+        cgen::c_prepare_vtab_pattern(inner, sql, bound_pattern_values)
+    } else {
+        let (result, _, _) = match bound_pattern_values {
+            Some(values) => cgen::c_prepare_bound(inner, sql, values),
+            None => cgen::c_prepare_quiet(inner, sql),
+        };
+        (result, None)
     };
     apply_codegen_pragma_effects(inner)?;
     match result {
         sqliters_codegen::PrepareResult::Error { code, message, offset }
-            if code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
+            if capture_pattern
+                || code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
                 || message.eq_ignore_ascii_case("wrong number of arguments to function sqlite_compileoption_get()")
                 || message.eq_ignore_ascii_case("wrong number of arguments to function sqlite_compileoption_used()")
                 || message.eq_ignore_ascii_case("no such function: regexp")
@@ -6336,15 +6352,24 @@ fn check_c_prepare_error(
             Err(SqliteError::with_extended(code, message)
                 .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }))
         }
+        sqliters_codegen::PrepareResult::Program(prog) if capture_pattern => {
+            Ok(VtabReadPrepare {
+                engine: captured.and_then(|captured| {
+                    engine::prepare_c_vtab_pattern(stmt, &inner.db_set, &prog, captured)
+                }),
+                pattern_bind_mask: prog.expmask,
+                ..VtabReadPrepare::default()
+            })
+        }
         sqliters_codegen::PrepareResult::Program(prog)
             if vdbe_host::exec_switch_on()
                 && inner.effective_encoding() == TextEncoding::Utf8
                 && !cgen::prepare_dump_requested(sql)
                 && is_single_vtab_scan_select(stmt, &prog) =>
         {
-            Ok(Some(prog))
+            Ok(VtabReadPrepare { machine: Some(prog), ..VtabReadPrepare::default() })
         }
-        _ => Ok(None),
+        _ => Ok(VtabReadPrepare::default()),
     }
 }
 
@@ -9077,7 +9102,7 @@ impl Statement {
     fn c_bind_expmask(&self) -> u32 {
         if self.mode == PrepareMode::V1 || self.c_machine_fixed { return 0; }
         self.c_machine.as_ref().or(self.c_explain.as_ref()).or(self.c_machine_write.as_ref())
-            .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask
+            .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask | self.c_vtab_pattern_bind_mask
     }
 
     fn c_bind_mask_bit(index_1_based: usize) -> u32 {
@@ -9902,7 +9927,7 @@ impl Statement {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
         }
 
-        let prepared_vtab =
+        let VtabReadPrepare { machine: prepared_vtab, engine: prepared_pattern, pattern_bind_mask } =
             check_c_prepare_error(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, None)?;
 
         if c_first_load {
@@ -10208,7 +10233,9 @@ impl Statement {
         let read_scan_vm_steps = c_machine.is_none().then(|| {
             vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &raw_sql)
         }).flatten();
-        let prepared_vtab_scan = if c_write.is_none() && c_machine.is_none() {
+        let prepared_vtab_scan = if prepared_pattern.is_some() {
+            prepared_pattern
+        } else if c_write.is_none() && c_machine.is_none() {
             Self::prepare_engine_vtab_scan(shared, inner, artifacts.stmt.as_ref(), &raw_sql)?
         } else {
             None
@@ -10260,6 +10287,7 @@ impl Statement {
             compiled_fast_read: artifacts.compiled_fast_read,
             rtree_rowid_join,
             prepared_vtab_scan,
+            c_vtab_pattern_bind_mask: pattern_bind_mask,
             read_scan_vm_steps,
             c_explain,
             c_machine,
@@ -11104,14 +11132,20 @@ impl Statement {
             if parsed_stmt.as_ref().is_some_and(creates_temp_table) {
                 inner.db_set.c_mark_schemas_loaded();
             }
-            let bound_pattern_values = self.c_machine.as_ref().filter(|program| {
-                self.mode == PrepareMode::V2
-                    && !self.c_machine_fixed
-                    && !cgen::prepare_dump_requested(&self.raw_sql)
-                    && is_single_vtab_scan_select(parsed_stmt.as_ref(), program)
-                    && program.expmask & vtab_pattern_bind_mask(parsed_stmt.as_ref()) != 0
-            }).map(|_| self.params.as_slice());
-            let prepared_vtab = check_c_prepare_error(
+            let pattern_slots = vtab_pattern_bind_mask(parsed_stmt.as_ref());
+            let engine_pattern = self.c_vtab_pattern_bind_mask & pattern_slots != 0
+                && engine::prepares_engine_vtab_pattern(parsed_stmt.as_ref(), &inner.db_set);
+            let machine_pattern = self.c_machine.as_ref().is_some_and(|program| {
+                is_single_vtab_scan_select(parsed_stmt.as_ref(), program)
+                    && program.expmask & pattern_slots != 0
+            });
+            let bound_pattern_values = (self.mode == PrepareMode::V2
+                && !self.c_machine_fixed
+                && !cgen::prepare_dump_requested(&self.raw_sql)
+                && (engine_pattern || machine_pattern))
+                .then_some(self.params.as_slice());
+            let VtabReadPrepare { machine: prepared_vtab, engine: prepared_pattern, pattern_bind_mask }
+                = check_c_prepare_error(
                 inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
                 bound_pattern_values,
             )?;
@@ -11278,7 +11312,10 @@ impl Statement {
             self.read_scan_vm_steps = c_machine.is_none().then(|| {
                 vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &self.raw_sql)
             }).flatten();
-            self.prepared_vtab_scan = if c_write.is_none() && c_machine.is_none() {
+            self.c_vtab_pattern_bind_mask = pattern_bind_mask;
+            self.prepared_vtab_scan = if prepared_pattern.is_some() {
+                prepared_pattern
+            } else if c_write.is_none() && c_machine.is_none() {
                 Self::prepare_engine_vtab_scan(&shared, inner, artifacts.stmt.as_ref(), &self.raw_sql)?
             } else {
                 None

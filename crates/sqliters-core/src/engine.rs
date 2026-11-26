@@ -13265,6 +13265,14 @@ pub(crate) struct PreparedVtabScan {
     distinct: i32,
     grouping_order: Option<Vec<sqliters_types::VTabOrderBy>>,
     index: sqliters_types::VTabIndexInfo,
+    pattern: Option<PreparedVtabPattern>,
+}
+
+#[derive(Debug)]
+struct PreparedVtabPattern {
+    predicate: Expr,
+    operand: usize,
+    residual_test: bool,
 }
 
 enum VtabScanStart {
@@ -13305,7 +13313,9 @@ struct VtabReadScan<'a> {
     order_by: &'a [OrderByTerm],
 }
 
-fn engine_vtab_read<'a>(stmt: Option<&'a Stmt>, db_set: &DatabaseSet) -> Option<VtabReadScan<'a>> {
+fn engine_vtab_read<'a>(
+    stmt: Option<&'a Stmt>, db_set: &DatabaseSet, pattern: bool,
+) -> Option<VtabReadScan<'a>> {
     let Some(Stmt::Select(select)) = stmt else { return None };
     let SelectCore::Select {
         from: Some(from), projection, selection, distinct: false,
@@ -13316,9 +13326,20 @@ fn engine_vtab_read<'a>(stmt: Option<&'a Stmt>, db_set: &DatabaseSet) -> Option<
     let (_, db_name, entry) = db_set.find_connected_vtab_entry_in_set(name, false)?;
     if !select.ctes.is_empty() || !select.body.compounds.is_empty() || select.limit.is_some()
         || !from.joins.is_empty() || !group_by.is_empty() || !windows.is_empty()
-        || selection.as_ref().is_some_and(|expr| !simple_vtab_scan_filter(expr, true))
         || !matches!(db_set.find_relation_ref_in_set(name), Ok(None))
     {
+        return None;
+    }
+    if pattern {
+        let Some(Expr::Like {
+            expr, pattern, op: LikeOp::Like | LikeOp::Glob, negated: false, escape: None,
+        }) = selection else { return None };
+        if !matches!(expr.as_ref(), Expr::Column(_))
+            || !matches!(pattern.as_ref(), Expr::String(_) | Expr::Bind(_))
+        {
+            return None;
+        }
+    } else if selection.as_ref().is_some_and(|expr| !simple_vtab_scan_filter(expr, true)) {
         return None;
     }
     // RTree can prepare a generated instruction schedule for its live reads.
@@ -13357,7 +13378,97 @@ fn engine_vtab_read<'a>(stmt: Option<&'a Stmt>, db_set: &DatabaseSet) -> Option<
 }
 
 pub(crate) fn prepares_engine_vtab_read(stmt: Option<&Stmt>, db_set: &DatabaseSet) -> bool {
-    engine_vtab_read(stmt, db_set).is_some()
+    engine_vtab_read(stmt, db_set, false).is_some()
+}
+
+pub(crate) fn prepares_engine_vtab_pattern(stmt: Option<&Stmt>, db_set: &DatabaseSet) -> bool {
+    engine_vtab_read(stmt, db_set, true).is_some()
+}
+
+/// Keep the selected arguments of one generated xBestIndex call for a direct pattern scan.
+pub(crate) fn prepare_c_vtab_pattern(
+    stmt: Option<&Stmt>, db_set: &DatabaseSet, program: &sqliters_vdbe::vdbeaux::Program,
+    capture: crate::cgen::CapturedVtabIndex,
+) -> Option<Arc<PreparedVtabScan>> {
+    use sqliters_types::VTabConstraintOp::{Ge, Glob, Like, Lt};
+    use sqliters_vdbe::opcodes::{OP_Integer, OP_String, OP_String8, OP_VFilter, OP_VOpen};
+    use sqliters_vdbe::vdbeaux::P4;
+
+    let read = engine_vtab_read(stmt, db_set, true)?;
+    let predicate = read.selection?;
+    let (_, db_name, entry) = db_set.find_connected_vtab_entry_in_set(read.name, false)?;
+    if db_name != capture.db_name || entry.table_name != capture.table_name
+        || !program.read_only || program.explain != 0 || !program.p_program.is_empty()
+        || capture.input.constraints.len() != capture.output.constraint_usage.len()
+    {
+        return None;
+    }
+    let expected = match predicate {
+        Expr::Like { op: LikeOp::Like, .. } => Like,
+        Expr::Like { op: LikeOp::Glob, .. } => Glob,
+        _ => return None,
+    };
+    let constraints = &capture.input.constraints;
+    let operand = constraints.iter().position(|constraint| constraint.op == expected)?;
+    let column = constraints[operand].i_column;
+    if constraints.iter().any(|constraint| {
+        constraint.i_column != column || !constraint.usable || constraint.in_values
+    }) {
+        return None;
+    }
+    let prefix = constraints.iter().enumerate().filter(|(i, _)| *i != operand).collect::<Vec<_>>();
+    if !prefix.is_empty() && !matches!(prefix.as_slice(), [(lo, lower), (hi, upper)]
+        if lower.op == Ge && upper.op == Lt
+            && matches!(&capture.rhs[*lo], Some(Value::Text(_)))
+            && matches!(&capture.rhs[*hi], Some(Value::Text(_))))
+    {
+        return None;
+    }
+
+    let mut opens = program.a_op.iter().filter(|op| op.opcode == OP_VOpen);
+    let open = opens.next()?;
+    let mut filters = program.a_op.iter().enumerate().filter(|(_, op)| op.opcode == OP_VFilter);
+    let (filter_pc, filter) = filters.next()?;
+    let index = program.a_op.get(filter_pc.checked_sub(2)?)?;
+    let argc = program.a_op.get(filter_pc - 1)?;
+    let filter_index = match &filter.p4 {
+        P4::NotUsed => None,
+        P4::Dynamic(name) => Some(name.as_slice()),
+        _ => return None,
+    };
+    if opens.next().is_some() || filters.next().is_some() || open.p1 != filter.p1
+        || !matches!(&open.p4, P4::Vtab(table) if table.name == capture.table_name)
+        || index.opcode != OP_Integer || index.p2 != filter.p3 || index.p1 != capture.output.idx_num
+        || argc.opcode != OP_Integer || argc.p2 != filter.p3 + 1
+        || argc.p1 as usize != capture.output.constraint_usage.iter().filter(|use_| use_.argv_index != 0).count()
+        || filter_index != capture.output.idx_str.as_deref().map(str::as_bytes)
+        // The current virtual-table Value interface needs valid UTF-8 TEXT bounds.
+        || program.a_op.iter().any(|op| {
+            matches!(op.opcode, OP_String | OP_String8)
+                && matches!(&op.p4, P4::Dynamic(bytes) if std::str::from_utf8(bytes).is_err())
+        })
+    {
+        return None;
+    }
+    let name = if expected == Like { "like" } else { "glob" };
+    let residual_test = program.a_op.iter().skip(filter_pc + 1).any(|op| match &op.p4 {
+        P4::FuncDef(def) => def.name.eq_ignore_ascii_case(name),
+        P4::FuncCtx(ctx) => ctx.p_func.name.eq_ignore_ascii_case(name),
+        _ => false,
+    });
+    Some(Arc::new(PreparedVtabScan {
+        db_name: capture.db_name,
+        table_name: capture.table_name,
+        target_scan: false,
+        input: capture.input,
+        rhs_values: capture.rhs,
+        distinct: 0,
+        grouping_order: None,
+        index: capture.output,
+        pattern: Some(PreparedVtabPattern {
+            predicate: predicate.clone(), operand, residual_test,
+        }),
+    }))
 }
 
 /// Prepare a single uncorrelated virtual-table scan used by an Engine statement.
@@ -13366,7 +13477,7 @@ pub(crate) fn prepare_engine_vtab_scan(
 ) -> Result<Option<Arc<PreparedVtabScan>>> {
     let (name, alias, selection, projection, order_by, target_scan) = match stmt {
         Some(Stmt::Select(_)) => {
-            let Some(read) = engine_vtab_read(stmt, ctx.db_set) else { return Ok(None) };
+            let Some(read) = engine_vtab_read(stmt, ctx.db_set, false) else { return Ok(None) };
             (read.name, read.alias, read.selection, Some(read.projection), read.order_by, false)
         }
         Some(Stmt::Update(upd)) if upd.ctes.is_empty() && upd.from.is_none()
@@ -13932,12 +14043,10 @@ fn start_vtab_scan(
     let (distinct, grouping_order) = vtab_engine_grouping_order(
         vtab_query_info, declared, order_by_hint, &vtab_order_by, resolve_vtab_col,
     );
-    let rhs_value = |i| rhs_exprs.get(i).copied().flatten().and_then(vtab_literal_rhs_value);
-
     let mut info = sqliters_types::VTabIndexInfo::new(constraints, vtab_order_by);
     info.col_used = col_used;
     let planned_input = plan_only.then(|| info.clone());
-    let prepared_index = ctx.stmt_tx.prepared_vtab_scan.as_ref().filter(|prepared| {
+    let prepared = ctx.stmt_tx.prepared_vtab_scan.as_ref().filter(|prepared| {
         !plan_only
             && ctx.stmt_tx.exec_depth == 1
             && !ctx.in_trigger_program()
@@ -13945,11 +14054,37 @@ fn start_vtab_scan(
             && prepared.target_scan == ctx.stmt_tx.vtab_dml_scan
             && prepared.db_name == db_name
             && prepared.table_name == vt_name
-            && prepared.input == info
             && prepared.distinct == distinct
             && prepared.grouping_order == grouping_order
-            && prepared.rhs_values.iter().enumerate().all(|(i, rhs)| *rhs == rhs_value(i))
-    }).map(|prepared| prepared.index.clone());
+    }).cloned();
+    let pattern_plan = prepared.as_ref().and_then(|prepared| {
+        let pattern = prepared.pattern.as_ref()?;
+        (where_hint == Some(&pattern.predicate)
+            && prepared.input.col_used == info.col_used
+            && prepared.input.order_by == info.order_by
+            && info.constraints.as_slice()
+                == std::slice::from_ref(&prepared.input.constraints[pattern.operand]))
+            .then_some((prepared, pattern))
+    });
+    if let Some((prepared, pattern)) = pattern_plan {
+        // C generated the prefix constraints. Only the original pattern expression
+        // reads a literal or parameter from the Engine's AST.
+        let operand = rhs_exprs[0];
+        rhs_exprs = vec![None; prepared.input.constraints.len()];
+        rhs_exprs[pattern.operand] = operand;
+        source_conjuncts = vec![None; prepared.input.constraints.len()];
+        info = prepared.input.clone();
+    }
+    let rhs_value = |i| rhs_exprs.get(i).copied().flatten().and_then(vtab_literal_rhs_value);
+    let prepared_index = if let Some((prepared, _)) = pattern_plan {
+        Some(prepared.index.clone())
+    } else {
+        prepared.as_ref().filter(|prepared| {
+            prepared.pattern.is_none()
+                && prepared.input == info
+                && prepared.rhs_values.iter().enumerate().all(|(i, rhs)| *rhs == rhs_value(i))
+        }).map(|prepared| prepared.index.clone())
+    };
 
     let vt = ctx
         .db_set
@@ -13990,6 +14125,7 @@ fn start_vtab_scan(
             grouping_order,
             input,
             index: info,
+            pattern: None,
         })));
     }
     let mut cursor = open_res.expect("checked best_res")?;
@@ -14088,7 +14224,9 @@ fn start_vtab_scan(
                         rv.value
                     }
                 },
-                None => Value::Null,
+                None => pattern_plan
+                    .and_then(|(prepared, _)| prepared.rhs_values[ci].clone())
+                    .unwrap_or(Value::Null),
             };
             argv[slot_idx] = val;
         }
@@ -14118,6 +14256,11 @@ fn start_vtab_scan(
         if consumed(lo) && consumed(hi) && !omitted_conjuncts.contains(conj_expr) {
             omitted_conjuncts.push(conj_expr.clone());
         }
+    }
+    if let Some((_, pattern)) = pattern_plan
+        && !pattern.residual_test && !omitted_conjuncts.contains(&pattern.predicate)
+    {
+        omitted_conjuncts.push(pattern.predicate.clone());
     }
     // The columns the statement can ask the cursor for (`OP_VColumn`): those of its result
     // expressions, ORDER BY and of the WHERE terms the plan does not cover.
