@@ -63,9 +63,9 @@ pub use sqliters_types::{
 };
 use sqliters_types::{
     ConflictResolutionEffect, DatabaseKind, ErrorCode, LockGeometry, Pgno, RawFieldSpan,
-    RecordPart, Result, SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_LENGTH, SqliteError, TextEncoding, TypeAffinity, Value,
-    encode_record_parts_into, encode_value_refs_record_into, extended,
-    locate_roundtrip_stable_fields,
+    RecordPart, Result, SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_LENGTH,
+    SqliteError, TextEncoding, TypeAffinity, Value, encode_record_parts_into,
+    encode_value_refs_record_into, extended, locate_roundtrip_stable_fields,
 };
 pub use sqliters_vdbe::BtreeAccess;
 use sqliters_vdbe::{
@@ -5107,7 +5107,8 @@ impl Connection {
 
     /// Registers or replaces a connection-local scalar SQL function (`sqlite3_create_function_v2`).
     ///
-    /// Pass `num_args` in `0..=127` for a fixed-arity overload or `num_args == -1` for variadic arity.
+    /// Names may contain up to 255 UTF-8 bytes. Pass `num_args` in `0..=1000` for a fixed-arity
+    /// overload or `num_args == -1` for variadic arity.
     pub fn register_scalar_function(
         &self,
         name: &str,
@@ -5115,13 +5116,7 @@ impl Connection {
         flags: FunctionFlags,
         func: impl Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync + 'static,
     ) -> Result<()> {
-        let arity = if num_args == -1 {
-            None
-        } else if (0..=127).contains(&num_args) {
-            Some(num_args as usize)
-        } else {
-            return Err(SqliteError::misuse("invalid function argument count"));
-        };
+        let arity = Self::checked_function_arity(name, num_args)?;
         self.register_scalar_callback(name, arity, flags, flags, Arc::new(func))
     }
 
@@ -5137,11 +5132,19 @@ impl Connection {
         // SQLite function definition used by the compiler and PRAGMA function_list.
         self.register_scalar_callback(
             name,
-            None,
+            Self::checked_function_arity(name, -1)?,
             FunctionFlags::NONE,
             FunctionFlags::SUBTYPE | FunctionFlags::RESULT_SUBTYPE,
             Arc::new(func),
         )
+    }
+
+    fn checked_function_arity(name: &str, num_args: i32) -> Result<Option<usize>> {
+        // sqlite3CreateFunc checks the UTF-8 byte length, independently of the arity.
+        if name.len() > 255 || !(-1..=SQLITE_MAX_FUNCTION_ARG as i32).contains(&num_args) {
+            return Err(SqliteError::misuse(ErrorCode::Misuse.as_str()));
+        }
+        Ok(usize::try_from(num_args).ok())
     }
 
     fn register_scalar_callback(
@@ -5181,13 +5184,7 @@ impl Connection {
     /// scalar callback. Removing an exact built-in signature masks calls at
     /// that arity on this connection.
     pub fn unregister_scalar_function(&self, name: &str, num_args: i32) -> Result<bool> {
-        let arity = if num_args == -1 {
-            None
-        } else if (0..=127).contains(&num_args) {
-            Some(num_args as usize)
-        } else {
-            return Err(SqliteError::misuse("invalid function argument count"));
-        };
+        let arity = Self::checked_function_arity(name, num_args)?;
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
@@ -5236,13 +5233,7 @@ impl Connection {
         + Sync
         + 'static,
     ) -> Result<()> {
-        let arity = if num_args == -1 {
-            None
-        } else if (0..=127).contains(&num_args) {
-            Some(num_args as usize)
-        } else {
-            return Err(SqliteError::misuse("invalid function argument count"));
-        };
+        let arity = Self::checked_function_arity(name, num_args)?;
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;

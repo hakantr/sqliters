@@ -22,7 +22,7 @@ use sqliters_vfs::{
     LockLevel, OpenFlags, OsVfs, ShmOpenOptions, SyncFlags, UNIX_EPOCH_JD_MS, Vfs, VfsFile, WalShm,
 };
 
-use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int};
+use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int, parse_tcl_int128};
 use crate::interp::{TclControl, TclInterp, TclResult, TclScalar};
 use crate::list::{format_list, fpnum_compare, md5_hex, parse_list};
 use crate::regex::{Regex, glob_match};
@@ -1116,6 +1116,17 @@ impl SqliteTestHost {
         }
     }
 
+    fn db_error_message(&self, db_id: DbId) -> &str {
+        match self.dbs.get(&db_id) {
+            Some(DbSlot::Present(db)) => db
+                .last_errmsg
+                .as_deref()
+                .filter(|_| db.last_extended_errcode != 0)
+                .unwrap_or_else(|| ErrorCode::from_raw_primary(db.last_extended_errcode).as_str()),
+            _ => ErrorCode::Ok.as_str(),
+        }
+    }
+
     fn set_db_error(&mut self, db_id: DbId, code: i32, extended_code: i32, msg: String) -> i32 {
         let effective = self.db_result_code(db_id, code, extended_code);
         if let Some(DbSlot::Present(h)) = self.dbs.get_mut(&db_id) {
@@ -1910,21 +1921,10 @@ fn dispatch_host_builtin(
         }
         "sqlite3_errmsg" => {
             let dbn = args.first().map_or("db", String::as_str);
-            let msg = {
-                let h = host.borrow();
-                h.resolve_db_id(dbn)
-                    .and_then(|id| match h.dbs.get(&id) {
-                        Some(DbSlot::Present(db)) => Some(
-                            db.last_errmsg.as_deref()
-                                .filter(|_| db.last_extended_errcode != 0)
-                                .unwrap_or_else(|| ErrorCode::from_raw_primary(db.last_extended_errcode).as_str())
-                                .to_owned(),
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "not an error".to_string())
-            };
-            Ok(msg)
+            let h = host.borrow();
+            let message = h.resolve_db_id(dbn)
+                .map_or(ErrorCode::Ok.as_str(), |id| h.db_error_message(id));
+            Ok(message.to_owned())
         }
         "sqlite3_changes" => {
             let dbn = args.first().map_or("db", String::as_str);
@@ -5172,15 +5172,18 @@ fn db_function_cmd(
         match option.as_str() {
             "-argcount" => {
                 let value = value()?;
-                let count = parse_tcl_int(value.trim()).ok_or_else(|| {
+                let count = parse_tcl_int128(value.trim()).ok_or_else(|| {
                     TclControl::Error(format!("expected integer but got \"{value}\""))
                 })?;
-                if count < 0 {
+                if !(i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(&count) {
+                    return Err(TclControl::Error("integer value too large to represent".to_owned()));
+                }
+                n_arg = count as i32;
+                if n_arg < 0 {
                     return Err(TclControl::Error(
                         "number of arguments must be non-negative".to_string(),
                     ));
                 }
-                n_arg = count as i32;
                 i += 1;
             }
             "-deterministic" => flags |= FunctionFlags::DETERMINISTIC,
@@ -5235,7 +5238,15 @@ fn db_function_cmd(
             Err(ctrl) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
         }
     })
-    .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    .map_err(|error| {
+        let message = if error.code == ErrorCode::Misuse {
+            // sqlite3CreateFunc leaves the connection error unchanged on invalid arguments.
+            host.borrow().db_error_message(db_id).to_owned()
+        } else {
+            sqlite_err_text(&error)
+        };
+        TclControl::Error(message)
+    })?;
     Ok(String::new())
 }
 
@@ -6500,11 +6511,8 @@ fn cmd_register_test_function(
         )));
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, database)?;
-    if name.len() > 255 {
-        return Err(TclControl::Error(ErrorCode::Misuse.as_str().to_owned()));
-    }
     conn.register_test_result_value_function(name, test_function_result)
-        .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        .map_err(|error| TclControl::Error(error.code.as_str().to_owned()))?;
     Ok(String::new())
 }
 
