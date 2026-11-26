@@ -46645,7 +46645,7 @@ fn collect_table_rename_edits_in_tos(
                 cte_names,
                 db_set,
             );
-            if is_target && let Some(sp) = spans.span_of(&qn.name) {
+            if is_target && let Some(sp) = spans.span_of(name) {
                 edits.push((sp, new_tbl.to_owned()));
             }
             FromTableBinding {
