@@ -253,6 +253,16 @@ pub trait VTabHostContext {
     ) -> Result<Option<Option<Vec<Value>>>> {
         Ok(None)
     }
+
+    /// Observe a storage scan that collects the candidate rows for an outer write.
+    /// `None` leaves execution to the module's usual scan.
+    fn observe_shadow_write_scan(
+        &mut self,
+        _sql: &str,
+        _params: &[Value],
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        Ok(None)
+    }
     /// Executes ordinary SQL in the transaction currently being synchronized by xSync.
     #[doc(hidden)]
     fn execute_sync_sql(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Vec<Value>>> {

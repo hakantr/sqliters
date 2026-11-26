@@ -875,13 +875,13 @@ impl CsrCore {
             )
         };
         let _lock = cfg.lock_guard();
-        let rows = ctx.query_sql(
-            &sql,
-            &[
-                Value::Integer(self.i_first_rowid),
-                Value::Integer(self.i_last_rowid),
-            ],
-        )?;
+        let bounds = [Value::Integer(self.i_first_rowid), Value::Integer(self.i_last_rowid)];
+        if cfg.content_mode == ContentMode::Normal && ctx.observes_progress()
+            && let Some(rows) = ctx.observe_shadow_write_scan(&sql, &bounds)?
+        {
+            return Ok(rows.into());
+        }
+        let rows = ctx.query_sql(&sql, &bounds)?;
         Ok(rows.into())
     }
 

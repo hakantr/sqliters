@@ -3511,6 +3511,15 @@ pub(crate) fn run_shadow_row_lookup(
     prog: Arc<Program>,
     params: &[Value],
 ) -> Result<Option<Vec<Value>>> {
+    run_shadow_query(ctx, prog, params, true).map(|mut rows| rows.pop())
+}
+
+pub(crate) fn run_shadow_query(
+    ctx: &mut ExecContext<'_>,
+    prog: Arc<Program>,
+    params: &[Value],
+    first_row_only: bool,
+) -> Result<Vec<Vec<Value>>> {
     let encoding = ctx.encoding();
     let mut vm = Vdbe::new(prog);
     vm.rewind();
@@ -3518,9 +3527,16 @@ pub(crate) fn run_shadow_row_lookup(
         vm.bind(index + 1, value);
     }
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
-    let result = vm.exec(&mut host).map(|has_row| {
-        has_row.then(|| vm.result_row().iter().map(Mem::to_value).collect())
-    });
+    let result = (|| {
+        let mut rows = Vec::new();
+        while vm.exec(&mut host)? {
+            rows.push(vm.result_row().iter().map(Mem::to_value).collect());
+            if first_row_only {
+                break;
+            }
+        }
+        Ok(rows)
+    })();
     if vm.not_halted {
         vm.halt(&mut host);
     }
