@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -132,6 +133,29 @@ impl TclArray {
 struct CallFrame {
     vars: HashMap<String, VarSlot>,
     caller_frame: usize,
+    write_traces: HashMap<String, Vec<Rc<VariableWriteTrace>>>,
+    active_write_traces: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug)]
+struct VariableWriteTrace {
+    element: Option<String>,
+    command: String,
+}
+
+impl CallFrame {
+    fn clear_write_traces(&mut self, name: &str, element: Option<&str>) {
+        if let Some(element) = element {
+            if let Some(traces) = self.write_traces.get_mut(name) {
+                traces.retain(|trace| trace.element.as_deref() != Some(element));
+                if traces.is_empty() {
+                    self.write_traces.remove(name);
+                }
+            }
+        } else {
+            self.write_traces.remove(name);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +378,7 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
     ("incr", "incr"),
     ("append", "append"),
     ("lappend", "lappend"),
+    ("trace", "trace"),
     ("global", "global"),
     ("variable", "variable"),
     ("upvar", "upvar"),
@@ -745,7 +770,9 @@ impl<'scope> TclInterp<'scope> {
                 };
             }
         }
-        let watch = (fidx == 0 && !self.variable_watches.is_empty()).then(|| bname.clone());
+        let watched = fidx == 0 && !self.variable_watches.is_empty();
+        let traced = self.frames[fidx].write_traces.contains_key(&bname);
+        let notify_name = (watched || traced).then(|| bname.clone());
         let result = match idx {
             None => {
                 if matches!(self.frames[fidx].vars.get(&bname), Some(VarSlot::Array(_))) {
@@ -785,10 +812,65 @@ impl<'scope> TclInterp<'scope> {
                 }
             }
         };
-        if result.is_ok() && let Some(name) = watch {
-            self.signal_variable_write(&name, idx);
+        let value = result?;
+        if let Some(name) = notify_name {
+            if watched {
+                self.signal_variable_write(&name, idx);
+            }
+            if traced {
+                let access_name = if is_global { &raw_name[..base.len() + 2] } else { base };
+                if self.run_write_traces(fidx, &name, idx, access_name)
+                    .map_err(|err| format!("can't set \"{raw_name}\": {}", err.err_msg()))?
+                {
+                    return Ok(self.get_scalar(raw_name).unwrap_or_else(|_| String::new().into()));
+                }
+            }
         }
-        result
+        Ok(value)
+    }
+
+    fn run_write_traces(
+        &mut self,
+        frame_idx: usize,
+        name: &str,
+        element: Option<&str>,
+        access_name: &str,
+    ) -> TclResult<bool> {
+        let frame = &mut self.frames[frame_idx];
+        if frame.active_write_traces.iter().any(|(active, key)| {
+            active == name && key.as_deref() == element
+        }) {
+            return Ok(false);
+        }
+        let Some(traces) = frame.write_traces.get(name) else {
+            return Ok(false);
+        };
+        // Tcl invokes array-level traces before element traces, each newest first.
+        let callbacks: Vec<_> = traces.iter().rev()
+            .filter(|trace| trace.element.is_none())
+            .chain(traces.iter().rev().filter(|trace| {
+                element.is_some() && trace.element.as_deref() == element
+            }))
+            .cloned()
+            .collect();
+        if callbacks.is_empty() {
+            return Ok(false);
+        }
+        frame.active_write_traces.push((name.to_owned(), element.map(str::to_owned)));
+        let args = format_list(&[access_name, element.unwrap_or(""), "write"]);
+        let saved_bytearray = self.last_result_is_bytearray;
+        let result = callbacks.iter().try_for_each(|trace| {
+            // A callback may remove one of the callbacks still waiting to run.
+            if self.frames[frame_idx].write_traces.get(name).is_some_and(|traces| {
+                traces.iter().any(|registered| Rc::ptr_eq(registered, trace))
+            }) {
+                self.eval(&format!("{} {args}", trace.command))?;
+            }
+            Ok(())
+        });
+        self.last_result_is_bytearray = saved_bytearray;
+        self.frames[frame_idx].active_write_traces.pop();
+        result.map(|()| true)
     }
 
     pub fn unset_var(&mut self, raw_name: &str, nocomplain: bool) -> Result<(), String> {
@@ -823,6 +905,7 @@ impl<'scope> TclInterp<'scope> {
                 .insert(bname, VarSlot::Scalar(seconds.into()));
             return Ok(());
         }
+        self.frames[fidx].clear_write_traces(&bname, idx);
         match idx {
             None => {
                 if self.frames[fidx].vars.remove(&bname).is_some() {
@@ -1319,6 +1402,7 @@ impl<'scope> TclInterp<'scope> {
             "incr" => self.cmd_incr(args),
             "append" => self.cmd_append(args),
             "lappend" => self.cmd_lappend(args),
+            "trace" => self.cmd_trace(args),
             "global" | "variable" => self.cmd_global(args),
             "upvar" => self.cmd_upvar(args),
             "proc" => self.cmd_proc(args),
@@ -1568,6 +1652,52 @@ impl<'scope> TclInterp<'scope> {
         }
         let formatted = format_list(&items);
         self.set_var(&args[0], formatted).map_err(TclControl::Error)
+    }
+
+    fn cmd_trace(&mut self, args: &[String]) -> TclResult<String> {
+        let [action, kind, raw_name, operations, command] = args else {
+            return Err(TclControl::Error(
+                "wrong # args: should be \"trace add|remove variable name opList command\"".to_owned(),
+            ));
+        };
+        if kind != "variable" || !matches!(action.as_str(), "add" | "remove") {
+            return Err(TclControl::Error("unsupported trace subcommand".to_owned()));
+        }
+        let ops = parse_list(operations).map_err(TclControl::Error)?;
+        if ops.is_empty() || ops.iter().any(|op| op != "write") {
+            return Err(TclControl::Error("only variable write traces are supported".to_owned()));
+        }
+
+        let (is_global, base, element) = self.parse_var_ref(raw_name);
+        let start_frame = if is_global { 0 } else { self.current_frame };
+        let (frame_idx, name) = self.resolve_target(start_frame, base.to_owned());
+        let frame = &mut self.frames[frame_idx];
+        if action == "add" {
+            if element.is_some() {
+                let slot = frame.vars.entry(name.clone())
+                    .or_insert_with(|| VarSlot::Array(TclArray::default()));
+                if !matches!(slot, VarSlot::Array(_)) {
+                    return Err(TclControl::Error(format!(
+                        "can't trace \"{raw_name}\": variable isn't array"
+                    )));
+                }
+            }
+            frame.write_traces.entry(name).or_default().push(Rc::new(VariableWriteTrace {
+                element: element.map(str::to_owned),
+                command: command.clone(),
+            }));
+        } else if let Entry::Occupied(mut entry) = frame.write_traces.entry(name) {
+            let traces = entry.get_mut();
+            if let Some(pos) = traces.iter().rposition(|trace| {
+                trace.element.as_deref() == element && trace.command == *command
+            }) {
+                traces.remove(pos);
+            }
+            if traces.is_empty() {
+                entry.remove();
+            }
+        }
+        Ok(String::new())
     }
 
     fn cmd_global(&mut self, args: &[String]) -> TclResult<String> {
@@ -2683,13 +2813,14 @@ impl<'scope> TclInterp<'scope> {
                     .vars
                     .entry(bname)
                     .or_insert_with(|| VarSlot::Array(TclArray::default()));
-                let VarSlot::Array(map) = slot else {
+                if !matches!(slot, VarSlot::Array(_)) {
                     return Err(TclControl::Error(format!(
                         "can't array set \"{arr_name}\": variable isn't array"
                     )));
-                };
+                }
                 for kv in items.as_chunks::<2>().0 {
-                    map.insert(kv[0].clone(), kv[1].clone().into());
+                    self.set_var(&format!("{arr_name}({})", kv[0]), kv[1].clone())
+                        .map_err(TclControl::Error)?;
                 }
                 Ok(String::new())
             }
@@ -2716,11 +2847,20 @@ impl<'scope> TclInterp<'scope> {
             }
             "unset" => {
                 if let Some(pat) = args.get(2) {
-                    if let Some(VarSlot::Array(map)) = self.frames[fidx].vars.get_mut(&bname) {
+                    let frame = &mut self.frames[fidx];
+                    if let Some(VarSlot::Array(map)) = frame.vars.get_mut(&bname) {
+                        if let Some(traces) = frame.write_traces.get_mut(&bname) {
+                            traces.retain(|trace| trace.element.as_ref().is_none_or(|key| {
+                                !map.entries.contains_key(key) || !glob_match(pat, key, false)
+                            }));
+                            if traces.is_empty() {
+                                frame.write_traces.remove(&bname);
+                            }
+                        }
                         map.entries.retain(|k, _| !glob_match(pat, k, false));
                     }
-                } else {
-                    self.frames[fidx].vars.remove(&bname);
+                } else if matches!(self.frames[fidx].vars.get(&bname), Some(VarSlot::Array(_))) {
+                    self.unset_var(arr_name, true).map_err(TclControl::Error)?;
                 }
                 Ok(String::new())
             }
