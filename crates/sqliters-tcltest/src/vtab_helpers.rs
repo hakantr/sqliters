@@ -14,8 +14,8 @@ use sqliters_types::{
 };
 
 use crate::expr::{parse_tcl_bool, parse_tcl_float, parse_tcl_int};
-use crate::harness::{eval_global_in_active_interp, sqlite_err_text, with_active_interp};
-use crate::interp::TclControl;
+use crate::harness::{eval_global_in_active_interp, sqlite_err_text, tcl_sql_parameter_value, value_to_tcl_scalar, with_active_interp};
+use crate::interp::{ScopedTclCommand, TclControl, TclInterp, TclResult};
 use crate::list::{format_list, parse_list};
 
 fn dequote_vtab_arg(raw: &str) -> String {
@@ -1530,15 +1530,18 @@ impl VirtualCursor for TclVtabBoundCursor {
 
 pub struct EchoTestModule {
     pub module_name: &'static str,
+    db_command: Arc<str>,
 }
 
 impl EchoTestModule {
-    pub const fn new(module_name: &'static str) -> Self {
-        Self { module_name }
+    pub fn new(module_name: &'static str, db_command: &str) -> Self {
+        let db_command = Arc::from(db_command.strip_prefix("::").unwrap_or(db_command));
+        Self { module_name, db_command }
     }
 }
 
 struct EchoSharedMeta {
+    db_command: Arc<str>,
     this_name: std::sync::Mutex<String>,
     backing_table: std::sync::Mutex<Option<String>>,
     log_table: Option<String>,
@@ -1560,16 +1563,61 @@ struct EchoTestCursor {
 }
 
 fn append_to_echo_module(elem: &str) {
-    with_active_interp(|interp| {
-        let cur = interp.get_var("::echo_module").unwrap_or_default();
-        let mut items = if cur.is_empty() {
-            Vec::new()
-        } else {
-            parse_list(&cur).unwrap_or_default()
-        };
-        items.push(elem.to_string());
-        let _ = interp.set_var("::echo_module", format_list(&items));
-    });
+    with_active_interp(|interp| append_echo_event(interp, elem));
+}
+
+fn append_echo_event(interp: &mut TclInterp<'_>, elem: &str) {
+    let cur = interp.get_var("::echo_module").unwrap_or_default();
+    let mut items = parse_list(&cur).unwrap_or_default();
+    items.push(elem.to_string());
+    let _ = interp.set_var("::echo_module", format_list(&items));
+}
+
+struct EchoSyncConnection<'a> {
+    command: &'a str,
+    host: &'a mut dyn VTabHostContext,
+}
+
+impl ScopedTclCommand for EchoSyncConnection<'_> {
+    fn accepts(&self, name: &str) -> bool {
+        name == self.command
+    }
+
+    fn invoke(
+        &mut self,
+        interp: &mut TclInterp<'_>,
+        _name: &str,
+        args: &[String],
+        _bytearrays: &[bool],
+    ) -> TclResult<String> {
+        let wrong_args = || TclControl::Error(format!("wrong # args: should be \"{} eval SQL\"", self.command));
+        let [method, sql] = args else { return Err(wrong_args()); };
+        if method != "eval" {
+            return Err(wrong_args());
+        }
+        let sql_error = |error| TclControl::Error(sqlite_err_text(&error));
+        let mut rest = sql.as_str();
+        let mut result = Vec::new();
+        while !rest.trim().is_empty() {
+            let (statement, tail) = sqliters_syntax::parse_one(rest).map_err(sql_error)?;
+            let Some(statement) = statement else { break; };
+            let (count, named) = sqliters_core::test_sql_parameter_metadata(&statement);
+            if count > sqliters_types::SQLITE_MAX_VARIABLE_NUMBER {
+                return Err(TclControl::Error("variable number out of range".to_owned()));
+            }
+            let mut bindings = vec![Value::Null; count];
+            for (name, index) in named {
+                if let Some(value) = tcl_sql_parameter_value(interp, &name) {
+                    bindings[index - 1] = value;
+                }
+            }
+            let sql = &rest[..rest.len() - tail.len()];
+            let rows = self.host.execute_sync_sql(sql, &bindings).map_err(sql_error)?;
+            result.extend(rows.iter().flatten().map(|value| value_to_tcl_scalar(value, "").text));
+            rest = tail;
+        }
+        Ok(format_list(&result))
+    }
 }
 
 fn check_echo_simulated_error(method: &str, backing: Option<&str>) -> Result<()> {
@@ -1697,6 +1745,7 @@ impl EchoTestModule {
         }
 
         let meta = Arc::new(EchoSharedMeta {
+            db_command: Arc::clone(&self.db_command),
             this_name: std::sync::Mutex::new(this_name),
             backing_table: std::sync::Mutex::new(backing_table),
             log_table,
@@ -2011,7 +2060,7 @@ impl VirtualTable for EchoTestTable {
         Ok(())
     }
 
-    fn sync(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<()> {
+    fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let backing = self
             .meta
             .backing_table
@@ -2020,8 +2069,13 @@ impl VirtualTable for EchoTestTable {
             .clone();
         check_echo_simulated_error("xSync", backing.as_deref())?;
         let tbl = backing.unwrap_or_default();
-        append_to_echo_module("xSync");
-        append_to_echo_module(&format!("echo({tbl})"));
+        with_active_interp(|interp| {
+            let mut connection = EchoSyncConnection { command: &self.meta.db_command, host: ctx };
+            interp.with_scoped_command(&mut connection, |interp| {
+                append_echo_event(interp, "xSync");
+                append_echo_event(interp, &format!("echo({tbl})"));
+            });
+        });
         let sync_fail = with_active_interp(|interp| {
             interp
                 .get_var("::echo_module_sync_fail")

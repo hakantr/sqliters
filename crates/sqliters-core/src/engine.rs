@@ -813,8 +813,8 @@ impl ExecContext<'_> {
         self.stmt_tx.write_db_mask |= bit;
         self.stmt_tx.read_db_mask |= bit;
         let autocommit = !*self.explicit_tx && !*self.implicit_savepoint_tx;
-        let required_depth =
-            self.savepoints.len() + usize::from(self.stmt_tx.stmt_sp_slot.is_some());
+        let required_depth = self.stmt_tx.stmt_sp_slot
+            .map_or(self.savepoints.len(), |slot| (slot + 1).max(self.savepoints.len()));
         let tx_savepoint = self
             .savepoints
             .first()
@@ -1640,7 +1640,8 @@ pub(crate) fn commit_all_databases(
         if let Err(e) = sync_res {
             return Err((e, CommitFailureDisposition::LeaveOpen));
         }
-        if let Err(e) = crate::vtab::vtab_sync_all(ctx) {
+        // xSync can write ordinary tables. Recheck any deferred references added by it.
+        if let Err(e) = crate::vtab::vtab_sync_all(ctx).and_then(|()| check_deferred_fks(ctx)) {
             let _ = rollback_failed_commit(ctx);
             return Err((e, CommitFailureDisposition::RolledBack));
         }

@@ -7184,11 +7184,11 @@ fn cmd_register_echo_module(
             "wrong # args: should be \"{invoked_name} DB\""
         )));
     }
-    let (_id, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
-    conn.register_module(Arc::new(crate::vtab_helpers::EchoTestModule::new("echo")))
+    let (_id, conn, command) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    conn.register_module(Arc::new(crate::vtab_helpers::EchoTestModule::new("echo", &command)))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     conn.register_module(Arc::new(crate::vtab_helpers::EchoTestModule::new(
-        "echo_v2",
+        "echo_v2", &command,
     )))
     .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     Ok("SQLITE_OK".to_string())

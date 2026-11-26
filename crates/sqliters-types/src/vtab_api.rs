@@ -236,6 +236,11 @@ pub trait VTabHostContext {
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize>;
     /// Executes an internal SQL query within the active connection/transaction context and returns all rows.
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>>;
+    /// Executes ordinary SQL in the transaction currently being synchronized by xSync.
+    #[doc(hidden)]
+    fn execute_sync_sql(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Vec<Value>>> {
+        Err(crate::SqliteError::new(crate::ErrorCode::Locked, "database table is locked"))
+    }
     /// Validates relation references in an internal statement prepared with `SQLITE_PREPARE_NO_VTAB`.
     fn validate_ordinary_sql(&mut self, _sql: &str) -> Result<()> {
         Ok(())

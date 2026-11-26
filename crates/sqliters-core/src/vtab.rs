@@ -21,7 +21,7 @@ use sqliters_types::{
 };
 
 use crate::db_set::{DatabaseSet, RelationRef};
-use crate::engine::ExecContext;
+use crate::engine::{ExecContext, StmtTxTracker};
 pub use crate::execution_context::catch_callback_panic;
 use crate::schema::{ColumnSchema, TableSchema, build_table_schema_from_ast};
 use crate::trigger::TriggerEventKind;
@@ -785,6 +785,8 @@ pub struct CoreVTabHostContext<'a, 'b, 'c> {
     /// (`sqlite3_value_nochange`).
     pub nochange_cols: Vec<bool>,
     ordinary_counted_sql: bool,
+    syncing: bool,
+    sync_error: Option<SqliteError>,
 }
 
 impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
@@ -802,6 +804,8 @@ impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
             conflict_mode: VTabConflictMode::Abort,
             nochange_cols: Vec::new(),
             ordinary_counted_sql: false,
+            syncing: false,
+            sync_error: None,
         }
     }
 
@@ -819,6 +823,64 @@ impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
 }
 
 impl CoreVTabHostContext<'_, '_, '_> {
+    fn execute_sync_write(&mut self, sql: &str, params: &[Value]) -> Result<()> {
+        let ctx = &mut self.ctx;
+        // The outer statement can already have a statement journal on some pagers.
+        let depth = ctx.db_set.slots().iter()
+            .filter_map(|slot| slot.btree.as_ref())
+            .map(|bt| bt.pager().subsavepoint_depth())
+            .max()
+            .unwrap_or_default()
+            .max(ctx.savepoints.len());
+        let parent = std::mem::replace(ctx.stmt_tx, StmtTxTracker {
+            stmt_sp_slot: Some(depth),
+            ..StmtTxTracker::default()
+        });
+        let deferred = ctx.deferred_fk_suspects.clone();
+        let mutation_count = ctx.mutation_pipeline.len();
+        let schema_generation = *ctx.schema_generation;
+        let res = crate::engine::execute_internal_vtab_sql_counted(ctx, sql, params);
+        let nested = std::mem::replace(ctx.stmt_tx, parent);
+        ctx.stmt_tx.started_read_mask |= nested.started_read_mask;
+        ctx.stmt_tx.read_db_mask |= nested.read_db_mask;
+        ctx.stmt_tx.write_db_mask |= nested.write_db_mask;
+        ctx.stmt_tx.touched_write_mask |= nested.touched_write_mask;
+        let rollback = res.as_ref().is_err_and(|error| {
+            error.conflict_effect != sqliters_types::ConflictResolutionEffect::Fail
+                || error.extended_code == sqliters_types::extended::SQLITE_CONSTRAINT_FOREIGNKEY
+        });
+        let close: Result<()> = (|| {
+            for (i, slot) in ctx.db_set.slots_mut().iter_mut().enumerate() {
+                let bit = 1_u16.checked_shl(i as u32).unwrap_or(0);
+                if nested.touched_write_mask & bit == 0 {
+                    continue;
+                }
+                if let Some(bt) = &mut slot.btree {
+                    if rollback {
+                        bt.rollback_to_subsavepoint(depth)?;
+                    }
+                    bt.pager_mut().release_subsavepoint(depth)?;
+                }
+            }
+            Ok(())
+        })();
+        if rollback {
+            *ctx.deferred_fk_suspects = deferred;
+            ctx.mutation_pipeline.truncate(mutation_count);
+            if let Err(error) = &res
+                && (error.conflict_effect == sqliters_types::ConflictResolutionEffect::Rollback
+                    || schema_generation != *ctx.schema_generation
+                    || matches!(error.code, ErrorCode::IoErr | ErrorCode::Full | ErrorCode::Interrupt | ErrorCode::Corrupt | ErrorCode::NoMem))
+            {
+                self.sync_error = Some(error.clone());
+            }
+        }
+        if let Err(error) = &close {
+            self.sync_error = Some(error.clone());
+        }
+        close.and(res.map(|_| ()))
+    }
+
     /// vdbe.c `OP_Transaction`: a statement that writes (the ones a module steps on its shadow
     /// tables, an incremental-blob handle opened for writing) is refused with SQLITE_CORRUPT
     /// while `SQLITE_CorruptRdOnly` is set.
@@ -949,6 +1011,37 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             self.ctx.stmt_tx.pragma_schema_error_offset = Some(PRAGMA_SQL_PREFIX.len());
         }
         result
+    }
+
+    fn execute_sync_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
+        let locked = || SqliteError::new(ErrorCode::Locked, "database table is locked");
+        if !self.syncing || self.ctx.authorizer.is_some() || *self.ctx.writable_schema {
+            return Err(locked());
+        }
+        let (Some(stmt), tail) = parse_one(sql)? else {
+            return Ok(Vec::new());
+        };
+        if parse_one(tail)?.0.is_some() {
+            return Err(locked());
+        }
+        let write_target = match &stmt {
+            Stmt::Insert(insert) if insert.returning.is_empty() => Some(&insert.table),
+            Stmt::Update(update) if update.returning.is_empty() => Some(&update.table),
+            Stmt::Delete(delete) if delete.returning.is_empty() => Some(&delete.table),
+            Stmt::Select(_) | Stmt::CreateTable(_) => None,
+            _ => return Err(locked()),
+        };
+        if write_target.is_some_and(|target| self.ctx.db_set.find_virtual_table_in_set(target).is_some()) {
+            return Err(locked());
+        }
+        validate_ordinary_vtab_statement(self.ctx, &stmt)?;
+        if matches!(stmt, Stmt::Select(_)) {
+            self.query_sql(sql, params)
+        } else {
+            self.refuse_write_after_corruption(true)?;
+            self.execute_sync_write(sql, params)?;
+            Ok(Vec::new())
+        }
     }
 
     fn shadow_get_rowid(&mut self, shadow_table: &str, rowid: i64) -> Result<Option<Vec<Value>>> {
@@ -2559,7 +2652,9 @@ pub fn vtab_sync_all(ctx: &mut ExecContext<'_>) -> Result<()> {
             .checkout_vtab_instance(&db_name, &table_name)?;
         let res = {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
-            catch_callback_panic("vtab xSync", || vt.sync(&mut host_ctx))
+            host_ctx.syncing = true;
+            let result = catch_callback_panic("vtab xSync", || vt.sync(&mut host_ctx));
+            result.and_then(|()| host_ctx.sync_error.map_or(Ok(()), Err))
         };
         ctx.db_set
             .vtab_registry_mut()
