@@ -73,7 +73,7 @@ use crate::trigger::{
 use crate::window::{
     ResolvedWindowSpec, WIN_SLOT_SCHEMA, WindowExecItem, chain_window_definitions,
     check_aliased_window_misuse, classify_and_validate_window_fn, collect_and_rewrite_window_calls,
-    core_has_regular_aggregates, core_has_window, execute_window_pipeline, expr_contains_window,
+    core_has_regular_aggregates, core_has_window, WindowFnKind, execute_window_pipeline, expr_contains_window,
     finalize_window_spec_for_fn, first_window_function_name_in_expr, is_window_bound_constant,
     resolve_over_clause, single_window_input_order,
 };
@@ -2325,16 +2325,12 @@ impl CteStore {
     }
 
     fn validate_function_resolution(&self, name: &str, result: Result<()>) -> Result<()> {
+        let _ = name;
         match result {
-            // ALTER resolves references in stored SQL before a connection necessarily has
-            // the application's functions. Runtime preparation still resolves the call.
-            Err(error)
-                if self.in_schema_rename
-                    && error.code == ErrorCode::Error
-                    && error.message.strip_prefix("no such function: ") == Some(name) =>
-            {
-                Ok(())
-            }
+            // resolveExprStep reports no function diagnostic while it resolves an object for
+            // ALTER (`IN_RENAME_OBJECT`): no such function, wrong number of arguments, misuse
+            // of an aggregate or FILTER on a non-aggregate. Runtime preparation still does.
+            Err(error) if self.in_schema_rename && error.code == ErrorCode::Error => Ok(()),
             other => other,
         }
     }
@@ -61971,12 +61967,23 @@ fn validate_expr_static_with_win_stage(
                 validate_stored_function(name, arg_count, functions, db_set.trusted_schema())?;
             }
             if let Some(over_ref) = over {
-                if !args.ordering().is_empty() {
+                let rename = ctes.in_schema_rename;
+                if !args.ordering().is_empty() && !rename {
                     return Err(ordered_function_error(name));
                 }
-                let fn_kind = classify_and_validate_window_fn(
+                // (DISTINCT is rejected by the parser, sqlite3WindowAttach, in every mode)
+                let fn_kind = match classify_and_validate_window_fn(
                     name, is_star, arg_count, *distinct, functions,
-                )?;
+                ) {
+                    Err(_) if rename && !*distinct => WindowFnKind::Aggregate {
+                        name: name.clone(),
+                        arity: if is_star { 0 } else { arg_count },
+                        is_star,
+                        distinct: false,
+                        flags: FunctionFlags::default(),
+                    },
+                    other => other?,
+                };
                 let spec_opt = resolve_over_clause(over_ref, resolved_defs)
                     .and_then(|s| finalize_window_spec_for_fn(s, &fn_kind, filter.is_some()))
                     .ok();
@@ -62029,14 +62036,20 @@ fn validate_expr_static_with_win_stage(
                         visited_ctes,
                     )?;
                 }
-                if !allow_win || inside_agg {
+                if (!allow_win || inside_agg) && !rename {
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         format!("misuse of window function {name}()"),
                     ));
                 }
                 let spec = resolve_over_clause(over_ref, resolved_defs)?;
-                let spec = finalize_window_spec_for_fn(spec, &fn_kind, filter.is_some())?;
+                // sqlite3WindowUpdate does not run for an object resolved for ALTER.
+                let spec = if rename {
+                    finalize_window_spec_for_fn(spec.clone(), &fn_kind, filter.is_some())
+                        .unwrap_or(spec)
+                } else {
+                    finalize_window_spec_for_fn(spec, &fn_kind, filter.is_some())?
+                };
                 for pe in &spec.partition_by {
                     validate_expr_static_with_win(
                         pe,
@@ -62091,7 +62104,7 @@ fn validate_expr_static_with_win_stage(
                 && !functions.has_aggregate_name(name)
                 && let Some((min_a, max_a)) = builtin_window_arity(&upper)
             {
-                if is_star || arg_count < min_a || arg_count > max_a {
+                if (is_star || arg_count < min_a || arg_count > max_a) && !ctes.in_schema_rename {
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         format!("wrong number of arguments to function {name}()"),
@@ -62125,6 +62138,9 @@ fn validate_expr_static_with_win_stage(
                         visited_ctes,
                     )?;
                 }
+                if ctes.in_schema_rename {
+                    return Ok(());
+                }
                 return Err(SqliteError::new(
                     ErrorCode::Error,
                     format!("misuse of window function {name}()"),
@@ -62153,6 +62169,8 @@ fn validate_expr_static_with_win_stage(
                 is_agg_fn || (allow_agg && !inside_agg),
             );
             ctes.validate_function_resolution(name, function_resolution)?;
+            // In rename mode resolveExprStep treats a call with an ORDER BY as an aggregate.
+            let is_agg_fn = is_agg_fn || (ctes.in_schema_rename && !args.ordering().is_empty());
             if !args.ordering().is_empty() && !is_agg_fn {
                 return Err(ordered_function_error(name));
             }
@@ -62191,13 +62209,16 @@ fn validate_expr_static_with_win_stage(
                         visited_ctes,
                     )?;
                 }
-                if inside_agg || !allow_agg {
+                // (resolveExprStep does not check an object resolved for ALTER, and the
+                // "misuse of aggregate:" error of sqlite3ExprCodeTarget needs code generation)
+                if (inside_agg || !allow_agg) && !ctes.in_schema_rename {
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         format!("misuse of aggregate function {name}()"),
                     ));
                 }
                 if owner_idx < scopes.len().saturating_sub(1)
+                    && !ctes.in_schema_rename
                     && scopes
                         .get(owner_idx)
                         .is_none_or(|s| s.agg_group_rows.is_none())
