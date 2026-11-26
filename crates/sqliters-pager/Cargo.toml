@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+test-diagnostics = ["sqliters-types/test-diagnostics"]
+
 [lints]
 workspace = true
 

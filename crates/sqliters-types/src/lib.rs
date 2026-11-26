@@ -40,6 +40,8 @@ pub mod json;
 pub mod limits;
 pub mod record;
 pub mod runtime_api;
+#[cfg(feature = "test-diagnostics")]
+pub mod test_diagnostics;
 pub mod value;
 pub mod varint;
 pub mod vtab_api;

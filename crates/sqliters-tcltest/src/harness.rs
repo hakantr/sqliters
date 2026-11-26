@@ -326,6 +326,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_initialize", "sqlite3_initialize"),
     ("sqlite3_config_uri", "sqlite3_config_uri"),
     ("sqlite3_simulate_device", "sqlite3_simulate_device"),
+    ("test_sqlite3_log", "test_sqlite3_log"),
     ("autoinstall_test_functions", "noop_zero"),
     ("install_malloc_faultsim", "noop_zero"),
     ("database_never_corrupt", "noop_zero"),
@@ -1700,6 +1701,7 @@ fn dispatch_host_builtin(
             Ok("SQLITE_OK".to_owned())
         }
         "sqlite3_simulate_device" => cmd_simulate_device(host, args),
+        "test_sqlite3_log" => cmd_test_sqlite3_log(host, invoked_name, args),
         "do_test" => cmd_do_test(host, interp, args),
         "set_test_counter" => cmd_set_test_counter(interp, args),
         "source" => cmd_source(host, interp, args),
@@ -2318,6 +2320,30 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
         });
         host.named_vfs.insert("devsym".to_owned(), vfs);
     }
+    Ok(String::new())
+}
+
+fn cmd_test_sqlite3_log(host: &SharedHost, name: &str, args: &[String]) -> TclResult<String> {
+    let callback: Option<sqliters_types::test_diagnostics::LogCallback> = match args {
+        [script] if !script.is_empty() => {
+            let prefix = parse_list(script).map_err(TclControl::Error)?;
+            let owner = Rc::downgrade(host);
+            Some(Rc::new(move |code, message| {
+                if owner.upgrade().is_some() {
+                    let mut words = prefix.clone();
+                    words.extend([sqlite_err_name(code).to_owned(), message.to_owned()]);
+                    let _ = eval_global_in_active_interp(&format_list(&words));
+                }
+            }))
+        }
+        [] | [_] => None,
+        _ => {
+            return Err(TclControl::Error(format!(
+                "wrong # args: should be \"{name} SCRIPT\""
+            )));
+        }
+    };
+    sqliters_types::test_diagnostics::set_log_callback(callback);
     Ok(String::new())
 }
 

@@ -2063,6 +2063,8 @@ impl Wal {
         if sz_page >= 512 {
             self.sz_page = sz_page;
         }
+        #[cfg(feature = "test-diagnostics")]
+        self.log_recovery(&rec_hdr);
         Ok(())
     }
 
@@ -2100,6 +2102,8 @@ impl Wal {
         if sz_page >= 512 {
             self.sz_page = sz_page;
         }
+        #[cfg(feature = "test-diagnostics")]
+        self.log_recovery(&published);
         Ok(published)
     }
 
@@ -2137,7 +2141,22 @@ impl Wal {
         if sz_page >= 512 {
             self.sz_page = sz_page;
         }
+        #[cfg(feature = "test-diagnostics")]
+        self.log_recovery(&published);
         Ok(published)
+    }
+
+    #[cfg(feature = "test-diagnostics")]
+    fn log_recovery(&self, header: &WalIndexHeaderData) {
+        if header.n_page != 0 {
+            sqliters_types::test_diagnostics::log(extended::SQLITE_NOTICE_RECOVER_WAL, || {
+                format!(
+                    "recovered {} frames from WAL file {}",
+                    header.mx_frame,
+                    self.wal_path.display()
+                )
+            });
+        }
     }
 
     // ========================================================================
