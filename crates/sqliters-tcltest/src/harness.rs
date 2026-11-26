@@ -637,12 +637,13 @@ enum TestVfsEvent {
     ShmBarrier,
     ShmUnmap,
     Truncate,
+    Delete,
 }
 
 impl TestVfsEvent {
-    const EVENTS: [Self; 11] = [
+    const EVENTS: [Self; 12] = [
         Self::Open, Self::Sync, Self::Write, Self::Read, Self::Sleep, Self::ShmOpen,
-        Self::ShmLock, Self::ShmMap, Self::ShmBarrier, Self::ShmUnmap, Self::Truncate,
+        Self::ShmLock, Self::ShmMap, Self::ShmBarrier, Self::ShmUnmap, Self::Truncate, Self::Delete,
     ];
 
     fn name(self) -> &'static str {
@@ -658,6 +659,7 @@ impl TestVfsEvent {
             Self::ShmBarrier => "xShmBarrier",
             Self::ShmUnmap => "xShmUnmap",
             Self::Truncate => "xTruncate",
+            Self::Delete => "xDelete",
         }
     }
 
@@ -918,6 +920,19 @@ impl VfsFile for HarnessVfsFile {
     }
 }
 
+impl HarnessVfs {
+    fn run_delete_callback(&self, path: &Path, sync_dir: bool) -> sqliters_types::Result<()> {
+        if let Some(script) = &self.script {
+            let path = path.to_string_lossy();
+            let sync = if sync_dir { "1" } else { "0" };
+            if TestVfsEvent::Delete.call(script, &[&path, sync])?.as_deref() == Some("SQLITE_OMIT") {
+                return Err(SqliteError::with_extended(-1, "unknown error"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Vfs for HarnessVfs {
     fn name(&self) -> &str {
         self.test_name.as_deref().unwrap_or_else(|| self.inner.name())
@@ -978,9 +993,19 @@ impl Vfs for HarnessVfs {
     }
 
     fn delete(&self, path: &Path, sync_dir: bool) -> sqliters_types::Result<()> {
+        self.run_delete_callback(path, sync_dir)?;
         let existed = path.exists();
         self.inner.delete(path, sync_dir)?;
         if cfg!(unix) && sync_dir && existed {
+            self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn delete_existing(&self, path: &Path, sync_dir: bool) -> sqliters_types::Result<()> {
+        self.run_delete_callback(path, sync_dir)?;
+        self.inner.delete_existing(path, sync_dir)?;
+        if cfg!(unix) && sync_dir {
             self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
@@ -7855,6 +7880,7 @@ fn check_expected(result: &str, expected: &str) -> bool {
 /// Symbolic SQLite result/error code name (`sqlite3ErrName` in `main.c` / `t1ErrorName` in `test1.c`).
 pub fn sqlite_err_name(code: i32) -> &'static str {
     match code {
+        -1 => "SQLITE_UNKNOWN(-1)",
         0 => "SQLITE_OK",
         1 => "SQLITE_ERROR",
         2 => "SQLITE_INTERNAL",

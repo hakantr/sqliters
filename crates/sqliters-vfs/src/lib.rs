@@ -522,6 +522,14 @@ pub trait Vfs: Send + Sync {
     /// Deletes a file at `path` (`xDelete`). If the file does not exist, returns `Ok(())`.
     fn delete(&self, path: &Path, sync_dir: bool) -> Result<()>;
 
+    /// Deletes an owned file. A native VFS reports `SQLITE_IOERR_DELETE_NOENT`
+    /// if the file is already absent. Custom VFS implementations may use their
+    /// ordinary `delete` behavior.
+    #[doc(hidden)]
+    fn delete_existing(&self, path: &Path, sync_dir: bool) -> Result<()> {
+        self.delete(path, sync_dir)
+    }
+
     /// Checks whether `path` exists (`xAccess`).
     fn exists(&self, path: &Path) -> Result<bool>;
 
@@ -3843,6 +3851,45 @@ impl OsVfs {
         self.min_shm_granularity = min_shm_granularity;
         self
     }
+
+    fn delete_path(path: &Path, sync_dir: bool, require_entry: bool) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                if sync_dir && let Some(parent) = path.parent() {
+                    let dir_target = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    #[cfg(unix)]
+                    {
+                        sys::unix::sync_directory(dir_target)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        if let Ok(dir) = File::open(dir_target) {
+                            let _ = dir.sync_all();
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if require_entry {
+                    Err(SqliteError::with_extended(
+                        extended::SQLITE_IOERR_DELETE_NOENT,
+                        ErrorCode::IoErr.as_str(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) => Err(SqliteError::with_extended(
+                extended::SQLITE_IOERR_DELETE,
+                e.to_string(),
+            )),
+        }
+    }
 }
 
 impl Vfs for OsVfs {
@@ -4183,33 +4230,11 @@ impl Vfs for OsVfs {
     }
 
     fn delete(&self, path: &Path, sync_dir: bool) -> Result<()> {
-        match fs::remove_file(path) {
-            Ok(()) => {
-                if sync_dir && let Some(parent) = path.parent() {
-                    let dir_target = if parent.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        parent
-                    };
-                    #[cfg(unix)]
-                    {
-                        sys::unix::sync_directory(dir_target)?;
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        if let Ok(dir) = File::open(dir_target) {
-                            let _ = dir.sync_all();
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(SqliteError::with_extended(
-                extended::SQLITE_IOERR_DELETE,
-                e.to_string(),
-            )),
-        }
+        Self::delete_path(path, sync_dir, false)
+    }
+
+    fn delete_existing(&self, path: &Path, sync_dir: bool) -> Result<()> {
+        Self::delete_path(path, sync_dir, true)
     }
 
     fn exists(&self, path: &Path) -> Result<bool> {

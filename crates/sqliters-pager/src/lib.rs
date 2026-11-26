@@ -6786,7 +6786,7 @@ impl Pager {
             if self.db_kind == DatabaseKind::NamedDisk
                 && let Some(path) = &self.journal_path
             {
-                self.vfs.delete(path, self.synchronous == 3)?;
+                self.vfs.delete_existing(path, self.synchronous == 3)?;
             }
         }
         Ok(())
