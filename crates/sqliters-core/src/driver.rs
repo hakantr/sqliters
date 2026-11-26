@@ -615,34 +615,17 @@ impl<'a> AuthWalkCtx<'a> {
             }
             Stmt::CreateVirtualTable {
                 name, module_name, ..
-            } => {
-                let db_id = name
-                    .schema
-                    .as_deref()
-                    .and_then(|s| self.db_set.find_db_id(s))
-                    .unwrap_or(DatabaseId::MAIN);
-                let db_name = self.slot_name(db_id);
-                if self.check(
-                    AuthorizerAction::CreateVtable,
-                    Some(&name.name),
-                    Some(module_name),
-                    Some(&db_name),
-                )? == AuthorizerResult::Ignore
-                {
-                    return Ok(false);
-                }
-                Ok(true)
-            }
+            } => self.authorize_create_virtual_table(name, module_name),
             Stmt::DropTable { name, .. } => {
-                let db_id = if let Some(ref s) = name.schema {
-                    self.db_set.find_db_id(s).unwrap_or(DatabaseId::MAIN)
-                } else {
-                    self.db_set
-                        .find_relation_in_set(name)
-                        .ok()
-                        .flatten()
-                        .map(|(id, _)| id)
-                        .unwrap_or(DatabaseId::MAIN)
+                if let Some((db_id, table)) = self.db_set.find_virtual_table_in_set(name) {
+                    let table_name = table.name.clone();
+                    let module = self.db_set.vtab_registry().registered_module_name(&table.module_name)
+                        .unwrap_or(&table.module_name).to_owned();
+                    return self.authorize_drop_virtual_table(db_id, &table_name, &module);
+                }
+                let Some((db_id, _)) = self.db_set.find_relation_in_set(name)? else {
+                    // The executor reports a missing table or accepts IF EXISTS.
+                    return Ok(true);
                 };
                 let db_name = self.slot_name(db_id);
                 let action = if db_id == DatabaseId::TEMP {
@@ -655,25 +638,7 @@ impl<'a> AuthWalkCtx<'a> {
                 {
                     return Ok(false);
                 }
-                if let Some(slot) = self.db_set.slot(db_id)
-                    && slot.schema.find_user_table("sqlite_stat1").is_some()
-                {
-                    for stat_tbl in [
-                        "sqlite_stat1",
-                        "sqlite_stat2",
-                        "sqlite_stat3",
-                        "sqlite_stat4",
-                    ] {
-                        if slot.schema.find_user_table(stat_tbl).is_some() {
-                            let _ = self.check(
-                                AuthorizerAction::Delete,
-                                Some(stat_tbl),
-                                None,
-                                Some(&db_name),
-                            )?;
-                        }
-                    }
-                }
+                self.authorize_drop_statistics(db_id, &db_name)?;
                 Ok(true)
             }
             Stmt::CreateIndex(ci) => self.authorize_create_index(ci),
@@ -920,6 +885,65 @@ impl<'a> AuthWalkCtx<'a> {
                 Ok(true)
             }
         }
+    }
+
+    fn authorize_create_virtual_table(&mut self, name: &QualifiedName, module: &str) -> Result<bool> {
+        let db_id = match name.schema.as_deref() {
+            Some(schema) => match self.db_set.find_db_id(schema) {
+                Some(id) => id,
+                None => return Ok(true),
+            },
+            None => DatabaseId::MAIN,
+        };
+        let db_name = self.slot_name(db_id);
+        // sqlite3StartTable checks the catalog insert before looking for an existing object.
+        if self.check(AuthorizerAction::Insert, Some("sqlite_master"), None, Some(&db_name))?
+            == AuthorizerResult::Ignore
+        {
+            return Ok(false);
+        }
+        if self.db_set.slot(db_id).is_some_and(|slot| {
+            slot.schema.find_user_table(&name.name).is_some()
+                || slot.schema.find_virtual_table(&name.name).is_some()
+                || slot.schema.find_view(&name.name).is_some()
+                || slot.schema.find_index(&name.name).is_some()
+        }) {
+            return Ok(true);
+        }
+        // sqlite3VtabBeginParse propagates a denial through the parse error.
+        self.check(AuthorizerAction::CreateVtable, Some(&name.name), Some(module), Some(&db_name))?;
+        Ok(true)
+    }
+
+    fn authorize_drop_virtual_table(&mut self, db_id: DatabaseId, table: &str, module: &str) -> Result<bool> {
+        let db_name = self.slot_name(db_id);
+        let catalog = if db_id == DatabaseId::TEMP { "sqlite_temp_master" } else { "sqlite_master" };
+        for (action, object, arg2) in [
+            (AuthorizerAction::Delete, catalog, None),
+            (AuthorizerAction::DropVtable, table, Some(module)),
+            (AuthorizerAction::Delete, table, None),
+        ] {
+            if self.check(action, Some(object), arg2, Some(&db_name))? == AuthorizerResult::Ignore {
+                return Ok(false);
+            }
+        }
+        // sqlite3CodeDropTable generates a separate DELETE for the matching catalog rows.
+        self.authorize_drop_statistics(db_id, &db_name)?;
+        self.check(AuthorizerAction::Delete, Some(catalog), None, Some(&db_name))?;
+        Ok(true)
+    }
+
+    fn authorize_drop_statistics(&mut self, db_id: DatabaseId, db_name: &str) -> Result<()> {
+        if let Some(slot) = self.db_set.slot(db_id)
+            && slot.schema.find_user_table("sqlite_stat1").is_some()
+        {
+            for table in ["sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"] {
+                if slot.schema.find_user_table(table).is_some() {
+                    self.check(AuthorizerAction::Delete, Some(table), None, Some(db_name))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn authorize_create_table(&mut self, ct: &mut CreateTableStmt) -> Result<bool> {
