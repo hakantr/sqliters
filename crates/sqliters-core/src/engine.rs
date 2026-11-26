@@ -2244,6 +2244,10 @@ pub(crate) struct CteStore {
 }
 
 impl CteStore {
+    fn in_persistent_view(&self) -> Option<bool> {
+        self.resolving_views.last().map(|(owner, _)| *owner != DatabaseId::TEMP)
+    }
+
     fn for_schema_rename() -> Self {
         Self { in_schema_rename: true, ..Self::default() }
     }
@@ -21634,6 +21638,17 @@ fn eval_expr_rt(
             filter,
             over,
         } => {
+            let in_stored_sql = ctes.in_persistent_view().unwrap_or_else(|| {
+                ctx.stmt_tx.subprogram_stack.last().copied().flatten()
+                    .is_some_and(|(instance, _)| instance != ctx.db_set.temp_schema_instance_id())
+            });
+            if in_stored_sql {
+                let argc = match args {
+                    FunctionArgs::Star => 0,
+                    FunctionArgs::Exprs(args) => args.len(),
+                };
+                validate_stored_function(name, argc, ctx.functions, ctx.db_set.trusted_schema())?;
+            }
             if over.is_some() {
                 let (star_args, expr_list) = match args {
                     FunctionArgs::Star => (true, &[][..]),
@@ -21974,22 +21989,6 @@ fn eval_expr_rt(
                 FunctionArgs::Star => (true, &[][..]),
                 FunctionArgs::Exprs(es) => (false, es.as_slice()),
             };
-            if !ctes.resolving_views.is_empty() || !ctx.stmt_tx.subprogram_stack.is_empty() {
-                let is_direct_only = ctx
-                    .functions
-                    .find_scalar(name, expr_list.len())
-                    .is_some_and(|m| m.flags.contains(FunctionFlags::DIRECTONLY))
-                    || ctx
-                        .functions
-                        .find_aggregate(name, expr_list.len())
-                        .is_some_and(|m| m.flags.contains(FunctionFlags::DIRECTONLY));
-                if is_direct_only {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        format!("unsafe use of {name}()"),
-                    ));
-                }
-            }
             {
                 let _tf_guard =
                     sqliters_vdbe::TestFunctionsScope::enter(ctx.runtime.enable_test_functions);
@@ -59279,6 +59278,25 @@ fn validate_expr_static_with_win(
     )
 }
 
+fn validate_stored_function(
+    name: &str,
+    argc: usize,
+    functions: &FunctionRegistry,
+    trusted_schema: bool,
+) -> Result<()> {
+    let flags = functions
+        .find_scalar(name, argc)
+        .map(|def| def.flags)
+        .or_else(|| functions.find_aggregate(name, argc).map(|def| def.flags));
+    if flags.is_some_and(|flags| {
+        flags.contains(FunctionFlags::DIRECTONLY)
+            || (!trusted_schema && !flags.contains(FunctionFlags::INNOCUOUS))
+    }) {
+        return Err(SqliteError::new(ErrorCode::Error, format!("unsafe use of {name}()")));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_expr_static_with_win_stage(
     expr: &Expr,
@@ -59721,13 +59739,8 @@ fn validate_expr_static_with_win_stage(
                 LikeOp::Match => "match",
             };
             let argc = if escape.is_some() { 3 } else { 2 };
-            if *op == LikeOp::Match && !ctes.resolving_views.is_empty()
-                && functions.find_scalar(fname, argc).is_some_and(|definition| {
-                    definition.flags.contains(FunctionFlags::DIRECTONLY)
-                        || (!db_set.trusted_schema() && !definition.flags.contains(FunctionFlags::INNOCUOUS))
-                })
-            {
-                return Err(SqliteError::new(ErrorCode::Error, "unsafe use of MATCH()"));
+            if *op == LikeOp::Match && ctes.in_persistent_view() == Some(true) {
+                validate_stored_function("MATCH", argc, functions, db_set.trusted_schema())?;
             }
             let is_vtab_match = *op == LikeOp::Match
                 && escape.is_none()
@@ -59854,6 +59867,9 @@ fn validate_expr_static_with_win_stage(
                 FunctionArgs::Star => (true, 0),
                 FunctionArgs::Exprs(es) => (false, es.len()),
             };
+            if ctes.in_persistent_view() == Some(true) {
+                validate_stored_function(name, arg_count, functions, db_set.trusted_schema())?;
+            }
             if let Some(over_ref) = over {
                 let fn_kind = classify_and_validate_window_fn(
                     name, is_star, arg_count, *distinct, functions,
@@ -60029,20 +60045,6 @@ fn validate_expr_static_with_win_stage(
                     _ => false,
                 }
             };
-            if !ctes.resolving_views.is_empty() {
-                let is_direct_only = functions
-                    .find_scalar(name, arg_count)
-                    .is_some_and(|m| m.flags.contains(FunctionFlags::DIRECTONLY))
-                    || functions
-                        .find_aggregate(name, arg_count)
-                        .is_some_and(|m| m.flags.contains(FunctionFlags::DIRECTONLY));
-                if is_direct_only {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        format!("unsafe use of {name}()"),
-                    ));
-                }
-            }
             let function_resolution = functions.validate_call(
                 name,
                 is_star,
