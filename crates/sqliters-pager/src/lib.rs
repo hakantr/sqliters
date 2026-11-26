@@ -2576,7 +2576,7 @@ impl Pager {
         if !self.immutable && !self.wal_supported() {
             return Err(SqliteError::new(
                 ErrorCode::CantOpen,
-                "WAL mode is not supported on this database or VFS",
+                ErrorCode::CantOpen.as_str(),
             ));
         }
         if let Some(mut jfd) = self.journal_file.take() {

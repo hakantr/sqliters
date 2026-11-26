@@ -516,6 +516,7 @@ struct HarnessVfs {
     counters: Arc<HarnessVfsCounters>,
     clock_seconds: Arc<AtomicI32>,
     test_name: Option<String>,
+    io_version: i32,
 }
 
 struct HarnessVfsFile {
@@ -524,6 +525,7 @@ struct HarnessVfsFile {
     pending_dir_sync: AtomicBool,
     closed: AtomicBool,
     pragma_path: Option<PathBuf>,
+    io_version: i32,
 }
 
 impl HarnessVfsFile {
@@ -598,15 +600,21 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn open_wal_shm(&self) -> sqliters_types::Result<WalShm> {
-        self.inner.open_wal_shm()
+        self.open_wal_shm_with_options(ShmOpenOptions::default())
     }
 
     fn open_wal_shm_with_options(&self, options: ShmOpenOptions) -> sqliters_types::Result<WalShm> {
+        if self.io_version < 2 {
+            return Err(SqliteError::with_extended(
+                extended::SQLITE_IOERR_SHMOPEN,
+                "disk I/O error",
+            ));
+        }
         self.inner.open_wal_shm_with_options(options)
     }
 
     fn supports_wal_shm(&self) -> bool {
-        self.inner.supports_wal_shm()
+        self.io_version >= 2 && self.inner.supports_wal_shm()
     }
 
     fn device_characteristics(&self) -> u32 {
@@ -687,6 +695,7 @@ impl Vfs for HarnessVfs {
             pending_dir_sync: AtomicBool::new(needs_dir_sync),
             closed: AtomicBool::new(false),
             pragma_path: self.test_name.as_ref().and(path).map(Path::to_path_buf),
+            io_version: self.io_version,
         }))
     }
 
@@ -743,6 +752,7 @@ pub struct SqliteTestHost {
     clock_seconds: Arc<AtomicI32>,
     disk_vfs: Arc<dyn Vfs>,
     named_vfs: HashMap<String, Arc<dyn Vfs>>,
+    default_test_vfs: Option<String>,
     pub report: TestFileReport,
     pub sqlite_test_dir: PathBuf,
     pub source_roots: Vec<PathBuf>,
@@ -821,6 +831,7 @@ impl SqliteTestHost {
             counters: Arc::clone(&vfs_counters),
             clock_seconds: Arc::clone(&clock_seconds),
             test_name: None,
+            io_version: 3,
         });
 
         Rc::new(RefCell::new(Self {
@@ -841,6 +852,7 @@ impl SqliteTestHost {
             clock_seconds,
             disk_vfs,
             named_vfs: HashMap::new(),
+            default_test_vfs: None,
             report: TestFileReport {
                 file_name: file_name.to_string(),
                 passed: 0,
@@ -888,7 +900,11 @@ impl SqliteTestHost {
     }
 
     fn disk_vfs(&self) -> Arc<dyn Vfs> {
-        Arc::clone(&self.disk_vfs)
+        self.default_test_vfs
+            .as_ref()
+            .and_then(|name| self.named_vfs.get(name))
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&self.disk_vfs))
     }
 
     pub(crate) fn clock_seconds(&self) -> i32 {
@@ -1352,6 +1368,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         counters: Arc::clone(&h.vfs_counters),
         clock_seconds: Arc::clone(&h.clock_seconds),
         test_name: None,
+        io_version: 3,
     });
     Ok(old)
 }
@@ -2021,7 +2038,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         let h = host.borrow();
         let vfs = match requested_vfs {
             None | Some("") => h.disk_vfs(),
-            Some(name) if is_supported_default_vfs_name(name) => h.disk_vfs(),
+            Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
             Some(name) => h.named_vfs.get(name).cloned()
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
         };
@@ -2088,9 +2105,27 @@ fn is_supported_default_vfs_name(name: &str) -> bool {
 }
 
 fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
-    let [name] = args else {
-        return Err(TclControl::Error("unsupported testvfs options".to_owned()));
+    let Some((name, options)) = args.split_first() else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"testvfs NAME ?OPTIONS?\"".to_owned(),
+        ));
     };
+    let mut io_version = 3;
+    let mut make_default = false;
+    for option in options.chunks(2) {
+        match option {
+            [flag, value] if flag == "-default" => {
+                make_default = parse_tcl_bool(value).map_err(TclControl::Error)?;
+            }
+            [flag, value] if flag == "-iversion" => {
+                io_version = parse_tcl_int(value)
+                    .filter(|version| (1..=3).contains(version))
+                    .ok_or_else(|| TclControl::Error(format!("invalid testvfs I/O version: {value}")))?
+                    as i32;
+            }
+            _ => return Err(TclControl::Error("unsupported testvfs options".to_owned())),
+        }
+    }
     interp.remove_non_host_cmd(name);
     delete_host_cmd_if_exists(host, interp, name);
     let mut h = host.borrow_mut();
@@ -2099,8 +2134,12 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         counters: Arc::clone(&h.vfs_counters),
         clock_seconds: Arc::clone(&h.clock_seconds),
         test_name: Some(name.clone()),
+        io_version,
     });
     h.named_vfs.insert(name.clone(), vfs);
+    if make_default {
+        h.default_test_vfs = Some(name.clone());
+    }
     h.cmd_table.insert(name.clone(), HostCmdTarget::Builtin("testvfs_instance"));
     Ok(name.clone())
 }
@@ -2111,6 +2150,9 @@ fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclRe
     }
     let mut h = host.borrow_mut();
     h.named_vfs.remove(name);
+    if h.default_test_vfs.as_deref() == Some(name) {
+        h.default_test_vfs = None;
+    }
     h.cmd_table.remove(name);
     Ok(String::new())
 }
