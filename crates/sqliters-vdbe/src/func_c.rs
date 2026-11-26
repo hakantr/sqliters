@@ -166,7 +166,7 @@ fn unistr_bytes(zin: &[u8], preserve_non_scalars: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn hex_bytes(bytes: &[u8]) -> String {
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {

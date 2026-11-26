@@ -19,7 +19,7 @@ use sqliters_types::{
 };
 use sqliters_vdbe::{
     AggregateAccumulator, AggregateKind, CompiledLikePattern, FastSumAccum, Opcode, P4, eval_arith,
-    eval_cast_with_encoding, eval_comparison_with_affinity, eval_unary_negate,
+    eval_cast_rt_with_encoding, eval_cast_with_encoding, eval_comparison_with_affinity, eval_unary_negate,
     format_i64_into_stack, parse_escape_char, sqlite_compare_affinity,
 };
 
@@ -723,10 +723,26 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 #[inline]
 fn push_hex_bytes(out: &mut String, bytes: &[u8], table: &[u8; 16]) {
     out.reserve(bytes.len() * 2);
+    for_each_hex_digit(bytes, table, |digit| out.push(char::from(digit)));
+}
+
+#[inline]
+fn for_each_hex_digit(bytes: &[u8], table: &[u8; 16], mut emit: impl FnMut(u8)) {
     for &b in bytes {
-        out.push(table[(b >> 4) as usize] as char);
-        out.push(table[(b & 0x0f) as usize] as char);
+        emit(table[(b >> 4) as usize]);
+        emit(table[(b & 0x0f) as usize]);
     }
+}
+
+#[inline]
+fn with_utf8_field_bytes(field: RawField<'_>, observe: impl FnOnce(&[u8])) -> bool {
+    match field {
+        RawField::Null => return false,
+        RawField::Text(bytes) | RawField::Blob(bytes) => observe(bytes),
+        RawField::Int(value) => observe(format_i64_into_stack(value, &mut [0; 24])),
+        RawField::Float(value) => observe(format_sqlite_real(value).as_bytes()),
+    }
+    true
 }
 
 #[inline]
@@ -736,6 +752,9 @@ fn push_raw_field_hex(
     enc: TextEncoding,
     table: &[u8; 16],
 ) -> bool {
+    if enc == TextEncoding::Utf8 {
+        return with_utf8_field_bytes(field, |bytes| push_hex_bytes(out, bytes, table));
+    }
     match field {
         RawField::Null => false,
         RawField::Blob(b) => {
@@ -743,12 +762,8 @@ fn push_raw_field_hex(
             true
         }
         RawField::Text(b) => {
-            if enc == TextEncoding::Utf8 {
-                push_hex_bytes(out, b, table);
-            } else {
-                let s = enc.decode_bytes(b);
-                push_hex_bytes(out, s.as_bytes(), table);
-            }
+            let s = enc.decode_bytes(b);
+            push_hex_bytes(out, s.as_bytes(), table);
             true
         }
         RawField::Int(i) => {
@@ -1131,6 +1146,60 @@ impl FastExpr {
         }
     }
 
+    fn eval_utf8_value(&self, ctx: &FastRowCtx<'_>) -> Result<RuntimeValue> {
+        match self {
+            Self::Col(col) => {
+                let field = ctx.get_col(*col);
+                Ok(match field {
+                    RawField::Text(bytes) => RuntimeValue::from_utf8_text(bytes.to_vec()),
+                    other => RuntimeValue::plain(other.to_owned_value(TextEncoding::Utf8)),
+                })
+            }
+            Self::UnaryPlus(inner) => inner.eval_utf8_value(ctx),
+            Self::Cast { inner, type_name } => Ok(eval_cast_rt_with_encoding(
+                inner.eval_utf8_value(ctx)?, type_name, TextEncoding::Utf8,
+            )),
+            Self::Coalesce(args) => {
+                for arg in args.iter() {
+                    let value = arg.eval_utf8_value(ctx)?;
+                    if !value.value.is_null() {
+                        return Ok(value);
+                    }
+                }
+                Ok(RuntimeValue::null())
+            }
+            Self::ConcatChain { parts, est_cap } => Self::concat_utf8(parts, *est_cap, ctx),
+            other => Ok(RuntimeValue::plain(other.eval_value(ctx)?)),
+        }
+    }
+
+    fn concat_utf8(parts: &[FastConcatPart], capacity: usize, ctx: &FastRowCtx<'_>) -> Result<RuntimeValue> {
+        let mut out = Vec::with_capacity(capacity);
+        for part in parts {
+            match part {
+                FastConcatPart::Literal(literal) => out.extend_from_slice(literal.as_bytes()),
+                FastConcatPart::Col(col) | FastConcatPart::CastTextCol(col) => {
+                    if !with_utf8_field_bytes(ctx.get_col(*col), |bytes| out.extend_from_slice(bytes)) {
+                        return Ok(RuntimeValue::null());
+                    }
+                }
+                FastConcatPart::LowerHexCol(col) | FastConcatPart::UpperHexCol(col) => {
+                    let table = if matches!(part, FastConcatPart::LowerHexCol(_)) { HEX_LOWER } else { HEX_UPPER };
+                    with_utf8_field_bytes(ctx.get_col(*col), |bytes| {
+                        out.reserve(bytes.len() * 2);
+                        for_each_hex_digit(bytes, table, |digit| out.push(digit));
+                    });
+                }
+                FastConcatPart::Expr(expr) => {
+                    let value = expr.eval_utf8_value(ctx)?;
+                    let Some(bytes) = value.utf8_expr_bytes() else { return Ok(RuntimeValue::null()); };
+                    out.extend_from_slice(&bytes);
+                }
+            }
+        }
+        Ok(RuntimeValue::from_utf8_text(out))
+    }
+
     fn eval_value(&self, ctx: &FastRowCtx<'_>) -> Result<Value> {
         match self {
             Self::Const(v) => Ok(v.clone()),
@@ -1326,6 +1395,9 @@ impl FastExpr {
                 .eval_raw_field(ctx.get_col(*col), ctx.enc, *as_text)?
                 .value),
             Self::Cast { inner, type_name } => {
+                if ctx.enc == TextEncoding::Utf8 && TypeAffinity::from_declared_type(type_name) == TypeAffinity::Blob {
+                    return Ok(self.eval_utf8_value(ctx)?.value);
+                }
                 let v = inner.eval_value(ctx)?;
                 Ok(eval_cast_with_encoding(v, type_name, ctx.enc))
             }
@@ -1338,11 +1410,20 @@ impl FastExpr {
                 }
                 Ok(Value::Null)
             }
-            Self::Hex(inner) | Self::UpperHex(inner) => {
+            Self::Hex(inner) | Self::UpperHex(inner) | Self::LowerHex(inner) => {
+                let table = if matches!(self, Self::LowerHex(_)) { HEX_LOWER } else { HEX_UPPER };
+                let mut out = String::new();
                 if let Self::Col(c) = inner.as_ref() {
-                    let mut out = String::new();
-                    if !push_raw_field_hex(&mut out, ctx.get_col(*c), ctx.enc, HEX_UPPER) {
+                    let nonnull = push_raw_field_hex(&mut out, ctx.get_col(*c), ctx.enc, table);
+                    if !nonnull && ctx.enc != TextEncoding::Utf8 {
                         return Ok(Value::Null);
+                    }
+                    return Ok(Value::Text(out));
+                }
+                if ctx.enc == TextEncoding::Utf8 {
+                    let value = inner.eval_utf8_value(ctx)?;
+                    if let Some(bytes) = value.utf8_expr_bytes() {
+                        push_hex_bytes(&mut out, &bytes, table);
                     }
                     return Ok(Value::Text(out));
                 }
@@ -1350,31 +1431,10 @@ impl FastExpr {
                 if v.is_null() {
                     return Ok(Value::Null);
                 }
-                let mut out = String::new();
                 match v {
-                    Value::Blob(b) => push_hex_bytes(&mut out, &b, HEX_UPPER),
-                    Value::Text(s) => push_hex_bytes(&mut out, s.as_bytes(), HEX_UPPER),
-                    other => push_hex_bytes(&mut out, other.to_text_lossy().as_bytes(), HEX_UPPER),
-                }
-                Ok(Value::Text(out))
-            }
-            Self::LowerHex(inner) => {
-                if let Self::Col(c) = inner.as_ref() {
-                    let mut out = String::new();
-                    if !push_raw_field_hex(&mut out, ctx.get_col(*c), ctx.enc, HEX_LOWER) {
-                        return Ok(Value::Null);
-                    }
-                    return Ok(Value::Text(out));
-                }
-                let v = inner.eval_value(ctx)?;
-                if v.is_null() {
-                    return Ok(Value::Null);
-                }
-                let mut out = String::new();
-                match v {
-                    Value::Blob(b) => push_hex_bytes(&mut out, &b, HEX_LOWER),
-                    Value::Text(s) => push_hex_bytes(&mut out, s.as_bytes(), HEX_LOWER),
-                    other => push_hex_bytes(&mut out, other.to_text_lossy().as_bytes(), HEX_LOWER),
+                    Value::Blob(b) => push_hex_bytes(&mut out, &b, table),
+                    Value::Text(s) => push_hex_bytes(&mut out, s.as_bytes(), table),
+                    other => push_hex_bytes(&mut out, other.to_text_lossy().as_bytes(), table),
                 }
                 Ok(Value::Text(out))
             }
@@ -1395,6 +1455,9 @@ impl FastExpr {
                 }
             }
             Self::ConcatChain { parts, est_cap } => {
+                if ctx.enc == TextEncoding::Utf8 {
+                    return Ok(Self::concat_utf8(parts, *est_cap, ctx)?.value);
+                }
                 let mut out = String::with_capacity(*est_cap);
                 for part in parts.iter() {
                     match part {

@@ -2183,15 +2183,12 @@ fn step_ops_loop(
                 regs[ins.p2 as usize] = RuntimeValue::plain(eval_unary_negate(v));
             }
             Opcode::Concat => {
-                let lhs = &regs[ins.p1 as usize].value;
-                let rhs = &regs[ins.p2 as usize].value;
-                regs[ins.p3 as usize] = if lhs.is_null() || rhs.is_null() {
-                    RuntimeValue::null()
-                } else {
-                    let mut s = lhs.to_text_lossy();
-                    s.push_str(&rhs.to_text_lossy());
-                    RuntimeValue::plain(Value::Text(s))
-                };
+                regs[ins.p3 as usize] = eval_concat_rt(
+                    &regs[ins.p1 as usize],
+                    &regs[ins.p2 as usize],
+                    runtime_ctx.text_encoding,
+                    runtime_ctx.effective_length_limit(),
+                )?;
             }
             Opcode::Eq
             | Opcode::Ne
@@ -2780,6 +2777,32 @@ pub fn eval_cast(val: Value, type_name: &str) -> Value {
     eval_cast_with_encoding(val, type_name, TextEncoding::Utf8)
 }
 
+#[doc(hidden)]
+pub fn eval_concat_rt(
+    left: &RuntimeValue,
+    right: &RuntimeValue,
+    encoding: TextEncoding,
+    length_limit: i32,
+) -> Result<RuntimeValue> {
+    if encoding == TextEncoding::Utf8 {
+        let (Some(left), Some(right)) = (left.utf8_expr_bytes(), right.utf8_expr_bytes()) else {
+            return Ok(RuntimeValue::null());
+        };
+        if left.len().saturating_add(right.len()) > length_limit.max(0) as usize {
+            return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
+        }
+        let mut bytes = left.into_owned();
+        bytes.extend_from_slice(&right);
+        return Ok(RuntimeValue::from_utf8_text(bytes));
+    }
+    if left.value.is_null() || right.value.is_null() {
+        return Ok(RuntimeValue::null());
+    }
+    let mut text = left.value.to_text_lossy();
+    text.push_str(&right.value.to_text_lossy());
+    Ok(RuntimeValue::plain(Value::Text(text)))
+}
+
 /// Evaluates `CAST(val AS type_name)` while matching C SQLite 3.54.1 `sqlite3VdbeMemCast`
 /// (`sqlite/src/vdbemem.c:926-966`) subtype preservation/clearing rules:
 /// - `NULL` is unchanged (`subtype` preserved).
@@ -2797,6 +2820,20 @@ pub fn eval_cast_rt_with_encoding(
         return rv;
     }
     let aff = TypeAffinity::from_declared_type(type_name);
+    if enc == TextEncoding::Utf8 {
+        let from_bind = rv.is_from_bind();
+        if aff == TypeAffinity::Text && let Value::Blob(bytes) = rv.value {
+            let mut text = RuntimeValue::from_utf8_text(bytes);
+            text.subtype = rv.subtype;
+            text.set_from_bind(from_bind);
+            return text;
+        }
+        if aff == TypeAffinity::Blob && let Some(bytes) = rv.raw_utf8_text() {
+            let mut blob = RuntimeValue::plain(Value::Blob(bytes.to_vec()));
+            blob.set_from_bind(from_bind);
+            return blob;
+        }
+    }
     let preserve_subtype = match aff {
         TypeAffinity::Text => true,
         TypeAffinity::Numeric => matches!(rv.value, Value::Integer(_) | Value::Real(_)),

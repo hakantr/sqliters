@@ -493,6 +493,14 @@ fn eval_scalar_function_rt_upper(
             check_arity_rt(name, filtered, 1, 2)?;
             eval_json_pretty(filtered)?
         }
+        "HEX" if ctx.text_encoding == sqliters_types::TextEncoding::Utf8
+            && let [arg] = filtered && let Some(bytes) = arg.raw_utf8_text() =>
+        {
+            if bytes.len().saturating_mul(2).saturating_add(1) > ctx.effective_length_limit() as usize {
+                return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
+            }
+            RuntimeValue::plain(Value::Text(crate::func_c::hex_bytes(bytes)))
+        }
         _ => {
             let plain_vals: Vec<Value> = filtered.iter().map(|rv| rv.value.clone()).collect();
             let v = eval_scalar_function_plain(name, upper, &plain_vals, ctx)?;

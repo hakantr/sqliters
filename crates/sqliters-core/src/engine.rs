@@ -36,7 +36,7 @@ use sqliters_vdbe::vdbe::ApplicationSortCollations;
 use sqliters_vdbe::{
     AggregateAccumulator, AggregateKind, Opcode, VmRuntimeContext, builtin_window_arity,
     eval_cast_rt_with_encoding, eval_comparison_with_affinity, eval_comparison_with_encoding,
-    eval_comparison_with_services, eval_unary_negate, format_utc_date, format_utc_time,
+    eval_comparison_with_services, eval_concat_rt, eval_unary_negate, format_utc_date, format_utc_time,
     format_utc_timestamp, parse_escape_char, sqlite_compare_affinity, sqlite_glob_match,
     sqlite_like_match,
 };
@@ -22882,19 +22882,17 @@ fn eval_expr_rt(
                 return ctx.call_scalar_rt(fname, &[lv_rt, rv_rt]);
             }
 
+            if *op == BinaryOp::Concat {
+                let left = eval_expr_rt(ctx, left, params, scopes, ctes, agg_group)?;
+                let right = eval_expr_rt(ctx, right, params, scopes, ctes, agg_group)?;
+                return eval_concat_rt(&left, &right, ctx.encoding(), ctx.runtime.effective_length_limit());
+            }
+
             let lv = eval_expr(ctx, left, params, scopes, ctes, agg_group)?;
             let rv = eval_expr(ctx, right, params, scopes, ctes, agg_group)?;
 
             let val = match op {
-                BinaryOp::Concat => {
-                    if lv.is_null() || rv.is_null() {
-                        Value::Null
-                    } else {
-                        let mut s = lv.to_text_lossy();
-                        s.push_str(&rv.to_text_lossy());
-                        Value::Text(s)
-                    }
-                }
+                BinaryOp::Concat => unreachable!("concat was evaluated with its original operand bytes"),
                 BinaryOp::Add
                 | BinaryOp::Subtract
                 | BinaryOp::Multiply

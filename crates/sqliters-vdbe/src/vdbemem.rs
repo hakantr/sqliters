@@ -685,17 +685,27 @@ impl Mem {
     pub fn to_runtime_value(&self) -> RuntimeValue {
         let mut value = if let Some(pointer) = self.typed_pointer() {
             RuntimeValue::from_pointer(pointer.clone())
-        } else if self.flags & MEM_SUBTYPE != 0 {
-            RuntimeValue::with_subtype(self.to_value(), u32::from(self.e_subtype))
         } else {
-            RuntimeValue::plain(self.to_value())
+            let mut value = if self.enc == sqliters_types::TextEncoding::Utf8 as u8 && self.value_type() == 3 {
+                RuntimeValue::from_utf8_text(self.z.clone())
+            } else {
+                RuntimeValue::plain(self.to_value())
+            };
+            if self.flags & MEM_SUBTYPE != 0 {
+                value.subtype = self.e_subtype;
+            }
+            value
         };
         value.set_from_bind(self.flags & MEM_FROM_BIND != 0);
         value
     }
 
     pub(crate) fn set_from_runtime_value(&mut self, value: &RuntimeValue) {
-        self.set_from_value(&value.value);
+        if let Some(bytes) = value.raw_utf8_text() {
+            self.set_str(bytes);
+        } else {
+            self.set_from_value(&value.value);
+        }
         if value.is_from_bind() {
             self.flags |= MEM_FROM_BIND;
         }

@@ -6,6 +6,7 @@
 //! service boundary without introducing reverse crate edges.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
@@ -133,6 +134,7 @@ pub struct RuntimeValue {
     pub subtype: u8,
     pointer: Option<RuntimePointer>,
     owned_text: Option<Box<OwnedResultText>>,
+    raw_utf8_text: Option<Arc<Vec<u8>>>,
     from_bind: bool,
 }
 
@@ -144,6 +146,7 @@ impl Clone for RuntimeValue {
             subtype: self.subtype,
             pointer: self.pointer.clone(),
             owned_text: None,
+            raw_utf8_text: self.raw_utf8_text.clone(),
             from_bind: self.from_bind,
         }
     }
@@ -166,7 +169,9 @@ impl RuntimeValue {
     /// Constructs a plain runtime value with `subtype == 0`.
     #[inline]
     pub const fn plain(value: Value) -> Self {
-        Self { value, subtype: 0, pointer: None, owned_text: None, from_bind: false }
+        Self {
+            value, subtype: 0, pointer: None, owned_text: None, raw_utf8_text: None, from_bind: false,
+        }
     }
 
     /// Constructs a runtime value truncating `subtype` to its low 8 bits (`(subtype & 0xff) as u8`),
@@ -178,6 +183,7 @@ impl RuntimeValue {
             subtype: (subtype & 0xff) as u8,
             pointer: None,
             owned_text: None,
+            raw_utf8_text: None,
             from_bind: false,
         }
     }
@@ -193,6 +199,46 @@ impl RuntimeValue {
     #[inline]
     pub fn is_from_bind(&self) -> bool {
         self.from_bind
+    }
+
+    /// Builds a UTF-8 SQL TEXT value while retaining bytes that a Rust String cannot hold.
+    #[doc(hidden)]
+    pub fn from_utf8_text(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::plain(Value::Text(text)),
+            Err(error) => {
+                let bytes = error.into_bytes();
+                let mut result = Self::plain(Value::Text(String::from_utf8_lossy(&bytes).into_owned()));
+                result.raw_utf8_text = Some(Arc::new(bytes));
+                result
+            }
+        }
+    }
+
+    /// Returns the retained bytes only while they still describe the publicly mutable value.
+    #[doc(hidden)]
+    pub fn raw_utf8_text(&self) -> Option<&[u8]> {
+        let bytes = self.raw_utf8_text.as_deref()?;
+        let Value::Text(text) = &self.value else { return None };
+        let mut remaining = text.as_bytes();
+        for chunk in bytes.utf8_chunks() {
+            remaining = remaining.strip_prefix(chunk.valid().as_bytes())?;
+            if !chunk.invalid().is_empty() {
+                remaining = remaining.strip_prefix("\u{fffd}".as_bytes())?;
+            }
+        }
+        remaining.is_empty().then_some(bytes.as_slice())
+    }
+
+    /// Converts a non-NULL UTF-8 expression operand to the bytes used by `||` and `hex()`.
+    #[doc(hidden)]
+    pub fn utf8_expr_bytes(&self) -> Option<Cow<'_, [u8]>> {
+        match &self.value {
+            Value::Null => None,
+            Value::Text(text) => Some(Cow::Borrowed(self.raw_utf8_text().unwrap_or(text.as_bytes()))),
+            Value::Blob(bytes) => Some(Cow::Borrowed(bytes)),
+            other => Some(Cow::Owned(other.to_text_lossy().into_bytes())),
+        }
     }
 
     /// Constructs a text result and takes ownership of the external allocation.
@@ -251,6 +297,7 @@ impl RuntimeValue {
             subtype: b'p',
             pointer: Some(pointer),
             owned_text: None,
+            raw_utf8_text: None,
             from_bind: false,
         }
     }
