@@ -1280,6 +1280,13 @@ impl Wal {
     /// Returns `SQLITE_BUSY_SNAPSHOT` (releasing `WAL_WRITE_LOCK` while preserving the read snapshot!)
     /// if another writer committed after this connection's read snapshot was established.
     pub fn begin_write_transaction(&mut self) -> Result<()> {
+        self.begin_write_transaction_with_file(None)
+    }
+
+    pub(crate) fn begin_write_transaction_with_file(
+        &mut self,
+        db_file: Option<&dyn VfsFile>,
+    ) -> Result<()> {
         if self.read_only_flags != WAL_RDWR || self.immutable {
             return Err(SqliteError::readonly(
                 "cannot write to a read-only WAL or shared-memory handle",
@@ -1310,7 +1317,14 @@ impl Wal {
             ));
         };
 
-        let wg = match rg.upgrade_to_writer() {
+        let upgraded = if self.exclusive_mode == WalExclusiveMode::Exclusive
+            && let Some(file) = db_file
+        {
+            rg.upgrade_to_writer_under_db_exclusive(file)
+        } else {
+            rg.upgrade_to_writer()
+        };
+        let wg = match upgraded {
             Ok(w) => w,
             Err((restored_rg, mut err)) => {
                 self.active_lock = ActiveShmLock::Reader(restored_rg);

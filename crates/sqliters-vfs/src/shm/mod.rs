@@ -1247,6 +1247,24 @@ impl WalShm {
         Ok(st.epoch())
     }
 
+    pub(crate) fn acquire_writer_under_db_exclusive(&self) -> Result<u64> {
+        self.backend.ensure_dms_ready()?;
+        let mut state = self.begin_idle_transition_locked()?;
+        state.set_db_exclusive_writer(true);
+        state.set_mode(WalLockMode::Writing { reader_slot: None });
+        Ok(state.epoch())
+    }
+
+    pub(crate) fn release_writer_under_db_exclusive(&self) -> Result<u64> {
+        let mut state = self.lock_state_guard()?;
+        if !state.db_exclusive_writer() || !matches!(state.mode(), WalLockMode::Writing { .. }) {
+            return Err(SqliteError::misuse("WAL writer does not hold the database EXCLUSIVE lock"));
+        }
+        state.set_db_exclusive_writer(false);
+        state.set_mode(WalLockMode::Idle);
+        Ok(state.epoch())
+    }
+
     pub(crate) fn reacquire_reader_from_idle_internal(&self, slot: u8) -> Result<u64> {
         let lock_idx =
             wal_read_lock_slot(slot).ok_or_else(|| SqliteError::misuse("reader slot > 4"))?;
@@ -1343,7 +1361,7 @@ impl WalShm {
         mark: u32,
         lock_os_exclusive: bool,
     ) -> Result<bool> {
-        let conn_id = self.verify_holds_exclusive(WAL_WRITE_LOCK)?;
+        let conn_id = self.verify_writer_access()?;
         if slot == 0 {
             return Err(SqliteError::misuse(
                 "aReadMark[0] cannot be updated via try_claim_read_mark_under_write_internal",
@@ -1393,7 +1411,7 @@ impl WalShm {
         claim_mark: Option<u32>,
         lock_os_shared: bool,
     ) -> Result<()> {
-        let conn_id = self.verify_holds_exclusive(WAL_WRITE_LOCK)?;
+        let conn_id = self.verify_writer_access()?;
         let lock_idx =
             wal_read_lock_slot(slot).ok_or_else(|| SqliteError::misuse("reader slot > 4"))?;
 
@@ -1447,7 +1465,7 @@ impl WalShm {
         base_header: &WalIndexHeaderData,
         new_salt1: u32,
     ) -> Result<Option<WalIndexHeaderData>> {
-        let conn_id = self.verify_holds_exclusive(WAL_WRITE_LOCK)?;
+        let conn_id = self.verify_writer_access()?;
         let mut locked_readers: Vec<u8> = Vec::with_capacity(4);
         for slot in 1..(WAL_NREADER as u8) {
             let idx = wal_read_lock_slot(slot).unwrap();
@@ -1623,7 +1641,7 @@ impl WalShm {
         &self,
         header: &WalIndexHeaderData,
     ) -> Result<WalIndexHeaderData> {
-        self.verify_holds_exclusive(WAL_WRITE_LOCK)?;
+        self.verify_writer_access()?;
         let chunk0 = self.ensure_region_writable_internal(0)?;
         let (encoded, normalized) = header.encode_for_publish()?;
 
@@ -1661,11 +1679,25 @@ impl WalShm {
     }
 
     pub(crate) fn ensure_region_writable_internal(&self, region: u32) -> Result<ShmChunk> {
-        self.verify_holds_exclusive(WAL_WRITE_LOCK)?;
+        self.verify_writer_access()?;
         self.backend.ensure_dms_ready()?;
         self.backend
             .map_region(region, true)?
             .ok_or_else(|| SqliteError::with_extended(extended::SQLITE_IOERR_SHMMAP, "map failed"))
+    }
+
+    fn verify_writer_access(&self) -> Result<u64> {
+        let conn_id = self.ensure_open_and_healthy()?;
+        let state = self.lock_state_guard()?;
+        if state.holds_exclusive(WAL_WRITE_LOCK)
+            || (state.db_exclusive_writer() && matches!(state.mode(), WalLockMode::Writing { .. }))
+        {
+            Ok(conn_id)
+        } else {
+            Err(SqliteError::misuse(format!(
+                "missing required exclusive WAL lock {WAL_WRITE_LOCK}"
+            )))
+        }
     }
 
     fn verify_holds_exclusive(&self, lock_idx: u8) -> Result<u64> {
@@ -1748,7 +1780,7 @@ impl WalShm {
     }
 
     pub(crate) fn truncate_frames_above_internal(&self, max_frame: u32) -> Result<()> {
-        self.verify_holds_exclusive(WAL_WRITE_LOCK)?;
+        self.verify_writer_access()?;
         let mapped_count = self.backend.mapped_region_count()?;
         if mapped_count == 0 {
             return Ok(());

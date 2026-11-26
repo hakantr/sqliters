@@ -4077,7 +4077,12 @@ impl Pager {
                 }
             }
 
-            if let Err(e) = self.wal.as_mut().unwrap().begin_write_transaction() {
+            let write = self
+                .wal
+                .as_mut()
+                .unwrap()
+                .begin_write_transaction_with_file(self.file.as_deref());
+            if let Err(e) = write {
                 self.abort_write_upgrade(acquired_read_here);
                 // A failed upgrade of the read acquired for this begin can be retried from
                 // a fresh snapshot. An already active reader still reports BUSY_SNAPSHOT.

@@ -95,6 +95,7 @@ pub enum WalLockMode {
 pub struct WalLockState {
     connection_id: u64,
     held_mask: u16,
+    db_exclusive_writer: bool,
     mode: WalLockMode,
     epoch: u64,
     poisoned: bool,
@@ -106,6 +107,7 @@ impl WalLockState {
         Self {
             connection_id,
             held_mask: 0,
+            db_exclusive_writer: false,
             mode: WalLockMode::Idle,
             epoch: 0,
             poisoned: false,
@@ -191,6 +193,14 @@ impl WalLockState {
         };
         self.held_mask &= !bit;
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub(crate) const fn db_exclusive_writer(&self) -> bool {
+        self.db_exclusive_writer
+    }
+
+    pub(crate) fn set_db_exclusive_writer(&mut self, held: bool) {
+        self.db_exclusive_writer = held;
     }
 
     pub(crate) fn set_mode(&mut self, mode: WalLockMode) {
@@ -1225,10 +1235,34 @@ impl OwnedWalReadGuard {
     /// If acquiring `WAL_WRITE_LOCK` fails (e.g. `SQLITE_BUSY`), returns `Err((self, err))` with
     /// this reader guard completely intact!
     pub fn upgrade_to_writer(
+        self,
+    ) -> std::result::Result<OwnedWriterTxnGuard, (Self, SqliteError)> {
+        self.upgrade_to_writer_impl(false)
+    }
+
+    /// Upgrades a logical reader while its pager holds the main file exclusively.
+    /// The pager retains that database lock until the writer guard is released.
+    #[doc(hidden)]
+    pub fn upgrade_to_writer_under_db_exclusive(
+        self,
+        db_file: &dyn crate::VfsFile,
+    ) -> std::result::Result<OwnedWriterTxnGuard, (Self, SqliteError)> {
+        if self.os_slot.is_some() || db_file.lock_level() != crate::LockLevel::Exclusive {
+            return Err((
+                self,
+                SqliteError::misuse("WAL writer requires the main database EXCLUSIVE lock"),
+            ));
+        }
+        self.upgrade_to_writer_impl(true)
+    }
+
+    fn upgrade_to_writer_impl(
         mut self,
+        db_exclusive: bool,
     ) -> std::result::Result<OwnedWriterTxnGuard, (Self, SqliteError)> {
         let res = match self.os_slot {
             Some(slot) => self.shm.upgrade_reader_to_writer_internal(slot),
+            None if db_exclusive => self.shm.acquire_writer_under_db_exclusive(),
             None => self.shm.acquire_writer_from_idle_internal(),
         };
         match res {
@@ -1239,6 +1273,7 @@ impl OwnedWalReadGuard {
                     os_reader_slot: self.os_slot,
                     logical_slot: Some(self.logical_slot),
                     exclusive_db_mode: self.os_slot.is_none(),
+                    db_exclusive_writer: db_exclusive,
                     epoch_at_entry: epoch,
                     active: true,
                 })
@@ -1279,6 +1314,7 @@ pub struct OwnedWriterTxnGuard {
     os_reader_slot: Option<u8>,
     logical_slot: Option<u8>,
     exclusive_db_mode: bool,
+    db_exclusive_writer: bool,
     epoch_at_entry: u64,
     active: bool,
 }
@@ -1452,9 +1488,11 @@ impl OwnedWriterTxnGuard {
             SqliteError::misuse("cannot downgrade writer without an active reader slot")
         })?;
         self.active = false;
-        let epoch = self
-            .shm
-            .downgrade_writer_to_reader_internal(self.os_reader_slot)?;
+        let epoch = if self.db_exclusive_writer {
+            self.shm.release_writer_under_db_exclusive()?
+        } else {
+            self.shm.downgrade_writer_to_reader_internal(self.os_reader_slot)?
+        };
         Ok(OwnedWalReadGuard::new(
             Arc::clone(&self.shm),
             self.os_reader_slot,
@@ -1469,8 +1507,11 @@ impl OwnedWriterTxnGuard {
             return Ok(());
         }
         self.active = false;
-        self.shm
-            .release_writer_internal(self.os_reader_slot.take(), false)
+        if self.db_exclusive_writer {
+            self.shm.release_writer_under_db_exclusive().map(|_| ())
+        } else {
+            self.shm.release_writer_internal(self.os_reader_slot.take(), false)
+        }
     }
 }
 
@@ -1478,9 +1519,11 @@ impl Drop for OwnedWriterTxnGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let _ = self
-                .shm
-                .release_writer_internal(self.os_reader_slot.take(), true);
+            if self.db_exclusive_writer {
+                let _ = self.shm.release_writer_under_db_exclusive();
+            } else {
+                let _ = self.shm.release_writer_internal(self.os_reader_slot.take(), true);
+            }
         }
     }
 }
