@@ -48442,6 +48442,11 @@ pub(crate) fn exec_vacuum_checked(
                 target_bt.pager_mut().set_reserved_bytes(target_reserve)?;
                 target_bt.pager_mut().set_encoding(orig_hdr.encoding())?;
                 target_bt.pager_mut().set_synchronous(src_sync);
+                let flags = ctx.db_set.c_flags_toggled();
+                target_bt.pager_mut().set_full_sync_flags(
+                    flags & sqliters_codegen::consts::SQLITE_FullFSync != 0,
+                    flags & sqliters_codegen::consts::SQLITE_CkptFullFSync != 0,
+                );
                 let _ = target_bt.set_configured_auto_vacuum(target_autovac);
                 build_vacuum_image(ctx, db_id, &orig_hdr, &mut target_bt, true)?;
                 target_bt.commit_retaining_read(false)?;
@@ -48529,19 +48534,22 @@ pub(crate) fn exec_vacuum_checked(
             orig_hdr.reserved_bytes,
         );
 
-        let mem_vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::with_lock_geometry(lock_geometry));
+        let temp_in_memory = ctx.db_set.temp_store().is_memory();
         let fresh_opts = PagerOpenOptions {
             default_page_size: target_ps,
             lock_geometry: Some(lock_geometry),
-            db_kind: Some(DatabaseKind::Memory),
+            temp_in_memory,
             ..PagerOpenOptions::default()
         };
-        let mut fresh = Btree::open_with_options(
-            mem_vfs,
-            None,
-            OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY,
+        // SQLite attaches an anonymous working database whose pages can spill to a temp file.
+        let mut fresh = Btree::open_private_temporary(
+            Arc::clone(ctx.db_set.disk_vfs()),
             fresh_opts,
         )?;
+        fresh.pager_mut().set_synchronous(0);
+        // The scratch database starts empty and is discarded on error. Its journal
+        // has no original database pages to preserve on disk.
+        fresh.set_journal_mode(JournalMode::Memory)?;
         fresh.pager_mut().set_page_size(target_ps)?;
         fresh
             .pager_mut()
