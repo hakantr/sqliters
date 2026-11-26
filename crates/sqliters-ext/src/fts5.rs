@@ -2274,8 +2274,9 @@ impl Fts5Table {
         Ok(())
     }
 
-    /// `sqlite3Fts5FlushToDisk`.
-    fn flush_to_disk(state: &mut Fts5SharedState, ctx: &mut dyn VTabHostContext) -> Result<()> {
+    /// `sqlite3Fts5FlushToDisk` marks open MATCH cursors before changing storage.
+    fn flush_to_disk(&self, state: &mut Fts5SharedState, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.aux_registry.trip_cursors(&self.state);
         state.storage_sync(ctx)
     }
 
@@ -2335,11 +2336,11 @@ impl Fts5Table {
             let check_external = rank_val.to_integer_lossy() as i32 != 0;
             return self.verify_integrity(state, ctx, check_external);
         } else if cmd.eq_ignore_ascii_case("flush") {
-            Self::flush_to_disk(state, ctx)?;
+            self.flush_to_disk(state, ctx)?;
         } else {
             // Everything else is a configuration setting (`sqlite3Fts5ConfigSetValue`); an
             // unknown key or an out-of-range value is SQLITE_ERROR without a message.
-            Self::flush_to_disk(state, ctx)?;
+            self.flush_to_disk(state, ctx)?;
             state.index.load_config(ctx)?;
             let mut b_error = !config_value_is_valid(cmd, &rank_val);
             if !b_error || cmd.eq_ignore_ascii_case("deletemerge") {
@@ -2973,7 +2974,7 @@ impl VirtualTable for Fts5Table {
 
     fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::flush_to_disk(&mut st, ctx)
+        self.flush_to_disk(&mut st, ctx)
     }
 
     /// `fts5CommitMethod`.
@@ -2997,7 +2998,7 @@ impl VirtualTable for Fts5Table {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         sqliters_types::dtrace!("TR|f5|hook|savepoint i={}", idx as i64);
         // `pConfig->pzErrmsg` is not set in xSavepoint / xRelease: only the code survives.
-        Self::flush_to_disk(&mut st, ctx).map_err(rc_only)?;
+        self.flush_to_disk(&mut st, ctx).map_err(rc_only)?;
         st.i_savepoint = idx as i64 + 1;
         Ok(())
     }
@@ -3012,7 +3013,7 @@ impl VirtualTable for Fts5Table {
             u8::from(flush)
         );
         if flush {
-            Self::flush_to_disk(&mut st, ctx).map_err(rc_only)?;
+            self.flush_to_disk(&mut st, ctx).map_err(rc_only)?;
             st.i_savepoint = idx as i64;
         }
         Ok(())
@@ -3070,7 +3071,7 @@ impl VirtualTable for Fts5Table {
     /// opened (`fts5VocabOpenMethod` -> `sqlite3Fts5FlushToDisk`).
     fn flush_before_shadow_access(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::flush_to_disk(&mut st, ctx)
+        self.flush_to_disk(&mut st, ctx)
     }
 
     fn invalidate_shadow_cache(&mut self) {
