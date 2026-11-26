@@ -614,7 +614,7 @@ impl Pager {
                 } else {
                     canonical.as_path()
                 };
-                let opened = vfs.open(Some(open_target), flags)?;
+                let opened = vfs.open(Some(open_target), flags | OpenFlags::MAIN_DB)?;
                 if options.persist_wal {
                     let mut mode = 1;
                     let _ = opened.persist_wal_mode(&mut mode);

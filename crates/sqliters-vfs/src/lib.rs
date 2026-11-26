@@ -1870,7 +1870,7 @@ impl shm::ShmBackend for UnixShmSession {
                 })?;
                 sg.has_active_shm_node = false;
                 if sg.n_lock == 0 {
-                    deferred_shm_fds = std::mem::take(&mut sg.pending_close_fds);
+                    deferred_shm_fds = sg.take_pending_files();
                 }
             }
 
@@ -1913,9 +1913,24 @@ struct UnixInodeInfo {
     n_open_handles: usize,
     lock_geometry: Option<LockGeometry>,
     pending_close_fds: Vec<File>,
+    reusable_db_fds: Vec<(File, bool)>,
     shm_node: Option<Arc<UnixShmNode>>,
     shm_init_lock: Arc<Mutex<()>>,
     has_active_shm_node: bool,
+}
+
+#[cfg(unix)]
+impl UnixInodeInfo {
+    fn take_pending_files(&mut self) -> Vec<File> {
+        let mut files = std::mem::take(&mut self.pending_close_fds);
+        files.extend(self.reusable_db_fds.drain(..).map(|(file, _)| file));
+        files
+    }
+
+    fn take_reusable_db_fd(&mut self, readonly: bool) -> Option<File> {
+        let position = self.reusable_db_fds.iter().rposition(|(_, access)| *access == readonly)?;
+        Some(self.reusable_db_fds.swap_remove(position).0)
+    }
 }
 
 #[cfg(unix)]
@@ -1943,6 +1958,7 @@ fn maybe_prune_unix_inode(key: (u64, u64), info: &Arc<Mutex<UnixInodeInfo>>) {
         guard.n_open_handles == 0
             && guard.n_lock == 0
             && guard.pending_close_fds.is_empty()
+            && guard.reusable_db_fds.is_empty()
             && guard.shm_node.is_none()
             && !guard.has_active_shm_node
             && Arc::strong_count(&guard.shm_init_lock) == 1
@@ -2437,6 +2453,8 @@ struct OsFile {
     private_sorter_inode: bool,
     #[cfg(unix)]
     unlinked_sorter_file: bool,
+    #[cfg(unix)]
+    reusable_db_fd: bool,
     lock_geometry: LockGeometry,
     min_shm_granularity: usize,
     lock_level: Mutex<LockLevel>,
@@ -3104,7 +3122,7 @@ impl VfsFile for OsFile {
                     inode.n_lock = inode.n_lock.saturating_sub(1);
                     if inode.n_lock == 0 && !inode.has_active_shm_node {
                         // Take deferred FDs out so they are closed OUTSIDE `UnixInodeInfo` mutex!
-                        deferred_fds_to_close = std::mem::take(&mut inode.pending_close_fds);
+                        deferred_fds_to_close = inode.take_pending_files();
                     }
                     *file_lock = LockLevel::NoLock;
                 }
@@ -3265,9 +3283,13 @@ impl VfsFile for OsFile {
                     .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned inode lock"))?;
                 inode.n_open_handles = inode.n_open_handles.saturating_sub(1);
                 if inode.n_lock > 0 || inode.has_active_shm_node {
-                    inode.pending_close_fds.push(f);
+                    if self.reusable_db_fd {
+                        inode.reusable_db_fds.push((f, self.readonly));
+                    } else {
+                        inode.pending_close_fds.push(f);
+                    }
                 } else {
-                    to_close_outside = std::mem::take(&mut inode.pending_close_fds);
+                    to_close_outside = inode.take_pending_files();
                     to_close_outside.push(f);
                     if inode.n_open_handles == 0 && inode.shm_node.is_none() {
                         inode.lock_geometry = None;
@@ -3900,6 +3922,18 @@ impl Vfs for OsVfs {
             None => temp_path.unwrap_or_else(make_temp_file_path),
         };
 
+        let delete_on_close = flags.contains(OpenFlags::DELETEONCLOSE) || path.is_none();
+        let mut readonly = flags.is_readonly();
+        #[cfg(unix)]
+        let mut reused_file = None;
+        #[cfg(not(unix))]
+        let reused_file = None;
+        #[cfg(unix)]
+        let reusable_db_fd = path.is_some()
+            && !delete_on_close
+            && !flags.contains(OpenFlags::EXCLUSIVE)
+            && flags.contains(OpenFlags::MAIN_DB);
+
         // Pre-open geometry conflict check on existing Unix inodes so we don't even open a
         // descriptor when an active inode uses a different `LockGeometry`!
         #[cfg(unix)]
@@ -3908,11 +3942,24 @@ impl Vfs for OsVfs {
             let pre_key = (existing_meta.dev(), existing_meta.ino());
             let pre_info = lookup_inode_info(pre_key);
             let conflict = {
-                let guard = pre_info
+                let mut guard = pre_info
                     .lock()
                     .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned inode mutex"))?;
-                guard.n_open_handles > 0
-                    && guard.lock_geometry.is_some_and(|g| g != self.lock_geometry)
+                let conflict = guard.n_open_handles > 0
+                    && guard.lock_geometry.is_some_and(|g| g != self.lock_geometry);
+                // Like findReusableFd, avoid opening another descriptor while other handles
+                // keep this inode's POSIX locks. Only a normal database open can inherit one.
+                if reusable_db_fd
+                    && !conflict
+                    && guard.lock_geometry == Some(self.lock_geometry)
+                    && !guard.reusable_db_fds.is_empty()
+                    && fs::symlink_metadata(&target_path).is_ok_and(|meta| {
+                        meta.is_file() && (meta.dev(), meta.ino()) == pre_key
+                    })
+                {
+                    reused_file = guard.take_reusable_db_fd(readonly);
+                }
+                conflict
             };
             maybe_prune_unix_inode(pre_key, &pre_info);
             if conflict {
@@ -3922,9 +3969,6 @@ impl Vfs for OsVfs {
                 )));
             }
         }
-
-        let delete_on_close = flags.contains(OpenFlags::DELETEONCLOSE) || path.is_none();
-        let mut readonly = flags.is_readonly();
 
         // `findCreateFileMode` + `robust_open` (`os_unix.c`): a new file is created 0644 (minus
         // the umask); a rollback journal or WAL file gets the mode and owner of its database
@@ -3950,7 +3994,7 @@ impl Vfs for OsVfs {
 
         #[cfg(unix)]
         let has_unnamed_inode = unnamed.is_some();
-        let file = if let Some(file) = unnamed {
+        let file = if let Some(file) = unnamed.or(reused_file) {
             file
         } else if !readonly {
             let mut opts = OpenOptions::new();
@@ -4127,6 +4171,8 @@ impl Vfs for OsVfs {
             #[cfg(unix)]
             unlinked_sorter_file: cfg!(target_os = "linux") && anonymous_temp && !has_unnamed_inode && !linked
                 && flags.contains(OpenFlags::TEMP_JOURNAL),
+            #[cfg(unix)]
+            reusable_db_fd,
             lock_geometry: self.lock_geometry,
             min_shm_granularity: self.min_shm_granularity,
             lock_level: Mutex::new(LockLevel::NoLock),
