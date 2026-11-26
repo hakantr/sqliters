@@ -5643,7 +5643,7 @@ impl Connection {
         inner.busy_policy = if ms == 0 {
             BusyPolicy::None
         } else {
-            BusyPolicy::TimeoutMs(ms)
+            BusyPolicy::TimeoutMs(ms, Arc::clone(inner.db_set.disk_vfs()))
         };
         Ok(())
     }
@@ -7259,7 +7259,11 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
                 }
             }
             PrepareEffect::BusyTimeout(n) => {
-                inner.busy_policy = if n > 0 { BusyPolicy::TimeoutMs(n as u64) } else { BusyPolicy::None };
+                inner.busy_policy = if n > 0 {
+                    BusyPolicy::TimeoutMs(n as u64, Arc::clone(inner.db_set.disk_vfs()))
+                } else {
+                    BusyPolicy::None
+                };
             }
             PrepareEffect::WalAutocheckpoint(n) => {
                 inner.db_set.set_wal_autocheckpoint(&mut inner.wal_autocheckpoint_threshold, n);

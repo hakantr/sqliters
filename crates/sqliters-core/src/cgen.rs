@@ -804,7 +804,7 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
         collations: &inner.collations,
         db_set: &inner.db_set,
         busy_timeout: match inner.busy_policy {
-            crate::engine::BusyPolicy::TimeoutMs(ms) => i32::try_from(ms).ok().map(i64::from),
+            crate::engine::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
             _ => Some(0),
         },
         wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
@@ -917,7 +917,7 @@ fn c_prepare_impl(
         functions,
         collations: &inner.collations,
         db_set: &inner.db_set,
-        busy_timeout: match inner.busy_policy { crate::engine::BusyPolicy::TimeoutMs(ms) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
+        busy_timeout: match inner.busy_policy { crate::engine::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
         wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
         default_locking_mode: i64::from(inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
         explain_file_control: is_explain(sql) && !C_QUIET.with(std::cell::Cell::get),

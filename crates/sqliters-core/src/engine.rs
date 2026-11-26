@@ -425,25 +425,24 @@ pub const SQLITE_DEFAULT_WAL_AUTOCHECKPOINT: i32 = 1000;
 pub enum BusyPolicy {
     #[default]
     None,
-    TimeoutMs(u64),
+    TimeoutMs(u64, Arc<dyn Vfs>),
     Custom(Box<dyn FnMut(u32) -> bool + Send>),
 }
 
 pub(crate) struct CheckpointBusy {
     next_call: Option<u32>,
-    started: std::time::Instant,
 }
 
 impl CheckpointBusy {
     pub(crate) fn new() -> Self {
-        Self { next_call: Some(0), started: std::time::Instant::now() }
+        Self { next_call: Some(0) }
     }
 
     fn call(&mut self, policy: &mut BusyPolicy) -> Result<bool> {
         let Some(count) = self.next_call else {
             return Ok(false);
         };
-        let retry = policy.invoke_once_fallible(count, self.started)?;
+        let retry = policy.invoke_once_fallible(count)?;
         self.next_call = retry.then_some(count.saturating_add(1));
         Ok(retry)
     }
@@ -455,28 +454,21 @@ impl BusyPolicy {
         !matches!(self, Self::None)
     }
 
-    pub(crate) fn invoke_once_fallible(
-        &mut self,
-        count: u32,
-        start: std::time::Instant,
-    ) -> Result<bool> {
+    fn invoke_once_fallible(&mut self, count: u32) -> Result<bool> {
         const DELAYS_MS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
+        const PRIOR_MS: [u64; 12] = [0, 1, 3, 8, 18, 33, 53, 78, 103, 128, 178, 228];
         match self {
             Self::None => Ok(false),
             Self::Custom(cb) => catch_infallible_callback_panic("busy_handler", || cb(count)),
-            Self::TimeoutMs(tm) => {
-                let limit = *tm;
-                if limit == 0 {
-                    return Ok(false);
+            Self::TimeoutMs(timeout, vfs) => {
+                let last = DELAYS_MS.len() - 1;
+                let step = (count as usize).min(last);
+                let before = PRIOR_MS[step] + DELAYS_MS[step] * (u64::from(count) - step as u64);
+                let delay = DELAYS_MS[step].min(timeout.saturating_sub(before));
+                if delay != 0 {
+                    vfs.sleep(delay * 1000);
                 }
-                let elapsed = start.elapsed().as_millis() as u64;
-                if elapsed >= limit {
-                    return Ok(false);
-                }
-                let base_delay = DELAYS_MS.get(count as usize).copied().unwrap_or(100);
-                let sleep_ms = base_delay.min(limit - elapsed).max(1);
-                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-                Ok(true)
+                Ok(delay != 0)
             }
         }
     }
@@ -492,7 +484,6 @@ impl BusyPolicy {
         if !self.has_handler() || btree.transaction_state() == TransactionState::Read {
             return op(btree);
         }
-        let start = std::time::Instant::now();
         let mut count = 0u32;
         loop {
             match op(btree) {
@@ -502,7 +493,7 @@ impl BusyPolicy {
                         && e.extended_code != extended::SQLITE_BUSY_SNAPSHOT =>
                 {
                     btree.check_interrupted()?;
-                    if !self.invoke_once_fallible(count, start)? {
+                    if !self.invoke_once_fallible(count)? {
                         return Err(e);
                     }
                     count = count.saturating_add(1);
@@ -50723,11 +50714,11 @@ fn exec_pragma(
                 if raw <= 0 {
                     *ctx.busy_policy = BusyPolicy::None;
                 } else {
-                    *ctx.busy_policy = BusyPolicy::TimeoutMs(raw as u64);
+                    *ctx.busy_policy = BusyPolicy::TimeoutMs(raw as u64, Arc::clone(ctx.db_set.disk_vfs()));
                 }
             }
             let cur = match *ctx.busy_policy {
-                BusyPolicy::TimeoutMs(ms) => ms as i64,
+                BusyPolicy::TimeoutMs(ms, _) => ms as i64,
                 _ => 0,
             };
             return Ok(single_col("timeout", Value::Integer(cur)));

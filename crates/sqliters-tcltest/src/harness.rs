@@ -554,10 +554,11 @@ enum TestVfsEvent {
     Sync,
     Write,
     Read,
+    Sleep,
 }
 
 impl TestVfsEvent {
-    const EVENTS: [Self; 4] = [Self::Open, Self::Sync, Self::Write, Self::Read];
+    const EVENTS: [Self; 5] = [Self::Open, Self::Sync, Self::Write, Self::Read, Self::Sleep];
 
     fn name(self) -> &'static str {
         match self {
@@ -565,6 +566,7 @@ impl TestVfsEvent {
             Self::Sync => "xSync",
             Self::Write => "xWrite",
             Self::Read => "xRead",
+            Self::Sleep => "xSleep",
         }
     }
 
@@ -850,6 +852,9 @@ impl Vfs for HarnessVfs {
     }
 
     fn sleep(&self, microseconds: u64) {
+        if let Some(script) = &self.script {
+            let _ = TestVfsEvent::Sleep.call(script, &[&microseconds.to_string()]);
+        }
         self.inner.sleep(microseconds);
     }
 
