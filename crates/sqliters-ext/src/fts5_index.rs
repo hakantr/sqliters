@@ -531,12 +531,10 @@ pub(crate) struct Structure {
     pub(crate) a_level: Vec<StructureLevel>,
 }
 
-/// `fts5StructureDecode`: (cookie, structure).
+/// `fts5StructureDecode`: (cookie, structure). As in C the record is read through its zero
+/// padding (`byte_at`): only a level or segment that starts at or past the end is corrupt.
 pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
     let n_data = data.len();
-    if n_data < 7 {
-        return Err(corrupt());
-    }
     let cookie = get_u32(data, 0) as i32;
     let mut i = 4usize;
     let mut v2 = false;
@@ -562,8 +560,6 @@ pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
     ret.n_write_counter = wc;
     let mut n_segment = n_segment_total;
     let mut n_origin_cntr: u64 = 0;
-    // Every segment has at least one byte per serialized field.
-    let min_segment_bytes = if v2 { 8 } else { 3 };
     for i_lvl in 0..n_level as usize {
         if i >= n_data {
             return Err(corrupt());
@@ -572,10 +568,9 @@ pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
         i += n;
         let (n_total, n) = get_varint32(data, i);
         i += n;
-        if n_total < n_merge
-            || !(0..=n_segment).contains(&n_total)
-            || n_total as usize > n_data.saturating_sub(i) / min_segment_bytes
-        {
+        // (C ends with `nSegment!=0` for a level larger than the segments left; checking it
+        // here bounds the reservation below by FTS5_MAX_SEGMENT)
+        if n_total < n_merge || !(0..=n_segment).contains(&n_total) {
             return Err(corrupt());
         }
         n_segment -= n_total;
@@ -631,7 +626,7 @@ pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
         }
         ret.a_level.push(lvl);
     }
-    if n_segment != 0 || i > n_data {
+    if n_segment != 0 {
         return Err(corrupt());
     }
     if v2 {
@@ -4856,9 +4851,17 @@ impl Fts5Index {
             &(i_new as u32).to_be_bytes(),
         )?;
         if ok {
+            return Ok(());
+        }
+        // sqlite3_blob_open() fails with SQLITE_ERROR when the row is missing or its value is
+        // neither a blob nor text; the return code of sqlite3_blob_write() — a record shorter
+        // than the cookie — is not checked.
+        let blob_opens = ctx
+            .shadow_get_rowid(&self.data_tbl, FTS5_STRUCTURE_ROWID)?
+            .is_some_and(|row| matches!(row.get(1), Some(Value::Blob(_) | Value::Text(_))));
+        if blob_opens {
             Ok(())
         } else {
-            // sqlite3_blob_open() fails with SQLITE_ERROR when the row is missing
             Err(SqliteError::new(ErrorCode::Error, "SQL logic error"))
         }
     }
@@ -5354,11 +5357,21 @@ mod tests {
             structure.n_origin_cntr = origin;
             let encoded = structure_encode(0, &structure);
             assert_eq!(structure_decode(&encoded).unwrap(), (0, structure.clone()));
-            assert_eq!(
-                structure_decode(&encoded[..encoded.len() - 1]).unwrap_err().extended_code,
-                FTS5_CORRUPT,
-            );
+            // fts5StructureDecode reads the missing byte as zero padding: the V1 record
+            // loses pgnoLast (pgnoLast<pgnoFirst is corrupt), the V2 record only the final
+            // zero nEntry byte.
+            let truncated = structure_decode(&encoded[..encoded.len() - 1]);
+            if origin == 0 {
+                assert_eq!(truncated.unwrap_err().extended_code, FTS5_CORRUPT);
+            } else {
+                assert_eq!(truncated.unwrap(), (0, structure.clone()));
+            }
         }
+        // A level that starts past the end of the record is corrupt.
+        let encoded = structure_encode(0, &structure);
+        assert_eq!(structure_decode(&encoded[..7]).unwrap_err().extended_code, FTS5_CORRUPT);
+        // An empty record is an empty structure.
+        assert_eq!(structure_decode(&[]).unwrap(), (0, Structure::default()));
     }
 
     #[test]

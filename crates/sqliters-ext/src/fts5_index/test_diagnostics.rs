@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use super::{
     FTS5_AVERAGES_ROWID, FTS5_DATA_DLI_B, FTS5_DATA_HEIGHT_B, FTS5_DATA_PAGE_B, Result, corrupt,
-    get_varint, structure_decode,
+    get_varint, get_varint32, structure_decode,
 };
 
 pub(crate) fn describe_record(rowid: i64, blob: &[u8], detail_none: bool) -> Result<String> {
@@ -83,19 +83,27 @@ fn varint32(input: &mut &[u8]) -> Result<usize> {
     Ok((varint(input)? & 0x7fff_ffff) as usize)
 }
 
+/// `fts5DlidxLvlNext` over the record as fts5_decode passes it: the first entry is read
+/// through the zero padding, each later one starts at a non-zero byte inside the record.
 fn describe_dlidx(out: &mut String, blob: &[u8]) -> Result<()> {
-    let mut input = blob.get(1..).ok_or_else(corrupt)?;
-    let mut page = varint32(&mut input)?;
-    let mut rowid = varint(&mut input)? as i64;
+    let (first_page, n1) = get_varint32(blob, 1);
+    let (first_rowid, n2) = get_varint(blob, 1 + n1);
+    let mut page = first_page;
+    let mut rowid = first_rowid as i64;
+    let mut off = 1 + n1 + n2;
     let _ = write!(out, " {page}({rowid})");
-    while !input.is_empty() {
-        let skip = input.iter().take_while(|&&byte| byte == 0).count();
-        input = &input[skip..];
-        if input.is_empty() {
+    loop {
+        let mut i = off;
+        while i < blob.len() && blob[i] == 0 {
+            i += 1;
+        }
+        if i >= blob.len() {
             break;
         }
-        page = page.checked_add(skip + 1).ok_or_else(corrupt)?;
-        rowid = rowid.wrapping_add(varint(&mut input)? as i64);
+        page = page.wrapping_add((i - off) as i32 + 1);
+        let (delta, n) = get_varint(blob, i);
+        rowid = rowid.wrapping_add(delta as i64);
+        off = i + n;
         let _ = write!(out, " {page}({rowid})");
     }
     Ok(())
