@@ -1046,8 +1046,8 @@ pub(crate) enum RunningExec {
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
-    LiveVtabRead {
-        scan: Box<engine::LiveVtabSelect>,
+    EngineRows {
+        rows: engine::EngineReadRows,
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
         stmt_timestamp_ms: Option<i64>,
@@ -1103,7 +1103,7 @@ pub(crate) enum RunningExec {
 
 enum EngineReadStart {
     Materialized(QueryOutput),
-    LiveVtab(Box<engine::LiveVtabSelect>, Vec<String>),
+    Rows(engine::EngineReadRows, Vec<String>),
 }
 
 pub(crate) struct ParkedReturningWrite {
@@ -1716,8 +1716,8 @@ impl Drop for ConnectionShared {
                                 vdbe_host::halt(inner, &mut vm);
                                 lease_cursors
                             }
-                            RunningExec::LiveVtabRead { scan, lease_cursors, .. } => {
-                                drop(scan);
+                            RunningExec::EngineRows { rows, lease_cursors, .. } => {
+                                drop(rows);
                                 lease_cursors
                             }
                             RunningExec::MaterializedRead { lease_cursors, .. }
@@ -2730,6 +2730,7 @@ impl ConnectionInner {
                         schema_changed_in_tx: &mut self.schema_changed_in_tx,
                         activity: summary,
                         stmt_tx: &mut stmt_tx_unused,
+                        staged_scalar_projection: None,
                         foreign_keys: &mut self.foreign_keys,
                         recursive_triggers: &mut self.recursive_triggers,
                         legacy_alter_table: &mut self.legacy_alter_table,
@@ -2983,6 +2984,7 @@ impl ConnectionInner {
                         schema_changed_in_tx: &mut self.schema_changed_in_tx,
                         activity: summary,
                         stmt_tx: &mut stmt_tx_unused,
+                        staged_scalar_projection: None,
                         foreign_keys: &mut self.foreign_keys,
                         recursive_triggers: &mut self.recursive_triggers,
                         legacy_alter_table: &mut self.legacy_alter_table,
@@ -3119,6 +3121,7 @@ impl ConnectionInner {
                             schema_changed_in_tx: &mut self.schema_changed_in_tx,
                             activity: summary,
                             stmt_tx: &mut stmt_tx_unused,
+                            staged_scalar_projection: None,
                             foreign_keys: &mut self.foreign_keys,
                             recursive_triggers: &mut self.recursive_triggers,
                             legacy_alter_table: &mut self.legacy_alter_table,
@@ -3383,8 +3386,8 @@ impl ConnectionInner {
                 },
                 shared,
             ),
-            RunningExec::LiveVtabRead { scan, lease_cursors, read_instances, .. } => {
-                drop(scan);
+            RunningExec::EngineRows { rows, lease_cursors, read_instances, .. } => {
+                drop(rows);
                 self.finish_activity(
                     hid,
                     ActivityFinish::ReadDone { lease_cursors, read_instances },
@@ -8420,6 +8423,7 @@ impl ConnectionInner {
             schema_changed_in_tx: &mut self.schema_changed_in_tx,
             activity: summary,
             stmt_tx,
+            staged_scalar_projection: None,
             foreign_keys: &mut self.foreign_keys,
             recursive_triggers: &mut self.recursive_triggers,
             legacy_alter_table: &mut self.legacy_alter_table,
@@ -13539,9 +13543,15 @@ impl Statement {
                         let live = engine::try_open_live_vtab_select(ctx, stmt_ref, &self.params);
                         engine::note_corrupt_in_transaction(ctx, &live);
                         if let Some((scan, names)) = live? {
-                            return Ok(EngineReadStart::LiveVtab(scan, names));
+                            return Ok(EngineReadStart::Rows(engine::EngineReadRows::VirtualTable(scan), names));
                         }
-                        execute_read_body(ctx, stmt_ref, &self.params).map(EngineReadStart::Materialized)
+                        let output = execute_read_body(ctx, stmt_ref, &self.params)?;
+                        if let Some(projection) = ctx.staged_scalar_projection.take() {
+                            return Ok(EngineReadStart::Rows(
+                                engine::EngineReadRows::ScalarProjection(projection), output.column_names,
+                            ));
+                        }
+                        Ok(EngineReadStart::Materialized(output))
                     },
                 );
                 self.legacy_order_sort = stmt_tx.legacy_order_sort;
@@ -13566,12 +13576,12 @@ impl Statement {
                 }
 
                 let exec_res = match exec_res {
-                    Ok(EngineReadStart::LiveVtab(scan, names)) => {
+                    Ok(EngineReadStart::Rows(rows, names)) => {
                         if !self.preserve_prepared_column_names && !names.is_empty() {
                             self.column_names = names;
                         }
-                        self.lifecycle = StatementLifecycle::Running(RunningExec::LiveVtabRead {
-                            scan,
+                        self.lifecycle = StatementLifecycle::Running(RunningExec::EngineRows {
+                            rows,
                             lease_cursors,
                             read_instances,
                             stmt_timestamp_ms,
@@ -14964,7 +14974,7 @@ impl Statement {
 
             RunningExec::Machine { .. } => self.machine_advance(hid, shared, inner),
 
-            RunningExec::LiveVtabRead { scan, lease_cursors, read_instances, stmt_timestamp_ms } => {
+            RunningExec::EngineRows { rows, lease_cursors, read_instances, stmt_timestamp_ms } => {
                 let stepped = inner.check_any_interrupted().and_then(|()| {
                     let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                     let prev_ts = inner.runtime.stmt_timestamp_ms;
@@ -14986,7 +14996,7 @@ impl Statement {
                             text_encodings: &self.param_text_encodings,
                         }),
                         |ctx| {
-                            let result = scan.step(ctx);
+                            let result = rows.step(ctx);
                             engine::note_corrupt_in_transaction(ctx, &result);
                             result
                         },
@@ -15000,7 +15010,7 @@ impl Statement {
                 let counter = &mut self.write_vm_counters[
                     sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP
                 ];
-                *counter = counter.wrapping_add(scan.take_vm_steps());
+                *counter = counter.wrapping_add(rows.take_vm_steps());
                 let error = match stepped {
                     Ok(Some(values)) => return Ok(StepResult::Row(Row::new(values))),
                     Ok(None) => None,
@@ -15013,7 +15023,7 @@ impl Statement {
                 } else {
                     ActivityFinish::ReadAborted { lease_cursors, read_instances }
                 };
-                // Release the virtual cursor before ending the read activity.
+                // Drop staged rows or release the virtual cursor before ending read activity.
                 self.lifecycle = StatementLifecycle::Halted { last_error: error.clone() };
                 let cleanup = inner.finish_activity(hid, finish, shared);
                 if let Some(error) = error {

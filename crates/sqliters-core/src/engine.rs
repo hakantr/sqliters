@@ -576,6 +576,8 @@ pub struct ExecContext<'a> {
     pub schema_changed_in_tx: &'a mut bool,
     pub activity: ActivitySummary,
     pub stmt_tx: &'a mut StmtTxTracker,
+    /// Transferred exactly once to the statement when its join rows are ready.
+    pub(crate) staged_scalar_projection: Option<Box<StagedScalarProjection>>,
     pub foreign_keys: &'a mut bool,
     pub recursive_triggers: &'a mut bool,
     pub legacy_alter_table: &'a mut bool,
@@ -8613,6 +8615,11 @@ fn exec_single_select_core_inner(
             windows,
         } => {
             let top_level = ctx.stmt_tx.top_core == core as *const SelectCore as usize;
+            let staged_scalar_calls = (top_level && order_by.is_empty()
+                && from.as_ref().is_some_and(|from| !from.joins.is_empty()))
+                .then(|| ctx.stmt_tx.prepared_vtab_scalar_projections.clone())
+                .flatten()
+                .filter(|calls| can_stage_scalar_projections(calls, projection, limit, params));
             let temp_alias_sort = if top_level && limit.is_none() && ctes.scopes.is_empty() {
                 temp_alias_sort_order(ctx.db_set, core, order_by, ctx.collations)
             } else {
@@ -8675,7 +8682,8 @@ fn exec_single_select_core_inner(
 
             let evaluated_limit = match (limit, from) {
                 (Some(limit), Some(from))
-                    if has_ordinary_limit_sources(ctx.db_set, from, ctes, &mut Vec::new())
+                    if staged_scalar_calls.is_some()
+                        || has_ordinary_limit_sources(ctx.db_set, from, ctes, &mut Vec::new())
                         || has_simple_recursive_limit_source(from, ctes) =>
                 {
                     Some(eval_select_limit_offset(ctx, limit, params, outer_scopes, ctes)?)
@@ -9458,6 +9466,19 @@ fn exec_single_select_core_inner(
                     result_rows_with_sort.push((out_vals, sort_vals));
                 }
             } else {
+                if let Some(callbacks) = staged_scalar_calls {
+                    let filtered = match evaluated_limit {
+                        Some((limit, offset)) => slice_select_rows(filtered, limit, offset),
+                        None => filtered,
+                    };
+                    if !filtered.is_empty() {
+                        let staged = stage_scalar_projection(
+                            ctx, callbacks, filtered, &expanded_proj, params, ctes,
+                        )?;
+                        ctx.staged_scalar_projection = Some(Box::new(staged));
+                    }
+                    return Ok(QueryOutput { column_names: col_names, rows: Vec::new() });
+                }
                 let prepared_scalar_calls = (ctx.stmt_tx.top_core == core as *const SelectCore as usize)
                     .then(|| ctx.stmt_tx.prepared_vtab_scalar_projections.clone())
                     .flatten();
@@ -15895,6 +15916,113 @@ fn eval_fast_vtab_const(expr: &Expr, params: &[Value]) -> Option<Value> {
     }
 }
 
+pub(crate) enum EngineReadRows {
+    VirtualTable(Box<LiveVtabSelect>),
+    ScalarProjection(Box<StagedScalarProjection>),
+}
+
+impl EngineReadRows {
+    pub(crate) fn step(&mut self, ctx: &mut ExecContext<'_>) -> Result<Option<Vec<Value>>> {
+        match self {
+            Self::VirtualTable(scan) => scan.step(ctx),
+            Self::ScalarProjection(projection) => projection.step(ctx),
+        }
+    }
+
+    pub(crate) fn take_vm_steps(&mut self) -> u32 {
+        match self {
+            Self::VirtualTable(scan) => scan.take_vm_steps(),
+            Self::ScalarProjection(_) => 0,
+        }
+    }
+}
+
+struct StagedScalarCall {
+    column: usize,
+    args: [RuntimeValue; 2],
+    negated: bool,
+}
+
+struct StagedScalarRow {
+    values: Vec<Value>,
+    calls: Vec<StagedScalarCall>,
+}
+
+pub(crate) struct StagedScalarProjection {
+    callbacks: PreparedVtabScalarProjections,
+    rows: std::vec::IntoIter<StagedScalarRow>,
+}
+
+impl StagedScalarProjection {
+    fn step(&mut self, ctx: &mut ExecContext<'_>) -> Result<Option<Vec<Value>>> {
+        let Some(StagedScalarRow { mut values, calls }) = self.rows.next() else {
+            return Ok(None);
+        };
+        ctx.step_tick()?;
+        for StagedScalarCall { column, args, negated } in calls {
+            let callback = self.callbacks[column].as_ref().expect("prepared projection call");
+            let value = callback.call(&args)?;
+            values[column] = vtab_scalar_result(value, negated, ctx.encoding()).value;
+        }
+        Ok(Some(values))
+    }
+}
+
+fn can_stage_scalar_projections(
+    callbacks: &PreparedVtabScalarProjections,
+    projection: &[ResultColumn],
+    limit: Option<&LimitClause>,
+    params: &[Value],
+) -> bool {
+    let literal = |expr: &Expr| eval_fast_vtab_const(expr, params).is_some();
+    if limit.is_some_and(|limit| {
+        !literal(&limit.limit) || limit.offset.as_ref().is_some_and(|offset| !literal(offset))
+    }) || callbacks.len() != projection.len() {
+        return false;
+    }
+    let read_only = |expr: &Expr| matches!(expr, Expr::Column(_)) || literal(expr);
+    projection.iter().zip(callbacks.iter()).all(|(column, callback)| {
+        let ResultColumn::Expr { expr, .. } = column else { return false };
+        if callback.is_some() {
+            let (first, second, _) = vtab_scalar_projection_operands(expr);
+            read_only(first) && read_only(second)
+        } else {
+            read_only(expr)
+        }
+    })
+}
+
+fn stage_scalar_projection(
+    ctx: &mut ExecContext<'_>,
+    callbacks: PreparedVtabScalarProjections,
+    rows: Vec<EvalRow>,
+    projection: &[(Expr, String, Option<String>)],
+    params: &[Value],
+    ctes: &CteStore,
+) -> Result<StagedScalarProjection> {
+    let mut staged = Vec::with_capacity(rows.len());
+    for row in rows {
+        let scopes = std::slice::from_ref(&row);
+        let mut values = Vec::with_capacity(projection.len());
+        let mut calls = Vec::new();
+        for (column, (expr, _, _)) in projection.iter().enumerate() {
+            if callbacks[column].is_some() {
+                let (first, second, negated) = vtab_scalar_projection_operands(expr);
+                let args = [
+                    eval_expr_rt(ctx, first, params, scopes, ctes, None)?,
+                    eval_expr_rt(ctx, second, params, scopes, ctes, None)?,
+                ];
+                calls.push(StagedScalarCall { column, args, negated });
+                values.push(Value::Null);
+            } else {
+                values.push(eval_expr(ctx, expr, params, scopes, ctes, None)?);
+            }
+        }
+        staged.push(StagedScalarRow { values, calls });
+    }
+    Ok(StagedScalarProjection { callbacks, rows: staged.into_iter() })
+}
+
 /// An Engine virtual table scan paused on the result most recently returned to the caller.
 pub(crate) struct LiveVtabSelect {
     cursor: Box<dyn sqliters_types::VirtualCursor>,
@@ -20580,7 +20708,7 @@ fn eval_select_limit_offset(
     Ok((limit_value, offset))
 }
 
-fn slice_select_rows(rows: Vec<Vec<Value>>, limit: i64, offset: usize) -> Vec<Vec<Value>> {
+fn slice_select_rows<T>(rows: Vec<T>, limit: i64, offset: usize) -> Vec<T> {
     let iter = rows.into_iter().skip(offset);
     if limit < 0 {
         iter.collect()
