@@ -2013,8 +2013,12 @@ impl<'scope> TclInterp<'scope> {
                 "-integer" => kind = SortKind::Integer,
                 "-real" => kind = SortKind::Real,
                 "-ascii" | "-dictionary" => kind = SortKind::Ascii,
-                "-decreasing" => decreasing = true,
-                "-increasing" => decreasing = false,
+                option if option.starts_with("-de") && "-decreasing".starts_with(option) => {
+                    decreasing = true
+                }
+                option if option.starts_with("-inc") && "-increasing".starts_with(option) => {
+                    decreasing = false
+                }
                 option if "-unique".starts_with(option) && option.len() >= 2 => unique = true,
                 "-nocase" => nocase = true,
                 "-index" if i + 2 < args.len() => {
