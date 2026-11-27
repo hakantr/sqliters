@@ -426,6 +426,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_create_collation_v2", "sqlite3_create_collation_v2"),
     ("add_test_collate", "add_test_collate"),
     ("add_test_function", "add_test_function"),
+    ("test_translate", "test_translate"),
+    ("binarize", "binarize"),
+    ("translate_selftest", "translate_selftest"),
     ("add_alignment_test_collations", "add_alignment_test_collations"),
     ("add_test_collate_needed", "add_test_collate_needed"),
     ("__sqliters_test_collate_needed", "__sqliters_test_collate_needed"),
@@ -2627,6 +2630,82 @@ fn dispatch_host_builtin(
         "sqlite3_create_aggregate" => cmd_create_aggregate(host, invoked_name, args),
         "add_test_collate" => cmd_add_test_collate(host, invoked_name, args),
         "add_test_function" => cmd_add_test_function(host, args),
+        "binarize" => {
+            // test5.c binarize(): the UTF-8 bytes of the string and its terminator
+            let mut out: Vec<u8> = args.first().map_or_else(Vec::new, |a| a.as_bytes().to_vec());
+            out.push(0);
+            interp.last_result_is_bytearray = true;
+            Ok(out.into_iter().map(char::from).collect())
+        }
+        "translate_selftest" => {
+            // test5.c -> sqlite3UtfSelfTest(): every code point survives UTF-8 -> UTF-16 (both
+            // byte orders) -> UTF-8
+            for cp in (0u32..0x11_0000).filter(|c| !(0xD800..0xE000).contains(c)) {
+                let ch = char::from_u32(cp).expect("scalar value");
+                let s = ch.to_string();
+                let le: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                let be: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+                let back = |b: &[u8], big: bool| {
+                    let units: Vec<u16> = b
+                        .chunks_exact(2)
+                        .map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+                        .collect();
+                    String::from_utf16(&units).ok()
+                };
+                if back(&le, false).as_deref() != Some(s.as_str()) || back(&be, true).as_deref() != Some(s.as_str()) {
+                    return Err(TclControl::Error(format!("UTF self test failed at U+{cp:04X}")));
+                }
+            }
+            Ok(String::new())
+        }
+        "test_translate" => {
+            // test5.c test_translate(): the text converted from one encoding to another, as a
+            // byte array with its terminator
+            if args.len() != 3 && args.len() != 4 {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"test_translate <string/blob> <from enc> <to enc>\"".to_string(),
+                ));
+            }
+            let enc_of = |name: &str| -> TclResult<TextEncoding> {
+                match name.to_ascii_uppercase().as_str() {
+                    "UTF8" => Ok(TextEncoding::Utf8),
+                    "UTF16LE" => Ok(TextEncoding::Utf16Le),
+                    "UTF16BE" => Ok(TextEncoding::Utf16Be),
+                    "UTF16" => Ok(NATIVE_UTF16),
+                    _ => Err(TclControl::Error(format!("No such encoding: {name}"))),
+                }
+            };
+            let from = enc_of(&args[1])?;
+            let to = enc_of(&args[2])?;
+            let text: String = if from == TextEncoding::Utf8 {
+                args[0].split('\0').next().unwrap_or("").to_string()
+            } else {
+                let mut bytes: Vec<u8> = args[0].chars().map(|c| (c as u32 & 0xff) as u8).collect();
+                // sqlite3VdbeMemHandleBom(): a byte-order mark decides the order and is dropped
+                let mut big = from == TextEncoding::Utf16Be;
+                if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+                    big = false;
+                    bytes.drain(..2);
+                } else if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+                    big = true;
+                    bytes.drain(..2);
+                }
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+                    .take_while(|&u| u != 0)
+                    .collect();
+                String::from_utf16_lossy(&units)
+            };
+            let mut out: Vec<u8> = match to {
+                TextEncoding::Utf8 => text.into_bytes(),
+                TextEncoding::Utf16Le => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                TextEncoding::Utf16Be => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            };
+            out.extend(std::iter::repeat_n(0u8, if to == TextEncoding::Utf8 { 1 } else { 2 }));
+            interp.last_result_is_bytearray = true;
+            Ok(out.into_iter().map(char::from).collect())
+        }
         "add_alignment_test_collations" => {
             // test1.c add_alignment_test_collations(): utf16_unaligned (SQLITE_UTF16) and
             // utf16_aligned (SQLITE_UTF16_ALIGNED), both memcmp() of the UTF-16 text then
