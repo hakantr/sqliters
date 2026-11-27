@@ -2299,6 +2299,9 @@ impl ConnectionInner {
                     && self.activity.has_no_active_tx()
                     && !self.activity.has_active_tx_on_instance(inst_id);
                 if sets_text_encoding { self.restore_main_schema_encoding(); }
+                // prepare.c sqlite3InitOne(): main sets ENC(db) until it is fixed; any other
+                // database (and main once DBFLAG_EncodingFixed is set) must use ENC(db)
+                let enc_fixed = idx != 0 || self.db_set.c_encoding_fixed();
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
@@ -2306,8 +2309,13 @@ impl ConnectionInner {
                 let prev_had_pages = slot.schema.had_pages;
                 let prev_loaded = slot.schema.loaded;
                 let load_res = slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name);
-                if idx == 0 && bt.pager().page_count() > 0 {
-                    self.connection_encoding = bt.encoding();
+                let mut enc_mismatch = false;
+                if bt.pager().page_count() > 0 {
+                    if !enc_fixed {
+                        self.connection_encoding = bt.encoding();
+                    } else if idx != 1 && load_res.is_ok() && bt.encoding() != self.connection_encoding {
+                        enc_mismatch = true;
+                    }
                 }
                 let end_res = if can_end {
                     bt.end_read_if_unused()
@@ -2332,6 +2340,14 @@ impl ConnectionInner {
                 }
                 load_res?;
                 end_res?;
+                if enc_mismatch {
+                    // (initone_error_out: the schema is left unloaded)
+                    self.db_set.slots_mut()[idx].schema = Schema::default();
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "attached databases must use the same text encoding as main database",
+                    ));
+                }
                 if cookie_changed {
                     self.db_set.c_vtab_schema_clear(idx);
                 }
