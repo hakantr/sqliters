@@ -1736,6 +1736,7 @@ impl Drop for ConnectionShared {
                     }
                     inner.activity.remove(handle_id);
                     inner.open_handles.remove(&handle_id);
+                    inner.db_set.vtab_registry_mut().release_stmt(handle_id.0);
                 }
                 PendingDrop::Blob { handle_id, .. } => {
                     inner.db_set.open_blobs_mut().remove(&handle_id.0);
@@ -3478,6 +3479,7 @@ impl ConnectionInner {
                         let _ = self.finish_running_exec(handle_id, *run, shared);
                     }
                     self.open_handles.remove(&handle_id);
+                    self.db_set.vtab_registry_mut().release_stmt(handle_id.0);
                 }
                 PendingDrop::Blob {
                     handle_id,
@@ -9933,6 +9935,24 @@ impl Statement {
     ) -> Result<Self> {
         // tokenize.c:616–617 clears interruptions only when no VM is active.
         inner.clear_idle_interrupt(shared);
+        // The virtual tables the new program uses (its `P4_VTAB` operands).
+        let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
+        let result = Self::prepare_program_in_session(shared, inner, sql, mode);
+        let registry = inner.db_set.vtab_registry_mut();
+        registry.enter_stmt(prev_stmt);
+        match result.as_ref().ok().and_then(|stmt| stmt.handle_id) {
+            Some(handle) => registry.adopt_program(program, handle.0),
+            None => registry.release_stmt(program),
+        }
+        result
+    }
+
+    fn prepare_program_in_session(
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+        sql: &str,
+        mode: PrepareMode,
+    ) -> Result<Self> {
         let result = if inner.default_interrupt_pending(shared) {
             cgen::c_prepare_while_interrupted(inner, sql)
                 .and_then(|connect| Self::compile_in_session(shared, inner, sql, mode, connect))
@@ -11222,6 +11242,7 @@ impl Statement {
             StatementLifecycle::Running(run) => inner.finish_running_exec(hid, run, shared),
         };
         inner.open_handles.remove(&hid);
+        inner.db_set.vtab_registry_mut().release_stmt(hid.0);
         self.transfer_c_cleanup_diagnostic(inner, shared, ran, &res);
         res
     }
@@ -11327,7 +11348,15 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
+        let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let result = self.recompile_in_open_tx(inner);
+        let registry = inner.db_set.vtab_registry_mut();
+        registry.enter_stmt(prev_stmt);
+        match (result.is_ok(), self.handle_id) {
+            (true, Some(handle)) => registry.adopt_program(program, handle.0),
+            // (sqlite3Reprepare keeps the old program when the new one cannot be built)
+            _ => registry.release_stmt(program),
+        }
         inner.record_c_prepare_error(result.as_ref().err());
         result
     }
@@ -12051,7 +12080,9 @@ impl Statement {
                 inner.c_connection_diagnostic_code,
             )
         });
+        let prev_stmt = inner.db_set.vtab_registry_mut().enter_stmt(self.handle_id.map(|h| h.0));
         let result = self.step_in_session_impl(shared, inner);
+        inner.db_set.vtab_registry_mut().enter_stmt(prev_stmt);
         if let (Some((message, offset, prior_code)), Err(error)) = (prior_diagnostic, &result)
             && !self.read_io_during_prepare
         {

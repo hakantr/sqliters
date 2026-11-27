@@ -4481,14 +4481,13 @@ fn execute_write_body_inner(
                 .or_else(|| c_vtab_db(ctx.db_set, table));
             let c_compiled = std::mem::take(&mut ctx.db_set.c_alter_compiled);
             ctx.db_set.c_alter_reparsed = false;
-            if let Err(e) = exec_alter_table(ctx, table, action) {
-                // The schema was read again before the check that failed: C's OP_ParseSchema
-                // has cleared it, and with it the virtual tables of the database and temp.
-                if std::mem::take(&mut ctx.db_set.c_alter_reparsed)
-                    && let Some(i) = c_db
-                {
-                    ctx.db_set.c_vtab_schema_clear(i);
-                }
+            ctx.db_set.c_alter_db = c_db;
+            let result = exec_alter_table(ctx, table, action);
+            ctx.db_set.c_alter_db = None;
+            // (a check after C's OP_ParseSchema has cleared the virtual tables of the database
+            // and temp then, see `DbSet::c_alter_note_reparsed`)
+            let vtabs_cleared = std::mem::take(&mut ctx.db_set.c_alter_reparsed);
+            if let Err(e) = result {
                 // C's RENAME COLUMN / DROP COLUMN program runs renameTestSchema() first: when
                 // it fails afterwards, the schema is not reloaded and the effect of that test
                 // on C's live tables stays (DbSlot::c_rowest_clamped)
@@ -4503,10 +4502,9 @@ fn execute_write_body_inner(
                 }
                 return Err(e);
             }
-            ctx.db_set.c_alter_reparsed = false;
             // C's ALTER TABLE ends with OP_ParseSchema (P4==0) on the database and on temp
             if let Some(i) = c_db {
-                ctx.db_set.c_reparse_schema(i);
+                ctx.db_set.c_reparse_schema_with(i, !vtabs_cleared);
                 if !matches!(action, AlterTableAction::AddColumn { .. }) {
                     ctx.db_set.c_note_rename_test(i);
                 }
@@ -34432,7 +34430,7 @@ fn eval_rtreecheck_in_engine(
         }
         if slot.schema.find_virtual_table(name).is_some() {
             let (_, _, declared, _) =
-                crate::vtab::ensure_vtab_connected(ctx, db_id, name, false).ok()??;
+                crate::vtab::ensure_vtab_connected_unheld(ctx, db_id, name, false).ok()??;
             return Some(declared.visible_columns().len() as i64);
         }
         if slot.schema.find_view(name).is_some() {
@@ -39554,6 +39552,7 @@ fn exec_create_virtual_table(
             instance_id: 0,
             busy_addr: 0,
             p4_id: 0,
+            stmt_refs: 0,
         });
     // vtab.c `sqlite3VtabCallCreate`: the new table joins the transaction (`addToVTrans`)
     // without an xBegin call.
@@ -40261,7 +40260,7 @@ fn exec_drop_table(ctx: &mut ExecContext<'_>, if_exists: bool, name: &QualifiedN
         }
 
         ctx.ensure_write_db(db_id, true)?;
-        crate::vtab::ensure_vtab_connected(ctx, db_id, &vt_def.name, false)?;
+        crate::vtab::ensure_vtab_connected_unheld(ctx, db_id, &vt_def.name, false)?;
         let db_name = ctx
             .db_set
             .slot(db_id)
@@ -44626,7 +44625,7 @@ fn rename_table_in_catalogue(
                     format!("error in table {new_name} after rename"),
                 ));
             };
-            ctx.db_set.c_alter_reparsed = true;
+            ctx.db_set.c_alter_note_reparsed();
             let _ = validate_table_and_indexes_static_after_alter(
                 db_id,
                 new_name,
@@ -44638,7 +44637,7 @@ fn rename_table_in_catalogue(
             )?;
         }
         if !legacy_mode {
-            ctx.db_set.c_alter_reparsed = true;
+            ctx.db_set.c_alter_note_reparsed();
             validate_views_after_alter(ctx, db_id, "rename", AlterTriggerBinding::CatalogOwner)?;
         }
     }
@@ -44678,7 +44677,7 @@ fn connect_vtabs_for_alter(ctx: &mut ExecContext<'_>) {
         }
     }
     for (db_id, name) in pending {
-        let _ = crate::vtab::ensure_vtab_connected(ctx, db_id, &name, false);
+        let _ = crate::vtab::ensure_vtab_connected_unheld(ctx, db_id, &name, false);
     }
 }
 
@@ -45258,7 +45257,7 @@ fn exec_alter_table(
             *ctx.schema_changed_in_tx = true;
 
             if !writable_schema {
-                ctx.db_set.c_alter_reparsed = true;
+                ctx.db_set.c_alter_note_reparsed();
                 let _ = validate_table_and_indexes_static_after_alter(
                     db_id,
                     &tbl.name,
@@ -45269,7 +45268,7 @@ fn exec_alter_table(
                     "rename",
                 )?;
                 if !legacy_mode {
-                    ctx.db_set.c_alter_reparsed = true;
+                    ctx.db_set.c_alter_note_reparsed();
                     validate_views_after_alter(ctx, db_id, "rename", AlterTriggerBinding::RenameColumn)?;
                 }
             }
@@ -45359,7 +45358,7 @@ fn exec_alter_table(
                     })
                     .unwrap_or_default();
 
-                ctx.db_set.c_alter_reparsed = true;
+                ctx.db_set.c_alter_note_reparsed();
 
                 let _ = validate_table_and_indexes_static_after_alter(
                     db_id,
@@ -45419,7 +45418,7 @@ fn exec_alter_table(
 
             let post_reload_res: Result<()> = (|| {
                 if !writable_schema && !legacy_mode {
-                    ctx.db_set.c_alter_reparsed = true;
+                    ctx.db_set.c_alter_note_reparsed();
                     validate_views_after_alter(ctx, db_id, "drop column", AlterTriggerBinding::DropColumn)?;
                 }
 
@@ -51494,7 +51493,7 @@ fn exec_integrity_check(
                 }
                 // pragma.c resolves the table with sqlite3ViewGetColumnNames before
                 // emitting OP_VCheck, including on a freshly opened connection.
-                crate::vtab::ensure_vtab_connected(ctx, cur_id, &vt.name, false)?;
+                crate::vtab::ensure_vtab_connected_unheld(ctx, cur_id, &vt.name, false)?;
                 let Ok(mut inst) = ctx
                     .db_set
                     .vtab_registry_mut()
@@ -53276,7 +53275,7 @@ fn exec_pragma(
                     {
                         continue;
                     }
-                    let _ = crate::vtab::ensure_vtab_connected(ctx, cur_id, &vt.name, false);
+                    let _ = crate::vtab::ensure_vtab_connected_unheld(ctx, cur_id, &vt.name, false);
                     let (ncol, wr) = ctx
                         .db_set
                         .vtab_registry()

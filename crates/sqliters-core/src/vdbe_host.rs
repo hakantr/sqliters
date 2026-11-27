@@ -2793,6 +2793,8 @@ impl VdbeHost for WriteHost<'_, '_> {
     fn vtab_open(&mut self, vt: &P4Vtab) -> Result<Box<dyn sqliters_types::VirtualCursor>> {
         let db = self.vtab_db(vt)?;
         let reg = self.ctx.db_set.vtab_registry_mut();
+        // (the program holds the instance its `P4_VTAB` operand names)
+        reg.note_stmt_ref_p4(vt.id);
         let table = reg.checkout_vtab_by_p4(&db, &vt.name, vt.id)?;
         let r = crate::vtab::catch_callback_panic("vtab xOpen", || table.open());
         self.ctx.db_set.vtab_registry_mut().restore_vtab(&db, &vt.name, table);

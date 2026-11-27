@@ -177,6 +177,9 @@ pub struct ConnectedVTabEntry {
     /// the address of the module's table object, fixed for the instance's life and kept when
     /// a schema clear retires it, so a running statement still reaches it.
     pub p4_id: u64,
+    /// The prepared statements whose programs use the instance (C: the `P4_VTAB` operands
+    /// that lock the VTable), see `VTabRegistry::note_stmt_ref`.
+    pub stmt_refs: u32,
 }
 
 impl ConnectedVTabEntry {
@@ -239,6 +242,13 @@ pub struct VTabRegistry {
     retired: Vec<ConnectedVTabEntry>,
     /// Last [`ConnectedVTabEntry::instance_id`] handed out.
     next_instance_id: u64,
+    /// The statement whose execution is running, by handle, or the program a prepare is
+    /// building (see `note_stmt_ref`, `begin_program`).
+    current_stmt: Option<u64>,
+    /// Last program token handed out by `begin_program`.
+    next_program_token: u64,
+    /// The instances each prepared statement uses, by statement handle.
+    stmt_instances: HashMap<u64, Vec<u64>>,
     pub trusted_schema: bool,
     pub defensive_mode: bool,
     /// The `SQLITE_WriteSchema` flag bit (see `DatabaseSet::writable_schema_flag`).
@@ -281,6 +291,9 @@ impl VTabRegistry {
             next_tx_seq: 0,
             retired: Vec::new(),
             next_instance_id: 0,
+            current_stmt: None,
+            next_program_token: 0,
+            stmt_instances: HashMap::new(),
             trusted_schema: true,
             defensive_mode: false,
             writable_schema_flag: false,
@@ -497,37 +510,22 @@ impl VTabRegistry {
     }
 
     /// Inserts a newly created or connected virtual table entry.
-    pub fn insert_connected(&mut self, mut entry: ConnectedVTabEntry) {
-        self.next_instance_id += 1;
-        entry.instance_id = self.next_instance_id;
-        entry.p4_id = match &entry.state {
-            VTabInstanceState::Available(vt) if std::mem::size_of_val(&**vt) > 0 => {
-                vt_box_addr(vt) as u64
-            }
-            // (a module's table object can have size zero: its address names nothing)
-            _ => 0xF000_0000_0000_0000 | entry.instance_id,
-        };
-        // The statement that connects the table anew (sqlite3LockAndPrepare, or the
-        // reprepare of a statement that held the old VTable) releases the old one: the new
-        // instance is connected first, then the retired one is disconnected.
-        if !self.retired.is_empty() {
-            let mut i = 0;
-            while i < self.retired.len() {
-                let old = &self.retired[i];
-                if !old.in_tx
-                    && matches!(old.state, VTabInstanceState::Available(_))
-                    && name_eq_ignore_case(&old.table_name, &entry.table_name)
-                    && name_eq_ignore_case(&old.db_name, &entry.db_name)
-                {
-                    let mut old = self.retired.swap_remove(i);
-                    if let VTabInstanceState::Available(ref mut vt) = old.state {
-                        let _ = vt.disconnect();
-                    }
-                } else {
-                    i += 1;
+    /// Returns the instance's [`ConnectedVTabEntry::instance_id`]: a new one, or the one an
+    /// entry put back after a rename keeps.
+    pub fn insert_connected(&mut self, mut entry: ConnectedVTabEntry) -> u64 {
+        if entry.instance_id == 0 {
+            self.next_instance_id += 1;
+            entry.instance_id = self.next_instance_id;
+            entry.p4_id = match &entry.state {
+                VTabInstanceState::Available(vt) if std::mem::size_of_val(&**vt) > 0 => {
+                    vt_box_addr(vt) as u64
                 }
-            }
+                // (a module's table object can have size zero: its address names nothing)
+                _ => 0xF000_0000_0000_0000 | entry.instance_id,
+            };
+            entry.stmt_refs = 0;
         }
+        let id = entry.instance_id;
         let key = entry.table_name.to_ascii_lowercase();
         let bucket = self.connected.entry(key).or_default();
         if let Some(slot) = bucket
@@ -538,6 +536,7 @@ impl VTabRegistry {
         } else {
             bucket.push(entry);
         }
+        id
     }
 
     /// Removes and returns a connected virtual table entry.
@@ -600,13 +599,13 @@ impl VTabRegistry {
 
     /// `sqlite3SchemaClear` of the databases named in `db_names` (every database when
     /// `None`): `sqlite3VtabClear` -> `vtabDisconnectAll` takes each table's VTable off the
-    /// Table object, so the next statement that uses the table connects it anew.
-    /// `sqlite3VtabUnlock` disconnects the old VTable once nothing references it: the open
-    /// transaction, a running callback and the prepared statements that used it (which the
-    /// next use of the table prepares again). The old instance is therefore disconnected
-    /// when the table is next connected (see `insert_connected`), or when the connection
-    /// closes or detaches the database. An eponymous table belongs to its module
-    /// (`Module.pEpoTab`), not to a schema, and stays.
+    /// Table object and puts it on `db->pDisconnect`, so the next statement that uses the
+    /// table connects it anew. `sqlite3VtabUnlockList` drops the schema's reference before
+    /// anything else happens (at the end of `sqlite3ResetAllSchemasOfConnection`, or in the
+    /// `sqlite3Prepare` with which the schema is read again); the instance is disconnected
+    /// then, or once the statements and the transaction that hold it let it go (see
+    /// `reap_retired`). An eponymous table belongs to its module (`Module.pEpoTab`), not to
+    /// a schema, and stays.
     pub fn retire_schemas(&mut self, db_names: Option<&[String]>) {
         if self.connected.is_empty() {
             return;
@@ -627,6 +626,7 @@ impl VTabRegistry {
             !bucket.is_empty()
         });
         self.retired.extend(removed);
+        self.reap_retired();
     }
 
     /// The entry of instance `id`, current or retired.
@@ -667,14 +667,149 @@ impl VTabRegistry {
         if let Some(entry) = self.entry_by_id_mut(id) {
             entry.state = VTabInstanceState::Available(vt);
         }
+        self.reap_retired();
     }
 
-    /// Instance `id` leaves the transaction (xCommit / xRollback done). A retired instance
-    /// is still referenced by the statements that used it, see `retire_schemas`.
+    /// Instance `id` leaves the transaction (xCommit / xRollback done: `callFinaliser`
+    /// unlocks the VTable `db->aVTrans` held).
     pub fn leave_tx_by_id(&mut self, id: u64) {
         if let Some(entry) = self.entry_by_id_mut(id) {
             entry.in_tx = false;
         }
+        self.reap_retired();
+    }
+
+    /// `sqlite3VtabUnlock` reaching zero: a retired instance that neither a prepared
+    /// statement, the open transaction nor a running callback holds is disconnected.
+    fn reap_retired(&mut self) {
+        if self.retired.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.retired.len() {
+            let e = &self.retired[i];
+            if e.stmt_refs == 0
+                && !e.in_tx
+                && matches!(e.state, VTabInstanceState::Available(_))
+            {
+                let mut entry = self.retired.swap_remove(i);
+                if let VTabInstanceState::Available(ref mut vt) = entry.state {
+                    let _ = vt.disconnect();
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// The statement with handle `handle` (or none) runs from now on; returns the previous one.
+    pub fn enter_stmt(&mut self, handle: Option<u64>) -> Option<u64> {
+        std::mem::replace(&mut self.current_stmt, handle)
+    }
+
+    /// A prepare starts building a program: the instances it connects or finds are noted
+    /// for a token until the program belongs to a statement (`adopt_program`) or is thrown
+    /// away (`release_stmt` of the token). Returns the token and the previous statement.
+    pub fn begin_program(&mut self) -> (u64, Option<u64>) {
+        self.next_program_token += 1;
+        let token = (1 << 63) | self.next_program_token;
+        (token, self.enter_stmt(Some(token)))
+    }
+
+    /// The program built under `token` becomes statement `handle`'s (sqlite3Reprepare:
+    /// `sqlite3VdbeSwap` and the finalization of the old program, whose VTables are unlocked
+    /// after the new program has connected its own).
+    pub fn adopt_program(&mut self, token: u64, handle: u64) {
+        let new = self.stmt_instances.remove(&token).unwrap_or_default();
+        let old = if new.is_empty() {
+            self.stmt_instances.remove(&handle)
+        } else {
+            self.stmt_instances.insert(handle, new)
+        };
+        if let Some(old) = old {
+            for id in old {
+                if let Some(e) = self.entry_by_id_mut(id) {
+                    e.stmt_refs = e.stmt_refs.saturating_sub(1);
+                }
+            }
+            self.reap_retired();
+        }
+    }
+
+    /// The running statement uses instance `id` (C: its program holds the VTable through a
+    /// `P4_VTAB` operand). A statement prepared again for a table connected anew uses the new
+    /// instance in place of the old one, which it releases after the new one is connected
+    /// (sqlite3Reprepare frees the old program once the new one is built).
+    pub fn note_stmt_ref(&mut self, id: u64) {
+        let Some(handle) = self.current_stmt else {
+            return;
+        };
+        if self.stmt_instances.get(&handle).is_some_and(|v| v.contains(&id)) {
+            return;
+        }
+        let Some((db, table)) = self
+            .entry_by_id_mut(id)
+            .map(|e| {
+                e.stmt_refs += 1;
+                (e.db_name.clone(), e.table_name.clone())
+            })
+        else {
+            return;
+        };
+        // The instances of the same table that the statement used before (only one: the
+        // program it was prepared to before the table was connected anew).
+        let held = self.stmt_instances.entry(handle).or_default().clone();
+        let released: Vec<u64> = held
+            .into_iter()
+            .filter(|&other| {
+                self.retired
+                    .iter()
+                    .chain(self.connected.values().flatten())
+                    .find(|e| e.instance_id == other)
+                    .is_some_and(|e| {
+                        name_eq_ignore_case(&e.table_name, &table)
+                            && name_eq_ignore_case(&e.db_name, &db)
+                    })
+            })
+            .collect();
+        let held = self.stmt_instances.entry(handle).or_default();
+        held.retain(|o| !released.contains(o));
+        held.push(id);
+        if !released.is_empty() {
+            for other in released {
+                if let Some(e) = self.entry_by_id_mut(other) {
+                    e.stmt_refs = e.stmt_refs.saturating_sub(1);
+                }
+            }
+            self.reap_retired();
+        }
+    }
+
+    /// [`Self::note_stmt_ref`] of the instance a `P4_VTAB` operand names.
+    pub fn note_stmt_ref_p4(&mut self, p4_id: u64) {
+        let id = self
+            .connected
+            .values()
+            .flatten()
+            .chain(self.retired.iter())
+            .find(|e| e.p4_id == p4_id)
+            .map(|e| e.instance_id);
+        if let Some(id) = id {
+            self.note_stmt_ref(id);
+        }
+    }
+
+    /// The statement with handle `handle` is finalized: its program's VTables are unlocked.
+    pub fn release_stmt(&mut self, handle: u64) {
+        let Some(held) = self.stmt_instances.remove(&handle) else {
+            return;
+        };
+        for id in held {
+            if let Some(e) = self.entry_by_id_mut(id) {
+                e.stmt_refs = e.stmt_refs.saturating_sub(1);
+            }
+        }
+        self.reap_retired();
     }
 
     /// `(instance_id, db_name, table_name)` of the tables in the current transaction, retired
@@ -728,6 +863,7 @@ impl VTabRegistry {
         let drained: Vec<Vec<ConnectedVTabEntry>> =
             self.connected.drain().map(|(_, b)| b).collect();
         let retired = std::mem::take(&mut self.retired);
+        self.stmt_instances.clear();
         for mut entry in drained.into_iter().flatten().chain(retired) {
             if let VTabInstanceState::Available(ref mut vt) = entry.state {
                 let _ = vt.disconnect();
@@ -801,6 +937,7 @@ impl VTabRegistry {
                     && name_eq_ignore_case(&e.db_name, db_name)
             }) {
                 self.retired[pos].state = VTabInstanceState::Available(vt);
+                self.reap_retired();
                 return;
             }
         }
@@ -1569,12 +1706,17 @@ pub fn ensure_vtab_connected(
                 .slot(db_id)
                 .is_some_and(|s| s.schema.find_virtual_table(table_name).is_some());
             if still_in_schema || (allow_eponymous && entry.is_eponymous) {
-                return Ok(Some((
+                let found = Some((
                     entry.db_name.clone(),
                     entry.table_name.clone(),
                     Arc::clone(&entry.declared),
                     entry.effective_risk_flags(),
-                )));
+                ));
+                if !entry.is_eponymous {
+                    let id = entry.instance_id;
+                    ctx.db_set.vtab_registry_mut().note_stmt_ref(id);
+                }
+                return Ok(found);
             }
         }
     }
@@ -1634,8 +1776,13 @@ pub fn ensure_vtab_connected(
             instance_id: 0,
             busy_addr: 0,
             p4_id: 0,
+            stmt_refs: 0,
         };
-        ctx.db_set.vtab_registry_mut().insert_connected(entry);
+        let registry = ctx.db_set.vtab_registry_mut();
+        let id = registry.insert_connected(entry);
+        if !module.is_eponymous() {
+            registry.note_stmt_ref(id);
+        }
         return Ok(Some((db_name, vt_def.name, declared, effective_risk)));
     }
 
@@ -1679,6 +1826,7 @@ pub fn ensure_vtab_connected(
                 instance_id: 0,
                 busy_addr: 0,
                 p4_id: 0,
+                stmt_refs: 0,
             };
             ctx.db_set.vtab_registry_mut().insert_connected(entry);
             return Ok(Some((db_name, mod_name, declared, effective_risk)));
@@ -1803,6 +1951,10 @@ pub fn ensure_stmt_vtabs_connected(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Re
                             && !entry.module_name.eq_ignore_ascii_case("fts5vocab")
                             && !entry.module_name.eq_ignore_ascii_case("dbstat")
                         {
+                            let held = (!entry.is_eponymous).then_some(entry.instance_id);
+                            if let Some(id) = held {
+                                ctx.db_set.vtab_registry_mut().note_stmt_ref(id);
+                            }
                             return Ok(());
                         }
                     }
@@ -1864,6 +2016,10 @@ pub fn ensure_stmt_vtabs_connected(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Re
                             && !entry.module_name.eq_ignore_ascii_case("fts5vocab")
                             && !entry.module_name.eq_ignore_ascii_case("dbstat")
                         {
+                            let held = (!entry.is_eponymous).then_some(entry.instance_id);
+                            if let Some(id) = held {
+                                ctx.db_set.vtab_registry_mut().note_stmt_ref(id);
+                            }
                             return Ok(());
                         }
                     }
@@ -1932,6 +2088,30 @@ struct VTabReferenceWalk {
     schema_object: bool,
 }
 
+/// [`ensure_vtab_connected`] for a statement whose program does not hold the instance (see
+/// [`without_stmt_refs`]): PRAGMA table_info / integrity_check, DROP TABLE, ALTER's checks.
+pub(crate) fn ensure_vtab_connected_unheld(
+    ctx: &mut ExecContext<'_>,
+    db_id: DatabaseId,
+    table_name: &str,
+    allow_eponymous: bool,
+) -> Result<Option<(String, String, Arc<VTabDeclaredSchema>, VTabRiskFlags)>> {
+    without_stmt_refs(ctx, |ctx| ensure_vtab_connected(ctx, db_id, table_name, allow_eponymous))
+}
+
+/// Runs `f` without noting the instances it connects or finds for the running statement: C
+/// resolves the name there (sqlite3ViewGetColumnNames, sqlite3VtabCallConnect) but codes no
+/// `P4_VTAB` operand that would lock the VTable for the statement's program.
+pub(crate) fn without_stmt_refs<R>(
+    ctx: &mut ExecContext<'_>,
+    f: impl FnOnce(&mut ExecContext<'_>) -> R,
+) -> R {
+    let prev = ctx.db_set.vtab_registry_mut().enter_stmt(None);
+    let result = f(ctx);
+    ctx.db_set.vtab_registry_mut().enter_stmt(prev);
+    result
+}
+
 /// `renameTestSchema` resolves a stored view with sqlite3SelectPrep: sqlite3LocateTable
 /// connects the eponymous and persistent virtual tables it reads, and selectExpander rejects a
 /// risky one when the view is not in TEMP (`fromDDL`). Nothing of the view is run.
@@ -1941,7 +2121,7 @@ pub(crate) fn connect_schema_view_vtabs(
     from_ddl: bool,
 ) -> Result<()> {
     let mut walk = VTabReferenceWalk { schema_object: true, ..VTabReferenceWalk::default() };
-    ensure_select_vtabs_connected(ctx, select, None, from_ddl, &mut walk)
+    without_stmt_refs(ctx, |ctx| ensure_select_vtabs_connected(ctx, select, None, from_ddl, &mut walk))
 }
 
 /// The same for a stored trigger (`renameResolveTrigger`): its WHEN clause and each step,
@@ -1952,19 +2132,21 @@ pub(crate) fn connect_schema_trigger_vtabs(
     from_ddl: bool,
 ) -> Result<()> {
     let mut walk = VTabReferenceWalk { schema_object: true, ..VTabReferenceWalk::default() };
-    if let Some(when) = &trigger.when_clause {
-        ensure_expr_vtabs_connected(ctx, when, None, from_ddl, &mut walk)?;
-    }
-    for step in &trigger.body {
-        let step_stmt = match step {
-            TriggerStep::Select(s) => Stmt::Select(s.clone()),
-            TriggerStep::Insert(i) => Stmt::Insert(i.clone()),
-            TriggerStep::Update(u) => Stmt::Update(u.clone()),
-            TriggerStep::Delete(d) => Stmt::Delete(d.clone()),
-        };
-        ensure_stmt_vtabs_connected_inner(ctx, &step_stmt, None, from_ddl, &mut walk)?;
-    }
-    Ok(())
+    without_stmt_refs(ctx, |ctx| {
+        if let Some(when) = &trigger.when_clause {
+            ensure_expr_vtabs_connected(ctx, when, None, from_ddl, &mut walk)?;
+        }
+        for step in &trigger.body {
+            let step_stmt = match step {
+                TriggerStep::Select(s) => Stmt::Select(s.clone()),
+                TriggerStep::Insert(i) => Stmt::Insert(i.clone()),
+                TriggerStep::Update(u) => Stmt::Update(u.clone()),
+                TriggerStep::Delete(d) => Stmt::Delete(d.clone()),
+            };
+            ensure_stmt_vtabs_connected_inner(ctx, &step_stmt, None, from_ddl, &mut walk)?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn validate_ordinary_vtab_statement(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Result<()> {
@@ -2264,14 +2446,17 @@ fn ensure_stmt_vtabs_connected_inner(
                     Some(s) => QualifiedName::qualified(s.clone(), tname),
                     None => QualifiedName::unqualified(tname),
                 };
-                ensure_qname_vtab_connected(
-                    ctx,
-                    &qn,
-                    cte_names,
-                    true,
-                    in_view_or_trigger,
-                    visited_views,
-                )?;
+                // (pragma.c reads the columns; its program has no `P4_VTAB` operand)
+                without_stmt_refs(ctx, |ctx| {
+                    ensure_qname_vtab_connected(
+                        ctx,
+                        &qn,
+                        cte_names,
+                        true,
+                        in_view_or_trigger,
+                        visited_views,
+                    )
+                })?;
             }
             Ok(())
         }
@@ -4488,6 +4673,7 @@ mod tests {
             instance_id: 0,
             busy_addr: 0,
             p4_id: 0,
+            stmt_refs: 0,
         }
     }
 
