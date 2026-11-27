@@ -43018,6 +43018,24 @@ fn read_live_schema_sql_map(bt: &mut Btree) -> Result<HashMap<i64, Option<String
     Ok(out)
 }
 
+/// The `(rowid, type, name, sql)` of every `sqlite_schema` row of `bt`, in rowid order.
+fn read_live_schema_rows(bt: &mut Btree) -> Result<Vec<(i64, String, String, Option<String>)>> {
+    let mut out = Vec::new();
+    if bt.pager().page_count() == 0 {
+        return Ok(out);
+    }
+    let enc = bt.encoding();
+    for (rid, payload) in scan_table_incremental(bt, 1)? {
+        let cols = decode_record_with_encoding(&payload, enc)?;
+        let text = |i: usize| match cols.get(i) {
+            Some(Value::Text(s)) => Some(s.clone()),
+            _ => None,
+        };
+        out.push((rid, text(0).unwrap_or_default(), text(1).unwrap_or_default(), text(4)));
+    }
+    Ok(out)
+}
+
 fn make_static_trigger_pseudo_scope(
     event: &TriggerEvent,
     col_specs: &[(String, Collation, Option<TypeAffinity>)],
@@ -43668,8 +43686,6 @@ fn validate_views_before_alter(
     ctx: &mut ExecContext<'_>,
     target_db_id: DatabaseId,
     validation: AlterValidation,
-    live_sql_map: &HashMap<i64, Option<String>>,
-    live_temp_sql_map: &HashMap<i64, Option<String>>,
 ) -> Result<()> {
     if validation.writable_schema {
         return Ok(());
@@ -43677,6 +43693,8 @@ fn validate_views_before_alter(
     let functions = ctx.functions;
     enum AlterCheckObj {
         View(Box<ViewSchema>),
+        /// A view row whose SQL does not parse (renameParseSql fails).
+        UnparsedView(String, SqliteError),
         Trigger(String, String),
     }
     let mut dbs = vec![target_db_id];
@@ -43684,36 +43702,67 @@ fn validate_views_before_alter(
         dbs.push(DatabaseId::TEMP);
     }
     for check_db in dbs {
+        // C's checks (sqlite_rename_table / sqlite_rename_column over the catalogue,
+        // renameTestSchema's "SELECT 1 FROM sqlite_schema WHERE ... sqlite_rename_test(...)")
+        // run over the rows of sqlite_schema in rowid order, with the type and name of the
+        // row, and resolve them against the schema in memory. A row written with
+        // writable_schema is checked although the schema in memory does not have it yet.
+        let rows = match ctx.db_set.slot_mut(check_db).and_then(|slot| slot.btree.as_mut()) {
+            Some(bt) => read_live_schema_rows(bt)?,
+            None => continue,
+        };
         let Some(slot) = ctx.db_set.slot(check_db) else {
             continue;
         };
-        if slot.btree.is_none() {
-            continue;
+        let mut objs: Vec<AlterCheckObj> = Vec::new();
+        for (rowid, ty, name, sql) in rows {
+            let Some(sql) = sql else {
+                continue;
+            };
+            if ty == "view" {
+                let in_memory = slot
+                    .schema
+                    .views
+                    .iter()
+                    .find(|v| v.schema_rowid == rowid && v.raw_sql == sql);
+                let view = match in_memory {
+                    Some(v) => Some(ViewSchema { name: name.clone(), ..v.clone() }),
+                    None => match parse_one(&sql) {
+                        Ok((Some(Stmt::CreateView(cv)), tail)) if tail.trim().is_empty() => {
+                            Some(ViewSchema {
+                                schema_rowid: rowid,
+                                name: name.clone(),
+                                columns: cv.columns,
+                                select: *cv.query,
+                                raw_sql: sql,
+                            })
+                        }
+                        Err(e) => {
+                            objs.push(AlterCheckObj::UnparsedView(name, e));
+                            None
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(view) = view {
+                    objs.push(AlterCheckObj::View(Box::new(view)));
+                }
+            } else if ty == "trigger" {
+                objs.push(AlterCheckObj::Trigger(name, sql));
+            }
         }
-        let sql_map = if check_db == target_db_id {
-            live_sql_map
-        } else {
-            live_temp_sql_map
-        };
-        let mut objs: Vec<(i64, AlterCheckObj)> =
-            Vec::with_capacity(slot.schema.views.len() + slot.schema.triggers.len());
-        for v in &slot.schema.views {
-            objs.push((v.schema_rowid, AlterCheckObj::View(Box::new(v.clone()))));
-        }
-        for tr in &slot.schema.triggers {
-            let sql = sql_map
-                .get(&tr.schema_rowid)
-                .and_then(|o| o.clone())
-                .unwrap_or_else(|| tr.raw_sql.clone());
-            objs.push((
-                tr.schema_rowid,
-                AlterCheckObj::Trigger(tr.name.clone(), sql),
-            ));
-        }
-        objs.sort_by_key(|(rowid, _)| *rowid);
 
-        for (_, obj) in objs {
+        for obj in objs {
             match obj {
+                AlterCheckObj::UnparsedView(name, e) => {
+                    if validation.legacy_mode {
+                        return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+                    }
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        format!("error in view {name}: {}", e.message),
+                    ));
+                }
                 AlterCheckObj::View(v) => {
                     // sqlite_rename_test resolves a view only outside legacy mode.
                     let connect_error = (!validation.legacy_mode)
@@ -44267,8 +44316,6 @@ fn rename_table_in_catalogue(
                 writable_schema,
                 trigger_binding: AlterTriggerBinding::CatalogOwner,
             },
-            live_sql_map,
-            live_temp_sql_map,
         )?;
     }
 
@@ -44976,8 +45023,6 @@ fn exec_alter_table(
                     writable_schema,
                     trigger_binding: AlterTriggerBinding::RenameColumn,
                 },
-                &live_sql_map,
-                &live_temp_sql_map,
             )?;
 
             // `RENAME COLUMN` ALWAYS structurally rewrites dependent views and triggers in `db_id` and `temp` (`alter.c`)!
@@ -45319,8 +45364,6 @@ fn exec_alter_table(
                     writable_schema,
                     trigger_binding: AlterTriggerBinding::DropColumn,
                 },
-                &live_sql_map,
-                &live_temp_sql_map,
             )?;
 
             let new_sql = remove_column_def_from_create_table_sql(live_tbl_sql, col_idx)?;
