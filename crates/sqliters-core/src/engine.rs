@@ -43018,22 +43018,47 @@ fn read_live_schema_sql_map(bt: &mut Btree) -> Result<HashMap<i64, Option<String
     Ok(out)
 }
 
-/// The `(rowid, type, name, sql)` of every `sqlite_schema` row of `bt`, in rowid order.
-fn read_live_schema_rows(bt: &mut Btree) -> Result<Vec<(i64, String, String, Option<String>)>> {
+/// One row of `sqlite_schema` as C's catalogue statements see it.
+struct CatalogRow {
+    rowid: i64,
+    ty: String,
+    name: String,
+    tbl_name: String,
+    sql: Option<String>,
+}
+
+/// Every `sqlite_schema` row of `bt`, in rowid order.
+fn read_live_schema_rows(bt: &mut Btree) -> Result<Vec<CatalogRow>> {
     let mut out = Vec::new();
     if bt.pager().page_count() == 0 {
         return Ok(out);
     }
     let enc = bt.encoding();
-    for (rid, payload) in scan_table_incremental(bt, 1)? {
+    for (rowid, payload) in scan_table_incremental(bt, 1)? {
         let cols = decode_record_with_encoding(&payload, enc)?;
         let text = |i: usize| match cols.get(i) {
             Some(Value::Text(s)) => Some(s.clone()),
             _ => None,
         };
-        out.push((rid, text(0).unwrap_or_default(), text(1).unwrap_or_default(), text(4)));
+        out.push(CatalogRow {
+            rowid,
+            ty: text(0).unwrap_or_default(),
+            name: text(1).unwrap_or_default(),
+            tbl_name: text(2).unwrap_or_default(),
+            sql: text(4),
+        });
     }
     Ok(out)
+}
+
+/// [`read_live_schema_rows`] of database `db_id` (none when it is not open). The UPDATE
+/// statements of C's ALTER TABLE rewrite these rows, written with writable_schema or not,
+/// whatever the schema in memory holds.
+fn catalog_rows(ctx: &mut ExecContext<'_>, db_id: DatabaseId) -> Result<Vec<CatalogRow>> {
+    match ctx.db_set.slot_mut(db_id).and_then(|slot| slot.btree.as_mut()) {
+        Some(bt) => read_live_schema_rows(bt),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn make_static_trigger_pseudo_scope(
@@ -43707,15 +43732,15 @@ fn validate_views_before_alter(
         // run over the rows of sqlite_schema in rowid order, with the type and name of the
         // row, and resolve them against the schema in memory. A row written with
         // writable_schema is checked although the schema in memory does not have it yet.
-        let rows = match ctx.db_set.slot_mut(check_db).and_then(|slot| slot.btree.as_mut()) {
-            Some(bt) => read_live_schema_rows(bt)?,
-            None => continue,
-        };
+        if ctx.db_set.slot(check_db).is_none_or(|slot| slot.btree.is_none()) {
+            continue;
+        }
+        let rows = catalog_rows(ctx, check_db)?;
         let Some(slot) = ctx.db_set.slot(check_db) else {
             continue;
         };
         let mut objs: Vec<AlterCheckObj> = Vec::new();
-        for (rowid, ty, name, sql) in rows {
+        for CatalogRow { rowid, ty, name, sql, .. } in rows {
             let Some(sql) = sql else {
                 continue;
             };
@@ -44298,7 +44323,6 @@ fn rename_table_in_catalogue(
     subj: &RenameSubject<'_>,
     new_name: &String,
     live_sql_map: &HashMap<i64, Option<String>>,
-    live_temp_sql_map: &HashMap<i64, Option<String>>,
     modes: RenameModes,
     vrename: Option<VRenameStep<'_>>,
 ) -> Result<()> {
@@ -44327,132 +44351,101 @@ fn rename_table_in_catalogue(
     let mut temp_view_edits: Vec<(i64, String, String)> = Vec::new();
     let mut same_db_trigger_edits: Vec<(i64, String, String, String)> = Vec::new();
     let mut temp_trigger_edits: Vec<(i64, String, String, String)> = Vec::new();
+    let main_rows = catalog_rows(ctx, db_id)?;
+    let temp_rows = if db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open() {
+        catalog_rows(ctx, DatabaseId::TEMP)?
+    } else {
+        Vec::new()
+    };
+    let views_of = |rows: &[CatalogRow]| -> Vec<(i64, String, String)> {
+        rows.iter()
+            .filter(|r| r.ty == "view")
+            .filter_map(|r| r.sql.clone().map(|sql| (r.rowid, r.name.clone(), sql)))
+            .collect()
+    };
+    let triggers_of = |rows: &[CatalogRow]| -> Vec<(i64, String, String, String)> {
+        rows.iter()
+            .filter(|r| r.ty == "trigger")
+            .filter_map(|r| {
+                r.sql.clone().map(|sql| (r.rowid, r.name.clone(), r.tbl_name.clone(), sql))
+            })
+            .collect()
+    };
+    // (sqlite_rename_table runs over the catalogue rows, see `catalog_rows`)
     if !legacy_mode {
-        if let Some(slot) = ctx.db_set.slot(db_id) {
-            for v in &slot.schema.views {
-                let v_sql = live_sql_map
-                    .get(&v.schema_rowid)
-                    .and_then(|o| o.as_deref())
-                    .unwrap_or(&v.raw_sql);
-                match rewrite_view_for_table_rename(
-                    v_sql, db_id, db_id, subj.name, new_name, ctx.db_set,
-                ) {
-                    Ok(Some(updated)) => {
-                        same_db_view_edits.push((v.schema_rowid, v.name.clone(), updated));
-                    }
-                    Ok(None) => {}
-                    Err(_) if writable_schema => {}
-                    Err(e) => return Err(e),
-                }
+        for (rowid, name, v_sql) in views_of(&main_rows) {
+            match rewrite_view_for_table_rename(
+                &v_sql, db_id, db_id, subj.name, new_name, ctx.db_set,
+            ) {
+                Ok(Some(updated)) => same_db_view_edits.push((rowid, name, updated)),
+                Ok(None) => {}
+                Err(_) if writable_schema => {}
+                Err(e) => return Err(e),
             }
         }
-        if db_id != DatabaseId::TEMP
-            && ctx.db_set.is_temp_open()
-            && let Some(tslot) = ctx.db_set.slot(DatabaseId::TEMP)
-        {
-            for v in &tslot.schema.views {
-                let v_sql = live_temp_sql_map
-                    .get(&v.schema_rowid)
-                    .and_then(|o| o.as_deref())
-                    .unwrap_or(&v.raw_sql);
-                match rewrite_view_for_table_rename(
-                    v_sql,
-                    DatabaseId::TEMP,
-                    db_id,
-                    subj.name,
-                    new_name,
-                    ctx.db_set,
-                ) {
-                    Ok(Some(updated)) => {
-                        temp_view_edits.push((v.schema_rowid, v.name.clone(), updated));
-                    }
-                    Ok(None) => {}
-                    Err(_) if writable_schema => {}
-                    Err(e) => return Err(e),
-                }
+        for (rowid, name, v_sql) in views_of(&temp_rows) {
+            match rewrite_view_for_table_rename(
+                &v_sql,
+                DatabaseId::TEMP,
+                db_id,
+                subj.name,
+                new_name,
+                ctx.db_set,
+            ) {
+                Ok(Some(updated)) => temp_view_edits.push((rowid, name, updated)),
+                Ok(None) => {}
+                Err(_) if writable_schema => {}
+                Err(e) => return Err(e),
             }
         }
     }
 
     // Triggers: `ON <old_tbl>` and `tbl_name` are updated EVEN when `legacy_alter_table = ON`,
     // while trigger body references (`WHEN`, `SELECT`, DML targets, `FROM`) are rewritten ONLY when `!legacy_mode` (`alter.c:1880-1903`)!
-    if let Some(slot) = ctx.db_set.slot(db_id) {
-        for tr in &slot.schema.triggers {
-            let tr_sql = live_sql_map
-                .get(&tr.schema_rowid)
-                .and_then(|o| o.as_deref())
-                .unwrap_or(&tr.raw_sql);
-            match rewrite_trigger_for_table_rename(
-                tr_sql,
-                db_id,
-                db_id,
-                subj.name,
-                new_name,
-                legacy_mode,
-                ctx.db_set,
-            ) {
-                Ok((updated_opt, is_on_target)) => {
-                    let new_tbl_col = if is_on_target || tr.tbl_name.eq_ignore_ascii_case(subj.name)
-                    {
-                        new_name.clone()
-                    } else {
-                        tr.tbl_name.clone()
-                    };
-                    if updated_opt.is_some()
-                        || !new_tbl_col.eq_ignore_ascii_case(&tr.tbl_name)
-                        || new_tbl_col != tr.tbl_name
-                    {
-                        let final_sql = updated_opt.unwrap_or_else(|| tr_sql.to_owned());
-                        same_db_trigger_edits.push((
-                            tr.schema_rowid,
-                            tr.name.clone(),
-                            new_tbl_col,
-                            final_sql,
-                        ));
-                    }
+    for (rowid, name, tbl_name, tr_sql) in triggers_of(&main_rows) {
+        match rewrite_trigger_for_table_rename(
+            &tr_sql,
+            db_id,
+            db_id,
+            subj.name,
+            new_name,
+            legacy_mode,
+            ctx.db_set,
+        ) {
+            Ok((updated_opt, is_on_target)) => {
+                let new_tbl_col = if is_on_target || tbl_name.eq_ignore_ascii_case(subj.name) {
+                    new_name.clone()
+                } else {
+                    tbl_name.clone()
+                };
+                if updated_opt.is_some() || new_tbl_col != tbl_name {
+                    let final_sql = updated_opt.unwrap_or(tr_sql);
+                    same_db_trigger_edits.push((rowid, name, new_tbl_col, final_sql));
                 }
-                Err(_) if writable_schema => {}
-                Err(e) => return Err(e),
             }
+            Err(_) if writable_schema => {}
+            Err(e) => return Err(e),
         }
     }
-    if db_id != DatabaseId::TEMP
-        && ctx.db_set.is_temp_open()
-        && let Some(tslot) = ctx.db_set.slot(DatabaseId::TEMP)
-    {
-        for tr in &tslot.schema.triggers {
-            let tr_sql = live_temp_sql_map
-                .get(&tr.schema_rowid)
-                .and_then(|o| o.as_deref())
-                .unwrap_or(&tr.raw_sql);
-            match rewrite_trigger_for_table_rename(
-                tr_sql,
-                DatabaseId::TEMP,
-                db_id,
-                subj.name,
-                new_name,
-                legacy_mode,
-                ctx.db_set,
-            ) {
-                Ok((updated_opt, is_on_target)) => {
-                    let new_tbl_col = if is_on_target {
-                        new_name.clone()
-                    } else {
-                        tr.tbl_name.clone()
-                    };
-                    if updated_opt.is_some() || new_tbl_col != tr.tbl_name {
-                        let final_sql = updated_opt.unwrap_or_else(|| tr_sql.to_owned());
-                        temp_trigger_edits.push((
-                            tr.schema_rowid,
-                            tr.name.clone(),
-                            new_tbl_col,
-                            final_sql,
-                        ));
-                    }
+    for (rowid, name, tbl_name, tr_sql) in triggers_of(&temp_rows) {
+        match rewrite_trigger_for_table_rename(
+            &tr_sql,
+            DatabaseId::TEMP,
+            db_id,
+            subj.name,
+            new_name,
+            legacy_mode,
+            ctx.db_set,
+        ) {
+            Ok((updated_opt, is_on_target)) => {
+                let new_tbl_col = if is_on_target { new_name.clone() } else { tbl_name.clone() };
+                if updated_opt.is_some() || new_tbl_col != tbl_name {
+                    let final_sql = updated_opt.unwrap_or(tr_sql);
+                    temp_trigger_edits.push((rowid, name, new_tbl_col, final_sql));
                 }
-                Err(_) if writable_schema => {}
-                Err(e) => return Err(e),
             }
+            Err(_) if writable_schema => {}
+            Err(e) => return Err(e),
         }
     }
 
@@ -44817,18 +44810,6 @@ fn exec_alter_table(
                         .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
                     (vt_rowid, read_live_schema_sql_map(bt)?)
                 };
-                let live_temp_sql_map = if vt_db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open()
-                {
-                    if let Some(tslot) = ctx.db_set.slot_mut(DatabaseId::TEMP)
-                        && let Some(ref mut tbt) = tslot.btree
-                    {
-                        read_live_schema_sql_map(tbt)?
-                    } else {
-                        HashMap::new()
-                    }
-                } else {
-                    HashMap::new()
-                };
                 let live_vt_sql: &str = live_sql_map
                     .get(&vt_rowid)
                     .map(|o| o.as_deref().unwrap_or(""))
@@ -44883,7 +44864,6 @@ fn exec_alter_table(
                     &subject,
                     new_name,
                     &live_sql_map,
-                    &live_temp_sql_map,
                     modes,
                     Some(&mut vrename),
                 )?;
@@ -44925,17 +44905,6 @@ fn exec_alter_table(
             .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
         let live_map = read_live_schema_sql_map(bt)?;
         (tbl, sname, live_map)
-    };
-    let live_temp_sql_map = if db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open() {
-        if let Some(tslot) = ctx.db_set.slot_mut(DatabaseId::TEMP)
-            && let Some(ref mut tbt) = tslot.btree
-        {
-            read_live_schema_sql_map(tbt)?
-        } else {
-            HashMap::new()
-        }
-    } else {
-        HashMap::new()
     };
     let live_tbl_sql: &str = live_sql_map
         .get(&tbl.schema_rowid)
@@ -44988,7 +44957,6 @@ fn exec_alter_table(
                 &subject,
                 new_name,
                 &live_sql_map,
-                &live_temp_sql_map,
                 RenameModes {
                     legacy_mode,
                     writable_schema,
@@ -45026,97 +44994,47 @@ fn exec_alter_table(
             )?;
 
             // `RENAME COLUMN` ALWAYS structurally rewrites dependent views and triggers in `db_id` and `temp` (`alter.c`)!
+            // (sqlite_rename_column runs over the catalogue rows, see `catalog_rows`)
             let mut same_db_view_edits: Vec<(i64, String, String)> = Vec::new();
             let mut temp_view_edits: Vec<(i64, String, String)> = Vec::new();
             let mut same_db_trigger_edits: Vec<(i64, String, String, String)> = Vec::new();
             let mut temp_trigger_edits: Vec<(i64, String, String, String)> = Vec::new();
-            if let Some(slot) = ctx.db_set.slot(db_id) {
-                for v in &slot.schema.views {
-                    let v_sql = live_sql_map
-                        .get(&v.schema_rowid)
-                        .and_then(|o| o.as_deref())
-                        .unwrap_or(&v.raw_sql);
+            let main_rows = catalog_rows(ctx, db_id)?;
+            let temp_rows = if db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open() {
+                catalog_rows(ctx, DatabaseId::TEMP)?
+            } else {
+                Vec::new()
+            };
+            for (rows, view_db, view_edits, trigger_edits) in [
+                (&main_rows, db_id, &mut same_db_view_edits, &mut same_db_trigger_edits),
+                (&temp_rows, DatabaseId::TEMP, &mut temp_view_edits, &mut temp_trigger_edits),
+            ] {
+                for row in rows.iter().filter(|r| r.ty == "view") {
+                    let Some(v_sql) = row.sql.as_deref() else {
+                        continue;
+                    };
                     match rewrite_view_for_column_rename(
-                        v_sql, db_id, db_id, &tbl, old_name, new_name, ctx.db_set,
+                        v_sql, view_db, db_id, &tbl, old_name, new_name, ctx.db_set,
                     ) {
-                        Ok(Some(updated)) => {
-                            same_db_view_edits.push((v.schema_rowid, v.name.clone(), updated));
-                        }
+                        Ok(Some(updated)) => view_edits.push((row.rowid, row.name.clone(), updated)),
                         Ok(None) => {}
                         Err(_) if writable_schema => {}
                         Err(e) => return Err(e),
                     }
                 }
-                for tr in &slot.schema.triggers {
-                    let tr_sql = live_sql_map
-                        .get(&tr.schema_rowid)
-                        .and_then(|o| o.as_deref())
-                        .unwrap_or(&tr.raw_sql);
+                for row in rows.iter().filter(|r| r.ty == "trigger") {
+                    let Some(tr_sql) = row.sql.as_deref() else {
+                        continue;
+                    };
                     match rewrite_trigger_for_column_rename(
-                        tr_sql, db_id, db_id, &tbl, old_name, new_name, ctx.db_set,
+                        tr_sql, view_db, db_id, &tbl, old_name, new_name, ctx.db_set,
                     ) {
-                        Ok(Some(updated)) => {
-                            same_db_trigger_edits.push((
-                                tr.schema_rowid,
-                                tr.name.clone(),
-                                tr.tbl_name.clone(),
-                                updated,
-                            ));
-                        }
-                        Ok(None) => {}
-                        Err(_) if writable_schema => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            if db_id != DatabaseId::TEMP
-                && ctx.db_set.is_temp_open()
-                && let Some(tslot) = ctx.db_set.slot(DatabaseId::TEMP)
-            {
-                for v in &tslot.schema.views {
-                    let v_sql = live_temp_sql_map
-                        .get(&v.schema_rowid)
-                        .and_then(|o| o.as_deref())
-                        .unwrap_or(&v.raw_sql);
-                    match rewrite_view_for_column_rename(
-                        v_sql,
-                        DatabaseId::TEMP,
-                        db_id,
-                        &tbl,
-                        old_name,
-                        new_name,
-                        ctx.db_set,
-                    ) {
-                        Ok(Some(updated)) => {
-                            temp_view_edits.push((v.schema_rowid, v.name.clone(), updated));
-                        }
-                        Ok(None) => {}
-                        Err(_) if writable_schema => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-                for tr in &tslot.schema.triggers {
-                    let tr_sql = live_temp_sql_map
-                        .get(&tr.schema_rowid)
-                        .and_then(|o| o.as_deref())
-                        .unwrap_or(&tr.raw_sql);
-                    match rewrite_trigger_for_column_rename(
-                        tr_sql,
-                        DatabaseId::TEMP,
-                        db_id,
-                        &tbl,
-                        old_name,
-                        new_name,
-                        ctx.db_set,
-                    ) {
-                        Ok(Some(updated)) => {
-                            temp_trigger_edits.push((
-                                tr.schema_rowid,
-                                tr.name.clone(),
-                                tr.tbl_name.clone(),
-                                updated,
-                            ));
-                        }
+                        Ok(Some(updated)) => trigger_edits.push((
+                            row.rowid,
+                            row.name.clone(),
+                            row.tbl_name.clone(),
+                            updated,
+                        )),
                         Ok(None) => {}
                         Err(_) if writable_schema => {}
                         Err(e) => return Err(e),
