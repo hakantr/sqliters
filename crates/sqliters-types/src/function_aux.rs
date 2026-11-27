@@ -13,6 +13,8 @@ struct Entry {
 #[doc(hidden)]
 pub struct FunctionAuxDataStore {
     entries: Vec<Entry>,
+    /// `OP_Once` results of factored constant function calls, by instruction.
+    once: Vec<(usize, Box<dyn Any + Send + Sync>)>,
 }
 
 impl FunctionAuxDataStore {
@@ -30,6 +32,17 @@ impl FunctionAuxDataStore {
         while let Some(entry) = self.entries.pop() {
             drop(entry);
         }
+        self.once.clear();
+    }
+
+    /// The value the factored call at `instruction` computed in this run, if any.
+    pub fn once_value(&self, instruction: usize) -> Option<&(dyn Any + Send + Sync)> {
+        self.once.iter().find(|(i, _)| *i == instruction).map(|(_, v)| v.as_ref())
+    }
+
+    /// Keeps the value of the factored call at `instruction` until the statement is reset.
+    pub fn set_once_value(&mut self, instruction: usize, value: Box<dyn Any + Send + Sync>) {
+        self.once.push((instruction, value));
     }
 }
 

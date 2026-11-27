@@ -6909,6 +6909,15 @@ fn compile_expr(
                 }
                 call = call.with_function_auxiliary_data(constant_mask);
             }
+            // (sqlite3ExprIsConstant + okConstFactor: C computes a deterministic application
+            // function of constants once, before the loops)
+            if functions
+                .find_scalar(name, expr_list.len())
+                .is_some_and(|def| def.flags.contains(sqliters_types::FunctionFlags::DETERMINISTIC))
+                && expr_list.iter().all(|a| expr_is_constant_at_prepare(a, functions))
+            {
+                call = call.with_function_once();
+            }
             prog.emit(call);
         }
         Expr::Raise { .. } => {

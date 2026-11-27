@@ -394,6 +394,9 @@ pub struct Instruction {
 }
 
 const FUNCTION_AUXILIARY_DATA: u16 = 1;
+/// `Function` p5 flag: the call is a deterministic function of constants that C factors out of
+/// the loops (`OP_Once`); its value is computed once per run of the statement.
+const FUNCTION_ONCE: u16 = 2;
 
 impl Instruction {
     pub fn new(opcode: Opcode, p1: i32, p2: i32, p3: i32) -> Self {
@@ -421,6 +424,13 @@ impl Instruction {
 
     /// Marks this `Function` instruction and stores its 32-bit constant argument mask in P2.
     #[doc(hidden)]
+    /// Marks a `Function` call as factored out of the loops (see `FUNCTION_ONCE`).
+    pub fn with_function_once(mut self) -> Self {
+        debug_assert!(matches!(self.opcode, Opcode::Function));
+        self.p5 |= FUNCTION_ONCE;
+        self
+    }
+
     pub fn with_function_auxiliary_data(mut self, constant_mask: u32) -> Self {
         debug_assert!(matches!(self.opcode, Opcode::Function));
         self.p2 = constant_mask as i32;
@@ -2357,6 +2367,13 @@ fn step_ops_loop(
                 let P4::Func { ref name, argc } = ins.p4 else {
                     return Err(SqliteError::misuse("Function missing P4::Func"));
                 };
+                if ins.p5 & FUNCTION_ONCE != 0
+                    && let Some(v) = function_aux_data.once_value(*pc).and_then(|v| v.downcast_ref::<RuntimeValue>())
+                {
+                    regs[dest] = v.clone();
+                    *pc += 1;
+                    continue;
+                }
                 let args = &regs[start..start + argc];
                 let mut res = if ins.p5 & FUNCTION_AUXILIARY_DATA != 0
                     && let Some(result) = services.call_scalar_with_auxiliary_data(
@@ -2375,6 +2392,9 @@ fn step_ops_loop(
                 };
                 res.release_owned_text_for_encoding(runtime_ctx.text_encoding);
                 fast_poll = services.fast_interrupt_and_no_progress();
+                if ins.p5 & FUNCTION_ONCE != 0 {
+                    function_aux_data.set_once_value(*pc, Box::new(res.clone()));
+                }
                 regs[dest] = res;
             }
             Opcode::SorterOpen => {

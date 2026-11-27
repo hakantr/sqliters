@@ -1201,6 +1201,10 @@ pub(crate) struct CachedLiteralInsert {
 pub(crate) struct ConnectionInner {
     pub(crate) db_set: DatabaseSet,
     pub(crate) connection_encoding: TextEncoding,
+    /// The scalar functions registered for one text encoding (`sqlite3_create_function_v2`
+    /// with SQLITE_UTF8 / UTF16LE / UTF16BE / ANY), by upper-case name and arity.
+    pub(crate) enc_scalar_slots:
+        HashMap<(String, Option<usize>), [Option<execution_context::ScalarFunctionCallback>; 3]>,
     pub(crate) state: ConnectionState,
     pub(crate) next_handle_id: u64,
     pub(crate) open_handles: BTreeMap<HandleId, HandleKind>,
@@ -1300,6 +1304,9 @@ pub(crate) struct ConnectionShared {
     /// SQLITE_LIMIT_LENGTH, for the error messages the API returns (see
     /// [`ConnectionShared::c_errmsg`]).
     pub(crate) mirror_length_limit: std::sync::atomic::AtomicI32,
+    /// `sqlite3_collation_needed()`: called with the name of a collation sequence a statement
+    /// needs that is not defined; it may define it.
+    pub(crate) collation_needed: std::sync::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     mirror_binding_settings: AtomicU64,
     pub(crate) pending_drops: Mutex<Vec<PendingDrop>>,
     pub(crate) inner: Mutex<ConnectionInner>,
@@ -3977,6 +3984,7 @@ impl Connection {
         let inner = ConnectionInner {
             db_set,
             connection_encoding,
+            enc_scalar_slots: HashMap::new(),
             state: ConnectionState::Open,
             next_handle_id: 1,
             open_handles: BTreeMap::new(),
@@ -4049,6 +4057,7 @@ impl Connection {
             mirror_rollback_count: AtomicU64::new(0),
             mirror_attached_limit: AtomicUsize::new(SQLITE_MAX_ATTACHED),
             mirror_length_limit: std::sync::atomic::AtomicI32::new(SQLITE_MAX_LENGTH as i32),
+            collation_needed: std::sync::Mutex::new(None),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
             inner: Mutex::new(inner),
@@ -4197,8 +4206,44 @@ impl Connection {
     }
 
     /// Compiles the first SQL statement in `sql` with explicit [`PrepareMode`].
+    /// `ENC(db)`: the text encoding of the main database (the connection's chosen encoding
+    /// while the database is empty).
+    pub fn text_encoding(&self) -> TextEncoding {
+        match self.shared.enter() {
+            Ok(session) => session.inner().effective_encoding(),
+            Err(_) => TextEncoding::Utf8,
+        }
+    }
+
+    /// `sqlite3_collation_needed()` / `_16()`: `callback` runs with the name of each collation
+    /// sequence a statement being prepared needs and the connection does not define (it may
+    /// define it with [`Connection::create_collation`]); `None` removes it.
+    pub fn set_collation_needed(&self, callback: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        if let Ok(mut slot) = self.shared.collation_needed.lock() {
+            *slot = callback;
+        }
+    }
+
     pub fn prepare_with_mode(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
-        self.prepare_with_mode_inner(sql, mode).map_err(|e| {
+        // sqlite3LocateCollSeq() -> callCollNeeded(): the callback runs when the statement
+        // needs an undefined collation, and the statement is prepared again with what it
+        // defined (once per collation name and prepare)
+        let mut tried: Vec<String> = Vec::new();
+        let mut res = self.prepare_with_mode_inner(sql, mode);
+        loop {
+            let Err(ref e) = res else { break };
+            let Some(name) = e.message.strip_prefix("no such collation sequence: ") else { break };
+            let callback = self.shared.collation_needed.lock().ok().and_then(|g| g.clone());
+            let Some(callback) = callback else { break };
+            if tried.iter().any(|t| t.eq_ignore_ascii_case(name)) {
+                break;
+            }
+            let name = name.to_string();
+            callback(&name);
+            tried.push(name);
+            res = self.prepare_with_mode_inner(sql, mode);
+        }
+        res.map_err(|e| {
             if e.code == ErrorCode::Abort && e.message == "too many schema objects" {
                 // sqlite3InitOne() read schema rows before the limit stopped it: C's
                 // connection has DBFLAG_EncodingFixed from then on
@@ -5499,6 +5544,60 @@ impl Connection {
         let replacing = cgen::registration_replaces_definition(&inner.functions, name, arity);
         inner.prepare_function_change(replacing)?;
         register(&mut inner.functions);
+        // (a UTF-8 registration through this API replaces the per-encoding functions)
+        inner.enc_scalar_slots.remove(&(name.to_ascii_uppercase(), arity));
+        if replacing {
+            inner.schema_generation += 1;
+            inner.v1_expire_generation += 1;
+        }
+        Ok(())
+    }
+
+    /// `sqlite3_create_function_v2()` for the text encodings `encodings` (one, or the three of
+    /// SQLITE_ANY sharing `func`; `None` removes them): a call runs the function of the
+    /// database encoding, else the best other one (`matchQuality()`). Only replacing a function
+    /// of the same encoding expires prepared statements.
+    pub fn create_scalar_function_for_encodings(
+        &self,
+        name: &str,
+        num_args: i32,
+        encodings: &[TextEncoding],
+        flags: FunctionFlags,
+        func: Option<execution_context::ScalarFunctionCallback>,
+    ) -> Result<()> {
+        let arity = Self::checked_function_arity(name, num_args)?;
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let key = (name.to_ascii_uppercase(), arity);
+        let mut slots = inner.enc_scalar_slots.get(&key).cloned().unwrap_or_default();
+        let fresh = slots.iter().all(Option::is_none);
+        let replacing = encodings.iter().any(|&enc| {
+            let i = execution_context::encoding_slot(enc);
+            slots[i].is_some()
+                || (fresh && i == 0 && cgen::registration_replaces_definition(&inner.functions, name, arity))
+        });
+        inner.prepare_function_change(replacing)?;
+        for &enc in encodings {
+            slots[execution_context::encoding_slot(enc)] = func.clone();
+        }
+        if slots.iter().all(Option::is_none) {
+            inner.enc_scalar_slots.remove(&key);
+            if replacing {
+                inner.functions.unregister_scalar(name, arity);
+            }
+        } else {
+            let chosen = slots.clone();
+            let dispatcher: execution_context::ScalarFunctionCallback = Arc::new(move |args| {
+                let order = execution_context::encoding_preference(execution_context::current_text_encoding());
+                match order.iter().find_map(|&i| chosen[i].as_ref()) {
+                    Some(f) => f(args),
+                    None => Ok(RuntimeValue::null()),
+                }
+            });
+            inner.functions.register_scalar_with_runtime_flags(name, arity, flags, flags, dispatcher, None);
+            inner.enc_scalar_slots.insert(key, slots);
+        }
         if replacing {
             inner.schema_generation += 1;
             inner.v1_expire_generation += 1;
@@ -10153,6 +10252,94 @@ impl Statement {
         result
     }
 
+    /// build.c sqlite3Reindex(): the indexes the statement rebuilds get their KeyInfo while
+    /// it is coded (sqlite3RefillIndex -> sqlite3LocateCollSeq): one whose collation the
+    /// connection does not define fails the prepare. The name is a collation when an index
+    /// uses it (its CollSeq entry exists from the schema) or the connection defines it.
+    fn c_reindex_collation_error(
+        inner: &mut ConnectionInner,
+        target: Option<&sqliters_syntax::QualifiedName>,
+    ) -> Option<SqliteError> {
+        inner.ensure_schemas_loaded_for_prepare(false).ok()?;
+        let uses = |ix: &crate::schema::IndexSchema, c: &str| {
+            ix.columns.iter().any(|col| col.sort_order.collation_name().eq_ignore_ascii_case(c))
+        };
+        let name_is_collation = target.is_some_and(|qn| {
+            qn.schema.is_none()
+                && (inner.collations.has_collation(&qn.name)
+                    || inner.db_set.slots().iter().any(|s| s.schema.indexes.iter().any(|ix| uses(ix, &qn.name))))
+        });
+        for slot in inner.db_set.slots() {
+            if let Some(qn) = target
+                && let Some(sch) = &qn.schema
+                && !slot.name.eq_ignore_ascii_case(sch)
+            {
+                continue;
+            }
+            for ix in &slot.schema.indexes {
+                let selected = match target {
+                    None => true,
+                    Some(qn) if name_is_collation => uses(ix, &qn.name),
+                    Some(qn) => {
+                        ix.table_name.eq_ignore_ascii_case(&qn.name) || ix.name.eq_ignore_ascii_case(&qn.name)
+                    }
+                };
+                if !selected {
+                    continue;
+                }
+                for col in &ix.columns {
+                    if let Some(cc) = &col.sort_order.custom_collation
+                        && !inner.collations.has_collation(&cc.name)
+                    {
+                        return Some(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("no such collation sequence: {}", cc.name),
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// pragma.c integrity_check: the program compares the keys of every index of the checked
+    /// tables with its KeyInfo, which sqlite3LocateCollSeq() builds when the pragma is coded:
+    /// an index whose collation the connection does not define fails the prepare.
+    fn c_integrity_check_collation_error(
+        inner: &mut ConnectionInner,
+        schema: Option<&str>,
+        value: Option<&sqliters_syntax::PragmaValue>,
+    ) -> Option<SqliteError> {
+        let table = match value {
+            Some(sqliters_syntax::PragmaValue::Ident(t) | sqliters_syntax::PragmaValue::String(t))
+                if t.parse::<i64>().is_err() => Some(t.clone()),
+            _ => None,
+        };
+        inner.ensure_schemas_loaded_for_prepare(false).ok()?;
+        let wanted = schema.map(str::to_ascii_lowercase);
+        for slot in inner.db_set.slots() {
+            if wanted.as_deref().is_some_and(|w| !slot.name.eq_ignore_ascii_case(w)) {
+                continue;
+            }
+            for ix in &slot.schema.indexes {
+                if table.as_deref().is_some_and(|t| !ix.table_name.eq_ignore_ascii_case(t)) {
+                    continue;
+                }
+                for col in &ix.columns {
+                    if let Some(cc) = &col.sort_order.custom_collation
+                        && !inner.collations.has_collation(&cc.name)
+                    {
+                        return Some(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("no such collation sequence: {}", cc.name),
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// The statement just parsed nests deeply enough for C's expression-height or parser-depth
     /// limit to apply (see `sqliters_syntax::parser::last_parse_nesting`).
     fn nesting_near_c_limits(inner: &ConnectionInner) -> bool {
@@ -10201,6 +10388,17 @@ impl Statement {
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
         let (stmt_opt, tail) = match parse_one_for_prepare_limited(sql, inner.db_set.function_arg_limit()) {
+            Ok((Some(Stmt::Reindex(target)), _))
+                if let Some(e) = Self::c_reindex_collation_error(inner, target.as_ref()) =>
+            {
+                return Err(e);
+            }
+            Ok((Some(Stmt::Pragma { schema, name, value }), _))
+                if (name.eq_ignore_ascii_case("integrity_check") || name.eq_ignore_ascii_case("quick_check"))
+                    && let Some(e) = Self::c_integrity_check_collation_error(inner, schema.as_deref(), value.as_ref()) =>
+            {
+                return Err(e);
+            }
             Ok(x) if Self::nesting_near_c_limits(inner) => {
                 // C limits the height of expression trees (sqlite3ExprCheckHeight), the depth
                 // of its parser stack ("Recursion limit"), the terms of a compound SELECT, the

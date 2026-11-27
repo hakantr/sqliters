@@ -897,6 +897,25 @@ pub(crate) fn set_current_text_encoding(enc: sqliters_types::TextEncoding) {
     CURRENT_TEXT_ENCODING.with(|c| c.set(enc));
 }
 
+pub(crate) fn current_text_encoding() -> sqliters_types::TextEncoding {
+    CURRENT_TEXT_ENCODING.with(std::cell::Cell::get)
+}
+
+/// `matchQuality()` of `sqlite3FindFunction()` among the encodings of one name and arity:
+/// the database encoding, then the other UTF-16 one, then UTF-8 (in a UTF-8 database
+/// UTF-16LE before UTF-16BE).
+pub(crate) fn encoding_preference(enc: sqliters_types::TextEncoding) -> [usize; 3] {
+    match enc {
+        sqliters_types::TextEncoding::Utf8 => [0, 1, 2],
+        sqliters_types::TextEncoding::Utf16Le => [1, 2, 0],
+        sqliters_types::TextEncoding::Utf16Be => [2, 1, 0],
+    }
+}
+
+pub(crate) fn encoding_slot(enc: sqliters_types::TextEncoding) -> usize {
+    coll_slot(enc)
+}
+
 /// `findCollSeqEntry()` slot of an encoding: UTF-8, UTF-16LE, UTF-16BE.
 fn coll_slot(enc: sqliters_types::TextEncoding) -> usize {
     match enc {

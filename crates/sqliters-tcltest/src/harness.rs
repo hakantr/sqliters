@@ -425,6 +425,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite_register_test_function", "sqlite_register_test_function"),
     ("sqlite3_create_collation_v2", "sqlite3_create_collation_v2"),
     ("add_test_collate", "add_test_collate"),
+    ("add_test_function", "add_test_function"),
+    ("add_test_collate_needed", "add_test_collate_needed"),
+    ("__sqliters_test_collate_needed", "__sqliters_test_collate_needed"),
     ("sqlite_delete_function", "sqlite_delete_function"),
     ("sqlite_delete_collation", "sqlite_delete_collation"),
     (
@@ -2622,6 +2625,39 @@ fn dispatch_host_builtin(
         "test_override_sum" => cmd_override_sum(host, invoked_name, args),
         "sqlite3_create_aggregate" => cmd_create_aggregate(host, invoked_name, args),
         "add_test_collate" => cmd_add_test_collate(host, invoked_name, args),
+        "add_test_function" => cmd_add_test_function(host, args),
+        "add_test_collate_needed" => cmd_add_test_collate_needed(host, interp, args),
+        "__sqliters_test_collate_needed" => {
+            // test_collate_needed_cb(): records the name, defines test_collate for ENC(db)
+            let [db_tok, name] = args else { return Ok(String::new()) };
+            let _ = interp.set_var("::sqlite_last_needed_collation", name.clone());
+            let conn = {
+                let h = host.borrow();
+                match h.resolve_db_id(db_tok).and_then(|id| match h.dbs.get(&id) {
+                    Some(DbSlot::Present(db)) => Some(Rc::clone(&db.conn)),
+                    _ => None,
+                }) {
+                    Some(c) => c,
+                    None => return Ok(String::new()),
+                }
+            };
+            let enc = conn.text_encoding();
+            let label = match enc {
+                TextEncoding::Utf8 => "UTF-8",
+                TextEncoding::Utf16Le => "UTF-16LE",
+                TextEncoding::Utf16Be => "UTF-16BE",
+            };
+            let f: sqliters_core::execution_context::CollationFn = Arc::new(move |a: &str, b: &str| {
+                let line = format_list(&["test_collate".to_string(), label.to_string(), a.to_string(), b.to_string()]);
+                let n = match eval_global_in_active_interp(&line) {
+                    Some((Ok(r), _)) => parse_tcl_int(r.trim()).unwrap_or(0),
+                    _ => 0,
+                };
+                Ok(n.cmp(&0))
+            });
+            let _ = conn.create_collation_for_encoding("test_collate", enc, Some(f));
+            Ok(String::new())
+        }
         "sqlite3_create_collation_v2" => {
             let _interp = enter_interp_scope(interp);
             cmd_create_collation_v2(host, invoked_name, args)
@@ -3296,8 +3332,23 @@ fn dispatch_db_method(
             let _interp = enter_interp_scope(interp);
             db_cache_cmd(host, db_id, &args[1..])
         }
+        "collation_needed" => {
+            // tclsqlite.c DB_COLLATION_NEEDED: SCRIPT runs with the name appended
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{db_name} collation_needed SCRIPT\""
+                )));
+            }
+            let (conn, _) = checkout_db_conn(host, db_id)?;
+            let script = args[1].clone();
+            conn.set_collation_needed(Some(Arc::new(move |name: &str| {
+                let mut words = crate::list::parse_list(&script).unwrap_or_else(|_| vec![script.clone()]);
+                words.push(name.to_string());
+                let _ = eval_global_in_active_interp(&format_list(&words));
+            })));
+            Ok(String::new())
+        }
         "profile"
-        | "collation_needed"
         | "enable_load_extension"
         | "bind_fallback"
         | "rekey"
@@ -7426,13 +7477,34 @@ fn cmd_create_function_v2(
             _ => unreachable!("validated function v2 switch"),
         }
     }
-    if !matches!(encoding, "utf8" | "0") {
-        return Err(TclControl::Error(format!("function encoding \"{encoding}\" requires encoding-specific registration")));
-    }
-
     // C's test command installs empty handlers and runs only the destructor script.
     // An owner is armed once Tcl parsing succeeds, even if SQLite rejects the registration.
     let destructor = destroy_script.map(|script| Arc::new(TclFunctionDestructor(script)));
+    if !matches!(encoding, "utf8" | "0") || !(step || finalize) {
+        // sqlite3CreateFunc(): SQLITE_UTF16 is the native order; SQLITE_ANY registers the
+        // function for UTF-8, UTF-16LE and UTF-16BE (one destructor, released by the last)
+        let encodings: &[TextEncoding] = match encoding {
+            "utf16" => &[NATIVE_UTF16],
+            "utf16le" => &[TextEncoding::Utf16Le],
+            "utf16be" => &[TextEncoding::Utf16Be],
+            "utf8" | "0" => &[TextEncoding::Utf8],
+            _ => &[TextEncoding::Utf8, TextEncoding::Utf16Le, TextEncoding::Utf16Be],
+        };
+        let func: Option<sqliters_core::execution_context::ScalarFunctionCallback> = match (scalar, step, finalize) {
+            (true, false, false) => Some(Arc::new(move |_: &[RuntimeValue]| {
+                let _owner = &destructor;
+                Ok(RuntimeValue::null())
+            })),
+            (false, false, false) => None,
+            _ => {
+                drop(destructor);
+                return Err(TclControl::Error(sqlite_err_name(ErrorCode::Misuse as i32).to_owned()));
+            }
+        };
+        conn.create_scalar_function_for_encodings(name, arity, encodings, FunctionFlags::NONE, func)
+            .map_err(|error| TclControl::Error(sqlite_err_name(error.extended_code).to_owned()))?;
+        return Ok(String::new());
+    }
     register_null_function(&conn, name, arity, (scalar, step, finalize), destructor)
         .map_err(|error| TclControl::Error(sqlite_err_name(error.extended_code).to_owned()))?;
     Ok(String::new())
@@ -9459,4 +9531,82 @@ fn c_printf_sharp_plus_e(r: f64, n: usize) -> String {
         mant.push('.');
     }
     format!("{sign}{mant}e{esign}{:02}", exp.abs())
+}
+
+/// test1.c `test_function`: `add_test_function DB UTF8 UTF16LE UTF16BE` registers
+/// test_function(X) for each encoding whose flag is true; it calls the Tcl proc
+/// `test_function ENC X` and returns its result.
+fn cmd_add_test_function(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    if args.len() != 4 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"add_test_function <DB> <utf8> <utf16le> <utf16be>\"".to_string(),
+        ));
+    }
+    let conn = {
+        let h = host.borrow();
+        let Some(id) = h.resolve_db_id(&args[0]) else {
+            return Err(TclControl::Error(format!("no such db: {}", args[0])));
+        };
+        let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
+            return Err(TclControl::Error(format!("no such db: {}", args[0])));
+        };
+        Rc::clone(&db.conn)
+    };
+    for (i, (enc, label)) in [
+        (TextEncoding::Utf8, "UTF-8"),
+        (TextEncoding::Utf16Le, "UTF-16LE"),
+        (TextEncoding::Utf16Be, "UTF-16BE"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let on = parse_tcl_bool(&args[i + 1]).map_err(TclControl::Error)?;
+        if !on {
+            continue;
+        }
+        let f: sqliters_core::execution_context::ScalarFunctionCallback = Arc::new(move |a: &[RuntimeValue]| {
+            let arg = match a.first().map(|v| &v.value) {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::Blob(b)) => String::from_utf8_lossy(b).into_owned(),
+                Some(v) => v.to_text_lossy(),
+            };
+            let line = format_list(&["test_function".to_string(), label.to_string(), arg]);
+            let out = match eval_global_in_active_interp(&line) {
+                Some((Ok(r), _)) => r,
+                Some((Err(e), _)) => e.err_msg(),
+                None => String::new(),
+            };
+            Ok(RuntimeValue::plain(Value::Text(out)))
+        });
+        let _ = conn.create_scalar_function_for_encodings("test_function", 1, &[enc], FunctionFlags::NONE, Some(f));
+    }
+    Ok(String::new())
+}
+
+/// test1.c `test_collate_needed`: `add_test_collate_needed DB` installs a collation-needed
+/// callback that records the name in `sqlite_last_needed_collation` and defines
+/// "test_collate" for the database encoding (calling the Tcl proc `test_collate ENC A B`).
+fn cmd_add_test_collate_needed(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
+    if args.len() != 1 {
+        return Err(TclControl::Error("wrong # args: should be \"add_test_collate_needed DB\"".to_string()));
+    }
+    let conn = {
+        let h = host.borrow();
+        let Some(id) = h.resolve_db_id(&args[0]) else {
+            return Err(TclControl::Error(format!("no such db: {}", args[0])));
+        };
+        let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
+            return Err(TclControl::Error(format!("no such db: {}", args[0])));
+        };
+        Rc::clone(&db.conn)
+    };
+    let _ = interp.set_var("::sqlite_last_needed_collation", String::new());
+    // (the callback cannot hold the connection: it asks the harness to define the collation
+    // through a Tcl command, as C's callback calls sqlite3_create_collation on `db`)
+    let db_token = args[0].clone();
+    conn.set_collation_needed(Some(Arc::new(move |name: &str| {
+        let line = format_list(&["::__sqliters_test_collate_needed".to_string(), db_token.clone(), name.to_string()]);
+        let _ = eval_global_in_active_interp(&line);
+    })));
+    Ok(String::new())
 }

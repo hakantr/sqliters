@@ -269,6 +269,10 @@ pub struct StmtTxTracker {
     /// updated after that see the same value even when the sub-select reads the table being
     /// updated.
     pub once_subqueries: Vec<(usize, Option<Value>)>,
+    /// `OP_Once` at the start of the program: the value of each call of a deterministic
+    /// application-defined function whose arguments are constant (address of the call), as C
+    /// factors such an expression out of the loops (`sqlite3ExprIsConstant`, okConstFactor).
+    pub once_functions: HashMap<usize, RuntimeValue>,
     /// Request to the next virtual-table scan that is opened: 1 = let the cursor step row
     /// by row (`VirtualCursor::set_lazy`), 2 = the same if the scan needs no sorting by
     /// the engine. Cleared when the scan is opened; `vtab_lazy_on` says what it got.
@@ -7599,13 +7603,19 @@ fn exec_compound_select(
     let col_collations: Vec<Collation> = (0..col_names.len())
         .map(|i| body_meta.get(i).map_or(Collation::Binary, |(_, c)| *c))
         .collect();
+    // multiSelectCollSeq(): the collation of a result column of the compound is that of the
+    // leftmost arm whose expression has one — an application-defined collation included
+    let custom_names = compound_custom_collations(body, col_names.len(), outer_scopes, ctx.db_set, ctes);
     let default_specs: Vec<KeySortOrder> = col_collations
         .iter()
-        .map(|&coll| KeySortOrder {
+        .enumerate()
+        .map(|(i, &coll)| KeySortOrder {
             desc: false,
             nulls_last: false,
             collation: coll,
-            custom_collation: None,
+            custom_collation: custom_names.get(i).cloned().flatten().map(|name| {
+                ctx.collations.get_custom(&name).unwrap_or_else(|| sqliters_types::CustomCollation::unbound(name))
+            }),
         })
         .collect();
 
@@ -7731,10 +7741,13 @@ fn exec_compound_select(
 
     if !order_by.is_empty() {
         let enc = ctx.encoding();
+        let col_customs: Vec<Option<sqliters_types::CustomCollation>> =
+            default_specs.iter().map(|sp| sp.custom_collation.clone()).collect();
         sort_materialized_output(
             &mut acc_rows,
             &all_arm_col_names,
             &col_collations,
+            &col_customs,
             order_by,
             ctx.collations,
             enc,
@@ -8686,6 +8699,7 @@ fn exec_single_select_core_inner(
                     &mut rows,
                     &arm_cols,
                     &default_colls,
+                    &[],
                     order_by,
                     ctx.collations,
                     enc,
@@ -20925,6 +20939,18 @@ fn resolve_compound_order_by_specs(
     order_by: &[OrderByTerm],
     collations: Option<&CollationRegistry>,
 ) -> Result<Vec<(usize, KeySortOrder)>> {
+    resolve_compound_order_by_specs_custom(all_arm_col_names, col_collations, &[], order_by, collations)
+}
+
+/// [`resolve_compound_order_by_specs`] with the application-defined collations of the result
+/// columns (`multiSelectCollSeq`) for the terms without a COLLATE.
+fn resolve_compound_order_by_specs_custom(
+    all_arm_col_names: &[Vec<String>],
+    col_collations: &[Collation],
+    col_customs: &[Option<sqliters_types::CustomCollation>],
+    order_by: &[OrderByTerm],
+    collations: Option<&CollationRegistry>,
+) -> Result<Vec<(usize, KeySortOrder)>> {
     let width = all_arm_col_names.first().map_or(0, Vec::len);
     let mut specs = Vec::with_capacity(order_by.len());
     for (ob_idx, ob) in order_by.iter().enumerate() {
@@ -20962,7 +20988,7 @@ fn resolve_compound_order_by_specs(
                         .get(cidx)
                         .copied()
                         .unwrap_or(Collation::Binary),
-                    custom_collation: None,
+                    custom_collation: col_customs.get(cidx).cloned().flatten(),
                 },
             };
             specs.push((cidx, spec));
@@ -21001,7 +21027,7 @@ fn resolve_compound_order_by_specs(
                     .get(col_idx)
                     .copied()
                     .unwrap_or(Collation::Binary),
-                custom_collation: None,
+                custom_collation: col_customs.get(col_idx).cloned().flatten(),
             },
         };
         specs.push((col_idx, spec));
@@ -21028,13 +21054,15 @@ fn sort_materialized_output(
     rows: &mut [Vec<Value>],
     all_arm_col_names: &[Vec<String>],
     col_collations: &[Collation],
+    col_customs: &[Option<sqliters_types::CustomCollation>],
     order_by: &[OrderByTerm],
     collations: &CollationRegistry,
     enc: TextEncoding,
 ) -> Result<()> {
-    let specs = resolve_compound_order_by_specs(
+    let specs = resolve_compound_order_by_specs_custom(
         all_arm_col_names,
         col_collations,
+        col_customs,
         order_by,
         Some(collations),
     )?;
@@ -24309,9 +24337,25 @@ fn eval_expr_rt(
                 }
             }
 
+            // (a deterministic application-defined function with constant arguments is
+            // evaluated once per run of the statement)
+            let once_key = std::ptr::from_ref(expr) as usize;
+            let factored = ctx
+                .functions
+                .find_scalar(name, expr_list.len())
+                .is_some_and(|def| def.flags.contains(FunctionFlags::DETERMINISTIC))
+                && expr_list.iter().all(|e| expr_is_c_constant(e, ctx.functions));
+            if factored && let Some(v) = ctx.stmt_tx.once_functions.get(&once_key) {
+                return Ok(v.clone());
+            }
             let mut a_vals = Vec::with_capacity(expr_list.len());
             for ae in expr_list {
                 a_vals.push(eval_expr_rt(ctx, ae, params, scopes, ctes, agg_group)?);
+            }
+            if factored {
+                let v = ctx.call_scalar_rt(name, &a_vals)?;
+                ctx.stmt_tx.once_functions.insert(once_key, v.clone());
+                return Ok(v);
             }
             // xFindFunction: an auxiliary function of FTS5 whose first argument is a
             // column of a virtual table runs on the cursor that column names.
@@ -63724,4 +63768,75 @@ fn infer_core_origin_declared_types(
             _ => None,
         })
         .collect()
+}
+
+/// `sqlite3ExprIsConstant()` for the factoring of deterministic function calls: literals,
+/// host parameters, and operators and deterministic functions over them.
+fn expr_is_c_constant(expr: &Expr, functions: &FunctionRegistry) -> bool {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Integer(_)
+        | Expr::Float(_)
+        | Expr::String(_)
+        | Expr::Blob(_)
+        | Expr::Bind(_) => true,
+        Expr::Unary { expr: e, .. } | Expr::Collate { expr: e, .. } | Expr::Cast { expr: e, .. } => {
+            expr_is_c_constant(e, functions)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_is_c_constant(left, functions) && expr_is_c_constant(right, functions)
+        }
+        Expr::FunctionCall { name, args: FunctionArgs::Exprs(es), filter: None, over: None, .. } => {
+            functions
+                .find_scalar(name, es.len())
+                .is_some_and(|def| def.flags.contains(FunctionFlags::DETERMINISTIC))
+                && es.iter().all(|e| expr_is_c_constant(e, functions))
+        }
+        _ => false,
+    }
+}
+
+/// `multiSelectCollSeq()` for application-defined collations: for each result column, the
+/// first arm (left to right) whose expression is a column or has a COLLATE decides; `Some`
+/// when that collation is not a built-in one.
+fn compound_custom_collations(
+    body: &SelectBody,
+    n_cols: usize,
+    outer_scopes: &[EvalRow],
+    db_set: &DatabaseSet,
+    ctes: &CteStore,
+) -> Vec<Option<String>> {
+    let arms: Vec<&SelectCore> =
+        std::iter::once(&body.head).chain(body.compounds.iter().map(|(_, c)| c)).collect();
+    let mut out: Vec<Option<String>> = vec![None; n_cols];
+    let mut decided = vec![false; n_cols];
+    for arm in arms {
+        let SelectCore::Select { projection, from, .. } = arm else { continue };
+        if projection.iter().any(|rc| !matches!(rc, ResultColumn::Expr { .. })) {
+            continue;
+        }
+        let cols = match from {
+            Some(fc) => static_schema_cols_for_from(fc, outer_scopes, db_set, ctes, &mut Vec::new()).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for (i, rc) in projection.iter().enumerate().take(n_cols) {
+            if decided[i] {
+                continue;
+            }
+            let ResultColumn::Expr { expr, .. } = rc else { continue };
+            let has_source = first_explicit_collate_in_expr(expr).is_some() || {
+                let mut cur = expr;
+                while let Expr::Cast { expr: inner, .. } | Expr::Unary { op: UnaryOp::Plus, expr: inner } = cur {
+                    cur = inner;
+                }
+                matches!(cur, Expr::Column(_))
+            };
+            if has_source {
+                decided[i] = true;
+                out[i] = infer_expr_custom_collation_from_cols(expr, &cols);
+            }
+        }
+    }
+    out
 }
