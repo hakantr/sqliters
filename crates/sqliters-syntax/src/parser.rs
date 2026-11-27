@@ -822,12 +822,28 @@ impl<'a> Parser<'a> {
 
             let mut without_rowid = false;
             let mut strict = false;
+            // parse.y: `table_option ::= WITHOUT nm | nm`: any name is an option, and one that
+            // is not ROWID after WITHOUT, or not STRICT, is "unknown table option: <name>".
+            let is_nm = |k: TokenKind| {
+                k == TokenKind::StringLiteral || Self::is_join_kw(k) || Self::can_be_ident(k)
+            };
+            let unknown_option = |text: &str| {
+                SqliteError::new(ErrorCode::Error, format!("unknown table option: {text}"))
+            };
             loop {
                 if self.eat(TokenKind::Without) {
-                    self.expect(TokenKind::Rowid)?;
+                    if !self.eat(TokenKind::Rowid) {
+                        let tok = self.peek();
+                        if is_nm(tok.kind) {
+                            return Err(unknown_option(tok.text));
+                        }
+                        self.expect(TokenKind::Rowid)?;
+                    }
                     without_rowid = true;
                 } else if self.eat(TokenKind::Strict) {
                     strict = true;
+                } else if is_nm(self.peek().kind) {
+                    return Err(unknown_option(self.peek().text));
                 } else {
                     break;
                 }

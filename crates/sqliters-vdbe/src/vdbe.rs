@@ -6002,7 +6002,7 @@ impl Vdbe {
                         let Some(bt) = host.btree(i_db as usize) else {
                             return Err(internal("database has no b-tree"));
                         };
-                        let cur = bt.bc_cursor(p2, op.opcode == OP_OpenWrite, key_info.is_some());
+                        let cur = bt.bc_cursor(p2, op.opcode == OP_OpenWrite, key_info.is_some())?;
                         let c = csr!(ci);
                         c.i_db = i_db as i8;
                         c.null_row = true;
@@ -6032,7 +6032,7 @@ impl Vdbe {
                         return Err(internal("ephemeral b-tree is closed"));
                     };
                     e.n_ref += 1;
-                    let cur = e.bt.bc_cursor(pgno_root, true, key_info.is_some());
+                    let cur = e.bt.bc_cursor(pgno_root, true, key_info.is_some())?;
                     let c = csr!(ci);
                     c.null_row = true;
                     c.is_ephemeral = true;
@@ -6089,7 +6089,7 @@ impl Vdbe {
                             }
                             None => (bt.create_table()?, true, Vec::new()),
                         };
-                        let cur = bt.bc_cursor(root, true, key_info.is_some());
+                        let cur = bt.bc_cursor(root, true, key_info.is_some())?;
                         let x = match self.ephem.iter().position(Option::is_none) {
                             Some(x) => {
                                 self.ephem[x] = Some(EphemBt { bt, n_ref: 1 });

@@ -720,7 +720,8 @@ impl ExecContext<'_> {
         reverse: bool,
     ) -> Result<Vec<(i64, Vec<u8>)>> {
         if root_pgno == 0 {
-            return Ok(Vec::new());
+            // btreeCursor: a root page below 1 is SQLITE_CORRUPT (a corrupt schema)
+            return Err(SqliteError::corrupt("database disk image is malformed"));
         }
         let Some(slot) = self.db_set.slot_mut(db_id) else {
             return Ok(Vec::new());
@@ -749,7 +750,8 @@ impl ExecContext<'_> {
         reverse: bool,
     ) -> Result<Vec<Vec<u8>>> {
         if root_pgno == 0 {
-            return Ok(Vec::new());
+            // btreeCursor: a root page below 1 is SQLITE_CORRUPT (a corrupt schema)
+            return Err(SqliteError::corrupt("database disk image is malformed"));
         }
         let Some(slot) = self.db_set.slot_mut(db_id) else {
             return Ok(Vec::new());
@@ -4488,6 +4490,7 @@ fn execute_write_body_inner(
             // and temp then, see `DbSet::c_alter_note_reparsed`)
             let vtabs_cleared = std::mem::take(&mut ctx.db_set.c_alter_reparsed);
             if let Err(e) = result {
+                let e = alter_schema_reload_error(ctx, c_db, action, e);
                 // C's RENAME COLUMN / DROP COLUMN program runs renameTestSchema() first: when
                 // it fails afterwards, the schema is not reloaded and the effect of that test
                 // on C's live tables stays (DbSlot::c_rowest_clamped)
@@ -40881,7 +40884,7 @@ fn delete_rowid_update_index_key(
     search.set_callback_error(failure);
     search.find_compare();
 
-    let mut cursor = btree.bc_cursor(root, true, true);
+    let mut cursor = btree.bc_cursor(root, true, true)?;
     let result = (|| {
         if btree.bc_index_moveto(&mut cursor, &mut search)? != 0 {
             return Err(SqliteError::with_extended(
@@ -43016,6 +43019,56 @@ fn read_live_schema_sql_map(bt: &mut Btree) -> Result<HashMap<i64, Option<String
         out.insert(rid, sql_opt);
     }
     Ok(out)
+}
+
+/// The schema an ALTER TABLE reads again after rewriting the catalogue (OP_ParseSchema with
+/// INITFLAG_AlterRename / AlterDrop / AlterAdd) has a row C's sqlite3InitCallback rejects:
+/// corruptSchema reports it as "error in <type> <name> after <operation>: <detail>" with the
+/// row's type and name, and the failed OP_ParseSchema resets every schema of the connection.
+/// Any other error is returned as it is.
+fn alter_schema_reload_error(
+    ctx: &mut ExecContext<'_>,
+    c_db: Option<usize>,
+    action: &AlterTableAction,
+    e: SqliteError,
+) -> SqliteError {
+    const PREFIX: &str = "malformed database schema (";
+    if e.code != ErrorCode::Corrupt || !e.message.starts_with(PREFIX) {
+        return e;
+    }
+    let rest = &e.message[PREFIX.len()..];
+    let (name, extra) = match rest.find(") - ") {
+        Some(i) => (&rest[..i], &rest[i + 4..]),
+        None => (rest.strip_suffix(')').unwrap_or(rest), ""),
+    };
+    let mut dbs: Vec<DatabaseId> = c_db.map(DatabaseId).into_iter().collect();
+    if !dbs.contains(&DatabaseId::TEMP) {
+        dbs.push(DatabaseId::TEMP);
+    }
+    let mut row_type = None;
+    for db in dbs {
+        if let Ok(rows) = catalog_rows(ctx, db)
+            && let Some(row) = rows
+                .iter()
+                .find(|r| r.name == name)
+                .or_else(|| rows.iter().find(|r| r.name.eq_ignore_ascii_case(name)))
+        {
+            row_type = Some(row.ty.clone());
+            break;
+        }
+    }
+    let Some(row_type) = row_type else {
+        return e;
+    };
+    let operation = match action {
+        AlterTableAction::DropColumn(_) => "drop column",
+        AlterTableAction::AddColumn { .. } => "add column",
+        _ => "rename",
+    };
+    let message = format!("error in {row_type} {name} after {operation}: {extra}");
+    ctx.db_set.c_schema_load_failed = true;
+    ctx.db_set.c_clear_all_schemas();
+    SqliteError::new(ErrorCode::Error, message)
 }
 
 /// One row of `sqlite_schema` as C's catalogue statements see it.
@@ -51069,7 +51122,7 @@ fn c_table_hash_order(names: &[&str]) -> Vec<usize> {
 /// The indexes of `tbl` in the order of C's `pTab->pIndex` list: newest first, with the
 /// `ON CONFLICT REPLACE` indexes moved behind all others. `None` stands for the PRIMARY KEY
 /// index of a `WITHOUT ROWID` table, which is the table's own B-tree here.
-fn c_index_list_order<'a>(sch: &'a Schema, tbl: &TableSchema) -> Vec<Option<&'a IndexSchema>> {
+pub(crate) fn c_index_list_order<'a>(sch: &'a Schema, tbl: &TableSchema) -> Vec<Option<&'a IndexSchema>> {
     let autoindex_no = |name: &str| -> Option<u32> {
         name.strip_prefix("sqlite_autoindex_")
             .and_then(|rest| rest.rsplit('_').next())
@@ -51406,10 +51459,13 @@ fn exec_integrity_check(
             if out.halted {
                 break;
             }
-            if t.root_pgno == 0 {
-                continue;
-            }
             let indexes: Vec<&IndexSchema> = t_indexes.iter().flatten().copied().collect();
+            // sqlite3OpenTableAndIndices opens the table and every index before the rows are
+            // read: a root page below 1 (a corrupt schema) fails the statement there
+            // (btreeCursor: SQLITE_CORRUPT).
+            if t.root_pgno == 0 || indexes.iter().any(|i| i.root_pgno == 0) {
+                return Err(SqliteError::corrupt("database disk image is malformed"));
+            }
             // A tree with an empty page below its root cannot be walked by a C cursor
             // (`moveToChild` returns SQLITE_CORRUPT); ours would step over the page.
             let tree_unwalkable = |root: Pgno| {
@@ -51811,9 +51867,13 @@ fn integrity_check_table_rows(
         } else {
             bt.open_table_cursor(tbl.root_pgno, false)
         };
-        let cursors = declared_keys.map(|key| {
-            key.map(|(root, key, failure)| (root, bt.bc_cursor(root, false, true), key, failure))
+        let [first, second] = declared_keys.map(|key| {
+            key.map(|(root, key, failure)| {
+                bt.bc_cursor(root, false, true).map(|cursor| (root, cursor, key, failure))
+            })
+            .transpose()
         });
+        let cursors = [first?, second?];
         (cid, cursors)
     };
     let res = (|| -> Result<()> {

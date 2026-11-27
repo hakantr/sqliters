@@ -282,11 +282,15 @@ impl BtCursor {
 
 impl Btree {
     /// `sqlite3BtreeCursor(p, iTable, wrFlag, pKeyInfo, pCur)`: no page is fetched.
-    pub fn bc_cursor(&mut self, i_table: Pgno, wr_flag: bool, has_key_info: bool) -> BtCursor {
-        // btreeCursor: "if( iTable<=1 ){ ... else if( btreePagecount(pBt)==0 ){ iTable = 0; } }":
+    pub fn bc_cursor(&mut self, i_table: Pgno, wr_flag: bool, has_key_info: bool) -> Result<BtCursor> {
+        // btreeCursor: "if( iTable<=1 ){ if( iTable<1 ){ return SQLITE_CORRUPT_BKPT; } else if(
+        // btreePagecount(pBt)==0 ){ iTable = 0; } }": a root page below 1 is a corrupt schema;
         // the schema table of an empty database file has no root page.
+        if i_table < 1 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
         let i_table = if i_table <= 1 && self.pager.page_count() == 0 { 0 } else { i_table };
-        BtCursor {
+        Ok(BtCursor {
             e_state: CURSOR_INVALID,
             cur_flags: if wr_flag { BTCF_WRITE_FLAG } else { 0 },
             hints: 0,
@@ -303,7 +307,7 @@ impl Btree {
             p_key: None,
             a_overflow: Vec::new(),
             epoch: self.pager.pcache_epoch(),
-        }
+        })
     }
 
     /// A statement is suspended (`sqlite3_step` returned a row): its cursor joins the cursor

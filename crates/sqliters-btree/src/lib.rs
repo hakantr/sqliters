@@ -1961,7 +1961,12 @@ impl Btree {
     /// Counts all entries in a Table B+Tree (`0x0d`/`0x05`) or Index/`WITHOUT ROWID` B-Tree
     /// (`0x0a`/`0x02`) without decoding cell payloads (`OP_Count` in `sqlite/src/vdbe.c`).
     pub fn count_entries(&mut self, root_pgno: Pgno) -> Result<i64> {
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             return Ok(0);
         }
         let max_pages = self.pager.page_count() as usize + 1;
@@ -2167,7 +2172,12 @@ impl Btree {
         record: &mut Vec<u8>,
     ) -> Result<TableRowSeek> {
         record.clear();
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             return Ok(TableRowSeek::Missing);
         }
         let usable = self.pager.usable_size();
@@ -3690,7 +3700,12 @@ impl Btree {
     where
         F: FnMut(&[u8]) -> Result<ControlFlow<()>>,
     {
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             return Ok(());
         }
         let usable = self.pager.usable_size();
@@ -3963,7 +3978,12 @@ impl Btree {
         prefix_values: &[Value],
         orders: &[KeySortOrder],
     ) -> Result<bool> {
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             return Ok(false);
         }
         let enc = self.encoding();
@@ -4221,7 +4241,12 @@ impl Btree {
     where
         F: FnMut(i64, &[u8]) -> Result<ControlFlow<()>>,
     {
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             return Ok(());
         }
         let lo_inc = match min_rowid {
@@ -4544,7 +4569,12 @@ impl Btree {
     where
         F: FnMut(&[u8]) -> Result<ControlFlow<()>>,
     {
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             return Ok(());
         }
         let enc = self.encoding();
@@ -5753,7 +5783,12 @@ impl Btree {
         orders: &[KeySortOrder],
         for_insert: bool,
     ) -> Result<bool> {
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             return Ok(false);
         }
         let vc = self.vc_open(root_pgno, role);

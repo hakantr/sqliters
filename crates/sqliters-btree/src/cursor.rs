@@ -931,7 +931,17 @@ impl Btree {
             }
         };
 
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+
+        // schema); only an empty file reads as an empty b-tree.
+
+        if root_pgno == 0 {
+
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+
+        }
+
+        if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
                 cur.col_cache.clear();
                 cur.state = BtreeCursorState::Eof;
@@ -1016,7 +1026,17 @@ impl Btree {
             (cur.root_pgno, matches!(cur.kind, CursorKind::Table))
         };
 
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+
+        // schema); only an empty file reads as an empty b-tree.
+
+        if root_pgno == 0 {
+
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+
+        }
+
+        if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
                 cur.col_cache.clear();
                 cur.state = BtreeCursorState::Eof;
@@ -1055,7 +1075,17 @@ impl Btree {
             (cur.root_pgno, matches!(cur.kind, CursorKind::Table))
         };
 
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+
+        // schema); only an empty file reads as an empty b-tree.
+
+        if root_pgno == 0 {
+
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+
+        }
+
+        if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
                 cur.col_cache.clear();
                 cur.state = BtreeCursorState::Eof;
@@ -1223,7 +1253,17 @@ impl Btree {
             cur.root_pgno
         };
 
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+
+        // schema); only an empty file reads as an empty b-tree.
+
+        if root_pgno == 0 {
+
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+
+        }
+
+        if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
                 cur.col_cache.clear();
                 cur.state = BtreeCursorState::Invalid;
@@ -1314,7 +1354,12 @@ impl Btree {
             }
             cur.root_pgno
         };
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
                 cur.col_cache.clear();
                 cur.state = BtreeCursorState::Eof;
@@ -1353,7 +1398,12 @@ impl Btree {
                 }
             }
         };
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+        // schema); only an empty file reads as an empty b-tree.
+        if root_pgno == 0 {
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+        }
+        if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
                 cur.col_cache.clear();
                 cur.state = BtreeCursorState::Eof;
@@ -1398,7 +1448,17 @@ impl Btree {
             }
         };
 
-        if self.pager.page_count() == 0 || root_pgno == 0 {
+        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
+
+        // schema); only an empty file reads as an empty b-tree.
+
+        if root_pgno == 0 {
+
+            return Err(SqliteError::corrupt("database disk image is malformed"));
+
+        }
+
+        if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
                 cur.col_cache.clear();
                 cur.state = BtreeCursorState::Eof;

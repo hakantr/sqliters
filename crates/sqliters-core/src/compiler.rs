@@ -261,7 +261,13 @@ pub fn choose_access_plan_with_context(
         && ctx.having.is_none()
     {
         let mut best_idx: Option<(i16, IndexSchema)> = None;
-        for idx in schema.indexes_for_table(&tbl.name) {
+        // (in the order of C's pTab->pIndex list: the first of equally narrow indexes wins)
+        let in_c_order: Vec<IndexSchema> = crate::engine::c_index_list_order(schema, tbl)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        for idx in in_c_order {
             if idx.where_clause.is_some() || idx.is_unordered() {
                 continue;
             }

@@ -1215,8 +1215,10 @@ impl Schema {
         let mut virtual_tables = Vec::new();
         let mut views = Vec::new();
         let mut pending_auto_by_table: Vec<(String, Vec<PendingAutoIndex>)> = Vec::new();
-        let mut raw_index_rows: Vec<(i64, String, String, Pgno, Option<String>)> = Vec::new();
-        let mut raw_trigger_rows: Vec<(i64, String, String, Option<String>)> = Vec::new();
+        let mut raw_index_rows: Vec<(i64, String, String, Pgno, Option<String>, Option<ParsedRow>)> =
+            Vec::new();
+        let mut raw_trigger_rows: Vec<(i64, String, String, Option<String>, Option<ParsedRow>)> =
+            Vec::new();
 
         let corrupt_schema_ddl_err =
             |obj_name: &str, sql_text: &str, parse_err: Option<&str>| -> SqliteError {
@@ -1251,13 +1253,156 @@ impl Schema {
                 Value::Text(t) => t.trim().parse::<u32>().unwrap_or(0),
                 other => other.as_i64().unwrap_or(0) as Pgno,
             };
-            let sql_opt = cols.get(4).and_then(Value::as_str).map(str::to_owned);
+            // (the callback reads the column as text: a BLOB is its bytes)
+            let sql_opt = match cols.get(4) {
+                Some(Value::Text(t)) => Some(t.clone()),
+                Some(Value::Blob(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            };
+            // sqlite3GetUInt32(argv[3]): decimal digits only
+            let root_valid = match &cols[3] {
+                Value::Integer(i) => u32::try_from(*i).is_ok(),
+                Value::Text(t) => t.bytes().all(|b| b.is_ascii_digit()) && t.parse::<u64>().map_or(t.is_empty(), |v| v <= u64::from(u32::MAX)),
+                _ => false,
+            };
+            let max_page = btree.pager().page_count();
+            let disp = if name.is_empty() { "?".to_owned() } else { name.clone() };
+            let corrupt = |extra: Option<&str>| match extra {
+                Some(x) if !x.is_empty() => {
+                    SqliteError::corrupt(format!("malformed database schema ({disp}) - {x}"))
+                }
+                _ => SqliteError::corrupt(format!("malformed database schema ({disp})")),
+            };
 
-            match obj_type {
+            // sqlite3InitCallback (prepare.c): a row whose sql begins with "CR" is parsed and
+            // builds the object its statement names; sqlite3CheckObjectName then requires the
+            // row's type, name and tbl_name to be the object's (unless writable_schema). Any
+            // other row must have a name and an empty sql: it gives the root page of an
+            // automatic index that a table before it has created ("orphan index" if none).
+            let is_create = sql_opt
+                .as_deref()
+                .is_some_and(|s| s.len() >= 2 && s.as_bytes()[..2].eq_ignore_ascii_case(b"cr"));
+            let mut pre_parsed: Option<ParsedRow> = None;
+            let mut kind = obj_type.to_ascii_lowercase();
+            if is_create {
+                if !root_valid || (rootpage > max_page && max_page > 0) {
+                    if !writable_schema {
+                        return Err(corrupt(Some("invalid rootpage")));
+                    }
+                }
+                let sql_text = sql_opt.as_deref().unwrap_or("");
+                // (a statement ended by ';' must be the last thing in the column: zEnd[0])
+                let parsed = parse_one(sql_text).map(|(st, tail)| {
+                    let consumed = &sql_text[..sql_text.len() - tail.len()];
+                    let tail_ok = if consumed.trim_end().ends_with(';') {
+                        tail.is_empty()
+                    } else {
+                        tail.trim().is_empty()
+                    };
+                    (st, tail_ok)
+                });
+                let identity = match &parsed {
+                    Ok((Some(st), _)) => created_object_identity(st),
+                    _ => None,
+                };
+                let Some((obj_kind, obj_name, obj_tbl, qualified)) = identity else {
+                    // a statement that does not parse, or that is no CREATE of a table, index,
+                    // view or trigger
+                    if writable_schema {
+                        continue;
+                    }
+                    let extra = match &parsed {
+                        Err(e) => Some(e.message.clone()),
+                        _ => None,
+                    };
+                    return Err(corrupt_schema_ddl_err(&name, sql_text, extra.as_deref()));
+                };
+                if !writable_schema {
+                    // sqlite3TwoPartName: no schema prefix while the schema is read
+                    if qualified {
+                        return Err(corrupt(Some("corrupt database")));
+                    }
+                    // sqlite3CreateIndex / sqlite3BeginTrigger look the table up first
+                    if !is_temp_schema_name(db_schema_name)
+                        && matches!(obj_kind, "index" | "trigger")
+                    {
+                        let is_table = tables.iter().any(|t: &TableSchema| t.name.eq_ignore_ascii_case(obj_tbl));
+                        let is_view = views.iter().any(|v: &ViewSchema| v.name.eq_ignore_ascii_case(obj_tbl));
+                        let is_vtab = virtual_tables
+                            .iter()
+                            .any(|v: &VirtualTableDef| v.name.eq_ignore_ascii_case(obj_tbl));
+                        let sname = db_schema_name.unwrap_or("main");
+                        let missing = format!("no such table: {sname}.{obj_tbl}");
+                        let problem = match obj_kind {
+                            "index" if is_view => Some("views may not be indexed".to_owned()),
+                            "index" if is_vtab => {
+                                Some("virtual tables may not be indexed".to_owned())
+                            }
+                            "trigger" if is_vtab => {
+                                Some("cannot create triggers on virtual tables".to_owned())
+                            }
+                            _ if !is_table && !is_view && !is_vtab => Some(missing),
+                            _ => None,
+                        };
+                        if let Some(problem) = problem {
+                            return Err(corrupt(Some(&problem)));
+                        }
+                    }
+                    if !obj_kind.eq_ignore_ascii_case(obj_type)
+                        || !obj_name.eq_ignore_ascii_case(&name)
+                        || !obj_tbl.eq_ignore_ascii_case(&tbl_name)
+                    {
+                        return Err(corrupt(None));
+                    }
+                    if matches!(&parsed, Ok((_, false))) {
+                        return Err(corrupt(None));
+                    }
+                }
+                kind = obj_kind.to_owned();
+                // (with writable_schema the statement is used whatever follows it)
+                pre_parsed = Some(parsed.map(|(st, _)| (st, true)));
+            } else {
+                let name_missing = matches!(cols.get(1), None | Some(Value::Null));
+                let sql_given = match cols.get(4) {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Text(t)) => !t.is_empty(),
+                    Some(Value::Blob(b)) => !b.is_empty(),
+                    Some(_) => true,
+                };
+                if name_missing || sql_given {
+                    if writable_schema {
+                        continue;
+                    }
+                    return Err(corrupt(None));
+                }
+                let auto_known = pending_auto_by_table
+                    .iter()
+                    .any(|(_, autos)| autos.iter().any(|a| a.name.eq_ignore_ascii_case(&name)));
+                let explicit = raw_index_rows
+                    .iter_mut()
+                    .find(|(_, n, _, _, sql, _)| sql.is_some() && n.eq_ignore_ascii_case(&name));
+                if !auto_known && explicit.is_none() {
+                    if writable_schema {
+                        continue;
+                    }
+                    return Err(corrupt(Some("orphan index")));
+                }
+                // The row gives the index its root page (pIndex->tnum), checked after.
+                if let Some(entry) = explicit
+                    && root_valid
+                {
+                    entry.3 = rootpage;
+                }
+                if (!root_valid || rootpage < 2 || rootpage > max_page) && !writable_schema {
+                    return Err(corrupt(Some("invalid rootpage")));
+                }
+            }
+
+            match kind.as_str() {
                 "table" => {
                     if let Some(sql_text) = sql_opt {
-                        match parse_one(&sql_text) {
-                            Ok((Some(Stmt::CreateTable(ct)), tail)) if tail.trim().is_empty() => {
+                        match take_parsed(&mut pre_parsed, &sql_text) {
+                            Ok((Some(Stmt::CreateTable(ct)), true)) => {
                                 for col in &ct.columns {
                                     for constraint in &col.constraints {
                                         if let ColumnConstraint::Collate(name) = constraint {
@@ -1276,8 +1421,8 @@ impl Schema {
                                 Some(Stmt::CreateVirtualTable {
                                     module_name, args, ..
                                 }),
-                                tail,
-                            )) if tail.trim().is_empty() => {
+                                true,
+                            )) => {
                                 virtual_tables.push(VirtualTableDef {
                                     schema_rowid: rowid,
                                     name,
@@ -1305,13 +1450,13 @@ impl Schema {
                     }
                 }
                 "index" => {
-                    raw_index_rows.push((rowid, name, tbl_name, rootpage, sql_opt));
+                    raw_index_rows.push((rowid, name, tbl_name, rootpage, sql_opt, pre_parsed));
                 }
                 "view" => {
                     if let Some(sql_text) = sql_opt {
-                        let parsed = parse_one(&sql_text);
+                        let parsed = take_parsed(&mut pre_parsed, &sql_text);
                         let cv = match parsed {
-                            Ok((Some(Stmt::CreateView(cv)), tail)) if tail.trim().is_empty() => cv,
+                            Ok((Some(Stmt::CreateView(cv)), true)) => cv,
                             Err(e) => {
                                 if writable_schema {
                                     continue;
@@ -1365,7 +1510,17 @@ impl Schema {
                     }
                 }
                 "trigger" => {
-                    raw_trigger_rows.push((rowid, name, tbl_name, sql_opt));
+                    raw_trigger_rows.push((rowid, name, tbl_name, sql_opt, pre_parsed));
+                }
+                // (a CREATE statement of another kind, or one that does not parse, in a row
+                // of an unknown type)
+                _ if is_create && !writable_schema => {
+                    let sql_text = sql_opt.as_deref().unwrap_or("");
+                    let extra = match &pre_parsed {
+                        Some(Err(e)) => Some(e.message.clone()),
+                        _ => None,
+                    };
+                    return Err(corrupt_schema_ddl_err(&name, sql_text, extra.as_deref()));
                 }
                 _ => {}
             }
@@ -1373,12 +1528,12 @@ impl Schema {
 
         let is_temp_schema = db_schema_name.is_some_and(|s| s.eq_ignore_ascii_case("temp"));
         let mut triggers: Vec<TriggerSchema> = Vec::new();
-        for (rowid, trig_name, tbl_name_col, sql_opt) in raw_trigger_rows {
+        for (rowid, trig_name, tbl_name_col, sql_opt, mut pre_parsed) in raw_trigger_rows {
             let Some(sql_text) = sql_opt else {
                 continue;
             };
-            let mut ct = match parse_one(&sql_text) {
-                Ok((Some(Stmt::CreateTrigger(ct)), tail)) if tail.trim().is_empty() => ct,
+            let mut ct = match take_parsed(&mut pre_parsed, &sql_text) {
+                Ok((Some(Stmt::CreateTrigger(ct)), true)) => ct,
                 Err(e) => {
                     if writable_schema {
                         continue;
@@ -1548,17 +1703,22 @@ impl Schema {
         }
 
         let mut indexes = Vec::new();
-        for (rowid, idx_name, tbl_name, rootpage, sql_opt) in raw_index_rows {
+        for (rowid, idx_name, tbl_name, rootpage, sql_opt, mut pre_parsed) in raw_index_rows {
+            // (sqlite3CreateIndex builds the index on the table its statement names)
+            let target = match &pre_parsed {
+                Some(Ok((Some(Stmt::CreateIndex(ci)), _))) => ci.table_name.clone(),
+                _ => tbl_name.clone(),
+            };
             let Some(tbl) = tables
                 .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&tbl_name))
+                .find(|t| t.name.eq_ignore_ascii_case(&target))
             else {
                 continue;
             };
 
             if let Some(sql_text) = sql_opt {
-                let ci = match parse_one(&sql_text) {
-                    Ok((Some(Stmt::CreateIndex(ci)), tail)) if tail.trim().is_empty() => ci,
+                let ci = match take_parsed(&mut pre_parsed, &sql_text) {
+                    Ok((Some(Stmt::CreateIndex(ci)), true)) => ci,
                     Err(e) => {
                         return Err(corrupt_schema_ddl_err(
                             &idx_name,
@@ -3302,6 +3462,37 @@ fn validate_expr_no_params(expr: &Expr) -> Result<()> {
 /// - Pins unqualified `FROM` / `JOIN` / `IN table` object references that do NOT match a locally
 ///   in-scope CTE name strictly to `db_schema_name`, preventing `TEMP` tables or views from ever
 ///   shadowing objects referenced inside a permanent view.
+/// A catalogue row's statement as `parse_one` gives it, the bool telling that nothing but
+/// white space follows it.
+type ParsedRow = Result<(Option<Stmt>, bool)>;
+
+/// The parse of a row done when the row was read, or a new one.
+fn take_parsed(pre: &mut Option<ParsedRow>, sql: &str) -> ParsedRow {
+    pre.take()
+        .unwrap_or_else(|| parse_one(sql).map(|(st, tail)| (st, tail.trim().is_empty())))
+}
+
+/// `(type, name, tbl_name)` the object a CREATE statement builds is checked against
+/// (sqlite3CheckObjectName: a table or view is its own tbl_name).
+/// The bool tells that the object's name has a schema prefix.
+fn created_object_identity(st: &Stmt) -> Option<(&'static str, &str, &str, bool)> {
+    let q = |n: &QualifiedName| n.schema.is_some();
+    match st {
+        Stmt::CreateTable(ct) => Some(("table", &ct.name.name, &ct.name.name, q(&ct.name))),
+        Stmt::CreateVirtualTable { name, .. } => Some(("table", &name.name, &name.name, q(name))),
+        Stmt::CreateView(cv) => Some(("view", &cv.name.name, &cv.name.name, q(&cv.name))),
+        Stmt::CreateIndex(ci) => Some(("index", &ci.name.name, &ci.table_name, q(&ci.name))),
+        Stmt::CreateTrigger(ct) => {
+            Some(("trigger", &ct.name.name, &ct.on_table.name, q(&ct.name)))
+        }
+        _ => None,
+    }
+}
+
+fn is_temp_schema_name(db_schema_name: Option<&str>) -> bool {
+    db_schema_name.is_some_and(|s| s.eq_ignore_ascii_case("temp"))
+}
+
 pub fn fix_permanent_view_select(
     view_name: &str,
     db_schema_name: &str,

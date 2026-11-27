@@ -3336,6 +3336,17 @@ impl ConnectionInner {
                         self.schema_changed_in_tx = false;
                     }
                 }
+                if std::mem::take(&mut self.db_set.c_schema_load_failed) {
+                    // (see `DatabaseSet::c_schema_load_failed`): every schema is read again
+                    // by the next statement.
+                    for slot in self.db_set.slots_mut() {
+                        if slot.btree.is_some() {
+                            slot.schema = Schema::default();
+                        }
+                    }
+                    self.db_set.sync_temp_trigger_bindings_from_schema();
+                    self.schema_generation += 1;
+                }
                 self.publish(shared);
                 err.clone()
             }
@@ -15087,7 +15098,7 @@ impl Statement {
                     let mut stmt_tx = StmtTxTracker {
                         prepared_function_generation: Some(self.compiled_function_generation),
                         prepared_ignore_checks: Some(self.compiled_ignore_checks),
-                        exec_depth: 1,
+                            exec_depth: 1,
                         ..StmtTxTracker::default()
                     };
                     let result = inner.with_exec_ctx_and_bindings(

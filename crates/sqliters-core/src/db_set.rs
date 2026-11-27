@@ -344,6 +344,10 @@ pub struct DatabaseSet {
     pub c_alter_reparsed: bool,
     /// The database the running ALTER TABLE changes (see [`Self::c_alter_note_reparsed`]).
     pub c_alter_db: Option<usize>,
+    /// An ALTER TABLE could not read its schema again (OP_ParseSchema failed, and with it
+    /// sqlite3ResetAllSchemasOfConnection): the statement's rollback leaves every schema
+    /// unloaded, to be read again by the next statement.
+    pub c_schema_load_failed: bool,
     c_analyzed: Vec<usize>,
     c_encoding_fixed: bool,
     /// Number of times C would have run `sqlite3ExpirePreparedStatements(db, 0)` (`OP_Expire`
@@ -468,6 +472,7 @@ impl DatabaseSet {
             c_alter_compiled: false,
             c_alter_reparsed: false,
             c_alter_db: None,
+            c_schema_load_failed: false,
             c_analyzed: Vec::new(),
             c_encoding_fixed: false,
             c_expire_seq: 0,
