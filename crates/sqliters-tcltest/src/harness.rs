@@ -426,6 +426,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_create_collation_v2", "sqlite3_create_collation_v2"),
     ("add_test_collate", "add_test_collate"),
     ("add_test_function", "add_test_function"),
+    ("add_alignment_test_collations", "add_alignment_test_collations"),
     ("add_test_collate_needed", "add_test_collate_needed"),
     ("__sqliters_test_collate_needed", "__sqliters_test_collate_needed"),
     ("sqlite_delete_function", "sqlite_delete_function"),
@@ -2626,6 +2627,33 @@ fn dispatch_host_builtin(
         "sqlite3_create_aggregate" => cmd_create_aggregate(host, invoked_name, args),
         "add_test_collate" => cmd_add_test_collate(host, invoked_name, args),
         "add_test_function" => cmd_add_test_function(host, args),
+        "add_alignment_test_collations" => {
+            // test1.c add_alignment_test_collations(): utf16_unaligned (SQLITE_UTF16) and
+            // utf16_aligned (SQLITE_UTF16_ALIGNED), both memcmp() of the UTF-16 text then
+            // the length difference
+            if let Some(db_tok) = args.first() {
+                let conn = {
+                    let h = host.borrow();
+                    let Some(id) = h.resolve_db_id(db_tok) else {
+                        return Err(TclControl::Error(format!("no such db: {db_tok}")));
+                    };
+                    let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
+                        return Err(TclControl::Error(format!("no such db: {db_tok}")));
+                    };
+                    Rc::clone(&db.conn)
+                };
+                for name in ["utf16_unaligned", "utf16_aligned"] {
+                    let f: sqliters_core::execution_context::CollationFn = Arc::new(|a: &str, b: &str| {
+                        let ab: Vec<u8> = a.encode_utf16().flat_map(|u| u.to_ne_bytes()).collect();
+                        let bb: Vec<u8> = b.encode_utf16().flat_map(|u| u.to_ne_bytes()).collect();
+                        let n = ab.len().min(bb.len());
+                        Ok(ab[..n].cmp(&bb[..n]).then(ab.len().cmp(&bb.len())))
+                    });
+                    let _ = conn.create_collation_for_encoding(name, NATIVE_UTF16, Some(f));
+                }
+            }
+            Ok(String::new())
+        }
         "add_test_collate_needed" => cmd_add_test_collate_needed(host, interp, args),
         "__sqliters_test_collate_needed" => {
             // test_collate_needed_cb(): records the name, defines test_collate for ENC(db)
