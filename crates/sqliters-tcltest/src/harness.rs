@@ -3307,9 +3307,15 @@ fn dispatch_db_method(
     args: &[String],
 ) -> TclResult<String> {
     if args.is_empty() {
-        return Err(TclControl::Error(format!("wrong # args to {db_name}")));
+        return Err(TclControl::Error(format!("wrong # args: should be \"{db_name} SUBCOMMAND ...\"")));
     }
-    let sub = args[0].as_str();
+    // tclsqlite.c DbObjCmd(): Tcl_GetIndexFromObj (a unique prefix names a method), then the
+    // argument count each method checks
+    let resolved = tclsqlite_method(&args[0])?;
+    if let Some(usage) = tclsqlite_wrong_args(resolved, args.len() + 1) {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{db_name} {resolved} {usage}\"")));
+    }
+    let sub = resolved;
     match sub {
         "close" => {
             let _interp = enter_interp_scope(interp);
@@ -9733,5 +9739,65 @@ fn c_error_offset(host: &SharedHost, db_tok: &str) -> i64 {
     match h.dbs.get(&id) {
         Some(DbSlot::Present(db)) if db.last_errcode != 0 => db.conn.error_offset(),
         _ => -1,
+    }
+}
+
+/// `DB_strs` of tclsqlite.c DbObjCmd().
+const TCLSQLITE_METHODS: &[&str] = &[
+    "authorizer", "backup", "bind_fallback", "busy", "cache", "changes", "close", "collate",
+    "collation_needed", "commit_hook", "complete", "config", "copy", "deserialize",
+    "enable_load_extension", "errorcode", "erroroffset", "eval", "exists", "format", "function",
+    "incrblob", "interrupt", "last_insert_rowid", "nullvalue", "onecolumn", "preupdate",
+    "profile", "progress", "rekey", "restore", "rollback_hook", "serialize", "status", "timeout",
+    "total_changes", "trace", "trace_v2", "transaction", "unlock_notify", "update_hook",
+    "version", "wal_hook",
+];
+
+/// `Tcl_GetIndexFromObj(interp, objv[1], DB_strs, "option", 0, &choice)`: the method an exact
+/// name or a unique prefix names, else Tcl's "bad option" / "ambiguous option" error.
+fn tclsqlite_method(name: &str) -> TclResult<&'static str> {
+    if let Some(m) = TCLSQLITE_METHODS.iter().find(|m| **m == name) {
+        return Ok(m);
+    }
+    let matches: Vec<&&str> = TCLSQLITE_METHODS.iter().filter(|m| !name.is_empty() && m.starts_with(name)).collect();
+    if matches.len() == 1 {
+        return Ok(matches[0]);
+    }
+    let all = TCLSQLITE_METHODS.join(", ");
+    let (head, last) = all.rsplit_once(", ").unwrap_or((&all, ""));
+    let kind = if matches.is_empty() { "bad" } else { "ambiguous" };
+    Err(TclControl::Error(format!("{kind} option \"{name}\": must be {head}, or {last}")))
+}
+
+/// The usage text of a method whose argument count (`objc`, the command and the method
+/// included) tclsqlite.c rejects with Tcl_WrongNumArgs(interp, 2, objv, USAGE).
+fn tclsqlite_wrong_args(method: &str, objc: usize) -> Option<&'static str> {
+    let bad = |ok: bool, usage: &'static str| (!ok).then_some(usage);
+    match method {
+        "authorizer" | "bind_fallback" | "commit_hook" | "profile" | "trace" => bad(objc <= 3, "?CALLBACK?"),
+        "rollback_hook" => bad(objc <= 3, "?SCRIPT?"),
+        "busy" => bad(objc <= 3, "CALLBACK"),
+        "backup" | "restore" => bad(objc == 3 || objc == 4, "?DATABASE? FILENAME"),
+        "changes" | "last_insert_rowid" | "total_changes" => bad(objc == 2, ""),
+        "collate" => bad(objc == 4, "NAME SCRIPT"),
+        "collation_needed" => bad(objc == 3, "SCRIPT"),
+        "complete" | "onecolumn" => bad(objc == 3, "SQL"),
+        "config" => bad(objc <= 4, "?OPTION? ?BOOLEAN?"),
+        "copy" => bad((5..=7).contains(&objc), "CONFLICT-ALGORITHM TABLE FILENAME ?SEPARATOR? ?NULLINDICATOR?"),
+        "deserialize" => bad(objc >= 3, "?DATABASE? VALUE"),
+        "enable_load_extension" => bad(objc == 3, "BOOLEAN"),
+        "eval" => bad((3..=5).contains(&objc), "?OPTIONS? SQL ?VAR-NAME? ?SCRIPT?"),
+        "function" => bad(objc >= 4, "NAME ?SWITCHES? SCRIPT"),
+        "nullvalue" => bad(objc == 2 || objc == 3, "NULLVALUE"),
+        "progress" => bad(objc == 2 || objc == 4, "N CALLBACK"),
+        "rekey" => bad(objc == 3, "KEY"),
+        "serialize" => bad(objc == 2 || objc == 3, "?DATABASE?"),
+        "status" => bad(objc == 3, "(step|sort|autoindex)"),
+        "timeout" => bad(objc == 3, "MILLISECONDS"),
+        "trace_v2" => bad(objc <= 4, "?CALLBACK? ?MASK?"),
+        "transaction" => bad(objc == 3 || objc == 4, "[TYPE] SCRIPT"),
+        "unlock_notify" => bad(objc == 2 || objc == 3, "?SCRIPT?"),
+        "preupdate" => bad(objc >= 3, "SUB-COMMAND ?ARGS?"),
+        _ => None,
     }
 }
