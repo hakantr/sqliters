@@ -74,11 +74,13 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Returns the standard SQLite error string (`sqlite3ErrStr` in `main.c`).
+    /// `sqlite3ErrStr()`: the codes without a message in C's `aMsg[]` (INTERNAL, EMPTY, NOLFS
+    /// without SQLITE_DISABLE_LFS, FORMAT) are "unknown error".
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "not an error",
             Self::Error => "SQL logic error",
-            Self::Internal => "internal logic error",
+            Self::Internal => "unknown error",
             Self::Perm => "access permission denied",
             Self::Abort => "query aborted",
             Self::Busy => "database is locked",
@@ -92,15 +94,15 @@ impl ErrorCode {
             Self::Full => "database or disk is full",
             Self::CantOpen => "unable to open database file",
             Self::Protocol => "locking protocol",
-            Self::Empty => "empty",
+            Self::Empty => "unknown error",
             Self::Schema => "database schema has changed",
             Self::TooBig => "string or blob too big",
             Self::Constraint => "constraint failed",
             Self::Mismatch => "datatype mismatch",
             Self::Misuse => "bad parameter or other API misuse",
-            Self::NoLfs => "large file support is disabled",
+            Self::NoLfs => "unknown error",
             Self::Auth => "authorization denied",
-            Self::Format => "not used",
+            Self::Format => "unknown error",
             Self::Range => "column index out of range",
             Self::NotADb => "file is not a database",
             Self::Notice => "notification message",

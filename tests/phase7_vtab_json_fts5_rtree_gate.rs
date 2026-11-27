@@ -396,7 +396,6 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
         "fts4",
         "load_ext",
         "shared_cache",
-        "utf16",
         "icu",
         "unlock_notify",
         "lock_proxy_pragmas",

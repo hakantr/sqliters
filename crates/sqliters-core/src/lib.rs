@@ -1472,6 +1472,7 @@ impl ConnectionShared {
             _stack_guard: stack_guard,
         };
         crate::schema::set_schema_sql_length_limit(session.inner().db_set.c_limits[1]);
+        execution_context::set_current_text_encoding(session.inner().effective_encoding());
         sqliters_vdbe::functions::set_current_length_limit(session.inner().runtime.effective_length_limit());
         if self.has_pending_drops.load(Ordering::SeqCst) {
             let initial_drops = {
@@ -1967,7 +1968,12 @@ impl ConnectionInner {
 
     /// main.c:2940–2952: only replacing/removing an existing xCmp expires VMs.
     fn prepare_collation_change(&mut self, name: &str) -> Result<()> {
-        if self.collations.has_registration_comparator(name) {
+        self.prepare_collation_change_for(name, TextEncoding::Utf8)
+    }
+
+    /// [`Self::prepare_collation_change`] for the function of one encoding.
+    fn prepare_collation_change_for(&mut self, name: &str, enc: TextEncoding) -> Result<()> {
+        if self.collations.has_comparator_for_encoding(name, enc) {
             if !self.activity.leases.is_empty() {
                 return Err(SqliteError::new(ErrorCode::Busy,
                     "unable to delete/modify collation sequence due to active statements"));
@@ -5637,6 +5643,25 @@ impl Connection {
         inner.ensure_usable()?;
         inner.prepare_collation_change(name)?;
         inner.collations.register_fallible_collation(name, cmp);
+        inner.db_set.rebind_all_collations(&inner.collations);
+        inner.schema_generation += 1;
+        inner.v1_expire_generation += 1;
+        Ok(())
+    }
+
+    /// `sqlite3_create_collation_v2()` for one text encoding (`None` clears that encoding's
+    /// function): comparisons use the function of the database encoding when there is one.
+    pub fn create_collation_for_encoding(
+        &self,
+        name: &str,
+        encoding: TextEncoding,
+        cmp: Option<execution_context::CollationFn>,
+    ) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.prepare_collation_change_for(name, encoding)?;
+        inner.collations.register_collation_for_encoding(name, encoding, cmp);
         inner.db_set.rebind_all_collations(&inner.collations);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;
@@ -10150,9 +10175,11 @@ impl Statement {
         let counts = sqliters_syntax::parser::last_parse_counts();
         let compound = usize::try_from(limits[4]).unwrap_or(0);
         let variables = usize::try_from(limits[9]).unwrap_or(0);
+        // (a `?` takes the number after the largest one assigned so far: the largest number
+        // C assigns is at most the largest `?NNN` plus the number of parameters)
         counts.compound_ops >= compound
             || counts.variables > variables
-            || counts.max_variable_number > variables as u64
+            || counts.max_variable_number.saturating_add(counts.variables as u64) > variables as u64
     }
 
     fn compile_in_session(
@@ -10764,6 +10791,18 @@ impl Statement {
     #[doc(hidden)]
     pub fn c_reprepare_status(&self) -> (u32, bool) {
         (self.c_reprepare_count, self.c_reprepare_after_schema_check)
+    }
+
+    /// `sqlite3_expired()`: `sqlite3ExpirePreparedStatements()` has run since the statement
+    /// was prepared (it is prepared again before its next step).
+    pub fn c_expired(&self) -> bool {
+        if self.expired {
+            return true;
+        }
+        let Ok(session) = self.shared.enter() else { return false };
+        let inner = session.inner();
+        self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+            || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
     }
 
     /// Whether the legacy step failed before executing an instruction.

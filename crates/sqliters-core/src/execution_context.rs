@@ -883,10 +883,36 @@ struct CollationRegistration {
     infallible: bool,
 }
 
+/// A collating function as `sqlite3_create_collation_v2()` registers it for one encoding.
+pub type CollationFn = Arc<dyn Fn(&str, &str) -> Result<Ordering> + Send + Sync>;
+
+thread_local! {
+    /// The text encoding of the database of the connection running on this thread (set when it
+    /// is entered): the encoding whose collating functions C selects (`sqlite3FindCollSeq`).
+    static CURRENT_TEXT_ENCODING: std::cell::Cell<sqliters_types::TextEncoding> =
+        const { std::cell::Cell::new(sqliters_types::TextEncoding::Utf8) };
+}
+
+pub(crate) fn set_current_text_encoding(enc: sqliters_types::TextEncoding) {
+    CURRENT_TEXT_ENCODING.with(|c| c.set(enc));
+}
+
+/// `findCollSeqEntry()` slot of an encoding: UTF-8, UTF-16LE, UTF-16BE.
+fn coll_slot(enc: sqliters_types::TextEncoding) -> usize {
+    match enc {
+        sqliters_types::TextEncoding::Utf8 => 0,
+        sqliters_types::TextEncoding::Utf16Le => 1,
+        sqliters_types::TextEncoding::Utf16Be => 2,
+    }
+}
+
 /// Connection-level registry for built-in and custom collation sequences.
 #[derive(Clone)]
 pub struct CollationRegistry {
     custom: BTreeMap<String, CollationRegistration>,
+    /// The collating functions of each name by encoding (UTF-8, UTF-16LE, UTF-16BE); the
+    /// entry in `custom` dispatches to them.
+    enc_slots: BTreeMap<String, [Option<CollationFn>; 3]>,
     /// findCollSeqEntry never removes a hash entry when xCmp becomes NULL.
     c_entries: Vec<String>,
     /// UTF-8 builtin xCmp slots cleared through this registry's remove API.
@@ -897,6 +923,7 @@ impl Default for CollationRegistry {
     fn default() -> Self {
         Self {
             custom: BTreeMap::new(),
+            enc_slots: BTreeMap::new(),
             c_entries: vec!["BINARY".to_owned(), "NOCASE".to_owned(), "RTRIM".to_owned()],
             removed_builtin_comparators: BTreeSet::new(),
         }
@@ -947,10 +974,53 @@ impl CollationRegistry {
         self.register_comparator(name.into(), false, callback);
     }
 
+    /// `sqlite3_create_collation_v2(db, name, enc, ..)`: sets (or with `None` clears) the
+    /// collating function of `name` for one encoding. The others are kept: a comparison uses
+    /// the function of the database encoding, else (`synthCollSeq`) the first of UTF-16BE,
+    /// UTF-16LE and UTF-8 that is set.
+    pub fn register_collation_for_encoding(
+        &mut self,
+        name: &str,
+        enc: sqliters_types::TextEncoding,
+        callback: Option<CollationFn>,
+    ) {
+        let key = name.to_ascii_uppercase();
+        let mut slots = self.enc_slots.remove(&key).unwrap_or_default();
+        slots[coll_slot(enc)] = callback;
+        if slots.iter().all(Option::is_none) {
+            self.note_entry(name);
+            self.custom.remove(&key);
+            return;
+        }
+        let name_str = self.note_entry(name);
+        self.removed_builtin_comparators.remove(&key);
+        let label = format!("collation {name_str}");
+        let chosen = slots.clone();
+        let collation = CustomCollation::new(name_str, move |a, b| {
+            let enc = CURRENT_TEXT_ENCODING.with(std::cell::Cell::get);
+            let f = chosen[coll_slot(enc)]
+                .as_ref()
+                .or_else(|| [2usize, 1, 0].iter().find_map(|&i| chosen[i].as_ref()));
+            match f {
+                Some(f) => catch_callback_panic(&label, || f(a, b)),
+                None => Ok(a.cmp(b)),
+            }
+        });
+        self.custom.insert(key.clone(), CollationRegistration { collation, infallible: false });
+        self.enc_slots.insert(key, slots);
+    }
+
     fn register_comparator<F>(&mut self, name: String, infallible: bool, callback: F)
     where
         F: Fn(&str, &str) -> Result<Ordering> + Send + Sync + 'static,
     {
+        let key_u = name.to_ascii_uppercase();
+        if self.enc_slots.get(&key_u).is_some_and(|s| s[1].is_some() || s[2].is_some()) {
+            // (a UTF-8 registration beside UTF-16 ones: only the UTF-8 slot changes)
+            self.register_collation_for_encoding(&name, sqliters_types::TextEncoding::Utf8, Some(Arc::new(callback)));
+            return;
+        }
+        self.enc_slots.remove(&key_u);
         let name_str = self.note_entry(&name);
         let key = name_str.to_ascii_uppercase();
         self.removed_builtin_comparators.remove(&key);
@@ -967,11 +1037,31 @@ impl CollationRegistry {
         if Collation::from_name(name).is_some() {
             self.removed_builtin_comparators.insert(name.to_ascii_uppercase());
         }
-        self.custom.remove(&name.to_ascii_uppercase()).is_some()
+        let key = name.to_ascii_uppercase();
+        if self.enc_slots.get(&key).is_some_and(|s| s[1].is_some() || s[2].is_some()) {
+            let had = self.enc_slots.get(&key).is_some_and(|s| s[0].is_some());
+            self.register_collation_for_encoding(name, sqliters_types::TextEncoding::Utf8, None);
+            return had;
+        }
+        self.enc_slots.remove(&key);
+        self.custom.remove(&key).is_some()
+    }
+
+    /// `sqlite3FindCollSeq(db, enc, name, 0)->xCmp != 0`: the collation has a function for
+    /// that encoding.
+    pub(crate) fn has_comparator_for_encoding(&self, name: &str, enc: sqliters_types::TextEncoding) -> bool {
+        let key = name.to_ascii_uppercase();
+        if let Some(slots) = self.enc_slots.get(&key) {
+            return slots[coll_slot(enc)].is_some();
+        }
+        enc == sqliters_types::TextEncoding::Utf8 && self.has_registration_comparator(name)
     }
 
     pub(crate) fn has_registration_comparator(&self, name: &str) -> bool {
         let key = name.to_ascii_uppercase();
+        if let Some(slots) = self.enc_slots.get(&key) {
+            return slots[0].is_some();
+        }
         self.custom.contains_key(&key)
             || (Collation::from_name(name).is_some() && !self.removed_builtin_comparators.contains(&key))
     }

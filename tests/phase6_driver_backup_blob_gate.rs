@@ -262,7 +262,6 @@ fn phase6_gate_1_capability_and_manifest_audit() {
         "fts4",
         "load_ext",
         "shared_cache",
-        "utf16",
         "lock_proxy_pragmas",
         "prefer_proxy_locking",
         "memorymanage",

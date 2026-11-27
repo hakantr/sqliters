@@ -1507,7 +1507,7 @@ impl<'scope> TclInterp<'scope> {
             "time" => self.cmd_time(args),
             "clock" => self.cmd_clock(args),
             "namespace" => self.cmd_namespace(args),
-            "encoding" => Ok("utf-8".to_string()),
+            "encoding" => self.cmd_encoding(args),
             "after" => self.cmd_after(args),
             "vwait" => self.cmd_vwait(args),
             "update" => self.cmd_update(args),
@@ -3112,6 +3112,62 @@ impl<'scope> TclInterp<'scope> {
             Ok(count.to_string())
         } else {
             Ok(replaced)
+        }
+    }
+
+    /// Tcl `encoding`: `convertto` / `convertfrom` between strings and byte arrays (`unicode`
+    /// is UTF-16 in the native byte order), `system`, `names`.
+    fn cmd_encoding(&mut self, args: &[String]) -> TclResult<String> {
+        let sub = args.first().map_or("", String::as_str);
+        match sub {
+            "system" => Ok("utf-8".to_string()),
+            "names" => Ok("ascii binary identity iso8859-1 unicode utf-16 utf-16le utf-8".to_string()),
+            "convertto" | "convertfrom" => {
+                let (enc, data) = match args.len() {
+                    2 => ("utf-8", args[1].as_str()),
+                    3 => (args[1].as_str(), args[2].as_str()),
+                    _ => {
+                        return Err(TclControl::Error(format!(
+                            "wrong # args: should be \"encoding {sub} ?encoding? data\""
+                        )));
+                    }
+                };
+                let enc_l = enc.to_ascii_lowercase();
+                if sub == "convertto" {
+                    let bytes: Vec<u8> = match enc_l.as_str() {
+                        "unicode" | "utf-16" | "utf-16le" => {
+                            data.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                        }
+                        "utf-16be" => data.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                        "utf-8" | "identity" => data.as_bytes().to_vec(),
+                        "binary" | "iso8859-1" | "ascii" => {
+                            data.chars().map(|c| if (c as u32) < 256 { c as u32 as u8 } else { b'?' }).collect()
+                        }
+                        _ => return Err(TclControl::Error(format!("unknown encoding \"{enc}\""))),
+                    };
+                    self.last_result_is_bytearray = true;
+                    Ok(bytes.into_iter().map(char::from).collect())
+                } else {
+                    let bytes: Vec<u8> = data.chars().map(|c| (c as u32 & 0xff) as u8).collect();
+                    let text = match enc_l.as_str() {
+                        "unicode" | "utf-16" | "utf-16le" | "utf-16be" => {
+                            let be = enc_l == "utf-16be";
+                            let units: Vec<u16> = bytes
+                                .chunks_exact(2)
+                                .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+                                .collect();
+                            String::from_utf16_lossy(&units)
+                        }
+                        "utf-8" | "identity" => String::from_utf8_lossy(&bytes).into_owned(),
+                        "binary" | "iso8859-1" | "ascii" => bytes.into_iter().map(char::from).collect(),
+                        _ => return Err(TclControl::Error(format!("unknown encoding \"{enc}\""))),
+                    };
+                    Ok(text)
+                }
+            }
+            _ => Err(TclControl::Error(format!(
+                "bad option \"{sub}\": must be convertfrom, convertto, dirs, names, or system"
+            ))),
         }
     }
 

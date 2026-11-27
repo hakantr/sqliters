@@ -281,6 +281,24 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("strftime", "strftime"),
     ("md5file", "md5file"),
     ("sqlite3_connection_pointer", "sqlite3_connection_pointer"),
+    ("sqlite3_open", "sqlite3_open"),
+    ("sqlite3_test_errstr", "sqlite3_test_errstr"),
+    ("sqlite3_next_stmt", "sqlite3_next_stmt"),
+    ("sqlite3_expired", "sqlite3_expired"),
+    ("sqlite_bind", "sqlite_bind"),
+    ("sqlite3_set_errmsg", "sqlite3_set_errmsg"),
+    ("sqlite3_open16", "sqlite3_open16"),
+    ("sqlite3_close", "sqlite3_close"),
+    ("sqlite3_close_v2", "sqlite3_close_v2"),
+    ("sqlite3_system_errno", "sqlite3_system_errno"),
+    ("sqlite3_errmsg16", "sqlite3_errmsg16"),
+    ("sqlite3_complete16", "sqlite3_complete16"),
+    ("sqlite3_prepare16", "sqlite3_prepare16"),
+    ("sqlite3_prepare16_v2", "sqlite3_prepare16_v2"),
+    ("sqlite3_column_text16", "sqlite3_column_text16"),
+    ("sqlite3_column_name16", "sqlite3_column_name16"),
+    ("sqlite3_column_decltype16", "sqlite3_column_decltype16"),
+    ("sqlite3_column_bytes16", "sqlite3_column_bytes16"),
     ("sqlite3_get_autocommit", "sqlite3_get_autocommit"),
     ("sqlite3_txn_state", "sqlite3_txn_state"),
     ("sqlite3_errcode", "sqlite3_errcode"),
@@ -511,6 +529,8 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("wal", true),
     ("setlk_timeout", false),
     ("windowfunc", true),
+    // UTF-16 APIs (sqlite3_prepare16, sqlite3_column_text16, ...) and Tcl `encoding`
+    ("utf16", true),
     ("xfer_opt", true),
     // Explicitly disabled (out of scope):
     ("atomicwrite", false),
@@ -544,7 +564,6 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("stat4", false),
     ("unlock_notify", false),
     ("update_delete_limit", false),
-    ("utf16", false),
 ];
 
 /// Looks up a capability name in the explicit capability table.
@@ -2060,6 +2079,162 @@ fn dispatch_host_builtin(
 ) -> TclResult<String> {
     match builtin {
         "sqlite3" => open_db_cmd(host, interp, args),
+        "sqlite3_open" | "sqlite3_open16" => cmd_api_open(host, interp, builtin == "sqlite3_open16", args),
+        "sqlite3_test_errstr" => {
+            // test1.c test_errstr(): the first code (0..200) whose t1ErrorName() is the
+            // argument, then sqlite3ErrStr() of it
+            let name = args.first().map_or("", String::as_str);
+            let code = (0..200).find(|&i| sqlite_err_name(i) == name).unwrap_or(200);
+            // (sqlite3ErrStr(): codes outside aMsg[] are "unknown error")
+            Ok(if (code & 0xff) <= 28 && code != 100 && code != 101 {
+                ErrorCode::from_raw_primary(code).as_str()
+            } else if code == 100 {
+                "another row available"
+            } else if code == 101 {
+                "no more rows available"
+            } else {
+                "unknown error"
+            }
+            .to_string())
+        }
+        "sqlite3_next_stmt" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error("wrong # args: should be \"sqlite3_next_stmt DB STMT\"".to_owned()));
+            }
+            let h = host.borrow();
+            let Some(db_id) = h.resolve_db_id(&args[0]) else {
+                return Err(TclControl::Error(format!("no such db: {}", args[0])));
+            };
+            // (db->pVdbe: the most recently prepared statement first)
+            let mut ids: Vec<u64> = h
+                .stmts
+                .iter()
+                .filter(|(_, slot)| matches!(slot, StmtSlot::Present(rec) if rec.owner_db_id == db_id))
+                .filter_map(|(k, _)| k.strip_prefix("stmt").and_then(|n| n.parse().ok()))
+                .collect();
+            ids.sort_unstable_by(|a, b| b.cmp(a));
+            let after = args[1].strip_prefix("stmt").and_then(|n| n.parse::<u64>().ok());
+            let next = match after {
+                None => ids.first().copied(),
+                Some(cur) => ids.iter().copied().find(|&i| i < cur),
+            };
+            Ok(next.map_or_else(String::new, |i| format!("stmt{i}")))
+        }
+        "sqlite3_expired" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error("wrong # args: should be \"sqlite3_expired <STMT>\"".to_owned()));
+            }
+            let h = host.borrow();
+            let expired = match h.stmts.get(args[0].as_str()) {
+                Some(StmtSlot::Present(rec)) => rec.stmt.c_expired(),
+                _ => true,
+            };
+            Ok(if expired { "1" } else { "0" }.to_string())
+        }
+        "sqlite3_set_errmsg" => {
+            if args.len() != 3 {
+                return Err(TclControl::Error("wrong # args: should be \"sqlite3_set_errmsg DB ERRCODE ERRMSG\"".to_owned()));
+            }
+            if args[0].is_empty() {
+                return Ok("SQLITE_MISUSE".to_string());
+            }
+            let Some(db_id) = host.borrow().resolve_db_id(&args[0]) else {
+                return Err(TclControl::Error(format!("no such db: {}", args[0])));
+            };
+            let code = parse_tcl_int(args[1].trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[1])))? as i32;
+            let msg = if args[2].is_empty() {
+                ErrorCode::from_raw_primary(code & 0xff).as_str().to_string()
+            } else {
+                args[2].clone()
+            };
+            host.borrow_mut().set_db_error(db_id, code & 0xff, code, msg);
+            Ok("SQLITE_OK".to_string())
+        }
+        "sqlite_bind" => cmd_sqlite_bind(host, interp, args),
+        "sqlite3_close" | "sqlite3_close_v2" => cmd_api_close(host, interp, builtin, args),
+        "sqlite3_system_errno" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error("wrong # args: should be \"sqlite3_system_errno DB\"".to_owned()));
+            }
+            let id = host.borrow().resolve_db_id(&args[0]);
+            Ok(id.map_or(0, |id| API_OPEN_ERRNO.with(|m| m.borrow().get(&id.0).copied().unwrap_or(0))).to_string())
+        }
+        "sqlite3_errmsg16" => {
+            let dbn = args.first().map_or("db", String::as_str);
+            let message = if api_handle_closed(dbn) {
+                ErrorCode::Misuse.as_str().to_owned()
+            } else {
+                let h = host.borrow();
+                h.resolve_db_id(dbn)
+                    .map_or(ErrorCode::Ok.as_str(), |id| h.db_error_message(id))
+                    .to_owned()
+            };
+            interp.last_result_is_bytearray = true;
+            Ok(utf16_bytearray(&message, false))
+        }
+        "sqlite3_complete16" => {
+            let sql = utf16_arg_text(args.first().map_or("", String::as_str), None);
+            Ok(if sqliters_syntax::is_complete(&sql) { "1" } else { "0" }.to_string())
+        }
+        "sqlite3_prepare16" | "sqlite3_prepare16_v2" => cmd_prepare16(
+            host,
+            interp,
+            invoked_name,
+            if builtin == "sqlite3_prepare16" { PrepareMode::V1 } else { PrepareMode::V2 },
+            args,
+        ),
+        "sqlite3_column_text16" => {
+            let text = with_current_col_value(host, args, "sqlite3_column_text16", |v| match v {
+                None | Some(Value::Null) => None,
+                Some(Value::Blob(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                Some(val) => Some(value_to_tcl_str(val, "")),
+            })?;
+            Ok(text.map_or_else(String::new, |t| {
+                interp.last_result_is_bytearray = true;
+                utf16_bytearray(&t, true)
+            }))
+        }
+        "sqlite3_column_bytes16" => with_current_col_value(host, args, "sqlite3_column_bytes16", |v| {
+            match v {
+                None | Some(Value::Null) => 0,
+                Some(Value::Blob(b)) => String::from_utf8_lossy(b).encode_utf16().count() * 2,
+                Some(val) => value_to_tcl_str(val, "").encode_utf16().count() * 2,
+            }
+            .to_string()
+        }),
+        "sqlite3_column_name16" | "sqlite3_column_decltype16" => {
+            let text = if builtin == "sqlite3_column_name16" {
+                let name = cmd_col_name(host, args)?;
+                let in_range = args.len() == 2 && parse_tcl_int(args[1].trim()).is_some_and(|c| {
+                    c >= 0 && {
+                        let h = host.borrow();
+                        match h.stmts.get(args[0].as_str()) {
+                            Some(StmtSlot::Present(rec)) => (c as usize) < rec.stmt.column_names().len(),
+                            Some(StmtSlot::CheckedOut { column_names, .. }) => (c as usize) < column_names.len(),
+                            None => false,
+                        }
+                    }
+                });
+                in_range.then_some(name)
+            } else {
+                if args.len() != 2 {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_column_decltype16 STMT column\"".to_string(),
+                    ));
+                }
+                let col = parse_tcl_int(args[1].trim()).unwrap_or(-1);
+                let h = host.borrow();
+                match h.stmts.get(args[0].as_str()) {
+                    Some(StmtSlot::Present(rec)) if col >= 0 => rec.stmt.column_decltype(col as usize),
+                    _ => None,
+                }
+            };
+            Ok(text.map_or_else(String::new, |t| {
+                interp.last_result_is_bytearray = true;
+                utf16_bytearray(&t, true)
+            }))
+        }
         "run_thread_tests" => {
             if args.len() > 1 {
                 return Err(TclControl::Error("wrong # args: should be \"run_thread_tests ?print_warning?\"".to_owned()));
@@ -2299,6 +2474,9 @@ fn dispatch_host_builtin(
         }
         "sqlite3_errmsg" => {
             let dbn = args.first().map_or("db", String::as_str);
+            if api_handle_closed(dbn) {
+                return Ok(ErrorCode::Misuse.as_str().to_owned());
+            }
             let h = host.borrow();
             let message = h.resolve_db_id(dbn)
                 .map_or(ErrorCode::Ok.as_str(), |id| h.db_error_message(id));
@@ -2448,6 +2626,7 @@ fn dispatch_host_builtin(
             let _interp = enter_interp_scope(interp);
             cmd_create_collation_v2(host, invoked_name, args)
         }
+        "sqlite3_create_function" if args.len() == 1 => cmd_test_create_function(host, args),
         "sqlite3_create_function" => cmd_create_function_legacy(host, args),
         "sqlite3_create_function_v2" => {
             let _interp = enter_interp_scope(interp);
@@ -5027,13 +5206,8 @@ fn cmd_col_int(host: &SharedHost, wide: bool, args: &[String]) -> TclResult<Stri
         "sqlite3_column_int"
     };
     with_current_col_value(host, args, cmd, |v| {
-        let i = match v {
-            Some(Value::Integer(n)) => *n,
-            Some(Value::Real(r)) => *r as i64,
-            Some(Value::Text(s)) => parse_tcl_int(s.trim()).unwrap_or(0),
-            Some(Value::Blob(b)) => parse_tcl_int(String::from_utf8_lossy(b).trim()).unwrap_or(0),
-            Some(Value::Null) | None => 0,
-        };
+        // sqlite3_column_int64(): sqlite3VdbeIntValue(), the leading integer of a text
+        let i = v.map_or(0, Value::to_integer_lossy);
         if wide {
             i.to_string()
         } else {
@@ -5044,15 +5218,8 @@ fn cmd_col_int(host: &SharedHost, wide: bool, args: &[String]) -> TclResult<Stri
 
 fn cmd_col_double(host: &SharedHost, args: &[String]) -> TclResult<String> {
     with_current_col_value(host, args, "sqlite3_column_double", |v| {
-        let r = match v {
-            Some(Value::Real(f)) => *f,
-            Some(Value::Integer(n)) => *n as f64,
-            Some(Value::Text(s)) => parse_tcl_float(s.trim()).unwrap_or(0.0),
-            Some(Value::Blob(b)) => {
-                parse_tcl_float(String::from_utf8_lossy(b).trim()).unwrap_or(0.0)
-            }
-            Some(Value::Null) | None => 0.0,
-        };
+        // sqlite3_column_double(): sqlite3VdbeRealValue()
+        let r = v.map_or(0.0, Value::to_real_lossy);
         format_sqlite_real(r)
     })
 }
@@ -5181,7 +5348,8 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
                     let end = floor_utf8_boundary(raw, nb as usize);
                     Value::Text(raw[..end].to_string())
                 } else {
-                    Value::Text(raw.clone())
+                    // (a negative length: the text ends at its first NUL)
+                    Value::Text(raw.split('\0').next().unwrap_or("").to_string())
                 }
             } else {
                 Value::Text(raw.clone())
@@ -5237,7 +5405,7 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
     let bind_res = if idx_raw <= 0 {
         Err(SqliteError::new(
             ErrorCode::Range,
-            format!("column/bind index {idx_raw} out of range"),
+            "column index out of range".to_string(),
         ))
     } else if kind == "zeroblob" {
         let n = val.as_bytes().map_or(0, <[u8]>::len);
@@ -5302,16 +5470,48 @@ fn cmd_bind_param_name(host: &SharedHost, args: &[String]) -> TclResult<String> 
     let target = idx as usize;
     let h = host.borrow();
     let found = match h.stmts.get(id) {
-        Some(StmtSlot::Present(rec)) => rec
-            .stmt
-            .named_parameters()
-            .iter()
-            .find(|&(_, &v)| v == target)
-            .map(|(k, _)| k.clone()),
+        Some(StmtSlot::Present(rec)) => c_param_vlist(rec.stmt.sql())
+            .into_iter()
+            .find(|(_, v)| *v == target)
+            .map(|(k, _)| k),
         _ => None,
     }
     .unwrap_or_default();
     Ok(found)
+}
+
+/// `pParse->pVList` as `sqlite3ExprAssignVarNumber()` builds it from the host parameters of
+/// the statement, in order: `?` takes the next number and no name; `?NNN` is named "?NNN"
+/// unless its number already has a name; `:AAA` / `@AAA` / `$AAA` reuse the number of the
+/// same name or take the next one.
+fn c_param_vlist(sql: &str) -> Vec<(String, usize)> {
+    let end = sqliters_syntax::first_statement_end_offset(sql).min(sql.len());
+    let Ok(tokens) = sqliters_syntax::tokenize(&sql[..end]) else {
+        return Vec::new();
+    };
+    let mut n_var = 0usize;
+    let mut list: Vec<(String, usize)> = Vec::new();
+    for t in tokens.iter().filter(|t| t.kind == sqliters_syntax::TokenKind::Variable) {
+        let z = t.text;
+        if z == "?" {
+            n_var += 1;
+        } else if let Some(num) = z.strip_prefix('?') {
+            let Ok(x) = num.parse::<usize>() else { continue };
+            let add = if x > n_var {
+                n_var = x;
+                true
+            } else {
+                !list.iter().any(|(_, v)| *v == x)
+            };
+            if add {
+                list.push((z.to_string(), x));
+            }
+        } else if !list.iter().any(|(k, _)| k == z) {
+            n_var += 1;
+            list.push((z.to_string(), n_var));
+        }
+    }
+    list
 }
 
 fn cmd_bind_param_index(host: &SharedHost, args: &[String]) -> TclResult<String> {
@@ -5324,7 +5524,10 @@ fn cmd_bind_param_index(host: &SharedHost, args: &[String]) -> TclResult<String>
     let name = args[1].as_str();
     let h = host.borrow();
     let idx = match h.stmts.get(id) {
-        Some(StmtSlot::Present(rec)) => rec.stmt.named_parameters().get(name).copied().unwrap_or(0),
+        Some(StmtSlot::Present(rec)) => c_param_vlist(rec.stmt.sql())
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| v),
         _ => 0,
     };
     Ok(idx.to_string())
@@ -5858,11 +6061,7 @@ fn db_collate_cmd(
     let col_name = &args[0];
     let proc_name = args[1].clone();
     let (conn, _) = checkout_db_conn(host, db_id)?;
-    if proc_name.is_empty() {
-        conn.remove_collation(col_name)
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
-        return Ok(String::new());
-    }
+    // (tclsqlite.c DB_COLLATE: the collation is created with the script, even an empty one)
     register_tcl_collation(&conn, col_name, &proc_name, None)
 }
 
@@ -6985,6 +7184,34 @@ fn cmd_override_sum(host: &SharedHost, invoked_name: &str, args: &[String]) -> T
 
 struct LegacyCountAcc(i64);
 
+/// test1.c `t1CountStep` / `t1CountFinalize`: counts the non-NULL arguments (all rows without
+/// one); an argument 40 is a UTF-8 error and 41 a UTF-16 one ("abc") in the step function, a
+/// total of 42 an error in the finalize function.
+struct XCountAcc(i64);
+
+impl WindowAggregateInstance for XCountAcc {
+    fn step(&mut self, args: &[RuntimeValue]) -> Result<(), SqliteError> {
+        if args.first().is_none_or(|a| !a.value.is_null()) {
+            self.0 += 1;
+        }
+        if let Some(a) = args.first() {
+            match a.value.to_integer_lossy() as i32 {
+                40 => return Err(SqliteError::new(ErrorCode::Error, "value of 40 handed to x_count")),
+                41 => return Err(SqliteError::new(ErrorCode::Error, "abc")),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> Result<RuntimeValue, SqliteError> {
+        if self.0 == 42 {
+            return Err(SqliteError::new(ErrorCode::Error, "x_count totals to 42"));
+        }
+        Ok(RuntimeValue::plain(Value::Integer(self.0)))
+    }
+}
+
 impl WindowAggregateInstance for LegacyCountAcc {
     fn step(&mut self, _args: &[RuntimeValue]) -> Result<(), SqliteError> {
         self.0 += 1;
@@ -7017,11 +7244,11 @@ fn cmd_create_aggregate(
         Rc::clone(&db.conn)
     };
     conn.create_aggregate_function("x_count", 0, FunctionFlags::default(), || {
-        Box::new(LegacyCountAcc(0))
+        Box::new(XCountAcc(0))
     })
     .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     conn.create_aggregate_function("x_count", 1, FunctionFlags::default(), || {
-        Box::new(LegacyCountAcc(0))
+        Box::new(XCountAcc(0))
     })
     .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     conn.create_aggregate_function("legacy_count", 0, FunctionFlags::default(), || {
@@ -7049,8 +7276,38 @@ fn cmd_add_test_collate(
         };
         Rc::clone(&db.conn)
     };
-    let _ = conn.create_collation("test_collate", |lhs, rhs| lhs.cmp(rhs));
-    Ok(String::new())
+    // test1.c test_collate(): "test_collate" for UTF-8, UTF-16LE and UTF-16BE (each set when
+    // its flag is true, else cleared); the function calls the Tcl proc `test_collate ENC A B`
+    let mut rc = Ok(());
+    for (i, (enc, label)) in [
+        (TextEncoding::Utf8, "UTF-8"),
+        (TextEncoding::Utf16Le, "UTF-16LE"),
+        (TextEncoding::Utf16Be, "UTF-16BE"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let on = args.get(i + 1).is_some_and(|v| parse_tcl_bool(v).unwrap_or(false));
+        let cb: Option<sqliters_core::execution_context::CollationFn> = on.then(|| {
+            let f: sqliters_core::execution_context::CollationFn = std::sync::Arc::new(move |a: &str, b: &str| {
+                let line = format_list(&["test_collate".to_string(), label.to_string(), a.to_string(), b.to_string()]);
+                let n = match eval_global_in_active_interp(&line) {
+                    Some((Ok(r), _)) => parse_tcl_int(r.trim()).unwrap_or(0),
+                    _ => 0,
+                };
+                Ok(n.cmp(&0))
+            });
+            f
+        });
+        rc = conn.create_collation_for_encoding("test_collate", enc, cb);
+        if rc.is_err() {
+            break;
+        }
+    }
+    match rc {
+        Ok(()) => Ok(String::new()),
+        Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code & 0xff).to_string())),
+    }
 }
 
 fn cmd_create_collation_v2(
@@ -7318,8 +7575,11 @@ fn cmd_delete_function(
         };
         Rc::clone(&db.conn)
     };
-    let _ = conn.remove_scalar_function(fn_name, -1);
-    Ok("SQLITE_OK".to_string())
+    // (test1.c: the name of the result code of sqlite3_create_function / _collation)
+    match conn.remove_scalar_function(fn_name, -1) {
+        Ok(_) => Ok("SQLITE_OK".to_string()),
+        Err(e) => Ok(sqlite_err_name(e.extended_code & 0xff).to_string()),
+    }
 }
 
 fn cmd_delete_collation(
@@ -7342,8 +7602,11 @@ fn cmd_delete_collation(
         };
         Rc::clone(&db.conn)
     };
-    let _ = conn.remove_collation(col_name);
-    Ok("SQLITE_OK".to_string())
+    // (test1.c: the name of the result code of sqlite3_create_function / _collation)
+    match conn.remove_collation(col_name) {
+        Ok(_) => Ok("SQLITE_OK".to_string()),
+        Err(e) => Ok(sqlite_err_name(e.extended_code & 0xff).to_string()),
+    }
 }
 
 fn cmd_busy_timeout(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
@@ -8795,4 +9058,405 @@ fn cmd_bind_text16(host: &SharedHost, args: &[String]) -> TclResult<String> {
             Err(TclControl::Error(sqlite_err_name(eff).to_string()))
         }
     }
+}
+
+thread_local! {
+    /// `sqlite3_system_errno()` of the connections whose `sqlite3_open()` failed.
+    static API_OPEN_ERRNO: RefCell<HashMap<u64, i32>> = RefCell::new(HashMap::new());
+    /// Pointers of the connections `sqlite3_close` closed.
+    static API_CLOSED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+fn api_handle_closed(token: &str) -> bool {
+    API_CLOSED.with(|c| c.borrow().contains(token))
+}
+
+/// The UTF-16 (native byte order) bytes of `text` as a Tcl byte array, with the two-byte
+/// terminator when `terminated` (test1.c returns `n+2` bytes from the `*16` column calls).
+fn utf16_bytearray(text: &str, terminated: bool) -> String {
+    let mut out: String = text.encode_utf16().flat_map(u16::to_le_bytes).map(char::from).collect();
+    if terminated {
+        out.push('\0');
+        out.push('\0');
+    }
+    out
+}
+
+/// The text of a UTF-16 Tcl byte array: its first `n_bytes` bytes (all when `None`), up to a
+/// 0x0000 code unit.
+fn utf16_arg_text(arg: &str, n_bytes: Option<usize>) -> String {
+    let bytes: Vec<u8> = arg.chars().map(|c| (c as u32 & 0xff) as u8).collect();
+    let end = n_bytes.map_or(bytes.len(), |n| n.min(bytes.len()));
+    let mut units = Vec::new();
+    for c in bytes[..end].chunks_exact(2) {
+        let u = u16::from_le_bytes([c[0], c[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// test1.c `test_open` / `test_open16`: `sqlite3_open ?FILENAME? ?OPTIONS?` returns the
+/// connection pointer even when the open failed (its error code is then SQLITE_CANTOPEN).
+fn cmd_api_open(host: &SharedHost, interp: &mut TclInterp, utf16: bool, args: &[String]) -> TclResult<String> {
+    if args.len() > 2 || (utf16 && args.len() != 2) {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{} filename options-list\"",
+            if utf16 { "sqlite3_open16" } else { "sqlite3_open" }
+        )));
+    }
+    let name = match args.first() {
+        None => String::new(),
+        Some(a) if utf16 => utf16_arg_text(a, None),
+        Some(a) => a.clone(),
+    };
+    let (opts, vfs) = {
+        let mut h = host.borrow_mut();
+        h.sqlite_initialized = true;
+        (h.open_options(), h.disk_vfs())
+    };
+    let mut flags = OpenFlags::READWRITE | OpenFlags::CREATE;
+    let path = if name.is_empty() {
+        None
+    } else if name == ":memory:" {
+        flags = flags | OpenFlags::MEMORY;
+        Some(PathBuf::from(&name))
+    } else {
+        Some(interp.resolve_path(&name))
+    };
+    let opened = {
+        let _interp = enter_interp_scope(interp);
+        Connection::open_with_vfs_and_options(Arc::clone(&vfs), path.as_deref(), flags, opts.clone())
+    };
+    let (conn, failure) = match opened {
+        Ok(conn) => (conn, None),
+        Err(e) => {
+            // (C returns a connection that holds the error; an unopened in-memory
+            // connection stands in for it)
+            let _interp = enter_interp_scope(interp);
+            let stand_in = Connection::open_with_vfs_and_options(
+                vfs,
+                Some(Path::new(":memory:")),
+                OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY,
+                opts,
+            )
+            .map_err(|e2| TclControl::Error(sqlite_err_text(&e2)))?;
+            (stand_in, Some(e))
+        }
+    };
+    let _ = conn.set_working_dir(Some(interp.cwd.clone()));
+    let _ = conn.set_enable_test_functions(true);
+    if utf16 && failure.is_none() {
+        // sqlite3_open16(): a new database is UTF-16 in the native byte order
+        let _ = conn.execute_batch("PRAGMA encoding='UTF-16le'");
+    }
+    let cmd_name = {
+        let h = host.borrow();
+        format!("::sqlite3_open#{}", h.next_db_id)
+    };
+    let (db_id, ptr) = host.borrow_mut().register_new_db(cmd_name, conn);
+    if let Some(e) = failure {
+        let code = e.extended_code;
+        // (sqlite3_open(): the message of the error code, not the OS error)
+        let message = ErrorCode::from_raw_primary(code & 0xff).as_str().to_owned();
+        host.borrow_mut().set_db_error(db_id, code & 0xff, code, message);
+        API_OPEN_ERRNO.with(|m| m.borrow_mut().insert(db_id.0, 2));
+    }
+    Ok(ptr)
+}
+
+/// test1.c `sqlite_test_close` / `_v2`: the name of the result code of `sqlite3_close()`.
+fn cmd_api_close(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[String]) -> TclResult<String> {
+    if args.len() != 1 {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{cmd} DB\"")));
+    }
+    if api_handle_closed(&args[0]) {
+        // (sqlite3SafetyCheckSickOrOk() on a closed connection)
+        return Ok("SQLITE_MISUSE".to_string());
+    }
+    let Some(db_id) = host.borrow().resolve_db_id(&args[0]) else {
+        return Err(TclControl::Error(format!("no such db: {}", args[0])));
+    };
+    let name = {
+        let h = host.borrow();
+        h.cmd_table
+            .iter()
+            .find(|(_, t)| matches!(t, HostCmdTarget::Db(id) if *id == db_id))
+            .map(|(n, _)| n.clone())
+    };
+    let res = {
+        let _interp = enter_interp_scope(interp);
+        db_close_cmd(host, name.as_deref().unwrap_or(&args[0]), db_id)
+    };
+    match res {
+        Ok(_) => {
+            API_OPEN_ERRNO.with(|m| m.borrow_mut().remove(&db_id.0));
+            API_CLOSED.with(|c| c.borrow_mut().insert(format!("0x{:x}", db_id.0)));
+            if let Some(n) = name {
+                delete_host_cmd_if_exists(host, interp, &n);
+            }
+            Ok("SQLITE_OK".to_string())
+        }
+        Err(_) => Ok("SQLITE_BUSY".to_string()),
+    }
+}
+
+/// test1.c `test_prepare16` / `test_prepare16_v2`: `DB SQL BYTES ?TAILVAR?` with SQL a UTF-16
+/// byte array; the tail is the rest of that byte array.
+fn cmd_prepare16(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    cmd_name: &str,
+    mode: PrepareMode,
+    args: &[String],
+) -> TclResult<String> {
+    if args.len() != 3 && args.len() != 4 {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{cmd_name} DB sql bytes ?tailvar?\""
+        )));
+    }
+    let n_bytes = parse_tcl_int(args[2].trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[2])))?;
+    let raw: Vec<u8> = args[1].chars().map(|c| (c as u32 & 0xff) as u8).collect();
+    let sql = utf16_arg_text(&args[1], (n_bytes >= 0).then_some(n_bytes as usize));
+    const TAIL: &str = "::__sqliters_prepare16_tail";
+    let mut inner_args = vec![args[0].clone(), sql.clone(), "-1".to_string()];
+    if args.len() == 4 {
+        inner_args.push(TAIL.to_string());
+    }
+    let res = cmd_prepare(host, interp, cmd_name, mode, &inner_args);
+    if let Some(tail_var) = args.get(3) {
+        let tail8 = interp.get_var(TAIL).unwrap_or_default();
+        let _ = interp.unset_var(TAIL, true);
+        if res.is_ok() {
+            // sqlite3Prepare16(): the tail points into the UTF-16 text after the characters
+            // the statement used
+            let used = sql.len().saturating_sub(tail8.len());
+            let used_units = sql[..floor_utf8_boundary(&sql, used)].encode_utf16().count();
+            let tail: String = raw.iter().skip(used_units * 2).map(|&b| char::from(b)).collect();
+            interp.set_var(tail_var, tail).map_err(TclControl::Error)?;
+        }
+    }
+    res
+}
+
+/// test1.c `test_bind`: `sqlite_bind STMT IDX VALUE (null|static|static-nbytes|normal|blob10)`.
+fn cmd_sqlite_bind(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
+    if args.len() != 4 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite_bind VM IDX VALUE (null|static|normal)\"".to_string(),
+        ));
+    }
+    let idx = parse_tcl_int(args[1].trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[1])))?;
+    let static_value = || interp.get_var("::sqlite_static_bind_value").unwrap_or_default();
+    let value = match args[3].as_str() {
+        "null" => Value::Null,
+        "static" => Value::Text(static_value()),
+        "static-nbytes" => {
+            let v = static_value();
+            let n = interp
+                .get_var("::sqlite_static_bind_nbyte")
+                .ok()
+                .and_then(|n| parse_tcl_int(n.trim()))
+                .unwrap_or(-1);
+            if n >= 0 {
+                let end = floor_utf8_boundary(&v, n as usize);
+                Value::Text(v[..end].to_string())
+            } else {
+                Value::Text(v)
+            }
+        }
+        "normal" => Value::Text(args[2].clone()),
+        "blob10" => Value::Text("abc\0xyz\0pq".to_string()),
+        _ => {
+            return Err(TclControl::Error(
+                "4th argument should be \"null\" or \"static\" or \"normal\"".to_string(),
+            ));
+        }
+    };
+    let mut h = host.borrow_mut();
+    let Some(StmtSlot::Present(rec)) = h.stmts.get_mut(args[0].as_str()) else {
+        return Err(TclControl::Error(format!("no such vm: {}", args[0])));
+    };
+    let res = if idx <= 0 {
+        Err(SqliteError::new(ErrorCode::Range, "column index out of range"))
+    } else {
+        rec.stmt.bind(idx as usize, value).map(|_| ())
+    };
+    match res {
+        Ok(()) => Ok(String::new()),
+        Err(e) => {
+            let code = e.extended_code & 0xff;
+            Err(TclControl::Error(format!("({code}) {}", ErrorCode::from_raw_primary(code).as_str())))
+        }
+    }
+}
+
+/// test1.c `test_create_function`: `sqlite3_create_function DB` registers the SQL functions
+/// the tests use (`x_coalesce`, `hex8`, `hex16`, `tkt2213func`, `counter1`, `counter2`,
+/// `intreal`, `add_text_type`, `add_int_type`, `add_real_type`, `strtod`, `dtostr`).
+fn cmd_test_create_function(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let conn = {
+        let h = host.borrow();
+        let Some(id) = h.resolve_db_id(&args[0]) else {
+            return Err(TclControl::Error(format!("no such db: {}", args[0])));
+        };
+        let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
+            return Err(TclControl::Error(format!("no such db: {}", args[0])));
+        };
+        Rc::clone(&db.conn)
+    };
+    let text_of = |v: &Value| -> Option<String> {
+        match v {
+            Value::Null => None,
+            Value::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            other => Some(other.to_text_lossy()),
+        }
+    };
+    let mut rc: Result<(), SqliteError> = Ok(());
+    let mut reg = |r: Result<(), SqliteError>| {
+        if rc.is_ok() {
+            rc = r;
+        }
+    };
+    // t1_ifnullFunc: the text of the first argument that is not NULL
+    reg(conn.create_scalar_function("x_coalesce", -1, FunctionFlags::NONE, move |args| {
+        for a in args {
+            if let Some(t) = text_of(&a.value) {
+                return Ok(Value::Text(t).into());
+            }
+        }
+        Ok(RuntimeValue::null())
+    }));
+    // hex8Func: the UTF-8 bytes of the text in lower-case hex (at most 98 of them)
+    reg(conn.create_scalar_function("hex8", 1, FunctionFlags::DETERMINISTIC, move |args| {
+        let t = text_of(&args[0].value).unwrap_or_default();
+        let hex: String = t.bytes().take_while(|&b| b != 0).take(98).map(|b| format!("{b:02x}")).collect();
+        Ok(Value::Text(hex).into())
+    }));
+    // hex16Func: each UTF-16 code unit as "%04x" of its low byte (at most 96 of them)
+    reg(conn.create_scalar_function("hex16", 1, FunctionFlags::DETERMINISTIC, move |args| {
+        let t = text_of(&args[0].value).unwrap_or_default();
+        let hex: String = t
+            .encode_utf16()
+            .take_while(|&u| u != 0)
+            .take(96)
+            .map(|u| format!("{:04x}", u & 0xff))
+            .collect();
+        Ok(Value::Text(hex).into())
+    }));
+    // tkt2213Function: a copy of the text of the argument
+    reg(conn.create_scalar_function("tkt2213func", 1, FunctionFlags::NONE, move |args| {
+        Ok(match text_of(&args[0].value) {
+            Some(t) => Value::Text(t).into(),
+            None => Value::Text(String::new()).into(),
+        })
+    }));
+    // nondeterministicFunction: one counter shared by counter1() and counter2()
+    let counter = Arc::new(AtomicI64::new(0));
+    for (name, flags) in [("counter1", FunctionFlags::NONE), ("counter2", FunctionFlags::DETERMINISTIC)] {
+        let c = Arc::clone(&counter);
+        reg(conn.create_scalar_function(name, -1, flags, move |_| {
+            Ok(Value::Integer(c.fetch_add(1, Ordering::Relaxed)).into())
+        }));
+    }
+    // intrealFunction: the integer value of the argument as a REAL (MEM_IntReal)
+    reg(conn.create_scalar_function("intreal", 1, FunctionFlags::NONE, move |args| {
+        Ok(Value::Real(args[0].value.to_integer_lossy() as f64).into())
+    }));
+    // add_text_type / add_int_type / add_real_type: the argument itself
+    for name in ["add_text_type", "add_int_type", "add_real_type"] {
+        reg(conn.create_scalar_function(name, 1, FunctionFlags::NONE, move |args| Ok(args[0].clone())));
+    }
+    // shellStrtod: C strtod() of the text
+    reg(conn.create_scalar_function("strtod", 1, FunctionFlags::NONE, move |args| {
+        let Some(t) = text_of(&args[0].value) else { return Ok(RuntimeValue::null()) };
+        Ok(Value::Real(c_strtod(&t)).into())
+    }));
+    // shellDtostr: printf("%#+.*e", n, r) with n = 26 by default, in 1..=350
+    for n_args in [1, 2] {
+        reg(conn.create_scalar_function("dtostr", n_args, FunctionFlags::NONE, move |args| {
+            let r = args[0].value.to_real_lossy();
+            let n = if args.len() >= 2 { args[1].value.to_integer_lossy() as i32 } else { 26 };
+            Ok(Value::Text(c_printf_sharp_plus_e(r, n.clamp(1, 350) as usize)).into())
+        }));
+    }
+    match rc {
+        Ok(()) => Ok(String::new()),
+        Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code & 0xff).to_string())),
+    }
+}
+
+/// C `strtod(z, 0)`: the longest prefix of `z` (after white space) that is a decimal number,
+/// "inf"/"infinity" or "nan"; 0.0 when there is none.
+fn c_strtod(z: &str) -> f64 {
+    let s = z.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let rest = s[i..].to_ascii_lowercase();
+    let neg = s.starts_with('-');
+    if rest.starts_with("inf") {
+        return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    if rest.starts_with("nan") {
+        return f64::NAN;
+    }
+    let start_digits = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut digits = i - start_digits;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let f = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        digits += i - f;
+    }
+    if digits == 0 {
+        return 0.0;
+    }
+    let mantissa_end = i;
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let e0 = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > e0 {
+            i = j;
+        }
+    }
+    let end = if i > mantissa_end { i } else { mantissa_end };
+    s[..end].parse::<f64>().unwrap_or(0.0)
+}
+
+/// C `printf("%#+.*e", n, r)`.
+fn c_printf_sharp_plus_e(r: f64, n: usize) -> String {
+    if r.is_nan() {
+        return if r.is_sign_negative() { "-nan".to_string() } else { "+nan".to_string() };
+    }
+    if r.is_infinite() {
+        return if r < 0.0 { "-inf".to_string() } else { "+inf".to_string() };
+    }
+    let s = format!("{:.*e}", n, r.abs());
+    let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let sign = if r.is_sign_negative() { '-' } else { '+' };
+    let esign = if exp < 0 { '-' } else { '+' };
+    let mut mant = mant.to_string();
+    if !mant.contains('.') {
+        mant.push('.');
+    }
+    format!("{sign}{mant}e{esign}{:02}", exp.abs())
 }

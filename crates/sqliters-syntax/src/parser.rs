@@ -3614,7 +3614,13 @@ impl<'a> Parser<'a> {
                         FunctionArgs::Exprs(Vec::new())
                     } else if self.eat(TokenKind::Star) {
                         self.expect(TokenKind::Rp)?;
-                        FunctionArgs::Star
+                        // parse.y `idj LP STAR RP`: sqlite3ExprFunction(pParse, 0, ..) — a call
+                        // without arguments (the engine keeps count(*) apart)
+                        if first.eq_ignore_ascii_case("count") {
+                            FunctionArgs::Star
+                        } else {
+                            FunctionArgs::Exprs(Vec::new())
+                        }
                     } else {
                         if self.eat(TokenKind::Distinct) {
                             distinct = true;
