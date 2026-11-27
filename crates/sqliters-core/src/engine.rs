@@ -4644,8 +4644,9 @@ pub fn execute_statement(
                 unreachable!();
             };
             let r = exec_vacuum(ctx, schema.as_deref(), into.as_ref(), params);
-            // sqlite3RunVacuum() ends with sqlite3ResetAllSchemasOfConnection()
-            ctx.db_set.c_reset_all_schemas();
+            // sqlite3RunVacuum() ends with sqlite3ResetAllSchemasOfConnection(), which
+            // expires no statement (see `build_vacuum_image` for the CREATE INDEX that does)
+            ctx.db_set.c_clear_all_schemas();
             r
         }
         StmtCategory::IncrementalVacuum => {
@@ -50218,6 +50219,10 @@ fn build_vacuum_image(
             sqliters_types::dtrace!("TR|xf|open|root={} bulk=1", idx_root);
         }
         new_index_roots.push((ci.name.name.to_ascii_lowercase(), idx_root));
+        // The CREATE INDEX program ends with OP_Expire 0 1 (sqlite3CreateIndex): every
+        // prepared statement of the connection is expired (advisory). VACUUM expires nothing
+        // itself, so a database without such an index leaves the statements as they are.
+        ctx.stmt_tx.advisory_expired_all = true;
     }
 
     // (3) "INSERT INTO vacuum_db.x SELECT * FROM main.x" for every table of the NEW file's

@@ -13054,16 +13054,21 @@ impl Statement {
                     },
                 );
                 inner.activity.remove(hid);
+                // The CREATE INDEX statements of the rebuild expired every prepared statement
+                // (OP_Expire 0 1), whatever happened after them.
+                if stmt_tx.advisory_expired_all {
+                    inner.advisory_expire_generation += 1;
+                }
                 // sqlite3RunVacuum() ends (`end_of_vacuum:`) with
                 // sqlite3ResetAllSchemasOfConnection(), except for the errors it returns
-                // before it starts.
+                // before it starts. That expires no statement (unlike sqlite3RollbackAll).
                 let early = matches!(
                     &res,
                     Err(engine::VacuumFail::Clean(e))
                         if e.message.starts_with("cannot VACUUM") || e.message == "non-text filename"
                 );
                 if !early {
-                    inner.db_set.c_reset_all_schemas();
+                    inner.db_set.c_clear_all_schemas();
                 }
                 if let Some(sim_err) = inner.take_simulated_cleanup_error() {
                     let p_err = inner.poison_with(sim_err);
