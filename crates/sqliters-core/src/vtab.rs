@@ -180,6 +180,10 @@ pub struct ConnectedVTabEntry {
     /// The prepared statements whose programs use the instance (C: the `P4_VTAB` operands
     /// that lock the VTable), see `VTabRegistry::note_stmt_ref`.
     pub stmt_refs: u32,
+    /// A retired instance whose schema reference is not dropped yet: DETACH has moved it to
+    /// `db->pDisconnect`, and the next `sqlite3VtabUnlockList` unlocks it (see
+    /// `VTabRegistry::retire_detached`).
+    pub unlock_pending: bool,
 }
 
 impl ConnectedVTabEntry {
@@ -528,13 +532,23 @@ impl VTabRegistry {
         let id = entry.instance_id;
         let key = entry.table_name.to_ascii_lowercase();
         let bucket = self.connected.entry(key).or_default();
-        if let Some(slot) = bucket
+        let replaced = match bucket
             .iter_mut()
             .find(|e| e.db_name.eq_ignore_ascii_case(&entry.db_name))
         {
-            *slot = entry;
-        } else {
-            bucket.push(entry);
+            Some(slot) => Some(std::mem::replace(slot, entry)),
+            None => {
+                bucket.push(entry);
+                None
+            }
+        };
+        // A table has one VTable per connection (sqlite3VtabCallConnect connects only when
+        // sqlite3GetVTable finds none): an instance still registered under the name belongs
+        // to a Table object that is gone, whose VTable C has moved to `db->pDisconnect`. It
+        // is disconnected like a retired one, once nothing holds it.
+        if let Some(old) = replaced.filter(|old| old.instance_id != id) {
+            self.retired.push(ConnectedVTabEntry { unlock_pending: false, ..old });
+            self.reap_retired();
         }
         id
     }
@@ -608,6 +622,7 @@ impl VTabRegistry {
     /// a schema, and stays.
     pub fn retire_schemas(&mut self, db_names: Option<&[String]>) {
         if self.connected.is_empty() {
+            self.unlock_pending();
             return;
         }
         let in_scope = |db: &str| {
@@ -626,7 +641,46 @@ impl VTabRegistry {
             !bucket.is_empty()
         });
         self.retired.extend(removed);
+        // (the schema is read again, or ResetAll ends, with sqlite3VtabUnlockList: the
+        // instances a DETACH left on `db->pDisconnect` are unlocked too)
+        for entry in &mut self.retired {
+            entry.unlock_pending = false;
+        }
         self.reap_retired();
+    }
+
+    /// DETACH of database `db_name` (`detachFunc`: sqlite3BtreeClose frees the schema, whose
+    /// sqlite3SchemaClear puts its VTables on `db->pDisconnect`): the instances retire with
+    /// their schema reference held until the next [`Self::unlock_pending`] (the next
+    /// statement prepared, or prepared again after the DETACH expired it; the close of the
+    /// connection). An eponymous table belongs to its module and stays.
+    pub fn retire_detached(&mut self, db_name: &str) {
+        let mut removed = Vec::new();
+        self.connected.retain(|_, bucket| {
+            let mut i = 0;
+            while i < bucket.len() {
+                if !bucket[i].is_eponymous && bucket[i].db_name.eq_ignore_ascii_case(db_name) {
+                    let mut entry = bucket.swap_remove(i);
+                    entry.unlock_pending = true;
+                    removed.push(entry);
+                } else {
+                    i += 1;
+                }
+            }
+            !bucket.is_empty()
+        });
+        self.retired.extend(removed);
+    }
+
+    /// `sqlite3VtabUnlockList` (sqlite3Prepare): the schema references a DETACH left are
+    /// dropped, and the instances nothing else holds are disconnected.
+    pub fn unlock_pending(&mut self) {
+        if self.retired.iter().any(|e| e.unlock_pending) {
+            for entry in &mut self.retired {
+                entry.unlock_pending = false;
+            }
+            self.reap_retired();
+        }
     }
 
     /// The entry of instance `id`, current or retired.
@@ -679,8 +733,9 @@ impl VTabRegistry {
         self.reap_retired();
     }
 
-    /// `sqlite3VtabUnlock` reaching zero: a retired instance that neither a prepared
-    /// statement, the open transaction nor a running callback holds is disconnected.
+    /// `sqlite3VtabUnlock` reaching zero: a retired instance that neither its schema (see
+    /// `unlock_pending`), a prepared statement, the open transaction nor a running callback
+    /// holds is disconnected.
     fn reap_retired(&mut self) {
         if self.retired.is_empty() {
             return;
@@ -689,6 +744,7 @@ impl VTabRegistry {
         while i < self.retired.len() {
             let e = &self.retired[i];
             if e.stmt_refs == 0
+                && !e.unlock_pending
                 && !e.in_tx
                 && matches!(e.state, VTabInstanceState::Available(_))
             {
@@ -827,35 +883,6 @@ impl VTabRegistry {
             .into_iter()
             .map(|e| (e.instance_id, e.db_name.clone(), e.table_name.clone()))
             .collect()
-    }
-
-    /// Disconnects all connected virtual tables belonging to `db_name` (e.g. on `DETACH` or schema reload).
-    pub fn disconnect_schema(&mut self, db_name: &str) {
-        let mut removed_entries = Vec::new();
-        self.connected.retain(|_, bucket| {
-            let mut i = 0;
-            while i < bucket.len() {
-                if bucket[i].db_name.eq_ignore_ascii_case(db_name) {
-                    removed_entries.push(bucket.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            !bucket.is_empty()
-        });
-        let mut i = 0;
-        while i < self.retired.len() {
-            if self.retired[i].db_name.eq_ignore_ascii_case(db_name) {
-                removed_entries.push(self.retired.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        for mut entry in removed_entries {
-            if let VTabInstanceState::Available(ref mut vt) = entry.state {
-                let _ = vt.disconnect();
-            }
-        }
     }
 
     /// Disconnects all connected virtual tables across all schemas (`sqlite3_close`).
@@ -1777,6 +1804,7 @@ pub fn ensure_vtab_connected(
             busy_addr: 0,
             p4_id: 0,
             stmt_refs: 0,
+            unlock_pending: false,
         };
         let registry = ctx.db_set.vtab_registry_mut();
         let id = registry.insert_connected(entry);
@@ -1827,6 +1855,7 @@ pub fn ensure_vtab_connected(
                 busy_addr: 0,
                 p4_id: 0,
                 stmt_refs: 0,
+                unlock_pending: false,
             };
             ctx.db_set.vtab_registry_mut().insert_connected(entry);
             return Ok(Some((db_name, mod_name, declared, effective_risk)));
@@ -4674,6 +4703,7 @@ mod tests {
             busy_addr: 0,
             p4_id: 0,
             stmt_refs: 0,
+            unlock_pending: false,
         }
     }
 
@@ -4732,5 +4762,111 @@ mod tests {
             reg.mark_joined_tx("main", "no_such_table");
             assert_eq!(reg.active_tx_vtabs(), want, "round {round}");
         }
+    }
+
+    /// A table object that records its xDisconnect calls in a shared log.
+    struct LoggedTable(u32, Arc<std::sync::Mutex<Vec<u32>>>);
+
+    impl VirtualTable for LoggedTable {
+        fn best_index(&self, _info: &mut VTabIndexInfo) -> Result<()> {
+            Ok(())
+        }
+
+        fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+            Err(SqliteError::new(ErrorCode::Error, "no cursor"))
+        }
+
+        fn disconnect(&mut self) -> Result<()> {
+            self.1.lock().unwrap().push(self.0);
+            Ok(())
+        }
+    }
+
+    fn logged(
+        db_name: &str,
+        table_name: &str,
+        tag: u32,
+        log: &Arc<std::sync::Mutex<Vec<u32>>>,
+    ) -> ConnectedVTabEntry {
+        ConnectedVTabEntry {
+            state: VTabInstanceState::Available(Box::new(LoggedTable(tag, log.clone()))),
+            ..entry(db_name, table_name)
+        }
+    }
+
+    /// The instance a schema clear retires is disconnected once the statements that hold it
+    /// are finalized, or prepared again for the instance connected anew (after it).
+    #[test]
+    fn retired_instance_waits_for_the_statements_that_hold_it() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reg = VTabRegistry::new();
+        let old = reg.insert_connected(logged("main", "e", 1, &log));
+        for handle in [10, 11] {
+            reg.enter_stmt(Some(handle));
+            reg.note_stmt_ref(old);
+            reg.note_stmt_ref(old);
+        }
+        reg.enter_stmt(None);
+        reg.retire_schemas(None);
+        assert!(log.lock().unwrap().is_empty());
+        reg.release_stmt(10);
+        assert!(log.lock().unwrap().is_empty());
+        // Statement 11 is prepared again: the new program connects instance 2 first.
+        let (program, prev) = reg.begin_program();
+        assert_eq!(prev, None);
+        let new = reg.insert_connected(logged("main", "e", 2, &log));
+        reg.note_stmt_ref(new);
+        reg.enter_stmt(prev);
+        assert!(log.lock().unwrap().is_empty());
+        reg.adopt_program(program, 11);
+        assert_eq!(*log.lock().unwrap(), [1]);
+        reg.release_stmt(11);
+        assert_eq!(*log.lock().unwrap(), [1]);
+        assert!(reg.get_connected("main", "e").is_some());
+        // An unheld instance goes with the schema clear itself.
+        reg.retire_schemas(Some(&["main".to_owned()]));
+        assert_eq!(*log.lock().unwrap(), [1, 2]);
+    }
+
+    /// DETACH leaves the schema reference until the next sqlite3VtabUnlockList; a statement
+    /// that holds the instance keeps it after that.
+    #[test]
+    fn detached_instance_waits_for_the_next_unlock() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reg = VTabRegistry::new();
+        reg.insert_connected(logged("aux", "a", 1, &log));
+        let held = reg.insert_connected(logged("aux", "b", 2, &log));
+        reg.insert_connected(logged("main", "c", 3, &log));
+        reg.enter_stmt(Some(7));
+        reg.note_stmt_ref(held);
+        reg.enter_stmt(None);
+        reg.retire_detached("AUX");
+        assert!(log.lock().unwrap().is_empty());
+        assert!(reg.get_connected("aux", "a").is_none());
+        reg.unlock_pending();
+        assert_eq!(*log.lock().unwrap(), [1]);
+        reg.release_stmt(7);
+        assert_eq!(*log.lock().unwrap(), [1, 2]);
+        assert!(reg.get_connected("main", "c").is_some());
+    }
+
+    /// An instance still registered under the name of a table connected anew is disconnected
+    /// (once nothing holds it), not dropped.
+    #[test]
+    fn replaced_instance_is_disconnected() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reg = VTabRegistry::new();
+        let first = reg.insert_connected(logged("main", "e", 1, &log));
+        reg.enter_stmt(Some(3));
+        reg.note_stmt_ref(first);
+        reg.enter_stmt(None);
+        reg.insert_connected(logged("main", "E", 2, &log));
+        assert!(log.lock().unwrap().is_empty());
+        reg.release_stmt(3);
+        assert_eq!(*log.lock().unwrap(), [1]);
+        reg.insert_connected(logged("main", "e", 3, &log));
+        assert_eq!(*log.lock().unwrap(), [1, 2]);
+        reg.disconnect_all();
+        assert_eq!(*log.lock().unwrap(), [1, 2, 3]);
     }
 }

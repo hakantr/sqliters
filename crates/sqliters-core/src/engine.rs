@@ -39553,6 +39553,7 @@ fn exec_create_virtual_table(
             busy_addr: 0,
             p4_id: 0,
             stmt_refs: 0,
+            unlock_pending: false,
         });
     // vtab.c `sqlite3VtabCallCreate`: the new table joins the transaction (`addToVTrans`)
     // without an xBegin call.

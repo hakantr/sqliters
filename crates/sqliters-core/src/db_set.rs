@@ -1694,7 +1694,9 @@ impl DatabaseSet {
             self.temp_trigger_bindings.clear();
             let temp_inst = self.slots[1].schema_instance_id;
             self.invalidate_blobs_for_instance(temp_inst);
-            self.vtab_registry.disconnect_schema("temp");
+            // (invalidateTempStorage: sqlite3BtreeClose frees the temp schema, and the
+            // sqlite3ResetAllSchemasOfConnection that follows unlocks its VTables)
+            self.vtab_registry.retire_schemas(Some(&["temp".to_owned()]));
             return Ok(true);
         }
         Ok(false)
@@ -2272,7 +2274,7 @@ impl DatabaseSet {
             )));
         }
         let mut removed = self.slots.remove(idx);
-        self.vtab_registry.disconnect_schema(&removed.name);
+        self.vtab_registry.retire_detached(&removed.name);
         let redirected = self.detach_temp_triggers(removed.schema_instance_id);
         if let Some(ref mut bt) = removed.btree {
             bt.close_with_wal_checkpoint(!self.no_ckpt_on_close)?;

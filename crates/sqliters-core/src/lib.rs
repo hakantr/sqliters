@@ -9935,7 +9935,9 @@ impl Statement {
     ) -> Result<Self> {
         // tokenize.c:616–617 clears interruptions only when no VM is active.
         inner.clear_idle_interrupt(shared);
-        // The virtual tables the new program uses (its `P4_VTAB` operands).
+        // (sqlite3Prepare: sqlite3VtabUnlockList) The virtual tables the new program uses
+        // (its `P4_VTAB` operands) are noted for it.
+        inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let result = Self::prepare_program_in_session(shared, inner, sql, mode);
         let registry = inner.db_set.vtab_registry_mut();
@@ -11348,6 +11350,7 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
+        inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let result = self.recompile_in_open_tx(inner);
         let registry = inner.db_set.vtab_registry_mut();
