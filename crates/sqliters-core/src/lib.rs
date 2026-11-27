@@ -1304,6 +1304,8 @@ pub(crate) struct ConnectionShared {
     /// SQLITE_LIMIT_LENGTH, for the error messages the API returns (see
     /// [`ConnectionShared::c_errmsg`]).
     pub(crate) mirror_length_limit: std::sync::atomic::AtomicI32,
+    /// `db->errByteOffset`: the byte offset of the most recent prepare error, -1 otherwise.
+    pub(crate) mirror_error_offset: std::sync::atomic::AtomicI64,
     /// `sqlite3_collation_needed()`: called with the name of a collation sequence a statement
     /// needs that is not defined; it may define it.
     pub(crate) collation_needed: std::sync::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
@@ -4073,6 +4075,7 @@ impl Connection {
             mirror_rollback_count: AtomicU64::new(0),
             mirror_attached_limit: AtomicUsize::new(SQLITE_MAX_ATTACHED),
             mirror_length_limit: std::sync::atomic::AtomicI32::new(SQLITE_MAX_LENGTH as i32),
+            mirror_error_offset: std::sync::atomic::AtomicI64::new(-1),
             collation_needed: std::sync::Mutex::new(None),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
@@ -4222,6 +4225,13 @@ impl Connection {
     }
 
     /// Compiles the first SQL statement in `sql` with explicit [`PrepareMode`].
+    /// `sqlite3_error_offset()`: the byte offset in the SQL of the most recent prepare error
+    /// (-1 when that error has none or a later call succeeded). The caller checks the error
+    /// code: C returns -1 while it is SQLITE_OK.
+    pub fn error_offset(&self) -> i64 {
+        self.shared.mirror_error_offset.load(Ordering::Relaxed)
+    }
+
     /// `ENC(db)`: the text encoding of the main database (the connection's chosen encoding
     /// while the database is empty).
     pub fn text_encoding(&self) -> TextEncoding {
@@ -4259,6 +4269,12 @@ impl Connection {
             tried.push(name);
             res = self.prepare_with_mode_inner(sql, mode);
         }
+        // (sqlite3ErrorWithMsg / sqlite3Error: the offset of a parse error, -1 after anything else)
+        let offset = match &res {
+            Err(e) => e.offset.filter(|&o| o != SqliteError::NO_OFFSET).map_or(-1, |o| o as i64),
+            Ok(_) => -1,
+        };
+        self.shared.mirror_error_offset.store(offset, Ordering::Relaxed);
         res.map_err(|e| {
             if e.code == ErrorCode::Abort && e.message == "too many schema objects" {
                 // sqlite3InitOne() read schema rows before the limit stopped it: C's
@@ -12113,7 +12129,9 @@ impl Statement {
     /// on a statement in `Halted` (`Done` or post-error) automatically rewinds under the held
     /// connection lease, preserves bound parameters, and starts a fresh execution.
     pub fn step(&mut self) -> Result<StepResult> {
-        self.step_inner().map_err(|e| self.shared.c_errmsg(e))
+        let res = self.step_inner();
+        self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
+        res.map_err(|e| self.shared.c_errmsg(e))
     }
 
     fn step_inner(&mut self) -> Result<StepResult> {

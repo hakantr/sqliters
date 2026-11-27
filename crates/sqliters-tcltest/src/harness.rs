@@ -283,6 +283,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_connection_pointer", "sqlite3_connection_pointer"),
     ("sqlite3_open", "sqlite3_open"),
     ("sqlite3_test_errstr", "sqlite3_test_errstr"),
+    ("sqlite3_error_offset", "sqlite3_error_offset"),
     ("sqlite3_next_stmt", "sqlite3_next_stmt"),
     ("sqlite3_expired", "sqlite3_expired"),
     ("sqlite_bind", "sqlite_bind"),
@@ -2087,6 +2088,12 @@ fn dispatch_host_builtin(
     match builtin {
         "sqlite3" => open_db_cmd(host, interp, args),
         "sqlite3_open" | "sqlite3_open16" => cmd_api_open(host, interp, builtin == "sqlite3_open16", args),
+        "sqlite3_error_offset" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error("wrong # args: should be \"sqlite3_error_offset DB\"".to_owned()));
+            }
+            Ok(c_error_offset(host, &args[0]).to_string())
+        }
         "sqlite3_test_errstr" => {
             // test1.c test_errstr(): the first code (0..200) whose t1ErrorName() is the
             // argument, then sqlite3ErrStr() of it
@@ -3439,6 +3446,7 @@ fn dispatch_db_method(
             let _interp = enter_interp_scope(interp);
             db_cache_cmd(host, db_id, &args[1..])
         }
+        "erroroffset" => Ok(c_error_offset(host, db_name).to_string()),
         "collation_needed" => {
             // tclsqlite.c DB_COLLATION_NEEDED: SCRIPT runs with the name appended
             if args.len() != 2 {
@@ -9716,4 +9724,14 @@ fn cmd_add_test_collate_needed(host: &SharedHost, interp: &mut TclInterp, args: 
         let _ = eval_global_in_active_interp(&line);
     })));
     Ok(String::new())
+}
+
+/// `sqlite3_error_offset(db)`: -1 unless the most recent error has a byte offset.
+fn c_error_offset(host: &SharedHost, db_tok: &str) -> i64 {
+    let h = host.borrow();
+    let Some(id) = h.resolve_db_id(db_tok) else { return -1 };
+    match h.dbs.get(&id) {
+        Some(DbSlot::Present(db)) if db.last_errcode != 0 => db.conn.error_offset(),
+        _ => -1,
+    }
 }
