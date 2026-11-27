@@ -1988,6 +1988,8 @@ fn eval_const_literal_for_implication(expr: &Expr) -> Option<Value> {
     match expr {
         Expr::Integer(i) => Some(Value::Integer(*i)),
         Expr::Float(f) => Some(Value::Real(*f)),
+        // (a literal above SQLITE_LIMIT_LENGTH is left to OP_String8, which fails)
+        Expr::String(s) if s.len() as i64 > i64::from(sqliters_types::limits::current_length_limit()) => None,
         Expr::String(s) => Some(Value::Text(s.clone())),
         Expr::Bool(b) => Some(Value::Integer(i64::from(*b))),
         Expr::Unary {
@@ -4034,6 +4036,7 @@ fn expr_to_insert_val_source(
         Expr::Bool(b) => Some(InsertValSource::Const(Value::Integer(i64::from(*b)))),
         Expr::Integer(i) => Some(InsertValSource::Const(Value::Integer(*i))),
         Expr::Float(f) => Some(InsertValSource::Const(Value::real(*f))),
+        Expr::String(s) if s.len() as i64 > i64::from(sqliters_types::limits::current_length_limit()) => None,
         Expr::String(s) => Some(InsertValSource::Const(Value::Text(s.clone()))),
         Expr::Blob(b) => Some(InsertValSource::Const(Value::Blob(b.clone()))),
         Expr::Bind(bp) => {

@@ -1297,12 +1297,26 @@ pub(crate) struct ConnectionShared {
     pub(crate) mirror_autocommit: AtomicBool,
     pub(crate) mirror_rollback_count: AtomicU64,
     pub(crate) mirror_attached_limit: AtomicUsize,
+    /// SQLITE_LIMIT_LENGTH, for the error messages the API returns (see
+    /// [`ConnectionShared::c_errmsg`]).
+    pub(crate) mirror_length_limit: std::sync::atomic::AtomicI32,
     mirror_binding_settings: AtomicU64,
     pub(crate) pending_drops: Mutex<Vec<PendingDrop>>,
     pub(crate) inner: Mutex<ConnectionInner>,
 }
 
 impl ConnectionShared {
+    /// `sqlite3ErrorWithMsg()` / `sqlite3VdbeTransferError()`: the message is stored with
+    /// `sqlite3ValueSetStr()`, under SQLITE_LIMIT_LENGTH; a longer one is not kept and
+    /// `sqlite3_errmsg()` returns the text of the error code instead.
+    pub(crate) fn c_errmsg(&self, mut e: SqliteError) -> SqliteError {
+        let limit = self.mirror_length_limit.load(Ordering::Relaxed);
+        if e.message.len() > usize::try_from(limit).unwrap_or(0) {
+            e.message = e.code.as_str().to_owned();
+        }
+        e
+    }
+
     #[inline]
     pub(crate) fn sync_conn_state(&self, state: &ConnectionState) {
         let code = match state {
@@ -1457,6 +1471,8 @@ impl ConnectionShared {
             guard: Some(inner_guard),
             _stack_guard: stack_guard,
         };
+        crate::schema::set_schema_sql_length_limit(session.inner().db_set.c_limits[1]);
+        sqliters_vdbe::functions::set_current_length_limit(session.inner().runtime.effective_length_limit());
         if self.has_pending_drops.load(Ordering::SeqCst) {
             let initial_drops = {
                 let mut pq = self.lock_pending_drops();
@@ -4026,6 +4042,7 @@ impl Connection {
             mirror_autocommit: AtomicBool::new(true),
             mirror_rollback_count: AtomicU64::new(0),
             mirror_attached_limit: AtomicUsize::new(SQLITE_MAX_ATTACHED),
+            mirror_length_limit: std::sync::atomic::AtomicI32::new(SQLITE_MAX_LENGTH as i32),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
             inner: Mutex::new(inner),
@@ -4175,6 +4192,19 @@ impl Connection {
 
     /// Compiles the first SQL statement in `sql` with explicit [`PrepareMode`].
     pub fn prepare_with_mode(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
+        self.prepare_with_mode_inner(sql, mode).map_err(|e| {
+            if e.code == ErrorCode::Abort && e.message == "too many schema objects" {
+                // sqlite3InitOne() read schema rows before the limit stopped it: C's
+                // connection has DBFLAG_EncodingFixed from then on
+                if let Ok(mut session) = self.shared.enter() {
+                    session.inner_mut().db_set.c_set_encoding_fixed();
+                }
+            }
+            self.shared.c_errmsg(e)
+        })
+    }
+
+    fn prepare_with_mode_inner(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
         let mut session = self.shared.enter()?;
         session.inner().ensure_usable()?;
         Statement::prepare_in_session(&self.shared, session.inner_mut(), sql, mode)
@@ -5071,6 +5101,48 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_limit(db, limit_id, new_limit)`: returns the previous value of the limit, or
+    /// -1 for an id outside `0..SQLITE_N_LIMIT`. A negative `new_limit` only queries; a value
+    /// above the hard limit is capped, and SQLITE_LIMIT_LENGTH is at least SQLITE_MIN_LENGTH.
+    pub fn limit(&self, limit_id: i32, new_limit: i32) -> i32 {
+        let Ok(id) = usize::try_from(limit_id) else { return -1 };
+        if id >= db_set::SQLITE_N_LIMIT {
+            return -1;
+        }
+        let as_i32 = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        let req = new_limit as isize;
+        match limit_id {
+            0 => self.set_length_limit(new_limit),
+            2 => as_i32(self.set_column_limit(req)),
+            3 => as_i32(self.set_expr_depth_limit(req)),
+            6 => as_i32(self.set_function_arg_limit(req)),
+            7 => as_i32(self.set_attached_limit(req)),
+            10 => as_i32(self.set_trigger_depth_limit(req)),
+            14 => as_i32(self.set_trigger_steps_limit(req)),
+            _ => {
+                let Ok(mut session) = self.shared.enter() else { return -1 };
+                let inner = session.inner_mut();
+                let hard = db_set::SQLITE_LIMIT_HARD[id];
+                let slot = if id == 11 {
+                    &mut inner.db_set.worker_threads_limit
+                } else {
+                    &mut inner.db_set.c_limits[id]
+                };
+                let old = *slot;
+                if new_limit >= 0 {
+                    *slot = new_limit.min(hard);
+                    if id == 1 {
+                        crate::schema::set_schema_sql_length_limit(new_limit.min(hard));
+                    }
+                    if id == 8 {
+                        inner.runtime.like_pattern_limit = Some(new_limit.min(hard));
+                    }
+                }
+                old
+            }
+        }
+    }
+
     /// Queries or changes the connection's string and BLOB length limit.
     /// Returns the previous limit. A negative input leaves the limit unchanged.
     pub fn set_length_limit(&self, limit: i32) -> i32 {
@@ -5085,7 +5157,10 @@ impl Connection {
         let previous = inner.runtime.effective_length_limit();
         if limit >= 0 {
             // sqlite3_limit() clamps SQLITE_LIMIT_LENGTH to SQLITE_MIN_LENGTH.
-            inner.runtime.length_limit = Some(limit.clamp(30, hard_limit));
+            let limit = limit.clamp(30, hard_limit);
+            inner.runtime.length_limit = Some(limit);
+            self.shared.mirror_length_limit.store(limit, Ordering::Relaxed);
+            sqliters_vdbe::functions::set_current_length_limit(limit);
         }
         previous
     }
@@ -7760,8 +7835,7 @@ fn refine_prepare_error(
     }
     // sqlite3TwoPartName reports the original token, before PRAGMA authorization.
     if error.message.starts_with("unknown database ")
-        && matches!(stmt, Some(Stmt::Pragma { schema: Some(_), name, .. })
-            if name.eq_ignore_ascii_case("integrity_check") || name.eq_ignore_ascii_case("quick_check"))
+        && matches!(stmt, Some(Stmt::Pragma { schema: Some(_), .. }))
         && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
             cgen::c_prepare_diagnostic(inner, sql)
         && code == error.extended_code
@@ -8020,7 +8094,22 @@ fn prepare_constant_pragma(
     use sqliters_vdbe::opcodes::{OP_Int64, OP_Integer, OP_String8};
     let Some(Stmt::Pragma { schema, name, value }) = stmt else { return Ok(None); };
     if !inner.authorizer.is_some() {
-        let db = inner.db_set.resolve_schema_or_err(schema.as_deref())?;
+        let db = match inner.db_set.resolve_schema_or_err(schema.as_deref()) {
+            Ok(db) => db,
+            Err(error) => {
+                // sqlite3Pragma -> sqlite3TwoPartName: "unknown database %T", the qualifier
+                // as written (quotes included), at its offset
+                if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
+                    cgen::c_prepare_diagnostic(inner, sql)
+                    && code == error.extended_code
+                    && message.starts_with("unknown database ")
+                    && let Ok(offset) = usize::try_from(offset)
+                {
+                    return Err(SqliteError::with_extended(code, message).with_offset(offset));
+                }
+                return Err(error);
+            }
+        };
         let value = value.as_ref().map(engine::pragma_to_string);
         if let Some(result) = inner.db_set.pragma_file_control(db, name, value.as_deref())? {
             return Ok(Some(Box::new(QueryOutput {
@@ -8833,6 +8922,7 @@ impl ConnectionInner {
                 enable_test_functions: self.runtime.enable_test_functions,
                 text_encoding: enc,
                 length_limit: self.runtime.length_limit,
+                like_pattern_limit: self.runtime.like_pattern_limit,
             };
             let svc_rt = vm_rt;
             let r = {
@@ -10038,6 +10128,33 @@ impl Statement {
         result
     }
 
+    /// The statement just parsed nests deeply enough for C's expression-height or parser-depth
+    /// limit to apply (see `sqliters_syntax::parser::last_parse_nesting`).
+    fn nesting_near_c_limits(inner: &ConnectionInner) -> bool {
+        let nesting = sqliters_syntax::parser::last_parse_nesting();
+        let parser_depth = usize::try_from(inner.db_set.c_limits[12]).unwrap_or(0);
+        let limit = inner.db_set.expr_depth_limit().min(parser_depth);
+        if nesting.saturating_mul(3) >= limit {
+            return true;
+        }
+        // the other limits C's parser and code generator apply (SQLITE_LIMIT_SQL_LENGTH,
+        // _COMPOUND_SELECT, _VDBE_OP, _VARIABLE_NUMBER, _PARSER_DEPTH), when the statement
+        // may reach them
+        let limits = &inner.db_set.c_limits;
+        let defaults = &db_set::SQLITE_LIMIT_DEFAULTS;
+        if [1, 5, 12, 13].iter().any(|&i| limits[i] != defaults[i])
+            || inner.runtime.effective_length_limit() != defaults[0]
+        {
+            return true;
+        }
+        let counts = sqliters_syntax::parser::last_parse_counts();
+        let compound = usize::try_from(limits[4]).unwrap_or(0);
+        let variables = usize::try_from(limits[9]).unwrap_or(0);
+        counts.compound_ops >= compound
+            || counts.variables > variables
+            || counts.max_variable_number > variables as u64
+    }
+
     fn compile_in_session(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
@@ -10057,6 +10174,32 @@ impl Statement {
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
         let (stmt_opt, tail) = match parse_one_for_prepare_limited(sql, inner.db_set.function_arg_limit()) {
+            Ok(x) if Self::nesting_near_c_limits(inner) => {
+                // C limits the height of expression trees (sqlite3ExprCheckHeight), the depth
+                // of its parser stack ("Recursion limit"), the terms of a compound SELECT, the
+                // host parameters, the size of the program and the length of the SQL: near
+                // those limits the port of C's parser and code generator decides.
+                if inner.db_set.c_limits[13] != db_set::SQLITE_LIMIT_DEFAULTS[13] {
+                    // (C's sqlite3InitCallback() counts the rows the engine reads here)
+                    inner.ensure_schemas_loaded_for_prepare(false)?;
+                }
+                if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
+                    cgen::c_prepare_diagnostic(inner, sql)
+                    && (message == "Recursion limit"
+                        || message.starts_with("Expression tree is too large")
+                        || message == "too many terms in compound SELECT"
+                        || message.starts_with("variable number must be between")
+                        || message == "too many SQL variables"
+                        || message == "too many schema objects"
+                        || code == sqliters_codegen::sqliteint::SQLITE_NOMEM
+                        || code & 0xff == sqliters_codegen::sqliteint::SQLITE_TOOBIG
+                        || message.contains("string or blob too big"))
+                {
+                    let ce = SqliteError::with_extended(code, message);
+                    return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+                }
+                x
+            }
             Ok(x) => x,
             Err(e) => {
                 if !cgen::is_explain(sql) {
@@ -10977,6 +11120,28 @@ impl Statement {
         Ok(self)
     }
 
+    /// `sqlite3_bind_zeroblob()`: a BLOB of `n` zero bytes. Unlike the other binds, its size
+    /// is not checked against SQLITE_LIMIT_LENGTH here: `OP_Variable` checks it when the
+    /// statement runs.
+    pub fn bind_zeroblob(&mut self, index_1_based: usize, n: usize) -> Result<&mut Self> {
+        self.bind_unchecked_size(index_1_based, Value::Blob(vec![0u8; n]))
+    }
+
+    /// A bind whose size the caller has checked against SQLITE_LIMIT_LENGTH in C's terms
+    /// (`sqlite3_bind_text16()` counts the UTF-16 bytes), or that C does not check.
+    pub fn bind_unchecked_size(&mut self, index_1_based: usize, value: Value) -> Result<&mut Self> {
+        let shared = Arc::clone(&self.shared);
+        let mut session = shared.enter()?;
+        session.inner().ensure_usable()?;
+        self.ensure_ready_for_bind()?;
+        let mut settings = session.inner().binding_settings();
+        settings.length_limit = usize::MAX;
+        self.set_bound_value(index_1_based, value, settings)
+            .map_err(|e| Self::positional_bind_error(session.inner_mut(), e))?;
+        drop(session);
+        Ok(self)
+    }
+
     /// Binds a 1-based text parameter (`sqlite3_bind_text`) from a borrowed `&str`, reusing any
     /// existing `String` buffer in the parameter slot without locking the connection gate.
     #[inline]
@@ -11695,6 +11860,10 @@ impl Statement {
     /// on a statement in `Halted` (`Done` or post-error) automatically rewinds under the held
     /// connection lease, preserves bound parameters, and starts a fresh execution.
     pub fn step(&mut self) -> Result<StepResult> {
+        self.step_inner().map_err(|e| self.shared.c_errmsg(e))
+    }
+
+    fn step_inner(&mut self) -> Result<StepResult> {
         // Zero-`Arc::clone` fast completion for step #2 of a single-row `rowid` point `SELECT`.
         if let StatementLifecycle::Running(RunningExec::PointSelectRowYielded {
             ref read_instances,
@@ -12854,9 +13023,8 @@ impl Statement {
                 }
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
                 let default_main_optimize = !inner.authorizer.is_some()
-                    && matches!(&stmt_clone, Stmt::Pragma { schema, name, value: None }
-                        if name.eq_ignore_ascii_case("optimize")
-                            && schema.as_deref().is_none_or(|schema| schema.eq_ignore_ascii_case("main")));
+                    && matches!(&stmt_clone, Stmt::Pragma { name, .. }
+                        if name.eq_ignore_ascii_case("optimize"));
                 let expires_all = self.c_prepared_pragma.is_some()
                     && matches!(&stmt_clone, Stmt::Pragma { name, value: Some(_), .. }
                         if sqliters_codegen::pragma::flag_mask(name).is_some());
@@ -12910,7 +13078,7 @@ impl Statement {
                             *ctx.expire_self_only = true;
                             Ok(QueryOutput::default())
                         } else if default_main_optimize {
-                            engine::execute_default_main_optimize(ctx)
+                            engine::execute_optimize(ctx, &self.raw_sql)
                         } else {
                             execute_nolock_stmt(ctx, &stmt_clone, &self.params)
                         }
@@ -16892,6 +17060,7 @@ fn try_fast_compiled_main_write_fields(
             enable_test_functions: inner.runtime.enable_test_functions,
             text_encoding: enc,
             length_limit: inner.runtime.length_limit,
+            like_pattern_limit: inner.runtime.like_pattern_limit,
         };
         let svc_rt = vm_rt;
         let r = {

@@ -88,11 +88,32 @@ pub struct VmRuntimeContext {
     pub text_encoding: sqliters_types::TextEncoding,
     /// Connection's SQLITE_LIMIT_LENGTH override, if one has been set.
     pub length_limit: Option<i32>,
+    /// Connection's SQLITE_LIMIT_LIKE_PATTERN_LENGTH override, if one has been set.
+    pub like_pattern_limit: Option<i32>,
 }
 
 impl VmRuntimeContext {
     pub fn effective_length_limit(&self) -> i32 {
         self.length_limit.unwrap_or(sqliters_types::SQLITE_MAX_LENGTH as i32)
+    }
+
+    /// `likeFunc()`: a pattern longer than SQLITE_LIMIT_LIKE_PATTERN_LENGTH bytes (as
+    /// `sqlite3_value_bytes()` counts them) is an error, checked before anything else.
+    pub fn check_like_pattern(&self, pattern: &Value) -> Result<()> {
+        let limit = self
+            .like_pattern_limit
+            .unwrap_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH as i32);
+        let n_pat = match pattern {
+            Value::Null => 0,
+            Value::Blob(b) => b.len(),
+            Value::Text(t) => t.len(),
+            Value::Real(r) if r.is_nan() => 0,
+            other => other.to_text_lossy().len(),
+        };
+        if n_pat > usize::try_from(limit).unwrap_or(0) {
+            return Err(SqliteError::new(ErrorCode::Error, "LIKE or GLOB pattern too complex"));
+        }
+        Ok(())
     }
 
     /// The Variable opcode checks the stored size using the database encoding.
@@ -265,8 +286,45 @@ pub fn eval_scalar_function_rt_with_strict(
     strict_subtype: bool,
 ) -> Result<RuntimeValue> {
     with_ascii_upper(name, |upper| {
-        eval_scalar_function_rt_upper(name, upper, args, ctx, strict_subtype)
+        let out = eval_scalar_function_rt_upper(name, upper, args, ctx, strict_subtype)?;
+        check_function_result_length(upper, &out.value, args, ctx)?;
+        Ok(out)
     })
+}
+
+/// SQLITE_LIMIT_LENGTH for the value a built-in function returns: `sqlite3_result_text()` /
+/// `_blob()` / `_zeroblob()` reject more than the limit, `contextMalloc()` (hex) counts the
+/// terminator, and the functions that build their result in a `StrAccum` (printf, format,
+/// quote) fail once it needs the limit's bytes with the terminator.
+fn check_function_result_length(
+    upper: &str,
+    value: &Value,
+    args: &[RuntimeValue],
+    ctx: &VmRuntimeContext,
+) -> Result<()> {
+    let Some(limit) = ctx.length_limit else { return Ok(()) };
+    let limit = usize::try_from(limit).unwrap_or(0);
+    let n = match value {
+        Value::Text(t) => t.len(),
+        Value::Blob(b) => b.len(),
+        _ => return Ok(()),
+    };
+    let too_big = match upper {
+        "HEX" => {
+            let n_in = args.first().map_or(0, |a| match &a.value {
+                Value::Blob(b) => b.len(),
+                Value::Null => 0,
+                other => other.to_text_lossy().len(),
+            });
+            n_in * 2 + 1 > limit
+        }
+        "PRINTF" | "FORMAT" | "QUOTE" | "UNISTR_QUOTE" | "STRFTIME" => n >= limit,
+        _ => n > limit,
+    };
+    if too_big {
+        return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
+    }
+    Ok(())
 }
 
 fn eval_scalar_function_rt_upper(
@@ -983,6 +1041,7 @@ fn eval_scalar_function_plain(
         }
         "LIKE" => {
             check_arity(name, args, 2, 3)?;
+            ctx.check_like_pattern(&args[0])?;
             // Note: SQLite's function form is LIKE(pattern, string [, escape])!
             if args[0].is_null() || args[1].is_null() {
                 return Ok(Value::Null);
@@ -1001,6 +1060,7 @@ fn eval_scalar_function_plain(
         }
         "GLOB" => {
             check_arity(name, args, 2, 2)?;
+            ctx.check_like_pattern(&args[0])?;
             if args[0].is_null() || args[1].is_null() {
                 return Ok(Value::Null);
             }
@@ -5339,6 +5399,10 @@ impl AggregateAccumulator {
             AggregateKind::GroupConcat => {
                 if self.concat_count == 0 {
                     Ok(Value::Null)
+                } else if self.concat_buf.len() >= usize::try_from(current_length_limit()).unwrap_or(0) {
+                    // the StrAccum of groupConcatStep() is limited to SQLITE_LIMIT_LENGTH
+                    // bytes with its terminator
+                    Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"))
                 } else {
                     Ok(Value::Text(self.concat_buf.clone()))
                 }
@@ -5477,3 +5541,5 @@ impl AccumulatorTable {
         enforce_result_subtype_contract(&name, flags, strict_subtype, rv)
     }
 }
+
+pub use sqliters_types::limits::{current_length_limit, set_current_length_limit};

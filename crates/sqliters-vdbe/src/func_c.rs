@@ -653,7 +653,8 @@ pub fn eval_registered_like(args: &[Value], ctx: &VmRuntimeContext, case_sensiti
         Value::Blob(b) => b.len(),
         _ => pat_text.as_ref().map_or(0, |s| s.len()),
     };
-    if n_pat > 50_000 {
+    let limit = ctx.like_pattern_limit.unwrap_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH as i32);
+    if n_pat > usize::try_from(limit).unwrap_or(0) {
         return Err(SqliteError::new(ErrorCode::Error, "LIKE or GLOB pattern too complex"));
     }
     let mut escape = 0;
@@ -900,7 +901,11 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                 .map(text_value)
         }
         "LIKE" | "GLOB" if args.len() == 2 || (upper == "LIKE" && args.len() == 3) => {
-            // likeFunc: the ESCAPE argument is examined first; all three are C strings.
+            // likeFunc: the length of the pattern is checked first, then the ESCAPE argument;
+            // all three are C strings.
+            if let Err(e) = ctx.check_like_pattern(&args[0]) {
+                return Some(Err(e));
+            }
             let mut escape = None;
             if args.len() == 3 {
                 let Some(e) = value_text(&args[2], enc) else {

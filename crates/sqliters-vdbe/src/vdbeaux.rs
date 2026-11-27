@@ -364,9 +364,70 @@ pub struct Vdbe {
     /// generator reads this flag after the call and clears its pools (C does it through
     /// `v->pParse`).
     pub coroutine_ended: bool,
+    /// `nOpAlloc`: the size `growOpArray()` gave the op array (see [`set_op_limit`]).
+    pub n_op_alloc: i64,
+}
+
+/// `1024/sizeof(Op)`: the first size of the op array. `sizeof(Op)` is 32 in the reference
+/// build (SQLITE_DEBUG adds `zComment` to the 24 bytes of a release build).
+const FIRST_OP_ALLOC: i64 = 1024 / 32;
+
+thread_local! {
+    /// `db->aLimit[SQLITE_LIMIT_VDBE_OP]` of the statement being prepared, and whether an op
+    /// array had to grow past it (C's `sqlite3OomFault()` in `growOpArray()`).
+    static OP_LIMIT: std::cell::Cell<(i64, bool)> = const { std::cell::Cell::new((250_000_000, false)) };
+    /// `db->aLimit[SQLITE_LIMIT_LENGTH]` of the statement being prepared, and whether a
+    /// string longer than that was stored (`sqlite3VdbeMemSetStr()` reports SQLITE_TOOBIG to
+    /// the parser).
+    static LENGTH_LIMIT: std::cell::Cell<(i64, bool)> = const { std::cell::Cell::new((1_000_000_000, false)) };
+}
+
+/// Starts the preparation of a statement under `SQLITE_LIMIT_VDBE_OP` = `limit`.
+pub fn set_op_limit(limit: i32) {
+    OP_LIMIT.with(|c| c.set((i64::from(limit), false)));
+}
+
+/// Starts the preparation of a statement under `SQLITE_LIMIT_LENGTH` = `limit`.
+pub fn set_length_limit(limit: i32) {
+    LENGTH_LIMIT.with(|c| c.set((i64::from(limit), false)));
+}
+
+/// Whether the statement being prepared stored a string above SQLITE_LIMIT_LENGTH.
+pub fn take_length_limit_hit() -> bool {
+    LENGTH_LIMIT.with(|c| {
+        let (limit, hit) = c.get();
+        c.set((limit, false));
+        hit
+    })
+}
+
+/// Whether an op array of the statement being prepared outgrew SQLITE_LIMIT_VDBE_OP (C runs
+/// out of memory: SQLITE_NOMEM).
+pub fn take_op_limit_hit() -> bool {
+    OP_LIMIT.with(|c| {
+        let (limit, hit) = c.get();
+        c.set((limit, false));
+        hit
+    })
 }
 
 impl Vdbe {
+    /// `growOpArray(v, nOp)` as `sqlite3VdbeAddOp3()` / `sqlite3VdbeAddOpList()` call it
+    /// when the array is full: double it (or allocate the first 1KB), unless the new size
+    /// is above SQLITE_LIMIT_VDBE_OP. (The op is added all the same: the statement fails.)
+    fn grow_op_array(&mut self, n_op: usize) {
+        if self.a_op.len() + n_op <= self.n_op_alloc as usize {
+            return;
+        }
+        let n_new = if self.n_op_alloc > 0 { 2 * self.n_op_alloc } else { FIRST_OP_ALLOC };
+        let limit = OP_LIMIT.with(|c| c.get().0);
+        if n_new > limit {
+            OP_LIMIT.with(|c| c.set((limit, true)));
+            return;
+        }
+        self.n_op_alloc = n_new;
+    }
+
     /// `sqlite3VdbeCreate(pParse)`: a new, empty program. (C adds `OP_Init` here as well; it
     /// is added by the caller, `sqlite3GetVdbe`, to keep this type free of `Parse`.)
     pub fn new() -> Vdbe {
@@ -396,12 +457,14 @@ impl Vdbe {
     }
     /// `sqlite3VdbeAddOp3(p, op, p1, p2, p3)`: append an instruction, return its address.
     pub fn add_op3(&mut self, op: u8, p1: i32, p2: i32, p3: i32) -> i32 {
+        self.grow_op_array(1);
         let i = self.a_op.len() as i32;
         self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::NotUsed });
         i
     }
     /// `sqlite3VdbeAddOp4Int(p, op, p1, p2, p3, p4)`
     pub fn add_op4_int(&mut self, op: u8, p1: i32, p2: i32, p3: i32, p4: i32) -> i32 {
+        self.grow_op_array(1);
         let i = self.a_op.len() as i32;
         self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::Int32(p4) });
         i
@@ -570,6 +633,7 @@ impl Vdbe {
     /// P2 arguments of jump instructions are made relative to the first operation inserted.
     /// Returns the address of the first instruction added.
     pub fn add_op_list(&mut self, a_op: &[VdbeOpList]) -> i32 {
+        self.grow_op_array(a_op.len());
         let base = self.a_op.len() as i32;
         for o in a_op {
             let mut p2 = o.p2 as i32;
@@ -716,6 +780,16 @@ impl Vdbe {
         debug_assert!(var < COLNAME_N);
         let n = self.n_res_alloc as usize;
         if (idx as usize) < n {
+            // sqlite3VdbeMemSetText(): a name longer than SQLITE_LIMIT_LENGTH is a NULL, and
+            // SQLITE_TOOBIG for the statement
+            let z_name = z_name.filter(|z| {
+                let (limit, _) = LENGTH_LIMIT.with(std::cell::Cell::get);
+                let fits = z.len() as i64 <= limit;
+                if !fits {
+                    LENGTH_LIMIT.with(|c| c.set((limit, true)));
+                }
+                fits
+            });
             self.a_col_name[idx as usize + var * n] = z_name.map(str::to_owned);
         }
     }

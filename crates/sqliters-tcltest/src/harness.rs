@@ -320,6 +320,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_bind_text", "sqlite3_bind_text"),
     ("sqlite3_bind_blob", "sqlite3_bind_blob"),
     ("sqlite3_bind_zeroblob", "sqlite3_bind_zeroblob"),
+    ("sqlite3_bind_text16", "sqlite3_bind_text16"),
     (
         "sqlite3_bind_parameter_count",
         "sqlite3_bind_parameter_count",
@@ -1982,12 +1983,7 @@ pub fn bootstrap_tester(
         "SQLITE_MAX_PAGE_SIZE",
         sqliters_types::SQLITE_MAX_PAGE_SIZE.to_string(),
     );
-    let _ = interp.set_var("SQLITE_MAX_EXPR_DEPTH", "1000".to_string());
-    let _ = interp.set_var("SQLITE_MAX_VARIABLE_NUMBER", "999".to_string());
-    let _ = interp.set_var("SQLITE_MAX_COLUMN", "2000".to_string());
-    let _ = interp.set_var("SQLITE_MAX_COMPOUND_SELECT", "500".to_string());
-    let _ = interp.set_var("SQLITE_MAX_TRIGGER_DEPTH", "1000".to_string());
-    let _ = interp.set_var("SQLITE_DEFAULT_FILE_FORMAT", "4".to_string());
+    link_config_vars(interp);
     for (counter, initial) in [
         ("errors", "0"),
         ("count", "0"),
@@ -2417,6 +2413,7 @@ fn dispatch_host_builtin(
         "sqlite3_bind_text" => cmd_bind_scalar(host, "text", args),
         "sqlite3_bind_blob" => cmd_bind_scalar(host, "blob", args),
         "sqlite3_bind_zeroblob" => cmd_bind_scalar(host, "zeroblob", args),
+        "sqlite3_bind_text16" => cmd_bind_text16(host, args),
         "sqlite3_bind_parameter_count" => cmd_bind_param_count(host, args),
         "sqlite3_bind_parameter_name" => cmd_bind_param_name(host, args),
         "sqlite3_bind_parameter_index" => cmd_bind_param_index(host, args),
@@ -4314,40 +4311,31 @@ fn cmd_sqlite3_limit(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclR
     };
     let val = parse_tcl_int(args[2].trim())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[2])))?;
-    let limit_name = args[1].trim();
-    match limit_name {
-        "SQLITE_LIMIT_ATTACHED" | "7" => {
-            let prev = conn.set_attached_limit(val as isize);
-            Ok(prev.to_string())
+    // test1.c test_limit(): the names of aId[], then sqlite3_limit()
+    let limit_name = args[1].as_str();
+    let id = match limit_name {
+        "SQLITE_LIMIT_LENGTH" => 0,
+        "SQLITE_LIMIT_SQL_LENGTH" => 1,
+        "SQLITE_LIMIT_COLUMN" => 2,
+        "SQLITE_LIMIT_EXPR_DEPTH" => 3,
+        "SQLITE_LIMIT_PARSER_DEPTH" => 12,
+        "SQLITE_LIMIT_COMPOUND_SELECT" => 4,
+        "SQLITE_LIMIT_VDBE_OP" => 5,
+        "SQLITE_LIMIT_FUNCTION_ARG" => 6,
+        "SQLITE_LIMIT_ATTACHED" => 7,
+        "SQLITE_LIMIT_LIKE_PATTERN_LENGTH" => 8,
+        "SQLITE_LIMIT_VARIABLE_NUMBER" => 9,
+        "SQLITE_LIMIT_TRIGGER_DEPTH" => 10,
+        "SQLITE_LIMIT_WORKER_THREADS" => 11,
+        "SQLITE_LIMIT_SCHEMA" => 13,
+        "SQLITE_LIMIT_TRIGGER_STEPS" => 14,
+        "SQLITE_LIMIT_TOOSMALL" => -1,
+        "SQLITE_LIMIT_TOOBIG" => 15,
+        _ => {
+            return Err(TclControl::Error(format!("unknown limit type: {limit_name}")));
         }
-        "SQLITE_LIMIT_LENGTH" | "0" => Ok("1000000000".to_string()),
-        "SQLITE_LIMIT_SQL_LENGTH" | "1" => Ok("1000000000".to_string()),
-        "SQLITE_LIMIT_COLUMN" | "2" => {
-            let prev = conn.set_column_limit(val as isize);
-            Ok(prev.to_string())
-        }
-        "SQLITE_LIMIT_EXPR_DEPTH" | "3" => {
-            let prev = conn.set_expr_depth_limit(val as isize);
-            Ok(prev.to_string())
-        }
-        "SQLITE_LIMIT_COMPOUND_SELECT" | "4" => Ok("500".to_string()),
-        "SQLITE_LIMIT_VDBE_OP" | "5" => Ok("250000000".to_string()),
-        "SQLITE_LIMIT_FUNCTION_ARG" | "6" => Ok(conn.set_function_arg_limit(val as isize).to_string()),
-        "SQLITE_LIMIT_LIKE_PATTERN_LENGTH" | "8" => Ok("50000".to_string()),
-        "SQLITE_LIMIT_VARIABLE_NUMBER" | "9" => Ok("999".to_string()),
-        "SQLITE_LIMIT_TRIGGER_DEPTH" | "10" => {
-            let prev = conn.set_trigger_depth_limit(val as isize);
-            Ok(prev.to_string())
-        }
-        "SQLITE_LIMIT_WORKER_THREADS" | "11" => Ok("0".to_string()),
-        "SQLITE_LIMIT_TRIGGER_STEPS" | "13" => {
-            let prev = conn.set_trigger_steps_limit(val as isize);
-            Ok(prev.to_string())
-        }
-        _ => Err(TclControl::Error(format!(
-            "unknown limit type: {limit_name}"
-        ))),
-    }
+    };
+    Ok(conn.limit(id, val as i32).to_string())
 }
 
 fn db_config_subcmd(
@@ -4619,7 +4607,14 @@ fn cmd_prepare(
     };
 
     let parsed_preview = sqliters_syntax::parse_one(slice_sql);
-    let prep_res = {
+    // sqlite3Prepare(): an SQL text given with its length (not ending at its terminator) is
+    // checked against SQLITE_LIMIT_SQL_LENGTH before it is parsed
+    let too_long = n_bytes >= 0
+        && (n_bytes as usize) <= full_sql.len()
+        && n_bytes > i64::from(conn.limit(1, -1));
+    let prep_res = if too_long {
+        Err(SqliteError::new(ErrorCode::TooBig, "statement too long"))
+    } else {
         let _interp_guard = enter_interp_scope(interp);
         conn.prepare_with_mode(slice_sql, mode)
     };
@@ -5244,21 +5239,30 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
             ErrorCode::Range,
             format!("column/bind index {idx_raw} out of range"),
         ))
+    } else if kind == "zeroblob" {
+        let n = val.as_bytes().map_or(0, <[u8]>::len);
+        rec.stmt.bind_zeroblob(idx_raw as usize, n).map(|_| ())
     } else {
         rec.stmt.bind(idx_raw as usize, val).map(|_| ())
     };
 
-    let ret_name = match bind_res {
+    // test1.c test_bind_*(): an empty result on success, a Tcl error otherwise (named by
+    // the error code for text, empty for the others)
+    let ret = match bind_res {
         Ok(()) => {
             host.borrow_mut().clear_db_error(owner_db_id);
-            "SQLITE_OK".to_string()
+            Ok(String::new())
         }
         Err(e) => {
             let msg = sqlite_err_text(&e);
             let eff =
                 host.borrow_mut()
                     .set_db_error(owner_db_id, e.code as i32, e.extended_code, msg);
-            sqlite_err_name(eff).to_string()
+            Err(TclControl::Error(if kind == "text" {
+                sqlite_err_name(eff).to_string()
+            } else {
+                String::new()
+            }))
         }
     };
 
@@ -5266,7 +5270,7 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
     if h.stmts.contains_key(id) {
         h.stmts.insert(id.to_string(), StmtSlot::Present(rec));
     }
-    Ok(ret_name)
+    ret
 }
 
 fn cmd_bind_param_count(host: &SharedHost, args: &[String]) -> TclResult<String> {
@@ -8681,4 +8685,114 @@ peer close
 finish_test
 "#,
     );
+}
+
+/// `Sqliteconfig_Init()` (test_config.c): the `SQLITE_MAX_*` / `SQLITE_DEFAULT_*` variables.
+pub fn link_config_vars(interp: &mut TclInterp) {
+    // test_config.c LINKVAR(): the compile-time limits of the reference build
+    for (name, value) in [
+        ("SQLITE_MAX_LENGTH", "1000000000"),
+        ("SQLITE_MAX_COLUMN", "2000"),
+        ("SQLITE_MAX_SQL_LENGTH", "1000000000"),
+        ("SQLITE_MAX_EXPR_DEPTH", "1000"),
+        ("SQLITE_MAX_COMPOUND_SELECT", "500"),
+        ("SQLITE_MAX_VDBE_OP", "250000000"),
+        ("SQLITE_MAX_FUNCTION_ARG", "1000"),
+        ("SQLITE_MAX_VARIABLE_NUMBER", "32766"),
+        ("SQLITE_MAX_PAGE_COUNT", "-2"),
+        ("SQLITE_MAX_LIKE_PATTERN_LENGTH", "50000"),
+        ("SQLITE_MAX_TRIGGER_DEPTH", "1000"),
+        ("SQLITE_DEFAULT_CACHE_SIZE", "-2000"),
+        ("SQLITE_DEFAULT_FILE_FORMAT", "4"),
+        ("SQLITE_DEFAULT_SYNCHRONOUS", "2"),
+        ("SQLITE_DEFAULT_WAL_SYNCHRONOUS", "2"),
+        ("SQLITE_MAX_DEFAULT_PAGE_SIZE", "8192"),
+        ("SQLITE_MAX_WORKER_THREADS", "8"),
+        ("SQLITE_MAX_SCHEMA", "10000000"),
+        ("SQLITE_MAX_TRIGGER_STEPS", "65000"),
+        ("SQLITE_MAX_ATTACHED", "10"),
+        ("SQLITE_MAX_PAGE_SIZE", "65536"),
+        ("SQLITE_DEFAULT_PAGE_SIZE", "1024"),
+    ] {
+        if interp.get_var(name).is_err() {
+            let _ = interp.set_var(name, value.to_string());
+        }
+    }
+}
+
+/// test1.c `test_bind_text16`: `sqlite3_bind_text16 ?-static? STMT N VALUE BYTES`, VALUE being
+/// the UTF-16 (native byte order) bytes of a Tcl byte array.
+fn cmd_bind_text16(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    if args.len() != 4 && args.len() != 5 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_bind_text16 STMT N VALUE BYTES\"".to_string(),
+        ));
+    }
+    let a = &args[args.len() - 4..];
+    let id = a[0].as_str();
+    let idx = parse_tcl_int(a[1].trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", a[1])))?;
+    let bytes: Vec<u8> = a[2].chars().map(|c| (c as u32 & 0xff) as u8).collect();
+    let n_bytes = parse_tcl_int(a[3].trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", a[3])))?;
+    let conn = {
+        let h = host.borrow();
+        match h.stmts.get(id) {
+            Some(StmtSlot::Present(rec)) => rec.owner_db_id,
+            _ => return Err(TclControl::Error(format!("no such statement: {id}"))),
+        }
+    };
+    let limit = {
+        let h = host.borrow();
+        match h.dbs.get(&conn) {
+            Some(DbSlot::Present(db)) => i64::from(db.conn.limit(0, -1)),
+            _ => i64::MAX,
+        }
+    };
+    // sqlite3VdbeMemSetStr(): the bytes up to a 0x0000 pair (or the count given), at most
+    // SQLITE_LIMIT_LENGTH of them
+    let n = if n_bytes < 0 {
+        let mut n = 0usize;
+        while (n as i64) <= limit && n + 1 < bytes.len() + 2 {
+            let lo = bytes.get(n).copied().unwrap_or(0);
+            let hi = bytes.get(n + 1).copied().unwrap_or(0);
+            if lo | hi == 0 {
+                break;
+            }
+            n += 2;
+        }
+        n
+    } else {
+        n_bytes as usize
+    };
+    let result = if n as i64 > limit {
+        Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"))
+    } else {
+        let take = (n & !1).min(bytes.len() & !1);
+        let units: Vec<u16> =
+            bytes[..take].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let text = String::from_utf16_lossy(&units);
+        let mut h = host.borrow_mut();
+        match h.stmts.get_mut(id) {
+            Some(StmtSlot::Present(rec)) => {
+                if idx <= 0 {
+                    Err(SqliteError::new(ErrorCode::Range, "column index out of range"))
+                } else {
+                    rec.stmt.bind_unchecked_size(idx as usize, Value::Text(text)).map(|_| ())
+                }
+            }
+            _ => Err(SqliteError::misuse("bad parameter or other API misuse")),
+        }
+    };
+    match result {
+        Ok(()) => {
+            host.borrow_mut().clear_db_error(conn);
+            Ok(String::new())
+        }
+        Err(e) => {
+            let msg = sqlite_err_text(&e);
+            let eff = host.borrow_mut().set_db_error(conn, e.code as i32, e.extended_code, msg);
+            Err(TclControl::Error(sqlite_err_name(eff).to_string()))
+        }
+    }
 }

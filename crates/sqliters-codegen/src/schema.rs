@@ -301,10 +301,25 @@ fn hash_find(p: &mut Parse, i_db: usize, z_name: &str) -> TableId {
 /// nested statements that read `sqlite_schema`, which reset `db->errByteOffset`: that happens
 /// when C's connection had a schema to load (`Db.schema_not_loaded`, the engine's record of
 /// C's DB_SchemaLoaded).
+/// The length of "CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)".
+const SCHEMA_TABLE_SQL_LEN: i32 = 72;
+
 pub fn sqlite3_read_schema(p: &mut Parse) {
     if !p.db.init_busy {
         if p.a_schema.len() < p.db.a_db.len() || p.a_schema.iter().any(|s| !s.loaded) {
             crate::build_tab::sqlite3_init(p);
+            if p.z_err_msg.as_deref() == Some("too many schema objects") {
+                return;
+            }
+        }
+        if p.db.schema_not_loaded
+            && p.db.a_limit[crate::consts::SQLITE_LIMIT_SQL_LENGTH as usize] < SCHEMA_TABLE_SQL_LEN
+        {
+            // sqlite3InitOne(): the CREATE statement of the schema table is longer than
+            // SQLITE_LIMIT_SQL_LENGTH (corruptSchema() with the parser's error)
+            p.error_msg("malformed database schema (sqlite_master) - string or blob too big");
+            p.rc = crate::consts::SQLITE_CORRUPT;
+            return;
         }
         if p.db.schema_not_loaded {
             p.db.schema_not_loaded = false;

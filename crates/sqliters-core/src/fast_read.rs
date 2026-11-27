@@ -1999,6 +1999,7 @@ fn eval_const_literal_expr(expr: &Expr) -> Option<Value> {
         Expr::Bool(b) => Some(Value::Integer(i64::from(*b))),
         Expr::Integer(i) => Some(Value::Integer(*i)),
         Expr::Float(f) => Some(Value::real(*f)),
+        Expr::String(s) if s.len() as i64 > i64::from(sqliters_types::limits::current_length_limit()) => None,
         Expr::String(s) => Some(Value::Text(s.clone())),
         Expr::Blob(b) => Some(Value::Blob(b.clone())),
         Expr::Unary {

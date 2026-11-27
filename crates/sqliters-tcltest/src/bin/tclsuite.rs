@@ -375,7 +375,9 @@ fn main() {
     std::thread::scope(|s| {
         for _ in 0..num_threads {
             std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
+                // (an unoptimized build needs far larger frames than C to parse and run the
+                // deepest statements the tests use, up to SQLITE_MAX_PARSER_DEPTH levels)
+                .stack_size(256 * 1024 * 1024)
                 .spawn_scoped(s, || {
                     loop {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);

@@ -1372,6 +1372,7 @@ impl<'a> Db<'a> {
         a_limit[SQLITE_LIMIT_TRIGGER_DEPTH as usize] = 1000;
         a_limit[SQLITE_LIMIT_WORKER_THREADS as usize] = 0;
         a_limit[SQLITE_LIMIT_PARSER_DEPTH as usize] = 2500;
+        a_limit[SQLITE_LIMIT_SCHEMA as usize] = 10_000_000;
         a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = 65000;
         Db {
             err_byte_offset: -1,
@@ -1662,6 +1663,8 @@ pub struct Parse<'a> {
 impl<'a> Parse<'a> {
     pub fn new(db: Db<'a>, z_sql: &str) -> Parse<'a> {
         let err_byte_offset = db.err_byte_offset;
+        sqliters_vdbe::vdbeaux::set_op_limit(db.a_limit[SQLITE_LIMIT_VDBE_OP as usize]);
+        sqliters_vdbe::vdbeaux::set_length_limit(db.a_limit[SQLITE_LIMIT_LENGTH as usize]);
         Parse {
             db,
             z_err_msg: None,

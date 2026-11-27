@@ -158,6 +158,18 @@ fn prepare_result(mut p: Parse<'_>) -> PrepareResult {
             eprintln!("schema load: {e}");
         }
     }
+    if sqliters_vdbe::vdbeaux::take_op_limit_hit() {
+        // growOpArray(): an op array above SQLITE_LIMIT_VDBE_OP is an OOM fault
+        return PrepareResult::Error { code: sqliteint::SQLITE_NOMEM, message: "out of memory".to_owned(), offset: -1 };
+    }
+    if sqliters_vdbe::vdbeaux::take_length_limit_hit() && p.z_err_msg.is_none() {
+        // sqlite3ErrorToParser(db, SQLITE_TOOBIG)
+        return PrepareResult::Error {
+            code: sqliteint::SQLITE_TOOBIG,
+            message: "string or blob too big".to_owned(),
+            offset: -1,
+        };
+    }
     if let Some(why) = p.unsupported {
         return PrepareResult::Unsupported(why);
     }

@@ -35,6 +35,46 @@ impl IdentSpanMap {
     }
 }
 
+thread_local! {
+    static PARSE_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts over the tokens of the last statement parsed on this thread (see
+/// [`last_parse_counts`]).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ParseCounts {
+    /// UNION, INTERSECT and EXCEPT keywords
+    pub compound_ops: usize,
+    /// host parameters (`?`, `?NNN`, `:AAA`, `@AAA`, `$AAA`)
+    pub variables: usize,
+    /// the largest `NNN` of a `?NNN`
+    pub max_variable_number: u64,
+}
+
+thread_local! {
+    static PARSE_COUNTS: std::cell::Cell<ParseCounts> = const {
+        std::cell::Cell::new(ParseCounts { compound_ops: 0, variables: 0, max_variable_number: 0 })
+    };
+}
+
+/// Upper bounds of what C's SQLITE_LIMIT_COMPOUND_SELECT and SQLITE_LIMIT_VARIABLE_NUMBER
+/// checks count in the last statement parsed on this thread: a caller compares them with the
+/// limits to know when C's own checks can apply.
+pub fn last_parse_counts() -> ParseCounts {
+    PARSE_COUNTS.with(std::cell::Cell::get)
+}
+
+fn note_parse_nesting(n: usize) {
+    PARSE_NESTING.with(|c| if n > c.get() { c.set(n) });
+}
+
+/// An upper estimate of how deep the expressions of the last statement parsed on this thread
+/// nest (recursion depth plus operator chains): a caller compares it with C's limits
+/// (SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_PARSER_DEPTH) to know when C's own checks can apply.
+pub fn last_parse_nesting() -> usize {
+    PARSE_NESTING.with(std::cell::Cell::get)
+}
+
 /// Parses a single SQL statement from the beginning of `sql`, returning `(Some(stmt), remaining_tail)`
 /// or `(None, "")` if `sql` contains only whitespace, comments, and/or empty semicolons.
 pub fn parse_one(sql: &str) -> Result<(Option<Stmt>, &str)> {
@@ -122,6 +162,26 @@ fn parse_one_inner(
         }
     };
     disambiguate_window_keywords(&mut tokens);
+    PARSE_NESTING.with(|c| c.set(0));
+    PARSE_COUNTS.with(|c| {
+        let mut counts = ParseCounts::default();
+        for t in &tokens {
+            match t.kind {
+                TokenKind::Union | TokenKind::Intersect | TokenKind::Except => counts.compound_ops += 1,
+                TokenKind::Variable => {
+                    counts.variables += 1;
+                    if let Some(n) = t.text.strip_prefix('?')
+                        && !n.is_empty()
+                    {
+                        counts.max_variable_number =
+                            counts.max_variable_number.max(n.parse::<u64>().unwrap_or(u64::MAX));
+                    }
+                }
+                _ => {}
+            }
+        }
+        c.set(counts);
+    });
     let mut parser = Parser::new(prefix, &tokens, track_spans);
     parser.defer_trigger_returning = defer_trigger_returning;
     parser.function_arg_limit = function_arg_limit;
@@ -224,6 +284,8 @@ struct Parser<'a> {
     tokens: &'a [Token<'a>],
     pos: usize,
     expr_depth: usize,
+    /// Nesting of SELECT statements (see `last_parse_nesting`).
+    select_depth: usize,
     function_arg_limit: usize,
     max_param_idx: usize,
     named_params: HashMap<String, usize>,
@@ -241,6 +303,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             expr_depth: 0,
+            select_depth: 0,
             function_arg_limit: SQLITE_MAX_FUNCTION_ARG,
             max_param_idx: 0,
             named_params: HashMap::new(),
@@ -2340,12 +2403,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_stmt(&mut self) -> Result<SelectStmt> {
-        let ctes = if self.at(TokenKind::With) {
-            self.parse_with_clause()?
-        } else {
-            Vec::new()
-        };
-        self.parse_select_after_with(ctes)
+        // (a nested SELECT adds far more to C's expression height than one level: C reaches
+        // its limit after about 42 nested subqueries)
+        self.select_depth += 1;
+        note_parse_nesting(self.select_depth * 12);
+        let res = (|| {
+            let ctes = if self.at(TokenKind::With) {
+                self.parse_with_clause()?
+            } else {
+                Vec::new()
+            };
+            self.parse_select_after_with(ctes)
+        })();
+        self.select_depth -= 1;
+        res
     }
 
     fn parse_select_after_with(&mut self, ctes: Vec<CommonTableExpr>) -> Result<SelectStmt> {
@@ -2988,8 +3059,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr> {
+        // A guard against unbounded recursion, not C's check: C limits the height of the
+        // expression tree as it builds the nodes (sqlite3ExprCheckHeight, parentheses add
+        // none) and the depth of its parser stack (SQLITE_LIMIT_PARSER_DEPTH). Every level
+        // of this recursion holds at least one entry of that stack, so C rejects whatever
+        // passes this bound; the caller reports C's own error then.
         self.expr_depth += 1;
-        if self.expr_depth > SQLITE_MAX_EXPR_DEPTH {
+        if self.expr_depth > sqliters_types::limits::SQLITE_MAX_PARSER_DEPTH {
             self.expr_depth -= 1;
             return Err(SqliteError::new(
                 sqliters_types::ErrorCode::Error,
@@ -3003,8 +3079,12 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr> {
         let mut lhs = self.parse_prefix_expr()?;
+        let mut links = 0usize;
 
         loop {
+            // (each pass may put one more operator node on top of `lhs`)
+            links += 1;
+            note_parse_nesting(self.expr_depth + links);
             let tok = self.peek();
 
             // Postfix COLLATE

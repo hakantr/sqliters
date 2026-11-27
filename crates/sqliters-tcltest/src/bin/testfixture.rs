@@ -23,6 +23,18 @@ fn resolve_repo_root(start: &Path) -> PathBuf {
 }
 
 fn main() {
+    // (the script runs on a thread with a large stack: an unoptimized build needs far larger
+    // frames than C for the deepest statements the tests use)
+    let runner = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(main_on_large_stack)
+        .expect("spawn the script thread");
+    if let Err(panic) = runner.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn main_on_large_stack() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         std::process::exit(0);
@@ -63,6 +75,7 @@ fn main() {
 
     let host = SqliteTestHost::new_shared_with_roots(&script_stem, sqlite_test_dir, source_roots);
     let mut interp = TclInterp::new(cwd, Some(host.clone()));
+    sqliters_tcltest::harness::link_config_vars(&mut interp);
     interp.subprocess_mode = true;
     interp.script_path = script_arg.clone();
     let _ = interp.set_var("argv0", script_arg.clone());

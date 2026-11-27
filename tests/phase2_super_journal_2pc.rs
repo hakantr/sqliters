@@ -1072,7 +1072,19 @@ fn test_trailer_binary_format_non_ascii_i8_checksum_sector_align_persist_truncat
             jf.close().unwrap();
             b
         };
-        assert!((raw_jrnl.len() as u64) < big_jrnl_size);
+        // writeSuperJournal truncates a persistent journal to journalOff: the file ends with
+        // the trailer, whose offset follows the nRec page records (sector-aligned under
+        // FULL sync, journalHdrOffset). With a sector larger than the page
+        // (pagerWriteLargeSector) every page of a written sector is journaled, so the
+        // journal can also grow past the earlier, larger transaction.
+        let n_rec = u32::from_be_bytes([raw_jrnl[8], raw_jrnl[9], raw_jrnl[10], raw_jrnl[11]]);
+        let records_end = 4096 + u64::from(n_rec) * (u64::from(page_sz) + 8);
+        let trailer_off = if sync_level >= 2 { records_end.div_ceil(4096) * 4096 } else { records_end };
+        let expected_len = trailer_off + z_super.len() as u64 + 20;
+        assert_eq!(raw_jrnl.len() as u64, expected_len);
+        if expected_len < big_jrnl_size {
+            assert!((raw_jrnl.len() as u64) < big_jrnl_size);
+        }
 
         let name_bytes = z_super.as_bytes();
         let trailer_len = name_bytes.len() + 20;

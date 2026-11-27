@@ -1970,6 +1970,21 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
 /// initialize internal data structures for a single database file. The index of the database
 /// file is given by iDb. iDb==0 is used for the main database. iDb==1 should never be used.
 /// iDb>=2 is used for auxiliary databases.
+/// `sqlite3InitCallback()`: more tables, indexes and triggers in the schema than
+/// SQLITE_LIMIT_SCHEMA stops the load with "too many schema objects".
+fn too_many_schema_objects(p: &mut Parse, i_db: usize, rc: i32) -> bool {
+    let st = &p.a_schema[i_db];
+    let n = st.tbl_hash.len() + st.idx_hash.len() + st.n_trigger_rows as usize;
+    if n as i64 > i64::from(p.db.a_limit[crate::consts::SQLITE_LIMIT_SCHEMA as usize]) {
+        if p.z_err_msg.is_none() {
+            p.error_msg("too many schema objects");
+            p.rc = rc;
+        }
+        return true;
+    }
+    false
+}
+
 fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
     // Construct the in-memory representation schema tables (sqlite_schema or
     // sqlite_temp_schema) by invoking the parser directly. The appropriate table definition
@@ -1983,6 +1998,9 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
         sql: Some("CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)".to_owned()),
     };
     sqlite3_init_callback(p, i_db, &row0);
+    if too_many_schema_objects(p, i_db, crate::sqliteint::SQLITE_ERROR) {
+        return;
+    }
 
     // Create a cursor to hold the database open: if( pDb->pBt==0 ){ DbSetProperty(db, 1,
     // DB_SchemaLoaded); return } — the temp database before it is opened.
@@ -1996,6 +2014,10 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
     let host = p.db.host;
     for row in host.schema_rows(i_db) {
         sqlite3_init_callback(p, i_db, &row);
+        // (the callback asks sqlite3_exec() to stop: SQLITE_ABORT, 4)
+        if too_many_schema_objects(p, i_db, 4) {
+            return;
+        }
     }
     sqlite3_analysis_load(p, i_db);
     // `renameTestSchema()` of an ALTER TABLE after C's last statistics load: the parse of each

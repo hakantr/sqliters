@@ -3328,6 +3328,7 @@ pub(crate) fn try_execute_compiled_insert(
         enable_test_functions: ctx.runtime.enable_test_functions,
         text_encoding: enc,
         length_limit: ctx.runtime.length_limit,
+        like_pattern_limit: ctx.runtime.like_pattern_limit,
     };
     let svc_rt = vm_rt;
     let run_res = {
@@ -4338,7 +4339,23 @@ pub(crate) fn execute_write_body(
     let expire_seq = ctx.db_set.c_expire_seq();
     let saved = ctx.db_set.cookie_scope_enter();
     ctx.stmt_tx.exec_depth += 1;
-    let res = execute_write_body_inner(ctx, stmt, params);
+    let mut res = execute_write_body_inner(ctx, stmt, params);
+    if res.is_ok()
+        && !matches!(stmt, Stmt::Analyze(_) | Stmt::DropTable { .. } | Stmt::DropView { .. }
+            | Stmt::DropTrigger { .. } | Stmt::DropIndex { .. })
+    {
+        // OP_ParseSchema of the new catalogue rows: sqlite3InitCallback() stops at
+        // SQLITE_LIMIT_SCHEMA objects, the statement fails and the schemas are reset
+        let limit = ctx.db_set.c_limits[13];
+        let over = ctx.db_set.slots().iter().map(|slot| slot.schema.c_object_count()).find_map(|n| {
+            crate::schema::c_schema_limit_error(n, limit)
+        });
+        if let Some(e) = over {
+            ctx.db_set.c_schema_load_failed = true;
+            ctx.db_set.c_clear_all_schemas();
+            res = Err(e);
+        }
+    }
     c_statement_halt(ctx);
     let temp_cookie_changed = ctx.db_set.cookie_scope_exit(&saved);
     if res.is_ok() && temp_cookie_changed && ctx.db_set.c_expire_seq() == expire_seq {
@@ -5256,6 +5273,21 @@ pub fn query_internal_vtab_sql(
                 return Ok(Vec::new());
             }
         }
+        // A PRAGMA whose result C's code generator computes while preparing it (a constant
+        // result row): the nested statement returns that row, as the direct one does.
+        if let Stmt::Pragma { name, value: None, .. } = stmt_arc.as_ref()
+            && sqliters_codegen::pragma::prepare_constant(name)
+            && let Some(program) = crate::cgen::prepare_nested_pragma_program(ctx, sql)
+            && let Some(rows) = constant_pragma_rows(&program)
+        {
+            return Ok(rows);
+        }
+        if let Stmt::Pragma { name, .. } = stmt_arc.as_ref()
+            && name.eq_ignore_ascii_case("optimize")
+            && !ctx.authorizer.is_some()
+        {
+            return Ok(execute_optimize(ctx, sql)?.rows);
+        }
         crate::vtab::ensure_stmt_vtabs_connected(ctx, &stmt_arc)?;
         let prev_last_changes = ctx.runtime.last_changes;
         let prev_total_changes = ctx.runtime.total_changes;
@@ -5281,6 +5313,64 @@ pub fn query_internal_vtab_sql(
         .internal_sql_depth
         .saturating_sub(1);
     res
+}
+
+/// The result row of a PRAGMA program that only loads a constant into register 1 and returns
+/// it (none for a program without a result column).
+#[allow(non_upper_case_globals)]
+fn constant_pragma_rows(program: &sqliters_vdbe::vdbeaux::Program) -> Option<Vec<Vec<Value>>> {
+    use sqliters_vdbe::opcodes::{OP_Int64, OP_Integer, OP_String8};
+    use sqliters_vdbe::vdbeaux::P4;
+    if program.n_res_column == 0 {
+        return Some(Vec::new());
+    }
+    let op = program
+        .a_op
+        .iter()
+        .find(|op| matches!(op.opcode, OP_Integer | OP_Int64 | OP_String8) && op.p2 == 1)?;
+    let value = match op.opcode {
+        OP_Integer => Value::Integer(i64::from(op.p1)),
+        OP_Int64 => Value::Integer(sqliters_vdbe::vdbeaux::int32_to_64(op.p1, op.p3)),
+        _ => match &op.p4 {
+            P4::Static(s) => Value::Text((*s).to_owned()),
+            P4::Dynamic(s) => Value::Text(String::from_utf8(s.clone()).ok()?),
+            _ => return None,
+        },
+    };
+    Some(vec![vec![value]])
+}
+
+/// The first `n` text columns of each result row a constant-row program emits (the registers
+/// `OP_String8` loads, read at each `OP_ResultRow`).
+fn program_result_texts(
+    program: &sqliters_vdbe::vdbeaux::Program,
+    n: usize,
+) -> Vec<(String, String)> {
+    use sqliters_vdbe::opcodes::{OP_ResultRow, OP_String8};
+    use sqliters_vdbe::vdbeaux::P4;
+    let mut regs: HashMap<i32, String> = HashMap::new();
+    let mut out = Vec::new();
+    for op in &program.a_op {
+        match op.opcode {
+            OP_String8 => {
+                let text = match &op.p4 {
+                    P4::Static(s) => Some((*s).to_owned()),
+                    P4::Dynamic(b) => String::from_utf8(b.clone()).ok(),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    regs.insert(op.p2, text);
+                }
+            }
+            OP_ResultRow if n == 2 => {
+                if let (Some(a), Some(b)) = (regs.get(&op.p1), regs.get(&(op.p1 + 1))) {
+                    out.push((a.clone(), b.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn quote_shadow_ident(ident: &str) -> String {
@@ -11806,9 +11896,13 @@ fn eval_from_clause_inner(
 }
 
 fn disambiguate_view_column_names(raw_names: &[String]) -> Vec<String> {
+    // (the names taken so far, case-folded, and per base name the smallest suffix that may
+    // still be free: the set only grows, so the first free suffix never decreases)
     let mut out: Vec<String> = Vec::with_capacity(raw_names.len());
+    let mut taken: HashSet<String> = HashSet::with_capacity(raw_names.len());
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     for raw in raw_names {
-        if !out.iter().any(|ex| ex.eq_ignore_ascii_case(raw)) {
+        if taken.insert(raw.to_ascii_lowercase()) {
             out.push(raw.clone());
             continue;
         }
@@ -11821,15 +11915,17 @@ fn disambiguate_view_column_names(raw_names: &[String]) -> Vec<String> {
             }
             _ => raw.as_str(),
         };
-        let mut k = 1usize;
+        let base_key = base.to_ascii_lowercase();
+        let mut k = next_suffix.get(&base_key).copied().unwrap_or(1);
         loop {
             let candidate = format!("{base}:{k}");
-            if !out.iter().any(|ex| ex.eq_ignore_ascii_case(&candidate)) {
+            if taken.insert(candidate.to_ascii_lowercase()) {
                 out.push(candidate);
                 break;
             }
             k += 1;
         }
+        next_suffix.insert(base_key, k + 1);
     }
     out
 }
@@ -22109,7 +22205,59 @@ fn static_view_scoped_cols(
     )
 }
 
+thread_local! {
+    /// Results of [`static_schema_cols_for_tos`] during one outermost call: a subquery's
+    /// columns are asked for its names and again for its affinities, at every level of
+    /// nesting, which is exponential in the depth without them.
+    static STATIC_TOS_CACHE: RefCell<(usize, HashMap<StaticTosKey, Option<Vec<ScopedColumn>>>)> =
+        RefCell::new((0, HashMap::new()));
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct StaticTosKey {
+    tos: usize,
+    outer: (usize, usize),
+    scopes: Vec<usize>,
+    visited: Vec<(usize, usize)>,
+}
+
 fn static_schema_cols_for_tos(
+    tos: &TableOrSubquery,
+    outer_scopes: &[EvalRow],
+    db_set: &DatabaseSet,
+    ctes: &CteStore,
+    visited: &mut Vec<(usize, usize)>,
+) -> Option<Vec<ScopedColumn>> {
+    let key = StaticTosKey {
+        tos: std::ptr::from_ref(tos) as usize,
+        outer: (outer_scopes.as_ptr() as usize, outer_scopes.len()),
+        scopes: ctes.scope_caches.iter().map(|c| Rc::as_ptr(c) as *const () as usize).collect(),
+        visited: visited.clone(),
+    };
+    let cached = STATIC_TOS_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 += 1;
+        c.1.get(&key).cloned()
+    });
+    let result = match cached {
+        Some(result) => result,
+        None => {
+            let result = static_schema_cols_for_tos_uncached(tos, outer_scopes, db_set, ctes, visited);
+            STATIC_TOS_CACHE.with(|c| c.borrow_mut().1.insert(key, result.clone()));
+            result
+        }
+    };
+    STATIC_TOS_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 -= 1;
+        if c.0 == 0 {
+            c.1.clear();
+        }
+    });
+    result
+}
+
+fn static_schema_cols_for_tos_uncached(
     tos: &TableOrSubquery,
     outer_scopes: &[EvalRow],
     db_set: &DatabaseSet,
@@ -22847,7 +22995,13 @@ fn eval_expr_rt(
             format!("hex literal too big: {raw}"),
         )),
         Expr::Float(f) => Ok(RuntimeValue::plain(Value::real(*f))),
-        Expr::String(s) => Ok(RuntimeValue::plain(Value::Text(s.clone()))),
+        Expr::String(s) => {
+            // OP_String8: a literal longer than SQLITE_LIMIT_LENGTH
+            if s.len() > usize::try_from(ctx.runtime.effective_length_limit()).unwrap_or(0) {
+                return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
+            }
+            Ok(RuntimeValue::plain(Value::Text(s.clone())))
+        }
         Expr::Blob(b) => Ok(RuntimeValue::plain(Value::Blob(b.clone()))),
         Expr::CurrentTimeKw(kind) => {
             let ts_ms = ctx.runtime.effective_timestamp_ms();
@@ -42275,6 +42429,127 @@ fn validate_index_ddl_expr(
 }
 
 /// Runs the default MAIN optimization for one ordinary, previously unanalyzed index.
+/// `PRAGMA optimize` as the program C's code generator builds for it (pragma.c
+/// PragTyp_OPTIMIZE, the port): for each table it checks, the `OP_Rewind` / `OP_IfSizeBetween`
+/// test on the table decides whether the `OP_SqlExec` "ANALYZE" runs (with its analysis limit),
+/// or, with mask 0x01, whether the statement is returned as a row. When the port cannot decide
+/// (the statistics-usage history of the connection, TF_MaybeReanalyze) the narrower
+/// `execute_default_main_optimize` is used.
+pub(crate) fn execute_optimize(ctx: &mut ExecContext<'_>, sql: &str) -> Result<QueryOutput> {
+    use sqliters_vdbe::opcodes::{
+        OP_Goto, OP_Halt, OP_IfSizeBetween, OP_Init, OP_OpenRead, OP_ResultRow, OP_Rewind,
+        OP_SqlExec, OP_String8,
+    };
+    use sqliters_vdbe::vdbeaux::P4;
+    let Some(program) = crate::cgen::prepare_nested_pragma_program(ctx, sql) else {
+        return execute_default_main_optimize(ctx);
+    };
+    let p4_text = |p4: &P4| match p4 {
+        P4::Static(s) => Some((*s).to_owned()),
+        P4::Dynamic(b) => String::from_utf8(b.clone()).ok(),
+        _ => None,
+    };
+    let mut out = QueryOutput {
+        column_names: program
+            .a_col_name
+            .iter()
+            .take(program.n_res_column as usize)
+            .map(|c| c.clone().unwrap_or_default())
+            .collect(),
+        rows: Vec::new(),
+    };
+    let mut cursors: HashMap<i32, (DatabaseId, Pgno)> = HashMap::new();
+    let mut strings: HashMap<i32, String> = HashMap::new();
+    let ops = &program.a_op;
+    let mut pc = 0usize;
+    let mut steps = 0usize;
+    while pc < ops.len() && steps <= ops.len() * 4 {
+        steps += 1;
+        let op = &ops[pc];
+        match op.opcode {
+            OP_Init | OP_Goto if op.p2 > 0 => {
+                pc = op.p2 as usize;
+                continue;
+            }
+            OP_Halt => break,
+            OP_OpenRead => {
+                cursors.insert(op.p1, (DatabaseId(op.p3 as usize), op.p2 as Pgno));
+            }
+            OP_String8 => {
+                if let Some(text) = p4_text(&op.p4) {
+                    strings.insert(op.p2, text);
+                }
+            }
+            OP_Rewind | OP_IfSizeBetween => {
+                let Some(&(db_id, root)) = cursors.get(&op.p1) else {
+                    pc += 1;
+                    continue;
+                };
+                ctx.ensure_read_db(db_id, false)?;
+                let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
+                    pc += 1;
+                    continue;
+                };
+                let mut cur = bt.bc_cursor(root, false, false)?;
+                let first = bt.bc_first(&mut cur);
+                let jump = match first {
+                    Ok(empty) if op.opcode == OP_Rewind => Ok(empty),
+                    Ok(empty) => {
+                        let size = if empty {
+                            -1
+                        } else {
+                            i64::from(sqliters_codegen::select::sqlite3_log_est(
+                                bt.bc_row_count_est(&cur).max(0) as u64,
+                            ))
+                        };
+                        let hi = match op.p4 {
+                            P4::Int32(n) => i64::from(n),
+                            _ => 0,
+                        };
+                        Ok(size >= i64::from(op.p3) && size <= hi)
+                    }
+                    Err(e) => Err(e),
+                };
+                bt.bc_close_cursor(&mut cur);
+                if jump? {
+                    pc = op.p2 as usize;
+                    continue;
+                }
+            }
+            OP_ResultRow => {
+                if let Some(text) = strings.get(&op.p1) {
+                    out.rows.push(vec![Value::Text(text.clone())]);
+                }
+            }
+            OP_SqlExec => {
+                let Some(text) = p4_text(&op.p4) else {
+                    pc += 1;
+                    continue;
+                };
+                let (Some(stmt), _) = parse_one(&text)? else {
+                    pc += 1;
+                    continue;
+                };
+                // OP_SqlExec P1 & 0x02: the nested statement runs with analysis limit P2.
+                let previous_limit = ctx.db_set.analysis_limit();
+                if op.p1 & 0x02 != 0 {
+                    ctx.db_set.set_analysis_limit(op.p2);
+                }
+                let started_reads = ctx.stmt_tx.started_read_mask;
+                let result = run_write_autocommit(ctx, false, |ctx| {
+                    ctx.stmt_tx.started_read_mask |= started_reads;
+                    execute_write_body(ctx, &stmt, &[])
+                });
+                ctx.db_set.set_analysis_limit(previous_limit);
+                result?;
+            }
+            _ => {}
+        }
+        pc += 1;
+    }
+    Ok(out)
+}
+
 pub(crate) fn execute_default_main_optimize(ctx: &mut ExecContext<'_>) -> Result<QueryOutput> {
     let db_id = DatabaseId::MAIN;
     if ctx.is_connection_readonly
@@ -52607,6 +52882,22 @@ fn exec_pragma(
     name: &str,
     value: Option<&PragmaValue>,
 ) -> Result<QueryOutput> {
+    let out = exec_pragma_rows(ctx, schema, name, value)?;
+    // the PRAGMA programs load their text results with OP_String8, which rejects a string
+    // longer than SQLITE_LIMIT_LENGTH
+    let limit = usize::try_from(ctx.runtime.effective_length_limit()).unwrap_or(0);
+    if out.rows.iter().flatten().any(|v| matches!(v, Value::Text(t) if t.len() > limit)) {
+        return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
+    }
+    Ok(out)
+}
+
+fn exec_pragma_rows(
+    ctx: &mut ExecContext<'_>,
+    schema: Option<&str>,
+    name: &str,
+    value: Option<&PragmaValue>,
+) -> Result<QueryOutput> {
     let db_id = ctx.db_set.resolve_schema_or_err(schema)?;
     let upper = name.to_ascii_uppercase();
     let single_col = |cname: &str, v: Value| QueryOutput {
@@ -53383,6 +53674,29 @@ fn exec_pragma(
                         Value::Integer(0),
                     ]);
                 }
+            }
+            // pragma.c lists each schema's tables in the iteration order of its tblHash: the
+            // order of the rows the port of C's code generator emits for the same PRAGMA.
+            let quote = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
+            let sql = format!(
+                "PRAGMA {}table_list{}",
+                schema.map(|s| format!("{}.", quote(s))).unwrap_or_default(),
+                filter_name.as_deref().map(|f| format!("({})", quote(f))).unwrap_or_default()
+            );
+            if let Some(order) = crate::cgen::prepare_nested_pragma_program_with(ctx, &sql, true)
+                .map(|program| program_result_texts(&program, 2))
+                && !order.is_empty()
+            {
+                let key = |row: &Vec<Value>| -> usize {
+                    let (Value::Text(db), Value::Text(name)) = (&row[0], &row[1]) else {
+                        return usize::MAX;
+                    };
+                    order
+                        .iter()
+                        .position(|(d, n)| d.eq_ignore_ascii_case(db) && n.eq_ignore_ascii_case(name))
+                        .unwrap_or(usize::MAX)
+                };
+                rows.sort_by_key(key);
             }
             return Ok(QueryOutput {
                 column_names: cols,

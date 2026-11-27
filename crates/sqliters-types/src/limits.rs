@@ -261,3 +261,18 @@ pub fn decode_shm_page_size(encoded: u16) -> crate::Result<u32> {
     }
     Ok(size)
 }
+
+thread_local! {
+    static CURRENT_LENGTH_LIMIT: std::cell::Cell<i32> = const { std::cell::Cell::new(SQLITE_MAX_LENGTH as i32) };
+}
+
+/// SQLITE_LIMIT_LENGTH of the connection running on this thread (set when it is entered),
+/// for the values and records built where no connection state reaches.
+pub fn set_current_length_limit(limit: i32) {
+    CURRENT_LENGTH_LIMIT.with(|c| c.set(limit));
+}
+
+/// See [`set_current_length_limit`].
+pub fn current_length_limit() -> i32 {
+    CURRENT_LENGTH_LIMIT.with(std::cell::Cell::get)
+}

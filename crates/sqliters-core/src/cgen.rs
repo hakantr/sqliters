@@ -1061,6 +1061,92 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::engine::ExecContext<'_>, sql: 
     (!program.uses_stmt_journal && unsupported.is_none()).then(|| Arc::new(*program))
 }
 
+/// The program C builds for the PRAGMA `sql` of a nested statement (pragmaVtabFilter prepares
+/// "PRAGMA ..." against the connection).
+pub(crate) fn prepare_nested_pragma_program(ctx: &crate::engine::ExecContext<'_>, sql: &str) -> Option<Box<Program>> {
+    prepare_nested_pragma_program_with(ctx, sql, false)
+}
+
+/// [`prepare_nested_pragma_program`]; `connect_vtabs`: the generator may connect the virtual
+/// tables it names (sqlite3ViewGetColumnNames), as the caller has already.
+pub(crate) fn prepare_nested_pragma_program_with(
+    ctx: &crate::engine::ExecContext<'_>, sql: &str, connect_vtabs: bool,
+) -> Option<Box<Program>> {
+    let host = EngineHost {
+        bindings: PrepareBindings::Unbound,
+        function_list_authorization: None,
+        functions: ctx.current_functions,
+        collations: ctx.collations,
+        db_set: ctx.db_set,
+        busy_timeout: match *ctx.busy_policy {
+            crate::engine::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
+            _ => Some(0),
+        },
+        wal_autocheckpoint: *ctx.wal_autocheckpoint_threshold,
+        default_locking_mode: i64::from(*ctx.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        explain_file_control: false,
+        schema_loaded: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: !connect_vtabs,
+        deferred_vtab_connect: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture: None,
+    };
+    let mut db = Db::new(&host);
+    db.enc = ctx.encoding() as u8;
+    db.flags ^= ctx.db_set.c_flags_toggled();
+    // (the connection state `make_db` gives the generator, from the execution context)
+    {
+        use sqliters_codegen::consts::{
+            SQLITE_CacheSpill, SQLITE_CellSizeCk, SQLITE_CountRows, SQLITE_Defensive,
+            SQLITE_ForeignKeys, SQLITE_LegacyAlter, SQLITE_NoSchemaError, SQLITE_RecTriggers,
+            SQLITE_TrustedSchema, SQLITE_WriteSchema,
+        };
+        let set = |flags: &mut u64, bit: u64, on: bool| {
+            if on { *flags |= bit } else { *flags &= !bit }
+        };
+        set(&mut db.flags, SQLITE_ForeignKeys, *ctx.foreign_keys);
+        set(&mut db.flags, SQLITE_RecTriggers, *ctx.recursive_triggers);
+        set(&mut db.flags, SQLITE_CountRows, *ctx.count_changes);
+        set(&mut db.flags, SQLITE_LegacyAlter, *ctx.legacy_alter_table);
+        set(&mut db.flags, SQLITE_TrustedSchema, ctx.db_set.trusted_schema());
+        set(&mut db.flags, SQLITE_Defensive, ctx.db_set.defensive());
+        set(&mut db.flags, SQLITE_CellSizeCk, ctx.db_set.cell_size_check());
+        set(&mut db.flags, SQLITE_CacheSpill, ctx.db_set.cache_spill);
+        let ws = ctx.db_set.writable_schema_flag();
+        set(&mut db.flags, SQLITE_WriteSchema | SQLITE_NoSchemaError, ws);
+    }
+    db.auto_commit = !(*ctx.explicit_tx || *ctx.implicit_savepoint_tx);
+    db.n_analysis_limit = ctx.db_set.analysis_limit();
+    {
+        use sqliters_codegen::consts::{
+            SQLITE_EnableTrigger, SQLITE_EnableView, SQLITE_LIMIT_COLUMN,
+            SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG, SQLITE_LIMIT_TRIGGER_DEPTH,
+            SQLITE_LIMIT_TRIGGER_STEPS, SQLITE_LIMIT_WORKER_THREADS,
+        };
+        if ctx.db_set.enable_view() { db.flags |= SQLITE_EnableView } else { db.flags &= !SQLITE_EnableView }
+        if ctx.db_set.enable_trigger() { db.flags |= SQLITE_EnableTrigger } else { db.flags &= !SQLITE_EnableTrigger }
+        let clamp = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        db.a_limit[SQLITE_LIMIT_COLUMN as usize] = clamp(ctx.db_set.column_limit());
+        db.a_limit[SQLITE_LIMIT_EXPR_DEPTH as usize] = clamp(ctx.db_set.expr_depth_limit());
+        db.a_limit[SQLITE_LIMIT_FUNCTION_ARG as usize] = clamp(ctx.db_set.function_arg_limit());
+        db.a_limit[SQLITE_LIMIT_TRIGGER_DEPTH as usize] = clamp(ctx.db_set.trigger_depth_limit());
+        db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = clamp(ctx.db_set.trigger_steps_limit());
+        db.a_limit[SQLITE_LIMIT_WORKER_THREADS as usize] = ctx.db_set.worker_threads_limit;
+        fill_c_limits(&mut db, &ctx.db_set, ctx.runtime.effective_length_limit());
+    }
+    db.x_auth = ctx.authorizer.is_some();
+    db.case_sensitive_like = ctx.db_set.c_case_sensitive_like();
+    db.encoding_fixed = ctx.db_set.c_encoding_fixed();
+    db.a_db = database_infos(ctx.db_set);
+    let result = sqliters_codegen::prepare(db, sql);
+    // (a nested prepare leaves no PRAGMA effect behind)
+    let _ = take_c_pragma_effects();
+    match result {
+        PrepareResult::Program(program) => Some(program),
+        _ => None,
+    }
+}
+
 /// The connection state the generator reads (`sqlite3 *db`).
 fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
     let mut db = Db::new(host);
@@ -1146,6 +1232,7 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
         db.a_limit[SQLITE_LIMIT_FUNCTION_ARG as usize] = clamp(inner.db_set.function_arg_limit());
         db.a_limit[SQLITE_LIMIT_TRIGGER_DEPTH as usize] = clamp(inner.db_set.trigger_depth_limit());
         db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = clamp(inner.db_set.trigger_steps_limit());
+        fill_c_limits(&mut db, &inner.db_set, inner.runtime.effective_length_limit());
     }
     db.x_auth = inner.authorizer.is_some();
     db.n_analysis_limit = inner.db_set.analysis_limit();
@@ -1278,4 +1365,26 @@ pub(crate) fn is_explain(sql: &str) -> bool {
         }
     };
     next() == TK_EXPLAIN
+}
+
+/// The `db->aLimit[]` entries the connection keeps in `DatabaseSet::c_limits`, and
+/// SQLITE_LIMIT_LENGTH.
+fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_limit: i32) {
+    use sqliters_codegen::consts::{
+        SQLITE_LIMIT_COMPOUND_SELECT, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
+        SQLITE_LIMIT_PARSER_DEPTH, SQLITE_LIMIT_SCHEMA, SQLITE_LIMIT_SQL_LENGTH,
+        SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_VDBE_OP,
+    };
+    for id in [
+        SQLITE_LIMIT_SQL_LENGTH,
+        SQLITE_LIMIT_COMPOUND_SELECT,
+        SQLITE_LIMIT_VDBE_OP,
+        SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
+        SQLITE_LIMIT_VARIABLE_NUMBER,
+        SQLITE_LIMIT_PARSER_DEPTH,
+        SQLITE_LIMIT_SCHEMA,
+    ] {
+        db.a_limit[id as usize] = db_set.c_limits[id as usize];
+    }
+    db.a_limit[SQLITE_LIMIT_LENGTH as usize] = length_limit;
 }

@@ -99,6 +99,8 @@ pub fn prepare_constant(name: &str) -> bool {
             "encoding",
             "threads",
             "shrink_memory",
+            "soft_heap_limit",
+            "hard_heap_limit",
         ]
         .iter()
         .any(|n| name.eq_ignore_ascii_case(n))
@@ -224,6 +226,35 @@ pub fn get_temp_store(z: &str) -> u8 {
         _ if z.eq_ignore_ascii_case("memory") => 2,
         _ => 0,
     }
+}
+
+/// malloc.c `mem0.alarmThreshold` and `mem0.hardLimit`: process-wide, as in C.
+static SOFT_HEAP_LIMIT: std::sync::Mutex<(i64, i64)> = std::sync::Mutex::new((0, 0));
+
+/// `sqlite3_soft_heap_limit64(n)`: the prior soft limit; a negative `n` only reads it.
+pub fn soft_heap_limit64(n: i64) -> i64 {
+    let mut limits = SOFT_HEAP_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (soft, hard) = *limits;
+    if n < 0 {
+        return soft;
+    }
+    let n = if hard > 0 && (n > hard || n == 0) { hard } else { n };
+    limits.0 = n;
+    soft
+}
+
+/// `sqlite3_hard_heap_limit64(n)`: the prior hard limit; a negative `n` only reads it. A hard
+/// limit below the soft one (or with no soft limit) lowers the soft limit to it.
+pub fn hard_heap_limit64(n: i64) -> i64 {
+    let mut limits = SOFT_HEAP_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (soft, hard) = *limits;
+    if n >= 0 {
+        limits.1 = n;
+        if n < soft || soft == 0 {
+            limits.0 = n;
+        }
+    }
+    hard
 }
 
 /// sqlite3DecOrHexToI64: strict decimal, or unsigned hex with at most 16 significant digits.
@@ -730,6 +761,24 @@ pub fn sqlite3_pragma(
         34 => {
             // pragma.c:2444–2446: sqlite3_db_release_memory runs while preparing.
             p.db.host.note_pragma_effect(PrepareEffect::ShrinkMemory);
+        }
+        18 => {
+            // pragma.c PragTyp_HARD_HEAP_LIMIT: the limit can be activated or lowered, not
+            // raised or deactivated.
+            if let Some(n) = right.and_then(dec_or_hex) {
+                let prior = hard_heap_limit64(-1);
+                if n > 0 && (prior == 0 || prior > n) {
+                    hard_heap_limit64(n);
+                }
+            }
+            return_int(p, hard_heap_limit64(-1));
+        }
+        35 => {
+            // pragma.c PragTyp_SOFT_HEAP_LIMIT
+            if let Some(n) = right.and_then(dec_or_hex) {
+                soft_heap_limit64(n);
+            }
+            return_int(p, soft_heap_limit64(-1));
         }
         36 => {
             // pragma.c:1132–1153: pDb->safety_level is one greater than the result.

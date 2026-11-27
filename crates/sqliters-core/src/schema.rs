@@ -910,6 +910,30 @@ impl DerefMut for Schema {
     }
 }
 
+impl SchemaData {
+    /// `tblHash.count + idxHash.count + trigHash.count` of C's schema, which holds the schema
+    /// table itself as well (see SQLITE_LIMIT_SCHEMA).
+    pub fn c_object_count(&self) -> usize {
+        1 + self.tables.len()
+            + self.views.len()
+            + self.virtual_tables.len()
+            + self.indexes.len()
+            + self.triggers.len()
+    }
+}
+
+/// `sqlite3InitCallback()`: "too many schema objects" once a schema holds more than
+/// SQLITE_LIMIT_SCHEMA tables, indexes and triggers. The schema table alone is too many when
+/// the limit is 0 (SQLITE_ERROR); otherwise the row that passes it stops the `sqlite3_exec()`
+/// of the schema query (SQLITE_ABORT).
+pub(crate) fn c_schema_limit_error(n_objects: usize, limit: i32) -> Option<SqliteError> {
+    if n_objects as i64 <= i64::from(limit) {
+        return None;
+    }
+    let code = if limit < 1 { ErrorCode::Error } else { ErrorCode::Abort };
+    Some(SqliteError::new(code, "too many schema objects"))
+}
+
 impl Schema {
     #[inline]
     pub fn from_data(data: SchemaData) -> Self {
@@ -1203,6 +1227,18 @@ impl Schema {
     }
 
     fn load_inner(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
+        // sqlite3InitOne() first builds the schema table from its CREATE statement, which
+        // sqlite3RunParser() rejects above SQLITE_LIMIT_SQL_LENGTH
+        if SCHEMA_TABLE_SQL.len() as i64 > i64::from(schema_sql_length_limit()) {
+            let tab = if db_schema_name.is_some_and(|n| n.eq_ignore_ascii_case("temp")) {
+                "sqlite_temp_master"
+            } else {
+                "sqlite_master"
+            };
+            return Err(SqliteError::corrupt(format!(
+                "malformed database schema ({tab}) - string or blob too big"
+            )));
+        }
         let format = btree.pager().header().schema_format as u8;
         if i32::from(format) > sqliters_codegen::consts::SQLITE_MAX_FILE_FORMAT {
             return Err(SqliteError::new(ErrorCode::Error, "unsupported file format"));
@@ -1291,6 +1327,10 @@ impl Schema {
                     }
                 }
                 let sql_text = sql_opt.as_deref().unwrap_or("");
+                // sqlite3RunParser(): the statement is longer than SQLITE_LIMIT_SQL_LENGTH
+                if sql_text.len() as i64 > i64::from(schema_sql_length_limit()) {
+                    return Err(corrupt(Some("string or blob too big")));
+                }
                 // (a statement ended by ';' must be the last thing in the column: zEnd[0])
                 let parsed = parse_one(sql_text).map(|(st, tail)| {
                     let consumed = &sql_text[..sql_text.len() - tail.len()];
@@ -4187,4 +4227,21 @@ fn fix_window_spec_with_ctes(
         order_by: ob_out,
         frame,
     })
+}
+
+/// The statement `sqlite3InitOne()` builds the schema table from.
+const SCHEMA_TABLE_SQL: &str = "CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)";
+
+thread_local! {
+    static SCHEMA_SQL_LENGTH_LIMIT: std::cell::Cell<i32> = const { std::cell::Cell::new(1_000_000_000) };
+}
+
+/// SQLITE_LIMIT_SQL_LENGTH of the connection running on this thread (set when it is
+/// entered): the schema statements are parsed under it.
+pub(crate) fn set_schema_sql_length_limit(limit: i32) {
+    SCHEMA_SQL_LENGTH_LIMIT.with(|c| c.set(limit));
+}
+
+fn schema_sql_length_limit() -> i32 {
+    SCHEMA_SQL_LENGTH_LIMIT.with(std::cell::Cell::get)
 }

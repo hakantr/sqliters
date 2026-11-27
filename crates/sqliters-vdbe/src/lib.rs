@@ -2083,6 +2083,10 @@ fn step_ops_loop(
                 let P4::Str(ref s) = ins.p4 else {
                     return Err(SqliteError::misuse("String8 missing P4::Str"));
                 };
+                // OP_String8: a string longer than SQLITE_LIMIT_LENGTH
+                if s.len() > usize::try_from(runtime_ctx.effective_length_limit()).unwrap_or(0) {
+                    return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
+                }
                 regs[ins.p2 as usize] = RuntimeValue::plain(Value::Text(s.clone()));
             }
             Opcode::Blob => {

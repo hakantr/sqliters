@@ -324,6 +324,10 @@ pub struct DatabaseSet {
     analysis_limit: i32,
     /// SQLITE_LIMIT_WORKER_THREADS; reference default 0 and hard limit 8.
     pub(crate) worker_threads_limit: i32,
+    /// The `db->aLimit[]` entries kept here (indexed by the SQLITE_LIMIT_* id): SQL_LENGTH,
+    /// COMPOUND_SELECT, VDBE_OP, LIKE_PATTERN_LENGTH, VARIABLE_NUMBER, PARSER_DEPTH and
+    /// SCHEMA. The others have their own fields.
+    pub(crate) c_limits: [i32; SQLITE_N_LIMIT],
     /// `PRAGMA cell_size_check` (`SQLITE_CellSizeCk` in `sqlite3.flags`), applied to every
     /// database of the connection, including ones opened later.
     cell_size_check: bool,
@@ -463,6 +467,7 @@ impl DatabaseSet {
             temp_trigger_bindings: Vec::new(),
             analysis_limit: 0,
             worker_threads_limit: 0,
+            c_limits: SQLITE_LIMIT_DEFAULTS,
             cell_size_check: false,
             c_flags_toggled: 0,
             c_case_sensitive_like: false,
@@ -966,6 +971,11 @@ impl DatabaseSet {
         {
             self.c_encoding_fixed = true;
         }
+    }
+
+    /// Sets C's `DBFLAG_EncodingFixed` (a schema load read rows, then failed).
+    pub fn c_set_encoding_fixed(&mut self) {
+        self.c_encoding_fixed = true;
     }
 
     /// C's `DBFLAG_EncodingFixed` (see [`Self::c_note_encoding_fixed`]).
@@ -2799,3 +2809,17 @@ fn c_stat_names(slot: &DbSlot) -> std::collections::HashSet<String> {
     }
     cur
 }
+
+/// `SQLITE_N_LIMIT`
+pub(crate) const SQLITE_N_LIMIT: usize = 15;
+/// The default `db->aLimit[]` of the reference build (`aHardLimit[]` of main.c, with
+/// SQLITE_DEFAULT_WORKER_THREADS 0).
+pub(crate) const SQLITE_LIMIT_DEFAULTS: [i32; SQLITE_N_LIMIT] = [
+    1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 0,
+    2500, 10_000_000, 65_000,
+];
+/// `aHardLimit[]` of main.c.
+pub(crate) const SQLITE_LIMIT_HARD: [i32; SQLITE_N_LIMIT] = [
+    1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 8,
+    2500, 10_000_000, 65_000,
+];

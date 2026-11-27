@@ -3148,6 +3148,7 @@ impl Btree {
         payload: &[u8],
         position: Option<(Pgno, usize)>,
     ) -> Result<()> {
+        record_length_check(payload.len())?;
         self.insert_table_c(
             root_pgno,
             rowid,
@@ -3168,6 +3169,7 @@ impl Btree {
         rowid: i64,
         payload: &[u8],
     ) -> Result<()> {
+        record_length_check(payload.len())?;
         self.insert_table_c(
             root_pgno,
             rowid,
@@ -3230,6 +3232,7 @@ impl Btree {
         payload: &[u8],
         leaf_pgno: Pgno,
     ) -> Result<()> {
+        record_length_check(payload.len())?;
         if self.insert_table_on_leaf_c(root_pgno, rowid, payload, leaf_pgno)? {
             return Ok(());
         }
@@ -3245,6 +3248,7 @@ impl Btree {
         rowid: i64,
         payload: &[u8],
     ) -> Result<bool> {
+        record_length_check(payload.len())?;
         self.insert_table_c(
             root_pgno,
             rowid,
@@ -5477,6 +5481,7 @@ impl Btree {
         record_bytes: &[u8],
         orders: &[KeySortOrder],
     ) -> Result<()> {
+        record_length_check(record_bytes.len())?;
         if self.dtrace_persistent() {
             sqliters_types::dtrace!("TR|w|ins|root={} len={}", root_pgno, record_bytes.len());
         }
@@ -5492,6 +5497,7 @@ impl Btree {
         record_bytes: &[u8],
         orders: &[KeySortOrder],
     ) -> Result<()> {
+        record_length_check(record_bytes.len())?;
         if self.dtrace_persistent() {
             sqliters_types::dtrace!("TR|w|ins|root={} len={}", root_pgno, record_bytes.len());
         }
@@ -5523,6 +5529,7 @@ impl Btree {
         record_bytes: &[u8],
         orders: &[KeySortOrder],
     ) -> Result<()> {
+        record_length_check(record_bytes.len())?;
         self.insert_index_sorted_c(ac, record_bytes, orders)
     }
 
@@ -5535,6 +5542,7 @@ impl Btree {
         rowid: i64,
         payload: &[u8],
     ) -> Result<()> {
+        record_length_check(payload.len())?;
         self.preformat = true;
         let res = self.insert_table_sorted_c(ac, rowid, payload);
         self.preformat = false;
@@ -7896,4 +7904,16 @@ fn table_leaf_cell_layout(
         None
     };
     Ok((pgno, local_start, local_len, total_payload_len, overflow_page))
+}
+
+/// `OP_MakeRecord` / `OP_RowData`: a record longer than SQLITE_LIMIT_LENGTH is SQLITE_TOOBIG.
+#[inline]
+fn record_length_check(n: usize) -> Result<()> {
+    if n > usize::try_from(sqliters_types::limits::current_length_limit()).unwrap_or(0) {
+        return Err(sqliters_types::SqliteError::new(
+            sqliters_types::ErrorCode::TooBig,
+            "string or blob too big",
+        ));
+    }
+    Ok(())
 }

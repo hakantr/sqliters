@@ -3179,10 +3179,20 @@ fn group65_function_list_application_hash_and_overload_order() {
     assert_eq!(&listed()[..5], before.as_slice());
     assert_eq!(db.query("SELECT zEbRa(1)", &[]).unwrap().rows[0].get_i64(0), Some(11));
 
-    let rust_only = "ExtraName".repeat(30);
+    // sqlite3CreateFunc rejects a name longer than 255 bytes with SQLITE_MISUSE.
+    let too_long = "ExtraName".repeat(30);
+    let err = db
+        .register_scalar_function(too_long.as_str(), 0, FunctionFlags::NONE, |_| {
+            Ok(RuntimeValue::plain(Value::Integer(11)))
+        })
+        .unwrap_err();
+    assert_eq!(err.code, sqliters::ErrorCode::Misuse);
+    let rust_only = "ExtraName".repeat(28);
     scalar(rust_only.as_str(), 0);
     let output = db.query("PRAGMA function_list", &[]).unwrap();
-    assert!(output.rows.iter().any(|row| row.get_str(0) == Some(rust_only.as_str())));
+    // (pragma_function_list lists the names folded to lower case)
+    let listed_name = rust_only.to_ascii_lowercase();
+    assert!(output.rows.iter().any(|row| row.get_str(0) == Some(listed_name.as_str())));
 }
 
 #[test]
