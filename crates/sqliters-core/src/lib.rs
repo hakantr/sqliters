@@ -498,16 +498,13 @@ fn call_scoped_scalar_in_session(
     invocation: execution_context::ScopedScalarInvocation,
     args: &[RuntimeValue],
 ) -> Option<Result<RuntimeValue>> {
-    if inner.scoped_scalar_active {
-        return None;
-    }
-    inner.scoped_scalar_active = true;
+    // A Tcl callback can run SQL that calls a Tcl callback again (sqlite3_exec from inside
+    // xFunc nests without a limit in C): each level gets its own loan of the session.
     inner.publish(shared);
     let result = invocation.call(args, inner.strict_subtype, &mut ScopedScalarSession {
         shared,
         inner,
     });
-    inner.scoped_scalar_active = false;
     Some(result)
 }
 
@@ -1220,8 +1217,6 @@ pub(crate) struct ConnectionInner {
     pub(crate) authorizer: AuthorizerSlot,
     pub(crate) trace_hook: Option<TraceHookCallback>,
     pub(crate) strict_subtype: bool,
-    #[cfg(feature = "test-diagnostics")]
-    scoped_scalar_active: bool,
     pub(crate) explicit_tx: bool,
     pub(crate) implicit_savepoint_tx: bool,
     pub(crate) in_user_btree_tx: bool,
@@ -4018,8 +4013,6 @@ impl Connection {
             authorizer: AuthorizerSlot::default(),
             trace_hook: None,
             strict_subtype: true,
-            #[cfg(feature = "test-diagnostics")]
-            scoped_scalar_active: false,
             explicit_tx: false,
             implicit_savepoint_tx: false,
             in_user_btree_tx: false,
@@ -15395,8 +15388,7 @@ impl Statement {
                     let scoped_step = self.compiled_vdbe.as_ref().filter(|program| {
                         use sqliters_vdbe::{Opcode, P4};
                         let functions = prepared_functions.as_ref().unwrap_or(&inner.functions);
-                        !inner.scoped_scalar_active
-                            && program.read_only
+                        program.read_only
                             && program.num_cursors == 0
                             && program.referenced_db_mask() == 0
                             && !program.uses_step_clock(inner.db_set.main_btree().pager().db_kind())

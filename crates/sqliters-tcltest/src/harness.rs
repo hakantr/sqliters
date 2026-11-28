@@ -3556,6 +3556,25 @@ fn db_cache_cmd(host: &SharedHost, db_id: DbId, args: &[String]) -> TclResult<St
 }
 
 fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<String> {
+    // DB_CLOSE is Tcl_DeleteCommand(): while a "db eval" of this connection is running it
+    // holds a reference (pDb->nRef), so delDatabaseRef() only closes the database when that
+    // eval finishes; the command name is gone at once.
+    let deferred = {
+        let mut h = host.borrow_mut();
+        let busy = match h.dbs.get(&db_id) {
+            Some(DbSlot::Present(db)) => db.eval_refs > 0,
+            Some(DbSlot::Closing { eval_refs, .. }) => *eval_refs > 0,
+            None => false,
+        };
+        if busy && matches!(h.cmd_table.get(db_name), Some(&HostCmdTarget::Db(id)) if id == db_id) {
+            h.cmd_table.remove(db_name);
+        }
+        busy
+    };
+    if deferred {
+        invoke_db_delete_hook(host, db_id);
+        return Ok(String::new());
+    }
     close_db_incrblobs(host, db_id);
     // Only statements checked out of the internal cache should keep the handle busy.
     flush_eval_cache(host, db_id);
@@ -6137,7 +6156,7 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
         );
         let [method, sql] = args else {
             if let [method] = args
-                && matches!(method.as_str(), "changes" | "total_changes" | "last_insert_rowid" | "errorcode" | "nullvalue")
+                && matches!(method.as_str(), "changes" | "total_changes" | "last_insert_rowid" | "errorcode" | "nullvalue" | "close")
             {
                 return dispatch_db_method(&self.host, interp, name, self.db_id, args);
             }
