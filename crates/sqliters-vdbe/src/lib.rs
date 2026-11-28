@@ -2557,21 +2557,20 @@ pub fn eval_unary_negate(v: &Value) -> Value {
     }
 }
 
+/// vdbe.c `numericType()`: a TEXT or BLOB operand gets the numeric type `computeNumericType()`
+/// gives it (sqlite3AtoF / sqlite3Atoi64 return codes), so '4.5y' is REAL 4.5 and '100x' is
+/// INTEGER 100.
 fn coerce_numeric_for_arith(v: &Value) -> Value {
     match v {
-        Value::Integer(_) | Value::Real(_) => v.clone(),
-        Value::Text(s) => sqliters_types::parse_numeric_text(s)
-            .unwrap_or_else(|| Value::Integer(v.to_integer_lossy())),
-        // vdbe.c `numericType`: a BLOB operand is read as text (`MEM_Str|MEM_Blob`).
-        Value::Blob(b) => {
-            let t = Value::Text(String::from_utf8_lossy(b).into_owned());
-            match &t {
-                Value::Text(s) => sqliters_types::parse_numeric_text(s)
-                    .unwrap_or_else(|| Value::Integer(t.to_integer_lossy())),
-                _ => Value::Integer(0),
+        Value::Integer(_) | Value::Real(_) | Value::Null => v.clone(),
+        Value::Text(_) | Value::Blob(_) => {
+            let mut mem = vdbemem::Mem::from_value(v);
+            if mem.numeric_type() & vdbemem::MEM_INT != 0 {
+                Value::Integer(mem.i)
+            } else {
+                Value::real(mem.r)
             }
         }
-        Value::Null => Value::Null,
     }
 }
 
