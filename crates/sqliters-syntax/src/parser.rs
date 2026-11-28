@@ -2732,7 +2732,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_from_clause(&mut self) -> Result<FromClause> {
-        let head = self.parse_table_or_subquery()?;
+        let (head, flattened) = self.parse_from_head()?;
         if self.eat(TokenKind::On) {
             let _ = self.parse_expr()?;
             if self.orphan_join_clause.is_none() {
@@ -2751,7 +2751,7 @@ impl<'a> Parser<'a> {
                 self.orphan_join_clause = Some("USING");
             }
         }
-        let mut joins = Vec::new();
+        let mut joins = flattened;
 
         loop {
             let (natural, join_type) = if self.eat(TokenKind::Join) || self.eat(TokenKind::Comma) {
@@ -2870,6 +2870,42 @@ impl<'a> Parser<'a> {
         }
 
         Ok(FromClause { head, joins })
+    }
+
+    /// The first term of a FROM clause. parse.y's
+    /// `seltablist ::= stl_prefix LP seltablist RP as on_using` takes the parenthesized list
+    /// itself in place of the empty prefix when it has no alias and no ON / USING (`A = F`):
+    /// `FROM (t1, t2) JOIN t3` is `FROM t1, t2 JOIN t3`. The terms after the first one are
+    /// returned for the caller to continue with.
+    fn parse_from_head(&mut self) -> Result<(TableOrSubquery, Vec<JoinClause>)> {
+        if self.at(TokenKind::Lp)
+            && !matches!(self.peek_n(1).kind, TokenKind::Select | TokenKind::Values | TokenKind::With)
+        {
+            let saved = (
+                self.pos,
+                self.max_param_idx,
+                self.named_params.clone(),
+                self.orphan_join_clause,
+            );
+            self.advance();
+            if let Ok(list) = self.parse_from_clause()
+                && !list.joins.is_empty()
+                && self.eat(TokenKind::Rp)
+            {
+                let after_rp = self.pos;
+                let alias = self.parse_optional_table_alias(&[]);
+                if matches!(alias, Ok(None))
+                    && !matches!(self.peek().kind, TokenKind::On | TokenKind::Using)
+                {
+                    self.pos = after_rp;
+                    return Ok((list.head, list.joins));
+                }
+            }
+            // Otherwise the list is a single term (or C's SF_NestedFrom subquery, which the
+            // engine does not build): parse it as before.
+            (self.pos, self.max_param_idx, self.named_params, self.orphan_join_clause) = saved;
+        }
+        Ok((self.parse_table_or_subquery()?, Vec::new()))
     }
 
     fn parse_table_or_subquery(&mut self) -> Result<TableOrSubquery> {
