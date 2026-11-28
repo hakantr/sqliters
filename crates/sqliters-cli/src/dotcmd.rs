@@ -92,24 +92,6 @@ pub const LIMIT_DEFAULTS: [i32; 15] = [
     10_000_000,
     65000,
 ];
-/// Hard upper bounds (`aHardLimit[]` of main.c).
-const LIMIT_MAX: [i32; 15] = [
-    1_000_000_000,
-    1_000_000_000,
-    2000,
-    1000,
-    2500,
-    500,
-    250_000_000,
-    1000,
-    10,
-    50000,
-    32766,
-    1000,
-    8,
-    10_000_000,
-    65000,
-];
 
 /// `optionMatch()`.
 fn option_match(z_str: &str, z_opt: &str) -> bool {
@@ -3336,45 +3318,19 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
 
 /// `sqlite3_limit()` for the `.limit` entry at index `i`.
 fn limit_access(p: &mut ShellState, i: usize, set: Option<i32>) -> i32 {
-    // sqlite3_limit(): a negative value only queries; a value above the hard limit is capped.
-    let new_val = set.filter(|v| *v >= 0).map(|v| {
-        if v > LIMIT_MAX[i] {
-            LIMIT_MAX[i]
-        } else if v < 30 && i == 0 {
-            30 // SQLITE_MIN_LENGTH
-        } else {
-            v
-        }
-    });
-    let old = p.limits[i];
-    if let Some(v) = new_val {
-        p.limits[i] = v;
-        #[cfg(unix)]
-        if i == 0 {
-            p.fsdir_max_length.store(v, std::sync::atomic::Ordering::Relaxed);
-        }
-        let db = p.db();
-        match A_LIMIT[i] {
-            "length" => {
-                db.set_length_limit(v);
-            }
-            "attached" => {
-                db.set_attached_limit(v as isize);
-            }
-            "column" => {
-                db.set_column_limit(v as isize);
-            }
-            "expr_depth" => {
-                db.set_expr_depth_limit(v as isize);
-            }
-            "trigger_depth" => {
-                db.set_trigger_depth_limit(v as isize);
-            }
-            "trigger_steps" => {
-                db.set_trigger_steps_limit(v as isize);
-            }
-            _ => {}
-        }
+    // shell.c's aLimit[]: display order, with each name's SQLITE_LIMIT_* code. `.limit` calls
+    // sqlite3_limit() on the connection (which caps and clamps the value) and reads it back.
+    const LIMIT_CODE: [i32; 15] = [0, 1, 2, 3, 12, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14];
+    let code = LIMIT_CODE[i];
+    let db = p.db();
+    if let Some(v) = set {
+        db.limit(code, v);
     }
-    if set.is_some() { old } else { p.limits[i] }
+    let v = db.limit(code, -1);
+    p.limits[i] = v;
+    #[cfg(unix)]
+    if i == 0 {
+        p.fsdir_max_length.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+    v
 }
