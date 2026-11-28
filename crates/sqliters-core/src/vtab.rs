@@ -2524,8 +2524,10 @@ fn ensure_dml_triggers_vtabs_connected(
             continue;
         }
         visited_views.visited.push(trig_visit_key);
+        // sqlite3FixSrcList / fixExprCb: a TEMP trigger is not fromDDL (pFix->bTemp)
+        let from_ddl = trig_db_id != DatabaseId::TEMP;
         if let Some(ref w) = tr.when_clause {
-            ensure_expr_vtabs_connected(ctx, w, None, true, visited_views)?;
+            ensure_expr_vtabs_connected(ctx, w, None, from_ddl, visited_views)?;
         }
         for step in &tr.body {
             let step_stmt = match step {
@@ -2534,7 +2536,7 @@ fn ensure_dml_triggers_vtabs_connected(
                 TriggerStep::Update(u) => Stmt::Update(u.clone()),
                 TriggerStep::Delete(d) => Stmt::Delete(d.clone()),
             };
-            ensure_stmt_vtabs_connected_inner(ctx, &step_stmt, None, true, visited_views)?;
+            ensure_stmt_vtabs_connected_inner(ctx, &step_stmt, None, from_ddl, visited_views)?;
         }
     }
     Ok(())
@@ -2586,8 +2588,10 @@ fn ensure_qname_vtab_connected(
                 if !visited_views.visited.contains(&v_key) {
                     let v_select = v.select.clone();
                     visited_views.visited.push(v_key.clone());
-                    let res =
-                        ensure_select_vtabs_connected(ctx, &v_select, None, true, visited_views);
+                    // (a TEMP view is not fromDDL: sqlite3FixSrcList with bTemp)
+                    let res = ensure_select_vtabs_connected(
+                        ctx, &v_select, None, db_id != DatabaseId::TEMP, visited_views,
+                    );
                     if let Some(pos) = visited_views.visited.iter().rposition(|k| k == &v_key) {
                         visited_views.visited.remove(pos);
                     }
