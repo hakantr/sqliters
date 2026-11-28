@@ -334,6 +334,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_sql", "sqlite3_sql"),
     ("sqlite3_stmt_busy", "sqlite3_stmt_busy"),
     ("sqlite3_stmt_readonly", "sqlite3_stmt_readonly"),
+    ("db_enter", "db_enter"),
+    ("db_leave", "db_leave"),
     ("sqlite3_blob_open", "sqlite3_blob_open"),
     ("sqlite3_blob_close", "sqlite3_blob_close"),
     ("sqlite3_blob_bytes", "sqlite3_blob_bytes"),
@@ -2039,6 +2041,10 @@ pub fn bootstrap_tester(
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| temp_dir.to_path_buf());
     interp.set_array_entry("cmdlinearg", "TESTFIXTURE_HOME", fixture_home.to_string_lossy().into_owned());
+    // tester.tcl: `set cmdlinearg(INFO_SCRIPT) [file normalize [info script]]` while it is being
+    // sourced, i.e. tester.tcl itself
+    let tester_script = host.borrow().sqlite_test_dir.join("tester.tcl");
+    interp.set_array_entry("cmdlinearg", "INFO_SCRIPT", tester_script.to_string_lossy().into_owned());
     interp.set_array_entry("G", "savepoint6_iterations", "100".to_string());
 
     for &(cap, enabled) in PHASE1_CAPABILITY_TABLE {
@@ -2634,6 +2640,13 @@ fn dispatch_host_builtin(
         "sqlite3_sql" => cmd_stmt_sql(host, args),
         "sqlite3_stmt_busy" => cmd_stmt_busy(host, args),
         "sqlite3_stmt_readonly" | "sqlite3_stmt_isexplain" => cmd_stmt_readonly_isexplain(host, builtin, args),
+        "db_enter" | "db_leave" => {
+            // test1.c: sqlite3_mutex_enter / leave on db->mutex (one thread runs the harness)
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{builtin} DB")));
+            }
+            Ok(String::new())
+        }
         "sqlite3_blob_open" | "sqlite3_blob_close" | "sqlite3_blob_bytes" | "sqlite3_blob_read"
         | "sqlite3_blob_write" | "sqlite3_blob_reopen" => cmd_test_blob(host, interp, builtin, args),
         "uses_stmt_journal" => cmd_uses_stmt_journal(host, args),
