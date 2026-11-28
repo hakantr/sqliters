@@ -1571,7 +1571,9 @@ impl<'scope> TclInterp<'scope> {
         match res {
             Ok(v) => Ok(v),
             Err(TclControl::Return { code, value }) => match code {
-                0 | 2 => Ok(value),
+                0 => Ok(value),
+                // `return -code return`: the caller of the procedure returns too (TCL_RETURN)
+                2 => Err(TclControl::Return { code: 0, value }),
                 1 => Err(TclControl::Error(value)),
                 3 => Err(TclControl::Break),
                 4 => Err(TclControl::Continue),

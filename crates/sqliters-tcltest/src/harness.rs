@@ -3497,9 +3497,22 @@ fn dispatch_db_method(
             })));
             Ok(String::new())
         }
+        "bind_fallback" => {
+            // tclsqlite.c DB_BIND_FALLBACK: query, set, or (empty script) clear
+            match args.get(1) {
+                None => Ok(DB_BIND_FALLBACKS.with(|m| m.borrow().get(&db_id.0).cloned()).unwrap_or_default()),
+                Some(script) if script.is_empty() => {
+                    DB_BIND_FALLBACKS.with(|m| m.borrow_mut().remove(&db_id.0));
+                    Ok(String::new())
+                }
+                Some(script) => {
+                    DB_BIND_FALLBACKS.with(|m| m.borrow_mut().insert(db_id.0, script.clone()));
+                    Ok(String::new())
+                }
+            }
+        }
         "profile"
         | "enable_load_extension"
-        | "bind_fallback"
         | "rekey"
         | "key" => Ok(String::new()),
         other => Err(TclControl::Error(format!(
@@ -3828,13 +3841,44 @@ pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<
     })
 }
 
-fn bind_tcl_sql_parameters(stmt: &mut Statement, interp: &TclInterp) -> Result<(), SqliteError> {
-    let named_list: Vec<(String, usize)> = stmt
+fn bind_tcl_sql_parameters(stmt: &mut Statement, interp: &mut TclInterp, db_id: DbId) -> Result<(), SqliteError> {
+    // (dbPrepareAndBind binds in parameter-number order: the fallback runs in that order)
+    let mut named_list: Vec<(String, usize)> = stmt
         .named_parameters()
         .iter()
         .map(|(k, &v)| (k.clone(), v))
         .collect();
+    named_list.sort_by_key(|(_, v)| *v);
+    let fallback = DB_BIND_FALLBACKS.with(|m| m.borrow().get(&db_id.0).cloned());
     for (raw_param, pidx) in named_list {
+        // dbPrepareAndBind(): a missing variable runs the bind_fallback script with the name
+        // appended: TCL_OK binds its result, TCL_ERROR fails the statement, anything else
+        // leaves the parameter NULL
+        if let Some(script) = &fallback
+            && let Some(lookup) = raw_param.strip_prefix(['$', ':', '@'])
+            && interp.get_scalar(lookup).is_err()
+        {
+            let mut words = crate::list::parse_list(script).unwrap_or_else(|_| vec![script.clone()]);
+            words.push(raw_param.clone());
+            interp.last_result_is_bytearray = false;
+            match interp.eval(&format_list(&words)) {
+                Ok(r) => {
+                    let value = if raw_param.starts_with('@') || interp.last_result_is_bytearray {
+                        Value::Blob(r.chars().map(|ch| ch as u8).collect())
+                    } else {
+                        tcl_string_to_sqlite_value(&r)
+                    };
+                    if let Err(err) = stmt.bind(pidx, value)
+                        && err.code != ErrorCode::TooBig
+                    {
+                        return Err(err);
+                    }
+                }
+                Err(TclControl::Error(m)) => return Err(SqliteError::new(ErrorCode::Error, m)),
+                Err(_) => {}
+            }
+            continue;
+        }
         // dbPrepareAndBind continues with NULL after sqlite3_bind_* returns TOOBIG.
         if let Some(value) = tcl_sql_parameter_value(interp, &raw_param)
             && let Err(err) = stmt.bind(pidx, value)
@@ -3879,7 +3923,7 @@ fn checkout_eval_statement(
     // and the temporary connection reference must be dropped before stepping.
     drop(conn);
     let (mut stmt, tail_len) = prepared.map_err(|error| eval_statement_error(host, db_id, &error))?;
-    if let Err(error) = bind_tcl_sql_parameters(&mut stmt, interp) {
+    if let Err(error) = bind_tcl_sql_parameters(&mut stmt, interp, db_id) {
         let _ = stmt.finalize();
         return Err(eval_statement_error(host, db_id, &error));
     }
@@ -3950,11 +3994,16 @@ fn db_eval(
     args: &[String],
 ) -> TclResult<String> {
     let mut without_nulls = false;
+    let mut as_dict = false;
     let mut idx = 0;
     while idx + 1 < args.len() && args[idx].starts_with('-') {
         match args[idx].as_str() {
             "-withoutnulls" => {
                 without_nulls = true;
+                idx += 1;
+            }
+            "-asdict" => {
+                as_dict = true;
                 idx += 1;
             }
             other => {
@@ -4057,7 +4106,20 @@ fn db_eval(
                     let nv = current_db_nullvalue(host, db_id, &initial_nullvalue);
                     let cols = stmt.column_names();
                     if let Some((arr_opt, body)) = body_spec {
-                        if let Some(arr) = arr_opt {
+                        if let Some(arr) = arr_opt.filter(|_| as_dict) {
+                            // SQLITE_EVAL_ASDICT: the variable is a dict ("*" = column list)
+                            if !wrote_array_star {
+                                tcl_dict_put(interp, arr, "*", &format_list(cols));
+                                wrote_array_star = true;
+                            }
+                            for (c, v) in cols.iter().zip(row.values().iter()) {
+                                if without_nulls && matches!(v, Value::Null) {
+                                    tcl_dict_remove(interp, arr, c);
+                                } else {
+                                    tcl_dict_put(interp, arr, c, &value_to_tcl_scalar(v, &nv).text);
+                                }
+                            }
+                        } else if let Some(arr) = arr_opt {
                             if !wrote_array_star {
                                 interp.set_array_entry(arr, "*", format_list(cols));
                                 wrote_array_star = true;
@@ -9906,4 +9968,30 @@ fn tclsqlite_open_usage(invoked_name: &str, args: &[String]) -> TclResult<Option
         i += 2;
     }
     Ok(None)
+}
+
+thread_local! {
+    /// `pDb->zBindFallback` of each connection.
+    static DB_BIND_FALLBACKS: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+}
+
+/// `Tcl_DictObjPut` on the dict held by variable `var` (created when unset).
+fn tcl_dict_put(interp: &mut TclInterp, var: &str, key: &str, value: &str) {
+    let mut items = interp.get_var(var).ok().and_then(|v| crate::list::parse_list(&v).ok()).unwrap_or_default();
+    match items.chunks(2).position(|kv| kv[0] == key) {
+        Some(i) if i * 2 + 1 < items.len() => items[i * 2 + 1] = value.to_string(),
+        _ => {
+            items.push(key.to_string());
+            items.push(value.to_string());
+        }
+    }
+    let _ = interp.set_var(var, format_list(&items));
+}
+
+/// `Tcl_DictObjRemove` on the dict held by variable `var`.
+fn tcl_dict_remove(interp: &mut TclInterp, var: &str, key: &str) {
+    let Ok(v) = interp.get_var(var) else { return };
+    let items = crate::list::parse_list(&v).unwrap_or_default();
+    let kept: Vec<String> = items.chunks(2).filter(|kv| kv[0] != key).flatten().cloned().collect();
+    let _ = interp.set_var(var, format_list(&kept));
 }
