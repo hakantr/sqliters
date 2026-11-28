@@ -45229,6 +45229,33 @@ fn connect_vtabs_for_alter(ctx: &mut ExecContext<'_>) {
     }
 }
 
+/// sqlite3LocateTableItem() of an ALTER TABLE also yields the eponymous table of a module
+/// whose xCreate is xConnect (json_each, pragma_*, dbstat, ...), which isAlterableTable()
+/// rejects (TF_Eponymous) after sqlite3AlterBeginAddColumn's IsVirtual() test.
+fn alter_eponymous_error(
+    db_set: &DatabaseSet,
+    table: &QualifiedName,
+    action: &AlterTableAction,
+) -> Option<SqliteError> {
+    let reg = db_set.vtab_registry();
+    let epo_name = match reg.get_module(&table.name) {
+        Some(m) => m
+            .is_eponymous()
+            .then(|| reg.registered_module_name(&table.name).unwrap_or(&table.name).to_owned())?,
+        None => crate::vtab::VTabRegistry::lazy_module(&table.name)
+            .filter(|(_, m)| m.is_eponymous())
+            .map(|(name, _)| name)?,
+    };
+    Some(SqliteError::new(
+        ErrorCode::Error,
+        if matches!(action, AlterTableAction::AddColumn { .. }) {
+            "virtual tables may not be altered".to_owned()
+        } else {
+            format!("table {epo_name} may not be altered")
+        },
+    ))
+}
+
 fn exec_alter_table(
     ctx: &mut ExecContext<'_>,
     table: &QualifiedName,
@@ -45374,6 +45401,9 @@ fn exec_alter_table(
                     Some(&mut vrename),
                 )?;
                 return Ok(());
+            }
+            if let Some(e) = alter_eponymous_error(ctx.db_set, table, action) {
+                return Err(e);
             }
             return Err(SqliteError::new(
                 ErrorCode::Error,
@@ -56299,6 +56329,9 @@ pub(crate) fn validate_and_infer_columns(
                 }
                 Some((id, ResolvedRelation::Table(t))) => (id, *t),
                 None => {
+                    if let Some(e) = alter_eponymous_error(db_set, table, action) {
+                        return Err(e);
+                    }
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         format!("no such table: {}", table.display_name()),
