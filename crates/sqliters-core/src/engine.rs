@@ -59063,6 +59063,35 @@ fn validate_single_select_core_static(
                 )?;
             }
 
+            // resolveSelectStep(): an object resolved for ALTER resolves each WINDOW
+            // definition's ORDER BY and PARTITION BY here (window references are not
+            // expanded then, sqlite3WindowUpdate does not run).
+            if ctes.in_schema_rename {
+                for (_, def) in windows {
+                    for e in def.order_by.iter().map(|ob| &ob.expr).chain(def.partition_by.iter()) {
+                        let subst = subst_select_aliases_in_expr_with_ctes(
+                            e,
+                            &expanded_proj,
+                            &sample_cols,
+                            db_set,
+                            ctes,
+                        );
+                        validate_expr_static_with_win(
+                            &subst,
+                            &full_scopes,
+                            db_set,
+                            ctes,
+                            functions,
+                            false,
+                            false,
+                            false,
+                            &resolved_defs,
+                            visited_ctes,
+                        )?;
+                    }
+                }
+            }
+
             let has_win = core_has_window(core, order_by);
             let is_agg = core_is_aggregate_in_scope(
                 core,
@@ -62480,12 +62509,12 @@ fn validate_expr_static_with_win_stage(
                         format!("misuse of window function {name}()"),
                     ));
                 }
-                let spec = resolve_over_clause(over_ref, resolved_defs)?;
-                // sqlite3WindowUpdate does not run for an object resolved for ALTER.
+                // sqlite3WindowUpdate does not run for an object resolved for ALTER: the
+                // named window is not copied in (it is resolved where the WINDOW clause is).
                 let spec = if rename {
-                    finalize_window_spec_for_fn(spec.clone(), &fn_kind, filter.is_some())
-                        .unwrap_or(spec)
+                    crate::window::over_clause_as_written(over_ref)
                 } else {
+                    let spec = resolve_over_clause(over_ref, resolved_defs)?;
                     finalize_window_spec_for_fn(spec, &fn_kind, filter.is_some())?
                 };
                 for pe in &spec.partition_by {

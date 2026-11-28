@@ -808,6 +808,21 @@ pub(crate) fn chain_window_definitions(
 
 /// Resolves an `OVER w` or `OVER (...)` reference against chained `WINDOW` definitions
 /// (`sqlite3WindowUpdate` in `sqlite/src/window.c:668-681`).
+/// The window of an OVER clause as written, for an object resolved for ALTER: C does not run
+/// sqlite3WindowUpdate() (no named-window copy, no sqlite3WindowChain()) when
+/// IN_RENAME_OBJECT, so only the clause's own PARTITION BY / ORDER BY are walked.
+pub(crate) fn over_clause_as_written(over: &WindowRef) -> ResolvedWindowSpec {
+    match over {
+        WindowRef::Name(_) => ResolvedWindowSpec::from_unbased_spec(&WindowSpec {
+            base_window: None,
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+            frame: None,
+        }),
+        WindowRef::Spec(spec) => ResolvedWindowSpec::from_unbased_spec(spec),
+    }
+}
+
 pub(crate) fn resolve_over_clause(
     over: &WindowRef,
     resolved_defs: &[(String, ResolvedWindowSpec)],
