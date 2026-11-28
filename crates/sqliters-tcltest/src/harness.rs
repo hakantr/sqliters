@@ -10230,8 +10230,17 @@ fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
                     Some((blob, db)) => Some((blob.close(), Some(db))),
                     None => host.borrow_mut().incrblobs.remove(handle.as_str()).map(|ch| (ch.blob.close(), Some(ch.owner_db_id))),
                 };
+                // sqlite3_blob_close() -> sqlite3VdbeFinalize(): sqlite3VdbeReset() leaves the
+                // statement's result in the connection (the error, or db->errCode = SQLITE_OK)
                 Ok(match closed {
-                    Some((Err(e), db)) => err_name(&host.borrow(), db, &e),
+                    Some((Err(e), Some(db))) => {
+                        host.borrow_mut().set_db_error(db, e.code as i32, e.extended_code, e.message.clone());
+                        err_name(&host.borrow(), Some(db), &e)
+                    }
+                    Some((Ok(()), Some(db))) => {
+                        host.borrow_mut().clear_db_error(db);
+                        String::new()
+                    }
                     _ => String::new(),
                 })
             }
