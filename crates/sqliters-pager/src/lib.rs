@@ -1087,6 +1087,11 @@ impl Pager {
         }
     }
 
+    /// `sqlite3BtreeIsInBackup()`: a backup reads from this database.
+    pub fn is_in_backup(&self) -> bool {
+        !self.backup_trackers.is_empty()
+    }
+
     /// Detaches a previously registered [`BackupTracker`].
     pub fn detach_backup_tracker(&mut self, tracker: &Arc<Mutex<BackupTracker>>) {
         self.backup_trackers

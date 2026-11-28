@@ -4525,10 +4525,13 @@ impl Connection {
         else {
             return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
         };
+        // attachFunc (REOPEN_AS_MEMDB): SQLITE_BUSY while the database has a transaction
+        // (a statement reading it holds one) or a backup reads from it
         let inst = inner.db_set.slots()[db_id.index()].schema_instance_id;
-        if inner.activity.has_active_tx_on_instance(inst)
-            || (db_id == DatabaseId::MAIN && !inner.activity.has_no_active_tx())
-        {
+        let busy_bt = inner.db_set.slot(db_id).and_then(|s| s.btree.as_ref()).is_some_and(|bt| {
+            bt.transaction_state() != TransactionState::Open || bt.pager().is_in_backup()
+        });
+        if busy_bt || inner.activity.has_active_tx_on_instance(inst) {
             return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
         }
         inner.with_default_exec_ctx(&self.shared, ActivitySummary::default(), |ctx| {
