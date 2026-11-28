@@ -637,6 +637,7 @@ impl ShellState {
             if let Some(db) = &self.db {
                 // shell.c.in:5236–5238: these collations belong to each shell DB.
                 let _ = db.register_collation("uint", collations::uint);
+                let _ = sqliters::core::misc_ext::sha::register_sha(db);
                 let _ = sqliters::core::misc_ext::decimal::register_decimal(db);
                 let _ = sqliters::core::misc_ext::basexx::register_basexx(db);
                 let _ = sqliters::core::misc_ext::regexp::register_regexp(db);
