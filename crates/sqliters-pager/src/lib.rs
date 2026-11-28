@@ -3388,6 +3388,11 @@ impl Pager {
     /// database that does not record one yet.
     #[inline]
     fn adopt_loaded_header(&mut self, hdr: DatabaseHeader) {
+        // (a file that records its encoding decides ENC(db) in sqlite3InitOne: an encoding
+        // chosen before is dropped)
+        if !hdr.text_encoding_unset {
+            self.pending_encoding = None;
+        }
         self.header = hdr;
         if self.header.text_encoding_unset
             && let Some(enc) = self.pending_encoding

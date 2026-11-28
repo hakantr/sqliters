@@ -804,7 +804,30 @@ impl ExecContext<'_> {
         } else {
             false
         };
+        // sqlite3InitOne: a database other than TEMP read again once ENC(db) is fixed must
+        // use ENC(db) ("attached databases must use the same text encoding as main
+        // database"; initone_error_out leaves the schema unloaded).
+        if reloaded
+            && db_id != DatabaseId::TEMP
+            && (db_id != DatabaseId::MAIN || self.db_set.c_encoding_fixed())
+        {
+            let conn_enc = self.encoding();
+            if let Some(slot) = self.db_set.slot_mut(db_id)
+                && let Some(bt) = slot.btree.as_ref()
+                && bt.pager().page_count() > 0
+                && bt.encoding() != conn_enc
+            {
+                slot.schema = crate::schema::Schema::default();
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    "attached databases must use the same text encoding as main database",
+                ));
+            }
+        }
         if reloaded {
+            let Some(slot) = self.db_set.slot_mut(db_id) else {
+                return Ok(());
+            };
             slot.schema.rebind_collations(self.collations);
             self.db_set.reconcile_temp_triggers()?;
         }

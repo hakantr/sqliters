@@ -2407,6 +2407,9 @@ impl ConnectionInner {
             if late_ahead_slot == Some((idx, self.db_set.slots()[idx].schema_instance_id)) {
                 continue;
             }
+            // prepare.c sqlite3InitOne(): main sets ENC(db) until it is fixed; any other
+            // database (and main once DBFLAG_EncodingFixed is set) must use ENC(db)
+            let enc_fixed = idx != 0 || self.db_set.c_encoding_fixed();
             let slot = &mut self.db_set.slots_mut()[idx];
             let Some(ref mut bt) = slot.btree else {
                 continue;
@@ -2437,8 +2440,17 @@ impl ConnectionInner {
             {
                 let cookie_changed = slot.schema.loaded && slot.schema.schema_cookie != cur_cookie;
                 slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot.name)?;
-                if idx == 0 && has_pages {
-                    self.connection_encoding = bt.encoding();
+                if has_pages && idx != DatabaseId::TEMP.index() {
+                    if !enc_fixed {
+                        self.connection_encoding = bt.encoding();
+                    } else if bt.encoding() != self.connection_encoding {
+                        // (initone_error_out: the schema is left unloaded)
+                        slot.schema = Schema::default();
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            "attached databases must use the same text encoding as main database",
+                        ));
+                    }
                 }
                 for name in &slot.schema.c_collation_entries {
                     self.collations.note_entry(name);
