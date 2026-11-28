@@ -217,6 +217,8 @@ struct DbHandle {
     eval_statements: VecDeque<Statement>,
     eval_cache_limit: usize,
     last_sort: u32,
+    last_step: u32,
+    last_autoindex: u32,
     last_vmstep: u64,
     nullvalue: String,
     extended_result_codes: bool,
@@ -236,6 +238,8 @@ enum DbSlot {
         nullvalue: String,
         eval_cache_limit: usize,
         last_sort: u32,
+        last_step: u32,
+        last_autoindex: u32,
         last_vmstep: u64,
         extended_result_codes: bool,
         cmd_registered: bool,
@@ -1472,6 +1476,8 @@ impl SqliteTestHost {
                 eval_statements: VecDeque::new(),
                 eval_cache_limit: DEFAULT_EVAL_CACHE_LIMIT,
                 last_sort: 0,
+                last_step: 0,
+                last_autoindex: 0,
                 last_vmstep: 0,
                 nullvalue: String::new(),
                 extended_result_codes: false,
@@ -3566,7 +3572,25 @@ fn dispatch_db_method(
                     };
                     Ok(count.to_string())
                 }
-                _ => Ok("0".to_string()),
+                Some("step") => {
+                    let count = match h.dbs.get(&db_id) {
+                        Some(DbSlot::Present(db)) => db.last_step,
+                        Some(DbSlot::Closing { last_step, .. }) => *last_step,
+                        None => 0,
+                    };
+                    Ok(count.to_string())
+                }
+                Some("autoindex") => {
+                    let count = match h.dbs.get(&db_id) {
+                        Some(DbSlot::Present(db)) => db.last_autoindex,
+                        Some(DbSlot::Closing { last_autoindex, .. }) => *last_autoindex,
+                        None => 0,
+                    };
+                    Ok(count.to_string())
+                }
+                _ => Err(TclControl::Error(
+                    "bad argument: should be autoindex, step, sort or vmstep".to_string(),
+                )),
             }
         }
         "deserialize" => db_deserialize_cmd(host, db_name, db_id, &args[1..]),
@@ -3745,6 +3769,8 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                 nullvalue: db.nullvalue.clone(),
                 eval_cache_limit: db.eval_cache_limit,
                 last_sort: db.last_sort,
+                last_step: db.last_step,
+                last_autoindex: db.last_autoindex,
                 last_vmstep: db.last_vmstep,
                 extended_result_codes: db.extended_result_codes,
                 cmd_registered: db.cmd_registered,
@@ -3778,6 +3804,8 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                         nullvalue,
                         eval_cache_limit,
                         last_sort,
+                        last_step,
+                        last_autoindex,
                         last_vmstep,
                         extended_result_codes,
                         cmd_registered,
@@ -3800,6 +3828,8 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                                 eval_statements: VecDeque::new(),
                                 eval_cache_limit,
                                 last_sort,
+                                last_step,
+                                last_autoindex,
                                 last_vmstep,
                                 nullvalue,
                                 extended_result_codes,
@@ -4111,6 +4141,9 @@ fn publish_eval_status(
     let completed_sort = stmt.completed_sort_count();
     let machine_sort = stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true);
     let sort_count = completed_sort.or(sort_estimate).unwrap_or(machine_sort);
+    // tclsqlite.c dbReleaseStmt(): FULLSCAN_STEP, SORT, AUTOINDEX and VM_STEP, each reset
+    let step_count = stmt.machine_stmt_status(sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP, true);
+    let autoindex_count = stmt.machine_stmt_status(3, true);
     let machine_vmstep = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, true);
     let vmstep_count = if machine_vmstep != 0 || stmt.last_execution_path() == "vdbe" {
         u64::from(machine_vmstep)
@@ -4120,6 +4153,8 @@ fn publish_eval_status(
     };
     if let Some(DbSlot::Present(db)) = host.borrow_mut().dbs.get_mut(&db_id) {
         db.last_sort = sort_count;
+        db.last_step = step_count;
+        db.last_autoindex = autoindex_count;
         db.last_vmstep = vmstep_count;
     }
 }
