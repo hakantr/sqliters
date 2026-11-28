@@ -44045,23 +44045,41 @@ fn validate_single_trigger_definition(
                     &mut visited,
                 )?;
                 let step_scope = if let Some(ref fc) = upd.from {
-                    // renameResolveTrigger resolves the FROM clause in a SELECT over the
-                    // step's whole source list, the target first: its arguments and ON
-                    // clauses may name the target's columns.
-                    let from_scopes = push_scope(outer_scopes, &target_scope);
-                    let from_cols = validate_from_clause_static(
-                        fc,
+                    // renameResolveTrigger resolves a SELECT over sqlite3TriggerStepSrc(): the
+                    // target followed by the FROM terms in one source list. Its ON clauses
+                    // (moved into WHERE) see every term, the target included; a subquery in
+                    // FROM sees only the enclosing context, not the target.
+                    let mut joins = Vec::with_capacity(fc.joins.len() + 1);
+                    joins.push(sqliters_syntax::JoinClause {
+                        join_type: JoinType::Inner,
+                        natural: false,
+                        right: fc.head.clone(),
+                        constraint: None,
+                    });
+                    joins.extend(fc.joins.iter().cloned());
+                    let combined_from = FromClause {
+                        head: TableOrSubquery::Table {
+                            name: upd.table.clone(),
+                            table_args: None,
+                            alias: upd.alias.clone(),
+                            indexed_by: None,
+                        },
+                        joins,
+                    };
+                    let mut combined = validate_from_clause_static(
+                        &combined_from,
                         None,
-                        &from_scopes,
+                        outer_scopes,
                         db_set,
                         &CteStore::for_schema_rename(),
                         functions,
                         &mut visited,
                     )?;
-                    let mut combined =
-                        Vec::with_capacity(target_scope.cols.len() + from_cols.len());
-                    combined.extend_from_slice(&target_scope.cols);
-                    combined.extend(from_cols);
+                    // (the target's columns as the trigger resolves them)
+                    let n_target = target_scope.cols.len();
+                    if combined.len() >= n_target {
+                        combined.splice(0..n_target, target_scope.cols.iter().cloned());
+                    }
                     let n = combined.len();
                     EvalRow::new(combined.into(), vec![Value::Null; n])
                 } else {
