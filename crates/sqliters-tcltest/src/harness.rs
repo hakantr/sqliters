@@ -409,7 +409,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("install_malloc_faultsim", "noop_zero"),
     ("database_never_corrupt", "noop_zero"),
     ("database_may_be_corrupt", "noop_zero"),
-    ("extra_schema_checks", "noop_zero"),
+    ("extra_schema_checks", "extra_schema_checks"),
     ("reset_prng_state", "reset_prng_state"),
     ("save_prng_state", "save_prng_state"),
     ("restore_prng_state", "restore_prng_state"),
@@ -1333,6 +1333,8 @@ impl SqliteTestHost {
         sqliters_vfs::prng::set_zero_entropy(true);
         // testfixture is compiled with SQLITE_ENABLE_DBPAGE_VTAB (the reference CLI is not).
         sqliters_core::set_dbpage_vtab_enabled(true);
+        // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
+        sqliters_core::set_extra_schema_checks(true);
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
         for &(name, target) in DEFAULT_HOST_BUILTINS {
             cmd_table.insert(name.to_string(), HostCmdTarget::Builtin(target));
@@ -2407,6 +2409,17 @@ fn dispatch_host_builtin(
         "capable" => eval_capable_expr(host, interp, args.first().map_or("1", String::as_str))
             .map(|b| if b { "1" } else { "0" }.to_string()),
         "reset_db" => cmd_reset_db(host, interp),
+        // test1.c extra_schema_checks: sqlite3_test_control(SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS)
+        "extra_schema_checks" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"extra_schema_checks BOOLEAN\"".to_string(),
+                ));
+            }
+            let on = crate::expr::parse_tcl_bool(args[0].trim()).map_err(TclControl::Error)?;
+            sqliters_core::set_extra_schema_checks(on);
+            Ok(String::new())
+        }
         "finish_test" => {
             let mut h = host.borrow_mut();
             h.report.finished = true;

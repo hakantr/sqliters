@@ -329,6 +329,20 @@ pub struct IndexStat1 {
 }
 
 /// Computes `10 * log2(x)` matching `sqlite3LogEst` (`sqlite/src/util.c:2082-2099`).
+/// `sqlite3Config.bExtraSchemaChecks` (`SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS`): on by default;
+/// one setting for the process, like the rest of `sqlite3Config`.
+static EXTRA_SCHEMA_CHECKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets `sqlite3Config.bExtraSchemaChecks` (the "invalid rootpage" checks of
+/// sqlite3InitCallback).
+pub fn set_extra_schema_checks(on: bool) {
+    EXTRA_SCHEMA_CHECKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn extra_schema_checks() -> bool {
+    EXTRA_SCHEMA_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn sqlite_log_est(mut x: u64) -> i16 {
     const A: [i16; 8] = [0, 2, 3, 5, 6, 7, 8, 9];
     let mut y: i16 = 40;
@@ -1321,7 +1335,7 @@ impl Schema {
             let mut pre_parsed: Option<ParsedRow> = None;
             let mut kind = obj_type.to_ascii_lowercase();
             if is_create {
-                if !root_valid || (rootpage > max_page && max_page > 0) {
+                if (!root_valid || (rootpage > max_page && max_page > 0)) && extra_schema_checks() {
                     if !writable_schema {
                         return Err(corrupt(Some("invalid rootpage")));
                     }
@@ -1433,7 +1447,10 @@ impl Schema {
                 {
                     entry.3 = rootpage;
                 }
-                if (!root_valid || rootpage < 2 || rootpage > max_page) && !writable_schema {
+                if (!root_valid || rootpage < 2 || rootpage > max_page)
+                    && !writable_schema
+                    && extra_schema_checks()
+                {
                     return Err(corrupt(Some("invalid rootpage")));
                 }
             }

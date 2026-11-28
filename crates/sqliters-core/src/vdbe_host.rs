@@ -3313,7 +3313,9 @@ impl VdbeHost for WriteHost<'_, '_> {
                 n_init_row += 1;
                 let row = inner_vm.result_row();
                 let root = row.get(3).map(Mem::int_value).unwrap_or(0);
-                if root <= 0 || (mx_page > 0 && root as u32 > mx_page) {
+                if (root <= 0 || (mx_page > 0 && root as u32 > mx_page))
+                    && crate::schema::extra_schema_checks()
+                {
                     return Err(SqliteError::corrupt(
                         "malformed database schema (?) - invalid rootpage",
                     ));
