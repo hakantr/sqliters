@@ -323,6 +323,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_interrupt", "sqlite3_interrupt"),
     ("sqlite3_is_interrupted", "sqlite3_is_interrupted"),
     ("sqlite3_exec", "sqlite3_exec"),
+    ("sqlite3_exec_hex", "sqlite3_exec_hex"),
     ("sqlite3_prepare", "sqlite3_prepare"),
     ("sqlite3_prepare_v2", "sqlite3_prepare_v2"),
     ("sqlite3_step", "sqlite3_step"),
