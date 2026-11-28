@@ -1824,7 +1824,7 @@ impl VirtualTableModule for Fts5Module {
         let _ = ctx.set_vtab_config(VTabConfigOption::NochangeUnread);
 
         // "Load the initial configuration": `sqlite3Fts5ConfigLoad(pConfig, iCookie-1)`.
-        state.index.config_load(ctx, -1)?;
+        state.index.config_load(ctx, -1).map_err(|e| constructor_error(e, &tbl_name))?;
 
         let cfg_arc = Arc::new(cfg.clone());
         let state = Arc::new(Mutex::new(state));
@@ -1852,16 +1852,11 @@ impl VirtualTableModule for Fts5Module {
         let _ = ctx.set_vtab_config(VTabConfigOption::FindFunction);
         let _ = ctx.set_vtab_config(VTabConfigOption::NochangeUnread);
         // fts5InitVtab -> sqlite3Fts5ConfigLoad(pConfig, iCookie-1): the `version` row of
-        // %_config must be 4 or 5 (5 = secure-delete has been used). A config table that
-        // cannot be read at this point is left to the first statement that needs it.
+        // %_config must be 4 or 5 (5 = secure-delete has been used), and a %_config that
+        // cannot be read fails the connection.
         let db_name = ctx.db_name().to_owned();
         let mut state = Fts5SharedState::new(&db_name, &tbl_name, &cfg);
-        if let Err(e) = state.index.config_load(ctx, -1) {
-            if e.message.starts_with("invalid fts5 file format") {
-                return Err(e);
-            }
-            state.index.config.pgsz = 0;
-        }
+        state.index.config_load(ctx, -1).map_err(|e| constructor_error(e, &tbl_name))?;
         let cfg_arc = Arc::new(cfg.clone());
         let state = Arc::new(Mutex::new(state));
         self.aux_registry.register_table(&state, &cfg_arc);
@@ -1872,6 +1867,19 @@ impl VirtualTableModule for Fts5Module {
             state,
         }))
     }
+}
+
+/// vtabCallConstructor(): a constructor that fails without setting `*pzErr` is reported as
+/// "vtable constructor failed: <table>". fts5InitVtab points pConfig->pzErrmsg at pzErr, so
+/// only what sqlite3Fts5ConfigErrmsg formats (the file-format check) keeps its own text; a
+/// failing statement of sqlite3Fts5ConfigLoad leaves just its result code.
+fn constructor_error(e: SqliteError, tbl_name: &str) -> SqliteError {
+    if e.message.starts_with("invalid fts5 file format") {
+        return e;
+    }
+    let mut out = SqliteError::new(e.code, format!("vtable constructor failed: {tbl_name}"));
+    out.extended_code = e.extended_code;
+    out
 }
 
 #[derive(Debug)]
