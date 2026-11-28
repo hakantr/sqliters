@@ -4176,7 +4176,11 @@ fn db_eval(
                     if let Some((Some(arr), _)) = body_spec
                         && !wrote_array_star
                     {
-                        interp.set_array_entry(arr, "*", format_list(stmt.column_names()));
+                        if as_dict {
+                            tcl_dict_put(interp, arr, "*", &format_list(stmt.column_names()));
+                        } else {
+                            interp.set_array_entry(arr, "*", format_list(stmt.column_names()));
+                        }
                     }
                     break;
                 }

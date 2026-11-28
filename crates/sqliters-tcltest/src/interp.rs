@@ -438,6 +438,7 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
     ("clock", "clock"),
     ("namespace", "namespace"),
     ("encoding", "encoding"),
+    ("dict", "dict"),
     ("after", "after"),
     ("vwait", "vwait"),
     ("update", "update"),
@@ -1508,6 +1509,7 @@ impl<'scope> TclInterp<'scope> {
             "clock" => self.cmd_clock(args),
             "namespace" => self.cmd_namespace(args),
             "encoding" => self.cmd_encoding(args),
+            "dict" => self.cmd_dict(args),
             "after" => self.cmd_after(args),
             "vwait" => self.cmd_vwait(args),
             "update" => self.cmd_update(args),
@@ -3284,6 +3286,185 @@ impl<'scope> TclInterp<'scope> {
             Ok(count.to_string())
         } else {
             Ok(replaced)
+        }
+    }
+
+    /// Tcl `dict`: create, get, set, unset, exists, keys, values, size, for, append,
+    /// lappend, incr, merge, remove, replace over key/value lists (keys in insertion order).
+    fn cmd_dict(&mut self, args: &[String]) -> TclResult<String> {
+        fn pairs(d: &str) -> TclResult<Vec<(String, String)>> {
+            let items = crate::list::parse_list(d).map_err(TclControl::Error)?;
+            if items.len() % 2 != 0 {
+                return Err(TclControl::Error("missing value to go with key".to_string()));
+            }
+            Ok(items.chunks(2).map(|kv| (kv[0].clone(), kv[1].clone())).collect())
+        }
+        fn render(p: &[(String, String)]) -> String {
+            let flat: Vec<String> = p.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).collect();
+            format_list(&flat)
+        }
+        fn put(d: &str, path: &[String], value: &str) -> TclResult<String> {
+            let mut p = pairs(d)?;
+            let (key, rest) = path.split_first().expect("non-empty key path");
+            let new_value = if rest.is_empty() {
+                value.to_string()
+            } else {
+                let inner = p.iter().find(|(k, _)| k == key).map_or(String::new(), |(_, v)| v.clone());
+                put(&inner, rest, value)?
+            };
+            match p.iter_mut().find(|(k, _)| k == key) {
+                Some(slot) => slot.1 = new_value,
+                None => p.push((key.clone(), new_value)),
+            }
+            Ok(render(&p))
+        }
+        fn get(d: &str, path: &[String]) -> TclResult<Option<String>> {
+            let mut cur = d.to_string();
+            for key in path {
+                let p = pairs(&cur)?;
+                match p.into_iter().find(|(k, _)| k == key) {
+                    Some((_, v)) => cur = v,
+                    None => return Ok(None),
+                }
+            }
+            Ok(Some(cur))
+        }
+        let sub = args.first().map_or("", String::as_str);
+        let a = &args[1.min(args.len())..];
+        let wrong = |u: &str| TclControl::Error(format!("wrong # args: should be \"dict {sub} {u}\""));
+        match sub {
+            "create" => {
+                if a.len() % 2 != 0 {
+                    return Err(wrong("?key value ...?"));
+                }
+                let mut p: Vec<(String, String)> = Vec::new();
+                for kv in a.chunks(2) {
+                    match p.iter_mut().find(|(k, _)| *k == kv[0]) {
+                        Some(slot) => slot.1 = kv[1].clone(),
+                        None => p.push((kv[0].clone(), kv[1].clone())),
+                    }
+                }
+                Ok(render(&p))
+            }
+            "get" => {
+                let Some((d, path)) = a.split_first() else { return Err(wrong("dictionary ?key ...?")) };
+                if path.is_empty() {
+                    return Ok(render(&pairs(d)?));
+                }
+                get(d, path)?.ok_or_else(|| {
+                    TclControl::Error(format!("key \"{}\" not known in dictionary", path[path.len() - 1]))
+                })
+            }
+            "exists" => {
+                if a.len() < 2 {
+                    return Err(wrong("dictionary key ?key ...?"));
+                }
+                Ok(if get(&a[0], &a[1..]).ok().flatten().is_some() { "1" } else { "0" }.to_string())
+            }
+            "keys" | "values" => {
+                let Some(d) = a.first() else { return Err(wrong("dictionary ?pattern?")) };
+                let p = pairs(d)?;
+                let out: Vec<String> = p
+                    .into_iter()
+                    .filter(|(k, _)| a.get(1).is_none_or(|pat| crate::regex::glob_match(pat, k, false)))
+                    .map(|(k, v)| if sub == "keys" { k } else { v })
+                    .collect();
+                Ok(format_list(&out))
+            }
+            "size" => {
+                let Some(d) = a.first() else { return Err(wrong("dictionary")) };
+                Ok(pairs(d)?.len().to_string())
+            }
+            "set" => {
+                if a.len() < 3 {
+                    return Err(wrong("dictVarName key ?key ...? value"));
+                }
+                let cur = self.get_var(&a[0]).unwrap_or_default();
+                let v = put(&cur, &a[1..a.len() - 1], &a[a.len() - 1])?;
+                self.set_var(&a[0], v.clone()).map_err(TclControl::Error)?;
+                Ok(v)
+            }
+            "unset" => {
+                if a.len() < 2 {
+                    return Err(wrong("dictVarName key ?key ...?"));
+                }
+                let cur = self.get_var(&a[0]).unwrap_or_default();
+                let mut p = pairs(&cur)?;
+                p.retain(|(k, _)| *k != a[1]);
+                let v = render(&p);
+                self.set_var(&a[0], v.clone()).map_err(TclControl::Error)?;
+                Ok(v)
+            }
+            "remove" => {
+                let Some((d, keys)) = a.split_first() else { return Err(wrong("dictionary ?key ...?")) };
+                let mut p = pairs(d)?;
+                p.retain(|(k, _)| !keys.contains(k));
+                Ok(render(&p))
+            }
+            "replace" => {
+                let Some((d, kvs)) = a.split_first() else { return Err(wrong("dictionary ?key value ...?")) };
+                let mut cur = render(&pairs(d)?);
+                for kv in kvs.chunks(2) {
+                    if kv.len() == 2 {
+                        cur = put(&cur, &kv[..1], &kv[1])?;
+                    }
+                }
+                Ok(cur)
+            }
+            "merge" => {
+                let mut cur = String::new();
+                for d in a {
+                    for (k, v) in pairs(d)? {
+                        cur = put(&cur, &[k], &v)?;
+                    }
+                }
+                Ok(cur)
+            }
+            "append" | "lappend" | "incr" => {
+                if a.len() < 2 {
+                    return Err(wrong("dictVarName key ?value ...?"));
+                }
+                let cur = self.get_var(&a[0]).unwrap_or_default();
+                let old = get(&cur, &a[1..2])?.unwrap_or_default();
+                let new = match sub {
+                    "append" => format!("{old}{}", a[2..].concat()),
+                    "lappend" => {
+                        let mut l = crate::list::parse_list(&old).map_err(TclControl::Error)?;
+                        l.extend(a[2..].iter().cloned());
+                        format_list(&l)
+                    }
+                    _ => {
+                        let by = a.get(2).map_or(Ok(1), |n| n.trim().parse::<i64>()).map_err(|_| TclControl::Error(format!("expected integer but got \"{}\"", a[2])))?;
+                        let base = if old.is_empty() { 0 } else { old.trim().parse::<i64>().map_err(|_| TclControl::Error(format!("expected integer but got \"{old}\"")))? };
+                        (base + by).to_string()
+                    }
+                };
+                let v = put(&cur, &a[1..2], &new)?;
+                self.set_var(&a[0], v.clone()).map_err(TclControl::Error)?;
+                Ok(v)
+            }
+            "for" => {
+                if a.len() != 3 {
+                    return Err(wrong("{keyVarName valueVarName} dictionary script"));
+                }
+                let names = crate::list::parse_list(&a[0]).map_err(TclControl::Error)?;
+                if names.len() != 2 {
+                    return Err(TclControl::Error("must have exactly two variable names".to_string()));
+                }
+                for (k, v) in pairs(&a[1])? {
+                    self.set_var(&names[0], k).map_err(TclControl::Error)?;
+                    self.set_var(&names[1], v).map_err(TclControl::Error)?;
+                    match self.eval(&a[2]) {
+                        Ok(_) | Err(TclControl::Continue) => {}
+                        Err(TclControl::Break) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(String::new())
+            }
+            _ => Err(TclControl::Error(format!(
+                "unknown or ambiguous subcommand \"{sub}\": must be append, create, exists, for, get, incr, keys, lappend, merge, remove, replace, set, size, unset, or values"
+            ))),
         }
     }
 
