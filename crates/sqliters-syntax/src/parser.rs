@@ -308,6 +308,9 @@ struct Parser<'a> {
     orphan_join_clause: Option<&'static str>,
     in_trigger_body: bool,
     defer_trigger_returning: bool,
+    /// `ccons ::= defer_subclause` before the column has a REFERENCES of its own:
+    /// sqlite3DeferForeignKey applies it to the last foreign key of the table so far.
+    pending_column_defer: Option<bool>,
 }
 
 impl<'a> Parser<'a> {
@@ -326,6 +329,7 @@ impl<'a> Parser<'a> {
             orphan_join_clause: None,
             in_trigger_body: false,
             defer_trigger_returning: false,
+            pending_column_defer: None,
         }
     }
 
@@ -916,6 +920,17 @@ impl<'a> Parser<'a> {
                     }
                 } else {
                     columns.push(self.parse_column_def()?);
+                    let n_prior = columns.len() - 1;
+                    if let Some(d) = self.pending_column_defer.take()
+                        && let Some(ColumnConstraint::ForeignKey { deferred, .. }) = columns
+                            [..n_prior]
+                            .iter_mut()
+                            .rev()
+                            .flat_map(|c| c.constraints.iter_mut().rev())
+                            .find(|c| matches!(c, ColumnConstraint::ForeignKey { .. }))
+                    {
+                        *deferred = d;
+                    }
                 }
                 if !self.eat(TokenKind::Comma) {
                     break;
@@ -1227,6 +1242,32 @@ impl<'a> Parser<'a> {
                     conflict,
                     autoincrement,
                 });
+            } else if self.at(TokenKind::Deferrable)
+                || (self.at(TokenKind::Not) && self.peek_n(1).kind == TokenKind::Deferrable)
+            {
+                // ccons ::= defer_subclause: sqlite3DeferForeignKey(pParse, D) sets isDeferred
+                // of the table's last foreign key (none: nothing happens)
+                let not = self.eat(TokenKind::Not);
+                self.expect(TokenKind::Deferrable)?;
+                let mut d = false;
+                if self.eat(TokenKind::Initially) {
+                    if self.eat(TokenKind::Deferred) {
+                        d = true;
+                    } else if !self.eat(TokenKind::Immediate) {
+                        let tok = self.peek();
+                        return Err(self.syntax_err_at(tok, format!("near \"{}\": syntax error", tok.text)));
+                    }
+                }
+                let d = !not && d;
+                if let Some(ColumnConstraint::ForeignKey { deferred, .. }) = constraints
+                    .iter_mut()
+                    .rev()
+                    .find(|c| matches!(c, ColumnConstraint::ForeignKey { .. }))
+                {
+                    *deferred = d;
+                } else {
+                    self.pending_column_defer = Some(d);
+                }
             } else if self.eat(TokenKind::Not) {
                 self.expect(TokenKind::Null)?;
                 let conflict = self.parse_optional_on_conflict()?;
@@ -1373,6 +1414,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::References
                 | TokenKind::Generated
                 | TokenKind::As
+                | TokenKind::Deferrable
         )
     }
 
