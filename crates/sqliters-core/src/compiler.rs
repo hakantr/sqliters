@@ -6470,22 +6470,7 @@ fn compile_expr(
                     | Opcode::Is
                     | Opcode::IsNot
             ) {
-                let l_aff = compiler_expr_affinity(
-                    left,
-                    binding.map(|b| (b.tbl, b.schema_name)),
-                    binding.and_then(|b| b.alias),
-                );
-                let r_aff = compiler_expr_affinity(
-                    right,
-                    binding.map(|b| (b.tbl, b.schema_name)),
-                    binding.and_then(|b| b.alias),
-                );
-                let comp_aff = sqlite_compare_affinity(l_aff, r_aff);
-                let left = skip_unary_plus_for_collation(left);
-                let right = skip_unary_plus_for_collation(right);
-                ins = ins
-                    .with_p4(comparison_collation_p4(left, right, binding))
-                    .with_p5(u16::from(affinity_to_p5(comp_aff)));
+                ins = with_comparison_affinity_and_collation(ins, left, right, binding);
             }
             prog.emit(ins);
         }
@@ -6518,34 +6503,27 @@ fn compile_expr(
             high,
             negated,
         } => {
-            let ge_expr = Expr::Binary {
-                left: val.clone(),
-                op: BinaryOp::Ge,
-                right: low.clone(),
+            // exprCodeBetween(): "x>=low AND x<=high" with x coded once into a register
+            // (exprToRegister); both comparisons keep x's affinity and collation.
+            let x = prog.alloc_register();
+            compile_expr(prog, val, binding, functions, x)?;
+            let mut compare = |prog: &mut VdbeProgram, op: Opcode, bound: &Expr| -> Result<i32> {
+                let r = prog.alloc_register();
+                compile_expr(prog, bound, binding, functions, r)?;
+                let out = prog.alloc_register();
+                prog.emit(with_comparison_affinity_and_collation(
+                    Instruction::new(op, x, r, out), val, bound, binding,
+                ));
+                Ok(out)
             };
-            let le_expr = Expr::Binary {
-                left: val.clone(),
-                op: BinaryOp::Le,
-                right: high.clone(),
-            };
-            let combined = Expr::Binary {
-                left: Box::new(ge_expr),
-                op: BinaryOp::And,
-                right: Box::new(le_expr),
-            };
+            let ge = compare(prog, Opcode::Ge, low)?;
+            let le = compare(prog, Opcode::Le, high)?;
             if *negated {
-                compile_expr(
-                    prog,
-                    &Expr::Unary {
-                        op: UnaryOp::Not,
-                        expr: Box::new(combined),
-                    },
-                    binding,
-                    functions,
-                    dest,
-                )?;
+                let both = prog.alloc_register();
+                prog.emit(Instruction::new(Opcode::And, ge, le, both));
+                prog.emit(Instruction::new(Opcode::Not, both, dest, 0));
             } else {
-                compile_expr(prog, &combined, binding, functions, dest)?;
+                prog.emit(Instruction::new(Opcode::And, ge, le, dest));
             }
         }
         Expr::InList {
@@ -6937,6 +6915,30 @@ fn compile_expr(
         }
     }
     Ok(())
+}
+
+/// P4 (collation) and P5 (affinity) of a comparison of `left` with `right`.
+fn with_comparison_affinity_and_collation(
+    ins: Instruction,
+    left: &Expr,
+    right: &Expr,
+    binding: Option<&TableBinding<'_>>,
+) -> Instruction {
+    let l_aff = compiler_expr_affinity(
+        left,
+        binding.map(|b| (b.tbl, b.schema_name)),
+        binding.and_then(|b| b.alias),
+    );
+    let r_aff = compiler_expr_affinity(
+        right,
+        binding.map(|b| (b.tbl, b.schema_name)),
+        binding.and_then(|b| b.alias),
+    );
+    let comp_aff = sqlite_compare_affinity(l_aff, r_aff);
+    let left = skip_unary_plus_for_collation(left);
+    let right = skip_unary_plus_for_collation(right);
+    ins.with_p4(comparison_collation_p4(left, right, binding))
+        .with_p5(u16::from(affinity_to_p5(comp_aff)))
 }
 
 // Both the singleton rewrite in parse.y and OP_Function's mask use sqlite3ExprIsConstant.

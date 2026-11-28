@@ -23307,9 +23307,12 @@ fn eval_expr_rt(
             negated,
         } => {
             if is_row_value_expr(val_e) || is_row_value_expr(low) || is_row_value_expr(high) {
-                let ge = eval_row_value_comparison(
+                // exprCodeBetween(): the vector x is coded once (exprToRegister)
+                let lv = eval_row_value_tuple(ctx, val_e, params, scopes, ctes, agg_group)?;
+                let ge = eval_row_value_comparison_with_left(
                     ctx,
                     val_e,
+                    lv.clone(),
                     BinaryOp::Ge,
                     low,
                     params,
@@ -23318,9 +23321,10 @@ fn eval_expr_rt(
                     agg_group,
                 )?
                 .truthiness();
-                let le = eval_row_value_comparison(
+                let le = eval_row_value_comparison_with_left(
                     ctx,
                     val_e,
+                    lv,
                     BinaryOp::Le,
                     high,
                     params,
@@ -24658,6 +24662,22 @@ fn eval_row_value_comparison(
     agg_group: Option<(&[EvalRow], &[EvalRow])>,
 ) -> Result<Value> {
     let lv = eval_row_value_tuple(ctx, left, params, scopes, ctes, agg_group)?;
+    eval_row_value_comparison_with_left(ctx, left, lv, op, right, params, scopes, ctes, agg_group)
+}
+
+/// [`eval_row_value_comparison`] with the left row value already evaluated.
+#[allow(clippy::too_many_arguments)]
+fn eval_row_value_comparison_with_left(
+    ctx: &mut ExecContext<'_>,
+    left: &Expr,
+    lv: Vec<Value>,
+    op: BinaryOp,
+    right: &Expr,
+    params: &[Value],
+    scopes: &[EvalRow],
+    ctes: &CteStore,
+    agg_group: Option<(&[EvalRow], &[EvalRow])>,
+) -> Result<Value> {
     let rv = eval_row_value_tuple(ctx, right, params, scopes, ctes, agg_group)?;
     if lv.len() != rv.len() {
         let is_left_sub = matches!(left, Expr::Subquery(_));
