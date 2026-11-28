@@ -214,7 +214,9 @@ impl DatabaseHeader {
 
         let write_version = buf[18];
         let read_version = buf[19];
-        if write_version == 0 || read_version == 0 || read_version > 2 {
+        // lockBtree: "if( page1[18]>2 ) BTS_READ_ONLY; if( page1[19]>2 ) goto
+        // page1_init_failed;" (a version of 0 is accepted)
+        if read_version > 2 {
             return Err(SqliteError::new(
                 ErrorCode::NotADb,
                 "file is not a database",
