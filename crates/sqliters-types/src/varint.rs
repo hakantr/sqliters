@@ -98,13 +98,13 @@ pub fn push_varint(out: &mut Vec<u8>, v: u64) -> usize {
 #[inline(always)]
 pub fn get_varint(input: &[u8]) -> Result<(u64, usize)> {
     let Some(&b0) = input.first() else {
-        return Err(SqliteError::corrupt("truncated varint (empty slice)"));
+        return Err(SqliteError::corrupt_bkpt("truncated varint (empty slice)"));
     };
     if b0 < 0x80 {
         return Ok((u64::from(b0), 1));
     }
     let Some(&b1) = input.get(1) else {
-        return Err(SqliteError::corrupt("truncated varint"));
+        return Err(SqliteError::corrupt_bkpt("truncated varint"));
     };
     let val = (u64::from(b0 & 0x7f) << 7) | u64::from(b1 & 0x7f);
     if b1 < 0x80 {
@@ -117,7 +117,7 @@ pub fn get_varint(input: &[u8]) -> Result<(u64, usize)> {
 fn get_varint_slow(input: &[u8], mut val: u64) -> Result<(u64, usize)> {
     for idx in 2..8 {
         let Some(&b) = input.get(idx) else {
-            return Err(SqliteError::corrupt("truncated varint"));
+            return Err(SqliteError::corrupt_bkpt("truncated varint"));
         };
         val = (val << 7) | u64::from(b & 0x7f);
         if b < 0x80 {
@@ -125,7 +125,7 @@ fn get_varint_slow(input: &[u8], mut val: u64) -> Result<(u64, usize)> {
         }
     }
     let Some(&b8) = input.get(8) else {
-        return Err(SqliteError::corrupt("truncated 9-byte varint"));
+        return Err(SqliteError::corrupt_bkpt("truncated 9-byte varint"));
     };
     val = (val << 8) | u64::from(b8);
     Ok((val, 9))

@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 /// reader of the code.
 #[cold]
 #[inline(never)]
-pub(crate) fn corrupt_bkpt(_why: impl Into<String>) -> SqliteError {
-    SqliteError::corrupt("database disk image is malformed")
+pub(crate) fn corrupt_bkpt(why: impl Into<String>) -> SqliteError {
+    SqliteError::corrupt_bkpt(why)
 }
 
 pub use sqliters_pager::{AutoVacuumMode, BackupTracker};

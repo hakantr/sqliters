@@ -1691,7 +1691,7 @@ impl Pager {
     #[inline]
     pub fn page_ref(&mut self, pgno: Pgno) -> Result<()> {
         if pgno == 0 {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(SqliteError::corrupt_bkpt("database disk image is malformed"));
         }
         self.pager_get(pgno, false).map(|_| ())
     }
@@ -1719,7 +1719,7 @@ impl Pager {
     pub fn read_direct_overflow_prefix(&self, pgno: Pgno, buf: &mut [u8]) -> Result<()> {
         self.ensure_not_closed()?;
         if pgno == 0 || pgno > self.page_count || pgno == self.lock_byte_page() {
-            return Err(SqliteError::corrupt(format!("invalid overflow page {pgno}")));
+            return Err(SqliteError::corrupt_bkpt(format!("invalid overflow page {pgno}")));
         }
         let offset = u64::from(pgno - 1) * u64::from(self.page_size());
         let read = self.db_file()?.read_at(buf, offset)?;
@@ -1737,7 +1737,7 @@ impl Pager {
     #[inline]
     pub fn page_ref_btree(&mut self, pgno: Pgno) -> Result<()> {
         if pgno == 0 || pgno > self.page_count.max(self.db_size) {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(SqliteError::corrupt_bkpt("database disk image is malformed"));
         }
         if self.page_load_check.is_none() || self.cache.slot_of(pgno).is_some() {
             return self.pager_get(pgno, false).map(|_| ());
@@ -1749,7 +1749,7 @@ impl Pager {
             self.cache.release(slot);
             self.cache_drop(pgno);
             // `SQLITE_CORRUPT_PAGE()` out of `btreeCellSizeCheck`.
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(SqliteError::corrupt_bkpt("database disk image is malformed"));
         }
         Ok(())
     }
@@ -1812,7 +1812,7 @@ impl Pager {
                 !check(pgno, self.header.usable_size(), page.data())
             }))
         {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(SqliteError::corrupt_bkpt("database disk image is malformed"));
         }
 
         self.mapped_pages.try_reserve(1)
@@ -1854,7 +1854,7 @@ impl Pager {
     /// in the page set of every open savepoint (`addToSavepointBitvecs`).
     pub fn page_ref_nocontent(&mut self, pgno: Pgno) -> Result<()> {
         if pgno == 0 {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(SqliteError::corrupt_bkpt("database disk image is malformed"));
         }
         self.pager_get(pgno, true).map(|_| ())
     }
@@ -3663,7 +3663,7 @@ impl Pager {
             if writable_schema {
                 return Ok(extent);
             }
-            return Err(SqliteError::corrupt("database header page count exceeds file size"));
+            return Err(SqliteError::corrupt_bkpt("database header page count exceeds file size"));
         }
         Ok(logical)
     }
@@ -3816,7 +3816,7 @@ impl Pager {
                         if self.writable_schema {
                             file_pages
                         } else {
-                            return Err(SqliteError::corrupt(
+                            return Err(SqliteError::corrupt_bkpt(
                                 "database header page count exceeds file size",
                             ));
                         }
@@ -4397,7 +4397,7 @@ impl Pager {
         {
             self.cache.shadow.forget(pgno);
             // `SQLITE_CORRUPT_PAGE()` out of `btreeCellSizeCheck`.
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(SqliteError::corrupt_bkpt("database disk image is malformed"));
         }
         Ok(self.cache.shadow.data(i))
     }
@@ -4413,13 +4413,13 @@ impl Pager {
     pub fn read_page(&mut self, pgno: Pgno) -> Result<&[u8]> {
         self.ensure_not_closed()?;
         if pgno == 0 || pgno > self.page_count {
-            return Err(SqliteError::corrupt(format!(
+            return Err(SqliteError::corrupt_bkpt(format!(
                 "requested invalid page {pgno} (page_count = {})",
                 self.page_count
             )));
         }
         if pgno == self.lock_byte_page() {
-            return Err(SqliteError::corrupt(format!(
+            return Err(SqliteError::corrupt_bkpt(format!(
                 "cannot read lock-byte page {pgno}"
             )));
         }
@@ -4434,13 +4434,13 @@ impl Pager {
     pub fn read_page_unchecked(&mut self, pgno: Pgno) -> Result<&[u8]> {
         self.ensure_not_closed()?;
         if pgno == 0 || pgno > self.page_count {
-            return Err(SqliteError::corrupt(format!(
+            return Err(SqliteError::corrupt_bkpt(format!(
                 "requested invalid page {pgno} (page_count = {})",
                 self.page_count
             )));
         }
         if pgno == self.lock_byte_page() {
-            return Err(SqliteError::corrupt(format!(
+            return Err(SqliteError::corrupt_bkpt(format!(
                 "cannot read lock-byte page {pgno}"
             )));
         }
@@ -4459,12 +4459,12 @@ impl Pager {
             ));
         }
         if pgno == 0 || pgno > self.page_count {
-            return Err(SqliteError::corrupt(format!(
+            return Err(SqliteError::corrupt_bkpt(format!(
                 "cannot write out-of-bounds page {pgno}"
             )));
         }
         if pgno == self.lock_byte_page() {
-            return Err(SqliteError::corrupt(format!(
+            return Err(SqliteError::corrupt_bkpt(format!(
                 "cannot write lock-byte page {pgno}"
             )));
         }

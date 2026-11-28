@@ -405,7 +405,7 @@ impl HeapWalIndex {
         self.frame_pgnos
             .get((frame_no.saturating_sub(1)) as usize)
             .copied()
-            .ok_or_else(|| SqliteError::corrupt("WAL frame out of bounds in heap index"))
+            .ok_or_else(|| SqliteError::corrupt_bkpt("WAL frame out of bounds in heap index"))
     }
 }
 
@@ -1249,7 +1249,7 @@ impl Wal {
         let wal_fd = self
             .wal_file
             .as_ref()
-            .ok_or_else(|| SqliteError::corrupt("cannot read WAL frame without open -wal file"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("cannot read WAL frame without open -wal file"))?;
         let sz_page = if self.sz_page != 0 {
             self.sz_page
         } else {
@@ -1567,7 +1567,7 @@ impl Wal {
         }
 
         if self.sz_page != page_size {
-            return Err(SqliteError::corrupt(format!(
+            return Err(SqliteError::corrupt_bkpt(format!(
                 "WAL page size mismatch ({} vs {page_size})",
                 self.sz_page
             )));
@@ -1761,7 +1761,7 @@ impl Wal {
         let wal_fd = self
             .wal_file
             .as_ref()
-            .ok_or_else(|| SqliteError::corrupt("missing -wal file during checksum rewrite"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("missing -wal file during checksum rewrite"))?;
         let sz_page = self.sz_page;
         let cksum_off = if self.i_re_cksum == 1 {
             24
@@ -1937,7 +1937,7 @@ impl Wal {
         let wal_fd = self
             .wal_file
             .as_ref()
-            .ok_or_else(|| SqliteError::corrupt("missing -wal file during WAL undo"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("missing -wal file during WAL undo"))?;
         let off = wal_frame_offset(frame_no, self.sz_page.max(512));
         let mut b = [0u8; 4];
         let n = wal_fd.read_at(&mut b, off)?;
@@ -2573,7 +2573,7 @@ impl Wal {
         let wal_fd = self
             .wal_file
             .as_ref()
-            .ok_or_else(|| SqliteError::corrupt("missing -wal file during checkpoint backfill"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("missing -wal file during checkpoint backfill"))?;
 
         let allocation_error = |_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str());
         let mut buf = Vec::new();
@@ -2630,7 +2630,7 @@ impl Wal {
                 .saturating_add(u64::from(self.hdr.mx_frame) * u64::from(sz_page))
                 < n_req
         {
-            return Err(SqliteError::corrupt(
+            return Err(SqliteError::corrupt_bkpt(
                 "WAL header database size exceeds current database plus WAL frames",
             ));
         }
@@ -2731,7 +2731,7 @@ impl Wal {
                     .saturating_add(u64::from(mx_frame) * u64::from(sz_page))
                     < n_req
             {
-                return Err(SqliteError::corrupt(
+                return Err(SqliteError::corrupt_bkpt(
                     "WAL header database size exceeds current database plus WAL frames",
                 ));
             }

@@ -205,7 +205,7 @@ pub fn decode_db_header_page_size(bytes: [u8; 2]) -> crate::Result<u32> {
     let raw = u16::from_be_bytes(bytes);
     let size = if raw == 1 { 65_536 } else { u32::from(raw) };
     if !is_valid_page_size(size) {
-        return Err(crate::SqliteError::corrupt(format!(
+        return Err(crate::SqliteError::corrupt_bkpt(format!(
             "invalid database header page size encoding: {raw}"
         )));
     }
@@ -229,7 +229,7 @@ pub fn encode_wal_header_page_size(size: u32) -> crate::Result<[u8; 4]> {
 pub fn decode_wal_header_page_size(bytes: [u8; 4]) -> crate::Result<u32> {
     let size = u32::from_be_bytes(bytes);
     if !is_valid_page_size(size) {
-        return Err(crate::SqliteError::corrupt(format!(
+        return Err(crate::SqliteError::corrupt_bkpt(format!(
             "invalid WAL header page size: {size}"
         )));
     }
@@ -255,7 +255,7 @@ pub fn decode_shm_page_size(encoded: u16) -> crate::Result<u32> {
     let raw = u32::from(encoded);
     let size = (raw & 0xfe00) + ((raw & 1) << 16);
     if !is_valid_page_size(size) || (((size & 0xff00) | (size >> 16)) as u16) != encoded {
-        return Err(crate::SqliteError::corrupt(format!(
+        return Err(crate::SqliteError::corrupt_bkpt(format!(
             "invalid WalIndexHdr.szPage encoding: {encoded:#06x}"
         )));
     }

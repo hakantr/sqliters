@@ -321,6 +321,15 @@ impl SqliteError {
         Self::new_owned(ErrorCode::Corrupt, message.into())
     }
 
+    /// `SQLITE_CORRUPT_BKPT`: a storage layer returns only the code, so the connection's
+    /// message is sqlite3ErrStr()'s "database disk image is malformed"; `_why` names the failed
+    /// check for the reader.
+    #[cold]
+    #[inline(never)]
+    pub fn corrupt_bkpt(_why: impl Into<String>) -> Self {
+        Self::new_owned(ErrorCode::Corrupt, ErrorCode::Corrupt.as_str().to_owned())
+    }
+
     #[cold]
     #[inline(never)]
     pub fn constraint(extended_code: i32, message: impl Into<String>) -> Self {

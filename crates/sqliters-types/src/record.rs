@@ -103,7 +103,7 @@ pub fn serial_type_len(serial_type: u64) -> Result<usize> {
         4 => Ok(4),
         5 => Ok(6),
         6 | 7 => Ok(8),
-        _ => Err(SqliteError::corrupt(format!(
+        _ => Err(SqliteError::corrupt_bkpt(format!(
             "reserved serial type {serial_type} encountered in record"
         ))),
     }
@@ -504,7 +504,7 @@ pub fn decode_serial_value_with_encoding(
         }
         8 => Ok(Value::Integer(0)),
         9 => Ok(Value::Integer(1)),
-        10 | 11 => Err(SqliteError::corrupt(format!(
+        10 | 11 => Err(SqliteError::corrupt_bkpt(format!(
             "reserved serial type {serial_type}"
         ))),
         n if (n & 1) == 0 => Ok(Value::Blob(buf.to_vec())),
@@ -559,7 +559,7 @@ pub fn decode_serial_value_pooled(
         }
         8 => Ok(Value::Integer(0)),
         9 => Ok(Value::Integer(1)),
-        10 | 11 => Err(SqliteError::corrupt(format!(
+        10 | 11 => Err(SqliteError::corrupt_bkpt(format!(
             "reserved serial type {serial_type}"
         ))),
         n if (n & 1) == 0 => {
@@ -595,9 +595,9 @@ pub fn decode_record_with_encoding(record: &[u8], enc: TextEncoding) -> Result<V
     }
     let (hdr_size_u64, mut hdr_pos) = get_varint(record)?;
     let hdr_size = usize::try_from(hdr_size_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if hdr_size > record.len() || hdr_pos > hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
 
     let mut body_pos = hdr_size;
@@ -608,9 +608,9 @@ pub fn decode_record_with_encoding(record: &[u8], enc: TextEncoding) -> Result<V
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end > record.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
         values.push(decode_serial_value_with_encoding(
             st,
@@ -640,9 +640,9 @@ pub fn decode_record_column_with_encoding(
     }
     let (hdr_size_u64, mut hdr_pos) = get_varint(record)?;
     let hdr_size = usize::try_from(hdr_size_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if hdr_size > record.len() || hdr_pos > hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
 
     let mut body_pos = hdr_size;
@@ -653,9 +653,9 @@ pub fn decode_record_column_with_encoding(
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end > record.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
         if idx == col_idx {
             return Ok(Some(decode_serial_value_with_encoding(
@@ -726,9 +726,9 @@ pub fn compare_records_with_encoding(
     }
     let (hdr_size_u64, mut hdr_pos) = get_varint(lhs_record)?;
     let hdr_size = usize::try_from(hdr_size_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if hdr_size > lhs_record.len() || hdr_pos > hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
 
     let mut body_pos = hdr_size;
@@ -740,14 +740,14 @@ pub fn compare_records_with_encoding(
         let (st, used) = get_varint(&lhs_record[hdr_pos..hdr_size])?;
         hdr_pos += used;
         if matches!(st, 10 | 11) {
-            return Err(SqliteError::corrupt(format!("reserved serial type {st}")));
+            return Err(SqliteError::corrupt_bkpt(format!("reserved serial type {st}")));
         }
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end > lhs_record.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
 
         if decided == Ordering::Equal && col_idx < rhs_values.len() {
@@ -874,7 +874,7 @@ impl<'a> RawField<'a> {
             }
             8 => Ok(Self::Int(0)),
             9 => Ok(Self::Int(1)),
-            10 | 11 => Err(SqliteError::corrupt(format!(
+            10 | 11 => Err(SqliteError::corrupt_bkpt(format!(
                 "reserved serial type {serial_type}"
             ))),
             n if (n & 1) == 0 => Ok(Self::Blob(buf)),
@@ -1012,9 +1012,9 @@ pub fn parse_raw_record_prefix<'a>(
     }
     let (hdr_u64, mut hdr_pos) = get_varint(raw)?;
     let hdr_size = usize::try_from(hdr_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if hdr_size > raw.len() || hdr_pos > hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
     let mut body_pos = hdr_size;
     let mut idx = 0usize;
@@ -1025,9 +1025,9 @@ pub fn parse_raw_record_prefix<'a>(
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end > raw.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
         out_fields[idx] = RawField::from_serial(st, &raw[body_pos..end])?;
         body_pos = end;
@@ -1044,9 +1044,9 @@ pub fn read_raw_record_field(raw: &[u8], col_idx: usize) -> Result<Option<RawFie
     }
     let (hdr_u64, mut hdr_pos) = get_varint(raw)?;
     let hdr_size = usize::try_from(hdr_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if hdr_size > raw.len() || hdr_pos > hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
     let mut body_pos = hdr_size;
     let mut cur = 0usize;
@@ -1056,15 +1056,15 @@ pub fn read_raw_record_field(raw: &[u8], col_idx: usize) -> Result<Option<RawFie
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end > raw.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
         if cur == col_idx {
             return Ok(Some(RawField::from_serial(st, &raw[body_pos..end])?));
         }
         if matches!(st, 10 | 11) {
-            return Err(SqliteError::corrupt(format!("reserved serial type {st}")));
+            return Err(SqliteError::corrupt_bkpt(format!("reserved serial type {st}")));
         }
         body_pos = end;
         cur += 1;
@@ -1098,9 +1098,9 @@ pub fn compare_raw_record_range(
     }
     let (hdr_u64, mut hdr_pos) = get_varint(rec)?;
     let hdr_size = usize::try_from(hdr_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if hdr_size > rec.len() || hdr_pos > hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
 
     let mut body_pos = hdr_size;
@@ -1113,14 +1113,14 @@ pub fn compare_raw_record_range(
         let (st, used) = get_varint(&rec[hdr_pos..hdr_size])?;
         hdr_pos += used;
         if matches!(st, 10 | 11) {
-            return Err(SqliteError::corrupt(format!("reserved serial type {st}")));
+            return Err(SqliteError::corrupt_bkpt(format!("reserved serial type {st}")));
         }
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end > rec.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
 
         if decided == Ordering::Equal {
@@ -1569,16 +1569,16 @@ pub fn compare_raw_records_with_encoding(
     }
     let (lhs_hdr_u64, mut lhs_hdr_pos) = get_varint(lhs_record)?;
     let lhs_hdr_size = usize::try_from(lhs_hdr_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if lhs_hdr_size > lhs_record.len() || lhs_hdr_pos > lhs_hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
 
     let (rhs_hdr_u64, mut rhs_hdr_pos) = get_varint(rhs_record)?;
     let rhs_hdr_size = usize::try_from(rhs_hdr_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if rhs_hdr_size > rhs_record.len() || rhs_hdr_pos > rhs_hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
 
     let mut lhs_body_pos = lhs_hdr_size;
@@ -1597,7 +1597,7 @@ pub fn compare_raw_records_with_encoding(
             let end_a = lhs_body_pos + len_a;
             let end_b = rhs_body_pos + len_b;
             if end_a > lhs_record.len() || end_b > rhs_record.len() {
-                return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+                return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
             }
             let ia = read_int_serial(st_a0, &lhs_record[lhs_body_pos..end_a]);
             let ib = read_int_serial(st_b0, &rhs_record[rhs_body_pos..end_b]);
@@ -1619,9 +1619,9 @@ pub fn compare_raw_records_with_encoding(
         let len_a = serial_type_len(st_a)?;
         let end_a = lhs_body_pos
             .checked_add(len_a)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end_a > lhs_record.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
 
         let (st_b, used_b) = get_varint(&rhs_record[rhs_hdr_pos..rhs_hdr_size])?;
@@ -1629,9 +1629,9 @@ pub fn compare_raw_records_with_encoding(
         let len_b = serial_type_len(st_b)?;
         let end_b = rhs_body_pos
             .checked_add(len_b)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end_b > rhs_record.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
 
         let fa = RawField::from_serial(st_a, &lhs_record[lhs_body_pos..end_a])?;
@@ -1785,9 +1785,9 @@ impl<'a> RawRecordKey<'a> {
         }
         let (hdr_u64, mut hdr_pos) = get_varint(stored)?;
         let hdr_size = usize::try_from(hdr_u64)
-            .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+            .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
         if hdr_size > stored.len() || hdr_pos > hdr_size {
-            return Err(SqliteError::corrupt("record header exceeds record length"));
+            return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
         }
         let mut body_pos = hdr_size;
         for (col_idx, key_field) in self.fields[..self.n_fields].iter().enumerate() {
@@ -1799,7 +1799,7 @@ impl<'a> RawRecordKey<'a> {
             {
                 let end = body_pos + len;
                 if end > stored.len() {
-                    return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+                    return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
                 }
                 let stored_int = read_int_serial(stored[hdr_pos], &stored[body_pos..end]);
                 if stored_int != key_int {
@@ -1817,9 +1817,9 @@ impl<'a> RawRecordKey<'a> {
             let len = serial_type_len(st)?;
             let end = body_pos
                 .checked_add(len)
-                .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+                .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
             if end > stored.len() {
-                return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+                return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
             }
             let stored_field = RawField::from_serial(st, &stored[body_pos..end])?;
             let default_spec;
@@ -1865,9 +1865,9 @@ pub fn raw_record_prefix_has_null(record: &[u8], prefix_cols: usize) -> Result<b
     }
     let (hdr_u64, mut hdr_pos) = get_varint(record)?;
     let hdr_size = usize::try_from(hdr_u64)
-        .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+        .map_err(|_| SqliteError::corrupt_bkpt("record header size overflow"))?;
     if hdr_size > record.len() || hdr_pos > hdr_size {
-        return Err(SqliteError::corrupt("record header exceeds record length"));
+        return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
     }
     let mut body_pos = hdr_size;
     for _ in 0..prefix_cols {
@@ -1879,9 +1879,9 @@ pub fn raw_record_prefix_has_null(record: &[u8], prefix_cols: usize) -> Result<b
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
-            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
         if end > record.len() {
-            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
         }
         if st == 0 {
             return Ok(true);
