@@ -198,6 +198,7 @@ pub mod extended {
     pub const SQLITE_CANTOPEN_SYMLINK: i32 = (ErrorCode::CantOpen as i32) | (6 << 8);
 
     pub const SQLITE_CORRUPT_VTAB: i32 = (ErrorCode::Corrupt as i32) | (1 << 8);
+    pub const SQLITE_CORRUPT_SEQUENCE: i32 = (ErrorCode::Corrupt as i32) | (2 << 8);
     pub const SQLITE_CORRUPT_INDEX: i32 = (ErrorCode::Corrupt as i32) | (3 << 8);
 
     pub const SQLITE_READONLY_RECOVERY: i32 = (ErrorCode::ReadOnly as i32) | (1 << 8);

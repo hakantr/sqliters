@@ -28138,6 +28138,27 @@ fn allocate_table_rowid(
     Ok(next_id)
 }
 
+/// `autoIncBegin` (insert.c) for every AUTOINCREMENT table the statement codes an INSERT for:
+/// "Verify that the sqlite_sequence table exists and is an ordinary rowid table with exactly
+/// two columns" (`pSchema->pSeqTab`), else the statement fails to prepare with
+/// SQLITE_CORRUPT_SEQUENCE.
+pub(crate) fn check_autoinc_sequence_tables(ctx: &ExecContext<'_>) -> Result<()> {
+    for (db_id, _) in &ctx.stmt_tx.autoinc_coded {
+        let Some(slot) = ctx.db_set.slot(*db_id) else { continue };
+        let ok = slot
+            .schema
+            .find_user_table("sqlite_sequence")
+            .is_some_and(|seq| !seq.without_rowid && seq.columns.len() == 2);
+        if !ok {
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_CORRUPT_SEQUENCE,
+                ErrorCode::Corrupt.as_str(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The statement's counter for AUTOINCREMENT table `tbl` (`sqlite3AutoincrementBegin`): created
 /// on first use from the table's `sqlite_sequence` row.
 fn autoinc_counter(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tbl: &TableSchema) -> Result<usize> {

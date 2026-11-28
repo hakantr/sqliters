@@ -15146,6 +15146,7 @@ impl Statement {
                             }
                         }
                         engine::apply_stmt_journal_policy(ctx, stmt_ref);
+                        engine::check_autoinc_sequence_tables(ctx)?;
                         if let Some(sp_slot) = ctx.stmt_tx.stmt_sp_slot
                             && ctx.db_set.vtab_registry().has_any_in_tx()
                         {
