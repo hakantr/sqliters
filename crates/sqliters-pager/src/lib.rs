@@ -3531,7 +3531,12 @@ impl Pager {
         {
             self.configured_auto_vacuum = AutoVacuumMode::from_header(&self.header);
         }
-        if self.is_memdb_backing {
+        // (a memory database whose page 1 is not read yet but has content, the image
+        // `sqlite3_deserialize` installed, reads its header like a file does below)
+        if self.is_memdb_backing
+            && (self.header_loaded
+                || self.file.as_ref().is_none_or(|f| f.file_size().unwrap_or(0) == 0))
+        {
             self.lock_db_file(LockLevel::Shared)?;
             self.header_loaded = true;
             self.set_state(TransactionState::Read);
