@@ -103,6 +103,8 @@ pub fn serial_type_len(serial_type: u64) -> Result<usize> {
         4 => Ok(4),
         5 => Ok(6),
         6 | 7 => Ok(8),
+        // sqlite3SmallTypeSizes: the reserved types 10 and 11 have no content
+        10 | 11 => Ok(0),
         _ => Err(SqliteError::corrupt_bkpt(format!(
             "reserved serial type {serial_type} encountered in record"
         ))),
@@ -504,9 +506,8 @@ pub fn decode_serial_value_with_encoding(
         }
         8 => Ok(Value::Integer(0)),
         9 => Ok(Value::Integer(1)),
-        10 | 11 => Err(SqliteError::corrupt_bkpt(format!(
-            "reserved serial type {serial_type}"
-        ))),
+        // sqlite3VdbeSerialGet(): 10 (NULL with the no-change flag) and 11 (reserved) are NULL
+        10 | 11 => Ok(Value::Null),
         n if (n & 1) == 0 => Ok(Value::Blob(buf.to_vec())),
         _ => Ok(Value::Text(enc.decode_bytes(buf))),
     }
@@ -559,9 +560,7 @@ pub fn decode_serial_value_pooled(
         }
         8 => Ok(Value::Integer(0)),
         9 => Ok(Value::Integer(1)),
-        10 | 11 => Err(SqliteError::corrupt_bkpt(format!(
-            "reserved serial type {serial_type}"
-        ))),
+        10 | 11 => Ok(Value::Null),
         n if (n & 1) == 0 => {
             let mut b = blobs.pop().unwrap_or_default();
             b.clear();
@@ -739,9 +738,6 @@ pub fn compare_records_with_encoding(
     while hdr_pos < hdr_size {
         let (st, used) = get_varint(&lhs_record[hdr_pos..hdr_size])?;
         hdr_pos += used;
-        if matches!(st, 10 | 11) {
-            return Err(SqliteError::corrupt_bkpt(format!("reserved serial type {st}")));
-        }
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
@@ -754,7 +750,15 @@ pub fn compare_records_with_encoding(
             let spec = orders.get(col_idx).unwrap_or(&default_spec);
             let b = &rhs_values[col_idx];
             let buf = &lhs_record[body_pos..end];
-            decided = if st < 12 {
+            decided = if st == 11 {
+                // sqlite3VdbeRecordCompare: the reserved type 11 is greater than a number or a
+                // NULL and less than a string or a blob
+                let raw = match b {
+                    Value::Text(_) | Value::Blob(_) => Ordering::Less,
+                    _ => Ordering::Greater,
+                };
+                if spec.desc { raw.reverse() } else { raw }
+            } else if st < 12 {
                 let a = decode_serial_value_with_encoding(st, buf, enc)?;
                 match (a.is_null(), b.is_null()) {
                     (true, true) => Ordering::Equal,
@@ -874,9 +878,7 @@ impl<'a> RawField<'a> {
             }
             8 => Ok(Self::Int(0)),
             9 => Ok(Self::Int(1)),
-            10 | 11 => Err(SqliteError::corrupt_bkpt(format!(
-                "reserved serial type {serial_type}"
-            ))),
+            10 | 11 => Ok(Self::Null),
             n if (n & 1) == 0 => Ok(Self::Blob(buf)),
             _ => Ok(Self::Text(buf)),
         }
@@ -1063,9 +1065,6 @@ pub fn read_raw_record_field(raw: &[u8], col_idx: usize) -> Result<Option<RawFie
         if cur == col_idx {
             return Ok(Some(RawField::from_serial(st, &raw[body_pos..end])?));
         }
-        if matches!(st, 10 | 11) {
-            return Err(SqliteError::corrupt_bkpt(format!("reserved serial type {st}")));
-        }
         body_pos = end;
         cur += 1;
     }
@@ -1112,9 +1111,6 @@ pub fn compare_raw_record_range(
     while hdr_pos < hdr_size {
         let (st, used) = get_varint(&rec[hdr_pos..hdr_size])?;
         hdr_pos += used;
-        if matches!(st, 10 | 11) {
-            return Err(SqliteError::corrupt_bkpt(format!("reserved serial type {st}")));
-        }
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
@@ -1557,6 +1553,17 @@ fn read_int_serial(st: u8, buf: &[u8]) -> i64 {
 /// heap [`Value`] vectors (`sqlite3VdbeRecordCompare`).
 ///
 /// Compares up to `min(lhs_cols, rhs_cols, max_fields.unwrap_or(usize::MAX))` columns.
+/// sqlite3VdbeRecordCompare with the stored (left) field of the reserved serial type 11: it
+/// is greater than a number or a NULL and less than a string or a blob (the unpacked right
+/// side never has the type: sqlite3VdbeSerialGet makes it a NULL).
+fn compare_type11_to(rhs: RawField<'_>, spec: &KeySortOrder) -> Ordering {
+    let raw = match rhs {
+        RawField::Text(_) | RawField::Blob(_) => Ordering::Less,
+        _ => Ordering::Greater,
+    };
+    if spec.desc { raw.reverse() } else { raw }
+}
+
 pub fn compare_raw_records_with_encoding(
     lhs_record: &[u8],
     rhs_record: &[u8],
@@ -1637,7 +1644,11 @@ pub fn compare_raw_records_with_encoding(
         let fa = RawField::from_serial(st_a, &lhs_record[lhs_body_pos..end_a])?;
         let fb = RawField::from_serial(st_b, &rhs_record[rhs_body_pos..end_b])?;
         let spec = orders.get(col_idx).unwrap_or(&default_spec);
-        let cmp = compare_raw_fields(fa, fb, spec, enc)?;
+        let cmp = if st_a == 11 {
+            compare_type11_to(fb, spec)
+        } else {
+            compare_raw_fields(fa, fb, spec, enc)?
+        };
         if cmp != Ordering::Equal {
             return Ok(cmp);
         }
@@ -1831,6 +1842,14 @@ impl<'a> RawRecordKey<'a> {
                 }
             };
             let cmp = match (stored_field, *key_field) {
+                _ if st == 11 => compare_type11_to(
+                    match *key_field {
+                        RawKeyField::Int(i) => RawField::Int(i),
+                        RawKeyField::AsciiText(b) => RawField::Text(b),
+                        RawKeyField::Other(f) => f,
+                    },
+                    spec,
+                ),
                 (RawField::Text(a), RawKeyField::AsciiText(b))
                     if raw_text_is_plain_binary(spec, enc) =>
                 {
