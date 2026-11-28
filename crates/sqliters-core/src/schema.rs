@@ -1770,6 +1770,12 @@ impl Schema {
                         return Err(corrupt_schema_ddl_err(&idx_name, &sql_text, None));
                     }
                 };
+                // sqlite3CreateIndex(): sqlite3FindIndex() runs while the schema is read too
+                if indexes.iter().any(|i: &IndexSchema| i.name.eq_ignore_ascii_case(&idx_name)) {
+                    return Err(SqliteError::corrupt(format!(
+                        "malformed database schema ({idx_name}) - index {idx_name} already exists"
+                    )));
+                }
                 let mut idx = build_index_schema_from_ast(&ci, tbl, rootpage)?;
                 idx.schema_rowid = rowid;
                 idx.name = idx_name;
