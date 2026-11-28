@@ -74,17 +74,23 @@ do_execsql_test 1.0 {
   CREATE TABLE t1(id INTEGER PRIMARY KEY, label TEXT, score REAL);
 } {}
 
-# Unstepped sqlite3_prepare_v2 has zero DML side effects and holds NO reader lock,
-# yet is registered as an open handle on db (blocking `db close` with SQLITE_BUSY).
+# Unstepped sqlite3_prepare_v2 has zero DML side effects and holds NO reader lock, yet keeps
+# the connection open: `db close` (Tcl_DeleteCommand) deletes the command, sqlite3_close()
+# fails with SQLITE_BUSY and the statement's connection stays usable through its pointer.
 do_test 1.1 {
   set ::st_ins [sqlite3_prepare_v2 db "INSERT INTO t1 VALUES(42, 'unstepped', 3.5)" -1]
-  list \
+  set ptr [sqlite3_connection_pointer db]
+  set r [list \
     [db eval {SELECT count(*) FROM t1}] \
     [db eval {PRAGMA lock_status}] \
     [catch {db close} msg] \
     $msg \
-    [sqlite3_errcode db]
-} {0 {main unlocked temp closed} 1 {unable to close due to unfinalized statements or unfinished backups} SQLITE_BUSY}
+    [sqlite3_errcode $ptr] \
+    [catch {db eval {SELECT 1}} msg2] \
+    $msg2]
+  sqlite3 db test.db
+  set r
+} {0 {main unlocked temp closed} 0 {} SQLITE_BUSY 1 {invalid command name "db"}}
 
 do_test 1.2 {
   sqlite3 db2 test.db
@@ -498,37 +504,37 @@ do_execsql_test 1.0 {
   INSERT INTO items VALUES(1, 'one'), (2, 'two');
 } {}
 
-# `db close` fails with BUSY for both unstepped and Row-paused statements AND inside streaming `db eval`,
-# preserving the exact same DbId and full usability of `db`.
+# `db close` is Tcl_DeleteCommand() (tclsqlite.c DB_CLOSE): it never fails. With a statement
+# still open, sqlite3_close() fails with SQLITE_BUSY and leaves the connection open, so the
+# statement keeps working; inside a streaming `db eval` the eval's reference (pDb->nRef) keeps
+# the connection until the eval ends. In each case the `db` command is gone at once.
 do_test 1.1 {
-  set ptr_before [sqlite3_connection_pointer db]
-
   # (a) Unstepped statement
   set st [sqlite3_prepare_v2 db "SELECT k, v FROM items ORDER BY k" -1]
   set c1 [catch {db close} m1]
-  set ptr_a [sqlite3_connection_pointer db]
-
-  # (b) Stepped to SQLITE_ROW
+  set p1 [list [catch {sqlite3_connection_pointer db} pm1] $pm1]
   set step_rc [sqlite3_step $st]
-  set c2 [catch {db close} m2]
-  set ptr_b [sqlite3_connection_pointer db]
-  set usable [db eval {SELECT count(*) FROM items}]
+  set v1 [sqlite3_column_text $st 1]
   sqlite3_finalize $st
 
-  # (c) Inside streaming `db eval` body
+  # (b) Inside streaming `db eval` body
+  sqlite3 db test.db
   set inner_close {}
-  db eval {SELECT k FROM items ORDER BY k} {
-    if {$k == 1} {
-      set inner_close [list [catch {db close} imsg] $imsg]
+  set visited {}
+  set eval_rc [catch {
+    db eval {SELECT k FROM items ORDER BY k} {
+      lappend visited $k
+      if {$k == 1} {
+        set inner_close [list [catch {db close} imsg] $imsg]
+      }
     }
-  }
-  set ptr_c [sqlite3_connection_pointer db]
+  } eval_msg]
+  set p2 [list [catch {sqlite3_connection_pointer db} pm2] $pm2]
+  sqlite3 db test.db
   set post_eval [db eval {SELECT v FROM items WHERE k = 2}]
 
-  list \
-    [expr {$ptr_before eq $ptr_a && $ptr_a eq $ptr_b && $ptr_b eq $ptr_c}] \
-    $c1 $m1 $step_rc $c2 $m2 $usable $inner_close $post_eval
-} {1 1 {unable to close due to unfinalized statements or unfinished backups} SQLITE_ROW 1 {unable to close due to unfinalized statements or unfinished backups} 2 {1 {unable to close due to unfinalized statements or unfinished backups}} two}
+  list $c1 $m1 $p1 $step_rc $v1 $inner_close $eval_rc $eval_msg $visited $p2 $post_eval
+} {0 {} {1 {command not found: db}} SQLITE_ROW one {0 {}} 0 {} {1 2} {1 {command not found: db}} two}
 
 # `rename db2 db2_moved` preserves DbId and invalidates old command name;
 # `rename db2_moved {}` detaches command once while external Statement remains steppable until finalized!
@@ -580,7 +586,9 @@ do_test 1.4 {
   list $r_old_sq $val $set_check_rc
 } {1 2 old_set_disabled}
 
-# `reset_db` cleanly finalizes host-owned statements on `db`, closes `db`, deletes `test.db`, and reopens `db`.
+# `reset_db` (tester.tcl) closes `db` with `catch {db close}`: an open statement keeps its
+# connection open (sqlite3_close() fails with SQLITE_BUSY) and still steps after `test.db` is
+# deleted and `db` is reopened.
 do_test 1.5 {
   set dangling [sqlite3_prepare_v2 db "SELECT * FROM items" -1]
   sqlite3_step $dangling
@@ -589,9 +597,10 @@ do_test 1.5 {
     [sqlite3_step $dangling] \
     [db eval {SELECT count(*) FROM sqlite_master}] \
     [db eval {PRAGMA page_size}]
-} {SQLITE_MISUSE 0 1024}
+} {SQLITE_ROW 0 1024}
 
-# Orphaned statement from `rename db {}` is also finalized BEFORE `reset_db` unlinks `test.db`.
+# A statement left by `rename db {}` keeps its connection as well (delDatabaseRef's
+# sqlite3_close() fails with SQLITE_BUSY) and steps to the end of its table.
 do_test 1.6 {
   db eval {
     CREATE TABLE orphan_tbl(id INTEGER PRIMARY KEY, name TEXT);
@@ -606,7 +615,7 @@ do_test 1.6 {
     [sqlite3_step $orphaned] \
     [db eval {SELECT count(*) FROM sqlite_master}] \
     [db eval {PRAGMA lock_status}]
-} {SQLITE_ROW SQLITE_MISUSE 0 {main unlocked temp closed}}
+} {SQLITE_ROW SQLITE_DONE 0 {main unlocked temp closed}}
 
 finish_test
 "#;
@@ -806,7 +815,9 @@ do_test 10.20 {
   list $rc $msg $post_tx [db eval {SELECT * FROM t4}]
 } {1 {database is locked} {} {one two three four}}
 
-# Command-deletion safety (`rename db_tx {}`) and `db close` BUSY preservation inside `db transaction`.
+# Command-deletion safety (`rename db_tx {}`), and `db close` inside `db transaction`: the
+# command is deleted at once (sqlite3_close() fails with SQLITE_BUSY while a statement is
+# open), so the nested `db transaction` finds no `db` command.
 do_test 10.22 {
   sqlite3 db_tx test.db
   db_tx transaction {
@@ -814,15 +825,18 @@ do_test 10.22 {
     rename db_tx {}
   }
   set st_hold [sqlite3_prepare_v2 db "SELECT * FROM t4" -1]
-  db transaction {
-    set close_rc [catch {db close} close_msg]
+  set rc [catch {
     db transaction {
-      db eval {INSERT INTO t4 VALUES('after_busy_close')}
+      set close_rc [catch {db close} close_msg]
+      db transaction {
+        db eval {INSERT INTO t4 VALUES('after_busy_close')}
+      }
     }
-  }
+  } msg]
   sqlite3_finalize $st_hold
-  list $close_rc [db eval {SELECT * FROM t4}]
-} {1 {one two three four from_deleted_cmd after_busy_close}}
+  sqlite3 db test.db
+  list $close_rc $close_msg $rc $msg [db eval {SELECT * FROM t4}]
+} {0 {} 1 {invalid command name "db"} {one two three four from_deleted_cmd}}
 
 finish_test
 "#;

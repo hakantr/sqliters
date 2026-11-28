@@ -2433,15 +2433,16 @@ fn dispatch_host_builtin(
             Ok(md5_hex(&data))
         }
         "sqlite3_connection_pointer" => {
-            let dbn = args.first().ok_or_else(|| {
-                TclControl::Error(
-                    "wrong # args: should be \"sqlite3_connection_pointer DB\"".to_string(),
-                )
-            })?;
+            // test1.c get_sqlite_pointer(): Tcl_GetCommandInfo on the connection's command
+            let [dbn] = args else {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_connection_pointer SQLITE-CONNECTION\"".to_string(),
+                ));
+            };
             let db_id = host
                 .borrow()
                 .resolve_db_id(dbn)
-                .ok_or_else(|| TclControl::Error(format!("not a database: {dbn}")))?;
+                .ok_or_else(|| TclControl::Error(format!("command not found: {dbn}")))?;
             Ok(format!("0x{:x}", db_id.0))
         }
         "sqlite3_get_autocommit" => {
@@ -3559,6 +3560,12 @@ fn db_cache_cmd(host: &SharedHost, db_id: DbId, args: &[String]) -> TclResult<St
 }
 
 fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<String> {
+    close_db_handle(host, db_name, db_id, true)
+}
+
+/// `tcl_delete`: DB_CLOSE (Tcl_DeleteCommand + delDatabaseRef; never fails). Otherwise test1.c
+/// sqlite3_close: a plain sqlite3_close() that fails with SQLITE_BUSY and leaves the command.
+fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bool) -> TclResult<String> {
     // DB_CLOSE is Tcl_DeleteCommand(): while a "db eval" of this connection is running it
     // holds a reference (pDb->nRef), so delDatabaseRef() only closes the database when that
     // eval finishes; the command name is gone at once.
@@ -3574,6 +3581,11 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
         }
         busy
     };
+    if deferred && !tcl_delete {
+        let msg = "unable to close due to unfinalized statements or unfinished backups".to_string();
+        host.borrow_mut().set_db_error(db_id, ErrorCode::Busy as i32, ErrorCode::Busy as i32, msg.clone());
+        return Err(TclControl::Error(msg));
+    }
     if deferred {
         invoke_db_delete_hook(host, db_id);
         return Ok(String::new());
@@ -3594,6 +3606,9 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
             ));
         };
         if Rc::strong_count(&db.conn) > 1 {
+            // delDatabaseRef(): sqlite3_close() fails with SQLITE_BUSY while statements or
+            // backups are open and leaves the connection open; DB_CLOSE still deleted the
+            // command and reports nothing.
             let msg =
                 "unable to close due to unfinalized statements or unfinished backups".to_string();
             h.set_db_error(
@@ -3602,7 +3617,16 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
                 ErrorCode::Busy as i32,
                 msg.clone(),
             );
-            return Err(TclControl::Error(msg));
+            if !tcl_delete {
+                return Err(TclControl::Error(msg));
+            }
+            if matches!(h.cmd_table.get(db_name), Some(&HostCmdTarget::Db(id)) if id == db_id) {
+                h.cmd_table.remove(db_name);
+            }
+            if let Some(DbSlot::Present(db)) = h.dbs.get_mut(&db_id) {
+                db.cmd_registered = false;
+            }
+            return Ok(String::new());
         }
         let prev = std::mem::replace(
             slot,
@@ -3649,7 +3673,15 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
                         eval_refs,
                         tx_depth,
                         cb_meta,
-                    }) if cmd_registered || eval_refs > 0 => {
+                    }) => {
+                        // sqlite3_close() failed with SQLITE_BUSY and the connection stays
+                        // open; DB_CLOSE (delDatabaseRef) deleted the command anyway.
+                        let cmd_registered = cmd_registered && !tcl_delete;
+                        if tcl_delete
+                            && matches!(h.cmd_table.get(db_name), Some(&HostCmdTarget::Db(id)) if id == db_id)
+                        {
+                            h.cmd_table.remove(db_name);
+                        }
                         h.dbs.insert(
                             db_id,
                             DbSlot::Present(DbHandle {
@@ -3678,7 +3710,7 @@ fn db_close_cmd(host: &SharedHost, db_name: &str, db_id: DbId) -> TclResult<Stri
                 }
             };
             drop(restored_for_drop);
-            Err(TclControl::Error(errmsg))
+            if tcl_delete { Ok(String::new()) } else { Err(TclControl::Error(errmsg)) }
         }
     }
 }
@@ -4954,35 +4986,9 @@ fn eval_capable_expr(host: &SharedHost, interp: &mut TclInterp, raw: &str) -> Tc
 }
 
 fn cmd_reset_db(host: &SharedHost, interp: &mut TclInterp) -> TclResult<String> {
-    // 1. Finalize any live statements owned by `"db"` OR orphaned from already-deleted
-    //    DB commands, and close `"db"` BEFORE touching disk files!
+    // 1. tester.tcl reset_db: `catch {db close}`. Statements still open keep their
+    //    connection open (sqlite3_close() fails with SQLITE_BUSY) and keep working.
     let existing_db_id = host.borrow().resolve_db_id("db");
-    let stmts_to_finalize: Vec<Statement> = {
-        let mut h = host.borrow_mut();
-        let ids: Vec<String> = h
-            .stmts
-            .iter()
-            .filter_map(|(sid, slot)| match slot {
-                StmtSlot::Present(rec)
-                    if Some(rec.owner_db_id) == existing_db_id
-                        || !h.dbs.contains_key(&rec.owner_db_id) =>
-                {
-                    Some(sid.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        let mut out = Vec::with_capacity(ids.len());
-        for sid in ids {
-            if let Some(StmtSlot::Present(rec)) = h.stmts.remove(&sid) {
-                out.push(rec.stmt);
-            }
-        }
-        out
-    };
-    for st in stmts_to_finalize {
-        let _ = st.finalize();
-    }
     if let Some(db_id) = existing_db_id {
         {
             let _interp = enter_interp_scope(interp);
@@ -5053,6 +5059,11 @@ fn cmd_prepare(
     let n_bytes = parse_tcl_int(args[2].trim())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[2])))?;
     let tail_var = args.get(3);
+    if api_handle_closed(dbn) {
+        // sqlite3_prepare on a zombie connection (sqlite3_close_v2 with statements open):
+        // sqlite3SafetyCheckOk() fails with SQLITE_MISUSE
+        return Err(TclControl::Error("(21) bad parameter or other API misuse".to_string()));
+    }
 
     let (db_id, conn) = {
         let h = host.borrow();
@@ -9537,7 +9548,7 @@ fn cmd_api_close(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
     };
     let res = {
         let _interp = enter_interp_scope(interp);
-        db_close_cmd(host, name.as_deref().unwrap_or(&args[0]), db_id)
+        close_db_handle(host, name.as_deref().unwrap_or(&args[0]), db_id, false)
     };
     match res {
         Ok(_) => {
@@ -9546,6 +9557,13 @@ fn cmd_api_close(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
             if let Some(n) = name {
                 delete_host_cmd_if_exists(host, interp, &n);
             }
+            Ok("SQLITE_OK".to_string())
+        }
+        // sqlite3_close_v2(): with statements or backups still open the connection becomes a
+        // zombie (eOpenState SQLITE_STATE_ZOMBIE) and is closed when the last one goes.
+        Err(_) if cmd == "sqlite3_close_v2" => {
+            API_CLOSED.with(|c| c.borrow_mut().insert(format!("0x{:x}", db_id.0)));
+            host.borrow_mut().clear_db_error(db_id);
             Ok("SQLITE_OK".to_string())
         }
         Err(_) => Ok("SQLITE_BUSY".to_string()),
