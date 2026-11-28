@@ -104,7 +104,8 @@ fn path_access(path: &Path, mode: i32) -> bool {
 fn named_temp_path(directory: &Path) -> Result<PathBuf> {
     for _ in 0..11 {
         let mut random = [0; 8];
-        crate::fill_random_bytes(&mut random);
+        // unixGetTempname(): sqlite3_randomness(sizeof(r), &r)
+        crate::prng::randomness(&mut random);
         let mut name = directory.as_os_str().to_os_string();
         name.push("/etilqs_");
         name.push(format!("{:x}", u64::from_ne_bytes(random)));

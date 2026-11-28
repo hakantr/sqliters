@@ -1948,14 +1948,8 @@ pub struct Fts5AuxRegistry {
 
 /// `sqlite3_randomness(sizeof(pGlobal->aLocaleHdr), ...)` xor the constants of `fts5Init`.
 fn new_locale_hdr() -> [u8; 16] {
-    use std::hash::{BuildHasher, Hasher};
-    let rs = std::collections::hash_map::RandomState::new();
     let mut out = [0u8; 16];
-    for (i, chunk) in out.chunks_mut(8).enumerate() {
-        let mut h = rs.build_hasher();
-        h.write_u64(0x6c6f_6361_6c65_0000 + i as u64);
-        chunk.copy_from_slice(&h.finish().to_le_bytes());
-    }
+    sqliters_types::prng::randomness(&mut out);
     for (i, k) in [0xF924_976Du32, 0x1659_6E13, 0x7C80_BEAA, 0x9B03_A67F].iter().enumerate() {
         for (j, b) in k.to_le_bytes().iter().enumerate() {
             out[i * 4 + j] ^= b;

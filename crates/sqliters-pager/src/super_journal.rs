@@ -198,7 +198,7 @@ pub fn create_super_journal_file(
         }
         retry_count += 1;
         let mut rnd = [0u8; 4];
-        vfs.randomness(&mut rnd);
+        sqliters_vfs::prng::randomness(&mut rnd);
         let i_random = u32::from_ne_bytes(rnd);
         z_super = format_super_journal_name(main_db_filename, i_random, enable_8_3);
         if !vfs.exists(Path::new(&z_super))? {

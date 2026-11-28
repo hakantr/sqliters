@@ -2387,9 +2387,8 @@ impl Pager {
                 file.device_characteristics() & IOCAP_SAFE_APPEND != 0
             });
         if !memory {
-            let mut nonce_bytes = [0u8; 4];
-            self.vfs.randomness(&mut nonce_bytes);
-            self.journal_nonce = u32::from_be_bytes(nonce_bytes);
+            // writeJournalHdr(): sqlite3_randomness(sizeof(pPager->cksumInit), &cksumInit)
+            self.journal_nonce = sqliters_vfs::prng::random_u32();
         }
         let page_size = self.header.page_size as usize;
         let n_header = page_size.min(hdr_sz);

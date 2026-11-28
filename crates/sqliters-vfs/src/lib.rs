@@ -70,6 +70,7 @@ mod sys {
     }
 }
 
+pub use sqliters_types::prng;
 pub mod shm;
 
 pub use sys::localtime::local_time_parts;

@@ -40,6 +40,7 @@ pub mod fp;
 pub mod function_aux;
 pub mod json;
 pub mod limits;
+pub mod prng;
 pub mod record;
 pub mod runtime_api;
 #[cfg(feature = "test-diagnostics")]

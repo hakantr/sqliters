@@ -3098,11 +3098,9 @@ impl Btree {
                 Ok(max_id + 1)
             }
             Some(_) => {
-                let vfs = Arc::clone(self.pager().vfs());
                 for _ in 0..100 {
-                    let mut buf = [0u8; 8];
-                    vfs.randomness(&mut buf);
-                    let probe = (i64::from_le_bytes(buf) & (i64::MAX >> 1)) + 1;
+                    // sqlite3_randomness(sizeof(v), &v)
+                    let probe = (sqliters_vfs::prng::random_i64() & (i64::MAX >> 1)) + 1;
                     if self.seek_table_rowid(root_pgno, probe)?.is_none() {
                         return Ok(probe);
                     }

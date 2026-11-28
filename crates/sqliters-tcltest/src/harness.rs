@@ -405,7 +405,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("database_never_corrupt", "noop_zero"),
     ("database_may_be_corrupt", "noop_zero"),
     ("extra_schema_checks", "noop_zero"),
-    ("reset_prng_state", "noop_zero"),
+    ("reset_prng_state", "reset_prng_state"),
+    ("save_prng_state", "save_prng_state"),
+    ("restore_prng_state", "restore_prng_state"),
     ("add_alignment_test_functions", "noop_zero"),
     ("register_dbstat_vtab", "register_dbstat_vtab"),
     ("register_wholenumber_module", "register_wholenumber_module"),
@@ -1320,6 +1322,10 @@ impl SqliteTestHost {
         sqlite_test_dir: PathBuf,
         source_roots: Vec<PathBuf>,
     ) -> SharedHost {
+        // A SQLITE_TEST build's default VFS returns zeros from xRandomness (os_unix.c
+        // unixRandomness), so testfixture's sqlite3_randomness() sequence starts the same in
+        // every run; each test file starts from a fresh generator.
+        sqliters_vfs::prng::set_zero_entropy(true);
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
         for &(name, target) in DEFAULT_HOST_BUILTINS {
             cmd_table.insert(name.to_string(), HostCmdTarget::Builtin(target));
@@ -2708,6 +2714,19 @@ fn dispatch_host_builtin(
         "sqlite3_sql" => cmd_stmt_sql(host, args),
         "sqlite3_stmt_busy" => cmd_stmt_busy(host, args),
         "sqlite3_stmt_readonly" | "sqlite3_stmt_isexplain" => cmd_stmt_readonly_isexplain(host, builtin, args),
+        // test1.c save_prng_state / restore_prng_state / reset_prng_state
+        "save_prng_state" => {
+            sqliters_vfs::prng::save_state();
+            Ok(String::new())
+        }
+        "restore_prng_state" => {
+            sqliters_vfs::prng::restore_state();
+            Ok(String::new())
+        }
+        "reset_prng_state" => {
+            sqliters_vfs::prng::reset();
+            Ok(String::new())
+        }
         "db_enter" | "db_leave" => {
             // test1.c: sqlite3_mutex_enter / leave on db->mutex (one thread runs the harness)
             if args.len() != 1 {
@@ -9209,8 +9228,6 @@ proc stepsql {dbptr sql} {
 proc permutation {} { return "" }
 proc presql {} { return "" }
 proc get_pwd {} { pwd }
-proc save_prng_state {} {}
-proc restore_prng_state {} {}
 proc flush_async_queue {} {}
 proc isquick {} { return 0 }
 proc omit_test {args} {}

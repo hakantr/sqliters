@@ -2755,9 +2755,8 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn randomness(&mut self) -> i64 {
-        let mut b = [0u8; 8];
-        self.ctx.db_set.main_btree().pager().vfs().randomness(&mut b);
-        i64::from_le_bytes(b)
+        // sqlite3_randomness(sizeof(v), &v)
+        sqliters_vfs::prng::random_i64()
     }
 
     fn writable_schema(&self) -> bool {

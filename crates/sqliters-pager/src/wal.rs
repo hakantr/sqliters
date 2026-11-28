@@ -1404,7 +1404,7 @@ impl Wal {
         if self.exclusive_mode == WalExclusiveMode::HeapMemory {
             if self.heap_index.ckpt.n_backfill > 0 {
                 let mut rand4 = [0u8; 4];
-                self.vfs.randomness(&mut rand4);
+                sqliters_vfs::prng::randomness(&mut rand4);
                 let salt1 = u32::from_be_bytes(rand4);
                 self.n_ckpt = self.n_ckpt.wrapping_add(1);
                 self.hdr.mx_frame = 0;
@@ -1439,7 +1439,7 @@ impl Wal {
 
         if ckpt_n_backfill > 0 {
             let mut rand4 = [0u8; 4];
-            self.vfs.randomness(&mut rand4);
+            sqliters_vfs::prng::randomness(&mut rand4);
             let salt1 = u32::from_be_bytes(rand4);
             let restarted_opt = match &mut self.active_lock {
                 ActiveShmLock::Writer(wg) => {
@@ -1527,7 +1527,7 @@ impl Wal {
         if i_frame == 0 {
             if self.n_ckpt == 0 {
                 let mut salt_bytes = [0u8; 8];
-                self.vfs.randomness(&mut salt_bytes);
+                sqliters_vfs::prng::randomness(&mut salt_bytes);
                 self.hdr.salt = [
                     u32::from_be_bytes([
                         salt_bytes[0],
@@ -2502,7 +2502,7 @@ impl Wal {
                     Ok(()) => {
                         if effective_mode == WalCheckpointMode::Truncate {
                             let mut rand4 = [0u8; 4];
-                            self.vfs.randomness(&mut rand4);
+                            sqliters_vfs::prng::randomness(&mut rand4);
                             let salt1 = u32::from_be_bytes(rand4);
 
                             // STRICT ORDER (`wal.c:2464-2466`):
@@ -2770,7 +2770,7 @@ impl Wal {
 
         if mode == WalCheckpointMode::Truncate {
             let mut rand4 = [0u8; 4];
-            self.vfs.randomness(&mut rand4);
+            sqliters_vfs::prng::randomness(&mut rand4);
             let salt1 = u32::from_be_bytes(rand4);
             self.n_ckpt = self.n_ckpt.wrapping_add(1);
             self.hdr.mx_frame = 0;

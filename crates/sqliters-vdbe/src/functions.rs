@@ -4,7 +4,6 @@
 
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 thread_local! {
@@ -35,25 +34,6 @@ impl Drop for TestFunctionsScope {
     fn drop(&mut self) {
         TEST_FUNCTIONS_ENABLED.with(|c| c.set(self.prev));
     }
-}
-
-static PRNG_STATE: AtomicU64 = AtomicU64::new(0);
-
-fn next_prng_u64() -> u64 {
-    let mut cur = PRNG_STATE.load(AtomicOrdering::Relaxed);
-    if cur == 0 {
-        cur = (system_utc_millis() as u64) ^ 0x9E37_79B9_7F4A_7C15;
-        if cur == 0 {
-            cur = 0xDEAD_BEEF_CAFE_BABE;
-        }
-    }
-    let mut x = cur;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    let next = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-    PRNG_STATE.store(if next == 0 { 1 } else { next }, AtomicOrdering::Relaxed);
-    next
 }
 
 use sqliters_types::json::{
@@ -908,8 +888,13 @@ fn eval_scalar_function_plain(
             Ok(Value::Blob(vec![0u8; raw_n as usize]))
         }
         "RANDOM" => {
+            // randomFunc(): a negative value has its sign bit masked off, then is negated
             check_arity(name, args, 0, 0)?;
-            Ok(Value::Integer(next_prng_u64() as i64))
+            let mut r = sqliters_vfs::prng::random_i64();
+            if r < 0 {
+                r = -(r & i64::MAX);
+            }
+            Ok(Value::Integer(r))
         }
         "RANDOMBLOB" => {
             check_arity(name, args, 1, 1)?;
@@ -921,10 +906,7 @@ fn eval_scalar_function_plain(
                 ));
             }
             let mut buf = vec![0u8; raw_n as usize];
-            for chunk in buf.chunks_mut(8) {
-                let bytes = next_prng_u64().to_le_bytes();
-                chunk.copy_from_slice(&bytes[..chunk.len()]);
-            }
+            sqliters_vfs::prng::randomness(&mut buf);
             Ok(Value::Blob(buf))
         }
         "RANDSTR" if ctx.enable_test_functions => {
@@ -941,21 +923,16 @@ fn eval_scalar_function_plain(
                 i_min = i_max;
             }
             let mut n = i_min;
+            // test_func.c randStr(): sqlite3_randomness(4) for the length, then n bytes
             if i_max > i_min {
-                let r = (next_prng_u64() as u32) & 0x7fff_ffff;
+                let r = (sqliters_vfs::prng::random_u32() as i32) & 0x7fff_ffff;
                 n += (r as usize) % (i_max + 1 - i_min);
             }
-            let mut out = String::with_capacity(n);
-            let mut rem = n;
-            while rem > 0 {
-                let bytes = next_prng_u64().to_le_bytes();
-                let take = rem.min(8);
-                for &b in &bytes[..take] {
-                    out.push(Z_SRC[(b as usize) % Z_SRC.len()] as char);
-                }
-                rem -= take;
+            let mut buf = vec![0u8; n];
+            if n > 0 {
+                sqliters_vfs::prng::randomness(&mut buf);
             }
-            Ok(Value::Text(out))
+            Ok(Value::Text(buf.iter().map(|&b| Z_SRC[(b as usize) % Z_SRC.len()] as char).collect()))
         }
         "ROUND" => {
             check_arity(name, args, 1, 2)?;
