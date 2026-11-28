@@ -35,9 +35,11 @@ const BUF_OVFL: u32 = NNEW as u32 + 1;
 const OFF_BITS: u32 = 24;
 const OFF_MASK: u32 = (1 << OFF_BITS) - 1;
 
+/// `SQLITE_CORRUPT_BKPT`: the caller sees only the code, whose message is sqlite3ErrStr()'s
+/// "database disk image is malformed"; `_why` names the check for the reader.
 #[cold]
-fn corrupt(msg: &'static str) -> SqliteError {
-    SqliteError::corrupt(msg)
+fn corrupt(_why: &'static str) -> SqliteError {
+    crate::corrupt_bkpt("database disk image is malformed")
 }
 
 #[inline(always)]

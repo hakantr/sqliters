@@ -628,7 +628,7 @@ impl Btree {
         let hdr = if pg == 1 { 100 } else { 0 };
         let d = self.vc_page_data(vc, pg)?;
         if hdr + 12 > d.len() {
-            return Err(sqliters_types::SqliteError::corrupt("b-tree page buffer too small"));
+            return Err(crate::corrupt_bkpt("b-tree page buffer too small"));
         }
         Ok((d[hdr], crate::balance::get2(d, hdr + 3)))
     }
@@ -644,12 +644,12 @@ impl Btree {
         } else {
             let off = crate::balance::get2(d, hdr + 12 + 2 * idx);
             if off + 4 > usable.min(d.len()) {
-                return Err(sqliters_types::SqliteError::corrupt("cell offset out of range"));
+                return Err(crate::corrupt_bkpt("cell offset out of range"));
             }
             crate::balance::get4(d, off)
         };
         if child == 0 || child > self.pager.page_count() {
-            return Err(sqliters_types::SqliteError::corrupt("child page number out of range"));
+            return Err(crate::corrupt_bkpt("child page number out of range"));
         }
         Ok(child)
     }
@@ -661,7 +661,7 @@ impl Btree {
         let leaf = d[hdr] & 0x08 != 0;
         let ptr = hdr + if leaf { 8 } else { 12 } + 2 * idx;
         if ptr + 2 > d.len() {
-            return Err(sqliters_types::SqliteError::corrupt("cell pointer out of range"));
+            return Err(crate::corrupt_bkpt("cell pointer out of range"));
         }
         let mut off = crate::balance::get2(d, ptr);
         if leaf {
@@ -678,7 +678,7 @@ impl Btree {
         let mut v: u64 = 0;
         for i in 0..9 {
             let Some(&b) = d.get(off + i) else {
-                return Err(sqliters_types::SqliteError::corrupt("cell extends past end of page"));
+                return Err(crate::corrupt_bkpt("cell extends past end of page"));
             };
             if i == 8 {
                 v = (v << 8) | u64::from(b);
@@ -699,17 +699,17 @@ impl Btree {
         let hdr = if pg == 1 { 100 } else { 0 };
         let d = self.vc_page_data(vc, pg)?;
         if hdr + 12 > d.len() {
-            return Err(sqliters_types::SqliteError::corrupt("b-tree page buffer too small"));
+            return Err(crate::corrupt_bkpt("b-tree page buffer too small"));
         }
         let n_cell = crate::balance::get2(d, hdr + 3);
         if d[hdr] != 0x0d || ix >= n_cell {
             return Ok(None);
         }
         let key = |i: usize| -> Result<i64> {
-            let bad = || sqliters_types::SqliteError::corrupt("cell extends past end of page");
+            let bad = || crate::corrupt_bkpt("cell extends past end of page");
             let ptr = hdr + 8 + 2 * i;
             if ptr + 2 > d.len() {
-                return Err(sqliters_types::SqliteError::corrupt("cell pointer out of range"));
+                return Err(crate::corrupt_bkpt("cell pointer out of range"));
             }
             let off = crate::balance::get2(d, ptr);
             let cell = d.get(off..).ok_or_else(bad)?;
@@ -730,7 +730,7 @@ impl Btree {
     fn vcr_to_child(&mut self, vc: usize, child: Pgno) -> Result<()> {
         let n = self.vcursors[vc].n as usize;
         if n == 0 || n >= VC_MAX_DEPTH {
-            return Err(sqliters_types::SqliteError::corrupt("b-tree deeper than BTCURSOR_MAX_DEPTH"));
+            return Err(crate::corrupt_bkpt("b-tree deeper than BTCURSOR_MAX_DEPTH"));
         }
         self.vcursors[vc].ai[n - 1] = self.vcursors[vc].ix;
         let source = self.vc_pin(vc, child)?;
@@ -1126,18 +1126,18 @@ impl Btree {
                 let hdr = if pg == 1 { 100 } else { 0 };
                 let d = self.vc_page_data(vc, pg)?;
                 if hdr + 12 > d.len() || d.len() < usable {
-                    return Err(sqliters_types::SqliteError::corrupt("b-tree page buffer too small"));
+                    return Err(crate::corrupt_bkpt("b-tree page buffer too small"));
                 }
                 let leaf = d[hdr] & 0x08 != 0;
                 let n_cell = crate::balance::get2(d, hdr + 3);
                 let ptr0 = hdr + if leaf { 8 } else { 12 };
                 if ptr0 + 2 * n_cell > d.len() {
-                    return Err(sqliters_types::SqliteError::corrupt("cell pointer out of range"));
+                    return Err(crate::corrupt_bkpt("cell pointer out of range"));
                 }
                 let ptrs = &d[ptr0..ptr0 + 2 * n_cell];
                 let key_at = |i: usize| -> Result<i64> {
                     let off = (usize::from(ptrs[2 * i]) << 8) | usize::from(ptrs[2 * i + 1]);
-                    let bad = || sqliters_types::SqliteError::corrupt("cell extends past end of page");
+                    let bad = || crate::corrupt_bkpt("cell extends past end of page");
                     let cell = d.get(off..).ok_or_else(bad)?;
                     // (in front of the key: the payload size of a leaf cell, a varint; the
                     // child pointer of an interior cell)
@@ -1199,7 +1199,7 @@ impl Btree {
                 } else {
                     let off = crate::balance::get2(d, hdr + 12 + 2 * lwr as usize);
                     if off + 4 > usable {
-                        return Err(sqliters_types::SqliteError::corrupt("cell offset out of range"));
+                        return Err(crate::corrupt_bkpt("cell offset out of range"));
                     }
                     crate::balance::get4(d, off)
                 };
@@ -1218,7 +1218,7 @@ impl Btree {
                 return Ok(c);
             }
             if child == 0 || child > self.pager.page_count() {
-                return Err(sqliters_types::SqliteError::corrupt("child page number out of range"));
+                return Err(crate::corrupt_bkpt("child page number out of range"));
             }
             self.vcursors[vc].ix = idx as u16;
             self.vcr_to_child(vc, child)?;

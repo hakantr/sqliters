@@ -28,7 +28,7 @@ impl BtreePageType {
             0x05 => Ok(Self::TableInterior),
             0x0a => Ok(Self::IndexLeaf),
             0x0d => Ok(Self::TableLeaf),
-            _ => Err(SqliteError::corrupt("database disk image is malformed")),
+            _ => Err(crate::corrupt_bkpt("database disk image is malformed")),
         }
     }
 
@@ -257,7 +257,7 @@ impl ParsedPage {
     pub fn parse(pgno: Pgno, usable_size: u32, raw: &[u8]) -> Result<Self> {
         let usable = usable_size as usize;
         if raw.len() < usable {
-            return Err(SqliteError::corrupt(
+            return Err(crate::corrupt_bkpt(
                 "raw page buffer smaller than usable_size",
             ));
         }
@@ -268,9 +268,9 @@ impl ParsedPage {
         let ptr_base = hdr_off + hdr_size;
         let ptr_end = ptr_base
             .checked_add(2 * n_cell)
-            .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+            .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
         if ptr_end > usable {
-            return Err(SqliteError::corrupt(format!(
+            return Err(crate::corrupt_bkpt(format!(
                 "cell pointer array ({ptr_end}) exceeds usable page size ({usable}) on page {pgno}"
             )));
         }
@@ -290,7 +290,7 @@ impl ParsedPage {
             let p = ptr_base + 2 * idx;
             let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
             if off < ptr_end || off >= usable {
-                return Err(SqliteError::corrupt("database disk image is malformed"));
+                return Err(crate::corrupt_bkpt("database disk image is malformed"));
             }
             Ok(off)
         };
@@ -304,7 +304,7 @@ impl ParsedPage {
                     let slice = &raw[off..usable];
                     let (payload_u64, n1) = get_varint(slice)?;
                     let total_payload_len = u32::try_from(payload_u64)
-                        .map_err(|_| SqliteError::corrupt("table cell payload > 4GiB"))?;
+                        .map_err(|_| crate::corrupt_bkpt("table cell payload > 4GiB"))?;
                     let (rowid, n2) = get_varint_i64(&slice[n1..])?;
                     let body_start = n1 + n2;
                     let local_len = bounds.local_len(total_payload_len);
@@ -312,7 +312,7 @@ impl ParsedPage {
                     let has_ovfl = (local_len as u32) < total_payload_len;
                     let needed = body_end + if has_ovfl { 4 } else { 0 };
                     if needed > slice.len() {
-                        return Err(SqliteError::corrupt(format!(
+                        return Err(crate::corrupt_bkpt(format!(
                             "table leaf cell extends past end of page {pgno}"
                         )));
                     }
@@ -343,7 +343,7 @@ impl ParsedPage {
                     let off = cell_offset_at(i)?;
                     let slice = &raw[off..usable];
                     if slice.len() < 5 {
-                        return Err(SqliteError::corrupt("truncated table interior cell"));
+                        return Err(crate::corrupt_bkpt("truncated table interior cell"));
                     }
                     let left_child = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
                     let (key, _) = get_varint_i64(&slice[4..])?;
@@ -359,13 +359,13 @@ impl ParsedPage {
                     let slice = &raw[off..usable];
                     let (payload_u64, n1) = get_varint(slice)?;
                     let total_payload_len = u32::try_from(payload_u64)
-                        .map_err(|_| SqliteError::corrupt("index cell payload > 4GiB"))?;
+                        .map_err(|_| crate::corrupt_bkpt("index cell payload > 4GiB"))?;
                     let local_len = bounds.local_len(total_payload_len);
                     let body_end = n1 + local_len;
                     let has_ovfl = (local_len as u32) < total_payload_len;
                     let needed = body_end + if has_ovfl { 4 } else { 0 };
                     if needed > slice.len() {
-                        return Err(SqliteError::corrupt(format!(
+                        return Err(crate::corrupt_bkpt(format!(
                             "index leaf cell extends past end of page {pgno}"
                         )));
                     }
@@ -395,19 +395,19 @@ impl ParsedPage {
                     let off = cell_offset_at(i)?;
                     let slice = &raw[off..usable];
                     if slice.len() < 5 {
-                        return Err(SqliteError::corrupt("truncated index interior cell"));
+                        return Err(crate::corrupt_bkpt("truncated index interior cell"));
                     }
                     let left_child = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
                     let (payload_u64, n1) = get_varint(&slice[4..])?;
                     let total_payload_len = u32::try_from(payload_u64)
-                        .map_err(|_| SqliteError::corrupt("index interior payload > 4GiB"))?;
+                        .map_err(|_| crate::corrupt_bkpt("index interior payload > 4GiB"))?;
                     let body_start = 4 + n1;
                     let local_len = bounds.local_len(total_payload_len);
                     let body_end = body_start + local_len;
                     let has_ovfl = (local_len as u32) < total_payload_len;
                     let needed = body_end + if has_ovfl { 4 } else { 0 };
                     if needed > slice.len() {
-                        return Err(SqliteError::corrupt(format!(
+                        return Err(crate::corrupt_bkpt(format!(
                             "index interior cell extends past end of page {pgno}"
                         )));
                     }
@@ -527,7 +527,7 @@ pub fn peek_page_type(pgno: Pgno, usable_size: u32, raw: &[u8]) -> Result<BtreeP
     let usable = usable_size as usize;
     let hdr_off = if pgno == 1 { DB_HEADER_SIZE } else { 0 };
     if raw.len() < usable || usable <= hdr_off {
-        return Err(SqliteError::corrupt(
+        return Err(crate::corrupt_bkpt(
             "raw page buffer smaller than usable_size",
         ));
     }
@@ -548,9 +548,9 @@ pub fn find_table_interior_child(
     let ptr_base = hdr_off + 12;
     let ptr_end = ptr_base
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
     if ptr_end > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "cell pointer array ({ptr_end}) exceeds usable page size ({usable}) on page {pgno}"
         )));
     }
@@ -568,7 +568,7 @@ pub fn find_table_interior_child(
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off + 5 > usable {
-            return Err(SqliteError::corrupt(format!(
+            return Err(crate::corrupt_bkpt(format!(
                 "invalid table interior cell offset {off} on page {pgno}"
             )));
         }
@@ -584,7 +584,7 @@ pub fn find_table_interior_child(
         let p = ptr_base + 2 * lo;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off + 5 > usable {
-            return Err(SqliteError::corrupt(format!(
+            return Err(crate::corrupt_bkpt(format!(
                 "invalid table interior cell offset {off} on page {pgno}"
             )));
         }
@@ -610,9 +610,9 @@ pub fn find_table_interior_child_append_hint(
     let ptr_base = hdr_off + 12;
     let ptr_end = ptr_base
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
     if ptr_end > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "cell pointer array ({ptr_end}) exceeds usable page size ({usable}) on page {pgno}"
         )));
     }
@@ -629,7 +629,7 @@ pub fn find_table_interior_child_append_hint(
     let lp = ptr_base + 2 * (n_cell - 1);
     let loff = u16::from_be_bytes([raw[lp], raw[lp + 1]]) as usize;
     if loff < ptr_end || loff + 5 > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "invalid table interior cell offset {loff} on page {pgno}"
         )));
     }
@@ -645,7 +645,7 @@ pub fn find_table_interior_child_append_hint(
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off + 5 > usable {
-            return Err(SqliteError::corrupt(format!(
+            return Err(crate::corrupt_bkpt(format!(
                 "invalid table interior cell offset {off} on page {pgno}"
             )));
         }
@@ -660,7 +660,7 @@ pub fn find_table_interior_child_append_hint(
     let p = ptr_base + 2 * lo;
     let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
     if off < ptr_end || off + 5 > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "invalid table interior cell offset {off} on page {pgno}"
         )));
     }
@@ -674,7 +674,7 @@ pub fn table_interior_right_child(pgno: Pgno, usable_size: u32, raw: &[u8]) -> R
     let usable = usable_size as usize;
     let hdr_off = if pgno == 1 { DB_HEADER_SIZE } else { 0 };
     if hdr_off + 12 > usable {
-        return Err(SqliteError::corrupt("truncated table interior header"));
+        return Err(crate::corrupt_bkpt("truncated table interior header"));
     }
     Ok(u32::from_be_bytes([
         raw[hdr_off + 8],
@@ -695,14 +695,14 @@ pub fn last_table_leaf_rowid(pgno: Pgno, usable_size: u32, raw: &[u8]) -> Result
     let ptr_base = hdr_off + 8;
     let ptr_end = ptr_base
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
     if ptr_end > usable {
-        return Err(SqliteError::corrupt("cell pointer array exceeds usable"));
+        return Err(crate::corrupt_bkpt("cell pointer array exceeds usable"));
     }
     let p = ptr_base + 2 * (n_cell - 1);
     let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
     if off < ptr_end || off >= usable {
-        return Err(SqliteError::corrupt("database disk image is malformed"));
+        return Err(crate::corrupt_bkpt("database disk image is malformed"));
     }
     let (_, n1) = get_varint(&raw[off..usable])?;
     let (rowid, _) = get_varint_i64(&raw[off + n1..usable])?;
@@ -723,9 +723,9 @@ pub fn seek_table_leaf_cell(
     let ptr_base = hdr_off + 8;
     let ptr_end = ptr_base
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
     if ptr_end > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "cell pointer array ({ptr_end}) exceeds usable page size ({usable}) on page {pgno}"
         )));
     }
@@ -737,7 +737,7 @@ pub fn seek_table_leaf_cell(
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off >= usable {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let slice = &raw[off..usable];
         let (payload_u64, n1) = get_varint(slice)?;
@@ -747,7 +747,7 @@ pub fn seek_table_leaf_cell(
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
                 let total_payload_len = u32::try_from(payload_u64)
-                    .map_err(|_| SqliteError::corrupt("table cell payload > 4GiB"))?;
+                    .map_err(|_| crate::corrupt_bkpt("table cell payload > 4GiB"))?;
                 let bounds = PayloadBounds::for_table_leaf(usable_size);
                 let body_start = n1 + n2;
                 let local_len = bounds.local_len(total_payload_len);
@@ -755,7 +755,7 @@ pub fn seek_table_leaf_cell(
                 let has_ovfl = (local_len as u32) < total_payload_len;
                 let needed = body_end + if has_ovfl { 4 } else { 0 };
                 if needed > slice.len() {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "table leaf cell extends past end of page {pgno}"
                     )));
                 }
@@ -1002,14 +1002,14 @@ pub fn defragment_raw_leaf_in_place(pgno: Pgno, usable_size: u32, raw: &mut [u8]
     let usable = usable_size as usize;
     let hdr_off = if pgno == 1 { DB_HEADER_SIZE } else { 0 };
     if raw.len() < usable || hdr_off + 8 > usable {
-        return Err(SqliteError::corrupt("truncated leaf page in defragment"));
+        return Err(crate::corrupt_bkpt("truncated leaf page in defragment"));
     }
     let ptype = BtreePageType::from_byte(raw[hdr_off])?;
     let is_table_leaf = match ptype {
         BtreePageType::TableLeaf => true,
         BtreePageType::IndexLeaf => false,
         _ => {
-            return Err(SqliteError::corrupt(
+            return Err(crate::corrupt_bkpt(
                 "defragment_raw_leaf called on non-leaf",
             ));
         }
@@ -1018,9 +1018,9 @@ pub fn defragment_raw_leaf_in_place(pgno: Pgno, usable_size: u32, raw: &mut [u8]
     let ptr_base = hdr_off + 8;
     let ptr_end = ptr_base
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer overflow"))?;
     if ptr_end > usable {
-        return Err(SqliteError::corrupt("cell pointer exceeds usable_size"));
+        return Err(crate::corrupt_bkpt("cell pointer exceeds usable_size"));
     }
     if n_cell == 0 {
         raw[ptr_end..usable].fill(0);
@@ -1043,12 +1043,12 @@ pub fn defragment_raw_leaf_in_place(pgno: Pgno, usable_size: u32, raw: &mut [u8]
             let p = ptr_base + 2 * i;
             let off = u16::from_be_bytes([dst[p], dst[p + 1]]) as usize;
             if off < ptr_end || off >= usable {
-                return Err(SqliteError::corrupt("invalid cell offset during defrag"));
+                return Err(crate::corrupt_bkpt("invalid cell offset during defrag"));
             }
             let slice = &src[off..usable];
             let (payload_u64, n1) = get_varint(slice)?;
             let total_len = u32::try_from(payload_u64)
-                .map_err(|_| SqliteError::corrupt("cell payload > 4GiB"))?;
+                .map_err(|_| crate::corrupt_bkpt("cell payload > 4GiB"))?;
             let local_len = bounds.local_len(total_len);
             let has_ovfl = (local_len as u32) < total_len;
             let n2 = if is_table_leaf {
@@ -1059,7 +1059,7 @@ pub fn defragment_raw_leaf_in_place(pgno: Pgno, usable_size: u32, raw: &mut [u8]
             };
             let cell_len = (n1 + n2 + local_len + if has_ovfl { 4 } else { 0 }).max(4);
             if off + cell_len > usable || cursor < ptr_end + cell_len {
-                return Err(SqliteError::corrupt("corrupt cell bounds during defrag"));
+                return Err(crate::corrupt_bkpt("corrupt cell bounds during defrag"));
             }
             cursor -= cell_len;
             dst[cursor..cursor + cell_len].copy_from_slice(&src[off..off + cell_len]);
@@ -1636,7 +1636,7 @@ pub fn try_delete_table_leaf_in_place(
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
                 let total_payload_len = u32::try_from(payload_u64)
-                    .map_err(|_| SqliteError::corrupt("table cell payload > 4GiB"))?;
+                    .map_err(|_| crate::corrupt_bkpt("table cell payload > 4GiB"))?;
                 let local_len = bounds.local_len(total_payload_len);
                 let has_ovfl = (local_len as u32) < total_payload_len;
                 let body_end = n1 + n2 + local_len;
@@ -1751,29 +1751,29 @@ pub fn raw_page_header(
 ) -> Result<(BtreePageType, usize, Pgno)> {
     let usable = usable_size as usize;
     if raw.len() < usable {
-        return Err(SqliteError::corrupt(
+        return Err(crate::corrupt_bkpt(
             "raw page buffer smaller than usable_size",
         ));
     }
     let hdr_off = if pgno == 1 { DB_HEADER_SIZE } else { 0 };
     if hdr_off + 8 > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "truncated btree page header on page {pgno}"
         )));
     }
     let page_type = BtreePageType::from_byte(raw[hdr_off])?;
     let hdr_size = page_type.header_size();
     if hdr_off + hdr_size > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "truncated interior btree page header on page {pgno}"
         )));
     }
     let n_cell = u16::from_be_bytes([raw[hdr_off + 3], raw[hdr_off + 4]]) as usize;
     let ptr_end = (hdr_off + hdr_size)
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
     if ptr_end > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "cell pointer array ({ptr_end}) exceeds usable page size ({usable}) on page {pgno}"
         )));
     }
@@ -1801,7 +1801,7 @@ pub fn raw_cell_offset(
     cell_idx: usize,
 ) -> Result<usize> {
     if cell_idx >= n_cell {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "cell index {cell_idx} out of bounds ({n_cell}) on page {pgno}"
         )));
     }
@@ -1810,16 +1810,16 @@ pub fn raw_cell_offset(
     let ptr_base = hdr_off + hdr_size;
     let ptr_end = ptr_base
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
     if ptr_end > usable || raw.len() < usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "cell pointer array out of bounds on page {pgno}"
         )));
     }
     let p = ptr_base + 2 * cell_idx;
     let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
     if off < ptr_end || off >= usable {
-        return Err(SqliteError::corrupt("database disk image is malformed"));
+        return Err(crate::corrupt_bkpt("database disk image is malformed"));
     }
     Ok(off)
 }
@@ -1854,7 +1854,7 @@ pub fn read_table_leaf_cell(
     let slice = &raw[off..usable];
     let (payload_u64, n1) = get_varint(slice)?;
     let total_payload_len = u32::try_from(payload_u64)
-        .map_err(|_| SqliteError::corrupt("table cell payload > 4GiB"))?;
+        .map_err(|_| crate::corrupt_bkpt("table cell payload > 4GiB"))?;
     let (rowid, n2) = get_varint_i64(&slice[n1..])?;
     let bounds = PayloadBounds::for_table_leaf(usable_size);
     let body_start = n1 + n2;
@@ -1863,7 +1863,7 @@ pub fn read_table_leaf_cell(
     let has_ovfl = (local_len as u32) < total_payload_len;
     let needed = body_end + if has_ovfl { 4 } else { 0 };
     if needed > slice.len() {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "table leaf cell extends past end of page {pgno}"
         )));
     }
@@ -1897,7 +1897,7 @@ pub fn read_table_interior_cell(
     let usable = usable_size as usize;
     let off = raw_cell_offset(pgno, usable_size, raw, 12, n_cell, cell_idx)?;
     if off + 5 > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "truncated table interior cell on page {pgno}"
         )));
     }
@@ -1919,14 +1919,14 @@ pub fn read_index_leaf_cell(
     let slice = &raw[off..usable];
     let (payload_u64, n1) = get_varint(slice)?;
     let total_payload_len = u32::try_from(payload_u64)
-        .map_err(|_| SqliteError::corrupt("index leaf payload > 4GiB"))?;
+        .map_err(|_| crate::corrupt_bkpt("index leaf payload > 4GiB"))?;
     let bounds = PayloadBounds::for_index(usable_size);
     let local_len = bounds.local_len(total_payload_len);
     let body_end = n1 + local_len;
     let has_ovfl = (local_len as u32) < total_payload_len;
     let needed = body_end + if has_ovfl { 4 } else { 0 };
     if needed > slice.len() {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "index leaf cell extends past end of page {pgno}"
         )));
     }
@@ -2038,7 +2038,7 @@ pub fn read_index_interior_cell(
     let usable = usable_size as usize;
     let off = raw_cell_offset(pgno, usable_size, raw, 12, n_cell, cell_idx)?;
     if off + 5 > usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "truncated index interior cell on page {pgno}"
         )));
     }
@@ -2046,14 +2046,14 @@ pub fn read_index_interior_cell(
     let slice = &raw[off + 4..usable];
     let (payload_u64, n1) = get_varint(slice)?;
     let total_payload_len = u32::try_from(payload_u64)
-        .map_err(|_| SqliteError::corrupt("index interior payload > 4GiB"))?;
+        .map_err(|_| crate::corrupt_bkpt("index interior payload > 4GiB"))?;
     let bounds = PayloadBounds::for_index(usable_size);
     let local_len = bounds.local_len(total_payload_len);
     let body_end = n1 + local_len;
     let has_ovfl = (local_len as u32) < total_payload_len;
     let needed = body_end + if has_ovfl { 4 } else { 0 };
     if needed > slice.len() {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "index interior cell extends past end of page {pgno}"
         )));
     }
@@ -2092,9 +2092,9 @@ pub fn binary_search_table_leaf(
     let ptr_base = hdr_off + 8;
     let ptr_end = ptr_base
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
     if ptr_end > usable || raw.len() < usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "cell pointer array out of bounds on page {pgno}"
         )));
     }
@@ -2106,7 +2106,7 @@ pub fn binary_search_table_leaf(
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off >= usable {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let slice = &raw[off..usable];
         let (_, n1) = get_varint(slice)?;
@@ -2137,9 +2137,9 @@ pub fn binary_search_table_leaf_with_span(
     let ptr_base = hdr_off + 8;
     let ptr_end = ptr_base
         .checked_add(2 * n_cell)
-        .ok_or_else(|| SqliteError::corrupt("cell pointer array overflow"))?;
+        .ok_or_else(|| crate::corrupt_bkpt("cell pointer array overflow"))?;
     if ptr_end > usable || raw.len() < usable {
-        return Err(SqliteError::corrupt(format!(
+        return Err(crate::corrupt_bkpt(format!(
             "cell pointer array out of bounds on page {pgno}"
         )));
     }
@@ -2151,7 +2151,7 @@ pub fn binary_search_table_leaf_with_span(
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off >= usable {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let slice = &raw[off..usable];
         let (payload_u64, n1) = get_varint(slice)?;

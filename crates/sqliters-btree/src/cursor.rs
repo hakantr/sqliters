@@ -728,12 +728,12 @@ impl Btree {
             CursorKind::Table => {
                 let top = *stack
                     .last()
-                    .ok_or_else(|| SqliteError::corrupt("empty valid table cursor stack"))?;
+                    .ok_or_else(|| crate::corrupt_bkpt("empty valid table cursor stack"))?;
                 let usable = self.pager.usable_size();
                 let raw = self.pager.read_page(top.pgno)?;
                 let (ptype, n_cell, _) = raw_page_header(top.pgno, usable, raw)?;
                 if ptype != BtreePageType::TableLeaf {
-                    return Err(SqliteError::corrupt(
+                    return Err(crate::corrupt_bkpt(
                         "table cursor top frame is not a TableLeaf",
                     ));
                 }
@@ -937,7 +937,7 @@ impl Btree {
 
         if root_pgno == 0 {
 
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
 
         }
 
@@ -958,7 +958,7 @@ impl Btree {
                 self.seek_index_lower_bound(root_pgno, key_values, orders, &mut stack)?
             }
             _ => {
-                return Err(SqliteError::corrupt(
+                return Err(crate::corrupt_bkpt(
                     "cursor kind does not match saved cursor key",
                 ));
             }
@@ -1032,7 +1032,7 @@ impl Btree {
 
         if root_pgno == 0 {
 
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
 
         }
 
@@ -1081,7 +1081,7 @@ impl Btree {
 
         if root_pgno == 0 {
 
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
 
         }
 
@@ -1259,7 +1259,7 @@ impl Btree {
 
         if root_pgno == 0 {
 
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
 
         }
 
@@ -1304,7 +1304,7 @@ impl Btree {
                         Err(child)
                     }
                     other => {
-                        return Err(SqliteError::corrupt(format!(
+                        return Err(crate::corrupt_bkpt(format!(
                             "expected table B-tree page at {cur_pgno}, found {other:?}"
                         )));
                     }
@@ -1336,7 +1336,7 @@ impl Btree {
                 Err(child_pgno) => cur_pgno = child_pgno,
             }
         }
-        Err(SqliteError::corrupt(
+        Err(crate::corrupt_bkpt(
             "btree depth exceeded BTCURSOR_MAX_DEPTH in cursor_seek_rowid",
         ))
     }
@@ -1357,7 +1357,7 @@ impl Btree {
         // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
         // schema); only an empty file reads as an empty b-tree.
         if root_pgno == 0 {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
@@ -1401,7 +1401,7 @@ impl Btree {
         // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
         // schema); only an empty file reads as an empty b-tree.
         if root_pgno == 0 {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         if self.pager.page_count() == 0 {
             if let Some(cur) = self.cursor_mut(id) {
@@ -1454,7 +1454,7 @@ impl Btree {
 
         if root_pgno == 0 {
 
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
 
         }
 
@@ -1511,7 +1511,7 @@ impl Btree {
 
         let top = *stack
             .last()
-            .ok_or_else(|| SqliteError::corrupt("empty valid index cursor stack"))?;
+            .ok_or_else(|| crate::corrupt_bkpt("empty valid index cursor stack"))?;
         let ord = self.compare_index_cell_at(top.pgno, top.cell_idx, prefix_values, &orders)?;
         if ord == Ordering::Equal {
             Ok(true)
@@ -1547,7 +1547,7 @@ impl Btree {
                 BtreeCursorState::Valid { stack, .. } => {
                     let top = *stack
                         .last()
-                        .ok_or_else(|| SqliteError::corrupt("empty valid cursor stack"))?;
+                        .ok_or_else(|| crate::corrupt_bkpt("empty valid cursor stack"))?;
                     let cr = if cur.col_cache.valid && cur.col_cache.has_rowid {
                         Some(cur.col_cache.rowid)
                     } else {
@@ -1573,7 +1573,7 @@ impl Btree {
             let raw = self.pager.read_page(top.pgno)?;
             let (ptype, n_cell, _) = raw_page_header(top.pgno, usable, raw)?;
             if ptype != BtreePageType::TableLeaf {
-                return Err(SqliteError::corrupt(
+                return Err(crate::corrupt_bkpt(
                     "table cursor top frame is not a TableLeaf",
                 ));
             }
@@ -1582,7 +1582,7 @@ impl Btree {
             match self.cursor_last_column(id)? {
                 Some(Value::Integer(rid)) => Ok(rid),
                 Some(other) => Ok(other.to_integer_lossy()),
-                None => Err(SqliteError::corrupt("empty index record in cursor_rowid")),
+                None => Err(crate::corrupt_bkpt("empty index record in cursor_rowid")),
             }
         }
     }
@@ -1699,7 +1699,7 @@ impl Btree {
                 BtreeCursorState::Fault(code) => return Err(fault_error(*code)),
                 BtreeCursorState::Valid { stack, .. } => *stack
                     .last()
-                    .ok_or_else(|| SqliteError::corrupt("empty valid cursor stack"))?,
+                    .ok_or_else(|| crate::corrupt_bkpt("empty valid cursor stack"))?,
                 BtreeCursorState::RequireSeek { .. } => {
                     self.restore_cursor_position_rc(id)?;
                     let cur = self.get_cursor(id)?;
@@ -1707,7 +1707,7 @@ impl Btree {
                         BtreeCursorState::Fault(code) => return Err(fault_error(*code)),
                         BtreeCursorState::Valid { stack, .. } => *stack
                             .last()
-                            .ok_or_else(|| SqliteError::corrupt("empty valid cursor stack"))?,
+                            .ok_or_else(|| crate::corrupt_bkpt("empty valid cursor stack"))?,
                         _ => {
                             return Err(SqliteError::misuse(
                                 "cursor_column called on unpositioned/EOF cursor",
@@ -1793,7 +1793,7 @@ impl Btree {
                                 }
                             }
                             BtreePageType::TableInterior => {
-                                return Err(SqliteError::corrupt(
+                                return Err(crate::corrupt_bkpt(
                                     "cannot decode column from TableInterior page",
                                 ));
                             }
@@ -1819,7 +1819,7 @@ impl Btree {
                                             cache.hdr_ready = true;
                                             Ok(())
                                         } else {
-                                            Err(SqliteError::corrupt(
+                                            Err(crate::corrupt_bkpt(
                                                 "record header exceeds record length",
                                             ))
                                         }
@@ -1855,7 +1855,7 @@ impl Btree {
                                                             cache.parsed_cols += 1;
                                                         }
                                                         _ => {
-                                                            parse_err = Some(SqliteError::corrupt(
+                                                            parse_err = Some(crate::corrupt_bkpt(
                                                                 ErrorCode::Corrupt.as_str(),
                                                             ));
                                                             break;
@@ -1935,7 +1935,7 @@ impl Btree {
                 BtreeCursorState::Fault(code) => return Err(fault_error(*code)),
                 BtreeCursorState::Valid { stack, .. } => *stack
                     .last()
-                    .ok_or_else(|| SqliteError::corrupt("empty valid cursor stack"))?,
+                    .ok_or_else(|| crate::corrupt_bkpt("empty valid cursor stack"))?,
                 BtreeCursorState::Eof | BtreeCursorState::Invalid => {
                     return Err(SqliteError::misuse(
                         "cursor_last_column called on unpositioned/EOF cursor",
@@ -1955,7 +1955,7 @@ impl Btree {
     fn read_cell_full_payload_at_stack(&mut self, stack: &[CursorPagePos]) -> Result<Vec<u8>> {
         let top = *stack
             .last()
-            .ok_or_else(|| SqliteError::corrupt("empty cursor stack"))?;
+            .ok_or_else(|| crate::corrupt_bkpt("empty cursor stack"))?;
         let usable = self.pager.usable_size();
         let (total_len, local_copy, ovfl) = {
             let raw = self.pager.read_page(top.pgno)?;
@@ -2002,7 +2002,7 @@ impl Btree {
                     )
                 }
                 BtreePageType::TableInterior => {
-                    return Err(SqliteError::corrupt(
+                    return Err(crate::corrupt_bkpt(
                         "cannot read payload from TableInterior page",
                     ));
                 }
@@ -2034,13 +2034,13 @@ impl Btree {
         while out.len() < target {
             self.check_interrupted()?;
             let Some(ovfl_pgno) = next_ovfl.filter(|&p| p != 0) else {
-                return Err(SqliteError::corrupt(
+                return Err(crate::corrupt_bkpt(
                     "overflow chain ended prematurely before requested column end",
                 ));
             };
             hops += 1;
             if hops > max_hops {
-                return Err(SqliteError::corrupt(
+                return Err(crate::corrupt_bkpt(
                     "cycle detected in overflow page chain",
                 ));
             }
@@ -2098,7 +2098,7 @@ impl Btree {
                     (c.total_payload_len, c.local_payload, c.overflow_page)
                 }
                 BtreePageType::TableInterior => {
-                    return Err(SqliteError::corrupt(
+                    return Err(crate::corrupt_bkpt(
                         "cannot decode column from TableInterior page",
                     ));
                 }
@@ -2116,9 +2116,9 @@ impl Btree {
             } else {
                 let (hdr_size_u64, mut hdr_pos) = get_varint(local_slice)?;
                 let hdr_size = usize::try_from(hdr_size_u64)
-                    .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+                    .map_err(|_| crate::corrupt_bkpt("record header size overflow"))?;
                 if hdr_size > total || hdr_pos > hdr_size {
-                    return Err(SqliteError::corrupt("record header exceeds record length"));
+                    return Err(crate::corrupt_bkpt("record header exceeds record length"));
                 }
                 if hdr_size > local_slice.len() {
                     FastColumnPlan::HeaderSpilled {
@@ -2136,9 +2136,9 @@ impl Btree {
                         let len = serial_type_len(st)?;
                         let end = body_pos
                             .checked_add(len)
-                            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+                            .ok_or_else(|| crate::corrupt_bkpt("record body offset overflow"))?;
                         if end > total {
-                            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+                            return Err(crate::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
                         }
                         match target_col {
                             Some(want) if idx == want => {
@@ -2213,9 +2213,9 @@ impl Btree {
                     self.read_payload_prefix(total_len, &local_copy, ovfl, 9.min(total))?;
                 let (hdr_size_u64, mut hdr_pos) = get_varint(&init_bytes)?;
                 let hdr_size = usize::try_from(hdr_size_u64)
-                    .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+                    .map_err(|_| crate::corrupt_bkpt("record header size overflow"))?;
                 if hdr_size > total || hdr_pos > hdr_size {
-                    return Err(SqliteError::corrupt("record header exceeds record length"));
+                    return Err(crate::corrupt_bkpt("record header exceeds record length"));
                 }
                 let hdr_buf = self.read_payload_prefix(total_len, &local_copy, ovfl, hdr_size)?;
                 let mut body_pos = hdr_size;
@@ -2227,9 +2227,9 @@ impl Btree {
                     let len = serial_type_len(st)?;
                     let end = body_pos
                         .checked_add(len)
-                        .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+                        .ok_or_else(|| crate::corrupt_bkpt("record body offset overflow"))?;
                     if end > total {
-                        return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+                        return Err(crate::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
                     }
                     match target_col {
                         Some(want) if idx == want => {
@@ -2286,7 +2286,7 @@ impl Btree {
                     read_index_interior_cell(pgno, usable, raw, n_cell, cell_idx)?.1
                 }
                 other => {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "expected index page at {pgno}, found {other:?}"
                     )));
                 }
@@ -2299,9 +2299,9 @@ impl Btree {
             if cell.local_payload.len() >= 9 || cell.local_payload.len() == total {
                 let (hdr_size_u64, mut hdr_pos) = get_varint(cell.local_payload)?;
                 let hdr_size = usize::try_from(hdr_size_u64)
-                    .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+                    .map_err(|_| crate::corrupt_bkpt("record header size overflow"))?;
                 if hdr_size > total || hdr_pos > hdr_size {
-                    return Err(SqliteError::corrupt("record header exceeds record length"));
+                    return Err(crate::corrupt_bkpt("record header exceeds record length"));
                 }
                 if hdr_size <= cell.local_payload.len() {
                     let mut body_pos = hdr_size;
@@ -2314,9 +2314,9 @@ impl Btree {
                         let len = serial_type_len(st)?;
                         let end = body_pos
                             .checked_add(len)
-                            .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+                            .ok_or_else(|| crate::corrupt_bkpt("record body offset overflow"))?;
                         if end > total {
-                            return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+                            return Err(crate::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
                         }
                         if !need_ovfl && (len == 0 || end <= cell.local_payload.len()) {
                             let slice = if len == 0 {
@@ -2376,9 +2376,9 @@ impl Btree {
 
         let (hdr_size_u64, mut hdr_pos) = get_varint(&buf)?;
         let hdr_size = usize::try_from(hdr_size_u64)
-            .map_err(|_| SqliteError::corrupt("record header size overflow"))?;
+            .map_err(|_| crate::corrupt_bkpt("record header size overflow"))?;
         if hdr_size > total_len as usize || hdr_pos > hdr_size || hdr_size > buf.len() {
-            return Err(SqliteError::corrupt("record header exceeds record length"));
+            return Err(crate::corrupt_bkpt("record header exceeds record length"));
         }
         let mut body_pos = hdr_size;
         let mut col_i = 0usize;
@@ -2388,9 +2388,9 @@ impl Btree {
             let len = serial_type_len(st)?;
             let end = body_pos
                 .checked_add(len)
-                .ok_or_else(|| SqliteError::corrupt("record body offset overflow"))?;
+                .ok_or_else(|| crate::corrupt_bkpt("record body offset overflow"))?;
             if end > buf.len() {
-                return Err(SqliteError::corrupt(ErrorCode::Corrupt.as_str()));
+                return Err(crate::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
             }
             let a = decode_serial_value_with_encoding(st, &buf[body_pos..end], enc)?;
             let default_spec = KeySortOrder::default();
@@ -2444,13 +2444,13 @@ impl Btree {
                     cur_pgno = child;
                 }
                 other => {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "expected table page at {cur_pgno}, found {other:?}"
                     )));
                 }
             }
         }
-        Err(SqliteError::corrupt(
+        Err(crate::corrupt_bkpt(
             "btree depth exceeded BTCURSOR_MAX_DEPTH in descend_table_leftmost",
         ))
     }
@@ -2485,13 +2485,13 @@ impl Btree {
                     cur_pgno = right_child;
                 }
                 other => {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "expected table page at {cur_pgno}, found {other:?}"
                     )));
                 }
             }
         }
-        Err(SqliteError::corrupt(
+        Err(crate::corrupt_bkpt(
             "btree depth exceeded BTCURSOR_MAX_DEPTH in descend_table_rightmost",
         ))
     }
@@ -2505,7 +2505,7 @@ impl Btree {
             let raw = self.pager.read_page(top.pgno)?;
             let (ptype, n_cell, _) = raw_page_header(top.pgno, usable, raw)?;
             if ptype != BtreePageType::TableLeaf {
-                return Err(SqliteError::corrupt(
+                return Err(crate::corrupt_bkpt(
                     "table cursor top frame is not TableLeaf",
                 ));
             }
@@ -2524,7 +2524,7 @@ impl Btree {
                 let raw = self.pager.read_page(anc.pgno)?;
                 let (ptype, anc_n_cell, right_child) = raw_page_header(anc.pgno, usable, raw)?;
                 if ptype != BtreePageType::TableInterior {
-                    return Err(SqliteError::corrupt(
+                    return Err(crate::corrupt_bkpt(
                         "table cursor ancestor is not TableInterior",
                     ));
                 }
@@ -2569,7 +2569,7 @@ impl Btree {
                     let raw = self.pager.read_page(anc.pgno)?;
                     let (ptype, anc_n_cell, _) = raw_page_header(anc.pgno, usable, raw)?;
                     if ptype != BtreePageType::TableInterior {
-                        return Err(SqliteError::corrupt(
+                        return Err(crate::corrupt_bkpt(
                             "table cursor ancestor is not TableInterior",
                         ));
                     }
@@ -2639,7 +2639,7 @@ impl Btree {
                         Err(child)
                     }
                     other => {
-                        return Err(SqliteError::corrupt(format!(
+                        return Err(crate::corrupt_bkpt(format!(
                             "expected table page at {cur_pgno}, found {other:?}"
                         )));
                     }
@@ -2657,7 +2657,7 @@ impl Btree {
                 Err(child_pgno) => cur_pgno = child_pgno,
             }
         }
-        Err(SqliteError::corrupt(
+        Err(crate::corrupt_bkpt(
             "btree depth exceeded BTCURSOR_MAX_DEPTH in seek_table_lower_bound",
         ))
     }
@@ -2701,13 +2701,13 @@ impl Btree {
                     cur_pgno = child;
                 }
                 other => {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "expected index page at {cur_pgno}, found {other:?}"
                     )));
                 }
             }
         }
-        Err(SqliteError::corrupt(
+        Err(crate::corrupt_bkpt(
             "btree depth exceeded BTCURSOR_MAX_DEPTH in descend_index_leftmost",
         ))
     }
@@ -2742,13 +2742,13 @@ impl Btree {
                     cur_pgno = right_child;
                 }
                 other => {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "expected index page at {cur_pgno}, found {other:?}"
                     )));
                 }
             }
         }
-        Err(SqliteError::corrupt(
+        Err(crate::corrupt_bkpt(
             "btree depth exceeded BTCURSOR_MAX_DEPTH in descend_index_rightmost",
         ))
     }
@@ -2801,7 +2801,7 @@ impl Btree {
                         let raw = self.pager.read_page(anc.pgno)?;
                         let (anc_ptype, anc_n_cell, _) = raw_page_header(anc.pgno, usable, raw)?;
                         if anc_ptype != BtreePageType::IndexInterior {
-                            return Err(SqliteError::corrupt(
+                            return Err(crate::corrupt_bkpt(
                                 "index cursor ancestor is not IndexInterior",
                             ));
                         }
@@ -2816,7 +2816,7 @@ impl Btree {
                 }
                 Ok(false)
             }
-            other => Err(SqliteError::corrupt(format!(
+            other => Err(crate::corrupt_bkpt(format!(
                 "expected index page at {}, found {other:?}",
                 top.pgno
             ))),
@@ -2868,7 +2868,7 @@ impl Btree {
                 }
                 Ok(false)
             }
-            other => Err(SqliteError::corrupt(format!(
+            other => Err(crate::corrupt_bkpt(format!(
                 "expected index page at {}, found {other:?}",
                 top.pgno
             ))),
@@ -2976,14 +2976,14 @@ impl Btree {
                     cur_pgno = child;
                 }
                 other => {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "expected index page at {cur_pgno}, found {other:?}"
                     )));
                 }
             }
         }
 
-        Err(SqliteError::corrupt(
+        Err(crate::corrupt_bkpt(
             "btree depth exceeded BTCURSOR_MAX_DEPTH in seek_index_lower_bound",
         ))
     }

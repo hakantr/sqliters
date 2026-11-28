@@ -27,9 +27,11 @@ use crate::balance::{
     drop_cell, get2, get4, hdr_of, parse_cell, put2,
 };
 
+/// `SQLITE_CORRUPT_BKPT`: the caller sees only the code, whose message is sqlite3ErrStr()'s
+/// "database disk image is malformed"; `_why` names the check for the reader.
 #[cold]
-fn corrupt(msg: &'static str) -> SqliteError {
-    SqliteError::corrupt(msg)
+fn corrupt(_why: &'static str) -> SqliteError {
+    crate::corrupt_bkpt("database disk image is malformed")
 }
 
 /// A cell as `fillInCell` builds it in `pBt->pTmpSpace`: header (child pointer on interior
@@ -565,7 +567,7 @@ impl Btree {
         let mut ovfl_pgno = ovfl;
         loop {
             if ovfl_pgno < 2 || ovfl_pgno > page_count {
-                return Err(SqliteError::corrupt(format!(
+                return Err(crate::corrupt_bkpt(format!(
                     "overflow page {ovfl_pgno} out of range"
                 )));
             }
@@ -886,7 +888,7 @@ impl Btree {
                     break (pgno, n_cell, idx, found, gap_top);
                 }
                 _ => {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "page {pgno} is not part of a table b-tree"
                     )));
                 }
@@ -2001,7 +2003,7 @@ impl Btree {
                     break (pgno, n_cell, idx);
                 }
                 _ => {
-                    return Err(SqliteError::corrupt(format!(
+                    return Err(crate::corrupt_bkpt(format!(
                         "page {pgno} is not part of a table b-tree"
                     )));
                 }

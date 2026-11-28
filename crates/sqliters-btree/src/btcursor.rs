@@ -143,7 +143,7 @@ fn get4(d: &[u8], off: usize) -> u32 {
 
 #[cold]
 fn corrupt() -> SqliteError {
-    SqliteError::corrupt("database disk image is malformed")
+    crate::corrupt_bkpt("database disk image is malformed")
 }
 
 /// The error of a cursor in `CURSOR_FAULT` (`pCur->skipNext` holds the error code): after a
@@ -287,7 +287,7 @@ impl Btree {
         // btreePagecount(pBt)==0 ){ iTable = 0; } }": a root page below 1 is a corrupt schema;
         // the schema table of an empty database file has no root page.
         if i_table < 1 {
-            return Err(SqliteError::corrupt("database disk image is malformed"));
+            return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let i_table = if i_table <= 1 && self.pager.page_count() == 0 { 0 } else { i_table };
         Ok(BtCursor {
