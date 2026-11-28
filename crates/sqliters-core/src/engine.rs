@@ -28360,31 +28360,24 @@ fn parent_row_exists_for_fk(
     }
 
     let (enc, _) = slot_encoding_and_name(ctx, db_id);
-    let coerced_keys: Vec<(Value, Collation)> = parent_col_idxs
+    let coerced_keys: Vec<Value> = parent_col_idxs
         .iter()
         .zip(from_cols.iter())
-        .map(|(&p_idx, &c_idx)| {
-            let pcol = &ptbl.columns[p_idx];
-            (
-                pcol.affinity.apply(child_vals[c_idx].clone()),
-                pcol.collation,
-            )
-        })
+        .map(|(&p_idx, &c_idx)| ptbl.columns[p_idx].affinity.apply(child_vals[c_idx].clone()))
         .collect();
 
     let raw_rows = scan_table_raw_entries(ctx, db_id, ptbl)?;
     for (pkey, ppayload) in raw_rows {
         let pvals = decode_table_logical_row(ctx, db_id, ptbl, &pkey, &ppayload, &[])?;
-        let matches =
-            parent_col_idxs
-                .iter()
-                .zip(coerced_keys.iter())
-                .all(|(&p_idx, (ck, coll))| {
-                    !pvals[p_idx].is_null()
-                        && eval_comparison_with_encoding(Opcode::Eq, &pvals[p_idx], ck, *coll, enc)
-                            .truthiness()
-                            == Some(true)
-                });
+        let mut matches = true;
+        for (&p_idx, ck) in parent_col_idxs.iter().zip(coerced_keys.iter()) {
+            if pvals[p_idx].is_null()
+                || !fk_key_column_eq(ctx.collations, &ptbl.columns[p_idx], &pvals[p_idx], ck, enc)?
+            {
+                matches = false;
+                break;
+            }
+        }
         if matches {
             return Ok(true);
         }
@@ -28392,35 +28385,44 @@ fn parent_row_exists_for_fk(
     Ok(false)
 }
 
+/// `=` of a parent key column value with a child value under the parent column's collation
+/// (the collation of the parent key index sqlite3FkLocateIndex() finds), also when that is a
+/// collation the application registered.
+fn fk_key_column_eq(
+    collations: &CollationRegistry,
+    pcol: &ColumnSchema,
+    parent: &Value,
+    child: &Value,
+    enc: TextEncoding,
+) -> Result<bool> {
+    if let (Some(name), Value::Text(a), Value::Text(b)) = (pcol.custom_collation.as_deref(), parent, child) {
+        return Ok(collations.compare(name, a, b, enc)? == std::cmp::Ordering::Equal);
+    }
+    Ok(eval_comparison_with_encoding(Opcode::Eq, parent, child, pcol.collation, enc).truthiness() == Some(true))
+}
+
 fn child_row_matches_parent_key(
+    collations: &CollationRegistry,
     ptbl: &TableSchema,
     parent_col_idxs: &[usize],
     parent_vals: &[Value],
     child_vals: &[Value],
     from_cols: &[usize],
     enc: TextEncoding,
-) -> bool {
+) -> Result<bool> {
     if from_cols.iter().any(|&ci| child_vals[ci].is_null())
         || parent_col_idxs.iter().any(|&pi| parent_vals[pi].is_null())
     {
-        return false;
+        return Ok(false);
     }
-    parent_col_idxs
-        .iter()
-        .zip(from_cols.iter())
-        .all(|(&p_idx, &c_idx)| {
-            let pcol = &ptbl.columns[p_idx];
-            let coerced_child = pcol.affinity.apply(child_vals[c_idx].clone());
-            eval_comparison_with_encoding(
-                Opcode::Eq,
-                &parent_vals[p_idx],
-                &coerced_child,
-                pcol.collation,
-                enc,
-            )
-            .truthiness()
-                == Some(true)
-        })
+    for (&p_idx, &c_idx) in parent_col_idxs.iter().zip(from_cols.iter()) {
+        let pcol = &ptbl.columns[p_idx];
+        let coerced_child = pcol.affinity.apply(child_vals[c_idx].clone());
+        if !fk_key_column_eq(collations, pcol, &parent_vals[p_idx], &coerced_child, enc)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 // The action trigger compares OLD parameters with the child columns. A numeric non-rowid
@@ -28840,13 +28842,14 @@ fn apply_parent_delete_fk_actions(
         for (ckey, cpayload) in crows {
             let cvals = decode_table_logical_row(ctx, db_id, &ctbl, &ckey, &cpayload, params)?;
             if child_row_matches_parent_key(
+                ctx.collations,
                 ptbl,
                 &parent_col_idxs,
                 old_parent_vals,
                 &cvals,
                 &fk.from_cols,
                 enc,
-            ) {
+            )? {
                 let apply_action = changes_child && fk_action_matches_parent_key(
                     ptbl, &parent_col_idxs, old_parent_vals, &ctbl, &fk.from_cols, &cvals, enc,
                 );
@@ -29122,13 +29125,14 @@ fn apply_parent_update_fk_actions(
         for (ckey, cpayload) in crows {
             let cvals = decode_table_logical_row(ctx, db_id, &ctbl, &ckey, &cpayload, params)?;
             if child_row_matches_parent_key(
+                ctx.collations,
                 ptbl,
                 &parent_col_idxs,
                 old_parent_vals,
                 &cvals,
                 &fk.from_cols,
                 enc,
-            ) {
+            )? {
                 let apply_action = changes_child && fk_action_matches_parent_key(
                     ptbl, &parent_col_idxs, old_parent_vals, &ctbl, &fk.from_cols, &cvals, enc,
                 );
