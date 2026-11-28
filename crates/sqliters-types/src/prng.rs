@@ -164,6 +164,11 @@ pub fn set_seed(x: i32) {
 /// generator's sequence is the same in every run. Also resets the generator.
 pub fn set_zero_entropy(on: bool) {
     let mut g = global();
+    // The generator is process-wide, as in C: switching the source again (another harness
+    // in the same process) must not restart a sequence other connections are drawing from.
+    if g.zero_entropy == on {
+        return;
+    }
     g.zero_entropy = on;
     g.prng = ZERO;
     g.saved = ZERO;
