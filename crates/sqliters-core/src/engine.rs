@@ -39532,6 +39532,14 @@ fn exec_create_table_started(
             "generated columns cannot be part of the PRIMARY KEY",
         ));
     }
+    for chk in &tbl_preview.checks {
+        if let Some(what) = check_constraint_not_valid(&chk.expr) {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("{what} prohibited in CHECK constraints"),
+            ));
+        }
+    }
     validate_generated_columns(&tbl_preview, ctx.functions)?;
 
     ctx.ensure_write_db(db_id, true)?;
@@ -42210,6 +42218,52 @@ fn refill_without_rowid_primary_key(
         [false, false],
         IndexRefillMode::Reindex,
     )
+}
+
+/// `sqlite3ResolveSelfReference(.., NC_IsCheck, ..)` of `sqlite3EndTable`: resolveExprStep
+/// visits a node before its operands and rejects host parameters and subqueries in a CHECK
+/// constraint (`notValidImpl`: "%s prohibited in CHECK constraints").
+pub(crate) fn check_constraint_not_valid(e: &Expr) -> Option<&'static str> {
+    let any = |v: &[Expr]| v.iter().find_map(check_constraint_not_valid);
+    match e {
+        Expr::Bind(_) => Some("parameters"),
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::InTable { .. } => {
+            Some("subqueries")
+        }
+        Expr::Null | Expr::Bool(_) | Expr::Integer(_) | Expr::OversizedHex(_) | Expr::Float(_)
+        | Expr::String(_) | Expr::Blob(_) | Expr::CurrentTimeKw(_) | Expr::Column(_) => None,
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. } => check_constraint_not_valid(expr),
+        Expr::Binary { left, right, .. } => {
+            check_constraint_not_valid(left).or_else(|| check_constraint_not_valid(right))
+        }
+        Expr::Between { expr, low, high, .. } => check_constraint_not_valid(expr)
+            .or_else(|| check_constraint_not_valid(low))
+            .or_else(|| check_constraint_not_valid(high)),
+        Expr::InList { expr, list, .. } => check_constraint_not_valid(expr).or_else(|| any(list)),
+        Expr::Like { expr, pattern, escape, .. } => check_constraint_not_valid(expr)
+            .or_else(|| check_constraint_not_valid(pattern))
+            .or_else(|| escape.as_deref().and_then(check_constraint_not_valid)),
+        Expr::Case { operand, branches, else_expr } => operand
+            .as_deref()
+            .and_then(check_constraint_not_valid)
+            .or_else(|| {
+                branches.iter().find_map(|(w, t)| {
+                    check_constraint_not_valid(w).or_else(|| check_constraint_not_valid(t))
+                })
+            })
+            .or_else(|| else_expr.as_deref().and_then(check_constraint_not_valid)),
+        Expr::FunctionCall { args, filter, .. } => any(args.exprs())
+            .or_else(|| match args {
+                FunctionArgs::Ordered { order_by, .. } => {
+                    order_by.iter().find_map(|t| check_constraint_not_valid(&t.expr))
+                }
+                _ => None,
+            })
+            .or_else(|| filter.as_deref().and_then(check_constraint_not_valid)),
+        Expr::Raise { message, .. } => message.as_deref().and_then(check_constraint_not_valid),
+        Expr::RowValue(v) => any(v),
+    }
 }
 
 /// The checks C applies to the expressions of generated columns when a table is created or a

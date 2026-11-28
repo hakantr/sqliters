@@ -8177,12 +8177,22 @@ fn check_create_generated_column_errors(
     let Some(Stmt::CreateTable(table)) = stmt else {
         return Ok(());
     };
+    // (also a CHECK that sqlite3EndTable's NC_IsCheck resolution rejects: a parameter or a
+    // subquery, reported with its byte offset while the statement is prepared)
+    let bad_check = table.columns.iter().flat_map(|column| column.constraints.iter()).any(|c| {
+        matches!(c, ColumnConstraint::Check { expr, .. }
+            if crate::engine::check_constraint_not_valid(expr).is_some())
+    }) || table.constraints.iter().any(|c| {
+        matches!(c, sqliters_syntax::TableConstraint::Check { expr, .. }
+            if crate::engine::check_constraint_not_valid(expr).is_some())
+    });
     if inner.authorizer.is_some()
-        || !table.columns.iter().any(|column| {
-            column.constraints.iter().any(|constraint| {
-                matches!(constraint, ColumnConstraint::Generated { .. })
-            })
-        })
+        || !(bad_check
+            || table.columns.iter().any(|column| {
+                column.constraints.iter().any(|constraint| {
+                    matches!(constraint, ColumnConstraint::Generated { .. })
+                })
+            }))
     {
         return Ok(());
     }
