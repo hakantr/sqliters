@@ -2053,6 +2053,31 @@ pub(crate) fn is_returning_dml(stmt: Option<&Stmt>) -> bool {
     }
 }
 
+/// An INSERT whose rows come from a recursive common table expression: C's program inserts
+/// each row as the recursion produces it (so an error or a write stops the recursion),
+/// while the engine computes the whole source first, without end when the recursion has
+/// none. Such a statement runs C's program.
+pub(crate) fn insert_from_recursive_cte(stmt: Option<&Stmt>) -> bool {
+    use sqliters_syntax::{InsertSource, SelectCore, TableOrSubquery};
+    let Some(Stmt::Insert(ins)) = stmt else { return false };
+    let names_itself = |cte: &sqliters_syntax::CommonTableExpr| {
+        let body = &cte.query.body;
+        !body.compounds.is_empty()
+            && std::iter::once(&body.head).chain(body.compounds.iter().map(|(_, c)| c)).any(|core| {
+                let SelectCore::Select { from: Some(from), .. } = core else { return false };
+                std::iter::once(&from.head).chain(from.joins.iter().map(|j| &j.right)).any(|t| {
+                    matches!(t, TableOrSubquery::Table { name, .. }
+                        if name.schema.is_none() && name.name.eq_ignore_ascii_case(&cte.name))
+                })
+            })
+    };
+    let source_ctes = match &ins.source {
+        InsertSource::Select(sel) => sel.ctes.as_slice(),
+        _ => &[],
+    };
+    ins.ctes.iter().chain(source_ctes).any(names_itself)
+}
+
 /// The route of an INSERT / UPDATE / DELETE (also with a WITH prefix): C's compile result —
 /// the program or C's error — decides before the engine's own prepare (diagnostic switch
 /// `SQLITERS_VDBE_EXEC`). The second value: C's `sqlite3Init()` loaded the schemas during the
@@ -2066,13 +2091,16 @@ pub(crate) fn machine_write_program(
     let use_codegen_switch = exec_switch_on();
     let standard_write = use_codegen_switch && inner.effective_encoding() == TextEncoding::Utf8;
     let returning_scope = is_returning_dml(stmt);
+    let recursive_scope = !use_codegen_switch
+        && inner.effective_encoding() == TextEncoding::Utf8
+        && insert_from_recursive_cte(stmt);
     let scoped_text = !standard_write && text_register_write(stmt);
     let fk_scope = if !standard_write && inner.foreign_keys {
         crate::engine::parent_fk_counter_program_scope(stmt, &inner.db_set)
     } else {
         None
     };
-    if !use_codegen_switch && !returning_scope && !scoped_text && fk_scope.is_none() {
+    if !use_codegen_switch && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope {
         return (WriteRoute::Engine, false);
     }
     if !matches!(
@@ -2121,7 +2149,7 @@ pub(crate) fn machine_write_program(
         trace("fallback: schema with an application-defined collation", raw_sql);
         return (WriteRoute::Engine, false);
     }
-    if !standard_write && !returning_scope && !scoped_text && fk_scope.is_none() {
+    if !standard_write && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope {
         trace("fallback: UTF-16 database", raw_sql);
         return (WriteRoute::Engine, false);
     }
@@ -2143,6 +2171,7 @@ pub(crate) fn machine_write_program(
             let returning_program = returning_scope && has_parkable_returning_tail(&p);
             if p.explain != 0
                 || !(standard_write
+                    || recursive_scope
                     || returning_program
                     || scoped_text && text_register_write_program(&p, &inner.collations)
                     || fk_program)
@@ -2151,7 +2180,7 @@ pub(crate) fn machine_write_program(
             }
             let unsupported = if fk_program {
                 sqliters_vdbe::vdbe::unsupported_reason_fk_action_write(&p, inner.effective_encoding() as u8)
-            } else if returning_program && !standard_write {
+            } else if returning_program && !standard_write && !recursive_scope {
                 sqliters_vdbe::vdbe::unsupported_reason_returning_write(&p, inner.effective_encoding() as u8)
             } else {
                 sqliters_vdbe::vdbe::unsupported_reason_write(&p)
@@ -2174,7 +2203,7 @@ pub(crate) fn machine_write_program(
             trace("machine", raw_sql);
             WriteRoute::Program(Arc::new(*p))
         }
-        PrepareResult::Error { .. } if !standard_write => WriteRoute::Engine,
+        PrepareResult::Error { .. } if !standard_write && !recursive_scope => WriteRoute::Engine,
         PrepareResult::Error { code, message, offset } => {
             // A function the engine's library has and the generator's function table does not
             // (testfixture functions of `enable_test_functions`): the engine runs the statement.
