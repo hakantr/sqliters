@@ -3,3 +3,4 @@
 
 pub mod decimal;
 pub mod ieee754;
+pub mod regexp;

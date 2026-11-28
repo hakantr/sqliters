@@ -8113,6 +8113,7 @@ fn cmd_load_static_extension(
             "eval" => crate::vtab_helpers::register_eval_extension(&conn, db_cmd_name.clone()),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
+            "regexp" => sqliters_core::misc_ext::regexp::register_regexp(&conn),
             other => {
                 return Err(TclControl::Error(format!(
                     "unsupported static extension: {other}"

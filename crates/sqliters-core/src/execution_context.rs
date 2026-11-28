@@ -893,6 +893,23 @@ thread_local! {
         const { std::cell::Cell::new(sqliters_types::TextEncoding::Utf8) };
 }
 
+thread_local! {
+    /// SQLITE_LIMIT_LIKE_PATTERN_LENGTH of the connection running on this thread
+    /// (`sqlite3_limit(sqlite3_context_db_handle(ctx), SQLITE_LIMIT_LIKE_PATTERN_LENGTH, -1)`).
+    static CURRENT_LIKE_PATTERN_LIMIT: std::cell::Cell<i32> =
+        const { std::cell::Cell::new(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH as i32) };
+}
+
+pub(crate) fn set_current_like_pattern_limit(limit: i32) {
+    CURRENT_LIKE_PATTERN_LIMIT.with(|c| c.set(limit));
+}
+
+/// The connection's SQLITE_LIMIT_LIKE_PATTERN_LENGTH, for functions that read it from their
+/// context's database handle.
+pub fn current_like_pattern_limit() -> i32 {
+    CURRENT_LIKE_PATTERN_LIMIT.with(std::cell::Cell::get)
+}
+
 pub(crate) fn set_current_text_encoding(enc: sqliters_types::TextEncoding) {
     CURRENT_TEXT_ENCODING.with(|c| c.set(enc));
 }

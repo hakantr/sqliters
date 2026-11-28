@@ -1479,6 +1479,9 @@ impl ConnectionShared {
         crate::schema::set_schema_sql_length_limit(session.inner().db_set.c_limits[1]);
         execution_context::set_current_text_encoding(session.inner().effective_encoding());
         sqliters_vdbe::functions::set_current_length_limit(session.inner().runtime.effective_length_limit());
+        execution_context::set_current_like_pattern_limit(
+            session.inner().runtime.like_pattern_limit.unwrap_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH as i32),
+        );
         if self.has_pending_drops.load(Ordering::SeqCst) {
             let initial_drops = {
                 let mut pq = self.lock_pending_drops();
@@ -5213,6 +5216,7 @@ impl Connection {
                     }
                     if id == 8 {
                         inner.runtime.like_pattern_limit = Some(new_limit.min(hard));
+                        execution_context::set_current_like_pattern_limit(new_limit.min(hard));
                     }
                 }
                 old
