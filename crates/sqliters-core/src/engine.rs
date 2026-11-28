@@ -28138,6 +28138,30 @@ fn allocate_table_rowid(
     Ok(next_id)
 }
 
+/// An IDLIST target the value of which is not used (`INSERT INTO t(a,b,a)`).
+const INSERT_TARGET_UNUSED: usize = usize::MAX - 1;
+
+/// insert.c IDLIST: "if( aTabColMap[j]==0 ) aTabColMap[j] = i+1;" - the first value given for
+/// a column is the one stored; "ipkColumn = i" - for the INTEGER PRIMARY KEY (or a rowid name,
+/// `usize::MAX`) the last one is.
+fn dedup_insert_targets(idxs: &mut [usize], ipk: Option<usize>) {
+    let n = idxs.len();
+    for i in 0..n {
+        let t = idxs[i];
+        if t == INSERT_TARGET_UNUSED {
+            continue;
+        }
+        let is_ipk = t == usize::MAX || Some(t) == ipk;
+        if is_ipk {
+            if idxs[i + 1..].iter().any(|&u| u == usize::MAX || Some(u) == ipk) {
+                idxs[i] = INSERT_TARGET_UNUSED;
+            }
+        } else if idxs[..i].contains(&t) {
+            idxs[i] = INSERT_TARGET_UNUSED;
+        }
+    }
+}
+
 /// `autoIncBegin` (insert.c) for every AUTOINCREMENT table the statement codes an INSERT for:
 /// "Verify that the sqlite_sequence table exists and is an ordinary rowid table with exactly
 /// two columns" (`pSchema->pSeqTab`), else the statement fails to prepare with
@@ -33021,6 +33045,7 @@ fn prepare_insert_exec<'a>(
                         ));
                     }
                 }
+                dedup_insert_targets(&mut idxs, None);
                 Some(idxs)
             } else {
                 None
@@ -33122,6 +33147,10 @@ fn prepare_insert_exec<'a>(
                         ));
                     }
                 }
+                dedup_insert_targets(
+                    &mut idxs,
+                    initial_tbl.rowid_alias_col.filter(|_| !initial_tbl.without_rowid),
+                );
                 Some(idxs)
             } else {
                 None
@@ -33402,6 +33431,7 @@ fn prepare_insert_exec<'a>(
                         ));
                     }
                 }
+                dedup_insert_targets(&mut idxs, None);
                 Some(idxs)
             } else {
                 None
@@ -33750,6 +33780,9 @@ fn prepare_table_insert_row_before(
             ));
         }
         for (&t_idx, val) in targets.iter().zip(src_row) {
+            if t_idx == INSERT_TARGET_UNUSED {
+                continue;
+            }
             if t_idx == usize::MAX {
                 if !val.is_null() {
                     let c = TypeAffinity::Integer.apply(val);
@@ -34602,7 +34635,9 @@ fn run_view_insert_loop(
                 ));
             }
             for (&t_idx, val) in targets.iter().zip(src_row) {
-                new_vals[t_idx] = val;
+                if t_idx != INSERT_TARGET_UNUSED {
+                    new_vals[t_idx] = val;
+                }
             }
         } else {
             if src_row.len() != p.col_specs.len() {
@@ -34835,6 +34870,9 @@ fn run_vtab_insert_loop(
                 ));
             }
             for (&t_idx, val) in targets.iter().zip(src_row) {
+                if t_idx == INSERT_TARGET_UNUSED {
+                    continue;
+                }
                 if t_idx == usize::MAX {
                     if !val.is_null() {
                         explicit_rowid = Some(val);
