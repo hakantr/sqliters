@@ -2572,6 +2572,7 @@ fn dispatch_host_builtin(
                 .ok_or_else(|| TclControl::Error(format!("not a database: {}", args[0])))?;
             if let Some(DbSlot::Present(db)) = h.dbs.get_mut(&db_id) {
                 db.extended_result_codes = onoff;
+                db.conn.set_extended_result_codes(onoff);
             }
             Ok(String::new())
         }

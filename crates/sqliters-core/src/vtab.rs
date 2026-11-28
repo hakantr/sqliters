@@ -1188,6 +1188,18 @@ impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
 }
 
 impl CoreVTabHostContext<'_, '_, '_> {
+    /// `sqlite3_step()` / `sqlite3_prepare()` of the SQL a module runs return
+    /// `rc & db->errMask`: without `sqlite3_extended_result_codes(db, 1)` the module sees
+    /// (and passes on) only the primary code of a nested statement's error.
+    fn nested<T>(&self, r: Result<T>) -> Result<T> {
+        r.map_err(|mut e| {
+            if !self.ctx.db_set.c_extended_result_codes {
+                e.extended_code = e.code as i32;
+            }
+            e
+        })
+    }
+
     fn execute_sync_write(&mut self, sql: &str, params: &[Value]) -> Result<()> {
         let ctx = &mut self.ctx;
         // The outer statement can already have a statement journal on some pagers.
@@ -1348,7 +1360,8 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
-        crate::engine::execute_internal_vtab_sql(self.ctx, sql, params)
+        let r = crate::engine::execute_internal_vtab_sql(self.ctx, sql, params);
+        self.nested(r)
     }
 
     fn schema_generation(&self) -> u64 {
@@ -1389,7 +1402,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             // sqlite3TwoPartName records the qualifier's location within the nested SQL.
             self.ctx.stmt_tx.pragma_schema_error_offset = Some(PRAGMA_SQL_PREFIX.len());
         }
-        result
+        self.nested(result)
     }
 
     fn observes_progress(&self) -> bool {
@@ -1452,7 +1465,8 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             self.query_sql(sql, params)
         } else {
             self.refuse_write_after_corruption(true)?;
-            self.execute_sync_write(sql, params)?;
+            let r = self.execute_sync_write(sql, params);
+            self.nested(r)?;
             Ok(Vec::new())
         }
     }
@@ -1498,19 +1512,21 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         or_replace: bool,
     ) -> Result<()> {
         self.refuse_write_after_corruption(true)?;
-        crate::engine::shadow_put_rowid_direct(
+        let r = crate::engine::shadow_put_rowid_direct(
             self.ctx,
             self.db_name,
             shadow_table,
             rowid,
             cols,
             or_replace,
-        )
+        );
+        self.nested(r)
     }
 
     fn shadow_delete_rowid(&mut self, shadow_table: &str, rowid: i64) -> Result<bool> {
         self.refuse_write_after_corruption(true)?;
-        crate::engine::shadow_delete_rowid_direct(self.ctx, self.db_name, shadow_table, rowid)
+        let r = crate::engine::shadow_delete_rowid_direct(self.ctx, self.db_name, shadow_table, rowid);
+        self.nested(r)
     }
 
     fn shadow_rowid_blob_eq(
@@ -1535,12 +1551,13 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql_counted(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
-        crate::engine::execute_internal_vtab_sql_counted_mode(
+        let r = crate::engine::execute_internal_vtab_sql_counted_mode(
             self.ctx,
             sql,
             params,
             self.ordinary_counted_sql,
-        )
+        );
+        self.nested(r)
     }
 
     fn flush_vtab_pending(&mut self, db_name: Option<&str>, table: &str) -> Result<()> {
@@ -1600,7 +1617,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         data: &[u8],
     ) -> Result<bool> {
         self.refuse_write_after_corruption(false)?;
-        crate::engine::shadow_blob_write_direct(
+        let r = crate::engine::shadow_blob_write_direct(
             self.ctx,
             self.db_name,
             shadow_table,
@@ -1609,7 +1626,8 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             col_idx,
             offset,
             data,
-        )
+        );
+        self.nested(r)
     }
 
     fn shadow_int_read(
@@ -1639,7 +1657,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         replace: bool,
     ) -> Result<i64> {
         self.refuse_write_after_corruption(true)?;
-        crate::engine::shadow_insert_row_direct(
+        let r = crate::engine::shadow_insert_row_direct(
             self.ctx,
             self.db_name,
             shadow_table,
@@ -1648,7 +1666,8 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             rowid,
             values,
             replace,
-        )
+        );
+        self.nested(r)
     }
 
     fn shadow_replace_blob(
@@ -1659,7 +1678,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         blob: &[u8],
     ) -> Result<i64> {
         self.refuse_write_after_corruption(true)?;
-        crate::engine::shadow_replace_blob_direct(
+        let r = crate::engine::shadow_replace_blob_direct(
             self.ctx,
             self.db_name,
             shadow_table,
@@ -1667,7 +1686,8 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             rowid,
             blob,
             self.ordinary_counted_sql,
-        )
+        );
+        self.nested(r)
     }
 
     fn shadow_replace_int(
@@ -1678,7 +1698,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         value: Option<i64>,
     ) -> Result<i64> {
         self.refuse_write_after_corruption(true)?;
-        crate::engine::shadow_replace_int_direct(
+        let r = crate::engine::shadow_replace_int_direct(
             self.ctx,
             self.db_name,
             shadow_table,
@@ -1686,7 +1706,8 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             rowid,
             value,
             self.ordinary_counted_sql,
-        )
+        );
+        self.nested(r)
     }
 
     fn shadow_delete_counted(
@@ -1696,14 +1717,15 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         rowid: i64,
     ) -> Result<()> {
         self.refuse_write_after_corruption(true)?;
-        crate::engine::shadow_delete_counted_direct(
+        let r = crate::engine::shadow_delete_counted_direct(
             self.ctx,
             self.db_name,
             shadow_table,
             hint,
             rowid,
             self.ordinary_counted_sql,
-        )
+        );
+        self.nested(r)
     }
 }
 

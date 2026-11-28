@@ -5931,6 +5931,15 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_extended_result_codes(db, onoff)`: the connection's error mask. The codes the
+    /// API reports are left to the caller; the mask matters where C applies it inside the
+    /// library, to the nested statements a virtual table module runs.
+    pub fn set_extended_result_codes(&self, onoff: bool) {
+        if let Ok(mut session) = self.shared.enter() {
+            session.inner_mut().db_set.c_extended_result_codes = onoff;
+        }
+    }
+
     /// Queries (`enabled == None`) or sets `SQLITE_DBCONFIG_ENABLE_QPSG`: the
     /// `SQLITE_EnableQPSG` bit of `db->flags` (off by default). A change expires the
     /// connection's prepared statements (`sqlite3ExpirePreparedStatements`).

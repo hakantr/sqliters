@@ -352,6 +352,8 @@ pub struct DatabaseSet {
     /// sqlite3ResetAllSchemasOfConnection): the statement's rollback leaves every schema
     /// unloaded, to be read again by the next statement.
     pub c_schema_load_failed: bool,
+    /// `sqlite3_extended_result_codes()`: `db->errMask` is 0xffffffff instead of 0xff.
+    pub c_extended_result_codes: bool,
     c_analyzed: Vec<usize>,
     c_encoding_fixed: bool,
     /// Number of times C would have run `sqlite3ExpirePreparedStatements(db, 0)` (`OP_Expire`
@@ -478,6 +480,7 @@ impl DatabaseSet {
             c_alter_reparsed: false,
             c_alter_db: None,
             c_schema_load_failed: false,
+            c_extended_result_codes: false,
             c_analyzed: Vec::new(),
             c_encoding_fixed: false,
             c_expire_seq: 0,
