@@ -3553,6 +3553,47 @@ impl<'scope> TclInterp<'scope> {
                 }
                 Ok(count.to_string())
             }
+            // Tcl 8.6 `binary encode hex DATA`: the bytes of DATA as lower-case hex digits
+            "encode" if args[1] == "hex" => {
+                let Some(data) = args.get(2).filter(|_| args.len() == 3) else {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"binary encode hex data\"".to_string(),
+                    ));
+                };
+                Ok(data.chars().map(|ch| format!("{:02x}", ch as u32 & 0xff)).collect())
+            }
+            // `binary decode hex ?-strict? DATA`: white space is skipped unless -strict; a
+            // lone trailing digit is dropped
+            "decode" if args[1] == "hex" => {
+                let (strict, data) = match &args[2..] {
+                    [d] => (false, d),
+                    [opt, d] if opt == "-strict" => (true, d),
+                    _ => {
+                        return Err(TclControl::Error(
+                            "wrong # args: should be \"binary decode hex ?options? data\"".to_string(),
+                        ));
+                    }
+                };
+                let mut out: Vec<u8> = Vec::new();
+                let mut nib: Option<u8> = None;
+                for (pos, ch) in data.chars().enumerate() {
+                    let Some(d) = ch.to_digit(16) else {
+                        if !strict && ch.is_whitespace() {
+                            continue;
+                        }
+                        return Err(TclControl::Error(format!(
+                            "invalid hexadecimal digit \"{ch}\" at position {pos}"
+                        )));
+                    };
+                    match nib.take() {
+                        Some(hi) => out.push((hi << 4) | d as u8),
+                        None => nib = Some(d as u8),
+                    }
+                }
+                let _ = nib; // (a lone trailing digit is dropped)
+                self.last_result_is_bytearray = true;
+                Ok(out.into_iter().map(char::from).collect())
+            }
             _ => Ok(String::new()),
         }
     }
