@@ -797,7 +797,7 @@ do_test 10.18 {
   set err_code [sqlite3_errcode db]
   set post_tx [db eval {BEGIN ; COMMIT}]
   list $rc $msg $err_code $post_tx [db2 eval {SELECT * FROM t4}]
-} {1 {database is locked} SQLITE_BUSY {} {one two three four}}
+} {1 {database is locked} SQLITE_OK {} {one two three four}}
 
 # `BEGIN EXCLUSIVE` on `db2` blocks `db transaction` body and unwinds implicit savepoint tx (`tcl-10.20..10.21`).
 do_test 10.20 {

@@ -3793,8 +3793,10 @@ fn db_transaction_cmd(
         (true, true) => "ROLLBACK",
     };
 
-    if let Err(end_err_msg) = exec_db_internal_sql(host, interp, db_id, z_end, !is_error) {
-        let _ = exec_db_internal_sql(host, interp, db_id, "ROLLBACK", false);
+    // DbTransPostCmd(): both sqlite3_exec() calls leave their result in the connection's
+    // error state (a successful ROLLBACK after a failed script leaves SQLITE_OK).
+    if let Err(end_err_msg) = exec_db_internal_sql(host, interp, db_id, z_end, true) {
+        let _ = exec_db_internal_sql(host, interp, db_id, "ROLLBACK", true);
         if !is_error {
             return Err(TclControl::Error(end_err_msg));
         }
