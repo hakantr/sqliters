@@ -1406,15 +1406,14 @@ impl Btree {
     ) -> Result<()> {
         let usable = self.pager.usable_size() as usize;
         let auto_vac = self.is_auto_vacuum();
-        // Max leaf entries per trunk page (usableSize/4 - 2 limit; leave 6 spare slots like btree.c)
-        let max_leaves = ((usable / 4).saturating_sub(8)).max(1) as u32;
-        let first_trunk = self.pager.header().first_freelist_trunk_page;
-
-        // "Increment the free page count on pPage1": `sqlite3PagerWrite(pPage1->pDbPage)`.
-        {
+        // "Increment the free page count on pPage1": `sqlite3PagerWrite(pPage1->pDbPage)`;
+        // `nFree = get4byte(&pPage1->aData[36])`.
+        let n_free = {
             let hdr = self.pager.header_mut()?;
-            hdr.total_freelist_pages += 1;
-        }
+            let n_free = hdr.total_freelist_pages;
+            hdr.total_freelist_pages = n_free.wrapping_add(1);
+            n_free
+        };
         // `BTS_SECURE_DELETE` (ON, not FAST): "always fully overwrite deleted information
         // with zeros".
         let zero = self.secure_delete == 1;
@@ -1431,14 +1430,31 @@ impl Btree {
             self.ptrmap_put(pgno, PtrmapType::FreePage, 0)?;
         }
 
-        if first_trunk != 0 {
-            // btreeGetPage(pBt, iTrunk, &pTrunk, 0)
+        // "If the free-list is currently empty, or if the first trunk page in the free-list
+        // is full, then this page will become a new free-list trunk page."
+        let mut first_trunk: Pgno = 0;
+        if n_free != 0 {
+            first_trunk = self.pager.header().first_freelist_trunk_page;
+            if first_trunk > self.pager.page_count() {
+                return Err(crate::corrupt_bkpt(format!(
+                    "free-list trunk {first_trunk} beyond the end of the database"
+                )));
+            }
+            // btreeGetPage(pBt, iTrunk, &pTrunk, 0): page 0 is SQLITE_CORRUPT_BKPT.
+            if first_trunk == 0 {
+                return Err(crate::corrupt_bkpt("free-list trunk page 0".to_string()));
+            }
             self.pin(first_trunk)?;
             *pin_trunk = first_trunk;
             let trunk_ro = self.pager.read_page_unchecked(first_trunk)?;
             let leaf_count =
                 u32::from_be_bytes([trunk_ro[4], trunk_ro[5], trunk_ro[6], trunk_ro[7]]);
-            if leaf_count < max_leaves {
+            if leaf_count > (usable / 4) as u32 - 2 {
+                return Err(crate::corrupt_bkpt(format!(
+                    "free-list trunk {first_trunk} has {leaf_count} leaves"
+                )));
+            }
+            if leaf_count < (usable / 4) as u32 - 8 {
                 let off = 8 + 4 * (leaf_count as usize);
                 let new_count = leaf_count + 1;
                 {
