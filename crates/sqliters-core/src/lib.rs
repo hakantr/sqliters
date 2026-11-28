@@ -5329,6 +5329,26 @@ impl Connection {
     /// Returns `true` if `sql` is a `SELECT` statement whose query plan uses a temporary B-tree
     /// sorter for `ORDER BY` (`USE TEMP B-TREE FOR ORDER BY`).
     pub fn select_uses_temp_sort(&self, sql: &str) -> bool {
+        self.select_temp_sort_count(sql) > 0
+    }
+
+    /// How much `sqlite3_sort_count` (testfixture) grows when `sql` runs: C counts each OP_Sort /
+    /// OP_SorterSort its program executes, so this is the number of them in C's program for the
+    /// statement; a statement the generator does not cover yet uses the query plan's
+    /// "USE TEMP B-TREE FOR ORDER BY".
+    #[doc(hidden)]
+    pub fn select_temp_sort_count(&self, sql: &str) -> u32 {
+        if let Ok(session) = self.shared.enter()
+            && let Ok((Some(Stmt::Select(_)), _)) = sqliters_syntax::parse_one(sql)
+            && let cgen::CExplain::Program(program) = cgen::c_explain(session.inner(), sql)
+        {
+            use sqliters_vdbe::opcodes::{OP_Sort, OP_SorterSort};
+            return program.a_op.iter().filter(|op| op.opcode == OP_Sort || op.opcode == OP_SorterSort).count() as u32;
+        }
+        u32::from(self.select_uses_temp_sort_by_plan(sql))
+    }
+
+    fn select_uses_temp_sort_by_plan(&self, sql: &str) -> bool {
         if !sql.to_ascii_uppercase().contains("ORDER") {
             return false;
         }

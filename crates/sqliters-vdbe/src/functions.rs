@@ -1054,6 +1054,7 @@ fn eval_scalar_function_plain(
             } else {
                 None
             };
+            note_like_compare();
             let matched =
                 sqlite_like_match(&args[0].to_text_lossy(), &args[1].to_text_lossy(), esc);
             Ok(Value::Integer(i64::from(matched)))
@@ -1064,6 +1065,7 @@ fn eval_scalar_function_plain(
             if args[0].is_null() || args[1].is_null() {
                 return Ok(Value::Null);
             }
+            note_like_compare();
             let matched = sqlite_glob_match(&args[0].to_text_lossy(), &args[1].to_text_lossy());
             Ok(Value::Integer(i64::from(matched)))
         }
@@ -5543,3 +5545,21 @@ impl AccumulatorTable {
 }
 
 pub use sqliters_types::limits::{current_length_limit, set_current_length_limit};
+
+thread_local! {
+    /// testfixture's `sqlite3_like_count` (func.c, SQLITE_TEST): pattern comparisons likeFunc()
+    /// has run on this thread and the harness has not yet taken.
+    static LIKE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `sqlite3_like_count++` in likeFunc(), counted when both the pattern and the string are
+/// non-NULL and patternCompare() runs.
+#[inline]
+pub fn note_like_compare() {
+    LIKE_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+/// The likeFunc() comparisons counted since the last call (testfixture's `sqlite_like_count`).
+pub fn take_like_compare_count() -> u64 {
+    LIKE_COUNT.with(|c| c.replace(0))
+}

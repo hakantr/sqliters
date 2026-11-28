@@ -670,6 +670,7 @@ pub fn eval_registered_like(args: &[Value], ctx: &VmRuntimeContext, case_sensiti
     let Some(pat) = pat_text else { return Ok(Value::Null); };
     if matches!(&args[1], Value::Real(r) if r.is_nan()) { return Ok(Value::Null); }
     let Some(txt) = value_text(&args[1], ctx.text_encoding) else { return Ok(Value::Null); };
+    crate::functions::note_like_compare();
     Ok(Value::Integer(i64::from(like_pattern_compare(cstr(&pat), cstr(&txt), escape, !case_sensitive))))
 }
 
@@ -927,6 +928,7 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
             };
             let pat = String::from_utf8_lossy(cstr(&pat));
             let txt = String::from_utf8_lossy(cstr(&txt));
+            crate::functions::note_like_compare();
             let matched = if upper == "GLOB" {
                 crate::functions::sqlite_glob_match(&pat, &txt)
             } else {

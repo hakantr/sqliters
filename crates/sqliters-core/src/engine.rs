@@ -23781,6 +23781,7 @@ fn eval_expr_rt(
             } else {
                 None
             };
+            sqliters_vdbe::functions::note_like_compare();
             let matched = match op {
                 LikeOp::Like => sqlite_like_match(&pv.to_text_lossy(), &tv.to_text_lossy(), esc),
                 LikeOp::Glob => sqlite_glob_match(&pv.to_text_lossy(), &tv.to_text_lossy()),

@@ -4175,7 +4175,8 @@ fn db_eval(
         }
 
         let (conn, initial_nullvalue) = checkout_db_conn(host, db_id)?;
-        let used_sort = conn.select_uses_temp_sort(rem);
+        let sort_count = conn.select_temp_sort_count(rem);
+        let used_sort = sort_count > 0;
         let is_count_query = rem.to_ascii_lowercase().contains("count(");
         let mut vmstep_estimate = 20u64;
         if used_sort {
@@ -4185,7 +4186,7 @@ fn db_eval(
                     .ok()
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(0);
-                let _ = interp.set_var(var, (prev + 1).to_string());
+                let _ = interp.set_var(var, (prev + i64::from(sort_count)).to_string());
             }
         }
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem)?;
@@ -6939,7 +6940,9 @@ fn step_with_wal_hook(
     let result = {
         let _interp_guard = enter_interp_scope(interp);
         stmt.step()
-    }?;
+    };
+    flush_like_count(interp);
+    let result = result?;
     if !matches!(result, StepResult::Done) {
         return Ok(result);
     }
@@ -10316,4 +10319,16 @@ fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
             _ => unreachable!(),
         }
     }
+}
+
+/// testfixture links `sqlite_like_count` to func.c's `sqlite3_like_count` (Tcl_LinkVar): add
+/// the likeFunc() comparisons run since the last step.
+pub(crate) fn flush_like_count(interp: &mut TclInterp) {
+    let n = sqliters_vdbe::functions::take_like_compare_count();
+    if n == 0 {
+        return;
+    }
+    let var = "::sqlite_like_count";
+    let prev = interp.get_var(var).ok().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+    let _ = interp.set_var(var, (prev + n as i64).to_string());
 }
