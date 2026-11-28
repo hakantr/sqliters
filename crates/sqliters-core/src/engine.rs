@@ -24518,13 +24518,25 @@ fn eval_row_value_tuple(
             Ok(out)
         }
         Expr::Subquery(sub) => {
+            // (`OP_Once`: a registered single-column sub-select runs once, see
+            // `StmtTxTracker::once_subqueries`)
+            let once_key = &**sub as *const SelectStmt as usize;
+            let once_slot = ctx.stmt_tx.once_subqueries.iter().position(|(k, _)| *k == once_key);
+            if let Some(i) = once_slot
+                && let Some(v) = ctx.stmt_tx.once_subqueries[i].1.clone()
+            {
+                return Ok(vec![v]);
+            }
             let sub_out = exec_select(ctx, sub, params, scopes, ctes)?;
             let width = sub_out.column_names.len().max(1);
-            if let Some(first_row) = sub_out.rows.into_iter().next() {
-                Ok(first_row)
-            } else {
-                Ok(vec![Value::Null; width])
+            let row = sub_out.rows.into_iter().next().unwrap_or_else(|| vec![Value::Null; width]);
+            if let Some(i) = once_slot
+                && width == 1
+                && let [v] = row.as_slice()
+            {
+                ctx.stmt_tx.once_subqueries[i].1 = Some(v.clone());
             }
+            Ok(row)
         }
         other => Ok(vec![eval_expr(
             ctx, other, params, scopes, ctes, agg_group,
@@ -39337,6 +39349,18 @@ fn exec_delete_internal(
     let mut stmt_changes: u64 = 0;
     let mut count_changes_rows: u64 = 0;
 
+    // `OP_Once`: a scalar sub-select of the WHERE clause that refers to no column of the
+    // rows being deleted runs once per execution (see `StmtTxTracker::once_subqueries`), so
+    // one value is compared with every row even when it is not deterministic.
+    let once_base = ctx.stmt_tx.once_subqueries.len();
+    if let Some(w) = del.selection.as_ref() {
+        crate::dml_c::collect_uncorrelated_scalar_subqueries(
+            ctx.db_set,
+            w,
+            None,
+            &mut ctx.stmt_tx.once_subqueries,
+        );
+    }
     let step_res = match prepare_delete_exec(ctx, del, params, outer_scopes) {
         Ok(PreparedDelete::TruncateCleared(count)) => {
             stmt_changes = count;
@@ -39363,6 +39387,7 @@ fn exec_delete_internal(
         }
         Err(e) => Err(e),
     };
+    ctx.stmt_tx.once_subqueries.truncate(once_base);
 
     finalize_dml_step_result(
         ctx,
