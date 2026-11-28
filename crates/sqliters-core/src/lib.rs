@@ -4511,39 +4511,50 @@ impl Connection {
 
     /// Replaces the `main` database with an in-memory SQLite Format 3 image (`sqlite3_deserialize`).
     pub fn deserialize(&self, data: &[u8], readonly: bool) -> Result<()> {
+        self.deserialize_schema("main", data, readonly)
+    }
+
+    /// `sqlite3_deserialize(db, zSchema, ...)`: reopens `schema` (main or an attached
+    /// database; not temp) as a MemDB store holding `data`. Statements running on the other
+    /// databases go on.
+    pub fn deserialize_schema(&self, schema: &str, data: &[u8], readonly: bool) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
-        if !inner.activity.has_no_active_tx() {
+        let Some(db_id) = inner.db_set.find_db_id(schema).filter(|id| *id != DatabaseId::TEMP)
+        else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        let inst = inner.db_set.slots()[db_id.index()].schema_instance_id;
+        if inner.activity.has_active_tx_on_instance(inst)
+            || (db_id == DatabaseId::MAIN && !inner.activity.has_no_active_tx())
+        {
             return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
         }
         inner.with_default_exec_ctx(&self.shared, ActivitySummary::default(), |ctx| {
             crate::vtab::vtab_rollback_all(ctx)
         });
-        for slot in inner.db_set.slots_mut() {
-            if let Some(ref mut bt) = slot.btree
-                && bt.transaction_state() != TransactionState::Open
-            {
-                let _ = bt.rollback_with_trip(extended::SQLITE_ABORT_ROLLBACK, false, false);
-            }
+        if let Some(ref mut bt) = inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut())
+            && bt.transaction_state() != TransactionState::Open
+        {
+            let _ = bt.rollback_with_trip(extended::SQLITE_ABORT_ROLLBACK, false, false);
         }
         let writable_schema = inner.writable_schema;
         {
-            let main_bt = inner.db_set.main_btree_mut();
-            main_bt
-                .pager_mut()
-                .load_deserialized_image(data, readonly)?;
-            main_bt.set_writable_schema(writable_schema);
+            let Some(bt) = inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
+                return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+            };
+            bt.pager_mut().load_deserialized_image(data, readonly)?;
+            bt.set_writable_schema(writable_schema);
             // `sqlite3_deserialize` reopens the database as a fresh MemDB b-tree (`attach.c`
             // `REOPEN_AS_MEMDB`), so the secure-delete mode falls back to the build default.
-            main_bt.secure_delete(Some(0));
-            if main_bt.pager().page_count() > 0 {
-                inner.connection_encoding = main_bt.encoding();
+            bt.secure_delete(Some(0));
+            if db_id == DatabaseId::MAIN && bt.pager().page_count() > 0 {
+                inner.connection_encoding = bt.encoding();
             }
         }
-        {
-            let main_slot = inner.db_set.main_slot_mut();
-            main_slot.schema = Schema::default();
+        if let Some(slot) = inner.db_set.slot_mut(db_id) {
+            slot.schema = Schema::default();
         }
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;

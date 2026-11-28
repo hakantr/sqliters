@@ -6294,17 +6294,11 @@ fn db_deserialize_cmd(
         return Err(TclControl::Error(format!("unknown option: {z}")));
     }
 
-    if let Some(s) = schema
-        && !s.is_empty()
-        && !s.eq_ignore_ascii_case("main")
-    {
-        return Err(TclControl::Error("unable to set MEMDB content".to_string()));
-    }
 
     let val_str = &args[args.len() - 1];
     let data: Vec<u8> = val_str.chars().map(|ch| (ch as u32 & 0xff) as u8).collect();
     let (conn, _) = checkout_db_conn(host, db_id)?;
-    let res = conn.deserialize(&data, readonly);
+    let res = conn.deserialize_schema(schema.filter(|s| !s.is_empty()).unwrap_or("main"), &data, readonly);
     drop(conn);
     match res {
         Ok(()) => {

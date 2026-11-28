@@ -1317,6 +1317,9 @@ impl Pager {
         self.header_loaded = false;
         self.page_size_fixed = false;
         self.page_count = 0;
+        // (a new b-tree: no reader of the old one is retained, and its size is read again)
+        self.reader_snapshot_held = false;
+        self.db_size = 0;
         self.configured_auto_vacuum = AutoVacuumMode::None;
         self.next_page_size = None;
         self.pending_byte_copy = None;
