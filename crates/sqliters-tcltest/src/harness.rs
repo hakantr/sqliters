@@ -6080,9 +6080,12 @@ pub(crate) fn value_to_tcl_arg_str(v: &Value) -> String {
 }
 
 pub(crate) fn tcl_return_to_sqlite_value(res_str: &str, ret_type: &str, is_bytearray: bool) -> Value {
+    // tclSqlFunc(): SQLITE_INTEGER falls through to SQLITE_FLOAT and then to text when the
+    // value is not a wide integer / double (Tcl_GetWideIntFromObj, Tcl_GetDoubleFromObj)
     match ret_type {
         "integer" => parse_tcl_int(res_str.trim())
             .map(Value::Integer)
+            .or_else(|| parse_tcl_float(res_str.trim()).map(Value::real))
             .unwrap_or_else(|| Value::Text(res_str.to_string())),
         "real" => parse_tcl_float(res_str.trim())
             .map(Value::real)
