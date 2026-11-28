@@ -5652,12 +5652,29 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
             Value::Integer(n)
         }
         "double" => {
-            let r = parse_tcl_float(args[2].trim()).ok_or_else(|| {
-                TclControl::Error(format!(
-                    "expected floating-point number but got \"{}\"",
-                    args[2]
-                ))
-            })?;
+            // test1.c test_bind_double(): aSpecialFp[] names give these exact bit patterns;
+            // every other string goes through Tcl_GetDoubleFromObj()
+            const SPECIAL_FP: [(&str, u64); 10] = [
+                ("NaN", 0x7fff_ffff_ffff_ffff),
+                ("SNaN", 0x7ff7_ffff_ffff_ffff),
+                ("-NaN", 0xffff_ffff_ffff_ffff),
+                ("-SNaN", 0xfff7_ffff_ffff_ffff),
+                ("+Inf", 0x7ff0_0000_0000_0000),
+                ("-Inf", 0xfff0_0000_0000_0000),
+                ("Epsilon", 0x0000_0000_0000_0001),
+                ("-Epsilon", 0x8000_0000_0000_0001),
+                ("NaN0", 0x7ff8_0000_0000_0000),
+                ("-NaN0", 0xfff8_0000_0000_0000),
+            ];
+            let r = match SPECIAL_FP.iter().find(|(name, _)| *name == args[2]) {
+                Some((_, bits)) => f64::from_bits(*bits),
+                None => parse_tcl_float(args[2].trim()).ok_or_else(|| {
+                    TclControl::Error(format!(
+                        "expected floating-point number but got \"{}\"",
+                        args[2]
+                    ))
+                })?,
+            };
             Value::real(r)
         }
         "text" => {
