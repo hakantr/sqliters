@@ -430,6 +430,11 @@ pub struct Pager {
     /// written: its commit stamps only the change counter and the version
     /// (`pager_write_changecounter`), and the b-tree writes back only what it changes later.
     page1_raw: Option<(DatabaseHeader, Pgno)>,
+    /// `SQLITE_ResetDatabase` (`SQLITE_DBCONFIG_RESET_DATABASE`) of the connection.
+    reset_database: bool,
+    /// `readonly` was set only because page 1 has a write version above 2 (`BTS_READ_ONLY`
+    /// of lockBtree), which `SQLITE_ResetDatabase` clears again in sqlite3BtreeBeginTrans.
+    header_readonly: bool,
     /// `Pager.aStat[]`: `PAGER_STAT_HIT`, `PAGER_STAT_MISS`, `PAGER_STAT_WRITE`,
     /// `PAGER_STAT_SPILL` (`sqlite3_db_status(SQLITE_DBSTATUS_CACHE_*)`).
     a_stat: [u64; 4],
@@ -761,6 +766,8 @@ impl Pager {
             db_hint_size: 0,
             image_truncated: false,
             page1_raw: None,
+            reset_database: false,
+            header_readonly: false,
             a_stat: [0; 4],
             state: TransactionState::Open,
             tx_orig_page_count: 0,
@@ -3221,6 +3228,9 @@ impl Pager {
                         if self.db_file()?.read_at(&mut hdr_bytes, 0)? == DB_HEADER_SIZE {
                             let disk_hdr = DatabaseHeader::parse(&hdr_bytes)?;
                             if disk_hdr.forces_readonly() {
+                                if !self.readonly {
+                                    self.header_readonly = true;
+                                }
                                 self.readonly = true;
                             }
                             if disk_hdr.is_wal() || self.journal_mode == JournalMode::Wal {
@@ -3776,7 +3786,8 @@ impl Pager {
         }
 
         if self.wal.is_none() {
-            let cached_header = !recovered && !version_changed && self.header_loaded && self.page_size_fixed
+            let cached_header = !self.reset_database
+                && !recovered && !version_changed && self.header_loaded && self.page_size_fixed
                 && self.cache.slot_of(1).is_some()
                 && (!discover_wal
                     || (!self.header.is_wal() && self.journal_mode != JournalMode::Wal));
@@ -3799,6 +3810,19 @@ impl Pager {
             // normal reader. Keep its xFileSize failure even on a cache hit.
             if cached_header && file_len / u64::from(self.header.page_size) == u64::from(self.page_count) {
                 self.configured_auto_vacuum = AutoVacuumMode::from_header(&self.header);
+                return Ok(());
+            }
+            if self.reset_database && !(discover_wal && self.journal_mode == JournalMode::Wal) {
+                // lockBtree: "if( (pBt->db->flags & SQLITE_ResetDatabase)!=0 ) nPage = 0;" -
+                // page 1 is not checked and the database reads as empty; the page size stays
+                // that of BtShared.
+                self.pcache_reset();
+                let mut hdr = DatabaseHeader::new_with_page_size(self.header.page_size);
+                hdr.reserved_bytes = self.header.reserved_bytes;
+                self.adopt_loaded_header(hdr);
+                self.page_count = 0;
+                self.page_size_fixed = false;
+                self.header_loaded = true;
                 return Ok(());
             }
             if file_len == 0 {
@@ -3844,6 +3868,9 @@ impl Pager {
                     break (bytes, parsed);
                 };
                 if disk_hdr.forces_readonly() {
+                    if !self.readonly {
+                        self.header_readonly = true;
+                    }
                     self.readonly = true;
                 }
 
@@ -3942,6 +3969,7 @@ impl Pager {
         let wal_pages = self.wal.as_ref().unwrap().db_size();
         if wal_pages > 0 { self.db_size = wal_pages; }
         if !changed
+            && !self.reset_database
             && self.header_loaded
             && self.page_size_fixed
             && wal_pages > 0
@@ -3968,6 +3996,21 @@ impl Pager {
             return Ok(());
         }
 
+        if self.reset_database {
+            // lockBtree: "nPage = 0" (SQLITE_ResetDatabase): page 1 of the snapshot is not
+            // checked and the database reads as empty.
+            self.pcache_reset();
+            let mut hdr = DatabaseHeader::new_with_page_size(self.header.page_size);
+            hdr.reserved_bytes = self.header.reserved_bytes;
+            hdr.write_version = 2;
+            hdr.read_version = 2;
+            self.adopt_loaded_header(hdr);
+            self.page_count = 0;
+            self.page_size_fixed = false;
+            self.header_loaded = true;
+            return Ok(());
+        }
+
         let mut hdr_bytes = [0u8; DB_HEADER_SIZE];
         if let Some(p1_frame) = self.wal.as_ref().unwrap().find_frame(1)? {
             self.wal
@@ -3986,6 +4029,9 @@ impl Pager {
 
         let mut snap_hdr = DatabaseHeader::parse(&hdr_bytes)?;
         if snap_hdr.forces_readonly() {
+            if !self.readonly {
+                self.header_readonly = true;
+            }
             self.readonly = true;
         }
 
@@ -4087,6 +4133,12 @@ impl Pager {
         savepoint_depth: usize,
     ) -> Result<()> {
         self.ensure_open_for_lock_recovery()?;
+        // sqlite3BtreeBeginTrans: "if( (p->db->flags & SQLITE_ResetDatabase) &&
+        // sqlite3PagerIsreadonly(pPager)==0 ) pBt->btsFlags &= ~BTS_READ_ONLY;"
+        if self.reset_database && self.header_readonly {
+            self.header_readonly = false;
+            self.readonly = false;
+        }
         if self.readonly {
             return Err(SqliteError::readonly(
                 "attempt to write a readonly database",
@@ -4727,6 +4779,11 @@ impl Pager {
         self.cache_modified = true;
         self.notify_backup_page_write(pgno);
         Ok(slot)
+    }
+
+    /// Sets `SQLITE_ResetDatabase`: the next transaction reads the database as empty.
+    pub fn set_reset_database(&mut self, on: bool) {
+        self.reset_database = on;
     }
 
     /// Writes the header the pager holds into page 1 (cache slot `p1_slot`). After a raw write

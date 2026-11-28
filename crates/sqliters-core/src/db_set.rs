@@ -289,6 +289,8 @@ pub struct DatabaseSet {
     dqs_dml: bool,
     /// `SQLITE_NoCkptOnClose` applies to every pager owned by the connection.
     pub(crate) no_ckpt_on_close: bool,
+    /// `SQLITE_ResetDatabase` (`SQLITE_DBCONFIG_RESET_DATABASE`).
+    pub(crate) reset_database: bool,
     expr_depth_limit: usize,
     max_column_ceiling: usize,
     column_limit: usize,
@@ -449,6 +451,7 @@ impl DatabaseSet {
             enable_trigger: true,
             dqs_dml: true,
             no_ckpt_on_close: false,
+            reset_database: false,
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
             max_column_ceiling: SQLITE_MAX_COLUMN,
             column_limit: SQLITE_MAX_COLUMN,
@@ -1678,6 +1681,8 @@ impl DatabaseSet {
             for tracker in &self.slots[1].backup_trackers {
                 bt.pager_mut().attach_backup_tracker(Arc::clone(tracker));
             }
+            let mut bt = bt;
+            bt.pager_mut().set_reset_database(self.reset_database);
             self.slots[1].btree = Some(bt);
         }
         Ok(&mut self.slots[1])
@@ -2253,6 +2258,7 @@ impl DatabaseSet {
         // PAGER_FLAGS_MASK))" — the new database takes the connection's `cache_spill` setting.
         btree.set_cache_spill(self.cache_spill);
         btree.pager_mut().set_mmap_limit(self.mmap_limit);
+        btree.pager_mut().set_reset_database(self.reset_database);
         let instance_id = SchemaInstanceId(self.next_schema_instance_id);
         self.next_schema_instance_id += 1;
         let db_id = DatabaseId(self.slots.len());

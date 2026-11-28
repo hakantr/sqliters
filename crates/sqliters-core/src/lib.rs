@@ -6061,6 +6061,31 @@ impl Connection {
         inner.db_set.c_flags_toggled() & bit != 0
     }
 
+    /// Queries or sets `SQLITE_DBCONFIG_RESET_DATABASE` (`SQLITE_ResetDatabase`): while it is
+    /// set, every database of the connection reads as empty at the start of its next
+    /// transaction (lockBtree), so that a VACUUM rewrites it as a new database.
+    pub fn db_config_reset_database(&self, enabled: Option<bool>) -> bool {
+        let Ok(mut session) = self.shared.enter() else {
+            return false;
+        };
+        let inner = session.inner_mut();
+        if inner.ensure_usable().is_err() {
+            return false;
+        }
+        if let Some(enabled) = enabled
+            && enabled != inner.db_set.reset_database
+        {
+            inner.db_set.reset_database = enabled;
+            for slot in inner.db_set.slots_mut() {
+                if let Some(bt) = slot.btree.as_mut() {
+                    bt.pager_mut().set_reset_database(enabled);
+                }
+            }
+            inner.db_set.c_expire_all();
+        }
+        inner.db_set.reset_database
+    }
+
     /// Queries or sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, returning the current setting.
     /// When enabled, closing a main or attached database skips its automatic WAL checkpoint.
     pub fn db_config_no_ckpt_on_close(&self, enabled: Option<bool>) -> bool {
