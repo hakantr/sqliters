@@ -5929,6 +5929,28 @@ impl Connection {
         }
     }
 
+    /// Queries (`enabled == None`) or sets `SQLITE_DBCONFIG_ENABLE_QPSG`: the
+    /// `SQLITE_EnableQPSG` bit of `db->flags` (off by default). A change expires the
+    /// connection's prepared statements (`sqlite3ExpirePreparedStatements`).
+    pub fn db_config_enable_qpsg(&self, enabled: Option<bool>) -> bool {
+        let bit = sqliters_codegen::consts::SQLITE_EnableQPSG;
+        let Ok(mut session) = self.shared.enter() else {
+            return false;
+        };
+        let inner = session.inner_mut();
+        if inner.ensure_usable().is_err() {
+            return false;
+        }
+        let cur = inner.db_set.c_flags_toggled() & bit != 0;
+        if let Some(enabled) = enabled
+            && enabled != cur
+        {
+            inner.db_set.set_c_flag_toggled(bit, enabled);
+            inner.db_set.c_expire_all();
+        }
+        inner.db_set.c_flags_toggled() & bit != 0
+    }
+
     /// Queries or sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, returning the current setting.
     /// When enabled, closing a main or attached database skips its automatic WAL checkpoint.
     pub fn db_config_no_ckpt_on_close(&self, enabled: Option<bool>) -> bool {

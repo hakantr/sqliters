@@ -5049,6 +5049,26 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
     if let Some(rest) = opt.strip_prefix("DBCONFIG_") {
         opt = rest;
     }
+    // test1.c also strips "ENABLE_"; QPSG is SQLITE_DBCONFIG_ENABLE_QPSG
+    if opt == "QPSG" || opt == "ENABLE_QPSG" {
+        let conn = {
+            let h = host.borrow();
+            let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
+                return Ok("0".to_string());
+            };
+            Rc::clone(&db.conn)
+        };
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_enable_qpsg(set)).to_string());
+    }
     let mapped = if opt.eq_ignore_ascii_case("ENABLE_VIEW") || opt.eq_ignore_ascii_case("VIEW") {
         Some("enable_view")
     } else if opt.eq_ignore_ascii_case("ENABLE_TRIGGER") || opt.eq_ignore_ascii_case("TRIGGER") {

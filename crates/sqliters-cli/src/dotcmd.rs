@@ -3265,6 +3265,7 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
             i32::from(p.db().db_config_no_ckpt_on_close(enabled))
         }
         "enable_trigger" => i32::from(p.db().db_config_enable_trigger(b)),
+        "enable_qpsg" => i32::from(p.db().db_config_enable_qpsg(b)),
         "enable_view" => i32::from(p.db().db_config_enable_view(b)),
         "trusted_schema" => {
             if let Some(v) = b {
