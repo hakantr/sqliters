@@ -186,27 +186,13 @@ impl Blob {
                             .iter()
                             .any(|fc| fc.eq_ignore_ascii_case(&canonical_col_name))
                 });
-                let is_parent_fk = inner.db_set.slot(db_id).is_some_and(|slot| {
-                    slot.schema.tables.iter().any(|child_tbl| {
-                        child_tbl.foreign_keys.iter().any(|fk| {
-                            if !fk.ref_table.eq_ignore_ascii_case(&tbl.name) {
-                                return false;
-                            }
-                            match &fk.ref_cols {
-                                None => tbl.columns.get(col_idx).is_some_and(|c| c.is_primary_key),
-                                Some(cols) => cols
-                                    .iter()
-                                    .any(|tc| tc.eq_ignore_ascii_case(&canonical_col_name)),
-                            }
-                        })
-                    })
-                });
-                if is_child_fk || is_parent_fk {
+                // (vdbeblob.c: a parent key column need not be checked, parent keys are indexed)
+                if is_child_fk {
                     z_fault = Some("foreign key");
                 }
             }
 
-            let is_ipk = tbl.rowid_alias_col == Some(col_idx);
+            // (vdbeblob.c walks pTab->pIndex only: an INTEGER PRIMARY KEY is not an index column)
             let is_indexed = inner.db_set.slot(db_id).is_some_and(|slot| {
                 slot.schema.indexes_for_table(&tbl.name).iter().any(|idx| {
                     idx.columns
@@ -214,7 +200,7 @@ impl Blob {
                         .any(|ic| ic.col_idx == Some(col_idx) || ic.expr.is_some())
                 })
             });
-            if is_ipk || is_indexed {
+            if is_indexed {
                 z_fault = Some("indexed");
             }
 

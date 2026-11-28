@@ -661,11 +661,12 @@ fn blob_open_schema_table_column_and_cell_type_guards() {
     assert_eq!(err.code, ErrorCode::Error);
     assert!(err.message.contains("cannot open value of type integer"));
 
+    // An INTEGER PRIMARY KEY is NULL in the record blobSeekToRow() reads (C: "type null").
     let err = conn
         .blob_open("main", "child", "id", 10, false)
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Error);
-    assert!(err.message.contains("cannot open value of type integer"));
+    assert!(err.message.contains("cannot open value of type null"));
 
     let err = conn
         .blob_open("main", "child", "real_col", 10, false)
@@ -673,13 +674,12 @@ fn blob_open_schema_table_column_and_cell_type_guards() {
     assert_eq!(err.code, ErrorCode::Error);
     assert!(err.message.contains("cannot open value of type real"));
 
-    // 7. Read-write guards: `INTEGER PRIMARY KEY`, indexed column, expression index on table, and FK columns.
+    // 7. Read-write guards: indexed column, expression index on table, and FK columns. An
+    // `INTEGER PRIMARY KEY` is in no index (vdbeblob.c walks pTab->pIndex), so it fails on
+    // its NULL record field instead.
     let err = conn.blob_open("main", "child", "id", 10, true).unwrap_err();
     assert_eq!(err.code, ErrorCode::Error);
-    assert!(
-        err.message
-            .contains("cannot open indexed column for writing")
-    );
+    assert!(err.message.contains("cannot open value of type null"));
 
     let err = conn
         .blob_open("main", "child", "indexed_blob", 10, true)
