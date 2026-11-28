@@ -1,0 +1,5 @@
+//! Ports of the `ext/misc` extensions the SQLite shell builds in (`open_db()` in shell.c.in)
+//! and testfixture loads with `load_static_extension`.
+
+pub mod decimal;
+pub mod ieee754;

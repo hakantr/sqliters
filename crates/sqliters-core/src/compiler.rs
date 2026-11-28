@@ -6507,7 +6507,7 @@ fn compile_expr(
             // (exprToRegister); both comparisons keep x's affinity and collation.
             let x = prog.alloc_register();
             compile_expr(prog, val, binding, functions, x)?;
-            let mut compare = |prog: &mut VdbeProgram, op: Opcode, bound: &Expr| -> Result<i32> {
+            let compare = |prog: &mut VdbeProgram, op: Opcode, bound: &Expr| -> Result<i32> {
                 let r = prog.alloc_register();
                 compile_expr(prog, bound, binding, functions, r)?;
                 let out = prog.alloc_register();

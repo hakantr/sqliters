@@ -12,6 +12,7 @@ pub(crate) mod dml_c;
 pub mod driver;
 pub mod engine;
 pub mod execution_context;
+pub mod misc_ext;
 pub mod fast_read;
 pub mod schema;
 pub mod trigger;

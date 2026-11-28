@@ -637,7 +637,8 @@ impl ShellState {
             if let Some(db) = &self.db {
                 // shell.c.in:5236–5238: these collations belong to each shell DB.
                 let _ = db.register_collation("uint", collations::uint);
-                let _ = db.register_collation("decimal", collations::decimal);
+                let _ = sqliters::core::misc_ext::decimal::register_decimal(db);
+                let _ = sqliters::core::misc_ext::ieee754::register_ieee754(db);
                 let _ = db.register_module(std::sync::Arc::new(sqliters::ext::GenerateSeriesModule));
                 #[cfg(unix)]
                 if !self.b_safe_mode {

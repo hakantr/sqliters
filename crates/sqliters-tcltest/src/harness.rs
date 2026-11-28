@@ -8111,6 +8111,8 @@ fn cmd_load_static_extension(
             "strdup" => crate::vtab_helpers::register_strdup_extension(&conn),
             "randomjson" => crate::vtab_helpers::register_randomjson_extension(&conn),
             "eval" => crate::vtab_helpers::register_eval_extension(&conn, db_cmd_name.clone()),
+            "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
+            "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
             other => {
                 return Err(TclControl::Error(format!(
                     "unsupported static extension: {other}"
