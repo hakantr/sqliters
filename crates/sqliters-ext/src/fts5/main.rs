@@ -2551,7 +2551,15 @@ impl VirtualCursor for Fts5Cursor {
         let r = core.next(ctx);
         self.b_eof = core.eof() || r.is_err();
         self.lazy_rowid = core.rowid();
-        r
+        // fts5NextMethod runs with pConfig->pzErrmsg clear (only xFilter, xUpdate and the
+        // other methods that set it keep a message), so what sqlite3Fts5ConfigErrmsg
+        // formats is dropped and OP_VNext reports the bare error code.
+        r.map_err(|mut e| {
+            if is_config_errmsg(&e.message) {
+                e.message = e.code.as_str().to_owned();
+            }
+            e
+        })
     }
 
     fn eof(&self) -> bool {
@@ -2604,4 +2612,13 @@ impl VirtualCursor for Fts5Cursor {
         }
         Ok(self.rows.get(self.pos).map_or(0, |r| r.rowid))
     }
+}
+
+/// A message `sqlite3Fts5ConfigErrmsg()` formats (fts5_index.c corruption reports, the
+/// structure record and file-format checks), which only reaches the caller when
+/// `pConfig->pzErrmsg` is set.
+fn is_config_errmsg(m: &str) -> bool {
+    m.starts_with("fts5: corruption ")
+        || m.starts_with("fts5: corrupt structure record for table ")
+        || m.starts_with("invalid fts5 file format ")
 }
