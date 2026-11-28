@@ -75,6 +75,9 @@ pub struct DatabaseHeader {
     /// view or virtual table is created (`sqlite3StartTable`, `build.c`); until then a new
     /// database carries 0 in both.
     pub text_encoding_unset: bool,
+    /// The value of bytes 56..59 when the file holds one other than `text_encoding` (C reads
+    /// `meta[BTREE_TEXT_ENCODING-1] & 3` and leaves the bytes as they are); 0 otherwise.
+    pub text_encoding_stored: u32,
     pub user_version: i32,
     pub incremental_vacuum_mode: u32,
     pub application_id: i32,
@@ -106,6 +109,7 @@ impl DatabaseHeader {
             largest_root_btree_page: 0,
             text_encoding: 1, // 1 = UTF-8
             text_encoding_unset: true,
+            text_encoding_stored: 0,
             user_version: 0,
             incremental_vacuum_mode: 0,
             application_id: 0,
@@ -241,14 +245,17 @@ impl DatabaseHeader {
             i32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
         };
 
+        // sqlite3InitOne: "encoding = (u8)meta[BTREE_TEXT_ENCODING-1] & 3; if( encoding==0 )
+        // encoding = SQLITE_UTF8;" (lockBtree does not look at the field)
         let text_encoding = get_u32(56);
-        let Some(enc) = TextEncoding::from_header_u32(text_encoding) else {
-            return Err(SqliteError::new(
-                ErrorCode::NotADb,
-                "file is not a database",
-            ));
+        let enc = match text_encoding & 3 {
+            2 => TextEncoding::Utf16Le,
+            3 => TextEncoding::Utf16Be,
+            _ => TextEncoding::Utf8,
         };
         let normalized_encoding = enc as u32;
+        let text_encoding_stored =
+            if text_encoding != 0 && text_encoding != normalized_encoding { text_encoding } else { 0 };
 
         Ok(Self {
             page_size,
@@ -265,6 +272,7 @@ impl DatabaseHeader {
             largest_root_btree_page: get_u32(52),
             text_encoding: normalized_encoding,
             text_encoding_unset: text_encoding == 0,
+            text_encoding_stored,
             user_version: get_i32(60),
             incremental_vacuum_mode: get_u32(64),
             application_id: get_i32(68),
@@ -299,6 +307,8 @@ impl DatabaseHeader {
         out[52..56].copy_from_slice(&self.largest_root_btree_page.to_be_bytes());
         let stored_encoding = if self.text_encoding_unset {
             0
+        } else if self.text_encoding_stored != 0 {
+            self.text_encoding_stored
         } else {
             self.text_encoding
         };

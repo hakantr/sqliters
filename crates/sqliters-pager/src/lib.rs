@@ -4872,9 +4872,16 @@ impl Pager {
         let enc = g(56);
         if enc == 0 {
             h.text_encoding_unset = true;
-        } else if let Some(e) = TextEncoding::from_header_u32(enc) {
+            h.text_encoding_stored = 0;
+        } else {
+            let e = match enc & 3 {
+                2 => TextEncoding::Utf16Le,
+                3 => TextEncoding::Utf16Be,
+                _ => TextEncoding::Utf8,
+            };
             h.text_encoding = e as u32;
             h.text_encoding_unset = false;
+            h.text_encoding_stored = if enc == e as u32 { 0 } else { enc };
         }
         h.user_version = g(60) as i32;
         h.incremental_vacuum_mode = g(64);
