@@ -2091,6 +2091,9 @@ pub fn bootstrap_tester(
             if enabled { "1" } else { "0" }.to_string(),
         );
     }
+    // test_config.c: the entries that carry a value rather than 0/1
+    interp.set_array_entry("sqlite_options", "configslower", "1.0".to_string()); // no CONFIG_SLOWDOWN_FACTOR
+    interp.set_array_entry("sqlite_options", "worker_threads", "8".to_string()); // SQLITE_MAX_WORKER_THREADS
 
     let db_path = temp_dir.join("test.db");
     let _ = fs::remove_file(&db_path);
