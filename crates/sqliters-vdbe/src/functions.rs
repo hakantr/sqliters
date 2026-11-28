@@ -5559,6 +5559,23 @@ pub fn note_like_compare() {
     LIKE_COUNT.with(|c| c.set(c.get() + 1));
 }
 
+thread_local! {
+    /// testfixture's `sqlite3_search_count` (vdbe.c, SQLITE_TEST) since the harness last took it.
+    static SEARCH_COUNT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// `sqlite3_search_count += delta`: +1 for each OP_SeekGE/GT/LE/LT that seeks and each
+/// OP_Next / OP_Prev / OP_SorterNext that finds a row, -1 for each OP_Sort / OP_SorterSort.
+#[inline]
+pub fn note_search(delta: i64) {
+    SEARCH_COUNT.with(|c| c.set(c.get() + delta));
+}
+
+/// The `sqlite3_search_count` change since the last call.
+pub fn take_search_count() -> i64 {
+    SEARCH_COUNT.with(|c| c.replace(0))
+}
+
 /// The likeFunc() comparisons counted since the last call (testfixture's `sqlite_like_count`).
 pub fn take_like_compare_count() -> u64 {
     LIKE_COUNT.with(|c| c.replace(0))

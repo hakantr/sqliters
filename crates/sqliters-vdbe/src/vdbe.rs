@@ -3447,6 +3447,7 @@ fn finish_moveto(bt: &mut Btree, pc: &mut VdbeCursor) -> Result<()> {
     if res != 0 {
         return Err(corrupt());
     }
+    crate::functions::note_search(1);
     pc.deferred_moveto = false;
     pc.cache_status = CACHE_STALE;
     Ok(())
@@ -6267,6 +6268,7 @@ impl Vdbe {
                         }
                     }
                     if !skip_to_not_found {
+                        crate::functions::note_search(1);
                         if oc >= OP_SeekGE {
                             if res < 0 || (res == 0 && oc == OP_SeekGT) {
                                 res = i32::from(!bt.bc_next(&mut pc_.cur)?);
@@ -6957,6 +6959,7 @@ impl Vdbe {
 
                 OP_SorterSort | OP_Sort | OP_Rewind => {
                     if op.opcode != OP_Rewind {
+                        crate::functions::note_search(-1);
                         self.a_counter[SQLITE_STMTSTATUS_SORT] += 1;
                     }
                     let pc_ = csr!(op.p1);
@@ -7014,6 +7017,7 @@ impl Vdbe {
                     if ok {
                         pc_.null_row = false;
                         self.a_counter[(op.p5 as usize).min(8)] += 1;
+                        crate::functions::note_search(1);
                         jump_check!(op.p2);
                     }
                     pc_.null_row = true;

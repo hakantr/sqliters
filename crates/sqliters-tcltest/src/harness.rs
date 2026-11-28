@@ -10363,6 +10363,13 @@ fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
 /// testfixture links `sqlite_like_count` to func.c's `sqlite3_like_count` (Tcl_LinkVar): add
 /// the likeFunc() comparisons run since the last step.
 pub(crate) fn flush_like_count(interp: &mut TclInterp) {
+    // vdbe.c sqlite3_search_count (Tcl_LinkVar sqlite_search_count)
+    let s = sqliters_vdbe::functions::take_search_count();
+    if s != 0 {
+        let var = "::sqlite_search_count";
+        let prev = interp.get_var(var).ok().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+        let _ = interp.set_var(var, (prev + s).to_string());
+    }
     let n = sqliters_vdbe::functions::take_like_compare_count();
     if n == 0 {
         return;
