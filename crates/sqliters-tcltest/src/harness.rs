@@ -334,6 +334,12 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_sql", "sqlite3_sql"),
     ("sqlite3_stmt_busy", "sqlite3_stmt_busy"),
     ("sqlite3_stmt_readonly", "sqlite3_stmt_readonly"),
+    ("sqlite3_blob_open", "sqlite3_blob_open"),
+    ("sqlite3_blob_close", "sqlite3_blob_close"),
+    ("sqlite3_blob_bytes", "sqlite3_blob_bytes"),
+    ("sqlite3_blob_read", "sqlite3_blob_read"),
+    ("sqlite3_blob_write", "sqlite3_blob_write"),
+    ("sqlite3_blob_reopen", "sqlite3_blob_reopen"),
     ("sqlite3_stmt_isexplain", "sqlite3_stmt_isexplain"),
     ("uses_stmt_journal", "uses_stmt_journal"),
     ("sqlite3_bind_int", "sqlite3_bind_int"),
@@ -2628,6 +2634,8 @@ fn dispatch_host_builtin(
         "sqlite3_sql" => cmd_stmt_sql(host, args),
         "sqlite3_stmt_busy" => cmd_stmt_busy(host, args),
         "sqlite3_stmt_readonly" | "sqlite3_stmt_isexplain" => cmd_stmt_readonly_isexplain(host, builtin, args),
+        "sqlite3_blob_open" | "sqlite3_blob_close" | "sqlite3_blob_bytes" | "sqlite3_blob_read"
+        | "sqlite3_blob_write" | "sqlite3_blob_reopen" => cmd_test_blob(host, interp, builtin, args),
         "uses_stmt_journal" => cmd_uses_stmt_journal(host, args),
         "sqlite3_bind_int" => cmd_bind_scalar(host, "int", args),
         "sqlite3_bind_int64" => cmd_bind_scalar(host, "int64", args),
@@ -10081,4 +10089,175 @@ fn tcl_dict_remove(interp: &mut TclInterp, var: &str, key: &str) {
     let items = crate::list::parse_list(&v).unwrap_or_default();
     let kept: Vec<String> = items.chunks(2).filter(|kv| kv[0] != key).flatten().cloned().collect();
     let _ = interp.set_var(var, format_list(&kept));
+}
+
+thread_local! {
+    /// test_blob.c handles: sqlite3TestPtrToText() text -> (blob, owning connection).
+    static API_BLOBS: RefCell<HashMap<String, (Blob, DbId)>> = RefCell::new(HashMap::new());
+    static API_BLOB_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The result of a sqlite3_blob_* call on the handle `blobHandleFromObj()` finds.
+enum TestBlobCall {
+    /// A NULL handle (empty, "0", or a pointer text that names nothing).
+    Null,
+    Done(Result<String, SqliteError>, Option<DbId>),
+}
+
+/// test_blob.c / test1.c sqlite3_blob_* commands over vdbeblob.c.
+fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[String]) -> TclResult<String> {
+    let usage = |u: &str| TclControl::Error(format!("wrong # args: should be \"{cmd} {u}\""));
+    let int_arg = |a: &str| {
+        parse_tcl_int(a.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{a}\"")))
+    };
+    let err_name = |h: &SqliteTestHost, db: Option<DbId>, e: &SqliteError| {
+        let code = db.map_or(e.extended_code & 0xff, |d| h.db_result_code(d, e.code as i32, e.extended_code));
+        sqlite_err_name(code).to_string()
+    };
+    if cmd == "sqlite3_blob_open" {
+        let [dbn, zdb, table, column, rowid, flags, var] = args else {
+            return Err(usage("DB DATABASE TABLE COLUMN ROWID FLAGS VARNAME"));
+        };
+        let db_id = host.borrow().resolve_db_id(dbn).ok_or_else(|| TclControl::Error(format!("no such db: {dbn}")))?;
+        let rowid = int_arg(rowid)?;
+        let flags = int_arg(flags)?;
+        let conn = checkout_db_conn(host, db_id)?.0;
+        let opened = {
+            let _interp_guard = enter_interp_scope(interp);
+            conn.blob_open(zdb, table, column, rowid, flags != 0)
+        };
+        drop(conn);
+        // sqlite3_blob_open(): sqlite3ErrorWithMsg(db, rc, zErr) / sqlite3Error(db, SQLITE_OK)
+        match &opened {
+            Ok(_) => host.borrow_mut().clear_db_error(db_id),
+            Err(e) => {
+                host.borrow_mut().set_db_error(db_id, e.code as i32, e.extended_code, e.message.clone());
+            }
+        }
+        match opened {
+            Ok(blob) => {
+                let token = if var.is_empty() {
+                    String::new()
+                } else {
+                    let n = API_BLOB_SEQ.with(|c| {
+                        c.set(c.get() + 1);
+                        c.get()
+                    });
+                    format!("ptr:0xb10b{n:x}")
+                };
+                if token.is_empty() {
+                    let _ = blob.close();
+                } else {
+                    API_BLOBS.with(|m| m.borrow_mut().insert(token.clone(), (blob, db_id)));
+                    interp.set_var(var, token).map_err(TclControl::Error)?;
+                }
+                Ok(String::new())
+            }
+            Err(e) => {
+                if !var.is_empty() {
+                    interp.set_var(var, "0".to_string()).map_err(TclControl::Error)?;
+                }
+                let h = host.borrow();
+                Err(TclControl::Error(err_name(&h, Some(db_id), &e)))
+            }
+        }
+    } else {
+        let handle = args.first().ok_or_else(|| usage("HANDLE"))?;
+        let run = |f: &mut dyn FnMut(&mut Blob) -> Result<String, SqliteError>| -> TestBlobCall {
+            if let Some(ch) = host.borrow_mut().incrblobs.get_mut(handle.as_str()) {
+                // (Tcl_Flush + Tcl_Seek(channel, 0, SEEK_SET) on the channel first)
+                ch.pos = 0;
+                ch.eof = false;
+                let db = ch.owner_db_id;
+                return TestBlobCall::Done(f(&mut ch.blob), Some(db));
+            }
+            API_BLOBS.with(|m| match m.borrow_mut().get_mut(handle.as_str()) {
+                Some((blob, db)) => TestBlobCall::Done(f(blob), Some(*db)),
+                None => TestBlobCall::Null,
+            })
+        };
+        match cmd {
+            "sqlite3_blob_close" => {
+                if args.len() != 1 {
+                    return Err(usage("HANDLE"));
+                }
+                let taken = API_BLOBS.with(|m| m.borrow_mut().remove(handle.as_str()));
+                let closed = match taken {
+                    Some((blob, db)) => Some((blob.close(), Some(db))),
+                    None => host.borrow_mut().incrblobs.remove(handle.as_str()).map(|ch| (ch.blob.close(), Some(ch.owner_db_id))),
+                };
+                Ok(match closed {
+                    Some((Err(e), db)) => err_name(&host.borrow(), db, &e),
+                    _ => String::new(),
+                })
+            }
+            "sqlite3_blob_bytes" => {
+                if args.len() != 1 {
+                    return Err(usage("HANDLE"));
+                }
+                Ok(match run(&mut |b| Ok(b.bytes().to_string())) {
+                    TestBlobCall::Null => "0".to_string(),
+                    TestBlobCall::Done(r, _) => r.unwrap_or_else(|_| "0".to_string()),
+                })
+            }
+            "sqlite3_blob_read" | "sqlite3_blob_write" | "sqlite3_blob_reopen" => {
+                let read = cmd == "sqlite3_blob_read";
+                let write = cmd == "sqlite3_blob_write";
+                let ok_len = if read { args.len() == 3 } else if write { matches!(args.len(), 3 | 4) } else { args.len() == 2 };
+                if !ok_len {
+                    return Err(usage(if read { "CHANNEL OFFSET N" } else if write { "HANDLE OFFSET DATA ?NDATA?" } else { "CHANNEL ROWID" }));
+                }
+                // (blobReadWrite(): a negative offset or length is out of range: SQLITE_ERROR)
+                let range_err = || SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str());
+                let result = if read {
+                    let (off, n) = (int_arg(&args[1])?, int_arg(&args[2])?);
+                    run(&mut |b| {
+                        if off < 0 || n < 0 {
+                            return Err(range_err());
+                        }
+                        let mut buf = vec![0u8; n as usize];
+                        b.read_at(&mut buf, off as usize)?;
+                        Ok(buf.into_iter().map(char::from).collect())
+                    })
+                } else if write {
+                    let off = int_arg(&args[1])?;
+                    let data: Vec<u8> = args[2].chars().map(|c| (c as u32 & 0xff) as u8).collect();
+                    let n = match args.get(3) { Some(a) => int_arg(a)?, None => data.len() as i64 };
+                    run(&mut |b| {
+                        if off < 0 || n < 0 {
+                            return Err(range_err());
+                        }
+                        let n = (n as usize).min(data.len());
+                        b.write_at(&data[..n], off as usize)?;
+                        Ok(String::new())
+                    })
+                } else {
+                    let rowid = int_arg(&args[1])?;
+                    run(&mut |b| b.reopen(rowid).map(|()| String::new()))
+                };
+                // blobReadWrite(): sqlite3Error(db, rc) leaves the code with its default message;
+                // sqlite3_blob_reopen(): sqlite3ErrorWithMsg(db, rc, zErr)
+                match result {
+                    TestBlobCall::Null => Err(TclControl::Error("SQLITE_MISUSE".to_string())),
+                    TestBlobCall::Done(Ok(v), db) => {
+                        if let Some(db) = db {
+                            host.borrow_mut().clear_db_error(db);
+                        }
+                        if read {
+                            interp.last_result_is_bytearray = true;
+                        }
+                        Ok(v)
+                    }
+                    TestBlobCall::Done(Err(e), db) => {
+                        if let Some(db) = db {
+                            let msg = if cmd == "sqlite3_blob_reopen" { e.message.clone() } else { e.code.as_str().to_string() };
+                            host.borrow_mut().set_db_error(db, e.code as i32, e.extended_code, msg);
+                        }
+                        Err(TclControl::Error(err_name(&host.borrow(), db, &e)))
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
 }

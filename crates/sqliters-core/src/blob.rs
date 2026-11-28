@@ -516,13 +516,6 @@ impl Blob {
     /// Never changes the length of the BLOB/TEXT value; returns `ErrorCode::Error` if
     /// `offset + data.len() > self.bytes()`, or `ErrorCode::ReadOnly` if opened read-only.
     pub fn write_at(&mut self, data: &[u8], offset: usize) -> Result<()> {
-        if !self.read_write {
-            return Err(SqliteError::new(
-                ErrorCode::ReadOnly,
-                "cannot write to read-only blob",
-            ));
-        }
-
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
@@ -569,6 +562,14 @@ impl Blob {
             return Err(SqliteError::new(
                 ErrorCode::Error,
                 "blob write out of range",
+            ));
+        }
+        // sqlite3BtreePutData(): a cursor that is no longer valid gives SQLITE_ABORT (above)
+        // before a cursor opened without BTCF_WriteFlag gives SQLITE_READONLY
+        if !self.read_write {
+            return Err(SqliteError::new(
+                ErrorCode::ReadOnly,
+                "cannot write to read-only blob",
             ));
         }
         if data.is_empty() {
