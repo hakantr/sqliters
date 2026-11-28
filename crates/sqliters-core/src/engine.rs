@@ -51734,6 +51734,9 @@ struct IntegrityCheckRows {
     /// Errors that may still be reported after the next one (register 1 of the C program).
     remaining: i64,
     halted: bool,
+    /// The last table walk failed in an index lookup (`OP_Found` / `OP_IdxGT`): C aborts
+    /// the statement there.
+    probe_failed: bool,
 }
 
 impl IntegrityCheckRows {
@@ -51873,6 +51876,7 @@ fn exec_integrity_check(
         rows: Vec::new(),
         remaining: mx_err - 1,
         halted: false,
+        probe_failed: false,
     };
     for &cur_id in &db_ids {
         if out.halted {
@@ -52058,7 +52062,8 @@ fn exec_integrity_check(
                 // the "database disk image is malformed" row at aOp[0].p3). (The walk of C
                 // reads cells it does not validate, so the other corruption found here is
                 // reported the same way.)
-                Err(e) if e.code == ErrorCode::Corrupt => {
+                // (an index lookup that fails aborts the statement, as OP_Found does)
+                Err(e) if e.code == ErrorCode::Corrupt && !std::mem::take(&mut out.probe_failed) => {
                     out.emit("database disk image is malformed".to_owned());
                     out.halted = true;
                 }
@@ -52447,6 +52452,7 @@ fn integrity_check_table_rows(
         let cursors = [first?, second?];
         (cid, cursors)
     };
+    let probe_failed = std::cell::Cell::new(false);
     let res = (|| -> Result<()> {
         let mut has_row = {
             let bt = ctx
@@ -52635,7 +52641,7 @@ fn integrity_check_table_rows(
                             // C's OP_Found keeps this cursor between table rows. In particular,
                             // a legacy index under the declared rule must follow C's descent
                             // and cursor reuse for the same membership diagnostics.
-                            if bt.bc_index_moveto(cursor, &mut unpacked)? == 0 {
+                            if bt.bc_index_moveto(cursor, &mut unpacked).inspect_err(|_| probe_failed.set(true))? == 0 {
                                 let n = bt.bc_payload_size(cursor)? as usize;
                                 let mut record = vec![0; n];
                                 bt.bc_payload(cursor, 0, &mut record)?;
@@ -52668,7 +52674,7 @@ fn integrity_check_table_rows(
                                     }
                                     Ok(std::ops::ControlFlow::Break(()))
                                 },
-                            )?;
+                            ).inspect_err(|_| probe_failed.set(true))?;
                         }
                         if !present {
                             if !out.emit(format!("row {n_row} missing from index {}", idx.name)) {
@@ -52751,7 +52757,7 @@ fn integrity_check_table_rows(
                                         )? == Ordering::Equal;
                                     Ok(std::ops::ControlFlow::Continue(()))
                                 },
-                            )?;
+                            ).inspect_err(|_| probe_failed.set(true))?;
                             if n_same > 1
                                 && !last_is_this_row
                                 && !out.emit(format!("non-unique entry in index {}", idx.name))
@@ -52774,6 +52780,7 @@ fn integrity_check_table_rows(
         }
         Ok(())
     })();
+    out.probe_failed = probe_failed.get();
     if let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) {
         bt.close_cursor(cid);
         for (_, cursor, ..) in declared_cursors.iter_mut().flatten() {
