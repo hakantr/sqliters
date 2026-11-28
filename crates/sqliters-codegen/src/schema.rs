@@ -339,7 +339,11 @@ pub fn sqlite3_read_schema(p: &mut Parse) {
 pub fn sqlite3_locate_table(p: &mut Parse, flags: u32, z_name: &str, z_dbase: Option<&str>) -> TableId {
     // Read the database schema. If an error occurs, leave an error message and code in
     // pParse and return NULL.
+    let had_err = p.z_err_msg.is_some();
     sqlite3_read_schema(p);
+    if !had_err && p.z_err_msg.is_some() {
+        return TableId::NULL;
+    }
     let mut t = sqlite3_find_table(p, z_name, z_dbase);
     if t.is_null() {
         // If zName is the not the name of a table in the schema created using CREATE, then

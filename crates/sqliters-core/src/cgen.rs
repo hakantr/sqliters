@@ -1014,6 +1014,9 @@ fn c_prepare_impl(
         // Counterfactual cache state only; EncodingFixed remains the real
         // connection's bit (parse.y:523). No connection metadata is changed.
         db.schema_not_loaded = true;
+        for d in &mut db.a_db {
+            d.schema_loaded = false;
+        }
         db.m_db_flags &= !(sqliters_codegen::consts::DBFLAG_SchemaKnownOk as u32);
     }
     if where_dump_on() && !C_QUIET.with(std::cell::Cell::get) {
@@ -1258,6 +1261,7 @@ pub(crate) fn database_infos(db_set: &crate::db_set::DatabaseSet) -> Vec<DbInfo>
             schema_cookie: s.schema.schema_cookie as i32 + i32::from(ahead == Some(i)),
             i_generation: s.c_generation,
             file_format: s.btree.as_ref().map_or(4, |bt| (bt.pager().header().schema_format as u8).max(1)),
+            schema_loaded: s.c_loaded,
         })
         .collect()
 }

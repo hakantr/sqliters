@@ -1973,6 +1973,9 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
 /// `sqlite3InitCallback()`: more tables, indexes and triggers in the schema than
 /// SQLITE_LIMIT_SCHEMA stops the load with "too many schema objects".
 fn too_many_schema_objects(p: &mut Parse, i_db: usize, rc: i32) -> bool {
+    if p.db.a_db.get(i_db).is_some_and(|d| d.schema_loaded) {
+        return false;
+    }
     let st = &p.a_schema[i_db];
     let n = st.tbl_hash.len() + st.idx_hash.len() + st.n_trigger_rows as usize;
     if n as i64 > i64::from(p.db.a_limit[crate::consts::SQLITE_LIMIT_SCHEMA as usize]) {

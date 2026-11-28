@@ -1132,6 +1132,10 @@ pub struct DbInfo {
     pub i_generation: i32,
     /// `pSchema->file_format`
     pub file_format: u8,
+    /// `DbHasProperty(db, iDb, DB_SchemaLoaded)`: C's connection holds this schema, so
+    /// `sqlite3InitOne()` (and its SQLITE_LIMIT_SCHEMA count) does not run for it. The
+    /// generator still reads the rows to build its own copy.
+    pub schema_loaded: bool,
 }
 
 /// Structural comparison eligible for the scoped partial-index binding.
