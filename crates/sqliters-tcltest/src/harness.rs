@@ -284,6 +284,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_open", "sqlite3_open"),
     ("sqlite3_test_errstr", "sqlite3_test_errstr"),
     ("sqlite3_error_offset", "sqlite3_error_offset"),
+    ("sqlite3_libversion_number", "sqlite3_libversion_number"),
+    ("tcl_objproc", "tcl_objproc"),
     ("sqlite3_next_stmt", "sqlite3_next_stmt"),
     ("sqlite3_expired", "sqlite3_expired"),
     ("sqlite_bind", "sqlite_bind"),
@@ -2086,8 +2088,33 @@ fn dispatch_host_builtin(
     args: &[String],
 ) -> TclResult<String> {
     match builtin {
-        "sqlite3" => open_db_cmd(host, interp, args),
+        "sqlite3" => {
+            // (tester.tcl renames the command to sqlite_orig and calls it from its own
+            // sqlite3 proc: C's messages name sqlite_orig)
+            let shown = if invoked_name == "sqlite3" && interp.get_var("::TC(count)").is_ok() {
+                "sqlite_orig"
+            } else {
+                invoked_name
+            };
+            if let Some(usage) = tclsqlite_open_usage(shown, args)? {
+                return Ok(usage);
+            }
+            open_db_cmd(host, interp, args)
+        }
         "sqlite3_open" | "sqlite3_open16" => cmd_api_open(host, interp, builtin == "sqlite3_open16", args),
+        "sqlite3_libversion_number" => Ok(sqliters_types::SQLITE_VERSION_NUMBER.to_string()),
+        "tcl_objproc" => {
+            // test1.c runAsObjProc(): run COMMAND through its objProc interface
+            if args.is_empty() {
+                return Err(TclControl::Error("wrong # args: should be \"tcl_objproc COMMAND ...\"".to_owned()));
+            }
+            match interp.eval(&format_list(args)) {
+                Err(TclControl::Error(m)) if m == format!("invalid command name \"{}\"", args[0]) => {
+                    Err(TclControl::Error(format!("command not found: {}", args[0])))
+                }
+                other => other,
+            }
+        }
         "sqlite3_error_offset" => {
             if args.len() != 1 {
                 return Err(TclControl::Error("wrong # args: should be \"sqlite3_error_offset DB\"".to_owned()));
@@ -3328,6 +3355,7 @@ fn dispatch_db_method(
             };
             if let Some(nv) = args.get(1) {
                 db.nullvalue = nv.clone();
+                DB_NULLVALUES.with(|m| m.borrow_mut().insert(db_id.0, nv.clone()));
             }
             Ok(db.nullvalue.clone())
         }
@@ -6145,7 +6173,14 @@ fn db_function_cmd(
                 TclControl::Error(format!("option requires an argument: {option}"))
             })
         };
-        match option.as_str() {
+        // (tclsqlite.c DB_FUNCTION: an option is any prefix of two or more characters, tried
+        // in this order)
+        let opt = option.as_str();
+        let canonical = ["-argcount", "-deterministic", "-directonly", "-innocuous", "-returntype"]
+            .into_iter()
+            .find(|full| opt.len() > 1 && full.starts_with(opt))
+            .unwrap_or(opt);
+        match canonical {
             "-argcount" => {
                 n_arg = parse_tcl_function_arity(value()?)?;
                 if n_arg < 0 {
@@ -6160,14 +6195,16 @@ fn db_function_cmd(
             "-innocuous" => flags |= FunctionFlags::INNOCUOUS,
             "-returntype" => {
                 let value = value()?;
-                let rt = value.to_ascii_lowercase();
-                match rt.as_str() {
-                    "integer" | "real" | "text" | "blob" | "numeric" | "any" => {
-                        ret_type = rt;
-                    }
-                    _ => {
+                // Tcl_GetIndexFromObj(azType, "type"): an exact name or a unique prefix
+                let types = ["integer", "real", "text", "blob", "any"];
+                let found: Vec<&str> = types.iter().copied().filter(|t| !value.is_empty() && t.starts_with(value.as_str())).collect();
+                match (types.iter().find(|t| **t == value.as_str()), found.as_slice()) {
+                    (Some(t), _) => ret_type = (*t).to_string(),
+                    (None, [t]) => ret_type = (*t).to_string(),
+                    (None, many) => {
+                        let kind = if many.is_empty() { "bad" } else { "ambiguous" };
                         return Err(TclControl::Error(format!(
-                            "bad returntype \"{value}\": must be integer, real, text, blob, numeric, or any"
+                            "{kind} type \"{value}\": must be integer, real, text, blob, or any"
                         )));
                     }
                 }
@@ -6186,7 +6223,12 @@ fn db_function_cmd(
     conn.register_scoped_scalar_function(func_name, n_arg, flags, move |vals, sql| {
         let mut call_words = cmd_words.clone();
         for v in vals {
-            call_words.push(value_to_tcl_arg_str(&v.value));
+            // tclSqlFunc(): a NULL argument is the connection's nullvalue
+            if v.value.is_null() {
+                call_words.push(db_nullvalue(db_id));
+            } else {
+                call_words.push(value_to_tcl_arg_str(&v.value));
+            }
         }
         let call_line = format_list(&call_words);
         let Some((eval_res, is_bytearray)) = eval_tcl_scalar(&call_line, db_id, sql) else {
@@ -6204,6 +6246,8 @@ fn db_function_cmd(
             Err(TclControl::Return { code, value }) if code == 0 || code == 2 => Ok(
                 RuntimeValue::plain(tcl_return_to_sqlite_value(&value, &ret_type, is_bytearray)),
             ),
+            // TCL_BREAK (`return -code break` included): the result is NULL
+            Err(TclControl::Break | TclControl::Return { code: 3, .. }) => Ok(RuntimeValue::null()),
             Err(ctrl) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
         }
     })
@@ -9779,6 +9823,7 @@ fn tclsqlite_wrong_args(method: &str, objc: usize) -> Option<&'static str> {
         "busy" => bad(objc <= 3, "CALLBACK"),
         "backup" | "restore" => bad(objc == 3 || objc == 4, "?DATABASE? FILENAME"),
         "changes" | "last_insert_rowid" | "total_changes" => bad(objc == 2, ""),
+        "cache" => bad(objc >= 3, "option ?arg?"),
         "collate" => bad(objc == 4, "NAME SCRIPT"),
         "collation_needed" => bad(objc == 3, "SCRIPT"),
         "complete" | "onecolumn" => bad(objc == 3, "SQL"),
@@ -9786,7 +9831,7 @@ fn tclsqlite_wrong_args(method: &str, objc: usize) -> Option<&'static str> {
         "copy" => bad((5..=7).contains(&objc), "CONFLICT-ALGORITHM TABLE FILENAME ?SEPARATOR? ?NULLINDICATOR?"),
         "deserialize" => bad(objc >= 3, "?DATABASE? VALUE"),
         "enable_load_extension" => bad(objc == 3, "BOOLEAN"),
-        "eval" => bad((3..=5).contains(&objc), "?OPTIONS? SQL ?VAR-NAME? ?SCRIPT?"),
+        // (eval: DB_EVAL removes its options before it counts the arguments; see db_eval)
         "function" => bad(objc >= 4, "NAME ?SWITCHES? SCRIPT"),
         "nullvalue" => bad(objc == 2 || objc == 3, "NULLVALUE"),
         "progress" => bad(objc == 2 || objc == 4, "N CALLBACK"),
@@ -9800,4 +9845,65 @@ fn tclsqlite_wrong_args(method: &str, objc: usize) -> Option<&'static str> {
         "preupdate" => bad(objc >= 3, "SUB-COMMAND ?ARGS?"),
         _ => None,
     }
+}
+
+thread_local! {
+    /// `pDb->zNull` of each connection, for the Tcl SQL functions' NULL arguments.
+    static DB_NULLVALUES: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+}
+
+fn db_nullvalue(db_id: DbId) -> String {
+    DB_NULLVALUES.with(|m| m.borrow().get(&db_id.0).cloned().unwrap_or_default())
+}
+
+/// tclsqlite.c DbMain(): the forms that do not open a database (`-version`, `-sourceid`,
+/// `-has-codec`) and the argument errors (sqliteCmdUsage(), "unknown option: X"), checked
+/// before any connection is opened.
+fn tclsqlite_open_usage(invoked_name: &str, args: &[String]) -> TclResult<Option<String>> {
+    let usage = || {
+        TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} HANDLE ?FILENAME? ?-vfs VFSNAME? ?-readonly BOOLEAN? ?-create BOOLEAN? ?-nofollow BOOLEAN? ?-nomutex BOOLEAN? ?-fullmutex BOOLEAN? ?-uri BOOLEAN?\""
+        ))
+    };
+    if args.is_empty() {
+        return Err(usage());
+    }
+    if args.len() == 1 {
+        match args[0].as_str() {
+            "-version" => return Ok(Some(sqliters_types::SQLITE_VERSION.to_string())),
+            "-sourceid" => {
+                let id = sqliters_types::SQLITE_SOURCE_ID;
+                return Ok(Some(id.strip_suffix(" (sqliters)").unwrap_or(id).to_string()));
+            }
+            "-has-codec" => return Ok(Some("0".to_string())),
+            a if a.starts_with('-') => return Err(usage()),
+            _ => {}
+        }
+    }
+    let mut have_file = false;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !a.starts_with('-') {
+            if have_file {
+                return Err(usage());
+            }
+            have_file = true;
+            i += 1;
+            continue;
+        }
+        if i == args.len() - 1 {
+            return Err(usage());
+        }
+        let value = args[i + 1].as_str();
+        match a {
+            "-key" | "-vfs" => {}
+            "-readonly" | "-create" | "-nofollow" | "-nomutex" | "-fullmutex" | "-uri" | "-translatefilename" => {
+                parse_tcl_bool(value).map_err(TclControl::Error)?;
+            }
+            _ => return Err(TclControl::Error(format!("unknown option: {a}"))),
+        }
+        i += 2;
+    }
+    Ok(None)
 }

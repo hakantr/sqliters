@@ -2988,31 +2988,201 @@ impl<'scope> TclInterp<'scope> {
         tcl_format(&args[0], &args[1..]).map_err(TclControl::Error)
     }
 
+    /// Tcl `scan string format ?varName ...?`: conversions %d %i %u %x %o %c %s %f %e %g
+    /// %[set] with optional `*` and field width; white space in the format skips white space in
+    /// the input, other characters must match. With variables it returns how many conversions
+    /// it stored (-1 when the input ended before the first one), otherwise the list of values.
     fn cmd_scan(&mut self, args: &[String]) -> TclResult<String> {
         if args.len() < 2 {
-            return Err(TclControl::Error("wrong # args to scan".to_string()));
+            return Err(TclControl::Error(
+                "wrong # args: should be \"scan string format ?varName ...?\"".to_string(),
+            ));
         }
-        let s = &args[0];
-        let fmt = args[1].trim();
-        let val = match fmt {
-            "%c" => s.chars().next().map(|c| (c as u32).to_string()),
-            "%d" | "%i" | "%lld" => parse_tcl_int(s.trim()).map(|v| v.to_string()),
-            "%x" | "%X" => i64::from_str_radix(s.trim().trim_start_matches("0x"), 16)
-                .ok()
-                .map(|v| v.to_string()),
-            "%f" | "%g" | "%e" => parse_tcl_float(s.trim()).map(|v| v.to_string()),
-            _ => Some(s.clone()),
-        };
-        if args.len() >= 3 {
-            if let Some(v) = val {
-                self.set_var(&args[2], v).map_err(TclControl::Error)?;
-                Ok("1".to_string())
-            } else {
-                Ok("0".to_string())
+        let input: Vec<char> = args[0].chars().collect();
+        let fmt: Vec<char> = args[1].chars().collect();
+        let mut pos = 0usize;
+        let mut fi = 0usize;
+        let mut values: Vec<String> = Vec::new();
+        let mut hit_end = false;
+        'outer: while fi < fmt.len() {
+            let fc = fmt[fi];
+            if fc.is_whitespace() {
+                while pos < input.len() && input[pos].is_whitespace() {
+                    pos += 1;
+                }
+                fi += 1;
+                continue;
             }
-        } else {
-            Ok(val.unwrap_or_default())
+            if fc != '%' {
+                if pos < input.len() && input[pos] == fc {
+                    pos += 1;
+                    fi += 1;
+                    continue;
+                }
+                if pos >= input.len() {
+                    hit_end = true;
+                }
+                break;
+            }
+            fi += 1;
+            if fi < fmt.len() && fmt[fi] == '%' {
+                if pos < input.len() && input[pos] == '%' {
+                    pos += 1;
+                    fi += 1;
+                    continue;
+                }
+                break;
+            }
+            let suppress = fi < fmt.len() && fmt[fi] == '*';
+            if suppress {
+                fi += 1;
+            }
+            let mut width = 0usize;
+            while fi < fmt.len() && fmt[fi].is_ascii_digit() {
+                width = width * 10 + fmt[fi].to_digit(10).unwrap_or(0) as usize;
+                fi += 1;
+            }
+            while fi < fmt.len() && matches!(fmt[fi], 'l' | 'L' | 'h') {
+                fi += 1;
+            }
+            let Some(&conv) = fmt.get(fi) else { break };
+            fi += 1;
+            let limit = |start: usize| if width > 0 { (start + width).min(input.len()) } else { input.len() };
+            if conv != 'c' && conv != '[' {
+                while pos < input.len() && input[pos].is_whitespace() {
+                    pos += 1;
+                }
+            }
+            if pos >= input.len() {
+                hit_end = true;
+                break;
+            }
+            let start = pos;
+            let end = limit(start);
+            let value: String = match conv {
+                'c' => {
+                    pos += 1;
+                    (input[start] as u32).to_string()
+                }
+                's' => {
+                    while pos < end && !input[pos].is_whitespace() {
+                        pos += 1;
+                    }
+                    input[start..pos].iter().collect()
+                }
+                'd' | 'u' | 'i' | 'x' | 'X' | 'o' => {
+                    let mut k = pos;
+                    let neg = k < end && (input[k] == '-' || input[k] == '+');
+                    let sign = if neg && input[k] == '-' { -1i128 } else { 1 };
+                    if neg {
+                        k += 1;
+                    }
+                    let mut radix = match conv {
+                        'x' | 'X' => 16,
+                        'o' => 8,
+                        _ => 10,
+                    };
+                    if conv == 'i' && k < end && input[k] == '0' {
+                        if k + 1 < end && (input[k + 1] == 'x' || input[k + 1] == 'X') {
+                            radix = 16;
+                            k += 2;
+                        } else {
+                            radix = 8;
+                        }
+                    } else if radix == 16 && k + 1 < end && input[k] == '0' && (input[k + 1] == 'x' || input[k + 1] == 'X') {
+                        k += 2;
+                    }
+                    let ds = k;
+                    while k < end && input[k].is_digit(radix) {
+                        k += 1;
+                    }
+                    if k == ds {
+                        break 'outer;
+                    }
+                    pos = k;
+                    let digits: String = input[ds..k].iter().collect();
+                    let v = i128::from_str_radix(&digits, radix).unwrap_or(0) * sign;
+                    v.to_string()
+                }
+                'f' | 'e' | 'g' | 'E' | 'G' => {
+                    let mut k = pos;
+                    if k < end && (input[k] == '-' || input[k] == '+') {
+                        k += 1;
+                    }
+                    let ds = k;
+                    while k < end && (input[k].is_ascii_digit() || input[k] == '.') {
+                        k += 1;
+                    }
+                    if k == ds {
+                        break 'outer;
+                    }
+                    if k < end && (input[k] == 'e' || input[k] == 'E') {
+                        let mut m = k + 1;
+                        if m < end && (input[m] == '-' || input[m] == '+') {
+                            m += 1;
+                        }
+                        let es = m;
+                        while m < end && input[m].is_ascii_digit() {
+                            m += 1;
+                        }
+                        if m > es {
+                            k = m;
+                        }
+                    }
+                    pos = k;
+                    let text: String = input[start..k].iter().collect();
+                    crate::harness::format_tcl_double(text.parse::<f64>().unwrap_or(0.0))
+                }
+                '[' => {
+                    let mut negate = false;
+                    if fi < fmt.len() && fmt[fi] == '^' {
+                        negate = true;
+                        fi += 1;
+                    }
+                    let mut set: Vec<char> = Vec::new();
+                    if fi < fmt.len() && fmt[fi] == ']' {
+                        set.push(']');
+                        fi += 1;
+                    }
+                    while fi < fmt.len() && fmt[fi] != ']' {
+                        if fi + 2 < fmt.len() && fmt[fi + 1] == '-' && fmt[fi + 2] != ']' {
+                            for c in fmt[fi]..=fmt[fi + 2] {
+                                set.push(c);
+                            }
+                            fi += 3;
+                        } else {
+                            set.push(fmt[fi]);
+                            fi += 1;
+                        }
+                    }
+                    fi += 1;
+                    while pos < end && set.contains(&input[pos]) != negate {
+                        pos += 1;
+                    }
+                    if pos == start {
+                        break 'outer;
+                    }
+                    input[start..pos].iter().collect()
+                }
+                other => {
+                    return Err(TclControl::Error(format!("bad scan conversion character \"{other}\"")));
+                }
+            };
+            if !suppress {
+                values.push(value);
+            }
         }
+        let vars = &args[2..];
+        if vars.is_empty() {
+            return Ok(format_list(&values));
+        }
+        if values.is_empty() && hit_end {
+            return Ok("-1".to_string());
+        }
+        for (var, value) in vars.iter().zip(values.iter()) {
+            self.set_var(var, value.clone()).map_err(TclControl::Error)?;
+        }
+        Ok(values.len().min(vars.len()).to_string())
     }
 
     fn cmd_regexp(&mut self, args: &[String]) -> TclResult<String> {
