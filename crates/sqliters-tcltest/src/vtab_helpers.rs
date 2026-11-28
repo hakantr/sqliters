@@ -1701,7 +1701,11 @@ impl EchoTestModule {
             let create_sql = first_row
                 .first()
                 .map_or_else(String::new, value_as_tcl_text);
-            ctx.declare_vtab(&create_sql)?;
+            // echoConstructor: a failing echoDeclareVtab() returns SQLITE_ERROR without an
+            // error message, so vtabCallConstructor() reports "vtable constructor failed"
+            ctx.declare_vtab(&create_sql).map_err(|_| {
+                SqliteError::new(ErrorCode::Error, format!("vtable constructor failed: {this_name}"))
+            })?;
 
             let ti_rows =
                 ctx.query_sql(&format!("PRAGMA table_info({})", quote_sql_ident(tbl)), &[])?;
