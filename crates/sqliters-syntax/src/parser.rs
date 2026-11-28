@@ -75,6 +75,20 @@ pub fn last_parse_nesting() -> usize {
     PARSE_NESTING.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static SCHEMA_PARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the parser in `db->init.busy` mode: the statements of a schema being read,
+/// where parse.y ignores what it reports for new SQL (e.g. COLLATE / ASC / DESC after a name
+/// of an `eidlist`).
+pub fn with_schema_parse<R>(f: impl FnOnce() -> R) -> R {
+    let prev = SCHEMA_PARSE.with(|c| c.replace(true));
+    let r = f();
+    SCHEMA_PARSE.with(|c| c.set(prev));
+    r
+}
+
 /// Parses a single SQL statement from the beginning of `sql`, returning `(Some(stmt), remaining_tail)`
 /// or `(None, "")` if `sql` contains only whitespace, comments, and/or empty semicolons.
 pub fn parse_one(sql: &str) -> Result<(Option<Stmt>, &str)> {
@@ -455,6 +469,29 @@ impl<'a> Parser<'a> {
         } else {
             Err(self.syntax_err_at(tok, format!("near \"{}\": syntax error", tok.text)))
         }
+    }
+
+    /// parse.y `eidlist ::= nm collate sortorder` (parserAddExprIdListTerm): a COLLATE or a
+    /// sort order after the name is "syntax error after column name" unless a schema is
+    /// being read (`db->init.busy`), which ignores them.
+    fn parse_eidlist_item(&mut self) -> Result<String> {
+        let tok = self.peek();
+        let name = self.parse_nm()?;
+        let mut decorated = false;
+        if self.eat(TokenKind::Collate) {
+            let _ = self.parse_collation_name()?;
+            decorated = true;
+        }
+        if self.eat(TokenKind::Asc) || self.eat(TokenKind::Desc) {
+            decorated = true;
+        }
+        if decorated && !SCHEMA_PARSE.with(std::cell::Cell::get) {
+            return Err(self.syntax_err_at(
+                tok,
+                format!("syntax error after column name \"{}\"", tok.text),
+            ));
+        }
+        Ok(name)
     }
 
     /// Parses `[schema.]object_name` into a structural [`QualifiedName`].
@@ -993,17 +1030,7 @@ impl<'a> Parser<'a> {
             let columns = if self.eat(TokenKind::Lp) {
                 let mut cols = Vec::new();
                 loop {
-                    let col_tok = self.peek();
-                    let col_name = self.parse_nm()?;
-                    if matches!(
-                        self.peek().kind,
-                        TokenKind::Collate | TokenKind::Asc | TokenKind::Desc
-                    ) {
-                        return Err(self.syntax_err_at(
-                            col_tok,
-                            format!("syntax error after column name \"{}\"", col_tok.text),
-                        ));
-                    }
+                    let col_name = self.parse_eidlist_item()?;
                     cols.push(col_name);
                     if !self.eat(TokenKind::Comma) {
                         break;
@@ -1181,7 +1208,7 @@ impl<'a> Parser<'a> {
         let mut constraint_name: Option<String> = None;
         while self.is_column_constraint_start() || self.at(TokenKind::Null) {
             if self.eat(TokenKind::Constraint) {
-                constraint_name = Some(self.parse_ident()?);
+                constraint_name = Some(self.parse_nm()?);
                 continue;
             }
             let cname = constraint_name.clone();
@@ -1305,7 +1332,7 @@ impl<'a> Parser<'a> {
                 let mut ref_columns = Vec::new();
                 if self.eat(TokenKind::Lp) {
                     loop {
-                        ref_columns.push(self.parse_ident()?);
+                        ref_columns.push(self.parse_eidlist_item()?);
                         if !self.eat(TokenKind::Comma) {
                             break;
                         }
@@ -1368,7 +1395,7 @@ impl<'a> Parser<'a> {
         let mut constraint_name: Option<String> = None;
         loop {
             if self.eat(TokenKind::Constraint) {
-                constraint_name = Some(self.parse_ident()?);
+                constraint_name = Some(self.parse_nm()?);
             } else {
                 constraints.push(self.parse_table_constraint(constraint_name.clone())?);
             }
@@ -1438,7 +1465,7 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Lp)?;
             let mut columns = Vec::new();
             loop {
-                columns.push(self.parse_ident()?);
+                columns.push(self.parse_eidlist_item()?);
                 if !self.eat(TokenKind::Comma) {
                     break;
                 }
@@ -1449,7 +1476,7 @@ impl<'a> Parser<'a> {
             let mut ref_columns = Vec::new();
             if self.eat(TokenKind::Lp) {
                 loop {
-                    ref_columns.push(self.parse_ident()?);
+                    ref_columns.push(self.parse_eidlist_item()?);
                     if !self.eat(TokenKind::Comma) {
                         break;
                     }
@@ -2412,7 +2439,7 @@ impl<'a> Parser<'a> {
             let columns = if self.eat(TokenKind::Lp) {
                 let mut cols = Vec::new();
                 loop {
-                    cols.push(self.parse_ident()?);
+                    cols.push(self.parse_eidlist_item()?);
                     if !self.eat(TokenKind::Comma) {
                         break;
                     }

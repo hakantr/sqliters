@@ -1332,7 +1332,7 @@ impl Schema {
                     return Err(corrupt(Some("string or blob too big")));
                 }
                 // (a statement ended by ';' must be the last thing in the column: zEnd[0])
-                let parsed = parse_one(sql_text).map(|(st, tail)| {
+                let parsed = sqliters_syntax::with_schema_parse(|| parse_one(sql_text)).map(|(st, tail)| {
                     let consumed = &sql_text[..sql_text.len() - tail.len()];
                     let tail_ok = if consumed.trim_end().ends_with(';') {
                         tail.is_empty()
@@ -3509,7 +3509,10 @@ type ParsedRow = Result<(Option<Stmt>, bool)>;
 /// The parse of a row done when the row was read, or a new one.
 fn take_parsed(pre: &mut Option<ParsedRow>, sql: &str) -> ParsedRow {
     pre.take()
-        .unwrap_or_else(|| parse_one(sql).map(|(st, tail)| (st, tail.trim().is_empty())))
+        .unwrap_or_else(|| {
+            sqliters_syntax::with_schema_parse(|| parse_one(sql))
+                .map(|(st, tail)| (st, tail.trim().is_empty()))
+        })
 }
 
 /// `(type, name, tbl_name)` the object a CREATE statement builds is checked against
