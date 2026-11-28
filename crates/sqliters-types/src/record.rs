@@ -735,21 +735,42 @@ pub fn compare_records_with_encoding(
     let mut decided = Ordering::Equal;
     let default_spec = KeySortOrder::default();
 
-    while hdr_pos < hdr_size {
+    // sqlite3VdbeRecordCompareWithSkip: one field of the stored record per field of the
+    // key, until a field decides; a key field with no stored field left is corruption.
+    while col_idx < rhs_values.len() {
+        if hdr_pos >= hdr_size {
+            if col_idx > 0 {
+                return Err(SqliteError::corrupt_bkpt("record has fewer fields than the key"));
+            }
+            break;
+        }
         let (st, used) = get_varint(&lhs_record[hdr_pos..hdr_size])?;
         hdr_pos += used;
         let len = serial_type_len(st)?;
         let end = body_pos
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
-        if end > lhs_record.len() {
-            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
-        }
+        let b = &rhs_values[col_idx];
+        // A number past the end of the record is read without a bound (the zeroed tail of
+        // the buffer); a string or blob past the end is corruption when its content is
+        // compared, and otherwise stands for its class.
+        let mut pad = [0u8; 8];
+        let buf: &[u8] = if end <= lhs_record.len() {
+            &lhs_record[body_pos..end]
+        } else if st >= 12 {
+            let is_text = st & 1 == 1;
+            if matches!((b, is_text), (Value::Text(_), true) | (Value::Blob(_), false)) {
+                return Err(SqliteError::corrupt_bkpt("record field past the end"));
+            }
+            &[]
+        } else {
+            let avail = lhs_record.len().saturating_sub(body_pos).min(len);
+            pad[..avail].copy_from_slice(&lhs_record[body_pos..body_pos + avail]);
+            &pad[..len]
+        };
 
-        if decided == Ordering::Equal && col_idx < rhs_values.len() {
+        if decided == Ordering::Equal {
             let spec = orders.get(col_idx).unwrap_or(&default_spec);
-            let b = &rhs_values[col_idx];
-            let buf = &lhs_record[body_pos..end];
             decided = if st == 11 {
                 // sqlite3VdbeRecordCompare: the reserved type 11 is greater than a number or a
                 // NULL and less than a string or a blob
@@ -823,8 +844,15 @@ pub fn compare_records_with_encoding(
             };
         }
 
+        if decided != Ordering::Equal {
+            return Ok(decided);
+        }
         body_pos = end;
         col_idx += 1;
+        // "if( d1>(unsigned)nKey1 ) break;"
+        if body_pos > lhs_record.len() {
+            break;
+        }
     }
 
     Ok(decided)
@@ -1217,6 +1245,15 @@ pub fn compare_raw_record_range(
         }
     }
 
+    // "if( idx1>=(unsigned)szHdr1 )" corrupt index: a field of the key is due and the stored
+    // record has none left
+    if decided == Ordering::Equal
+        && col_idx > 0
+        && col_idx < k + usize::from(has_bounds)
+        && hdr_pos >= hdr_size
+    {
+        return Err(SqliteError::corrupt_bkpt("record has fewer fields than the key"));
+    }
     if decided == Ordering::Equal && has_bounds && !saw_range_col {
         return Ok(Ordering::Less);
     }
@@ -1640,7 +1677,15 @@ pub fn compare_raw_records_with_encoding(
     let limit = max_fields.unwrap_or(usize::MAX);
     let default_spec = KeySortOrder::default();
 
-    while col_idx < limit && lhs_hdr_pos < lhs_hdr_size && rhs_hdr_pos < rhs_hdr_size {
+    while col_idx < limit && rhs_hdr_pos < rhs_hdr_size {
+        if lhs_hdr_pos >= lhs_hdr_size {
+            // "if( idx1>=(unsigned)szHdr1 )" corrupt index: the key has another field, the
+            // stored record does not
+            if col_idx > 0 {
+                return Err(SqliteError::corrupt_bkpt("record has fewer fields than the key"));
+            }
+            break;
+        }
         // Fast path for the dominant key shape: both fields are integers (serial types 1..=6,
         // 8, 9 — always a one-byte header varint). Same bounds checks and ordering as the general
         // path below, minus the `RawField` round trip.
@@ -1874,6 +1919,12 @@ impl<'a> RawRecordKey<'a> {
         let mut body_pos = hdr_size;
         for (col_idx, key_field) in self.fields[..self.n_fields].iter().enumerate() {
             if hdr_pos >= hdr_size {
+                // "idx1 += sqlite3VarintLen(serial_type); if( idx1>=(unsigned)szHdr1 ){
+                // pPKey2->errCode = SQLITE_CORRUPT_BKPT; return 0; }" - a key field is due
+                // and the stored record has none left
+                if col_idx > 0 {
+                    return Err(SqliteError::corrupt_bkpt("record has fewer fields than the key"));
+                }
                 break;
             }
             if let RawKeyField::Int(key_int) = *key_field
@@ -2175,9 +2226,11 @@ mod tests {
             let rb = encode_record(&b);
             for max_fields in [None, Some(1), Some(2), Some(4)] {
                 let lim = max_fields.unwrap_or(usize::MAX).min(n_b);
+                // (a stored record with fewer fields than the key is corruption once the
+                // fields it has compare equal: both sides must say so)
                 let expect =
                     compare_records_with_encoding(&ra, &b[..lim], orders, TextEncoding::Utf8)
-                        .unwrap();
+                        .map_err(|e| e.code);
                 let got = compare_raw_records_with_encoding(
                     &ra,
                     &rb,
@@ -2185,7 +2238,7 @@ mod tests {
                     orders,
                     TextEncoding::Utf8,
                 )
-                .unwrap();
+                .map_err(|e| e.code);
                 assert_eq!(got, expect, "{a:?} vs {b:?} max_fields={max_fields:?}");
             }
         }
