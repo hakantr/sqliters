@@ -867,13 +867,16 @@ impl<'a> Parser<'a> {
             let mut constraints = Vec::new();
 
             loop {
-                if self.at(TokenKind::Constraint)
-                    || self.at(TokenKind::Primary)
-                    || self.at(TokenKind::Unique)
-                    || self.at(TokenKind::Check)
-                    || self.at(TokenKind::Foreign)
-                {
-                    constraints.push(self.parse_table_constraint()?);
+                if self.at_table_constraint_start() {
+                    self.parse_table_conslist(&mut constraints)?;
+                    // create_table_args ::= LP columnlist conslist_opt RP: after the
+                    // constraints a comma can only start another table constraint
+                    if self.eat(TokenKind::Comma) {
+                        let bad = self.peek();
+                        return Err(self.syntax_err_at(
+                            bad, format!("near \"{}\": syntax error", bad.text),
+                        ));
+                    }
                 } else {
                     columns.push(self.parse_column_def()?);
                 }
@@ -1173,12 +1176,15 @@ impl<'a> Parser<'a> {
         });
         let mut constraints = Vec::new();
         let mut default_src: Option<String> = None;
+        // pParse->u1.cr.constraintName: `ccons ::= CONSTRAINT nm` only sets it (sqlite3AddColumn
+        // clears it for each column); a CHECK takes the name in effect.
+        let mut constraint_name: Option<String> = None;
         while self.is_column_constraint_start() || self.at(TokenKind::Null) {
-            let cname = if self.eat(TokenKind::Constraint) {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
+            if self.eat(TokenKind::Constraint) {
+                constraint_name = Some(self.parse_ident()?);
+                continue;
+            }
+            let cname = constraint_name.clone();
             if self.eat(TokenKind::Primary) {
                 self.expect(TokenKind::Key)?;
                 let mut desc = false;
@@ -1343,12 +1349,51 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn parse_table_constraint(&mut self) -> Result<TableConstraint> {
-        let cname = if self.eat(TokenKind::Constraint) {
-            Some(self.parse_ident()?)
-        } else {
-            None
-        };
+    fn at_table_constraint_start(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Constraint
+                | TokenKind::Primary
+                | TokenKind::Unique
+                | TokenKind::Check
+                | TokenKind::Foreign
+        )
+    }
+
+    /// parse.y `conslist ::= conslist tconscomma tcons | tcons`: the comma between table
+    /// constraints is optional (`tconscomma ::= .`) and clears the constraint name
+    /// (`tconscomma ::= COMMA`); `tcons ::= CONSTRAINT nm` only sets it. Stops before a
+    /// comma that is not followed by another table constraint.
+    fn parse_table_conslist(&mut self, constraints: &mut Vec<TableConstraint>) -> Result<()> {
+        let mut constraint_name: Option<String> = None;
+        loop {
+            if self.eat(TokenKind::Constraint) {
+                constraint_name = Some(self.parse_ident()?);
+            } else {
+                constraints.push(self.parse_table_constraint(constraint_name.clone())?);
+            }
+            if self.at_table_constraint_start() {
+                continue;
+            }
+            if self.at(TokenKind::Comma)
+                && matches!(
+                    self.peek_n(1).kind,
+                    TokenKind::Constraint
+                        | TokenKind::Primary
+                        | TokenKind::Unique
+                        | TokenKind::Check
+                        | TokenKind::Foreign
+                )
+            {
+                self.advance();
+                constraint_name = None;
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
+    fn parse_table_constraint(&mut self, cname: Option<String>) -> Result<TableConstraint> {
         if self.eat(TokenKind::Primary) {
             self.expect(TokenKind::Key)?;
             self.expect(TokenKind::Lp)?;
