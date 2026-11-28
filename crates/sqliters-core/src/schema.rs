@@ -2221,6 +2221,7 @@ pub fn build_table_schema_from_ast(
             TableConstraint::PrimaryKey {
                 columns: pk_cols,
                 conflict,
+                autoincrement: tcons_autoinc,
             } => {
                 if has_pk {
                     return Err(SqliteError::new(
@@ -2250,11 +2251,25 @@ pub fn build_table_schema_from_ast(
                 } else {
                     None
                 };
+                if ipk_ci.is_none() && *tcons_autoinc {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY",
+                    ));
+                }
+                if ipk_ci.is_some() && ct.without_rowid && *tcons_autoinc {
+                    // (sqlite3EndTable, for the TF_Autoincrement sqlite3AddPrimaryKey set)
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "AUTOINCREMENT not allowed on WITHOUT ROWID tables",
+                    ));
+                }
                 if let Some(pk_ci) = ipk_ci
                     && !ct.without_rowid
                 {
                     rowid_alias_col = Some(pk_ci);
                     rowid_pk_conflict = *conflict;
+                    autoincrement = *tcons_autoinc;
                 } else if let Some(pk_ci) = ipk_ci {
                     let desc = resolved[0].sort_order.desc;
                     deferred_wr_ipk = Some((

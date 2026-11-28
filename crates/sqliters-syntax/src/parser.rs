@@ -1431,9 +1431,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            let autoincrement = self.eat(TokenKind::Autoincrement);
             self.expect(TokenKind::Rp)?;
             let conflict = self.parse_optional_on_conflict()?;
-            Ok(TableConstraint::PrimaryKey { columns, conflict })
+            Ok(TableConstraint::PrimaryKey { columns, conflict, autoincrement })
         } else if self.eat(TokenKind::Unique) {
             self.expect(TokenKind::Lp)?;
             let mut columns = Vec::new();

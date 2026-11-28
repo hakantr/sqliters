@@ -330,6 +330,8 @@ pub enum TableConstraint {
     PrimaryKey {
         columns: Vec<IndexedColumn>,
         conflict: ConflictAction,
+        /// `PRIMARY KEY(x AUTOINCREMENT)` (parse.y `tcons ::= PRIMARY KEY LP sortlist autoinc RP`)
+        autoincrement: bool,
     },
     Unique {
         columns: Vec<IndexedColumn>,
