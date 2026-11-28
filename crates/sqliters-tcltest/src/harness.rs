@@ -572,7 +572,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("columnmetadata", false),
     ("default_autovacuum", false),
     ("deprecated", false),
-    ("deserialize", false),
+    ("deserialize", true),
     ("empty_result_callbacks", false),
     ("fts3", false),
     ("fts4", false),
@@ -3596,6 +3596,20 @@ fn dispatch_db_method(
             }
         }
         "deserialize" => db_deserialize_cmd(host, db_name, db_id, &args[1..]),
+        // tclsqlite.c DB_SERIALIZE: sqlite3_serialize() of the schema (main by default); a
+        // database it cannot serialize gives an empty byte array
+        "serialize" => {
+            if args.len() != 1 && args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{db_name} serialize ?DATABASE?\""
+                )));
+            }
+            let schema = args.get(1).map_or("main", String::as_str).to_owned();
+            let (conn, _) = checkout_db_conn(host, db_id)?;
+            let data = conn.serialize(&schema).ok().flatten().unwrap_or_default();
+            drop(conn);
+            Ok(data.into_iter().map(char::from).collect())
+        }
         "config" => db_config_subcmd(host, db_name, db_id, &args[1..]),
         "function" | "func" => {
             let _interp = enter_interp_scope(interp);

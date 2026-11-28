@@ -319,6 +319,9 @@ pub struct Pager {
     lock_geometry: LockGeometry,
     db_kind: DatabaseKind,
     is_memdb_backing: bool,
+    /// The database is a MemDB store (`memdb.c`): the image `sqlite3_deserialize` installed.
+    /// An ordinary `:memory:` database is not one (`sqlite3_serialize` reads its pages).
+    is_memstore: bool,
     /// `Pager.memVfs`: named memory storage still participates in file locking.
     mem_vfs: bool,
 
@@ -679,6 +682,7 @@ impl Pager {
             lock_geometry,
             db_kind,
             is_memdb_backing,
+            is_memstore: false,
             mem_vfs,
             mx_pgno: Pgno::MAX,
             db_path,
@@ -1302,6 +1306,7 @@ impl Pager {
         self.wal_path = None;
         self.db_kind = DatabaseKind::Memory;
         self.is_memdb_backing = true;
+        self.is_memstore = true;
         self.readonly = readonly;
         self.journal_mode = JournalMode::Memory;
         self.file = Some(mem_file);
@@ -1324,6 +1329,21 @@ impl Pager {
         self.data_version = 1;
         self.dv_wal_page1_written = false;
         Ok(())
+    }
+
+    /// The bytes of a MemDB store (`memdbFromDbSchema` in `sqlite3_serialize`): the image a
+    /// memory-backed database holds, or `None` for any other database.
+    pub fn memdb_image(&self) -> Option<Vec<u8>> {
+        if !self.is_memstore {
+            return None;
+        }
+        let f = self.file.as_ref()?;
+        let n = usize::try_from(f.file_size().ok()?).ok()?;
+        let mut buf = vec![0u8; n];
+        if n > 0 {
+            f.read_at(&mut buf, 0).ok()?;
+        }
+        Some(buf)
     }
 
     /// `sqlite3PagerDataVersion` (`pager.c:1830`): the counter behind `PRAGMA data_version`.

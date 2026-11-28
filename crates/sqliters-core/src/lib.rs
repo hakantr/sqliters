@@ -4461,6 +4461,54 @@ impl Connection {
         (code, msg, inner.c_error_byte_offset)
     }
 
+    /// `sqlite3_serialize(db, zSchema, &sz, 0)`: the content of a MemDB store as it is, or else
+    /// `PRAGMA "schema".page_count` pages read through the pager (an empty database is first
+    /// given its page 1 by "BEGIN IMMEDIATE; COMMIT;"). `None` when there is no such database.
+    pub fn serialize(&self, schema: &str) -> Result<Option<Vec<u8>>> {
+        {
+            let session = self.shared.enter()?;
+            let inner = session.inner();
+            let Some(db_id) = inner.db_set.find_db_id(schema) else { return Ok(None) };
+            let Some(bt) = inner.db_set.slot(db_id).and_then(|s| s.btree.as_ref()) else {
+                return Ok(None);
+            };
+            if let Some(image) = bt.pager().memdb_image() {
+                return Ok(Some(image));
+            }
+        }
+        let pc_sql = format!("PRAGMA \"{}\".page_count", schema.replace('"', "\"\""));
+        let page_count = |conn: &Self| -> Option<i64> {
+            match conn.query_row(&pc_sql, &[]) {
+                Ok(Some(row)) => row.get(0).map(Value::to_integer_lossy),
+                _ => None,
+            }
+        };
+        let Some(mut n_page) = page_count(self) else { return Ok(None) };
+        if n_page == 0 {
+            let _ = self.execute_batch("BEGIN IMMEDIATE; COMMIT;");
+            n_page = page_count(self).unwrap_or(0);
+        }
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        let Some(db_id) = inner.db_set.find_db_id(schema) else { return Ok(None) };
+        let Some(bt) = inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
+            return Ok(None);
+        };
+        bt.begin_read()?;
+        let sz_page = bt.pager().page_size() as usize;
+        let mut out = vec![0u8; sz_page * usize::try_from(n_page).unwrap_or(0)];
+        for pgno in 1..=n_page {
+            let at = sz_page * (pgno as usize - 1);
+            // (a page that cannot be read is left as zeros)
+            if let Ok(page) = bt.pager_mut().read_page(pgno as u32) {
+                let n = page.len().min(sz_page);
+                out[at..at + n].copy_from_slice(&page[..n]);
+            }
+        }
+        let _ = bt.end_read_if_unused();
+        Ok(Some(out))
+    }
+
     /// Replaces the `main` database with an in-memory SQLite Format 3 image (`sqlite3_deserialize`).
     pub fn deserialize(&self, data: &[u8], readonly: bool) -> Result<()> {
         let mut session = self.shared.enter()?;
