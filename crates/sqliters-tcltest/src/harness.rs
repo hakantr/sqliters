@@ -410,6 +410,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("database_never_corrupt", "noop_zero"),
     ("database_may_be_corrupt", "noop_zero"),
     ("extra_schema_checks", "extra_schema_checks"),
+    ("sqlite3_sleep", "sqlite3_sleep"),
+    ("sqlite3_test_control_fault_install", "sqlite3_test_control_fault_install"),
     ("reset_prng_state", "reset_prng_state"),
     ("save_prng_state", "save_prng_state"),
     ("restore_prng_state", "restore_prng_state"),
@@ -1153,6 +1155,8 @@ impl Vfs for HarnessVfs {
 }
 
 pub struct SqliteTestHost {
+    /// The script `sqlite3_test_control_fault_install` installed (`faultSimScript`).
+    fault_sim_script: Option<String>,
     cmd_table: HashMap<String, HostCmdTarget>,
     dbs: HashMap<DbId, DbSlot>,
     ptr_to_db: HashMap<String, DbId>,
@@ -1355,6 +1359,7 @@ impl SqliteTestHost {
         });
 
         Rc::new(RefCell::new(Self {
+            fault_sim_script: None,
             cmd_table,
             dbs: HashMap::new(),
             ptr_to_db: HashMap::new(),
@@ -2410,6 +2415,40 @@ fn dispatch_host_builtin(
             .map(|b| if b { "1" } else { "0" }.to_string()),
         "reset_db" => cmd_reset_db(host, interp),
         // test1.c extra_schema_checks: sqlite3_test_control(SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS)
+        // test1.c test_sleep: sqlite3_sleep(ms) -> sqlite3OsSleep(pVfs, ms<0 ? 0 : 1000*ms)/1000;
+        // unixSleep returns the microseconds it was asked to sleep
+        "sqlite3_sleep" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_sleep MILLISECONDS\"".to_string(),
+                ));
+            }
+            let ms = crate::expr::parse_tcl_int(args[0].trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[0])))?;
+            let ms = ms.clamp(0, i64::from(i32::MAX / 1000));
+            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+            Ok(ms.to_string())
+        }
+        // test2.c faultInstallCmd: SQLITE_TESTCTRL_FAULT_INSTALL sets the callback and returns
+        // sqlite3FaultSim(0) - the callback called with 0, or 0 when it was removed
+        "sqlite3_test_control_fault_install" => {
+            if args.len() > 1 {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_test_control_fault_install SCRIPT\"".to_string(),
+                ));
+            }
+            let script = args.first().cloned().unwrap_or_default();
+            if script.is_empty() {
+                host.borrow_mut().fault_sim_script = None;
+                return Ok("0".to_string());
+            }
+            host.borrow_mut().fault_sim_script = Some(script.clone());
+            let rc = match interp.eval(&format!("{script} 0")) {
+                Ok(r) => r.trim().parse::<i64>().unwrap_or(0),
+                Err(_) => 1,
+            };
+            Ok(rc.to_string())
+        }
         "extra_schema_checks" => {
             if args.len() != 1 {
                 return Err(TclControl::Error(
