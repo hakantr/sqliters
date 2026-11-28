@@ -2905,17 +2905,24 @@ pub fn eval_cast_with_encoding(val: Value, type_name: &str, enc: TextEncoding) -
             Value::Blob(b) => Value::Text(decode_blob_for_cast(&b, enc)),
             other => Value::Text(other.to_text_lossy()),
         },
-        TypeAffinity::Integer => Value::Integer(val.to_integer_lossy()),
-        TypeAffinity::Real => Value::real(val.to_real_lossy()),
-        TypeAffinity::Numeric => match val {
-            Value::Integer(_) | Value::Real(_) => val,
-            Value::Null => Value::Null,
-            Value::Text(s) => cast_text_to_numeric(&s),
-            Value::Blob(b) => {
-                let s = decode_blob_for_cast(&b, enc);
-                cast_text_to_numeric(&s)
+        // sqlite3VdbeMemCast(): sqlite3VdbeMemIntegerify / Realify / Numerify on the cell; a
+        // BLOB's bytes are read as text in the database encoding (OP_Blob sets pOut->enc)
+        aff @ (TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric) => {
+            let mut mem = vdbemem::Mem::from_value(&val);
+            if matches!(val, Value::Blob(_)) {
+                mem.enc = match enc {
+                    TextEncoding::Utf8 => 1,
+                    TextEncoding::Utf16Le => 2,
+                    TextEncoding::Utf16Be => 3,
+                };
             }
-        },
+            match aff {
+                TypeAffinity::Integer => mem.integerify(),
+                TypeAffinity::Real => mem.realify(),
+                _ => mem.numerify(),
+            }
+            mem.to_value()
+        }
     }
 }
 
@@ -2943,26 +2950,6 @@ fn decode_blob_for_cast(b: &[u8], enc: TextEncoding) -> String {
             String::from_utf16_lossy(&units)
         }
     }
-}
-
-fn cast_text_to_numeric(s: &str) -> Value {
-    let trimmed = sqliters_types::sqlite_trim_ascii(s);
-    if !trimmed.is_empty()
-        && !trimmed.contains('.')
-        && !trimmed.contains('e')
-        && !trimmed.contains('E')
-        && let Ok(i) = trimmed.parse::<i64>()
-    {
-        return Value::Integer(i);
-    }
-    let f = sqliters_types::parse_leading_f64(s);
-    if f.is_finite() && (-2_251_799_813_685_248.0..2_251_799_813_685_248.0).contains(&f) {
-        let i = f as i64;
-        if (i as f64) == f {
-            return Value::Integer(i);
-        }
-    }
-    Value::real(f)
 }
 
 fn compare_sorter_rows(
