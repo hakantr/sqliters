@@ -1579,6 +1579,43 @@ fn select_has_row_case(select: &sqliters_syntax::SelectStmt) -> bool {
     has_row_case
 }
 
+/// `PRAGMA reverse_unordered_selects` (SQLITE_ReverseOrder) makes wherePathSolver set
+/// revMask on every loop of an unordered join, OR-term (MULTI-INDEX OR) loops included; the
+/// engine's join walk models only a few of those shapes, so a join of plain tables with no
+/// ORDER BY runs C's program.
+pub(crate) fn reverse_order_join_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Option<Arc<Program>> {
+    use sqliters_syntax::{SelectCore, TableOrSubquery};
+
+    if inner.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder == 0 {
+        return None;
+    }
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let SelectCore::Select { from: Some(from), .. } = &select.body.head else { return None };
+    if from.joins.is_empty() || !select.ctes.is_empty() || !select.body.compounds.is_empty()
+        || !select.order_by.is_empty()
+    {
+        return None;
+    }
+    let plain = |source: &TableOrSubquery| {
+        let TableOrSubquery::Table { name, table_args: None, .. } = source else { return false };
+        inner.db_set.find_user_table_in_set(name).is_some_and(|(db, table)| {
+            matches!(db, DatabaseId::MAIN | DatabaseId::TEMP) && table.root_pgno > 1
+        })
+    };
+    if !plain(&from.head) || !from.joins.iter().all(|join| plain(&join.right)) {
+        return None;
+    }
+    read_machine_program(
+        inner, stmt, raw_sql, n_param, ReadMachineScope::LiveTableJoin, bound_values, None,
+    ).ok()?
+}
+
 /// A direct rowid-table join must keep its two cursors between ResultRow and
 /// the next step, so a write on the same connection can move either cursor.
 #[allow(non_upper_case_globals)]
