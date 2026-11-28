@@ -434,6 +434,7 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
     ("eof", "eof"),
     ("seek", "seek"),
     ("tell", "tell"),
+    ("chan", "chan"),
     ("time", "time"),
     ("clock", "clock"),
     ("namespace", "namespace"),
@@ -1505,6 +1506,7 @@ impl<'scope> TclInterp<'scope> {
             "eof" => self.cmd_eof(args),
             "seek" => self.cmd_seek(args),
             "tell" => self.cmd_tell(args),
+            "chan" => self.cmd_chan(args),
             "time" => self.cmd_time(args),
             "clock" => self.cmd_clock(args),
             "namespace" => self.cmd_namespace(args),
@@ -4375,6 +4377,50 @@ impl<'scope> TclInterp<'scope> {
             }
         }
         Ok(String::new())
+    }
+
+    /// Tcl's `chan`: `chan truncate channelId ?length?`, and the subcommands that are the
+    /// channel commands under another name.
+    fn cmd_chan(&mut self, args: &[String]) -> TclResult<String> {
+        let Some(sub) = args.first() else {
+            return Err(TclControl::Error(
+                "wrong # args: should be \"chan subcommand ?arg ...?\"".to_string(),
+            ));
+        };
+        let rest = &args[1..];
+        match sub.as_str() {
+            "truncate" => {
+                let Some(id) = rest.first() else {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"chan truncate channelId ?length?\"".to_string(),
+                    ));
+                };
+                let Some(OpenChannel::File { file, .. }) = self.channels.get_mut(id) else {
+                    return Err(TclControl::Error(format!("can not find channel named \"{id}\"")));
+                };
+                let len = match rest.get(1) {
+                    Some(v) => parse_tcl_int(v).map_or(0, |n| n.max(0) as u64),
+                    None => file.stream_position().unwrap_or(0),
+                };
+                let _ = file.flush();
+                file.set_len(len).map_err(|e| {
+                    TclControl::Error(format!("error during truncate on \"{id}\": {e}"))
+                })?;
+                Ok(String::new())
+            }
+            "close" => self.cmd_close(rest),
+            "configure" => self.cmd_fconfigure(rest),
+            "eof" => self.cmd_eof(rest),
+            "flush" => self.cmd_flush(rest),
+            "gets" => self.cmd_gets(rest),
+            "puts" => self.cmd_puts(rest),
+            "read" => self.cmd_read(rest),
+            "seek" => self.cmd_seek(rest),
+            "tell" => self.cmd_tell(rest),
+            _ => Err(TclControl::Error(format!(
+                "unknown or ambiguous subcommand \"{sub}\": must be close, configure, eof, flush, gets, puts, read, seek, tell, or truncate"
+            ))),
+        }
     }
 
     fn cmd_tell(&mut self, args: &[String]) -> TclResult<String> {
