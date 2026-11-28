@@ -333,6 +333,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_column_blob", "sqlite3_column_blob"),
     ("sqlite3_sql", "sqlite3_sql"),
     ("sqlite3_stmt_busy", "sqlite3_stmt_busy"),
+    ("sqlite3_stmt_readonly", "sqlite3_stmt_readonly"),
+    ("sqlite3_stmt_isexplain", "sqlite3_stmt_isexplain"),
     ("uses_stmt_journal", "uses_stmt_journal"),
     ("sqlite3_bind_int", "sqlite3_bind_int"),
     ("sqlite3_bind_int64", "sqlite3_bind_int64"),
@@ -2624,6 +2626,7 @@ fn dispatch_host_builtin(
         "sqlite3_column_blob" => cmd_col_blob(host, args),
         "sqlite3_sql" => cmd_stmt_sql(host, args),
         "sqlite3_stmt_busy" => cmd_stmt_busy(host, args),
+        "sqlite3_stmt_readonly" | "sqlite3_stmt_isexplain" => cmd_stmt_readonly_isexplain(host, builtin, args),
         "uses_stmt_journal" => cmd_uses_stmt_journal(host, args),
         "sqlite3_bind_int" => cmd_bind_scalar(host, "int", args),
         "sqlite3_bind_int64" => cmd_bind_scalar(host, "int64", args),
@@ -5564,6 +5567,27 @@ fn cmd_stmt_busy(host: &SharedHost, args: &[String]) -> TclResult<String> {
         None => false,
     };
     Ok(if busy { "1" } else { "0" }.to_string())
+}
+
+/// test1.c test_stmt_readonly / test_stmt_isexplain: a NULL statement is read-only and
+/// not an EXPLAIN.
+fn cmd_stmt_readonly_isexplain(host: &SharedHost, name: &str, args: &[String]) -> TclResult<String> {
+    let [id] = args else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{name} STMT\"")));
+    };
+    let readonly = name == "sqlite3_stmt_readonly";
+    if id.is_empty() || id == "0" {
+        return Ok(if readonly { "1" } else { "0" }.to_string());
+    }
+    let h = host.borrow();
+    let Some(StmtSlot::Present(rec)) = h.stmts.get(id.as_str()) else {
+        return Err(TclControl::Error(format!("no such statement: {id}")));
+    };
+    Ok(if readonly {
+        if rec.stmt.c_stmt_readonly() { "1" } else { "0" }.to_string()
+    } else {
+        rec.stmt.c_stmt_isexplain().to_string()
+    })
 }
 
 fn cmd_uses_stmt_journal(host: &SharedHost, args: &[String]) -> TclResult<String> {

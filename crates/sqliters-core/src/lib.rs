@@ -9624,6 +9624,43 @@ impl Statement {
         self.c_machine.as_deref().or(self.c_explain.as_deref()).or(self.c_machine_write.as_deref())
     }
 
+    /// `sqlite3_stmt_readonly()`: `Vdbe.readOnly` as `resolveP2Values()` sets it over the
+    /// statement's program (OP_Transaction with P2 != 0, OP_Checkpoint, OP_Vacuum and
+    /// OP_JournalMode clear it; EXPLAIN and EXPLAIN QUERY PLAN keep the program).
+    /// Statements the program generator does not cover yet use what C's program for that
+    /// kind of statement holds.
+    #[doc(hidden)]
+    pub fn c_stmt_readonly(&self) -> bool {
+        if let Some(program) = self.c_program_for_testing() {
+            return program.read_only;
+        }
+        if let Ok(mut session) = self.shared.enter()
+            && let cgen::CExplain::Program(program) = cgen::c_explain(session.inner_mut(), self.sql())
+        {
+            return program.read_only;
+        }
+        let mut stmt = self.stmt.as_ref();
+        while let Some(Stmt::Explain { stmt: inner, .. }) = stmt {
+            stmt = Some(inner.as_ref());
+        }
+        match stmt {
+            None | Some(Stmt::Select(_) | Stmt::Commit | Stmt::Rollback { .. } | Stmt::Savepoint(_)
+                | Stmt::Release(_) | Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }) => true,
+            Some(Stmt::Begin { mode }) => *mode == sqliters_syntax::ast::TransactionMode::Deferred,
+            Some(_) => matches!(self.category, Some(StmtCategory::Read)),
+        }
+    }
+
+    /// `sqlite3_stmt_isexplain()`: 1 for EXPLAIN, 2 for EXPLAIN QUERY PLAN, else 0.
+    #[doc(hidden)]
+    pub fn c_stmt_isexplain(&self) -> i32 {
+        match self.stmt.as_ref() {
+            Some(Stmt::Explain { query_plan: true, .. }) => 2,
+            Some(Stmt::Explain { .. }) => 1,
+            _ => 0,
+        }
+    }
+
     /// Statement-journal flag for DML, exposed to the SQLite test fixture.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
