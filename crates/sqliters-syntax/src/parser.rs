@@ -3186,6 +3186,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr> {
+        let lhs_start = self.peek().offset;
         let mut lhs = self.parse_prefix_expr()?;
         let mut links = 0usize;
 
@@ -3299,11 +3300,26 @@ impl<'a> Parser<'a> {
                     TokenKind::In => {
                         if self.eat(TokenKind::Lp) {
                             if self.eat(TokenKind::Rp) {
-                                lhs = Expr::InList {
-                                    expr: Box::new(lhs),
-                                    list: Vec::new(),
-                                    negated,
-                                };
+                                // parse.y: "A IN ()" is a constant (sqlite3ExprUnmapAndDelete
+                                // of A), so ALTER TABLE RENAME leaves the names in A alone
+                                // (TK_TRUEFALSE "false", or "true" for NOT IN), except that
+                                // an A with a function in it (EP_HasFunc: it might be an
+                                // aggregate) stays, as "false AND A" / "true OR A"
+                                if expr_has_func(&lhs) {
+                                    lhs = Expr::Binary {
+                                        left: Box::new(Expr::Bool(negated)),
+                                        op: if negated { BinaryOp::Or } else { BinaryOp::And },
+                                        right: Box::new(lhs),
+                                    };
+                                } else {
+                                    if self.track_spans {
+                                        let end = kw.offset;
+                                        self.ident_spans.by_ptr.retain(|_, span| {
+                                            !(span.offset >= lhs_start && span.offset < end)
+                                        });
+                                    }
+                                    lhs = Expr::Bool(negated);
+                                }
                             } else if matches!(
                                 self.peek().kind,
                                 TokenKind::Select | TokenKind::Values | TokenKind::With
@@ -3930,4 +3946,33 @@ pub fn split_vtab_raw_args(inner_sql: &str) -> Vec<String> {
 
     args.push(inner_sql[seg_start..].trim().to_owned());
     args
+}
+
+/// `ExprHasProperty(p, EP_HasFunc)`: the expression has a function call in it, LIKE / GLOB /
+/// REGEXP / MATCH, CURRENT_* and `->` / `->>` being functions in C's tree. The property
+/// propagates from operands (EP_Propagate) but not out of a subquery.
+fn expr_has_func(e: &Expr) -> bool {
+    match e {
+        Expr::FunctionCall { .. } | Expr::Like { .. } | Expr::CurrentTimeKw(_) => true,
+        Expr::Binary { op: BinaryOp::JsonExtract | BinaryOp::JsonExtractText, .. } => true,
+        Expr::Null | Expr::Bool(_) | Expr::Integer(_) | Expr::OversizedHex(_) | Expr::Float(_)
+        | Expr::String(_) | Expr::Blob(_) | Expr::Bind(_) | Expr::Column(_)
+        | Expr::Subquery(_) | Expr::Exists { .. } => false,
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. } | Expr::InSubquery { expr, .. } | Expr::InTable { expr, .. } => {
+            expr_has_func(expr)
+        }
+        Expr::Binary { left, right, .. } => expr_has_func(left) || expr_has_func(right),
+        Expr::Between { expr, low, high, .. } => {
+            expr_has_func(expr) || expr_has_func(low) || expr_has_func(high)
+        }
+        Expr::InList { expr, list, .. } => expr_has_func(expr) || list.iter().any(expr_has_func),
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_some_and(expr_has_func)
+                || branches.iter().any(|(w, t)| expr_has_func(w) || expr_has_func(t))
+                || else_expr.as_deref().is_some_and(expr_has_func)
+        }
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_func),
+        Expr::RowValue(v) => v.iter().any(expr_has_func),
+    }
 }

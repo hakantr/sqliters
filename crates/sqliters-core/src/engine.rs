@@ -23118,6 +23118,12 @@ fn eval_expr_rt(
                 Err(SqliteError::new(ErrorCode::Error, "row value misused"))
             }
         }
+        Expr::Binary { op: BinaryOp::And | BinaryOp::Or, .. }
+            if !std::ptr::eq(simplified_and_or(expr), expr) =>
+        {
+            // exprCodeTargetAndOr codes sqlite3ExprSimplifiedAndOr(pExpr) instead
+            eval_expr_rt(ctx, simplified_and_or(expr), params, scopes, ctes, agg_group)
+        }
         Expr::Binary { left, op, right } => {
             // Short-circuit AND / OR
             if *op == BinaryOp::And {
@@ -42220,6 +42226,55 @@ fn refill_without_rowid_primary_key(
     )
 }
 
+thread_local! {
+    /// Nesting of AND / OR operands that sqlite3ExprSimplifiedAndOr drops (see
+    /// [`simplified_and_or`]): they are resolved but never coded.
+    static ROWVALUE_NOT_CODED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `sqlite3ExprSimplifiedAndOr()`: an AND / OR with a TRUE / FALSE keyword operand
+/// (ExprAlwaysTrue / ExprAlwaysFalse) is the operand that decides it.
+pub(crate) fn simplified_and_or(e: &Expr) -> &Expr {
+    let Expr::Binary { left, op: op @ (BinaryOp::And | BinaryOp::Or), right } = e else {
+        return e;
+    };
+    let r = simplified_and_or(right);
+    let l = simplified_and_or(left);
+    let and = *op == BinaryOp::And;
+    if matches!(l, Expr::Bool(true)) || matches!(r, Expr::Bool(false)) {
+        if and { r } else { l }
+    } else if matches!(r, Expr::Bool(true)) || matches!(l, Expr::Bool(false)) {
+        if and { l } else { r }
+    } else {
+        e
+    }
+}
+
+/// The terms `sqlite3WhereSplit(pWC, pExpr, TK_AND)` makes of a WHERE clause.
+fn where_and_terms(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::Binary { left, op: BinaryOp::And, right } => {
+            let mut v = where_and_terms(left);
+            v.extend(where_and_terms(right));
+            v
+        }
+        _ => vec![e],
+    }
+}
+
+/// `needle` is `hay` or one of its AND / OR operands (by address).
+fn expr_contains_ptr(hay: &Expr, needle: &Expr) -> bool {
+    if std::ptr::eq(hay, needle) {
+        return true;
+    }
+    match hay {
+        Expr::Binary { left, op: BinaryOp::And | BinaryOp::Or, right } => {
+            expr_contains_ptr(left, needle) || expr_contains_ptr(right, needle)
+        }
+        _ => false,
+    }
+}
+
 /// `sqlite3ResolveSelfReference(.., NC_IsCheck, ..)` of `sqlite3EndTable`: resolveExprStep
 /// visits a node before its operands and rejects host parameters and subqueries in a CHECK
 /// constraint (`notValidImpl`: "%s prohibited in CHECK constraints").
@@ -59108,18 +59163,22 @@ fn validate_single_select_core_static(
                     db_set,
                     ctes,
                 );
-                validate_expr_static_with_win(
-                    &subst_where,
-                    &full_scopes,
-                    db_set,
-                    ctes,
-                    functions,
-                    false,
-                    false,
-                    false,
-                    &resolved_defs,
-                    visited_ctes,
-                )?;
+                // sqlite3WhereSplit(): every term of the top AND chain is coded on its own,
+                // so sqlite3ExprSimplifiedAndOr applies only below it
+                for term in where_and_terms(&subst_where) {
+                    validate_expr_static_with_win(
+                        term,
+                        &full_scopes,
+                        db_set,
+                        ctes,
+                        functions,
+                        false,
+                        false,
+                        false,
+                        &resolved_defs,
+                        visited_ctes,
+                    )?;
+                }
             }
 
             // resolveSelectStep(): an object resolved for ALTER resolves each WINDOW
@@ -62017,6 +62076,24 @@ fn validate_expr_static_with_win_stage(
             visited_ctes,
         ),
 
+        Expr::RowValue(elems) if elems.len() != 1 && ROWVALUE_NOT_CODED.with(std::cell::Cell::get) > 0 => {
+            for e in elems {
+                validate_expr_static_with_win_stage(
+                    e,
+                    scopes,
+                    db_set,
+                    ctes,
+                    functions,
+                    allow_agg,
+                    inside_agg,
+                    allow_win,
+                    resolved_defs,
+                    innermost_win_spec,
+                    visited_ctes,
+                )?;
+            }
+            Ok(())
+        }
         Expr::RowValue(elems) => {
             if elems.len() == 1 {
                 validate_expr_static_with_win_stage(
@@ -62093,32 +62170,36 @@ fn validate_expr_static_with_win_stage(
                 }
                 return Ok(());
             }
-            validate_expr_static_with_win_stage(
-                left,
-                scopes,
-                db_set,
-                ctes,
-                functions,
-                allow_agg,
-                inside_agg,
-                allow_win,
-                resolved_defs,
-                innermost_win_spec,
-                visited_ctes,
-            )?;
-            validate_expr_static_with_win_stage(
-                right,
-                scopes,
-                db_set,
-                ctes,
-                functions,
-                allow_agg,
-                inside_agg,
-                allow_win,
-                resolved_defs,
-                innermost_win_spec,
-                visited_ctes,
-            )
+            // A side that sqlite3ExprSimplifiedAndOr drops is resolved but never coded, so a
+            // row value there is not misused.
+            let kept = simplified_and_or(expr);
+            let mut validate_side = |side: &Expr| {
+                let dropped = matches!(op, BinaryOp::And | BinaryOp::Or)
+                    && !std::ptr::eq(kept, expr)
+                    && !expr_contains_ptr(kept, side);
+                if dropped {
+                    ROWVALUE_NOT_CODED.with(|c| c.set(c.get() + 1));
+                }
+                let r = validate_expr_static_with_win_stage(
+                    side,
+                    scopes,
+                    db_set,
+                    ctes,
+                    functions,
+                    allow_agg,
+                    inside_agg,
+                    allow_win,
+                    resolved_defs,
+                    innermost_win_spec,
+                    visited_ctes,
+                );
+                if dropped {
+                    ROWVALUE_NOT_CODED.with(|c| c.set(c.get() - 1));
+                }
+                r
+            };
+            validate_side(left)?;
+            validate_side(right)
         }
 
         Expr::Between {
