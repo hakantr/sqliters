@@ -680,6 +680,13 @@ pub fn sqlite3_begin_trigger(
     // Build the Trigger object
     let when = sqlite3_expr_dup(p, when, EXPRDUP_REDUCE);
     let table = p.src(table_name).a[0].z_name.clone().unwrap_or_default();
+    // (the connection's copy of a TEMP trigger that detachTempTriggers() left on the TEMP
+    // schema, which this rebuild of the schema reproduces)
+    let i_tab_schema = if i_db == 1 && p.db.init_busy && p.db.host.temp_trigger_detached(&z_name) {
+        1
+    } else {
+        p.tab(tab).i_db
+    };
     p.new_trigger = Some(Trigger {
         z_name: Some(z_name),
         table,
@@ -689,7 +696,7 @@ pub fn sqlite3_begin_trigger(
         p_when: when,
         p_columns: columns,
         i_schema: i_db,
-        i_tab_schema: p.tab(tab).i_db,
+        i_tab_schema,
         step_list: Vec::new(),
     });
     p.p_new_trigger = true;

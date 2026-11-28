@@ -4576,6 +4576,9 @@ impl Connection {
                 inner.connection_encoding = bt.encoding();
             }
         }
+        // attachFunc (REOPEN_AS_MEMDB): detachTempTriggers(db, pNew->pSchema) — a TEMP
+        // trigger on a table of the replaced schema is orphaned as by DETACH
+        inner.db_set.detach_temp_triggers(inst);
         if let Some(slot) = inner.db_set.slot_mut(db_id) {
             slot.schema = Schema::default();
         }

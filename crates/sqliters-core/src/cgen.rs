@@ -333,6 +333,12 @@ impl Host for EngineHost<'_> {
         self.collations.registered_name(name)
     }
 
+    fn temp_trigger_detached(&self, name: &str) -> bool {
+        self.db_set.slots().get(1).is_some_and(|temp| {
+            temp.schema.triggers.iter().any(|tr| tr.detached_to_temp && tr.name.eq_ignore_ascii_case(name))
+        })
+    }
+
     fn schema_rows(&self, i_db: usize) -> Vec<SchemaRow> {
         let Some(slot) = self.db_set.slots().get(i_db) else { return Vec::new() };
         let schema = &slot.schema;

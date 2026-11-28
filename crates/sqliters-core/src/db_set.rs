@@ -2588,9 +2588,13 @@ impl DatabaseSet {
 
         for (idx, is_orphan, target_inst) in resolved_states {
             let tr = &mut self.slots[1].schema.triggers[idx];
+            // detachTempTriggers() set pTabSchema to the TEMP schema; reading another schema
+            // again does not resolve the trigger anew
+            if tr.detached_to_temp {
+                continue;
+            }
             tr.is_orphan = is_orphan;
             tr.target_schema_instance_id = target_inst;
-            tr.detached_to_temp = false;
         }
         self.sync_temp_trigger_bindings_from_schema();
         Ok(())

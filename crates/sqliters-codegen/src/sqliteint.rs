@@ -1155,6 +1155,12 @@ pub struct PartialIndexBinding<'a> {
 /// What the code generator asks of the engine: the schema adapter and the registries of
 /// application-defined functions and collations.
 pub trait Host {
+    /// A TEMP trigger whose table's schema was closed by DETACH or replaced by
+    /// sqlite3_deserialize: detachTempTriggers() set its pTabSchema to the TEMP schema.
+    fn temp_trigger_detached(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Whether this prepare observes a pending interrupt on an active connection.
     fn prepare_interrupt_pending(&self) -> bool {
         false
