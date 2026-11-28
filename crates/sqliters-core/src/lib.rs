@@ -254,9 +254,11 @@ fn register_builtin_extension_functions(
         Some(2),
         FunctionFlags::NONE,
         |args| {
+            // sqlite3_value_blob() / sqlite3_value_bytes(): a TEXT argument's own bytes
+            let raw = args[1].raw_utf8_text().map(|b| Value::Blob(b.to_vec()));
             Ok(RuntimeValue::plain(sqliters_ext::eval_rtreenode(
                 &args[0].value,
-                &args[1].value,
+                raw.as_ref().unwrap_or(&args[1].value),
                 // sqlite3_str_appendf(pOut, " %g", (double)cell.aCoord[jj].f)
                 &|out, v| {
                     if let Ok(bytes) =
