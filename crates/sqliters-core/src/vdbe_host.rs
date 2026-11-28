@@ -1481,6 +1481,23 @@ pub(crate) fn row_case_read_program(
     read_machine_program(inner, Some(stmt), sql, n_param, ReadMachineScope::RowCase, bound_values, None)
 }
 
+/// SQLITE_TESTCTRL_INTERNAL_FUNCTIONS: expr_compare(), expr_implies_expr() and
+/// implies_nonnull_row() are computed by the code generator from the resolved expressions
+/// (exprCodeInlineFunction). The legacy executor has no resolved expressions, so a read
+/// that uses them runs C's program.
+pub(crate) fn internal_test_function_read_program(
+    inner: &ConnectionInner,
+    stmt: &Stmt,
+    sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Result<Option<Arc<Program>>> {
+    if !matches!(stmt, Stmt::Select(_)) {
+        return Ok(None);
+    }
+    read_machine_program(inner, Some(stmt), sql, n_param, ReadMachineScope::RowCase, bound_values, None)
+}
+
 /// Replace only the confirmed prepare-time diagnostic for a row subquery
 /// compared with scalar WHEN values. The probe never supplies an executable program.
 pub(crate) fn scalar_when_row_subquery_error(

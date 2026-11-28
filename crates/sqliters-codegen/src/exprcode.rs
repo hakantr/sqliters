@@ -1342,10 +1342,31 @@ fn expr_code_inline_function(p: &mut Parse, farg: ExprListId, i_func_id: i64, mu
             };
             p.v.load_string(target, name);
         }
-        INLINEFUNC_expr_compare | INLINEFUNC_expr_implies_expr | INLINEFUNC_implies_nonnull_row
-        | INLINEFUNC_sqlite_offset => {
-            // Internal test functions (only reachable with SQLITE_TESTCTRL_INTERNAL_FUNCTIONS)
-            // and sqlite_offset() (not compiled into the reference build).
+        INLINEFUNC_expr_compare => {
+            // Compare two expressions using sqlite3ExprCompare()
+            let (a0, a1) = (p.l(farg).a[0].p_expr, p.l(farg).a[1].p_expr);
+            let r = crate::expr::sqlite3_expr_compare(p, false, a0, a1, -1);
+            p.v.add_op2(OP_Integer, r, target);
+        }
+        INLINEFUNC_expr_implies_expr => {
+            // Compare two expressions using sqlite3ExprImpliesExpr()
+            let (a0, a1) = (p.l(farg).a[0].p_expr, p.l(farg).a[1].p_expr);
+            let r = crate::expr::sqlite3_expr_implies_expr(p, a0, a1, -1);
+            p.v.add_op2(OP_Integer, i32::from(r), target);
+        }
+        INLINEFUNC_implies_nonnull_row => {
+            // Result of sqlite3ExprImpliesNonNullRow()
+            let (a0, a1) = (p.l(farg).a[0].p_expr, p.l(farg).a[1].p_expr);
+            if p.e(a1).op == TK_COLUMN {
+                let i_tab = p.e(a1).i_table;
+                let r = crate::expr::sqlite3_expr_implies_non_null_row(p, a0, i_tab, true);
+                p.v.add_op2(OP_Integer, i32::from(r), target);
+            } else {
+                p.v.add_op2(OP_Null, 0, target);
+            }
+        }
+        INLINEFUNC_sqlite_offset => {
+            // sqlite_offset() is not compiled into the reference build.
             p.not_supported("internal in-line test function");
         }
         _ => {

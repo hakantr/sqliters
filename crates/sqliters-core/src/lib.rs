@@ -7249,6 +7249,24 @@ fn row_case_read_fallback(
     let Some(stmt @ Stmt::Select(_)) = stmt else {
         return Ok(None);
     };
+    if error.code == ErrorCode::Error
+        && inner.functions.test_internal_functions
+        && error.message.strip_prefix("no such function: ").is_some_and(|name| {
+            ["expr_compare", "expr_implies_expr", "implies_nonnull_row"]
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f))
+        })
+    {
+        let mut artifacts = read_artifacts(Some(stmt.clone()), Vec::new());
+        let Some(program) = vdbe_host::internal_test_function_read_program(
+            inner, stmt, sql, artifacts.max_param, bound_values,
+        )?
+        else {
+            return Ok(None);
+        };
+        artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
+        return Ok(Some((artifacts, program)));
+    }
     if error.code != ErrorCode::Error
         || !(error.message == "row value misused" || error.message.starts_with("sub-select returns "))
     {
