@@ -336,6 +336,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_sql", "sqlite3_sql"),
     ("sqlite3_stmt_busy", "sqlite3_stmt_busy"),
     ("sqlite3_stmt_readonly", "sqlite3_stmt_readonly"),
+    ("sqlite3_exec_hex", "sqlite3_exec_hex"),
     ("db_enter", "db_enter"),
     ("db_leave", "db_leave"),
     ("sqlite3_blob_open", "sqlite3_blob_open"),
@@ -2642,15 +2643,52 @@ fn dispatch_host_builtin(
             };
             Ok(if interrupted { "1" } else { "0" }.to_string())
         }
-        "sqlite3_exec" => {
-            let dbn = args.first().map_or("db", String::as_str);
-            let sql = args.get(1).map_or("", String::as_str);
+        "sqlite3_exec" | "sqlite3_exec_hex" => {
+            let [dbn, raw] = args else {
+                let u = if builtin == "sqlite3_exec" { "DB SQL" } else { "DB HEX" };
+                return Err(TclControl::Error(format!("wrong # args: should be \"{builtin} {u}")));
+            };
             let Some(db_id) = host.borrow().resolve_db_id(dbn) else {
                 return Err(TclControl::Error(format!("not a database: {dbn}")));
             };
-            match run_sql_exec_with_headers(host, interp, db_id, sql) {
+            // test_exec(): every %HH becomes that byte; test_exec_hex(): %HH only when two
+            // characters follow, and at most 500 bytes of SQL
+            let raw = raw.as_bytes();
+            let mut sql = Vec::with_capacity(raw.len());
+            let mut i = 0;
+            while i < raw.len() {
+                if builtin == "sqlite3_exec_hex" && sql.len() >= 500 {
+                    break;
+                }
+                let hex_ok = if builtin == "sqlite3_exec" { true } else { i + 2 < raw.len() };
+                if raw[i] == b'%' && hex_ok {
+                    let h = |c: Option<&u8>| c.map_or(0u8, |&c| test_hex_to_int(c));
+                    sql.push((h(raw.get(i + 1)) << 4).wrapping_add(h(raw.get(i + 2))));
+                    i += 3;
+                } else {
+                    sql.push(raw[i]);
+                    i += 1;
+                }
+            }
+            if let Some(nul) = sql.iter().position(|&b| b == 0) {
+                sql.truncate(nul);
+            }
+            let sql = String::from_utf8_lossy(&sql).into_owned();
+            match run_sql_exec_with_headers(host, interp, db_id, &sql) {
                 Ok(flat) => Ok(format_list(&["0".to_string(), format_list(&flat)])),
-                Err(e) => Ok(format_list(&["1".to_string(), e.err_msg()])),
+                Err(e) => {
+                    // (sqlite3_exec()'s return code is the connection's error code under errMask)
+                    let rc = {
+                        let h = host.borrow();
+                        match h.dbs.get(&db_id) {
+                            Some(DbSlot::Present(db)) if db.last_errcode != 0 => {
+                                h.db_result_code(db_id, db.last_errcode, db.last_extended_errcode)
+                            }
+                            _ => 1,
+                        }
+                    };
+                    Ok(format_list(&[rc.to_string(), e.err_msg()]))
+                }
             }
         }
         "sqlite3_prepare" => cmd_prepare(host, interp, invoked_name, PrepareMode::V1, args),
@@ -10331,4 +10369,14 @@ pub(crate) fn flush_like_count(interp: &mut TclInterp) {
     let var = "::sqlite_like_count";
     let prev = interp.get_var(var).ok().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
     let _ = interp.set_var(var, (prev + n as i64).to_string());
+}
+
+/// test1.c testHexToInt()
+fn test_hex_to_int(h: u8) -> u8 {
+    match h {
+        b'0'..=b'9' => h - b'0',
+        b'a'..=b'f' => h - b'a' + 10,
+        b'A'..=b'F' => h - b'A' + 10,
+        _ => 0,
+    }
 }
