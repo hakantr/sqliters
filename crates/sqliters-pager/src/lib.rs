@@ -425,6 +425,11 @@ pub struct Pager {
     /// appended now "may contain content that is required in the event of a rollback" and is
     /// fetched with its content (and journalled) instead of `PAGER_GET_NOCONTENT`.
     image_truncated: bool,
+    /// Page 1 was overwritten as raw bytes in this write transaction (`sqlite_dbpage`): the
+    /// header the pager held then, and the page count of the moment. C keeps the bytes as
+    /// written: its commit stamps only the change counter and the version
+    /// (`pager_write_changecounter`), and the b-tree writes back only what it changes later.
+    page1_raw: Option<(DatabaseHeader, Pgno)>,
     /// `Pager.aStat[]`: `PAGER_STAT_HIT`, `PAGER_STAT_MISS`, `PAGER_STAT_WRITE`,
     /// `PAGER_STAT_SPILL` (`sqlite3_db_status(SQLITE_DBSTATUS_CACHE_*)`).
     a_stat: [u64; 4],
@@ -755,6 +760,7 @@ impl Pager {
             db_size: 0,
             db_hint_size: 0,
             image_truncated: false,
+            page1_raw: None,
             a_stat: [0; 4],
             state: TransactionState::Open,
             tx_orig_page_count: 0,
@@ -4163,6 +4169,7 @@ impl Pager {
         self.db_size = self.page_count;
         self.db_hint_size = self.db_size;
         self.image_truncated = false;
+        self.page1_raw = None;
         self.journal_sector_size = self.effective_sector_size();
         self.journal_started_in_tx = false;
         self.cache_modified = false;
@@ -4717,6 +4724,119 @@ impl Pager {
         Ok(slot)
     }
 
+    /// Writes the header the pager holds into page 1 (cache slot `p1_slot`). After a raw write
+    /// of page 1 (`page1_raw`) only the fields changed since then are written, as the b-tree
+    /// of C writes them into the page itself, and the change counter and version of
+    /// `pager_write_changecounter`.
+    fn stamp_page1_header(&mut self, p1_slot: u32) {
+        let mut now = [0u8; DB_HEADER_SIZE];
+        self.header.write_into(&mut now);
+        let page = &mut self.cache.entry_data_mut(p1_slot)[0..DB_HEADER_SIZE];
+        match &self.page1_raw {
+            None => page.copy_from_slice(&now),
+            Some((then, _)) => {
+                let mut was = [0u8; DB_HEADER_SIZE];
+                then.write_into(&mut was);
+                for i in 0..DB_HEADER_SIZE {
+                    if was[i] != now[i] {
+                        page[i] = now[i];
+                    }
+                }
+                if self.change_counter_bumped {
+                    page[24..28].copy_from_slice(&now[24..28]);
+                    page[92..100].copy_from_slice(&now[92..100]);
+                }
+            }
+        }
+    }
+
+    /// `sqlite3PagerGet(pPager, pgno, &pDbPage, 0)` + `sqlite3PagerWrite(pDbPage)` +
+    /// `memcpy(aPage, pData, szPage)` (`dbpageUpdate`, `dbpage.c`); `data` `None` makes the
+    /// page writable only. A page past the end of the database extends it (the pages between
+    /// read as zeroes). Page 1 keeps the bytes as written: the header the pager holds takes
+    /// the fields the b-tree reads from page 1 during the transaction.
+    pub fn write_raw_page(&mut self, pgno: Pgno, data: Option<&[u8]>) -> Result<()> {
+        self.ensure_not_closed()?;
+        if self.state != TransactionState::Write {
+            return Err(SqliteError::misuse("write_raw_page requires a write transaction"));
+        }
+        // getPageNormal: "if( pgno>PAGER_MAX_PGNO || pgno==PAGER_SJ_PGNO(pPager) )"
+        if pgno == 0 || pgno == self.lock_byte_page() {
+            return Err(SqliteError::corrupt_bkpt(format!("cannot fetch page {pgno}")));
+        }
+        if pgno > self.mx_pgno {
+            return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
+        }
+        self.ensure_journal_started()?;
+        if pgno > self.page_count {
+            let ps = self.header.page_size as usize;
+            let lock_pg = self.lock_byte_page();
+            for gap_pg in (self.page_count + 1)..=pgno {
+                if gap_pg != lock_pg {
+                    self.cache_put(gap_pg, vec![0u8; ps], true);
+                }
+            }
+            self.page_count = pgno;
+            self.header.database_size_pages = pgno;
+            self.tx_journaled.grow_to(self.tx_orig_page_count.max(pgno));
+        }
+        let slot = self.mark_page_writable(pgno)?;
+        let Some(data) = data else { return Ok(()) };
+        let n = data.len().min(self.cache.entry_data(slot).len());
+        self.cache.entry_data_mut(slot)[..n].copy_from_slice(&data[..n]);
+        if pgno == 1 {
+            self.adopt_raw_page1();
+        }
+        Ok(())
+    }
+
+    /// The fields the b-tree of C reads from page 1 while the transaction runs (the free-list,
+    /// the meta values of `sqlite3BtreeGetMeta`, the counters), taken from the raw page 1. The
+    /// page geometry and the file format versions stay those of `BtShared` until the next
+    /// `lockBtree`.
+    fn adopt_raw_page1(&mut self) {
+        let Some(slot) = self.cache.slot_of(1) else { return };
+        let b = &self.cache.entry_data(slot)[0..DB_HEADER_SIZE];
+        let g = |o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let h = &mut self.header;
+        h.change_counter = g(24);
+        h.database_size_pages = g(28);
+        h.first_freelist_trunk_page = g(32);
+        h.total_freelist_pages = g(36);
+        h.schema_cookie = g(40);
+        h.schema_format = g(44);
+        h.default_cache_size = g(48) as i32;
+        h.largest_root_btree_page = g(52);
+        let enc = g(56);
+        if enc == 0 {
+            h.text_encoding_unset = true;
+        } else if let Some(e) = TextEncoding::from_header_u32(enc) {
+            h.text_encoding = e as u32;
+            h.text_encoding_unset = false;
+        }
+        h.user_version = g(60) as i32;
+        h.incremental_vacuum_mode = g(64);
+        h.application_id = g(68) as i32;
+        h.version_valid_for = g(92);
+        h.sqlite_version_number = g(96);
+        self.page1_raw = Some((self.header.clone(), self.page_count));
+    }
+
+    /// After the commit of a transaction that wrote page 1 raw: the next transaction reads the
+    /// header from page 1 again (`lockBtree`).
+    fn reload_after_raw_page1(&mut self) {
+        if self.page1_raw.take().is_none() {
+            return;
+        }
+        if self.file.is_some() && self.db_kind == DatabaseKind::NamedDisk {
+            self.header_loaded = false;
+        } else if let Some(slot) = self.cache.slot_of(1)
+            && let Ok(hdr) = DatabaseHeader::parse(&self.cache.entry_data(slot)[0..DB_HEADER_SIZE])
+        {
+            self.adopt_loaded_header(hdr);
+        }
+    }
+
     /// Returns a mutable byte slice for page `pgno` (`1..=page_count`), journaling its pre-image first.
     #[inline]
     pub fn write_page(&mut self, pgno: Pgno) -> Result<&mut [u8]> {
@@ -4924,8 +5044,7 @@ impl Pager {
             self.cache_modified = true;
             if new_count > 0 {
                 let p1_slot = self.mark_page_writable(1)?;
-                let hdr_copy = self.header.clone();
-                hdr_copy.write_into(&mut self.cache.entry_data_mut(p1_slot)[0..DB_HEADER_SIZE]);
+                self.stamp_page1_header(p1_slot);
             }
             self.notify_backup_image_change(true);
         }
@@ -5823,7 +5942,9 @@ impl Pager {
                         self.header.write_version = 2;
                         self.header.read_version = 2;
                     }
-                    self.header.database_size_pages = self.page_count;
+                    if self.page1_raw.as_ref().is_none_or(|(_, n)| *n != self.page_count) {
+                        self.header.database_size_pages = self.page_count;
+                    }
                     if !self.change_counter_bumped {
                         // `pagerWalFrames` → `pager_write_changecounter`: `dbFileVers + 1`.
                         // `dbFileVers` is not advanced by a WAL commit.
@@ -5833,8 +5954,7 @@ impl Pager {
                         self.change_counter_bumped = true;
                     }
 
-                    let hdr_copy = self.header.clone();
-                    hdr_copy.write_into(&mut self.cache.entry_data_mut(p1_slot)[0..DB_HEADER_SIZE]);
+                    self.stamp_page1_header(p1_slot);
                 }
 
                 // `sqlite3PcacheDirtyList`; pagerWalFrames(isCommit): "there is no point in
@@ -5943,7 +6063,9 @@ impl Pager {
                 && (!self.change_count_done || self.cache.is_dirty(1) || self.page_count != self.tx_orig_page_count)
             {
                 let p1_slot = self.mark_page_writable(1)?;
-                self.header.database_size_pages = self.page_count;
+                if self.page1_raw.as_ref().is_none_or(|(_, n)| *n != self.page_count) {
+                    self.header.database_size_pages = self.page_count;
+                }
                 if !self.change_counter_bumped && !self.change_count_done {
                     // `pager_incr_changecounter` → `pager_write_changecounter`:
                     // `dbFileVers + 1`; `pager_write_pagelist` then copies page 1's bytes
@@ -5954,8 +6076,7 @@ impl Pager {
                     self.change_counter_bumped = true;
                 }
 
-                let hdr_copy = self.header.clone();
-                hdr_copy.write_into(&mut self.cache.entry_data_mut(p1_slot)[0..DB_HEADER_SIZE]);
+                self.stamp_page1_header(p1_slot);
             }
 
             if self.page_count > 0 { self.change_count_done = true; }
@@ -6138,6 +6259,9 @@ impl Pager {
         let result = can_commit.and_then(|()| {
             self.commit_phase_two_inner(retain_read, remove_transition_journal, vacuum_cleanup_failure)
         });
+        if result.is_ok() {
+            self.reload_after_raw_page1();
+        }
         if let Err(ref error) = result {
             // btree.c:4447–4451 skips compensating iDataVersion when the
             // b-tree layer propagates the phase-two error.
@@ -6418,6 +6542,7 @@ impl Pager {
         retain_read: bool,
         mut vacuum: Option<&mut VacuumRollbackObservation>,
     ) -> Result<()> {
+        self.page1_raw = None;
         if let Some(error) = self.pager_error.clone() {
             let cleanup = self.end_error_transaction(retain_read);
             if let Some(observation) = vacuum {

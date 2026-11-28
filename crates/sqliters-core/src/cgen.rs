@@ -463,7 +463,7 @@ impl Host for EngineHost<'_> {
                 id,
                 module_name: entry.module_name.clone(),
                 b_constraint: d.constraint_support,
-                b_all_schemas: false,
+                b_all_schemas: d.uses_all_schemas,
                 // (the engine's module-level risk flags stand in for sqlite3_vtab_config() calls
                 // a module would make in xConnect: the same flags the engine's own checks use)
                 e_vtab_risk: match entry.effective_risk_flags() {

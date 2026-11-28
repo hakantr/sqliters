@@ -52000,19 +52000,20 @@ fn exec_integrity_check(
                     .position(|&r| r == root)
                     .is_some_and(|pos| unwalkable.get(pos).copied().unwrap_or(false))
             };
-            let walk = if tree_unwalkable(t.root_pgno)
+            // The cursor of the row-level pass cannot enter a page of the tree: C fails the
+            // statement with SQLITE_CORRUPT (OP_Rewind / OP_Next: abort_due_to_error).
+            if tree_unwalkable(t.root_pgno)
                 || (!is_quick && indexes.iter().any(|i| tree_unwalkable(i.root_pgno)))
             {
-                Err(SqliteError::corrupt("b-tree page without cells"))
-            } else {
-                integrity_check_table_rows(ctx, cur_id, t, &indexes, is_quick, &mut out)
-            };
-            match walk {
+                return Err(SqliteError::corrupt("database disk image is malformed"));
+            }
+            match integrity_check_table_rows(ctx, cur_id, t, &indexes, is_quick, &mut out) {
                 Ok(()) => {}
                 // A row that cannot be read ends the check: C reports the corruption as its
-                // last result row when a record is malformed (`op_column_corrupt`), and fails
-                // the statement with SQLITE_CORRUPT - after the rows already returned - when
-                // the tree cannot be walked. The rows found so far are kept in both cases.
+                // last result row when a record is malformed (`op_column_corrupt` jumps to
+                // the "database disk image is malformed" row at aOp[0].p3). (The walk of C
+                // reads cells it does not validate, so the other corruption found here is
+                // reported the same way.)
                 Err(e) if e.code == ErrorCode::Corrupt => {
                     out.emit("database disk image is malformed".to_owned());
                     out.halted = true;

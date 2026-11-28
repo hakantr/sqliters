@@ -22,10 +22,10 @@ pub struct IntegrityReport {
     /// tree, keys of an index tree (`aCnt[]` in C).
     pub row_counts: Vec<i64>,
     /// For every entry of `roots`, whether the tree holds a page that a cursor refuses to
-    /// enter although it is well formed: a page other than the root without any cell, or an
-    /// interior root without cells that is not page 1 (`moveToChild` / `moveToRoot` return
-    /// `SQLITE_CORRUPT` there). The b-tree level check has no message for these; C fails when
-    /// the row-level pass walks into such a page.
+    /// enter: a page other than the root without any cell, an interior root without cells
+    /// that is not page 1 (`moveToChild` / `moveToRoot` return `SQLITE_CORRUPT` there), or a
+    /// page that cannot be read or fails `btreeInitPage` (`getAndInitPage`). C fails the
+    /// statement when the row-level pass walks into such a page.
     pub unwalkable: Vec<bool>,
 }
 
@@ -456,6 +456,8 @@ impl IntegrityCk<'_> {
                     "unable to get the page. error code={}",
                     e.extended_code
                 ));
+                // (getAndInitPage fails for the cursor of the row-level pass as well)
+                self.unwalkable = true;
                 return Ok((depth, None));
             }
         }
@@ -471,6 +473,8 @@ impl IntegrityCk<'_> {
             Some(kind) if n_cell <= (self.page_size - 8) / 6 => kind,
             _ => {
                 self.append_msg(format_args!("btreeInitPage() returns error code 11"));
+                // (and so does getAndInitPage when a cursor enters the page)
+                self.unwalkable = true;
                 return Ok((depth, None));
             }
         };

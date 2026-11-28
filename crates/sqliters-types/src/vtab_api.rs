@@ -35,6 +35,9 @@ pub enum VTabConfigOption {
     /// use the value of such a column (`sqlite3_value_nochange`), as FTS5 does. The scan of
     /// an UPDATE then reads only the columns the statement names.
     NochangeUnread,
+    /// `SQLITE_VTAB_USES_ALL_SCHEMAS`: a statement that uses the table opens a transaction
+    /// on every database of the connection (`sqlite3VtabUsesAllSchemas`).
+    UsesAllSchemas,
 }
 
 /// Active conflict-resolution mode reported by [`VTabHostContext::vtab_on_conflict`] (`sqlite3_vtab_on_conflict`).
@@ -282,6 +285,42 @@ pub trait VTabHostContext {
     /// a statement the module was stepping then fails at its next step.
     fn read_cursor_trips(&self) -> u64 {
         0
+    }
+    /// `db->flags & SQLITE_Defensive`.
+    fn defensive(&self) -> bool {
+        false
+    }
+    /// `sqlite3FindDbName(db, zName)`: the index of the database, or `None`.
+    fn find_db_name(&self, _name: &str) -> Option<usize> {
+        None
+    }
+    /// `db->aDb[iDb].zDbSName`.
+    fn db_schema_name(&self, _i_db: usize) -> Option<String> {
+        None
+    }
+    /// The page size, the page count and the lock-byte page of database `i_db`
+    /// (`sqlite3BtreeGetPageSize`, `sqlite3BtreeLastPage`, `PENDING_BYTE/szPage+1`); `None`
+    /// when it has no b-tree (`pBt==0`).
+    fn db_page_geometry(&mut self, _i_db: usize) -> Result<Option<(u32, u32, u32)>> {
+        Ok(None)
+    }
+    /// The content of page `pgno` of database `i_db` (`sqlite3PagerGet` + `sqlite3PagerGetData`).
+    fn db_read_page(&mut self, _i_db: usize, _pgno: u32) -> Result<Vec<u8>> {
+        Err(SqliteError::new(ErrorCode::Error, "no page access"))
+    }
+    /// `sqlite3BtreeBeginTrans(pBt, 1, 0)` on every database that has a b-tree, in order;
+    /// the first error stops it.
+    fn db_begin_write_all(&mut self) -> Result<()> {
+        Err(SqliteError::new(ErrorCode::Error, "no page access"))
+    }
+    /// `sqlite3PagerGet` + `sqlite3PagerWrite` of page `pgno` of database `i_db`, then the
+    /// copy of `data` over it (`None`: made writable only).
+    fn db_write_page(&mut self, _i_db: usize, _pgno: u32, _data: Option<&[u8]>) -> Result<()> {
+        Err(SqliteError::new(ErrorCode::Error, "no page access"))
+    }
+    /// `if( pgno<sqlite3BtreeLastPage(pBt) ) sqlite3PagerTruncateImage(pPager, pgno)`.
+    fn db_truncate_image(&mut self, _i_db: usize, _pgno: u32) -> Result<()> {
+        Ok(())
     }
     /// Uses `SQLITE_PREPARE_NO_VTAB` semantics for counted SQL in this callback.
     fn restrict_counted_sql_to_ordinary_tables(&mut self) {}

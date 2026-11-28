@@ -7,6 +7,7 @@ pub mod blob;
 pub(crate) mod cgen;
 pub mod compiler;
 pub mod db_set;
+mod dbpage;
 pub(crate) mod cscan;
 pub(crate) mod dml_c;
 pub mod driver;
@@ -107,6 +108,7 @@ pub use schema::{
 pub use trigger::{
     SQLITE_MAX_TRIGGER_DEPTH, SQLITE_MAX_TRIGGER_STEPS, TriggerEventKind, TriggerSchema,
 };
+pub use dbpage::set_dbpage_vtab_enabled;
 pub use vtab::{DbStatModule, DeclaredVTabSchema, PragmaVTabModule, VTabInstanceKey, VTabRegistry};
 
 /// Maximum automatic `PrepareMode::V2` schema-change reprepare retries (`SQLITE_MAX_SCHEMA_RETRY`).

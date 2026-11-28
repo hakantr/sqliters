@@ -610,6 +610,11 @@ impl Btree {
     }
 
     #[inline]
+    /// Drops what the open cursors cached of page contents (a page was overwritten raw).
+    pub fn invalidate_cursor_caches(&mut self) {
+        self.invalidate_all_cursor_caches();
+    }
+
     pub fn pager_mut(&mut self) -> &mut Pager {
         &mut self.pager
     }

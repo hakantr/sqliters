@@ -1331,6 +1331,8 @@ impl SqliteTestHost {
         // unixRandomness), so testfixture's sqlite3_randomness() sequence starts the same in
         // every run; each test file starts from a fresh generator.
         sqliters_vfs::prng::set_zero_entropy(true);
+        // testfixture is compiled with SQLITE_ENABLE_DBPAGE_VTAB (the reference CLI is not).
+        sqliters_core::set_dbpage_vtab_enabled(true);
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
         for &(name, target) in DEFAULT_HOST_BUILTINS {
             cmd_table.insert(name.to_string(), HostCmdTarget::Builtin(target));

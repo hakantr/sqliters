@@ -43,6 +43,8 @@ pub struct VTabDeclaredSchema {
     pub find_function: bool,
     /// `VTabConfigOption::NochangeUnread`.
     pub nochange_unread: bool,
+    /// `SQLITE_VTAB_USES_ALL_SCHEMAS` (`VTable.bAllSchemas`).
+    pub uses_all_schemas: bool,
     /// The text the constructor passed to `sqlite3_declare_vtab()` (read by the port of C's
     /// code generator, which builds its own Table object from it).
     pub declare_sql: String,
@@ -308,6 +310,11 @@ impl VTabRegistry {
         reg.register_module(Arc::new(Fts5VocabModule::new(fts5_aux)));
         reg.register_module(Arc::new(RTreeModule::new_f32()));
         reg.register_module(Arc::new(RTreeModule::new_i32()));
+        // sqlite3BuiltinExtensions: sqlite3DbpageRegister (SQLITE_ENABLE_DBPAGE_VTAB), then
+        // sqlite3DbstatRegister
+        if crate::dbpage::dbpage_vtab_enabled() {
+            reg.register_module(Arc::new(crate::dbpage::DbpageModule));
+        }
         reg.register_module(Arc::new(DbStatModule));
         reg
     }
@@ -1145,6 +1152,7 @@ pub struct CoreVTabHostContext<'a, 'b, 'c> {
     pub constraint_support: bool,
     pub find_function: bool,
     pub nochange_unread: bool,
+    pub uses_all_schemas: bool,
     pub conflict_mode: VTabConflictMode,
     /// For an UPDATE: `true` for every column the statement does not assign
     /// (`sqlite3_value_nochange`).
@@ -1166,6 +1174,7 @@ impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
             constraint_support: false,
             find_function: false,
             nochange_unread: false,
+            uses_all_schemas: false,
             conflict_mode: VTabConflictMode::Abort,
             nochange_cols: Vec::new(),
             ordinary_counted_sql: false,
@@ -1319,6 +1328,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             constraint_support: self.constraint_support,
             find_function: self.find_function,
             nochange_unread: self.nochange_unread,
+            uses_all_schemas: self.uses_all_schemas,
             declare_sql: create_table_sql.to_owned(),
         });
         Ok(())
@@ -1341,12 +1351,16 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             VTabConfigOption::NochangeUnread => {
                 self.nochange_unread = true;
             }
+            VTabConfigOption::UsesAllSchemas => {
+                self.uses_all_schemas = true;
+            }
         }
         if let Some(ref mut decl) = self.declared {
             decl.config_risk_flags = self.config_risk_flags;
             decl.constraint_support = self.constraint_support;
             decl.find_function = self.find_function;
             decl.nochange_unread = self.nochange_unread;
+            decl.uses_all_schemas = self.uses_all_schemas;
         }
         Ok(())
     }
@@ -1376,6 +1390,82 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             .filter_map(|slot| slot.btree.as_ref())
             .map(|bt| bt.read_trip_seq())
             .sum()
+    }
+
+    fn defensive(&self) -> bool {
+        self.ctx.db_set.defensive()
+    }
+
+    fn find_db_name(&self, name: &str) -> Option<usize> {
+        self.ctx.db_set.find_db_id(name).map(|id| id.index())
+    }
+
+    fn db_schema_name(&self, i_db: usize) -> Option<String> {
+        self.ctx.db_set.slot(DatabaseId(i_db)).map(|s| s.name.clone())
+    }
+
+    fn db_page_geometry(&mut self, i_db: usize) -> Result<Option<(u32, u32, u32)>> {
+        let db_id = DatabaseId(i_db);
+        if self.ctx.db_set.slot(db_id).is_none_or(|s| s.btree.is_none()) {
+            return Ok(None);
+        }
+        // (the statement's transaction on the database: `OP_Transaction` for every schema,
+        // `sqlite3VtabUsesAllSchemas`)
+        self.ctx.ensure_read_db(db_id, false)?;
+        let Some(bt) = self.ctx.db_set.slot(db_id).and_then(|s| s.btree.as_ref()) else {
+            return Ok(None);
+        };
+        let pager = bt.pager();
+        Ok(Some((pager.page_size(), pager.page_count(), pager.lock_byte_page())))
+    }
+
+    fn db_read_page(&mut self, i_db: usize, pgno: u32) -> Result<Vec<u8>> {
+        let db_id = DatabaseId(i_db);
+        self.ctx.ensure_read_db(db_id, false)?;
+        let bt = self
+            .ctx
+            .db_set
+            .slot_mut(db_id)
+            .and_then(|s| s.btree.as_mut())
+            .ok_or_else(|| SqliteError::new(ErrorCode::Error, "database is not open"))?;
+        // sqlite3PagerGet of a page past the end of the database reads zeroes
+        let pager = bt.pager_mut();
+        if pgno > pager.page_count() && pgno != 0 {
+            return Ok(vec![0u8; pager.page_size() as usize]);
+        }
+        Ok(pager.read_page_unchecked(pgno)?.to_vec())
+    }
+
+    fn db_begin_write_all(&mut self) -> Result<()> {
+        let n = self.ctx.db_set.slots().len();
+        for i in 0..n {
+            if self.ctx.db_set.slot(DatabaseId(i)).is_some_and(|s| s.btree.is_some()) {
+                self.ctx.ensure_write_db(DatabaseId(i), false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn db_write_page(&mut self, i_db: usize, pgno: u32, data: Option<&[u8]>) -> Result<()> {
+        let bt = self
+            .ctx
+            .db_set
+            .slot_mut(DatabaseId(i_db))
+            .and_then(|s| s.btree.as_mut())
+            .ok_or_else(|| SqliteError::new(ErrorCode::Error, "database is not open"))?;
+        bt.pager_mut().write_raw_page(pgno, data)?;
+        bt.invalidate_cursor_caches();
+        Ok(())
+    }
+
+    fn db_truncate_image(&mut self, i_db: usize, pgno: u32) -> Result<()> {
+        let Some(bt) = self.ctx.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) else {
+            return Ok(());
+        };
+        if pgno < bt.pager().page_count() {
+            bt.pager_mut().truncate_image(pgno)?;
+        }
+        Ok(())
     }
 
     fn validate_ordinary_sql(&mut self, sql: &str) -> Result<()> {
@@ -4988,6 +5078,7 @@ mod tests {
                 constraint_support: false,
                 find_function: false,
                 nochange_unread: false,
+                uses_all_schemas: false,
                 declare_sql: String::new(),
             }),
             state: VTabInstanceState::Available(Box::new(NullTable)),
