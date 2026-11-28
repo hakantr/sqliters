@@ -92,7 +92,12 @@ impl Blob {
             }
             Some((id, ResolvedRelation::Table(t))) => (id, *t),
             None => {
-                if is_eponymous_vtab_name(table_name) {
+                // sqlite3LocateTable() also finds a declared virtual table: IsVirtual(pTab)
+                let declared_vtab = inner.db_set.slots().iter().any(|slot| {
+                    qname.schema.as_deref().is_none_or(|s| slot.name.eq_ignore_ascii_case(s))
+                        && slot.schema.find_virtual_table(table_name).is_some()
+                });
+                if declared_vtab || is_eponymous_vtab_name(table_name) {
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         format!("cannot open virtual table: {table_name}"),
@@ -268,18 +273,9 @@ impl Blob {
         // Seek to `rowid` and verify the cell value is `TEXT` or `BLOB` (`blobSeekToRow` in `vdbeblob.c:54-116`).
         let seek_res = if root_pgno == 0 {
             Ok(None)
-        } else if tbl.rowid_alias_col == Some(col_idx) {
-            // An `INTEGER PRIMARY KEY` column in a rowid table has integer value `rowid` (or null in record header).
-            let slot = inner.db_set.slot_mut(db_id).unwrap();
-            let bt = slot.btree.as_mut().unwrap();
-            match bt.seek_table_rowid(root_pgno, rowid)? {
-                Some(_) => Err(SqliteError::new(
-                    ErrorCode::Error,
-                    "cannot open value of type integer",
-                )),
-                None => Ok(None),
-            }
         } else {
+            // (blobSeekToRow() reads the record's own field: an INTEGER PRIMARY KEY column is
+            // stored as NULL there, so it is "cannot open value of type null" like any NULL)
             let slot = inner.db_set.slot_mut(db_id).unwrap();
             let bt = slot.btree.as_mut().unwrap();
             bt.inspect_table_row_column(root_pgno, rowid, col_idx)

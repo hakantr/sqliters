@@ -4112,6 +4112,19 @@ impl<'scope> TclInterp<'scope> {
             return Err(TclControl::Error("wrong # args to gets".to_string()));
         }
         let chan = args[0].as_str();
+        if let Some(ref host_rc) = self.host
+            && crate::harness::has_incrblob_channel(host_rc, chan)
+        {
+            let (line, at_eof) = crate::harness::incrblob_gets(host_rc, chan)?;
+            return match args.get(1) {
+                Some(var) => {
+                    let n = if at_eof && line.is_empty() { -1 } else { line.chars().count() as i64 };
+                    self.set_var(var, line).map_err(TclControl::Error)?;
+                    Ok(n.to_string())
+                }
+                None => Ok(line),
+            };
+        }
         let mut content = String::new();
         let mut hit_eof = false;
         let mut would_block = false;

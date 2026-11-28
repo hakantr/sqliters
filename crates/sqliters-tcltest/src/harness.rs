@@ -118,6 +118,8 @@ struct TclIncrblobChannel {
     owner_db_id: DbId,
     pos: usize,
     eof: bool,
+    /// Created with TCL_WRITABLE (DB_INCRBLOB without -readonly)
+    writable: bool,
 }
 
 struct TclBackupHandle {
@@ -1693,6 +1695,30 @@ pub(crate) fn incrblob_read(
     Ok(s)
 }
 
+/// Tcl `gets` on an incrblob channel: the bytes up to the next newline (dropped), or to the end
+/// of the blob, which then sets the channel's EOF.
+pub(crate) fn incrblob_gets(host: &SharedHost, chan_id: &str) -> TclResult<(String, bool)> {
+    let mut h = host.borrow_mut();
+    let Some(ch) = h.incrblobs.get_mut(chan_id) else {
+        return Err(TclControl::Error(format!("can not find channel named \"{chan_id}\"")));
+    };
+    let avail = ch.blob.len().saturating_sub(ch.pos);
+    let mut buf = vec![0u8; avail];
+    if avail > 0 {
+        ch.blob.read_at(&mut buf, ch.pos).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    }
+    let (line, consumed, at_eof) = match buf.iter().position(|&b| b == b'\n') {
+        Some(nl) => (&buf[..nl], nl + 1, false),
+        None => (&buf[..], avail, true),
+    };
+    let text: String = line.iter().copied().map(char::from).collect();
+    ch.pos += consumed;
+    if at_eof {
+        ch.eof = true;
+    }
+    Ok((text, at_eof))
+}
+
 pub(crate) fn incrblob_puts(
     host: &SharedHost,
     chan_id: &str,
@@ -1705,6 +1731,10 @@ pub(crate) fn incrblob_puts(
             "can not find channel named \"{chan_id}\""
         )));
     };
+    if !ch.writable {
+        // Tcl_WriteChars() on a channel created without TCL_WRITABLE
+        return Err(TclControl::Error(format!("channel \"{chan_id}\" wasn't opened for writing")));
+    }
     let mut raw: Vec<u8> = msg.chars().map(|c| (c as u32 & 0xff) as u8).collect();
     if !nonewline {
         raw.push(b'\n');
@@ -6996,6 +7026,7 @@ fn db_incrblob_cmd(
             owner_db_id: db_id,
             pos: 0,
             eof: false,
+            writable: !readonly,
         },
     );
     Ok(chan_id)
