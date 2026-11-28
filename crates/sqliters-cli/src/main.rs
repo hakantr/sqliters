@@ -638,6 +638,7 @@ impl ShellState {
                 // shell.c.in:5236–5238: these collations belong to each shell DB.
                 let _ = db.register_collation("uint", collations::uint);
                 let _ = sqliters::core::misc_ext::decimal::register_decimal(db);
+                let _ = sqliters::core::misc_ext::basexx::register_basexx(db);
                 let _ = sqliters::core::misc_ext::regexp::register_regexp(db);
                 let _ = sqliters::core::misc_ext::ieee754::register_ieee754(db);
                 let _ = db.register_module(std::sync::Arc::new(sqliters::ext::GenerateSeriesModule));
