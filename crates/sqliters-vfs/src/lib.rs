@@ -985,6 +985,8 @@ struct MemEntry {
     data: RwLock<Vec<u8>>,
     lock: Mutex<MemLockState>,
     shm_node: Mutex<Option<Arc<MemShmNode>>>,
+    /// `MemStore.szMax` (0: no limit): memdbEnlarge() refuses to grow past it.
+    size_max: std::sync::atomic::AtomicU64,
 }
 
 impl MemEntry {
@@ -993,6 +995,7 @@ impl MemEntry {
             data: RwLock::new(Vec::new()),
             lock: Mutex::new(MemLockState::default()),
             shm_node: Mutex::new(None),
+            size_max: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -1065,6 +1068,11 @@ impl VfsFile for MemFile {
             SqliteError::with_extended(extended::SQLITE_IOERR_WRITE, "write size overflow")
         })?;
         if end > guard.len() {
+            let max = self.entry.size_max.load(std::sync::atomic::Ordering::Relaxed);
+            if max > 0 && end as u64 > max {
+                // memdbEnlarge(): SQLITE_FULL past MemStore.szMax
+                return Err(SqliteError::new(ErrorCode::Full, "database or disk is full"));
+            }
             guard.resize(end, 0);
         }
         guard[start..end].copy_from_slice(buf);
@@ -1358,6 +1366,21 @@ impl MemoryVfs {
             min_shm_granularity: SHM_CHUNK_SIZE,
             sqlite_memdb: false,
         }
+    }
+
+    /// `SQLITE_FCNTL_SIZE_LIMIT` on the store at `path` (memdbFileControl): a limit below
+    /// the current size becomes the current size. Returns the limit in force.
+    pub fn set_size_limit(&self, path: &Path, limit: i64) -> Option<i64> {
+        let files = self.files.read().ok()?;
+        let entry = files.get(path)?;
+        let sz = entry.data.read().ok()?.len() as i64;
+        let cur = entry.size_max.load(std::sync::atomic::Ordering::Relaxed) as i64;
+        let mut limit = limit;
+        if limit < sz {
+            limit = if limit < 0 { cur } else { sz };
+        }
+        entry.size_max.store(limit.max(0) as u64, std::sync::atomic::Ordering::Relaxed);
+        Some(limit)
     }
 
     /// A `vfs=memdb` database. A slash-prefixed name shares storage only while a

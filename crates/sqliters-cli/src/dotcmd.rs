@@ -2615,6 +2615,9 @@ fn meta_command_body(
         let mut create = !p.b_safe_mode;
         let mut nofollow = false;
         let mut deser = false;
+        // (--maxsize sets p->szMax, which .open then resets to 0 before it opens the
+        // database: only the command line's -maxsize limits a --deserialize database)
+        let mut sz_max: i64 = 0;
         let mut i_name = 1usize;
         while i_name < n_arg {
             let z = az[i_name].as_str();
@@ -2639,6 +2642,7 @@ fn meta_command_body(
             } else if option_match(z, "normal") {
             } else if option_match(z, "maxsize") && i_name + 1 < n_arg {
                 i_name += 1;
+                sz_max = crate::integer_value(&az[i_name]);
             } else if z.starts_with('-') {
                 eprintln!("unknown option: {z}");
                 return 1;
@@ -2662,6 +2666,8 @@ fn meta_command_body(
         p.open_flags_set = true;
         p.open_nofollow = nofollow;
         p.open_deserialize = deser;
+        let _ = sz_max;
+        p.sz_max = 0;
         if let Some(f) = z_fn {
             if new_flag && !p.b_safe_mode {
                 let del = f

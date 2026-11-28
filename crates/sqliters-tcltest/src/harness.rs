@@ -6271,13 +6271,15 @@ fn db_deserialize_cmd(
     }
     let mut schema: Option<&str> = None;
     let mut readonly = false;
+    let mut max_size: Option<i64> = None;
     let mut i = 0usize;
     while i + 1 < args.len() {
         let z = args[i].as_str();
         if z == "-maxsize" && i + 2 < args.len() {
-            let _mx = parse_tcl_int(args[i + 1].trim()).ok_or_else(|| {
+            let mx = parse_tcl_int(args[i + 1].trim()).ok_or_else(|| {
                 TclControl::Error(format!("expected integer but got \"{}\"", args[i + 1]))
             })?;
+            max_size = Some(mx);
             i += 2;
             continue;
         }
@@ -6298,7 +6300,13 @@ fn db_deserialize_cmd(
     let val_str = &args[args.len() - 1];
     let data: Vec<u8> = val_str.chars().map(|ch| (ch as u32 & 0xff) as u8).collect();
     let (conn, _) = checkout_db_conn(host, db_id)?;
-    let res = conn.deserialize_schema(schema.filter(|s| !s.is_empty()).unwrap_or("main"), &data, readonly);
+    // (tclsqlite: SQLITE_FCNTL_SIZE_LIMIT only for a positive -maxsize)
+    let res = conn.deserialize_schema(
+        schema.filter(|s| !s.is_empty()).unwrap_or("main"),
+        &data,
+        readonly,
+        max_size.filter(|m| *m > 0),
+    );
     drop(conn);
     match res {
         Ok(()) => {

@@ -4509,15 +4509,32 @@ impl Connection {
         Ok(Some(out))
     }
 
+    /// `sqlite3_file_control(db, schema, SQLITE_FCNTL_SIZE_LIMIT, &limit)` on a MemDB store:
+    /// the limit in force afterwards, or `None` (SQLITE_NOTFOUND) for any other database.
+    pub fn file_control_size_limit(&self, schema: &str, limit: i64) -> Option<i64> {
+        let session = self.shared.enter().ok()?;
+        let inner = session.inner();
+        let db_id = inner.db_set.find_db_id(schema)?;
+        inner.db_set.slot(db_id)?.btree.as_ref()?.pager().memstore_size_limit(limit)
+    }
+
     /// Replaces the `main` database with an in-memory SQLite Format 3 image (`sqlite3_deserialize`).
     pub fn deserialize(&self, data: &[u8], readonly: bool) -> Result<()> {
-        self.deserialize_schema("main", data, readonly)
+        self.deserialize_schema("main", data, readonly, None)
     }
 
     /// `sqlite3_deserialize(db, zSchema, ...)`: reopens `schema` (main or an attached
     /// database; not temp) as a MemDB store holding `data`. Statements running on the other
     /// databases go on.
-    pub fn deserialize_schema(&self, schema: &str, data: &[u8], readonly: bool) -> Result<()> {
+    /// `max_size` is the `SQLITE_FCNTL_SIZE_LIMIT` applied afterwards (tclsqlite's
+    /// `-maxsize`, the shell's `--maxsize`).
+    pub fn deserialize_schema(
+        &self,
+        schema: &str,
+        data: &[u8],
+        readonly: bool,
+        max_size: Option<i64>,
+    ) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
@@ -4548,6 +4565,9 @@ impl Connection {
                 return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
             };
             bt.pager_mut().load_deserialized_image(data, readonly)?;
+            if let Some(limit) = max_size {
+                let _ = bt.pager().memstore_size_limit(limit);
+            }
             bt.set_writable_schema(writable_schema);
             // `sqlite3_deserialize` reopens the database as a fresh MemDB b-tree (`attach.c`
             // `REOPEN_AS_MEMDB`), so the secure-delete mode falls back to the build default.

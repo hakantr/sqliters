@@ -255,6 +255,8 @@ pub struct ShellState {
     pub open_flags_set: bool,
     pub open_nofollow: bool,
     pub open_deserialize: bool,
+    /// `szMax`: the --maxsize of a deserialized database (0: none)
+    pub sz_max: i64,
     pub b_safe_mode: bool,
     pub b_safe_mode_persist: bool,
     pub e_restore_state: u8,
@@ -600,6 +602,7 @@ impl ShellState {
                 self.open_create,
                 self.open_nofollow,
                 self.open_deserialize,
+                self.sz_max,
             );
             match res {
                 Ok(c) => self.db = Some(c),
@@ -676,6 +679,7 @@ fn open_connection(
     create: bool,
     nofollow: bool,
     deserialize: bool,
+    sz_max: i64,
 ) -> sqliters::Result<Connection> {
     match name {
         None | Some("") => Connection::open_private_temporary(),
@@ -685,9 +689,13 @@ fn open_connection(
                 let c = Connection::open_in_memory()?;
                 // readFile() failure: the connection stays an empty database.
                 if let Ok(data) = std::fs::read(path)
-                    && let Err(e) = c.deserialize(&data, false)
                 {
-                    eprintln!("Error: sqlite3_deserialize() returns {}", e.code as i32);
+                    if let Err(e) = c.deserialize(&data, false) {
+                        eprintln!("Error: sqlite3_deserialize() returns {}", e.code as i32);
+                    }
+                    if sz_max > 0 {
+                        let _ = c.file_control_size_limit("main", sz_max);
+                    }
                 }
                 return Ok(c);
             }
@@ -1945,6 +1953,7 @@ fn shell_main(argv: &[String]) -> i32 {
         open_flags_set: false,
         open_nofollow: false,
         open_deserialize: false,
+        sz_max: 0,
         b_safe_mode: false,
         b_safe_mode_persist: false,
         e_restore_state: 0,
@@ -2065,7 +2074,10 @@ fn shell_main(argv: &[String]) -> i32 {
                 let _ = option_value!(i);
             }
             "-deserialize" => p.open_deserialize = true,
-            "-maxsize" if i + 1 < argc => i += 1,
+            "-maxsize" if i + 1 < argc => {
+                i += 1;
+                p.sz_max = integer_value(option_value!(i));
+            }
             "-readonly" => {
                 p.open_readonly = true;
                 p.open_create = false;
@@ -2160,7 +2172,10 @@ fn shell_main(argv: &[String]) -> i32 {
             }
             "-append" | "-deserialize" | "-nofollow" | "-noinit" | "-exclusive" | "-bail"
             | "-batch" | "-utf8" | "-no-utf8" | "-no-rowid-in-view" | "-unsafe-testing" => {}
-            "-maxsize" if i + 1 < argc => i += 1,
+            "-maxsize" if i + 1 < argc => {
+                i += 1;
+                p.sz_max = integer_value(option_value!(i));
+            }
             "-readonly" => {
                 p.open_readonly = true;
                 p.open_create = false;

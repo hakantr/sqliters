@@ -314,6 +314,9 @@ struct SqlJournalModeTransition {
 
 /// Manages page-level reads, writes, caching, rollback journaling, WAL protocol, crash recovery,
 /// and sub-savepoints.
+/// `SQLITE_MEMDB_DEFAULT_MAXSIZE`: the default `sqlite3GlobalConfig.mxMemdbSize`.
+const MEMDB_DEFAULT_MAXSIZE: i64 = 1_073_741_824;
+
 pub struct Pager {
     vfs: Arc<dyn Vfs>,
     lock_geometry: LockGeometry,
@@ -322,6 +325,8 @@ pub struct Pager {
     /// The database is a MemDB store (`memdb.c`): the image `sqlite3_deserialize` installed.
     /// An ordinary `:memory:` database is not one (`sqlite3_serialize` reads its pages).
     is_memstore: bool,
+    /// The MemDB store's VFS (for `SQLITE_FCNTL_SIZE_LIMIT`).
+    memstore_vfs: Option<Arc<MemoryVfs>>,
     /// `Pager.memVfs`: named memory storage still participates in file locking.
     mem_vfs: bool,
 
@@ -683,6 +688,7 @@ impl Pager {
             db_kind,
             is_memdb_backing,
             is_memstore: false,
+            memstore_vfs: None,
             mem_vfs,
             mx_pgno: Pgno::MAX,
             db_path,
@@ -1296,7 +1302,8 @@ impl Pager {
             let _ = df.close();
         }
 
-        let mem_vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::with_lock_geometry(self.lock_geometry));
+        let store = Arc::new(MemoryVfs::with_lock_geometry(self.lock_geometry));
+        let mem_vfs: Arc<dyn Vfs> = store.clone();
         let mem_file = mem_vfs.open(
             Some(Path::new("deserialized.db")),
             OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY,
@@ -1304,6 +1311,9 @@ impl Pager {
         if !data.is_empty() {
             mem_file.write_at(data, 0)?;
         }
+        // sqlite3_deserialize: szMax = max(szBuf, sqlite3GlobalConfig.mxMemdbSize)
+        store.set_size_limit(Path::new("deserialized.db"), (data.len() as i64).max(MEMDB_DEFAULT_MAXSIZE));
+        self.memstore_vfs = Some(store);
 
         self.vfs = mem_vfs;
         self.db_path = None;
@@ -1337,6 +1347,11 @@ impl Pager {
         self.data_version = 1;
         self.dv_wal_page1_written = false;
         Ok(())
+    }
+
+    /// `SQLITE_FCNTL_SIZE_LIMIT` of a MemDB store; `None` for any other database.
+    pub fn memstore_size_limit(&self, limit: i64) -> Option<i64> {
+        self.memstore_vfs.as_ref()?.set_size_limit(Path::new("deserialized.db"), limit)
     }
 
     /// The bytes of a MemDB store (`memdbFromDbSchema` in `sqlite3_serialize`): the image a
