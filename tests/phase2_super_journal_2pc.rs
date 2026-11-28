@@ -65,6 +65,13 @@ impl Drop for TempSandbox {
     }
 }
 
+/// The tests of this binary share random.c's process-wide generator; the collision test peeks
+/// at its next draws, so they run one at a time.
+fn prng_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn copy_directory_files(src_dir: &Path, dst_dir: &Path) {
     fs::create_dir_all(dst_dir).expect("create snapshot destination dir");
     if let Ok(existing) = fs::read_dir(dst_dir) {
@@ -828,6 +835,7 @@ fn parse_kv_stdout(stdout: &str) -> std::collections::HashMap<String, String> {
 
 #[test]
 fn test_group37_63_naming_8_3_suffix_collision_retry_and_name_guards() {
+    let _prng = prng_guard();
     // Standard `-mj%06X9%02X` formatting & antipenultimate '9' invariant
     let std_name = format_super_journal_name("/tmp/main.db", 0x7f33_1ffa, false);
     assert_eq!(std_name, "/tmp/main.db-mj7F331F9FA");
@@ -875,25 +883,33 @@ fn test_group37_63_naming_8_3_suffix_collision_retry_and_name_guards() {
         );
     }
 
-    // Collision retry (`> 100` collisions unlinks stale candidate and opens fresh exclusive handle)
+    // Collision retry (`> 100` collisions unlinks stale candidate and opens fresh exclusive handle).
+    // vdbeaux.c draws each candidate from sqlite3_randomness(), the process-wide PRNG (the VFS's
+    // xRandomness only seeds it), so the test peeks at the next 101 draws the way testfixture's
+    // save_prng_state / restore_prng_state do and plants every candidate name.
+    assert_eq!(format_super_journal_name("main.db", 0, false), "main.db-mj000000900");
     let mem_vfs = Arc::new(MemoryVfs::new());
     let obs_vfs = Arc::new(ObservingFaultVfs::new(mem_vfs.clone()));
-    let colliding_name = format_super_journal_name("main.db", 0, false);
-    assert_eq!(colliding_name, "main.db-mj000000900");
-
-    {
+    sqliters::vfs::prng::save_state();
+    let candidates: Vec<String> = (0..=SUPER_JOURNAL_COLLISION_RETRY_LIMIT)
+        .map(|_| {
+            let mut rnd = [0u8; 4];
+            sqliters::vfs::prng::randomness(&mut rnd);
+            format_super_journal_name("main.db", u32::from_ne_bytes(rnd), false)
+        })
+        .collect();
+    sqliters::vfs::prng::restore_state();
+    let colliding_name = candidates.last().unwrap().clone();
+    for name in &candidates {
         let mut stale = mem_vfs
             .open(
-                Some(Path::new(&colliding_name)),
+                Some(Path::new(name)),
                 OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::SUPER_JOURNAL,
             )
             .unwrap();
         stale.write_at(b"stale_garbage", 0).unwrap();
         stale.close().unwrap();
     }
-
-    // Queue 105 zeros so all 101 collision probes hit `main.db-mj000000900`
-    obs_vfs.faults.lock().unwrap().random_queue = vec![0u32; 105];
     obs_vfs.clear_events();
 
     let participants = [Path::new("main.db-journal"), Path::new("aux.db-journal")];
@@ -909,7 +925,8 @@ fn test_group37_63_naming_8_3_suffix_collision_retry_and_name_guards() {
     let events = obs_vfs.events_snapshot();
     let exists_probes = events
         .iter()
-        .filter(|e| matches!(e, VfsOpEvent::Exists { path } if path == Path::new(&colliding_name)))
+        .filter(|e| matches!(e, VfsOpEvent::Exists { path }
+            if candidates.iter().any(|name| path == Path::new(name))))
         .count();
     assert_eq!(exists_probes, SUPER_JOURNAL_COLLISION_RETRY_LIMIT + 1);
     assert!(events.contains(&VfsOpEvent::Delete {
@@ -921,6 +938,7 @@ fn test_group37_63_naming_8_3_suffix_collision_retry_and_name_guards() {
 #[test]
 fn test_trailer_binary_format_non_ascii_i8_checksum_sector_align_persist_truncate_and_corrupt_guards()
  {
+    let _prng = prng_guard();
     // 1. Verify sector alignment helper (`journalHdrOffset` in `pager.c:1403-1413`)
     assert_eq!(journal_hdr_offset(0, 512), 0);
     assert_eq!(journal_hdr_offset(1, 512), 512);
@@ -1265,6 +1283,7 @@ fn test_trailer_binary_format_non_ascii_i8_checksum_sector_align_persist_truncat
 
 #[test]
 fn test_sync_ordering_and_post_unlink_benign_phase2_fault_c_and_rust_reopen() {
+    let _prng = prng_guard();
     let sandbox = TempSandbox::new("sync_order");
     let db1_path = sandbox.path().join("db1.db");
     let db2_path = sandbox.path().join("db2.db");
@@ -1497,6 +1516,7 @@ fn test_sync_ordering_and_post_unlink_benign_phase2_fault_c_and_rust_reopen() {
 
 #[test]
 fn test_phase_one_sync_rejection_rolls_back_both_children_before_super_journal_delete() {
+    let _prng = prng_guard();
     let sandbox = TempSandbox::new("phase_one_sync_rejection");
     let vfs = Arc::new(ObservingFaultVfs::new(Arc::new(OsVfs::new())));
     let main = vfs.full_pathname(&sandbox.path().join("main.db")).unwrap();
@@ -1623,6 +1643,7 @@ fn test_phase_one_sync_rejection_rolls_back_both_children_before_super_journal_d
 
 #[test]
 fn test_crash_matrix_pager_delsuper_order_independence_bseen_and_exists_ioerr_guard() {
+    let _prng = prng_guard();
     // --- Subtest 3A: Crash BEFORE `-mj` is synced ---
     {
         let mem_vfs = Arc::new(MemoryVfs::new());
@@ -2227,6 +2248,7 @@ fn test_crash_matrix_pager_delsuper_order_independence_bseen_and_exists_ioerr_gu
 #[cfg(unix)]
 #[test]
 fn test_bidirectional_c_sqlite_3541_and_rust_2pc_crash_interoperability() {
+    let _prng = prng_guard();
     let helper = c_2pc_helper_bin();
 
     // ------------------------------------------------------------------------
