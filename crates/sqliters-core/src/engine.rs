@@ -7826,19 +7826,21 @@ fn strip_collate_and_unary_plus(mut e: &Expr) -> Option<i64> {
             _ => break,
         }
     }
-    match e {
-        Expr::Integer(i) => Some(*i),
-        Expr::Unary {
-            op: UnaryOp::Negate,
-            expr,
-        } => {
-            if let Expr::Integer(i) = expr.as_ref() {
-                Some(i.saturating_neg())
-            } else {
-                None
+    // sqlite3ExprIsInteger: only a literal that has EP_IntValue (its value fits in 32 bits,
+    // sqlite3GetInt32) is an integer; a larger one is an expression
+    // ("if( p->op==TK_UPLUS ){ p = p->pLeft; ... } if( p->op==TK_UMINUS ){ iSign = -iSign; ...")
+    let fits = |i: i64| (0..=i64::from(i32::MAX)).contains(&i);
+    let mut sign = 1i64;
+    loop {
+        match e {
+            Expr::Integer(i) if fits(*i) => return Some(*i * sign),
+            Expr::Unary { op: UnaryOp::Plus, expr } => e = expr,
+            Expr::Unary { op: UnaryOp::Negate, expr } => {
+                sign = -sign;
+                e = expr;
             }
+            _ => return None,
         }
-        _ => None,
     }
 }
 
