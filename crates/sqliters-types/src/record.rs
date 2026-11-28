@@ -1071,6 +1071,39 @@ pub fn read_raw_record_field(raw: &[u8], col_idx: usize) -> Result<Option<RawFie
     Ok(None)
 }
 
+/// The stored field of serial type `st` at `body_pos` of `rec` as
+/// sqlite3VdbeRecordCompareWithSkip reads it: a number past the end of the record is read
+/// without a bound (the missing bytes are the zeroed tail of the buffer, kept in `pad`); a
+/// string or blob past the end is corruption when it is compared with a value of its own
+/// class (one of `against`), and otherwise stands for its class only.
+fn stored_field_unbounded<'a>(
+    st: u64,
+    rec: &'a [u8],
+    body_pos: usize,
+    len: usize,
+    pad: &'a mut [u8; 8],
+    against: &[Option<&Value>],
+) -> Result<RawField<'a>> {
+    let end = body_pos.saturating_add(len);
+    if end <= rec.len() {
+        return RawField::from_serial(st, &rec[body_pos..end]);
+    }
+    if st >= 12 {
+        let is_text = st & 1 == 1;
+        if against.iter().flatten().any(|v| match v {
+            Value::Text(_) => is_text,
+            Value::Blob(_) => !is_text,
+            _ => false,
+        }) {
+            return Err(SqliteError::corrupt_bkpt("record field past the end"));
+        }
+        return Ok(if is_text { RawField::Text(&[]) } else { RawField::Blob(&[]) });
+    }
+    let avail = rec.len().saturating_sub(body_pos).min(len);
+    pad[..avail].copy_from_slice(&rec[body_pos..body_pos + avail]);
+    RawField::from_serial(st, &pad[..len])
+}
+
 /// Compares a raw serialized index record `rec` against `prefix_values` plus optional
 /// `lower_bound` / `upper_bound` on column `k = prefix_values.len()` with zero heap allocations.
 ///
@@ -1115,18 +1148,23 @@ pub fn compare_raw_record_range(
         let end = body_pos
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
-        if end > rec.len() {
-            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
-        }
+        let mut pad = [0u8; 8];
 
         if decided == Ordering::Equal {
             if col_idx < k {
-                let f = RawField::from_serial(st, &rec[body_pos..end])?;
+                let f = stored_field_unbounded(st, rec, body_pos, len, &mut pad, &[Some(&prefix_values[col_idx])])?;
                 let spec = orders.get(col_idx).unwrap_or(&default_so);
                 decided = f.compare_key_to_value(&prefix_values[col_idx], spec, enc)?;
             } else if col_idx == k && has_bounds {
                 saw_range_col = true;
-                let f = RawField::from_serial(st, &rec[body_pos..end])?;
+                let f = stored_field_unbounded(
+                    st,
+                    rec,
+                    body_pos,
+                    len,
+                    &mut pad,
+                    &[lower_bound.map(|(v, _)| v), upper_bound.map(|(v, _)| v)],
+                )?;
                 let range_so = orders.get(k).unwrap_or(&default_so);
                 if f.is_null() {
                     decided = if range_so.nulls_last {
@@ -1167,8 +1205,16 @@ pub fn compare_raw_record_range(
             }
         }
 
+        // sqlite3VdbeRecordCompareWithSkip returns once a field decides, and once the fields
+        // of the key are compared; "if( d1>(unsigned)nKey1 ) break;"
+        if decided != Ordering::Equal {
+            return Ok(decided);
+        }
         body_pos = end;
         col_idx += 1;
+        if col_idx >= k + usize::from(has_bounds) || body_pos > rec.len() {
+            break;
+        }
     }
 
     if decided == Ordering::Equal && has_bounds && !saw_range_col {
@@ -1549,10 +1595,6 @@ fn read_int_serial(st: u8, buf: &[u8]) -> i64 {
     }
 }
 
-/// Compares two serialized SQLite records directly on raw byte slices without decoding into
-/// heap [`Value`] vectors (`sqlite3VdbeRecordCompare`).
-///
-/// Compares up to `min(lhs_cols, rhs_cols, max_fields.unwrap_or(usize::MAX))` columns.
 /// sqlite3VdbeRecordCompare with the stored (left) field of the reserved serial type 11: it
 /// is greater than a number or a NULL and less than a string or a blob (the unpacked right
 /// side never has the type: sqlite3VdbeSerialGet makes it a NULL).
@@ -1564,6 +1606,10 @@ fn compare_type11_to(rhs: RawField<'_>, spec: &KeySortOrder) -> Ordering {
     if spec.desc { raw.reverse() } else { raw }
 }
 
+/// Compares two serialized SQLite records directly on raw byte slices without decoding into
+/// heap [`Value`] vectors (`sqlite3VdbeRecordCompare`).
+///
+/// Compares up to `min(lhs_cols, rhs_cols, max_fields.unwrap_or(usize::MAX))` columns.
 pub fn compare_raw_records_with_encoding(
     lhs_record: &[u8],
     rhs_record: &[u8],
@@ -1603,9 +1649,7 @@ pub fn compare_raw_records_with_encoding(
         if let (Some(len_a), Some(len_b)) = (int_serial_len(st_a0), int_serial_len(st_b0)) {
             let end_a = lhs_body_pos + len_a;
             let end_b = rhs_body_pos + len_b;
-            if end_a > lhs_record.len() || end_b > rhs_record.len() {
-                return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
-            }
+            if end_a <= lhs_record.len() && end_b <= rhs_record.len() {
             let ia = read_int_serial(st_a0, &lhs_record[lhs_body_pos..end_a]);
             let ib = read_int_serial(st_b0, &rhs_record[rhs_body_pos..end_b]);
             if ia != ib {
@@ -1619,6 +1663,7 @@ pub fn compare_raw_records_with_encoding(
             rhs_body_pos = end_b;
             col_idx += 1;
             continue;
+            }
         }
 
         let (st_a, used_a) = get_varint(&lhs_record[lhs_hdr_pos..lhs_hdr_size])?;
@@ -1627,9 +1672,6 @@ pub fn compare_raw_records_with_encoding(
         let end_a = lhs_body_pos
             .checked_add(len_a)
             .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
-        if end_a > lhs_record.len() {
-            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
-        }
 
         let (st_b, used_b) = get_varint(&rhs_record[rhs_hdr_pos..rhs_hdr_size])?;
         rhs_hdr_pos += used_b;
@@ -1637,12 +1679,36 @@ pub fn compare_raw_records_with_encoding(
         let end_b = rhs_body_pos
             .checked_add(len_b)
             .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
-        if end_b > rhs_record.len() {
-            return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
-        }
-
-        let fa = RawField::from_serial(st_a, &lhs_record[lhs_body_pos..end_a])?;
-        let fb = RawField::from_serial(st_b, &rhs_record[rhs_body_pos..end_b])?;
+        // sqlite3VdbeRecordUnpack: a field of the right side that runs past the end is a NULL,
+        // and the last one.
+        let rhs_overrun = end_b > rhs_record.len();
+        let fb = if rhs_overrun {
+            RawField::Null
+        } else {
+            RawField::from_serial(st_b, &rhs_record[rhs_body_pos..end_b])?
+        };
+        // sqlite3VdbeRecordCompareWithSkip reads a number of the left side without a bound;
+        // a string or blob past the end is corruption when its content is compared.
+        let mut pad = [0u8; 8];
+        let fa = if end_a <= lhs_record.len() {
+            RawField::from_serial(st_a, &lhs_record[lhs_body_pos..end_a])?
+        } else if st_a >= 12 {
+            let is_text = st_a & 1 == 1;
+            match fb {
+                RawField::Text(_) if is_text => {
+                    return Err(SqliteError::corrupt_bkpt("record field past the end"));
+                }
+                RawField::Blob(_) if !is_text => {
+                    return Err(SqliteError::corrupt_bkpt("record field past the end"));
+                }
+                _ => {}
+            }
+            if is_text { RawField::Text(&[]) } else { RawField::Blob(&[]) }
+        } else {
+            let avail = lhs_record.len().saturating_sub(lhs_body_pos).min(len_a);
+            pad[..avail].copy_from_slice(&lhs_record[lhs_body_pos..lhs_body_pos + avail]);
+            RawField::from_serial(st_a, &pad[..len_a])?
+        };
         let spec = orders.get(col_idx).unwrap_or(&default_spec);
         let cmp = if st_a == 11 {
             compare_type11_to(fb, spec)
@@ -1656,6 +1722,10 @@ pub fn compare_raw_records_with_encoding(
         lhs_body_pos = end_a;
         rhs_body_pos = end_b;
         col_idx += 1;
+        // "d1 += sqlite3VdbeSerialTypeLen(serial_type); if( d1>(unsigned)nKey1 ) break;"
+        if rhs_overrun || lhs_body_pos > lhs_record.len() {
+            break;
+        }
     }
 
     Ok(Ordering::Equal)
@@ -1800,6 +1870,7 @@ impl<'a> RawRecordKey<'a> {
         if hdr_size > stored.len() || hdr_pos > hdr_size {
             return Err(SqliteError::corrupt_bkpt("record header exceeds record length"));
         }
+        // sqlite3VdbeRecordCompareWithSkip: "d1 = szHdr1; if( d1>(unsigned)nKey1 ) corrupt"
         let mut body_pos = hdr_size;
         for (col_idx, key_field) in self.fields[..self.n_fields].iter().enumerate() {
             if hdr_pos >= hdr_size {
@@ -1809,10 +1880,12 @@ impl<'a> RawRecordKey<'a> {
                 && let Some(len) = int_serial_len(stored[hdr_pos])
             {
                 let end = body_pos + len;
-                if end > stored.len() {
-                    return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
-                }
-                let stored_int = read_int_serial(stored[hdr_pos], &stored[body_pos..end]);
+                // (C reads the integer without a bound: the bytes past the record are
+                // the zeroed tail of its buffer)
+                let mut pad = [0u8; 8];
+                let avail = stored.len().saturating_sub(body_pos).min(len);
+                pad[..avail].copy_from_slice(&stored[body_pos..body_pos + avail]);
+                let stored_int = read_int_serial(stored[hdr_pos], &pad[..len]);
                 if stored_int != key_int {
                     let ord = stored_int.cmp(&key_int);
                     let desc = orders.get(col_idx).is_some_and(|spec| spec.desc);
@@ -1820,6 +1893,10 @@ impl<'a> RawRecordKey<'a> {
                 }
                 hdr_pos += 1;
                 body_pos = end;
+                // "d1 += sqlite3VdbeSerialTypeLen(serial_type); if( d1>(unsigned)nKey1 ) break;"
+                if body_pos > stored.len() {
+                    break;
+                }
                 continue;
             }
 
@@ -1829,10 +1906,26 @@ impl<'a> RawRecordKey<'a> {
             let end = body_pos
                 .checked_add(len)
                 .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
-            if end > stored.len() {
-                return Err(SqliteError::corrupt_bkpt(ErrorCode::Corrupt.as_str()));
-            }
-            let stored_field = RawField::from_serial(st, &stored[body_pos..end])?;
+            let mut pad = [0u8; 8];
+            let stored_field = if end <= stored.len() {
+                RawField::from_serial(st, &stored[body_pos..end])?
+            } else if st >= 12 {
+                // A string or blob past the end is corruption only when its content is
+                // compared (a string with a string, a blob with a blob); otherwise the classes
+                // decide.
+                let is_text = st & 1 == 1;
+                let key_is_text = matches!(*key_field, RawKeyField::AsciiText(_) | RawKeyField::Other(RawField::Text(_)));
+                let key_is_blob = matches!(*key_field, RawKeyField::Other(RawField::Blob(_)));
+                if (is_text && key_is_text) || (!is_text && key_is_blob) {
+                    return Err(SqliteError::corrupt_bkpt("record field past the end"));
+                }
+                if is_text { RawField::Text(&[]) } else { RawField::Blob(&[]) }
+            } else {
+                // (a number is read without a bound)
+                let avail = stored.len().saturating_sub(body_pos).min(len);
+                pad[..avail].copy_from_slice(&stored[body_pos..body_pos + avail]);
+                RawField::from_serial(st, &pad[..len])?
+            };
             let default_spec;
             let spec = match orders.get(col_idx) {
                 Some(spec) => spec,
@@ -1868,6 +1961,10 @@ impl<'a> RawRecordKey<'a> {
                 return Ok(cmp);
             }
             body_pos = end;
+            // "if( d1>(unsigned)nKey1 ) break;"
+            if body_pos > stored.len() {
+                break;
+            }
         }
         Ok(Ordering::Equal)
     }
@@ -2093,14 +2190,15 @@ mod tests {
             }
         }
 
-        // A truncated integer body is reported as corruption on either side.
+        // A truncated integer body: sqlite3VdbeRecordCompareWithSkip reads the stored (left)
+        // integer without a bound (the missing bytes are the zeroed tail of the buffer), and
+        // sqlite3VdbeRecordUnpack makes the truncated field of the key (right) a NULL.
         let full = encode_record(&[Value::Integer(5), Value::Integer(70_000)]);
         let cut = &full[..full.len() - 1];
-        for (l, r) in [(cut, full.as_slice()), (full.as_slice(), cut)] {
-            let err =
-                compare_raw_records_with_encoding(l, r, None, &[], TextEncoding::Utf8).unwrap_err();
-            assert_eq!(err.code, crate::ErrorCode::Corrupt);
-        }
+        let got = compare_raw_records_with_encoding(cut, &full, None, &[], TextEncoding::Utf8).unwrap();
+        assert_eq!(got, Ordering::Less, "70000 with its last byte zeroed");
+        let got = compare_raw_records_with_encoding(&full, cut, None, &[], TextEncoding::Utf8).unwrap();
+        assert_eq!(got, Ordering::Greater, "70000 against NULL");
     }
 
     /// `IntRangeProbe::compare` may only answer when `compare_raw_record_range` succeeds, and
