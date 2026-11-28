@@ -4311,6 +4311,15 @@ fn db_eval(
                                 return Err(ctrl);
                             }
                         }
+                    } else if EXEC_PRINTF_MODE.with(std::cell::Cell::get) {
+                        // test1.c exec_printf_cb(): the column names before the first row the
+                        // whole sqlite3_exec() returns, and "NULL" for a NULL value
+                        if !EXEC_PRINTF_HEADED.with(|h| h.replace(true)) {
+                            flat_out.extend(cols.iter().cloned());
+                        }
+                        for v in row.values() {
+                            flat_out.push(if v.is_null() { "NULL".to_string() } else { value_to_tcl_str(v, "") });
+                        }
                     } else {
                         for v in row.values() {
                             flat_out.push(value_to_tcl_str(v, &nv));
@@ -4443,7 +4452,19 @@ fn run_sql_exec_with_headers(
     db_id: DbId,
     sql: &str,
 ) -> TclResult<Vec<String>> {
-    run_sql_flat(host, interp, db_id, sql)
+    let prev = EXEC_PRINTF_MODE.with(|m| m.replace(true));
+    let prev_headed = EXEC_PRINTF_HEADED.with(|h| h.replace(false));
+    let r = run_sql_flat(host, interp, db_id, sql);
+    EXEC_PRINTF_MODE.with(|m| m.set(prev));
+    EXEC_PRINTF_HEADED.with(|h| h.set(prev_headed));
+    r
+}
+
+thread_local! {
+    /// db_eval runs on behalf of test1.c's sqlite3_exec (exec_printf_cb output).
+    static EXEC_PRINTF_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// exec_printf_cb() has written the column names (the DString is not empty).
+    static EXEC_PRINTF_HEADED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn cmd_do_test(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
