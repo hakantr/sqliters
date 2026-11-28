@@ -1467,7 +1467,22 @@ impl Schema {
                                         }
                                     }
                                 }
-                                let (mut tbl, autos) = build_table_schema_from_ast(&ct, rootpage)?;
+                                // sqlite3InitCallback: an error of the statement is
+                                // corruptSchema(..., sqlite3_errmsg(db)); with writable_schema
+                                // (SQLITE_NoSchemaError) the object is left out and the schema
+                                // still loads
+                                let (mut tbl, autos) = match build_table_schema_from_ast(&ct, rootpage) {
+                                    Ok(built) => built,
+                                    Err(_) if writable_schema => continue,
+                                    Err(e) if e.code == ErrorCode::Error => {
+                                        return Err(corrupt_schema_ddl_err(
+                                            &name,
+                                            &sql_text,
+                                            Some(&e.message),
+                                        ));
+                                    }
+                                    Err(e) => return Err(e),
+                                };
                                 tbl.schema_rowid = rowid;
                                 tbl.name = name.clone();
                                 tbl.raw_sql = sql_text;
