@@ -9945,6 +9945,12 @@ fn cmd_api_close(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
             API_CLOSED.with(|c| c.borrow_mut().insert(format!("0x{:x}", db_id.0)));
             if let Some(n) = name {
                 delete_host_cmd_if_exists(host, interp, &n);
+                // (the Tcl command of the connection stays: its "close" method deletes it,
+                // the sqlite3_close() it makes on the freed handle being harmless)
+                let n = crate::list::format_list_elem(&n);
+                let _ = interp.eval(&format!(
+                    "proc {n} {{args}} {{ if {{[lindex $args 0] eq \"close\"}} {{ rename {n} {{}}; return {{}} }}; error \"library routine called out of sequence\" }}"
+                ));
             }
             Ok("SQLITE_OK".to_string())
         }
