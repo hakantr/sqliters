@@ -9087,6 +9087,7 @@ impl ConnectionInner {
             || vdbe_host::exec_switch_on()
             || self.trace_hook.is_some()
             || self.authorizer.is_some()
+            || self.db_set.c_query_only()
             || self.count_changes
             || self.writable_schema
             || self.mutation_pipeline.has_update_hook()
@@ -17458,6 +17459,7 @@ fn try_fast_compiled_main_write_fields(
         || inner.trace_hook.is_some()
         || inner.count_changes
         || inner.writable_schema
+        || inner.db_set.c_query_only()
         || inner.mutation_pipeline.has_update_hook()
         || inner.mutation_pipeline.is_trace_enabled()
         || !inner.db_set.open_blobs().is_empty()

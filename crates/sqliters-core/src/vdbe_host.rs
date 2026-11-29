@@ -2592,6 +2592,9 @@ macro_rules! host_common {
 }
 
 impl VdbeHost for MachineHost<'_> {
+    fn query_only(&self) -> bool {
+        self.inner.db_set.c_query_only()
+    }
     fn binary_sorter_worker_threads(&mut self) -> i32 {
         self.dbs().worker_threads_limit
     }
@@ -3012,6 +3015,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.ctx.mutation_pipeline.invoke_update_hook(op, &db_name, table, rowid)
     }
 
+    fn query_only(&self) -> bool {
+        self.ctx.db_set.c_query_only()
+    }
     fn corrupt_rdonly(&self) -> bool {
         self.ctx.db_set.corrupt_rdonly()
     }

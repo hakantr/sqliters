@@ -909,6 +909,11 @@ impl DatabaseSet {
         self.c_flags_toggled & sqliters_codegen::consts::SQLITE_DeferFKs != 0
     }
 
+    /// `db->flags & SQLITE_QueryOnly` (PRAGMA query_only; the default is off).
+    pub(crate) const fn c_query_only(&self) -> bool {
+        self.c_flags_toggled & sqliters_codegen::consts::SQLITE_QueryOnly != 0
+    }
+
     /// `db->flags & SQLITE_IgnoreChecks` (the reference default is off).
     pub(crate) const fn c_ignore_checks(&self) -> bool {
         self.c_flags_toggled & sqliters_codegen::consts::SQLITE_IgnoreChecks != 0

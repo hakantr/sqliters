@@ -837,6 +837,10 @@ impl ExecContext<'_> {
     /// Ensures `db_id` has an active `Write` transaction (`OP_Transaction` `P2 = 1`) and
     /// initializes any active SQL savepoints + statement subsavepoint on `db_id`'s pager.
     pub(crate) fn ensure_write_db(&mut self, db_id: DatabaseId, check_schema: bool) -> Result<()> {
+        // OP_Transaction (P2 != 0): "if( pOp->p2 && (db->flags & SQLITE_QueryOnly)!=0 )"
+        if self.db_set.c_query_only() {
+            return Err(SqliteError::new(ErrorCode::ReadOnly, "attempt to write a readonly database"));
+        }
         if db_id == DatabaseId::TEMP && !self.db_set.is_temp_open() {
             let enc = self.encoding();
             self.db_set.ensure_temp_open(enc, *self.writable_schema)?;
