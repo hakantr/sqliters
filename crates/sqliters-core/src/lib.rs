@@ -16091,6 +16091,15 @@ impl Statement {
             }
 
             RunningExec::MaterializedNoLock { rows, explain } => {
+                // sqlite3VdbeList: "if( AtomicLoad(&db->u1.isInterrupted) ){ p->rc =
+                // SQLITE_INTERRUPT; rc = SQLITE_ERROR; sqlite3VdbeError(p, ...); }"
+                if let Some(prog) = explain.clone()
+                    && let Err(e) = inner.check_any_interrupted()
+                {
+                    let _ = inner.finish_explain(hid, &prog, shared);
+                    self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
+                    return Err(e);
+                }
                 if let Some(vals) = rows.next() {
                     Ok(StepResult::Row(Row::new(vals)))
                 } else if explain.is_some() {
