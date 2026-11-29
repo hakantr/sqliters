@@ -45808,7 +45808,7 @@ fn exec_alter_constraint(
     ctx.ensure_write_db(db_id, true)?;
     let qi = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     // "SELECT sqlite_fail('constraint failed', SQLITE_CONSTRAINT) FROM ... WHERE ..."
-    let mut fail_if_rows = |ctx: &mut ExecContext<'_>, sql: String| -> Result<()> {
+    let fail_if_rows = |ctx: &mut ExecContext<'_>, sql: String| -> Result<()> {
         let (Some(Stmt::Select(sel)), _) = parse_one(&sql)? else {
             return Err(SqliteError::misuse("internal select did not parse"));
         };

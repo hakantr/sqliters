@@ -606,12 +606,16 @@ impl<'a> AuthWalkCtx<'a> {
                 } else {
                     AuthorizerAction::CreateTable
                 };
-                if self.check(action, Some(&name.name), None, Some(&db_name))?
+                if self.check_schema_write(AuthorizerAction::Insert, db_id, &db_name)?
                     == AuthorizerResult::Ignore
+                    || self.check(action, Some(&name.name), None, Some(&db_name))?
+                        == AuthorizerResult::Ignore
                 {
                     return Ok(false);
                 }
-                self.authorize_select_stmt(query, outer_scopes)
+                let keep = self.authorize_select_stmt(query, outer_scopes)?;
+                self.authorize_end_table_update(db_id, &db_name)?;
+                Ok(keep)
             }
             Stmt::CreateVirtualTable {
                 name, module_name, ..
@@ -623,23 +627,12 @@ impl<'a> AuthWalkCtx<'a> {
                         .unwrap_or(&table.module_name).to_owned();
                     return self.authorize_drop_virtual_table(db_id, &table_name, &module);
                 }
-                let Some((db_id, _)) = self.db_set.find_relation_in_set(name)? else {
+                let Some((db_id, rel)) = self.db_set.find_relation_in_set(name)? else {
                     // The executor reports a missing table or accepts IF EXISTS.
                     return Ok(true);
                 };
-                let db_name = self.slot_name(db_id);
-                let action = if db_id == DatabaseId::TEMP {
-                    AuthorizerAction::DropTempTable
-                } else {
-                    AuthorizerAction::DropTable
-                };
-                if self.check(action, Some(&name.name), None, Some(&db_name))?
-                    == AuthorizerResult::Ignore
-                {
-                    return Ok(false);
-                }
-                self.authorize_drop_statistics(db_id, &db_name)?;
-                Ok(true)
+                let is_object_view = matches!(rel, crate::db_set::ResolvedRelation::View(_));
+                self.authorize_drop_table_or_view(db_id, &name.name, false, is_object_view)
             }
             Stmt::CreateIndex(ci) => self.authorize_create_index(ci),
             Stmt::DropIndex { name, .. } => {
@@ -667,29 +660,35 @@ impl<'a> AuthWalkCtx<'a> {
                     AuthorizerAction::DropIndex
                 };
                 let arg2 = (!tbl_name.is_empty()).then_some(tbl_name.as_str());
-                Ok(self.check(action, Some(&name.name), arg2, Some(&db_name))?
-                    != AuthorizerResult::Ignore)
+                if tbl_name.is_empty() {
+                    // (no such index: the executor reports it or accepts IF EXISTS)
+                    return Ok(true);
+                }
+                // sqlite3DropIndex: SQLITE_DELETE on the schema table, SQLITE_DROP_INDEX, then
+                // "DELETE FROM sqlite_master WHERE name=.. AND type='index'", the statistics
+                // and destroyRootPage's "UPDATE sqlite_master SET rootpage=.. WHERE ..".
+                if self.check_schema_write(AuthorizerAction::Delete, db_id, &db_name)?
+                    == AuthorizerResult::Ignore
+                {
+                    return Ok(false);
+                }
+                if self.check(action, Some(&name.name), arg2, Some(&db_name))?
+                    == AuthorizerResult::Ignore
+                {
+                    return Ok(false);
+                }
+                self.authorize_schema_delete(db_id, &db_name, "name")?;
+                self.authorize_clear_stat_tables(db_id, &db_name, "idx")?;
+                self.authorize_destroy_root_page(db_id, &db_name)?;
+                Ok(true)
             }
             Stmt::CreateView(cv) => self.authorize_create_view(cv),
             Stmt::DropView { name, .. } => {
-                let db_id = if let Some(ref s) = name.schema {
-                    self.db_set.find_db_id(s).unwrap_or(DatabaseId::MAIN)
-                } else {
-                    self.db_set
-                        .find_relation_in_set(name)
-                        .ok()
-                        .flatten()
-                        .map(|(id, _)| id)
-                        .unwrap_or(DatabaseId::MAIN)
+                let Some((db_id, rel)) = self.db_set.find_relation_in_set(name).ok().flatten() else {
+                    return Ok(true);
                 };
-                let db_name = self.slot_name(db_id);
-                let action = if db_id == DatabaseId::TEMP {
-                    AuthorizerAction::DropTempView
-                } else {
-                    AuthorizerAction::DropView
-                };
-                Ok(self.check(action, Some(&name.name), None, Some(&db_name))?
-                    != AuthorizerResult::Ignore)
+                let is_object_view = matches!(rel, crate::db_set::ResolvedRelation::View(_));
+                self.authorize_drop_table_or_view(db_id, &name.name, true, is_object_view)
             }
             Stmt::CreateTrigger(ct) => self.authorize_create_trigger(ct),
             Stmt::DropTrigger { name, .. } => {
@@ -704,15 +703,10 @@ impl<'a> AuthWalkCtx<'a> {
                             .unwrap_or(DatabaseId::MAIN);
                         (id, String::new())
                     };
-                let db_name = self.slot_name(db_id);
-                let action = if db_id == DatabaseId::TEMP {
-                    AuthorizerAction::DropTempTrigger
-                } else {
-                    AuthorizerAction::DropTrigger
-                };
-                let arg2 = (!tbl_name.is_empty()).then_some(tbl_name.as_str());
-                Ok(self.check(action, Some(&name.name), arg2, Some(&db_name))?
-                    != AuthorizerResult::Ignore)
+                if tbl_name.is_empty() {
+                    return Ok(true);
+                }
+                Ok(self.authorize_drop_trigger_ptr(db_id, &name.name, &tbl_name)?)
             }
             Stmt::AlterTable { table, action } => {
                 let db_id = if let Some(ref s) = table.schema {
@@ -950,23 +944,11 @@ impl<'a> AuthWalkCtx<'a> {
             }
         }
         // sqlite3CodeDropTable generates a separate DELETE for the matching catalog rows.
-        self.authorize_drop_statistics(db_id, &db_name)?;
-        self.check(AuthorizerAction::Delete, Some(catalog), None, Some(&db_name))?;
+        self.authorize_clear_stat_tables(db_id, &db_name, "tbl")?;
+        self.authorize_schema_delete(db_id, &db_name, "tbl_name")?;
         Ok(true)
     }
 
-    fn authorize_drop_statistics(&mut self, db_id: DatabaseId, db_name: &str) -> Result<()> {
-        if let Some(slot) = self.db_set.slot(db_id)
-            && slot.schema.find_user_table("sqlite_stat1").is_some()
-        {
-            for table in ["sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"] {
-                if slot.schema.find_user_table(table).is_some() {
-                    self.check(AuthorizerAction::Delete, Some(table), None, Some(db_name))?;
-                }
-            }
-        }
-        Ok(())
-    }
 
     fn authorize_create_table(&mut self, ct: &mut CreateTableStmt) -> Result<bool> {
         let db_id = if ct.temp
@@ -990,6 +972,10 @@ impl<'a> AuthWalkCtx<'a> {
         } else {
             AuthorizerAction::CreateTable
         };
+        // sqlite3StartTable: SQLITE_INSERT on the schema table, then SQLITE_CREATE_TABLE
+        if self.check_schema_write(AuthorizerAction::Insert, db_id, &db_name)? == AuthorizerResult::Ignore {
+            return Ok(false);
+        }
         if self.check(action, Some(&ct.name.name), None, Some(&db_name))?
             == AuthorizerResult::Ignore
         {
@@ -999,25 +985,353 @@ impl<'a> AuthWalkCtx<'a> {
         let cols: Vec<String> = ct.columns.iter().map(|c| c.name.clone()).collect();
         let self_scope = vec![AuthSourceTable {
             db_id: Some(db_id),
-            db_name: Some(db_name),
+            db_name: Some(db_name.clone()),
             table_name: ct.name.name.clone(),
             alias: None,
             columns: cols,
             has_rowid: !ct.without_rowid,
             ipk_column: None,
-            fires_read: false,
+            fires_read: true,
             pragma_read_usage: None,
             qualified_only: false,
         }];
+        let scopes = std::slice::from_ref(&self_scope);
+        let tbl = ct.name.name.clone();
+        // The parser actions, in order: a DEFAULT asks for its functions (sqlite3FuncAuth), a
+        // PRIMARY KEY that is not the INTEGER PRIMARY KEY and a UNIQUE constraint create their
+        // automatic index (sqlite3CreateIndex) at once.
+        let mut auto_indexes: Vec<Vec<String>> = Vec::new();
+        let mut ipk_column: Option<String> = None;
+        let mut autoinc = false;
         for col_def in &mut ct.columns {
-            self.authorize_column_def(col_def, &empty_ctes, std::slice::from_ref(&self_scope))?;
+            let col_name = col_def.name.clone();
+            let is_integer = col_def.type_name.trim().eq_ignore_ascii_case("integer");
+            for cc in &mut col_def.constraints {
+                match cc {
+                    sqliters_syntax::ColumnConstraint::Default(e) => {
+                        self.authorize_default_functions(e)?;
+                    }
+                    sqliters_syntax::ColumnConstraint::PrimaryKey { desc, autoincrement, .. } => {
+                        autoinc |= *autoincrement;
+                        if is_integer && !*desc {
+                            ipk_column = Some(col_name.clone());
+                        } else {
+                            self.authorize_auto_index(db_id, &db_name, &tbl, &mut auto_indexes, vec![col_name.clone()], scopes)?;
+                        }
+                    }
+                    sqliters_syntax::ColumnConstraint::Unique { .. } => {
+                        self.authorize_auto_index(db_id, &db_name, &tbl, &mut auto_indexes, vec![col_name.clone()], scopes)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for tc in &ct.constraints {
+            match tc {
+                sqliters_syntax::TableConstraint::PrimaryKey { columns, autoincrement, .. } => {
+                    autoinc |= *autoincrement;
+                    let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+                    let single_integer = columns.len() == 1
+                        && columns[0].expr.is_none()
+                        && !columns[0].desc
+                        && ct.columns.iter().any(|c| {
+                            c.name.eq_ignore_ascii_case(&columns[0].name)
+                                && c.type_name.trim().eq_ignore_ascii_case("integer")
+                        });
+                    if single_integer {
+                        ipk_column = Some(names[0].clone());
+                    } else {
+                        self.authorize_auto_index(db_id, &db_name, &tbl, &mut auto_indexes, names, scopes)?;
+                    }
+                }
+                sqliters_syntax::TableConstraint::Unique { columns, .. } => {
+                    let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+                    self.authorize_auto_index(db_id, &db_name, &tbl, &mut auto_indexes, names, scopes)?;
+                }
+                _ => {}
+            }
+        }
+        // sqlite3EndTable: convertToWithoutRowidTable (the PRIMARY KEY index of an INTEGER
+        // PRIMARY KEY), the CHECK constraints, the generated columns, then
+        // "UPDATE sqlite_schema SET type=.., name=.., tbl_name=.., rootpage=.., sql=.. WHERE
+        // rowid=#N" and, for AUTOINCREMENT, "CREATE TABLE sqlite_sequence(name,seq)".
+        if ct.without_rowid
+            && let Some(ipk) = ipk_column.clone()
+        {
+            self.authorize_auto_index(db_id, &db_name, &tbl, &mut auto_indexes, vec![ipk], scopes)?;
+        }
+        // (the CHECK list follows the source: every column definition comes before the table
+        // constraints)
+        for col_def in &mut ct.columns {
+            for cc in &mut col_def.constraints {
+                if let sqliters_syntax::ColumnConstraint::Check { expr, .. } = cc {
+                    self.authorize_expr(expr, &empty_ctes, scopes)?;
+                }
+            }
         }
         for tc in &mut ct.constraints {
             if let sqliters_syntax::TableConstraint::Check { expr, .. } = tc {
-                self.authorize_expr(expr, &empty_ctes, std::slice::from_ref(&self_scope))?;
+                self.authorize_expr(expr, &empty_ctes, scopes)?;
+            }
+        }
+        for col_def in &mut ct.columns {
+            for cc in &mut col_def.constraints {
+                if let sqliters_syntax::ColumnConstraint::Generated { expr, .. } = cc {
+                    self.authorize_expr(expr, &empty_ctes, scopes)?;
+                }
+            }
+        }
+        self.authorize_end_table_update(db_id, &db_name)?;
+        if autoinc
+            && self
+                .db_set
+                .slot(db_id)
+                .is_none_or(|s| s.schema.find_user_table("sqlite_sequence").is_none())
+        {
+            self.check_schema_write(AuthorizerAction::Insert, db_id, &db_name)?;
+            let action = if db_id == DatabaseId::TEMP {
+                AuthorizerAction::CreateTempTable
+            } else {
+                AuthorizerAction::CreateTable
+            };
+            self.check(action, Some("sqlite_sequence"), None, Some(&db_name))?;
+            self.authorize_end_table_update(db_id, &db_name)?;
+        }
+        Ok(true)
+    }
+
+    /// sqlite3DropTable for DROP TABLE (`is_drop_view` false) or DROP VIEW: SQLITE_DELETE on the
+    /// schema table, SQLITE_DROP_[TEMP_]TABLE|VIEW, SQLITE_DELETE on the object; then (not for
+    /// DROP VIEW, and only for an object of the right kind) the statistics, the triggers,
+    /// sqlite_sequence, "DELETE FROM sqlite_master WHERE tbl_name=.. and type!='trigger'" and
+    /// destroyTable.
+    fn authorize_drop_table_or_view(
+        &mut self,
+        db_id: DatabaseId,
+        name: &str,
+        is_drop_view: bool,
+        is_object_view: bool,
+    ) -> Result<bool> {
+        let db_name = self.slot_name(db_id);
+        let (tbl_name, autoinc, roots) = match self.db_set.slot(db_id) {
+            Some(slot) => {
+                if let Some(t) = slot.schema.find_user_table(name) {
+                    let n = 1 + slot.schema.indexes_for_table(&t.name).iter().filter(|i| i.root_pgno > 0).count();
+                    (t.name.clone(), t.autoincrement, n)
+                } else if let Some(v) = slot.schema.find_view(name) {
+                    (v.name.clone(), false, 0)
+                } else {
+                    (name.to_owned(), false, 0)
+                }
+            }
+            None => (name.to_owned(), false, 0),
+        };
+        if self.check_schema_write(AuthorizerAction::Delete, db_id, &db_name)? == AuthorizerResult::Ignore {
+            return Ok(false);
+        }
+        let temp = db_id == DatabaseId::TEMP;
+        let action = match (is_drop_view, temp) {
+            (true, true) => AuthorizerAction::DropTempView,
+            (true, false) => AuthorizerAction::DropView,
+            (false, true) => AuthorizerAction::DropTempTable,
+            (false, false) => AuthorizerAction::DropTable,
+        };
+        if self.check(action, Some(&tbl_name), None, Some(&db_name))? == AuthorizerResult::Ignore {
+            return Ok(false);
+        }
+        if self.check(AuthorizerAction::Delete, Some(&tbl_name), None, Some(&db_name))?
+            == AuthorizerResult::Ignore
+        {
+            return Ok(false);
+        }
+        // ("table %s may not be dropped" / "use DROP TABLE|VIEW" come next: nothing more)
+        if is_reserved_sqlite_table(&tbl_name) || is_drop_view != is_object_view {
+            return Ok(true);
+        }
+        if !is_drop_view {
+            self.authorize_clear_stat_tables(db_id, &db_name, "tbl")?;
+        }
+        // sqlite3TriggerList: the temp triggers on the table, then its own
+        for (tdb, trig) in self.triggers_on_table(db_id, &tbl_name) {
+            self.authorize_drop_trigger_ptr(tdb, &trig, &tbl_name)?;
+        }
+        if autoinc {
+            self.check(AuthorizerAction::Delete, Some("sqlite_sequence"), None, Some(&db_name))?;
+            self.check_read(db_id, &db_name, "sqlite_sequence", "name")?;
+        }
+        self.authorize_schema_delete(db_id, &db_name, "tbl_name")?;
+        if !is_object_view {
+            for _ in 0..roots {
+                self.authorize_destroy_root_page(db_id, &db_name)?;
             }
         }
         Ok(true)
+    }
+
+    /// The triggers sqlite3TriggerList finds for a table: temp triggers on it first.
+    fn triggers_on_table(&self, db_id: DatabaseId, tbl_name: &str) -> Vec<(DatabaseId, String)> {
+        let mut out = Vec::new();
+        if db_id != DatabaseId::TEMP
+            && let (Some(temp), Some(target)) = (self.db_set.slot(DatabaseId::TEMP), self.db_set.slot(db_id))
+        {
+            for tr in temp.schema.triggers.iter().rev() {
+                if tr.is_active()
+                    && tr.tbl_name.eq_ignore_ascii_case(tbl_name)
+                    && tr.target_schema_instance_id == Some(target.schema_instance_id)
+                {
+                    out.push((DatabaseId::TEMP, tr.name.clone()));
+                }
+            }
+        }
+        if let Some(slot) = self.db_set.slot(db_id) {
+            for tr in slot.schema.triggers_for_table(tbl_name).iter().rev() {
+                if db_id == DatabaseId::TEMP || tr.target_schema_instance_id.is_none() {
+                    out.push((db_id, tr.name.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// sqlite3DropTriggerPtr: SQLITE_DROP_[TEMP_]TRIGGER, SQLITE_DELETE on the schema table,
+    /// then "DELETE FROM sqlite_master WHERE name=.. AND type='trigger'".
+    fn authorize_drop_trigger_ptr(&mut self, db_id: DatabaseId, trig: &str, tbl: &str) -> Result<bool> {
+        let db_name = self.slot_name(db_id);
+        let action = if db_id == DatabaseId::TEMP {
+            AuthorizerAction::DropTempTrigger
+        } else {
+            AuthorizerAction::DropTrigger
+        };
+        if self.check(action, Some(trig), Some(tbl), Some(&db_name))? == AuthorizerResult::Ignore
+            || self.check_schema_write(AuthorizerAction::Delete, db_id, &db_name)?
+                == AuthorizerResult::Ignore
+        {
+            return Ok(false);
+        }
+        self.authorize_schema_delete(db_id, &db_name, "name")?;
+        Ok(true)
+    }
+
+    /// A nested "DELETE FROM <db>.sqlite_master WHERE <col>=.. AND type..": SQLITE_DELETE, then
+    /// the reads of the WHERE clause.
+    fn authorize_schema_delete(&mut self, db_id: DatabaseId, db_name: &str, col: &str) -> Result<()> {
+        let master = Self::schema_table_name(db_id);
+        self.check(AuthorizerAction::Delete, Some(master), None, Some(db_name))?;
+        self.check_read(db_id, db_name, master, col)?;
+        self.check_read(db_id, db_name, master, "type")?;
+        Ok(())
+    }
+
+    /// destroyRootPage: "UPDATE <db>.sqlite_master SET rootpage=.. WHERE #.. AND rootpage=#..".
+    fn authorize_destroy_root_page(&mut self, db_id: DatabaseId, db_name: &str) -> Result<()> {
+        let master = Self::schema_table_name(db_id);
+        self.check(AuthorizerAction::Update, Some(master), Some("rootpage"), Some(db_name))?;
+        self.check_read(db_id, db_name, master, "rootpage")?;
+        Ok(())
+    }
+
+    /// sqlite3ClearStatTables: "DELETE FROM <db>.sqlite_statN WHERE <col>=.." for each
+    /// statistics table that exists.
+    fn authorize_clear_stat_tables(&mut self, db_id: DatabaseId, db_name: &str, col: &str) -> Result<()> {
+        for table in ["sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"] {
+            let exists = self
+                .db_set
+                .slot(db_id)
+                .is_some_and(|s| s.schema.find_user_table(table).is_some());
+            if exists {
+                self.check(AuthorizerAction::Delete, Some(table), None, Some(db_name))?;
+                self.check_read(db_id, db_name, table, col)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The schema table of a database as C names it (LEGACY_SCHEMA_TABLE / the temp one).
+    fn schema_table_name(db_id: DatabaseId) -> &'static str {
+        if db_id == DatabaseId::TEMP { "sqlite_temp_master" } else { "sqlite_master" }
+    }
+
+    /// `sqlite3AuthCheck(pParse, SQLITE_INSERT|SQLITE_DELETE, SCHEMA_TABLE(iDb), 0, zDb)`.
+    fn check_schema_write(
+        &mut self,
+        action: AuthorizerAction,
+        db_id: DatabaseId,
+        db_name: &str,
+    ) -> Result<AuthorizerResult> {
+        self.check(action, Some(Self::schema_table_name(db_id)), None, Some(db_name))
+    }
+
+    /// sqlite3EndTable's nested "UPDATE <db>.sqlite_master SET type=.., name=.., tbl_name=..,
+    /// rootpage=#.., sql=.. WHERE rowid=#..": SQLITE_UPDATE for each column, then the read
+    /// of the rowid.
+    fn authorize_end_table_update(&mut self, db_id: DatabaseId, db_name: &str) -> Result<()> {
+        let master = Self::schema_table_name(db_id);
+        for col in ["type", "name", "tbl_name", "rootpage", "sql"] {
+            self.check(AuthorizerAction::Update, Some(master), Some(col), Some(db_name))?;
+        }
+        self.check_read(db_id, db_name, master, "ROWID")?;
+        Ok(())
+    }
+
+    /// sqlite3CreateIndex for a PRIMARY KEY or UNIQUE constraint of a CREATE TABLE: SQLITE_INSERT
+    /// on the schema table, SQLITE_CREATE_INDEX for sqlite_autoindex_<table>_<n>, the reads of
+    /// the indexed columns, and the nested "INSERT INTO sqlite_master VALUES('index', ...)"
+    /// unless the same index exists already.
+    fn authorize_auto_index(
+        &mut self,
+        db_id: DatabaseId,
+        db_name: &str,
+        tbl: &str,
+        existing: &mut Vec<Vec<String>>,
+        cols: Vec<String>,
+        scopes: &[Vec<AuthSourceTable>],
+    ) -> Result<()> {
+        let idx_name = format!("sqlite_autoindex_{tbl}_{}", existing.len() + 1);
+        self.check_schema_write(AuthorizerAction::Insert, db_id, db_name)?;
+        let action = if db_id == DatabaseId::TEMP {
+            AuthorizerAction::CreateTempIndex
+        } else {
+            AuthorizerAction::CreateIndex
+        };
+        self.check(action, Some(&idx_name), Some(tbl), Some(db_name))?;
+        let empty_ctes = HashMap::new();
+        for c in &cols {
+            let mut e = Expr::Column(ColumnRef {
+                schema: None,
+                table: None,
+                column: c.clone(),
+                double_quoted: false,
+            });
+            self.authorize_expr(&mut e, &empty_ctes, scopes)?;
+        }
+        let duplicate = existing.iter().any(|ix| {
+            ix.len() == cols.len() && ix.iter().zip(&cols).all(|(a, b)| a.eq_ignore_ascii_case(b))
+        });
+        if !duplicate {
+            self.check_schema_write(AuthorizerAction::Insert, db_id, db_name)?;
+            existing.push(cols);
+        }
+        Ok(())
+    }
+
+    /// sqlite3FuncAuth: the functions of a DEFAULT expression, in tree order; a refusal is
+    /// "not authorized to use function: <name>".
+    fn authorize_default_functions(&mut self, e: &Expr) -> Result<()> {
+        let mut names = Vec::new();
+        collect_function_names(e, &mut names);
+        for name in names {
+            let r = self.check(AuthorizerAction::Function, None, Some(&name.to_ascii_lowercase()), None);
+            match r {
+                Ok(AuthorizerResult::Ok) => {}
+                Ok(_) | Err(_) => {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        format!("not authorized to use function: {name}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn authorize_column_def(
@@ -1056,6 +1370,19 @@ impl<'a> AuthWalkCtx<'a> {
         } else {
             AuthorizerAction::CreateIndex
         };
+        // (an index of that name already: reported before any authorization)
+        if self
+            .db_set
+            .slot(db_id)
+            .is_some_and(|s| s.schema.find_index(&ci.name.name).is_some())
+        {
+            return Ok(true);
+        }
+        if self.check_schema_write(AuthorizerAction::Insert, db_id, &db_name)?
+            == AuthorizerResult::Ignore
+        {
+            return Ok(false);
+        }
         if self.check(
             action,
             Some(&ci.name.name),
@@ -1068,7 +1395,7 @@ impl<'a> AuthWalkCtx<'a> {
         let empty_ctes = HashMap::new();
         let (src, _) = self.resolve_source_relation(
             &QualifiedName {
-                schema: Some(db_name),
+                schema: Some(db_name.clone()),
                 name: ci.table_name.clone(),
             },
             None,
@@ -1076,14 +1403,26 @@ impl<'a> AuthWalkCtx<'a> {
             &[],
         )?;
         let scopes = vec![vec![src]];
-        for col in &mut ci.columns {
-            if let Some(ref mut e) = col.expr {
-                self.authorize_expr(e, &empty_ctes, &scopes)?;
-            }
-        }
+        // sqlite3CreateIndex resolves the WHERE clause of a partial index first, then each term
         if let Some(ref mut w) = ci.where_clause {
             self.authorize_expr(w, &empty_ctes, &scopes)?;
         }
+        for col in &mut ci.columns {
+            if let Some(ref mut e) = col.expr {
+                self.authorize_expr(e, &empty_ctes, &scopes)?;
+            } else {
+                let mut e = Expr::Column(ColumnRef {
+                    schema: None,
+                    table: None,
+                    column: col.name.clone(),
+                    double_quoted: col.name_double_quoted,
+                });
+                self.authorize_expr(&mut e, &empty_ctes, &scopes)?;
+            }
+        }
+        // "INSERT INTO sqlite_master VALUES('index', ..)", then sqlite3RefillIndex
+        self.check_schema_write(AuthorizerAction::Insert, db_id, &db_name)?;
+        self.check(AuthorizerAction::Reindex, Some(&ci.name.name), None, Some(&db_name))?;
         Ok(true)
     }
 
@@ -1109,10 +1448,16 @@ impl<'a> AuthWalkCtx<'a> {
         } else {
             AuthorizerAction::CreateView
         };
-        Ok(
-            self.check(action, Some(&cv.name.name), None, Some(&db_name))?
-                != AuthorizerResult::Ignore,
-        )
+        // sqlite3StartTable (isView), then sqlite3EndTable's nested UPDATE
+        if self.check_schema_write(AuthorizerAction::Insert, db_id, &db_name)?
+            == AuthorizerResult::Ignore
+            || self.check(action, Some(&cv.name.name), None, Some(&db_name))?
+                == AuthorizerResult::Ignore
+        {
+            return Ok(false);
+        }
+        self.authorize_end_table_update(db_id, &db_name)?;
+        Ok(true)
     }
 
     fn authorize_create_trigger(&mut self, ct: &mut CreateTriggerStmt) -> Result<bool> {
@@ -1148,12 +1493,31 @@ impl<'a> AuthWalkCtx<'a> {
         } else {
             AuthorizerAction::CreateTrigger
         };
-        Ok(self.check(
+        if self.check(
             action,
             Some(&ct.name.name),
             Some(&ct.on_table.name),
             Some(&db_name),
-        )? != AuthorizerResult::Ignore)
+        )? == AuthorizerResult::Ignore
+        {
+            return Ok(false);
+        }
+        // sqlite3BeginTrigger: SQLITE_INSERT on the schema table of the table's database;
+        // sqlite3FinishTrigger: "INSERT INTO <db>.sqlite_master VALUES('trigger', ..)"
+        let tab_db = self
+            .db_set
+            .find_relation_in_set(&ct.on_table)
+            .ok()
+            .flatten()
+            .map_or(db_id, |(id, _)| id);
+        let tab_db_name = self.slot_name(tab_db);
+        if self.check_schema_write(AuthorizerAction::Insert, tab_db, &tab_db_name)?
+            == AuthorizerResult::Ignore
+        {
+            return Ok(false);
+        }
+        self.check_schema_write(AuthorizerAction::Insert, db_id, &db_name)?;
+        Ok(true)
     }
 
     fn authorize_ctes(
@@ -2283,20 +2647,21 @@ impl<'a> AuthWalkCtx<'a> {
                 escape,
                 ..
             } => {
-                self.authorize_expr(v, ctes, scopes)?;
-                self.authorize_expr(pattern, ctes, scopes)?;
-                if let Some(esc) = escape {
-                    self.authorize_expr(esc, ctes, scopes)?;
-                }
+                // (parse.y codes "A LIKE B ESCAPE C" as like(B, A, C): resolveExprStep asks for
+                // the function before it visits the arguments in that order)
                 let fn_name = match op {
                     LikeOp::Like => "like",
                     LikeOp::Glob => "glob",
                     LikeOp::Regexp => "regexp",
                     LikeOp::Match => "match",
                 };
-                if self.check(AuthorizerAction::Function, None, Some(fn_name), None)?
-                    == AuthorizerResult::Ignore
-                {
+                let fn_auth = self.check(AuthorizerAction::Function, None, Some(fn_name), None)?;
+                self.authorize_expr(pattern, ctes, scopes)?;
+                self.authorize_expr(v, ctes, scopes)?;
+                if let Some(esc) = escape {
+                    self.authorize_expr(esc, ctes, scopes)?;
+                }
+                if fn_auth == AuthorizerResult::Ignore {
                     *expr = Expr::Null;
                 }
                 Ok(())
@@ -2532,4 +2897,85 @@ pub fn authorize_stmt_with_slot_and_fks(
     } else {
         Ok((None, ctx.ignored_fk_parent_tables))
     }
+}
+
+/// The function calls of an expression in tree order (a node before its operands), as
+/// sqlite3WalkExpr visits them for sqlite3FuncAuth.
+fn collect_function_names(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::FunctionCall { name, args, filter, .. } => {
+            out.push(name.clone());
+            for a in args.all_exprs() {
+                collect_function_names(a, out);
+            }
+            if let Some(f) = filter {
+                collect_function_names(f, out);
+            }
+        }
+        Expr::Like { op, expr, pattern, escape, .. } => {
+            out.push(
+                match op {
+                    LikeOp::Like => "like",
+                    LikeOp::Glob => "glob",
+                    LikeOp::Regexp => "regexp",
+                    LikeOp::Match => "match",
+                }
+                .to_owned(),
+            );
+            collect_function_names(pattern, out);
+            collect_function_names(expr, out);
+            if let Some(esc) = escape {
+                collect_function_names(esc, out);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. } => collect_function_names(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_function_names(left, out);
+            collect_function_names(right, out);
+        }
+        Expr::Between { expr, low, high, .. } => {
+            collect_function_names(expr, out);
+            collect_function_names(low, out);
+            collect_function_names(high, out);
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            if let Some(o) = operand {
+                collect_function_names(o, out);
+            }
+            for (w, t) in branches {
+                collect_function_names(w, out);
+                collect_function_names(t, out);
+            }
+            if let Some(el) = else_expr {
+                collect_function_names(el, out);
+            }
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_function_names(expr, out);
+            for x in list {
+                collect_function_names(x, out);
+            }
+        }
+        Expr::RowValue(items) => {
+            for x in items {
+                collect_function_names(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// tableMayNotBeDropped for the name: sqlite_ tables other than the statistics and
+/// sqlite_parameters.
+fn is_reserved_sqlite_table(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"sqlite_") {
+        let rest = &b[7..];
+        return !(rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"stat"))
+            && !(rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"parameters"));
+    }
+    false
 }
