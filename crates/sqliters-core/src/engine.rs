@@ -4491,6 +4491,12 @@ fn execute_write_body_inner(
             Ok(QueryOutput::default())
         }
         Stmt::DropTable { if_exists, name } => {
+            if *if_exists
+                && !matches!(ctx.db_set.find_relation_in_set(name), Ok(Some(_)))
+                && ctx.db_set.find_virtual_table_in_set(name).is_none()
+            {
+                verify_named_schema(ctx, name.schema.as_deref())?;
+            }
             let tbl_before = ctx.db_set.c_tbl_names();
             exec_drop_table(ctx, *if_exists, name)?;
             ctx.db_set.c_note_tbl_hash_change(&tbl_before);
@@ -4498,12 +4504,18 @@ fn execute_write_body_inner(
             Ok(QueryOutput::default())
         }
         Stmt::DropView { if_exists, name } => {
+            if *if_exists && !matches!(ctx.db_set.find_relation_in_set(name), Ok(Some(_))) {
+                verify_named_schema(ctx, name.schema.as_deref())?;
+            }
             let tbl_before = ctx.db_set.c_tbl_names();
             exec_drop_view(ctx, *if_exists, name)?;
             ctx.db_set.c_note_tbl_hash_change(&tbl_before);
             Ok(QueryOutput::default())
         }
         Stmt::DropTrigger { if_exists, name } => {
+            if *if_exists && ctx.db_set.find_trigger_in_set(name).is_none() {
+                verify_named_schema(ctx, name.schema.as_deref())?;
+            }
             exec_drop_trigger(ctx, *if_exists, name)?;
             Ok(QueryOutput::default())
         }
@@ -4513,6 +4525,9 @@ fn execute_write_body_inner(
             Ok(QueryOutput::default())
         }
         Stmt::DropIndex { if_exists, name } => {
+            if *if_exists && ctx.db_set.find_index_in_set(name).is_none() {
+                verify_named_schema(ctx, name.schema.as_deref())?;
+            }
             exec_drop_index(ctx, *if_exists, name)?;
             ctx.db_set.rebind_all_collations(ctx.collations);
             Ok(QueryOutput::default())
@@ -40279,6 +40294,17 @@ fn exec_create_table_as(
         let enc = ctx.encoding();
         ctx.db_set.ensure_temp_open(enc, *ctx.writable_schema)?;
     }
+    // sqlite3StartTable: an IF NOT EXISTS target found in the schema in memory codes
+    // sqlite3CodeVerifySchema, so a stale schema is read again before the statement is a no-op
+    if if_not_exists
+        && ctx.db_set.slot(db_id).is_some_and(|slot| {
+            slot.schema.find_user_table(&name.name).is_some()
+                || slot.schema.find_virtual_table(&name.name).is_some()
+                || slot.schema.find_view(&name.name).is_some()
+        })
+    {
+        ctx.ensure_read_db(db_id, true)?;
+    }
     let slot_name = {
         let slot = ctx
             .db_set
@@ -40588,7 +40614,22 @@ fn exec_create_view(ctx: &mut ExecContext<'_>, cv: &CreateViewStmt) -> Result<()
 }
 
 fn exec_create_trigger(ctx: &mut ExecContext<'_>, ct: &CreateTriggerStmt) -> Result<()> {
-    let plan = resolve_and_validate_create_trigger(ctx.db_set, ct, *ctx.writable_schema)?;
+    let mut plan = resolve_and_validate_create_trigger(ctx.db_set, ct, *ctx.writable_schema)?;
+    // sqlite3BeginTrigger: IF NOT EXISTS with the trigger in the schema in memory codes
+    // sqlite3CodeVerifySchema; a stale schema is read again and the statement prepared anew
+    if matches!(plan, CreateTriggerPlan::ExistingNoop) {
+        let trig_db = if ct.temp {
+            DatabaseId::TEMP
+        } else if let Some(ref s) = ct.name.schema {
+            ctx.db_set.find_db_id(s).unwrap_or(DatabaseId::MAIN)
+        } else if matches!(ctx.db_set.find_relation_in_set(&ct.on_table), Ok(Some((DatabaseId::TEMP, _)))) {
+            DatabaseId::TEMP
+        } else {
+            DatabaseId::MAIN
+        };
+        ctx.ensure_read_db(trig_db, true)?;
+        plan = resolve_and_validate_create_trigger(ctx.db_set, ct, *ctx.writable_schema)?;
+    }
     let CreateTriggerPlan::Create {
         trigger_db_id,
         target_schema_instance_id,
@@ -45785,6 +45826,24 @@ fn alter_eponymous_error(
             format!("table {epo_name} may not be altered")
         },
     ))
+}
+
+/// sqlite3CodeVerifyNamedSchema: a DROP ... IF EXISTS whose object is not in the schema in
+/// memory verifies the schema of the database it names (every database when unqualified), so a
+/// stale schema is read again before the statement does nothing.
+fn verify_named_schema(ctx: &mut ExecContext<'_>, schema: Option<&str>) -> Result<()> {
+    let ids: Vec<DatabaseId> = (0..ctx.db_set.slot_count())
+        .map(DatabaseId)
+        .filter(|id| {
+            ctx.db_set.slot(*id).is_some_and(|s| {
+                s.btree.is_some() && schema.is_none_or(|n| s.name.eq_ignore_ascii_case(n))
+            })
+        })
+        .collect();
+    for id in ids {
+        ctx.ensure_read_db(id, true)?;
+    }
+    Ok(())
 }
 
 /// sqlite3AlterDropConstraint / sqlite3AlterSetNotNull / sqlite3AlterAddConstraint (alter.c):
