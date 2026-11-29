@@ -1203,7 +1203,19 @@ impl<'a> Parser<'a> {
         }
 
         let type_name = type_start.map_or_else(String::new, |start| {
-            let raw = self.sql[start..self.prev_token_end()].trim();
+            let mut raw = self.sql[start..self.prev_token_end()].trim();
+            // sqlite3AddColumn: "Because keywords GENERATE ALWAYS can be converted into
+            // identifiers by the parser, we can sometimes end up with a typename that ends
+            // with "generated always". Check for this case and omit the surplus text."
+            let ends_with = |s: &str, w: &str| {
+                s.len() >= w.len() && s.as_bytes()[s.len() - w.len()..].eq_ignore_ascii_case(w.as_bytes())
+            };
+            if raw.len() >= 16 && ends_with(raw, "always") {
+                raw = raw[..raw.len() - 6].trim_end_matches(|c: char| c.is_ascii_whitespace());
+                if raw.len() >= 9 && ends_with(raw, "generated") {
+                    raw = raw[..raw.len() - 9].trim_end_matches(|c: char| c.is_ascii_whitespace());
+                }
+            }
             let bytes = raw.as_bytes();
             let is_quote = |byte| matches!(byte, b'"' | b'\'' | b'[' | b'`');
             // sqlite3AddColumn uses sqlite3DequoteToken before looking up standard types.
