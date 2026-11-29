@@ -8519,6 +8519,14 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
         ("CACHE_SPILL", _) | (_, Some(12)) => Some(PAGER_STAT_SPILL),
         _ => None,
     };
+    if op == "DEFERRED_FKS" || number == Some(10) {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let pending = conn
+            .test_deferred_fks_pending()
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        return Ok(format!("0 {} 0", i32::from(pending)));
+    }
     if op != "CACHE_USED" && number != Some(1) && cache_stat.is_none() {
         return Ok("0".to_owned());
     }

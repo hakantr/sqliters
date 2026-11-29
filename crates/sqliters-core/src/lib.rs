@@ -4775,6 +4775,29 @@ impl Connection {
             .register_test_tokenizer(name, parent, locale_aware, factory)
     }
 
+    /// `SQLITE_DBSTATUS_DEFERRED_FKS`: "*pCurrent = db->nDeferredImmCons>0 ||
+    /// db->nDeferredCons>0" - whether a deferred foreign key constraint is violated now (the
+    /// engine's executor keeps suspect rows instead of the counters; they are checked as the
+    /// commit would check them).
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_deferred_fks_pending(&self) -> Result<bool> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let summary = ActivitySummary::default();
+        let mut expire_self_only = false;
+        let mut stmt_tx = StmtTxTracker::default();
+        let res = inner.with_exec_ctx(&self.shared, summary, &mut stmt_tx, &mut expire_self_only, |ctx| {
+            engine::check_deferred_fks(ctx)
+        });
+        match res {
+            Ok(()) => Ok(false),
+            Err(e) if e.code == ErrorCode::Constraint => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Pager bytes currently in use across the connection's databases.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
