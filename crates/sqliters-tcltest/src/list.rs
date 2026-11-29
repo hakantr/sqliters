@@ -99,18 +99,25 @@ pub fn format_list<S: AsRef<str>>(items: &[S]) -> String {
         if idx > 0 {
             out.push(' ');
         }
-        out.push_str(&format_list_elem(item.as_ref()));
+        // (Tcl quotes a leading "#" only in the first element, which could otherwise start a
+        // comment: TCL_DONT_QUOTE_HASH for the others)
+        out.push_str(&format_list_elem_at(item.as_ref(), idx == 0));
     }
     out
 }
 
 /// Formats a single element for a canonical TCL list.
 pub fn format_list_elem(s: &str) -> String {
+    format_list_elem_at(s, true)
+}
+
+/// [`format_list_elem`] for the first element of a list (`first`) or a later one.
+fn format_list_elem_at(s: &str, first: bool) -> String {
     if s.is_empty() {
         return "{}".to_string();
     }
 
-    let needs_quoting = s.starts_with('#')
+    let needs_quoting = (first && s.starts_with('#'))
         || s.bytes().any(|b| {
             is_tcl_list_space(b)
                 || matches!(b, b'{' | b'}' | b'[' | b']' | b'$' | b';' | b'"' | b'\\')
