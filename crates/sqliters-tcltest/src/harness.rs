@@ -4466,8 +4466,9 @@ fn db_eval(
                             flat_out.push(if v.is_null() { "NULL".to_string() } else { value_to_tcl_str(v, "") });
                         }
                     } else {
+                        // (dbEvalColumnValue: a BLOB is a Tcl byte array, one character per byte)
                         for v in row.values() {
-                            flat_out.push(value_to_tcl_str(v, &nv));
+                            flat_out.push(value_to_tcl_scalar(v, &nv).text);
                         }
                     }
                 }
