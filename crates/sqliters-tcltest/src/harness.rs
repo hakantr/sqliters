@@ -3054,6 +3054,24 @@ fn dispatch_host_builtin(
                     .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
                 return Ok(String::new());
             }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_IMPOSTER") {
+                // test1.c: "sqlite3_test_control SQLITE_TESTCTRL_IMPOSTER DB dbName onOff tnum"
+                let [_, database, db_name, on_off, tnum] = args else {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_IMPOSTER DB dbName onOff tnum\"".to_owned(),
+                    ));
+                };
+                let int = |v: &String| {
+                    parse_tcl_int(v.trim())
+                        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+                };
+                let (on, tnum) = (int(on_off)?, int(tnum)?);
+                let (_, connection, _) = resolve_db_conn_and_cmd_name(host, database)?;
+                connection
+                    .test_control_imposter(db_name, on as i32, tnum)
+                    .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+                return Ok(String::new());
+            }
             if args.first().is_none_or(|op| op != "SQLITE_TESTCTRL_LOCALTIME_FAULT") {
                 return Ok("0".to_string());
             }

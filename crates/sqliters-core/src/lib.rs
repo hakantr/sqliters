@@ -6085,6 +6085,28 @@ impl Connection {
         inner.db_set.c_flags_toggled() & bit != 0
     }
 
+    /// `sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER, db, zDbName, onOff, tnum)`.
+    #[doc(hidden)]
+    pub fn test_control_imposter(&self, db_name: &str, on: i32, tnum: i64) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        // "iDb = sqlite3FindDbName(db, ...); if( iDb>=0 ){"
+        let Some(db_id) = inner.db_set.find_db_id(db_name) else {
+            return Ok(());
+        };
+        let tnum = u32::try_from(tnum).unwrap_or(0);
+        inner.db_set.imposter = (on != 0).then_some((db_id, on, tnum));
+        // "if( db->init.busy==0 && db->init.newTnum>0 ) sqlite3ResetAllSchemasOfConnection(db);"
+        if on == 0 && tnum > 0 {
+            for slot in inner.db_set.slots_mut() {
+                slot.schema = crate::schema::Schema::default();
+            }
+            inner.schema_generation += 1;
+        }
+        Ok(())
+    }
+
     /// Queries or sets `SQLITE_DBCONFIG_RESET_DATABASE` (`SQLITE_ResetDatabase`): while it is
     /// set, every database of the connection reads as empty at the start of its next
     /// transaction (lockBtree), so that a VACUUM rewrites it as a new database.

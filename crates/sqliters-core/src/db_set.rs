@@ -291,6 +291,10 @@ pub struct DatabaseSet {
     pub(crate) no_ckpt_on_close: bool,
     /// `SQLITE_ResetDatabase` (`SQLITE_DBCONFIG_RESET_DATABASE`).
     pub(crate) reset_database: bool,
+    /// `SQLITE_TESTCTRL_IMPOSTER` on: `(db->init.iDb, db->init.imposterTable,
+    /// db->init.newTnum)` - a CREATE TABLE then only builds the table object over b-tree
+    /// `newTnum` (`db->init.busy`).
+    pub(crate) imposter: Option<(DatabaseId, i32, u32)>,
     expr_depth_limit: usize,
     max_column_ceiling: usize,
     column_limit: usize,
@@ -452,6 +456,7 @@ impl DatabaseSet {
             dqs_dml: true,
             no_ckpt_on_close: false,
             reset_database: false,
+            imposter: None,
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
             max_column_ceiling: SQLITE_MAX_COLUMN,
             column_limit: SQLITE_MAX_COLUMN,

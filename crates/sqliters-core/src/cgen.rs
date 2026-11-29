@@ -333,6 +333,12 @@ impl Host for EngineHost<'_> {
         self.collations.registered_name(name)
     }
 
+    fn table_is_imposter(&self, i_db: usize, name: &str) -> bool {
+        self.db_set.slots().get(i_db).is_some_and(|slot| {
+            slot.schema.tables.iter().any(|t| t.imposter && t.name.eq_ignore_ascii_case(name))
+        })
+    }
+
     fn temp_trigger_detached(&self, name: &str) -> bool {
         self.db_set.slots().get(1).is_some_and(|temp| {
             temp.schema.triggers.iter().any(|tr| tr.detached_to_temp && tr.name.eq_ignore_ascii_case(name))

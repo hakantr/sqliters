@@ -543,6 +543,9 @@ pub struct TableSchema {
     pub raw_sql: String,
     pub stat1: TableStat1,
     pub without_rowid_pk_stat1: Option<IndexStat1>,
+    /// Built by a CREATE TABLE in SQLITE_TESTCTRL_IMPOSTER mode (`db->init.imposterTable`):
+    /// an object over an existing b-tree with no sqlite_schema row.
+    pub imposter: bool,
 }
 
 impl TableSchema {
@@ -607,6 +610,7 @@ impl TableSchema {
             raw_sql: "CREATE TABLE sqlite_schema(type text,name text,tbl_name text,rootpage int,sql text)".to_owned(),
             stat1: TableStat1::default(),
             without_rowid_pk_stat1: None,
+            imposter: false,
         }
     }
 
@@ -2519,6 +2523,7 @@ pub fn build_table_schema_from_ast(
         raw_sql: ct.catalog_sql.clone(),
         stat1: TableStat1::default(),
         without_rowid_pk_stat1: None,
+        imposter: false,
     };
 
     Ok((tbl, inline_autos))

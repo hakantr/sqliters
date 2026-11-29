@@ -39566,7 +39566,59 @@ fn create_table_collision_error(ct: &CreateTableStmt, object_kind: &str) -> Sqli
 }
 
 fn exec_create_table(ctx: &mut ExecContext<'_>, ct: &CreateTableStmt) -> Result<()> {
+    if let Some((db_id, _, tnum)) = ctx.db_set.imposter {
+        return exec_create_imposter_table(ctx, ct, db_id, tnum);
+    }
     exec_create_table_started(ctx, ct, None)
+}
+
+/// CREATE TABLE while `db->init.busy` is set by SQLITE_TESTCTRL_IMPOSTER: sqlite3StartTable
+/// puts the table in `db->init.iDb` with `tnum = db->init.newTnum` and sqlite3EndTable adds it
+/// to the schema hash only - no b-tree is created and no sqlite_schema row is written. The
+/// table lasts until the schema is next read.
+fn exec_create_imposter_table(
+    ctx: &mut ExecContext<'_>,
+    ct: &CreateTableStmt,
+    db_id: DatabaseId,
+    tnum: u32,
+) -> Result<()> {
+    let exists = ctx.db_set.slot(db_id).is_some_and(|slot| {
+        slot.schema.find_user_table(&ct.name.name).is_some()
+            || slot.schema.find_virtual_table(&ct.name.name).is_some()
+            || slot.schema.find_view(&ct.name.name).is_some()
+    });
+    if exists {
+        if ct.if_not_exists {
+            return Ok(());
+        }
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("table {} already exists", ct.name.name),
+        ));
+    }
+    let (mut tbl, _automatic_indexes) = crate::schema::build_table_schema_from_ast(ct, tnum)?;
+    tbl.name = ct.name.name.clone();
+    tbl.imposter = true;
+    // convertToWithoutRowidTable: "Mark every PRIMARY KEY column as NOT NULL (except for
+    // imposter tables)"
+    if tbl.without_rowid {
+        for (col, def) in tbl.columns.iter_mut().zip(&ct.columns) {
+            let declared = def
+                .constraints
+                .iter()
+                .any(|c| matches!(c, sqliters_syntax::ColumnConstraint::NotNull { .. }));
+            if col.is_primary_key && !declared {
+                col.not_null = None;
+            }
+        }
+    }
+    let slot = ctx
+        .db_set
+        .slot_mut(db_id)
+        .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+    slot.schema.tables.push(tbl);
+    *ctx.schema_generation += 1;
+    Ok(())
 }
 
 /// [`exec_create_table`]; `started` is the `(root page, sqlite_schema rowid)` of a table whose

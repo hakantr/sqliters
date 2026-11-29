@@ -1157,6 +1157,10 @@ pub struct PartialIndexBinding<'a> {
 pub trait Host {
     /// A TEMP trigger whose table's schema was closed by DETACH or replaced by
     /// sqlite3_deserialize: detachTempTriggers() set its pTabSchema to the TEMP schema.
+    /// The table was built by a CREATE TABLE in SQLITE_TESTCTRL_IMPOSTER mode.
+    fn table_is_imposter(&self, _i_db: usize, _name: &str) -> bool {
+        false
+    }
     fn temp_trigger_detached(&self, _name: &str) -> bool {
         false
     }
@@ -1582,6 +1586,8 @@ pub struct Parse<'a> {
     pub init_i_db: usize,
     /// `db->init.newTnum`: rootpage of table being initialized
     pub init_new_tnum: u32,
+    /// `db->init.imposterTable`: the schema object being loaded is an imposter table
+    pub init_imposter: bool,
     /// `db->init.azInit`: type, name and tbl_name of the sqlite_schema row being loaded
     pub init_az: [String; 3],
     /// Why the last schema row failed to load (see `build_tab::init_parse`)
@@ -1752,6 +1758,7 @@ impl<'a> Parse<'a> {
             s_name_token: Token::EMPTY,
             init_i_db: 0,
             init_new_tnum: 0,
+            init_imposter: false,
             init_az: [String::new(), String::new(), String::new()],
             init_fail: None,
             init_errors: Vec::new(),

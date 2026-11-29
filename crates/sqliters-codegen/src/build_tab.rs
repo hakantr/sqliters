@@ -830,7 +830,7 @@ fn resize_index_object(p: &mut Parse, ix: IndexId, n: usize) {
 ///          PRIMARY KEY columns (for an INTEGER PRIMARY KEY this is the index created here).
 fn convert_to_without_rowid_table(p: &mut Parse, tab: TableId) {
     // Mark every PRIMARY KEY column as NOT NULL (except for imposter tables)
-    {
+    if !p.init_imposter {
         let t = p.tabm(tab);
         for c in t.a_col.iter_mut() {
             if (c.col_flags & COLFLAG_PRIMKEY as u16) != 0 && c.not_null == OE_None as u8 {
@@ -888,9 +888,11 @@ fn convert_to_without_rowid_table(p: &mut Parse, tab: TableId) {
     let n_pk;
     {
         let tnum = p.tab(tab).tnum;
+        let imposter = p.init_imposter;
         let x = p.idxm(pk);
         x.is_covering = true;
-        x.uniq_not_null = true;
+        // "if( !db->init.imposterTable ) pPk->uniqNotNull = 1;"
+        x.uniq_not_null = !imposter;
         x.n_column = x.n_key_col;
         n_pk = x.n_key_col as usize;
         // Bypass the creation of the PRIMARY KEY btree and the sqlite_schema table entry
@@ -1934,7 +1936,10 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         p.init_i_db = i_db;
         p.init_new_tnum = row.rootpage;
         p.init_az = [row.ty.clone(), row.name.clone(), row.tbl_name.clone()];
-        if !init_parse(p, &sql) {
+        p.init_imposter = row.ty.eq_ignore_ascii_case("table") && p.db.host.table_is_imposter(i_db, &row.name);
+        let parsed = init_parse(p, &sql);
+        p.init_imposter = false;
+        if !parsed {
             // C loaded this row without error (the engine runs on the same file): what failed
             // is a construct that is not ported. Statements that use the object, or the
             // table of the index, are reported as unsupported.
