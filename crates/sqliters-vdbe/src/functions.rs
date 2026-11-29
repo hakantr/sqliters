@@ -5548,6 +5548,38 @@ pub fn note_search(delta: i64) {
     SEARCH_COUNT.with(|c| c.set(c.get() + delta));
 }
 
+thread_local! {
+    /// testfixture's `sqlite3_interrupt_count` (vdbe.c, SQLITE_TEST): when it is above 0 every
+    /// opcode the machine runs takes one off, and the one that takes it to 0 interrupts the
+    /// connection.
+    static INTERRUPT_COUNT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets `sqlite3_interrupt_count` (the harness links it to `::sqlite_interrupt_count`).
+pub fn set_test_interrupt_count(n: i64) {
+    INTERRUPT_COUNT.with(|c| c.set(n));
+}
+
+/// The current `sqlite3_interrupt_count`.
+pub fn test_interrupt_count() -> i64 {
+    INTERRUPT_COUNT.with(std::cell::Cell::get)
+}
+
+/// One opcode: "if( sqlite3_interrupt_count>0 ){ sqlite3_interrupt_count--; if(
+/// sqlite3_interrupt_count==0 ){ sqlite3_interrupt(db); } }" - `true` when it interrupts.
+#[inline]
+pub(crate) fn test_interrupt_tick() -> bool {
+    INTERRUPT_COUNT.with(|c| {
+        let n = c.get();
+        if n > 0 {
+            c.set(n - 1);
+            n == 1
+        } else {
+            false
+        }
+    })
+}
+
 /// The `sqlite3_search_count` change since the last call.
 pub fn take_search_count() -> i64 {
     SEARCH_COUNT.with(|c| c.replace(0))

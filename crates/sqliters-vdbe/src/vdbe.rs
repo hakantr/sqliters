@@ -159,6 +159,8 @@ pub trait VdbeHost {
     fn limit_length(&self) -> i32;
     /// `AtomicLoad(&db->u1.isInterrupted)`: `Err(SQLITE_INTERRUPT)` when set.
     fn check_interrupt(&mut self) -> Result<()>;
+    /// `sqlite3_interrupt(db)`
+    fn interrupt_connection(&mut self) {}
     /// `db->nProgressOps` when a progress handler is installed (`db->xProgress != 0`), else 0.
     fn progress_ops(&self) -> u64;
     /// `db->xProgress(db->pProgressArg)`: `true` asks for an interrupt.
@@ -4364,6 +4366,10 @@ impl Vdbe {
             self.n_vm_step += 1;
             self.call_steps += 1;
             self.err_pc = pc;
+            // "Check to see if we need to simulate an interrupt" (SQLITE_TEST)
+            if crate::functions::test_interrupt_tick() {
+                host.interrupt_connection();
+            }
             match op.opcode {
                 OP_Goto => jump_check!(op.p2),
 

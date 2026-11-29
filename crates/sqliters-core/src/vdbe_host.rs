@@ -2453,6 +2453,10 @@ macro_rules! host_common {
             Ok(())
         }
 
+        fn interrupt_connection(&mut self) {
+            self.intr().store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
         fn progress_ops(&self) -> u64 {
             self.prog_ref().interval()
         }

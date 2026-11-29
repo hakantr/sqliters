@@ -7164,10 +7164,23 @@ fn step_with_wal_hook(
     db_id: DbId,
     stmt: &mut Statement,
 ) -> sqliters_types::Result<StepResult> {
+    // vdbe.c sqlite3_interrupt_count (Tcl_LinkVar sqlite_interrupt_count)
+    let linked = interp
+        .get_var("::sqlite_interrupt_count")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok());
+    if let Some(n) = linked {
+        sqliters_vdbe::functions::set_test_interrupt_count(n);
+    }
     let result = {
         let _interp_guard = enter_interp_scope(interp);
         stmt.step()
     };
+    if linked.is_some() {
+        let n = sqliters_vdbe::functions::test_interrupt_count();
+        let _ = interp.set_var("::sqlite_interrupt_count", n.to_string());
+        sqliters_vdbe::functions::set_test_interrupt_count(0);
+    }
     flush_like_count(interp);
     let result = result?;
     if !matches!(result, StepResult::Done) {
