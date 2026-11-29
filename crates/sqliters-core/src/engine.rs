@@ -51805,12 +51805,14 @@ pub(crate) fn is_check_pragma(stmt: &Stmt) -> bool {
         if name.eq_ignore_ascii_case("integrity_check") || name.eq_ignore_ascii_case("quick_check"))
 }
 
-/// pragma.c calls sqlite3LocateTable while preparing a named integrity or quick check.
+/// pragma.c calls sqlite3LocateTable while preparing a named integrity or quick check, and a
+/// named foreign_key_check.
 pub(crate) fn validate_check_pragma_table(stmt: &Stmt, db_set: &DatabaseSet) -> Result<()> {
-    let Stmt::Pragma { schema, value: Some(value), .. } = stmt else {
+    let Stmt::Pragma { schema, name: pragma_name, value: Some(value), .. } = stmt else {
         return Ok(());
     };
-    if !is_check_pragma(stmt) || integrity_check_limit(value).is_some() {
+    let fk_check = pragma_name.eq_ignore_ascii_case("foreign_key_check");
+    if !fk_check && (!is_check_pragma(stmt) || integrity_check_limit(value).is_some()) {
         return Ok(());
     }
     let schema_name = schema.as_deref().and_then(|name| db_set.find_db_id(name))
