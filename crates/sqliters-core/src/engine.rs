@@ -28159,6 +28159,234 @@ pub(crate) fn ddl_dqs_current() -> Option<bool> {
     DDL_DQS.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// sqlite_rename_quotefix: the double-quoted, unqualified column references of the
+    /// statement being fixed, with their source spans (`renameTokenFind` candidates).
+    static QF_CANDIDATES: std::cell::RefCell<Option<Vec<(String, TokenSpan)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The names the static resolver turned into strings (TK_STRING with EP_DblQuoted) and the
+    /// names it bound to a column, while a view or trigger is resolved for the quotefix.
+    static QF_TRACE: std::cell::RefCell<Option<(HashSet<String>, HashSet<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn qf_note_candidate(cref: &ColumnRef, spans: &IdentSpanMap) {
+    if !cref.double_quoted || cref.schema.is_some() || cref.table.is_some() {
+        return;
+    }
+    QF_CANDIDATES.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut()
+            && let Some(sp) = spans.span_of(&cref.column)
+        {
+            v.push((cref.column.to_ascii_lowercase(), sp));
+        }
+    });
+}
+
+fn qf_note_resolution(cref: &ColumnRef, became_string: bool) {
+    if !cref.double_quoted || cref.schema.is_some() || cref.table.is_some() {
+        return;
+    }
+    QF_TRACE.with(|c| {
+        if let Some((strings, bound)) = c.borrow_mut().as_mut() {
+            let key = cref.column.to_ascii_lowercase();
+            if became_string {
+                strings.insert(key);
+            } else {
+                bound.insert(key);
+            }
+        }
+    });
+}
+
+/// renameEditSql (zNew==0): each double-quoted string token is dequoted and quoted again with
+/// single quotes, followed by a space when the next character of the input is a single quote.
+fn qf_apply(sql: &str, mut spans: Vec<TokenSpan>) -> String {
+    spans.sort_by_key(|sp| sp.offset);
+    spans.dedup_by_key(|sp| sp.offset);
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut pos = 0usize;
+    for sp in spans {
+        if sp.offset < pos || sp.offset + sp.len > sql.len() {
+            continue;
+        }
+        let tok = &sql[sp.offset..sp.offset + sp.len];
+        let inner = if tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') {
+            tok[1..tok.len() - 1].replace("\"\"", "\"")
+        } else {
+            tok.to_owned()
+        };
+        out.push_str(&sql[pos..sp.offset]);
+        out.push('\'');
+        out.push_str(&inner.replace('\'', "''"));
+        out.push('\'');
+        if sql.as_bytes().get(sp.offset + sp.len) == Some(&b'\'') {
+            out.push(' ');
+        }
+        pos = sp.offset + sp.len;
+    }
+    out.push_str(&sql[pos..]);
+    out
+}
+
+/// `sqlite_rename_quotefix(zDb, sql)` (alter.c renameQuotefixFunc): rewrites the double-quoted
+/// string literals of one schema statement as single-quoted ones - the expressions of a CHECK
+/// constraint or generated column of a table, of an index, the resolved SELECT of a view and the
+/// resolved body of a trigger. `None` leaves the text as it is (nothing to fix, or the statement
+/// does not parse or resolve).
+fn rename_quotefix_sql(
+    sql: &str,
+    db_id: DatabaseId,
+    alter_tbl: &TableSchema,
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+) -> Option<String> {
+    if !sql.contains('"') {
+        return None;
+    }
+    let Ok((Some(stmt), spans, _)) = parse_one_with_spans(sql) else {
+        return None;
+    };
+    let never = "\u{1}";
+    let ctes = CteStore::default();
+    let mut scratch: Vec<(TokenSpan, String)> = Vec::new();
+    QF_CANDIDATES.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    let walk_expr = |e: &Expr, scratch: &mut Vec<(TokenSpan, String)>| {
+        collect_col_rename_edits_in_expr(
+            e, db_id, db_id, alter_tbl, never, never, &ctes, &[], db_set, &spans, scratch,
+        );
+    };
+    // The names an expression of a table (or of an index on it) binds to: its columns and,
+    // for a rowid table, the rowid aliases.
+    let self_ref_strings = |cands: Vec<(String, TokenSpan)>, cols: &[String], rowid: bool| {
+        cands
+            .into_iter()
+            .filter(|(n, _)| {
+                !cols.iter().any(|c| c.eq_ignore_ascii_case(n))
+                    && !(rowid && (n == "rowid" || n == "_rowid_" || n == "oid"))
+            })
+            .map(|(_, sp)| sp)
+            .collect::<Vec<_>>()
+    };
+    let take = || QF_CANDIDATES.with(|c| c.borrow_mut().take().unwrap_or_default());
+    let fixes: Vec<TokenSpan> = match &stmt {
+        Stmt::CreateTable(ct) => {
+            for col in &ct.columns {
+                for cc in &col.constraints {
+                    match cc {
+                        sqliters_syntax::ast::ColumnConstraint::Check { expr, .. } | sqliters_syntax::ast::ColumnConstraint::Generated { expr, .. } => {
+                            walk_expr(expr, &mut scratch);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for tc in &ct.constraints {
+                if let sqliters_syntax::ast::TableConstraint::Check { expr, .. } = tc {
+                    walk_expr(expr, &mut scratch);
+                }
+            }
+            let cols: Vec<String> = ct.columns.iter().map(|c| c.name.clone()).collect();
+            self_ref_strings(take(), &cols, !ct.without_rowid)
+        }
+        Stmt::CreateIndex(ci) => {
+            let tbl = db_set.slot(db_id).and_then(|s| s.schema.find_user_table(&ci.table_name).cloned());
+            let Some(tbl) = tbl else {
+                take();
+                return None;
+            };
+            let mut extra = Vec::new();
+            for ic in &ci.columns {
+                if let Some(ref e) = ic.expr {
+                    walk_expr(e, &mut scratch);
+                } else if ic.name_double_quoted
+                    && let Some(sp) = spans.span_of(&ic.name)
+                {
+                    extra.push((ic.name.to_ascii_lowercase(), sp));
+                }
+            }
+            if let Some(ref w) = ci.where_clause {
+                walk_expr(w, &mut scratch);
+            }
+            let mut cands = take();
+            cands.extend(extra);
+            let cols: Vec<String> = tbl.columns.iter().map(|c| c.name.clone()).collect();
+            self_ref_strings(cands, &cols, !tbl.without_rowid)
+        }
+        Stmt::CreateView(_) | Stmt::CreateTrigger(_) => {
+            QF_CANDIDATES.with(|c| *c.borrow_mut() = None);
+            let is_view = matches!(stmt, Stmt::CreateView(_));
+            let walked = if is_view {
+                QF_CANDIDATES.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                let r = rewrite_view_for_column_rename(sql, db_id, db_id, alter_tbl, never, never, db_set);
+                (r.is_ok(), take())
+            } else {
+                QF_CANDIDATES.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                let r = rewrite_trigger_for_column_rename(sql, db_id, db_id, alter_tbl, never, never, db_set);
+                (r.is_ok(), take())
+            };
+            if !walked.0 || walked.1.is_empty() {
+                return None;
+            }
+            QF_TRACE.with(|c| *c.borrow_mut() = Some((HashSet::new(), HashSet::new())));
+            let resolved = with_ddl_dqs(true, || -> Result<()> {
+                match stmt {
+                    Stmt::CreateView(cv) => {
+                        let Some(view) = db_set.slot(db_id).and_then(|s| s.schema.find_view(&cv.name.name).cloned()) else {
+                            return Err(SqliteError::new(ErrorCode::Error, "no such view"));
+                        };
+                        validate_single_view_definition(db_id, &view, db_set, functions)
+                    }
+                    Stmt::CreateTrigger(tr) => {
+                        let tdb = alter_trigger_parse_db(db_id, &tr, db_set);
+                        validate_single_trigger_definition(tdb, tr, None, false, db_set, functions)
+                    }
+                    _ => Ok(()),
+                }
+            });
+            let (strings, bound) = QF_TRACE.with(|c| c.borrow_mut().take().unwrap_or_default());
+            if resolved.is_err() {
+                return None;
+            }
+            walked
+                .1
+                .into_iter()
+                .filter(|(n, _)| strings.contains(n) && !bound.contains(n))
+                .map(|(_, sp)| sp)
+                .collect()
+        }
+        _ => {
+            take();
+            Vec::new()
+        }
+    };
+    QF_CANDIDATES.with(|c| *c.borrow_mut() = None);
+    if fixes.is_empty() { None } else { Some(qf_apply(sql, fixes)) }
+}
+
+/// renameFixQuotes for the catalogue rows of `db_id` (rows named sqlite_% and virtual tables
+/// excepted): the quotefixed text of each row that changes.
+fn rename_fix_quotes_rows(
+    ctx: &ExecContext<'_>,
+    db_id: DatabaseId,
+    live_sql_map: &HashMap<i64, Option<String>>,
+    alter_tbl: &TableSchema,
+) -> HashMap<i64, String> {
+    let mut out = HashMap::new();
+    let mut rows: Vec<(&i64, &String)> =
+        live_sql_map.iter().filter_map(|(r, s)| s.as_ref().map(|s| (r, s))).collect();
+    rows.sort_by_key(|(r, _)| **r);
+    for (rowid, sql) in rows {
+        if sql.len() >= 14 && sql.is_char_boundary(14) && sql[..14].eq_ignore_ascii_case("create virtual") {
+            continue;
+        }
+        if let Some(fixed) = rename_quotefix_sql(sql, db_id, alter_tbl, ctx.db_set, ctx.functions) {
+            out.insert(*rowid, fixed);
+        }
+    }
+    out
+}
+
 /// Runs `f` with the DDL rule for double-quoted strings in force.
 fn with_ddl_dqs<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     let prev = DDL_DQS.with(|c| c.replace(Some(enabled)));
@@ -45804,13 +46032,27 @@ fn exec_alter_table(
                 },
             )?;
 
+            // renameFixQuotes: the catalogue's double-quoted strings become single-quoted
+            // before sqlite_rename_column reads the rows.
+            let quotefix = rename_fix_quotes_rows(ctx, db_id, &live_sql_map, &tbl);
+            let live_sql_map: HashMap<i64, Option<String>> = live_sql_map
+                .iter()
+                .map(|(r, sql)| (*r, quotefix.get(r).cloned().or_else(|| sql.clone())))
+                .collect();
+            let live_tbl_sql: &str = quotefix.get(&tbl.schema_rowid).map_or(live_tbl_sql, String::as_str);
+
             // `RENAME COLUMN` ALWAYS structurally rewrites dependent views and triggers in `db_id` and `temp` (`alter.c`)!
             // (sqlite_rename_column runs over the catalogue rows, see `catalog_rows`)
             let mut same_db_view_edits: Vec<(i64, String, String)> = Vec::new();
             let mut temp_view_edits: Vec<(i64, String, String)> = Vec::new();
             let mut same_db_trigger_edits: Vec<(i64, String, String, String)> = Vec::new();
             let mut temp_trigger_edits: Vec<(i64, String, String, String)> = Vec::new();
-            let main_rows = catalog_rows(ctx, db_id)?;
+            let mut main_rows = catalog_rows(ctx, db_id)?;
+            for row in &mut main_rows {
+                if let Some(fixed) = quotefix.get(&row.rowid) {
+                    row.sql = Some(fixed.clone());
+                }
+            }
             let temp_rows = if db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open() {
                 catalog_rows(ctx, DatabaseId::TEMP)?
             } else {
@@ -45942,13 +46184,17 @@ fn exec_alter_table(
                 // catalogue, each rewriting its rows in rowid order:
                 // (1) `renameFixQuotes`: "UPDATE sqlite_schema SET sql =
                 //      sqlite_rename_quotefix(<db>, sql) WHERE name NOT LIKE 'sqlite\_%' AND sql
-                //      NOT LIKE 'create virtual%'" (the text stays as it is here);
-                update_schema_rows(bt, false, |_, row| match (&row[1], &row[4]) {
+                //      NOT LIKE 'create virtual%'";
+                update_schema_rows(bt, false, |rowid, row| match (&row[1], &row[4]) {
                     (Value::Text(name), Value::Text(sql)) => {
-                        !name_like_sqlite_prefix(name)
+                        let in_scope = !name_like_sqlite_prefix(name)
                             && !(sql.len() >= 14
                                 && sql.is_char_boundary(14)
-                                && sql[..14].eq_ignore_ascii_case("create virtual"))
+                                && sql[..14].eq_ignore_ascii_case("create virtual"));
+                        if in_scope && let Some(fixed) = quotefix.get(&rowid) {
+                            row[4] = Value::Text(fixed.clone());
+                        }
+                        in_scope
                     }
                     _ => false,
                 })?;
@@ -46096,6 +46342,14 @@ fn exec_alter_table(
                 },
             )?;
 
+            // renameFixQuotes, then sqlite_drop_column reads the fixed text.
+            let quotefix = rename_fix_quotes_rows(ctx, db_id, &live_sql_map, &tbl);
+            let live_sql_map: HashMap<i64, Option<String>> = live_sql_map
+                .iter()
+                .map(|(r, sql)| (*r, quotefix.get(r).cloned().or_else(|| sql.clone())))
+                .collect();
+            let live_tbl_sql: &str = quotefix.get(&tbl.schema_rowid).map_or(live_tbl_sql, String::as_str);
+
             let new_sql = remove_column_def_from_create_table_sql(live_tbl_sql, col_idx)?;
             let (Some(Stmt::CreateTable(new_ct)), _) = parse_one(&new_sql).map_err(|e| {
                 SqliteError::new(
@@ -46162,12 +46416,16 @@ fn exec_alter_table(
                     // catalogue row (the text stays as it is here), then
                     // "UPDATE sqlite_schema SET sql = sqlite_drop_column(...) WHERE
                     //  (type=='table' AND tbl_name=<table> COLLATE nocase)".
-                    update_schema_rows(bt, false, |_, row| match (&row[1], &row[4]) {
+                    update_schema_rows(bt, false, |rowid, row| match (&row[1], &row[4]) {
                         (Value::Text(name), Value::Text(sql)) => {
-                            !name_like_sqlite_prefix(name)
+                            let in_scope = !name_like_sqlite_prefix(name)
                                 && !(sql.len() >= 14
                                     && sql.is_char_boundary(14)
-                                    && sql[..14].eq_ignore_ascii_case("create virtual"))
+                                    && sql[..14].eq_ignore_ascii_case("create virtual"));
+                            if in_scope && let Some(fixed) = quotefix.get(&rowid) {
+                                row[4] = Value::Text(fixed.clone());
+                            }
+                            in_scope
                         }
                         _ => false,
                     })?;
@@ -49098,6 +49356,7 @@ fn collect_col_rename_edits_in_expr(
 ) {
     match expr {
         Expr::Column(cref) => {
+            qf_note_candidate(cref, spans);
             if cref.column.eq_ignore_ascii_case(old_col)
                 && resolve_cref_is_target_col(cref, scopes) == Some(true)
                 && let Some(sp) = spans.span_of(&cref.column)
@@ -62379,11 +62638,13 @@ fn validate_expr_static_with_win_stage(
                         }
                         on_scope = on.outer.as_deref();
                     }
+                    qf_note_resolution(cref, false);
                     return Ok(());
                 }
             }
             if cref.double_quoted && cref.schema.is_none() && cref.table.is_none() {
                 if DDL_DQS.with(std::cell::Cell::get).unwrap_or_else(|| db_set.dqs_dml()) {
+                    qf_note_resolution(cref, true);
                     return Ok(());
                 }
                 return Err(SqliteError::new(
