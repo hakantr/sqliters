@@ -7317,6 +7317,10 @@ fn db_backup_or_restore_cmd(
         let h = host.borrow();
         (h.open_options(), h.disk_vfs())
     };
+    let sub = if is_restore { "restore" } else { "backup" };
+    // tclsqlite.c DB_RESTORE / DB_BACKUP: sqlite3_open_v2(zFile, &pOther, SQLITE_OPEN_READONLY |
+    // pDb->openFlags) / (SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|pDb->openFlags); a failure is
+    // "cannot open source database: " / "cannot open target database: " + sqlite3_errmsg()
     let flags = if is_restore {
         OpenFlags::READONLY
     } else {
@@ -7326,43 +7330,71 @@ fn db_backup_or_restore_cmd(
         match Connection::open_with_vfs_and_options(vfs, Some(&resolved_path), flags, opts) {
             Ok(c) => c,
             Err(e) => {
-                let sub = if is_restore { "restore" } else { "backup" };
+                let which = if is_restore { "source" } else { "target" };
                 return Err(TclControl::Error(format!(
-                    "{sub} failed: {}",
-                    sqlite_err_text(&e)
+                    "cannot open {which} database: {}",
+                    e.code.as_str()
                 )));
             }
         };
-    let _ = file_conn.busy_timeout(100);
     let (db_conn, _) = checkout_db_conn(host, db_id)?;
-    let res = if is_restore {
-        Backup::init(&file_conn, "main", &db_conn, schema).and_then(|mut b| {
-            let step_res = b.step(-1);
-            let fin_res = b.finish();
-            step_res?;
-            fin_res
-        })
+    let init = if is_restore {
+        Backup::init(&file_conn, "main", &db_conn, schema)
     } else {
-        Backup::init(&db_conn, schema, &file_conn, "main").and_then(|mut b| {
-            let step_res = b.step(-1);
-            let fin_res = b.finish();
-            step_res?;
-            fin_res
-        })
+        Backup::init(&db_conn, schema, &file_conn, "main")
     };
+    let mut backup = match init {
+        Ok(b) => b,
+        Err(e) => {
+            // "restore failed: " / "backup failed: " + sqlite3_errmsg(destination)
+            drop(db_conn);
+            let _ = file_conn.try_close();
+            let msg = sqlite_err_text(&e);
+            if is_restore {
+                host.borrow_mut().set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
+            }
+            return Err(TclControl::Error(format!("{sub} failed: {msg}")));
+        }
+    };
+    // restore: "while( (rc = sqlite3_backup_step(pBackup,100))==SQLITE_OK || rc==SQLITE_BUSY ){
+    // if( rc==SQLITE_BUSY ){ if( nTimeout++ >= 3 ) break; sqlite3_sleep(100); } }"; backup:
+    // "while( (rc = sqlite3_backup_step(pBackup,100))==SQLITE_OK ){}"
+    let mut n_timeout = 0;
+    let rc: Result<(), SqliteError> = loop {
+        match backup.step(100) {
+            Ok(sqliters_core::backup::BackupStepResult::More) => {}
+            Ok(sqliters_core::backup::BackupStepResult::Done) => break Ok(()),
+            Err(e) if is_restore && e.code == ErrorCode::Busy => {
+                let timed_out = n_timeout >= 3;
+                n_timeout += 1;
+                if timed_out {
+                    break Err(e);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = backup.finish();
     drop(db_conn);
     let _ = file_conn.try_close();
-    match res {
+    match rc {
         Ok(()) => {
-            host.borrow_mut().clear_db_error(db_id);
+            if is_restore {
+                host.borrow_mut().clear_db_error(db_id);
+            }
             Ok(String::new())
         }
         Err(e) => {
-            let sub = if is_restore { "restore" } else { "backup" };
-            let msg = sqlite_err_text(&e);
-            host.borrow_mut()
-                .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
-            Err(TclControl::Error(format!("{sub} failed: {msg}")))
+            // sqlite3_backup_finish: "sqlite3Error(p->pDestDb, rc)" - the message of the code
+            if is_restore {
+                host.borrow_mut()
+                    .set_db_error(db_id, e.code as i32, e.extended_code, e.code.as_str().to_owned());
+            }
+            if is_restore && matches!(e.code, ErrorCode::Busy | ErrorCode::Locked) {
+                return Err(TclControl::Error("restore failed: source database busy".to_owned()));
+            }
+            Err(TclControl::Error(format!("{sub} failed: {}", e.code.as_str())))
         }
     }
 }
