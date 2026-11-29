@@ -617,6 +617,11 @@ impl<'a> Parser<'a> {
                 | TokenKind::Virtual
                 | TokenKind::Window
                 | TokenKind::Without
+                // (parse.y's %fallback ID also lists WITH and CTIME_KW)
+                | TokenKind::With
+                | TokenKind::CurrentDate
+                | TokenKind::CurrentTime
+                | TokenKind::CurrentTimestamp
         )
     }
 
