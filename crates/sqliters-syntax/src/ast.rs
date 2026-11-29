@@ -449,6 +449,27 @@ pub enum AlterTableAction {
         column_sql: String,
     },
     DropColumn(String),
+    /// `ALTER TABLE ... DROP CONSTRAINT <name>`.
+    DropConstraint(String),
+    /// `ALTER TABLE ... ALTER [COLUMN] <column> DROP NOT NULL`.
+    DropNotNull(String),
+    /// `ALTER TABLE ... ALTER [COLUMN] <column> SET NOT NULL [ON CONFLICT ...]`.
+    SetNotNull {
+        column: String,
+        /// The source text from the NOT token to the token that follows the statement
+        /// (`pParse->sLastToken`), before alterRtrimConstraint.
+        constraint_sql: String,
+    },
+    /// `ALTER TABLE ... ADD [CONSTRAINT <name>] CHECK (<expr>) [ON CONFLICT ...]`.
+    AddCheck {
+        name: Option<String>,
+        expr: Expr,
+        /// The text between the parentheses of CHECK.
+        expr_sql: String,
+        /// The source text from CONSTRAINT (or CHECK) to the token that follows the
+        /// statement, before alterRtrimConstraint.
+        constraint_sql: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

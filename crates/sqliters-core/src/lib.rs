@@ -2,6 +2,7 @@
 //! and public `Connection` / `Statement` / `Row` API (`main.c`, `legacy.c`, `vdbeapi.c`).
 #![forbid(unsafe_code)]
 
+pub(crate) mod alter_cons;
 pub mod backup;
 pub mod blob;
 pub(crate) mod cgen;
@@ -8259,6 +8260,27 @@ fn refine_prepare_error(
         return SqliteError::with_extended(code, message).with_offset(offset);
     }
     if inner.authorizer.is_some() {
+        return error;
+    }
+    // ALTER TABLE ... ADD CHECK / ALTER ... DROP|SET NOT NULL: C's generator decides the offset
+    // (alterFindCol's "no such column: %s" has none; the CHECK expression's resolution
+    // reports the offending node).
+    if let Some(Stmt::AlterTable { action, .. }) = stmt
+        && matches!(
+            action,
+            sqliters_syntax::AlterTableAction::AddCheck { .. }
+                | sqliters_syntax::AlterTableAction::DropNotNull(_)
+                | sqliters_syntax::AlterTableAction::SetNotNull { .. }
+        )
+        && error.offset.is_none()
+    {
+        if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
+            cgen::c_prepare_diagnostic(inner, sql)
+            && code == error.extended_code
+            && message == error.message
+        {
+            return error.with_offset(usize::try_from(offset).unwrap_or(SqliteError::NO_OFFSET));
+        }
         return error;
     }
     if matches!(stmt, Some(Stmt::CreateTable(_))) && error.message.starts_with("no such column: ") {

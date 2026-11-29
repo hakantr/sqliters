@@ -43882,6 +43882,10 @@ fn alter_view_rejection_error(view_name: &str, action: &AlterTableAction) -> Sql
             format!("cannot rename columns of view \"{view_name}\"")
         }
         AlterTableAction::DropColumn(_) => format!("cannot drop column from view \"{view_name}\""),
+        AlterTableAction::DropConstraint(_)
+        | AlterTableAction::DropNotNull(_)
+        | AlterTableAction::SetNotNull { .. }
+        | AlterTableAction::AddCheck { .. } => format!("cannot edit constraints of view \"{view_name}\""),
         AlterTableAction::AddColumn { .. } => "Cannot add a column to a view".to_owned(),
     };
     SqliteError::new(ErrorCode::Error, msg)
@@ -43967,6 +43971,10 @@ fn alter_schema_reload_error(
     let operation = match action {
         AlterTableAction::DropColumn(_) => "drop column",
         AlterTableAction::AddColumn { .. } => "add column",
+        AlterTableAction::DropConstraint(_)
+        | AlterTableAction::DropNotNull(_)
+        | AlterTableAction::SetNotNull { .. }
+        | AlterTableAction::AddCheck { .. } => "drop constraint",
         _ => "rename",
     };
     let message = format!("error in {row_type} {name} after {operation}: {extra}");
@@ -45759,6 +45767,204 @@ fn alter_eponymous_error(
     ))
 }
 
+/// sqlite3AlterDropConstraint / sqlite3AlterSetNotNull / sqlite3AlterAddConstraint (alter.c):
+/// the checks of the existing rows, then "UPDATE sqlite_schema SET sql = ... WHERE type='table'
+/// AND tbl_name=<table> COLLATE nocase" with sqlite_drop_constraint / sqlite_add_constraint, and
+/// the schema reloaded (INITFLAG_AlterDropCons).
+fn exec_alter_constraint(
+    ctx: &mut ExecContext<'_>,
+    table: &QualifiedName,
+    action: &AlterTableAction,
+) -> Result<()> {
+    use crate::alter_cons::{ConsError, DropTarget};
+    let (db_id, tbl) = match ctx.db_set.find_relation_in_set(table)? {
+        Some((_, ResolvedRelation::View(v))) => {
+            return Err(alter_view_rejection_error(&v.name, action));
+        }
+        Some((id, ResolvedRelation::Table(t))) => (id, *t),
+        None => {
+            if let Some((_, vt)) = ctx.db_set.find_virtual_table_in_set(table) {
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    format!("cannot edit constraints of virtual table \"{}\"", vt.name),
+                ));
+            }
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("no such table: {}", table.display_name()),
+            ));
+        }
+    };
+    let db_name = ctx
+        .db_set
+        .slot(db_id)
+        .map(|s| s.name.clone())
+        .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+    let col_index = |name: &str| -> Result<i64> {
+        tbl.find_column(name)
+            .map(|(i, _)| i as i64)
+            .ok_or_else(|| SqliteError::new(ErrorCode::Error, format!("no such column: {name}")))
+    };
+    ctx.ensure_write_db(db_id, true)?;
+    let qi = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    // "SELECT sqlite_fail('constraint failed', SQLITE_CONSTRAINT) FROM ... WHERE ..."
+    let mut fail_if_rows = |ctx: &mut ExecContext<'_>, sql: String| -> Result<()> {
+        let (Some(Stmt::Select(sel)), _) = parse_one(&sql)? else {
+            return Err(SqliteError::misuse("internal select did not parse"));
+        };
+        let out = exec_select(ctx, &sel, &[], &[], &CteStore::default())?;
+        if !out.rows.is_empty() {
+            return Err(SqliteError::new(ErrorCode::Constraint, "constraint failed"));
+        }
+        Ok(())
+    };
+    let edit: Box<dyn Fn(&str) -> std::result::Result<String, ConsError>> = match action {
+        AlterTableAction::DropConstraint(name) => {
+            let name = name.clone();
+            Box::new(move |sql| crate::alter_cons::drop_constraint(sql, &DropTarget::Name(&name)))
+        }
+        AlterTableAction::DropNotNull(col) => {
+            let i = col_index(col)?;
+            Box::new(move |sql| crate::alter_cons::drop_constraint(sql, &DropTarget::NotNull(i)))
+        }
+        AlterTableAction::SetNotNull { column, constraint_sql } => {
+            let i = col_index(column)?;
+            fail_if_rows(
+                ctx,
+                format!(
+                    "SELECT 1 FROM {}.{} AS x WHERE x.{} IS NULL",
+                    qi(&db_name),
+                    qi(&tbl.name),
+                    qi(column)
+                ),
+            )?;
+            let cons = crate::alter_cons::rtrim_constraint(constraint_sql).to_owned();
+            Box::new(move |sql| {
+                let dropped = crate::alter_cons::drop_constraint(sql, &DropTarget::NotNull(i))?;
+                crate::alter_cons::add_constraint(&dropped, &cons, i)
+            })
+        }
+        AlterTableAction::AddCheck { name, expr_sql, constraint_sql, .. } => {
+            if let Some(name) = name {
+                let exists = ctx
+                    .db_set
+                    .slot(db_id)
+                    .map(|s| s.schema.find_user_table(&tbl.name).is_some())
+                    .unwrap_or(false)
+                    && {
+                        let slot = ctx
+                            .db_set
+                            .slot_mut(db_id)
+                            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+                        let bt = slot
+                            .btree
+                            .as_mut()
+                            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+                        catalogue_table_sqls(bt, &tbl.name)?
+                            .iter()
+                            .any(|sql| crate::alter_cons::find_constraint(sql, name))
+                    };
+                if exists {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        format!("constraint {name} already exists"),
+                    ));
+                }
+            }
+            fail_if_rows(
+                ctx,
+                format!(
+                    "SELECT 1 FROM {}.{} WHERE ({expr_sql}) IS FALSE",
+                    qi(&db_name),
+                    qi(&tbl.name)
+                ),
+            )?;
+            let cons = crate::alter_cons::rtrim_constraint(constraint_sql).to_owned();
+            Box::new(move |sql| crate::alter_cons::add_constraint(sql, &cons, -1))
+        }
+        _ => return Err(SqliteError::misuse("not a constraint ALTER")),
+    };
+    {
+        let slot = ctx
+            .db_set
+            .slot_mut(db_id)
+            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+        let bt = slot
+            .btree
+            .as_mut()
+            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+        let mut failure: Option<SqliteError> = None;
+        update_schema_rows(bt, false, |_, row| {
+            if failure.is_some() {
+                return false;
+            }
+            let in_scope = matches!(
+                (&row[0], &row[2]),
+                (Value::Text(ty), Value::Text(tn))
+                    if ty.as_str() == "table" && tn.eq_ignore_ascii_case(&tbl.name)
+            );
+            if !in_scope {
+                return false;
+            }
+            row[4] = match &row[4] {
+                Value::Null => Value::Null,
+                v => {
+                    let sql = match v {
+                        Value::Text(t) => t.clone(),
+                        other => other.to_text_lossy(),
+                    };
+                    match edit(&sql) {
+                        Ok(new_sql) => Value::Text(new_sql),
+                        Err(ConsError::Message(m)) => {
+                            failure = Some(SqliteError::new(ErrorCode::Error, m));
+                            return false;
+                        }
+                        Err(ConsError::Corrupt) => {
+                            failure = Some(SqliteError::new(
+                                ErrorCode::Corrupt,
+                                ErrorCode::Corrupt.as_str(),
+                            ));
+                            return false;
+                        }
+                    }
+                }
+            };
+            true
+        })?;
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        crate::schema::bump_schema_cookie(bt)?;
+        slot.reload_schema()?;
+    }
+    ctx.db_set.reconcile_temp_triggers()?;
+    ctx.db_set.rebind_all_collations(ctx.collations);
+    *ctx.schema_generation += 1;
+    *ctx.v1_expire_generation += 1;
+    *ctx.schema_changed_in_tx = true;
+    Ok(())
+}
+
+/// The sql of the catalogue rows "WHERE type='table' AND tbl_name=<name> COLLATE nocase".
+fn catalogue_table_sqls(bt: &mut Btree, name: &str) -> Result<Vec<String>> {
+    let enc = bt.encoding();
+    let mut out = Vec::new();
+    if bt.pager().page_count() == 0 {
+        return Ok(out);
+    }
+    for (_, payload) in scan_table_incremental(bt, 1)? {
+        let vals = decode_record_with_encoding(&payload, enc)?;
+        if let (Some(Value::Text(ty)), Some(Value::Text(tn)), Some(Value::Text(sql))) =
+            (vals.first(), vals.get(2), vals.get(4))
+            && ty.as_str() == "table"
+            && tn.eq_ignore_ascii_case(name)
+        {
+            out.push(sql.clone());
+        }
+    }
+    Ok(out)
+}
+
 fn exec_alter_table(
     ctx: &mut ExecContext<'_>,
     table: &QualifiedName,
@@ -45766,6 +45972,15 @@ fn exec_alter_table(
 ) -> Result<()> {
     validate_drop_or_alter_schema_table_in_set(ctx.db_set, table, "altered")?;
     connect_vtabs_for_alter(ctx);
+    if matches!(
+        action,
+        AlterTableAction::DropConstraint(_)
+            | AlterTableAction::DropNotNull(_)
+            | AlterTableAction::SetNotNull { .. }
+            | AlterTableAction::AddCheck { .. }
+    ) {
+        return exec_alter_constraint(ctx, table, action);
+    }
     let (db_id, orig_tbl_name) = match ctx.db_set.find_relation_in_set(table)? {
         Some((_, ResolvedRelation::View(v))) => {
             return Err(alter_view_rejection_error(&v.name, action));
@@ -46691,6 +46906,10 @@ fn exec_alter_table(
                 Some(&new_sql),
             )?;
         }
+        AlterTableAction::DropConstraint(_)
+        | AlterTableAction::DropNotNull(_)
+        | AlterTableAction::SetNotNull { .. }
+        | AlterTableAction::AddCheck { .. } => unreachable!("handled by exec_alter_constraint"),
     }
 
     if db_id == DatabaseId::TEMP {
@@ -56888,6 +57107,15 @@ pub(crate) fn validate_and_infer_columns(
                             "virtual tables may not be altered",
                         ));
                     }
+                    AlterTableAction::DropConstraint(_)
+                    | AlterTableAction::DropNotNull(_)
+                    | AlterTableAction::SetNotNull { .. }
+                    | AlterTableAction::AddCheck { .. } => {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("cannot edit constraints of virtual table \"{}\"", vt.name),
+                        ));
+                    }
                 }
             }
             let (db_id, tbl) = match db_set.find_relation_in_set(table)? {
@@ -56985,6 +57213,39 @@ pub(crate) fn validate_and_infer_columns(
                 }
                 AlterTableAction::AddColumn { column: cdef, .. } => {
                     check_add_column_definition(&tbl, cdef, db_set.column_limit(), collations)?;
+                }
+                AlterTableAction::DropConstraint(_) => {}
+                AlterTableAction::DropNotNull(col) | AlterTableAction::SetNotNull { column: col, .. } => {
+                    // alterFindCol: "no such column: %s"
+                    if tbl.find_column(col).is_none() {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("no such column: {col}"),
+                        ));
+                    }
+                }
+                AlterTableAction::AddCheck { expr, .. } => {
+                    // sqlite3ResolveSelfReference(pParse, pTab, NC_IsCheck, pExpr, 0)
+                    if let Some(what) = check_constraint_not_valid(expr) {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("{what} prohibited in CHECK constraints"),
+                        ));
+                    }
+                    let tbl_scope = make_static_table_scope(&tbl, &slot.name, None);
+                    let mut visited = Vec::new();
+                    with_ddl_dqs(ddl_dqs_enabled(db_set, writable_schema), || {
+                        validate_expr_static(
+                            expr,
+                            std::slice::from_ref(&tbl_scope),
+                            db_set,
+                            &CteStore::default(),
+                            functions,
+                            false,
+                            false,
+                            &mut visited,
+                        )
+                    })?;
                 }
             }
             Ok(Vec::new())

@@ -726,11 +726,33 @@ impl<'a> AuthWalkCtx<'a> {
                         .unwrap_or(DatabaseId::MAIN)
                 };
                 let db_name = self.slot_name(db_id);
+                // ALTER ... DROP/SET NOT NULL: alterFindTable(.., bAuth=0), then alterFindCol
+                // asks with the column as the third argument (once the column is found)
+                let col_arg = match action {
+                    AlterTableAction::DropNotNull(c) | AlterTableAction::SetNotNull { column: c, .. } => {
+                        let found = self
+                            .db_set
+                            .find_relation_in_set(table)
+                            .ok()
+                            .flatten()
+                            .and_then(|(_, r)| match r {
+                                crate::db_set::ResolvedRelation::Table(t) => {
+                                    t.find_column(c).map(|(_, col)| col.name.clone())
+                                }
+                                _ => None,
+                            });
+                        match found {
+                            Some(name) => Some(Some(name)),
+                            None => return Ok(true),
+                        }
+                    }
+                    _ => None,
+                };
                 if self.check(
                     AuthorizerAction::AlterTable,
                     Some(&db_name),
                     Some(&table.name),
-                    None,
+                    col_arg.as_ref().and_then(|c| c.as_deref()),
                 )? == AuthorizerResult::Ignore
                 {
                     return Ok(false);

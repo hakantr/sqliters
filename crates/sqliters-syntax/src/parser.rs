@@ -1770,6 +1770,61 @@ impl<'a> Parser<'a> {
                     action: AlterTableAction::RenameColumn { old_name, new_name },
                 })
             }
+        } else if self.at(TokenKind::Add)
+            && matches!(self.peek_n(1).kind, TokenKind::Constraint | TokenKind::Check)
+        {
+            self.advance();
+            let first = self.peek().offset;
+            let name = if self.eat(TokenKind::Constraint) {
+                Some(self.parse_nm()?)
+            } else {
+                None
+            };
+            self.expect(TokenKind::Check)?;
+            let lp = self.peek();
+            self.expect(TokenKind::Lp)?;
+            let expr_start = lp.offset + lp.text.len();
+            let expr = self.parse_expr()?;
+            let rp = self.peek();
+            self.expect(TokenKind::Rp)?;
+            let expr_sql = self.sql[expr_start..rp.offset].to_owned();
+            let _ = self.parse_optional_on_conflict()?;
+            let end = self.alter_last_token_offset(first);
+            Ok(Stmt::AlterTable {
+                table,
+                action: AlterTableAction::AddCheck {
+                    name,
+                    expr,
+                    expr_sql,
+                    constraint_sql: self.sql[first..end].to_owned(),
+                },
+            })
+        } else if self.at(TokenKind::Alter) {
+            self.advance();
+            let _ = self.eat(TokenKind::ColumnKw);
+            let column = self.parse_nm()?;
+            if self.eat(TokenKind::Drop) {
+                self.expect(TokenKind::Not)?;
+                self.expect(TokenKind::Null)?;
+                Ok(Stmt::AlterTable {
+                    table,
+                    action: AlterTableAction::DropNotNull(column),
+                })
+            } else {
+                self.expect(TokenKind::Set)?;
+                let first = self.peek().offset;
+                self.expect(TokenKind::Not)?;
+                self.expect(TokenKind::Null)?;
+                let _ = self.parse_optional_on_conflict()?;
+                let end = self.alter_last_token_offset(first);
+                Ok(Stmt::AlterTable {
+                    table,
+                    action: AlterTableAction::SetNotNull {
+                        column,
+                        constraint_sql: self.sql[first..end].to_owned(),
+                    },
+                })
+            }
         } else if self.eat(TokenKind::Add) {
             let _ = self.eat(TokenKind::ColumnKw);
             let def_start = self.peek().offset;
@@ -1804,6 +1859,14 @@ impl<'a> Parser<'a> {
                     column_sql,
                 },
             })
+        } else if self.at(TokenKind::Drop) && self.peek_n(1).kind == TokenKind::Constraint {
+            self.advance();
+            self.advance();
+            let name = self.parse_nm()?;
+            Ok(Stmt::AlterTable {
+                table,
+                action: AlterTableAction::DropConstraint(name),
+            })
         } else if self.eat(TokenKind::Drop) {
             let _ = self.eat(TokenKind::ColumnKw);
             let col_name = self.parse_nm()?;
@@ -1815,6 +1878,17 @@ impl<'a> Parser<'a> {
             let tok = self.peek();
             Err(self.syntax_err_at(tok, "expected RENAME, ADD, or DROP in ALTER TABLE"))
         }
+    }
+
+    /// `pParse->sLastToken` when an ALTER TABLE statement is reduced: the start of the token
+    /// that follows it (the terminating `;`, or the end of the input).
+    fn alter_last_token_offset(&self, from: usize) -> usize {
+        let next = self.peek();
+        match next.kind {
+            TokenKind::Eof => self.sql.len(),
+            _ => next.offset,
+        }
+        .clamp(from, self.sql.len())
     }
 
     fn parse_insert(&mut self, ctes: Vec<CommonTableExpr>) -> Result<Stmt> {
