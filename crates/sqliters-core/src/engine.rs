@@ -54392,20 +54392,30 @@ fn exec_pragma_rows(
                 for (rkey, payload) in raw_rows {
                     let cvals =
                         decode_table_logical_row(ctx, check_db_id, &tbl, &rkey, &payload, &[])?;
-                    for (decl_index, fk) in tbl.foreign_keys.iter().enumerate() {
+                    // (pTab->u.tab.pFKey: the last declared foreign key first)
+                    for (decl_index, fk) in tbl.foreign_keys.iter().enumerate().rev() {
                         if fk.from_cols.iter().any(|&ci| cvals[ci].is_null()) {
                             continue;
                         }
-                        let (ptbl, pcols) =
-                            resolve_fk_parent_cols(&slot_schema, &schema_name, &tbl.name, fk)?;
-                        if !parent_row_exists_for_fk(
-                            ctx,
-                            check_db_id,
-                            &ptbl,
-                            &pcols,
-                            &cvals,
-                            &fk.from_cols,
-                        )? {
+                        // "pParent = sqlite3FindTable(db, pFK->zTo, zDb)": without a parent
+                        // nothing is looked up and the row is reported
+                        let has_parent = slot_schema.find_user_table(&fk.ref_table).is_some()
+                            || slot_schema.find_view(&fk.ref_table).is_some();
+                        let missing = if has_parent {
+                            let (ptbl, pcols) =
+                                resolve_fk_parent_cols(&slot_schema, &schema_name, &tbl.name, fk)?;
+                            !parent_row_exists_for_fk(
+                                ctx,
+                                check_db_id,
+                                &ptbl,
+                                &pcols,
+                                &cvals,
+                                &fk.from_cols,
+                            )?
+                        } else {
+                            true
+                        };
+                        if missing {
                             let rowid_val = match &rkey {
                                 TableRowKey::Rowid(rid) => Value::Integer(*rid),
                                 TableRowKey::WithoutRowidPk(_) => Value::Null,
