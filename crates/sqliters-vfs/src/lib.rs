@@ -4153,7 +4153,10 @@ impl Vfs for OsVfs {
                     ));
                 }
             };
-            if meta.is_dir() {
+            // (unixOpen: a directory opened read-only is a file descriptor like any other; the
+            // first read of it fails - EISDIR - with SQLITE_IOERR_READ. A read-write open of
+            // it failed with EISDIR above.)
+            if meta.is_dir() && !readonly {
                 let _ = sys::unix::close_file_fd(file);
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_CANTOPEN_ISDIR,
