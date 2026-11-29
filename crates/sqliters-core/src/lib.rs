@@ -11462,6 +11462,17 @@ impl Statement {
     /// Declared column type string (`sqlite3_column_decltype`) for result column `col_idx`, if
     /// the column directly references a table or virtual table column.
     pub fn column_decltype(&self, col_idx: usize) -> Option<String> {
+        // generateColumnTypes (select.c): the COLNAME_DECLTYPE of C's program
+        if let Some(prog) = self.c_machine.as_deref() {
+            return vdbe_host::column_decltypes(prog).into_iter().nth(col_idx).flatten();
+        }
+        if let Ok(guard) = self.shared.inner.try_lock()
+            && let sqliters_codegen::PrepareResult::Program(prog) =
+                cgen::c_prepare_diagnostic(&guard, &self.raw_sql)
+            && usize::from(prog.n_res_column) == self.column_names.len()
+        {
+            return vdbe_host::column_decltypes(&prog).into_iter().nth(col_idx).flatten();
+        }
         let Some(Stmt::Select(ref sel)) = self.stmt else {
             return None;
         };

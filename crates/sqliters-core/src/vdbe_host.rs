@@ -2237,6 +2237,20 @@ pub(crate) fn column_names(prog: &Program) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// The declared types of the result columns (`COLNAME_DECLTYPE`, sqlite3_column_decltype).
+pub(crate) fn column_decltypes(prog: &Program) -> Vec<Option<String>> {
+    let n = usize::from(prog.n_res_column);
+    let alloc = usize::from(prog.n_res_alloc);
+    (0..n)
+        .map(|i| {
+            prog.a_col_name
+                .get(i + sqliters_vdbe::vdbeaux::COLNAME_DECLTYPE * alloc)
+                .cloned()
+                .flatten()
+        })
+        .collect()
+}
+
 /// The connection as the machine sees it for one `sqlite3_step`.
 pub(crate) struct MachineHost<'a> {
     inner: &'a mut ConnectionInner,
