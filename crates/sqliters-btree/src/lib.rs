@@ -7540,8 +7540,9 @@ mod tests {
     }
 
     /// `PRAGMA integrity_check` asks whether the index holds the entry of a row. A damaged index
-    /// record with fewer fields than the key compares equal on the fields it has; it must not
-    /// count as that entry (C reports the row as missing from the index).
+    /// record with fewer fields than the key compares equal on the fields it has, and then
+    /// sqlite3VdbeRecordCompare finds the key's next field missing from the record: a corrupt
+    /// index (the lookup fails with SQLITE_CORRUPT).
     #[test]
     fn test_index_lookup_rejects_record_with_too_few_fields() {
         let orders = [KeySortOrder::default(), KeySortOrder::default()];
@@ -7552,7 +7553,10 @@ mod tests {
         bt.insert_index(idx, &encode_record(&[Value::Integer(7)]), &orders)
             .unwrap();
         let key = [Value::Integer(7), Value::Integer(1)];
-        assert!(!bt.index_contains_prefix_raw(idx, &key, &orders).unwrap());
+        assert_eq!(
+            bt.index_contains_prefix_raw(idx, &key, &orders).unwrap_err().code,
+            sqliters_types::ErrorCode::Corrupt
+        );
         assert!(
             bt.index_contains_prefix_raw(idx, &key[..1], &orders)
                 .unwrap()
@@ -7562,11 +7566,15 @@ mod tests {
         bt.insert_index(idx2, &encode_record(&[Value::Text("k".into())]), &orders)
             .unwrap();
         let key = [Value::Text("k".into()), Value::Integer(1)];
-        assert!(!bt.index_contains_prefix_raw(idx2, &key, &orders).unwrap());
-        // The complete record is the entry.
-        bt.insert_index(idx2, &encode_record(&key), &orders)
-            .unwrap();
-        assert!(bt.index_contains_prefix_raw(idx2, &key, &orders).unwrap());
+        assert_eq!(
+            bt.index_contains_prefix_raw(idx2, &key, &orders).unwrap_err().code,
+            sqliters_types::ErrorCode::Corrupt
+        );
+        // (an insert seeks with the same comparison, and fails the same way)
+        assert_eq!(
+            bt.insert_index(idx2, &encode_record(&key), &orders).unwrap_err().code,
+            sqliters_types::ErrorCode::Corrupt
+        );
         bt.rollback().unwrap();
     }
 
