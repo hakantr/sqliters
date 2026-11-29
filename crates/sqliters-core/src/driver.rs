@@ -3232,11 +3232,58 @@ pub fn authorize_stmt_with_slot_and_fks(
         ignored_fk_parent_tables: Vec::new(),
     };
     let _ = ctx.current_context();
-    if ctx.authorize_stmt(&mut cloned, &[])? {
+    let keep = ctx.authorize_stmt(&mut cloned, &[])?;
+    let rewrote = keep && cloned != *stmt;
+    LAST_AUTH_REWROTE.with(|c| c.set(rewrote));
+    LAST_AUTH_ORIGINAL.with(|c| *c.borrow_mut() = rewrote.then(|| stmt.clone()));
+    if keep {
         Ok((Some(cloned), ctx.ignored_fk_parent_tables))
     } else {
         Ok((None, ctx.ignored_fk_parent_tables))
     }
+}
+
+thread_local! {
+    /// Whether the last authorization changed the statement (an ignored read became NULL,
+    /// an ignored function call or subquery was dropped).
+    static LAST_AUTH_REWROTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// The statement before the last authorization that changed it.
+    static LAST_AUTH_ORIGINAL: std::cell::RefCell<Option<Stmt>> = const { std::cell::RefCell::new(None) };
+}
+
+/// See [`LAST_AUTH_REWROTE`].
+pub(crate) fn last_authorization_rewrote() -> bool {
+    LAST_AUTH_REWROTE.with(std::cell::Cell::get)
+}
+
+/// For each result column of the last authorized SELECT, whether authorization changed its
+/// expression (`None` when it changed nothing, or the columns cannot be paired).
+pub(crate) fn last_authorization_changed_columns(rewritten: &Stmt) -> Option<Vec<bool>> {
+    use sqliters_syntax::{ResultColumn, SelectCore};
+    LAST_AUTH_ORIGINAL.with(|c| {
+        let orig = c.borrow();
+        let (Some(Stmt::Select(o)), Stmt::Select(r)) = (orig.as_ref(), rewritten) else {
+            return None;
+        };
+        let (SelectCore::Select { projection: po, .. }, SelectCore::Select { projection: pr, .. }) =
+            (&o.body.head, &r.body.head)
+        else {
+            return None;
+        };
+        if po.len() != pr.len() {
+            return None;
+        }
+        po.iter()
+            .zip(pr)
+            .map(|(a, b)| match (a, b) {
+                (ResultColumn::Expr { expr: ea, .. }, ResultColumn::Expr { expr: eb, .. }) => Some(ea != eb),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 /// The function calls of an expression in tree order (a node before its operands), as

@@ -54156,6 +54156,9 @@ fn exec_pragma_rows(
             if let Some(pv) = value {
                 let on = pragma_get_boolean(pv, false);
                 ctx.db_set.set_c_flag_toggled(bit, on != dflt);
+                // (PragTyp_FLAG: "add an opcode to expire all compiled SQL statements after
+                // modifying a pragma value", OP_Expire)
+                *ctx.v1_expire_generation += 1;
                 return Ok(QueryOutput::default());
             }
             let on = ((ctx.db_set.c_flags_toggled() & bit) != 0) != dflt;

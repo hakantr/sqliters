@@ -7440,10 +7440,18 @@ fn apply_select_column_names(
 
     if inner.db_set.c_flags_toggled() & (SQLITE_FullColNames | SQLITE_ShortColNames) == 0
         || artifacts.category != Some(StmtCategory::Read)
-        || inner.authorizer.is_some()
     {
         return false;
     }
+    // (a read the authorizer ignored is a NULL now: C names that column by its span)
+    let changed = if inner.authorizer.is_some() && driver::last_authorization_rewrote() {
+        match artifacts.stmt.as_ref().and_then(driver::last_authorization_changed_columns) {
+            Some(c) => Some(c),
+            None => return false,
+        }
+    } else {
+        None
+    };
     let Some(Stmt::Select(select)) = artifacts.stmt.as_ref() else {
         return false;
     };
@@ -7469,7 +7477,17 @@ fn apply_select_column_names(
     if let Some(names) = names
         && names.len() == artifacts.column_names.len()
     {
-        artifacts.column_names = names;
+        match changed {
+            Some(changed) if changed.len() == names.len() => {
+                for (i, name) in names.into_iter().enumerate() {
+                    if !changed[i] {
+                        artifacts.column_names[i] = name;
+                    }
+                }
+            }
+            Some(_) => return false,
+            None => artifacts.column_names = names,
+        }
         return true;
     }
     false
