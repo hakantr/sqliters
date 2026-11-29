@@ -53969,8 +53969,9 @@ fn exec_pragma_rows(
                         ctx,
                         &Stmt::Select(view.select.clone()),
                     );
+                    // (viewGetColumnNames: "if( pSelTab==0 ){ pTable->nCol = 0;")
                     let ncol = infer_view_pragma_columns(cur_id, &view, ctx.db_set, ctx.functions)
-                        .map_or(-1i64, |c| c.len() as i64);
+                        .map_or(0i64, |c| c.len() as i64);
                     rows.push(vec![
                         Value::Text(slot_name.clone()),
                         Value::Text(view.name),

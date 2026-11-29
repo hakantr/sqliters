@@ -886,10 +886,19 @@ fn table_list(p: &mut Parse, right: Option<&str>, z_db: Option<&str>) {
                 p.not_supported("PRAGMA table_list hidden view initialization history (V6b)");
                 return;
             }
-            if resolved.is_null() || crate::select::sqlite3_view_get_column_names(p, resolved) != 0
-            {
-                p.not_supported("PRAGMA table_list unresolved view/vtab (V6b)");
-                return;
+            // "(void)sqlite3_prepare_v3(db, zSql, -1, SQLITE_PREPARE_DONT_LOG, &pDummy, 0)": a
+            // statement of its own, whose error is dropped; a view that cannot be resolved
+            // keeps nCol at 0 (viewGetColumnNames: "if( pSelTab==0 ){ pTable->nCol = 0;")
+            if resolved.nn() {
+                let saved = (p.n_err, p.z_err_msg.take(), p.rc, p.err_byte_offset);
+                let rc = crate::select::sqlite3_view_get_column_names(p, resolved);
+                if p.unsupported.is_some() {
+                    return;
+                }
+                if rc != 0 {
+                    p.tabm(resolved).a_col.clear();
+                }
+                (p.n_err, p.z_err_msg, p.rc, p.err_byte_offset) = saved;
             }
         }
         for tab in schema_tables(p, i) {
