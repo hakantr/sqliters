@@ -335,6 +335,8 @@ fn is_rowid_alias(name: &str) -> bool {
 struct AuthWalkCtx<'a> {
     db_set: &'a DatabaseSet,
     functions: &'a FunctionRegistry,
+    /// sqlite3FindCollSeq: whether a name is a collation of the connection.
+    has_collation: &'a dyn Fn(&str) -> bool,
     slot: &'a mut AuthorizerSlot,
     foreign_keys: bool,
     in_subprogram: bool,
@@ -723,6 +725,27 @@ impl<'a> AuthWalkCtx<'a> {
                 // ALTER ... DROP/SET NOT NULL: alterFindTable(.., bAuth=0), then alterFindCol
                 // asks with the column as the third argument (once the column is found)
                 let col_arg = match action {
+                    AlterTableAction::DropColumn(c) => {
+                        // sqlite3AlterDropColumn asks once, with the column as written, after
+                        // its checks
+                        let ok = self
+                            .db_set
+                            .find_relation_in_set(table)
+                            .ok()
+                            .flatten()
+                            .and_then(|(_, r)| match r {
+                                crate::db_set::ResolvedRelation::Table(t) => Some(t),
+                                _ => None,
+                            })
+                            .is_some_and(|t| {
+                                t.columns.len() > 1
+                                    && t.find_column(c).is_some_and(|(_, col)| !col.is_primary_key && !col.is_unique)
+                            });
+                        if !ok {
+                            return Ok(true);
+                        }
+                        Some(Some(c.clone()))
+                    }
                     AlterTableAction::DropNotNull(c) | AlterTableAction::SetNotNull { column: c, .. } => {
                         let found = self
                             .db_set
@@ -742,22 +765,34 @@ impl<'a> AuthWalkCtx<'a> {
                     }
                     _ => None,
                 };
+                // (the DEFAULT of an added column asks for its functions while it is parsed)
+                if let AlterTableAction::AddColumn { column: col_def, .. } = action {
+                    for cc in &col_def.constraints {
+                        if let sqliters_syntax::ColumnConstraint::Default(e) = cc {
+                            self.authorize_default_functions(e)?;
+                        }
+                    }
+                }
+                let canonical = self
+                    .db_set
+                    .find_relation_in_set(table)
+                    .ok()
+                    .flatten()
+                    .map(|(_, r)| match r {
+                        crate::db_set::ResolvedRelation::Table(t) => t.name.clone(),
+                        crate::db_set::ResolvedRelation::View(v) => v.name.clone(),
+                    })
+                    .unwrap_or_else(|| table.name.clone());
                 if self.check(
                     AuthorizerAction::AlterTable,
                     Some(&db_name),
-                    Some(&table.name),
+                    Some(&canonical),
                     col_arg.as_ref().and_then(|c| c.as_deref()),
                 )? == AuthorizerResult::Ignore
                 {
                     return Ok(false);
                 }
-                if let AlterTableAction::AddColumn {
-                    column: col_def, ..
-                } = action
-                {
-                    let empty_ctes = HashMap::new();
-                    self.authorize_column_def(col_def, &empty_ctes, outer_scopes)?;
-                }
+                self.authorize_alter_nested(db_id, &db_name, &canonical, action)?;
                 Ok(true)
             }
             Stmt::Pragma {
@@ -769,8 +804,8 @@ impl<'a> AuthWalkCtx<'a> {
                     .as_deref()
                     .and_then(|s| self.db_set.find_db_id(s))
                     .unwrap_or(DatabaseId::MAIN);
-                let db_name = (schema.is_some() || !name.eq_ignore_ascii_case("function_list"))
-                    .then(|| self.slot_name(db_id));
+                // sqlite3Pragma: "zDb = pId2->n>0 ? pDb->zDbSName : 0"
+                let db_name = schema.is_some().then(|| self.slot_name(db_id));
                 let val_str = value.as_ref().map(|pv| match pv {
                     PragmaValue::Ident(s) | PragmaValue::String(s) => s.clone(),
                     PragmaValue::Integer(i) => i.to_string(),
@@ -860,38 +895,26 @@ impl<'a> AuthWalkCtx<'a> {
                 Ok(true)
             }
             Stmt::Reindex(target) => {
-                let (arg1, db_name) = match target {
-                    Some(qn) => {
-                        let db_id = qn
-                            .schema
-                            .as_deref()
-                            .and_then(|s| self.db_set.find_db_id(s))
-                            .unwrap_or(DatabaseId::MAIN);
-                        (Some(qn.name.as_str()), Some(self.slot_name(db_id)))
-                    }
-                    None => (None, None),
+                // sqlite3Reindex: sqlite3RefillIndex asks SQLITE_REINDEX for each index it
+                // rebuilds (and skips an index the authorizer ignores)
+                let Ok((plan, ..)) =
+                    crate::engine::reindex_plan(self.db_set, target.as_ref(), self.has_collation)
+                else {
+                    return Ok(true);
                 };
-                Ok(
-                    self.check(AuthorizerAction::Reindex, arg1, None, db_name.as_deref())?
-                        != AuthorizerResult::Ignore,
-                )
+                for (db_id, tbl, idx) in plan {
+                    let db_name = self.slot_name(db_id);
+                    let name = match idx {
+                        Some(i) => i.name,
+                        None => tbl.without_rowid_pk_autoindex_name.clone(),
+                    };
+                    self.check(AuthorizerAction::Reindex, Some(&name), None, Some(&db_name))?;
+                }
+                Ok(true)
             }
             Stmt::Analyze(target) => {
-                let (arg1, db_name) = match target {
-                    Some(qn) => {
-                        let db_id = qn
-                            .schema
-                            .as_deref()
-                            .and_then(|s| self.db_set.find_db_id(s))
-                            .unwrap_or(DatabaseId::MAIN);
-                        (Some(qn.name.as_str()), Some(self.slot_name(db_id)))
-                    }
-                    None => (None, Some("main".to_owned())),
-                };
-                Ok(
-                    self.check(AuthorizerAction::Analyze, arg1, None, db_name.as_deref())?
-                        != AuthorizerResult::Ignore,
-                )
+                self.authorize_analyze(target.as_ref())?;
+                Ok(true)
             }
             Stmt::Vacuum { into, .. } => {
                 if let Some(e) = into {
@@ -980,6 +1003,15 @@ impl<'a> AuthWalkCtx<'a> {
             == AuthorizerResult::Ignore
         {
             return Ok(false);
+        }
+        // (a table, view or index of that name: sqlite3StartTable stops after authorization)
+        if self.db_set.slot(db_id).is_some_and(|s| {
+            s.schema.find_user_table(&ct.name.name).is_some()
+                || s.schema.find_view(&ct.name.name).is_some()
+                || s.schema.find_virtual_table(&ct.name.name).is_some()
+                || s.schema.find_index(&ct.name.name).is_some()
+        }) {
+            return Ok(true);
         }
         let empty_ctes = HashMap::new();
         let cols: Vec<String> = ct.columns.iter().map(|c| c.name.clone()).collect();
@@ -1241,6 +1273,311 @@ impl<'a> AuthWalkCtx<'a> {
             if exists {
                 self.check(AuthorizerAction::Delete, Some(table), None, Some(db_name))?;
                 self.check_read(db_id, db_name, table, col)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// sqlite3Analyze: analyzeDatabase (every database but temp, or the one named) or
+    /// analyzeTable (an index, else a table). openStatTable creates sqlite_stat1 with a nested
+    /// CREATE TABLE when it is missing, or deletes the rows of the table / index analyzed;
+    /// analyzeOneTable asks SQLITE_ANALYZE for each ordinary table that is not sqlite_%.
+    fn authorize_analyze(&mut self, target: Option<&QualifiedName>) -> Result<()> {
+        enum Plan {
+            Databases(Vec<DatabaseId>),
+            Table(DatabaseId, String, Option<String>),
+        }
+        let plan = match target {
+            None => Plan::Databases(
+                (0..self.db_set.slot_count())
+                    .map(DatabaseId)
+                    .filter(|id| *id != DatabaseId::TEMP && self.db_set.slot(*id).is_some_and(|s| s.btree.is_some()))
+                    .collect(),
+            ),
+            Some(qn) if qn.schema.is_none() && self.db_set.find_db_id(&qn.name).is_some() => {
+                Plan::Databases(vec![self.db_set.find_db_id(&qn.name).unwrap_or(DatabaseId::MAIN)])
+            }
+            Some(qn) => {
+                if let Some((db_id, idx)) = self.db_set.find_index_in_set(qn) {
+                    Plan::Table(db_id, idx.table_name.clone(), Some(idx.name.clone()))
+                } else if let Some((db_id, t)) = self.db_set.find_user_table_in_set(qn) {
+                    Plan::Table(db_id, t.name.clone(), None)
+                } else {
+                    return Ok(());
+                }
+            }
+        };
+        let open_stat_table = |this: &mut Self, db_id: DatabaseId, where_col: Option<(&str, &str)>| -> Result<()> {
+            let db_name = this.slot_name(db_id);
+            let exists = this
+                .db_set
+                .slot(db_id)
+                .is_some_and(|s| s.schema.find_user_table("sqlite_stat1").is_some());
+            if !exists {
+                this.check_schema_write(AuthorizerAction::Insert, db_id, &db_name)?;
+                let action = if db_id == DatabaseId::TEMP {
+                    AuthorizerAction::CreateTempTable
+                } else {
+                    AuthorizerAction::CreateTable
+                };
+                this.check(action, Some("sqlite_stat1"), None, Some(&db_name))?;
+                this.authorize_end_table_update(db_id, &db_name)?;
+            } else if let Some((col, _)) = where_col {
+                this.check(AuthorizerAction::Delete, Some("sqlite_stat1"), None, Some(&db_name))?;
+                this.check_read(db_id, &db_name, "sqlite_stat1", col)?;
+            }
+            Ok(())
+        };
+        match plan {
+            Plan::Databases(ids) => {
+                for db_id in ids {
+                    open_stat_table(self, db_id, None)?;
+                    let db_name = self.slot_name(db_id);
+                    let tables: Vec<String> = self
+                        .db_set
+                        .slot(db_id)
+                        .map(|s| {
+                            crate::schema::c_table_hash_order(&s.schema, db_id == DatabaseId::TEMP, true)
+                                .into_iter()
+                                .map(|t| t.name.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for t in tables {
+                        if t.len() >= 7 && t[..7].eq_ignore_ascii_case("sqlite_") {
+                            continue;
+                        }
+                        self.check(AuthorizerAction::Analyze, Some(&t), None, Some(&db_name))?;
+                    }
+                }
+            }
+            Plan::Table(db_id, tbl, idx) => {
+                match &idx {
+                    Some(i) => open_stat_table(self, db_id, Some(("idx", i)))?,
+                    None => open_stat_table(self, db_id, Some(("tbl", &tbl)))?,
+                }
+                if !(tbl.len() >= 7 && tbl[..7].eq_ignore_ascii_case("sqlite_")) {
+                    let db_name = self.slot_name(db_id);
+                    self.check(AuthorizerAction::Analyze, Some(&tbl), None, Some(&db_name))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A statement C runs through sqlite3NestedParse: authorized like any other.
+    fn authorize_nested_sql(&mut self, sql: &str) -> Result<()> {
+        if let Ok((Some(mut st), _)) = sqliters_syntax::parse_one(sql) {
+            self.authorize_stmt(&mut st, &[])?;
+        }
+        Ok(())
+    }
+
+    /// renameTestSchema: the "SELECT 1 FROM <db>.sqlite_master WHERE .. sqlite_rename_test(..)"
+    /// checks of the database and (unless it is temp) of temp.
+    fn authorize_rename_test_schema(&mut self, db_id: DatabaseId, db_name: &str, when: &str, no_dqs: bool) -> Result<()> {
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let w = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let b_temp = i32::from(db_id == DatabaseId::TEMP);
+        let nd = i32::from(no_dqs);
+        self.authorize_nested_sql(&format!(
+            "SELECT 1 FROM {}.sqlite_master WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%' AND sqlite_rename_test({}, sql, type, name, {b_temp}, {}, {nd})=NULL ",
+            w(db_name), q(db_name), q(when)
+        ))?;
+        if db_id != DatabaseId::TEMP {
+            self.authorize_nested_sql(&format!(
+                "SELECT 1 FROM temp.sqlite_master WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%' AND sqlite_rename_test({}, sql, type, name, 1, {}, {nd})=NULL ",
+                q(db_name), q(when)
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// renameFixQuotes: "UPDATE <db>.sqlite_master SET sql = sqlite_rename_quotefix(..) WHERE .."
+    /// for the database and (unless it is temp) for temp.
+    fn authorize_rename_fix_quotes(&mut self, db_id: DatabaseId, db_name: &str) -> Result<()> {
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let w = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        self.authorize_nested_sql(&format!(
+            "UPDATE {}.sqlite_master SET sql = sqlite_rename_quotefix({}, sql)WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%'",
+            w(db_name), q(db_name)
+        ))?;
+        if db_id != DatabaseId::TEMP {
+            self.authorize_nested_sql(
+                "UPDATE temp.sqlite_master SET sql = sqlite_rename_quotefix('temp', sql)WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%'",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The statements alter.c runs after the SQLITE_ALTER_TABLE check, in order.
+    fn authorize_alter_nested(&mut self, db_id: DatabaseId, db_name: &str, tbl: &str, action: &AlterTableAction) -> Result<()> {
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let w = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let table = self
+            .db_set
+            .slot(db_id)
+            .and_then(|s| s.schema.find_user_table(tbl).cloned());
+        match action {
+            AlterTableAction::RenameTo(new_name) => {
+                let Some(_) = table else { return Ok(()) };
+                let n = tbl.chars().count();
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET sql = sqlite_rename_table({}, type, name, sql, {}, {}, {}) WHERE (type!='index' OR tbl_name={} COLLATE nocase)AND   name NOT LIKE 'sqliteX_%' ESCAPE 'X'",
+                    w(db_name), q(db_name), q(tbl), q(new_name), i32::from(db_id == DatabaseId::TEMP), q(tbl)
+                ))?;
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET tbl_name = {}, name = CASE WHEN type='table' THEN {} WHEN name LIKE 'sqliteX_autoindex%' ESCAPE 'X'      AND type='index' THEN 'sqlite_autoindex_' || {} || substr(name,{n}+18) ELSE name END WHERE tbl_name={} COLLATE nocase AND (type='table' OR type='index' OR type='trigger');",
+                    q(db_name), q(new_name), q(new_name), q(new_name), q(tbl)
+                ))?;
+                if self.db_set.slot(db_id).is_some_and(|s| s.schema.find_user_table("sqlite_sequence").is_some()) {
+                    self.authorize_nested_sql(&format!(
+                        "UPDATE {}.sqlite_sequence set name = {} WHERE name = {}",
+                        w(db_name), q(new_name), q(tbl)
+                    ))?;
+                }
+                if db_id != DatabaseId::TEMP {
+                    self.authorize_nested_sql(&format!(
+                        "UPDATE sqlite_temp_schema SET sql = sqlite_rename_table({}, type, name, sql, {}, {}, 1), tbl_name = CASE WHEN tbl_name={} COLLATE nocase AND   sqlite_rename_test({}, sql, type, name, 1, 'after rename', 0) THEN {} ELSE tbl_name END WHERE type IN ('view', 'trigger')",
+                        q(db_name), q(tbl), q(new_name), q(tbl), q(db_name), q(new_name)
+                    ))?;
+                }
+                self.authorize_rename_test_schema(db_id, db_name, "after rename", false)?;
+            }
+            AlterTableAction::RenameColumn { old_name, new_name } => {
+                let Some(t) = table else { return Ok(()) };
+                let Some((i_col, _)) = t.find_column(old_name) else { return Ok(()) };
+                self.authorize_rename_test_schema(db_id, db_name, "", false)?;
+                self.authorize_rename_fix_quotes(db_id, db_name)?;
+                let b_temp = i32::from(db_id == DatabaseId::TEMP);
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET sql = sqlite_rename_column(sql, type, name, {}, {}, {i_col}, {}, 0, {b_temp}) WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X'  AND (type != 'index' OR tbl_name = {})",
+                    w(db_name), q(db_name), q(tbl), q(new_name), q(tbl)
+                ))?;
+                self.authorize_nested_sql(&format!(
+                    "UPDATE temp.sqlite_master SET sql = sqlite_rename_column(sql, type, name, {}, {}, {i_col}, {}, 0, 1) WHERE type IN ('trigger', 'view')",
+                    q(db_name), q(tbl), q(new_name)
+                ))?;
+                self.authorize_rename_test_schema(db_id, db_name, "after rename", true)?;
+            }
+            AlterTableAction::DropColumn(col) => {
+                let Some(t) = table else { return Ok(()) };
+                let Some((i_col, _)) = t.find_column(col) else { return Ok(()) };
+                self.authorize_rename_test_schema(db_id, db_name, "", false)?;
+                self.authorize_rename_fix_quotes(db_id, db_name)?;
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET sql = sqlite_drop_column({}, sql, {i_col}) WHERE (type=='table' AND tbl_name={} COLLATE nocase)",
+                    w(db_name), db_id.index(), q(tbl)
+                ))?;
+                self.authorize_rename_test_schema(db_id, db_name, "after drop column", true)?;
+            }
+            AlterTableAction::AddColumn { column, .. } => {
+                let Some(t) = table else { return Ok(()) };
+                use sqliters_syntax::ColumnConstraint as CC;
+                let generated = column.constraints.iter().find_map(|c| match c {
+                    CC::Generated { stored, .. } => Some(*stored),
+                    _ => None,
+                });
+                let dflt = column.constraints.iter().find_map(|c| match c {
+                    CC::Default(e) => Some(e),
+                    _ => None,
+                });
+                let dflt = dflt.filter(|e| !matches!(e, Expr::Null));
+                let not_null = column.constraints.iter().any(|c| matches!(c, CC::NotNull { .. }));
+                let has_fk = column.constraints.iter().any(|c| matches!(c, CC::ForeignKey { .. }));
+                let has_check = column.constraints.iter().any(|c| matches!(c, CC::Check { .. }))
+                    || !t.checks.is_empty();
+                let if_not_empty = |this: &mut Self, msg: &str| {
+                    this.authorize_nested_sql(&format!("SELECT raise(ABORT,{}) FROM {}.{}", q(msg), w(db_name), w(tbl)))
+                };
+                match generated {
+                    None => {
+                        if self.foreign_keys && has_fk && dflt.is_some() {
+                            if_not_empty(self, "Cannot add a REFERENCES column with non-NULL default value")?;
+                        }
+                        if not_null && dflt.is_none() {
+                            if_not_empty(self, "Cannot add a NOT NULL column with default value NULL")?;
+                        }
+                        if let Some(e) = dflt
+                            && !default_is_constant(e)
+                        {
+                            if_not_empty(self, "Cannot add a column with non-constant default")?;
+                        }
+                    }
+                    Some(true) => if_not_empty(self, "cannot add a STORED column")?,
+                    Some(false) => {}
+                }
+                // (the offsets do not change the events)
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET sql = printf('%.1s, ',sql) || '' || substr(sql,1+length(printf('%.1s',sql))) WHERE type = 'table' AND name = {}",
+                    w(db_name), q(tbl)
+                ))?;
+                if has_check || (not_null && generated.is_some()) || t.strict {
+                    self.authorize_nested_sql(&format!(
+                        "SELECT CASE WHEN quick_check GLOB 'CHECK*' THEN raise(ABORT,'CHECK constraint failed') WHEN quick_check GLOB 'non-* value in*' THEN raise(ABORT,'type mismatch on DEFAULT') ELSE raise(ABORT,'NOT NULL constraint failed') END  FROM pragma_quick_check({},{}) WHERE quick_check GLOB 'CHECK*' OR quick_check GLOB 'NULL*' OR quick_check GLOB 'non-* value in*'",
+                        q(tbl), q(db_name)
+                    ))?;
+                }
+            }
+            AlterTableAction::DropConstraint(name) => {
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET sql = sqlite_drop_constraint(sql, {}) WHERE type='table' AND tbl_name={} COLLATE nocase",
+                    w(db_name), q(name), q(tbl)
+                ))?;
+            }
+            AlterTableAction::DropNotNull(col) => {
+                let Some(i_col) = table.as_ref().and_then(|t| t.find_column(col)).map(|(i, _)| i) else {
+                    return Ok(());
+                };
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET sql = sqlite_drop_constraint(sql, {i_col}) WHERE type='table' AND tbl_name={} COLLATE nocase",
+                    w(db_name), q(tbl)
+                ))?;
+            }
+            AlterTableAction::SetNotNull { column, .. } => {
+                let Some(i_col) = table.as_ref().and_then(|t| t.find_column(column)).map(|(i, _)| i) else {
+                    return Ok(());
+                };
+                self.authorize_nested_sql(&format!(
+                    "SELECT sqlite_fail('constraint failed', 19) FROM {}.{} AS x WHERE x.{} IS NULL",
+                    q(db_name), q(tbl), w(column)
+                ))?;
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET sql = sqlite_add_constraint(sqlite_drop_constraint(sql, {i_col}), 'NOT NULL', {i_col}) WHERE type='table' AND tbl_name={} COLLATE nocase",
+                    w(db_name), q(tbl)
+                ))?;
+            }
+            AlterTableAction::AddCheck { name, expr, expr_sql, .. } => {
+                let Some(t) = table else { return Ok(()) };
+                // sqlite3ResolveSelfReference(pParse, pTab, NC_IsCheck, pExpr, 0)
+                let scope = vec![AuthSourceTable {
+                    db_id: Some(db_id),
+                    db_name: Some(db_name.to_owned()),
+                    table_name: t.name.clone(),
+                    alias: None,
+                    columns: t.columns.iter().map(|c| c.name.clone()).collect(),
+                    has_rowid: !t.without_rowid,
+                    ipk_column: None,
+                    fires_read: true,
+                    pragma_read_usage: None,
+                    qualified_only: false,
+                }];
+                let mut e = expr.clone();
+                self.authorize_expr(&mut e, &HashMap::new(), std::slice::from_ref(&scope))?;
+                if let Some(n) = name {
+                    self.authorize_nested_sql(&format!(
+                        "SELECT sqlite_fail('constraint already exists', 1) FROM {}.sqlite_master WHERE type='table' AND tbl_name={} COLLATE nocase AND sqlite_find_constraint(sql, {})",
+                        w(db_name), q(tbl), q(n)
+                    ))?;
+                }
+                self.authorize_nested_sql(&format!(
+                    "SELECT sqlite_fail('constraint failed', 19) FROM {}.{} WHERE ({expr_sql}) IS FALSE",
+                    q(db_name), q(tbl)
+                ))?;
+                self.authorize_nested_sql(&format!(
+                    "UPDATE {}.sqlite_master SET sql = sqlite_add_constraint(sql, 'CHECK', -1) WHERE type='table' AND tbl_name={} COLLATE nocase",
+                    w(db_name), q(tbl)
+                ))?;
             }
         }
         Ok(())
@@ -2862,7 +3199,8 @@ pub fn authorize_stmt_with_slot(
     functions: &FunctionRegistry,
     slot: &mut AuthorizerSlot,
 ) -> Result<Option<Stmt>> {
-    authorize_stmt_with_slot_and_fks(stmt, db_set, functions, false, slot).map(|(st, _)| st)
+    let builtin = |n: &str| sqliters_types::Collation::from_name(n).is_some();
+    authorize_stmt_with_slot_and_fks(stmt, db_set, functions, false, &builtin, slot).map(|(st, _)| st)
 }
 
 /// Runs compile-time authorization (`sqlite3_set_authorizer`) on `stmt` including foreign key
@@ -2873,6 +3211,7 @@ pub fn authorize_stmt_with_slot_and_fks(
     db_set: &DatabaseSet,
     functions: &FunctionRegistry,
     foreign_keys: bool,
+    has_collation: &dyn Fn(&str) -> bool,
     slot: &mut AuthorizerSlot,
 ) -> Result<(Option<Stmt>, Vec<(DatabaseId, String)>)> {
     if !slot.is_some() {
@@ -2882,6 +3221,7 @@ pub fn authorize_stmt_with_slot_and_fks(
     let mut ctx = AuthWalkCtx {
         db_set,
         functions,
+        has_collation,
         slot,
         foreign_keys,
         in_subprogram: false,
@@ -2978,4 +3318,15 @@ fn is_reserved_sqlite_table(name: &str) -> bool {
             && !(rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"parameters"));
     }
     false
+}
+
+/// Whether sqlite3ValueFromExpr can compute a DEFAULT (a literal, possibly signed or cast, or
+/// a function of literals) - not CURRENT_TIME and the like, nor a column.
+fn default_is_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Null | Expr::Bool(_) | Expr::Integer(_) | Expr::Float(_) | Expr::String(_) | Expr::Blob(_) => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => default_is_constant(expr),
+        Expr::FunctionCall { args, .. } => args.all_exprs().all(default_is_constant),
+        _ => false,
+    }
 }

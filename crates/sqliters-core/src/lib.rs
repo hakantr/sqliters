@@ -7611,11 +7611,13 @@ fn compile_parsed_stmt(
     )?;
 
     let has_authorizer = authorizer.is_some();
+    let has_collation = |n: &str| collations.has_collation(n);
     let (stmt_opt_auth, ignored_fk_parent_tables) = driver::authorize_stmt_with_slot_and_fks(
         &stmt,
         db_set,
         functions,
         foreign_keys,
+        &has_collation,
         authorizer,
     )?;
     let Some(mut stmt) = stmt_opt_auth else {

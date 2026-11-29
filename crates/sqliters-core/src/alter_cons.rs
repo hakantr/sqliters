@@ -261,9 +261,8 @@ pub(crate) fn add_constraint(sql: &str, cons: &str, icol: i64) -> Result<String,
     let mut t = 0u8;
     let mut ii: i64 = 0;
     while ii <= icol || (icol < 0 && t != TK_RP) {
-        let (n, tt) = get_constraint_token(at(z, off));
+        let (n, _) = get_constraint_token(at(z, off));
         off += n;
-        t = tt;
         loop {
             let (ntok, tt) = get_constraint_token(at(z, off));
             t = tt;

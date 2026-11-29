@@ -42471,7 +42471,21 @@ fn index_has_asc_key_bug(tbl: &TableSchema, idx: &IndexSchema) -> bool {
 /// has an expression (or VIRTUAL) column, or the unqualified name is a collation that one of
 /// the index's columns — the appended rowid / PRIMARY KEY columns included — uses, or (when
 /// the name is not a collation) its table or the index itself has that name.
-fn exec_reindex(ctx: &mut ExecContext<'_>, target: Option<&QualifiedName>) -> Result<()> {
+/// The indexes sqlite3Reindex rebuilds for `target`, in its order (each database, the tables in
+/// hash order, each table's index list), with what the name matched: (plan, re_tab, re_idx,
+/// collation, expressions).
+#[allow(clippy::type_complexity)]
+pub(crate) fn reindex_plan<'a>(
+    db_set: &DatabaseSet,
+    target: Option<&'a QualifiedName>,
+    has_collation: &dyn Fn(&str) -> bool,
+) -> Result<(
+    Vec<(DatabaseId, TableSchema, Option<IndexSchema>)>,
+    Option<(DatabaseId, String)>,
+    Option<(DatabaseId, String)>,
+    Option<&'a str>,
+    bool,
+)> {
     // (database, table, index); `None` is the PRIMARY KEY of a WITHOUT ROWID table.
     let mut plan: Vec<(DatabaseId, TableSchema, Option<IndexSchema>)> = Vec::new();
 
@@ -42484,28 +42498,28 @@ fn exec_reindex(ctx: &mut ExecContext<'_>, target: Option<&QualifiedName>) -> Re
     let mut matched = target.is_none();
     if let Some(qn) = target {
         if let Some(ref s) = qn.schema {
-            only_db = Some(ctx.db_set.resolve_schema_or_err(Some(s))?);
+            only_db = Some(db_set.resolve_schema_or_err(Some(s))?);
         } else {
             if qn.name.eq_ignore_ascii_case("expressions") {
                 is_expr_idx = true;
                 matched = true;
             }
-            if Collation::from_name(&qn.name).is_some() || ctx.collations.has_collation(&qn.name) {
+            if Collation::from_name(&qn.name).is_some() || has_collation(&qn.name) {
                 coll = Some(qn.name.as_str());
                 matched = true;
             }
         }
         if coll.is_none() {
             // `sqlite3FindTable`: an ordinary table, a view or a virtual table.
-            if let Some((db_id, t)) = ctx.db_set.find_user_table_in_set(qn) {
+            if let Some((db_id, t)) = db_set.find_user_table_in_set(qn) {
                 re_tab = Some((db_id, t.name.to_ascii_lowercase()));
                 matched = true;
-            } else if ctx.db_set.find_view_in_set(qn).is_some()
-                || ctx.db_set.find_virtual_table_in_set(qn).is_some()
+            } else if db_set.find_view_in_set(qn).is_some()
+                || db_set.find_virtual_table_in_set(qn).is_some()
             {
                 matched = true;
             }
-            if let Some((db_id, i)) = ctx.db_set.find_index_in_set(qn) {
+            if let Some((db_id, i)) = db_set.find_index_in_set(qn) {
                 re_idx = Some((db_id, i.name.to_ascii_lowercase()));
                 matched = true;
             }
@@ -42552,7 +42566,6 @@ fn exec_reindex(ctx: &mut ExecContext<'_>, target: Option<&QualifiedName>) -> Re
         })
     };
     {
-        let db_set: &DatabaseSet = ctx.db_set;
         let mut ids = vec![DatabaseId::MAIN, DatabaseId::TEMP];
         ids.extend(
             db_set
@@ -42593,6 +42606,13 @@ fn exec_reindex(ctx: &mut ExecContext<'_>, target: Option<&QualifiedName>) -> Re
         }
     }
 
+    Ok((plan, re_tab, re_idx, coll, is_expr_idx))
+}
+
+fn exec_reindex(ctx: &mut ExecContext<'_>, target: Option<&QualifiedName>) -> Result<()> {
+    let collations = ctx.collations;
+    let (plan, re_tab, re_idx, coll, is_expr_idx) =
+        reindex_plan(ctx.db_set, target, &|n| collations.has_collation(n))?;
     let named_main_target = match (&re_tab, &re_idx) {
         (Some((db_id, _)), None) | (None, Some((db_id, _))) => *db_id == DatabaseId::MAIN,
         _ => false,
