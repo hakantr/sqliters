@@ -1669,15 +1669,15 @@ impl<'a> Parser<'a> {
         if self.eat(TokenKind::Collate) {
             collation = Some(self.parse_collation_name()?);
         }
-        let (name, expr) = match raw_expr {
+        let (name, name_double_quoted, expr) = match raw_expr {
             Expr::Column(ColumnRef {
                 schema: None,
                 table: None,
                 column,
-                ..
-            }) => (column, None),
-            Expr::String(s) => (s, None),
-            other => (String::new(), Some(other)),
+                double_quoted,
+            }) => (column, double_quoted, None),
+            Expr::String(s) => (s, false, None),
+            other => (String::new(), false, Some(other)),
         };
         let mut desc = false;
         if self.eat(TokenKind::Asc) {
@@ -1697,6 +1697,7 @@ impl<'a> Parser<'a> {
         };
         Ok(IndexedColumn {
             name,
+            name_double_quoted,
             expr,
             collation,
             desc,
@@ -1962,6 +1963,7 @@ impl<'a> Parser<'a> {
         };
         Ok(IndexedColumn {
             name,
+            name_double_quoted: false,
             expr,
             collation,
             desc,

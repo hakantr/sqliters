@@ -1067,6 +1067,7 @@ fn fix_trig_step(
                             };
                             cols.push(IndexedColumn {
                                 name: ic.name.clone(),
+                                name_double_quoted: ic.name_double_quoted,
                                 expr,
                                 collation: ic.collation.clone(),
                                 desc: ic.desc,

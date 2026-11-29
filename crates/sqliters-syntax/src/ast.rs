@@ -355,6 +355,8 @@ pub enum TableConstraint {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexedColumn {
     pub name: String,
+    /// `name` was written as a double-quoted identifier (EP_DblQuoted).
+    pub name_double_quoted: bool,
     pub expr: Option<Expr>,
     pub collation: Option<String>,
     pub desc: bool,

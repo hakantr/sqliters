@@ -1182,6 +1182,9 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
     if !inner.db_set.dqs_dml() {
         db.flags &= !SQLITE_DqsDML;
     }
+    if !inner.db_set.dqs_ddl() {
+        db.flags &= !sqliters_codegen::consts::SQLITE_DqsDDL;
+    }
     // The flag pragmas (automatic_index, reverse_unordered_selects, short_column_names,
     // full_column_names): the bits that differ from C's default.
     db.flags ^= inner.db_set.c_flags_toggled();

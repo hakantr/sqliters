@@ -5192,6 +5192,25 @@ impl Connection {
         }
     }
 
+    /// Queries (`enabled = None`) or updates (`enabled = Some(...)`) `SQLITE_DBCONFIG_DQS_DDL`,
+    /// returning the current/updated state.
+    pub fn db_config_dqs_ddl(&self, enabled: Option<bool>) -> bool {
+        let Ok(mut session) = self.shared.enter() else {
+            return false;
+        };
+        if session.inner().ensure_usable().is_err() {
+            return false;
+        }
+        let inner = session.inner_mut();
+        if let Some(flag) = enabled
+            && inner.db_set.dqs_ddl() != flag
+        {
+            inner.db_set.set_dqs_ddl(flag);
+            inner.schema_generation += 1;
+        }
+        inner.db_set.dqs_ddl()
+    }
+
     /// Queries (`enabled = None`) or updates (`enabled = Some(...)`) `SQLITE_DBCONFIG_DQS_DML`,
     /// returning the current/updated state.
     pub fn db_config_dqs_dml(&self, enabled: Option<bool>) -> bool {

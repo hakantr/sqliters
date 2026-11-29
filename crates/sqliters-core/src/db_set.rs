@@ -287,6 +287,8 @@ pub struct DatabaseSet {
     enable_view: bool,
     enable_trigger: bool,
     dqs_dml: bool,
+    /// `SQLITE_DqsDDL` (`SQLITE_DBCONFIG_DQS_DDL`).
+    dqs_ddl: bool,
     /// `SQLITE_NoCkptOnClose` applies to every pager owned by the connection.
     pub(crate) no_ckpt_on_close: bool,
     /// `SQLITE_ResetDatabase` (`SQLITE_DBCONFIG_RESET_DATABASE`).
@@ -454,6 +456,7 @@ impl DatabaseSet {
             enable_view: true,
             enable_trigger: true,
             dqs_dml: true,
+            dqs_ddl: true,
             no_ckpt_on_close: false,
             reset_database: false,
             imposter: None,
@@ -732,6 +735,19 @@ impl DatabaseSet {
     #[inline]
     pub const fn dqs_dml(&self) -> bool {
         self.dqs_dml
+    }
+
+    /// Whether double-quoted string literals in DDL are enabled (`SQLITE_DBCONFIG_DQS_DDL`).
+    #[inline]
+    pub const fn dqs_ddl(&self) -> bool {
+        self.dqs_ddl
+    }
+
+    /// Updates `SQLITE_DBCONFIG_DQS_DDL`, returning the new setting.
+    #[inline]
+    pub fn set_dqs_ddl(&mut self, enabled: bool) -> bool {
+        self.dqs_ddl = enabled;
+        self.dqs_ddl
     }
 
     /// Updates `SQLITE_DBCONFIG_DQS_DML`, returning the new setting.

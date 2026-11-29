@@ -2796,7 +2796,29 @@ fn resolve_indexed_columns(
 ) -> Result<Vec<IndexedColSchema>> {
     let mut out = Vec::with_capacity(idx_cols.len());
     for ic in idx_cols {
-        if let Some(ref e) = ic.expr {
+        // A double-quoted term that names no column is the string (an expression index): the
+        // CREATE statement checked areDoubleQuotedStringsEnabled, and a schema being read
+        // always takes them (db->init.busy).
+        let dqs_expr;
+        let ic_expr = if ic.expr.is_none()
+            && ic.name_double_quoted
+            && !table_cols.iter().any(|c| c.name.eq_ignore_ascii_case(&ic.name))
+        {
+            if crate::engine::ddl_dqs_current() == Some(false) {
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    format!(
+                        "no such column: \"{}\" - should this be a string literal in single-quotes?",
+                        ic.name
+                    ),
+                ));
+            }
+            dqs_expr = Some(Expr::String(ic.name.clone()));
+            &dqs_expr
+        } else {
+            &ic.expr
+        };
+        if let Some(ref e) = *ic_expr {
             if !allow_expr {
                 return Err(SqliteError::new(
                     ErrorCode::Error,

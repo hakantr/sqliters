@@ -28140,6 +28140,63 @@ fn allocate_table_rowid(
     Ok(next_id)
 }
 
+thread_local! {
+    /// While the expressions of a CREATE statement are validated (sqlite3ResolveSelfReference:
+    /// NC_IsDDL), whether a double-quoted identifier that names no column is a string
+    /// (`areDoubleQuotedStringsEnabled`).
+    static DDL_DQS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `areDoubleQuotedStringsEnabled()` for a DDL statement: "if( sqlite3WritableSchema(db) &&
+/// (db->flags & SQLITE_DqsDML)!=0 ) return 1; return (db->flags & SQLITE_DqsDDL)!=0;"
+fn ddl_dqs_enabled(db_set: &DatabaseSet, writable_schema: bool) -> bool {
+    (writable_schema && !db_set.defensive() && db_set.dqs_dml()) || db_set.dqs_ddl()
+}
+
+/// The DDL rule for double-quoted strings in force (`None` outside a CREATE statement's checks,
+/// as when a schema is read: db->init.busy enables them).
+pub(crate) fn ddl_dqs_current() -> Option<bool> {
+    DDL_DQS.with(std::cell::Cell::get)
+}
+
+/// Runs `f` with the DDL rule for double-quoted strings in force.
+fn with_ddl_dqs<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    let prev = DDL_DQS.with(|c| c.replace(Some(enabled)));
+    let r = f();
+    DDL_DQS.with(|c| c.set(prev));
+    r
+}
+
+/// sqlite3CreateIndex: "sqlite3StringToId(pListItem->pExpr); sqlite3ResolveSelfReference(pParse,
+/// pTab, NC_IdxExpr, pListItem->pExpr, 0)" - an index term that is a double-quoted identifier
+/// naming no column of the table is the string (an expression index) when double-quoted
+/// strings are enabled, else "no such column: "x" - should this be a string literal ...".
+fn apply_index_term_dqs(ci: &CreateIndexStmt, tbl: &TableSchema, enabled: bool) -> Result<Option<CreateIndexStmt>> {
+    let mut changed: Option<CreateIndexStmt> = None;
+    for (k, ic) in ci.columns.iter().enumerate() {
+        if ic.expr.is_some()
+            || !ic.name_double_quoted
+            || tbl.find_column(&ic.name).is_some()
+            || (!tbl.without_rowid && tbl.is_implicit_rowid_name(&ic.name))
+        {
+            continue;
+        }
+        if !enabled {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                format!(
+                    "no such column: \"{}\" - should this be a string literal in single-quotes?",
+                    ic.name
+                ),
+            ));
+        }
+        let out = changed.get_or_insert_with(|| ci.clone());
+        out.columns[k].expr = Some(Expr::String(ic.name.clone()));
+        out.columns[k].name = String::new();
+    }
+    Ok(changed)
+}
+
 /// An IDLIST target the value of which is not used (`INSERT INTO t(a,b,a)`).
 const INSERT_TARGET_UNUSED: usize = usize::MAX - 1;
 
@@ -39658,7 +39715,10 @@ fn exec_create_table_started(
         }
     }
     // Validate AST & inline autoindexes before opening write tx or allocating pages
-    let (tbl_preview, pending_autos) = build_table_schema_from_ast(ct, 2)?;
+    let (tbl_preview, pending_autos) = with_ddl_dqs(
+        ddl_dqs_enabled(ctx.db_set, *ctx.writable_schema),
+        || build_table_schema_from_ast(ct, 2),
+    )?;
     validate_table_collations(&tbl_preview, &pending_autos, ctx.collations)?;
     // build.c sqlite3AddDefaultValue / sqlite3AddGenerated / sqlite3AddPrimaryKey: the clauses
     // are checked in the order they are written.
@@ -41153,6 +41213,8 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
         tbl
     };
 
+    let ci_dqs = apply_index_term_dqs(ci, &tbl, ddl_dqs_enabled(ctx.db_set, *ctx.writable_schema))?;
+    let ci = ci_dqs.as_ref().unwrap_or(ci);
     // Validate AST before allocating pages so invalid expressions don't leak pages
     let idx_preview = build_index_schema_from_ast(ci, &tbl, 2)?;
     crate::schema::validate_index_collations(&idx_preview, ctx.collations)?;
@@ -44590,7 +44652,33 @@ fn validate_views_after_alter(
     Ok(())
 }
 
+/// renameTestSchema parses the schema again outside db->init.busy, so the expressions of the
+/// altered table and its indexes take the DDL rule for double-quoted strings; RENAME COLUMN and
+/// DROP COLUMN pass bNoDQS, which clears SQLITE_DqsDML and SQLITE_DqsDDL for the test.
 fn validate_table_and_indexes_static_after_alter(
+    db_id: DatabaseId,
+    tbl_name: &str,
+    new_ct: &CreateTableStmt,
+    explicit_index_sqls: &[(String, Pgno, String)],
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+    op_label: &str,
+    no_dqs: bool,
+) -> Result<TableSchema> {
+    with_ddl_dqs(!no_dqs && ddl_dqs_enabled(db_set, false), || {
+        validate_table_and_indexes_static_after_alter_inner(
+            db_id,
+            tbl_name,
+            new_ct,
+            explicit_index_sqls,
+            db_set,
+            functions,
+            op_label,
+        )
+    })
+}
+
+fn validate_table_and_indexes_static_after_alter_inner(
     db_id: DatabaseId,
     tbl_name: &str,
     new_ct: &CreateTableStmt,
@@ -44661,6 +44749,13 @@ fn validate_table_and_indexes_static_after_alter(
                 format!("error in index {idx_name} after {op_label}"),
             ));
         };
+        let ci_dqs = apply_index_term_dqs(&ci, &new_tbl, DDL_DQS.with(std::cell::Cell::get).unwrap_or(true)).map_err(|e| {
+            SqliteError::new(
+                ErrorCode::Error,
+                format!("error in index {idx_name} after {op_label}: {}", e.message),
+            )
+        })?;
+        let ci = ci_dqs.unwrap_or(ci);
         let idx_preview = build_index_schema_from_ast(&ci, &new_tbl, *idx_root).map_err(|e| {
             SqliteError::new(
                 ErrorCode::Error,
@@ -45361,6 +45456,7 @@ fn rename_table_in_catalogue(
                 ctx.db_set,
                 ctx.functions,
                 "rename",
+                    false,
             )?;
         }
         if !legacy_mode {
@@ -45946,6 +46042,7 @@ fn exec_alter_table(
                     ctx.db_set,
                     ctx.functions,
                     "rename",
+                    true,
                 )?;
                 if !legacy_mode {
                     ctx.db_set.c_alter_note_reparsed();
@@ -46046,6 +46143,7 @@ fn exec_alter_table(
                     ctx.db_set,
                     ctx.functions,
                     "drop column",
+                    true,
                 )?;
             }
 
@@ -55874,7 +55972,8 @@ pub(crate) fn validate_and_infer_columns(
                     }
                 }
             }
-            let (tbl_preview, auto_idxs) = build_table_schema_from_ast(ct, 2)?;
+            let (tbl_preview, auto_idxs) =
+                with_ddl_dqs(ddl_dqs_enabled(db_set, writable_schema), || build_table_schema_from_ast(ct, 2))?;
             if tbl_preview.columns.len() > db_set.column_limit() {
                 return Err(SqliteError::new(
                     ErrorCode::Error,
@@ -55893,10 +55992,24 @@ pub(crate) fn validate_and_infer_columns(
             let slot_name = db_set.slot(db_id).map_or("main", |s| s.name.as_str());
             let tbl_scope = make_static_table_scope(&tbl_preview, slot_name, None);
             let mut visited = Vec::new();
-            for col in &tbl_preview.columns {
-                if let Some((ref ge, _)) = col.generated {
+            with_ddl_dqs(ddl_dqs_enabled(db_set, writable_schema), || -> Result<()> {
+                for col in &tbl_preview.columns {
+                    if let Some((ref ge, _)) = col.generated {
+                        validate_expr_static(
+                            ge,
+                            std::slice::from_ref(&tbl_scope),
+                            db_set,
+                            &CteStore::default(),
+                            functions,
+                            false,
+                            false,
+                            &mut visited,
+                        )?;
+                    }
+                }
+                for chk in &tbl_preview.checks {
                     validate_expr_static(
-                        ge,
+                        &chk.expr,
                         std::slice::from_ref(&tbl_scope),
                         db_set,
                         &CteStore::default(),
@@ -55906,19 +56019,8 @@ pub(crate) fn validate_and_infer_columns(
                         &mut visited,
                     )?;
                 }
-            }
-            for chk in &tbl_preview.checks {
-                validate_expr_static(
-                    &chk.expr,
-                    std::slice::from_ref(&tbl_scope),
-                    db_set,
-                    &CteStore::default(),
-                    functions,
-                    false,
-                    false,
-                    &mut visited,
-                )?;
-            }
+                Ok(())
+            })?;
             Ok(Vec::new())
         }
 
@@ -56394,6 +56496,9 @@ pub(crate) fn validate_and_infer_columns(
                     format!("index {} already exists", ci.name.name),
                 ));
             }
+            let dqs = ddl_dqs_enabled(db_set, writable_schema);
+            let ci_dqs = apply_index_term_dqs(ci, tbl, dqs)?;
+            let ci = ci_dqs.as_ref().unwrap_or(ci);
             let idx_preview = build_index_schema_from_ast(ci, tbl, 2)?;
             if idx_preview.columns.len() > db_set.column_limit() {
                 return Err(SqliteError::new(
@@ -56412,10 +56517,24 @@ pub(crate) fn validate_and_infer_columns(
             }
             let tbl_scope = make_static_table_scope(tbl, &slot.name, None);
             let mut visited = Vec::new();
-            for ic in &idx_preview.columns {
-                if let Some(ref ie) = ic.expr {
+            with_ddl_dqs(dqs, || -> Result<()> {
+                for ic in &idx_preview.columns {
+                    if let Some(ref ie) = ic.expr {
+                        validate_expr_static(
+                            ie,
+                            std::slice::from_ref(&tbl_scope),
+                            db_set,
+                            &CteStore::default(),
+                            functions,
+                            false,
+                            false,
+                            &mut visited,
+                        )?;
+                    }
+                }
+                if let Some(ref wc) = idx_preview.where_clause {
                     validate_expr_static(
-                        ie,
+                        wc,
                         std::slice::from_ref(&tbl_scope),
                         db_set,
                         &CteStore::default(),
@@ -56425,19 +56544,8 @@ pub(crate) fn validate_and_infer_columns(
                         &mut visited,
                     )?;
                 }
-            }
-            if let Some(ref wc) = idx_preview.where_clause {
-                validate_expr_static(
-                    wc,
-                    std::slice::from_ref(&tbl_scope),
-                    db_set,
-                    &CteStore::default(),
-                    functions,
-                    false,
-                    false,
-                    &mut visited,
-                )?;
-            }
+                Ok(())
+            })?;
             Ok(Vec::new())
         }
 
@@ -62275,7 +62383,7 @@ fn validate_expr_static_with_win_stage(
                 }
             }
             if cref.double_quoted && cref.schema.is_none() && cref.table.is_none() {
-                if db_set.dqs_dml() {
+                if DDL_DQS.with(std::cell::Cell::get).unwrap_or_else(|| db_set.dqs_dml()) {
                     return Ok(());
                 }
                 return Err(SqliteError::new(

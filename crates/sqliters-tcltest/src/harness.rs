@@ -5119,6 +5119,7 @@ fn db_config_subcmd(
     if opt.eq_ignore_ascii_case("enable_view")
         || opt.eq_ignore_ascii_case("enable_trigger")
         || opt.eq_ignore_ascii_case("dqs_dml")
+        || opt.eq_ignore_ascii_case("dqs_ddl")
         || opt.eq_ignore_ascii_case("defensive")
         || opt.eq_ignore_ascii_case("trusted_schema")
     {
@@ -5139,6 +5140,8 @@ fn db_config_subcmd(
             conn.db_config_enable_trigger(set_opt)
         } else if opt.eq_ignore_ascii_case("dqs_dml") {
             conn.db_config_dqs_dml(set_opt)
+        } else if opt.eq_ignore_ascii_case("dqs_ddl") {
+            conn.db_config_dqs_ddl(set_opt)
         } else if opt.eq_ignore_ascii_case("defensive") {
             conn.db_config_defensive(set_opt)
         } else {
@@ -5217,6 +5220,8 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
         Some("enable_trigger")
     } else if opt.eq_ignore_ascii_case("DQS_DML") {
         Some("dqs_dml")
+    } else if opt.eq_ignore_ascii_case("DQS_DDL") {
+        Some("dqs_ddl")
     } else if opt.eq_ignore_ascii_case("DEFENSIVE") {
         Some("defensive")
     } else if opt.eq_ignore_ascii_case("TRUSTED_SCHEMA") {
