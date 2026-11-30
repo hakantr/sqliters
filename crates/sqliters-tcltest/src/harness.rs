@@ -386,6 +386,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_bind_text", "sqlite3_bind_text"),
     ("sqlite3_bind_blob", "sqlite3_bind_blob"),
     ("sqlite3_bind_zeroblob", "sqlite3_bind_zeroblob"),
+    ("sqlite3_bind_value_from_select", "sqlite3_bind_value_from_select"),
     ("sqlite3_bind_text16", "sqlite3_bind_text16"),
     (
         "sqlite3_bind_parameter_count",
@@ -3252,6 +3253,7 @@ fn dispatch_host_builtin(
         "sqlite3_bind_text" => cmd_bind_scalar(host, "text", args),
         "sqlite3_bind_blob" => cmd_bind_scalar(host, "blob", args),
         "sqlite3_bind_zeroblob" => cmd_bind_scalar(host, "zeroblob", args),
+        "sqlite3_bind_value_from_select" => cmd_bind_value_from_select(host, args),
         "sqlite3_bind_text16" => cmd_bind_text16(host, args),
         "sqlite3_bind_parameter_count" => cmd_bind_param_count(host, args),
         "sqlite3_bind_parameter_name" => cmd_bind_param_name(host, args),
@@ -7134,6 +7136,50 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
         h.stmts.insert(id.to_string(), StmtSlot::Present(rec));
     }
     ret
+}
+
+/// test1.c test_bind_value_from_select(): `sqlite3_bind_value_from_select STMT N SELECT`
+/// binds column 0 of the first row of SELECT (prepared on the statement's connection) to
+/// parameter N with sqlite3_bind_value(), whose result is not checked.
+fn cmd_bind_value_from_select(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [id, n, sql] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_bind_value_from_select STMT N SELECT\"".to_owned(),
+        ));
+    };
+    let owner = match host.borrow().stmts.get(id.as_str()) {
+        Some(StmtSlot::Present(rec)) => rec.owner_db_id,
+        _ => return Err(TclControl::Error(format!("invalid statement handle: {id}"))),
+    };
+    let idx = parse_tcl_int(n.trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{n}\"")))?;
+    let (conn, _) = checkout_db_conn(host, owner)?;
+    let mut stmt2 = match conn.prepare(sql) {
+        Ok(stmt) => stmt,
+        Err(e) => {
+            let msg = sqlite_err_text(&e);
+            host.borrow_mut().set_db_error(owner, e.code as i32, e.extended_code, msg.clone());
+            return Err(TclControl::Error(format!("error in SQL: {msg}")));
+        }
+    };
+    let value = match stmt2.step() {
+        Ok(StepResult::Row(row)) => row.into_values().into_iter().next(),
+        Ok(StepResult::Done) => None,
+        Err(e) => {
+            // (sqlite3_finalize() reports the step's error)
+            let msg = sqlite_err_text(&e);
+            host.borrow_mut().set_db_error(owner, e.code as i32, e.extended_code, msg.clone());
+            return Err(TclControl::Error(format!("error runnning SQL: {msg}")));
+        }
+    };
+    drop(stmt2);
+    if let Some(value) = value
+        && idx > 0
+        && let Some(StmtSlot::Present(rec)) = host.borrow_mut().stmts.get_mut(id.as_str())
+    {
+        let _ = rec.stmt.bind(idx as usize, value);
+    }
+    Ok(String::new())
 }
 
 fn cmd_bind_param_count(host: &SharedHost, args: &[String]) -> TclResult<String> {
