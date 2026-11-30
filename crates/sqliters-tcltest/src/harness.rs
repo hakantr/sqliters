@@ -11434,6 +11434,70 @@ fn cmd_test_create_function(host: &SharedHost, args: &[String]) -> TclResult<Str
             None => Value::Text(String::new()).into(),
         })
     }));
+    // ptrChngFunction(X, A, B, C): whether the pointer the second accessor returns differs
+    // from the first. sqlite3_value_text/text16/blob hand back the Mem's buffer, which is only
+    // replaced when the value changes encoding (sqlite3VdbeMemTranslate) or a number becomes a
+    // string (sqlite3VdbeMemStringify); _bytes()/_bytes16() reformat only a value that has
+    // neither that representation nor a BLOB one (sqlite3ValueBytes).
+    reg(conn.create_scalar_function("pointer_change", 4, FunctionFlags::NONE, move |args| {
+        struct PtrMem { null: bool, str_: bool, blob: bool, enc16: bool, ptr: u32 }
+        fn to_text(m: &mut PtrMem, want16: bool) -> u32 {
+            if m.null {
+                return 0;
+            }
+            if m.str_ || m.blob {
+                m.str_ = true;
+                if m.enc16 != want16 {
+                    m.enc16 = want16;
+                    m.ptr += 1;
+                }
+            } else {
+                // (a number: sqlite3VdbeMemStringify in the encoding asked for)
+                m.str_ = true;
+                m.enc16 = want16;
+                m.ptr += 1;
+            }
+            m.ptr
+        }
+        fn access(m: &mut PtrMem, cmd: &str) -> Option<u32> {
+            match cmd {
+                "text" => Some(to_text(m, false)),
+                "text16" => Some(to_text(m, true)),
+                "blob" => Some(if m.str_ || m.blob {
+                    m.blob = true;
+                    m.ptr
+                } else {
+                    to_text(m, false)
+                }),
+                _ => None,
+            }
+        }
+        let v = &args[0].value;
+        let mut m = PtrMem {
+            null: v.is_null(),
+            str_: matches!(v, Value::Text(_)),
+            blob: matches!(v, Value::Blob(_)),
+            enc16: false,
+            ptr: 1,
+        };
+        let cmd = |i: usize| text_of(&args[i].value);
+        let Some(c1) = cmd(1) else { return Ok(RuntimeValue::null()) };
+        let Some(p1) = access(&mut m, &c1) else { return Ok(RuntimeValue::null()) };
+        let Some(c2) = cmd(2) else { return Ok(RuntimeValue::null()) };
+        match c2.as_str() {
+            "bytes" | "bytes16" => {
+                let want16 = c2 == "bytes16";
+                if !(m.str_ && m.enc16 == want16) && !m.blob && !m.null {
+                    to_text(&mut m, want16);
+                }
+            }
+            "noop" => {}
+            _ => return Ok(RuntimeValue::null()),
+        }
+        let Some(c3) = cmd(3) else { return Ok(RuntimeValue::null()) };
+        let Some(p2) = access(&mut m, &c3) else { return Ok(RuntimeValue::null()) };
+        Ok(Value::Integer(i64::from(p1 != p2)).into())
+    }));
     // nondeterministicFunction: one counter shared by counter1() and counter2()
     let counter = Arc::new(AtomicI64::new(0));
     for (name, flags) in [("counter1", FunctionFlags::NONE), ("counter2", FunctionFlags::DETERMINISTIC)] {
