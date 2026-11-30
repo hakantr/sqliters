@@ -411,6 +411,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("file_control_persist_wal", "file_control_persist_wal"),
     ("file_control_powersafe_overwrite", "file_control_powersafe_overwrite"),
     ("file_control_external_reader", "file_control_external_reader"),
+    ("file_control_data_version", "file_control_data_version"),
     ("vfs_shmlock", "vfs_shmlock"),
     ("vfs_set_readmark", "vfs_set_readmark"),
     ("sqlite3_pager_refcounts", "sqlite3_pager_refcounts"),
@@ -3297,6 +3298,19 @@ fn dispatch_host_builtin(
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
         "file_control_powersafe_overwrite" => cmd_file_control_powersafe_overwrite(host, args),
         "file_control_external_reader" => cmd_file_control_external_reader(host, args),
+        "file_control_data_version" => {
+            // test1.c file_control_data_version DB ?DBNAME?: "%u" of iVers, or the error name
+            if args.is_empty() || args.len() > 2 {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"file_control_data_version DB [DBNAME]\"".to_owned(),
+                ));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            match conn.file_control_data_version(args.get(1).map(String::as_str)) {
+                Ok(v) => Ok(v.to_string()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
         "vfs_shmlock" => cmd_vfs_shmlock(host, args),
         "vfs_set_readmark" => cmd_vfs_set_readmark(host, args),
         "sqlite3_pager_refcounts" => cmd_pager_refcounts(host, args),

@@ -516,6 +516,8 @@ pub struct Pager {
     /// Pager.szMmap. pagerOpentemp does not apply a pending request to the VFS.
     mmap_limit: i64,
     use_fetch: bool,
+    /// Commits of this pager: each advanced C's iDataVersion, compensated in data_version.
+    own_commit_versions: u32,
     mapping_attempted: bool,
 }
 
@@ -836,6 +838,7 @@ impl Pager {
             checkpoint_full_fsync: false,
             mmap_limit: 0,
             use_fetch: false,
+            own_commit_versions: 0,
             mapping_attempted: false,
         })
     }
@@ -1426,6 +1429,13 @@ impl Pager {
     #[inline]
     pub const fn data_version(&self) -> u32 {
         self.data_version
+    }
+
+    /// `pPager->iDataVersion` itself (`SQLITE_FCNTL_DATA_VERSION`): it also advances on each
+    /// commit of this pager, which `PRAGMA data_version` compensates for.
+    #[inline]
+    pub const fn raw_data_version(&self) -> u32 {
+        self.data_version.wrapping_add(self.own_commit_versions)
     }
 
     /// Advances the pager data version when the cache is reset or a failed
@@ -6514,6 +6524,22 @@ impl Pager {
     }
 
     fn commit_phase_two_inner(
+        &mut self,
+        retain_read: bool,
+        remove_transition_journal: bool,
+        vacuum_cleanup_failure: Option<&mut Option<VacuumCommitCleanupFailure>>,
+    ) -> Result<()> {
+        let was_write = self.state == TransactionState::Write;
+        let result = self.commit_phase_two_states(retain_read, remove_transition_journal, vacuum_cleanup_failure);
+        if was_write && result.is_ok() {
+            // sqlite3BtreeCommitPhaseTwo: pPager->iDataVersion++ in sqlite3PagerCommitPhaseTwo,
+            // compensated by p->iBDataVersion-- (data_version keeps the compensated value)
+            self.own_commit_versions = self.own_commit_versions.wrapping_add(1);
+        }
+        result
+    }
+
+    fn commit_phase_two_states(
         &mut self,
         retain_read: bool,
         remove_transition_journal: bool,

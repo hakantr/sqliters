@@ -6848,6 +6848,23 @@ impl Connection {
         })
     }
 
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_DATA_VERSION, &iVers)`:
+    /// `sqlite3PagerDataVersion()` of the named database (`None`: main); SQLITE_ERROR when
+    /// it has no b-tree.
+    pub fn file_control_data_version(&self, db_name: Option<&str>) -> Result<u32> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(bt) = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()) else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        Ok(bt.pager().raw_data_version())
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_EXTERNAL_READER, &iRes)`: 1 when another
     /// process holds a read lock on the database's wal-index, otherwise 0.
     pub fn file_control_external_reader(&self, db_name: &str) -> Result<i32> {
