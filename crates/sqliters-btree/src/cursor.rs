@@ -2419,7 +2419,7 @@ impl Btree {
         while stack.len() < BTCURSOR_MAX_DEPTH {
             self.check_interrupted()?;
             let raw = self.pager.read_page(cur_pgno)?;
-            let (ptype, n_cell, right_child) = raw_page_header(cur_pgno, usable, raw)?;
+            let (ptype, n_cell, right_child) = c_cursor_page_header(cur_pgno, usable, raw, stack.is_empty())?;
             match ptype {
                 BtreePageType::TableLeaf => {
                     if n_cell == 0 {
@@ -2465,7 +2465,7 @@ impl Btree {
         while stack.len() < BTCURSOR_MAX_DEPTH {
             self.check_interrupted()?;
             let raw = self.pager.read_page(cur_pgno)?;
-            let (ptype, n_cell, right_child) = raw_page_header(cur_pgno, usable, raw)?;
+            let (ptype, n_cell, right_child) = c_cursor_page_header(cur_pgno, usable, raw, stack.is_empty())?;
             match ptype {
                 BtreePageType::TableLeaf => {
                     if n_cell == 0 {
@@ -2596,7 +2596,7 @@ impl Btree {
             self.check_interrupted()?;
             let step = {
                 let raw = self.pager.read_page(cur_pgno)?;
-                let (ptype, n_cell, _) = raw_page_header(cur_pgno, usable, raw)?;
+                let (ptype, n_cell, _) = c_cursor_page_header(cur_pgno, usable, raw, stack.is_empty())?;
                 match ptype {
                     BtreePageType::TableLeaf => {
                         if n_cell == 0 {
@@ -2676,7 +2676,7 @@ impl Btree {
         while stack.len() < BTCURSOR_MAX_DEPTH {
             self.check_interrupted()?;
             let raw = self.pager.read_page(cur_pgno)?;
-            let (ptype, n_cell, right_child) = raw_page_header(cur_pgno, usable, raw)?;
+            let (ptype, n_cell, right_child) = c_cursor_page_header(cur_pgno, usable, raw, stack.is_empty())?;
             match ptype {
                 BtreePageType::IndexLeaf => {
                     if n_cell == 0 {
@@ -2722,7 +2722,7 @@ impl Btree {
         while stack.len() < BTCURSOR_MAX_DEPTH {
             self.check_interrupted()?;
             let raw = self.pager.read_page(cur_pgno)?;
-            let (ptype, n_cell, right_child) = raw_page_header(cur_pgno, usable, raw)?;
+            let (ptype, n_cell, right_child) = c_cursor_page_header(cur_pgno, usable, raw, stack.is_empty())?;
             match ptype {
                 BtreePageType::IndexLeaf => {
                     if n_cell == 0 {
@@ -2889,7 +2889,7 @@ impl Btree {
             self.check_interrupted()?;
             let (ptype, n_cell, right_child) = {
                 let raw = self.pager.read_page(cur_pgno)?;
-                raw_page_header(cur_pgno, usable, raw)?
+                c_cursor_page_header(cur_pgno, usable, raw, stack.is_empty())?
             };
 
             match ptype {
@@ -2987,4 +2987,23 @@ impl Btree {
             "btree depth exceeded BTCURSOR_MAX_DEPTH in seek_index_lower_bound",
         ))
     }
+}
+
+/// The page header a C cursor accepts on its way down (`moveToRoot` / `moveToChild`):
+/// a child page (`getAndInitPage` with a cursor) must hold at least one cell, and a root
+/// interior page without cells is only followed to its right child on page 1.
+fn c_cursor_page_header(
+    pgno: Pgno,
+    usable: u32,
+    raw: &[u8],
+    is_root: bool,
+) -> Result<(BtreePageType, usize, Pgno)> {
+    let h = raw_page_header(pgno, usable, raw)?;
+    if h.1 == 0 {
+        let leaf = matches!(h.0, BtreePageType::TableLeaf | BtreePageType::IndexLeaf);
+        if !is_root || (!leaf && pgno != 1) {
+            return Err(crate::corrupt_bkpt(format!("page {pgno} holds no cells")));
+        }
+    }
+    Ok(h)
 }
