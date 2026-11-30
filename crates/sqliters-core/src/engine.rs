@@ -18116,6 +18116,14 @@ fn eval_table_or_subquery(
                     ));
                 }
                 let cte_meta = infer_cte_meta_by_name(&name.name, outer_scopes, ctx.db_set, ctes);
+                let cte_custom: Vec<Option<String>> = match ctes.locate(&name.name) {
+                    Some((s_idx, c_idx)) => {
+                        let cte = &ctes.scopes[s_idx][c_idx];
+                        let sub_ctes = ctes.slice_to_scope(s_idx).with_scope(&cte.query.ctes);
+                        compound_custom_collations(&cte.query.body, cte_out.column_names.len(), outer_scopes, ctx.db_set, &sub_ctes)
+                    }
+                    None => Vec::new(),
+                };
                 let cols: Rc<[ScopedColumn]> = cte_out
                     .column_names
                     .iter()
@@ -18130,7 +18138,7 @@ fn eval_table_or_subquery(
                             table_alias: Some(eff_alias.clone()),
                             name: cn.clone(),
                             collation: coll,
-                            custom_collation: None,
+                            custom_collation: cte_custom.get(i).cloned().flatten(),
                             affinity: aff,
                             hidden_rowid: false,
                             using_rhs: false,
@@ -18161,6 +18169,10 @@ fn eval_table_or_subquery(
                 let view_cloned = view_ref.clone();
                 let (v_out, v_meta, schema_lbl) =
                     eval_view_query_output(ctx, v_db_id, &view_cloned, ctes)?;
+                let view_custom = compound_custom_collations(
+                    &view_cloned.select.body, v_out.column_names.len(), &[], ctx.db_set,
+                    &CteStore::default().with_scope(&view_cloned.select.ctes),
+                );
                 let cols: Rc<[ScopedColumn]> = v_out
                     .column_names
                     .into_iter()
@@ -18173,7 +18185,7 @@ fn eval_table_or_subquery(
                             table_alias: Some(eff_alias.clone()),
                             name: cn,
                             collation: coll,
-                            custom_collation: None,
+                            custom_collation: view_custom.get(i).cloned().flatten(),
                             affinity: aff,
                             hidden_rowid: false,
                             using_rhs: false,
@@ -18560,6 +18572,9 @@ fn eval_table_or_subquery(
         TableOrSubquery::Subquery { query, alias } => {
             let nested_ctes = ctes.enter_nested_select(ctx.db_set.expr_depth_limit())?;
             let sub_meta = infer_select_stmt_meta(query, outer_scopes, ctx.db_set, &nested_ctes);
+            // (an application-defined collation of a result column goes with it, as the
+            // collation of the leftmost arm that has one: multiSelectCollSeq)
+            let sub_custom = compound_custom_collations(&query.body, sub_meta.len(), outer_scopes, ctx.db_set, &nested_ctes);
             let mut bind_origins = Vec::new();
             // A plain tableless SELECT used as the only source streams its result registers
             // through C's co-routine. Preserve the actual projected origins on this path.
@@ -18601,7 +18616,7 @@ fn eval_table_or_subquery(
                         table_alias: alias.clone(),
                         name: cn,
                         collation: coll,
-                        custom_collation: None,
+                        custom_collation: sub_custom.get(i).cloned().flatten(),
                         affinity: aff,
                         hidden_rowid: false,
                         using_rhs: false,
