@@ -1969,13 +1969,17 @@ fn expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32, bo
         }
         if let Some(literal) = crate::build_tab::sqlite3_value_from_expr(p, b, SQLITE_AFF_BLOB) {
             // sqlite3VdbeReprepareOnBind(pParse->pVdbe, iVar, 0): binding a new value to the
-            // variable may change the plan. Only a scoped reprepare can compare it to
-            // the literal at compile time.
+            // variable may change the plan.
             let i_var = pa.i_column as i32;
             let m: u32 = if i_var >= 32 { 0x8000_0000 } else { 1u32 << (i_var - 1) };
             p.pending_expmask.set(p.pending_expmask.get() | m);
-            if let Some((slot, value)) = bound && i_var as usize == slot {
-                return if sqlite3_mem_compare(&Mem::from_value(value), &Mem::from_value(&literal), None) == 0 {
+            // pL = sqlite3VdbeGetBoundValue(pParse->pReprepare, iVar, SQLITE_AFF_BLOB)
+            let bound_value = match bound {
+                Some((slot, value)) if i_var as usize == slot => Some(value.clone()),
+                _ => p.db.host.bound_value(i_var as usize),
+            };
+            if let Some(value) = bound_value {
+                return if sqlite3_mem_compare(&Mem::from_value(&value), &Mem::from_value(&literal), None) == 0 {
                     0
                 } else {
                     2
