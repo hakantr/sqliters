@@ -3956,6 +3956,7 @@ fn dispatch_db_method(
             }
             Ok(db.nullvalue.clone())
         }
+        "format" => db_format_cmd(host, interp, db_id, args),
         "changes" => {
             let h = host.borrow();
             let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
@@ -5427,6 +5428,180 @@ fn cmd_db_readonly(host: &SharedHost, args: &[String]) -> TclResult<String> {
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     Ok(conn.db_readonly(name).to_string())
+}
+
+/// Tcl_GetIndexFromObj(interp, obj, TABLE, MSG, 0, &i): an exact name or unique prefix.
+fn tcl_index_of(value: &str, table: &[&str], msg: &str) -> TclResult<usize> {
+    if let Some(i) = table.iter().position(|t| *t == value) {
+        return Ok(i);
+    }
+    let m: Vec<usize> = (0..table.len()).filter(|&i| !value.is_empty() && table[i].starts_with(value)).collect();
+    if m.len() == 1 {
+        return Ok(m[0]);
+    }
+    let kind = if m.is_empty() { "bad" } else { "ambiguous" };
+    let list = if table.len() == 1 {
+        table[0].to_owned()
+    } else {
+        format!("{}, or {}", table[..table.len() - 1].join(", "), table[table.len() - 1])
+    };
+    Err(TclControl::Error(format!("{kind} {msg} \"{value}\": must be {list}")))
+}
+
+/// tclsqlite.c dbQrf: `DB format ?OPTIONS? SQL`.
+fn db_format_cmd(host: &SharedHost, interp: &mut TclInterp, db_id: DbId, args: &[String]) -> TclResult<String> {
+    use sqliters_core::qrf::*;
+    const ALIGN: &[&str] = &["auto", "bottom", "c", "center", "e", "left", "middle", "n", "ne", "nw", "right", "s", "se", "sw", "top", "w"];
+    const ALIGN_MAP: &[u8] = &[0, 12, 10, 2, 11, 1, 8, 6, 7, 5, 3, 14, 15, 13, 4, 9];
+    const BOOL: &[&str] = &["auto", "yes", "no", "on", "off"];
+    const BOOL_MAP: &[u8] = &[0, 2, 1, 2, 1];
+    let mut qrf = QrfSpec::default();
+    let mut version = 2i32;
+    let mut sql: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let z = args[i].as_str();
+        if !z.starts_with('-') {
+            if sql.is_some() {
+                return Err(TclControl::Error(format!("unknown argument: {z}")));
+            }
+            sql = Some(z.to_owned());
+            i += 1;
+            continue;
+        }
+        if i == args.len() - 1 {
+            return Err(TclControl::Error(format!("option has no argument: {z}")));
+        }
+        let v = args[i + 1].as_str();
+        let int = |v: &str| parse_tcl_int(v.trim()).map(|n| n as i64)
+            .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")));
+        match z {
+            "-style" => {
+                const S: &[&str] = &["auto", "box", "column", "count", "csv", "eqp", "explain", "html", "insert", "jobject", "json", "line", "list", "markdown", "quote", "stats", "stats-est", "stats-vm", "table"];
+                const M: &[u8] = &[QRF_STYLE_AUTO, QRF_STYLE_BOX, QRF_STYLE_COLUMN, QRF_STYLE_COUNT, QRF_STYLE_CSV, QRF_STYLE_EQP, QRF_STYLE_EXPLAIN, QRF_STYLE_HTML, QRF_STYLE_INSERT, QRF_STYLE_JOBJECT, QRF_STYLE_JSON, QRF_STYLE_LINE, QRF_STYLE_LIST, QRF_STYLE_MARKDOWN, QRF_STYLE_QUOTE, QRF_STYLE_STATS, QRF_STYLE_STATSEST, QRF_STYLE_STATSVM, QRF_STYLE_TABLE];
+                qrf.e_style = M[tcl_index_of(v, S, "format style (-style)")?];
+            }
+            "-esc" => {
+                const S: &[&str] = &["ascii", "auto", "off", "symbol"];
+                const M: &[u8] = &[QRF_ESC_ASCII, 0, QRF_ESC_OFF, QRF_ESC_SYMBOL];
+                qrf.e_esc = M[tcl_index_of(v, S, "control character escape (-esc)")?];
+            }
+            "-text" | "-title" => {
+                const T: &[&str] = &["off", "on", "always", "auto", "csv", "html", "json", "plain", "relaxed", "sql", "tcl"];
+                const M: &[u8] = &[0, QRF_TEXT_CSV, QRF_TEXT_HTML, QRF_TEXT_JSON, QRF_TEXT_PLAIN, QRF_TEXT_RELAXED, QRF_TEXT_SQL, QRF_TEXT_TCL];
+                if z == "-text" {
+                    qrf.e_text = M[tcl_index_of(v, &T[3..], z)?];
+                } else {
+                    let t = tcl_index_of(v, T, z)?;
+                    if t <= 2 {
+                        qrf.b_titles = t as u8 + QRF_NO;
+                        qrf.e_title = 0;
+                    } else {
+                        qrf.b_titles = QRF_YES;
+                        qrf.e_title = M[t - 3];
+                    }
+                }
+            }
+            "-blob" => {
+                const S: &[&str] = &["auto", "hex", "json", "tcl", "text", "sql", "size"];
+                const M: &[u8] = &[QRF_BLOB_AUTO, QRF_BLOB_HEX, QRF_BLOB_JSON, QRF_BLOB_TCL, QRF_BLOB_TEXT, QRF_BLOB_SQL, QRF_BLOB_SIZE];
+                qrf.e_blob = M[tcl_index_of(v, S, "BLOB encoding (-blob)")?];
+            }
+            "-wordwrap" => qrf.b_word_wrap = BOOL_MAP[tcl_index_of(v, BOOL, "-wordwrap")?],
+            "-textjsonb" | "-splitcolumn" | "-border" | "-rowcount" => {
+                let b = BOOL_MAP[tcl_index_of(v, BOOL, z)?];
+                match z {
+                    "-textjsonb" => qrf.b_text_jsonb = b,
+                    "-border" => qrf.b_border = b,
+                    "-rowcount" => qrf.b_row_count = b,
+                    _ => qrf.b_split_column = b,
+                }
+            }
+            "-defaultalign" | "-titlealign" => {
+                let msg = if z == "-defaultalign" { "default alignment (-defaultalign)" } else { "title alignment (-titlealign)" };
+                let a = ALIGN_MAP[tcl_index_of(v, ALIGN, msg)?];
+                if z == "-defaultalign" { qrf.e_dflt_align = a } else { qrf.e_title_align = a }
+            }
+            "-wrap" | "-screenwidth" | "-linelimit" | "-titlelimit" => {
+                let n = int(v)?.clamp(0, QRF_MAX_WIDTH) as i16;
+                match z {
+                    "-wrap" => qrf.n_wrap = n,
+                    "-screenwidth" => qrf.n_screen_width = n,
+                    "-titlelimit" => qrf.n_title_limit = n,
+                    _ => qrf.n_line_limit = n,
+                }
+            }
+            "-charlimit" => qrf.n_char_limit = int(v)?.max(0) as i32,
+            "-multiinsert" => qrf.n_multi_insert = int(v)?.max(0) as u32,
+            "-align" => {
+                let items = parse_list(v).map_err(TclControl::Error)?;
+                qrf.a_align = items.iter()
+                    .map(|t| tcl_index_of(t, ALIGN, "column alignment (-align)").map(|x| ALIGN_MAP[x]))
+                    .collect::<TclResult<Vec<u8>>>()?;
+            }
+            "-widths" => {
+                let items = parse_list(v).map_err(TclControl::Error)?;
+                qrf.a_width = items.iter()
+                    .map(|t| int(t).map(|n| n.clamp(-QRF_MAX_WIDTH, QRF_MAX_WIDTH) as i16))
+                    .collect::<TclResult<Vec<i16>>>()?;
+            }
+            "-columnsep" => qrf.z_column_sep = Some(v.to_owned()),
+            "-rowsep" => qrf.z_row_sep = Some(v.to_owned()),
+            "-tablename" => qrf.z_table_name = Some(v.to_owned()),
+            "-null" => qrf.z_null = Some(v.to_owned()),
+            "-ifmt" | "-fpfmt" => {
+                let want = if z == "-ifmt" { 1 } else { 2 };
+                let f = if v.is_empty() || v == "auto" {
+                    None
+                } else if qrf_ckformat(v) != want {
+                    return Err(TclControl::Error(format!("bad format for {z}")));
+                } else {
+                    Some(v.to_owned())
+                };
+                if z == "-ifmt" { qrf.z_ifmt = f } else { qrf.z_fpfmt = f }
+            }
+            "-version" => version = v.trim().parse::<i32>().unwrap_or(0),
+            _ => return Err(TclControl::Error(format!("unknown option: {z}"))),
+        }
+        i += 2;
+    }
+    // (qrfInitialize: an iVersion above 2 is unusable; versions 0 and 1 end before bRowCount)
+    if version > 2 {
+        return Err(TclControl::Error(format!("unusable sqlite3_qrf_spec.iVersion ({version})")));
+    }
+    if version < 2 {
+        qrf.b_row_count = 0;
+        qrf.z_ifmt = None;
+        qrf.z_fpfmt = None;
+    }
+    let (conn, _) = checkout_db_conn(host, db_id)?;
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = sql.unwrap_or_default();
+    while !rest.trim().is_empty() {
+        let mut stmt = {
+            let _interp = enter_interp_scope(interp);
+            match conn.prepare(&rest) {
+                Ok(s) => s,
+                Err(e) => return Err(TclControl::Error(sqlite_err_text(&e))),
+            }
+        };
+        let tail = stmt.tail().to_owned();
+        if stmt.column_count() == 0 && stmt.sql().trim().is_empty() {
+            rest = tail;
+            continue;
+        }
+        bind_tcl_sql_parameters(&mut stmt, interp, db_id).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+        let is_explain = stmt_isexplain(stmt.sql());
+        let r = {
+            let _interp = enter_interp_scope(interp);
+            format_query_result(&mut stmt, is_explain, &qrf, &mut out)
+        };
+        if let Err(e) = r {
+            return Err(TclControl::Error(sqlite_err_text(&e)));
+        }
+        rest = tail;
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// test1.c sqlite3_pager_refcounts DB
