@@ -490,6 +490,12 @@ pub struct TclInterp<'scope> {
     /// in C Tcl (results of `expr` / `incr`, numeric SQL arguments), with `true` for a double.
     /// tclSqlFunc types the result by that representation, so other strings are TEXT.
     pub numeric_reps: Option<std::collections::HashMap<String, bool>>,
+    /// Variables whose value is still the literal object of a `set VAR LITERAL` command, by
+    /// (frame, name): Tcl shares literal objects, so reading such a value as an integer
+    /// (`incr`) gives every later use of that literal an integer representation.
+    literal_vars: std::collections::HashMap<(usize, String), String>,
+    /// Literal strings that have acquired an integer representation that way.
+    pub shimmered_literals: std::collections::HashSet<String>,
     stdin_eof: bool,
     bg_children: Vec<Child>,
     timers: Vec<TimerEvent>,
@@ -535,6 +541,8 @@ impl<'scope> TclInterp<'scope> {
             subprocess_mode: false,
             last_result_is_bytearray: false,
             numeric_reps: None,
+            literal_vars: std::collections::HashMap::new(),
+            shimmered_literals: std::collections::HashSet::new(),
             stdin_eof: false,
             bg_children: Vec::new(),
             timers: Vec::new(),
@@ -570,6 +578,8 @@ impl<'scope> TclInterp<'scope> {
         std::mem::swap(&mut self.subprocess_mode, &mut other.subprocess_mode);
         std::mem::swap(&mut self.last_result_is_bytearray, &mut other.last_result_is_bytearray);
         std::mem::swap(&mut self.numeric_reps, &mut other.numeric_reps);
+        std::mem::swap(&mut self.literal_vars, &mut other.literal_vars);
+        std::mem::swap(&mut self.shimmered_literals, &mut other.shimmered_literals);
         std::mem::swap(&mut self.stdin_eof, &mut other.stdin_eof);
         std::mem::swap(&mut self.bg_children, &mut other.bg_children);
         std::mem::swap(&mut self.timers, &mut other.timers);
@@ -644,6 +654,8 @@ impl<'scope> TclInterp<'scope> {
             subprocess_mode: false,
             last_result_is_bytearray: false,
             numeric_reps: None,
+            literal_vars: std::collections::HashMap::new(),
+            shimmered_literals: std::collections::HashSet::new(),
             stdin_eof: false,
             bg_children: Vec::new(),
             timers: Vec::new(),
@@ -1056,6 +1068,7 @@ impl<'scope> TclInterp<'scope> {
             // Parse words of a single command
             let mut words: Vec<String> = Vec::new();
             let mut bytearrays = Vec::new();
+            let mut last_word_literal = false;
             while i < len {
                 // Skip horizontal whitespace (and backslash-newline)
                 while i < len {
@@ -1084,7 +1097,10 @@ impl<'scope> TclInterp<'scope> {
                     i += 3;
                 }
 
+                let word_start = i;
                 let (word, next_i, bytearray) = self.parse_word(script, i)?;
+                let literal_word = script.get(word_start..next_i)
+                    .is_some_and(|raw| raw.starts_with('{') || !raw.contains(['$', '[']));
                 i = next_i;
                 if expand {
                     let items = parse_list(&word).map_err(TclControl::Error)?;
@@ -1094,10 +1110,22 @@ impl<'scope> TclInterp<'scope> {
                     words.push(word);
                     bytearrays.push(bytearray);
                 }
+                last_word_literal = literal_word && !expand;
             }
 
             if !words.is_empty() {
+                // (literal sharing: remember `set VAR LITERAL`, see `literal_vars`)
+                let literal_set = words.len() == 3 && words[0] == "set" && last_word_literal;
+                let set_var = (words.len() == 3 && words[0] == "set").then(|| words[1].clone());
                 last_result = self.dispatch_command_with_types(&words, &bytearrays)?;
+                if let Some(var) = set_var {
+                    let key = (self.current_frame, var);
+                    if literal_set {
+                        self.literal_vars.insert(key, words[2].clone());
+                    } else {
+                        self.literal_vars.remove(&key);
+                    }
+                }
             }
         }
 
@@ -1440,6 +1468,14 @@ impl<'scope> TclInterp<'scope> {
             "set" => self.cmd_set(args, arg_types),
             "unset" | "unset_nocomplain" => self.cmd_unset(target == "unset_nocomplain", args),
             "incr" => {
+                if let Some(var) = args.first() {
+                    let key = (self.current_frame, var.clone());
+                    if let Some(lit) = self.literal_vars.remove(&key)
+                        && self.get_var(var).is_ok_and(|v| v == lit)
+                    {
+                        self.shimmered_literals.insert(lit);
+                    }
+                }
                 let out = self.cmd_incr(args)?;
                 if let Some(reps) = self.numeric_reps.as_mut() {
                     reps.insert(out.clone(), false);

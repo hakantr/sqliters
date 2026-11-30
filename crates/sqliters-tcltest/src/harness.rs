@@ -7229,12 +7229,15 @@ fn db_function_cmd(
                 "no active Tcl interpreter for SQL function",
             ));
         };
+        let shimmered: std::collections::HashSet<String> =
+            with_active_interp(|i| i.shimmered_literals.clone()).unwrap_or_default();
         let typed = |s: &str| -> Value {
             if ret_type == "any" && !is_bytearray {
                 // (a string without a numeric representation is TEXT)
                 return match reps.get(s) {
                     Some(false) => tcl_return_to_sqlite_value(s, "integer", false),
                     Some(true) => tcl_return_to_sqlite_value(s, "real", false),
+                    None if shimmered.contains(s) => tcl_return_to_sqlite_value(s, "integer", false),
                     None => Value::Text(s.to_owned()),
                 };
             }
