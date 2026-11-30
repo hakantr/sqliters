@@ -289,6 +289,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("md5file", "md5file"),
     ("sqlite3_connection_pointer", "sqlite3_connection_pointer"),
     ("sqlite3_open", "sqlite3_open"),
+    ("sqlite3_open_v2", "sqlite3_open_v2"),
     ("sqlite3_test_errstr", "sqlite3_test_errstr"),
     ("sqlite3_error_offset", "sqlite3_error_offset"),
     ("sqlite3_libversion_number", "sqlite3_libversion_number"),
@@ -2208,6 +2209,7 @@ fn dispatch_host_builtin(
             open_db_cmd(host, interp, args)
         }
         "sqlite3_open" | "sqlite3_open16" => cmd_api_open(host, interp, builtin == "sqlite3_open16", args),
+        "sqlite3_open_v2" => cmd_api_open_v2(host, interp, args),
         "sqlite3_libversion_number" => Ok(sqliters_types::SQLITE_VERSION_NUMBER.to_string()),
         "tcl_objproc" => {
             // test1.c runAsObjProc(): run COMMAND through its objProc interface
@@ -10434,25 +10436,106 @@ fn cmd_api_open(host: &SharedHost, interp: &mut TclInterp, utf16: bool, args: &[
         Some(a) if utf16 => utf16_arg_text(a, None),
         Some(a) => a.clone(),
     };
-    let (opts, vfs) = {
+    api_open_impl(host, interp, name, utf16, None)
+}
+
+/// test1.c test_open_v2: `sqlite3_open_v2 FILENAME FLAGS VFS`.
+fn cmd_api_open_v2(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
+    let [file, flag_list, vfs_name] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_open_v2 FILENAME FLAGS VFS\"".to_owned(),
+        ));
+    };
+    const FLAGS: &[(&str, u32)] = &[
+        ("SQLITE_OPEN_READONLY", 0x1),
+        ("SQLITE_OPEN_READWRITE", 0x2),
+        ("SQLITE_OPEN_CREATE", 0x4),
+        ("SQLITE_OPEN_DELETEONCLOSE", 0x8),
+        ("SQLITE_OPEN_EXCLUSIVE", 0x10),
+        ("SQLITE_OPEN_AUTOPROXY", 0x20),
+        ("SQLITE_OPEN_MAIN_DB", 0x100),
+        ("SQLITE_OPEN_TEMP_DB", 0x200),
+        ("SQLITE_OPEN_TRANSIENT_DB", 0x400),
+        ("SQLITE_OPEN_MAIN_JOURNAL", 0x800),
+        ("SQLITE_OPEN_TEMP_JOURNAL", 0x1000),
+        ("SQLITE_OPEN_SUBJOURNAL", 0x2000),
+        ("SQLITE_OPEN_SUPER_JOURNAL", 0x4000),
+        ("SQLITE_OPEN_NOMUTEX", 0x8000),
+        ("SQLITE_OPEN_FULLMUTEX", 0x10000),
+        ("SQLITE_OPEN_SHAREDCACHE", 0x20000),
+        ("SQLITE_OPEN_PRIVATECACHE", 0x40000),
+        ("SQLITE_OPEN_WAL", 0x80000),
+        ("SQLITE_OPEN_URI", 0x40),
+        ("SQLITE_OPEN_EXRESCODE", 0x0200_0000),
+    ];
+    let mut flags = 0u32;
+    for f in crate::list::parse_list(flag_list).map_err(TclControl::Error)? {
+        let Some((_, v)) = FLAGS.iter().find(|(n, _)| *n == f) else {
+            let names: Vec<&str> = FLAGS.iter().map(|(n, _)| *n).collect();
+            return Err(TclControl::Error(format!(
+                "bad flag \"{f}\": must be {}, or {}",
+                names[..names.len() - 1].join(", "),
+                names[names.len() - 1]
+            )));
+        };
+        flags |= v;
+    }
+    let vfs = (!vfs_name.is_empty()).then(|| vfs_name.clone());
+    api_open_impl(host, interp, file.clone(), false, Some((OpenFlags(flags), vfs)))
+}
+
+/// sqlite3_open / sqlite3_open16 (`v2: None`) and sqlite3_open_v2 (`v2: Some((flags, zVfs))`).
+fn api_open_impl(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    name: String,
+    utf16: bool,
+    v2: Option<(OpenFlags, Option<String>)>,
+) -> TclResult<String> {
+    let v2_flags = v2.as_ref().map(|(f, _)| *f);
+    let uri_enabled = host.borrow().default_uri
+        || v2_flags.is_some_and(|f| f.contains(OpenFlags::URI));
+    let (mut opts, vfs, vfs_error) = {
         let mut h = host.borrow_mut();
         h.sqlite_initialized = true;
         // (sqlite3_open with SQLITE_CONFIG_URI: a file: name is a URI, and its vfs= parameter
-        // selects the VFS, as for the sqlite3 command)
-        let uri_vfs = h.default_uri
+        // selects the VFS, as for the sqlite3 command; otherwise sqlite3_open_v2's zVfs)
+        let uri_vfs = uri_enabled
             .then(|| Connection::uri_selected_vfs_name(&name))
             .flatten();
-        let vfs = match uri_vfs.as_deref() {
+        let wanted = uri_vfs.or_else(|| v2.as_ref().and_then(|(_, v)| v.clone()));
+        let mut vfs_error = None;
+        let vfs = match wanted.as_deref() {
             None | Some("") | Some("memdb") => h.disk_vfs(),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
             Some(n) => match h.named_vfs.get(n) {
                 Some(v) => v.clone() as Arc<dyn Vfs>,
-                None => h.disk_vfs(),
+                None => {
+                    vfs_error = Some(sqliters_types::SqliteError::new(
+                        ErrorCode::Error,
+                        format!("no such vfs: {n}"),
+                    ));
+                    h.disk_vfs()
+                }
             },
         };
-        (h.open_options(), vfs)
+        (h.open_options(), vfs, vfs_error)
     };
-    let mut flags = OpenFlags::READWRITE | OpenFlags::CREATE;
+    opts.uri |= uri_enabled;
+    let mut flags = match v2_flags {
+        // (openDatabase: only READONLY, READWRITE and READWRITE|CREATE are accepted)
+        Some(f) => {
+            let mode = f.0 & 7;
+            if (1u32 << mode) & 0x46 == 0 {
+                return Ok("0".to_owned());
+            }
+            OpenFlags(f.0 & (0x1 | 0x2 | 0x4 | 0x80 | 0x40))
+        }
+        None => OpenFlags::READWRITE | OpenFlags::CREATE,
+    };
+    if uri_enabled {
+        flags = flags | OpenFlags::URI;
+    }
     let path = if name.is_empty() {
         None
     } else if name == ":memory:" {
@@ -10463,9 +10546,12 @@ fn cmd_api_open(host: &SharedHost, interp: &mut TclInterp, utf16: bool, args: &[
     } else {
         Some(interp.resolve_path(&name))
     };
-    let opened = {
-        let _interp = enter_interp_scope(interp);
-        Connection::open_with_vfs_and_options(Arc::clone(&vfs), path.as_deref(), flags, opts.clone())
+    let opened = match vfs_error {
+        Some(e) => Err(e),
+        None => {
+            let _interp = enter_interp_scope(interp);
+            Connection::open_with_vfs_and_options(Arc::clone(&vfs), path.as_deref(), flags, opts.clone())
+        }
     };
     let (conn, failure) = match opened {
         Ok(conn) => (conn, None),
@@ -10498,8 +10584,13 @@ fn cmd_api_open(host: &SharedHost, interp: &mut TclInterp, utf16: bool, args: &[
     let (db_id, ptr) = host.borrow_mut().register_new_db(cmd_name, conn);
     if let Some(e) = failure {
         let code = e.extended_code;
-        // (sqlite3_open(): the message of the error code, not the OS error)
-        let message = ErrorCode::from_raw_primary(code & 0xff).as_str().to_owned();
+        // (sqlite3_open(): the message of the error code, not the OS error; a URI or VFS
+        // error keeps its own message, sqlite3ErrorWithMsg)
+        let message = if matches!(e.code, ErrorCode::Error | ErrorCode::Perm) {
+            e.message.clone()
+        } else {
+            ErrorCode::from_raw_primary(code & 0xff).as_str().to_owned()
+        };
         host.borrow_mut().set_db_error(db_id, code & 0xff, code, message);
         API_OPEN_ERRNO.with(|m| m.borrow_mut().insert(db_id.0, 2));
     }
