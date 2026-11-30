@@ -7493,8 +7493,8 @@ fn exec_recursive_cte(
             if let Expr::Collate { collation, .. } = &ob.expr
                 && !ctx.collations.has_collation(collation)
             {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
+                return Err(SqliteError::with_extended(
+                    sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                     format!("no such collation sequence: {collation}"),
                 ));
             }
@@ -31183,8 +31183,8 @@ fn validate_collations_in_expr(expr: &Expr, collations: &CollationRegistry) -> R
             collation,
         } => {
             if !collations.has_collation(collation) {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
+                return Err(SqliteError::with_extended(
+                    sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                     format!("no such collation sequence: {collation}"),
                 ));
             }
@@ -31666,8 +31666,8 @@ fn analyze_upsert_clauses(
                 if let Some(ref cname) = ic.collation
                     && !collations.has_collation(cname)
                 {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
+                    return Err(SqliteError::with_extended(
+                        sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                         format!("no such collation sequence: {cname}"),
                     ));
                 }
@@ -34063,8 +34063,8 @@ fn analyze_upsert_clauses_with_outer(
                 if let Some(ref cname) = ic.collation
                     && !collations.has_collation(cname)
                 {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
+                    return Err(SqliteError::with_extended(
+                        sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                         format!("no such collation sequence: {cname}"),
                     ));
                 }
@@ -51507,7 +51507,10 @@ fn check_add_column_definition(
             }
             Cc::Collate(cname) => {
                 if !collations.has_collation(cname) {
-                    return err(format!("no such collation sequence: {cname}"));
+                    return Err(SqliteError::with_extended(
+                        sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
+                        format!("no such collation sequence: {cname}"),
+                    ));
                 }
             }
             Cc::PrimaryKey { desc, autoincrement, .. } => {

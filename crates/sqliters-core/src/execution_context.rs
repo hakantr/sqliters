@@ -1161,8 +1161,8 @@ impl CollationRegistry {
                 custom_collation: None,
             });
         }
-        Err(SqliteError::new(
-            ErrorCode::Error,
+        Err(SqliteError::with_extended(
+            sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
             format!("no such collation sequence: {name}"),
         ))
     }
@@ -1213,8 +1213,8 @@ impl CollationRegistry {
             return (cc.comparator)(left, right);
         }
         let Some(coll) = Collation::from_name(name) else {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                 format!("no such collation sequence: {name}"),
             ));
         };
@@ -1705,8 +1705,8 @@ impl ExecutionServices for ExecutionContext<'_> {
         collation_name: &str,
     ) -> Result<AggregateStepId> {
         if !self.collations.has_collation(collation_name) {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                 format!("no such collation sequence: {collation_name}"),
             ));
         }

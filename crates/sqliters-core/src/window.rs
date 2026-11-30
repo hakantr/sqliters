@@ -2009,8 +2009,8 @@ impl SortTermMeta {
         if let Some(ref cname) = self.custom_collation
             && !collations.has_collation(cname)
         {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                 format!("no such collation sequence: {cname}"),
             ));
         }

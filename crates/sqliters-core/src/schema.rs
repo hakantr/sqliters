@@ -2985,8 +2985,8 @@ pub fn validate_table_collations(
         if let Some(ref cname) = col.custom_collation
             && !collations.has_collation(cname)
         {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                 format!("no such collation sequence: {cname}"),
             ));
         }
@@ -2995,8 +2995,8 @@ pub fn validate_table_collations(
         if let Some(ref cc) = ic.sort_order.custom_collation
             && !collations.has_collation(&cc.name)
         {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                 format!("no such collation sequence: {}", cc.name),
             ));
         }
@@ -3006,8 +3006,8 @@ pub fn validate_table_collations(
             if let Some(ref cc) = ic.sort_order.custom_collation
                 && !collations.has_collation(&cc.name)
             {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
+                return Err(SqliteError::with_extended(
+                    sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                     format!("no such collation sequence: {}", cc.name),
                 ));
             }
@@ -3021,8 +3021,8 @@ pub fn validate_index_collations(idx: &IndexSchema, collations: &CollationRegist
         if let Some(ref cc) = ic.sort_order.custom_collation
             && !collations.has_collation(&cc.name)
         {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                 format!("no such collation sequence: {}", cc.name),
             ));
         }

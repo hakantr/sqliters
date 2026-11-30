@@ -11073,8 +11073,8 @@ impl Statement {
                     if let Some(cc) = &col.sort_order.custom_collation
                         && !inner.collations.has_collation(&cc.name)
                     {
-                        return Some(SqliteError::new(
-                            ErrorCode::Error,
+                        return Some(SqliteError::with_extended(
+                            sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                             format!("no such collation sequence: {}", cc.name),
                         ));
                     }
@@ -11111,8 +11111,8 @@ impl Statement {
                     if let Some(cc) = &col.sort_order.custom_collation
                         && !inner.collations.has_collation(&cc.name)
                     {
-                        return Some(SqliteError::new(
-                            ErrorCode::Error,
+                        return Some(SqliteError::with_extended(
+                            sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
                             format!("no such collation sequence: {}", cc.name),
                         ));
                     }

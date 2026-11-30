@@ -349,6 +349,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_exec_hex", "sqlite3_exec_hex"),
     ("sqlite3_prepare", "sqlite3_prepare"),
     ("sqlite3_prepare_v2", "sqlite3_prepare_v2"),
+    ("sqlite3_prepare_v3", "sqlite3_prepare_v3"),
     ("sqlite3_step", "sqlite3_step"),
     ("sqlite3_data_count", "sqlite3_data_count"),
     ("sqlite3_column_count", "sqlite3_column_count"),
@@ -3095,6 +3096,20 @@ fn dispatch_host_builtin(
         "sqlite3_get_table_printf" => cmd_get_table_printf(host, interp, builtin, args),
         "sqlite3_prepare" => cmd_prepare(host, interp, invoked_name, PrepareMode::V1, args),
         "sqlite3_prepare_v2" => cmd_prepare(host, interp, invoked_name, PrepareMode::V2, args),
+        "sqlite3_prepare_v3" => {
+            // test1.c test_prepare_v3: DB sql bytes flags ?tailvar? (sqlite3_prepare_v3; the
+            // SQLITE_PREPARE_* flags change no decision the engine makes yet)
+            if args.len() != 4 && args.len() != 5 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB sql bytes flags tailvar"
+                )));
+            }
+            parse_tcl_int(args[3].trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[3])))?;
+            let mut v2_args: Vec<String> = args[..3].to_vec();
+            v2_args.extend(args.get(4).cloned());
+            cmd_prepare(host, interp, invoked_name, PrepareMode::V2, &v2_args)
+        }
         "sqlite3_step" => cmd_step(host, interp, args),
         "sqlite3_column_count" => cmd_col_count(host, false, args),
         "sqlite3_data_count" => cmd_col_count(host, true, args),
