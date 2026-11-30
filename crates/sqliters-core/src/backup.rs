@@ -407,7 +407,9 @@ impl Backup {
                 (
                     pager.tx_orig_page_size(),
                     dst_bt.journal_mode() == JournalMode::Wal || pager.is_wal_mode(),
-                    pager.is_memdb_backing(),
+                    // (sqlite3PagerIsMemdb: tempFile || memVfs, so a file-backed temp
+                    // database counts as well)
+                    pager.is_pager_memdb(),
                 )
             };
             if src_ps != dst_orig_ps && (dst_is_wal || dst_is_memdb) {
