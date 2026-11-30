@@ -414,6 +414,12 @@ pub trait VfsFile: Send + Sync {
     }
 
     /// Whether the file exposes the optional xFetch and xUnfetch methods.
+    /// `pMethods->iVersion` of the file's `sqlite3_io_methods`: 1 has no shared memory, 2 no
+    /// `xFetch` / `xUnfetch`.
+    fn io_methods_version(&self) -> i32 {
+        3
+    }
+
     fn supports_fetch(&self) -> bool {
         false
     }

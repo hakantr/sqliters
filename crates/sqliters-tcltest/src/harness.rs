@@ -1086,6 +1086,10 @@ impl VfsFile for HarnessVfsFile {
         self.io_version >= 2 && self.inner.supports_wal_shm()
     }
 
+    fn io_methods_version(&self) -> i32 {
+        self.io_version
+    }
+
     fn persist_wal_mode(&self, mode: &mut i32) -> Option<sqliters_types::Result<()>> {
         self.inner.persist_wal_mode(mode)
     }

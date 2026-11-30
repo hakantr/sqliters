@@ -3456,7 +3456,11 @@ impl Pager {
     }
 
     fn fix_mmap_limit(&mut self) {
-        if let Some(file) = self.file.as_ref() {
+        // pagerFixMaplimit(): "if( isOpen(fd) && fd->pMethods->iVersion>=3 )" - a file without
+        // xFetch keeps its own limit and the pager does not fetch
+        if let Some(file) = self.file.as_ref()
+            && file.io_methods_version() >= 3
+        {
             self.use_fetch = self.mmap_limit > 0 && file.supports_fetch();
             let _ = file.mmap_size(self.mmap_limit);
         }
@@ -3464,9 +3468,11 @@ impl Pager {
 
     /// Read-only generator inspection of the built-in VFS limit contract.
     pub fn predict_mmap_size(&self, request: Option<i64>) -> Result<Option<i64>> {
+        // (the request reaches the file only through pagerFixMaplimit, iVersion>=3)
+        let pushed = self.file.as_ref().is_some_and(|f| f.io_methods_version() >= 3);
         self.mmap_size().map(|current| {
             current.map(|n| match request {
-                Some(limit) if limit >= 0 && self.mapped_pages.is_empty() => limit.min(0x7fff0000),
+                Some(limit) if pushed && limit >= 0 && self.mapped_pages.is_empty() => limit.min(0x7fff0000),
                 _ => n,
             })
         })
