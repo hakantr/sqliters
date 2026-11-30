@@ -96,6 +96,8 @@ enum HostCmdTarget {
     Builtin(&'static str),
     Db(DbId),
     Backup(u64),
+    /// The unlock command test_superlock.c's sqlite3demo_superlock creates.
+    Superlock(u64),
 }
 
 #[derive(Default, Clone)]
@@ -502,6 +504,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("test_override_sum", "test_override_sum"),
     ("sqlite3_create_aggregate", "sqlite3_create_aggregate"),
     ("sqlite3_backup", "sqlite3_backup"),
+    ("sqlite3demo_superlock", "sqlite3demo_superlock"),
     ("sqlite3_busy_timeout", "sqlite3_busy_timeout"),
     ("sqlite3_rekey", "noop_zero"),
     ("sqlite3_key", "noop_zero"),
@@ -1324,6 +1327,8 @@ pub struct SqliteTestHost {
     incrblobs: HashMap<String, TclIncrblobChannel>,
     next_incrblob_id: u64,
     backups: HashMap<u64, TclBackupHandle>,
+    /// sqlite3demo_superlock: the connection holding each superlock, and whether it is WAL.
+    superlocks: HashMap<u64, (Connection, bool)>,
     next_backup_id: u64,
     active_evals: usize,
     default_page_size: u32,
@@ -1527,6 +1532,7 @@ impl SqliteTestHost {
             incrblobs: HashMap::new(),
             next_incrblob_id: 1,
             backups: HashMap::new(),
+            superlocks: HashMap::new(),
             next_backup_id: 1,
             active_evals: 0,
             default_page_size: TESTFIXTURE_DEFAULT_PAGE_SIZE,
@@ -1756,6 +1762,13 @@ pub(crate) fn rename_or_delete_host_cmd(
         match target {
             HostCmdTarget::Db(db_id) => invoke_db_delete_hook(host, db_id),
             HostCmdTarget::Backup(backup_id) => invoke_backup_delete_hook(host, backup_id),
+            HostCmdTarget::Superlock(id) => {
+                // (superunlock_del)
+                let lock = host.borrow_mut().superlocks.remove(&id);
+                if let Some((conn, wal)) = lock {
+                    superunlock(conn, wal);
+                }
+            }
             HostCmdTarget::Builtin(_) => {}
         }
     } else {
@@ -2305,6 +2318,21 @@ pub fn invoke_host_cmd(
         HostCmdTarget::Db(db_id) => Some(dispatch_db_method(host, interp, cmd, db_id, args)),
         HostCmdTarget::Backup(backup_id) => {
             Some(dispatch_backup_method(host, interp, cmd, backup_id, args))
+        }
+        HostCmdTarget::Superlock(id) => {
+            // superunlock_cmd: no arguments; the command deletes itself
+            if !args.is_empty() {
+                return Some(Err(TclControl::Error(format!("wrong # args: should be \"{cmd}\""))));
+            }
+            let lock = {
+                let mut h = host.borrow_mut();
+                h.cmd_table.remove(cmd);
+                h.superlocks.remove(&id)
+            };
+            if let Some((conn, wal)) = lock {
+                superunlock(conn, wal);
+            }
+            Some(Ok(String::new()))
         }
         HostCmdTarget::Builtin(builtin) => {
             Some(dispatch_host_builtin(host, interp, cmd, builtin, args))
@@ -3231,6 +3259,7 @@ fn dispatch_host_builtin(
         "sqlite3_db_config" => cmd_sqlite3_db_config(host, invoked_name, args),
         "decode_hexdb" => cmd_decode_hexdb(args),
         "sqlite3_backup" => cmd_sqlite3_backup(host, interp, invoked_name, args),
+        "sqlite3demo_superlock" => cmd_superlock(host, interp, args),
         "sqlite3_create_window_function" => cmd_create_window_function(host, invoked_name, args),
         "test_create_window_function_misuse" => {
             cmd_create_window_function_misuse(host, invoked_name, args)
@@ -5679,6 +5708,109 @@ fn db_format_cmd(host: &SharedHost, interp: &mut TclInterp, db_id: DbId, args: &
         rest = tail;
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// sqlite3demo_superunlock: give back the wal-index locks, then close the connection.
+fn superunlock(conn: Connection, wal: bool) {
+    if wal {
+        let _ = conn.test_shm_lock("main", 2, 1, true, false);
+        let _ = conn.test_shm_lock("main", 3, 8 - 3, true, false);
+    }
+    let _ = conn.try_close();
+}
+
+/// test_superlock.c superlock_cmd: CMDNAME PATH ?VFS? ?BUSY-HANDLER-SCRIPT?
+fn cmd_superlock(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
+    if args.is_empty() || args.len() < 2 || args.len() > 4 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3demo_superlock CMDNAME PATH ?VFS? ?BUSY-HANDLER-SCRIPT?\"".to_owned(),
+        ));
+    }
+    let cmd_name = args[0].clone();
+    let vfs_name = args.get(2).filter(|v| !v.is_empty()).cloned();
+    let busy_script = args.get(3).cloned();
+    let (opts, vfs) = {
+        let h = host.borrow();
+        let vfs = match vfs_name.as_deref() {
+            None => h.disk_vfs(),
+            Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
+            Some(n) => match h.named_vfs.get(n) {
+                Some(v) => v.clone() as Arc<dyn Vfs>,
+                None => return Err(TclControl::Error("unknown error".to_owned())),
+            },
+        };
+        (h.open_options(), vfs)
+    };
+    let path = interp.resolve_path(&args[1]);
+    // (superlockBusyHandler: the user's handler sees the busy invocations of the whole call)
+    let n_busy = Arc::new(AtomicI64::new(0));
+    let busy = |n_busy: &Arc<AtomicI64>| -> bool {
+        let Some(script) = &busy_script else { return false };
+        let n = n_busy.fetch_add(1, Ordering::Relaxed);
+        let mut words = crate::list::parse_list(script).unwrap_or_else(|_| vec![script.clone()]);
+        words.push(n.to_string());
+        eval_global_in_active_interp(&format_list(&words))
+            .and_then(|(r, _)| r.ok())
+            .and_then(|r| parse_tcl_int(r.trim()))
+            .is_some_and(|v| v != 0)
+    };
+    let fail = |rc: i32| TclControl::Error(sqlite_err_text(&SqliteError::with_extended(rc, String::new())).trim().to_owned());
+    let _interp_guard = enter_interp_scope(interp);
+    let conn = Connection::open_with_vfs_and_options(vfs, Some(&path), OpenFlags::READWRITE | OpenFlags::CREATE, opts)
+        .map_err(|e| fail(e.extended_code))?;
+    if busy_script.is_some() {
+        let script = busy_script.clone().unwrap_or_default();
+        let counter = Arc::clone(&n_busy);
+        let _ = conn.busy_handler(Some(Box::new(move |_| {
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            let mut words = crate::list::parse_list(&script).unwrap_or_else(|_| vec![script.clone()]);
+            words.push(n.to_string());
+            eval_global_in_active_interp(&format_list(&words))
+                .and_then(|(r, _)| r.ok())
+                .and_then(|r| parse_tcl_int(r.trim()))
+                .is_some_and(|v| v != 0)
+        })));
+    }
+    if let Err(e) = conn.execute("BEGIN EXCLUSIVE") {
+        let _ = conn.try_close();
+        return Err(fail(e.extended_code));
+    }
+    let wal = conn
+        .query("PRAGMA main.journal_mode", &[])
+        .ok()
+        .and_then(|r| r.rows.first().and_then(|row| row.get_str(0).map(str::to_owned)))
+        .is_some_and(|m| m.eq_ignore_ascii_case("wal"));
+    if wal {
+        let mut rc = conn.execute("COMMIT").map(|_| 0).unwrap_or_else(|e| e.extended_code);
+        // superlockShmLock: retry SQLITE_BUSY while the busy handler says so
+        let shm_lock = |ofst: u8, n: u8| -> i32 {
+            loop {
+                let rc = conn.test_shm_lock("main", ofst, n, true, true).unwrap_or(1);
+                if rc != 5 || !busy(&n_busy) {
+                    return rc;
+                }
+            }
+        };
+        if rc == 0 {
+            rc = shm_lock(2, 1);
+        }
+        if rc == 0 {
+            rc = conn.test_shm_zero_prefix("main", 32).unwrap_or(1);
+        }
+        if rc == 0 {
+            rc = shm_lock(3, 8 - 3);
+        }
+        if rc != 0 {
+            superunlock(conn, true);
+            return Err(fail(rc));
+        }
+    }
+    let mut h = host.borrow_mut();
+    let id = h.next_backup_id;
+    h.next_backup_id += 1;
+    h.superlocks.insert(id, (conn, wal));
+    h.cmd_table.insert(cmd_name.strip_prefix("::").unwrap_or(&cmd_name).to_owned(), HostCmdTarget::Superlock(id));
+    Ok(cmd_name)
 }
 
 /// test1.c sqlite3_pager_refcounts DB

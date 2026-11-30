@@ -642,6 +642,20 @@ impl WalShm {
         self.backend.external_reader()
     }
 
+    /// test_superlock.c superlockWalLock: xShmMap(fd, 0, 32*1024, 1, &p), then
+    /// "memset((void *)p, 0, N)" on the first wal-index page (N a multiple of 4).
+    pub fn test_zero_prefix(&self, n_bytes: usize) -> Result<()> {
+        self.ensure_open_and_healthy()?;
+        let chunk = self
+            .backend
+            .map_region(0, true)?
+            .ok_or_else(|| SqliteError::with_extended(extended::SQLITE_IOERR_SHMMAP, "disk I/O error"))?;
+        for off in (0..n_bytes).step_by(4) {
+            chunk.store_u32(off, 0, std::sync::atomic::Ordering::SeqCst)?;
+        }
+        Ok(())
+    }
+
     /// Returns an owned [`ShmChunk`] for `region` if already allocated on disk/memory without
     /// extending `-shm` (read-only inspection for tests & diagnostics).
     pub fn inspect_mapped_chunk(&self, region: u32) -> Result<Option<ShmChunk>> {

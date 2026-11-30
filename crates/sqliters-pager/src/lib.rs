@@ -1705,6 +1705,14 @@ impl Pager {
         }
     }
 
+    /// test_superlock.c: zero the first `n_bytes` of this pager's wal-index.
+    pub fn test_shm_zero_prefix(&self, n_bytes: usize) -> Result<()> {
+        match self.wal.as_ref().and_then(|w| w.shm_handle()) {
+            Some(shm) => shm.test_zero_prefix(n_bytes),
+            None => Err(SqliteError::with_extended(extended::SQLITE_IOERR_SHMMAP, "disk I/O error")),
+        }
+    }
+
     /// SQLITE_FCNTL_EXTERNAL_READER: whether another process reads the wal-index.
     pub fn external_wal_reader(&self) -> Result<bool> {
         match self.wal.as_ref().and_then(|w| w.shm_handle()) {

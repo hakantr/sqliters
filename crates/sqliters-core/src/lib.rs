@@ -6764,6 +6764,24 @@ impl Connection {
 
     /// test_vfs.c vfs_shmlock: `xShmLock` on the wal-index of `db_name`; the result code.
     #[doc(hidden)]
+    /// test_superlock.c: zero the first `n_bytes` of the wal-index of `db_name`; the result code.
+    #[doc(hidden)]
+    pub fn test_shm_zero_prefix(&self, db_name: &str, n_bytes: usize) -> Result<i32> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let Some(bt) = inner.db_set.find_db_id(db_name)
+            .and_then(|id| inner.db_set.slot(id))
+            .and_then(|s| s.btree.as_ref())
+        else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        Ok(match bt.pager().test_shm_zero_prefix(n_bytes) {
+            Ok(()) => 0,
+            Err(e) => e.extended_code,
+        })
+    }
+
     pub fn test_shm_lock(&self, db_name: &str, ofst: u8, n: u8, exclusive: bool, lock: bool) -> Result<i32> {
         let session = self.shared.enter()?;
         let inner = session.inner();
