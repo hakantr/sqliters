@@ -792,8 +792,9 @@ fn test_suite1_format3_header_versions_and_two_phase_wal_discovery() {
         p.close().unwrap();
     }
 
-    // Patch bytes 18..19 to `(0, 1)` and `(1, 3)` -> `NotADb`!
-    for &(wv, rv) in &[(0u8, 1u8), (1, 0), (1, 3), (3, 3)] {
+    // Patch bytes 18..19 so that the read version is above 2 -> `NotADb` (lockBtree accepts a
+    // version of 0: only `page1[19]>2` fails).
+    for &(wv, rv) in &[(1u8, 3u8), (3, 3), (0, 3)] {
         let p_bad_path = sandbox.path().join(format!("bad_{wv}_{rv}.db"));
         let mut raw = fs::read(&base_db).unwrap();
         raw[18] = wv;

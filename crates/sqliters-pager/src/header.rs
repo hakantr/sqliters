@@ -356,21 +356,18 @@ mod tests {
             assert_eq!(parsed.is_wal(), rv == 2);
         }
 
-        // `0` in either version or `read_version > 2` fails with `ErrorCode::NotADb`.
-        for (wv, rv) in [
-            (0u8, 0u8),
-            (0, 1),
-            (0, 2),
-            (1, 0),
-            (2, 0),
-            (1, 3),
-            (2, 3),
-            (3, 3),
-        ] {
+        // `read_version > 2` fails with `ErrorCode::NotADb` (btree.c:3359); a version of 0 is
+        // accepted as lockBtree does.
+        for (wv, rv) in [(1u8, 3u8), (2, 3), (3, 3), (0, 3)] {
             raw[18] = wv;
             raw[19] = rv;
             let err = DatabaseHeader::parse(&raw).unwrap_err();
             assert_eq!(err.code, ErrorCode::NotADb, "wv={wv}, rv={rv}");
+        }
+        for (wv, rv) in [(0u8, 0u8), (0, 1), (0, 2), (1, 0), (2, 0)] {
+            raw[18] = wv;
+            raw[19] = rv;
+            DatabaseHeader::parse(&raw).unwrap_or_else(|e| panic!("wv={wv}, rv={rv}: {e:?}"));
         }
 
         // 64 KiB page size (`u16 = 1` at `@16..18`) roundtrips with WAL `(2, 2)`.
