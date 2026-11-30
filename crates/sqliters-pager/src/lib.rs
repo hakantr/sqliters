@@ -2805,7 +2805,9 @@ impl Pager {
     /// returning the current `journal_mode` when `mode` is unsupported on this database (e.g.
     /// `Wal` on `:memory:` / `PrivateTemporary` / `immutable`, or disk modes on `:memory:`).
     pub fn effective_journal_mode_target(&self, mode: JournalMode) -> JournalMode {
-        if self.is_memdb_backing {
+        // (sqlite3PagerSetJournalMode restricts MEMDB, an in-memory pager; a deserialized
+        // database is a memdb VFS file (memVfs) and only lacks WAL support)
+        if self.is_memdb_backing && !self.is_memstore {
             match mode {
                 JournalMode::Memory | JournalMode::Off => mode,
                 JournalMode::Delete
@@ -4375,6 +4377,12 @@ impl Pager {
                                 | OpenFlags::EXCLUSIVE
                                 | OpenFlags::TEMP_JOURNAL
                                 | OpenFlags::DELETEONCLOSE,
+                        )?,
+                        // (a deserialized database is a memdb VFS file, not MEMDB: its
+                        // rollback journal is an ordinary journal file beside it)
+                        DatabaseKind::Memory if self.is_memstore => self.vfs.open(
+                            Some(Path::new("deserialized.db-journal")),
+                            OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_JOURNAL,
                         )?,
                         DatabaseKind::Memory => unreachable!(
                             "Memory DB never uses Delete/Truncate/Persist journal mode"
