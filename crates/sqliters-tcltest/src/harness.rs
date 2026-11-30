@@ -406,6 +406,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("file_control_persist_wal", "file_control_persist_wal"),
     ("file_control_powersafe_overwrite", "file_control_powersafe_overwrite"),
     ("file_control_external_reader", "file_control_external_reader"),
+    ("vfs_shmlock", "vfs_shmlock"),
     ("sqlite3_db_filename", "sqlite3_db_filename"),
     ("sqlite3_db_readonly", "sqlite3_db_readonly"),
     ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
@@ -3148,6 +3149,7 @@ fn dispatch_host_builtin(
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
         "file_control_powersafe_overwrite" => cmd_file_control_powersafe_overwrite(host, args),
         "file_control_external_reader" => cmd_file_control_external_reader(host, args),
+        "vfs_shmlock" => cmd_vfs_shmlock(host, args),
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
         "sqlite3_db_readonly" => cmd_db_readonly(host, args),
         "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
@@ -5385,6 +5387,31 @@ fn cmd_db_readonly(host: &SharedHost, args: &[String]) -> TclResult<String> {
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     Ok(conn.db_readonly(name).to_string())
+}
+
+/// test_vfs.c vfs_shmlock DB DBNAME (shared|exclusive) (lock|unlock) OFFSET N
+fn cmd_vfs_shmlock(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [db, dbname, kind, action, ofst, n] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"vfs_shmlock DB DBNAME (shared|exclusive) (lock|unlock) OFFSET N\"".to_owned(),
+        ));
+    };
+    let exclusive = match kind.as_str() {
+        "shared" => false,
+        "exclusive" => true,
+        other => return Err(TclControl::Error(format!("bad ARG \"{other}\": must be shared or exclusive"))),
+    };
+    let lock = match action.as_str() {
+        "lock" => true,
+        "unlock" => false,
+        other => return Err(TclControl::Error(format!("bad ARG \"{other}\": must be lock or unlock"))),
+    };
+    let int = |v: &String| parse_tcl_int(v.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")));
+    let (ofst, n) = (int(ofst)?, int(n)?);
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    let rc = conn.test_shm_lock(dbname, ofst as u8, n as u8, exclusive, lock)
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    Ok(sqlite_err_name(rc).to_owned())
 }
 
 /// test1.c file_control_external_reader DB ?AUXDB?

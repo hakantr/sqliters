@@ -605,6 +605,39 @@ impl WalShm {
 
     /// Returns an owned [`ShmChunk`] for `region` if already allocated on disk/memory without
     /// extending `-shm` (read-only inspection for tests & diagnostics).
+    /// test_vfs.c vfs_shmlock: `xShmLock(ofst, n, SHARED|EXCLUSIVE, LOCK|UNLOCK)` on this
+    /// connection's wal-index. A lock of several slots is all or nothing.
+    pub fn test_shm_lock(&self, ofst: u8, n: u8, exclusive: bool, lock: bool) -> Result<()> {
+        let conn_id = self.ensure_open_and_healthy()?;
+        let kind = if exclusive { ShmLockKind::Exclusive } else { ShmLockKind::Shared };
+        let end = ofst.saturating_add(n);
+        if lock {
+            let mut taken = Vec::new();
+            for slot in ofst..end {
+                if let Err(e) = self.backend.lock_slot(conn_id, slot, kind) {
+                    for &t in taken.iter().rev() {
+                        let _ = self.backend.unlock_slot(conn_id, t, kind);
+                    }
+                    return Err(e);
+                }
+                taken.push(slot);
+            }
+            let mut st = self.lock_state_guard()?;
+            for slot in ofst..end {
+                st.record_lock(slot, kind);
+            }
+        } else {
+            for slot in ofst..end {
+                let _ = self.backend.unlock_slot(conn_id, slot, kind);
+            }
+            let mut st = self.lock_state_guard()?;
+            for slot in ofst..end {
+                st.record_unlock(slot, kind);
+            }
+        }
+        Ok(())
+    }
+
     pub fn external_reader(&self) -> Result<bool> {
         self.backend.external_reader()
     }

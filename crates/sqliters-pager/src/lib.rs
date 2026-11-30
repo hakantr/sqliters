@@ -1697,6 +1697,14 @@ impl Pager {
         if self.legacy_file_format { 1 } else { 4 }
     }
 
+    /// test_vfs.c vfs_shmlock on this pager's wal-index (SQLITE_IOERR_SHMLOCK without one).
+    pub fn test_shm_lock(&self, ofst: u8, n: u8, exclusive: bool, lock: bool) -> Result<()> {
+        match self.wal.as_ref().and_then(|w| w.shm_handle()) {
+            Some(shm) => shm.test_shm_lock(ofst, n, exclusive, lock),
+            None => Err(SqliteError::with_extended(extended::SQLITE_IOERR_SHMLOCK, "disk I/O error")),
+        }
+    }
+
     /// SQLITE_FCNTL_EXTERNAL_READER: whether another process reads the wal-index.
     pub fn external_wal_reader(&self) -> Result<bool> {
         match self.wal.as_ref().and_then(|w| w.shm_handle()) {
