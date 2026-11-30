@@ -3754,17 +3754,32 @@ impl<'scope> TclInterp<'scope> {
             }
             "delete" => {
                 let mut i = 1;
+                let mut force = false;
                 while i < args.len() && args[i].starts_with('-') {
                     if args[i] == "--" {
                         i += 1;
                         break;
                     }
+                    force |= args[i] == "-force";
                     i += 1;
                 }
                 for f in &args[i..] {
+                    // (Tcl ignores an empty name; resolving it would name the working directory)
+                    if f.is_empty() {
+                        continue;
+                    }
                     let p = self.resolve_path(f);
-                    if p.is_dir() {
-                        let _ = fs::remove_dir_all(&p);
+                    if p.is_dir() && !p.is_symlink() {
+                        // (without -force Tcl deletes only an empty directory)
+                        let r = if force { fs::remove_dir_all(&p) } else { fs::remove_dir(&p) };
+                        if let Err(e) = r
+                            && !force
+                        {
+                            let _ = e;
+                            return Err(TclControl::Error(format!(
+                                "error deleting \"{f}\": directory not empty"
+                            )));
+                        }
                     } else {
                         let _ = fs::remove_file(&p);
                     }
