@@ -24,7 +24,7 @@ mod collations;
 mod dotcmd;
 mod help;
 mod import;
-mod qrf;
+use sqliters::core::qrf;
 mod util;
 
 use std::env;

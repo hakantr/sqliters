@@ -9,7 +9,8 @@
 
 use std::io::Write;
 
-use sqliters::{Connection, SqliteError, Statement, StepResult, Value, types::format_sqlite_real};
+use crate::{Connection, SqliteError, Statement, StepResult, Value};
+use sqliters_types::format_sqlite_real;
 
 pub const QRF_STYLE_AUTO: u8 = 0;
 pub const QRF_STYLE_BOX: u8 = 1;
@@ -677,7 +678,7 @@ fn sql_quote(z: &[u8], alt: bool) -> Vec<u8> {
     let v = Value::Text(String::from_utf8_lossy(z).into_owned());
     let fmt: &[u8] = if alt { b"%#Q" } else { b"%Q" };
     if std::str::from_utf8(z).is_ok()
-        && let Ok(r) = sqliters::vdbe::printf::sqlite_printf(fmt, std::slice::from_ref(&v))
+        && let Ok(r) = sqliters_vdbe::printf::sqlite_printf(fmt, std::slice::from_ref(&v))
     {
         return r;
     }
@@ -947,7 +948,7 @@ impl Qrf<'_, '_> {
                 Value::Integer(i) => match &self.ifmt {
                     None => out.extend_from_slice(i.to_string().as_bytes()),
                     Some(f) => {
-                        if let Ok(r) = sqliters::vdbe::printf::sqlite_printf(
+                        if let Ok(r) = sqliters_vdbe::printf::sqlite_printf(
                             f.as_bytes(),
                             std::slice::from_ref(v),
                         ) {
@@ -957,7 +958,7 @@ impl Qrf<'_, '_> {
                 },
                 Value::Real(r) => match &self.fpfmt {
                     Some(f) => {
-                        if let Ok(x) = sqliters::vdbe::printf::sqlite_printf(
+                        if let Ok(x) = sqliters_vdbe::printf::sqlite_printf(
                             f.as_bytes(),
                             std::slice::from_ref(v),
                         ) {
@@ -1985,7 +1986,7 @@ pub fn value_int(v: &Value) -> i32 {
     match v {
         Value::Integer(i) => *i as i32,
         Value::Real(r) => *r as i64 as i32,
-        Value::Text(s) => sqliters::types::fp::sqlite_atoi64(s.as_bytes()).0 as i32,
+        Value::Text(s) => sqliters_types::fp::sqlite_atoi64(s.as_bytes()).0 as i32,
         _ => 0,
     }
 }
@@ -1995,7 +1996,7 @@ fn append_ident(out: &mut Vec<u8>, name: &[u8]) {
     let need = name.is_empty()
         || !qrf_alpha(name[0])
         || name.iter().any(|&c| !qrf_alnum(c))
-        || std::str::from_utf8(name).is_ok_and(crate::util::keyword_check);
+        || std::str::from_utf8(name).is_ok_and(keyword_check);
     if need {
         out.push(b'"');
         for &c in name {
@@ -2577,7 +2578,162 @@ pub fn format_query_result(
         return Err(e);
     }
     if let Some((_, msg)) = own_err {
-        return Err(SqliteError::new(sqliters::ErrorCode::Error, msg));
+        return Err(SqliteError::new(sqliters_types::ErrorCode::Error, msg));
     }
     Ok(())
+}
+
+pub(crate) const KEYWORDS: &[&str] = &[
+    "ABORT",
+    "ACTION",
+    "ADD",
+    "AFTER",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "ANALYZE",
+    "AND",
+    "AS",
+    "ASC",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "BEFORE",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASCADE",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONFLICT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "DATABASE",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DESC",
+    "DETACH",
+    "DISTINCT",
+    "DO",
+    "DROP",
+    "EACH",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXCLUDE",
+    "EXCLUSIVE",
+    "EXISTS",
+    "EXPLAIN",
+    "FAIL",
+    "FILTER",
+    "FIRST",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GENERATED",
+    "GLOB",
+    "GROUP",
+    "GROUPS",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INDEXED",
+    "INITIALLY",
+    "INNER",
+    "INSERT",
+    "INSTEAD",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "KEY",
+    "LAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MATCH",
+    "MATERIALIZED",
+    "NATURAL",
+    "NO",
+    "NOT",
+    "NOTHING",
+    "NOTNULL",
+    "NULL",
+    "NULLS",
+    "OF",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OTHERS",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PLAN",
+    "PRAGMA",
+    "PRECEDING",
+    "PRIMARY",
+    "QUERY",
+    "RAISE",
+    "RANGE",
+    "RECURSIVE",
+    "REFERENCES",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "RIGHT",
+    "ROLLBACK",
+    "ROW",
+    "ROWS",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "THEN",
+    "TIES",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "UNBOUNDED",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USING",
+    "VACUUM",
+    "VALUES",
+    "VIEW",
+    "VIRTUAL",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+];
+
+/// sqlite3_keyword_check: whether `name` is an SQL keyword.
+pub fn keyword_check(name: &str) -> bool {
+    name.len() <= 17 && KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(name))
 }

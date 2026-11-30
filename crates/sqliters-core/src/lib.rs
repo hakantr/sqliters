@@ -4,6 +4,7 @@
 
 pub(crate) mod alter_cons;
 mod percentile;
+pub mod qrf;
 pub mod backup;
 pub mod blob;
 pub(crate) mod cgen;
