@@ -52297,11 +52297,12 @@ pub(crate) fn exec_vacuum_checked(
                 src_vfs
             };
             let is_os_vfs = matches!(target_vfs.name(), "unix" | "win32");
+            // (sqlite3RunVacuum ATTACHes the target first: attachFunc reports a file it cannot
+            // open - a directory included - as "unable to open database: %s")
+            let unable_to_open =
+                || SqliteError::new(ErrorCode::Error, format!("unable to open database: {raw_target_path}"));
             if is_os_vfs && std::fs::metadata(&resolved_path).is_ok_and(|m| m.is_dir()) {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    "output file already exists",
-                ));
+                return Err(unable_to_open());
             }
             let full_target = target_vfs.full_pathname(&resolved_path)?;
             if is_os_vfs
@@ -52338,7 +52339,8 @@ pub(crate) fn exec_vacuum_checked(
                 Some(&full_target),
                 OpenFlags::READWRITE | OpenFlags::CREATE,
                 opts,
-            )?;
+            )
+            .map_err(|e| if e.code == ErrorCode::CantOpen { unable_to_open() } else { e })?;
             let build_res = (|| -> Result<()> {
                 target_bt.pager_mut().set_page_size(target_ps)?;
                 target_bt.pager_mut().set_reserved_bytes(target_reserve)?;
