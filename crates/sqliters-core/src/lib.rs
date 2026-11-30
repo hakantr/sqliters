@@ -11492,6 +11492,30 @@ impl Statement {
         self.mode
     }
 
+    /// `sqlite3_stmt_status(pStmt, op, resetFlg)`: the statement's `Vdbe.aCounter[op]`
+    /// (FULLSCAN_STEP 1 ... FILTER_HIT 8), cleared after it is read when `reset` is set.
+    /// SQLITE_STMTSTATUS_MEMUSED (99) and unknown ops report 0.
+    pub fn stmt_status(&mut self, op: i32, reset: bool) -> i32 {
+        let Some(idx) = usize::try_from(op).ok().filter(|i| (1..=8).contains(i)) else {
+            return 0;
+        };
+        let counters: &mut [u32; 9] = match self.c_machine_vm.as_mut() {
+            Some(vm) => &mut vm.a_counter,
+            None => &mut self.write_vm_counters,
+        };
+        let mut v = counters[idx];
+        if idx == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE && v == 0 {
+            v = self.c_reprepare_count;
+        }
+        if reset {
+            counters[idx] = 0;
+            if idx == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE {
+                self.c_reprepare_count = 0;
+            }
+        }
+        v as i32
+    }
+
     /// Reports the automatic reprepare count and whether the last one followed
     /// a schema check during execution.
     #[doc(hidden)]

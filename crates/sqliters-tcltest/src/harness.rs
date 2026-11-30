@@ -312,6 +312,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_txn_state", "sqlite3_txn_state"),
     ("sqlite3_table_column_metadata", "sqlite3_table_column_metadata"),
     ("sqlite3_db_cacheflush", "sqlite3_db_cacheflush"),
+    ("sqlite3_stmt_status", "sqlite3_stmt_status"),
     ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
     ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
     ("sqlite3_mprintf_long", "sqlite3_mprintf_long"),
@@ -2851,6 +2852,42 @@ fn dispatch_host_builtin(
         "sqlite3_column_blob" => cmd_col_blob(host, args),
         "sqlite3_sql" => cmd_stmt_sql(host, args),
         "sqlite3_stmt_busy" => cmd_stmt_busy(host, args),
+        // test1.c test_stmt_status: STMT PARAMETER RESETFLAG
+        "sqlite3_stmt_status" => {
+            let [id, op_name, reset] = args else {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} STMT PARAMETER RESETFLAG\""
+                )));
+            };
+            const OPS: &[(&str, i32)] = &[
+                ("SQLITE_STMTSTATUS_FULLSCAN_STEP", 1),
+                ("SQLITE_STMTSTATUS_SORT", 2),
+                ("SQLITE_STMTSTATUS_AUTOINDEX", 3),
+                ("SQLITE_STMTSTATUS_VM_STEP", 4),
+                ("SQLITE_STMTSTATUS_REPREPARE", 5),
+                ("SQLITE_STMTSTATUS_RUN", 6),
+                ("SQLITE_STMTSTATUS_MEMUSED", 99),
+            ];
+            let op = match OPS.iter().find(|(n, _)| n == op_name) {
+                Some(&(_, v)) => v,
+                None => crate::expr::parse_tcl_int(op_name.trim())
+                    .map(|v| v as i32)
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{op_name}\"")))?,
+            };
+            let reset = match reset.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                other => match crate::expr::parse_tcl_int(other) {
+                    Some(v) => v != 0,
+                    None => return Err(TclControl::Error(format!("expected boolean value but got \"{reset}\""))),
+                },
+            };
+            let mut h = host.borrow_mut();
+            match h.stmts.get_mut(id.as_str()) {
+                Some(StmtSlot::Present(rec)) => Ok(rec.stmt.stmt_status(op, reset).to_string()),
+                _ => Err(TclControl::Error(format!("no such statement: {id}"))),
+            }
+        }
         "sqlite3_stmt_readonly" | "sqlite3_stmt_isexplain" => cmd_stmt_readonly_isexplain(host, builtin, args),
         // test1.c save_prng_state / restore_prng_state / reset_prng_state
         "save_prng_state" => {
