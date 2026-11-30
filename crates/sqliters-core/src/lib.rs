@@ -4691,8 +4691,20 @@ impl Connection {
                     engine::rename_table_internal_function(&vals).map(RuntimeValue::plain)
                 },
             );
+            inner.functions.register_scalar(
+                "sqlite_rename_column",
+                Some(9),
+                FunctionFlags::DETERMINISTIC,
+                |_| {
+                    Err(SqliteError::new(
+                        ErrorCode::Internal,
+                        "__sqliters_builtin_rename_column__",
+                    ))
+                },
+            );
         } else {
             inner.functions.unregister_scalar("sqlite_rename_table", Some(7));
+            inner.functions.unregister_scalar("sqlite_rename_column", Some(9));
         }
         Ok(())
     }

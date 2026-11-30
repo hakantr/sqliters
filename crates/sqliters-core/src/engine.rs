@@ -705,6 +705,12 @@ impl ExecContext<'_> {
             {
                 eval_rtreecheck_in_engine(self, args)
             }
+            Err(e)
+                if e.code == ErrorCode::Internal
+                    && e.message == "__sqliters_builtin_rename_column__" =>
+            {
+                rename_column_internal_function(self.db_set, args).map(RuntimeValue::plain)
+            }
             other => other,
         }
     }
@@ -45870,12 +45876,82 @@ pub(crate) fn rename_table_internal_function(vals: &[Value]) -> Result<Value> {
     ) else {
         return Ok(Value::Null);
     };
+    // (renameParseSql: a statement that does not start with "CREATE " is SQLITE_CORRUPT)
+    if !sql.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("CREATE ")) {
+        return Err(SqliteError::new(ErrorCode::Corrupt, "database disk image is malformed"));
+    }
     let out = match ty.as_str() {
         "table" if name.eq_ignore_ascii_case(&old) => {
             rewrite_table_name_in_create_table_sql(&sql, &db, &old, &new, true, true)?
         }
         "table" => rewrite_fk_ref_table_in_create_table_sql(&sql, &old, &new)?.unwrap_or(sql),
         "index" => rewrite_table_name_in_create_index_sql(&sql, &db, &old, &new, true)?,
+        _ => sql,
+    };
+    Ok(Value::Text(out))
+}
+
+/// alter.c renameColumnFunc (`sqlite_rename_column(sql, type, object, zDb, zTable, iCol, zNew,
+/// bQuote, bTemp)`): `sql` with column iCol of table zTable renamed to zNew. NULL when an
+/// argument is NULL, iCol is negative, or the table or column does not exist.
+fn rename_column_internal_function(db_set: &DatabaseSet, args: &[RuntimeValue]) -> Result<Value> {
+    let text = |i: usize| match &args[i].value {
+        Value::Null => None,
+        Value::Text(t) => Some(t.clone()),
+        other => Some(other.to_text_lossy()),
+    };
+    let (Some(sql), Some(table), Some(new)) = (text(0), text(4), text(6)) else {
+        return Ok(Value::Null);
+    };
+    let icol = match &args[5].value {
+        Value::Integer(i) => *i,
+        Value::Real(r) => *r as i64,
+        Value::Text(t) => t.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    if icol < 0 {
+        return Ok(Value::Null);
+    }
+    // (sqlite3FindTable(db, zTable, zDb))
+    let db = text(3);
+    let found = db_set.slots().iter().find_map(|slot| {
+        if let Some(d) = &db
+            && !slot.name.eq_ignore_ascii_case(d)
+        {
+            return None;
+        }
+        slot.schema.find_user_table(&table).map(|t| (slot.name.clone(), t.clone()))
+    });
+    let Some((_, tbl)) = found else {
+        return Ok(Value::Null);
+    };
+    let Some(old) = tbl.columns.get(icol as usize).map(|c| c.name.to_string()) else {
+        return Ok(Value::Null);
+    };
+    if !sql.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("CREATE ")) {
+        return Err(SqliteError::new(ErrorCode::Corrupt, "database disk image is malformed"));
+    }
+    let toks = tokenize(&sql)?;
+    let kind = toks.get(1).map(|t| t.kind);
+    let out = match kind {
+        Some(TokenKind::Table) | Some(TokenKind::Temp) => {
+            let name_tok = toks
+                .iter()
+                .skip(1)
+                .find(|t| !matches!(t.kind, TokenKind::Table | TokenKind::Temp | TokenKind::If | TokenKind::Not | TokenKind::Exists));
+            let is_self = name_tok
+                .map(|t| sqliters_syntax::token::dequote(t.text))
+                .is_some_and(|n| n.eq_ignore_ascii_case(&tbl.name));
+            if is_self {
+                rewrite_column_in_create_table_sql(&sql, &tbl.name, &old, &new)?
+            } else {
+                rewrite_fk_ref_column_in_create_table_sql(&sql, &tbl.name, &old, &new)?
+                    .unwrap_or(sql)
+            }
+        }
+        Some(TokenKind::Index) | Some(TokenKind::Unique) => {
+            rewrite_column_in_create_index_sql(&sql, &tbl.name, &old, &new)?
+        }
         _ => sql,
     };
     Ok(Value::Text(out))
