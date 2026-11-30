@@ -2933,6 +2933,10 @@ impl Btree {
         payload_offset: usize,
         data: &[u8],
     ) -> Result<()> {
+        // sqlite3BtreePutData: "Save the positions of all other cursors open on this table.
+        // This is required in case any of them are holding references to an xFetch version
+        // of the b-tree page."
+        self.save_cursors_for_mutation(Some(root_pgno), None)?;
         let Some((leaf_pgno, local_start, local_len, total_payload_len, overflow_page)) =
             self.locate_table_leaf_cell_layout(root_pgno, rowid)?
         else {
@@ -2985,23 +2989,17 @@ impl Btree {
                 }
                 let page_payload_len = total_len.saturating_sub(ovfl_stream_off).min(chunk_cap);
                 let next_ovfl = if cur_off < ovfl_stream_off + page_payload_len {
-                    // (accessPayload eOp==1: the page is fetched through the pager and made
-                    // writable)
-                    let src = self.pager.pin_readonly_page(pgno)?;
-                    let next = self.pager.pinned_page(pgno, src)
-                        .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]));
-                    let written = next.and_then(|next| {
-                        let in_page_off = cur_off - ovfl_stream_off;
-                        let take = (page_payload_len - in_page_off).min(remaining_in.len());
-                        let page_slice = self.pager.write_page(pgno)?;
-                        let dst_start = 4 + in_page_off;
-                        page_slice[dst_start..dst_start + take].copy_from_slice(&remaining_in[..take]);
-                        remaining_in = &remaining_in[take..];
-                        cur_off += take;
-                        Ok(next)
-                    });
-                    self.pager.unpin_page(pgno, src);
-                    written?
+                    // (accessPayload eOp==1: sqlite3PagerGet without PAGER_GET_READONLY, so
+                    // never a memory-mapped page, then sqlite3PagerWrite)
+                    let in_page_off = cur_off - ovfl_stream_off;
+                    let take = (page_payload_len - in_page_off).min(remaining_in.len());
+                    let page_slice = self.pager.write_page(pgno)?;
+                    let next = u32::from_be_bytes([page_slice[0], page_slice[1], page_slice[2], page_slice[3]]);
+                    let dst_start = 4 + in_page_off;
+                    page_slice[dst_start..dst_start + take].copy_from_slice(&remaining_in[..take]);
+                    remaining_in = &remaining_in[take..];
+                    cur_off += take;
+                    next
                 } else {
                     self.bc_get_overflow_page(pgno)?
                 };
