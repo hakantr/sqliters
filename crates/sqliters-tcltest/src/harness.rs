@@ -436,6 +436,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_shutdown", "sqlite3_shutdown"),
     ("sqlite3_initialize", "sqlite3_initialize"),
     ("sqlite3_config_uri", "sqlite3_config_uri"),
+    ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_simulate_device", "sqlite3_simulate_device"),
     ("test_sqlite3_log", "test_sqlite3_log"),
     ("test_wal_recovery_alloc_fail", "test_wal_recovery_alloc_fail"),
@@ -1519,6 +1520,8 @@ impl SqliteTestHost {
             cmd_table.insert(name.to_string(), HostCmdTarget::Builtin(target));
         }
 
+        // (sqlite3GlobalConfig is per process in C: each test file starts with the default)
+        sqliters_vdbe::vdbesort::set_global_pmasz(sqliters_vdbe::vdbesort::DEFAULT_PMASZ);
         let lock_geometry = LockGeometry::test_64k();
         let vfs_counters = Arc::new(HarnessVfsCounters::default());
         let clock_seconds = Arc::new(AtomicI32::new(0));
@@ -2577,6 +2580,21 @@ fn dispatch_host_builtin(
                 )));
             }
             host.borrow_mut().sqlite_initialized = invoked_name == "sqlite3_initialize";
+            Ok("SQLITE_OK".to_owned())
+        }
+        "sqlite3_config_pmasz" => {
+            // test_malloc.c test_config_pmasz(): sqlite3_config(SQLITE_CONFIG_PMASZ, N)
+            let [size] = args else {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} BOOL\""
+                )));
+            };
+            let n = parse_tcl_int(size.trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{size}\"")))?;
+            if host.borrow().sqlite_initialized {
+                return Ok("SQLITE_MISUSE".to_owned());
+            }
+            sqliters_vdbe::vdbesort::set_global_pmasz(n as i32 as u32);
             Ok("SQLITE_OK".to_owned())
         }
         "sqlite3_config_uri" => {

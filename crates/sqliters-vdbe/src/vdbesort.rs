@@ -76,8 +76,23 @@ pub fn sort_memory_rows<T>(
 
 /// `SQLITE_MAX_PMASZ`
 const SQLITE_MAX_PMASZ: i64 = 1 << 29;
-/// `sqlite3GlobalConfig.szPma` (`SQLITE_SORTER_PMASZ`)
+/// `SQLITE_SORTER_PMASZ`: the default of `sqlite3GlobalConfig.szPma`
 const SQLITE_SORTER_PMASZ: i64 = 250;
+
+/// `sqlite3GlobalConfig.szPma`
+static GLOBAL_SZ_PMA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(SQLITE_SORTER_PMASZ as u32);
+
+/// `sqlite3_config(SQLITE_CONFIG_PMASZ, n)`
+pub fn set_global_pmasz(n: u32) {
+    GLOBAL_SZ_PMA.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The default `sqlite3GlobalConfig.szPma`.
+pub const DEFAULT_PMASZ: u32 = SQLITE_SORTER_PMASZ as u32;
+
+fn global_pmasz() -> u32 {
+    GLOBAL_SZ_PMA.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// `sizeof(SorterRecord)` on the reference platform (int + pointer union, 8-byte aligned)
 const SZ_SORTER_RECORD: i64 = 16;
 
@@ -118,7 +133,7 @@ pub fn packed_sort_fits_default_pma(
     packed_records: impl IntoIterator<Item = usize>,
     page_size: u32,
 ) -> bool {
-    let mut available = i64::from(page_size).saturating_mul(SQLITE_SORTER_PMASZ) as usize;
+    let mut available = i64::from(page_size).saturating_mul(i64::from(global_pmasz())) as usize;
     for packed in packed_records {
         let allocation = packed.saturating_add(SZ_SORTER_RECORD as usize + 7) & !7;
         let Some(rest) = available.checked_sub(allocation) else { return false };
@@ -966,7 +981,8 @@ impl VdbeSorter {
             spill_sink: None,
         };
         if !temp_in_memory {
-            s.mn_pma_size = SQLITE_SORTER_PMASZ * pgsz;
+            // "u32 szPma = sqlite3GlobalConfig.szPma; pSorter->mnPmaSize = szPma * pgsz;" (an int)
+            s.mn_pma_size = i64::from(global_pmasz().wrapping_mul(pgsz as u32) as i32);
             let mut mx_cache = cache_size;
             if mx_cache < 0 {
                 // A negative cache-size value C indicates that the cache is abs(C) KiB in size.
