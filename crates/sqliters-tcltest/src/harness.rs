@@ -4843,6 +4843,14 @@ fn cmd_wal_checkpoint_v2(
         };
 
     let db_name = args.get(2).map(String::as_str);
+    // sqlite3_wal_checkpoint_v2: an invalid mode is SQLITE_MISUSE_BKPT, returned before the
+    // connection's error is touched; test1.c reports it with sqlite3_errmsg(db)
+    if let Err(ref e) = mode_res
+        && e.code == ErrorCode::Misuse
+    {
+        let current = host.borrow().db_error_message(db_id).to_owned();
+        return Err(TclControl::Error(format!("SQLITE_MISUSE - {current}")));
+    }
     let cp_res = mode_res.and_then(|m| {
         let _interp_guard = enter_interp_scope(interp);
         conn.wal_checkpoint_v2(db_name, m)

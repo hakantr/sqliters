@@ -2523,10 +2523,13 @@ impl ConnectionInner {
                     "database table is locked",
                 ));
             }
+            // sqlite3PagerCheckpoint: "if( pPager->pWal==0 && pPager->journalMode==
+            // PAGER_JOURNALMODE_WAL )" reads the schema to open the WAL; a connection that has
+            // not read the database yet is not in WAL mode as far as its pager knows
             if bt.pager().db_kind() == DatabaseKind::NamedDisk
-                && (!bt.pager().is_header_loaded()
-                    || (bt.pager().journal_mode() == JournalMode::Wal
-                        && bt.pager().wal().is_none()))
+                && bt.pager().is_header_loaded()
+                && bt.pager().journal_mode() == JournalMode::Wal
+                && bt.pager().wal().is_none()
             {
                 self.busy_policy.retry_btree(bt, |b| b.begin_read())?;
                 bt.end_read_if_unused()?;
