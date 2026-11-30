@@ -2530,8 +2530,9 @@ impl ConnectionInner {
             if !has_bt {
                 continue;
             }
-            let active_on_slot = self.activity.has_active_tx_on_instance(inst_id)
-                || (db_id == DatabaseId::MAIN && !self.activity.has_no_active_tx());
+            // sqlite3BtreeCheckpoint(): "if( pBt->inTransaction!=TRANS_NONE ) rc = SQLITE_LOCKED"
+            // for this database's b-tree only
+            let active_on_slot = self.activity.has_active_tx_on_instance(inst_id);
             let slot = self.db_set.slot_mut(db_id).unwrap();
             let bt = slot.btree.as_mut().unwrap();
             if bt.transaction_state() != TransactionState::Open || active_on_slot {
