@@ -4909,6 +4909,19 @@ impl Connection {
             .map(|slot| slot.schema_instance_id))
     }
 
+    /// The fixture's `btree_pager_stats`: `sqlite3PagerStats` of a B-tree's pager.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_btree_pager_stats(&self, instance: SchemaInstanceId) -> Result<Option<[i64; 11]>> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots().iter()
+            .find(|slot| slot.schema_instance_id == instance)
+            .and_then(|slot| slot.btree.as_ref())
+            .map(|btree| btree.pager().test_stats()))
+    }
+
     /// The fixture's `btree_ismemdb` checks whether a VFS handle has opened yet.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

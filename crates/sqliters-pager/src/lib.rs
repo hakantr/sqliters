@@ -438,6 +438,8 @@ pub struct Pager {
     /// `Pager.aStat[]`: `PAGER_STAT_HIT`, `PAGER_STAT_MISS`, `PAGER_STAT_WRITE`,
     /// `PAGER_STAT_SPILL` (`sqlite3_db_status(SQLITE_DBSTATUS_CACHE_*)`).
     a_stat: [u64; 4],
+    /// `Pager.nRead` (SQLITE_TEST): database pages read by `readDbPage`.
+    n_read: u32,
     state: TransactionState,
 
     /// Transaction-level undo state for atomic rollback
@@ -769,6 +771,7 @@ impl Pager {
             reset_database: false,
             header_readonly: false,
             a_stat: [0; 4],
+            n_read: 0,
             state: TransactionState::Open,
             tx_orig_page_count: 0,
             tx_orig_header: DatabaseHeader::default(),
@@ -1628,6 +1631,29 @@ impl Pager {
         v
     }
 
+    /// `sqlite3PagerStats` (test builds): `[ref, page, max, size, state, err, hit, miss, ovfl,
+    /// read, write]`. `state` is 0 (PAGER_OPEN), 1 (PAGER_READER) or 2 (a write transaction).
+    pub fn test_stats(&self) -> [i64; 11] {
+        let state = match self.transaction_state() {
+            TransactionState::Open => 0,
+            TransactionState::Read => 1,
+            TransactionState::Write => 2,
+        };
+        [
+            self.cache.n_ref_sum,
+            i64::from(self.cache.pagecount()),
+            i64::from(self.cache_size()),
+            if state == 0 { -1 } else { i64::from(self.page_count()) },
+            state,
+            0,
+            (self.a_stat[PAGER_STAT_HIT] & 0x7fff_ffff) as i64,
+            (self.a_stat[PAGER_STAT_MISS] & 0x7fff_ffff) as i64,
+            0,
+            i64::from(self.n_read as i32),
+            (self.a_stat[PAGER_STAT_WRITE] & 0x7fff_ffff) as i64,
+        ]
+    }
+
     /// Number of pages in the cache (`sqlite3PcachePagecount`).
     #[inline]
     pub fn cache_page_count(&self) -> u32 {
@@ -2029,6 +2055,7 @@ impl Pager {
             shadow.take_into(pgno, entries[slot as usize].data.as_mut_slice())
         } {
             self.a_stat[PAGER_STAT_MISS] += 1;
+            self.n_read = self.n_read.wrapping_add(1);
         } else {
             self.a_stat[PAGER_STAT_MISS] += 1;
             if let Err(e) = self.read_db_page(slot, pgno) {
@@ -2036,6 +2063,7 @@ impl Pager {
                 self.cache.drop_page(slot);
                 return Err(e);
             }
+            self.n_read = self.n_read.wrapping_add(1);
             if pgno == 1 {
                 // `readDbPage`: "if( pgno==1 ) memcpy(&pPager->dbFileVers, &pData[24], ..)" —
                 // a page 1 that had left the cache (cache limit 0, `pcache1EnforceMaxPage`)

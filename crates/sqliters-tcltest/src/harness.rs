@@ -404,6 +404,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_db_filename", "sqlite3_db_filename"),
     ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
     ("btree_from_db", "btree_from_db"),
+    ("btree_pager_stats", "btree_pager_stats"),
     ("btree_ismemdb", "btree_ismemdb"),
     ("sqlite3_limit", "sqlite3_limit"),
     ("decode_hexdb", "decode_hexdb"),
@@ -3009,6 +3010,7 @@ fn dispatch_host_builtin(
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
         "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
         "btree_from_db" => cmd_btree_from_db(host, args),
+        "btree_pager_stats" => cmd_btree_pager_stats(host, args),
         "btree_ismemdb" => cmd_btree_ismemdb(host, args),
         "sqlite3_limit" => cmd_sqlite3_limit(host, invoked_name, args),
         "optimization_control" => cmd_optimization_control(host, args),
@@ -5239,6 +5241,28 @@ fn cmd_btree_from_db(host: &SharedHost, args: &[String]) -> TclResult<String> {
     let instance = conn.test_btree_instance(DatabaseId(index as usize))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     Ok(instance.map_or_else(|| "0".to_owned(), |id| format!("btree:{}:{}", db_id.0, id.0)))
+}
+
+/// test3.c btree_pager_stats ID
+fn cmd_btree_pager_stats(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [handle] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"btree_pager_stats ID\"".to_owned(),
+        ));
+    };
+    let invalid = || TclControl::Error("invalid B-tree handle".to_owned());
+    let (db_id, instance) = handle.strip_prefix("btree:")
+        .and_then(|pair| pair.split_once(':'))
+        .ok_or_else(invalid)?;
+    let db_id = DbId(db_id.parse().map_err(|_| invalid())?);
+    let instance = SchemaInstanceId(instance.parse().map_err(|_| invalid())?);
+    let (conn, _) = checkout_db_conn(host, db_id).map_err(|_| invalid())?;
+    let stats = conn.test_btree_pager_stats(instance)
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+        .ok_or_else(invalid)?;
+    const NAMES: [&str; 11] =
+        ["ref", "page", "max", "size", "state", "err", "hit", "miss", "ovfl", "read", "write"];
+    Ok(NAMES.iter().zip(stats).map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" "))
 }
 
 fn cmd_btree_ismemdb(host: &SharedHost, args: &[String]) -> TclResult<String> {
