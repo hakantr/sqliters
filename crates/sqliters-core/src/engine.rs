@@ -51040,7 +51040,12 @@ fn collect_paren_col_list_edits(
             continue;
         }
         if item_start {
-            if token_matches_ident(&tokens[i], old_col) {
+            // (a term that is a lone string literal names a column: sqlite3StringToId)
+            let lone = tokens.get(i + 1).is_some_and(|next| matches!(next.kind,
+                TokenKind::Comma | TokenKind::Rp | TokenKind::Collate | TokenKind::Asc | TokenKind::Desc));
+            if token_matches_ident(&tokens[i], old_col)
+                || (lone && token_matches_ddl_nm(&tokens[i], old_col))
+            {
                 edits.push((
                     tokens[i].offset,
                     tokens[i].text.len(),
@@ -51191,7 +51196,8 @@ fn rewrite_column_in_create_table_sql(
             }
         } else {
             // Column definition: `<col_name> [type_tokens...] [column_constraints...]`
-            if token_matches_ident(&tokens[p], old_col) {
+            // (`columnname ::= nm typetoken`, and `nm` may be a STRING)
+            if token_matches_ddl_nm(&tokens[p], old_col) {
                 edits.push((
                     tokens[p].offset,
                     tokens[p].text.len(),
@@ -51303,6 +51309,32 @@ fn rewrite_column_in_create_index_sql(
     };
 
     let mut edits = Vec::new();
+    // sqlite3StringToId(): a key term that is a lone string literal names a column
+    let mut depth = 0usize;
+    let mut item_start = true;
+    for i in lp + 1..rp {
+        match tokens[i].kind {
+            TokenKind::Lp => depth += 1,
+            TokenKind::Rp => depth = depth.saturating_sub(1),
+            TokenKind::Comma if depth == 0 => {
+                item_start = true;
+                continue;
+            }
+            _ => {}
+        }
+        if item_start && depth == 0 && tokens[i].kind == TokenKind::StringLiteral
+            && tokens.get(i + 1).is_some_and(|next| matches!(next.kind,
+                TokenKind::Comma | TokenKind::Rp | TokenKind::Collate | TokenKind::Asc | TokenKind::Desc))
+            && token_matches_ddl_nm(&tokens[i], old_col)
+        {
+            edits.push((
+                tokens[i].offset,
+                tokens[i].text.len(),
+                format_renamed_column_ident(tokens[i].text, new_col, token_followed_by_dq(&tokens, &tokens[i])),
+            ));
+        }
+        item_start = false;
+    }
     collect_expr_column_edits(&tokens, lp + 1..rp, tbl_name, old_col, new_col, false, &mut edits);
 
     // Also rewrite `WHERE <expr>` on partial indexes if present
