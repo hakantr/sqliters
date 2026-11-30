@@ -336,8 +336,8 @@ impl IntegrityCk<'_> {
             let next = if is_free_list {
                 let mut buf = std::mem::take(&mut self.list_buf);
                 buf.clear();
-                match self.bt.pager.read_page_unchecked(i_page) {
-                    Ok(raw) => buf.extend_from_slice(raw),
+                match self.counted_page_into(i_page, &mut buf) {
+                    Ok(()) => {}
                     Err(_) => {
                         self.list_buf = buf;
                         self.append_msg(format_args!("failed to get page {i_page}"));
@@ -366,8 +366,9 @@ impl IntegrityCk<'_> {
                 self.list_buf = buf;
                 next
             } else {
-                let next = match self.bt.pager.read_page_unchecked(i_page) {
-                    Ok(raw) => get4(raw, 0),
+                let mut one = Vec::new();
+                let next = match self.counted_page_into(i_page, &mut one) {
+                    Ok(()) => get4(&one, 0),
                     Err(_) => {
                         self.append_msg(format_args!("failed to get page {i_page}"));
                         break;
@@ -405,6 +406,15 @@ impl IntegrityCk<'_> {
     ///  3. overflow chains are intact,
     ///  4. every child passes the same checks,
     ///  5. all children have the same depth.
+    /// sqlite3PagerGet (btreeGetPage / getAndInitPage): the page goes through the pager cache
+    /// and its read counters; its content is copied to `out`.
+    fn counted_page_into(&mut self, pgno: Pgno, out: &mut Vec<u8>) -> Result<()> {
+        let src = self.bt.pager.pin_readonly_page(pgno)?;
+        let r = self.bt.pager.pinned_page(pgno, src).map(|raw| out.extend_from_slice(raw));
+        self.bt.pager.unpin_page(pgno, src);
+        r
+    }
+
     fn check_tree_page(&mut self, i_page: Pgno, max_key: i64) -> Result<(i32, Option<i64>)> {
         self.bt.check_interrupted()?;
         if self.mx_err == 0 || i_page == 0 {
@@ -446,10 +456,10 @@ impl IntegrityCk<'_> {
         let mut depth: i32 = -1;
 
         data.clear();
-        match self.bt.pager.read_page_unchecked(i_page) {
-            Ok(raw) => {
-                data.extend_from_slice(raw);
-                data.resize(raw.len().max(usable as usize) + PAGE_PAD, 0);
+        match self.counted_page_into(i_page, data) {
+            Ok(()) => {
+                let len = data.len();
+                data.resize(len.max(usable as usize) + PAGE_PAD, 0);
             }
             Err(e) => {
                 self.append_msg(format_args!(
