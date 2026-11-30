@@ -2719,9 +2719,24 @@ fn dispatch_host_builtin(
             Ok(String::new())
         }
         "md5file" => {
-            let p = interp.resolve_path(args.first().map_or("", String::as_str));
-            let data = fs::read(p).unwrap_or_default();
-            Ok(md5_hex(&data))
+            // test_md5.c md5file_cmd: FILENAME [OFFSET AMT] (atoi), AMT bytes from OFFSET
+            if args.len() != 1 && args.len() != 3 {
+                return Err(TclControl::Error("wrong # args: should be \"md5file FILENAME [OFFSET AMT]\"".into()));
+            }
+            let p = interp.resolve_path(&args[0]);
+            let Ok(data) = fs::read(p) else {
+                return Err(TclControl::Error(format!("unable to open file \"{}\" for reading", args[0])));
+            };
+            let atoi = |v: &str| {
+                let t = v.trim_start();
+                let (neg, d) = t.strip_prefix('-').map_or((false, t.strip_prefix('+').unwrap_or(t)), |r| (true, r));
+                let n: i64 = d.chars().take_while(char::is_ascii_digit).fold(0i64, |a, c| a.saturating_mul(10).saturating_add(i64::from(c as u8 - b'0')));
+                if neg { -n } else { n }
+            };
+            let (off, amt) = if args.len() == 3 { (atoi(&args[1]), atoi(&args[2])) } else { (0, i64::from(i32::MAX)) };
+            let start = (off.max(0) as usize).min(data.len());
+            let end = start.saturating_add(amt.max(0) as usize).min(data.len());
+            Ok(md5_hex(&data[start..end]))
         }
         "sqlite3_connection_pointer" => {
             // test1.c get_sqlite_pointer(): Tcl_GetCommandInfo on the connection's command
