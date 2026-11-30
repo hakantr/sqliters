@@ -197,6 +197,10 @@ pub struct FunctionRegistry {
     c_like_flags: BTreeMap<Option<usize>, u32>,
     c_like_modes: BTreeMap<Option<usize>, bool>,
     pub(crate) test_internal_functions: bool,
+    /// Aggregates registered as built-in functions of the build (SQLITE_ENABLE_PERCENTILE):
+    /// sqlite3FindFunction consults the built-ins only when no application function of the
+    /// name matches, so an application registration of the name replaces them.
+    builtin_tier: BTreeSet<String>,
 }
 
 impl FunctionRegistry {
@@ -209,6 +213,11 @@ impl FunctionRegistry {
     pub(crate) fn uses_test_affinity(&self, name: &str) -> bool {
         self.test_internal_functions && name.eq_ignore_ascii_case("affinity")
             && self.find_scalar(name, 1).is_none() && self.find_aggregate(name, 1).is_none()
+    }
+
+    /// Marks the aggregates of `name` as built-ins of the build (see `builtin_tier`).
+    pub(crate) fn mark_builtin_tier(&mut self, name: &str) {
+        self.builtin_tier.insert(name.to_ascii_uppercase());
     }
 
     /// Marks built-in extension function registration complete so fast paths can check
@@ -610,6 +619,9 @@ impl FunctionRegistry {
         self.user_modified = true;
         let name = name.into();
         let key = name.to_ascii_uppercase();
+        if self.builtin_tier.remove(&key) {
+            self.aggregates.remove(&key);
+        }
         self.note_c_function_definition(&key, arity);
         self.clear_scalar_mask(&key, arity);
         self.unregister_scalar(&name, arity);

@@ -2142,6 +2142,8 @@ pub fn bootstrap_tester(
     .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     let _ = conn.set_working_dir(Some(temp_dir.to_path_buf()));
     let _ = conn.set_enable_test_functions(true);
+    // (testfixture is built with SQLITE_ENABLE_PERCENTILE)
+    let _ = conn.register_percentile_functions();
 
     let (_, ptr_token) = host.borrow_mut().register_new_db("db".to_string(), conn);
     let _ = interp.set_var("DB", ptr_token);
@@ -3377,6 +3379,8 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     };
     let _ = conn.set_working_dir(Some(interp.cwd.clone()));
     let _ = conn.set_enable_test_functions(true);
+    // (testfixture is built with SQLITE_ENABLE_PERCENTILE)
+    let _ = conn.register_percentile_functions();
 
     // Per `tclsqlite.c:DbMain`, only after the new connection opens successfully do we
     // replace any existing Tcl command of the same name (running its delete hook once).
@@ -5543,6 +5547,8 @@ fn cmd_reset_db(host: &SharedHost, interp: &mut TclInterp) -> TclResult<String> 
     };
     let _ = conn.set_working_dir(Some(interp.cwd.clone()));
     let _ = conn.set_enable_test_functions(true);
+    // (testfixture is built with SQLITE_ENABLE_PERCENTILE)
+    let _ = conn.register_percentile_functions();
 
     interp.remove_non_host_cmd("db");
     let (new_db_id, ptr_token) = host.borrow_mut().register_new_db("db".to_string(), conn);
@@ -10167,6 +10173,8 @@ fn cmd_api_open(host: &SharedHost, interp: &mut TclInterp, utf16: bool, args: &[
     };
     let _ = conn.set_working_dir(Some(interp.cwd.clone()));
     let _ = conn.set_enable_test_functions(true);
+    // (testfixture is built with SQLITE_ENABLE_PERCENTILE)
+    let _ = conn.register_percentile_functions();
     if utf16 && failure.is_none() {
         // sqlite3_open16(): a new database is UTF-16 in the native byte order
         let _ = conn.execute_batch("PRAGMA encoding='UTF-16le'");

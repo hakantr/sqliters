@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod alter_cons;
+mod percentile;
 pub mod backup;
 pub mod blob;
 pub(crate) mod cgen;
@@ -4658,6 +4659,16 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.runtime.enable_test_functions = enabled;
+        Ok(())
+    }
+
+    /// Registers median(), percentile(), percentile_cont() and percentile_disc(), which a
+    /// build with SQLITE_ENABLE_PERCENTILE (the test fixture) has.
+    pub fn register_percentile_functions(&self) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        percentile::register(&mut inner.functions);
         Ok(())
     }
 
