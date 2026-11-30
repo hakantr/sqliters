@@ -5156,7 +5156,14 @@ fn parse_bin_spec(chars: &[char], idx: &mut usize) -> Option<(char, bool, BinCou
     if *idx >= chars.len() {
         return None;
     }
-    let cmd = chars[*idx];
+    // (t, n and m are the machine-order 16, 32 and 64-bit forms: little-endian here, as
+    // tcl_platform(byteOrder) says)
+    let cmd = match chars[*idx] {
+        't' => 's',
+        'n' => 'i',
+        'm' => 'w',
+        c => c,
+    };
     *idx += 1;
     let mut unsigned = false;
     if *idx < chars.len() && chars[*idx] == 'u' {
