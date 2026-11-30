@@ -2604,9 +2604,22 @@ fn dispatch_host_builtin(
             let script = args.first().cloned().unwrap_or_default();
             if script.is_empty() {
                 host.borrow_mut().fault_sim_script = None;
+                sqliters_types::test_diagnostics::set_fault_sim_callback(None);
                 return Ok("0".to_string());
             }
             host.borrow_mut().fault_sim_script = Some(script.clone());
+            {
+                // (faultSimCallback: SCRIPT with the argument appended; its integer result)
+                let script = script.clone();
+                sqliters_types::test_diagnostics::set_fault_sim_callback(Some(std::rc::Rc::new(
+                    move |n: i32| {
+                        eval_global_in_active_interp(&format!("{script} {n}"))
+                            .and_then(|(r, _)| r.ok())
+                            .and_then(|r| r.trim().parse::<i32>().ok())
+                            .unwrap_or(0)
+                    },
+                )));
+            }
             let rc = match interp.eval(&format!("{script} 0")) {
                 Ok(r) => r.trim().parse::<i64>().unwrap_or(0),
                 Err(_) => 1,

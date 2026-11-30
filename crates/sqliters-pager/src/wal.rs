@@ -2434,6 +2434,8 @@ impl Wal {
         if let Some(hook) = after_read_hdr_hook {
             hook();
         }
+        // (sqliteWalCheckpoint: "Copy data from the log to the database file")
+        sqliters_types::test_diagnostics::fault_sim(660);
 
         // Step 2: Run `walCheckpoint` (`wal.c:2281-2477`).
         let mut hit_busy = downgraded_busy;
