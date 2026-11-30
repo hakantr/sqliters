@@ -262,6 +262,9 @@ pub struct OpenBlobState {
     /// Set to `true` when the table or schema itself was dropped/altered/rolled-back/detached,
     /// preventing even [`crate::blob::Blob::reopen`] from succeeding.
     pub table_invalidated: bool,
+    /// vdbeblob.c blobReadWrite: "v->rc = rc" - the error of a write, which
+    /// sqlite3_blob_close's sqlite3VdbeFinalize() then halts the statement with.
+    pub write_error: Option<sqliters_types::SqliteError>,
 }
 
 impl std::fmt::Debug for DbSlot {

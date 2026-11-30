@@ -329,6 +329,7 @@ impl Blob {
                 started_slot_tx,
                 expired: false,
                 table_invalidated: false,
+                write_error: None,
             },
         );
 
@@ -585,7 +586,12 @@ impl Blob {
                 .btree
                 .as_mut()
                 .ok_or_else(|| SqliteError::new(ErrorCode::Abort, "blob handle has expired"))?;
-            bt.pager_mut().begin_write_with_savepoint_depth(sp_depth)?;
+            if let Err(e) = bt.pager_mut().begin_write_with_savepoint_depth(sp_depth) {
+                if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
+                    st.write_error = Some(e.clone());
+                }
+                return Err(e);
+            }
             bt.inspect_table_row_column(state.root_pgno, state.rowid, state.col_idx)
         };
 
@@ -622,12 +628,18 @@ impl Blob {
 
         let slot = inner.db_set.slot_mut(db_id).unwrap();
         let bt = slot.btree.as_mut().unwrap();
-        bt.write_table_payload_slice(
+        let res = bt.write_table_payload_slice(
             state.root_pgno,
             state.rowid,
             col_payload_offset + offset,
             data,
-        )
+        );
+        if let Err(e) = &res
+            && let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0)
+        {
+            st.write_error = Some(e.clone());
+        }
+        res
     }
 
     /// Moves this BLOB handle to point at `new_rowid` in the same table and column

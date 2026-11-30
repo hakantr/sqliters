@@ -2165,7 +2165,7 @@ impl ConnectionInner {
         writable: bool,
         shared: &ConnectionShared,
     ) -> Result<()> {
-        self.db_set.open_blobs_mut().remove(&hid.0);
+        let write_error = self.db_set.open_blobs_mut().remove(&hid.0).and_then(|st| st.write_error);
         if !self.activity.contains(hid) {
             return Ok(());
         }
@@ -2183,6 +2183,11 @@ impl ConnectionInner {
                 v1_expire_gen_before: self.v1_expire_generation,
                 schema_changed_before: self.schema_changed_in_tx,
             };
+            // (sqlite3_blob_close -> sqlite3VdbeFinalize: a statement whose write failed halts
+            // with that error, which for SQLITE_IOERR rolls the transaction back)
+            if let Some(err) = write_error {
+                return Err(self.abort_write_statement(hid, &err, snap, shared));
+            }
             self.finish_activity(
                 hid,
                 ActivityFinish::WriteCompleted {
