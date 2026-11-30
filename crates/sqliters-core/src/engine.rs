@@ -55793,13 +55793,30 @@ fn exec_pragma_rows(
                         || (bt.pager().journal_mode() == JournalMode::Wal
                             && bt.pager().wal().is_none()))
                 {
-                    ctx.busy_policy.retry_btree(bt, |b| b.begin_read())?;
-                    bt.end_read_if_unused()?;
+                    // (sqlite3PagerCheckpoint opens the WAL with "PRAGMA table_list"; C's
+                    // pager has opened the WAL by then even when the read lock is busy, and the
+                    // checkpoint then meets the same lock: SQLITE_BUSY)
+                    match ctx.busy_policy.retry_btree(bt, |b| b.begin_read()) {
+                        Ok(()) => bt.end_read_if_unused()?,
+                        Err(e) if e.code == ErrorCode::Busy => {
+                            res.busy = true;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 let checkpoint = if bt.pager().wal().is_none() {
                     WalCheckpointResult::not_wal()
                 } else {
-                    ctx.busy_policy.checkpoint_btree(bt, mode, &mut busy)?
+                    // sqlite3Checkpoint: "if( rc==SQLITE_BUSY ){ bBusy = 1; rc = SQLITE_OK; }"
+                    match ctx.busy_policy.checkpoint_btree(bt, mode, &mut busy) {
+                        Ok(c) => c,
+                        Err(e) if e.extended_code == ErrorCode::Busy as i32 => {
+                            res.busy = true;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 };
                 res.busy |= checkpoint.busy;
                 // sqlite3Checkpoint reports the first schema's counters for an unqualified PRAGMA.
