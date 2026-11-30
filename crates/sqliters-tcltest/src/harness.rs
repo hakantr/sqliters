@@ -5484,7 +5484,9 @@ fn eval_capable_expr(host: &SharedHost, interp: &mut TclInterp, raw: &str) -> Tc
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+        // (tester.tcl fix_ifcapable_expr: every run of alphanumerics and '_' is an option
+        // name, "8_3_names" included)
+        if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
