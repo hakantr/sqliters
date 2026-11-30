@@ -292,7 +292,7 @@ pub fn resolve_and_validate_create_trigger(
     }
 
     // 8. Disallow qualified DML target tables inside trigger bodies (`trigger.c:485-491`, `implementation_plan.md:661`)
-    validate_trigger_body_dml_targets(&ct.body)?;
+    validate_trigger_body_dml_targets(&ct.body, trigger_db_id == DatabaseId::TEMP)?;
 
     // 9. `SQLITE_LIMIT_TRIGGER_STEPS` check (`trigger.c:347-349`)
     if ct.body.len() > db_set.trigger_steps_limit() {
@@ -351,8 +351,13 @@ pub fn resolve_and_validate_create_trigger(
 }
 
 /// Rejects schema-qualified DML targets (`INSERT INTO db.t`, `UPDATE db.t`, `DELETE FROM db.t`)
-/// inside trigger bodies (`triggerStepAllocate` in `sqlite/src/trigger.c` and `implementation_plan.md:661`).
-pub fn validate_trigger_body_dml_targets(body: &[TriggerStep]) -> Result<()> {
+/// inside trigger bodies (`triggerStepAllocate` in `sqlite/src/trigger.c`): "if( pNew &&
+/// pNew->pSchema!=db->aDb[1].pSchema && pTabList->a[0].u4.zDatabase )" - a trigger that is stored
+/// in the TEMP schema (`in_temp`) may name them.
+pub fn validate_trigger_body_dml_targets(body: &[TriggerStep], in_temp: bool) -> Result<()> {
+    if in_temp {
+        return Ok(());
+    }
     for step in body {
         let has_schema = match step {
             TriggerStep::Select(_) => false,

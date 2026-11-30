@@ -44790,7 +44790,7 @@ fn validate_single_trigger_definition(
         _ => {}
     }
 
-    validate_trigger_body_dml_targets(&ct.body)?;
+    validate_trigger_body_dml_targets(&ct.body, trig_db_id == DatabaseId::TEMP)?;
     let mut when_clause = ct.when_clause;
     let mut body = ct.body;
     replace_bind_params_with_null_in_trigger(&mut when_clause, &mut body);

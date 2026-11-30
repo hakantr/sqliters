@@ -1677,7 +1677,7 @@ impl Schema {
             // `fixExprCb` (`attach.c:484-485`): bound variables in stored catalog triggers become `NULL`.
             replace_bind_params_with_null_in_trigger(&mut ct.when_clause, &mut ct.body);
 
-            if let Err(e) = validate_trigger_body_dml_targets(&ct.body) {
+            if let Err(e) = validate_trigger_body_dml_targets(&ct.body, is_temp_schema) {
                 if writable_schema {
                     continue;
                 }
