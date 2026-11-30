@@ -564,80 +564,212 @@ fn quote_value(v: &Value, escape: bool, enc: TextEncoding) -> Result<Vec<u8>> {
     })
 }
 
-/// The LIKE-only branches of `func.c:patternCompare`. UTF-8 decoding and the
-/// ASCII search after '%' retain C's treatment of malformed byte sequences.
-/// The most recent wildcard is the only retry point: exhausting its search
-/// returns SQLITE_NOWILDCARDMATCH through all earlier calls in C.
-fn like_pattern_compare(pat: &[u8], txt: &[u8], escape: u32, no_case: bool) -> bool {
-    fn next(z: &[u8], i: &mut usize) -> u32 {
+/// `struct compareInfo` (func.c): how LIKE or GLOB compares.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompareInfo {
+    /// "*" or "%"
+    pub match_all: u32,
+    /// "?" or "_"
+    pub match_one: u32,
+    /// "[" or 0
+    pub match_set: u32,
+    /// case insensitive
+    pub no_case: bool,
+}
+
+/// `globInfo`
+pub(crate) const GLOB_INFO: CompareInfo = CompareInfo { match_all: b'*' as u32, match_one: b'?' as u32, match_set: b'[' as u32, no_case: false };
+/// `likeInfoNorm`
+pub(crate) const LIKE_INFO_NORM: CompareInfo = CompareInfo { match_all: b'%' as u32, match_one: b'_' as u32, match_set: 0, no_case: true };
+/// `likeInfoAlt`
+pub(crate) const LIKE_INFO_ALT: CompareInfo = CompareInfo { match_all: b'%' as u32, match_one: b'_' as u32, match_set: 0, no_case: false };
+
+pub(crate) const SQLITE_MATCH: u8 = 0;
+const SQLITE_NOMATCH: u8 = 1;
+const SQLITE_NOWILDCARDMATCH: u8 = 2;
+
+/// `patternCompare(zPattern, zString, pInfo, matchOther)` (func.c): compare the NUL-free
+/// strings `pat` and `txt`; SQLITE_MATCH, SQLITE_NOMATCH, or SQLITE_NOWILDCARDMATCH (the match
+/// of a "*" failed: no other "*" further back can make it succeed).
+pub(crate) fn pattern_compare(pat: &[u8], txt: &[u8], info: &CompareInfo, match_other: u32) -> u8 {
+    fn rd(z: &[u8], i: &mut usize) -> u32 {
         let (c, n) = utf8_read(&z[*i..]);
         *i += n;
         c
     }
-    fn find(z: &[u8], mut i: usize, anchor: u32, no_case: bool) -> Option<usize> {
-        if anchor < 0x80 {
-            while i < z.len() {
-                let c = z[i];
-                i += 1;
-                if u32::from(c) == anchor
-                    || (no_case && c.eq_ignore_ascii_case(&(anchor as u8)))
-                {
-                    return Some(i);
-                }
-            }
-        } else {
-            while i < z.len() {
-                if next(z, &mut i) == anchor { return Some(i); }
-            }
-        }
-        None
+    fn lower(c: u32) -> u32 {
+        if c < 0x80 { u32::from((c as u8).to_ascii_lowercase()) } else { c }
     }
-    let all = if escape == u32::from(b'%') { 0 } else { u32::from(b'%') };
-    let one = if escape == u32::from(b'_') { 0 } else { u32::from(b'_') };
-    let (mut p, mut t) = (0, 0);
-    let mut retry = None;
-    'compare: loop {
-        let mut escaped = None;
-        loop {
-            let mut c = next(pat, &mut p);
-            if c == 0 {
-                if t == txt.len() { return true; }
-                break;
-            }
-            if c == all {
-                loop {
-                    c = next(pat, &mut p);
-                    if c != all && (c != one || one == 0) { break; }
-                    if c == one && next(txt, &mut t) == 0 { return false; }
-                }
-                if c == 0 { return true; }
-                if c == escape {
-                    c = next(pat, &mut p);
-                    if c == 0 { return false; }
-                }
-                let Some(found) = find(txt, t, c, no_case) else { return false; };
-                retry = Some((p, found, c));
-                t = found;
-                continue 'compare;
-            }
-            if c == escape {
-                c = next(pat, &mut p);
-                if c == 0 { break; }
-                escaped = Some(p);
-            }
-            let c2 = next(txt, &mut t);
-            if c == c2 { continue; }
-            if no_case && c < 0x80 && c2 < 0x80
-                && (c as u8).eq_ignore_ascii_case(&(c2 as u8)) { continue; }
-            if c == one && Some(p) != escaped && c2 != 0 { continue; }
+    let match_one = info.match_one;
+    let match_all = info.match_all;
+    let no_case = info.no_case;
+    let (mut p, mut s) = (0usize, 0usize);
+    let mut escaped: Option<usize> = None;
+    loop {
+        let mut c = rd(pat, &mut p);
+        if c == 0 {
             break;
         }
-        let Some((after, start, anchor)) = retry else { return false; };
-        let Some(found) = find(txt, start, anchor, no_case) else { return false; };
-        retry = Some((after, found, anchor));
-        p = after;
-        t = found;
+        if c == match_all {
+            // Skip over multiple "*" characters in the pattern, and "?" ones, each consuming a
+            // single character of the input string
+            loop {
+                c = rd(pat, &mut p);
+                if !(c == match_all || (c == match_one && match_one != 0)) {
+                    break;
+                }
+                if c == match_one && rd(txt, &mut s) == 0 {
+                    return SQLITE_NOWILDCARDMATCH;
+                }
+            }
+            if c == 0 {
+                return SQLITE_MATCH;
+            } else if c == match_other {
+                if info.match_set == 0 {
+                    c = rd(pat, &mut p);
+                    if c == 0 {
+                        return SQLITE_NOWILDCARDMATCH;
+                    }
+                } else {
+                    // "[...]" immediately follows the "*": a slow recursive search
+                    while s < txt.len() {
+                        let m = pattern_compare(&pat[p - 1..], &txt[s..], info, match_other);
+                        if m != SQLITE_NOMATCH {
+                            return m;
+                        }
+                        s += skip_utf8(txt, s);
+                    }
+                    return SQLITE_NOWILDCARDMATCH;
+                }
+            }
+            // Search the input string for the first character past the "*" (either case of it
+            // for a case-insensitive search) and continue the match from there
+            if c < 0x80 {
+                let (stop0, stop1) = if no_case {
+                    (u32::from((c as u8).to_ascii_uppercase()), lower(c))
+                } else {
+                    (c, c)
+                };
+                loop {
+                    // zString += strcspn(zString, zStop)
+                    while s < txt.len() && u32::from(txt[s]) != stop0 && u32::from(txt[s]) != stop1 {
+                        s += 1;
+                    }
+                    if s >= txt.len() {
+                        break;
+                    }
+                    s += 1;
+                    let m = pattern_compare(&pat[p..], &txt[s..], info, match_other);
+                    if m != SQLITE_NOMATCH {
+                        return m;
+                    }
+                }
+            } else {
+                loop {
+                    let c2 = rd(txt, &mut s);
+                    if c2 == 0 {
+                        break;
+                    }
+                    if c2 != c {
+                        continue;
+                    }
+                    let m = pattern_compare(&pat[p..], &txt[s..], info, match_other);
+                    if m != SQLITE_NOMATCH {
+                        return m;
+                    }
+                }
+            }
+            return SQLITE_NOWILDCARDMATCH;
+        }
+        if c == match_other {
+            if info.match_set == 0 {
+                c = rd(pat, &mut p);
+                if c == 0 {
+                    return SQLITE_NOMATCH;
+                }
+                escaped = Some(p);
+            } else {
+                let mut prior_c = 0u32;
+                let mut seen = false;
+                let mut invert = false;
+                let c = rd(txt, &mut s);
+                if c == 0 {
+                    return SQLITE_NOMATCH;
+                }
+                let mut c2 = rd(pat, &mut p);
+                if c2 == u32::from(b'^') {
+                    invert = true;
+                    c2 = rd(pat, &mut p);
+                }
+                if c2 == u32::from(b']') {
+                    if c == u32::from(b']') {
+                        seen = true;
+                    }
+                    c2 = rd(pat, &mut p);
+                }
+                while c2 != 0 && c2 != u32::from(b']') {
+                    if c2 == u32::from(b'-') && p < pat.len() && pat[p] != b']' && prior_c > 0 {
+                        c2 = rd(pat, &mut p);
+                        if c >= prior_c && c <= c2 {
+                            seen = true;
+                        }
+                        prior_c = 0;
+                    } else {
+                        if c == c2 {
+                            seen = true;
+                        }
+                        prior_c = c2;
+                    }
+                    c2 = rd(pat, &mut p);
+                }
+                if c2 == 0 || seen == invert {
+                    return SQLITE_NOMATCH;
+                }
+                continue;
+            }
+        }
+        let c2 = rd(txt, &mut s);
+        if c == c2 {
+            continue;
+        }
+        if no_case && c < 0x80 && c2 < 0x80 && lower(c) == lower(c2) {
+            continue;
+        }
+        if c == match_one && Some(p) != escaped && c2 != 0 {
+            continue;
+        }
+        return SQLITE_NOMATCH;
     }
+    if s >= txt.len() { SQLITE_MATCH } else { SQLITE_NOMATCH }
+}
+
+/// `likeFunc()`'s choice of compareInfo and matchOther for an ESCAPE character `escape` (0:
+/// none): an escape that is "%" or "_" turns that wildcard off.
+fn like_pattern_compare(pat: &[u8], txt: &[u8], escape: u32, no_case: bool) -> bool {
+    let mut info = if no_case { LIKE_INFO_NORM } else { LIKE_INFO_ALT };
+    let match_other = if escape != 0 {
+        if escape == info.match_all {
+            info.match_all = 0;
+        }
+        if escape == info.match_one {
+            info.match_one = 0;
+        }
+        escape
+    } else {
+        info.match_set
+    };
+    pattern_compare(pat, txt, &info, match_other) == SQLITE_MATCH
+}
+
+/// `sqlite3_strglob(zGlobPattern, zString)` / the GLOB operator: 1 for a match.
+pub(crate) fn glob_compare(pat: &[u8], txt: &[u8]) -> bool {
+    pattern_compare(cstr(pat), cstr(txt), &GLOB_INFO, u32::from(b'[')) == SQLITE_MATCH
+}
+
+/// `sqlite3_strlike(zPattern, zStr, esc)` / the default LIKE operator (case-insensitive for
+/// ASCII): `escape` 0 for none.
+pub(crate) fn like_compare(pat: &[u8], txt: &[u8], escape: u32) -> bool {
+    like_pattern_compare(cstr(pat), cstr(txt), escape, true)
 }
 
 /// `likeFunc` for the connection-local functions installed by the PRAGMA.

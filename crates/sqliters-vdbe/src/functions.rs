@@ -4437,117 +4437,10 @@ fn like_tokens_str(pat: &[LikeToken], mut txt: &str, case_sensitive: bool) -> bo
 
 /// SQLite `LIKE` matcher (`%` = 0+ chars, `_` = 1 char, ASCII case-insensitive).
 pub fn sqlite_like_match(pattern: &str, text: &str, escape: Option<char>) -> bool {
-    if escape.is_none() && pattern.is_ascii() && text.is_ascii() {
-        return like_ascii_bytes_nocase(pattern.as_bytes(), text.as_bytes());
-    }
-    like_str_iter(pattern, text, escape)
+    crate::func_c::like_compare(pattern.as_bytes(), text.as_bytes(), escape.map_or(0, u32::from))
 }
 
-#[inline]
-fn like_ascii_bytes_nocase(pat: &[u8], txt: &[u8]) -> bool {
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    let mut star_pi = usize::MAX;
-    let mut star_ti = 0usize;
 
-    while ti < txt.len() {
-        if pi < pat.len() {
-            let pb = pat[pi];
-            if pb == b'%' {
-                while pi < pat.len() && pat[pi] == b'%' {
-                    pi += 1;
-                }
-                if pi == pat.len() {
-                    return true;
-                }
-                star_pi = pi;
-                star_ti = ti;
-                continue;
-            }
-            if pb == b'_' || pb.eq_ignore_ascii_case(&txt[ti]) {
-                pi += 1;
-                ti += 1;
-                continue;
-            }
-        }
-        if star_pi != usize::MAX {
-            star_ti += 1;
-            ti = star_ti;
-            pi = star_pi;
-            continue;
-        }
-        return false;
-    }
-    while pi < pat.len() && pat[pi] == b'%' {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
-fn like_str_iter(mut pat: &str, mut txt: &str, escape: Option<char>) -> bool {
-    let mut star_pat: Option<&str> = None;
-    let mut star_txt: &str = "";
-
-    loop {
-        let mut pchars = pat.chars();
-        if let Some(pc) = pchars.next() {
-            if Some(pc) == escape {
-                let Some(esc_lit) = pchars.next() else {
-                    return false;
-                };
-                let mut tchars = txt.chars();
-                if let Some(tc) = tchars.next()
-                    && ascii_eq_nocase(esc_lit, tc)
-                {
-                    pat = pchars.as_str();
-                    txt = tchars.as_str();
-                    continue;
-                }
-            } else if pc == '%' {
-                let mut rest = pchars.as_str();
-                while let Some(after) = rest.strip_prefix('%') {
-                    rest = after;
-                }
-                if rest.is_empty() {
-                    return true;
-                }
-                star_pat = Some(rest);
-                star_txt = txt;
-                pat = rest;
-                continue;
-            } else if pc == '_' {
-                let mut tchars = txt.chars();
-                if tchars.next().is_some() {
-                    pat = pchars.as_str();
-                    txt = tchars.as_str();
-                    continue;
-                }
-            } else {
-                let mut tchars = txt.chars();
-                if let Some(tc) = tchars.next()
-                    && ascii_eq_nocase(pc, tc)
-                {
-                    pat = pchars.as_str();
-                    txt = tchars.as_str();
-                    continue;
-                }
-            }
-        } else if txt.is_empty() {
-            return true;
-        }
-
-        if let Some(sp) = star_pat {
-            let mut tchars = star_txt.chars();
-            if tchars.next().is_some() {
-                star_txt = tchars.as_str();
-                txt = star_txt;
-                pat = sp;
-                continue;
-            }
-        }
-        return false;
-    }
-}
 
 #[inline]
 fn ascii_eq_nocase(a: char, b: char) -> bool {
@@ -4560,88 +4453,9 @@ fn ascii_eq_nocase(a: char, b: char) -> bool {
 
 /// SQLite `GLOB` matcher (`*` = 0+ chars, `?` = 1 char, `[abc]`/`[a-z]`/`[^a]` character classes, case-sensitive).
 pub fn sqlite_glob_match(pattern: &str, text: &str) -> bool {
-    let pchars: Vec<char> = pattern.chars().collect();
-    let tchars: Vec<char> = text.chars().collect();
-    glob_rec(&pchars, &tchars)
+    crate::func_c::glob_compare(pattern.as_bytes(), text.as_bytes())
 }
 
-fn glob_rec(pat: &[char], txt: &[char]) -> bool {
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    while pi < pat.len() {
-        match pat[pi] {
-            '*' => {
-                while pi < pat.len() && pat[pi] == '*' {
-                    pi += 1;
-                }
-                if pi == pat.len() {
-                    return true;
-                }
-                for k in ti..=txt.len() {
-                    if glob_rec(&pat[pi..], &txt[k..]) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            '?' => {
-                if ti >= txt.len() {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            '[' => {
-                if ti >= txt.len() {
-                    return false;
-                }
-                let ch = txt[ti];
-                pi += 1;
-                let invert = pi < pat.len() && pat[pi] == '^';
-                if invert {
-                    pi += 1;
-                }
-                let mut matched = false;
-                let mut first = true;
-                while pi < pat.len() && (first || pat[pi] != ']') {
-                    first = false;
-                    let c1 = pat[pi];
-                    if pi + 2 < pat.len() && pat[pi + 1] == '-' && pat[pi + 2] != ']' {
-                        let c2 = pat[pi + 2];
-                        if ch >= c1 && ch <= c2 {
-                            matched = true;
-                        }
-                        pi += 3;
-                    } else {
-                        if ch == c1 {
-                            matched = true;
-                        }
-                        pi += 1;
-                    }
-                }
-                if pi >= pat.len() || pat[pi] != ']' {
-                    return false;
-                }
-                if invert {
-                    matched = !matched;
-                }
-                if !matched {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            c => {
-                if ti >= txt.len() || txt[ti] != c {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-        }
-    }
-    ti == txt.len()
-}
 
 fn math_numeric_value(v: &Value) -> Option<Value> {
     match v {
