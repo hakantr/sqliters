@@ -9700,8 +9700,8 @@ proc drop_all_tables {{db db}} {
 }
 
 proc delete_all_data {} {
-  foreach tbl [db eval {SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'}] {
-    db eval "DELETE FROM \"$tbl\""
+  db eval {SELECT tbl_name AS t FROM sqlite_master WHERE type = 'table'} {
+    db eval "DELETE FROM '[string map {' ''} $t]'"
   }
 }
 
@@ -9778,25 +9778,68 @@ proc do_vmstep_test {tn sql nstep {res {}}} {
 }
 
 proc drop_all_indexes {{db db}} {
-  foreach idx [$db eval {SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'}] {
-    $db eval "DROP INDEX \"$idx\""
-  }
+  set L [$db eval {
+    SELECT name FROM sqlite_master WHERE type='index' AND sql LIKE 'create%'
+  }]
+  foreach idx $L { $db eval "DROP INDEX $idx" }
 }
 
 proc cksum {{db db}} {
-  set txt [$db eval {SELECT name, type, sql FROM sqlite_master ORDER BY name}]\n
-  foreach tbl [$db eval {SELECT name FROM sqlite_master WHERE type='table' ORDER BY name}] {
-    append txt [$db eval "SELECT * FROM \"$tbl\""]\n
+  set txt [$db eval {
+      SELECT name, type, sql FROM sqlite_master order by name
+  }]\n
+  foreach tbl [$db eval {
+      SELECT name FROM sqlite_master WHERE type='table' order by name
+  }] {
+    append txt [$db eval "SELECT * FROM $tbl"]\n
   }
-  return [md5 $txt]
+  foreach prag {default_synchronous default_cache_size} {
+    append txt $prag-[$db eval "PRAGMA $prag"]\n
+  }
+  set cksum [string length $txt]-[md5 $txt]
+  # puts $cksum-[file size test.db]
+  return $cksum
 }
 
 proc allcksum {{db db}} {
-  return [cksum $db]
+  set ret [list]
+  ifcapable tempdb {
+    set sql {
+      SELECT name FROM sqlite_master WHERE type = 'table' UNION
+      SELECT name FROM sqlite_temp_master WHERE type = 'table' UNION
+      SELECT 'sqlite_master' UNION
+      SELECT 'sqlite_temp_master' ORDER BY 1
+    }
+  } else {
+    set sql {
+      SELECT name FROM sqlite_master WHERE type = 'table' UNION
+      SELECT 'sqlite_master' ORDER BY 1
+    }
+  }
+  set tbllist [$db eval $sql]
+  set txt {}
+  foreach tbl $tbllist {
+    append txt [$db eval "SELECT * FROM $tbl"]
+  }
+  foreach prag {default_cache_size} {
+    append txt $prag-[$db eval "PRAGMA $prag"]\n
+  }
+  # puts txt=$txt
+  return [md5 $txt]
 }
 
 proc dbcksum {db dbname} {
-  return [cksum $db]
+  if {$dbname=="temp"} {
+    set master sqlite_temp_master
+  } else {
+    set master $dbname.sqlite_master
+  }
+  set alltab [$db eval "SELECT name FROM $master WHERE type='table'"]
+  set txt [$db eval "SELECT * FROM $master"]\n
+  foreach tab $alltab {
+    append txt [$db eval "SELECT * FROM $dbname.$tab"]\n
+  }
+  return [md5 $txt]
 }
 
 proc test_set_config_pagecache {sz nPg} {
