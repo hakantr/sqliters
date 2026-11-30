@@ -8274,15 +8274,15 @@ fn db_trace_v2_cmd(
             Some(Box::new(move |ev| {
                 let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
                 match ev {
-                    sqliters_core::TraceV2Event::Stmt { stmt, sql } => {
+                    sqliters_core::TraceV2Event::Stmt { stmt, sql, .. } => {
                         words.push(stmt.to_string());
                         words.push(sql.to_string());
                     }
-                    sqliters_core::TraceV2Event::Profile { stmt, nanos } => {
+                    sqliters_core::TraceV2Event::Profile { stmt, nanos, .. } => {
                         words.push(stmt.to_string());
                         words.push(nanos.to_string());
                     }
-                    sqliters_core::TraceV2Event::Row { stmt } => words.push(stmt.to_string()),
+                    sqliters_core::TraceV2Event::Row { stmt, .. } => words.push(stmt.to_string()),
                     sqliters_core::TraceV2Event::Close { db } => words.push(db.to_string()),
                 }
                 let _ = eval_global_in_active_interp(&format_list(&words));

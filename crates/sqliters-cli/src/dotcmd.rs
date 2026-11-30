@@ -2037,6 +2037,27 @@ pub fn do_meta_command(z_line: &[u8], p: &mut ShellState) -> i32 {
     rc
 }
 
+/// `output_file_open(p, zFile)` for `p->traceOut`.
+fn trace_output_file_open(p: &mut ShellState, z_file: &str) -> Option<crate::TraceOut> {
+    if z_file == "stdout" {
+        let pending = p.stdout.pending.get_or_insert_with(Default::default).clone();
+        Some(crate::TraceOut::Stdout(pending))
+    } else if z_file == "stderr" {
+        Some(crate::TraceOut::Stderr)
+    } else if z_file == "off" || p.b_safe_mode {
+        None
+    } else {
+        match std::fs::File::create(z_file) {
+            Ok(f) => Some(crate::TraceOut::File(std::sync::Arc::new(std::sync::Mutex::new(f)))),
+            Err(_) => {
+                let _ = p.stdout.flush();
+                eprintln!("Error: cannot open \"{z_file}\"");
+                None
+            }
+        }
+    }
+}
+
 fn unsupported(p: &mut ShellState, name: &str) -> i32 {
     let _ = p.stdout.flush();
     eprintln!("Error: the \".{name}\" command is not supported by this shell");
@@ -3178,26 +3199,48 @@ fn meta_command_body(
             rc = 1;
         }
     } else if c == b't' && pfx(a0, "trace") {
+        let mut m_type = 0u32;
         if !p.open_db(false) {
             return 1;
         }
-        let mut want_file = false;
         for z in az.iter().take(n_arg).skip(1) {
             if z.starts_with('-') {
-                if !["expanded", "plain", "profile", "row", "stmt", "close"]
-                    .iter()
-                    .any(|o| option_match(z, o))
-                {
+                if option_match(z, "expanded") {
+                    p.e_trace_type = crate::SHELL_TRACE_EXPANDED;
+                } else if option_match(z, "plain") {
+                    p.e_trace_type = crate::SHELL_TRACE_PLAIN;
+                } else if option_match(z, "profile") {
+                    m_type |= sqliters::core::TRACE_PROFILE;
+                } else if option_match(z, "row") {
+                    m_type |= sqliters::core::TRACE_ROW;
+                } else if option_match(z, "stmt") {
+                    m_type |= sqliters::core::TRACE_STMT;
+                } else if option_match(z, "close") {
+                    m_type |= sqliters::core::TRACE_CLOSE;
+                } else {
                     eprintln!("Unknown option \"{z}\" on \".trace\"");
                     return 1;
                 }
-            } else if z != "off" {
-                want_file = true;
+            } else {
+                // output_file_close(p->traceOut); p->traceOut = output_file_open(p, z);
+                p.trace_out = trace_output_file_open(p, z);
             }
         }
-        // Without an output file tracing is switched off (the only state this shell has).
-        if want_file {
-            return unsupported(p, "trace");
+        let Some(db) = p.db.as_ref() else { return 1 };
+        match p.trace_out.clone() {
+            None => {
+                let _ = db.trace_v2(0, None);
+            }
+            Some(out) => {
+                if m_type == 0 {
+                    m_type = sqliters::core::TRACE_STMT;
+                }
+                let e_trace_type = p.e_trace_type;
+                let _ = db.trace_v2(
+                    m_type,
+                    Some(Box::new(move |ev| crate::sql_trace_callback(&out, e_trace_type, ev))),
+                );
+            }
         }
     } else if c == b'v' && pfx(a0, "version") {
         p.outs(&format!("SQLite {SQLITE_VERSION} {}\n", crate::source_id()));

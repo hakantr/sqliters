@@ -186,6 +186,9 @@ pub struct StdioBuf<W: Write> {
     inner: W,
     buf: Vec<u8>,
     cap: usize,
+    /// Text written to the same C `FILE*` from a callback that cannot reach this writer (the
+    /// `.trace stdout` callback): it goes out first, in the order it was written.
+    pub pending: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
 }
 
 impl<W: Write> StdioBuf<W> {
@@ -194,16 +197,41 @@ impl<W: Write> StdioBuf<W> {
             inner,
             buf: Vec::with_capacity(cap),
             cap,
+            pending: None,
+        }
+    }
+
+    fn take_pending(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        let bytes = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+        if !bytes.is_empty() {
+            self.put(&bytes);
         }
     }
 }
 
 impl<W: Write> Write for StdioBuf<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.take_pending();
+        self.put(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.take_pending();
+        if !self.buf.is_empty() {
+            let _ = self.inner.write_all(&self.buf);
+            self.buf.clear();
+        }
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> StdioBuf<W> {
+    fn put(&mut self, data: &[u8]) {
         let mut d = data;
         if self.buf.len() + d.len() < self.cap {
             self.buf.extend_from_slice(d);
-            return Ok(data.len());
+            return;
         }
         // Fill the buffer, write it, then write whole blocks directly.
         if !self.buf.is_empty() {
@@ -219,14 +247,58 @@ impl<W: Write> Write for StdioBuf<W> {
             d = &d[whole..];
         }
         self.buf.extend_from_slice(d);
-        Ok(data.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            let _ = self.inner.write_all(&self.buf);
-            self.buf.clear();
+}
+
+/// `p->traceOut`: where `.trace` writes (output_file_open()).
+#[derive(Clone)]
+pub enum TraceOut {
+    /// `stdout`: the shell's own stdout buffer (see [`StdioBuf::pending`])
+    Stdout(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
+    Stderr,
+    File(std::sync::Arc<std::sync::Mutex<File>>),
+}
+
+impl TraceOut {
+    fn write(&self, text: &str) {
+        match self {
+            TraceOut::Stdout(pending) => {
+                pending.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(text.as_bytes());
+            }
+            TraceOut::Stderr => {
+                let _ = io::stderr().write_all(text.as_bytes());
+            }
+            TraceOut::File(f) => {
+                let _ = f.lock().unwrap_or_else(|e| e.into_inner()).write_all(text.as_bytes());
+            }
         }
-        self.inner.flush()
+    }
+}
+
+/// `SHELL_TRACE_PLAIN` / `SHELL_TRACE_EXPANDED` (`p->eTraceType`).
+pub const SHELL_TRACE_PLAIN: u8 = 0;
+pub const SHELL_TRACE_EXPANDED: u8 = 1;
+
+/// `sql_trace_callback()`: the `sqlite3_trace_v2` callback of `.trace`.
+pub fn sql_trace_callback(out: &TraceOut, e_trace_type: u8, ev: sqliters::core::TraceV2Event<'_>) {
+    use sqliters::core::TraceV2Event;
+    let (text, px) = match ev {
+        TraceV2Event::Close { .. } => {
+            out.write("-- closing database connection\n");
+            return;
+        }
+        TraceV2Event::Stmt { sql, text, .. } => (text, Some(sql)),
+        TraceV2Event::Profile { text, .. } | TraceV2Event::Row { text, .. } => (text, None),
+    };
+    let z_sql = match px {
+        Some(x) if x.starts_with('-') => x,
+        _ if e_trace_type == SHELL_TRACE_EXPANDED => text.expanded,
+        _ => text.sql,
+    };
+    let z_sql = z_sql.trim_end_matches(';');
+    match ev {
+        TraceV2Event::Profile { nanos, .. } => out.write(&format!("{z_sql}; -- {nanos} ns\n")),
+        _ => out.write(&format!("{z_sql};\n")),
     }
 }
 
@@ -258,6 +330,10 @@ pub struct ShellState {
     /// `szMax`: the --maxsize of a deserialized database (0: none)
     pub sz_max: i64,
     pub b_safe_mode: bool,
+    /// `p->traceOut` (None: tracing is off)
+    pub trace_out: Option<TraceOut>,
+    /// `p->eTraceType`
+    pub e_trace_type: u8,
     pub b_safe_mode_persist: bool,
     pub e_restore_state: u8,
     pub m_stats: u8,
@@ -1955,6 +2031,8 @@ fn shell_main(argv: &[String]) -> i32 {
         open_deserialize: false,
         sz_max: 0,
         b_safe_mode: false,
+        trace_out: None,
+        e_trace_type: SHELL_TRACE_PLAIN,
         b_safe_mode_persist: false,
         e_restore_state: 0,
         m_stats: 0,

@@ -351,6 +351,8 @@ pub struct StmtTxTracker {
     pub top_level_sql: Option<String>,
     /// The number standing for the running statement's `sqlite3_stmt*` in trace_v2 events.
     pub trace_stmt_id: u64,
+    /// `sqlite3_sql()` and `sqlite3_expanded_sql()` of the running statement for trace_v2 events.
+    pub trace_stmt_text: Option<(String, String)>,
     /// Parent tables whose `SQLITE_READ` returned `SQLITE_IGNORE` during compile-time FK check (`fkey.c:984-985`).
     pub ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
     /// default_cache_size's OP_SetCookie operand, frozen by the producer at prepare.
@@ -26693,7 +26695,9 @@ pub(crate) fn trace_subprogram(ctx: &mut ExecContext<'_>, text: Option<&str>) ->
     if let Some((mask, cb)) = ctx.trace_v2.as_mut()
         && *mask & crate::TRACE_STMT != 0
     {
-        catch_infallible_callback_panic("trace_v2", || cb(crate::TraceV2Event::Stmt { stmt, sql: text }))?;
+        let (sql, expanded) = ctx.stmt_tx.trace_stmt_text.as_ref().map_or(("", ""), |(s, e)| (s.as_str(), e.as_str()));
+        let event = crate::TraceV2Event::Stmt { stmt, sql: text, text: crate::TraceStmtText { sql, expanded } };
+        catch_infallible_callback_panic("trace_v2", || cb(event))?;
     }
     Ok(())
 }

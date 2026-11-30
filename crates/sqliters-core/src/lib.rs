@@ -104,7 +104,7 @@ pub use execution_context::{
     CollationCallback, CollationRegistry, CommitCoordinatorHooks, CommitHookCallback,
     ExecutionContext, FallibleCollationCallback, FunctionRegistry, MutationContext, MutationOrigin,
     MutationPipeline, MutationRow, ProgressCallback, ProgressTracker, RollbackHookCallback,
-    ScalarFunctionCallback, ScalarFunctionDef, TraceHookCallback, TraceV2Callback, TraceV2Event,
+    ScalarFunctionCallback, ScalarFunctionDef, TraceHookCallback, TraceStmtText, TraceV2Callback, TraceV2Event,
     UpdateHookCallback, TRACE_CLOSE, TRACE_PROFILE, TRACE_ROW, TRACE_STMT,
     UpdateHookEvent, WindowAggregateInstance, WindowFunctionDef,
 };
@@ -11889,13 +11889,25 @@ impl Statement {
         if let Some((mask, ref mut cb)) = inner.trace_v2
             && mask & TRACE_PROFILE != 0
         {
-            cb(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos });
+            let expanded = self.trace_expanded_sql();
+            let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
+            cb(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos, text });
         }
     }
 
     /// The number standing for this statement in trace events.
     fn trace_stmt_id(&self) -> u64 {
         self.handle_id.map_or(0, |h| h.0)
+    }
+
+    /// `sqlite3_expanded_sql(pStmt)` as a trace_v2 callback reads it (the text itself when no
+    /// parameter is bound).
+    fn trace_expanded_sql(&self) -> std::borrow::Cow<'_, str> {
+        if self.params.is_empty() {
+            std::borrow::Cow::Borrowed(self.raw_sql.as_str())
+        } else {
+            std::borrow::Cow::Owned(expand_sql(&self.raw_sql, &self.params, &self.named_params, false))
+        }
     }
 
     /// `sqlite3_expanded_sql(pStmt)`: the statement text with each host parameter replaced by
@@ -13497,7 +13509,9 @@ impl Statement {
             if let Some((mask, ref mut cb)) = inner.trace_v2
                 && mask & TRACE_ROW != 0
             {
-                cb(TraceV2Event::Row { stmt: self.handle_id.map_or(0, |h| h.0) });
+                let expanded = self.trace_expanded_sql();
+                let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
+                cb(TraceV2Event::Row { stmt: self.handle_id.map_or(0, |h| h.0), text });
             }
         } else {
             self.invoke_profile_callback(inner);
@@ -13741,7 +13755,9 @@ impl Statement {
             if let Some((mask, ref mut cb)) = inner.trace_v2 {
                 let stmt_id = self.trace_stmt_id();
                 if mask & TRACE_STMT != 0 {
-                    cb(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql });
+                    let expanded = self.trace_expanded_sql();
+                    let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
+                    cb(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql, text });
                 }
             }
             // sqlite3Step: startTime for SQLITE_TRACE_PROFILE / SQLITE_TRACE_XPROFILE
@@ -15708,6 +15724,10 @@ impl Statement {
                     stmt_sp_slot,
                     top_level_sql,
                     trace_stmt_id: self.trace_stmt_id(),
+                    trace_stmt_text: inner
+                        .trace_v2
+                        .is_some()
+                        .then(|| (self.raw_sql.clone(), self.trace_expanded_sql().into_owned())),
                     ignored_fk_parent_tables: self.ignored_fk_parent_tables.clone(),
                     prepared_default_cache_size: self.c_prepared_default_cache,
                     prepared_incremental_vacuum: match self.c_prepared_auto_vacuum { Some(PreparedAutoVacuum::SetCookie(n)) => Some(n), _ => None },

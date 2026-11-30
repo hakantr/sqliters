@@ -1396,16 +1396,25 @@ pub const TRACE_PROFILE: u32 = 0x02;
 pub const TRACE_ROW: u32 = 0x04;
 pub const TRACE_CLOSE: u32 = 0x08;
 
+/// The statement a `sqlite3_trace_v2` event is about, as the callback can read it from its
+/// `sqlite3_stmt*`: `sqlite3_sql(pStmt)` and `sqlite3_expanded_sql(pStmt)`.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceStmtText<'a> {
+    pub sql: &'a str,
+    pub expanded: &'a str,
+}
+
 /// One `sqlite3_trace_v2` event. Statements and the connection are identified by numbers
 /// standing for C's pointers.
 #[derive(Debug, Clone, Copy)]
 pub enum TraceV2Event<'a> {
-    /// A statement starts running: its unexpanded text.
-    Stmt { stmt: u64, sql: &'a str },
+    /// A statement or a trigger program starts running: the X argument (the unexpanded text,
+    /// or `-- ...` for a trigger program and its steps).
+    Stmt { stmt: u64, sql: &'a str, text: TraceStmtText<'a> },
     /// A statement finished: the nanoseconds since its first step.
-    Profile { stmt: u64, nanos: i64 },
+    Profile { stmt: u64, nanos: i64, text: TraceStmtText<'a> },
     /// A statement produced a row.
-    Row { stmt: u64 },
+    Row { stmt: u64, text: TraceStmtText<'a> },
     /// The connection is closing.
     Close { db: u64 },
 }
