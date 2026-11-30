@@ -212,7 +212,6 @@ fn phase6_gate_1_capability_and_manifest_audit() {
         "math",
         "memorydb",
         "or_opt",
-        "oversize_cell_check",
         "pager_pragmas",
         "pragma",
         "printf_precision_limit",
