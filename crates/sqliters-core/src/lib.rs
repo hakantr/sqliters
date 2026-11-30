@@ -5311,6 +5311,24 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_db_readonly`: 1 if the named database is read-only, 0 if it is writable, -1 if
+    /// there is no such database (or its b-tree is not open, as for an unused temp schema).
+    pub fn db_readonly(&self, db_name: &str) -> i32 {
+        let Ok(session) = self.shared.enter() else {
+            return -1;
+        };
+        let inner = session.inner();
+        if inner.ensure_usable().is_err() {
+            return -1;
+        }
+        inner
+            .db_set
+            .find_db_id(db_name)
+            .and_then(|id| inner.db_set.slot(id))
+            .and_then(|slot| slot.btree.as_ref())
+            .map_or(-1, |bt| i32::from(bt.pager().is_readonly()))
+    }
+
     /// Returns the current `SQLITE_LIMIT_ATTACHED` limit on this connection (`sqlite3_limit(..., -1)`).
     #[inline]
     pub fn attached_limit(&self) -> usize {

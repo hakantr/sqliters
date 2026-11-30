@@ -403,6 +403,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_wal_autocheckpoint", "sqlite3_wal_autocheckpoint"),
     ("file_control_persist_wal", "file_control_persist_wal"),
     ("sqlite3_db_filename", "sqlite3_db_filename"),
+    ("sqlite3_db_readonly", "sqlite3_db_readonly"),
     ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
     ("btree_from_db", "btree_from_db"),
     ("btree_pager_stats", "btree_pager_stats"),
@@ -3020,6 +3021,7 @@ fn dispatch_host_builtin(
         "sqlite3_wal_autocheckpoint" => cmd_wal_autocheckpoint(host, args),
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
+        "sqlite3_db_readonly" => cmd_db_readonly(host, args),
         "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
         "btree_from_db" => cmd_btree_from_db(host, args),
         "btree_pager_stats" => cmd_btree_pager_stats(host, args),
@@ -5221,6 +5223,17 @@ fn cmd_db_filename(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclRes
         .db_filename(&args[1])
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default())
+}
+
+/// test1.c test_db_readonly: `sqlite3_db_readonly DB DBNAME`.
+fn cmd_db_readonly(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [db, name] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_db_readonly DB DBNAME\"".to_owned(),
+        ));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    Ok(conn.db_readonly(name).to_string())
 }
 
 fn cmd_autovacuum_pages(host: &SharedHost, args: &[String]) -> TclResult<String> {
