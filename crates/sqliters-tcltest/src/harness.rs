@@ -313,6 +313,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_table_column_metadata", "sqlite3_table_column_metadata"),
     ("sqlite3_db_cacheflush", "sqlite3_db_cacheflush"),
     ("sqlite3_stmt_status", "sqlite3_stmt_status"),
+    ("sqlite3_normalize", "sqlite3_normalize"),
     ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
     ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
     ("sqlite3_mprintf_long", "sqlite3_mprintf_long"),
@@ -2646,6 +2647,13 @@ fn dispatch_host_builtin(
                 db.conn.set_extended_result_codes(onoff);
             }
             Ok(String::new())
+        }
+        // test1.c test_normalize: SQL (ext/misc/normalize.c)
+        "sqlite3_normalize" => {
+            let [sql] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} SQL\"")));
+            };
+            Ok(crate::normalize_ext::sqlite3_normalize(sql).unwrap_or_default())
         }
         // test1.c test_db_cacheflush: DB
         "sqlite3_db_cacheflush" => {

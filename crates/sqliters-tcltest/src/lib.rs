@@ -9,6 +9,7 @@ mod fts5_fixture;
 pub mod harness;
 pub mod interp;
 pub mod list;
+mod normalize_ext;
 mod printf_cmds;
 pub mod regex;
 mod rtree_helpers;
