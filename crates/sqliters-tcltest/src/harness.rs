@@ -316,6 +316,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_txn_state", "sqlite3_txn_state"),
     ("sqlite3_table_column_metadata", "sqlite3_table_column_metadata"),
     ("sqlite3_db_cacheflush", "sqlite3_db_cacheflush"),
+    ("sqlite3_mmap_warm", "sqlite3_mmap_warm"),
     ("sqlite3_stmt_status", "sqlite3_stmt_status"),
     ("sqlite3_normalize", "sqlite3_normalize"),
     ("btree_varint_test", "btree_varint_test"),
@@ -2905,6 +2906,23 @@ fn dispatch_host_builtin(
             Ok(crate::normalize_ext::sqlite3_normalize(sql).unwrap_or_default())
         }
         // test1.c test_db_cacheflush: DB
+        // test1.c test_mmap_warm: DB ?DBNAME? -> sqlite3ErrName(sqlite3_mmap_warm(db, zDb))
+        "sqlite3_mmap_warm" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB ?DBNAME?\"")));
+            }
+            let conn = {
+                let h = host.borrow();
+                h.resolve_db_id(&args[0]).and_then(|id| match h.dbs.get(&id) {
+                    Some(DbSlot::Present(db)) => Some(Rc::clone(&db.conn)),
+                    _ => None,
+                })
+            };
+            let Some(conn) = conn else {
+                return Err(TclControl::Error(format!("not a database: {}", args[0])));
+            };
+            Ok(sqlite_err_name(mmap_warm(&conn, args.get(1).map(String::as_str))).to_owned())
+        }
         "sqlite3_db_cacheflush" => {
             if args.len() != 1 {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
@@ -10138,6 +10156,36 @@ fn check_expected(result: &str, expected: &str) -> bool {
     }
 
     result == expected || fpnum_compare(result, expected)
+}
+
+/// ext/misc/mmapwarm.c `sqlite3_mmap_warm()`: a read transaction on the database, its page
+/// size, then every page of the mapping is touched (`xFetch`/`xUnfetch`, which changes no
+/// state that SQL can observe) and the transaction is ended.
+fn mmap_warm(conn: &Connection, z_db: Option<&str>) -> i32 {
+    let rc_of = |r: Result<(), SqliteError>| r.map_or_else(|e| e.code as i32, |()| 0);
+    if !conn.is_autocommit() {
+        return ErrorCode::Misuse as i32;
+    }
+    let prefix = z_db.map_or_else(String::new, |db| format!("'{}'.", db.replace('\'', "''")));
+    let mut rc = rc_of(conn.execute_batch(&format!("BEGIN; SELECT * FROM {prefix}sqlite_schema")));
+    if rc == 0 {
+        let mut pgsz = 0;
+        rc = rc_of((|| {
+            let mut stmt = conn.prepare(&format!("PRAGMA {prefix}page_size"))?;
+            if let sqliters_core::StepResult::Row(row) = stmt.step()? {
+                pgsz = row.get_i64(0).unwrap_or(0);
+            }
+            Ok(())
+        })());
+        if rc == 0 && pgsz == 0 {
+            rc = ErrorCode::Error as i32;
+        }
+    }
+    if rc == 0 {
+        let rc2 = rc_of(conn.execute_batch("END"));
+        rc = rc2;
+    }
+    rc
 }
 
 /// Symbolic SQLite result/error code name (`sqlite3ErrName` in `main.c` / `t1ErrorName` in `test1.c`).
