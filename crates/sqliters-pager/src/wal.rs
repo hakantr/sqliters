@@ -205,10 +205,9 @@ impl WalFileHeader {
 
         let version = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
         if version != WAL_MAX_VERSION {
-            return Err(SqliteError::new(
-                ErrorCode::CantOpen,
-                format!("unsupported WAL format version: {version}"),
-            ));
+            // (walIndexRecover: SQLITE_CANTOPEN_BKPT, no message of its own)
+            let _ = version;
+            return Err(SqliteError::new(ErrorCode::CantOpen, "unable to open database file"));
         }
 
         let n_ckpt = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);

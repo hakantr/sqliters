@@ -276,13 +276,13 @@ impl WalIndexHeaderData {
         copy2: &[u8; WALINDEX_HDR_COPY_LEN],
     ) -> Result<Self> {
         if copy1 != copy2 {
-            return Err(SqliteError::corrupt(
+            return Err(SqliteError::corrupt_bkpt(
                 "WAL-index header copies 0..48 and 48..96 do not match",
             ));
         }
         let is_init = copy1[12];
         if is_init != 1 {
-            return Err(SqliteError::corrupt(format!(
+            return Err(SqliteError::corrupt_bkpt(format!(
                 "WAL-index header is not initialized (isInit={is_init})"
             )));
         }
@@ -290,16 +290,14 @@ impl WalIndexHeaderData {
         let cksum0 = u32::from_ne_bytes([copy1[40], copy1[41], copy1[42], copy1[43]]);
         let cksum1 = u32::from_ne_bytes([copy1[44], copy1[45], copy1[46], copy1[47]]);
         if expected_cksum != [cksum0, cksum1] {
-            return Err(SqliteError::corrupt("WAL-index header checksum mismatch"));
+            return Err(SqliteError::corrupt_bkpt("WAL-index header checksum mismatch"));
         }
 
         let version = u32::from_ne_bytes([copy1[0], copy1[1], copy1[2], copy1[3]]);
         if version != WALINDEX_MAX_VERSION {
             // Matches `wal.c:2828-2829`: valid checksum with unsupported version -> SQLITE_CANTOPEN!
-            return Err(SqliteError::new(
-                ErrorCode::CantOpen,
-                format!("unsupported WAL-index version: {version}"),
-            ));
+            let _ = version;
+            return Err(SqliteError::new(ErrorCode::CantOpen, "unable to open database file"));
         }
 
         let mx_frame = u32::from_ne_bytes([copy1[16], copy1[17], copy1[18], copy1[19]]);
@@ -630,7 +628,7 @@ impl WalShm {
                 ));
             }
             let chunk0 = self.backend.map_region(0, false)?.ok_or_else(|| {
-                SqliteError::corrupt("WAL-index region 0 missing while updating aReadMark")
+                SqliteError::corrupt_bkpt("WAL-index region 0 missing while updating aReadMark")
             })?;
             self.backend
                 .lock_slot(conn_id, lock_idx, ShmLockKind::Exclusive)?;
@@ -880,7 +878,7 @@ impl WalShm {
         let conn_id = self.begin_idle_transition()?;
         let region0 = self.region0_for_read()?;
         let chunk0 = region0.as_ref().ok_or_else(|| {
-            SqliteError::corrupt("WAL-index region 0 missing while updating aReadMark")
+            SqliteError::corrupt_bkpt("WAL-index region 0 missing while updating aReadMark")
         })?;
 
         if !exclusive_db_mode {
@@ -963,7 +961,7 @@ impl WalShm {
                 ));
             }
             let chunk0 = shm.backend.map_region(0, false)?.ok_or_else(|| {
-                SqliteError::corrupt("WAL-index region 0 missing while updating aReadMark")
+                SqliteError::corrupt_bkpt("WAL-index region 0 missing while updating aReadMark")
             })?;
             if !exclusive_db_mode {
                 shm.backend
@@ -1326,7 +1324,7 @@ impl WalShm {
         let region0 = self.region0_for_read()?;
         let chunk0 = region0
             .as_ref()
-            .ok_or_else(|| SqliteError::corrupt("WAL-index region 0 is not mapped"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("WAL-index region 0 is not mapped"))?;
         let n_backfill = chunk0.load_u32(WAL_CKPT_NBACKFILL_OFFSET, Ordering::Acquire)?;
 
         self.backend.barrier();
@@ -1557,7 +1555,7 @@ impl WalShm {
         let chunk0 = self
             .backend
             .map_region(0, false)?
-            .ok_or_else(|| SqliteError::corrupt("WAL-index region 0 is not mapped"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("WAL-index region 0 is not mapped"))?;
         let w0 = chunk0.load_u32(32, Ordering::Acquire)?;
         let w1 = chunk0.load_u32(36, Ordering::Acquire)?;
         let b0 = w0.to_ne_bytes();
@@ -1573,7 +1571,7 @@ impl WalShm {
         self.backend.ensure_dms_ready()?;
         let region = wal_frame_page(frame_no);
         let chunk = self.backend.map_region(region, false)?.ok_or_else(|| {
-            SqliteError::corrupt(format!(
+            SqliteError::corrupt_bkpt(format!(
                 "WAL-index missing mapped region {region} for frame {frame_no}"
             ))
         })?;
@@ -1601,7 +1599,7 @@ impl WalShm {
         let _ = self.ensure_open_and_healthy()?;
         let region0 = self.region0_for_read()?;
         let Some(chunk0) = region0.as_ref() else {
-            return Err(SqliteError::corrupt(
+            return Err(SqliteError::corrupt_bkpt(
                 "WAL-index region 0 is not yet initialized",
             ));
         };
@@ -1662,7 +1660,7 @@ impl WalShm {
         let region0 = self.region0_for_read()?;
         let chunk0 = region0
             .as_ref()
-            .ok_or_else(|| SqliteError::corrupt("WAL-index region 0 is not mapped"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("WAL-index region 0 is not mapped"))?;
         chunk0.load_u32(
             WAL_CKPT_READMARK_OFFSET + usize::from(slot) * 4,
             Ordering::Acquire,
@@ -1674,7 +1672,7 @@ impl WalShm {
         let region0 = self.region0_for_read()?;
         let chunk0 = region0
             .as_ref()
-            .ok_or_else(|| SqliteError::corrupt("WAL-index region 0 is not mapped"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("WAL-index region 0 is not mapped"))?;
         self.read_ckpt_info_from_chunk(chunk0)
     }
 
@@ -1770,7 +1768,7 @@ impl WalShm {
                 return Ok(());
             }
             if collisions_left == 0 {
-                return Err(SqliteError::corrupt(
+                return Err(SqliteError::corrupt_bkpt(
                     "WAL-index hash table full / corrupt collision chain",
                 ));
             }
@@ -1842,7 +1840,7 @@ impl WalShm {
         let mut region = max_region;
         loop {
             let chunk = self.backend.map_region(region, false)?.ok_or_else(|| {
-                SqliteError::corrupt(format!(
+                SqliteError::corrupt_bkpt(format!(
                     "WAL-index missing mapped region {region} for snapshot max_frame={max_frame}"
                 ))
             })?;
@@ -1858,7 +1856,7 @@ impl WalShm {
                     break;
                 }
                 if u32::from(slot_val) > capacity {
-                    return Err(SqliteError::corrupt(
+                    return Err(SqliteError::corrupt_bkpt(
                         "WAL-index hash slot exceeds block capacity",
                     ));
                 }
@@ -1870,7 +1868,7 @@ impl WalShm {
                     }
                 }
                 if collisions_left == 0 {
-                    return Err(SqliteError::corrupt(
+                    return Err(SqliteError::corrupt_bkpt(
                         "WAL-index hash lookup exceeded HASHTABLE_NSLOT without empty slot",
                     ));
                 }
@@ -2123,7 +2121,7 @@ impl WalShm {
         let chunk0 = self
             .backend
             .map_region(0, false)?
-            .ok_or_else(|| SqliteError::corrupt("WAL-index region 0 is not mapped"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("WAL-index region 0 is not mapped"))?;
 
         let mut mx_safe = mx_frame;
         for slot in 1..(WAL_NREADER as u8) {
@@ -2193,7 +2191,7 @@ impl WalShm {
         let chunk0 = self
             .backend
             .map_region(0, false)?
-            .ok_or_else(|| SqliteError::corrupt("WAL-index region 0 is not mapped"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("WAL-index region 0 is not mapped"))?;
         chunk0.store_u32(WAL_CKPT_BACKFILL_ATTEMPTED_OFFSET, frame, Ordering::Release)
     }
 
@@ -2202,7 +2200,7 @@ impl WalShm {
         let chunk0 = self
             .backend
             .map_region(0, false)?
-            .ok_or_else(|| SqliteError::corrupt("WAL-index region 0 is not mapped"))?;
+            .ok_or_else(|| SqliteError::corrupt_bkpt("WAL-index region 0 is not mapped"))?;
         chunk0.store_u32(WAL_CKPT_NBACKFILL_OFFSET, frame, Ordering::Release)
     }
 
