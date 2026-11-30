@@ -1215,8 +1215,10 @@ impl VirtualTableModule for TclVtabTestModule {
         "tcl"
     }
 
+    /// (tclModule's xCreate is its xConnect: an eponymous table always exists, and without a
+    /// default command its constructor fails with "wrong number of arguments")
     fn is_eponymous(&self) -> bool {
-        self.default_cmd.is_some()
+        true
     }
 
     fn create(
