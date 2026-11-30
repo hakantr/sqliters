@@ -1060,6 +1060,55 @@ impl VfsFile for HarnessVfsFile {
         self.inner.powersafe_overwrite_mode(mode)
     }
 
+    // (test_vfs.c passes file controls and xFetch/xUnfetch through to the real file)
+    fn notify_sync(&self, super_journal: Option<&Path>) -> sqliters_types::Result<()> {
+        self.inner.notify_sync(super_journal)
+    }
+
+    fn notify_commit_phase_two(&self) -> sqliters_types::Result<()> {
+        self.inner.notify_commit_phase_two()
+    }
+
+    fn has_moved(&self) -> sqliters_types::Result<bool> {
+        self.inner.has_moved()
+    }
+
+    fn lock_readonly_wal_exclusive(&self, shm: &sqliters_vfs::shm::WalShm) -> Option<sqliters_types::Result<()>> {
+        self.inner.lock_readonly_wal_exclusive(shm)
+    }
+
+    fn mmap_size(&self, new_limit: i64) -> sqliters_types::Result<Option<i64>> {
+        self.inner.mmap_size(new_limit)
+    }
+
+    fn set_chunk_size(&self, size: u32) -> sqliters_types::Result<()> {
+        self.inner.set_chunk_size(size)
+    }
+
+    fn size_hint(&self, size: u64) -> sqliters_types::Result<()> {
+        self.inner.size_hint(size)
+    }
+
+    fn supports_fetch(&self) -> bool {
+        self.inner.supports_fetch()
+    }
+
+    fn fetch(&self, offset: u64, amount: usize) -> sqliters_types::Result<Option<sqliters_vfs::FetchPage>> {
+        self.inner.fetch(offset, amount)
+    }
+
+    fn supports_fetch_range(&self) -> bool {
+        self.inner.supports_fetch_range()
+    }
+
+    fn fetch_range(&self, offset: u64, amount: usize) -> sqliters_types::Result<Option<sqliters_vfs::FetchRange>> {
+        self.inner.fetch_range(offset, amount)
+    }
+
+    fn unfetch_all(&self) -> sqliters_types::Result<()> {
+        self.inner.unfetch_all()
+    }
+
     fn device_characteristics(&self) -> u32 {
         self.device.as_ref()
             .and_then(|device| u32::try_from(device.characteristics.load(Ordering::Relaxed)).ok())
