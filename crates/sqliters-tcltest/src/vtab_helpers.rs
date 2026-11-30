@@ -1266,9 +1266,101 @@ impl VirtualTableModule for TclVtabTestModule {
     }
 }
 
+/// What test_bestindex.c's `$hdl distinct|in|rhs_value|collation` report for one xBestIndex
+/// call (the sqlite3_vtab_* answers, asked before the script runs).
+struct TclBestIndexHandle {
+    distinct: i32,
+    in_query: Vec<bool>,
+    rhs: Vec<Option<String>>,
+    collation: Vec<String>,
+}
+
 impl VirtualTable for TclVtabTestTable {
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        let n = info.constraints.len();
+        let handle = TclBestIndexHandle {
+            distinct: 0,
+            in_query: info.constraints.iter().map(|c| c.in_values).collect(),
+            rhs: vec![None; n],
+            collation: vec!["BINARY".to_owned(); n],
+        };
+        self.tcl_best_index(info, &handle).map(|_| ())
+    }
+
+    fn best_index_engine(
+        &self,
+        info: &mut VTabIndexInfo,
+        rhs_value: &dyn Fn(usize) -> Option<Value>,
+        distinct: i32,
+        _grouping_order: Option<&[VTabOrderBy]>,
+    ) -> Result<()> {
+        let n = info.constraints.len();
+        let handle = TclBestIndexHandle {
+            distinct,
+            in_query: info.constraints.iter().map(|c| c.in_values).collect(),
+            rhs: (0..n).map(|i| rhs_value(i).map(|v| value_as_tcl_text(&v))).collect(),
+            collation: vec!["BINARY".to_owned(); n],
+        };
+        self.tcl_best_index(info, &handle).map(|_| ())
+    }
+
+    fn best_index_calls(&self, info: &mut VTabIndexInfo, calls: &mut dyn VTabIndexInfoCalls) -> Result<()> {
+        let n = info.constraints.len();
+        let handle = TclBestIndexHandle {
+            distinct: calls.distinct(),
+            in_query: (0..n).map(|i| calls.vtab_in(i, -1)).collect(),
+            rhs: (0..n).map(|i| calls.rhs_value(i).map(|v| value_as_tcl_text(&v))).collect(),
+            collation: (0..n).map(|i| calls.collation(i)).collect(),
+        };
+        // ($hdl in IDX BOOLEAN: sqlite3_vtab_in(pIdxInfo, IDX, BOOLEAN) once the script ran)
+        for (i, b) in self.tcl_best_index(info, &handle)? {
+            calls.vtab_in(i, b);
+        }
+        Ok(())
+    }
+
+    fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+        let cmd = self.cmd.clone();
+        Ok(Box::new(TclVtabBoundCursor {
+            cmd,
+            inner: TclVtabTestCursor::default(),
+        }))
+    }
+
+    fn update(
+        &mut self,
+        _ctx: &mut dyn VTabHostContext,
+        _op: VTabUpdateOperation,
+    ) -> Result<Option<i64>> {
+        if !self.allow_update {
+            return Err(SqliteError::new(
+                ErrorCode::ReadOnly,
+                "table may not be modified",
+            ));
+        }
+        let script = format!("{} xUpdate", self.cmd);
+        match eval_global_in_active_interp(&script) {
+            Some((Ok(s), _)) => {
+                let rid = parse_tcl_int(s.trim()).ok_or_else(|| {
+                    SqliteError::new(
+                        ErrorCode::Error,
+                        format!("expected integer but got \"{s}\""),
+                    )
+                })?;
+                Ok(Some(rid))
+            }
+            Some((Err(ctrl), _)) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
+            None => Err(SqliteError::misuse("no active Tcl interpreter")),
+        }
+    }
+}
+
+impl TclVtabTestTable {
+    /// test_bestindex.c tclBestIndex: runs `CMD xBestIndex $hdl` and applies the list it
+    /// returns. The result: the `$hdl in IDX BOOLEAN` requests the script made.
+    fn tcl_best_index(&self, info: &mut VTabIndexInfo, handle: &TclBestIndexHandle) -> Result<Vec<(usize, i32)>> {
         let hdl_num = NEXT_BESTINDEX_HDL.fetch_add(1, Ordering::Relaxed);
+
         let hdl_name = format!("bestindex{hdl_num}");
 
         let constraints_tcl: Vec<String> = info
@@ -1302,39 +1394,55 @@ impl VirtualTable for TclVtabTestTable {
         let orderby_str = format_list(&orderby_tcl);
         let mask_str = (info.col_used as i64).to_string();
 
-        let in_flags: Vec<String> = info
-            .constraints
-            .iter()
-            .map(|c| i32::from(c.in_values).to_string())
-            .collect();
-        let in_flags_str = format_list(&in_flags);
-
+        let tcl_list_of = |items: Vec<String>| format_list(&[format_list(&items)]);
+        let in_query_str = tcl_list_of(handle.in_query.iter().map(|b| i32::from(*b).to_string()).collect());
+        let rhs_known = tcl_list_of(handle.rhs.iter().map(|v| i32::from(v.is_some()).to_string()).collect());
+        let rhs_str = tcl_list_of(handle.rhs.iter().map(|v| v.clone().unwrap_or_default()).collect());
+        let coll_str = tcl_list_of(handle.collation.clone());
+        // (testBestIndexObj: Tcl_GetIndexFromObj picks the sub-command, a unique prefix too)
         let proc_def = format!(
             "proc {hdl_name} {{sub args}} {{\n\
+               set __subs {{constraints orderby mask distinct in rhs_value collation}}\n\
+               if {{[lsearch -exact $__subs $sub] < 0}} {{\n\
+                 set __m [list]\n\
+                 foreach __s $__subs {{ if {{$sub ne \"\" && [string first $sub $__s] == 0}} {{ lappend __m $__s }} }}\n\
+                 if {{[llength $__m] != 1}} {{\n\
+                   set __k [expr {{[llength $__m] ? \"ambiguous\" : \"bad\"}}]\n\
+                   error \"$__k sub-command \\\"$sub\\\": must be constraints, orderby, mask, distinct, in, rhs_value, or collation\"\n\
+                 }}\n\
+                 set sub [lindex $__m 0]\n\
+               }}\n\
                switch -- $sub {{\n\
                  constraints {{ return {} }}\n\
                  orderby {{ return {} }}\n\
                  mask {{ return {mask_str} }}\n\
-                 distinct {{ return 0 }}\n\
+                 distinct {{ return {} }}\n\
                  in {{\n\
                    set idx [lindex $args 0]\n\
+                   lappend ::__bi_inreq [list $idx [lindex $args 1]]\n\
                    return [lindex {} $idx]\n\
                  }}\n\
                  rhs_value {{\n\
+                   set idx [lindex $args 0]\n\
+                   if {{[lindex {} $idx]}} {{ return [lindex {} $idx] }}\n\
                    if {{[llength $args] >= 2}} {{ return [lindex $args 1] }}\n\
                    return \"\"\n\
                  }}\n\
-                 collation {{ return \"BINARY\" }}\n\
-                 default {{ error \"bad sub-command $sub\" }}\n\
+                 collation {{ return [lindex {} [lindex $args 0]] }}\n\
                }}\n\
              }}",
             format_list(&[constraints_str]),
             format_list(&[orderby_str]),
-            format_list(&[in_flags_str]),
+            handle.distinct,
+            in_query_str,
+            rhs_known,
+            rhs_str,
+            coll_str,
         );
 
         let call_script = format!(
             "{proc_def}\n\
+             unset -nocomplain ::__bi_inreq\n\
              set __bi_rc [catch {{{} xBestIndex {hdl_name}}} __bi_res]\n\
              catch {{rename {hdl_name} \"\"}}\n\
              if {{$__bi_rc}} {{ error $__bi_res }}\n\
@@ -1407,42 +1515,19 @@ impl VirtualTable for TclVtabTestTable {
             }
             i += 2;
         }
-        Ok(())
-    }
-
-    fn open(&self) -> Result<Box<dyn VirtualCursor>> {
-        let cmd = self.cmd.clone();
-        Ok(Box::new(TclVtabBoundCursor {
-            cmd,
-            inner: TclVtabTestCursor::default(),
-        }))
-    }
-
-    fn update(
-        &mut self,
-        _ctx: &mut dyn VTabHostContext,
-        _op: VTabUpdateOperation,
-    ) -> Result<Option<i64>> {
-        if !self.allow_update {
-            return Err(SqliteError::new(
-                ErrorCode::ReadOnly,
-                "table may not be modified",
-            ));
-        }
-        let script = format!("{} xUpdate", self.cmd);
-        match eval_global_in_active_interp(&script) {
-            Some((Ok(s), _)) => {
-                let rid = parse_tcl_int(s.trim()).ok_or_else(|| {
-                    SqliteError::new(
-                        ErrorCode::Error,
-                        format!("expected integer but got \"{s}\""),
-                    )
-                })?;
-                Ok(Some(rid))
+        let requests = eval_global_in_active_interp("set ::__bi_inreq")
+            .and_then(|(r, _)| r.ok())
+            .unwrap_or_default();
+        let _ = eval_global_in_active_interp("unset -nocomplain ::__bi_inreq");
+        let mut out = Vec::new();
+        for item in parse_list(&requests).unwrap_or_default() {
+            let parts = parse_list(&item).unwrap_or_default();
+            if let (Some(i), Some(b)) = (parts.first().and_then(|v| parse_tcl_int(v)), parts.get(1)) {
+                let on = matches!(b.as_str(), "1" | "true" | "yes" | "on");
+                out.push((i as usize, i32::from(on)));
             }
-            Some((Err(ctrl), _)) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
-            None => Err(SqliteError::misuse("no active Tcl interpreter")),
         }
+        Ok(out)
     }
 }
 
@@ -1451,18 +1536,17 @@ struct TclVtabBoundCursor {
     inner: TclVtabTestCursor,
 }
 
-impl VirtualCursor for TclVtabBoundCursor {
-    fn filter(
+impl TclVtabBoundCursor {
+    fn tcl_filter(
         &mut self,
         ctx: &mut dyn VTabHostContext,
         idx_num: i32,
         idx_str: Option<&str>,
-        args: &[Value],
+        arg_strs: Vec<String>,
     ) -> Result<()> {
         self.inner.rows.clear();
         self.inner.pos = 0;
 
-        let arg_strs: Vec<String> = args.iter().map(value_as_tcl_text).collect();
         let call = format!(
             "{} xFilter {} {} {}",
             self.cmd,
@@ -1494,6 +1578,40 @@ impl VirtualCursor for TclVtabBoundCursor {
             i += 2;
         }
         Ok(())
+    }
+}
+
+impl VirtualCursor for TclVtabBoundCursor {
+    fn filter(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        idx_num: i32,
+        idx_str: Option<&str>,
+        args: &[Value],
+    ) -> Result<()> {
+        let arg_strs: Vec<String> = args.iter().map(value_as_tcl_text).collect();
+        self.tcl_filter(ctx, idx_num, idx_str, arg_strs)
+    }
+
+    /// tclFilter: an argument that is the list of an `IN (...)` constraint the module asked for
+    /// whole (sqlite3_vtab_in_first / _next) goes to the script as a Tcl list.
+    fn filter_c(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        idx_num: i32,
+        idx_str: Option<&str>,
+        args: &[Value],
+        in_lists: &[Option<Vec<Value>>],
+    ) -> Result<()> {
+        let arg_strs: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match in_lists.get(i) {
+                Some(Some(list)) => format_list(&list.iter().map(value_as_tcl_text).collect::<Vec<_>>()),
+                _ => value_as_tcl_text(v),
+            })
+            .collect();
+        self.tcl_filter(ctx, idx_num, idx_str, arg_strs)
     }
 
     fn next(&mut self) -> Result<()> {
