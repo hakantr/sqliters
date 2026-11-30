@@ -1109,6 +1109,11 @@ impl VfsFile for MemFile {
         let sz = usize::try_from(size).map_err(|_| {
             SqliteError::with_extended(extended::SQLITE_IOERR_TRUNCATE, "truncate size overflow")
         })?;
+        if self.sqlite_memdb && sz > guard.len() {
+            // memdbTruncate(): "if( size>p->sz ){ /* This can only happen with a corrupt wal
+            // mode db */ rc = SQLITE_CORRUPT; }"
+            return Err(SqliteError::new(ErrorCode::Corrupt, ErrorCode::Corrupt.as_str()));
+        }
         guard.resize(sz, 0);
         Ok(())
     }
