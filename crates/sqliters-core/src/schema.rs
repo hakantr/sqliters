@@ -1299,6 +1299,14 @@ impl Schema {
                 }
             };
 
+        // (table, index, tnum) of the indexes linked to their tables so far, for
+        // sqlite3IndexHasDuplicateRootPage(): an automatic index has tnum 0 until its row
+        // is read, except the PRIMARY KEY of a WITHOUT ROWID table (the table's root).
+        let mut linked_index_roots: Vec<(String, String, Pgno)> = Vec::new();
+        let has_duplicate_root = |linked: &[(String, String, Pgno)], table: &str, index: &str, tnum: Pgno| {
+            linked.iter().any(|(t, i, r)| *r == tnum && t.eq_ignore_ascii_case(table) && !i.eq_ignore_ascii_case(index))
+        };
+
         for (rowid, payload) in raw_rows {
             let cols = decode_record_with_encoding(&payload, enc)?;
             // sqlite3InitCallback (prepare.c:114): the SQL query supplies
@@ -1462,11 +1470,17 @@ impl Schema {
                 {
                     entry.3 = rootpage;
                 }
-                if (!root_valid || rootpage < 2 || rootpage > max_page)
+                let duplicate = has_duplicate_root(&linked_index_roots, &tbl_name, &name, rootpage);
+                if (!root_valid || rootpage < 2 || rootpage > max_page || duplicate)
                     && !writable_schema
                     && extra_schema_checks()
                 {
                     return Err(corrupt(Some("invalid rootpage")));
+                }
+                if let Some(entry) = linked_index_roots.iter_mut()
+                    .find(|(t, i, _)| t.eq_ignore_ascii_case(&tbl_name) && i.eq_ignore_ascii_case(&name))
+                {
+                    entry.2 = rootpage;
                 }
             }
 
@@ -1501,6 +1515,10 @@ impl Schema {
                                 tbl.schema_rowid = rowid;
                                 tbl.name = name.clone();
                                 tbl.raw_sql = sql_text;
+                                for auto in &autos {
+                                    let tnum = if tbl.without_rowid && auto.origin == "pk" { rootpage } else { 0 };
+                                    linked_index_roots.push((name.clone(), auto.name.clone(), tnum));
+                                }
                                 pending_auto_by_table.push((name, autos));
                                 tables.push(tbl);
                             }
@@ -1537,6 +1555,17 @@ impl Schema {
                     }
                 }
                 "index" => {
+                    // sqlite3CreateIndex() while db->init.busy: pIndex->tnum = newTnum, and a
+                    // root page another index of the table has is "invalid rootpage"
+                    if sql_opt.is_some() {
+                        if has_duplicate_root(&linked_index_roots, &tbl_name, &name, rootpage) {
+                            if writable_schema {
+                                continue;
+                            }
+                            return Err(corrupt(Some("invalid rootpage")));
+                        }
+                        linked_index_roots.push((tbl_name.clone(), name.clone(), rootpage));
+                    }
                     raw_index_rows.push((rowid, name, tbl_name, rootpage, sql_opt, pre_parsed));
                 }
                 "view" => {
