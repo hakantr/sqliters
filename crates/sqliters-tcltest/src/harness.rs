@@ -7484,8 +7484,16 @@ fn db_function_cmd(
                 "no active Tcl interpreter for SQL function",
             ));
         };
-        let shimmered: std::collections::HashSet<String> =
-            with_active_interp(|i| i.shimmered_literals.clone()).unwrap_or_default();
+        // (a shimmered literal shares its integer representation only when the result is
+        // that literal object)
+        let shimmered: std::collections::HashSet<String> = with_active_interp(|i| {
+            i.result_literal
+                .as_ref()
+                .filter(|lit| i.shimmered_literals.contains(*lit))
+                .map(|lit| std::iter::once(lit.clone()).collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
         let typed = |s: &str| -> Value {
             if ret_type == "any" && !is_bytearray {
                 // (a string without a numeric representation is TEXT)

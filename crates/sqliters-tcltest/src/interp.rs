@@ -496,6 +496,10 @@ pub struct TclInterp<'scope> {
     literal_vars: std::collections::HashMap<(usize, String), String>,
     /// Literal strings that have acquired an integer representation that way.
     pub shimmered_literals: std::collections::HashSet<String>,
+    /// The last result when it is a literal object itself (`return LITERAL`, or `set VAR` while
+    /// VAR still holds the literal of its `set VAR LITERAL`): only such a result shares the
+    /// representation a shimmered literal has. Not swapped with the interpreter state.
+    pub result_literal: Option<String>,
     stdin_eof: bool,
     bg_children: Vec<Child>,
     timers: Vec<TimerEvent>,
@@ -543,6 +547,7 @@ impl<'scope> TclInterp<'scope> {
             numeric_reps: None,
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
+            result_literal: None,
             stdin_eof: false,
             bg_children: Vec::new(),
             timers: Vec::new(),
@@ -656,6 +661,7 @@ impl<'scope> TclInterp<'scope> {
             numeric_reps: None,
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
+            result_literal: None,
             stdin_eof: false,
             bg_children: Vec::new(),
             timers: Vec::new(),
@@ -782,6 +788,8 @@ impl<'scope> TclInterp<'scope> {
     }
 
     pub(crate) fn set_scalar(&mut self, raw_name: &str, val: TclScalar) -> Result<TclScalar, String> {
+        // (a new value object: no longer the literal of a `set VAR LITERAL`)
+        self.literal_vars.remove(&(self.current_frame, raw_name.to_owned()));
         let (is_global, base, idx) = self.parse_var_ref(raw_name);
         let start_frame = if is_global { 0 } else { self.current_frame };
         let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
@@ -1117,6 +1125,16 @@ impl<'scope> TclInterp<'scope> {
                 // (literal sharing: remember `set VAR LITERAL`, see `literal_vars`)
                 let literal_set = words.len() == 3 && words[0] == "set" && last_word_literal;
                 let set_var = (words.len() == 3 && words[0] == "set").then(|| words[1].clone());
+                if words[0] == "return" && words.len() == 2 {
+                    // (`return LITERAL` returns the literal object; `return [cmd]` / `return
+                    // $var` the object the substitution produced)
+                    if last_word_literal {
+                        self.result_literal = Some(words[1].clone());
+                    } else if self.result_literal.as_deref() != Some(words[1].as_str()) {
+                        self.result_literal = None;
+                    }
+                }
+                let is_proc = self.procs.contains_key(words[0].as_str());
                 last_result = self.dispatch_command_with_types(&words, &bytearrays)?;
                 if let Some(var) = set_var {
                     let key = (self.current_frame, var);
@@ -1125,6 +1143,13 @@ impl<'scope> TclInterp<'scope> {
                     } else {
                         self.literal_vars.remove(&key);
                     }
+                }
+                if words.len() == 2 && words[0] == "set" {
+                    let key = (self.current_frame, words[1].clone());
+                    self.result_literal =
+                        self.literal_vars.get(&key).filter(|lit| **lit == last_result).cloned();
+                } else if !is_proc {
+                    self.result_literal = None;
                 }
             }
         }
