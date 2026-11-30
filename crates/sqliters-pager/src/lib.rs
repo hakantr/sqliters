@@ -171,6 +171,9 @@ impl LockingMode {
     }
 }
 
+/// `SQLITE_MAX_DEFAULT_PAGE_SIZE`: the largest page size a sector size can select.
+const SQLITE_MAX_DEFAULT_PAGE_SIZE: u32 = 8192;
+
 /// Configuration options passed when opening a [`Pager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagerOpenOptions {
@@ -691,7 +694,25 @@ impl Pager {
             JournalMode::Delete
         };
 
-        let mut candidate_header = DatabaseHeader::new_with_page_size(options.default_page_size);
+        // sqlite3PagerOpen: a file opened for read/write takes the larger of the default page
+        // size and the sector size (setSectorSize: 512 under POWERSAFE_OVERWRITE), at most
+        // SQLITE_MAX_DEFAULT_PAGE_SIZE, as the page size of a database it creates.
+        let mut default_page_size = options.default_page_size;
+        if db_kind == DatabaseKind::NamedDisk
+            && !readonly
+            && let Some(f) = file.as_deref()
+        {
+            let sector = if f.device_characteristics() & sqliters_vfs::IOCAP_POWERSAFE_OVERWRITE != 0 {
+                512
+            } else {
+                let raw = f.sector_size();
+                if raw < 32 { 512 } else { raw.min(MAX_JOURNAL_SECTOR_BYTES) }
+            };
+            if default_page_size < sector {
+                default_page_size = sector.min(SQLITE_MAX_DEFAULT_PAGE_SIZE);
+            }
+        }
+        let mut candidate_header = DatabaseHeader::new_with_page_size(default_page_size);
         candidate_header.database_size_pages = 0;
 
         Ok(Self {
@@ -750,7 +771,7 @@ impl Pager {
             cache: {
                 // `sqlite3PagerOpen` → `sqlite3PcacheOpen(szPageDflt, nExtra, !memDb, ..)`, then
                 // `sqlite3BtreeOpen` → `sqlite3BtreeSetCacheSize(SQLITE_DEFAULT_CACHE_SIZE)`.
-                let mut c = PageCache::new(options.default_page_size, !is_memdb_backing);
+                let mut c = PageCache::new(default_page_size, !is_memdb_backing);
                 c.tr_id = pcache_trace_id(db_kind);
                 // (`sqlite3PagerSetFlags` runs when the pager is opened: cache spill is on)
                 pcache::pctr!(c, "TR|pc|flags|c={} spilloff=0", c.tr_id);
