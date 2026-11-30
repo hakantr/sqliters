@@ -3933,6 +3933,28 @@ fn native_open_error(error: std::io::Error, path: Option<&Path>) -> SqliteError 
     SqliteError::new(ErrorCode::CantOpen, message)
 }
 
+thread_local! {
+    static RELATIVE_BASE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the directory the OS VFS resolves relative paths against on this thread (`None`: the
+/// process working directory, as the OS does). The Tcl test harness keeps its own working
+/// directory per interpreter instead of calling chdir, and sets it here so that relative names
+/// read back from files (super-journal names) resolve as they would in testfixture.
+pub fn set_thread_relative_base(dir: Option<PathBuf>) {
+    RELATIVE_BASE.with(|b| *b.borrow_mut() = dir);
+}
+
+fn rebase_relative(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if path.is_relative()
+        && !path.as_os_str().is_empty()
+        && let Some(base) = RELATIVE_BASE.with(|b| b.borrow().clone())
+    {
+        return std::borrow::Cow::Owned(base.join(path));
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 impl Vfs for OsVfs {
     fn name(&self) -> &str {
         if cfg!(unix) {
@@ -3966,6 +3988,8 @@ impl Vfs for OsVfs {
                 "SQLITE_OPEN_AUTOPROXY locking style is not supported",
             ));
         }
+        let rebased = path.map(rebase_relative);
+        let path = rebased.as_deref();
 
         #[cfg(unix)]
         let anonymous_temp = path.is_none() && !flags.is_readonly()
@@ -4264,14 +4288,15 @@ impl Vfs for OsVfs {
     }
 
     fn delete(&self, path: &Path, sync_dir: bool) -> Result<()> {
-        Self::delete_path(path, sync_dir, false)
+        Self::delete_path(&rebase_relative(path), sync_dir, false)
     }
 
     fn delete_existing(&self, path: &Path, sync_dir: bool) -> Result<()> {
-        Self::delete_path(path, sync_dir, true)
+        Self::delete_path(&rebase_relative(path), sync_dir, true)
     }
 
     fn exists(&self, path: &Path) -> Result<bool> {
+        let path = &*rebase_relative(path);
         #[cfg(unix)]
         {
             // unixAccess (os_unix.c:6899): xAccess treats an empty regular
@@ -4291,6 +4316,7 @@ impl Vfs for OsVfs {
     }
 
     fn full_pathname(&self, path: &Path) -> Result<PathBuf> {
+        let path = &*rebase_relative(path);
         #[cfg(unix)]
         {
             let (resolved, _) = sys::unix::unix_full_pathname(path)?;

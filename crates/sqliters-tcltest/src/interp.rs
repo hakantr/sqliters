@@ -586,6 +586,9 @@ impl<'scope> TclInterp<'scope> {
     }
 
     pub fn new(cwd: PathBuf, host: Option<crate::harness::SharedHost>) -> Self {
+        if host.is_some() && !cwd.as_os_str().is_empty() {
+            sqliters_vfs::set_thread_relative_base(Some(cwd.clone()));
+        }
         let mut global = CallFrame::default();
         if host.is_some() {
             global.vars.insert(
@@ -1490,6 +1493,7 @@ impl<'scope> TclInterp<'scope> {
             "cd" => {
                 if let Some(dir) = args.first() {
                     let p = self.resolve_path(dir);
+                    sqliters_vfs::set_thread_relative_base(Some(p.clone()));
                     self.cwd = p;
                 }
                 Ok(String::new())
@@ -4041,7 +4045,11 @@ impl<'scope> TclInterp<'scope> {
             if (opt == "-translation" || opt == "-encoding")
                 && let Some(ch) = self.channels.get_mut(chan_id)
             {
-                ch.set_binary(val.eq_ignore_ascii_case("binary"));
+                // (iso8859-1 maps characters 0-255 to the same bytes, as the binary encoding does)
+                ch.set_binary(
+                    val.eq_ignore_ascii_case("binary")
+                        || (opt == "-encoding" && val.eq_ignore_ascii_case("iso8859-1")),
+                );
             }
             if opt == "-blocking"
                 && let Some(OpenChannel::Pipe { blocking, stdout, .. }) = self.channels.get_mut(chan_id)
