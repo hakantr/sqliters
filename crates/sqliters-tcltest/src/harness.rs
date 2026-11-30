@@ -6622,6 +6622,12 @@ fn cleanup_statement_result(
     }
 }
 
+/// `sqlite3TestTextToPtr()` of a handle text that is the NULL pointer ("0", "0x0", ...).
+fn is_null_ptr_text(text: &str) -> bool {
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b == b'0')
+}
+
 fn cmd_stmt_reset(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
     if args.len() != 1 {
         return Err(TclControl::Error(
@@ -6629,7 +6635,9 @@ fn cmd_stmt_reset(host: &SharedHost, interp: &mut TclInterp, args: &[String]) ->
         ));
     }
     let id = args[0].as_str();
-    if id.is_empty() {
+    // (sqlite3TestTextToPtr: "0" is the NULL statement, which sqlite3_reset() and
+    // sqlite3_finalize() accept)
+    if id.is_empty() || is_null_ptr_text(id) {
         return Ok("SQLITE_OK".to_string());
     }
 
@@ -6680,7 +6688,9 @@ fn cmd_stmt_finalize(
         ));
     }
     let id = args[0].as_str();
-    if id.is_empty() {
+    // (sqlite3TestTextToPtr: "0" is the NULL statement, which sqlite3_reset() and
+    // sqlite3_finalize() accept)
+    if id.is_empty() || is_null_ptr_text(id) {
         return Ok("SQLITE_OK".to_string());
     }
 
