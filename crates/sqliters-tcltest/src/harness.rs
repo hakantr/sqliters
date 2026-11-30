@@ -1213,6 +1213,11 @@ impl Vfs for HarnessVfs {
     }
 
     fn temporary_directory_writable(&self, path: &Path) -> bool {
+        // unixAccess(): SimulateIOError( return SQLITE_IOERR_ACCESS; ) - the PRAGMA reports a
+        // failing xAccess as "not a writable directory"
+        if self.counters.check_io_fault(extended::SQLITE_IOERR_ACCESS, true).is_err() {
+            return false;
+        }
         self.inner.temporary_directory_writable(path)
     }
 
