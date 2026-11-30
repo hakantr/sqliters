@@ -7599,9 +7599,24 @@ fn eval_tcl_scalar(
     script: &str,
     db_id: DbId,
     sql: Option<&mut dyn ScopedScalarSql>,
+    words: Option<(&[String], &[bool])>,
 ) -> Option<(TclResult<String>, bool)> {
+    // (tclSqlFunc: Tcl_EvalObjEx(pCmd, TCL_EVAL_DIRECT) of the command's words, a BLOB
+    // argument being a byte-array object)
+    let run = |interp: &mut TclInterp<'_>| match words {
+        Some((words, types)) => interp.dispatch_command_with_types(words, types),
+        None => interp.eval(script),
+    };
     let Some(sql) = sql else {
-        return eval_global_in_active_interp(script);
+        return with_active_interp(|interp| {
+            let saved_frame = interp.frame_idx_internal();
+            interp.set_frame_idx_internal(0);
+            interp.last_result_is_bytearray = false;
+            let res = run(interp);
+            let is_bytearray = interp.last_result_is_bytearray;
+            interp.set_frame_idx_internal(saved_frame);
+            (res, is_bytearray)
+        });
     };
     with_active_interp(|interp| {
         let host = interp.host.clone()?;
@@ -7609,7 +7624,7 @@ fn eval_tcl_scalar(
         interp.set_frame_idx_internal(0);
         interp.last_result_is_bytearray = false;
         let mut command = ScopedScalarDb { host, db_id, sql };
-        let result = interp.with_scoped_command(&mut command, |interp| interp.eval(script));
+        let result = interp.with_scoped_command(&mut command, run);
         let is_bytearray = interp.last_result_is_bytearray;
         interp.set_frame_idx_internal(saved_frame);
         Some((result, is_bytearray))
@@ -7624,9 +7639,10 @@ fn eval_tcl_scalar_typed(
     db_id: DbId,
     sql: Option<&mut dyn ScopedScalarSql>,
     reps: std::collections::HashMap<String, bool>,
+    words: Option<(&[String], &[bool])>,
 ) -> Option<(TclResult<String>, bool, std::collections::HashMap<String, bool>)> {
     let saved = with_active_interp(|interp| Some(interp.numeric_reps.replace(reps))).flatten();
-    let res = eval_tcl_scalar(script, db_id, sql);
+    let res = eval_tcl_scalar(script, db_id, sql, words);
     let reps = with_active_interp(|interp| {
         let mine = interp.numeric_reps.take();
         interp.numeric_reps = saved.clone().flatten();
@@ -7705,9 +7721,11 @@ fn db_function_cmd(
     let cmd_words = parse_list(script_cmd).unwrap_or_else(|_| vec![script_cmd.clone()]);
     conn.register_scoped_scalar_function(func_name, n_arg, flags, move |vals, sql| {
         let mut call_words = cmd_words.clone();
+        let mut word_types = vec![false; call_words.len()];
         // (tclSqlFunc: an INTEGER / FLOAT argument is a Tcl wide-int / double object)
         let mut reps = std::collections::HashMap::new();
         for v in vals {
+            word_types.push(matches!(v.value, Value::Blob(_)));
             // tclSqlFunc(): a NULL argument is the connection's nullvalue
             if v.value.is_null() {
                 call_words.push(db_nullvalue(db_id));
@@ -7722,7 +7740,8 @@ fn db_function_cmd(
             }
         }
         let call_line = format_list(&call_words);
-        let Some((eval_res, is_bytearray, reps)) = eval_tcl_scalar_typed(&call_line, db_id, sql, reps) else {
+        let words = word_types.contains(&true).then_some((call_words.as_slice(), word_types.as_slice()));
+        let Some((eval_res, is_bytearray, reps)) = eval_tcl_scalar_typed(&call_line, db_id, sql, reps, words) else {
             return Err(SqliteError::new(
                 ErrorCode::Error,
                 "no active Tcl interpreter for SQL function",

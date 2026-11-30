@@ -1536,6 +1536,8 @@ impl<'scope> TclInterp<'scope> {
             "expr" => {
                 let expr_str = args.join(" ");
                 let val = eval_expr(self, &expr_str)?;
+                // (expr's result is a new number or string object, never a byte array)
+                self.last_result_is_bytearray = false;
                 let out = val.to_tcl_string();
                 if let Some(reps) = self.numeric_reps.as_mut() {
                     match val {
