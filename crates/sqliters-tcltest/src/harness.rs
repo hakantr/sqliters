@@ -4709,15 +4709,20 @@ impl Drop for BestIndexMemoGuard {
     }
 }
 
-/// Whether [`take_eval_statement`] would find `sql` in the statement cache.
-fn eval_statement_cached(host: &SharedHost, db_id: DbId, sql: &str) -> bool {
+/// Whether [`take_eval_statement`] would find `sql` in the statement cache: `Some(true)` for a
+/// statement prepared against the current state, `Some(false)` for an expired one (prepared
+/// again before it runs, as in C), `None` when it is not cached.
+fn eval_statement_cached(host: &SharedHost, db_id: DbId, sql: &str) -> Option<bool> {
     let sql = cache_sql(sql);
     let h = host.borrow();
-    let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else { return false };
-    db.eval_statements.iter().any(|stmt| {
-        let key = cache_sql(stmt.sql());
-        !key.is_empty() && sql.starts_with(key) && (sql.len() == key.len() || key.ends_with(';'))
-    })
+    let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else { return None };
+    db.eval_statements
+        .iter()
+        .find(|stmt| {
+            let key = cache_sql(stmt.sql());
+            !key.is_empty() && sql.starts_with(key) && (sql.len() == key.len() || key.ends_with(';'))
+        })
+        .map(|stmt| !stmt.c_expired())
 }
 
 fn checkout_eval_statement(
@@ -4895,8 +4900,16 @@ fn db_eval(
         let machine_runs = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
         let memo_guard = BestIndexMemoGuard(machine_runs && sqliters_core::begin_best_index_memo());
         let sort_key = (db_id.0, cache_sql(rem).to_owned());
+        let cached = eval_statement_cached(host, db_id, rem);
         let sort_count = match EVAL_SORT_COUNTS.with(|m| m.borrow().get(&sort_key).copied()) {
-            Some(n) if eval_statement_cached(host, db_id, rem) => n,
+            Some(n) if cached == Some(true) => n,
+            // (an expired cached statement is prepared again when it runs: that prepare asks
+            // the virtual tables, the probe does not)
+            _ if cached == Some(false) => {
+                let n = conn.select_temp_sort_count_without_vtab_calls(rem);
+                EVAL_SORT_COUNTS.with(|m| m.borrow_mut().insert(sort_key, n));
+                n
+            }
             _ => {
                 let n = if machine_runs {
                     let _interp_guard = enter_interp_scope(interp);

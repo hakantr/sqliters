@@ -5766,6 +5766,13 @@ impl Connection {
         u32::from(self.select_uses_temp_sort_by_plan(sql))
     }
 
+    /// [`Self::select_temp_sort_count`] without asking virtual tables for their plans: for a
+    /// statement that will be prepared again when it next runs (its own prepare asks them).
+    #[doc(hidden)]
+    pub fn select_temp_sort_count_without_vtab_calls(&self, sql: &str) -> u32 {
+        cgen::without_best_index_calls(|| self.select_temp_sort_count(sql))
+    }
+
     fn select_uses_temp_sort_by_plan(&self, sql: &str) -> bool {
         if !sql.to_ascii_uppercase().contains("ORDER") {
             return false;
