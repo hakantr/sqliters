@@ -10859,13 +10859,11 @@ impl Statement {
             vdbe_host::machine_write_program(inner, stmt, raw_sql, bound_partial)
         };
         let (mut route, mut loaded) = compile(inner);
-        // sqlite3LocateTable sets checkSchema on a missing table. An external connection
-        // may already have created that table in WAL while this catalog was idle.
+        // An error that sets Parse.checkSchema (a missing table or column, ...) makes
+        // sqlite3Prepare call schemaIsValid: another connection may have changed the schema
+        // since this catalogue was read, and the statement is then prepared once more.
         if matches!(&route, vdbe_host::WriteRoute::Error { code, message, .. }
-            if *code == ErrorCode::Error as i32 && message.starts_with("no such table: "))
-            && inner.db_set.slots().iter().any(|slot| {
-                slot.btree.as_ref().is_some_and(|bt| bt.transaction_state() == TransactionState::Open)
-            })
+            if *code == ErrorCode::Error as i32 && c_sets_check_schema(message))
             && inner.ensure_schemas_loaded_for_prepare(true)?
         {
             (route, loaded) = compile(inner);
@@ -11571,11 +11569,12 @@ impl Statement {
             Err(err)
                 if needs_schema
                     && err.code == ErrorCode::Error
-                    && inner.db_set.slots().iter().any(|s| {
-                        s.btree
-                            .as_ref()
-                            .is_some_and(|bt| bt.transaction_state() == TransactionState::Open)
-                    }) =>
+                    && (c_sets_check_schema(&err.message)
+                        || inner.db_set.slots().iter().any(|s| {
+                            s.btree
+                                .as_ref()
+                                .is_some_and(|bt| bt.transaction_state() == TransactionState::Open)
+                        })) =>
             {
                 // Cached schema might be stale due to an external writer: check on-disk cookies once!
                 if inner.ensure_schemas_loaded_for_prepare(true)? {
@@ -23072,4 +23071,20 @@ fn select_has_right_join_using(sel: &sqliters_syntax::SelectStmt) -> bool {
     sel.ctes.iter().any(|c| select_has_right_join_using(&c.query))
         || core(&sel.body.head)
         || sel.body.compounds.iter().any(|(_, c)| core(c))
+}
+
+/// The errors after which C's parser sets `Parse.checkSchema`, so that sqlite3Prepare calls
+/// schemaIsValid (the cookie of every database read again, a stale schema reset and the
+/// statement prepared once more): a missing table, view, column, index or trigger, and a
+/// CREATE TABLE or VIEW that fails in sqlite3StartTable (build.c begin_table_error).
+fn c_sets_check_schema(message: &str) -> bool {
+    message.starts_with("no such table: ")
+        || message.starts_with("no such view: ")
+        || message.starts_with("no such column: ")
+        || message.starts_with("no such index: ")
+        || message.starts_with("no such trigger: ")
+        || message.starts_with("there is already an index named ")
+        || (message.starts_with("table ") && message.contains(" has no column named "))
+        || (message.starts_with("table ") && message.ends_with(" already exists"))
+        || (message.starts_with("view ") && message.ends_with(" already exists"))
 }
