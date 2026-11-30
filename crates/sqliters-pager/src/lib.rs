@@ -3635,6 +3635,9 @@ impl Pager {
     pub fn set_pragma_page_size(&mut self, size: i32) {
         let Ok(mut size) = u32::try_from(size) else { return; };
         if self.page_size_fixed || !DatabaseHeader::is_valid_page_size(size) { return; }
+        // sqlite3PagerSetPagesize() changes the size only while no page is referenced
+        // (sqlite3PcacheRefCount()==0): a b-tree transaction holds page 1
+        if self.state != TransactionState::Open { return; }
         if size == 512 && self.header.reserved_bytes > 32 { size = 1024; }
         if size != self.header.page_size {
             self.notify_backup_restart();
