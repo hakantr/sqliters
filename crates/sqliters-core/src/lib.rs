@@ -100,7 +100,8 @@ pub use execution_context::{
     CollationCallback, CollationRegistry, CommitCoordinatorHooks, CommitHookCallback,
     ExecutionContext, FallibleCollationCallback, FunctionRegistry, MutationContext, MutationOrigin,
     MutationPipeline, MutationRow, ProgressCallback, ProgressTracker, RollbackHookCallback,
-    ScalarFunctionCallback, ScalarFunctionDef, TraceHookCallback, UpdateHookCallback,
+    ScalarFunctionCallback, ScalarFunctionDef, TraceHookCallback, TraceV2Callback, TraceV2Event,
+    UpdateHookCallback, TRACE_CLOSE, TRACE_PROFILE, TRACE_ROW, TRACE_STMT,
     UpdateHookEvent, WindowAggregateInstance, WindowFunctionDef,
 };
 pub use schema::{
@@ -1225,6 +1226,8 @@ pub(crate) struct ConnectionInner {
     pub(crate) trace_hook: Option<TraceHookCallback>,
     /// The trace hook is the legacy `sqlite3_trace` one (expanded SQL text).
     pub(crate) trace_legacy: bool,
+    /// `sqlite3_trace_v2`: the event mask and the callback.
+    pub(crate) trace_v2: Option<(u32, TraceV2Callback)>,
     pub(crate) strict_subtype: bool,
     pub(crate) explicit_tx: bool,
     pub(crate) implicit_savepoint_tx: bool,
@@ -4052,6 +4055,7 @@ impl Connection {
             authorizer: AuthorizerSlot::default(),
             trace_hook: None,
             trace_legacy: false,
+            trace_v2: None,
             strict_subtype: true,
             explicit_tx: false,
             implicit_savepoint_tx: false,
@@ -4141,6 +4145,12 @@ impl Connection {
         if matches!(inner.state, ConnectionState::Closed) {
             drop(session);
             return Ok(());
+        }
+        // sqlite3Close: "if( db->mTrace & SQLITE_TRACE_CLOSE )" first
+        if let Some((mask, ref mut cb)) = inner.trace_v2
+            && mask & TRACE_CLOSE != 0
+        {
+            cb(TraceV2Event::Close { db: shared.conn_id });
         }
 
         // `connectionIsBusy()` (`main.c`): an unfinalized statement, or a database of this
@@ -5706,7 +5716,21 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.trace_legacy = false;
+        inner.trace_v2 = None;
         inner.trace_hook = hook;
+        Ok(())
+    }
+
+    /// `sqlite3_trace_v2(db, mask, xCallback, pCtx)`: the events of `mask` (TRACE_STMT,
+    /// TRACE_PROFILE, TRACE_ROW, TRACE_CLOSE) go to `hook`; it takes the place of any other
+    /// trace callback (C keeps one).
+    pub fn trace_v2(&self, mask: u32, hook: Option<TraceV2Callback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.trace_hook = None;
+        inner.trace_legacy = false;
+        inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| (mask, h));
         Ok(())
     }
 
@@ -5717,6 +5741,7 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.trace_legacy = hook.is_some();
+        inner.trace_v2 = None;
         inner.trace_hook = hook;
         Ok(())
     }
@@ -6893,6 +6918,8 @@ pub struct Statement {
     // A bind-triggered generated reprepare may consider a scoped partial-index value.
     c_write_expired_by_binding: bool,
     c_reprepare_count: u32,
+    /// `Vdbe.startTime`: when the statement first stepped while SQLITE_TRACE_PROFILE was on.
+    profile_start: Option<std::time::Instant>,
     c_reprepare_after_schema_check: bool,
     column_names: Vec<String>,
     /// Names from the current prepare of an ordinary SELECT using column-name flags.
@@ -9227,6 +9254,7 @@ impl ConnectionInner {
         if !matches!(self.state, ConnectionState::Open)
             || vdbe_host::exec_switch_on()
             || self.trace_hook.is_some()
+            || self.trace_v2.is_some()
             || self.authorizer.is_some()
             || self.db_set.c_query_only()
             || self.count_changes
@@ -11476,6 +11504,7 @@ impl Statement {
             c_nested_extended_codes: true,
             c_write_expired_by_binding: false,
             c_reprepare_count: 0,
+            profile_start: None,
             c_reprepare_after_schema_check: false,
             column_names: artifacts.column_names,
             preserve_prepared_column_names,
@@ -11508,6 +11537,11 @@ impl Statement {
     #[inline]
     pub fn prepare_mode(&self) -> PrepareMode {
         self.mode
+    }
+
+    /// The number standing for this statement in trace events.
+    fn trace_stmt_id(&self) -> u64 {
+        self.handle_id.map_or(0, |h| h.0)
     }
 
     /// `sqlite3_expanded_sql(pStmt)`: the statement text with each host parameter replaced by
@@ -12094,6 +12128,18 @@ impl Statement {
     pub fn reset(&mut self) -> Result<()> {
         self.c_v1_expired_before_run = false;
         self.deferred_error = None;
+        if self.profile_start.is_some() {
+            // sqlite3_reset: checkProfileCallback
+            let shared = Arc::clone(&self.shared);
+            let mut session = shared.enter()?;
+            let inner = session.inner_mut();
+            if let (Some(start), Some((mask, cb))) = (self.profile_start.take(), inner.trace_v2.as_mut())
+                && *mask & TRACE_PROFILE != 0
+            {
+                let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+                cb(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos });
+            }
+        }
         if (matches!(self.lifecycle, StatementLifecycle::Ready)
             || (self.category != Some(StmtCategory::Read)
                 && matches!(self.lifecycle, StatementLifecycle::Halted { last_error: None })))
@@ -12720,6 +12766,8 @@ impl Statement {
                     || self.compiled_schema_generation != inner.schema_generation
                     || self.compiled_v1_expire_generation != inner.v1_expire_generation
                     || inner.trace_hook.is_some()
+        || inner.trace_v2.is_some()
+                    || inner.trace_v2.is_some()
                     || inner.authorizer.is_some()
                     || inner.progress.is_enabled()
                     || inner.db_set.c_defer_foreign_keys()
@@ -13080,6 +13128,26 @@ impl Statement {
         });
         let prev_stmt = inner.db_set.vtab_registry_mut().enter_stmt(self.handle_id.map(|h| h.0));
         let result = self.step_in_session_impl(shared, inner);
+        // vdbe.c OP_ResultRow: SQLITE_TRACE_ROW; sqlite3Step: the profile callback once the
+        // statement stops returning rows
+        if let Some((mask, ref mut cb)) = inner.trace_v2 {
+            let stmt_id = self.handle_id.map_or(0, |h| h.0);
+            match result {
+                Ok(StepResult::Row(_)) => {
+                    if mask & TRACE_ROW != 0 {
+                        cb(TraceV2Event::Row { stmt: stmt_id });
+                    }
+                }
+                _ => {
+                    if let Some(start) = self.profile_start.take()
+                        && mask & TRACE_PROFILE != 0
+                    {
+                        let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+                        cb(TraceV2Event::Profile { stmt: stmt_id, nanos });
+                    }
+                }
+            }
+        }
         inner.db_set.vtab_registry_mut().enter_stmt(prev_stmt);
         if let (Some((message, offset, prior_code)), Err(error)) = (prior_diagnostic, &result)
             && !self.read_io_during_prepare
@@ -13316,6 +13384,16 @@ impl Statement {
             } else {
                 std::borrow::Cow::Borrowed(self.raw_sql.as_str())
             };
+            if let Some((mask, ref mut cb)) = inner.trace_v2 {
+                let stmt_id = self.trace_stmt_id();
+                if mask & TRACE_STMT != 0 {
+                    cb(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql });
+                }
+                // sqlite3Step: startTime for SQLITE_TRACE_PROFILE
+                if mask & TRACE_PROFILE != 0 {
+                    self.profile_start = Some(std::time::Instant::now());
+                }
+            }
             if let Some(ref mut cb) = inner.trace_hook
                 && let Err(e) =
                     execution_context::catch_infallible_callback_panic("trace_hook", || {
@@ -22696,6 +22774,8 @@ pub(crate) fn expand_sql(raw: &str, params: &[Value], named: &HashMap<String, us
                 out.push_str(&String::from_utf8_lossy(&b));
             }
             Some(Value::Text(t)) => {
+                // ("'%.*q'": the text ends at a NUL)
+                let t = t.split('\0').next().unwrap_or("");
                 out.push('\'');
                 out.push_str(&t.replace('\'', "''"));
                 out.push('\'');

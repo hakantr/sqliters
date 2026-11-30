@@ -1378,6 +1378,29 @@ pub type UpdateHookCallback = Box<dyn FnMut(RowMutationOp, &str, &str, i64) + Se
 /// Callback invoked when a top-level SQL statement begins execution (`sqlite3_trace_v2` / `SQLITE_TRACE_STMT`).
 pub type TraceHookCallback = Box<dyn FnMut(&str) + Send>;
 
+/// `SQLITE_TRACE_STMT` / `SQLITE_TRACE_PROFILE` / `SQLITE_TRACE_ROW` / `SQLITE_TRACE_CLOSE`.
+pub const TRACE_STMT: u32 = 0x01;
+pub const TRACE_PROFILE: u32 = 0x02;
+pub const TRACE_ROW: u32 = 0x04;
+pub const TRACE_CLOSE: u32 = 0x08;
+
+/// One `sqlite3_trace_v2` event. Statements and the connection are identified by numbers
+/// standing for C's pointers.
+#[derive(Debug, Clone, Copy)]
+pub enum TraceV2Event<'a> {
+    /// A statement starts running: its unexpanded text.
+    Stmt { stmt: u64, sql: &'a str },
+    /// A statement finished: the nanoseconds since its first step.
+    Profile { stmt: u64, nanos: i64 },
+    /// A statement produced a row.
+    Row { stmt: u64 },
+    /// The connection is closing.
+    Close { db: u64 },
+}
+
+/// The `sqlite3_trace_v2` callback.
+pub type TraceV2Callback = Box<dyn FnMut(TraceV2Event<'_>) + Send>;
+
 /// Connection-level `vdbeCommit` and rollback hook state (`sqlite3_commit_hook` + `sqlite3_rollback_hook` + Phase 7 virtual table stubs).
 #[derive(Default)]
 pub struct CommitCoordinatorHooks {

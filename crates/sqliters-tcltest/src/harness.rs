@@ -315,6 +315,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_stmt_status", "sqlite3_stmt_status"),
     ("sqlite3_normalize", "sqlite3_normalize"),
     ("btree_varint_test", "btree_varint_test"),
+    ("sqlite3_expanded_sql", "sqlite3_expanded_sql"),
     ("sqlite3_quota_glob", "sqlite3_quota_glob"),
     ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
     ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
@@ -2910,6 +2911,17 @@ fn dispatch_host_builtin(
         "sqlite3_column_blob" => cmd_col_blob(host, args),
         "sqlite3_sql" => cmd_stmt_sql(host, args),
         "sqlite3_stmt_busy" => cmd_stmt_busy(host, args),
+        // test1.c test_ex_sql: STMT
+        "sqlite3_expanded_sql" => {
+            let [id] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} STMT\"")));
+            };
+            let h = host.borrow();
+            match h.stmts.get(id.as_str()) {
+                Some(StmtSlot::Present(rec)) => Ok(rec.stmt.expanded_sql()),
+                _ => Ok(String::new()),
+            }
+        }
         // test1.c test_stmt_status: STMT PARAMETER RESETFLAG
         "sqlite3_stmt_status" => {
             let [id, op_name, reset] = args else {
@@ -7319,20 +7331,60 @@ fn db_trace_v2_cmd(
     let Some(proc_arg) = args.first() else {
         return Ok(prev);
     };
+    // tclsqlite.c DB_TRACE_V2: MASK is a list of trace types (Tcl_GetIndexFromObj, unique
+    // prefixes) or integers; without it, SQLITE_TRACE_STMT
+    let mask: u32 = match args.get(1) {
+        None => sqliters_core::TRACE_STMT,
+        Some(list) => {
+            const TYPES: [(&str, u32); 4] = [
+                ("statement", sqliters_core::TRACE_STMT),
+                ("profile", sqliters_core::TRACE_PROFILE),
+                ("row", sqliters_core::TRACE_ROW),
+                ("close", sqliters_core::TRACE_CLOSE),
+            ];
+            let mut m = 0u32;
+            for word in parse_list(list).map_err(TclControl::Error)? {
+                let exact = TYPES.iter().find(|(n, _)| *n == word);
+                let prefixed: Vec<_> = TYPES.iter().filter(|(n, _)| !word.is_empty() && n.starts_with(word.as_str())).collect();
+                if let Some(&(_, b)) = exact.or(if prefixed.len() == 1 { prefixed.first().copied() } else { None }) {
+                    m |= b;
+                } else if let Some(v) = parse_tcl_int(word.trim()) {
+                    m |= v as u32;
+                } else {
+                    return Err(TclControl::Error(format!(
+                        "bad trace type \"{word}\": must be statement, profile, row, or close"
+                    )));
+                }
+            }
+            m
+        }
+    };
     if proc_arg.is_empty() {
         cb_meta.borrow_mut().trace_v2.clear();
-        conn.trace_hook(None)
+        conn.trace_v2(0, None)
             .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     } else {
         cb_meta.borrow_mut().trace_v2 = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.trace_hook(Some(Box::new(move |sql| {
-            let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
-            words.push("0".to_string());
-            words.push(sql.to_string());
-            let call_line = format_list(&words);
-            let _ = eval_global_in_active_interp(&call_line);
-        })))
+        conn.trace_v2(
+            mask,
+            Some(Box::new(move |ev| {
+                let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
+                match ev {
+                    sqliters_core::TraceV2Event::Stmt { stmt, sql } => {
+                        words.push(stmt.to_string());
+                        words.push(sql.to_string());
+                    }
+                    sqliters_core::TraceV2Event::Profile { stmt, nanos } => {
+                        words.push(stmt.to_string());
+                        words.push(nanos.to_string());
+                    }
+                    sqliters_core::TraceV2Event::Row { stmt } => words.push(stmt.to_string()),
+                    sqliters_core::TraceV2Event::Close { db } => words.push(db.to_string()),
+                }
+                let _ = eval_global_in_active_interp(&format_list(&words));
+            })),
+        )
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
     Ok(String::new())
