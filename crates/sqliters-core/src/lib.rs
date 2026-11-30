@@ -1794,7 +1794,6 @@ impl Drop for ConnectionShared {
                     ..
                 } => {
                     if let Some(slot) = inner.db_set.slot_by_instance_mut(dst_instance_id) {
-                        slot.active_backups = slot.active_backups.saturating_sub(1);
                         if in_write_tx && let Some(ref mut bt) = slot.btree {
                             bt.pager_mut().backup_reset_raw_staging();
                             if bt.transaction_state() == TransactionState::Write {
@@ -3591,7 +3590,6 @@ impl ConnectionInner {
                     active_lease,
                 } => {
                     if let Some(slot) = self.db_set.slot_by_instance_mut(dst_instance_id) {
-                        slot.active_backups = slot.active_backups.saturating_sub(1);
                         if in_write_tx && let Some(ref mut bt) = slot.btree {
                             bt.pager_mut().backup_reset_raw_staging();
                             if bt.transaction_state() == TransactionState::Write {

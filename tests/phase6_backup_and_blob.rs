@@ -432,12 +432,16 @@ fn backup_drop_before_done_rolls_back_destination_and_guarded_close_detach() {
     assert_eq!(close_err.error.code, ErrorCode::Busy);
     let dst = close_err.connection;
 
-    // Also test `DETACH` guard on `aux` when a backup targets `aux`:
+    // A backup that targets `aux` and has not stepped does not hold it (C counts the backup
+    // on the source b-tree only): `DETACH aux` succeeds, and the backup then no longer finds
+    // its destination by name.
     {
-        let bkp_aux = src.backup_init("main", &dst, "aux").unwrap();
-        let detach_err = dst.execute("DETACH aux;").unwrap_err();
-        assert_eq!(detach_err.code, ErrorCode::Locked);
-        bkp_aux.finish().unwrap();
+        let mut bkp_aux = src.backup_init("main", &dst, "aux").unwrap();
+        dst.execute("DETACH aux;").unwrap();
+        let step_err = bkp_aux.step(1).unwrap_err();
+        assert_eq!(step_err.code, ErrorCode::Error);
+        assert_eq!(step_err.message, "unknown database aux");
+        assert_eq!(bkp_aux.finish().unwrap_err().code, ErrorCode::Error);
     }
 
     // Dropping `bkp` before reaching `Done` must roll back `dst`'s partial write transaction!
@@ -445,7 +449,6 @@ fn backup_drop_before_done_rolls_back_destination_and_guarded_close_detach() {
 
     let rows = dst.query_quick("SELECT v FROM keep_me;");
     assert_eq!(rows, vec![vec![Value::Text("untouched".into())]]);
-    dst.execute("DETACH aux;").unwrap();
     dst.try_close()
         .expect("dst.try_close() must succeed after Backup is dropped");
 }

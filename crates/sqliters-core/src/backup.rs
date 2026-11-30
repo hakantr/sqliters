@@ -50,6 +50,9 @@ pub struct Backup {
     src_instance_id: SchemaInstanceId,
     dst: Arc<ConnectionShared>,
     dst_instance_id: SchemaInstanceId,
+    /// `p->zDestDb`: until the destination is locked, each step looks it up by this name
+    /// (`findBtree`), so a database detached and attached again under it is the one used.
+    dst_db_name: String,
     dst_handle_id: Option<HandleId>,
     tracker: Arc<Mutex<BackupTracker>>,
     i_next: Pgno,
@@ -207,9 +210,7 @@ impl Backup {
             src_slot_mut.active_backups += 1;
             src_slot_mut.attach_backup_tracker(Arc::clone(&tracker));
 
-            let dst_slot_mut = dst_inner.db_set.slot_mut(dst_db_id).unwrap();
-            dst_slot_mut.active_backups += 1;
-
+            // (only the source b-tree counts the backup, `p->pSrc->nBackup++`)
             let dst_handle_id = dst_inner.register_handle(HandleKind::BackupDestination);
             (src_instance_id, dst_instance_id, dst_handle_id, tracker)
         };
@@ -219,6 +220,7 @@ impl Backup {
             src_instance_id,
             dst: dst_shared,
             dst_instance_id,
+            dst_db_name: dst_db.to_owned(),
             dst_handle_id: Some(dst_handle_id),
             tracker,
             i_next: 1,
@@ -290,14 +292,21 @@ impl Backup {
                 "source database is no longer attached",
             ));
         };
-        let Some(dst_db_id) = dst_inner
-            .db_set
-            .find_db_id_by_instance(self.dst_instance_id)
-        else {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                "destination database is no longer attached",
-            ));
+        // "if( (pDest = p->pDest)==0 ){ pDest = findBtree(p->pDestDb, p->pDestDb, p->zDestDb); }"
+        let dst_db_id = if self.dest_locked {
+            dst_inner.db_set.find_db_id_by_instance(self.dst_instance_id)
+        } else {
+            let found = dst_inner.db_set.find_db_id(&self.dst_db_name);
+            if let Some(id) = found
+                && let Some(slot) = dst_inner.db_set.slot(id)
+            {
+                self.dst_instance_id = slot.schema_instance_id;
+            }
+            found
+        };
+        let Some(dst_db_id) = dst_db_id else {
+            // sqlite3ErrorWithMsg(pErrorDb, SQLITE_ERROR, "unknown database %s", zDb)
+            return Err(SqliteError::new(ErrorCode::Error, format!("unknown database {}", self.dst_db_name)));
         };
 
         // 1. Reject if `src` is currently in an uncommitted write transaction on `src_slot`.
@@ -723,7 +732,6 @@ impl Backup {
 
         let mut rb_res = Ok(());
         if let Some(dst_slot) = dst_inner.db_set.slot_by_instance_mut(self.dst_instance_id) {
-            dst_slot.active_backups = dst_slot.active_backups.saturating_sub(1);
             if self.dest_locked
                 && !self.is_done
                 && let Some(ref mut dst_bt) = dst_slot.btree
