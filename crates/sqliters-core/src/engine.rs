@@ -45908,18 +45908,42 @@ fn rename_table_in_catalogue(
         if !subj.virtual_table {
             crate::schema::bump_schema_cookie(bt)?;
         }
-        // (3) "UPDATE sqlite_sequence SET name = <new> WHERE name = <old>".
+        // (3) "UPDATE sqlite_sequence SET name = <new> WHERE name = <old>": the table's
+        // `name` column, whatever shape a writable schema gave the table.
         if let Some(seq_tbl) = seq_tbl_opt {
             let enc = bt.encoding();
-            let rows = scan_table_incremental(bt, seq_tbl.root_pgno)?;
-            for (rid, payload) in rows {
-                let cols = decode_record_with_encoding(&payload, enc)?;
-                if cols.len() >= 2 && cols[0].as_str() == Some(subj.name) {
-                    let rec = encode_record_with_encoding(
-                        &[Value::Text(new_name.clone()), cols[1].clone()],
-                        enc,
-                    );
-                    bt.insert_table(seq_tbl.root_pgno, rid, &rec)?;
+            let Some((name_col, _)) = seq_tbl.find_column("name") else {
+                return Err(SqliteError::new(ErrorCode::Error, "no such column: name"));
+            };
+            if seq_tbl.without_rowid {
+                // stored as the PRIMARY KEY columns, then the other columns in table order
+                let stored_pos = seq_tbl.without_rowid_pk_cols.iter()
+                    .position(|ic| ic.col_idx == Some(name_col))
+                    .or_else(|| seq_tbl.without_rowid_extra_cols.iter().position(|&c| c == name_col)
+                        .map(|p| seq_tbl.without_rowid_pk_cols.len() + p));
+                let n_pk = seq_tbl.without_rowid_pk_cols.len();
+                let orders = seq_tbl.without_rowid_pk_orders();
+                if let Some(stored_pos) = stored_pos {
+                    for payload in bt.scan_index(seq_tbl.root_pgno)? {
+                        let mut cols = decode_record_with_encoding(&payload, enc)?;
+                        if cols.get(stored_pos).and_then(Value::as_str) != Some(subj.name) {
+                            continue;
+                        }
+                        bt.delete_index(seq_tbl.root_pgno, &cols[..n_pk.min(cols.len())], &orders)?;
+                        cols[stored_pos] = Value::Text(new_name.clone());
+                        let rec = encode_record_with_encoding(&cols, enc);
+                        bt.insert_index(seq_tbl.root_pgno, &rec, &orders)?;
+                    }
+                }
+            } else {
+                let rows = scan_table_incremental(bt, seq_tbl.root_pgno)?;
+                for (rid, payload) in rows {
+                    let mut cols = decode_record_with_encoding(&payload, enc)?;
+                    if cols.get(name_col).and_then(Value::as_str) == Some(subj.name) {
+                        cols[name_col] = Value::Text(new_name.clone());
+                        let rec = encode_record_with_encoding(&cols, enc);
+                        bt.insert_table(seq_tbl.root_pgno, rid, &rec)?;
+                    }
                 }
             }
         }
