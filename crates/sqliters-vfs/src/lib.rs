@@ -1040,6 +1040,12 @@ impl Drop for MemFile {
 }
 
 impl VfsFile for MemFile {
+    /// As the default unix VFS (`unixDeviceCharacteristics` with UNIXFILE_PSOW): power-safe
+    /// overwrites, so `setSectorSize` uses 512 and a new database keeps the default page size.
+    fn device_characteristics(&self) -> u32 {
+        IOCAP_POWERSAFE_OVERWRITE
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         self.ensure_open()?;
         let guard = self

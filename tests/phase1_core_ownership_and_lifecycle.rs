@@ -2148,6 +2148,10 @@ impl VfsFile for SpyFaultMainFile {
         self.inner.sector_size()
     }
 
+    fn device_characteristics(&self) -> u32 {
+        self.inner.device_characteristics()
+    }
+
     fn is_readonly(&self) -> bool {
         self.inner.is_readonly()
     }
