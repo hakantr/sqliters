@@ -11297,7 +11297,24 @@ impl Statement {
             }
         };
         let is_create_vtab = matches!(stmt_opt, Some(Stmt::CreateVirtualTable { .. }));
-        let mut artifacts = match try_compile(inner, stmt_opt.clone()) {
+        // (a parenthesized FROM list of several terms is C's SF_NestedFrom subquery: C's
+        // program runs it in either lane)
+        let nested_from_artifacts = match &stmt_opt {
+            Some(st @ Stmt::Select(_)) if raw_sql.contains('(') && sqliters_syntax::sql_has_nested_from(&raw_sql) => {
+                let probe = read_artifacts(stmt_opt.clone(), Vec::new());
+                match vdbe_host::nested_from_read_program(inner, st, &raw_sql, probe.max_param) {
+                    Ok(Some(prog)) => {
+                        let names = vdbe_host::column_names(&prog).unwrap_or_default();
+                        row_case_fallback.replace(Some(prog));
+                        Some(Ok(read_artifacts(stmt_opt.clone(), names)))
+                    }
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            _ => None,
+        };
+        let mut artifacts = match nested_from_artifacts.unwrap_or_else(|| try_compile(inner, stmt_opt.clone())) {
             Ok(a) => a,
             // CREATE VIRTUAL TABLE with an unknown module: C compiles the statement and fails
             // at OP_VCreate, after OP_ParseSchema changed the schema; in autocommit mode

@@ -111,6 +111,20 @@ pub fn parse_one_for_prepare_limited(sql: &str, function_arg_limit: usize) -> Re
 
 /// Parses a single SQL statement while recording the exact source [`TokenSpan`] of every parsed
 /// identifier in the returned [`IdentSpanMap`].
+thread_local! {
+    /// Set when the parser builds a parenthesized FROM list of more than one term (C's
+    /// SF_NestedFrom subquery).
+    static NESTED_FROM_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the first statement of `sql` has a parenthesized FROM list of more than one term
+/// that is not the leading term of its FROM clause (an SF_NestedFrom subquery in C).
+pub fn sql_has_nested_from(sql: &str) -> bool {
+    NESTED_FROM_SEEN.with(|c| c.set(false));
+    let _ = parse_one(sql);
+    NESTED_FROM_SEEN.with(std::cell::Cell::get)
+}
+
 pub fn parse_one_with_spans(sql: &str) -> Result<(Option<Stmt>, IdentSpanMap, &str)> {
     parse_one_inner(sql, true, false, SQLITE_MAX_FUNCTION_ARG)
 }
@@ -3141,8 +3155,35 @@ impl<'a> Parser<'a> {
                     alias,
                 });
             }
-            let mut inner = self.parse_table_or_subquery()?;
+            // parse.y "seltablist ::= stl_prefix LP seltablist RP as on_using": a list of more
+            // than one term is a SF_NestedFrom subquery "SELECT * FROM <list>"
+            let fc = self.parse_from_clause()?;
             self.expect(TokenKind::Rp)?;
+            if !fc.joins.is_empty() {
+                NESTED_FROM_SEEN.with(|c| c.set(true));
+                let alias = self.parse_optional_table_alias(&[])?;
+                return Ok(TableOrSubquery::Subquery {
+                    query: Box::new(SelectStmt {
+                        ctes: Vec::new(),
+                        body: SelectBody {
+                            head: SelectCore::Select {
+                                distinct: false,
+                                projection: vec![ResultColumn::Star],
+                                from: Some(fc),
+                                selection: None,
+                                group_by: Vec::new(),
+                                having: None,
+                                windows: Vec::new(),
+                            },
+                            compounds: Vec::new(),
+                        },
+                        order_by: Vec::new(),
+                        limit: None,
+                    }),
+                    alias,
+                });
+            }
+            let mut inner = fc.head;
             if let Some(outer_alias) = self.parse_optional_table_alias(&[])? {
                 match &mut inner {
                     TableOrSubquery::Table { alias, .. }

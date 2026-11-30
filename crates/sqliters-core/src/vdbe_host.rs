@@ -1481,6 +1481,21 @@ pub(crate) fn row_case_read_program(
     read_machine_program(inner, Some(stmt), sql, n_param, ReadMachineScope::RowCase, bound_values, None)
 }
 
+/// A SELECT with a parenthesized FROM list of more than one term (C's SF_NestedFrom subquery):
+/// its columns keep the qualifiers of their tables and its USING columns are not expanded
+/// twice, which the legacy executor's derived table does not model, so C's program runs.
+pub(crate) fn nested_from_read_program(
+    inner: &ConnectionInner,
+    stmt: &Stmt,
+    sql: &str,
+    n_param: usize,
+) -> Result<Option<Arc<Program>>> {
+    if !matches!(stmt, Stmt::Select(_)) {
+        return Ok(None);
+    }
+    read_machine_program(inner, Some(stmt), sql, n_param, ReadMachineScope::RowCase, None, None)
+}
+
 /// SQLITE_TESTCTRL_INTERNAL_FUNCTIONS: expr_compare(), expr_implies_expr() and
 /// implies_nonnull_row() are computed by the code generator from the resolved expressions
 /// (exprCodeInlineFunction). The legacy executor has no resolved expressions, so a read

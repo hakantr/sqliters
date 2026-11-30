@@ -9,7 +9,7 @@ pub mod token;
 
 pub use ast::*;
 pub use complete::{first_statement_end_offset, is_complete};
-pub use parser::{
+pub use parser::{sql_has_nested_from, 
     IdentSpanMap, TokenSpan, parse_one, parse_one_for_prepare, parse_one_for_prepare_limited, parse_one_with_spans, parse_statements,
     split_vtab_raw_args, with_schema_parse,
 };
