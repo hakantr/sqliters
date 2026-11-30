@@ -1136,6 +1136,15 @@ impl<'scope> TclInterp<'scope> {
                 }
                 let is_proc = self.procs.contains_key(words[0].as_str());
                 last_result = self.dispatch_command_with_types(&words, &bytearrays)?;
+                // (these commands return a new string object: a numeric representation another
+                // object with the same text had is not this result's)
+                if matches!(words[0].as_str(),
+                    "lindex" | "lrange" | "string" | "format" | "join" | "concat" | "list"
+                        | "append" | "lappend" | "subst" | "regsub" | "split" | "lsort" | "lreverse")
+                    && let Some(reps) = self.numeric_reps.as_mut()
+                {
+                    reps.remove(&last_result);
+                }
                 if let Some(var) = set_var {
                     let key = (self.current_frame, var);
                     if literal_set {
