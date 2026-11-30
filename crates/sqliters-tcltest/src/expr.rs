@@ -1055,9 +1055,18 @@ fn eval_math_func(name: &str, args: &[ExprVal]) -> Result<ExprVal, String> {
     }
 }
 
-/// Tcl_PrintDouble with tcl_precision 0 (Tcl 8.6): the shortest digits that read back as
+/// Tcl_PrintDouble (Tcl 8.6). With tcl_precision 0: the shortest digits that read back as
 /// `r`, in E format ("d.ddde+X", exponent unpadded) when the decimal exponent is below -4 or
 /// above 16, otherwise in F format with at least one digit after the point.
+thread_local! {
+    static TCL_PRECISION: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The value of the linked `tcl_precision` variable (0..=17).
+pub fn set_tcl_precision(p: u32) {
+    TCL_PRECISION.with(|c| c.set(p));
+}
+
 pub fn tcl_print_double(r: f64) -> String {
     if r.is_nan() {
         return "NaN".to_owned();
@@ -1065,10 +1074,21 @@ pub fn tcl_print_double(r: f64) -> String {
     if r.is_infinite() {
         return if r < 0.0 { "-Inf".to_owned() } else { "Inf".to_owned() };
     }
-    let sci = format!("{:e}", r.abs());
+    // (TclDoubleDigits: the shortest digits, or with tcl_precision set that many significant
+    // digits with trailing zeros removed; the layout is the same, except that the E-format
+    // exponent is "%+03d" with a precision and "%+d" without)
+    let precision = TCL_PRECISION.with(std::cell::Cell::get);
+    let sci = if precision == 0 {
+        format!("{:e}", r.abs())
+    } else {
+        format!("{:.*e}", precision as usize - 1, r.abs())
+    };
     let (mant, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
     let exponent: i32 = exp.parse().unwrap_or(0);
-    let digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+    let mut digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
     let mut out = String::new();
     if r.is_sign_negative() {
         out.push('-');
@@ -1079,7 +1099,11 @@ pub fn tcl_print_double(r: f64) -> String {
             out.push('.');
             out.push_str(&digits[1..]);
         }
-        out.push_str(&format!("e{exponent:+}"));
+        if precision == 0 {
+            out.push_str(&format!("e{exponent:+}"));
+        } else {
+            out.push_str(&format!("e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs()));
+        }
     } else if exponent < 0 {
         out.push_str("0.");
         for _ in 0..(-exponent - 1) {
@@ -1103,3 +1127,50 @@ pub fn tcl_print_double(r: f64) -> String {
     out
 }
 
+
+/// C printf "%.*e": one digit before the point, `prec` after it, and an exponent of at least
+/// two digits.
+pub fn c_format_e(v: f64, prec: usize, upper: bool) -> String {
+    if !v.is_finite() {
+        return c_nonfinite(v, upper);
+    }
+    let s = format!("{v:.prec$e}");
+    let (mant, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let e = if upper { 'E' } else { 'e' };
+    format!("{mant}{e}{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+}
+
+/// C printf "%.*g": `prec` significant digits (0 counts as 1), E style when the exponent is
+/// below -4 or not below `prec`, trailing zeros removed.
+pub fn c_format_g(v: f64, prec: usize, upper: bool) -> String {
+    if !v.is_finite() {
+        return c_nonfinite(v, upper);
+    }
+    let p = prec.max(1);
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0".to_owned() } else { "0".to_owned() };
+    }
+    let probe = format!("{:.*e}", p - 1, v);
+    let exp: i32 = probe.split_once('e').map_or(0, |(_, e)| e.parse().unwrap_or(0));
+    let trim = |t: String| -> String {
+        if t.contains('.') {
+            t.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            t
+        }
+    };
+    if exp < -4 || exp >= p as i32 {
+        let e = c_format_e(v, p - 1, upper);
+        let (mant, rest) = e.split_at(e.find(['e', 'E']).unwrap_or(e.len()));
+        format!("{}{rest}", trim(mant.to_owned()))
+    } else {
+        let decimals = (p as i32 - 1 - exp).max(0) as usize;
+        trim(format!("{v:.decimals$}"))
+    }
+}
+
+fn c_nonfinite(v: f64, upper: bool) -> String {
+    let s = if v.is_nan() { "nan" } else if v < 0.0 { "-inf" } else { "inf" };
+    if upper { s.to_uppercase() } else { s.to_owned() }
+}

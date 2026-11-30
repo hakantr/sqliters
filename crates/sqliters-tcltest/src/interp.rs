@@ -773,6 +773,15 @@ impl<'scope> TclInterp<'scope> {
         let (is_global, base, idx) = self.parse_var_ref(raw_name);
         let start_frame = if is_global { 0 } else { self.current_frame };
         let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
+        if fidx == 0 && bname == "tcl_precision" && idx.is_none() {
+            // (tcl_precision is linked to the precision Tcl_PrintDouble uses)
+            let n = val.text.trim().parse::<i64>()
+                .map_err(|_| format!("can't set \"{raw_name}\": variable must have integer value"))?;
+            if !(0..=17).contains(&n) {
+                return Err(format!("can't set \"{raw_name}\": improper value for precision"));
+            }
+            crate::expr::set_tcl_precision(n as u32);
+        }
         if fidx == 0
             && let Some(host_rc) = self.host.clone()
         {
@@ -5145,16 +5154,11 @@ fn tcl_format(fmt: &str, args: &[String]) -> Result<String, String> {
             }
             'e' | 'E' => {
                 let v = parse_tcl_float(raw_arg.trim()).unwrap_or(0.0);
-                let p = prec.unwrap_or(6);
-                if spec == 'e' {
-                    format!("{v:.p$e}")
-                } else {
-                    format!("{v:.p$E}")
-                }
+                crate::expr::c_format_e(v, prec.unwrap_or(6), spec == 'E')
             }
             'g' | 'G' => {
                 let v = parse_tcl_float(raw_arg.trim()).unwrap_or(0.0);
-                sqliters_types::format_sqlite_real(v)
+                crate::expr::c_format_g(v, prec.unwrap_or(6), spec == 'G')
             }
             other => other.to_string(),
         };
