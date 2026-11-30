@@ -3834,6 +3834,64 @@ impl<'scope> TclInterp<'scope> {
                 }
                 Ok(String::new())
             }
+            "link" => {
+                // file link ?-symbolic|-hard? linkName ?target?
+                let mut i = 1;
+                let mut hard = false;
+                while i < args.len() && args[i].starts_with('-') {
+                    match args[i].as_str() {
+                        "-hard" => hard = true,
+                        "-symbolic" => hard = false,
+                        "--" => {
+                            i += 1;
+                            break;
+                        }
+                        other => {
+                            return Err(TclControl::Error(format!(
+                                "bad option \"{other}\": must be -symbolic or -hard"
+                            )));
+                        }
+                    }
+                    i += 1;
+                }
+                let Some(link) = args.get(i) else {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"file link ?-linktype? linkname ?target?\"".to_owned(),
+                    ));
+                };
+                let link_path = self.resolve_path(link);
+                match args.get(i + 1) {
+                    None => fs::read_link(&link_path)
+                        .map(|t| t.to_string_lossy().into_owned())
+                        .map_err(|_| TclControl::Error(format!(
+                            "could not read link \"{link}\": invalid argument"
+                        ))),
+                    Some(target) => {
+                        if link_path.exists() || link_path.is_symlink() {
+                            return Err(TclControl::Error(format!(
+                                "could not create new link \"{link}\": that path already exists"
+                            )));
+                        }
+                        let r = if hard {
+                            fs::hard_link(self.resolve_path(target), &link_path)
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                // (the target is stored as given, relative to the link)
+                                std::os::unix::fs::symlink(target, &link_path)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                fs::hard_link(self.resolve_path(target), &link_path)
+                            }
+                        };
+                        r.map_err(|e| TclControl::Error(format!(
+                            "could not create new link \"{link}\" pointing to \"{target}\": {e}"
+                        )))?;
+                        Ok(target.clone())
+                    }
+                }
+            }
             "mkdir" => {
                 for d in &args[1..] {
                     let p = self.resolve_path(d);
