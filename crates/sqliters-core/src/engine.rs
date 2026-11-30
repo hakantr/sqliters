@@ -43230,6 +43230,68 @@ fn validate_foreign_key_check_pragma(
     Ok(())
 }
 
+/// `sqlite3VdbeFindIndexKey(.., bIntegrity=1)` after `OP_Found` missed the key: from the entry
+/// the seek stopped at, back BTREE_FDK_RANGE (10) entries (the whole index when the start is
+/// reached first) and forward 2*BTREE_FDK_RANGE entries, an entry whose fields equal the key
+/// except that a masked field (an expression or VIRTUAL column) may be a real number within
+/// BTREE_ULPDISTORTION (2) ULPs of the key's (`vdbeSkipField`).
+fn index_has_imprecise_float_entry(
+    bt: &mut Btree,
+    root: Pgno,
+    key: &[Value],
+    orders: &[KeySortOrder],
+    mask: &[bool],
+    enc: TextEncoding,
+) -> Result<bool> {
+    const BTREE_FDK_RANGE: usize = 10;
+    let entries = bt.scan_index(root)?;
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    // (the seek leaves the cursor on the entry next to where the key would be)
+    let mut pos = 0usize;
+    for (i, rec) in entries.iter().enumerate() {
+        if sqliters_types::compare_records_with_encoding(rec, key, orders, enc)? == std::cmp::Ordering::Less {
+            pos = i + 1;
+        } else {
+            break;
+        }
+    }
+    let pos = pos.min(entries.len() - 1);
+    let (start, n_step) = if pos < BTREE_FDK_RANGE {
+        (0, entries.len())
+    } else {
+        (pos - BTREE_FDK_RANGE, 2 * BTREE_FDK_RANGE)
+    };
+    let field_equal = |stored: &Value, wanted: &Value, order: &KeySortOrder| -> Result<bool> {
+        let rec = encode_record_with_encoding(std::slice::from_ref(stored), enc);
+        Ok(sqliters_types::compare_records_with_encoding(&rec, std::slice::from_ref(wanted), std::slice::from_ref(order), enc)?
+            == std::cmp::Ordering::Equal)
+    };
+    for rec in entries.iter().skip(start).take(n_step) {
+        let fields = decode_record_with_encoding(rec, enc)?;
+        let mut matches = fields.len() >= key.len();
+        for (ii, wanted) in key.iter().enumerate() {
+            if !matches {
+                break;
+            }
+            let Some(stored) = fields.get(ii) else { matches = false; break };
+            if mask.get(ii).copied().unwrap_or(false)
+                && let (Value::Real(a), Value::Real(b)) = (stored, wanted)
+                && a.to_bits().abs_diff(b.to_bits()) <= 2
+            {
+                continue;
+            }
+            let order = orders.get(ii).cloned().unwrap_or_default();
+            matches = field_equal(stored, wanted, &order)?;
+        }
+        if matches {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `sqlite3HasExplicitNulls()`: a term with NULLS FIRST / NULLS LAST is not supported here.
 fn has_explicit_nulls(columns: &[IndexedColumn]) -> Result<()> {
     match columns.iter().find_map(|column| column.nulls_last) {
@@ -53990,6 +54052,24 @@ fn integrity_check_table_rows(
                             ).inspect_err(|_| probe_failed.set(true))?;
                         }
                         if !present {
+                            // OP_IFindKey: an index whose key holds expressions or VIRTUAL
+                            // columns may store a real number a few ULPs away
+                            let mask: Vec<bool> = (0..n_all).map(|ii| idx.columns.get(ii).is_some_and(|ic| {
+                                ic.expr.is_some() || ic.col_idx.is_some_and(|c| {
+                                    tbl.columns.get(c).is_some_and(|col| matches!(col.generated, Some((_, false))))
+                                })
+                            })).collect();
+                            if mask.contains(&true)
+                                && index_has_imprecise_float_entry(bt, idx.root_pgno, &keys[..n_all], orders, &mask, enc)?
+                            {
+                                if !out.emit(format!(
+                                    "index {} stores an imprecise floating-point value for row {n_row}",
+                                    idx.name
+                                )) {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
                             if !out.emit(format!("row {n_row} missing from index {}", idx.name)) {
                                 return Ok(());
                             }
