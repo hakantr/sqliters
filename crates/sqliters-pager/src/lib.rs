@@ -346,6 +346,9 @@ pub struct Pager {
     wal: Option<Wal>,
 
     readonly: bool,
+    /// The open flags asked for a read-only file (`db->openFlags` in C); `readonly` may also
+    /// be set because the file could only be opened for reading.
+    readonly_requested: bool,
     immutable: bool,
     immutable_uri: bool,
     readonly_shm: bool,
@@ -689,6 +692,7 @@ impl Pager {
         };
 
         let readonly = readonly || options.immutable;
+        let readonly_requested = flags.is_readonly();
 
         let mem_vfs = vfs.is_sqlite_memdb();
         let journal_mode = if is_memdb_backing || mem_vfs {
@@ -736,6 +740,7 @@ impl Pager {
             journal_file: None,
             wal: None,
             readonly,
+            readonly_requested,
             immutable: options.immutable,
             immutable_uri: false,
             readonly_shm: options.readonly_shm,
@@ -1316,6 +1321,13 @@ impl Pager {
     ///
     /// Requires `TransactionState::Open`. Page 1 header parsing is deferred until the next read or
     /// write transaction so `PRAGMA writable_schema = ON` can be set before reading a fuzz image.
+    /// Whether the database was opened with read-only open flags (C's `db->openFlags`), as
+    /// opposed to falling back to read-only because the file is not writable.
+    #[must_use]
+    pub const fn readonly_requested(&self) -> bool {
+        self.readonly_requested
+    }
+
     pub fn load_deserialized_image(&mut self, data: &[u8], readonly: bool) -> Result<()> {
         self.ensure_not_closed()?;
         if self.state != TransactionState::Open {

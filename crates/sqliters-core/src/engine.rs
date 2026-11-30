@@ -1431,10 +1431,13 @@ fn exec_attach_database(
     }
 
     let custom_vfs_name = Some(ctx.db_set.disk_vfs().name());
+    // attachFunc opens the file with db->openFlags: a main database that fell back to
+    // read-only (an unwritable file) does not make the attached one read-only
+    let open_flags_readonly = ctx.db_set.main_btree().pager().readonly_requested();
     let parsed = parse_sqlite_uri(
         &z_file,
         ctx.uri_enabled,
-        ctx.is_connection_readonly,
+        open_flags_readonly,
         true,
         custom_vfs_name,
     )?;
