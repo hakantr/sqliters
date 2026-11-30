@@ -11300,7 +11300,10 @@ impl Statement {
         // (a parenthesized FROM list of several terms is C's SF_NestedFrom subquery: C's
         // program runs it in either lane)
         let nested_from_artifacts = match &stmt_opt {
-            Some(st @ Stmt::Select(_)) if raw_sql.contains('(') && sqliters_syntax::sql_has_nested_from(&raw_sql) => {
+            Some(st @ Stmt::Select(sel))
+                if select_has_right_join_using(sel)
+                    || (raw_sql.contains('(') && sqliters_syntax::sql_has_nested_from(&raw_sql)) =>
+            {
                 let probe = read_artifacts(stmt_opt.clone(), Vec::new());
                 match vdbe_host::nested_from_read_program(inner, st, &raw_sql, probe.max_param) {
                     Ok(Some(prog)) => {
@@ -22828,4 +22831,30 @@ pub(crate) fn expand_sql(raw: &str, params: &[Value], named: &HashMap<String, us
         }
     }
     out
+}
+
+/// A RIGHT or FULL JOIN with USING / NATURAL in any FROM clause of the SELECT (its CTEs,
+/// compound terms and FROM subqueries included). C resolves an unqualified USING column of
+/// such a join as the COALESCE of its tables while a qualified one keeps its own table's
+/// value; the legacy executor stores one value for both, so C's program runs the statement.
+fn select_has_right_join_using(sel: &sqliters_syntax::SelectStmt) -> bool {
+    use sqliters_syntax::{JoinConstraint, JoinType, SelectCore, TableOrSubquery};
+    fn tos(t: &TableOrSubquery) -> bool {
+        match t {
+            TableOrSubquery::Subquery { query, .. } => select_has_right_join_using(query),
+            _ => false,
+        }
+    }
+    fn core(c: &SelectCore) -> bool {
+        let SelectCore::Select { from: Some(fc), .. } = c else { return false };
+        tos(&fc.head)
+            || fc.joins.iter().any(|j| {
+                (matches!(j.join_type, JoinType::Right | JoinType::Full)
+                    && (j.natural || matches!(j.constraint, Some(JoinConstraint::Using(_)))))
+                    || tos(&j.right)
+            })
+    }
+    sel.ctes.iter().any(|c| select_has_right_join_using(&c.query))
+        || core(&sel.body.head)
+        || sel.body.compounds.iter().any(|(_, c)| core(c))
 }
