@@ -3388,8 +3388,16 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     };
     let conn = {
         let _interp = enter_interp_scope(interp);
+        // (DbMain reports sqlite3_errmsg(): the text of the result code, unless the open set
+        // its own message - a URI, VFS or access-mode error)
         Connection::open_with_vfs_and_options(vfs, path.as_deref(), base_flags, opts)
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+            .map_err(|e| {
+                if matches!(e.code, ErrorCode::Error | ErrorCode::Perm) {
+                    TclControl::Error(sqlite_err_text(&e))
+                } else {
+                    TclControl::Error(ErrorCode::from_raw_primary(e.extended_code & 0xff).as_str().to_owned())
+                }
+            })?
     };
     let _ = conn.set_working_dir(Some(interp.cwd.clone()));
     let _ = conn.set_enable_test_functions(true);

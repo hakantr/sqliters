@@ -1165,7 +1165,9 @@ pub(crate) fn parse_sqlite_uri(
                             mode_memory = false;
                         }
                         "rwc" => {
-                            if is_conn_readonly {
+                            // (sqlite3ParseUri: the mode may not exceed the open flags, so
+                            // without SQLITE_OPEN_CREATE "rwc" is refused as well)
+                            if is_conn_readonly || !default_create {
                                 return Err(SqliteError::new(
                                     ErrorCode::Perm,
                                     "access mode not allowed: rwc",
