@@ -1644,7 +1644,7 @@ impl SqliteTestHost {
         register_builtin_test_extensions(&conn, &self.result_text_count);
         let db_id = DbId(self.next_db_id);
         self.next_db_id += 1;
-        let ptr_token = format!("0x{:x}", db_id.0);
+        let ptr_token = db_ptr_token(db_id.0);
         self.ptr_to_db.insert(ptr_token.clone(), db_id);
         self.dbs.insert(
             db_id,
@@ -2416,15 +2416,15 @@ fn dispatch_host_builtin(
                 .stmts
                 .iter()
                 .filter(|(_, slot)| matches!(slot, StmtSlot::Present(rec) if rec.owner_db_id == db_id))
-                .filter_map(|(k, _)| k.strip_prefix("stmt").and_then(|n| n.parse().ok()))
+                .filter_map(|(k, _)| stmt_serial(k))
                 .collect();
             ids.sort_unstable_by(|a, b| b.cmp(a));
-            let after = args[1].strip_prefix("stmt").and_then(|n| n.parse::<u64>().ok());
+            let after = stmt_serial(&args[1]);
             let next = match after {
                 None => ids.first().copied(),
                 Some(cur) => ids.iter().copied().find(|&i| i < cur),
             };
-            Ok(next.map_or_else(String::new, |i| format!("stmt{i}")))
+            Ok(next.map_or_else(String::new, stmt_ptr_token))
         }
         "sqlite3_expired" => {
             if args.len() != 1 {
@@ -2779,7 +2779,7 @@ fn dispatch_host_builtin(
                 .borrow()
                 .resolve_db_id(dbn)
                 .ok_or_else(|| TclControl::Error(format!("command not found: {dbn}")))?;
-            Ok(format!("0x{:x}", db_id.0))
+            Ok(db_ptr_token(db_id.0))
         }
         "sqlite3_get_autocommit" => {
             let dbn = args.first().map_or("db", String::as_str);
@@ -6449,7 +6449,7 @@ fn cmd_prepare(
             let stmt_id = {
                 let mut h = host.borrow_mut();
                 h.clear_db_error(db_id);
-                let id = format!("stmt{}", h.next_stmt_id);
+                let id = stmt_ptr_token(h.next_stmt_id);
                 h.next_stmt_id += 1;
                 h.stmts.insert(
                     id.clone(),
@@ -6621,6 +6621,27 @@ fn cleanup_statement_result(
             sqlite_err_name(result)
         }
     }
+}
+
+/// test1.c `testPointerToString()`: a handle is the text "ptr:%p" of its pointer. The harness
+/// gives connection `id` and statement `serial` stable stand-in addresses.
+const DB_PTR_BASE: u64 = 0x5600_0000_0000;
+const STMT_PTR_BASE: u64 = 0x5610_0000_0000;
+const STMT_PTR_STRIDE: u64 = 0x400;
+
+fn db_ptr_token(id: u64) -> String {
+    format!("ptr:0x{:x}", DB_PTR_BASE + id * 0x1_0000)
+}
+
+fn stmt_ptr_token(serial: u64) -> String {
+    format!("ptr:0x{:x}", STMT_PTR_BASE + serial * STMT_PTR_STRIDE)
+}
+
+/// The serial number of a statement handle made by [`stmt_ptr_token`].
+fn stmt_serial(token: &str) -> Option<u64> {
+    let addr = u64::from_str_radix(token.strip_prefix("ptr:0x")?, 16).ok()?;
+    let off = addr.checked_sub(STMT_PTR_BASE)?;
+    (off % STMT_PTR_STRIDE == 0).then_some(off / STMT_PTR_STRIDE)
 }
 
 /// `sqlite3TestTextToPtr()` of a handle text that is the NULL pointer ("0", "0x0", ...).
@@ -11761,7 +11782,7 @@ fn cmd_api_close(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
     match res {
         Ok(_) => {
             API_OPEN_ERRNO.with(|m| m.borrow_mut().remove(&db_id.0));
-            API_CLOSED.with(|c| c.borrow_mut().insert(format!("0x{:x}", db_id.0)));
+            API_CLOSED.with(|c| c.borrow_mut().insert(db_ptr_token(db_id.0)));
             if let Some(n) = name {
                 delete_host_cmd_if_exists(host, interp, &n);
                 // (the Tcl command of the connection stays: its "close" method deletes it,
@@ -11776,7 +11797,7 @@ fn cmd_api_close(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
         // sqlite3_close_v2(): with statements or backups still open the connection becomes a
         // zombie (eOpenState SQLITE_STATE_ZOMBIE) and is closed when the last one goes.
         Err(_) if cmd == "sqlite3_close_v2" => {
-            API_CLOSED.with(|c| c.borrow_mut().insert(format!("0x{:x}", db_id.0)));
+            API_CLOSED.with(|c| c.borrow_mut().insert(db_ptr_token(db_id.0)));
             host.borrow_mut().clear_db_error(db_id);
             Ok("SQLITE_OK".to_string())
         }
