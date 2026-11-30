@@ -4948,6 +4948,19 @@ impl Connection {
             .map(|btree| btree.pager().test_stats()))
     }
 
+    /// test1.c sqlite3_pager_refcounts: the page reference count of each database's pager,
+    /// -1 for a database without a b-tree.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_pager_refcounts(&self) -> Result<Vec<i64>> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots().iter()
+            .map(|slot| slot.btree.as_ref().map_or(-1, |bt| bt.pager().test_stats()[0]))
+            .collect())
+    }
+
     /// The fixture's `btree_ismemdb` checks whether a VFS handle has opened yet.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

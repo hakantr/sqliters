@@ -407,6 +407,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("file_control_powersafe_overwrite", "file_control_powersafe_overwrite"),
     ("file_control_external_reader", "file_control_external_reader"),
     ("vfs_shmlock", "vfs_shmlock"),
+    ("sqlite3_pager_refcounts", "sqlite3_pager_refcounts"),
     ("sqlite3_db_filename", "sqlite3_db_filename"),
     ("sqlite3_db_readonly", "sqlite3_db_readonly"),
     ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
@@ -3188,6 +3189,7 @@ fn dispatch_host_builtin(
         "file_control_powersafe_overwrite" => cmd_file_control_powersafe_overwrite(host, args),
         "file_control_external_reader" => cmd_file_control_external_reader(host, args),
         "vfs_shmlock" => cmd_vfs_shmlock(host, args),
+        "sqlite3_pager_refcounts" => cmd_pager_refcounts(host, args),
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
         "sqlite3_db_readonly" => cmd_db_readonly(host, args),
         "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
@@ -5425,6 +5427,16 @@ fn cmd_db_readonly(host: &SharedHost, args: &[String]) -> TclResult<String> {
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     Ok(conn.db_readonly(name).to_string())
+}
+
+/// test1.c sqlite3_pager_refcounts DB
+fn cmd_pager_refcounts(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [db] = args else {
+        return Err(TclControl::Error("wrong # args: should be \"sqlite3_pager_refcounts DB".to_owned()));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    let v = conn.test_pager_refcounts().map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    Ok(v.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))
 }
 
 /// test_vfs.c vfs_shmlock DB DBNAME (shared|exclusive) (lock|unlock) OFFSET N
