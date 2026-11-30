@@ -1706,17 +1706,6 @@ fn read_codegen_blocker(inner: &ConnectionInner) -> Option<&'static str> {
         // of the generator has no authorizer hook yet.
         return Some("fallback: authorizer");
     }
-    // A schema that declares an application-defined collation: C refuses a statement that
-    // needs a collation that is not registered ("no such collation sequence"), and a
-    // registered one can fail in this engine; the generator and the machine have neither
-    // path yet, so such connections stay on the engine's executor.
-    let custom_coll = inner.db_set.slots().iter().any(|slot| {
-        slot.schema.tables.iter().any(|t| t.columns.iter().any(|c| c.custom_collation.is_some()))
-            || slot.schema.indexes.iter().any(|ix| ix.columns.iter().any(|ic| ic.sort_order.custom_collation.is_some()))
-    });
-    if custom_coll {
-        return Some("fallback: schema with an application-defined collation");
-    }
     None
 }
 
@@ -2155,13 +2144,8 @@ pub(crate) fn machine_write_program(
         trace("fallback: open blob handle", raw_sql);
         return (WriteRoute::Engine, false);
     }
-    let custom_coll = (matches!(stmt, Some(Stmt::CreateIndex(_))) && inner.collations.get_custom("BINARY").is_some())
-        || inner.db_set.slots().iter().any(|slot| {
-            slot.schema.tables.iter().any(|t| t.columns.iter().any(|c| c.custom_collation.is_some()))
-                || slot.schema.indexes.iter().any(|ix| ix.columns.iter().any(|ic| ic.sort_order.custom_collation.is_some()))
-        });
-    if custom_coll {
-        trace("fallback: schema with an application-defined collation", raw_sql);
+    if matches!(stmt, Some(Stmt::CreateIndex(_))) && inner.collations.get_custom("BINARY").is_some() {
+        trace("fallback: application-defined BINARY collation", raw_sql);
         return (WriteRoute::Engine, false);
     }
     if !standard_write && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope {
