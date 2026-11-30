@@ -905,8 +905,8 @@ do_test 1.2 {
   set info
 } {4096 123}
 
-# Pending-byte defaults to 65536, allows idempotent write while db is open,
-# and rejects changing to a different offset while ANY db or statement handle is open.
+# Pending-byte defaults to 65536 and, as SQLITE_TESTCTRL_PENDING_BYTE in C, can be changed
+# while db handles are open (the reference testfixture does not refuse it).
 do_test 1.3 {
   set def1 $::sqlite_pending_byte
   set def2 [sqlite3_test_control_pending_byte]
@@ -914,8 +914,10 @@ do_test 1.3 {
   set idem2 [sqlite3_test_control_pending_byte 65536]
   set chg_err1 [catch {set ::sqlite_pending_byte 1048576} msg1]
   set chg_err2 [catch {sqlite3_test_control_pending_byte 1048576} msg2]
-  list $def1 $def2 $idem1 $idem2 $chg_err1 $chg_err2 [expr {$::sqlite_pending_byte == 65536}]
-} {65536 65536 65536 65536 1 1 1}
+  set now $::sqlite_pending_byte
+  sqlite3_test_control_pending_byte 65536
+  list $def1 $def2 $idem1 $idem2 $chg_err1 $chg_err2 [expr {$now == 1048576}]
+} {65536 65536 65536 65536 0 0 1}
 
 # Once all DB handles are closed, changing pending byte succeeds and applies to subsequent opens.
 do_test 1.4 {
