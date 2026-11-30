@@ -315,6 +315,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_stmt_status", "sqlite3_stmt_status"),
     ("sqlite3_normalize", "sqlite3_normalize"),
     ("btree_varint_test", "btree_varint_test"),
+    ("sqlite3_quota_glob", "sqlite3_quota_glob"),
     ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
     ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
     ("sqlite3_mprintf_long", "sqlite3_mprintf_long"),
@@ -2648,6 +2649,13 @@ fn dispatch_host_builtin(
                 db.conn.set_extended_result_codes(onoff);
             }
             Ok(String::new())
+        }
+        // test_quota.c test_quota_glob: PATTERN TEXT
+        "sqlite3_quota_glob" => {
+            let [pat, text] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} PATTERN TEXT\"")));
+            };
+            Ok(i32::from(quota_strglob(pat.as_bytes(), text.as_bytes())).to_string())
         }
         // test3.c btree_varint_test: START MULTIPLIER COUNT INCREMENT
         "btree_varint_test" => {
@@ -10840,4 +10848,123 @@ fn test_hex_to_int(h: u8) -> u8 {
         b'A'..=b'F' => h - b'A' + 10,
         _ => 0,
     }
+}
+
+/// test_quota.c quotaStrglob: `*`, `?`, `[...]` / `[^...]` with ranges, and `/` matching
+/// either slash. Bytes compare as C's (signed) `char`; the end of a slice is C's NUL.
+fn quota_strglob(glob: &[u8], z: &[u8]) -> bool {
+    let ch = |s: &[u8], i: usize| -> i32 { i32::from(s.get(i).copied().unwrap_or(0) as i8) };
+    let (mut gi, mut zi) = (0usize, 0usize);
+    loop {
+        let c = ch(glob, gi);
+        gi += 1;
+        if c == 0 {
+            break;
+        }
+        if c == i32::from(b'*') {
+            let mut c;
+            loop {
+                c = ch(glob, gi);
+                gi += 1;
+                if c != i32::from(b'*') && c != i32::from(b'?') {
+                    break;
+                }
+                if c == i32::from(b'?') {
+                    let zc = ch(z, zi);
+                    zi += 1;
+                    if zc == 0 {
+                        return false;
+                    }
+                }
+            }
+            if c == 0 {
+                return true;
+            } else if c == i32::from(b'[') {
+                while ch(z, zi) != 0 && !quota_strglob(&glob[gi - 1..], &z[zi.min(z.len())..]) {
+                    zi += 1;
+                }
+                return ch(z, zi) != 0;
+            }
+            let cx = if c == i32::from(b'/') { i32::from(b'\\') } else { c };
+            loop {
+                let mut c2 = ch(z, zi);
+                zi += 1;
+                if c2 == 0 {
+                    return false;
+                }
+                while c2 != c && c2 != cx {
+                    c2 = ch(z, zi);
+                    zi += 1;
+                    if c2 == 0 {
+                        return false;
+                    }
+                }
+                if quota_strglob(glob.get(gi..).unwrap_or(&[]), z.get(zi..).unwrap_or(&[])) {
+                    return true;
+                }
+            }
+        } else if c == i32::from(b'?') {
+            let zc = ch(z, zi);
+            zi += 1;
+            if zc == 0 {
+                return false;
+            }
+        } else if c == i32::from(b'[') {
+            let mut prior_c = 0;
+            let mut seen = false;
+            let mut invert = false;
+            let c = ch(z, zi);
+            zi += 1;
+            if c == 0 {
+                return false;
+            }
+            let mut c2 = ch(glob, gi);
+            gi += 1;
+            if c2 == i32::from(b'^') {
+                invert = true;
+                c2 = ch(glob, gi);
+                gi += 1;
+            }
+            if c2 == i32::from(b']') {
+                if c == i32::from(b']') {
+                    seen = true;
+                }
+                c2 = ch(glob, gi);
+                gi += 1;
+            }
+            while c2 != 0 && c2 != i32::from(b']') {
+                if c2 == i32::from(b'-') && ch(glob, gi) != i32::from(b']') && ch(glob, gi) != 0 && prior_c > 0 {
+                    c2 = ch(glob, gi);
+                    gi += 1;
+                    if c >= prior_c && c <= c2 {
+                        seen = true;
+                    }
+                    prior_c = 0;
+                } else {
+                    if c == c2 {
+                        seen = true;
+                    }
+                    prior_c = c2;
+                }
+                c2 = ch(glob, gi);
+                gi += 1;
+            }
+            if c2 == 0 || !(seen ^ invert) {
+                return false;
+            }
+        } else if c == i32::from(b'/') {
+            let zc = ch(z, zi);
+            if zc != i32::from(b'/') && zc != i32::from(b'\\') {
+                return false;
+            }
+            zi += 1;
+        } else {
+            let zc = ch(z, zi);
+            zi += 1;
+            if c != zc {
+                return false;
+            }
+        }
+    }
+    ch(z, zi) == 0
 }
