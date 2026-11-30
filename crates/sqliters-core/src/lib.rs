@@ -7390,9 +7390,16 @@ fn check_c_prepare_error(
     let (result, captured) = if capture_pattern {
         cgen::c_prepare_vtab_pattern(inner, sql, bound_pattern_values)
     } else {
-        let (result, _, _) = match bound_pattern_values {
+        // (the engine's executor runs this statement and asks the modules itself: the
+        // diagnostic compile does not ask them a second time)
+        let compile = |inner: &mut ConnectionInner| match bound_pattern_values {
             Some(values) => cgen::c_prepare_bound(inner, sql, values),
             None => cgen::c_prepare_quiet(inner, sql),
+        };
+        let (result, _, _) = if engine_vtab {
+            cgen::without_best_index_calls(|| compile(inner))
+        } else {
+            compile(inner)
         };
         (result, None)
     };
