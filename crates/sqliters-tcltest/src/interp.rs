@@ -4732,6 +4732,23 @@ impl<'scope> TclInterp<'scope> {
                 self.eval(&script)
             }
             "current" => Ok("::".to_string()),
+            // namespace code SCRIPT: "::namespace inscope <current> SCRIPT"
+            "code" if args.len() == 2 => Ok(crate::list::format_list(&[
+                "::namespace".to_owned(),
+                "inscope".to_owned(),
+                "::".to_owned(),
+                args[1].clone(),
+            ])),
+            // namespace inscope NS SCRIPT ?ARG ...?: SCRIPT with the extra args appended as
+            // list elements, run in NS (only the global namespace exists here)
+            "inscope" if args.len() >= 3 => {
+                let mut script = args[2].clone();
+                if args.len() > 3 {
+                    script.push(' ');
+                    script.push_str(&crate::list::format_list(&args[3..]));
+                }
+                self.eval(&script)
+            }
             _ => Ok(String::new()),
         }
     }

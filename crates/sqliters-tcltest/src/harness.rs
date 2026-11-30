@@ -7018,9 +7018,10 @@ fn db_progress_cmd(
     db_id: DbId,
     args: &[String],
 ) -> TclResult<String> {
-    if args.is_empty() || args.len() > 2 {
+    // tclsqlite.c DB_PROGRESS: "db progress" (objc==2) or "db progress N CALLBACK" (objc==4)
+    if args.len() == 1 || args.len() > 2 {
         return Err(TclControl::Error(format!(
-            "wrong # args: should be \"{db_name} progress N ?CALLBACK?\""
+            "wrong # args: should be \"{db_name} progress N CALLBACK\""
         )));
     }
     let (conn, cb_meta) = {
@@ -7030,8 +7031,11 @@ fn db_progress_cmd(
         };
         (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
-    if args.len() == 1 {
-        return Ok(cb_meta.borrow().progress.clone());
+    if args.is_empty() {
+        // (returns the callback, then "sqlite3_progress_handler(pDb->db, 0, 0, 0)")
+        let cur = cb_meta.borrow().progress.clone();
+        conn.progress_handler(0, None).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+        return Ok(cur);
     }
     let n_ops = parse_tcl_int(args[0].trim())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[0])))?
