@@ -293,6 +293,8 @@ pub struct DatabaseSet {
     pub(crate) no_ckpt_on_close: bool,
     /// SQLITE_DBCONFIG_LEGACY_FILE_FORMAT (`SQLITE_LegacyFileFmt`).
     legacy_file_format: bool,
+    /// SQLITE_OPEN_NOFOLLOW in the connection's open flags (db->openFlags), used by ATTACH.
+    pub(crate) open_nofollow: bool,
     /// `SQLITE_ResetDatabase` (`SQLITE_DBCONFIG_RESET_DATABASE`).
     pub(crate) reset_database: bool,
     /// `SQLITE_TESTCTRL_IMPOSTER` on: `(db->init.iDb, db->init.imposterTable,
@@ -461,6 +463,7 @@ impl DatabaseSet {
             dqs_ddl: true,
             no_ckpt_on_close: false,
             legacy_file_format: false,
+            open_nofollow: false,
             reset_database: false,
             imposter: None,
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,

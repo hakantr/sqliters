@@ -1484,15 +1484,16 @@ fn exec_attach_database(
             db_kind: Some(DatabaseKind::NamedDisk),
             ..PagerOpenOptions::default()
         };
+        let nofollow = if ctx.db_set.open_nofollow { OpenFlags::NOFOLLOW } else { OpenFlags(0) };
         if parsed.readonly {
             parsed.open_named_btree(
                 vfs,
                 &full_path,
-                OpenFlags::READONLY | OpenFlags::MAIN_DB,
+                OpenFlags::READONLY | OpenFlags::MAIN_DB | nofollow,
                 opts,
             )
         } else {
-            let mut primary_flags = OpenFlags::READWRITE | OpenFlags::MAIN_DB;
+            let mut primary_flags = OpenFlags::READWRITE | OpenFlags::MAIN_DB | nofollow;
             if parsed.create_if_missing {
                 primary_flags = primary_flags | OpenFlags::CREATE;
             }
@@ -1505,7 +1506,7 @@ fn exec_attach_database(
                     parsed.open_named_btree(
                         vfs,
                         &full_path,
-                        OpenFlags::READONLY | OpenFlags::MAIN_DB,
+                        OpenFlags::READONLY | OpenFlags::MAIN_DB | nofollow,
                         opts,
                     )
                 }

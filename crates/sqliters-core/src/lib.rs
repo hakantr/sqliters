@@ -3890,6 +3890,21 @@ impl Connection {
         flags: OpenFlags,
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
+        let conn = Self::open_with_vfs_and_options_impl(vfs, path, flags, options)?;
+        if flags.contains(OpenFlags::NOFOLLOW) {
+            // (db->openFlags keeps SQLITE_OPEN_NOFOLLOW for ATTACH)
+            let mut session = conn.shared.enter()?;
+            session.inner_mut().db_set.open_nofollow = true;
+        }
+        Ok(conn)
+    }
+
+    fn open_with_vfs_and_options_impl(
+        vfs: Arc<dyn Vfs>,
+        path: Option<&Path>,
+        flags: OpenFlags,
+        options: ConnectionOpenOptions,
+    ) -> Result<Self> {
         let mut effective_options = options;
         if flags.contains(OpenFlags::URI) {
             effective_options.uri = true;

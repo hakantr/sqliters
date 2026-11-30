@@ -3349,6 +3349,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     let mut readonly = false;
     let mut create = true;
     let mut uri = false;
+    let mut nofollow = false;
     let mut requested_vfs: Option<&str> = None;
     let mut i = 2;
     while i + 1 < args.len() {
@@ -3356,6 +3357,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             "-readonly" => readonly = parse_tcl_bool(&args[i + 1]).unwrap_or(false),
             "-create" => create = parse_tcl_bool(&args[i + 1]).unwrap_or(true),
             "-uri" => uri = parse_tcl_bool(&args[i + 1]).unwrap_or(false),
+            "-nofollow" => nofollow = parse_tcl_bool(&args[i + 1]).unwrap_or(false),
             "-vfs" => requested_vfs = Some(args[i + 1].as_str()),
             _ => {}
         }
@@ -3388,6 +3390,9 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     };
     if uri {
         base_flags = OpenFlags(base_flags.0 | OpenFlags::URI.0);
+    }
+    if nofollow {
+        base_flags = OpenFlags(base_flags.0 | OpenFlags::NOFOLLOW.0);
     }
 
     let path = if raw_path.is_empty() {
