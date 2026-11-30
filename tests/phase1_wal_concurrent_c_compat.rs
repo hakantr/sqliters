@@ -1408,6 +1408,9 @@ fn child_process_worker_entrypoint() {
             let conn = Connection::open(&db_path).expect("open crash-5");
             conn.wal_autocheckpoint(0).unwrap();
             conn.file_control_persist_wal(None, 1).unwrap();
+            // (a connection that has not read the database does not know it is in WAL mode:
+            // sqlite3PagerCheckpoint() then does nothing and reports -1)
+            conn.query_row("SELECT count(*) FROM sqlite_master", &[]).unwrap();
 
             // Backfill all valid rows (1..=10) into `.db` via PASSIVE checkpoint.
             let ck = conn
