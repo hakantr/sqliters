@@ -4411,6 +4411,9 @@ impl Pager {
                 self.journal_sector_size = self.effective_sector_size();
 
                 if self.journal_file.is_none() {
+                    if self.db_kind == DatabaseKind::NamedDisk {
+                        self.database_is_unmoved()?;
+                    }
                     let opened = match self.db_kind {
                         DatabaseKind::NamedDisk => {
                             let jpath = self
@@ -4461,6 +4464,25 @@ impl Pager {
                 self.cache_modified = true;
                 Ok(())
             }
+        }
+    }
+
+    /// `databaseIsUnmoved()`: before the rollback journal is opened, the database must still
+    /// have the name it was opened with (`SQLITE_FCNTL_HAS_MOVED`); a VFS without the file
+    /// control is assumed not to move files.
+    fn database_is_unmoved(&self) -> Result<()> {
+        if self.db_size == 0 {
+            return Ok(());
+        }
+        let Some(db_fd) = self.file.as_ref() else { return Ok(()) };
+        match db_fd.has_moved() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(SqliteError::with_extended(
+                extended::SQLITE_READONLY_DBMOVED,
+                "attempt to write a readonly database",
+            )),
+            Err(error) if error.extended_code == ErrorCode::NotFound as i32 => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
