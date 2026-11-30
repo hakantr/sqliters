@@ -5062,6 +5062,31 @@ impl Connection {
         self.shared.mirror_autocommit.load(Ordering::Acquire)
     }
 
+    /// `sqlite3_db_cacheflush(db)`: writes the unreferenced dirty pages of every database in
+    /// a write transaction to its file (sqlite3PagerFlush) without committing. A busy database
+    /// does not stop the others; SQLITE_BUSY is returned at the end.
+    pub fn db_cacheflush(&self) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let mut seen_busy = false;
+        for slot in inner.db_set.slots_mut() {
+            let Some(bt) = slot.btree.as_mut() else { continue };
+            if bt.transaction_state() != TransactionState::Write {
+                continue;
+            }
+            match bt.pager_mut().flush_unreferenced_dirty() {
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::Busy => seen_busy = true,
+                Err(e) => return Err(e),
+            }
+        }
+        if seen_busy {
+            return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
+        }
+        Ok(())
+    }
+
     /// `sqlite3_table_column_metadata(db, zDbName, zTableName, zColumnName, ...)`: the declared
     /// type, collation name, NOT NULL, PRIMARY KEY and AUTOINCREMENT flags of a column of an
     /// ordinary table. A rowid name of a rowid table stands for its INTEGER PRIMARY KEY (or is

@@ -311,6 +311,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_get_autocommit", "sqlite3_get_autocommit"),
     ("sqlite3_txn_state", "sqlite3_txn_state"),
     ("sqlite3_table_column_metadata", "sqlite3_table_column_metadata"),
+    ("sqlite3_db_cacheflush", "sqlite3_db_cacheflush"),
     ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
     ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
     ("sqlite3_mprintf_long", "sqlite3_mprintf_long"),
@@ -2644,6 +2645,27 @@ fn dispatch_host_builtin(
                 db.conn.set_extended_result_codes(onoff);
             }
             Ok(String::new())
+        }
+        // test1.c test_db_cacheflush: DB
+        "sqlite3_db_cacheflush" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            }
+            let conn = {
+                let h = host.borrow();
+                h.resolve_db_id(&args[0]).and_then(|id| match h.dbs.get(&id) {
+                    Some(DbSlot::Present(db)) => Some(Rc::clone(&db.conn)),
+                    _ => None,
+                })
+            };
+            let Some(conn) = conn else {
+                return Err(TclControl::Error(format!("not a database: {}", args[0])));
+            };
+            match conn.db_cacheflush() {
+                Ok(()) => Ok(String::new()),
+                // (sqlite3ErrStr(rc))
+                Err(e) => Err(TclControl::Error(e.code.as_str().to_owned())),
+            }
         }
         // test1.c test_table_column_metadata: DB dbname tblname ?colname?
         "sqlite3_table_column_metadata" => {
