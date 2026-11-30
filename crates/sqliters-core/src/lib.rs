@@ -1228,6 +1228,8 @@ pub(crate) struct ConnectionInner {
     pub(crate) trace_legacy: bool,
     /// `sqlite3_trace_v2`: the event mask and the callback.
     pub(crate) trace_v2: Option<(u32, TraceV2Callback)>,
+    /// `sqlite3_profile`: the statement text and the nanoseconds it ran (db->xProfile).
+    pub(crate) profile_hook: Option<Box<dyn FnMut(&str, i64) + Send>>,
     pub(crate) strict_subtype: bool,
     pub(crate) explicit_tx: bool,
     pub(crate) implicit_savepoint_tx: bool,
@@ -4056,6 +4058,7 @@ impl Connection {
             trace_hook: None,
             trace_legacy: false,
             trace_v2: None,
+            profile_hook: None,
             strict_subtype: true,
             explicit_tx: false,
             implicit_savepoint_tx: false,
@@ -5731,6 +5734,16 @@ impl Connection {
         inner.trace_hook = None;
         inner.trace_legacy = false;
         inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| (mask, h));
+        Ok(())
+    }
+
+    /// `sqlite3_profile(db, xProfile, pArg)`: called with the statement text and the
+    /// nanoseconds since its first step when it finishes (alongside any trace callback).
+    pub fn profile_hook(&self, hook: Option<Box<dyn FnMut(&str, i64) + Send>>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.profile_hook = hook;
         Ok(())
     }
 
@@ -9255,6 +9268,7 @@ impl ConnectionInner {
             || vdbe_host::exec_switch_on()
             || self.trace_hook.is_some()
             || self.trace_v2.is_some()
+            || self.profile_hook.is_some()
             || self.authorizer.is_some()
             || self.db_set.c_query_only()
             || self.count_changes
@@ -11539,6 +11553,21 @@ impl Statement {
         self.mode
     }
 
+    /// invokeProfileCallback: once a statement that started under profiling stops, db->xProfile
+    /// gets its text and SQLITE_TRACE_PROFILE its time.
+    fn invoke_profile_callback(&mut self, inner: &mut ConnectionInner) {
+        let Some(start) = self.profile_start.take() else { return };
+        let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        if let Some(ref mut cb) = inner.profile_hook {
+            cb(&self.raw_sql, nanos);
+        }
+        if let Some((mask, ref mut cb)) = inner.trace_v2
+            && mask & TRACE_PROFILE != 0
+        {
+            cb(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos });
+        }
+    }
+
     /// The number standing for this statement in trace events.
     fn trace_stmt_id(&self) -> u64 {
         self.handle_id.map_or(0, |h| h.0)
@@ -12132,13 +12161,7 @@ impl Statement {
             // sqlite3_reset: checkProfileCallback
             let shared = Arc::clone(&self.shared);
             let mut session = shared.enter()?;
-            let inner = session.inner_mut();
-            if let (Some(start), Some((mask, cb))) = (self.profile_start.take(), inner.trace_v2.as_mut())
-                && *mask & TRACE_PROFILE != 0
-            {
-                let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
-                cb(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos });
-            }
+            self.invoke_profile_callback(session.inner_mut());
         }
         if (matches!(self.lifecycle, StatementLifecycle::Ready)
             || (self.category != Some(StmtCategory::Read)
@@ -12767,7 +12790,10 @@ impl Statement {
                     || self.compiled_v1_expire_generation != inner.v1_expire_generation
                     || inner.trace_hook.is_some()
         || inner.trace_v2.is_some()
+        || inner.profile_hook.is_some()
                     || inner.trace_v2.is_some()
+        || inner.profile_hook.is_some()
+                    || inner.profile_hook.is_some()
                     || inner.authorizer.is_some()
                     || inner.progress.is_enabled()
                     || inner.db_set.c_defer_foreign_keys()
@@ -13130,23 +13156,14 @@ impl Statement {
         let result = self.step_in_session_impl(shared, inner);
         // vdbe.c OP_ResultRow: SQLITE_TRACE_ROW; sqlite3Step: the profile callback once the
         // statement stops returning rows
-        if let Some((mask, ref mut cb)) = inner.trace_v2 {
-            let stmt_id = self.handle_id.map_or(0, |h| h.0);
-            match result {
-                Ok(StepResult::Row(_)) => {
-                    if mask & TRACE_ROW != 0 {
-                        cb(TraceV2Event::Row { stmt: stmt_id });
-                    }
-                }
-                _ => {
-                    if let Some(start) = self.profile_start.take()
-                        && mask & TRACE_PROFILE != 0
-                    {
-                        let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
-                        cb(TraceV2Event::Profile { stmt: stmt_id, nanos });
-                    }
-                }
+        if matches!(result, Ok(StepResult::Row(_))) {
+            if let Some((mask, ref mut cb)) = inner.trace_v2
+                && mask & TRACE_ROW != 0
+            {
+                cb(TraceV2Event::Row { stmt: self.handle_id.map_or(0, |h| h.0) });
             }
+        } else {
+            self.invoke_profile_callback(inner);
         }
         inner.db_set.vtab_registry_mut().enter_stmt(prev_stmt);
         if let (Some((message, offset, prior_code)), Err(error)) = (prior_diagnostic, &result)
@@ -13389,10 +13406,12 @@ impl Statement {
                 if mask & TRACE_STMT != 0 {
                     cb(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql });
                 }
-                // sqlite3Step: startTime for SQLITE_TRACE_PROFILE
-                if mask & TRACE_PROFILE != 0 {
-                    self.profile_start = Some(std::time::Instant::now());
-                }
+            }
+            // sqlite3Step: startTime for SQLITE_TRACE_PROFILE / SQLITE_TRACE_XPROFILE
+            if inner.profile_hook.is_some()
+                || inner.trace_v2.as_ref().is_some_and(|(m, _)| m & TRACE_PROFILE != 0)
+            {
+                self.profile_start = Some(std::time::Instant::now());
             }
             if let Some(ref mut cb) = inner.trace_hook
                 && let Err(e) =
@@ -17721,6 +17740,8 @@ fn try_fast_compiled_main_write_fields(
         || !inner.activity.leases.is_empty()
         || inner.authorizer.is_some()
         || inner.trace_hook.is_some()
+        || inner.trace_v2.is_some()
+        || inner.profile_hook.is_some()
         || inner.count_changes
         || inner.writable_schema
         || inner.db_set.c_query_only()

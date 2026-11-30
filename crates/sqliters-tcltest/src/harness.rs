@@ -109,6 +109,7 @@ struct DbCallbackMeta {
     rollback_hook: String,
     trace: String,
     trace_v2: String,
+    profile: String,
     wal_hook: String,
     matchinfo_allocation: Option<Arc<crate::fts5_fixture::MatchinfoAllocationFault>>,
 }
@@ -3918,8 +3919,35 @@ fn dispatch_db_method(
                 }
             }
         }
-        "profile"
-        | "enable_load_extension"
+        // tclsqlite.c DB_PROFILE: ?CALLBACK?; DbProfileHandler appends the SQL and the time
+        "profile" => {
+            let (conn, cb_meta) = {
+                let h = host.borrow();
+                let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
+                    return Err(TclControl::Error(format!("unknown db {db_name}")));
+                };
+                (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+            };
+            if args.len() > 2 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{db_name} profile ?CALLBACK?\"")));
+            }
+            let Some(script) = args.get(1) else {
+                return Ok(cb_meta.borrow().profile.clone());
+            };
+            cb_meta.borrow_mut().profile = script.clone();
+            if script.is_empty() {
+                conn.profile_hook(None).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            } else {
+                let proc_str = script.clone();
+                conn.profile_hook(Some(Box::new(move |sql, ns| {
+                    let line = format!("{proc_str} {}", format_list(&[sql.to_owned(), ns.to_string()]));
+                    let _ = eval_global_in_active_interp(&line);
+                })))
+                .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            }
+            Ok(String::new())
+        }
+        "enable_load_extension"
         | "rekey"
         | "key" => Ok(String::new()),
         other => Err(TclControl::Error(format!(
