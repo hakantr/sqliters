@@ -43181,6 +43181,17 @@ impl DdlFunctionGuard {
     }
 }
 
+/// `sqlite3HasExplicitNulls()`: a term with NULLS FIRST / NULLS LAST is not supported here.
+fn has_explicit_nulls(columns: &[IndexedColumn]) -> Result<()> {
+    match columns.iter().find_map(|column| column.nulls_last) {
+        Some(nulls_last) => Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("unsupported use of NULLS {}", if nulls_last { "LAST" } else { "FIRST" }),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn validate_index_ddl_expr(
     expr: &Expr,
     functions: &FunctionRegistry,
@@ -57108,6 +57119,14 @@ pub(crate) fn validate_and_infer_columns(
                     }
                 }
             }
+            // sqlite3AddPrimaryKey / sqlite3CreateIndex: sqlite3HasExplicitNulls()
+            for constraint in &ct.constraints {
+                if let sqliters_syntax::ast::TableConstraint::PrimaryKey { columns, .. }
+                | sqliters_syntax::ast::TableConstraint::Unique { columns, .. } = constraint
+                {
+                    has_explicit_nulls(columns)?;
+                }
+            }
             let (tbl_preview, auto_idxs) =
                 with_ddl_dqs(ddl_dqs_enabled(db_set, writable_schema), || build_table_schema_from_ast(ct, 2))?;
             if tbl_preview.columns.len() > db_set.column_limit() {
@@ -57483,6 +57502,16 @@ pub(crate) fn validate_and_infer_columns(
 
         Stmt::CreateTrigger(ct) => {
             let _ = resolve_and_validate_create_trigger(db_set, ct, writable_schema)?;
+            // sqlite3TriggerInsertStep(): the upsert target of an INSERT step
+            for step in &ct.body {
+                if let TriggerStep::Insert(ins) = step {
+                    for upsert in &ins.upsert_clauses {
+                        if let Some(target) = &upsert.target {
+                            has_explicit_nulls(&target.columns)?;
+                        }
+                    }
+                }
+            }
             Ok(Vec::new())
         }
 
