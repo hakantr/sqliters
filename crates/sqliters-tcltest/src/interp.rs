@@ -3709,6 +3709,13 @@ impl<'scope> TclInterp<'scope> {
                                 && raw_perm.chars().all(|c| ('0'..='7').contains(&c))
                             {
                                 u32::from_str_radix(raw_perm, 8).ok()
+                            } else if raw_perm.len() == 9
+                                && raw_perm.chars().all(|c| "rwx-".contains(c))
+                            {
+                                // (Tcl's "rwxr-xr-x" form)
+                                Some(raw_perm.chars().enumerate().fold(0u32, |m, (i, c)| {
+                                    if c == '-' { m } else { m | (1 << (8 - i)) }
+                                }))
                             } else {
                                 parse_tcl_int(raw_perm).map(|v| v as u32)
                             };
