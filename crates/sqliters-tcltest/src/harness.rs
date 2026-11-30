@@ -310,6 +310,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_column_bytes16", "sqlite3_column_bytes16"),
     ("sqlite3_get_autocommit", "sqlite3_get_autocommit"),
     ("sqlite3_txn_state", "sqlite3_txn_state"),
+    ("sqlite3_table_column_metadata", "sqlite3_table_column_metadata"),
     ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
     ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
     ("sqlite3_mprintf_long", "sqlite3_mprintf_long"),
@@ -2643,6 +2644,42 @@ fn dispatch_host_builtin(
                 db.conn.set_extended_result_codes(onoff);
             }
             Ok(String::new())
+        }
+        // test1.c test_table_column_metadata: DB dbname tblname ?colname?
+        "sqlite3_table_column_metadata" => {
+            if !(3..=4).contains(&args.len()) {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB dbname tblname colname\""
+                )));
+            }
+            let conn = {
+                let h = host.borrow();
+                h.resolve_db_id(&args[0]).and_then(|id| match h.dbs.get(&id) {
+                    Some(DbSlot::Present(db)) => Some((id, Rc::clone(&db.conn))),
+                    _ => None,
+                })
+            };
+            let Some((db_id, conn)) = conn else {
+                return Err(TclControl::Error(format!("not a database: {}", args[0])));
+            };
+            let db_name = (!args[1].is_empty()).then_some(args[1].as_str());
+            match conn.table_column_metadata(db_name, &args[2], args.get(3).map(String::as_str)) {
+                Ok(m) => {
+                    host.borrow_mut().clear_db_error(db_id);
+                    Ok(format_list(&[
+                        m.data_type.unwrap_or_default(),
+                        m.collation,
+                        i32::from(m.not_null).to_string(),
+                        i32::from(m.primary_key).to_string(),
+                        i32::from(m.autoincrement).to_string(),
+                    ]))
+                }
+                Err(e) => {
+                    let msg = e.message.clone();
+                    let _ = host.borrow_mut().set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
+                    Err(TclControl::Error(msg))
+                }
+            }
         }
         "sqlite3_errmsg" => {
             let dbn = args.first().map_or("db", String::as_str);

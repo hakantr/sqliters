@@ -3652,6 +3652,16 @@ impl ConnectionInner {
     }
 }
 
+/// The outputs of [`Connection::table_column_metadata`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnMetadata {
+    pub data_type: Option<String>,
+    pub collation: String,
+    pub not_null: bool,
+    pub primary_key: bool,
+    pub autoincrement: bool,
+}
+
 /// SQLite database connection facade (`sqlite3*` in `sqlite.h.in`).
 ///
 /// Wraps a thread-safe `Arc<ConnectionShared>` (`Connection: Send + Sync`) while [`Statement`]s
@@ -5050,6 +5060,70 @@ impl Connection {
     #[inline]
     pub fn is_autocommit(&self) -> bool {
         self.shared.mirror_autocommit.load(Ordering::Acquire)
+    }
+
+    /// `sqlite3_table_column_metadata(db, zDbName, zTableName, zColumnName, ...)`: the declared
+    /// type, collation name, NOT NULL, PRIMARY KEY and AUTOINCREMENT flags of a column of an
+    /// ordinary table. A rowid name of a rowid table stands for its INTEGER PRIMARY KEY (or is
+    /// "INTEGER", a key column, when there is none); with no column name only the table is
+    /// looked up. A missing table or column (or a view) is "no such table column: T.C".
+    pub fn table_column_metadata(
+        &self,
+        db_name: Option<&str>,
+        table: &str,
+        column: Option<&str>,
+    ) -> Result<ColumnMetadata> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.ensure_schemas_loaded_for_prepare(false)?;
+        let missing = || {
+            SqliteError::new(
+                ErrorCode::Error,
+                format!("no such table column: {table}.{}", column.unwrap_or("(null)")),
+            )
+        };
+        let qn = QualifiedName { schema: db_name.map(str::to_owned), name: table.to_owned() };
+        let Some((_, crate::db_set::ResolvedRelation::Table(tbl))) =
+            inner.db_set.find_relation_in_set(&qn).ok().flatten()
+        else {
+            return Err(missing());
+        };
+        let mut meta = ColumnMetadata {
+            data_type: None,
+            collation: "BINARY".to_owned(),
+            not_null: false,
+            primary_key: false,
+            autoincrement: false,
+        };
+        let Some(column) = column else {
+            return Ok(meta);
+        };
+        let idx = match tbl.find_column(column) {
+            Some((i, _)) => Some(i),
+            None if !tbl.without_rowid
+                && ["rowid", "_rowid_", "oid"].iter().any(|r| r.eq_ignore_ascii_case(column)) =>
+            {
+                tbl.rowid_alias_col
+            }
+            None => return Err(missing()),
+        };
+        match idx.and_then(|i| tbl.columns.get(i).map(|c| (i, c))) {
+            Some((i, col)) => {
+                meta.data_type = (!col.type_name.is_empty()).then(|| col.type_name.clone());
+                if let Some(ref c) = col.collation_spelling {
+                    meta.collation.clone_from(c);
+                }
+                meta.not_null = col.not_null.is_some() || (tbl.without_rowid && col.is_primary_key);
+                meta.primary_key = col.is_primary_key || col.pk_order > 0;
+                meta.autoincrement = tbl.rowid_alias_col == Some(i) && tbl.autoincrement;
+            }
+            None => {
+                meta.data_type = Some("INTEGER".to_owned());
+                meta.primary_key = true;
+            }
+        }
+        Ok(meta)
     }
 
     /// `sqlite3_txn_state(db, zSchema)`: 0 (SQLITE_TXN_NONE), 1 (READ) or 2 (WRITE) for the

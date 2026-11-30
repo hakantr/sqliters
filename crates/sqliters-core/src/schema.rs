@@ -77,6 +77,8 @@ pub struct ColumnSchema {
     pub affinity: TypeAffinity,
     pub collation: Collation,
     pub custom_collation: Option<String>,
+    /// The collation name as the COLLATE clause spells it (`sqlite3ColumnColl`).
+    pub collation_spelling: Option<String>,
     pub not_null: Option<ConflictAction>,
     pub default_expr: Option<Expr>,
     /// Source text of `default_expr` as written in the schema (see `ColumnDef::default_src`).
@@ -577,6 +579,7 @@ impl TableSchema {
             affinity: aff,
             collation: Collation::Binary,
             custom_collation: None,
+            collation_spelling: None,
             not_null: None,
             default_expr: None,
             default_src: None,
@@ -2055,6 +2058,7 @@ pub fn build_table_schema_from_ast(
         let affinity = resolve_column_affinity(tbl_name, &cdef.name, &cdef.type_name, ct.strict)?;
         let mut collation = Collation::Binary;
         let mut custom_collation: Option<String> = None;
+        let mut collation_spelling: Option<String> = None;
         let mut not_null = None;
         let mut default_expr = None;
         let mut generated = None;
@@ -2113,6 +2117,7 @@ pub fn build_table_schema_from_ast(
                     generated = Some((e.clone(), *s));
                 }
                 ColumnConstraint::Collate(cname) => {
+                    collation_spelling = Some(cname.clone());
                     if let Some(c) = Collation::from_name(cname) {
                         collation = c;
                         custom_collation = None;
@@ -2160,6 +2165,7 @@ pub fn build_table_schema_from_ast(
             affinity,
             collation,
             custom_collation: custom_collation.clone(),
+            collation_spelling,
             not_null,
             default_src: if default_expr.is_some() {
                 cdef.default_src.clone()
