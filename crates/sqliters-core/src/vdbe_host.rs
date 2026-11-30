@@ -2819,6 +2819,8 @@ impl VdbeHost for WriteHost<'_, '_> {
         let n = n.max(0) as u64;
         self.ctx.runtime.last_changes = n;
         self.ctx.runtime.total_changes += n;
+        // (sqlite3_changes() from a function the program calls next reads db->nChange)
+        self.ctx.publish();
     }
 
     fn last_rowid(&self) -> i64 {
@@ -2831,6 +2833,7 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn set_db_changes(&mut self, n: i64) {
         self.ctx.runtime.last_changes = n.max(0) as u64;
+        self.ctx.publish();
     }
 
     fn trigger_depth_limit(&self) -> usize {
