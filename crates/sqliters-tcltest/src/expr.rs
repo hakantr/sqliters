@@ -40,24 +40,7 @@ impl ExprVal {
     pub fn to_tcl_string(&self) -> String {
         match self {
             Self::Int(i) => i.to_string(),
-            Self::Float(f) => {
-                if f.is_nan() {
-                    "NaN".to_string()
-                } else if f.is_infinite() {
-                    if f.is_sign_negative() {
-                        "-Inf".to_string()
-                    } else {
-                        "Inf".to_string()
-                    }
-                } else {
-                    let s = format!("{f}");
-                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                        format!("{s}.0")
-                    } else {
-                        s
-                    }
-                }
-            }
+            Self::Float(f) => tcl_print_double(*f),
             Self::Str(s) => s.clone(),
         }
     }
@@ -1071,3 +1054,52 @@ fn eval_math_func(name: &str, args: &[ExprVal]) -> Result<ExprVal, String> {
         other => Err(format!("unknown math function \"{other}\"")),
     }
 }
+
+/// Tcl_PrintDouble with tcl_precision 0 (Tcl 8.6): the shortest digits that read back as
+/// `r`, in E format ("d.ddde+X", exponent unpadded) when the decimal exponent is below -4 or
+/// above 16, otherwise in F format with at least one digit after the point.
+pub fn tcl_print_double(r: f64) -> String {
+    if r.is_nan() {
+        return "NaN".to_owned();
+    }
+    if r.is_infinite() {
+        return if r < 0.0 { "-Inf".to_owned() } else { "Inf".to_owned() };
+    }
+    let sci = format!("{:e}", r.abs());
+    let (mant, exp) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exponent: i32 = exp.parse().unwrap_or(0);
+    let digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+    let mut out = String::new();
+    if r.is_sign_negative() {
+        out.push('-');
+    }
+    if exponent < -4 || exponent > 16 {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push_str(&format!("e{exponent:+}"));
+    } else if exponent < 0 {
+        out.push_str("0.");
+        for _ in 0..(-exponent - 1) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        let int_len = exponent as usize + 1;
+        if digits.len() <= int_len {
+            out.push_str(&digits);
+            for _ in digits.len()..int_len {
+                out.push('0');
+            }
+            out.push_str(".0");
+        } else {
+            out.push_str(&digits[..int_len]);
+            out.push('.');
+            out.push_str(&digits[int_len..]);
+        }
+    }
+    out
+}
+
