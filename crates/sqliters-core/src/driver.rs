@@ -1444,7 +1444,7 @@ impl<'a> AuthWalkCtx<'a> {
                 }
                 self.authorize_rename_test_schema(db_id, db_name, "after rename", false)?;
             }
-            AlterTableAction::RenameColumn { old_name, new_name } => {
+            AlterTableAction::RenameColumn { old_name, new_name, .. } => {
                 let Some(t) = table else { return Ok(()) };
                 let Some((i_col, _)) = t.find_column(old_name) else { return Ok(()) };
                 self.authorize_rename_test_schema(db_id, db_name, "", false)?;

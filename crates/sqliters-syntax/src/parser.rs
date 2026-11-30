@@ -1783,10 +1783,11 @@ impl<'a> Parser<'a> {
                 let _ = self.eat(TokenKind::ColumnKw);
                 let old_name = self.parse_nm()?;
                 self.expect(TokenKind::To)?;
+                let new_name_quoted = matches!(self.peek().text.as_bytes().first(), Some(b'"' | b'\'' | b'`' | b'['));
                 let new_name = self.parse_nm()?;
                 Ok(Stmt::AlterTable {
                     table,
-                    action: AlterTableAction::RenameColumn { old_name, new_name },
+                    action: AlterTableAction::RenameColumn { old_name, new_name, new_name_quoted },
                 })
             }
         } else if self.at(TokenKind::Add)

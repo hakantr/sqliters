@@ -711,6 +711,12 @@ impl ExecContext<'_> {
             {
                 rename_column_internal_function(self.db_set, args).map(RuntimeValue::plain)
             }
+            Err(e)
+                if e.code == ErrorCode::Internal
+                    && e.message == "__sqliters_builtin_rename_quotefix__" =>
+            {
+                rename_quotefix_internal_function(self.db_set, self.functions, args).map(RuntimeValue::plain)
+            }
             other => other,
         }
     }
@@ -28442,9 +28448,17 @@ fn rename_quotefix_sql(
             let resolved = with_ddl_dqs(true, || -> Result<()> {
                 match stmt {
                     Stmt::CreateView(cv) => {
-                        let Some(view) = db_set.slot(db_id).and_then(|s| s.schema.find_view(&cv.name.name).cloned()) else {
-                            return Err(SqliteError::new(ErrorCode::Error, "no such view"));
-                        };
+                        // (renameQuotefixFunc resolves the SELECT of the parsed statement)
+                        let view = db_set
+                            .slot(db_id)
+                            .and_then(|s| s.schema.find_view(&cv.name.name).cloned())
+                            .unwrap_or_else(|| ViewSchema {
+                                schema_rowid: 0,
+                                name: cv.name.name.clone(),
+                                columns: cv.columns.clone(),
+                                select: (*cv.query).clone(),
+                                raw_sql: sql.to_owned(),
+                            });
                         validate_single_view_definition(db_id, &view, db_set, functions)
                     }
                     Stmt::CreateTrigger(tr) => {
@@ -28474,6 +28488,57 @@ fn rename_quotefix_sql(
     if fixes.is_empty() { None } else { Some(qf_apply(sql, fixes)) }
 }
 
+/// alter.c renameQuotefixFunc (`sqlite_rename_quotefix(zDb, sql)`, an internal function): the
+/// statement with its double-quoted string literals single-quoted. A NULL argument gives NULL.
+fn rename_quotefix_internal_function(
+    db_set: &DatabaseSet,
+    functions: &FunctionRegistry,
+    args: &[RuntimeValue],
+) -> Result<Value> {
+    let text = |i: usize| match &args.get(i)?.value {
+        Value::Null => None,
+        Value::Text(t) => Some(t.clone()),
+        other => Some(other.to_text_lossy()),
+    };
+    let (Some(z_db), Some(input)) = (text(0), text(1)) else {
+        return Ok(Value::Null);
+    };
+    let logic_error = || SqliteError::new(ErrorCode::Error, "SQL logic error");
+    let Some(db_id) = db_set.find_db_id(&z_db) else {
+        return Err(logic_error());
+    };
+    // (renameParseSql: a statement that does not parse is SQLITE_ERROR, or the input itself
+    // under writable_schema)
+    if !matches!(parse_one_with_spans(&input), Ok((Some(_), _, _))) {
+        if db_set.writable_schema_effective() {
+            return Ok(Value::Text(input));
+        }
+        return Err(logic_error());
+    }
+    let never = TableSchema {
+        schema_rowid: 0,
+        name: "\u{1}".to_owned(),
+        root_pgno: 0,
+        columns: Vec::new(),
+        rowid_alias_col: None,
+        rowid_pk_conflict: ConflictAction::default(),
+        autoincrement: false,
+        without_rowid: false,
+        without_rowid_pk_cols: Vec::new(),
+        without_rowid_extra_cols: Vec::new(),
+        without_rowid_pk_conflict: ConflictAction::default(),
+        without_rowid_pk_autoindex_name: String::new(),
+        strict: false,
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        raw_sql: String::new(),
+        stat1: crate::schema::TableStat1::default(),
+        without_rowid_pk_stat1: None,
+        imposter: false,
+    };
+    Ok(Value::Text(rename_quotefix_sql(&input, db_id, &never, db_set, functions).unwrap_or(input)))
+}
+
 /// renameFixQuotes for the catalogue rows of `db_id` (rows named sqlite_% and virtual tables
 /// excepted): the quotefixed text of each row that changes.
 fn rename_fix_quotes_rows(
@@ -28495,6 +28560,39 @@ fn rename_fix_quotes_rows(
         }
     }
     out
+}
+
+/// renameFixQuotes with bTemp==0, second statement: "UPDATE temp.sqlite_schema SET sql =
+/// sqlite_rename_quotefix('temp', sql) WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT
+/// LIKE 'create virtual%'", for an ALTER TABLE on a database other than temp.
+fn rename_fix_quotes_temp(ctx: &mut ExecContext<'_>, db_id: DatabaseId, alter_tbl: &TableSchema) -> Result<()> {
+    if db_id == DatabaseId::TEMP || !ctx.db_set.is_temp_open() {
+        return Ok(());
+    }
+    let rows = catalog_rows(ctx, DatabaseId::TEMP)?;
+    let m: HashMap<i64, Option<String>> = rows
+        .iter()
+        .filter(|r| !name_like_sqlite_prefix(&r.name))
+        .map(|r| (r.rowid, r.sql.clone()))
+        .collect();
+    let fixes = rename_fix_quotes_rows(ctx, DatabaseId::TEMP, &m, alter_tbl);
+    if fixes.is_empty() {
+        return Ok(());
+    }
+    ctx.ensure_write_db(DatabaseId::TEMP, true)?;
+    let tslot = ctx
+        .db_set
+        .slot_mut(DatabaseId::TEMP)
+        .ok_or_else(|| SqliteError::misuse("temp database slot closed"))?;
+    let tbt = tslot.btree.as_mut().ok_or_else(|| SqliteError::misuse("temp database slot closed"))?;
+    update_schema_rows(tbt, false, |rowid, row| match fixes.get(&rowid) {
+        Some(fixed) => {
+            row[4] = Value::Text(fixed.clone());
+            true
+        }
+        None => false,
+    })?;
+    tslot.reload_schema()
 }
 
 /// Runs `f` with the DDL rule for double-quoted strings in force.
@@ -46019,6 +46117,13 @@ fn rename_column_internal_function(db_set: &DatabaseSet, args: &[RuntimeValue]) 
     if !sql.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("CREATE ")) {
         return Err(SqliteError::new(ErrorCode::Corrupt, "database disk image is malformed"));
     }
+    let b_quote = args.get(7).is_some_and(|a| match &a.value {
+        Value::Integer(i) => *i != 0,
+        Value::Real(r) => *r != 0.0,
+        Value::Text(t) => t.trim().parse::<i64>().is_ok_and(|i| i != 0),
+        _ => false,
+    });
+    let _bquote = RenameBQuote::set(b_quote);
     let toks = tokenize(&sql)?;
     let kind = toks.get(1).map(|t| t.kind);
     let out = match kind {
@@ -46498,7 +46603,8 @@ fn exec_alter_table(
             )?;
             return Ok(());
         }
-        AlterTableAction::RenameColumn { old_name, new_name } => {
+        AlterTableAction::RenameColumn { old_name, new_name, new_name_quoted } => {
+            let _bquote = RenameBQuote::set(*new_name_quoted);
             if tbl.find_column(old_name).is_none() {
                 return Err(SqliteError::new(
                     ErrorCode::Error,
@@ -46546,11 +46652,28 @@ fn exec_alter_table(
                     row.sql = Some(fixed.clone());
                 }
             }
-            let temp_rows = if db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open() {
+            let mut temp_rows = if db_id != DatabaseId::TEMP && ctx.db_set.is_temp_open() {
                 catalog_rows(ctx, DatabaseId::TEMP)?
             } else {
                 Vec::new()
             };
+            // renameFixQuotes(bTemp==0): "UPDATE temp.sqlite_schema SET sql =
+            // sqlite_rename_quotefix('temp', sql) WHERE name NOT LIKE 'sqliteX_%' ..."
+            let temp_quotefix: HashMap<i64, String> = if temp_rows.is_empty() {
+                HashMap::new()
+            } else {
+                let m: HashMap<i64, Option<String>> = temp_rows
+                    .iter()
+                    .filter(|r| !name_like_sqlite_prefix(&r.name))
+                    .map(|r| (r.rowid, r.sql.clone()))
+                    .collect();
+                rename_fix_quotes_rows(ctx, DatabaseId::TEMP, &m, &tbl)
+            };
+            for row in &mut temp_rows {
+                if let Some(fixed) = temp_quotefix.get(&row.rowid) {
+                    row.sql = Some(fixed.clone());
+                }
+            }
             for (rows, view_db, view_edits, trigger_edits) in [
                 (&main_rows, db_id, &mut same_db_view_edits, &mut same_db_trigger_edits),
                 (&temp_rows, DatabaseId::TEMP, &mut temp_view_edits, &mut temp_trigger_edits),
@@ -46737,7 +46860,7 @@ fn exec_alter_table(
                 .ok_or_else(|| SqliteError::misuse("database slot closed"))?
                 .reload_schema()?;
 
-            if !temp_view_edits.is_empty() || !temp_trigger_edits.is_empty() {
+            if !temp_view_edits.is_empty() || !temp_trigger_edits.is_empty() || !temp_quotefix.is_empty() {
                 ctx.ensure_write_db(DatabaseId::TEMP, true)?;
                 let tslot = ctx
                     .db_set
@@ -46748,6 +46871,15 @@ fn exec_alter_table(
                         .btree
                         .as_mut()
                         .ok_or_else(|| SqliteError::misuse("temp database slot closed"))?;
+                    if !temp_quotefix.is_empty() {
+                        update_schema_rows(tbt, false, |rowid, row| match temp_quotefix.get(&rowid) {
+                            Some(fixed) => {
+                                row[4] = Value::Text(fixed.clone());
+                                true
+                            }
+                            None => false,
+                        })?;
+                    }
                     for (v_rowid, v_name, v_sql) in &temp_view_edits {
                         update_schema_entry(tbt, *v_rowid, "view", v_name, v_name, 0, Some(v_sql))?;
                     }
@@ -46937,6 +47069,7 @@ fn exec_alter_table(
                 }
                 slot.reload_schema()?;
             }
+            rename_fix_quotes_temp(ctx, db_id, &tbl)?;
             ctx.db_set.reconcile_temp_triggers()?;
             ctx.db_set.rebind_all_collations(ctx.collations);
             *ctx.schema_generation += 1;
@@ -47282,6 +47415,49 @@ fn format_renamed_table_ident(sql: &str, token_end: usize, new_tbl: &str) -> Str
         ""
     };
     format!("\"{}\"{trailing_space}", new_tbl.replace('"', "\"\""))
+}
+
+thread_local! {
+    /// The bQuote argument of the sqlite_rename_column being evaluated.
+    static RENAME_BQUOTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets [`RENAME_BQUOTE`] for the lifetime of the guard.
+struct RenameBQuote(bool);
+
+impl RenameBQuote {
+    fn set(on: bool) -> Self {
+        Self(RENAME_BQUOTE.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for RenameBQuote {
+    fn drop(&mut self) {
+        RENAME_BQUOTE.with(|c| c.set(self.0));
+    }
+}
+
+/// alter.c renameEditSql for a renamed column: the new name as written, "if( bQuote==0 &&
+/// sqlite3IsIdChar(*pBest->t.z) )", else `"%w"` (with a space after it when the token is
+/// followed by a double quote, so the two quotes do not merge).
+fn format_renamed_column_ident(orig_tok_text: &str, new_name: &str, followed_by_dq: bool) -> String {
+    let b_quote = RENAME_BQUOTE.with(std::cell::Cell::get);
+    let first = orig_tok_text.as_bytes().first().copied().unwrap_or(b'"');
+    let id_char = first.is_ascii_alphanumeric() || first == b'_' || first == b'$' || first >= 0x80;
+    if !b_quote && id_char {
+        return new_name.to_owned();
+    }
+    let mut out = format!("\"{}\"", new_name.replace('"', "\"\""));
+    if followed_by_dq {
+        out.push(' ');
+    }
+    out
+}
+
+/// Whether a token of `tokens` starting with a double quote directly follows `tok`.
+fn token_followed_by_dq(tokens: &[Token<'_>], tok: &Token<'_>) -> bool {
+    let end = tok.offset + tok.text.len();
+    tokens.iter().any(|n| n.offset == end && n.text.starts_with('"'))
 }
 
 fn format_replacement_ident(orig_tok_text: &str, new_name: &str) -> String {
@@ -49195,7 +49371,7 @@ fn rewrite_view_for_column_rename(
     } else {
         for (sp, rep) in &mut edits {
             let orig_tok = &view_sql[sp.offset..sp.offset + sp.len];
-            let mut formatted = format_replacement_ident(orig_tok, new_col);
+            let mut formatted = format_renamed_column_ident(orig_tok, new_col, false);
             if formatted.starts_with('"')
                 && view_sql.as_bytes().get(sp.offset + sp.len) == Some(&b'"')
             {
@@ -50671,7 +50847,7 @@ fn rewrite_trigger_for_column_rename(
     } else {
         for (sp, rep) in &mut edits {
             let orig_tok = &trig_sql[sp.offset..sp.offset + sp.len];
-            let mut formatted = format_replacement_ident(orig_tok, new_col);
+            let mut formatted = format_renamed_column_ident(orig_tok, new_col, false);
             if formatted.starts_with('"')
                 && trig_sql.as_bytes().get(sp.offset + sp.len) == Some(&b'"')
             {
@@ -50749,7 +50925,7 @@ fn collect_expr_column_edits(
                 edits.push((
                     col_tok.offset,
                     col_tok.text.len(),
-                    format_replacement_ident(col_tok.text, new_col),
+                    format_renamed_column_ident(col_tok.text, new_col, token_followed_by_dq(tokens, &col_tok)),
                 ));
             }
             i = table_idx + 3;
@@ -50764,7 +50940,7 @@ fn collect_expr_column_edits(
             edits.push((
                 tok.offset,
                 tok.text.len(),
-                format_replacement_ident(tok.text, new_col),
+                format_renamed_column_ident(tok.text, new_col, token_followed_by_dq(tokens, &tok)),
             ));
         }
         i += 1;
@@ -50810,7 +50986,7 @@ fn collect_paren_col_list_edits(
                 edits.push((
                     tokens[i].offset,
                     tokens[i].text.len(),
-                    format_replacement_ident(tokens[i].text, new_col),
+                    format_renamed_column_ident(tokens[i].text, new_col, token_followed_by_dq(tokens, &tokens[i])),
                 ));
             }
             item_start = false;
@@ -50961,7 +51137,7 @@ fn rewrite_column_in_create_table_sql(
                 edits.push((
                     tokens[p].offset,
                     tokens[p].text.len(),
-                    format_replacement_ident(tokens[p].text, new_col),
+                    format_renamed_column_ident(tokens[p].text, new_col, token_followed_by_dq(&tokens, &tokens[p])),
                 ));
             }
             p += 1;
@@ -57460,7 +57636,7 @@ pub(crate) fn validate_and_infer_columns(
                         ));
                     }
                 }
-                AlterTableAction::RenameColumn { old_name, new_name } => {
+                AlterTableAction::RenameColumn { old_name, new_name, .. } => {
                     if tbl.find_column(old_name).is_none() {
                         return Err(SqliteError::new(
                             ErrorCode::Error,

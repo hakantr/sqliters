@@ -1812,7 +1812,7 @@ fn read_machine_program(
                 trace(&format!("fallback: {why}"), raw_sql);
                 return Ok(None);
             }
-            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("rtreecheck") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column"))) {
+            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("rtreecheck") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_quotefix"))) {
                 // (evaluated by the engine's executor, not by the function library)
                 trace("fallback: rtreecheck()", raw_sql);
                 return Ok(None);
@@ -2204,7 +2204,7 @@ pub(crate) fn machine_write_program(
                 trace(&format!("fallback: {why}"), raw_sql);
                 return (WriteRoute::Engine, loaded);
             }
-            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("rtreecheck") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column"))) {
+            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("rtreecheck") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_quotefix"))) {
                 trace("fallback: rtreecheck()", raw_sql);
                 return (WriteRoute::Engine, loaded);
             }

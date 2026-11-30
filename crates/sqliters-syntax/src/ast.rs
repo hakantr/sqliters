@@ -439,6 +439,9 @@ pub enum AlterTableAction {
     RenameColumn {
         old_name: String,
         new_name: String,
+        /// `sqlite3Isquote(pNew->z[0])`: the new name was written as a quoted token (alter.c
+        /// bQuote), so the rename always writes it quoted.
+        new_name_quoted: bool,
     },
     /// `ALTER TABLE ... ADD [COLUMN] <column-def>`.
     AddColumn {

@@ -4730,7 +4730,19 @@ impl Connection {
                     ))
                 },
             );
+            inner.functions.register_scalar(
+                "sqlite_rename_quotefix",
+                Some(2),
+                FunctionFlags::DETERMINISTIC,
+                |_| {
+                    Err(SqliteError::new(
+                        ErrorCode::Internal,
+                        "__sqliters_builtin_rename_quotefix__",
+                    ))
+                },
+            );
         } else {
+            inner.functions.unregister_scalar("sqlite_rename_quotefix", Some(2));
             inner.functions.unregister_scalar("sqlite_rename_table", Some(7));
             inner.functions.unregister_scalar("sqlite_rename_column", Some(9));
         }

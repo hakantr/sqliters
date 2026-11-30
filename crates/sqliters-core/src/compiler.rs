@@ -3075,6 +3075,7 @@ pub fn expr_contains_subquery(expr: &Expr) -> bool {
         } => {
             name.eq_ignore_ascii_case("rtreecheck")
                 || name.eq_ignore_ascii_case("sqlite_rename_column")
+                || name.eq_ignore_ascii_case("sqlite_rename_quotefix")
                 || over.is_some()
                 || filter.as_deref().is_some_and(expr_contains_subquery)
                 || args.all_exprs().any(expr_contains_subquery)
@@ -3502,6 +3503,7 @@ fn expr_can_compile_in_insert(expr: &Expr, functions: &FunctionRegistry) -> bool
                 || name.eq_ignore_ascii_case("last_insert_rowid")
                 || name.eq_ignore_ascii_case("rtreecheck")
                 || name.eq_ignore_ascii_case("sqlite_rename_column")
+                || name.eq_ignore_ascii_case("sqlite_rename_quotefix")
                 || name.eq_ignore_ascii_case("bm25")
                 || name.eq_ignore_ascii_case("highlight")
                 || name.eq_ignore_ascii_case("snippet")
