@@ -109,8 +109,6 @@ pub fn parse_one_for_prepare_limited(sql: &str, function_arg_limit: usize) -> Re
     Ok((stmt, tail))
 }
 
-/// Parses a single SQL statement while recording the exact source [`TokenSpan`] of every parsed
-/// identifier in the returned [`IdentSpanMap`].
 thread_local! {
     /// Set when the parser builds a parenthesized FROM list of more than one term (C's
     /// SF_NestedFrom subquery).
@@ -125,6 +123,8 @@ pub fn sql_has_nested_from(sql: &str) -> bool {
     NESTED_FROM_SEEN.with(std::cell::Cell::get)
 }
 
+/// Parses a single SQL statement while recording the exact source [`TokenSpan`] of every parsed
+/// identifier in the returned [`IdentSpanMap`].
 pub fn parse_one_with_spans(sql: &str) -> Result<(Option<Stmt>, IdentSpanMap, &str)> {
     parse_one_inner(sql, true, false, SQLITE_MAX_FUNCTION_ARG)
 }
