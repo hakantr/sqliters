@@ -1223,8 +1223,16 @@ impl Schema {
         // `sqlite3InitOne`: the cache size of the database is settled when its schema is
         // first read (the header's default cache size, or the build default).
         btree.init_schema_cache_size();
+        // (Ticket #2804: reading the main schema in file format 4 or later clears
+        // SQLITE_LegacyFileFmt, so that VACUUM does not downgrade the database)
+        if db_schema_name.is_some_and(|n| n.eq_ignore_ascii_case("main"))
+            && btree.pager().header().schema_format >= 4
+        {
+            btree.pager_mut().set_legacy_file_format(false);
+        }
 
-        let res = if btree.pager().page_count() == 0 {
+        let honor_desc = index_honors_desc(btree);
+        let res = with_index_desc_rule(honor_desc, || if btree.pager().page_count() == 0 {
             Ok(Self::from_data(SchemaData {
                 tables: Vec::new(),
                 virtual_tables: Vec::new(),
@@ -1239,7 +1247,7 @@ impl Schema {
             }))
         } else {
             Self::load_inner(btree, db_schema_name)
-        };
+        });
 
         if need_read_tx {
             let _ = btree.end_read_if_unused();
@@ -2795,6 +2803,27 @@ pub fn resolve_column_affinity(
     }
 }
 
+thread_local! {
+    static INDEX_HONORS_DESC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// sqlite3CreateIndex's sortOrderMask: DESC on an index column is honored only when the
+/// database's schema format is 4 or later (a new database counts as the format its first table
+/// will record: 1 under SQLITE_LegacyFileFmt). Runs `f` with that rule in force for
+/// [`resolve_indexed_columns`].
+pub(crate) fn index_honors_desc(btree: &Btree) -> bool {
+    let fmt = btree.pager().header().schema_format;
+    if fmt == 0 { btree.pager().new_file_format() >= 4 } else { fmt >= 4 }
+}
+
+/// Runs `f` with the DESC rule `honor` (see [`index_honors_desc`]) in force.
+pub(crate) fn with_index_desc_rule<R>(honor: bool, f: impl FnOnce() -> R) -> R {
+    let prev = INDEX_HONORS_DESC.with(|c| c.replace(honor));
+    let out = f();
+    INDEX_HONORS_DESC.with(|c| c.set(prev));
+    out
+}
+
 fn resolve_indexed_columns(
     table_cols: &[ColumnSchema],
     idx_cols: &[IndexedColumn],
@@ -2841,7 +2870,7 @@ fn resolve_indexed_columns(
                 },
                 None => (Collation::Binary, None),
             };
-            let desc = ic.desc;
+            let desc = ic.desc && INDEX_HONORS_DESC.with(std::cell::Cell::get);
             let nulls_last = ic.nulls_last.unwrap_or(desc);
             out.push(IndexedColSchema {
                 col_idx: None,
@@ -2882,7 +2911,7 @@ fn resolve_indexed_columns(
                     .map(CustomCollation::unbound),
             ),
         };
-        let desc = ic.desc;
+        let desc = ic.desc && INDEX_HONORS_DESC.with(std::cell::Cell::get);
         let nulls_last = ic.nulls_last.unwrap_or(desc);
         out.push(IndexedColSchema {
             col_idx: Some(col_idx),
@@ -3243,10 +3272,11 @@ pub fn delete_schema_entry(btree: &mut Btree, schema_rowid: i64) -> Result<()> {
 
 pub fn bump_schema_cookie(btree: &mut Btree) -> Result<()> {
     btree.change_schema_cookie()?;
+    let format = btree.pager().new_file_format();
     let hdr = btree.pager_mut().header_mut()?;
     // The first schema row of a database is a table, view or virtual table: this is where C
     // records the schema format and the text encoding in the header (`sqlite3StartTable`).
-    hdr.set_file_format_for_first_table();
+    hdr.set_file_format_for_first_table(format);
     Ok(())
 }
 

@@ -140,13 +140,14 @@ impl DatabaseHeader {
         self.schema_format != 0
     }
 
-    /// `sqlite3StartTable`: the first table of a database stamps the schema format (4) and the
+    /// `sqlite3StartTable`: the first table of a database stamps the schema format (4, or 1 under
+    /// SQLITE_DBCONFIG_LEGACY_FILE_FORMAT) and the
     /// text encoding in force into the header (`OP_SetCookie BTREE_FILE_FORMAT` /
     /// `BTREE_TEXT_ENCODING`, emitted only while the file-format cookie is still 0).
     #[inline]
-    pub fn set_file_format_for_first_table(&mut self) {
+    pub fn set_file_format_for_first_table(&mut self, format: u32) {
         if self.schema_format == 0 {
-            self.schema_format = 4;
+            self.schema_format = format;
             self.text_encoding_unset = false;
         }
     }

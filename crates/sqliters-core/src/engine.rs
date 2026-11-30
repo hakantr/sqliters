@@ -41579,7 +41579,9 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
     let ci_dqs = apply_index_term_dqs(ci, &tbl, ddl_dqs_enabled(ctx.db_set, *ctx.writable_schema))?;
     let ci = ci_dqs.as_ref().unwrap_or(ci);
     // Validate AST before allocating pages so invalid expressions don't leak pages
-    let idx_preview = build_index_schema_from_ast(ci, &tbl, 2)?;
+    let honor_desc = ctx.db_set.slot(db_id).and_then(|s| s.btree.as_ref())
+        .is_none_or(crate::schema::index_honors_desc);
+    let idx_preview = crate::schema::with_index_desc_rule(honor_desc, || build_index_schema_from_ast(ci, &tbl, 2))?;
     crate::schema::validate_index_collations(&idx_preview, ctx.collations)?;
     for ic in &idx_preview.columns {
         if let Some(ref ie) = ic.expr {
@@ -41606,7 +41608,7 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
         .and_then(|s| s.btree.as_mut())
         .ok_or_else(|| SqliteError::misuse("database slot closed"))?
         .create_index()?;
-    let mut idx_schema = build_index_schema_from_ast(ci, &tbl, idx_root)?;
+    let mut idx_schema = crate::schema::with_index_desc_rule(honor_desc, || build_index_schema_from_ast(ci, &tbl, idx_root))?;
     crate::schema::rebind_index_collations(&mut idx_schema, ctx.collations);
     // `sqlite3CreateIndex`: `OP_CreateBtree`, the `INSERT INTO sqlite_schema` of the index row,
     // and only then `sqlite3RefillIndex`.
@@ -47179,6 +47181,12 @@ fn exec_alter_table(
                 tbl.root_pgno,
                 Some(&new_sql),
             )?;
+            // sqlite3AlterFinishAddColumn: "Make sure the schema version is at least 3. But do
+            // not upgrade from less than 3 to 4" (OP_ReadCookie / OP_IfPos / OP_SetCookie 3).
+            let hdr = bt.pager_mut().header_mut()?;
+            if hdr.schema_format < 3 {
+                hdr.schema_format = 3;
+            }
         }
         AlterTableAction::DropConstraint(_)
         | AlterTableAction::DropNotNull(_)
@@ -51561,6 +51569,8 @@ fn build_vacuum_image(
     // sqlite3BtreeSecureDelete(db->aDb[0].pBt,-1))`).
     let main_secure_delete = ctx.db_set.main_btree_mut().secure_delete(None);
     target_btree.secure_delete(Some(main_secure_delete));
+    // (its CREATE statements run under the connection's SQLITE_LegacyFileFmt)
+    target_btree.pager_mut().set_legacy_file_format(ctx.db_set.legacy_file_format());
     // vacuum.c: "sqlite3BtreeSetCacheSize(pTemp, db->aDb[iDb].pSchema->cache_size);
     // sqlite3BtreeSetSpillSize(pTemp, sqlite3BtreeSetSpillSize(pMain,0));" — the database
     // VACUUM builds gets the cache limit and the spill limit of the one it copies.
@@ -51663,7 +51673,9 @@ fn build_vacuum_image(
         let Some(Stmt::CreateTable(ct)) = sqliters_syntax::parse_one(sql)?.0 else {
             continue;
         };
-        let (tbl_preview, pending_autos) = build_table_schema_from_ast(&ct, 2)?;
+        let honor_desc = crate::schema::index_honors_desc(target_btree);
+        let (tbl_preview, pending_autos) =
+            crate::schema::with_index_desc_rule(honor_desc, || build_table_schema_from_ast(&ct, 2))?;
         let tbl_root = if tbl_preview.without_rowid {
             target_btree.create_index()?
         } else {

@@ -6399,6 +6399,26 @@ impl Connection {
         inner.db_set.reset_database
     }
 
+    /// Queries or sets `SQLITE_DBCONFIG_LEGACY_FILE_FORMAT`, returning the current setting:
+    /// while set, a new database records schema format 1, under which DESC in an index is
+    /// ignored.
+    pub fn db_config_legacy_file_format(&self, enabled: Option<bool>) -> bool {
+        let Ok(mut session) = self.shared.enter() else {
+            return false;
+        };
+        let inner = session.inner_mut();
+        if inner.ensure_usable().is_err() {
+            return false;
+        }
+        if let Some(enabled) = enabled
+            && inner.db_set.legacy_file_format() != enabled
+        {
+            inner.db_set.set_legacy_file_format(enabled);
+            inner.db_set.c_expire_all();
+        }
+        inner.db_set.legacy_file_format()
+    }
+
     /// Queries or sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, returning the current setting.
     /// When enabled, closing a main or attached database skips its automatic WAL checkpoint.
     pub fn db_config_no_ckpt_on_close(&self, enabled: Option<bool>) -> bool {

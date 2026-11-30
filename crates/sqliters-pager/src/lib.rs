@@ -441,6 +441,9 @@ pub struct Pager {
     /// `Pager.aStat[]`: `PAGER_STAT_HIT`, `PAGER_STAT_MISS`, `PAGER_STAT_WRITE`,
     /// `PAGER_STAT_SPILL` (`sqlite3_db_status(SQLITE_DBSTATUS_CACHE_*)`).
     a_stat: [u64; 4],
+    /// SQLITE_DBCONFIG_LEGACY_FILE_FORMAT of the connection: the first table of a new database
+    /// records schema format 1 instead of 4.
+    legacy_file_format: bool,
     /// `Pager.nRead` (SQLITE_TEST): database pages read by `readDbPage`.
     n_read: u32,
     state: TransactionState,
@@ -792,6 +795,7 @@ impl Pager {
             reset_database: false,
             header_readonly: false,
             a_stat: [0; 4],
+            legacy_file_format: false,
             n_read: 0,
             state: TransactionState::Open,
             tx_orig_page_count: 0,
@@ -1673,6 +1677,24 @@ impl Pager {
             i64::from(self.n_read as i32),
             (self.a_stat[PAGER_STAT_WRITE] & 0x7fff_ffff) as i64,
         ]
+    }
+
+    /// Sets SQLITE_DBCONFIG_LEGACY_FILE_FORMAT for databases this pager creates.
+    pub fn set_legacy_file_format(&mut self, on: bool) {
+        self.legacy_file_format = on;
+    }
+
+    /// SQLITE_DBCONFIG_LEGACY_FILE_FORMAT as this pager has it.
+    #[must_use]
+    pub const fn legacy_file_format(&self) -> bool {
+        self.legacy_file_format
+    }
+
+    /// The schema format `sqlite3StartTable` records for the first table: 1 under
+    /// SQLITE_DBCONFIG_LEGACY_FILE_FORMAT, otherwise SQLITE_MAX_FILE_FORMAT (4).
+    #[must_use]
+    pub const fn new_file_format(&self) -> u32 {
+        if self.legacy_file_format { 1 } else { 4 }
     }
 
     /// The open database file (`pPager->fd`), if any, for file-control requests.
@@ -5130,7 +5152,7 @@ impl Pager {
         // The first page after page 1 is the root of the first table (in every state C can
         // produce a table-less database is exactly one page long): the schema format and the
         // text encoding are recorded from here on, as `sqlite3StartTable` does.
-        self.header.set_file_format_for_first_table();
+        self.header.set_file_format_for_first_table(self.new_file_format());
         self.tx_journaled.grow_to(allocated_pgno);
         self.commit_phase_one_done = false;
         self.cache_modified = true;
@@ -9278,7 +9300,7 @@ mod tests {
         pager
             .header_mut()
             .unwrap()
-            .set_file_format_for_first_table();
+            .set_file_format_for_first_table(4);
         pager.commit().unwrap();
         assert_eq!(header_fields(&vfs, path), (4, 2, 6));
         // From here on the encoding is fixed, for this pager and for new ones.

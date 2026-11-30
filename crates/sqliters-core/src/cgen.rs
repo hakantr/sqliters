@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use sqliters_codegen::builtin_funcs::{BUILTIN_FUNCS, BuiltinFunc, CONNECTION_FUNCS};
 use sqliters_codegen::build_tab::SchemaRow;
-use sqliters_codegen::consts::{SQLITE_DqsDML, SQLITE_TrustedSchema};
+use sqliters_codegen::consts::{SQLITE_DqsDML, SQLITE_LegacyFileFmt, SQLITE_TrustedSchema};
 use sqliters_codegen::pragma::FunctionListAuthorization;
 use sqliters_codegen::sqliteint::{PartialIndexBinding, VTable, VtabConnect, VtabModule};
 use sqliters_codegen::vtab::{IndexInfo, IndexInfoHidden};
@@ -1200,9 +1200,12 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
         use sqliters_codegen::consts::{SQLITE_CountRows, SQLITE_ForeignKeys, SQLITE_RecTriggers, SQLITE_WriteSchema, SQLITE_NoSchemaError};
         // These bits also have connection APIs. Their absolute values override the
         // pragma mirror, including when db_config clears a previously enabled flag.
-        db.flags &= !(SQLITE_CountRows | SQLITE_ForeignKeys | SQLITE_RecTriggers | SQLITE_WriteSchema | SQLITE_NoSchemaError);
+        db.flags &= !(SQLITE_CountRows | SQLITE_ForeignKeys | SQLITE_RecTriggers | SQLITE_WriteSchema | SQLITE_NoSchemaError | SQLITE_LegacyFileFmt);
         if inner.foreign_keys {
             db.flags |= SQLITE_ForeignKeys;
+        }
+        if inner.db_set.legacy_file_format() {
+            db.flags |= SQLITE_LegacyFileFmt;
         }
         if inner.recursive_triggers {
             db.flags |= SQLITE_RecTriggers;

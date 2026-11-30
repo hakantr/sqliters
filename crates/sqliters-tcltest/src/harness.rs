@@ -5521,6 +5521,19 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
         };
         return Ok(i32::from(conn.db_config_enable_qpsg(set)).to_string());
     }
+    if opt == "LEGACY_FILE_FORMAT" {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_legacy_file_format(set)).to_string());
+    }
     if opt == "NO_CKPT_ON_CLOSE" {
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
         let set = match args.get(2) {

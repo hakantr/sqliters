@@ -291,6 +291,8 @@ pub struct DatabaseSet {
     dqs_ddl: bool,
     /// `SQLITE_NoCkptOnClose` applies to every pager owned by the connection.
     pub(crate) no_ckpt_on_close: bool,
+    /// SQLITE_DBCONFIG_LEGACY_FILE_FORMAT (`SQLITE_LegacyFileFmt`).
+    legacy_file_format: bool,
     /// `SQLITE_ResetDatabase` (`SQLITE_DBCONFIG_RESET_DATABASE`).
     pub(crate) reset_database: bool,
     /// `SQLITE_TESTCTRL_IMPOSTER` on: `(db->init.iDb, db->init.imposterTable,
@@ -458,6 +460,7 @@ impl DatabaseSet {
             dqs_dml: true,
             dqs_ddl: true,
             no_ckpt_on_close: false,
+            legacy_file_format: false,
             reset_database: false,
             imposter: None,
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
@@ -1284,6 +1287,13 @@ impl DatabaseSet {
             self.temp_schema_cache_size = btree.schema_cache_size();
         }
         let rev = self.c_flags_toggled & 0x1000 != 0;
+        // sqlite3InitOne(iDb==0): a main database in file format 4 or later clears
+        // SQLITE_LegacyFileFmt (ticket #2804)
+        if !self.slots[0].c_loaded
+            && self.slots[0].btree.as_ref().is_some_and(|bt| bt.pager().header().schema_format >= 4)
+        {
+            self.set_legacy_file_format(false);
+        }
         for slot in &mut self.slots {
             if !slot.c_loaded {
                 // sqlite3InitOne() -> sqlite3AnalysisLoad()
@@ -1677,6 +1687,24 @@ impl DatabaseSet {
         self.slots[1].btree.is_some()
     }
 
+    /// SQLITE_LegacyFileFmt: the main database's pager carries it (reading a format-4 main
+    /// schema clears it there, as sqlite3InitOne clears db->flags).
+    pub(crate) fn legacy_file_format(&self) -> bool {
+        self.slots.first()
+            .and_then(|s| s.btree.as_ref())
+            .map_or(self.legacy_file_format, |bt| bt.pager().legacy_file_format())
+    }
+
+    /// Sets SQLITE_LegacyFileFmt on every open database of the connection.
+    pub(crate) fn set_legacy_file_format(&mut self, on: bool) {
+        self.legacy_file_format = on;
+        for slot in &mut self.slots {
+            if let Some(bt) = slot.btree.as_mut() {
+                bt.pager_mut().set_legacy_file_format(on);
+            }
+        }
+    }
+
     /// Lazily opens the `"temp"` [`Btree`] in slot `1` if not already open (`sqlite3OpenTempDatabase`
     /// in `build.c`), respecting `self.temp_store`, `encoding`, and `writable_schema`.
     pub fn ensure_temp_open(
@@ -1698,6 +1726,8 @@ impl DatabaseSet {
             // btree.c:2715 initializes Pager.szMmap even when its TEMP fd is
             // unopened. pagerOpentemp does not later apply it to the new fd.
             bt.pager_mut().set_mmap_limit(self.mmap_limit);
+            let legacy = self.legacy_file_format();
+            bt.pager_mut().set_legacy_file_format(legacy);
             bt.pager_mut().set_pragma_page_size(self.next_page_size);
             bt.set_interrupt_flag(Some(Arc::clone(&self.interrupt_flag)));
             bt.set_writable_schema(writable_schema);
@@ -2285,6 +2315,7 @@ impl DatabaseSet {
         btree.set_cache_spill(self.cache_spill);
         btree.pager_mut().set_mmap_limit(self.mmap_limit);
         btree.pager_mut().set_reset_database(self.reset_database);
+        btree.pager_mut().set_legacy_file_format(self.legacy_file_format());
         let instance_id = SchemaInstanceId(self.next_schema_instance_id);
         self.next_schema_instance_id += 1;
         let db_id = DatabaseId(self.slots.len());
