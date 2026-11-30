@@ -57195,18 +57195,9 @@ pub(crate) fn validate_and_infer_columns(
                     ));
                 }
             }
-            let Some(module) = db_set.vtab_registry().get_module(module_name) else {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("no such module: {module_name}"),
-                ));
-            };
-            if module.is_eponymous_only() {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("no such module: {module_name}"),
-                ));
-            }
+            // (sqlite3VtabCallCreate: "no such module: %s" is OP_VCreate's error, when the
+            // statement runs)
+            let _ = module_name;
             Ok(Vec::new())
         }
 
