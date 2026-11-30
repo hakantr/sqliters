@@ -208,6 +208,10 @@ pub(crate) fn truncate(
     // unixTruncate shortens the usable part of a mapping. Keep the original
     // length for munmap and outstanding leases, and serialize with xFetch.
     let mut state = lock(shared)?;
+    // unixTruncate(): "if( pFile->szChunk>0 ){ nByte = ((nByte + pFile->szChunk - 1)/pFile->szChunk)
+    // * pFile->szChunk; }"
+    let chunk = state.chunk_size;
+    let size = if chunk > 0 { size.div_ceil(chunk).saturating_mul(chunk) } else { size };
     sys::unix::ftruncate_fd(file.as_raw_fd(), size, extended::SQLITE_IOERR_TRUNCATE)?;
     state.usable_len = state.usable_len.min(size);
     Ok(())

@@ -2715,9 +2715,7 @@ impl VfsFile for OsFile {
         self.file_ref()?;
         #[cfg(unix)]
         {
-            if !self.private_sorter_inode {
-                return Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()));
-            }
+            // unixFileControl(): "case SQLITE_FCNTL_CHUNK_SIZE: pFile->szChunk = *(int *)pArg;"
             fetch::set_chunk_size(&self.fetch_state, size)
         }
         #[cfg(windows)]

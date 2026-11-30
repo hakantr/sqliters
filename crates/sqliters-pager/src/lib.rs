@@ -1431,6 +1431,16 @@ impl Pager {
         self.data_version
     }
 
+    /// `sqlite3_file_control(SQLITE_FCNTL_CHUNK_SIZE)` on the database file (`szChunk`: the
+    /// file grows and is truncated in multiples of it; 0 turns that off). SQLITE_NOTFOUND when
+    /// the file is not open or does not take it.
+    pub fn set_chunk_size(&self, size: i32) -> Result<()> {
+        match self.file.as_ref() {
+            Some(file) => file.set_chunk_size(size.max(0) as u32),
+            None => Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str())),
+        }
+    }
+
     /// `pPager->iDataVersion` itself (`SQLITE_FCNTL_DATA_VERSION`): it also advances on each
     /// commit of this pager, which `PRAGMA data_version` compensates for.
     #[inline]

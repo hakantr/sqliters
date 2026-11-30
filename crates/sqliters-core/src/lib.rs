@@ -6848,6 +6848,22 @@ impl Connection {
         })
     }
 
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_CHUNK_SIZE, &n)` (`None`: main);
+    /// SQLITE_ERROR when the database has no b-tree.
+    pub fn file_control_chunk_size(&self, db_name: Option<&str>, size: i32) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(bt) = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()) else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        bt.pager().set_chunk_size(size)
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_DATA_VERSION, &iVers)`:
     /// `sqlite3PagerDataVersion()` of the named database (`None`: main); SQLITE_ERROR when
     /// it has no b-tree.
