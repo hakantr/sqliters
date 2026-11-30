@@ -45850,6 +45850,37 @@ fn verify_named_schema(ctx: &mut ExecContext<'_>, schema: Option<&str>) -> Resul
     Ok(())
 }
 
+/// alter.c renameTableFunc (`sqlite_rename_table(zDb, type, name, sql, zOld, zNew, bTemp)`):
+/// the CREATE statement of a catalogue row with table zOld renamed to zNew - the table's own
+/// row, a foreign key that refers to it, or an index on it. Other rows are returned as they
+/// are.
+pub(crate) fn rename_table_internal_function(vals: &[Value]) -> Result<Value> {
+    let text = |v: &Value| match v {
+        Value::Null => None,
+        Value::Text(t) => Some(t.clone()),
+        other => Some(other.to_text_lossy()),
+    };
+    let (Some(db), Some(ty), Some(name), Some(sql), Some(old), Some(new)) = (
+        text(&vals[0]),
+        text(&vals[1]),
+        text(&vals[2]),
+        text(&vals[3]),
+        text(&vals[4]),
+        text(&vals[5]),
+    ) else {
+        return Ok(Value::Null);
+    };
+    let out = match ty.as_str() {
+        "table" if name.eq_ignore_ascii_case(&old) => {
+            rewrite_table_name_in_create_table_sql(&sql, &db, &old, &new, true, true)?
+        }
+        "table" => rewrite_fk_ref_table_in_create_table_sql(&sql, &old, &new)?.unwrap_or(sql),
+        "index" => rewrite_table_name_in_create_index_sql(&sql, &db, &old, &new, true)?,
+        _ => sql,
+    };
+    Ok(Value::Text(out))
+}
+
 /// sqlite3AlterDropConstraint / sqlite3AlterSetNotNull / sqlite3AlterAddConstraint (alter.c):
 /// the checks of the existing rows, then "UPDATE sqlite_schema SET sql = ... WHERE type='table'
 /// AND tbl_name=<table> COLLATE nocase" with sqlite_drop_constraint / sqlite_add_constraint, and
