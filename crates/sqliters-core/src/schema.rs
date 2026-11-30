@@ -2176,10 +2176,14 @@ pub fn build_table_schema_from_ast(
                     on_update,
                     deferred,
                 } => {
+                    // sqlite3CreateForeignKey() with no child column list
                     if ref_columns.len() > 1 {
                         return Err(SqliteError::new(
                             ErrorCode::Error,
-                            "number of columns in foreign key does not match the number of columns in the referenced table",
+                            format!(
+                                "foreign key on {} should reference only one column of table {ref_table}",
+                                cdef.name
+                            ),
                         ));
                     }
                     let fk_id = foreign_keys.len();
