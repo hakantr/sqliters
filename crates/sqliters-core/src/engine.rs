@@ -12738,6 +12738,15 @@ fn compute_vtab_col_used(
             mask |= 1u64 << idx.min(63);
         }
     }
+    // whereLoopAddVirtualOne: "if( HasRowid(pTab)==0 ){ ... Ensure that all bits associated
+    // with PK columns are set }"
+    if declared.table_schema.without_rowid {
+        for pk in &declared.table_schema.without_rowid_pk_cols {
+            if let Some(ci) = pk.col_idx {
+                mask |= 1u64 << ci.min(63);
+            }
+        }
+    }
     mask
 }
 

@@ -479,15 +479,18 @@ fn sqlite3_declare_vtab(p: &mut Parse, tab: TableId, z_create_table: &str) -> bo
     if p.tab(tab).a_col.is_empty() {
         let cols = std::mem::take(&mut p.tabm(new).a_col);
         let new_flags = p.tab(new).tab_flags;
-        if !p.tab(new).has_rowid() {
-            // (a WITHOUT ROWID virtual table: its PRIMARY KEY index is not ported)
-            return false;
-        }
+        // "pIdx = pNew->pIndex; if( pIdx ){ pTab->pIndex = pIdx; pNew->pIndex = 0;
+        // pIdx->pTable = pTab; }": the PRIMARY KEY / UNIQUE index the declaration makes
+        let idxs = std::mem::take(&mut p.tabm(new).p_index);
         let t = p.tabm(tab);
         let n = cols.len() as i16;
         t.a_col = cols;
         t.n_nv_col = n;
         t.tab_flags |= new_flags & (TF_WithoutRowid | TF_NoVisibleRowid);
+        t.p_index = idxs.clone();
+        for i in idxs {
+            p.idxm(i).p_table = tab;
+        }
     }
     true
 }
