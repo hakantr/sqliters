@@ -53424,6 +53424,8 @@ fn exec_integrity_check(
             // read: a root page below 1 (a corrupt schema) fails the statement there
             // (btreeCursor: SQLITE_CORRUPT).
             if t.root_pgno == 0 || indexes.iter().any(|i| i.root_pgno == 0) {
+                // (the rows already produced come out first: sqlite3_step returned them)
+                ctx.stmt_tx.partial_rows = Some((vec![column_name.to_owned()], std::mem::take(&mut out.rows)));
                 return Err(SqliteError::corrupt("database disk image is malformed"));
             }
             // A tree with an empty page below its root cannot be walked by a C cursor
@@ -53439,6 +53441,7 @@ fn exec_integrity_check(
             if tree_unwalkable(t.root_pgno)
                 || (!is_quick && indexes.iter().any(|i| tree_unwalkable(i.root_pgno)))
             {
+                ctx.stmt_tx.partial_rows = Some((vec![column_name.to_owned()], std::mem::take(&mut out.rows)));
                 return Err(SqliteError::corrupt("database disk image is malformed"));
             }
             match integrity_check_table_rows(ctx, cur_id, t, &indexes, is_quick, &mut out) {

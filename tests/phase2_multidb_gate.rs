@@ -1696,13 +1696,24 @@ fn test_gate2_5_multidb_pragmas_and_vacuum_into() {
         let main_ic = conn.query("PRAGMA main.integrity_check;", &[]).unwrap();
         assert_eq!(main_ic.rows[0].get_str(0), Some("ok"));
 
-        let aux_ic = conn.query("PRAGMA bad_aux.integrity_check;", &[]).unwrap();
-        let aux_ic_text = format_rows_pipe(&aux_ic.rows);
-        assert_ne!(
-            aux_ic_text.trim(),
-            "ok",
+        // As in C: the b-tree check reports the bad page as a row, then the row pass cannot
+        // enter the page and the statement fails with SQLITE_CORRUPT.
+        let mut stmt = conn.prepare("PRAGMA bad_aux.integrity_check;").unwrap();
+        let mut aux_rows = Vec::new();
+        let end = loop {
+            match stmt.step() {
+                Ok(sqliters::core::StepResult::Row(row)) => aux_rows.push(row.get_str(0).unwrap_or_default().to_owned()),
+                Ok(sqliters::core::StepResult::Done) => break None,
+                Err(e) => break Some(e),
+            }
+        };
+        drop(stmt);
+        assert_eq!(
+            aux_rows,
+            ["*** in database bad_aux ***\nTree 2 page 2: btreeInitPage() returns error code 11"],
             "corrupted aux DB must fail integrity_check"
         );
+        assert_eq!(end.map(|e| e.code), Some(ErrorCode::Corrupt));
         conn.try_close().unwrap();
     }
 
