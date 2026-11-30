@@ -1317,9 +1317,15 @@ impl Schema {
                 let name = cols.get(1).and_then(Value::as_str).unwrap_or("?");
                 return Err(SqliteError::corrupt(format!("malformed database schema ({name})")));
             }
-            let obj_type = cols[0].as_str().unwrap_or("");
-            let name = cols[1].as_str().unwrap_or("").to_owned();
-            let tbl_name = cols[2].as_str().unwrap_or("").to_owned();
+            // (the callback reads argv[] as text: a BLOB is its bytes)
+            let col_text = |v: &Value| match v {
+                Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                other => other.as_str().unwrap_or("").to_owned(),
+            };
+            let obj_type_text = col_text(&cols[0]);
+            let obj_type = obj_type_text.as_str();
+            let name = col_text(&cols[1]);
+            let tbl_name = col_text(&cols[2]);
             // sqlite3InitCallback reads the root page from the text of the column
             // (`sqlite3GetUInt32(argv[3], ..)`), so a root page stored as TEXT still counts.
             let rootpage = match &cols[3] {
