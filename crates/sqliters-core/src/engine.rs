@@ -40204,6 +40204,7 @@ fn exec_create_table_started(
             "generated columns cannot be part of the PRIMARY KEY",
         ));
     }
+    let guard = DdlFunctionGuard::new(db_id, ctx.db_set);
     for chk in &tbl_preview.checks {
         if let Some(what) = check_constraint_not_valid(&chk.expr) {
             return Err(SqliteError::new(
@@ -40211,8 +40212,9 @@ fn exec_create_table_started(
                 format!("{what} prohibited in CHECK constraints"),
             ));
         }
+        guard.check_expr(&chk.expr, ctx.functions)?;
     }
-    validate_generated_columns(&tbl_preview, ctx.functions)?;
+    validate_generated_columns(&tbl_preview, ctx.functions, guard)?;
 
     ctx.ensure_write_db(db_id, true)?;
     {
@@ -41693,13 +41695,14 @@ fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<
         .is_none_or(crate::schema::index_honors_desc);
     let idx_preview = crate::schema::with_index_desc_rule(honor_desc, || build_index_schema_from_ast(ci, &tbl, 2))?;
     crate::schema::validate_index_collations(&idx_preview, ctx.collations)?;
+    let guard = DdlFunctionGuard::new(db_id, ctx.db_set);
     for ic in &idx_preview.columns {
         if let Some(ref ie) = ic.expr {
-            validate_index_ddl_expr(ie, ctx.functions, "index expressions", true)?;
+            validate_index_ddl_expr(ie, ctx.functions, "index expressions", true, guard)?;
         }
     }
     if let Some(ref wc) = idx_preview.where_clause {
-        validate_index_ddl_expr(wc, ctx.functions, "partial index WHERE clauses", false)?;
+        validate_index_ddl_expr(wc, ctx.functions, "partial index WHERE clauses", false, guard)?;
     }
     if let Some(mut tracker) = ctx.stmt_tx.engine_vm_tracker.take() {
         // Goto checks for interrupts after initializing the constant registers.
@@ -43046,7 +43049,11 @@ pub(crate) fn check_constraint_not_valid(e: &Expr) -> Option<&'static str> {
 /// `sqlite3EndTable` runs: virtual columns are expanded depth-first and the error names the
 /// column that was reached while it was still being computed; the last virtual column in
 /// table order that runs into a loop wins.
-fn validate_generated_columns(tbl: &TableSchema, functions: &FunctionRegistry) -> Result<()> {
+fn validate_generated_columns(
+    tbl: &TableSchema,
+    functions: &FunctionRegistry,
+    guard: DdlFunctionGuard,
+) -> Result<()> {
     use std::cell::RefCell;
     let refs_of = |e: &Expr| -> Vec<String> {
         let names: RefCell<Vec<String>> = RefCell::new(Vec::new());
@@ -43065,7 +43072,7 @@ fn validate_generated_columns(tbl: &TableSchema, functions: &FunctionRegistry) -
         let Some((expr, _)) = &col.generated else {
             continue;
         };
-        validate_index_ddl_expr(expr, functions, "generated columns", true)?;
+        validate_index_ddl_expr(expr, functions, "generated columns", true, guard)?;
         for name in refs_of(expr) {
             let is_rowid_name = ["rowid", "oid", "_rowid_"]
                 .iter()
@@ -43127,11 +43134,59 @@ fn validate_generated_columns(tbl: &TableSchema, functions: &FunctionRegistry) -
     Ok(())
 }
 
+/// `sqlite3ExprFunctionUsable()` for the expressions of a schema object that
+/// `sqlite3ResolveSelfReference()` resolves (CHECK constraints, generated columns, index
+/// expressions and partial-index WHERE clauses): an object of a database other than TEMP
+/// sets NC_FromDDL, and then a function tagged SQLITE_DIRECTONLY, or one not tagged
+/// SQLITE_INNOCUOUS while SQLITE_DBCONFIG_TRUSTED_SCHEMA is off, is an "unsafe use".
+#[derive(Clone, Copy)]
+struct DdlFunctionGuard {
+    from_ddl: bool,
+    trusted: bool,
+}
+
+impl DdlFunctionGuard {
+    fn new(db_id: DatabaseId, db_set: &DatabaseSet) -> Self {
+        Self { from_ddl: db_id != DatabaseId::TEMP, trusted: db_set.trusted_schema() }
+    }
+
+    fn check(self, name: &str, argc: usize, functions: &FunctionRegistry) -> Result<()> {
+        let flags = functions
+            .find_scalar(name, argc)
+            .map(|def| def.flags)
+            .or_else(|| functions.find_aggregate(name, argc).map(|def| def.flags));
+        if self.from_ddl
+            && flags.is_some_and(|flags| {
+                flags.contains(FunctionFlags::DIRECTONLY)
+                    || (!self.trusted && !flags.contains(FunctionFlags::INNOCUOUS))
+            })
+        {
+            return Err(SqliteError::new(ErrorCode::Error, format!("unsafe use of {name}()")));
+        }
+        Ok(())
+    }
+
+    /// Every function call of `expr`, in the order the resolver visits them.
+    fn check_expr(self, expr: &Expr, functions: &FunctionRegistry) -> Result<()> {
+        let mut result = Ok(());
+        crate::dml_c::walk_expr(expr, &mut |e| {
+            if result.is_ok()
+                && let Expr::FunctionCall { name, args, .. } = e
+            {
+                result = self.check(name, args.exprs().len(), functions);
+            }
+            crate::dml_c::Walk::Shallow
+        });
+        result
+    }
+}
+
 fn validate_index_ddl_expr(
     expr: &Expr,
     functions: &FunctionRegistry,
     context_label: &str,
     in_index_expr: bool,
+    guard: DdlFunctionGuard,
 ) -> Result<()> {
     match expr {
         Expr::Bind(_) => Err(SqliteError::new(
@@ -43215,18 +43270,7 @@ fn validate_index_ddl_expr(
                     | "current_date"
                     | "current_timestamp"
             );
-            if functions
-                .find_scalar(name, args.len())
-                .is_some_and(|meta| meta.flags.contains(FunctionFlags::DIRECTONLY))
-                || functions
-                    .find_aggregate(name, args.len())
-                    .is_some_and(|meta| meta.flags.contains(FunctionFlags::DIRECTONLY))
-            {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("unsafe use of {name}()"),
-                ));
-            }
+            guard.check(name, args.len(), functions)?;
             let is_non_det_custom = functions
                 .find_scalar(name, args.len())
                 .is_some_and(|meta| !meta.flags.contains(FunctionFlags::DETERMINISTIC))
@@ -43246,10 +43290,10 @@ fn validate_index_ddl_expr(
                 ));
             }
             for arg in args {
-                validate_index_ddl_expr(arg, functions, context_label, in_index_expr)?;
+                validate_index_ddl_expr(arg, functions, context_label, in_index_expr, guard)?;
             }
             if let Some(flt) = filter {
-                validate_index_ddl_expr(flt, functions, context_label, in_index_expr)?;
+                validate_index_ddl_expr(flt, functions, context_label, in_index_expr, guard)?;
             }
             Ok(())
         }
@@ -43257,18 +43301,18 @@ fn validate_index_ddl_expr(
         | Expr::Collate { expr: inner, .. }
         | Expr::Cast { expr: inner, .. }
         | Expr::IsNull { expr: inner, .. } => {
-            validate_index_ddl_expr(inner, functions, context_label, in_index_expr)
+            validate_index_ddl_expr(inner, functions, context_label, in_index_expr, guard)
         }
         Expr::Binary { left, right, .. } => {
-            validate_index_ddl_expr(left, functions, context_label, in_index_expr)?;
-            validate_index_ddl_expr(right, functions, context_label, in_index_expr)
+            validate_index_ddl_expr(left, functions, context_label, in_index_expr, guard)?;
+            validate_index_ddl_expr(right, functions, context_label, in_index_expr, guard)
         }
         Expr::Between {
             expr: e, low, high, ..
         } => {
-            validate_index_ddl_expr(e, functions, context_label, in_index_expr)?;
-            validate_index_ddl_expr(low, functions, context_label, in_index_expr)?;
-            validate_index_ddl_expr(high, functions, context_label, in_index_expr)
+            validate_index_ddl_expr(e, functions, context_label, in_index_expr, guard)?;
+            validate_index_ddl_expr(low, functions, context_label, in_index_expr, guard)?;
+            validate_index_ddl_expr(high, functions, context_label, in_index_expr, guard)
         }
         Expr::Like {
             expr: e,
@@ -43276,17 +43320,17 @@ fn validate_index_ddl_expr(
             escape,
             ..
         } => {
-            validate_index_ddl_expr(e, functions, context_label, in_index_expr)?;
-            validate_index_ddl_expr(pattern, functions, context_label, in_index_expr)?;
+            validate_index_ddl_expr(e, functions, context_label, in_index_expr, guard)?;
+            validate_index_ddl_expr(pattern, functions, context_label, in_index_expr, guard)?;
             if let Some(esc) = escape {
-                validate_index_ddl_expr(esc, functions, context_label, in_index_expr)?;
+                validate_index_ddl_expr(esc, functions, context_label, in_index_expr, guard)?;
             }
             Ok(())
         }
         Expr::InList { expr: e, list, .. } => {
-            validate_index_ddl_expr(e, functions, context_label, in_index_expr)?;
+            validate_index_ddl_expr(e, functions, context_label, in_index_expr, guard)?;
             for item in list {
-                validate_index_ddl_expr(item, functions, context_label, in_index_expr)?;
+                validate_index_ddl_expr(item, functions, context_label, in_index_expr, guard)?;
             }
             Ok(())
         }
@@ -43296,20 +43340,20 @@ fn validate_index_ddl_expr(
             else_expr,
         } => {
             if let Some(op) = operand {
-                validate_index_ddl_expr(op, functions, context_label, in_index_expr)?;
+                validate_index_ddl_expr(op, functions, context_label, in_index_expr, guard)?;
             }
             for (w, t) in branches {
-                validate_index_ddl_expr(w, functions, context_label, in_index_expr)?;
-                validate_index_ddl_expr(t, functions, context_label, in_index_expr)?;
+                validate_index_ddl_expr(w, functions, context_label, in_index_expr, guard)?;
+                validate_index_ddl_expr(t, functions, context_label, in_index_expr, guard)?;
             }
             if let Some(el) = else_expr {
-                validate_index_ddl_expr(el, functions, context_label, in_index_expr)?;
+                validate_index_ddl_expr(el, functions, context_label, in_index_expr, guard)?;
             }
             Ok(())
         }
         Expr::RowValue(items) => {
             for item in items {
-                validate_index_ddl_expr(item, functions, context_label, in_index_expr)?;
+                validate_index_ddl_expr(item, functions, context_label, in_index_expr, guard)?;
             }
             Ok(())
         }
@@ -47214,7 +47258,9 @@ fn exec_alter_table(
                     c.generated = None;
                 }
                 let _ = ge;
-                if let Err(e) = validate_generated_columns(&only_new, ctx.functions)
+                if let Err(e) = validate_generated_columns(
+                    &only_new, ctx.functions, DdlFunctionGuard::new(db_id, ctx.db_set),
+                )
                     && !e.message.starts_with("generated column loop")
                 {
                     return Err(reload_err(&e.message));
@@ -57507,13 +57553,14 @@ pub(crate) fn validate_and_infer_columns(
                 ));
             }
             crate::schema::validate_index_collations(&idx_preview, collations)?;
+            let guard = DdlFunctionGuard::new(db_id, db_set);
             for ic in &idx_preview.columns {
                 if let Some(ref ie) = ic.expr {
-                    validate_index_ddl_expr(ie, functions, "index expressions", true)?;
+                    validate_index_ddl_expr(ie, functions, "index expressions", true, guard)?;
                 }
             }
             if let Some(ref wc) = ci.where_clause {
-                validate_index_ddl_expr(wc, functions, "partial index WHERE clauses", false)?;
+                validate_index_ddl_expr(wc, functions, "partial index WHERE clauses", false, guard)?;
             }
             let tbl_scope = make_static_table_scope(tbl, &slot.name, None);
             let mut visited = Vec::new();
@@ -59044,6 +59091,20 @@ fn validate_insert_static_inner(
                         &mut visited,
                     )
                     .map_err(default_expression_error)?;
+                }
+            }
+            // sqlite3Insert codes every generated column (sqlite3ComputeGeneratedColumns) and,
+            // unless PRAGMA ignore_check_constraints, every CHECK constraint
+            // (sqlite3GenerateConstraintChecks): the expressions were parsed from the schema.
+            let guard = DdlFunctionGuard::new(db_id, db_set);
+            for column in &tbl.columns {
+                if let Some((generated, _)) = &column.generated {
+                    guard.check_expr(generated, functions)?;
+                }
+            }
+            if !db_set.c_ignore_checks() {
+                for chk in &tbl.checks {
+                    guard.check_expr(&chk.expr, functions)?;
                 }
             }
 

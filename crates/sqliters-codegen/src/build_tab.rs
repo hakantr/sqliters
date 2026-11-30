@@ -2020,13 +2020,23 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
     // Read the schema information out of the schema tables:
     // "SELECT*FROM\"%w\".%s ORDER BY rowid"
     let host = p.db.host;
+    // C parsed each schema row when the connection loaded it (or when OP_ParseSchema added
+    // it), with the SQLITE_TrustedSchema setting of that moment; the statement being prepared
+    // may run with a different one. A row is only in the schema if its parse succeeded, so
+    // the reload here applies the setting under which that parse cannot fail on an unsafe
+    // function: EP_FromDDL is still set, and sqlite3ExprFunctionUsable() checks the
+    // statement's own setting when the expression is coded.
+    let saved_flags = p.db.flags;
+    p.db.flags |= SQLITE_TrustedSchema;
     for row in host.schema_rows(i_db) {
         sqlite3_init_callback(p, i_db, &row);
         // (the callback asks sqlite3_exec() to stop: SQLITE_ABORT, 4)
         if too_many_schema_objects(p, i_db, 4) {
+            p.db.flags = saved_flags;
             return;
         }
     }
+    p.db.flags = saved_flags;
     sqlite3_analysis_load(p, i_db);
     // `renameTestSchema()` of an ALTER TABLE after C's last statistics load: the parse of each
     // CREATE INDEX (`sqlite3CreateIndex()` in PARSE_MODE_RENAME -> `sqlite3DefaultRowEst()`)
