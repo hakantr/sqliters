@@ -446,6 +446,14 @@ impl Blob {
             ));
         }
         if state.expired {
+            // blobReadWrite(): "if( rc==SQLITE_ABORT ){ sqlite3VdbeFinalize(v); p->pStmt = 0; }"
+            // - the blob's statement ends, and with it its read transaction
+            let _ = inner.finish_blob_activity(
+                hid,
+                self.schema_instance_id,
+                self.read_write,
+                &self.shared,
+            );
             return Err(SqliteError::new(
                 ErrorCode::Abort,
                 "blob handle has expired",
@@ -565,6 +573,13 @@ impl Blob {
         }
         if state.expired {
             self.byte_len = 0;
+            // (blobReadWrite finalizes the statement on SQLITE_ABORT)
+            let _ = inner.finish_blob_activity(
+                hid,
+                self.schema_instance_id,
+                self.read_write,
+                &self.shared,
+            );
             return Err(SqliteError::new(
                 ErrorCode::Abort,
                 "blob handle has expired",
