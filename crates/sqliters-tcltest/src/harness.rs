@@ -4525,6 +4525,8 @@ fn db_eval(
             break;
         }
 
+        // dbPrepareAndBind: "Trim spaces from the start of zSql"
+        rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
         let (conn, initial_nullvalue) = checkout_db_conn(host, db_id)?;
         let sort_count = conn.select_temp_sort_count(rem);
         let used_sort = sort_count > 0;
@@ -4697,6 +4699,7 @@ fn db_eval_first(
         if matches!(sqliters_syntax::parse_one(rem), Ok((None, _))) {
             break;
         }
+        rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
         let (conn, nv) = checkout_db_conn(host, db_id)?;
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem)?;
         let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt);
@@ -7282,7 +7285,8 @@ fn db_trace_cmd(
     } else {
         cb_meta.borrow_mut().trace = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.trace_hook(Some(Box::new(move |sql| {
+        // (DB_TRACE installs sqlite3_trace: the callback gets the expanded statement text)
+        conn.trace_legacy_hook(Some(Box::new(move |sql| {
             let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
             words.push(sql.to_string());
             let call_line = format_list(&words);
