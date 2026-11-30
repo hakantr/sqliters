@@ -1978,7 +1978,8 @@ fn test_group8_pragma_journal_mode_transitions_lock_7_3_and_cli_smoke_test() {
     );
     conn.try_close().unwrap();
 
-    // CLI smoke test: build & invoke `sqliters` binary testing `.tables`, `.schema`, `.indexes`, `.dbinfo`, `.dump`!
+    // CLI smoke test: build & invoke `sqliters` binary testing `.tables`, `.schema`, `.indexes`, `.dump`
+    // (`.dbinfo` needs SQLITE_ENABLE_DBPAGE_VTAB, which C's shell in this configuration lacks)
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let build_cli = Command::new("cargo")
         .current_dir(workspace_root)
@@ -1994,7 +1995,7 @@ fn test_group8_pragma_journal_mode_transitions_lock_7_3_and_cli_smoke_test() {
 
     let cli_out = Command::new(&cli_bin)
         .arg(&db_path)
-        .args([".tables", ".schema", ".indexes", ".dbinfo", ".dump"])
+        .args([".tables", ".schema", ".indexes", ".dump"])
         .output()
         .expect("run sqliters CLI dot commands");
     assert!(
@@ -2014,10 +2015,6 @@ fn test_group8_pragma_journal_mode_transitions_lock_7_3_and_cli_smoke_test() {
     assert!(
         stdout.contains("idx_code"),
         "expected .indexes output in:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("database page size:  4096") && stdout.contains("number of tables:    1"),
-        "expected .dbinfo output in:\n{stdout}"
     );
     assert!(
         stdout.contains("INSERT INTO items VALUES(1,'A1');") && stdout.contains("COMMIT;"),

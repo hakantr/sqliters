@@ -1855,125 +1855,89 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
     0
 }
 
-/// `.dbinfo` (`shell_dbinfo_command`).
-fn dot_cmd_dbinfo(p: &mut ShellState) -> i32 {
-    let z_db = if p.dot.n_arg >= 2 {
-        p.dot.az_arg[1].clone()
-    } else {
-        "main".to_owned()
-    };
+/// `.dbtotxt` (`shell_dbtotxt_command`): a hex dump of the database, read through the
+/// sqlite_dbpage table (an error when it does not exist, as in C).
+fn dot_cmd_dbtotxt(p: &mut ShellState) -> i32 {
     if !p.open_db(false) {
         return 1;
     }
-    if !z_db.eq_ignore_ascii_case("main") {
-        match database_list(p.db()) {
-            Ok(l) if l.iter().any(|(n, _)| n.eq_ignore_ascii_case(&z_db)) => {}
-            _ => {
-                eprintln!("unable to read database header");
-                return 1;
+    let mut b_show = [b'.'; 256];
+    for c in b' '..=b'~' {
+        if !matches!(c, b'{' | b'}' | b'"' | b'\\') {
+            b_show[c as usize] = c;
+        }
+    }
+    let one_int = |p: &mut ShellState, sql: &str| -> Result<Option<i64>, String> {
+        match p.db().query(sql, &[]) {
+            Ok(r) => Ok(r.rows.first().map(|row| row.get_i64(0).unwrap_or(0))),
+            Err(e) => Err(e.message),
+        }
+    };
+    let fail = |msg: Option<String>| {
+        if let Some(m) = msg {
+            eprintln!("ERROR: {m}");
+        }
+        1
+    };
+    let pg_sz = match one_int(p, "PRAGMA page_size") {
+        Ok(Some(v)) => v,
+        Ok(None) => return fail(None),
+        Err(e) => return fail(Some(e)),
+    };
+    if !(512..=65536).contains(&pg_sz) || (pg_sz & (pg_sz - 1)) != 0 {
+        return fail(None);
+    }
+    let n_page = match one_int(p, "PRAGMA page_count") {
+        Ok(Some(v)) => v,
+        Ok(None) => return fail(None),
+        Err(e) => return fail(Some(e)),
+    };
+    if n_page < 1 {
+        return fail(None);
+    }
+    let z_name = match p.db().query("PRAGMA database_list", &[]) {
+        Err(e) => return fail(Some(e.message)),
+        Ok(r) => {
+            let file = r.rows.first().and_then(|row| row.get_str(2)).filter(|f| !f.is_empty()).unwrap_or("unk.db");
+            match file.rfind('/') {
+                None => file.to_owned(),
+                Some(i) if i + 1 < file.len() => file[i + 1..].to_owned(),
+                Some(i) => file[i..].to_owned(),
             }
         }
-    }
-    let (hdr, pages) = match (p.db().database_header(), p.db().page_count()) {
-        (Ok(h), Ok(n)) => (h, n),
-        _ => {
-            eprintln!("unable to read database header");
-            return 1;
+    };
+    p.outs(&format!("| size {} pagesize {pg_sz} filename {z_name}\n", n_page * pg_sz));
+    let rows = match p.db().query("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno", &[]) {
+        Ok(r) => r.rows,
+        Err(e) => return fail(Some(e.message)),
+    };
+    let mut out = String::new();
+    for row in &rows {
+        let pgno = row.get_i64(0).unwrap_or(0);
+        let data = row.get_blob(1).unwrap_or(&[]);
+        let mut seen_label = false;
+        for i in (0..pg_sz as usize).step_by(16) {
+            let line: Vec<u8> = (0..16).map(|j| data.get(i + j).copied().unwrap_or(0)).collect();
+            if line.iter().all(|&b| b == 0) {
+                continue;
+            }
+            if !seen_label {
+                out.push_str(&format!("| page {pgno} offset {}\n", (pgno - 1) * pg_sz));
+                seen_label = true;
+            }
+            out.push_str(&format!("|  {i:5}:"));
+            for b in &line {
+                out.push_str(&format!(" {b:02x}"));
+            }
+            out.push_str("   ");
+            for b in &line {
+                out.push(b_show[*b as usize] as char);
+            }
+            out.push('\n');
         }
-    };
-    if pages == 0 {
-        eprintln!("unable to read database header");
-        return 1;
     }
-    let mut s = String::new();
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "database page size:", hdr.page_size
-    ));
-    s.push_str(&format!("{:<20} {}\n", "write format:", hdr.write_version));
-    s.push_str(&format!("{:<20} {}\n", "read format:", hdr.read_version));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "reserved bytes:", hdr.reserved_bytes
-    ));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "file change counter:", hdr.change_counter
-    ));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "database page count:", hdr.database_size_pages
-    ));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "freelist page count:", hdr.total_freelist_pages
-    ));
-    s.push_str(&format!("{:<20} {}\n", "schema cookie:", hdr.schema_cookie));
-    s.push_str(&format!("{:<20} {}\n", "schema format:", hdr.schema_format));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "default cache size:", hdr.default_cache_size as u32
-    ));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "autovacuum top root:", hdr.largest_root_btree_page
-    ));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "incremental vacuum:", hdr.incremental_vacuum_mode
-    ));
-    let enc = match hdr.text_encoding {
-        1 => " (utf8)",
-        2 => " (utf16le)",
-        3 => " (utf16be)",
-        _ => "",
-    };
-    s.push_str(&format!(
-        "{:<20} {}{enc}\n",
-        "text encoding:", hdr.text_encoding
-    ));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "user version:", hdr.user_version as u32
-    ));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "application id:", hdr.application_id as u32
-    ));
-    s.push_str(&format!(
-        "{:<20} {}\n",
-        "software version:", hdr.sqlite_version_number
-    ));
-    let tab = if z_db == "temp" {
-        "sqlite_temp_schema".to_owned()
-    } else {
-        format!("{}.sqlite_schema", sql_w(&z_db))
-    };
-    for (name, q) in [
-        (
-            "number of tables:",
-            "SELECT count(*) FROM %s WHERE type='table'",
-        ),
-        (
-            "number of indexes:",
-            "SELECT count(*) FROM %s WHERE type='index'",
-        ),
-        (
-            "number of triggers:",
-            "SELECT count(*) FROM %s WHERE type='trigger'",
-        ),
-        (
-            "number of views:",
-            "SELECT count(*) FROM %s WHERE type='view'",
-        ),
-        ("schema size:", "SELECT total(length(sql)) FROM %s"),
-    ] {
-        let v = db_int(p.db(), &q.replace("%s", &tab));
-        s.push_str(&format!("{name:<20} {v}\n"));
-    }
-    let dv = db_int(p.db(), "PRAGMA data_version");
-    s.push_str(&format!("{:<20} {}\n", "data version", dv));
-    p.outs(&s);
+    out.push_str(&format!("| end {z_name}\n"));
+    p.outs(&out);
     0
 }
 
@@ -2322,10 +2286,10 @@ fn meta_command_body(
                 Some("Enter \".dbconfig\" with no arguments for a list"),
             );
         }
-    } else if c == b'd' && n >= 3 && pfx(a0, "dbinfo") {
-        rc = dot_cmd_dbinfo(p);
+    // (".dbinfo" needs SQLITE_SHELL_HAVE_RECOVER, i.e. SQLITE_ENABLE_DBPAGE_VTAB, which this
+    // build does not have: like C's shell, it is an unknown command)
     } else if c == b'd' && n >= 3 && pfx(a0, "dbtotxt") {
-        return unsupported(p, "dbtotxt");
+        rc = dot_cmd_dbtotxt(p);
     } else if c == b'd' && n == 8 && pfx(a0, "diskused") {
         return unsupported(p, "diskused");
     } else if c == b'd' && pfx(a0, "dump") {
