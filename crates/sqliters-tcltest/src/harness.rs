@@ -4652,6 +4652,33 @@ fn take_eval_statement(host: &SharedHost, db_id: DbId, sql: &str) -> Option<(Sta
     Some((stmt, tail_len))
 }
 
+thread_local! {
+    /// The `sqlite_sort_count` growth computed for a statement text when it was prepared.
+    static EVAL_SORT_COUNTS: RefCell<HashMap<(u64, String), u32>> = RefCell::new(HashMap::new());
+}
+
+/// Closes the xBestIndex memo it opened.
+struct BestIndexMemoGuard(bool);
+
+impl Drop for BestIndexMemoGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            sqliters_core::end_best_index_memo();
+        }
+    }
+}
+
+/// Whether [`take_eval_statement`] would find `sql` in the statement cache.
+fn eval_statement_cached(host: &SharedHost, db_id: DbId, sql: &str) -> bool {
+    let sql = cache_sql(sql);
+    let h = host.borrow();
+    let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else { return false };
+    db.eval_statements.iter().any(|stmt| {
+        let key = cache_sql(stmt.sql());
+        !key.is_empty() && sql.starts_with(key) && (sql.len() == key.len() || key.ends_with(';'))
+    })
+}
+
 fn checkout_eval_statement(
     host: &SharedHost, interp: &mut TclInterp, db_id: DbId, conn: Rc<Connection>, sql: &str,
 ) -> TclResult<(Statement, usize)> {
@@ -4820,7 +4847,26 @@ fn db_eval(
         // dbPrepareAndBind: "Trim spaces from the start of zSql"
         rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
         let (conn, initial_nullvalue) = checkout_db_conn(host, db_id)?;
-        let sort_count = conn.select_temp_sort_count(rem);
+        // (one prepare in C: the probe below and the prepare share the xBestIndex answers of
+        // virtual tables; a statement reused from the cache is not prepared again)
+        // (the engine's executor asks the modules itself when the machine does not run the
+        // statement: there the probe stays outside the interpreter, as before)
+        let machine_runs = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
+        let memo_guard = BestIndexMemoGuard(machine_runs && sqliters_core::begin_best_index_memo());
+        let sort_key = (db_id.0, cache_sql(rem).to_owned());
+        let sort_count = match EVAL_SORT_COUNTS.with(|m| m.borrow().get(&sort_key).copied()) {
+            Some(n) if eval_statement_cached(host, db_id, rem) => n,
+            _ => {
+                let n = if machine_runs {
+                    let _interp_guard = enter_interp_scope(interp);
+                    conn.select_temp_sort_count(rem)
+                } else {
+                    conn.select_temp_sort_count(rem)
+                };
+                EVAL_SORT_COUNTS.with(|m| m.borrow_mut().insert(sort_key, n));
+                n
+            }
+        };
         let used_sort = sort_count > 0;
         let is_count_query = rem.to_ascii_lowercase().contains("count(");
         let mut vmstep_estimate = 20u64;
@@ -4835,6 +4881,7 @@ fn db_eval(
             }
         }
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem)?;
+        drop(memo_guard);
         let cur_rem_len = rem.len();
         let mut wrote_array_star = false;
 

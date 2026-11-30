@@ -89,10 +89,15 @@ fn vtab_op_from_c(op: u8) -> VTabConstraintOp {
 /// The calls of an engine module into the generator's `HiddenIndexInfo` during xBestIndex.
 struct CallsAdapter<'x> {
     h: &'x mut dyn IndexInfoHidden,
+    /// The `sqlite3_vtab_in(.., bHandle>=0)` requests of the module (replayed with its plan).
+    in_requests: Vec<(usize, i32)>,
 }
 
 impl VTabIndexInfoCalls for CallsAdapter<'_> {
     fn vtab_in(&mut self, i_cons: usize, b_handle: i32) -> bool {
+        if b_handle >= 0 {
+            self.in_requests.push((i_cons, b_handle));
+        }
         self.h.vtab_in(i_cons as i32, b_handle)
     }
     fn rhs_value(&mut self, i_cons: usize) -> Option<Value> {
@@ -104,6 +109,60 @@ impl VTabIndexInfoCalls for CallsAdapter<'_> {
     fn collation(&mut self, i_cons: usize) -> String {
         self.h.collation(i_cons as i32).unwrap_or_else(|| "BINARY".to_owned())
     }
+}
+
+/// One xBestIndex call of the module during a prepare: what it was asked and what it decided.
+struct BestIndexMemoEntry {
+    db: String,
+    tab: String,
+    input: VTabIndexInfo,
+    rhs: Vec<Option<Value>>,
+    distinct: i32,
+    output: VTabIndexInfo,
+    rc: (i32, Option<String>),
+    in_requests: Vec<(usize, i32)>,
+}
+
+#[derive(Default)]
+struct BestIndexMemo {
+    entries: Vec<BestIndexMemoEntry>,
+    cursor: usize,
+}
+
+thread_local! {
+    /// C prepares a statement once, so a module's xBestIndex runs once for each plan the
+    /// planner weighs. The engine can run C's code generator over the same statement more than
+    /// once (a probe, then the program): while a memo is open, the first pass calls the module
+    /// and later passes asking the same in the same order get its recorded answers.
+    static BEST_INDEX_MEMO: std::cell::RefCell<Option<BestIndexMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the xBestIndex memo of one statement; `false` when one is open already.
+#[doc(hidden)]
+pub fn begin_best_index_memo() -> bool {
+    BEST_INDEX_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.is_some() {
+            return false;
+        }
+        *m = Some(BestIndexMemo::default());
+        true
+    })
+}
+
+/// Closes the memo [`begin_best_index_memo`] opened.
+#[doc(hidden)]
+pub fn end_best_index_memo() {
+    BEST_INDEX_MEMO.with(|m| *m.borrow_mut() = None);
+}
+
+/// A code generation pass begins: the module's calls are compared from the first again.
+fn best_index_memo_new_pass() {
+    BEST_INDEX_MEMO.with(|m| {
+        if let Some(memo) = m.borrow_mut().as_mut() {
+            memo.cursor = 0;
+        }
+    });
 }
 
 /// `sqlite3CreateFunc()`: the `funcFlags` of an application-defined function.
@@ -522,9 +581,56 @@ impl Host for EngineHost<'_> {
         v.idx_flags = info.idx_flags as u32;
         v.col_used = info.col_used;
         let capture_input = self.vtab_index_capture.map(|capture| (capture, v.clone()));
-        let r = {
-            let mut calls = CallsAdapter { h: hidden };
-            vt.best_index_calls(&mut v, &mut calls)
+        let memo_key = BEST_INDEX_MEMO.with(|m| m.borrow().is_some()).then(|| {
+            let rhs: Vec<Option<Value>> = (0..info.a_constraint.len()).map(|i| hidden.rhs_value(i as i32).1).collect();
+            (v.clone(), rhs, hidden.distinct())
+        });
+        // (a later pass of the same prepare: the answer the module gave to the same question)
+        let replay = memo_key.as_ref().and_then(|(input, rhs, distinct)| {
+            BEST_INDEX_MEMO.with(|m| {
+                let mut m = m.borrow_mut();
+                let memo = m.as_mut()?;
+                let e = memo.entries.get(memo.cursor)?;
+                if e.db == db && e.tab == tab && e.input == *input && e.rhs == *rhs && e.distinct == *distinct {
+                    memo.cursor += 1;
+                    Some((e.output.clone(), e.rc.clone(), e.in_requests.clone()))
+                } else {
+                    None
+                }
+            })
+        });
+        let r = if let Some((output, rc, in_requests)) = replay {
+            v = output;
+            for (i, b) in in_requests {
+                hidden.vtab_in(i as i32, b);
+            }
+            match rc {
+                (0, _) => Ok(()),
+                (19, _) => Err(SqliteError::new(ErrorCode::Constraint, String::new())),
+                (code, msg) => Err(SqliteError::with_extended(code, msg.unwrap_or_default())),
+            }
+        } else {
+            let mut calls = CallsAdapter { h: hidden, in_requests: Vec::new() };
+            let r = vt.best_index_calls(&mut v, &mut calls);
+            let in_requests = calls.in_requests;
+            if let Some((input, rhs, distinct)) = memo_key {
+                let rc = match &r {
+                    Ok(()) => (0, None),
+                    Err(e) if e.code == ErrorCode::Constraint => (19, None),
+                    Err(e) => (e.code as i32, Some(e.message.clone())),
+                };
+                BEST_INDEX_MEMO.with(|m| {
+                    if let Some(memo) = m.borrow_mut().as_mut() {
+                        memo.entries.truncate(memo.cursor);
+                        memo.entries.push(BestIndexMemoEntry {
+                            db: db.clone(), tab: tab.clone(), input, rhs, distinct,
+                            output: v.clone(), rc, in_requests,
+                        });
+                        memo.cursor += 1;
+                    }
+                });
+            }
+            r
         };
         if let Some((capture, input)) = capture_input {
             let rhs = input.constraints.iter().enumerate().map(|(index, constraint)| {
@@ -996,6 +1102,7 @@ fn c_prepare_impl(
 ) -> (PrepareResult, usize, bool) {
     #[cfg(feature = "test-diagnostics")]
     sqliters_types::test_diagnostics::new_codegen_log_pass();
+    best_index_memo_new_pass();
     let interrupted = deferred_vtab_connect.is_some();
     let host = EngineHost {
         bindings,

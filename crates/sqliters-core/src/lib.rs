@@ -5,6 +5,8 @@
 pub(crate) mod alter_cons;
 mod percentile;
 pub mod qrf;
+#[doc(hidden)]
+pub use cgen::{begin_best_index_memo, end_best_index_memo};
 pub mod backup;
 pub mod blob;
 pub(crate) mod cgen;
@@ -4318,7 +4320,11 @@ impl Connection {
         // (one sqlite3_prepare: the code generator's sqlite3_log calls of one pass only)
         #[cfg(feature = "test-diagnostics")]
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
+        let memo = cgen::begin_best_index_memo();
         let res = self.prepare_with_mode_logged(sql, mode);
+        if memo {
+            cgen::end_best_index_memo();
+        }
         #[cfg(feature = "test-diagnostics")]
         if capture {
             sqliters_types::test_diagnostics::end_codegen_log_capture();
@@ -10698,9 +10704,13 @@ impl Statement {
         // the code generator's sqlite3_log calls of one pass only, as for a prepare)
         #[cfg(feature = "test-diagnostics")]
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
+        let memo = cgen::begin_best_index_memo();
         let res = Self::c_machine_of_logged(
             inner, artifacts, raw_sql, is_explain, schema_use, bound_values, prepared_vtab,
         );
+        if memo {
+            cgen::end_best_index_memo();
+        }
         #[cfg(feature = "test-diagnostics")]
         if capture {
             sqliters_types::test_diagnostics::end_codegen_log_capture();
