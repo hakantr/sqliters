@@ -9,7 +9,7 @@ use sqliters_syntax::ConflictAction;
 use sqliters_types::{
     AggregateStepId, Collation, CustomCollation, DatabaseId, ErrorCode, ExecutionServices,
     FunctionFlags, KeySortOrder, Result, RowMutationOp, RuntimeValue, SqliteError, TextEncoding,
-    Value, enforce_result_subtype_contract, extended, strip_unsubscribed_subtypes,
+    Value, enforce_result_subtype_contract, extended,
 };
 use sqliters_vdbe::functions::is_datetime_current_value;
 use sqliters_vdbe::{
@@ -171,9 +171,9 @@ impl ScopedScalarInvocation {
         strict_subtype: bool,
         scope: &mut dyn crate::ScopedScalarSql,
     ) -> Result<RuntimeValue> {
-        let mut scratch = Vec::new();
-        let filtered = strip_unsubscribed_subtypes(self.flags, args, &mut scratch);
-        let result = catch_callback_panic(&self.name, || (self.callback)(filtered, Some(scope)))?;
+        // (a scalar function sees the subtypes of its arguments whatever its flags: SQLITE_SUBTYPE
+        // matters only to window functions and ordered aggregates)
+        let result = catch_callback_panic(&self.name, || (self.callback)(args, Some(scope)))?;
         enforce_result_subtype_contract(&self.name, self.flags, strict_subtype, result)
     }
 }
@@ -561,9 +561,10 @@ impl FunctionRegistry {
             return sqliters_vdbe::eval_registered_like(&values, runtime_ctx, mode).map(RuntimeValue::plain);
         }
         let callback = Arc::clone(&def.callback);
-        let mut scratch = Vec::new();
-        let filtered = strip_unsubscribed_subtypes(entry.runtime_flags, args, &mut scratch);
-        let result = catch_callback_panic(&def.name, || callback(filtered))?;
+        // sqlite3_value_subtype() of an argument of a scalar function: OP_Function passes the
+        // argument registers as they are (SQLITE_SUBTYPE matters only to window functions and
+        // ordered aggregates, whose arguments pass through an ephemeral table)
+        let result = catch_callback_panic(&def.name, || callback(args))?;
         enforce_result_subtype_contract(&def.name, entry.runtime_flags, strict_subtype, result)
     }
 
@@ -576,9 +577,7 @@ impl FunctionRegistry {
     ) -> Option<Result<RuntimeValue>> {
         let entry = self.find_scalar_entry(name, args.len())?;
         let callback = entry.auxiliary_callback?;
-        let mut scratch = Vec::new();
-        let filtered = strip_unsubscribed_subtypes(entry.runtime_flags, args, &mut scratch);
-        Some(catch_callback_panic(&entry.definition.name, || callback(filtered, auxiliary_data))
+        Some(catch_callback_panic(&entry.definition.name, || callback(args, auxiliary_data))
             .and_then(|result| enforce_result_subtype_contract(
                 &entry.definition.name, entry.runtime_flags, strict_subtype, result,
             )))
@@ -1822,8 +1821,11 @@ impl ExecutionServices for ExecutionContext<'_> {
                 acc,
                 ..
             } => {
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(*flags, args, &mut scratch);
+                // (OP_AggStep / OP_AggInverse pass the argument registers as they are: a
+                // window function's arguments lose their subtypes earlier, in the ephemeral
+                // table, unless it has SQLITE_SUBTYPE - see window.rs)
+                let _ = flags;
+                let filtered = args;
                 let cname = collation_name.as_str();
                 acc.step_rt_with_cmp(filtered, |a, b| match (a, b) {
                     (Value::Text(la), Value::Text(lb)) => {
@@ -1839,8 +1841,11 @@ impl ExecutionServices for ExecutionContext<'_> {
                 instance,
                 ..
             } => {
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(*flags, args, &mut scratch);
+                // (OP_AggStep / OP_AggInverse pass the argument registers as they are: a
+                // window function's arguments lose their subtypes earlier, in the ephemeral
+                // table, unless it has SQLITE_SUBTYPE - see window.rs)
+                let _ = flags;
+                let filtered = args;
                 if let Some((cname, seen)) = distinct_seen
                     && let Some(first) = filtered.first()
                 {
@@ -1915,8 +1920,11 @@ impl ExecutionServices for ExecutionContext<'_> {
         };
         match slot {
             OpenAccumulatorSlot::Builtin { flags, acc, .. } => {
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(*flags, args, &mut scratch);
+                // (OP_AggStep / OP_AggInverse pass the argument registers as they are: a
+                // window function's arguments lose their subtypes earlier, in the ephemeral
+                // table, unless it has SQLITE_SUBTYPE - see window.rs)
+                let _ = flags;
+                let filtered = args;
                 acc.inverse_rt(filtered)
             }
             OpenAccumulatorSlot::Custom {
@@ -1931,8 +1939,11 @@ impl ExecutionServices for ExecutionContext<'_> {
                         "aggregate accumulator does not support inverse",
                     ));
                 }
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(*flags, args, &mut scratch);
+                // (OP_AggStep / OP_AggInverse pass the argument registers as they are: a
+                // window function's arguments lose their subtypes earlier, in the ephemeral
+                // table, unless it has SQLITE_SUBTYPE - see window.rs)
+                let _ = flags;
+                let filtered = args;
                 let fn_name = name.as_str();
                 catch_callback_panic(fn_name, || instance.inverse(filtered))
             }

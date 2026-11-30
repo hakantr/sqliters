@@ -24205,10 +24205,9 @@ fn eval_expr_rt(
                         let es = args.exprs();
                         let mut a_vals = Vec::with_capacity(es.len());
                         for ae in es {
-                            let mut rv = eval_expr_rt(ctx, ae, params, &row_scopes, ctes, None)?;
-                            if !preserve_arg_subtype {
-                                rv.subtype = 0;
-                            }
+                            // (OP_AggStep passes the argument registers with their subtypes;
+                            // only an ordered aggregate loses them in its ephemeral table)
+                            let rv = eval_expr_rt(ctx, ae, params, &row_scopes, ctes, None)?;
                             a_vals.push(rv);
                         }
                         if *distinct
@@ -24341,10 +24340,7 @@ fn eval_expr_rt(
                         }
                         let mut a_vals = Vec::with_capacity(es.len());
                         for ae in es {
-                            let mut rv = eval_expr_rt(ctx, ae, params, &row_scopes, ctes, None)?;
-                            if !flags.contains(sqliters_types::FunctionFlags::SUBTYPE) {
-                                rv.subtype = 0;
-                            }
+                            let rv = eval_expr_rt(ctx, ae, params, &row_scopes, ctes, None)?;
                             a_vals.push(rv);
                         }
                         if *distinct && let Some(first) = a_vals.first() {

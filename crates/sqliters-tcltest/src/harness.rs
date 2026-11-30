@@ -1403,6 +1403,10 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
     );
     let _ = conn.register_test_fts5_sql_functions();
     let _ = conn.register_test_fts5_structure();
+    // test_func.c test_getsubtype(V): sqlite3_result_int(context, sqlite3_value_subtype(V))
+    let _ = conn.create_scalar_function("test_getsubtype", 1, FunctionFlags::NONE, |args| {
+        Ok(Value::Integer(i64::from(args[0].subtype)).into())
+    });
     let _ = conn.create_scalar_function("test_setsubtype", 2, FunctionFlags::RESULT_SUBTYPE, |args| {
         Ok(args[0].value.clone().with_subtype(args[1].value.to_integer_lossy() as u32))
     });
