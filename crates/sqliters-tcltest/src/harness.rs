@@ -414,6 +414,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("file_control_data_version", "file_control_data_version"),
     ("file_control_chunksize_test", "file_control_chunksize_test"),
     ("file_control_reservebytes", "file_control_reservebytes"),
+    ("sqlite3_delete_database", "sqlite3_delete_database"),
     ("vfs_shmlock", "vfs_shmlock"),
     ("vfs_set_readmark", "vfs_set_readmark"),
     ("sqlite3_pager_refcounts", "sqlite3_pager_refcounts"),
@@ -3300,6 +3301,16 @@ fn dispatch_host_builtin(
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
         "file_control_powersafe_overwrite" => cmd_file_control_powersafe_overwrite(host, args),
         "file_control_external_reader" => cmd_file_control_external_reader(host, args),
+        "sqlite3_delete_database" => {
+            // test1.c test_delete_database FILE -> test_delete.c sqlite3_delete_database()
+            let [file] = args else {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_delete_database FILE\"".to_owned(),
+                ));
+            };
+            let path = interp.resolve_path(file).to_string_lossy().into_owned();
+            Ok(if test_delete_database(&path) { "SQLITE_OK" } else { "SQLITE_ERROR" }.to_owned())
+        }
         "file_control_reservebytes" => {
             // test1.c file_control_reservebytes DB N: the result code's name
             let [db, n] = args else {
@@ -6007,6 +6018,64 @@ fn cmd_file_control_external_reader(host: &SharedHost, args: &[String]) -> TclRe
         Ok(v) => Ok(v.to_string()),
         Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
     }
+}
+
+/// test_delete.c `sqlite3Delete83Name()`: the 8.3 form of a name - at most three characters
+/// after its last '.' (when that '.' comes after the last '/').
+fn delete_83_name(z: &str) -> String {
+    let b = z.as_bytes();
+    let sz = b.len();
+    let mut i = sz.saturating_sub(1);
+    while i > 0 && b[i] != b'/' && b[i] != b'.' {
+        i -= 1;
+    }
+    if sz > 0 && b[i] == b'.' && sz > i + 4 {
+        let mut out = z[..=i].to_owned();
+        out.push_str(&z[sz - 3..]);
+        out
+    } else {
+        z.to_owned()
+    }
+}
+
+/// test_delete.c `sqlite3DeleteUnlinkIfExists()` (unix): `Some(exists)`, `None` on an error.
+fn delete_unlink_if_exists(path: &str) -> Option<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+        Ok(_) => std::fs::remove_file(path).ok().map(|()| true),
+    }
+}
+
+/// test_delete.c `sqlite3_delete_database()`: removes the database, its journal, wal and shm
+/// files (and their 8.3 names) and any multiplexor chunks; `false` is SQLITE_ERROR.
+fn test_delete_database(file: &str) -> bool {
+    for (i, suffix) in ["", "-journal", "-wal", "-shm"].iter().enumerate() {
+        let name = format!("{file}{suffix}");
+        if delete_unlink_if_exists(&name).is_none() {
+            return false;
+        }
+        if i != 0 && delete_unlink_if_exists(&delete_83_name(&name)).is_none() {
+            return false;
+        }
+    }
+    const MX_CHUNK_NUMBER: u32 = 299;
+    for (suffix, offset, b83) in [("", 0, false), ("-journal", 0, false), ("-wal", 0, false),
+        ("", 0, true), ("-journal", 400, true), ("-wal", 700, true)]
+    {
+        for chunk in 1..=MX_CHUNK_NUMBER {
+            let mut name = format!("{file}{suffix}{:03}", chunk + offset);
+            if b83 {
+                name = delete_83_name(&name);
+            }
+            match delete_unlink_if_exists(&name) {
+                None => return false,
+                Some(false) => break,
+                Some(true) => {}
+            }
+        }
+    }
+    true
 }
 
 /// test1.c file_control_powersafe_overwrite DB FLAG: "rc b".
