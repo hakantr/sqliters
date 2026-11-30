@@ -457,7 +457,7 @@ fn main() {
                         }
                     );
                     if verbose {
-                        for f in r.failed.iter().take(15) {
+                        for f in r.failed.iter() {
                             println!(
                                 "     ! {} => expected [{}] | got [{}]",
                                 f.name, f.expected, f.actual

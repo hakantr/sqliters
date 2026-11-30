@@ -9677,12 +9677,26 @@ proc db_delete_and_reopen {{file test.db}} {
 }
 
 proc drop_all_tables {{db db}} {
-  set pk [$db one {PRAGMA foreign_keys}]
-  $db eval {PRAGMA foreign_keys = OFF}
-  foreach tbl [$db eval {SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'}] {
-    $db eval "DROP TABLE \"$tbl\""
+  ifcapable trigger&&foreignkey {
+    set pk [$db one "PRAGMA foreign_keys"]
+    $db eval "PRAGMA foreign_keys = OFF"
   }
-  $db eval "PRAGMA foreign_keys = $pk"
+  foreach {idx name file} [db eval {PRAGMA database_list}] {
+    if {$idx==1} {
+      set master sqlite_temp_master
+    } else {
+      set master $name.sqlite_master
+    }
+    foreach {t type} [$db eval "
+      SELECT name, type FROM $master
+      WHERE type IN('table', 'view') AND name NOT LIKE 'sqliteX_%' ESCAPE 'X'
+    "] {
+      $db eval "DROP $type \"$t\""
+    }
+  }
+  ifcapable trigger&&foreignkey {
+    $db eval "PRAGMA foreign_keys = $pk"
+  }
 }
 
 proc delete_all_data {} {
