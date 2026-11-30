@@ -310,6 +310,18 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_column_bytes16", "sqlite3_column_bytes16"),
     ("sqlite3_get_autocommit", "sqlite3_get_autocommit"),
     ("sqlite3_txn_state", "sqlite3_txn_state"),
+    ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
+    ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
+    ("sqlite3_mprintf_long", "sqlite3_mprintf_long"),
+    ("sqlite3_mprintf_str", "sqlite3_mprintf_str"),
+    ("sqlite3_snprintf_str", "sqlite3_snprintf_str"),
+    ("sqlite3_mprintf_double", "sqlite3_mprintf_double"),
+    ("sqlite3_mprintf_scaled", "sqlite3_mprintf_scaled"),
+    ("sqlite3_mprintf_stronly", "sqlite3_mprintf_stronly"),
+    ("sqlite3_mprintf_hexdouble", "sqlite3_mprintf_hexdouble"),
+    ("sqlite3_mprintf_z_test", "sqlite3_mprintf_z_test"),
+    ("sqlite3_mprintf_n_test", "sqlite3_mprintf_n_test"),
+    ("sqlite3_snprintf_int", "sqlite3_snprintf_int"),
     ("sqlite3_errcode", "sqlite3_errcode"),
     ("sqlite3_extended_errcode", "sqlite3_extended_errcode"),
     (
@@ -2157,6 +2169,9 @@ fn dispatch_host_builtin(
     builtin: &'static str,
     args: &[String],
 ) -> TclResult<String> {
+    if let Some(r) = crate::printf_cmds::dispatch(builtin, args) {
+        return r;
+    }
     match builtin {
         "sqlite3" => {
             // (tester.tcl renames the command to sqlite_orig and calls it from its own
