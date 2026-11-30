@@ -3539,16 +3539,26 @@ impl VirtualTableModule for DbStatModule {
         ctx: &mut dyn VTabHostContext,
         args: &[String],
     ) -> Result<Box<dyn VirtualTable>> {
-        if args.len() > 1 {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                "too many arguments to dbstat",
-            ));
-        }
-        let default_schema = args
-            .first()
-            .map(|s| dequote(s.trim()))
-            .filter(|s| !s.is_empty());
+        // statConnect: the first argument names the database (sqlite3FindDb on the token),
+        // else it is main (iDb 0); further arguments are ignored.
+        let default_schema = match args.first() {
+            Some(raw) => {
+                let name = dequote(raw.trim());
+                let found = ctx
+                    .query_sql("SELECT name FROM pragma_database_list WHERE name = ?1 COLLATE NOCASE", &[Value::Text(name.clone())])
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .and_then(|r| r.into_iter().next())
+                    .map(|v| v.to_text_lossy());
+                match found {
+                    Some(n) => Some(n),
+                    None => {
+                        return Err(SqliteError::new(ErrorCode::Error, format!("no such database: {raw}")));
+                    }
+                }
+            }
+            None => Some("main".to_owned()),
+        };
         ctx.declare_vtab(DBSTAT_SCHEMA)?;
         let _ = ctx.set_vtab_config(VTabConfigOption::DirectOnly);
         Ok(Box::new(DbStatTable { default_schema }))
@@ -3564,6 +3574,26 @@ impl VirtualTable for DbStatTable {
     /// `statBestIndex()` of dbstat.c (3.54.1), used by the port of C's code generator; the
     /// engine's executor plans with [`Self::best_index`].
     fn best_index_calls(&self, info: &mut VTabIndexInfo, _calls: &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()> {
+        stat_best_index(info)
+    }
+
+    /// The engine's executor plans with C's statBestIndex too.
+    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        stat_best_index(info)
+    }
+
+    fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+        Ok(Box::new(DbStatCursor {
+            default_schema: self.default_schema.clone(),
+            rows: Vec::new(),
+            pos: 0,
+        }))
+    }
+}
+
+/// `statBestIndex()` of dbstat.c (3.54.1): idxNum 0x01 schema= (omitted), 0x02 name=,
+/// 0x04 aggregate=, 0x08 ORDER BY name[, path] consumed; the arguments in that order.
+fn stat_best_index(info: &mut VTabIndexInfo) -> Result<()> {
         let mut i_schema = None;
         let mut i_name = None;
         let mut i_agg = None;
@@ -3618,57 +3648,71 @@ impl VirtualTable for DbStatTable {
         Ok(())
     }
 
-    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
-        let mut idx_num = 0i32;
-        let mut schema_ci = None;
-        let mut agg_ci = None;
-        for (i, c) in info.constraints.iter().enumerate() {
-            if c.op != VTabConstraintOp::Eq {
-                continue;
-            }
-            if c.i_column == 10 {
-                if !c.usable {
-                    return Err(SqliteError::new(
-                        ErrorCode::Constraint,
-                        "unusable dbstat schema constraint",
-                    ));
-                }
-                schema_ci = Some(i);
-                idx_num |= 0x01;
-            } else if c.i_column == 11 {
-                if !c.usable {
-                    return Err(SqliteError::new(
-                        ErrorCode::Constraint,
-                        "unusable dbstat aggregate constraint",
-                    ));
-                }
-                agg_ci = Some(i);
-                idx_num |= 0x02;
-            }
-        }
-        let mut arg_pos = 0usize;
-        if let Some(ci) = schema_ci {
-            arg_pos += 1;
-            info.constraint_usage[ci].argv_index = arg_pos;
-            info.constraint_usage[ci].omit = true;
-        }
-        if let Some(ci) = agg_ci {
-            arg_pos += 1;
-            info.constraint_usage[ci].argv_index = arg_pos;
-            info.constraint_usage[ci].omit = true;
-        }
-        info.idx_num = idx_num;
-        info.estimated_cost = 100.0;
-        info.estimated_rows = 100;
-        Ok(())
-    }
 
-    fn open(&self) -> Result<Box<dyn VirtualCursor>> {
-        Ok(Box::new(DbStatCursor {
-            default_schema: self.default_schema.clone(),
-            rows: Vec::new(),
-            pos: 0,
-        }))
+impl DbStatCursor {
+    /// The pages of database `args[0]` (idxNum 0x01, else the table's database) as the
+    /// engine's dbstat helper lists them; with idxNum 0x02 one aggregate row per b-tree.
+    fn load_rows(&mut self, ctx: &mut dyn VTabHostContext, idx_num: i32, args: &[Value]) -> Result<()> {
+        let mut arg_pos = 0usize;
+        let schema_arg = if (idx_num & 0x01) != 0 {
+
+            let v = args.get(arg_pos).map(Value::to_text_lossy);
+            arg_pos += 1;
+            v
+        } else {
+            self.default_schema.clone()
+        };
+        let agg_arg = if (idx_num & 0x02) != 0 {
+            let v = args.get(arg_pos);
+            v.is_some_and(|val| val.truthiness() == Some(true) || val.to_integer_lossy() != 0)
+        } else {
+            false
+        };
+
+        let target_schema = schema_arg.unwrap_or_else(|| ctx.db_name().to_owned());
+        // Query an internal helper or inspect via CoreVTabHostContext
+        let sql = format!(
+            "PRAGMA {}.__sqliters_internal_dbstat({})",
+            quote_ident(&target_schema),
+            i32::from(agg_arg)
+        );
+        let raw_rows = ctx.query_sql(&sql, &[])?;
+        self.rows = raw_rows
+            .into_iter()
+            .filter_map(|r| {
+                if r.len() < 12 {
+                    return None;
+                }
+                Some(DbStatRow {
+                    name: r[0].to_text_lossy(),
+                    path: if r[1].is_null() {
+                        None
+                    } else {
+                        Some(r[1].to_text_lossy())
+                    },
+                    pageno: r[2].to_integer_lossy(),
+                    pagetype: if r[3].is_null() {
+                        None
+                    } else {
+                        Some(r[3].to_text_lossy())
+                    },
+                    ncell: r[4].to_integer_lossy(),
+                    payload: r[5].to_integer_lossy(),
+                    unused: r[6].to_integer_lossy(),
+                    mx_payload: r[7].to_integer_lossy(),
+                    pgoffset: if r[8].is_null() {
+                        None
+                    } else {
+                        Some(r[8].to_integer_lossy())
+                    },
+                    pgsize: r[9].to_integer_lossy(),
+                    schema: r[10].to_text_lossy(),
+                    aggregate: r[11].to_integer_lossy(),
+                })
+            })
+            .collect();
+        self.pos = 0;
+        Ok(())
     }
 }
 
@@ -3736,7 +3780,7 @@ impl VirtualCursor for DbStatCursor {
             eng_idx |= 0x02;
             eng_args.push(Value::Integer(i64::from(v.to_real_lossy() != 0.0)));
         }
-        match self.filter(ctx, eng_idx, None, &eng_args) {
+        match self.load_rows(ctx, eng_idx, &eng_args) {
             Ok(()) => {}
             Err(e) if e.message.starts_with("unknown database") => {
                 self.rows.clear();
@@ -3752,6 +3796,19 @@ impl VirtualCursor for DbStatCursor {
             Some(v) if eng_idx & 0x01 != 0 => v.to_text_lossy(),
             _ => self.default_schema.clone().unwrap_or_else(|| ctx.db_name().to_owned()),
         };
+        // statNext: "nPage = sqlite3BtreeLastPage(pBt); if( nPage==0 ){ pCsr->isEof = 1; ..."
+        let page_count_sql = format!("PRAGMA {}.page_count", quote_ident(&schema));
+        if ctx
+            .query_sql(&page_count_sql, &[])
+            .ok()
+            .and_then(|r| r.into_iter().next())
+            .and_then(|r| r.into_iter().next())
+            .is_some_and(|v| v.to_integer_lossy() == 0)
+        {
+            self.rows.clear();
+            self.pos = 0;
+            return Ok(());
+        }
         let order_sql = format!("SELECT name FROM {}.sqlite_schema WHERE rootpage!=0", quote_ident(&schema));
         if let Ok(order) = ctx.query_sql(&order_sql, &[]) {
             let mut names: Vec<String> = vec!["sqlite_schema".to_owned()];
@@ -3774,68 +3831,10 @@ impl VirtualCursor for DbStatCursor {
         &mut self,
         ctx: &mut dyn VTabHostContext,
         idx_num: i32,
-        _idx_str: Option<&str>,
+        idx_str: Option<&str>,
         args: &[Value],
     ) -> Result<()> {
-        let mut arg_pos = 0usize;
-        let schema_arg = if (idx_num & 0x01) != 0 {
-            let v = args.get(arg_pos).map(Value::to_text_lossy);
-            arg_pos += 1;
-            v
-        } else {
-            self.default_schema.clone()
-        };
-        let agg_arg = if (idx_num & 0x02) != 0 {
-            let v = args.get(arg_pos);
-            v.is_some_and(|val| val.truthiness() == Some(true) || val.to_integer_lossy() != 0)
-        } else {
-            false
-        };
-
-        let target_schema = schema_arg.unwrap_or_else(|| ctx.db_name().to_owned());
-        // Query an internal helper or inspect via CoreVTabHostContext
-        let sql = format!(
-            "PRAGMA {}.__sqliters_internal_dbstat({})",
-            quote_ident(&target_schema),
-            i32::from(agg_arg)
-        );
-        let raw_rows = ctx.query_sql(&sql, &[])?;
-        self.rows = raw_rows
-            .into_iter()
-            .filter_map(|r| {
-                if r.len() < 12 {
-                    return None;
-                }
-                Some(DbStatRow {
-                    name: r[0].to_text_lossy(),
-                    path: if r[1].is_null() {
-                        None
-                    } else {
-                        Some(r[1].to_text_lossy())
-                    },
-                    pageno: r[2].to_integer_lossy(),
-                    pagetype: if r[3].is_null() {
-                        None
-                    } else {
-                        Some(r[3].to_text_lossy())
-                    },
-                    ncell: r[4].to_integer_lossy(),
-                    payload: r[5].to_integer_lossy(),
-                    unused: r[6].to_integer_lossy(),
-                    mx_payload: r[7].to_integer_lossy(),
-                    pgoffset: if r[8].is_null() {
-                        None
-                    } else {
-                        Some(r[8].to_integer_lossy())
-                    },
-                    pgsize: r[9].to_integer_lossy(),
-                    schema: r[10].to_text_lossy(),
-                    aggregate: r[11].to_integer_lossy(),
-                })
-            })
-            .collect();
-        self.pos = 0;
-        Ok(())
+        self.filter_c(ctx, idx_num, idx_str, args, &[])
     }
 
     fn next(&mut self) -> Result<()> {
