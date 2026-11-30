@@ -6834,6 +6834,8 @@ impl Pager {
                     self.cache.truncate(orig_count);
 
                     self.page_count = orig_count;
+                    // pagerRollbackWal(): "pPager->dbSize = pPager->dbOrigSize"
+                    self.db_size = orig_count;
                     self.header = self.tx_orig_header.clone();
                     if page1_restored {
                         self.db_file_vers_cc = self.header.change_counter;
@@ -6995,6 +6997,8 @@ impl Pager {
                         }
                     }
                     self.page_count = orig_count;
+                    // pager_playback(): "pPager->dbSize = mxPg" (the size in the journal header)
+                    self.db_size = orig_count;
                     self.header = self.tx_orig_header.clone();
                 } else {
                     self.tx_preimages.clear();
