@@ -55695,6 +55695,8 @@ fn exec_pragma_rows(
                 ctx.ensure_read_db(DatabaseId::MAIN, true)?;
                 DatabaseId::MAIN
             };
+            // (the compile errors of pragma.c's code generation)
+            validate_foreign_key_check_pragma(ctx.db_set, schema, check_db_id, value)?;
 
             let (schema_name, slot_schema, tables) = {
                 let slot = ctx
