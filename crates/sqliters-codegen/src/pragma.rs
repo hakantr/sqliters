@@ -646,6 +646,7 @@ pub fn sqlite3_pragma(
         }
         20 => index_info(p, pragma.arg != 0, right, z_db.as_deref()),
         21 => index_list(p, right, z_db.as_deref()),
+        22 if p.explain != 0 => integrity_check(p, &name, i_db, z_db.is_some(), right, value),
         22 if name.eq_ignore_ascii_case("quick_check")
             && i_db == 0 && z_db.is_some() && !minus
             && value.is_some_and(|token| sqlite3_get_int32(p.tok_str(token)).is_none()) =>
@@ -934,10 +935,11 @@ fn table_list(p: &mut Parse, right: Option<&str>, z_db: Option<&str>) {
 }
 
 // pragma.c:385, integrityCheckResultRow.
-fn integrity_check_result_row(v: &mut Vdbe) {
+fn integrity_check_result_row(v: &mut Vdbe) -> i32 {
     v.add_op2(OP_ResultRow, 3, 1);
-    v.add_op3(OP_IfPos, 1, v.current_addr() + 2, 1);
+    let addr = v.add_op3(OP_IfPos, 1, v.current_addr() + 2, 1);
     v.add_op0(OP_Halt);
+    addr
 }
 
 /// Matches the supported CHECK predicates on the single BLOB affinity column.
@@ -1089,6 +1091,440 @@ fn single_column_rowid_quick_check(p: &mut Parse, name: &str) {
     p.v.add_op0(OP_Halt);
     let malformed = p.v.load_string(3, "database disk image is malformed");
     p.v.goto(result);
+    p.v.change_p3(0, malformed);
+}
+
+/// `SQLITE_INTEGRITY_CHECK_ERROR_MAX` (pragma.c): the default maximum number of errors.
+const SQLITE_INTEGRITY_CHECK_ERROR_MAX: i32 = 100;
+
+/// pragma.c:402, tableSkipIntegrityCheck.
+fn table_skip_integrity_check(p: &Parse, tab: TableId, obj_tab: TableId) -> bool {
+    if obj_tab.nn() {
+        tab != obj_tab
+    } else {
+        p.tab(tab).tab_flags & TF_Imposter != 0
+    }
+}
+
+/// pragma.c:1701–2226, PragTyp_INTEGRITY_CHECK: `PRAGMA [schema.]integrity_check[(N|table)]`
+/// and `PRAGMA [schema.]quick_check[(N|table)]`. `explicit_db`: the pragma named a schema
+/// (`pId2->z`); `value`: the argument token (`pValue`).
+fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, right: Option<&str>, value: Option<&Token>) {
+    use crate::delete::{sqlite3_generate_index_key_full, sqlite3_open_table_and_indices, sqlite3_resolve_part_idx_label};
+    use crate::expr::{sqlite3_clear_temp_reg_cache, sqlite3_get_temp_range, sqlite3_release_temp_range, sqlite3_touch_register};
+    use crate::exprcode::{sqlite3_column_default, sqlite3_expr_code_get_column_of_table, sqlite3_expr_code_load_index_column, sqlite3_expr_if_false, sqlite3_expr_if_true};
+    const A_STD_TYPE_MASK: [u16; 6] = [0x1f, 0x18, 0x11, 0x11, 0x13, 0x14];
+
+    let is_quick = name.as_bytes().first().is_some_and(|c| c.eq_ignore_ascii_case(&b'q'));
+    let i_db = if explicit_db { i_db } else { -1 };
+    p.n_mem = 6;
+
+    // Set the maximum error count
+    let mut mx_err = SQLITE_INTEGRITY_CHECK_ERROR_MAX;
+    let mut obj_tab = TableId::NULL;
+    if let Some(z_right) = right {
+        if let Some(n) = value.and_then(|t| sqlite3_get_int32(p.tok_str(t))) {
+            mx_err = if n <= 0 { SQLITE_INTEGRITY_CHECK_ERROR_MAX } else { n };
+        } else {
+            let z_db = (i_db >= 0).then(|| p.db.a_db[i_db as usize].z_db_s_name.clone());
+            obj_tab = sqlite3_locate_table(p, 0, z_right, z_db.as_deref());
+        }
+    }
+    p.v.add_op2(OP_Integer, mx_err - 1, 1); // reg[1] holds errors left
+
+    // Do an integrity check on each database file
+    for i in 0..p.db.a_db.len() {
+        if i_db >= 0 && i as i32 != i_db {
+            continue;
+        }
+        sqlite3_code_verify_schema(p, i as i32);
+        p.ok_const_factor = false; // tag-20230327-1
+
+        // Begin by finding the root pages numbers for all tables and indices in the database.
+        let tabs = if i < p.a_schema.len() { schema_tables(p, i) } else { Vec::new() };
+        let mut a_root: Vec<u32> = Vec::new();
+        if obj_tab.nn() {
+            a_root.push(0);
+        }
+        for &tab in &tabs {
+            if table_skip_integrity_check(p, tab, obj_tab) {
+                continue;
+            }
+            if p.tab(tab).has_rowid() {
+                a_root.push(p.tab(tab).tnum);
+            }
+            for &ix in &p.tab(tab).p_index {
+                a_root.push(p.idx(ix).tnum);
+            }
+        }
+        if a_root.len() == obj_tab.nn() as usize {
+            continue;
+        }
+        let cnt = a_root.len() as i32;
+
+        // Make sure sufficient number of registers have been allocated
+        sqlite3_touch_register(p, 8 + cnt);
+        p.v.add_op3(OP_Null, 0, 8, 8 + cnt);
+        sqlite3_clear_temp_reg_cache(p);
+
+        // Do the b-tree integrity checks
+        p.v.add_op4(OP_IntegrityCk, 1, cnt, 8, P4::IntArray(a_root));
+        p.v.change_p5(i as u16);
+        let addr = p.v.add_op1(OP_IsNull, 2);
+        let banner = format!("*** in database {} ***\n", p.db.a_db[i].z_db_s_name);
+        p.v.load_string(3, &banner);
+        p.v.add_op3(OP_Concat, 2, 3, 3);
+        integrity_check_result_row(&mut p.v);
+        p.v.jump_here(addr);
+
+        // Check that the indexes all have the right number of rows
+        let mut cnt = obj_tab.nn() as i32;
+        p.v.load_string(2, "wrong # of entries in index ");
+        for &tab in &tabs {
+            if table_skip_integrity_check(p, tab, obj_tab) {
+                continue;
+            }
+            let idxs = p.tab(tab).p_index.clone();
+            let i_tab = if p.tab(tab).has_rowid() {
+                cnt += 1;
+                cnt - 1
+            } else {
+                cnt + idxs.iter().take_while(|&&ix| !p.idx(ix).is_primary_key()).count() as i32
+            };
+            for ix in idxs {
+                if p.idx(ix).p_part_idx_where.is_null() {
+                    let addr = p.v.add_op3(OP_Eq, 8 + cnt, 0, 8 + i_tab);
+                    let z_name = p.idx(ix).z_name.clone();
+                    p.v.load_string(4, &z_name);
+                    p.v.add_op3(OP_Concat, 4, 2, 3);
+                    integrity_check_result_row(&mut p.v);
+                    p.v.jump_here(addr);
+                }
+                cnt += 1;
+            }
+        }
+
+        // Make sure all the indices are constructed correctly.
+        for &tab in &tabs {
+            if table_skip_integrity_check(p, tab, obj_tab) || !p.tab(tab).is_ordinary() {
+                continue;
+            }
+            let has_rowid = p.tab(tab).has_rowid();
+            let (pk, r2) = if is_quick || has_rowid {
+                (IndexId::NULL, 0)
+            } else {
+                let pk = sqlite3_primary_key_index(p, tab);
+                let n_key_col = i32::from(p.idx(pk).n_key_col);
+                let r2 = sqlite3_get_temp_range(p, n_key_col);
+                p.v.add_op3(OP_Null, 1, r2, r2 + n_key_col - 1);
+                (pk, r2)
+            };
+            let (mut i_data_cur, mut i_idx_cur) = (0, 0);
+            sqlite3_open_table_and_indices(p, tab, OP_OpenRead, 0, 1, None, &mut i_data_cur, &mut i_idx_cur);
+            // reg[7] counts the number of entries in the table.
+            // reg[8+i] counts the number of entries in the i-th index
+            p.v.add_op2(OP_Integer, 0, 7);
+            let idxs = p.tab(tab).p_index.clone();
+            for j in 0..idxs.len() as i32 {
+                p.v.add_op2(OP_Integer, 0, 8 + j); // index entries counter
+            }
+            p.v.add_op2(OP_Rewind, i_data_cur, 0);
+            let loop_top = p.v.add_op2(OP_AddImm, 7, 1);
+
+            // Fetch the right-most column from the table. This will cause the entire record
+            // header to be parsed and sanity checked.
+            let mx_col = if has_rowid {
+                let table = p.tab(tab);
+                let mut mx_col = -1;
+                for col in &table.a_col {
+                    if col.col_flags & COLFLAG_VIRTUAL as u16 == 0 {
+                        mx_col += 1;
+                    }
+                }
+                if mx_col == i32::from(table.i_p_key) {
+                    mx_col -= 1;
+                }
+                mx_col
+            } else {
+                let pk = sqlite3_primary_key_index(p, tab);
+                i32::from(p.idx(pk).n_column) - 1
+            };
+            if mx_col >= 0 {
+                p.v.add_op3(OP_Column, i_data_cur, mx_col, 3);
+                p.v.typeof_column(3, OPFLAG_TYPEOFARG as u16);
+            }
+
+            if !is_quick && pk.nn() {
+                // Verify WITHOUT ROWID keys are in ascending order
+                let n_key_col = i32::from(p.idx(pk).n_key_col);
+                let a1 = p.v.add_op4_int(OP_IdxGT, i_data_cur, 0, r2, n_key_col);
+                p.v.add_op1(OP_IsNull, r2);
+                let z_err = format!("row not in PRIMARY KEY order for {}", p.tab(tab).z_name);
+                p.v.load_string(3, &z_err);
+                integrity_check_result_row(&mut p.v);
+                p.v.jump_here(a1);
+                p.v.jump_here(a1 + 1);
+                for j in 0..n_key_col {
+                    sqlite3_expr_code_load_index_column(p, pk, i_data_cur, j, r2 + j);
+                }
+            }
+
+            // Verify datatypes for all columns
+            let b_strict = p.tab(tab).tab_flags & TF_Strict != 0;
+            for j in 0..p.tab(tab).a_col.len() {
+                if j as i32 == i32::from(p.tab(tab).i_p_key) {
+                    continue;
+                }
+                let (not_null, e_c_type, affinity, col_flags, has_dflt) = {
+                    let col = &p.tab(tab).a_col[j];
+                    (col.not_null != 0, col.e_c_type, col.affinity, col.col_flags, col.i_dflt != 0)
+                };
+                let do_type_check = if b_strict {
+                    i32::from(e_c_type) > COLTYPE_ANY
+                } else {
+                    affinity > SQLITE_AFF_BLOB
+                };
+                if !not_null && !do_type_check {
+                    continue;
+                }
+
+                // Compute the operands that will be needed for OP_IsType
+                let mut p4 = StorageClass::Null as i32;
+                let (p1, p3);
+                if col_flags & COLFLAG_VIRTUAL as u16 != 0 {
+                    sqlite3_expr_code_get_column_of_table(p, tab, i_data_cur, j as i32, 3);
+                    p1 = -1;
+                    p3 = 3;
+                } else {
+                    if has_dflt {
+                        let x = sqlite3_column_expr(p, tab, j);
+                        if let Some(dflt) = crate::build_tab::sqlite3_value_from_expr(p, x, affinity) {
+                            p4 = match dflt {
+                                sqliters_types::Value::Integer(_) => StorageClass::Integer,
+                                sqliters_types::Value::Real(_) => StorageClass::Float,
+                                sqliters_types::Value::Text(_) => StorageClass::Text,
+                                sqliters_types::Value::Blob(_) => StorageClass::Blob,
+                                sqliters_types::Value::Null => StorageClass::Null,
+                            } as i32;
+                        }
+                    }
+                    p1 = i_data_cur;
+                    p3 = if has_rowid {
+                        sqlite3_table_column_to_storage(p.tab(tab), j as i32)
+                    } else {
+                        let pk = sqlite3_primary_key_index(p, tab);
+                        sqlite3_table_column_to_index(p.idx(pk), j as i32)
+                    };
+                }
+
+                let label_error = p.v.make_label();
+                let label_ok = p.v.make_label();
+                let (z_tab, z_col) = (p.tab(tab).z_name.clone(), p.tab(tab).a_col[j].z_cn_name.clone());
+                if not_null {
+                    // (1) NOT NULL columns may not contain a NULL
+                    let jmp2 = p.v.add_op4_int(OP_IsType, p1, label_ok, p3, p4);
+                    let jmp3 = if p1 < 0 {
+                        p.v.change_p5(0x0f); // INT, REAL, TEXT, or BLOB
+                        jmp2
+                    } else {
+                        p.v.change_p5(0x0d); // INT, TEXT, or BLOB
+                        // OP_IsType does not detect NaN values in the database file which
+                        // should be treated as a NULL: load the actual data using OP_Column.
+                        p.v.add_op3(OP_Column, p1, p3, 3);
+                        sqlite3_column_default(p, tab, j as i32, 3);
+                        p.v.add_op2(OP_NotNull, 3, label_ok)
+                    };
+                    p.v.load_string(3, &format!("NULL value in {z_tab}.{z_col}"));
+                    if do_type_check {
+                        p.v.goto(label_error);
+                        p.v.jump_here(jmp2);
+                        p.v.jump_here(jmp3);
+                    }
+                }
+                if b_strict && do_type_check {
+                    // (2) Datatype must be exact for non-ANY columns in STRICT tables
+                    p.v.add_op4_int(OP_IsType, p1, label_ok, p3, p4);
+                    p.v.change_p5(A_STD_TYPE_MASK[e_c_type as usize - 1]);
+                    let z_err = format!("non-{} value in {z_tab}.{z_col}", STD_TYPE[e_c_type as usize - 1].0);
+                    p.v.load_string(3, &z_err);
+                } else if !b_strict && affinity == SQLITE_AFF_TEXT {
+                    // (3) Datatype for TEXT columns in non-STRICT tables must be NULL, TEXT,
+                    // or BLOB.
+                    p.v.add_op4_int(OP_IsType, p1, label_ok, p3, p4);
+                    p.v.change_p5(0x1c); // NULL, TEXT, or BLOB
+                    p.v.load_string(3, &format!("NUMERIC value in {z_tab}.{z_col}"));
+                } else if !b_strict && affinity >= SQLITE_AFF_NUMERIC {
+                    // (4) Datatype for numeric columns in non-STRICT tables must not be a TEXT
+                    // value that can be converted to numeric.
+                    p.v.add_op4_int(OP_IsType, p1, label_ok, p3, p4);
+                    p.v.change_p5(0x1b); // NULL, INT, FLOAT, or BLOB
+                    if p1 >= 0 {
+                        sqlite3_expr_code_get_column_of_table(p, tab, i_data_cur, j as i32, 3);
+                    }
+                    p.v.add_op4(OP_Affinity, 3, 1, 0, P4::Static("C"));
+                    p.v.add_op4_int(OP_IsType, -1, label_ok, 3, p4);
+                    p.v.change_p5(0x1c); // NULL, TEXT, or BLOB
+                    p.v.load_string(3, &format!("TEXT value in {z_tab}.{z_col}"));
+                }
+                p.v.resolve_label(label_error);
+                integrity_check_result_row(&mut p.v);
+                p.v.resolve_label(label_ok);
+            }
+
+            // Verify CHECK constraints
+            if p.tab(tab).p_check.nn() && p.db.flags & SQLITE_IgnoreChecks == 0 {
+                let check = crate::expr::sqlite3_expr_list_dup(p, p.tab(tab).p_check, 0);
+                let addr_ck_fault = p.v.make_label();
+                let addr_ck_ok = p.v.make_label();
+                p.i_self_tab = i_data_cur + 1;
+                let exprs: Vec<ExprId> = p.l(check).a.iter().map(|item| item.p_expr).collect();
+                for &e in exprs.iter().skip(1).rev() {
+                    sqlite3_expr_if_false(p, e, addr_ck_fault, 0);
+                }
+                sqlite3_expr_if_true(p, exprs[0], addr_ck_ok, SQLITE_JUMPIFNULL);
+                p.v.resolve_label(addr_ck_fault);
+                p.i_self_tab = 0;
+                let z_err = format!("CHECK constraint failed in {}", p.tab(tab).z_name);
+                p.v.load_string(3, &z_err);
+                integrity_check_result_row(&mut p.v);
+                p.v.resolve_label(addr_ck_ok);
+            }
+
+            if !is_quick {
+                // Validate index entries for the current row
+                let mut prior = IndexId::NULL;
+                let mut r1 = -1;
+                for (j, &ix) in idxs.iter().enumerate() {
+                    let j = j as i32;
+                    let ck_uniq = p.v.make_label();
+                    if pk == ix {
+                        continue;
+                    }
+                    let mut jmp3 = 0;
+                    r1 = sqlite3_generate_index_key_full(p, ix, i_data_cur, 0, false, Some(&mut jmp3), prior, r1);
+                    prior = ix;
+                    let (n_column, n_key_col) = (i32::from(p.idx(ix).n_column), i32::from(p.idx(ix).n_key_col));
+                    let z_idx = p.idx(ix).z_name.clone();
+                    p.v.add_op2(OP_AddImm, 8 + j, 1); // increment entry count
+                    // Verify that an index entry exists for the current table row
+                    p.v.add_op4_int(OP_Found, i_idx_cur + j, ck_uniq, r1, n_column);
+                    let jmp2 = p.v.add_op3(OP_IFindKey, i_idx_cur + j, ck_uniq, r1);
+                    p.v.change_p4(-1, p4_index_of(p, ix));
+                    let z_err = format!("index {z_idx} stores an imprecise floating-point value for row ");
+                    p.v.load_string(3, &z_err);
+                    p.v.add_op3(OP_Concat, 7, 3, 3);
+                    integrity_check_result_row(&mut p.v);
+                    p.v.add_op2(OP_Goto, 0, ck_uniq);
+
+                    p.v.jump_here(jmp2);
+                    p.v.load_string(3, "row ");
+                    p.v.add_op3(OP_Concat, 7, 3, 3);
+                    p.v.load_string(4, " missing from index ");
+                    p.v.add_op3(OP_Concat, 4, 3, 3);
+                    let jmp5 = p.v.load_string(4, &z_idx);
+                    p.v.add_op3(OP_Concat, 4, 3, 3);
+                    let jmp4 = integrity_check_result_row(&mut p.v);
+                    p.v.resolve_label(ck_uniq);
+
+                    // The OP_IdxRowid opcode only works correctly if the index record does
+                    // not have any extra bytes at the end. Verify that this is the case.
+                    if has_rowid {
+                        p.v.add_op2(OP_IdxRowid, i_idx_cur + j, 3);
+                        let jmp7 = p.v.add_op3(OP_Eq, 3, 0, r1 + n_column - 1);
+                        p.v.load_string(3, "rowid not at end-of-record for row ");
+                        p.v.add_op3(OP_Concat, 7, 3, 3);
+                        p.v.load_string(4, " of index ");
+                        p.v.goto(jmp5 - 1);
+                        p.v.jump_here(jmp7);
+                    }
+
+                    // Any indexed columns with non-BINARY collations must still hold the
+                    // exact same text value as the table.
+                    let mut label6 = 0;
+                    for kk in 0..n_key_col {
+                        if p.idx(ix).a_coll_static.get(kk as usize).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        if label6 == 0 {
+                            label6 = p.v.make_label();
+                        }
+                        p.v.add_op3(OP_Column, i_idx_cur + j, kk, 3);
+                        p.v.add_op3(OP_Ne, 3, label6, r1 + kk);
+                    }
+                    if label6 != 0 {
+                        let jmp6 = p.v.add_op0(OP_Goto);
+                        p.v.resolve_label(label6);
+                        p.v.load_string(3, "row ");
+                        p.v.add_op3(OP_Concat, 7, 3, 3);
+                        p.v.load_string(4, " values differ from index ");
+                        p.v.goto(jmp5 - 1);
+                        p.v.jump_here(jmp6);
+                    }
+
+                    // For UNIQUE indexes, verify that only one entry exists with the current
+                    // key. The entry is unique if (1) any column is NULL or (2) the next
+                    // entry has a different key
+                    if p.idx(ix).is_unique() {
+                        let uniq_ok = p.v.make_label();
+                        for kk in 0..n_key_col {
+                            let i_col = i32::from(p.idx(ix).ai_column[kk as usize]);
+                            if i_col >= 0 && p.tab(tab).a_col[i_col as usize].not_null != 0 {
+                                continue;
+                            }
+                            p.v.add_op2(OP_IsNull, r1 + kk, uniq_ok);
+                        }
+                        let jmp6 = p.v.add_op1(OP_Next, i_idx_cur + j);
+                        p.v.goto(uniq_ok);
+                        p.v.jump_here(jmp6);
+                        p.v.add_op4_int(OP_IdxGT, i_idx_cur + j, uniq_ok, r1, n_key_col);
+                        p.v.load_string(3, "non-unique entry in index ");
+                        p.v.goto(jmp5);
+                        p.v.resolve_label(uniq_ok);
+                    }
+                    p.v.jump_here(jmp4);
+                    sqlite3_resolve_part_idx_label(p, jmp3);
+                }
+            }
+            p.v.add_op2(OP_Next, i_data_cur, loop_top);
+            p.v.jump_here(loop_top - 1);
+            if pk.nn() {
+                let n_key_col = i32::from(p.idx(pk).n_key_col);
+                sqlite3_release_temp_range(p, r2, n_key_col);
+            }
+        }
+
+        // Second pass to invoke the xIntegrity method on all virtual tables.
+        for &tab in &tabs {
+            if table_skip_integrity_check(p, tab, obj_tab) || p.tab(tab).is_ordinary() || !p.tab(tab).is_virtual() {
+                continue;
+            }
+            let module = p.tab(tab).vtab_args.first().cloned().flatten().unwrap_or_default();
+            if p.tab(tab).a_col.is_empty() && p.db.host.vtab_module(&module, false).is_none() {
+                continue;
+            }
+            crate::select::sqlite3_view_get_column_names(p, tab);
+            let Some(vtab) = p.tab(tab).vtab.as_ref() else {
+                continue;
+            };
+            let connected = vtab.module_name.clone();
+            if !p.db.host.vtab_module(&connected, false).is_some_and(|m| m.has_integrity) {
+                continue;
+            }
+            p.v.add_op3(OP_VCheck, i as i32, 3, i32::from(is_quick));
+            p.v.append_p4(p4_table_of(p, tab));
+            let a1 = p.v.add_op1(OP_IsNull, 3);
+            integrity_check_result_row(&mut p.v);
+            p.v.jump_here(a1);
+        }
+    }
+    let end = p.v.add_op2(OP_AddImm, 1, 1 - mx_err);
+    p.v.add_op2(OP_IfNotZero, 1, end + 4);
+    p.v.load_string(3, "ok");
+    p.v.add_op2(OP_ResultRow, 3, 1);
+    p.v.add_op0(OP_Halt);
+    p.v.load_string(3, "database disk image is malformed");
+    p.v.add_op2(OP_Goto, 0, end + 3);
+    let malformed = p.v.current_addr() - 2;
     p.v.change_p3(0, malformed);
 }
 

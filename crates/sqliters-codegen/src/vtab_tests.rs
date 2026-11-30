@@ -49,6 +49,7 @@ impl Host for VtHost {
             name: "generate_series".to_owned(),
             eponymous: true,
             shadow_names: Vec::new(),
+            has_integrity: false,
         })
     }
     fn vtab_connect(&self, _i_db: usize, _table: &str, _module: &str, _args: &[String], _eponymous: bool) -> VtabConnect {
@@ -294,6 +295,7 @@ impl Host for VtxHost {
             name: (*m).to_owned(),
             eponymous: true,
             shadow_names: Vec::new(),
+            has_integrity: false,
         })
     }
     fn vtab_connect(&self, _i_db: usize, table: &str, _module: &str, _args: &[String], _eponymous: bool) -> VtabConnect {

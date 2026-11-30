@@ -503,10 +503,15 @@ impl Host for EngineHost<'_> {
             }
             None => return None,
         };
+        let has_integrity = ["fts3", "fts4", "fts5", "rtree", "rtree_i32", "geopoly"]
+            .iter()
+            .any(|m| reg_name.eq_ignore_ascii_case(m));
         Some(VtabModule {
             name: reg_name,
             eponymous: module.is_eponymous(),
             shadow_names: module.shadow_table_suffixes().iter().map(|s| (*s).to_owned()).collect(),
+            // the built-in modules whose C sqlite3_module (iVersion 4) has an xIntegrity
+            has_integrity,
         })
     }
 

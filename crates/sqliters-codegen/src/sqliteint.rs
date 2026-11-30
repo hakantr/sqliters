@@ -901,6 +901,8 @@ pub struct VtabModule {
     /// The table-name suffixes for which `xShadowName` returns true (empty if the module has
     /// no `xShadowName` or `iVersion<3`)
     pub shadow_names: Vec<String>,
+    /// `pModule->iVersion>=4 && pModule->xIntegrity!=0`
+    pub has_integrity: bool,
 }
 
 /// The outcome of [`Host::vtab_connect`] (`xConnect` through `vtabCallConstructor()`).
