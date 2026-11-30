@@ -45947,6 +45947,7 @@ fn verify_named_schema(ctx: &mut ExecContext<'_>, schema: Option<&str>) -> Resul
 /// the CREATE statement of a catalogue row with table zOld renamed to zNew - the table's own
 /// row, a foreign key that refers to it, or an index on it. Other rows are returned as they
 /// are.
+#[cfg(feature = "test-diagnostics")]
 pub(crate) fn rename_table_internal_function(vals: &[Value]) -> Result<Value> {
     let text = |v: &Value| match v {
         Value::Null => None,

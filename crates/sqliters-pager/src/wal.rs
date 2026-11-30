@@ -2435,6 +2435,7 @@ impl Wal {
             hook();
         }
         // (sqliteWalCheckpoint: "Copy data from the log to the database file")
+        #[cfg(feature = "test-diagnostics")]
         sqliters_types::test_diagnostics::fault_sim(660);
 
         // Step 2: Run `walCheckpoint` (`wal.c:2281-2477`).

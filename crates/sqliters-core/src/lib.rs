@@ -4316,8 +4316,10 @@ impl Connection {
 
     pub fn prepare_with_mode(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
         // (one sqlite3_prepare: the code generator's sqlite3_log calls of one pass only)
+        #[cfg(feature = "test-diagnostics")]
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
         let res = self.prepare_with_mode_logged(sql, mode);
+        #[cfg(feature = "test-diagnostics")]
         if capture {
             sqliters_types::test_diagnostics::end_codegen_log_capture();
         }
@@ -10681,10 +10683,12 @@ impl Statement {
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
         // (the machine program of a statement may be generated after sqlite3_prepare returned:
         // the code generator's sqlite3_log calls of one pass only, as for a prepare)
+        #[cfg(feature = "test-diagnostics")]
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
         let res = Self::c_machine_of_logged(
             inner, artifacts, raw_sql, is_explain, schema_use, bound_values, prepared_vtab,
         );
+        #[cfg(feature = "test-diagnostics")]
         if capture {
             sqliters_types::test_diagnostics::end_codegen_log_capture();
         }
