@@ -1084,8 +1084,18 @@ impl Vfs for HarnessVfs {
     ) -> sqliters_types::Result<Box<dyn VfsFile>> {
         let file_id = if let Some(script) = &self.script {
             let name = path.map(Path::to_string_lossy).unwrap_or_default();
+            // (tvfsOpen: for the main database, the URI parameters as a list)
+            let arglist = if flags.contains(OpenFlags::MAIN_DB) {
+                let items: Vec<String> = sqliters_vfs::open_uri_params()
+                    .into_iter()
+                    .flat_map(|(k, v)| [k, v])
+                    .collect();
+                crate::list::format_list(&items)
+            } else {
+                String::new()
+            };
             let id = TestVfsEvent::Open
-                .call(script, &[&name, ""])?
+                .call(script, &[&name, &arglist])?
                 .unwrap_or_else(|| "anon".to_owned());
             check_test_vfs_full_fault(script)?;
             id
@@ -10427,7 +10437,20 @@ fn cmd_api_open(host: &SharedHost, interp: &mut TclInterp, utf16: bool, args: &[
     let (opts, vfs) = {
         let mut h = host.borrow_mut();
         h.sqlite_initialized = true;
-        (h.open_options(), h.disk_vfs())
+        // (sqlite3_open with SQLITE_CONFIG_URI: a file: name is a URI, and its vfs= parameter
+        // selects the VFS, as for the sqlite3 command)
+        let uri_vfs = h.default_uri
+            .then(|| Connection::uri_selected_vfs_name(&name))
+            .flatten();
+        let vfs = match uri_vfs.as_deref() {
+            None | Some("") | Some("memdb") => h.disk_vfs(),
+            Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
+            Some(n) => match h.named_vfs.get(n) {
+                Some(v) => v.clone() as Arc<dyn Vfs>,
+                None => h.disk_vfs(),
+            },
+        };
+        (h.open_options(), vfs)
     };
     let mut flags = OpenFlags::READWRITE | OpenFlags::CREATE;
     let path = if name.is_empty() {
@@ -10435,6 +10458,8 @@ fn cmd_api_open(host: &SharedHost, interp: &mut TclInterp, utf16: bool, args: &[
     } else if name == ":memory:" {
         flags = flags | OpenFlags::MEMORY;
         Some(PathBuf::from(&name))
+    } else if opts.uri && name.starts_with("file:") {
+        Some(PathBuf::from(resolve_file_uri_in_cwd(&name, &interp.cwd)))
     } else {
         Some(interp.resolve_path(&name))
     };

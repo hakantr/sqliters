@@ -3937,6 +3937,23 @@ thread_local! {
     static RELATIVE_BASE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static OPEN_URI_PARAMS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The URI query parameters of the main database file being opened on this thread
+/// (sqlite3ParseUri's list after the file name, which a VFS reads in xOpen through
+/// `sqlite3_uri_parameter`). Set by the library around the open of a URI database.
+pub fn set_open_uri_params(params: Vec<(String, String)>) {
+    OPEN_URI_PARAMS.with(|p| *p.borrow_mut() = params);
+}
+
+/// See [`set_open_uri_params`].
+#[must_use]
+pub fn open_uri_params() -> Vec<(String, String)> {
+    OPEN_URI_PARAMS.with(|p| p.borrow().clone())
+}
+
 /// Sets the directory the OS VFS resolves relative paths against on this thread (`None`: the
 /// process working directory, as the OS does). The Tcl test harness keeps its own working
 /// directory per interpreter instead of calling chdir, and sets it here so that relative names

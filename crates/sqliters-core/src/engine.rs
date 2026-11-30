@@ -946,6 +946,9 @@ pub(crate) struct ParsedOpenTarget {
     pub readonly_shm: bool,
     pub enable_8_3_names: bool,
     pub(crate) sqlite_memdb: bool,
+    /// The query parameters as sqlite3ParseUri leaves them after the file name (key, value),
+    /// which `sqlite3_uri_parameter` and a VFS's xOpen of the main database see.
+    pub(crate) uri_params: Vec<(String, String)>,
 }
 
 impl ParsedOpenTarget {
@@ -966,7 +969,10 @@ impl ParsedOpenTarget {
     ) -> Result<Btree> {
         options.immutable = self.immutable;
         options.readonly_shm = self.readonly_shm;
-        let mut btree = Btree::open_with_options(vfs, Some(path), flags, options)?;
+        sqliters_vfs::set_open_uri_params(self.uri_params.clone());
+        let opened = Btree::open_with_options(vfs, Some(path), flags, options);
+        sqliters_vfs::set_open_uri_params(Vec::new());
+        let mut btree = opened?;
         if self.immutable {
             btree.pager_mut().use_immutable_uri_snapshot();
         }
@@ -1061,6 +1067,7 @@ pub(crate) fn parse_sqlite_uri(
             readonly_shm: false,
             enable_8_3_names: false,
             sqlite_memdb: false,
+            uri_params: Vec::new(),
         });
     }
     if z_file == ":memory:" {
@@ -1075,6 +1082,7 @@ pub(crate) fn parse_sqlite_uri(
             readonly_shm: false,
             enable_8_3_names: false,
             sqlite_memdb: false,
+            uri_params: Vec::new(),
         });
     }
     if !uri_enabled || !z_file.starts_with("file:") {
@@ -1089,6 +1097,7 @@ pub(crate) fn parse_sqlite_uri(
             readonly_shm: false,
             enable_8_3_names: false,
             sqlite_memdb: false,
+            uri_params: Vec::new(),
         });
     }
 
@@ -1205,6 +1214,7 @@ pub(crate) fn parse_sqlite_uri(
         return Err(SqliteError::new(ErrorCode::Error, format!("no such vfs: {name}")));
     }
     let sqlite_memdb = selected_vfs.as_deref() == Some("memdb");
+    let uri_params = query_opt.map(c_uri_param_list).unwrap_or_default();
 
     if mode_memory {
         return Ok(ParsedOpenTarget {
@@ -1218,6 +1228,7 @@ pub(crate) fn parse_sqlite_uri(
             readonly_shm: false,
             enable_8_3_names,
             sqlite_memdb,
+            uri_params: uri_params.clone(),
         });
     }
 
@@ -1234,6 +1245,7 @@ pub(crate) fn parse_sqlite_uri(
             readonly_shm: false,
             enable_8_3_names,
             sqlite_memdb,
+            uri_params: uri_params.clone(),
         });
     }
     if decoded_path.is_empty() {
@@ -1248,6 +1260,7 @@ pub(crate) fn parse_sqlite_uri(
             readonly_shm: false,
             enable_8_3_names,
             sqlite_memdb,
+            uri_params: uri_params.clone(),
         });
     }
 
@@ -1262,7 +1275,75 @@ pub(crate) fn parse_sqlite_uri(
         readonly_shm: readonly_shm.unwrap_or_default(),
         enable_8_3_names,
         sqlite_memdb,
+        uri_params,
     })
+}
+
+/// The key/value list sqlite3ParseUri builds from the query of a URI (`main.c`): '&' ends an
+/// option, the first '=' ends its name, a parameter with an empty name is dropped, "%00" ends
+/// the current name or value and %HH is decoded.
+fn c_uri_param_list(query: &str) -> Vec<(String, String)> {
+    let b = query.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut state = 1u8; // 1: option name, 2: option value
+    let mut i = 0usize;
+    while i < b.len() && b[i] != b'#' {
+        let mut c = b[i];
+        i += 1;
+        if c == b'%'
+            && i + 1 < b.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(b[i]), hex_nibble(b[i + 1]))
+        {
+            let octet = (hi << 4) | lo;
+            i += 2;
+            if octet == 0 {
+                while i < b.len()
+                    && b[i] != b'#'
+                    && (state != 1 || (b[i] != b'=' && b[i] != b'&'))
+                    && (state != 2 || b[i] != b'&')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            c = octet;
+        } else if state == 1 && (c == b'&' || c == b'=') {
+            if out.last().is_none_or(|&l| l == 0) {
+                // an empty option name: the option is ignored altogether
+                while i < b.len() && b[i] != b'#' && b[i - 1] != b'&' {
+                    i += 1;
+                }
+                continue;
+            }
+            if c == b'&' {
+                out.push(0);
+            } else {
+                state = 2;
+            }
+            c = 0;
+        } else if state == 2 && c == b'&' {
+            c = 0;
+            state = 1;
+        }
+        out.push(c);
+    }
+    if state == 1 && out.last().is_some_and(|&l| l != 0) {
+        out.push(0);
+    }
+    let parts: Vec<String> = out
+        .split(|&x| x == 0)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    let mut pairs = Vec::new();
+    let mut it = parts.into_iter();
+    while let Some(k) = it.next() {
+        if k.is_empty() {
+            break;
+        }
+        let v = it.next().unwrap_or_default();
+        pairs.push((k, v));
+    }
+    pairs
 }
 
 /// Implements `resolveAttachExpr` (`sqlite/src/attach.c:35-46`): converts a bare unqualified
