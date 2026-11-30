@@ -659,14 +659,19 @@ impl Fts5Config {
         Ok(fts5_value_bytes(v).map(|text| (text, locale)))
     }
 
+    /// `sqlite3Fts5ConfigDeclareVtab()`: "CREATE TABLE x(" then the columns separated by ", ",
+    /// then ", <name> HIDDEN, rank HIDDEN)" - a table with no column declares an invalid
+    /// statement and its constructor fails.
     fn declare_sql(&self, table_name: &str) -> String {
-        let mut parts = Vec::with_capacity(self.columns.len() + 2);
-        for c in &self.columns {
-            parts.push(quote_ident(c));
+        let mut sql = String::from("CREATE TABLE x(");
+        for (i, c) in self.columns.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&quote_ident(c));
         }
-        parts.push(format!("{} HIDDEN", quote_ident(table_name)));
-        parts.push("rank HIDDEN".to_owned());
-        format!("CREATE TABLE x({})", parts.join(", "))
+        sql.push_str(&format!(", {} HIDDEN, rank HIDDEN)", quote_ident(table_name)));
+        sql
     }
 
     /// True when the table has a `%_content` shadow table (normal content, or a contentless
@@ -1815,7 +1820,8 @@ impl VirtualTableModule for Fts5Module {
         )?;
         state.storage_config_value(ctx, "version", None, i64::from(FTS5_CURRENT_VERSION))?;
 
-        ctx.declare_vtab(&cfg.declare_sql(&tbl_name))?;
+        // (sqlite3_declare_vtab()'s error leaves *pzErr unset)
+        ctx.declare_vtab(&cfg.declare_sql(&tbl_name)).map_err(|e| constructor_error(e, &tbl_name))?;
         if cfg.content_mode == ContentMode::Normal {
             let _ = ctx.set_vtab_config(VTabConfigOption::ConstraintSupport);
         }
@@ -1844,7 +1850,8 @@ impl VirtualTableModule for Fts5Module {
     ) -> Result<Box<dyn VirtualTable>> {
         let tbl_name = ctx.table_name().to_owned();
         let cfg = self.config(&tbl_name, args, Fts5ConfigUse::Connect)?;
-        ctx.declare_vtab(&cfg.declare_sql(&tbl_name))?;
+        // (sqlite3_declare_vtab()'s error leaves *pzErr unset)
+        ctx.declare_vtab(&cfg.declare_sql(&tbl_name)).map_err(|e| constructor_error(e, &tbl_name))?;
         if cfg.content_mode == ContentMode::Normal {
             let _ = ctx.set_vtab_config(VTabConfigOption::ConstraintSupport);
         }
