@@ -41049,9 +41049,10 @@ fn exec_drop_view(ctx: &mut ExecContext<'_>, if_exists: bool, name: &QualifiedNa
         if if_exists {
             return Ok(());
         }
+        // (sqlite3LocateTableItem / sqlite3FindIndex find nothing in an unknown database)
         return Err(SqliteError::new(
             ErrorCode::Error,
-            format!("unknown database {s}"),
+            format!("no such view: {}", name.display_name()),
         ));
     }
     validate_drop_or_alter_schema_table_in_set(ctx.db_set, name, "dropped")?;
@@ -41151,9 +41152,10 @@ fn exec_drop_table(ctx: &mut ExecContext<'_>, if_exists: bool, name: &QualifiedN
         if if_exists {
             return Ok(());
         }
+        // (sqlite3LocateTableItem finds no table in an unknown database)
         return Err(SqliteError::new(
             ErrorCode::Error,
-            format!("unknown database {s}"),
+            format!("no such table: {}", name.display_name()),
         ));
     }
     validate_drop_or_alter_schema_table_in_set(ctx.db_set, name, "dropped")?;
@@ -44002,9 +44004,10 @@ fn exec_drop_index(ctx: &mut ExecContext<'_>, if_exists: bool, name: &QualifiedN
         if if_exists {
             return Ok(());
         }
+        // (sqlite3LocateTableItem / sqlite3FindIndex find nothing in an unknown database)
         return Err(SqliteError::new(
             ErrorCode::Error,
-            format!("unknown database {s}"),
+            format!("no such index: {}", name.display_name()),
         ));
     }
     let Some((db_id, idx)) = ctx
@@ -57182,12 +57185,19 @@ pub(crate) fn validate_and_infer_columns(
             if let Some(ref s) = name.schema
                 && db_set.find_db_id(s).is_none()
             {
+                if let Some(n) = c_eponymous_vtab_name(db_set, &name.name) {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        format!("table {n} may not be dropped"),
+                    ));
+                }
                 if *if_exists {
                     return Ok(Vec::new());
                 }
+                // (sqlite3LocateTableItem / sqlite3FindIndex find nothing in an unknown database)
                 return Err(SqliteError::new(
                     ErrorCode::Error,
-                    format!("unknown database {s}"),
+                    format!("no such table: {}", name.display_name()),
                 ));
             }
             validate_drop_or_alter_schema_table_in_set(db_set, name, "dropped")?;
@@ -57213,6 +57223,16 @@ pub(crate) fn validate_and_infer_columns(
                     }
                 }
                 None => {
+                    // sqlite3LocateTable: a name no CREATE made may be an eponymous virtual
+                    // table, which tableMayNotBeDropped() then rejects
+                    if db_set.find_virtual_table_in_set(name).is_none()
+                        && let Some(n) = c_eponymous_vtab_name(db_set, &name.name)
+                    {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("table {n} may not be dropped"),
+                        ));
+                    }
                     if db_set.find_virtual_table_in_set(name).is_none() && !if_exists {
                         return Err(SqliteError::new(
                             ErrorCode::Error,
@@ -57228,12 +57248,19 @@ pub(crate) fn validate_and_infer_columns(
             if let Some(ref s) = name.schema
                 && db_set.find_db_id(s).is_none()
             {
+                if let Some(n) = c_eponymous_vtab_name(db_set, &name.name) {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        format!("table {n} may not be dropped"),
+                    ));
+                }
                 if *if_exists {
                     return Ok(Vec::new());
                 }
+                // (sqlite3LocateTableItem / sqlite3FindIndex find nothing in an unknown database)
                 return Err(SqliteError::new(
                     ErrorCode::Error,
-                    format!("unknown database {s}"),
+                    format!("no such view: {}", name.display_name()),
                 ));
             }
             validate_drop_or_alter_schema_table_in_set(db_set, name, "dropped")?;
@@ -57258,6 +57285,12 @@ pub(crate) fn validate_and_infer_columns(
                 }
                 Some((_, ResolvedRelation::View(_))) => {}
                 None => {
+                    if let Some(n) = c_eponymous_vtab_name(db_set, &name.name) {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            format!("table {n} may not be dropped"),
+                        ));
+                    }
                     if !if_exists {
                         return Err(SqliteError::new(
                             ErrorCode::Error,
@@ -57501,9 +57534,10 @@ pub(crate) fn validate_and_infer_columns(
                 if *if_exists {
                     return Ok(Vec::new());
                 }
+                // (sqlite3LocateTableItem / sqlite3FindIndex find nothing in an unknown database)
                 return Err(SqliteError::new(
                     ErrorCode::Error,
-                    format!("unknown database {s}"),
+                    format!("no such index: {}", name.display_name()),
                 ));
             }
             match db_set.find_index_including_without_rowid_pk_in_set(name) {
@@ -65363,4 +65397,15 @@ fn compound_custom_collations(
         }
     }
     out
+}
+
+/// sqlite3LocateTable's eponymous lookup: the name of the table that `name` would bring into
+/// being as an eponymous virtual table (a registered module, or one of the `pragma_*` and
+/// `json_*` modules registered on demand, whose xCreate is xConnect).
+fn c_eponymous_vtab_name(db_set: &DatabaseSet, name: &str) -> Option<String> {
+    let reg = db_set.vtab_registry();
+    let module = reg
+        .get_module(name)
+        .or_else(|| crate::vtab::VTabRegistry::lazy_module(name).map(|(_, m)| m))?;
+    module.is_eponymous().then(|| module.name().to_owned())
 }
