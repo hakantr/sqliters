@@ -687,6 +687,8 @@ struct HarnessIoFault {
     persist: i64,
     hit: i64,
     hardhit: i64,
+    diskfull_pending: i64,
+    diskfull: i64,
 }
 
 impl HarnessIoFault {
@@ -696,12 +698,31 @@ impl HarnessIoFault {
             "sqlite_io_error_persist" => Some(&mut self.persist),
             "sqlite_io_error_hit" => Some(&mut self.hit),
             "sqlite_io_error_hardhit" => Some(&mut self.hardhit),
+            "sqlite_diskfull_pending" => Some(&mut self.diskfull_pending),
+            "sqlite_diskfull" => Some(&mut self.diskfull),
             _ => None,
         }
     }
 }
 
 impl HarnessVfsCounters {
+    /// os_common.h SimulateDiskfullError (unixWrite, unixSync): with diskfull_pending at 1 the
+    /// call fails with SQLITE_FULL (and keeps failing); above 1 it counts down.
+    fn check_diskfull(&self) -> sqliters_types::Result<()> {
+        let mut fault = self.io_fault.lock().unwrap_or_else(|error| error.into_inner());
+        if fault.diskfull_pending != 0 {
+            if fault.diskfull_pending == 1 {
+                // local_ioerr(); sqlite3_diskfull = 1; sqlite3_io_error_hit = 1;
+                fault.hardhit = fault.hardhit.saturating_add(1);
+                fault.diskfull = 1;
+                fault.hit = 1;
+                return Err(SqliteError::new(ErrorCode::Full, "database or disk is full"));
+            }
+            fault.diskfull_pending -= 1;
+        }
+        Ok(())
+    }
+
     fn check_io_fault(&self, code: i32, hard: bool) -> sqliters_types::Result<()> {
         let mut fault = self.io_fault.lock().unwrap_or_else(|error| error.into_inner());
         let failed = if fault.persist != 0 && fault.hit != 0 {
@@ -954,6 +975,7 @@ impl VfsFile for HarnessVfsFile {
             check_test_vfs_full_fault(script)?;
         }
         self.counters.check_io_fault(extended::SQLITE_IOERR_WRITE, true)?;
+        self.counters.check_diskfull()?;
         self.inner.write_at(buf, offset)
     }
 
@@ -978,6 +1000,7 @@ impl VfsFile for HarnessVfsFile {
             check_test_vfs_full_fault(script)?;
         }
         self.counters.check_io_fault(extended::SQLITE_IOERR_FSYNC, true)?;
+        self.counters.check_diskfull()?;
         self.inner.sync(flags)?;
         self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         if matches!(flags, SyncFlags::Full | SyncFlags::FullDataOnly) {
@@ -2091,6 +2114,8 @@ pub(crate) fn is_vfs_counter_var(name: &str) -> bool {
             | "sqlite_io_error_persist"
             | "sqlite_io_error_hit"
             | "sqlite_io_error_hardhit"
+            | "sqlite_diskfull_pending"
+            | "sqlite_diskfull"
     )
 }
 
@@ -2121,7 +2146,7 @@ pub(crate) fn get_vfs_counter_str(host: &SharedHost, name: &str) -> Option<Strin
                 .load(Ordering::Relaxed)
                 .to_string(),
         ),
-        _ if name.starts_with("sqlite_io_error_") => h
+        _ if name.starts_with("sqlite_io_error_") || name.starts_with("sqlite_diskfull") => h
             .vfs_counters
             .io_fault
             .lock()
