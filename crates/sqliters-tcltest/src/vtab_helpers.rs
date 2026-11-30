@@ -1206,7 +1206,7 @@ fn constraint_op_tcl_name(op: VTabConstraintOp) -> String {
         VTabConstraintOp::Is => "is".to_string(),
         VTabConstraintOp::Limit => "limit".to_string(),
         VTabConstraintOp::Offset => "offset".to_string(),
-        VTabConstraintOp::Function(n) => (150u16 + u16::from(n)).to_string(),
+        VTabConstraintOp::Function(n) => n.to_string(),
     }
 }
 
@@ -1276,6 +1276,41 @@ struct TclBestIndexHandle {
 }
 
 impl VirtualTable for TclVtabTestTable {
+    fn has_scalar_overloads(&self) -> bool {
+        true
+    }
+
+    /// test_bestindex.c tclFindFunction: `CMD xFindFunction NARG NAME`; a result above 0
+    /// overloads the function with tclFunction (`CMD function NAME ARGS...`, its result as
+    /// TEXT).
+    fn find_function(&self, name: &str, n_arg: usize) -> Option<VTabScalarFunction> {
+        let script = format!(
+            "{} {}",
+            self.cmd,
+            format_list(&["xFindFunction".to_owned(), n_arg.to_string(), name.to_owned()])
+        );
+        let ret = eval_global_in_active_interp(&script)
+            .and_then(|(r, _)| r.ok())
+            .and_then(|r| parse_tcl_int(r.trim()))
+            .unwrap_or(0);
+        if ret <= 0 {
+            return None;
+        }
+        let cmd = self.cmd.clone();
+        let fname = name.to_owned();
+        Some(VTabScalarFunction::new(ret as i32, move |args| {
+            let mut words = vec!["function".to_owned(), fname.clone()];
+            words.extend(args.iter().map(|a| value_as_tcl_text(&a.value)));
+            let line = format!("{cmd} {}", format_list(&words));
+            let text = match eval_global_in_active_interp(&line) {
+                Some((Ok(t), _)) => t,
+                Some((Err(ctrl), _)) => ctrl.err_msg(),
+                None => return Err(SqliteError::new(ErrorCode::Error, "no active Tcl interpreter")),
+            };
+            Ok(RuntimeValue::plain(Value::Text(text)))
+        }))
+    }
+
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
         let n = info.constraints.len();
         let handle = TclBestIndexHandle {
