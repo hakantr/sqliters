@@ -1100,8 +1100,11 @@ fn test_trailer_binary_format_non_ascii_i8_checksum_sector_align_persist_truncat
         // (pagerWriteLargeSector) every page of a written sector is journaled, so the
         // journal can also grow past the earlier, larger transaction.
         let n_rec = u32::from_be_bytes([raw_jrnl[8], raw_jrnl[9], raw_jrnl[10], raw_jrnl[11]]);
-        let records_end = 4096 + u64::from(n_rec) * (u64::from(page_sz) + 8);
-        let trailer_off = if sync_level >= 2 { records_end.div_ceil(4096) * 4096 } else { records_end };
+        // (the journal header is one sector: MemoryVfs files report POWERSAFE_OVERWRITE, so
+        // sqlite3SectorSize() is 512)
+        let sector = 512u64;
+        let records_end = sector + u64::from(n_rec) * (u64::from(page_sz) + 8);
+        let trailer_off = if sync_level >= 2 { records_end.div_ceil(sector) * sector } else { records_end };
         let expected_len = trailer_off + z_super.len() as u64 + 20;
         assert_eq!(raw_jrnl.len() as u64, expected_len);
         if expected_len < big_jrnl_size {
@@ -1112,11 +1115,11 @@ fn test_trailer_binary_format_non_ascii_i8_checksum_sector_align_persist_truncat
         let trailer_len = name_bytes.len() + 20;
         let trailer_start = raw_jrnl.len() - trailer_len;
         if sync_level >= 2 {
-            // MemoryVfs default sector_size is 4096
-            assert_eq!(trailer_start % 4096, 0);
+            assert_eq!(trailer_start % sector as usize, 0);
         } else {
-            // 1 header (4096) + 2 records (Page 2 and Page 1, each `4 + page_sz + 4`)
-            let expected_unaligned = 4096 + 2 * (4 + page_sz as usize + 4);
+            // 1 header (one sector) + 2 records (Page 2 and Page 1, each `4 + page_sz + 4`)
+            assert_eq!(n_rec, 2);
+            let expected_unaligned = sector as usize + 2 * (4 + page_sz as usize + 4);
             assert_eq!(trailer_start, expected_unaligned);
         }
 
