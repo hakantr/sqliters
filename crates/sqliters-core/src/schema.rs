@@ -1797,6 +1797,7 @@ impl Schema {
                     event: ct.event,
                     when_clause: fixed_when,
                     body: fixed_body,
+                    step_spans: ct.step_spans,
                     raw_sql: sql_text,
                 });
             } else {
@@ -1819,6 +1820,7 @@ impl Schema {
                     event: ct.event,
                     when_clause: ct.when_clause,
                     body: ct.body,
+                    step_spans: ct.step_spans,
                     raw_sql: sql_text,
                 });
             }

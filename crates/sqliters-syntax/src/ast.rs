@@ -426,6 +426,9 @@ pub struct CreateTriggerStmt {
     pub for_each_row: bool,
     pub when_clause: Option<Expr>,
     pub body: Vec<TriggerStep>,
+    /// `TriggerStep.zSpan` of each step of `body`: its text as `triggerSpanDup()` copies it
+    /// (the `-- <span>` the trigger program traces before it runs the step).
+    pub step_spans: Vec<String>,
     /// Normalized catalog SQL (`"CREATE TRIGGER <name>...END"`) without `TEMP`, `IF NOT EXISTS`,
     /// or trigger `schema.` (`sqlite3FinishTrigger` in `sqlite/src/trigger.c`).
     pub catalog_sql: String,

@@ -2844,6 +2844,7 @@ impl ConnectionInner {
                         rollback_count: &mut self.rollback_count,
                         deferred_fk_suspects: &mut self.deferred_fk_suspects,
                         trace_hook: &mut self.trace_hook,
+                        trace_v2: &mut self.trace_v2,
                         publish_mirrors: &mut publish_fn,
                     };
                     // vdbeaux.c `sqlite3VdbeHalt`: the statement commits (xSync of the virtual
@@ -3098,6 +3099,7 @@ impl ConnectionInner {
                         rollback_count: &mut self.rollback_count,
                         deferred_fk_suspects: &mut self.deferred_fk_suspects,
                         trace_hook: &mut self.trace_hook,
+                        trace_v2: &mut self.trace_v2,
                         publish_mirrors: &mut publish_fn,
                     };
                     rollback_all_databases(&mut ctx, false)
@@ -3235,6 +3237,7 @@ impl ConnectionInner {
                             rollback_count: &mut self.rollback_count,
                             deferred_fk_suspects: &mut self.deferred_fk_suspects,
                             trace_hook: &mut self.trace_hook,
+                            trace_v2: &mut self.trace_v2,
                             publish_mirrors: &mut publish_fn,
                         };
                         let dml_changes = snap.is_dml.then_some(ctx.runtime.last_changes);
@@ -9483,6 +9486,7 @@ impl ConnectionInner {
             rollback_count: &mut self.rollback_count,
             deferred_fk_suspects: &mut self.deferred_fk_suspects,
             trace_hook: &mut self.trace_hook,
+            trace_v2: &mut self.trace_v2,
             publish_mirrors: &mut publish_fn,
         };
         let res = f(&mut ctx);
@@ -15672,7 +15676,14 @@ impl Statement {
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
                 let stmt_sp_slot = (!inner.is_autocommit() || pre_summary.other_writers > 0)
                     .then_some(inner.savepoints.len());
-                let top_level_sql = inner.trace_hook.is_some().then(|| self.raw_sql.clone());
+                // vdbe.c OP_Init of a sub-program without P4 traces p->zSql: expanded for the
+                // legacy trace (sqlite3VdbeExpandSql), as written for SQLITE_TRACE_STMT
+                let top_level_sql = if inner.trace_hook.is_some() && inner.trace_legacy {
+                    let nested = shared.steps_active.load(Ordering::Acquire) > 1;
+                    Some(expand_sql(&self.raw_sql, &self.params, &self.named_params, nested))
+                } else {
+                    (inner.trace_hook.is_some() || inner.trace_v2.is_some()).then(|| self.raw_sql.clone())
+                };
                 let mut stmt_tx = StmtTxTracker {
                     prepared_vtab_scan: self.prepared_vtab_scan.clone(),
                     prepared_defer_fks: Some(self.compiled_defer_fks),
@@ -15696,6 +15707,7 @@ impl Statement {
                     allow_mixed_where_one: !inner.authorizer.is_some(),
                     stmt_sp_slot,
                     top_level_sql,
+                    trace_stmt_id: self.trace_stmt_id(),
                     ignored_fk_parent_tables: self.ignored_fk_parent_tables.clone(),
                     prepared_default_cache_size: self.c_prepared_default_cache,
                     prepared_incremental_vacuum: match self.c_prepared_auto_vacuum { Some(PreparedAutoVacuum::SetCookie(n)) => Some(n), _ => None },

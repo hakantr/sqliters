@@ -38,6 +38,8 @@ pub struct TriggerSchema {
     pub event: TriggerEvent,
     pub when_clause: Option<Expr>,
     pub body: Vec<TriggerStep>,
+    /// `TriggerStep.zSpan` of each step of `body` (traced as `-- <span>` before the step runs).
+    pub step_spans: Vec<String>,
     pub raw_sql: String,
 }
 

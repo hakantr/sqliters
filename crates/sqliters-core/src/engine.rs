@@ -349,6 +349,8 @@ pub struct StmtTxTracker {
     pub pinned_table_roots: Vec<(SchemaInstanceId, Pgno, usize)>,
     /// Top-level statement SQL text for subprogram trace hooks (`vdbe.c:9247`).
     pub top_level_sql: Option<String>,
+    /// The number standing for the running statement's `sqlite3_stmt*` in trace_v2 events.
+    pub trace_stmt_id: u64,
     /// Parent tables whose `SQLITE_READ` returned `SQLITE_IGNORE` during compile-time FK check (`fkey.c:984-985`).
     pub ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
     /// default_cache_size's OP_SetCookie operand, frozen by the producer at prepare.
@@ -594,6 +596,8 @@ pub struct ExecContext<'a> {
     pub rollback_count: &'a mut u64,
     pub deferred_fk_suspects: &'a mut FkSuspects,
     pub trace_hook: &'a mut Option<crate::TraceHookCallback>,
+    /// `sqlite3_trace_v2`: the event mask and the callback (`db->mTrace`, `db->trace.xV2`).
+    pub trace_v2: &'a mut Option<(u32, crate::TraceV2Callback)>,
     pub publish_mirrors: &'a mut dyn FnMut(&VmRuntimeContext, bool, bool, u64),
 }
 
@@ -26662,6 +26666,38 @@ fn eval_trigger_when_cond(
     Ok(v.truthiness_with_encoding(ctx.encoding()) == Some(true))
 }
 
+/// vdbe.c OP_Trace, and the OP_Init of a sub-program: "if( (db->mTrace &
+/// (SQLITE_TRACE_STMT|SQLITE_TRACE_LEGACY))!=0 && (zTrace = (pOp->p4.z ? pOp->p4.z :
+/// p->zSql))!=0 )" the legacy trace gets sqlite3VdbeExpandSql(p, zTrace), the
+/// SQLITE_TRACE_STMT callback zTrace. `text`: P4 (`-- TRIGGER name`, `-- <step>`); `None`:
+/// the statement's own SQL (already expanded for the legacy trace).
+pub(crate) fn trace_subprogram(ctx: &mut ExecContext<'_>, text: Option<&str>) -> Result<()> {
+    if ctx.trace_hook.is_none() && !ctx.trace_v2.as_ref().is_some_and(|(mask, _)| mask & crate::TRACE_STMT != 0) {
+        return Ok(());
+    }
+    let own;
+    let text = match text {
+        Some(text) => text,
+        None => match ctx.stmt_tx.top_level_sql.clone() {
+            Some(sql) => {
+                own = sql;
+                own.as_str()
+            }
+            None => return Ok(()),
+        },
+    };
+    if let Some(cb) = ctx.trace_hook.as_mut() {
+        catch_infallible_callback_panic("trace_hook", || cb(text))?;
+    }
+    let stmt = ctx.stmt_tx.trace_stmt_id;
+    if let Some((mask, cb)) = ctx.trace_v2.as_mut()
+        && *mask & crate::TRACE_STMT != 0
+    {
+        catch_infallible_callback_panic("trace_v2", || cb(crate::TraceV2Event::Stmt { stmt, sql: text }))?;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn run_single_trigger_body(
     ctx: &mut ExecContext<'_>,
@@ -26670,6 +26706,8 @@ fn run_single_trigger_body(
     outer_or_conflict: Option<ConflictAction>,
 ) -> Result<TriggerOutcome> {
     crate::trigger::validate_trigger_no_oversized_hex(trig)?;
+    // trigger.c codeRowTrigger(): the OP_Init of the program has P4 "-- TRIGGER %s"
+    trace_subprogram(ctx, Some(&format!("-- TRIGGER {}", trig.name)))?;
     if let Some(ref w) = trig.when_clause
         && !eval_trigger_when_cond(ctx, w, outer_scopes)?
     {
@@ -26679,6 +26717,10 @@ fn run_single_trigger_body(
         ctx.step_tick()?;
         // Each trigger step opens its own cursors.
         ctx.stmt_tx.close_write_cursor();
+        // codeTriggerProgram(): "if( pStep->zSpan ) OP_Trace ... "-- %s", pStep->zSpan"
+        if let Some(span) = trig.step_spans.get(idx) {
+            trace_subprogram(ctx, Some(&format!("-- {span}")))?;
+        }
         run_trigger_step(ctx, &trig.body[idx], outer_scopes, outer_or_conflict)?;
     }
     Ok(TriggerOutcome::Continue)
@@ -29388,12 +29430,8 @@ where
             "triggers nested too deep",
         ));
     }
-    if let (Some(cb), Some(sql)) = (
-        ctx.trace_hook.as_mut(),
-        ctx.stmt_tx.top_level_sql.as_deref(),
-    ) {
-        catch_infallible_callback_panic("trace_hook", || cb(sql))?;
-    }
+    // (the OP_Init of a foreign key action program has no P4: it traces the statement's SQL)
+    trace_subprogram(ctx, None)?;
     ctx.stmt_tx.subprogram_stack.push(None);
     ctx.stmt_tx.close_write_cursor();
     let saved_last_rowid = ctx.runtime.last_insert_rowid;

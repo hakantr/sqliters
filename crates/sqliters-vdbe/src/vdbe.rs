@@ -342,6 +342,11 @@ pub trait VdbeHost {
     fn vtab_rowid(&mut self, _vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) -> Result<i64> {
         cur.rowid()
     }
+    /// `OP_Trace`, and the `OP_Init` of a sub-program: the `SQLITE_TRACE_STMT` / legacy trace of
+    /// P4 (`-- TRIGGER name`, `-- <step>`), or of the statement's SQL when P4 is NULL.
+    fn trace_subprogram(&mut self, _text: Option<&str>) -> Result<()> {
+        Ok(())
+    }
     /// `OP_VCheck`: `pModule->xIntegrity(pVtab, zSchema, zTabName, isQuick, &zErr)`; `Some`
     /// is the message the module reports.
     fn vtab_integrity(&mut self, _vt: &P4Vtab, _schema: &str, _is_quick: bool) -> Result<Option<String>> {
@@ -7622,6 +7627,15 @@ impl Vdbe {
                 }
 
                 OP_Trace | OP_Init => {
+                    // (the main program's OP_Init trace is made when the statement starts)
+                    if op.opcode == OP_Trace || !self.frames.is_empty() {
+                        let text = match &op.p4 {
+                            P4::Dynamic(z) => Some(String::from_utf8_lossy(z.split(|&b| b == 0).next().unwrap_or(&[])).into_owned()),
+                            P4::Static(z) => Some((*z).to_owned()),
+                            _ => None,
+                        };
+                        host.trace_subprogram(text.as_deref())?;
+                    }
                     if op.opcode == OP_Init {
                         if self.frames.is_empty() {
                             self.init_p1 += 1;

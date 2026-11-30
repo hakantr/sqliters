@@ -1154,8 +1154,14 @@ impl<'a> Parser<'a> {
 
             self.expect(TokenKind::Begin)?;
             let mut body = Vec::new();
+            let mut step_spans = Vec::new();
             loop {
+                // trigger_cmd ::= scanpt(B) ... scanpt(E): from the step's first token to the
+                // token after it (the SEMI), as triggerSpanDup() copies it
+                let step_start = self.peek().offset;
                 body.push(self.parse_trigger_step()?);
+                let step_end = self.peek().offset;
+                step_spans.push(trigger_span_dup(&self.sql[step_start..step_end.max(step_start)]));
                 self.expect(TokenKind::Semi)?;
                 if self.at(TokenKind::End) {
                     break;
@@ -1178,6 +1184,7 @@ impl<'a> Parser<'a> {
                 for_each_row,
                 when_clause,
                 body,
+                step_spans,
                 catalog_sql,
                 raw_sql,
             }));
@@ -4164,4 +4171,11 @@ fn expr_has_func(e: &Expr) -> bool {
         Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_func),
         Expr::RowValue(v) => v.iter().any(expr_has_func),
     }
+}
+
+/// `triggerSpanDup(db, zStart, zEnd)` (trigger.c): `sqlite3DbSpanDup()` of the text (leading
+/// and trailing white space removed) with every white-space character turned into a space.
+fn trigger_span_dup(text: &str) -> String {
+    let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
+    text.trim_matches(is_space).chars().map(|c| if is_space(c) { ' ' } else { c }).collect()
 }

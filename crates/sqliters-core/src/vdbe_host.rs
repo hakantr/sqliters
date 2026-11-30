@@ -2764,6 +2764,10 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.ctx.runtime.effective_length_limit()
     }
 
+    fn trace_subprogram(&mut self, text: Option<&str>) -> Result<()> {
+        crate::engine::trace_subprogram(self.ctx, text)
+    }
+
     fn text_encoding(&self) -> TextEncoding { self.encoding }
     fn btree(&mut self, i_db: usize) -> Option<&mut Btree> {
         self.ctx.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut())
