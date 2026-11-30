@@ -500,6 +500,9 @@ pub struct TclInterp<'scope> {
     /// VAR still holds the literal of its `set VAR LITERAL`): only such a result shares the
     /// representation a shimmered literal has. Not swapped with the interpreter state.
     pub result_literal: Option<String>,
+    /// The namespaces of the `namespace eval` scripts being run, innermost last (qualified
+    /// without the leading `::`).
+    namespace_stack: Vec<String>,
     stdin_eof: bool,
     bg_children: Vec<Child>,
     timers: Vec<TimerEvent>,
@@ -548,6 +551,7 @@ impl<'scope> TclInterp<'scope> {
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
             result_literal: None,
+            namespace_stack: Vec::new(),
             stdin_eof: false,
             bg_children: Vec::new(),
             timers: Vec::new(),
@@ -585,6 +589,7 @@ impl<'scope> TclInterp<'scope> {
         std::mem::swap(&mut self.numeric_reps, &mut other.numeric_reps);
         std::mem::swap(&mut self.literal_vars, &mut other.literal_vars);
         std::mem::swap(&mut self.shimmered_literals, &mut other.shimmered_literals);
+        std::mem::swap(&mut self.namespace_stack, &mut other.namespace_stack);
         std::mem::swap(&mut self.stdin_eof, &mut other.stdin_eof);
         std::mem::swap(&mut self.bg_children, &mut other.bg_children);
         std::mem::swap(&mut self.timers, &mut other.timers);
@@ -662,6 +667,7 @@ impl<'scope> TclInterp<'scope> {
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
             result_literal: None,
+            namespace_stack: Vec::new(),
             stdin_eof: false,
             bg_children: Vec::new(),
             timers: Vec::new(),
@@ -709,7 +715,8 @@ impl<'scope> TclInterp<'scope> {
         let (is_global, rest) = if let Some(stripped) = raw.strip_prefix("::") {
             (true, stripped)
         } else {
-            (false, raw)
+            // (a qualified name `ns::var` names a namespace variable, not a local)
+            (raw.split('(').next().is_some_and(|base| base.contains("::")), raw)
         };
         if let Some(open_paren) = rest.find('(')
             && rest.ends_with(')')
@@ -1519,7 +1526,8 @@ impl<'scope> TclInterp<'scope> {
             "append" => self.cmd_append(args),
             "lappend" => self.cmd_lappend(args),
             "trace" => self.cmd_trace(args),
-            "global" | "variable" => self.cmd_global(args),
+            "global" => self.cmd_global(args),
+            "variable" => self.cmd_variable(args),
             "upvar" => self.cmd_upvar(args),
             "proc" => self.cmd_proc(args),
             "rename" => self.cmd_rename(args),
@@ -1828,6 +1836,36 @@ impl<'scope> TclInterp<'scope> {
             if traces.is_empty() {
                 entry.remove();
             }
+        }
+        Ok(String::new())
+    }
+
+    /// `variable ?name value ...? ?name?`: the variables of the current namespace (the global
+    /// namespace outside `namespace eval`), set when a value is given; inside a procedure the
+    /// names are linked as `global` does.
+    fn cmd_variable(&mut self, args: &[String]) -> TclResult<String> {
+        let ns = self.namespace_stack.last().filter(|ns| !ns.is_empty()).cloned();
+        let mut i = 0;
+        while i < args.len() {
+            let name = &args[i];
+            let qualified = if let Some(stripped) = name.strip_prefix("::") {
+                stripped.to_owned()
+            } else if let Some(ns) = &ns {
+                format!("{ns}::{name}")
+            } else {
+                name.clone()
+            };
+            if self.current_frame != 0 {
+                let local_name = qualified.rsplit("::").next().unwrap_or(&qualified).to_owned();
+                self.frames[self.current_frame].vars.insert(
+                    local_name,
+                    VarSlot::Link { frame_idx: 0, name: qualified.clone() },
+                );
+            }
+            if let Some(value) = args.get(i + 1) {
+                self.set_var(&format!("::{qualified}"), value.clone()).map_err(TclControl::Error)?;
+            }
+            i += 2;
         }
         Ok(String::new())
     }
@@ -4929,7 +4967,15 @@ impl<'scope> TclInterp<'scope> {
         match args.first().map_or("", String::as_str) {
             "eval" if args.len() >= 3 => {
                 let script = args[2..].join(" ");
-                self.eval(&script)
+                let name = args[1].strip_prefix("::").unwrap_or(&args[1]);
+                let qualified = match self.namespace_stack.last() {
+                    Some(outer) if !args[1].starts_with("::") && !name.is_empty() => format!("{outer}::{name}"),
+                    _ => name.to_owned(),
+                };
+                self.namespace_stack.push(qualified);
+                let result = self.eval(&script);
+                self.namespace_stack.pop();
+                result
             }
             "current" => Ok("::".to_string()),
             // namespace code SCRIPT: "::namespace inscope <current> SCRIPT"
