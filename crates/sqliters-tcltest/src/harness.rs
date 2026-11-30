@@ -2099,11 +2099,8 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
     if new_geom.pending_byte_offset() == old {
         return Ok(old);
     }
-    if !h.dbs.is_empty() || !h.stmts.is_empty() || h.active_evals > 0 {
-        return Err(
-            "cannot change pending byte while database or statement handles are open".to_string(),
-        );
-    }
+    // (SQLITE_TESTCTRL_PENDING_BYTE sets sqlite3PendingByte whatever is open; here the
+    // connections opened from now on use it)
     h.lock_geometry = new_geom;
     h.disk_vfs = Arc::new(HarnessVfs {
         inner: OsVfs::with_lock_geometry(new_geom),
