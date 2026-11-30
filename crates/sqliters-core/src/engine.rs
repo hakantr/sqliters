@@ -55344,6 +55344,47 @@ fn exec_pragma_rows(
             let inherited_collations = tbl_opt.as_ref().and_then(|table| {
                 index_xinfo_inherited_collations(idx_db_id, &idx, table, ctx.collations)
             });
+            // sqlite3CreateIndex(): a key column without its own COLLATE takes the column's
+            // zColl, the name as the CREATE TABLE spelled it (sqlite3AddCollateType)
+            let declaration = tbl_opt.as_ref().and_then(|table| match parse_one(&table.raw_sql) {
+                Ok((Some(Stmt::CreateTable(ct)), _)) if ct.columns.len() == table.columns.len() => Some(ct),
+                _ => None,
+            });
+            let declared_spelling = |col_idx: Option<usize>, kso: &KeySortOrder| -> Option<String> {
+                if kso.custom_collation.is_some() {
+                    return None;
+                }
+                let name = declaration.as_ref()?.columns.get(col_idx?)?.constraints.iter().rev()
+                    .find_map(|constraint| match constraint {
+                        sqliters_syntax::ColumnConstraint::Collate(name) => Some(name),
+                        _ => None,
+                    })?;
+                (Collation::from_name(name) == Some(kso.collation) && ctx.collations.get_custom(name).is_none())
+                    .then(|| name.clone())
+            };
+            // An automatic index of a PRIMARY KEY or UNIQUE table constraint: the COLLATE
+            // spelling of the constraint's term (the first constraint with the index's terms)
+            let auto_terms: Option<Vec<IndexedColumn>> = idx.is_autoindex.then(|| declaration.as_ref()).flatten()
+                .and_then(|ct| ct.constraints.iter().find_map(|constraint| {
+                    let (sqliters_syntax::ast::TableConstraint::PrimaryKey { columns, .. } | sqliters_syntax::ast::TableConstraint::Unique { columns, .. }) = constraint
+                    else {
+                        return None;
+                    };
+                    (columns.len() == idx.columns.len()
+                        && columns.iter().zip(&idx.columns).all(|(term, key)| {
+                            term.expr.is_none()
+                                && term.name.eq_ignore_ascii_case(&key.name)
+                                && term.collation.as_deref().is_none_or(|name| {
+                                    key.sort_order.custom_collation.is_none()
+                                        && Collation::from_name(name) == Some(key.sort_order.collation)
+                                })
+                        }))
+                    .then(|| columns.clone())
+                }));
+            let auto_term_spelling = |seqno: usize, kso: &KeySortOrder| -> Option<String> {
+                let name = auto_terms.as_ref()?.get(seqno)?.collation.clone()?;
+                (kso.custom_collation.is_none() && ctx.collations.get_custom(&name).is_none()).then_some(name)
+            };
             let mut rows = Vec::new();
             for (seqno, ic) in idx.columns.iter().enumerate() {
                 let (cid, name_val) = match ic.col_idx {
@@ -55366,6 +55407,8 @@ fn exec_pragma_rows(
                     })
                     .or_else(|| inherited_collations.as_ref()?.get(seqno)?.as_ref())
                     .cloned()
+                    .or_else(|| auto_term_spelling(seqno, &ic.sort_order))
+                    .or_else(|| declared_spelling(ic.col_idx, &ic.sort_order))
                     .unwrap_or_else(|| kso_coll(&ic.sort_order));
                 rows.push(vec![
                     Value::Integer(seqno as i64),
@@ -55387,7 +55430,18 @@ fn exec_pragma_rows(
                                     Value::Integer(extra_ci as i64),
                                     Value::Text(col.name.clone()),
                                     Value::Integer(0),
-                                    Value::Text(col.collation_name().to_owned()),
+                                    Value::Text(declaration.as_ref()
+                                        .and_then(|ct| ct.columns.get(extra_ci)?.constraints.iter().rev()
+                                            .find_map(|constraint| match constraint {
+                                                sqliters_syntax::ColumnConstraint::Collate(name)
+                                                    if col.custom_collation.is_none()
+                                                        && Collation::from_name(name) == Some(col.collation) =>
+                                                {
+                                                    Some(name.clone())
+                                                }
+                                                _ => None,
+                                            }))
+                                        .unwrap_or_else(|| col.collation_name().to_owned())),
                                     Value::Integer(0),
                                 ]);
                             }
@@ -55405,7 +55459,8 @@ fn exec_pragma_rows(
                             Value::Integer(cid),
                             name_val,
                             Value::Integer(i64::from(pk_ic.sort_order.desc)),
-                            Value::Text(kso_coll(&pk_ic.sort_order)),
+                            Value::Text(declared_spelling(pk_ic.col_idx, &pk_ic.sort_order)
+                                .unwrap_or_else(|| kso_coll(&pk_ic.sort_order))),
                             Value::Integer(0),
                         ]);
                     }
