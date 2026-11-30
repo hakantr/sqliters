@@ -43181,6 +43181,55 @@ impl DdlFunctionGuard {
     }
 }
 
+/// The code generation of `PRAGMA foreign_key_check` (pragma.c): the named table is located
+/// (`sqlite3LocateTable`), and for every foreign key of each table checked whose parent table
+/// exists the parent's key is located (`sqlite3FkLocateIndex`): "no such table" or "foreign key
+/// mismatch" are compile errors.
+fn validate_foreign_key_check_pragma(
+    db_set: &DatabaseSet,
+    pragma_schema: Option<&str>,
+    db_id: DatabaseId,
+    value: Option<&PragmaValue>,
+) -> Result<()> {
+    let tables: Vec<(DatabaseId, TableSchema)> = if let Some(pv) = value {
+        let tname = pragma_to_string(pv);
+        let found = if pragma_schema.is_some() {
+            db_set.slot(db_id).and_then(|slot| slot.schema.find_user_table(&tname).cloned()).map(|t| (db_id, t))
+        } else {
+            db_set.unqualified_search_order().into_iter().find_map(|cand| {
+                db_set.slot(cand).and_then(|slot| slot.schema.find_user_table(&tname).cloned()).map(|t| (cand, t))
+            })
+        };
+        let Some(found) = found else {
+            let is_view = match pragma_schema {
+                Some(_) => db_set.slot(db_id).is_some_and(|slot| slot.schema.find_view(&tname).is_some()),
+                None => db_set.find_view_in_set(&QualifiedName::unqualified(tname.clone())).is_some(),
+            };
+            if is_view {
+                return Ok(());
+            }
+            return Err(SqliteError::new(ErrorCode::Error, match pragma_schema {
+                Some(schema) => format!("no such table: {schema}.{tname}"),
+                None => format!("no such table: {tname}"),
+            }));
+        };
+        vec![found]
+    } else {
+        db_set.slot(db_id).map(|slot| slot.schema.tables.iter().map(|t| (db_id, t.clone())).collect())
+            .unwrap_or_default()
+    };
+    for (tdb, tbl) in tables {
+        let Some(slot) = db_set.slot(tdb) else { continue };
+        for fk in tbl.foreign_keys.iter().rev() {
+            if slot.schema.find_user_table(&fk.ref_table).is_none() {
+                continue;
+            }
+            resolve_fk_parent_cols(&slot.schema, &slot.name, &tbl.name, fk)?;
+        }
+    }
+    Ok(())
+}
+
 /// `sqlite3HasExplicitNulls()`: a term with NULLS FIRST / NULLS LAST is not supported here.
 fn has_explicit_nulls(columns: &[IndexedColumn]) -> Result<()> {
     match columns.iter().find_map(|column| column.nulls_last) {
@@ -57023,6 +57072,9 @@ pub(crate) fn validate_and_infer_columns(
                         }
                     }
                 }
+            }
+            if name.eq_ignore_ascii_case("foreign_key_check") {
+                validate_foreign_key_check_pragma(db_set, pragma_schema.as_deref(), db_id, value.as_ref())?;
             }
             Ok(infer_pragma_columns(name, value.as_ref()))
         }
