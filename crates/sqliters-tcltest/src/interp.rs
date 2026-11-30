@@ -3978,16 +3978,26 @@ impl<'scope> TclInterp<'scope> {
             "w+" | "wb+" => {
                 opts.read(true).write(true).create(true).truncate(true);
             }
-            "a" | "ab" | "a+" => {
+            "a" | "ab" => {
                 opts.read(true).append(true).create(true);
+            }
+            // (Tcl 8.6 TclGetOpenModeEx: "a+" is O_RDWR|O_CREAT with the access position set
+            // to the end once, not O_APPEND, so a later seek moves where writes land.)
+            "a+" | "ab+" | "a+b" => {
+                opts.read(true).write(true).create(true);
             }
             _ => {
                 opts.read(true).write(true).create(true);
             }
         }
-        let file = opts
+        let mut file = opts
             .open(path)
             .map_err(|e| TclControl::Error(e.to_string()))?;
+        if matches!(mode, "a+" | "ab+" | "a+b") {
+            use std::io::Seek;
+            file.seek(std::io::SeekFrom::End(0))
+                .map_err(|e| TclControl::Error(e.to_string()))?;
+        }
         let id = format!("file{}", self.next_chan_id);
         self.next_chan_id += 1;
         self.channels.insert(
