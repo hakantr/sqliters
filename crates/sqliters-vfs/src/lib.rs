@@ -335,6 +335,12 @@ pub trait VfsFile: Send + Sync {
         None
     }
 
+    /// SQLITE_FCNTL_POWERSAFE_OVERWRITE. A negative mode queries the per-handle flag, a
+    /// nonnegative mode updates it. None: the VFS has no such setting.
+    fn powersafe_overwrite_mode(&self, _mode: &mut i32) -> Option<Result<()>> {
+        None
+    }
+
     /// SQLITE_FCNTL_HAS_MOVED. Checks whether the open file's pathname
     /// still refers to the original file.
     fn has_moved(&self) -> Result<bool> {
@@ -2484,6 +2490,9 @@ struct OsFile {
     delete_on_close: bool,
     readonly: bool,
     persist_wal: AtomicBool,
+    /// UNIXFILE_PSOW: `psow` URI parameter of the main database (default
+    /// SQLITE_POWERSAFE_OVERWRITE = 1), changed by SQLITE_FCNTL_POWERSAFE_OVERWRITE.
+    psow: AtomicBool,
     pending_dir_sync: AtomicBool,
     #[cfg(windows)]
     mmap_size_max: AtomicI64,
@@ -2595,6 +2604,15 @@ impl VfsFile for OsFile {
             *mode = i32::from(self.persist_wal.load(AtomicOrdering::Relaxed));
         } else {
             self.persist_wal.store(*mode != 0, AtomicOrdering::Relaxed);
+        }
+        Some(Ok(()))
+    }
+
+    fn powersafe_overwrite_mode(&self, mode: &mut i32) -> Option<Result<()>> {
+        if *mode < 0 {
+            *mode = i32::from(self.psow.load(AtomicOrdering::Relaxed));
+        } else {
+            self.psow.store(*mode != 0, AtomicOrdering::Relaxed);
         }
         Some(Ok(()))
     }
@@ -3841,8 +3859,8 @@ impl VfsFile for OsFile {
     }
 
     fn device_characteristics(&self) -> u32 {
-        // Matches `SQLITE_POWERSAFE_OVERWRITE = 1` (`sqliteInt.h:402`, `os_unix.c:4369`, `os_win.c:4523`).
-        IOCAP_POWERSAFE_OVERWRITE
+        // (unixDeviceCharacteristics: SQLITE_IOCAP_POWERSAFE_OVERWRITE while UNIXFILE_PSOW is set)
+        if self.psow.load(AtomicOrdering::Relaxed) { IOCAP_POWERSAFE_OVERWRITE } else { 0 }
     }
 }
 
@@ -3946,6 +3964,24 @@ thread_local! {
 /// `sqlite3_uri_parameter`). Set by the library around the open of a URI database.
 pub fn set_open_uri_params(params: Vec<(String, String)>) {
     OPEN_URI_PARAMS.with(|p| *p.borrow_mut() = params);
+}
+
+/// `sqlite3_uri_boolean`: the first value of `key` read as a boolean, `default` when absent
+/// or not a boolean word.
+#[must_use]
+pub fn uri_boolean(params: &[(String, String)], key: &str, default: bool) -> bool {
+    let Some((_, v)) = params.iter().find(|(k, _)| k == key) else { return default };
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+        return true;
+    }
+    if v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
+        return false;
+    }
+    match v.parse::<i64>() {
+        Ok(n) => n != 0,
+        Err(_) => default,
+    }
 }
 
 /// See [`set_open_uri_params`].
@@ -4278,6 +4314,9 @@ impl Vfs for OsVfs {
             delete_on_close,
             readonly,
             persist_wal: AtomicBool::new(false),
+            // (unixOpen: sqlite3_uri_boolean(zName, "psow", SQLITE_POWERSAFE_OVERWRITE) for a
+            // URI database)
+            psow: AtomicBool::new(!flags.contains(OpenFlags::MAIN_DB) || uri_boolean(&open_uri_params(), "psow", true)),
             pending_dir_sync: AtomicBool::new(pending_dir_sync),
             #[cfg(windows)]
             mmap_size_max: AtomicI64::new(0),

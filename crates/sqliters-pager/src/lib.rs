@@ -1675,6 +1675,12 @@ impl Pager {
         ]
     }
 
+    /// The open database file (`pPager->fd`), if any, for file-control requests.
+    #[must_use]
+    pub fn backing_file(&self) -> Option<&dyn VfsFile> {
+        self.file.as_deref()
+    }
+
     /// Number of pages in the cache (`sqlite3PcachePagecount`).
     #[inline]
     pub fn cache_page_count(&self) -> u32 {

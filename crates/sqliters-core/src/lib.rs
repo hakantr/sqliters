@@ -6683,6 +6683,23 @@ impl Connection {
         Ok(bt.pager().persist_wal())
     }
 
+    /// `sqlite3_file_control(db, NULL, SQLITE_FCNTL_POWERSAFE_OVERWRITE, &b)` on the main
+    /// database file: a negative `b` is replaced by the current flag, otherwise the flag is set.
+    pub fn file_control_powersafe_overwrite(&self, b: &mut i32) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let file = inner
+            .db_set
+            .slot(DatabaseId::MAIN)
+            .and_then(|s| s.btree.as_ref())
+            .and_then(|bt| bt.pager().backing_file());
+        match file.and_then(|f| f.powersafe_overwrite_mode(b)) {
+            Some(r) => r,
+            None => Err(SqliteError::new(ErrorCode::NotFound, "unknown operation")),
+        }
+    }
+
     /// Test/internal hook invoking `f(self)` while holding the active execution gate and
     /// `ConnectionInner` guard (simulating an in-engine UDF / commit / progress callback).
     #[doc(hidden)]

@@ -402,6 +402,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_wal_checkpoint_v2", "sqlite3_wal_checkpoint_v2"),
     ("sqlite3_wal_autocheckpoint", "sqlite3_wal_autocheckpoint"),
     ("file_control_persist_wal", "file_control_persist_wal"),
+    ("file_control_powersafe_overwrite", "file_control_powersafe_overwrite"),
     ("sqlite3_db_filename", "sqlite3_db_filename"),
     ("sqlite3_db_readonly", "sqlite3_db_readonly"),
     ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
@@ -1010,6 +1011,14 @@ impl VfsFile for HarnessVfsFile {
 
     fn supports_wal_shm(&self) -> bool {
         self.io_version >= 2 && self.inner.supports_wal_shm()
+    }
+
+    fn persist_wal_mode(&self, mode: &mut i32) -> Option<sqliters_types::Result<()>> {
+        self.inner.persist_wal_mode(mode)
+    }
+
+    fn powersafe_overwrite_mode(&self, mode: &mut i32) -> Option<sqliters_types::Result<()>> {
+        self.inner.powersafe_overwrite_mode(mode)
     }
 
     fn device_characteristics(&self) -> u32 {
@@ -3020,6 +3029,7 @@ fn dispatch_host_builtin(
         "sqlite3_wal_checkpoint_v2" => cmd_wal_checkpoint_v2(host, interp, args),
         "sqlite3_wal_autocheckpoint" => cmd_wal_autocheckpoint(host, args),
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
+        "file_control_powersafe_overwrite" => cmd_file_control_powersafe_overwrite(host, args),
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
         "sqlite3_db_readonly" => cmd_db_readonly(host, args),
         "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
@@ -5234,6 +5244,23 @@ fn cmd_db_readonly(host: &SharedHost, args: &[String]) -> TclResult<String> {
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     Ok(conn.db_readonly(name).to_string())
+}
+
+/// test1.c file_control_powersafe_overwrite DB FLAG: "rc b".
+fn cmd_file_control_powersafe_overwrite(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [db, flag] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"file_control_powersafe_overwrite DB FLAG\"".to_owned(),
+        ));
+    };
+    let mut b = parse_tcl_int(flag.trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{flag}\"")))? as i32;
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    let rc = match conn.file_control_powersafe_overwrite(&mut b) {
+        Ok(()) => 0,
+        Err(e) => e.extended_code,
+    };
+    Ok(format!("{rc} {b}"))
 }
 
 fn cmd_autovacuum_pages(host: &SharedHost, args: &[String]) -> TclResult<String> {
