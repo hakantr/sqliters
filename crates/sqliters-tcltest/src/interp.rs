@@ -486,6 +486,10 @@ pub struct TclInterp<'scope> {
     pub script_path: String,
     pub subprocess_mode: bool,
     pub last_result_is_bytearray: bool,
+    /// While a Tcl SQL function runs: the strings that carry a numeric internal representation
+    /// in C Tcl (results of `expr` / `incr`, numeric SQL arguments), with `true` for a double.
+    /// tclSqlFunc types the result by that representation, so other strings are TEXT.
+    pub numeric_reps: Option<std::collections::HashMap<String, bool>>,
     stdin_eof: bool,
     bg_children: Vec<Child>,
     timers: Vec<TimerEvent>,
@@ -530,6 +534,7 @@ impl<'scope> TclInterp<'scope> {
             script_path: String::new(),
             subprocess_mode: false,
             last_result_is_bytearray: false,
+            numeric_reps: None,
             stdin_eof: false,
             bg_children: Vec::new(),
             timers: Vec::new(),
@@ -564,6 +569,7 @@ impl<'scope> TclInterp<'scope> {
         std::mem::swap(&mut self.script_path, &mut other.script_path);
         std::mem::swap(&mut self.subprocess_mode, &mut other.subprocess_mode);
         std::mem::swap(&mut self.last_result_is_bytearray, &mut other.last_result_is_bytearray);
+        std::mem::swap(&mut self.numeric_reps, &mut other.numeric_reps);
         std::mem::swap(&mut self.stdin_eof, &mut other.stdin_eof);
         std::mem::swap(&mut self.bg_children, &mut other.bg_children);
         std::mem::swap(&mut self.timers, &mut other.timers);
@@ -637,6 +643,7 @@ impl<'scope> TclInterp<'scope> {
             script_path: String::new(),
             subprocess_mode: false,
             last_result_is_bytearray: false,
+            numeric_reps: None,
             stdin_eof: false,
             bg_children: Vec::new(),
             timers: Vec::new(),
@@ -1423,7 +1430,13 @@ impl<'scope> TclInterp<'scope> {
         match target {
             "set" => self.cmd_set(args, arg_types),
             "unset" | "unset_nocomplain" => self.cmd_unset(target == "unset_nocomplain", args),
-            "incr" => self.cmd_incr(args),
+            "incr" => {
+                let out = self.cmd_incr(args)?;
+                if let Some(reps) = self.numeric_reps.as_mut() {
+                    reps.insert(out.clone(), false);
+                }
+                Ok(out)
+            }
             "append" => self.cmd_append(args),
             "lappend" => self.cmd_lappend(args),
             "trace" => self.cmd_trace(args),
@@ -1453,7 +1466,15 @@ impl<'scope> TclInterp<'scope> {
             "expr" => {
                 let expr_str = args.join(" ");
                 let val = eval_expr(self, &expr_str)?;
-                Ok(val.to_tcl_string())
+                let out = val.to_tcl_string();
+                if let Some(reps) = self.numeric_reps.as_mut() {
+                    match val {
+                        crate::expr::ExprVal::Int(_) => { reps.insert(out.clone(), false); }
+                        crate::expr::ExprVal::Float(_) => { reps.insert(out.clone(), true); }
+                        crate::expr::ExprVal::Str(_) => {}
+                    }
+                }
+                Ok(out)
             }
             "list" => Ok(format_list(args)),
             "concat" => {

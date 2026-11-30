@@ -6881,6 +6881,25 @@ fn eval_tcl_scalar(
     }).flatten()
 }
 
+/// [`eval_tcl_scalar`] that also tracks which result strings have a numeric Tcl
+/// representation (`TclInterp::numeric_reps`), starting from `reps`.
+#[allow(clippy::type_complexity)]
+fn eval_tcl_scalar_typed(
+    script: &str,
+    db_id: DbId,
+    sql: Option<&mut dyn ScopedScalarSql>,
+    reps: std::collections::HashMap<String, bool>,
+) -> Option<(TclResult<String>, bool, std::collections::HashMap<String, bool>)> {
+    let saved = with_active_interp(|interp| Some(interp.numeric_reps.replace(reps))).flatten();
+    let res = eval_tcl_scalar(script, db_id, sql);
+    let reps = with_active_interp(|interp| {
+        let mine = interp.numeric_reps.take();
+        interp.numeric_reps = saved.clone().flatten();
+        mine
+    }).flatten().unwrap_or_default();
+    res.map(|(r, b)| (r, b, reps))
+}
+
 fn db_function_cmd(
     host: &SharedHost,
     db_name: &str,
@@ -6951,30 +6970,45 @@ fn db_function_cmd(
     let cmd_words = parse_list(script_cmd).unwrap_or_else(|_| vec![script_cmd.clone()]);
     conn.register_scoped_scalar_function(func_name, n_arg, flags, move |vals, sql| {
         let mut call_words = cmd_words.clone();
+        // (tclSqlFunc: an INTEGER / FLOAT argument is a Tcl wide-int / double object)
+        let mut reps = std::collections::HashMap::new();
         for v in vals {
             // tclSqlFunc(): a NULL argument is the connection's nullvalue
             if v.value.is_null() {
                 call_words.push(db_nullvalue(db_id));
             } else {
-                call_words.push(value_to_tcl_arg_str(&v.value));
+                let text = value_to_tcl_arg_str(&v.value);
+                match &v.value {
+                    Value::Integer(_) => { reps.insert(text.clone(), false); }
+                    Value::Real(_) => { reps.insert(text.clone(), true); }
+                    _ => {}
+                }
+                call_words.push(text);
             }
         }
         let call_line = format_list(&call_words);
-        let Some((eval_res, is_bytearray)) = eval_tcl_scalar(&call_line, db_id, sql) else {
+        let Some((eval_res, is_bytearray, reps)) = eval_tcl_scalar_typed(&call_line, db_id, sql, reps) else {
             return Err(SqliteError::new(
                 ErrorCode::Error,
                 "no active Tcl interpreter for SQL function",
             ));
         };
+        let typed = |s: &str| -> Value {
+            if ret_type == "any" && !is_bytearray {
+                // (a string without a numeric representation is TEXT)
+                return match reps.get(s) {
+                    Some(false) => tcl_return_to_sqlite_value(s, "integer", false),
+                    Some(true) => tcl_return_to_sqlite_value(s, "real", false),
+                    None => Value::Text(s.to_owned()),
+                };
+            }
+            tcl_return_to_sqlite_value(s, &ret_type, is_bytearray)
+        };
         match eval_res {
-            Ok(s) => Ok(RuntimeValue::plain(tcl_return_to_sqlite_value(
-                &s,
-                &ret_type,
-                is_bytearray,
-            ))),
-            Err(TclControl::Return { code, value }) if code == 0 || code == 2 => Ok(
-                RuntimeValue::plain(tcl_return_to_sqlite_value(&value, &ret_type, is_bytearray)),
-            ),
+            Ok(s) => Ok(RuntimeValue::plain(typed(&s))),
+            Err(TclControl::Return { code, value }) if code == 0 || code == 2 => {
+                Ok(RuntimeValue::plain(typed(&value)))
+            }
             // TCL_BREAK (`return -code break` included): the result is NULL
             Err(TclControl::Break | TclControl::Return { code: 3, .. }) => Ok(RuntimeValue::null()),
             Err(ctrl) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
