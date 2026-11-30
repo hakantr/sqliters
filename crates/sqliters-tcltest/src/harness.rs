@@ -2235,6 +2235,7 @@ pub fn bootstrap_tester(
     let _ = interp.set_var("sqlite_sync_count", "0".to_string());
     let _ = interp.set_var("sqlite_fullsync_count", "0".to_string());
     let _ = interp.set_var("sqlite_search_count", "0".to_string());
+    let _ = interp.set_var("sqlite_found_count", "0".to_string());
     let _ = interp.set_var("sqlite_like_count", "0".to_string());
     let _ = interp.set_var("sqlite_sort_count", "0".to_string());
     let _ = interp.set_var("sqlite_xferopt_count", "0".to_string());
@@ -12530,6 +12531,13 @@ pub(crate) fn flush_like_count(interp: &mut TclInterp) {
         let var = "::sqlite_search_count";
         let prev = interp.get_var(var).ok().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
         let _ = interp.set_var(var, (prev + s).to_string());
+    }
+    // vdbe.c sqlite3_found_count (Tcl_LinkVar sqlite_found_count)
+    let f = sqliters_vdbe::functions::take_found_count();
+    if f != 0 {
+        let var = "::sqlite_found_count";
+        let prev = interp.get_var(var).ok().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+        let _ = interp.set_var(var, (prev + f).to_string());
     }
     let n = sqliters_vdbe::functions::take_like_compare_count();
     if n == 0 {

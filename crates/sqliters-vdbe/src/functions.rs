@@ -5580,6 +5580,23 @@ pub(crate) fn test_interrupt_tick() -> bool {
     })
 }
 
+thread_local! {
+    /// testfixture's `sqlite3_found_count` (vdbe.c, SQLITE_TEST) since the harness last took it.
+    static FOUND_COUNT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// `sqlite3_found_count++`: each OP_Found, OP_NotFound and OP_IfNoHope that falls through
+/// into them (not OP_NoConflict).
+#[inline]
+pub fn note_found() {
+    FOUND_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+/// The `sqlite3_found_count` change since the last call.
+pub fn take_found_count() -> i64 {
+    FOUND_COUNT.with(|c| c.replace(0))
+}
+
 /// The `sqlite3_search_count` change since the last call.
 pub fn take_search_count() -> i64 {
     SEARCH_COUNT.with(|c| c.replace(0))

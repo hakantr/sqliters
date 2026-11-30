@@ -6370,6 +6370,10 @@ impl Vdbe {
                         pc += 1;
                         continue;
                     }
+                    // "#ifdef SQLITE_TEST if( pOp->opcode!=OP_NoConflict ) sqlite3_found_count++;"
+                    if op.opcode != OP_NoConflict {
+                        crate::functions::note_found();
+                    }
                     let Some(ki) = pc_.key_info.clone() else {
                         return Err(internal("index cursor without KeyInfo"));
                     };
