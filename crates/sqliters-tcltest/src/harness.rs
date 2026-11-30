@@ -403,6 +403,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_wal_autocheckpoint", "sqlite3_wal_autocheckpoint"),
     ("file_control_persist_wal", "file_control_persist_wal"),
     ("file_control_powersafe_overwrite", "file_control_powersafe_overwrite"),
+    ("file_control_external_reader", "file_control_external_reader"),
     ("sqlite3_db_filename", "sqlite3_db_filename"),
     ("sqlite3_db_readonly", "sqlite3_db_readonly"),
     ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
@@ -3030,6 +3031,7 @@ fn dispatch_host_builtin(
         "sqlite3_wal_autocheckpoint" => cmd_wal_autocheckpoint(host, args),
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
         "file_control_powersafe_overwrite" => cmd_file_control_powersafe_overwrite(host, args),
+        "file_control_external_reader" => cmd_file_control_external_reader(host, args),
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
         "sqlite3_db_readonly" => cmd_db_readonly(host, args),
         "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
@@ -5262,6 +5264,21 @@ fn cmd_db_readonly(host: &SharedHost, args: &[String]) -> TclResult<String> {
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     Ok(conn.db_readonly(name).to_string())
+}
+
+/// test1.c file_control_external_reader DB ?AUXDB?
+fn cmd_file_control_external_reader(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"file_control_external_reader DB ?AUXDB?\"".to_owned(),
+        ));
+    }
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    let name = args.get(1).map_or("main", String::as_str);
+    match conn.file_control_external_reader(name) {
+        Ok(v) => Ok(v.to_string()),
+        Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+    }
 }
 
 /// test1.c file_control_powersafe_overwrite DB FLAG: "rc b".

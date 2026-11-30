@@ -1697,6 +1697,14 @@ impl Pager {
         if self.legacy_file_format { 1 } else { 4 }
     }
 
+    /// SQLITE_FCNTL_EXTERNAL_READER: whether another process reads the wal-index.
+    pub fn external_wal_reader(&self) -> Result<bool> {
+        match self.wal.as_ref().and_then(|w| w.shm_handle()) {
+            Some(shm) => shm.external_reader(),
+            None => Ok(false),
+        }
+    }
+
     /// The open database file (`pPager->fd`), if any, for file-control requests.
     #[must_use]
     pub fn backing_file(&self) -> Option<&dyn VfsFile> {

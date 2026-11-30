@@ -418,6 +418,11 @@ pub(crate) trait ShmBackend: Send + Sync {
     }
     fn mapped_region_count(&self) -> Result<u32>;
     fn close_session(&self, connection_id: u64, delete_on_last: bool) -> Result<()>;
+    /// SQLITE_FCNTL_EXTERNAL_READER (unixFcntlExternalReader): whether another process holds a
+    /// lock on the read-mark slots. Backends with no cross-process locks say false.
+    fn external_reader(&self) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -438,6 +443,10 @@ impl ShmBackend for ObservedShmBackend {
     #[cfg(unix)]
     fn unix_backing(&self, db_fd: std::os::fd::RawFd) -> Option<&crate::sys::unix::SysShmBacking> {
         self.inner.unix_backing(db_fd)
+    }
+
+    fn external_reader(&self) -> Result<bool> {
+        self.inner.external_reader()
     }
 
     fn is_readonly(&self) -> bool {
@@ -592,6 +601,12 @@ impl WalShm {
     #[inline]
     pub fn dms_state(&self) -> ShmDmsState {
         self.backend.dms_state()
+    }
+
+    /// Returns an owned [`ShmChunk`] for `region` if already allocated on disk/memory without
+    /// extending `-shm` (read-only inspection for tests & diagnostics).
+    pub fn external_reader(&self) -> Result<bool> {
+        self.backend.external_reader()
     }
 
     /// Returns an owned [`ShmChunk`] for `region` if already allocated on disk/memory without

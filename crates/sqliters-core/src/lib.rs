@@ -6703,6 +6703,21 @@ impl Connection {
         Ok(bt.pager().persist_wal())
     }
 
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_EXTERNAL_READER, &iRes)`: 1 when another
+    /// process holds a read lock on the database's wal-index, otherwise 0.
+    pub fn file_control_external_reader(&self, db_name: &str) -> Result<i32> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let Some(bt) = inner.db_set.find_db_id(db_name)
+            .and_then(|id| inner.db_set.slot(id))
+            .and_then(|s| s.btree.as_ref())
+        else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        Ok(i32::from(bt.pager().external_wal_reader()?))
+    }
+
     /// `sqlite3_file_control(db, NULL, SQLITE_FCNTL_POWERSAFE_OVERWRITE, &b)` on the main
     /// database file: a negative `b` is replaced by the current flag, otherwise the flag is set.
     pub fn file_control_powersafe_overwrite(&self, b: &mut i32) -> Result<()> {

@@ -1717,6 +1717,21 @@ impl shm::ShmBackend for UnixShmSession {
         (self.db_fd == db_fd).then_some(self.node.backing.as_ref())
     }
 
+    fn external_reader(&self) -> Result<bool> {
+        // (F_GETLK on UNIX_SHM_BASE+3 .. +SQLITE_SHM_NLOCK: only other processes' locks show)
+        let _guard = self.node.state.lock()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
+        let l_type = self.node.backing.with_file(|file| {
+            sys::unix::get_posix_lock_type(
+                std::os::fd::AsRawFd::as_raw_fd(file),
+                sys::unix::UNIX_SHM_BASE + 3,
+                8 - 3,
+                extended::SQLITE_IOERR_LOCK,
+            )
+        })?;
+        Ok(l_type != sys::unix::F_UNLCK)
+    }
+
     fn is_readonly(&self) -> bool {
         self.node.backing.is_readonly()
     }
