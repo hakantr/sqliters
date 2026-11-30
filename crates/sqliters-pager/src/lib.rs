@@ -40,8 +40,8 @@ pub const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0x
 /// Core header field length in bytes at the start of a journal sector (`zeroJournalHdr` zeroes 28 bytes).
 pub const JOURNAL_HEADER_CORE_BYTES: usize = 28;
 
-/// Minimum size of the SQLite rollback journal header (`MIN_SECTOR_SIZE` in `pager.c`).
-const MIN_JOURNAL_HEADER_BYTES: usize = 512;
+/// Smallest journal header: `JOURNAL_HDR_SZ` is the sector size, which `setSectorSize` keeps at 32 or more.
+const MIN_JOURNAL_HEADER_BYTES: usize = 32;
 
 /// Bits of `Pager.doNotSpill` (`pager.c`).
 const SPILLFLAG_OFF: u8 = 0x01;
@@ -804,7 +804,7 @@ impl Pager {
             journal_hdr: 0,
             tx_journal_end: FastPgnoMap::default(),
             journal_nonce: 0,
-            journal_sector_size: MIN_JOURNAL_HEADER_BYTES as u32,
+            journal_sector_size: 512,
             journal_started_in_tx: false,
             cache_modified: false,
             change_counter_bumped: false,
