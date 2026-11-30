@@ -8640,9 +8640,10 @@ fn refine_prepare_error(
         }
         return prepare_name_error_offset(inner, sql, error, |_| true);
     }
-    // sqlite3TwoPartName reports the original token, before PRAGMA authorization.
+    // sqlite3TwoPartName reports the original token (PRAGMA, ANALYZE, REINDEX, VACUUM, CREATE
+    // TRIGGER, CREATE VIRTUAL TABLE ...), before any authorization.
     if error.message.starts_with("unknown database ")
-        && matches!(stmt, Some(Stmt::Pragma { schema: Some(_), .. }))
+        && error.offset.is_none()
         && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
             cgen::c_prepare_diagnostic(inner, sql)
         && code == error.extended_code
