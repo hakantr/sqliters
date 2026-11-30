@@ -344,6 +344,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_interrupt", "sqlite3_interrupt"),
     ("sqlite3_is_interrupted", "sqlite3_is_interrupted"),
     ("sqlite3_exec", "sqlite3_exec"),
+    ("sqlite3_exec_printf", "sqlite3_exec_printf"),
+    ("sqlite3_get_table_printf", "sqlite3_get_table_printf"),
     ("sqlite3_exec_hex", "sqlite3_exec_hex"),
     ("sqlite3_prepare", "sqlite3_prepare"),
     ("sqlite3_prepare_v2", "sqlite3_prepare_v2"),
@@ -3009,6 +3011,33 @@ fn dispatch_host_builtin(
                 }
             }
         }
+        // test1.c test_exec_printf: DB FORMAT STRING
+        "sqlite3_exec_printf" => {
+            let [dbn, fmt, arg] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{builtin} DB FORMAT STRING")));
+            };
+            let Some(db_id) = host.borrow().resolve_db_id(dbn) else {
+                return Err(TclControl::Error(format!("not a database: {dbn}")));
+            };
+            let sql = crate::printf_cmds::mprintf_str(fmt, arg);
+            match run_sql_exec_with_headers(host, interp, db_id, &sql) {
+                Ok(flat) => Ok(format_list(&["0".to_string(), format_list(&flat)])),
+                Err(e) => {
+                    let rc = {
+                        let h = host.borrow();
+                        match h.dbs.get(&db_id) {
+                            Some(DbSlot::Present(db)) if db.last_errcode != 0 => {
+                                h.db_result_code(db_id, db.last_errcode, db.last_extended_errcode)
+                            }
+                            _ => 1,
+                        }
+                    };
+                    Ok(format_list(&[rc.to_string(), e.err_msg()]))
+                }
+            }
+        }
+        // test1.c test_get_table_printf: DB FORMAT STRING ?COUNT?
+        "sqlite3_get_table_printf" => cmd_get_table_printf(host, interp, builtin, args),
         "sqlite3_prepare" => cmd_prepare(host, interp, invoked_name, PrepareMode::V1, args),
         "sqlite3_prepare_v2" => cmd_prepare(host, interp, invoked_name, PrepareMode::V2, args),
         "sqlite3_step" => cmd_step(host, interp, args),
@@ -8903,6 +8932,94 @@ fn cmd_busy_timeout(host: &SharedHost, invoked_name: &str, args: &[String]) -> T
     let timeout_ms = if ms <= 0 { 0u64 } else { ms as u64 };
     let _ = conn.busy_timeout(timeout_ms);
     Ok("0".to_string())
+}
+
+/// test1.c test_get_table_printf over sqlite3_get_table: "rc nRow nCol header... values..."
+/// (NULL as "NULL"), or "rc errmsg"; with COUNT, the first COUNT result strings only.
+fn cmd_get_table_printf(host: &SharedHost, interp: &mut TclInterp, builtin: &str, args: &[String]) -> TclResult<String> {
+    if args.len() != 3 && args.len() != 4 {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{builtin} DB FORMAT STRING ?COUNT?")));
+    }
+    let res_count = match args.get(3) {
+        Some(c) => Some(parse_tcl_int(c.trim())
+            .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{c}\"")))?),
+        None => None,
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    let sql = crate::printf_cmds::mprintf_str(&args[1], &args[2]);
+    let text = |v: &Value| -> Option<String> {
+        match v {
+            Value::Null => None,
+            Value::Integer(i) => Some(i.to_string()),
+            Value::Real(r) => Some(sqliters_types::format_sqlite_real(*r)),
+            Value::Text(t) => Some(t.clone()),
+            Value::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        }
+    };
+    // sqlite3_get_table_cb: the column names come before the first row; every statement
+    // must have the column count of the first one that returned rows
+    let mut result: Vec<Option<String>> = Vec::new();
+    let mut n_row = 0usize;
+    let mut n_col: Option<usize> = None;
+    let mut rest = sql.as_str();
+    // (PRAGMA empty_result_callbacks: SQLITE_NullCallback)
+    let null_callback = {
+        let _interp = enter_interp_scope(interp);
+        conn.query("PRAGMA empty_result_callbacks", &[]).ok()
+            .and_then(|q| q.rows.first().and_then(|r| r.values().first().cloned()))
+            .is_some_and(|v| matches!(v, Value::Integer(1)))
+    };
+    let outcome: Result<(), (i32, String)> = (|| {
+        let _interp = enter_interp_scope(interp);
+        while !rest.trim().is_empty() {
+            let mut stmt = conn.prepare(rest).map_err(|e| (e.code as i32, sqlite_err_text(&e)))?;
+            let tail_len = stmt.tail().len();
+            let mut callback_init = false;
+            loop {
+                let step = stmt.step().map_err(|e| (e.code as i32, sqlite_err_text(&e)))?;
+                let vals: Option<Vec<Value>> = match step {
+                    StepResult::Row(row) => Some(row.into_values()),
+                    StepResult::Done if !callback_init && null_callback => None,
+                    StepResult::Done => break,
+                };
+                callback_init = true;
+                // sqlite3_get_table_cb(nCol, argv, colv)
+                let nc = stmt.column_count();
+                if n_row == 0 {
+                    n_col = Some(nc);
+                    result.extend(stmt.column_names().iter().map(|n| Some(n.clone())));
+                } else if n_col != Some(nc) {
+                    return Err((1, "sqlite3_get_table() called with two or more incompatible queries".to_owned()));
+                }
+                match vals {
+                    Some(v) => {
+                        result.extend(v.iter().map(text));
+                        n_row += 1;
+                    }
+                    None => break,
+                }
+            }
+            rest = &rest[rest.len() - tail_len..];
+        }
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => {
+            let n_col = n_col.unwrap_or(0);
+            let mut out = vec!["0".to_owned()];
+            let count = match res_count {
+                Some(c) => c.max(0) as usize,
+                None => {
+                    out.push(n_row.to_string());
+                    out.push(n_col.to_string());
+                    result.len()
+                }
+            };
+            out.extend(result.into_iter().take(count).map(|v| v.unwrap_or_else(|| "NULL".to_owned())));
+            Ok(format_list(&out))
+        }
+        Err((rc, msg)) => Ok(format_list(&[rc.to_string(), msg])),
+    }
 }
 
 fn resolve_db_conn_and_cmd_name(

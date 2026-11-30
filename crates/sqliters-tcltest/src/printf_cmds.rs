@@ -116,6 +116,11 @@ fn values_for(fmt: &[u8], args: &[CArg]) -> Vec<Value> {
     out
 }
 
+/// `sqlite3_mprintf(fmt, zString)` as test1.c's *_printf commands call it.
+pub(crate) fn mprintf_str(fmt: &str, s: &str) -> String {
+    mprintf(fmt, &[CArg::Str(Some(s.to_owned()))])
+}
+
 /// `sqlite3_mprintf(fmt, ...)`.
 fn mprintf(fmt: &str, args: &[CArg]) -> String {
     let vals = values_for(fmt.as_bytes(), args);
