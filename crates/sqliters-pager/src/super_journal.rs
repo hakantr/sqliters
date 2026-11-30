@@ -24,6 +24,10 @@ pub const SUPER_JOURNAL_COLLISION_RETRY_LIMIT: usize = 100;
 /// 1. 8.3 mode: `<stem>.9XX` (`bytes[n-4] == b'.' && bytes[n-3] == b'9'` + 2 ASCII hex digits).
 /// 2. Standard mode: `<db>-mjXXXXXX9XX` (`&bytes[n-12..n-9] == b"-mj" && bytes[n-3] == b'9'` +
 ///    9 ASCII hex digits).
+/// `SQLITE_ENABLE_8_3_NAMES`: the reference build does not define it, so 8.3 super-journal
+/// names are neither recognized nor produced and the `8_3_names` URI parameter is ignored.
+pub const ENABLE_8_3_NAMES: bool = false;
+
 #[must_use]
 pub fn is_super_journal_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -31,7 +35,8 @@ pub fn is_super_journal_name(name: &str) -> bool {
         return false;
     }
     let n = bytes.len();
-    if n >= 4
+    if ENABLE_8_3_NAMES
+        && n >= 4
         && bytes[n - 4] == b'.'
         && bytes[n - 3] == b'9'
         && bytes[n - 2].is_ascii_hexdigit()

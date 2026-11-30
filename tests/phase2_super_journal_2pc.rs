@@ -845,7 +845,11 @@ fn test_group37_63_naming_8_3_suffix_collision_retry_and_name_guards() {
     // 8.3 suffix shortening (`sqlite3FileSuffix3` in `util.c:2036-2046`)
     let short_name = format_super_journal_name("/tmp/test.db", 0x7f33_1ffa, true);
     assert_eq!(short_name, "/tmp/test.9FA");
-    assert!(is_super_journal_name(&short_name));
+    // (recognized only when built with SQLITE_ENABLE_8_3_NAMES, which the reference build is not)
+    assert_eq!(
+        is_super_journal_name(&short_name),
+        sqliters::pager::super_journal::ENABLE_8_3_NAMES
+    );
 
     // Dot in parent directory with extensionless basename must NOT truncate at parent directory dot!
     let dir_dot = format_super_journal_name("/tmp/rel.v1/main", 0x0102_03ab, true);

@@ -1190,7 +1190,8 @@ pub(crate) fn parse_sqlite_uri(
                     // sqlite3_uri_parameter returns the first matching parameter.
                     readonly_shm.get_or_insert_with(|| parse_uri_bool(&val));
                 }
-                "8_3_names" => {
+                // (sqlite3FileSuffix3 reads "8_3_names" only under SQLITE_ENABLE_8_3_NAMES)
+                "8_3_names" if sqliters_pager::super_journal::ENABLE_8_3_NAMES => {
                     enable_8_3_names = parse_uri_bool(&val);
                 }
                 _ => {}
