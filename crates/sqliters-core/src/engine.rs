@@ -29175,6 +29175,17 @@ fn verify_fk_suspects(
             continue;
         };
         let cvals = decode_table_logical_row(ctx, db_id, &ctbl, ckey, &cpayload, &[])?;
+        // The parent table was dropped after the row lost its parent: C's FK counter still
+        // holds the violation (only dropping the child table, which deletes the row, takes
+        // it back)
+        if slot_schema.find_user_table(&fk.ref_table).is_none()
+            && slot_schema.find_view(&fk.ref_table).is_none()
+        {
+            if fk.from_cols.iter().all(|&ci| cvals.get(ci).is_some_and(|v| !v.is_null())) {
+                return Err(fk_constraint_err());
+            }
+            continue;
+        }
         // (A constraint whose parent key cannot be located is reported when the statement is
         // prepared, for exactly the statements C reports it for; here it is skipped.)
         let Ok((ptbl, parent_col_idxs)) =
