@@ -52506,7 +52506,12 @@ pub(crate) fn exec_vacuum_checked(
             };
 
             let mut target_is_memory = out_name.is_empty() || out_name == ":memory:";
-            let mut target_reserve = orig_hdr.reserved_bytes;
+            // vacuum.c: "nRes = sqlite3BtreeGetRequestedReserve(pMain)"
+            let mut target_reserve = ctx
+                .db_set
+                .slot(db_id)
+                .and_then(|s| s.btree.as_ref())
+                .map_or(orig_hdr.reserved_bytes, |bt| bt.requested_reserve());
             let mut raw_target_path: &str = out_name.as_str();
 
             if let Some(rest) = out_name.strip_prefix("file:") {
@@ -52719,6 +52724,12 @@ pub(crate) fn exec_vacuum_checked(
             )
         };
 
+        // vacuum.c: "nRes = sqlite3BtreeGetRequestedReserve(pMain)"
+        let requested_reserve = ctx
+            .db_set
+            .slot(db_id)
+            .and_then(|s| s.btree.as_ref())
+            .map_or(orig_hdr.reserved_bytes, |bt| bt.requested_reserve());
         let target_ps = compute_effective_vacuum_page_size(
             src_ps,
             if is_wal_db || is_src_memdb {
@@ -52726,7 +52737,7 @@ pub(crate) fn exec_vacuum_checked(
             } else {
                 next_ps
             },
-            orig_hdr.reserved_bytes,
+            requested_reserve,
         );
 
         let temp_in_memory = ctx.db_set.temp_store().is_memory();
@@ -52748,7 +52759,7 @@ pub(crate) fn exec_vacuum_checked(
         fresh.pager_mut().set_page_size(target_ps)?;
         fresh
             .pager_mut()
-            .set_reserved_bytes(orig_hdr.reserved_bytes)?;
+            .set_reserved_bytes(requested_reserve)?;
         fresh.pager_mut().set_encoding(orig_hdr.encoding())?;
         let _ = fresh.set_configured_auto_vacuum(target_autovac);
 

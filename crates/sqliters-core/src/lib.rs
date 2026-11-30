@@ -6848,6 +6848,26 @@ impl Connection {
         })
     }
 
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_RESERVE_BYTES, &n)`: the requested
+    /// reserve before the call; an `n` in 0..=255 is then asked for (sqlite3BtreeSetPageSize).
+    pub fn file_control_reserve_bytes(&self, db_name: Option<&str>, n: i32) -> Result<i32> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(bt) = id.and_then(|id| inner.db_set.slot_mut(id)).and_then(|s| s.btree.as_mut()) else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        let prev = i32::from(bt.requested_reserve());
+        if (0..=255).contains(&n) {
+            let _ = bt.set_reserve_wanted(n as u8);
+        }
+        Ok(prev)
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_CHUNK_SIZE, &n)` (`None`: main);
     /// SQLITE_ERROR when the database has no b-tree.
     pub fn file_control_chunk_size(&self, db_name: Option<&str>, size: i32) -> Result<()> {

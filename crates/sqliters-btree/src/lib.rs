@@ -265,6 +265,9 @@ pub struct Btree {
     secure_delete: u8,
     /// `PRAGMA cell_size_check` state (mirrors the hook installed in the pager).
     cell_size_check: bool,
+    /// `BtShared.nReserveWanted`: the reserve last asked for (sqlite3BtreeSetPageSize), which
+    /// VACUUM gives its new image (sqlite3BtreeGetRequestedReserve).
+    reserve_wanted: u8,
     /// Schema-cookie base of the DDL statement being executed (see [`CookieStmt`]).
     cookie_stmt: CookieStmt,
     /// Scratch memory of the balancer (`balance.rs`), kept between calls: page images,
@@ -388,6 +391,7 @@ impl Btree {
             interrupt_flag: None,
             secure_delete: 0,
             cell_size_check: false,
+            reserve_wanted: 0,
             cookie_stmt: CookieStmt::Off,
             bal_pool: Vec::new(),
             bal_tmp: Vec::new(),
@@ -518,6 +522,31 @@ impl Btree {
     #[inline]
     pub fn cell_size_check(&self) -> bool {
         self.cell_size_check
+    }
+
+    /// `sqlite3BtreeGetRequestedReserve()`: the larger of the reserve asked for and the one
+    /// the pages have.
+    pub fn requested_reserve(&self) -> u8 {
+        let current = self.pager.page_size().saturating_sub(self.pager.usable_size());
+        self.reserve_wanted.max(u8::try_from(current).unwrap_or(u8::MAX))
+    }
+
+    /// `sqlite3BtreeSetPageSize(p, 0, nReserve, 0)` as SQLITE_FCNTL_RESERVE_BYTES calls it:
+    /// records the wanted reserve; the pages change only while the page size is not fixed
+    /// (SQLITE_READONLY otherwise).
+    pub fn set_reserve_wanted(&mut self, n_reserve: u8) -> Result<()> {
+        self.reserve_wanted = n_reserve;
+        let current = self.pager.page_size().saturating_sub(self.pager.usable_size());
+        if current == u32::from(n_reserve) {
+            return Ok(());
+        }
+        // "if( nReserve<x ) nReserve = x; if( pBt->btsFlags & BTS_PAGESIZE_FIXED ) return
+        // SQLITE_READONLY;" then the pager takes the reserve
+        let n_reserve = n_reserve.max(u8::try_from(current).unwrap_or(u8::MAX));
+        if self.pager.is_page_size_fixed() {
+            return Err(SqliteError::new(ErrorCode::ReadOnly, ErrorCode::ReadOnly.as_str()));
+        }
+        self.pager.set_reserved_bytes(n_reserve)
     }
 
     /// `sqlite3BtreeGetMeta(BTREE_DATA_VERSION)`: the value of `PRAGMA data_version`. It
