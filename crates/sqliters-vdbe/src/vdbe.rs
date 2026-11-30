@@ -207,6 +207,10 @@ pub trait VdbeHost {
     fn sorter_vfs(&mut self) -> Option<Arc<dyn sqliters_vfs::Vfs>> {
         None
     }
+    /// `db->nSpill`: the bytes the connection's sorters wrote to temporary files.
+    fn sorter_spill_sink(&mut self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
     /// `OP_Transaction` with `P2!=0`: `sqlite3BtreeBeginTrans(pBt, p2, &iMeta)` and, when the
     /// program uses a statement journal and the connection is in a transaction or has other
     /// active statements, `sqlite3BtreeBeginStmt`. Returns `(iMeta, pSchema->iGeneration)`.
@@ -6129,6 +6133,7 @@ impl Vdbe {
                     let (pgsz, cache_size, temp_in_memory) = host.sorter_config();
                     let mut sorter = VdbeSorter::init(k, op.p3, pgsz, cache_size, temp_in_memory);
                     sorter.set_vfs(host.sorter_vfs());
+                    sorter.set_spill_sink(host.sorter_spill_sink());
                     let worker_count = if self.prog.read_only && self.prog.worker_file_sort
                         && self.prog.fallible_file_sort_open == Some(pc) && self.prog.binary_sort_column.is_some()
                     {

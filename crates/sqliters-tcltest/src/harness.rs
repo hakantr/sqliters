@@ -9753,6 +9753,15 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
             .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
         return Ok(format!("0 {} 0", i32::from(pending)));
     }
+    if op == "TEMPBUF_SPILL" || number == Some(13) {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let current = conn
+            .test_tempbuf_spill(reset)
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        // (sqlite3_db_status reports an int)
+        return Ok(format!("0 {} 0", current as i32));
+    }
     if op != "CACHE_USED" && number != Some(1) && cache_stat.is_none() {
         return Ok("0".to_owned());
     }

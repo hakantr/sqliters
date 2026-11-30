@@ -2555,6 +2555,10 @@ macro_rules! host_common {
             Some(Arc::clone(self.dbs().disk_vfs()))
         }
 
+        fn sorter_spill_sink(&mut self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+            Some(Arc::clone(&self.dbs().sorter_spill))
+        }
+
         fn sorter_worker_threads(&mut self) -> i32 {
             if self.colls().get_custom("BINARY").is_some() {
                 return 0;

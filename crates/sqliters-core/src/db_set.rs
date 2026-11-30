@@ -339,6 +339,8 @@ pub struct DatabaseSet {
     analysis_limit: i32,
     /// SQLITE_LIMIT_WORKER_THREADS; reference default 0 and hard limit 8.
     pub(crate) worker_threads_limit: i32,
+    /// `db->nSpill`: bytes the sorters of closed cursors wrote to temporary files.
+    pub(crate) sorter_spill: Arc<std::sync::atomic::AtomicU64>,
     /// The `db->aLimit[]` entries kept here (indexed by the SQLITE_LIMIT_* id): SQL_LENGTH,
     /// COMPOUND_SELECT, VDBE_OP, LIKE_PATTERN_LENGTH, VARIABLE_NUMBER, PARSER_DEPTH and
     /// SCHEMA. The others have their own fields.
@@ -489,6 +491,7 @@ impl DatabaseSet {
             temp_trigger_bindings: Vec::new(),
             analysis_limit: 0,
             worker_threads_limit: 0,
+            sorter_spill: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             c_limits: SQLITE_LIMIT_DEFAULTS,
             cell_size_check: false,
             c_flags_toggled: 0,

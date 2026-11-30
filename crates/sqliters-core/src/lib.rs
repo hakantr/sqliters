@@ -4948,6 +4948,27 @@ impl Connection {
             .fold(0, u64::wrapping_add))
     }
 
+    /// `SQLITE_DBSTATUS_TEMPBUF_SPILL`: the pages the TEMP database's pager wrote, in bytes,
+    /// plus `db->nSpill`.
+    pub fn test_tempbuf_spill(&self, reset: bool) -> Result<u64> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let mut total = 0u64;
+        if let Some(btree) = inner.db_set.slot_mut(DatabaseId::TEMP).and_then(|slot| slot.btree.as_mut()) {
+            let page_size = u64::from(btree.pager().page_size());
+            total = btree.pager_mut().cache_stat(sqliters_pager::PAGER_STAT_WRITE, reset)
+                .wrapping_mul(page_size);
+        }
+        let spill = &inner.db_set.sorter_spill;
+        total = total.wrapping_add(if reset {
+            spill.swap(0, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            spill.load(std::sync::atomic::Ordering::Relaxed)
+        });
+        Ok(total)
+    }
+
     /// Resolve a fixture B-tree handle without keeping the connection borrowed.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

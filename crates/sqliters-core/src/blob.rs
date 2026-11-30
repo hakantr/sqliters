@@ -60,12 +60,33 @@ impl Blob {
         rowid: i64,
         read_write: bool,
     ) -> Result<Self> {
+        match Self::open_attempt(conn, db_name, table_name, column_name, rowid, read_write, false)? {
+            Some(blob) => Ok(blob),
+            // (OP_Transaction found another schema cookie: SQLITE_SCHEMA, and
+            // sqlite3_blob_open() tries again with the schema read once more)
+            None => Self::open_attempt(conn, db_name, table_name, column_name, rowid, read_write, true)?
+                .ok_or_else(|| SqliteError::new(ErrorCode::Schema, "database schema has changed")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_attempt(
+        conn: &Connection,
+        db_name: &str,
+        table_name: &str,
+        column_name: &str,
+        rowid: i64,
+        read_write: bool,
+        recheck_schema: bool,
+    ) -> Result<Option<Self>> {
         let shared = Arc::clone(conn.shared());
         let mut session = shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
 
-        let _ = inner.ensure_schemas_loaded_for_blob(true)?;
+        // sqlite3LocateTable() reads the schema only when it is not loaded; whether it is
+        // still current is OP_Transaction's question (below).
+        let _ = inner.ensure_schemas_loaded_for_blob(recheck_schema)?;
 
         let qname = if db_name.is_empty() {
             QualifiedName::unqualified(table_name.to_owned())
@@ -255,6 +276,21 @@ impl Blob {
             }
             prev
         };
+        // OP_Transaction: the schema cookie of the database against the loaded schema's.
+        if !recheck_schema && started_slot_tx {
+            let slot = inner
+                .db_set
+                .slot(db_id)
+                .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+            let stale = slot.btree.as_ref().is_some_and(|bt| {
+                bt.pager().page_count() > 0
+                    && bt.pager().header().schema_cookie != slot.schema.schema_cookie
+            });
+            if stale {
+                cleanup_failed_open_tx(inner, db_id, inst_id, read_write, started_slot_tx, prev_tx_state);
+                return Ok(None);
+            }
+        }
 
         // Seek to `rowid` and verify the cell value is `TEXT` or `BLOB` (`blobSeekToRow` in `vdbeblob.c:54-116`).
         let seek_res = if root_pgno == 0 {
@@ -335,14 +371,14 @@ impl Blob {
 
         drop(session);
 
-        Ok(Self {
+        Ok(Some(Self {
             shared,
             handle_id: Some(hid),
             schema_instance_id: inst_id,
             read_write,
             rowid,
             byte_len,
-        })
+        }))
     }
 
     /// Returns the byte length of the currently opened BLOB/TEXT value (`sqlite3_blob_bytes`).

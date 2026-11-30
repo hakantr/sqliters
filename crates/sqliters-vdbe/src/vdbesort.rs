@@ -14,7 +14,7 @@
 //! connection enables the optional sorter test control.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::{Arc, atomic::{AtomicI32, Ordering}};
+use std::sync::{Arc, atomic::{AtomicI32, AtomicU64, Ordering}};
 
 use sqliters_types::{ErrorCode, Result as SqlResult, SqliteError, TextEncoding, Value, extended};
 use sqliters_vfs::{FetchRange, OpenFlags, Vfs, VfsFile};
@@ -134,11 +134,13 @@ struct PmaFile {
     runs: Vec<u64>,
     end: u64,
     page_size: usize,
+    /// `SortSubtask.nSpill`
+    spill: Arc<AtomicU64>,
 }
 
 impl PmaFile {
-    fn open(vfs: &dyn Vfs, page_size: usize) -> SqlResult<Self> {
-        Ok(Self { handle: open_pma_file(vfs)?, runs: Vec::new(), end: 0, page_size })
+    fn open(vfs: &dyn Vfs, page_size: usize, spill: Arc<AtomicU64>) -> SqlResult<Self> {
+        Ok(Self { handle: open_pma_file(vfs)?, runs: Vec::new(), end: 0, page_size, spill })
     }
 
     fn prepare_run(&self, bytes: u64, mmap_limit: i32) {
@@ -153,6 +155,8 @@ impl PmaFile {
             writer.record(&record);
         }
         self.end = writer.finish()?;
+        // vdbePmaWriterFinish(): *pnSpill += p->nPmaSpill
+        self.spill.fetch_add(self.end - start, Ordering::Relaxed);
         self.runs.push(start);
         Ok(())
     }
@@ -408,6 +412,7 @@ struct PmaIntermediate<'a> {
     page_size: usize,
     allocation: u64,
     mmap_limit: i32,
+    spill: Arc<AtomicU64>,
 }
 
 impl PmaIntermediate<'_> {
@@ -425,7 +430,7 @@ impl PmaIntermediate<'_> {
         };
         let start = self.next_offset;
         self.next_offset += capacity as u64;
-        Ok(PmaChunk { file, start, page_size: self.page_size })
+        Ok(PmaChunk { file, start, page_size: self.page_size, spill: Arc::clone(&self.spill) })
     }
 }
 
@@ -434,6 +439,8 @@ struct PmaChunk {
     file: Arc<dyn VfsFile>,
     start: u64,
     page_size: usize,
+    /// `SortSubtask.nSpill` of the task that populates the chunk
+    spill: Arc<AtomicU64>,
 }
 
 impl PmaChunk {
@@ -457,6 +464,9 @@ impl PmaChunk {
             }
         };
         let end = writer.finish();
+        if let Ok(end) = &end {
+            self.spill.fetch_add(end - self.start, Ordering::Relaxed);
+        }
         advanced?;
         let end = end?;
         Ok((end != self.start).then_some(end))
@@ -533,6 +543,7 @@ struct MergeWork {
     page_size: usize,
     capacity: usize,
     mmap_limit: Option<Arc<AtomicI32>>,
+    spill: Arc<AtomicU64>,
 }
 
 impl MergeWork {
@@ -547,6 +558,7 @@ impl MergeWork {
             page_size: self.page_size,
             allocation: (self.capacity as u64).saturating_mul(self.merge.intermediate_readers()),
             mmap_limit: map.limit(),
+            spill: Arc::clone(&self.spill),
         };
         let result = self.merge.initialize(&self.key, self.capacity, map, Some(&mut intermediate));
         *retained.lock().unwrap() = intermediate.file;
@@ -574,6 +586,7 @@ impl DoubleBuffer {
                 file: opened,
                 start: 0,
                 page_size: self.work.page_size,
+                spill: Arc::clone(&self.work.spill),
             });
         }
         self.populate()
@@ -869,6 +882,10 @@ pub struct VdbeSorter {
     pos: usize,
     /// Statistics for traces: number of PMAs flushed.
     pub n_pma: u32,
+    /// `SortSubtask.nSpill` of all tasks: the bytes written to temporary files
+    spill: Arc<AtomicU64>,
+    /// `db->nSpill`, which `sqlite3VdbeSorterClose()` increments by `spill`
+    spill_sink: Option<Arc<AtomicU64>>,
 }
 
 impl std::fmt::Debug for VdbeSorter {
@@ -881,6 +898,11 @@ impl std::fmt::Debug for VdbeSorter {
 impl VdbeSorter {
     pub(crate) fn set_vfs(&mut self, vfs: Option<Arc<dyn Vfs>>) {
         self.vfs = vfs;
+    }
+
+    /// The connection's `db->nSpill`.
+    pub(crate) fn set_spill_sink(&mut self, sink: Option<Arc<AtomicU64>>) {
+        self.spill_sink = sink;
     }
 
     pub(crate) fn enable_workers(&mut self, count: usize) {
@@ -940,6 +962,8 @@ impl VdbeSorter {
             out: Vec::new(),
             pos: 0,
             n_pma: 0,
+            spill: Arc::new(AtomicU64::new(0)),
+            spill_sink: None,
         };
         if !temp_in_memory {
             s.mn_pma_size = SQLITE_SORTER_PMASZ * pgsz;
@@ -1014,10 +1038,11 @@ impl VdbeSorter {
             let mmap_limit = self.worker_mmap_limit.clone();
             let list = std::mem::take(&mut self.list);
             let mut file = worker.file.take();
+            let spill = Arc::clone(&self.spill);
             worker.job = Some(SorterJob::start(move || {
                 let result = (|| {
                     if file.is_none() {
-                        file = Some(PmaFile::open(vfs.as_ref(), page_size)?);
+                        file = Some(PmaFile::open(vfs.as_ref(), page_size, spill)?);
                     }
                     let output = file.as_mut().expect("PMA file open");
                     output.prepare_run(bytes, PmaMap::worker(mmap_limit.as_deref()).limit());
@@ -1030,7 +1055,7 @@ impl VdbeSorter {
             return Ok(());
         }
         if self.pma_file.is_none() && let Some(vfs) = &self.vfs {
-            self.pma_file = Some(PmaFile::open(vfs.as_ref(), self.page_size)?);
+            self.pma_file = Some(PmaFile::open(vfs.as_ref(), self.page_size, Arc::clone(&self.spill))?);
         }
         if let Some(file) = &self.pma_file {
             file.prepare_run(self.sz_pma as u64, self.mmap_limit);
@@ -1039,6 +1064,9 @@ impl VdbeSorter {
         if let Some(file) = &mut self.pma_file {
             file.write_run(self.sz_pma as u64, run)?;
         } else {
+            // (the run is kept in memory: C writes it to the sorter's temporary file)
+            let bytes = self.sz_pma as u64;
+            self.spill.fetch_add(bytes + sqlite3_varint_len(bytes) as u64, Ordering::Relaxed);
             self.pmas.push(run);
         }
         self.n_pma += 1;
@@ -1128,6 +1156,7 @@ impl VdbeSorter {
             allocation: if self.mmap_limit > 0 { (self.refill_bytes as u64)
                 .saturating_mul(merge.intermediate_readers()) } else { 0 },
             mmap_limit: self.mmap_limit,
+            spill: Arc::clone(&self.spill),
         });
         let init = merge.initialize(&self.comparator, self.refill_bytes, PmaMap::Serial(self.mmap_limit), intermediate.as_mut());
         self.intermediate_file = intermediate.and_then(|files| files.file);
@@ -1164,6 +1193,7 @@ impl VdbeSorter {
                 work: MergeWork {
                     merge: *merge, key: key.clone(), page_size, capacity,
                     mmap_limit: self.worker_mmap_limit.clone(),
+                    spill: Arc::clone(&self.spill),
                 },
             };
             reader.parallel = Some(Box::new(ParallelReader {
@@ -1181,6 +1211,7 @@ impl VdbeSorter {
             work: MergeWork {
                 merge: root, key: key.clone(), page_size, capacity,
                 mmap_limit: self.worker_mmap_limit.clone(),
+                spill: Arc::clone(&self.spill),
             },
         };
         let initial = (|| {
@@ -1191,6 +1222,7 @@ impl VdbeSorter {
                     vfs: vfs.as_ref(), file: None, next_offset: 0, page_size,
                     allocation: (capacity as u64).saturating_mul(1 + merge.intermediate_readers()),
                     mmap_limit: map.limit(),
+                    spill: Arc::clone(&self.spill),
                 };
                 let init = merge.initialize(key, capacity, map, Some(&mut intermediate))
                     .and_then(|_| intermediate.reserve(capacity));
@@ -1310,6 +1342,8 @@ impl VdbeSorter {
         self.b_use_pma = false;
         self.i_memory = 0;
         self.sz_pma = 0;
+        // vdbeSortSubtaskCleanup() zeroes each task, nSpill included
+        self.spill.store(0, Ordering::Relaxed);
     }
 
     /// First serial type of a record (trace aid).
@@ -1321,6 +1355,10 @@ impl VdbeSorter {
 impl Drop for VdbeSorter {
     fn drop(&mut self) {
         self.join_workers();
+        // sqlite3VdbeSorterClose(): db->nSpill += pSorter->aTask[ii].nSpill
+        if let Some(sink) = &self.spill_sink {
+            sink.fetch_add(self.spill.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 
