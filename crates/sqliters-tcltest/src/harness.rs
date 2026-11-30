@@ -9493,111 +9493,118 @@ proc do_filepath_test {name cmd expected} {
   uplevel [list do_test $name $cmd $expected]
 }
 
-proc append_graph {varname A parent prefix} {
-  upvar $varname g
-  set n [llength $A]
-  for {set i 0} {$i<$n} {incr i 4} {
-    foreach {x y z t} [lrange $A $i [expr {$i+3}]] break
-    if {$y==$parent} {
-      set iLast $i
+proc append_graph {prefix dxname cxname level} {
+  upvar $dxname dx $cxname cx
+  set a ""
+  set x $cx($level)
+  set n [llength $x]
+  for {set i 0} {$i<$n} {incr i} {
+    set id [lindex $x $i]
+    if {$i==$n-1} {
+      set p1 "`--"
+      set p2 "   "
+    } else {
+      set p1 "|--"
+      set p2 "|  "
+    }
+    append a $prefix$p1$dx($id)\n
+    if {[info exists cx($id)]} {
+      append a [append_graph "$prefix$p2" dx cx $id]
     }
   }
-  for {set i 0} {$i<$n} {incr i 4} {
-    foreach {x y z t} [lrange $A $i [expr {$i+3}]] break
-    if {$y==$parent} {
-      if {$i==$iLast} {
-        set p1 "`--"
-        set p2 "   "
-      } else {
-        set p1 "|--"
-        set p2 "|  "
-      }
-      append g "${prefix}${p1}${t}\n"
-      append_graph g $A $x "${prefix}${p2}"
-    }
-  }
+  return $a
 }
 
 proc query_plan_graph {sql} {
-  set A [uplevel [list db eval "EXPLAIN QUERY PLAN $sql"]]
-  set g "\nQUERY PLAN\n"
-  append_graph g $A 0 ""
-  regsub -all {SUBQUERY 0x[A-Fa-f0-9]+} $g {SUBQUERY xxxxxx} g
-  regsub -all {(MATERIALIZE|CO-ROUTINE|SUBQUERY) [0-9]+} $g {\1 xxxxxx} g
-  regsub -all {\((join|subquery)-[0-9]+\)} $g {(\1-xxxxxx)} g
-  return $g
+  db eval "EXPLAIN QUERY PLAN $sql" {
+    set dx($id) $detail
+    lappend cx($parent) $id
+  }
+  set a "\n  QUERY PLAN\n"
+  append a [append_graph "  " dx cx 0]
+  regsub -all {SUBQUERY 0x[A-F0-9]+\y} $a {SUBQUERY xxxxxx} a
+  regsub -all {(MATERIALIZE|CO-ROUTINE|SUBQUERY) \d+\y} $a {\1 xxxxxx} a
+  regsub -all {\((join|subquery)-\d+\)} $a {(\1-xxxxxx)} a
+  return $a
 }
 
 proc do_eqp_test {name sql res} {
-  if {[string match "*QUERY PLAN*" $res]} {
-    set query_plan [uplevel [list query_plan_graph $sql]]
-    set qp_lines [list]
-    foreach ln [split [string trim $query_plan] "\n"] {
-      lappend qp_lines [string trimright $ln]
-    }
-    set base_indent 0
-    foreach ln [split $res "\n"] {
-      if {[string trim $ln] eq "QUERY PLAN"} {
-        set base_indent [expr {[string length $ln] - [string length [string trimleft $ln]]}]
-        break
-      }
-    }
-    set res_lines [list]
-    foreach ln [split [string trim $res] "\n"] {
-      set trimmed_r [string trimright $ln]
-      if {$trimmed_r eq "QUERY PLAN"} {
-        lappend res_lines "QUERY PLAN"
-      } elseif {$base_indent > 0 && [string length $trimmed_r] >= $base_indent && [string trim [string range $trimmed_r 0 [expr {$base_indent - 1}]]] eq ""} {
-        set rest [string range $trimmed_r $base_indent end]
-        if {[string range $rest 0 1] eq "  "} {
-          set rest [string range $rest 2 end]
-        }
-        lappend res_lines $rest
-      } else {
-        lappend res_lines $trimmed_r
-      }
-    }
-    set norm_qp [join $qp_lines "\n"]
-    set norm_res [join $res_lines "\n"]
-    if {$norm_qp == $norm_res} {
-      uplevel [list do_test $name [list expr 1] 1]
+  if {[regexp {^\s+QUERY PLAN\n} $res]} {
+
+    set query_plan [query_plan_graph $sql]
+
+    if {[list {*}$query_plan]==[list {*}$res]} {
+      uplevel [list do_test $name [list set {} ok] ok]
     } else {
-      uplevel [list do_test $name [list set {} $norm_qp] $norm_res]
+      uplevel [list \
+        do_test $name [list query_plan_graph $sql] $res
+      ]
     }
   } else {
     if {[string index $res 0]!="/"} {
       set res "/*$res*/"
     }
-    uplevel do_execsql_test [list $name] [list "EXPLAIN QUERY PLAN $sql"] [list $res]
+    uplevel do_execsql_test $name [list "EXPLAIN QUERY PLAN $sql"] [list $res]
   }
 }
 
 proc do_eqp_execsql_test {name sql res1 res2} {
-  uplevel [list do_eqp_test ${name}a $sql $res1]
-  uplevel do_execsql_test [list ${name}b] [list $sql] [list $res2]
+  if {[regexp {^\s+QUERY PLAN\n} $res1]} {
+
+    set query_plan [query_plan_graph $sql]
+
+    if {[list {*}$query_plan]==[list {*}$res1]} {
+      uplevel [list do_test ${name}a [list set {} ok] ok]
+    } else {
+      uplevel [list \
+        do_test ${name}a [list query_plan_graph $sql] $res1
+      ]
+    }
+  } else {
+    if {[string index $res 0]!="/"} {
+      set res1 "/*$res1*/"
+    }
+    uplevel do_execsql_test ${name}a [list "EXPLAIN QUERY PLAN $sql"] [list $res1]
+  }
+  uplevel do_execsql_test ${name}b [list $sql] [list $res2]
 }
 
 proc do_select_tests {prefix args} {
+
   set testlist [lindex $args end]
   set switches [lrange $args 0 end-1]
+
   set errfmt ""
   set countonly 0
   set tclquery ""
   set repair ""
+
   for {set i 0} {$i < [llength $switches]} {incr i} {
     set s [lindex $switches $i]
-    if {[string match "-q*" $s]} {
+    set n [string length $s]
+    if {$n>=2 && [string equal -length $n $s "-query"]} {
       set tclquery [list execsql [lindex $switches [incr i]]]
-    } elseif {[string match "-t*" $s]} {
+    } elseif {$n>=2 && [string equal -length $n $s "-tclquery"]} {
       set tclquery [lindex $switches [incr i]]
-    } elseif {[string match "-e*" $s]} {
+    } elseif {$n>=2 && [string equal -length $n $s "-errorformat"]} {
       set errfmt [lindex $switches [incr i]]
-    } elseif {[string match "-r*" $s]} {
+    } elseif {$n>=2 && [string equal -length $n $s "-repair"]} {
       set repair [lindex $switches [incr i]]
-    } elseif {[string match "-c*" $s]} {
+    } elseif {$n>=2 && [string equal -length $n $s "-count"]} {
       set countonly 1
+    } else {
+      error "unknown switch: $s"
     }
   }
+
+  if {$countonly && $errfmt!=""} {
+    error "Cannot use -count and -errorformat together"
+  }
+  set nTestlist [llength $testlist]
+  if {$nTestlist%3 || $nTestlist==0 } {
+    error "SELECT test list contains [llength $testlist] elements"
+  }
+
   eval $repair
   foreach {tn sql res} $testlist {
     if {$tclquery != ""} {
@@ -9615,6 +9622,7 @@ proc do_select_tests {prefix args} {
     }
     eval $repair
   }
+
 }
 
 proc integrity_check {name {db db}} {
@@ -9720,6 +9728,9 @@ proc stepsql {dbptr sql} {
       return [list 1 $vm]
     }
     set sql [string trim $sqltail]
+#    while {[sqlite_step $vm N VAL COL]=="SQLITE_ROW"} {
+#      foreach v $VAL {lappend r $v}
+#    }
     while {[sqlite3_step $vm]=="SQLITE_ROW"} {
       for {set i 0} {$i<[sqlite3_data_count $vm]} {incr i} {
         lappend r [sqlite3_column_text $vm $i]
@@ -9727,9 +9738,6 @@ proc stepsql {dbptr sql} {
     }
     if {[catch {sqlite3_finalize $vm} errmsg]} {
       return [list 1 $errmsg]
-    }
-    if {$errmsg ne "SQLITE_OK"} {
-      return [list 1 [sqlite3_errmsg $dbptr]]
     }
   }
   return $r
@@ -9746,7 +9754,10 @@ proc verify_ex_errcode {name expected {db db}} {
   do_test $name [list sqlite3_extended_errcode $db] $expected
 }
 
-proc do_not_use_codec {} {}
+proc do_not_use_codec {} {
+  set ::do_not_use_codec 1
+  reset_db
+}
 proc nonzero_reserved_bytes {} { return [sqlite3 -has-codec] }
 proc wal_is_wal_mode {} {
   expr {[permutation] eq "wal"}
@@ -9775,6 +9786,21 @@ proc explain_no_trace {sql} {
 
 proc do_vmstep_test {tn sql nstep {res {}}} {
   uplevel [list do_execsql_test $tn.0 $sql $res]
+
+  set vmstep [db status vmstep]
+  if {[string range $nstep 0 0]=="+"} {
+    set body "if {$vmstep<$nstep} {
+      error \"got $vmstep, expected more than [string range $nstep 1 end]\"
+    }"
+  } else {
+    set body "if {$vmstep>$nstep} {
+      error \"got $vmstep, expected less than $nstep\"
+    }"
+  }
+
+  # set name "$tn.vmstep=$vmstep,expect=$nstep"
+  set name "$tn.1"
+  uplevel [list do_test $name $body {}]
 }
 
 proc drop_all_indexes {{db db}} {
