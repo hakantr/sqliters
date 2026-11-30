@@ -63892,21 +63892,18 @@ fn validate_expr_static_with_win_stage(
                     visited_ctes,
                 )?;
                 if lw != rw {
-                    let is_left_sub = matches!(left.as_ref(), Expr::Subquery(_));
-                    let is_right_sub = matches!(right.as_ref(), Expr::Subquery(_));
-                    if is_left_sub && !is_right_sub {
-                        return Err(SqliteError::new(
-                            ErrorCode::Error,
-                            format!("sub-select returns {lw} columns - expected {rw}"),
-                        ));
+                    // resolveExprStep compares the vector sizes before a sub-select's `*` is
+                    // expanded ("row value misused"); after the expansion codeVectorCompare
+                    // refuses a vector left operand of another size, and a scalar left
+                    // operand codes the sub-select on the right as a scalar
+                    // (sqlite3SubselectError)
+                    if syntactic_vector_size(left) != syntactic_vector_size(right) || lw > 1 {
+                        return Err(SqliteError::new(ErrorCode::Error, "row value misused"));
                     }
-                    if is_right_sub && !is_left_sub {
-                        return Err(SqliteError::new(
-                            ErrorCode::Error,
-                            format!("sub-select returns {rw} columns - expected {lw}"),
-                        ));
-                    }
-                    return Err(SqliteError::new(ErrorCode::Error, "row value misused"));
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        format!("sub-select returns {rw} columns - expected {lw}"),
+                    ));
                 }
                 return Ok(());
             }
@@ -65087,6 +65084,25 @@ fn validate_tuple_expr_static(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `sqlite3ExprVectorSize()` before the result columns of a sub-select are expanded: a `*` or
+/// `tbl.*` term counts as one column; a compound's size is that of its last SELECT.
+fn syntactic_vector_size(mut expr: &Expr) -> usize {
+    while let Expr::Collate { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    match expr {
+        Expr::RowValue(elems) => elems.len(),
+        Expr::Subquery(sel) => {
+            let core = sel.body.compounds.last().map_or(&sel.body.head, |(_, core)| core);
+            match core {
+                SelectCore::Select { projection, .. } => projection.len(),
+                SelectCore::Values(rows) => rows.first().map_or(1, Vec::len),
+            }
+        }
+        _ => 1,
+    }
+}
+
 fn validate_tuple_expr_static_with_win(
     mut expr: &Expr,
     scopes: &[EvalRow],
