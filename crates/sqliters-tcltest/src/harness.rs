@@ -314,6 +314,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_db_cacheflush", "sqlite3_db_cacheflush"),
     ("sqlite3_stmt_status", "sqlite3_stmt_status"),
     ("sqlite3_normalize", "sqlite3_normalize"),
+    ("btree_varint_test", "btree_varint_test"),
     ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
     ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
     ("sqlite3_mprintf_long", "sqlite3_mprintf_long"),
@@ -2645,6 +2646,47 @@ fn dispatch_host_builtin(
             if let Some(DbSlot::Present(db)) = h.dbs.get_mut(&db_id) {
                 db.extended_result_codes = onoff;
                 db.conn.set_extended_result_codes(onoff);
+            }
+            Ok(String::new())
+        }
+        // test3.c btree_varint_test: START MULTIPLIER COUNT INCREMENT
+        "btree_varint_test" => {
+            let [a, b, c, d] = args else {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} START MULTIPLIER COUNT INCREMENT\""
+                )));
+            };
+            let get = |s: &str| -> TclResult<u32> {
+                crate::expr::parse_tcl_int(s.trim())
+                    .filter(|v| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(v))
+                    .map(|v| v as u32)
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{s}\"")))
+            };
+            let (start, mult, count, incr) = (get(a)?, get(b)?, get(c)?, get(d)?);
+            let mut input = u64::from(start).wrapping_mul(u64::from(mult));
+            let mut buf = [0u8; 100];
+            for _ in 0..(count as i32).max(0) {
+                let n1 = sqliters_types::put_varint(&mut buf, input);
+                if !(1..=9).contains(&n1) {
+                    return Err(TclControl::Error(format!("putVarint returned {n1} - should be between 1 and 9")));
+                }
+                let (out, n2) = sqliters_types::get_varint(&buf).unwrap_or((0, 0));
+                if n1 != n2 {
+                    return Err(TclControl::Error(format!("putVarint returned {n1} and getVarint returned {n2}")));
+                }
+                if input != out {
+                    return Err(TclControl::Error(format!("Wrote 0x{input:016x} and got back 0x{out:016x}")));
+                }
+                if input & 0xffff_ffff == input {
+                    let out32 = out as u32;
+                    if u64::from(out32) != input {
+                        return Err(TclControl::Error(format!(
+                            "Wrote 0x{input:016x} and got back 0x{:016x} from GetVarint32",
+                            u64::from(out32)
+                        )));
+                    }
+                }
+                input = input.wrapping_add(u64::from(incr));
             }
             Ok(String::new())
         }
