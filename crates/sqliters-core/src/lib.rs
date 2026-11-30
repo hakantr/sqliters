@@ -5052,6 +5052,27 @@ impl Connection {
         self.shared.mirror_autocommit.load(Ordering::Acquire)
     }
 
+    /// `sqlite3_txn_state(db, zSchema)`: 0 (SQLITE_TXN_NONE), 1 (READ) or 2 (WRITE) for the
+    /// named database, or the highest over all of them; -1 for a schema that does not exist.
+    pub fn txn_state(&self, schema: Option<&str>) -> Result<i32> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        let state_of = |slot: &crate::db_set::DbSlot| -> i32 {
+            match slot.btree.as_ref().map(|bt| bt.transaction_state()) {
+                Some(TransactionState::Write) => 2,
+                Some(TransactionState::Read) => 1,
+                _ => 0,
+            }
+        };
+        Ok(match schema {
+            Some(name) => match inner.db_set.find_db_id(name).and_then(|id| inner.db_set.slot(id)) {
+                Some(slot) => state_of(slot),
+                None => -1,
+            },
+            None => inner.db_set.slots().iter().map(state_of).max().unwrap_or(0),
+        })
+    }
+
     /// Monotonic counter incremented on every transaction/savepoint `ROLLBACK`.
     /// Lock-free atomic load safe to call from callbacks/hooks and other threads.
     #[inline]

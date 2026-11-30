@@ -676,17 +676,17 @@ impl<'a> Parser<'a> {
                 } else {
                     TransactionMode::Deferred
                 };
-                let _ = self.eat(TokenKind::Transaction);
+                self.parse_trans_opt()?;
                 Ok(Stmt::Begin { mode })
             }
             TokenKind::Commit | TokenKind::End => {
                 self.advance();
-                let _ = self.eat(TokenKind::Transaction);
+                self.parse_trans_opt()?;
                 Ok(Stmt::Commit)
             }
             TokenKind::Rollback => {
                 self.advance();
-                let _ = self.eat(TokenKind::Transaction);
+                self.parse_trans_opt()?;
                 let savepoint = if self.eat(TokenKind::To) {
                     let _ = self.eat(TokenKind::Savepoint);
                     Some(self.parse_nm()?)
@@ -1883,6 +1883,17 @@ impl<'a> Parser<'a> {
             let tok = self.peek();
             Err(self.syntax_err_at(tok, "expected RENAME, ADD, or DROP in ALTER TABLE"))
         }
+    }
+
+    /// parse.y `trans_opt ::= | TRANSACTION | TRANSACTION nm` (the name is ignored).
+    fn parse_trans_opt(&mut self) -> Result<()> {
+        if self.eat(TokenKind::Transaction) {
+            let k = self.peek().kind;
+            if Self::can_be_ident(k) || Self::is_join_kw(k) || k == TokenKind::StringLiteral {
+                let _ = self.parse_nm()?;
+            }
+        }
+        Ok(())
     }
 
     /// `pParse->sLastToken` when an ALTER TABLE statement is reduced: the start of the token

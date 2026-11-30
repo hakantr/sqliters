@@ -2573,13 +2573,12 @@ fn dispatch_host_builtin(
         }
         "sqlite3_txn_state" => {
             let dbn = args.first().map_or("db", String::as_str);
+            let schema = args.get(1).map(String::as_str);
             let st = {
                 let h = host.borrow();
                 h.resolve_db_id(dbn)
                     .and_then(|id| match h.dbs.get(&id) {
-                        Some(DbSlot::Present(db)) => {
-                            Some(if db.conn.is_autocommit() { 0 } else { 2 })
-                        }
+                        Some(DbSlot::Present(db)) => db.conn.txn_state(schema).ok(),
                         _ => None,
                     })
                     .unwrap_or(0)
