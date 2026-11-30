@@ -790,6 +790,48 @@ struct MemShmNode {
 }
 
 impl MemShmNode {
+    fn map_region(&self, region: u32, extend: bool, readonly: bool) -> Result<Option<ShmChunk>> {
+        let _ = checked_region_byte_range(region, 1)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned MemShmNode"))?;
+        if region >= guard.allocated_regions {
+            if !extend {
+                return Ok(None);
+            }
+            if readonly {
+                return Err(SqliteError::readonly(
+                    "cannot extend read-only in-memory WAL-index",
+                ));
+            }
+            let rpv = guard.regions_per_view as u32;
+            let req_regions = ((region + rpv) / rpv) * rpv;
+            let req_views = (req_regions / rpv) as usize;
+            let view_bytes = guard.regions_per_view * SHM_CHUNK_SIZE;
+            while guard.views.len() < req_views {
+                let words = Arc::new(shm::mapping::MemRegionWords::new_zeroed(view_bytes)?);
+                let rw_view = Arc::new(MapView::from_memory(Arc::clone(&words), true));
+                let ro_view = Arc::new(MapView::from_memory(words, false));
+                guard.views.push((rw_view, ro_view));
+            }
+            guard.allocated_regions = req_regions;
+        }
+
+        let rpv = guard.regions_per_view;
+        let view_idx = (region as usize) / rpv;
+        let sub_idx = (region as usize) % rpv;
+        let subrange_offset = sub_idx * SHM_CHUNK_SIZE;
+        let view = if readonly {
+            Arc::clone(&guard.views[view_idx].1)
+        } else {
+            Arc::clone(&guard.views[view_idx].0)
+        };
+        drop(guard);
+
+        Ok(Some(ShmChunk::try_new(view, subrange_offset, region)?))
+    }
+
     fn new(min_granularity: usize) -> Self {
         let gran = min_granularity.max(SHM_CHUNK_SIZE);
         let regions_per_view = (gran / SHM_CHUNK_SIZE).max(1);
@@ -902,46 +944,7 @@ impl shm::ShmBackend for MemShmSession {
     }
 
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
-        let _ = checked_region_byte_range(region, 1)?;
-        let mut guard = self
-            .node
-            .inner
-            .lock()
-            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned MemShmNode"))?;
-        if region >= guard.allocated_regions {
-            if !extend {
-                return Ok(None);
-            }
-            if self.readonly {
-                return Err(SqliteError::readonly(
-                    "cannot extend read-only in-memory WAL-index",
-                ));
-            }
-            let rpv = guard.regions_per_view as u32;
-            let req_regions = ((region + rpv) / rpv) * rpv;
-            let req_views = (req_regions / rpv) as usize;
-            let view_bytes = guard.regions_per_view * SHM_CHUNK_SIZE;
-            while guard.views.len() < req_views {
-                let words = Arc::new(shm::mapping::MemRegionWords::new_zeroed(view_bytes)?);
-                let rw_view = Arc::new(MapView::from_memory(Arc::clone(&words), true));
-                let ro_view = Arc::new(MapView::from_memory(words, false));
-                guard.views.push((rw_view, ro_view));
-            }
-            guard.allocated_regions = req_regions;
-        }
-
-        let rpv = guard.regions_per_view;
-        let view_idx = (region as usize) / rpv;
-        let sub_idx = (region as usize) % rpv;
-        let subrange_offset = sub_idx * SHM_CHUNK_SIZE;
-        let view = if self.readonly {
-            Arc::clone(&guard.views[view_idx].1)
-        } else {
-            Arc::clone(&guard.views[view_idx].0)
-        };
-        drop(guard);
-
-        Ok(Some(ShmChunk::try_new(view, subrange_offset, region)?))
+        self.node.map_region(region, extend, self.readonly)
     }
 
     fn mapped_region_count(&self) -> Result<u32> {
@@ -1376,6 +1379,53 @@ impl MemoryVfs {
 
     /// `SQLITE_FCNTL_SIZE_LIMIT` on the store at `path` (memdbFileControl): a limit below
     /// the current size becomes the current size. Returns the limit in force.
+    /// test_vfs.c `TESTVFS shm FILE ?VALUE?`: the wal-index content of `path` (every mapped
+    /// 32 KiB region), after overwriting it from `new` (allocating regions as needed). `None`
+    /// when `path` has no wal-index.
+    pub fn test_shm_contents(&self, path: &Path, new: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        let entry = {
+            let files = self.files.read().map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned"))?;
+            let Some(e) = files.get(path) else { return Ok(None) };
+            Arc::clone(e)
+        };
+        let node = {
+            let guard = entry.shm_node.lock().map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned"))?;
+            let Some(n) = guard.as_ref() else { return Ok(None) };
+            Arc::clone(n)
+        };
+        if let Some(data) = new {
+            for (i, page) in data.chunks(SHM_CHUNK_SIZE).enumerate() {
+                let Some(chunk) = node.map_region(i as u32, true, false)? else { continue };
+                for (w, word) in page.chunks(4).enumerate() {
+                    // (bytes 120..128 of region 0 are the lock bytes, never data)
+                    if i == 0 && (120..128).contains(&(w * 4)) {
+                        continue;
+                    }
+                    let mut b = [0u8; 4];
+                    b[..word.len()].copy_from_slice(word);
+                    if word.len() < 4 {
+                        let cur = chunk.load_u32(w * 4, std::sync::atomic::Ordering::SeqCst)?.to_ne_bytes();
+                        b[word.len()..].copy_from_slice(&cur[word.len()..]);
+                    }
+                    chunk.store_u32(w * 4, u32::from_ne_bytes(b), std::sync::atomic::Ordering::SeqCst)?;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut region = 0u32;
+        while let Some(chunk) = node.map_region(region, false, true)? {
+            for w in 0..SHM_CHUNK_SIZE / 4 {
+                if region == 0 && (120..128).contains(&(w * 4)) {
+                    out.extend_from_slice(&[0; 4]);
+                    continue;
+                }
+                out.extend_from_slice(&chunk.load_u32(w * 4, std::sync::atomic::Ordering::SeqCst)?.to_ne_bytes());
+            }
+            region += 1;
+        }
+        Ok(Some(out))
+    }
+
     pub fn set_size_limit(&self, path: &Path, limit: i64) -> Option<i64> {
         let files = self.files.read().ok()?;
         let entry = files.get(path)?;

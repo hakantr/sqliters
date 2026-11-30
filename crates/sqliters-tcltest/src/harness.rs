@@ -3250,7 +3250,7 @@ fn dispatch_host_builtin(
             cmd_fts5_drop_corrupt_table(host, interp, invoked_name, args)
         }
         "testvfs" => cmd_testvfs(host, interp, args),
-        "testvfs_instance" => cmd_testvfs_instance(host, invoked_name, args),
+        "testvfs_instance" => cmd_testvfs_instance(host, interp, invoked_name, args),
         "sqlite3_test_control" => {
             if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_INTERNAL_FUNCTIONS") {
                 let [_, database] = args else {
@@ -3604,7 +3604,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     Ok(name.clone())
 }
 
-fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclResult<String> {
+fn cmd_testvfs_instance(host: &SharedHost, interp: &mut TclInterp, name: &str, args: &[String]) -> TclResult<String> {
     if let [action] = args && action == "delete" {
         let mut h = host.borrow_mut();
         h.named_vfs.remove(name);
@@ -3683,6 +3683,24 @@ fn cmd_testvfs_instance(host: &SharedHost, name: &str, args: &[String]) -> TclRe
             }
             Ok(config.prefix.clone())
         }
+        Some((action, rest)) if action == "shm" && (rest.len() == 1 || rest.len() == 2) => {
+            // (TESTVFS shm FILE ?VALUE?: the wal-index buffer of FILE's full path)
+            drop(config);
+            let path = vfs.inner.full_pathname(&interp.resolve_path(&rest[0]))
+                .map_err(|_| TclControl::Error(format!("failed to get full path: {}", rest[0])))?;
+            let new_bytes = rest.get(1).map(|v| v.chars().map(|c| (c as u32 & 0xff) as u8).collect::<Vec<u8>>());
+            let content = vfs.wal_index_vfs.as_ref()
+                .map(|m| m.test_shm_contents(&path, new_bytes.as_deref()))
+                .transpose()
+                .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+                .flatten()
+                .ok_or_else(|| TclControl::Error(format!("no such file: {}", rest[0])))?;
+            interp.last_result_is_bytearray = true;
+            Ok(content.iter().map(|&b| char::from(b)).collect())
+        }
+        Some((action, _)) if action == "shm" => Err(TclControl::Error(format!(
+            "wrong # args: should be \"{name} shm FILE ?VALUE?\""
+        ))),
         Some((action, [list])) if action == "filter" => {
             let mut events = 0;
             for method in parse_list(list).map_err(TclControl::Error)? {
