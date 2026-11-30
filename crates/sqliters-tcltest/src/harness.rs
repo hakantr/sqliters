@@ -411,6 +411,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("file_control_powersafe_overwrite", "file_control_powersafe_overwrite"),
     ("file_control_external_reader", "file_control_external_reader"),
     ("vfs_shmlock", "vfs_shmlock"),
+    ("vfs_set_readmark", "vfs_set_readmark"),
     ("sqlite3_pager_refcounts", "sqlite3_pager_refcounts"),
     ("sqlite3_db_filename", "sqlite3_db_filename"),
     ("sqlite3_db_readonly", "sqlite3_db_readonly"),
@@ -3263,6 +3264,7 @@ fn dispatch_host_builtin(
         "file_control_powersafe_overwrite" => cmd_file_control_powersafe_overwrite(host, args),
         "file_control_external_reader" => cmd_file_control_external_reader(host, args),
         "vfs_shmlock" => cmd_vfs_shmlock(host, args),
+        "vfs_set_readmark" => cmd_vfs_set_readmark(host, args),
         "sqlite3_pager_refcounts" => cmd_pager_refcounts(host, args),
         "sqlite3_db_filename" => cmd_db_filename(host, invoked_name, args),
         "sqlite3_db_readonly" => cmd_db_readonly(host, args),
@@ -5889,6 +5891,26 @@ fn cmd_vfs_shmlock(host: &SharedHost, args: &[String]) -> TclResult<String> {
     let rc = conn.test_shm_lock(dbname, ofst as u8, n as u8, exclusive, lock)
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     Ok(sqlite_err_name(rc).to_owned())
+}
+
+/// test_vfs.c vfs_set_readmark DB DBNAME SLOT ?VALUE?
+fn cmd_vfs_set_readmark(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let (db, dbname, slot, value) = match args {
+        [db, dbname, slot] => (db, dbname, slot, None),
+        [db, dbname, slot, value] => (db, dbname, slot, Some(value)),
+        _ => return Err(TclControl::Error("wrong # args: should be \"vfs_set_readmark DB DBNAME SLOT ?VALUE?\"".to_owned())),
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    let int = |v: &String| parse_tcl_int(v.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")));
+    let slot = int(slot)?;
+    let value = value.map(int).transpose()?;
+    match conn.test_shm_readmark(dbname, slot as i32, value.map(|v| v as u32))
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+    {
+        Ok(Some(mark)) => Ok(mark.to_string()),
+        Ok(None) => Err(TclControl::Error("*-shm is not yet mapped".to_owned())),
+        Err(rc) => Err(TclControl::Error(sqlite_err_name(rc).to_owned())),
+    }
 }
 
 /// test1.c file_control_external_reader DB ?AUXDB?

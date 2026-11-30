@@ -1713,6 +1713,14 @@ impl Pager {
         }
     }
 
+    /// test_vfs.c vfs_set_readmark on this pager's wal-index (`None`: not mapped).
+    pub fn test_shm_readmark(&self, slot: i32, value: Option<u32>) -> Result<Option<u32>> {
+        match self.wal.as_ref().and_then(|w| w.shm_handle()) {
+            Some(shm) => shm.test_readmark(slot, value),
+            None => Ok(None),
+        }
+    }
+
     /// SQLITE_FCNTL_EXTERNAL_READER: whether another process reads the wal-index.
     pub fn external_wal_reader(&self) -> Result<bool> {
         match self.wal.as_ref().and_then(|w| w.shm_handle()) {

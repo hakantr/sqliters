@@ -644,6 +644,20 @@ impl WalShm {
 
     /// test_superlock.c superlockWalLock: xShmMap(fd, 0, 32*1024, 1, &p), then
     /// "memset((void *)p, 0, N)" on the first wal-index page (N a multiple of 4).
+    /// test_vfs.c vfs_set_readmark: `aReadMark[slot]` of the mapped wal-index (u32 index
+    /// `12*2+1+slot`), first set to `value` when given. `None` when the first region is not
+    /// mapped yet (`xShmMap(.., bExtend=0)` returns no pointer).
+    pub fn test_readmark(&self, slot: i32, value: Option<u32>) -> Result<Option<u32>> {
+        self.ensure_open_and_healthy()?;
+        let Some(chunk) = self.backend.map_region(0, false)? else { return Ok(None) };
+        let offset = usize::try_from(12 * 2 + 1 + slot)
+            .map_err(|_| SqliteError::with_extended(extended::SQLITE_IOERR_SHMMAP, "disk I/O error"))? * 4;
+        if let Some(value) = value {
+            chunk.store_u32(offset, value, std::sync::atomic::Ordering::SeqCst)?;
+        }
+        Ok(Some(chunk.load_u32(offset, std::sync::atomic::Ordering::SeqCst)?))
+    }
+
     pub fn test_zero_prefix(&self, n_bytes: usize) -> Result<()> {
         self.ensure_open_and_healthy()?;
         let chunk = self

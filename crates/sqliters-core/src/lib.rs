@@ -6814,6 +6814,22 @@ impl Connection {
         })
     }
 
+    /// test_vfs.c vfs_set_readmark: `Ok(Ok(Some(mark)))`, `Ok(Ok(None))` when the wal-index is
+    /// not mapped, `Ok(Err(rc))` when mapping it failed.
+    #[doc(hidden)]
+    pub fn test_shm_readmark(&self, db_name: &str, slot: i32, value: Option<u32>) -> Result<std::result::Result<Option<u32>, i32>> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let Some(bt) = inner.db_set.find_db_id(db_name)
+            .and_then(|id| inner.db_set.slot(id))
+            .and_then(|s| s.btree.as_ref())
+        else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        Ok(bt.pager().test_shm_readmark(slot, value).map_err(|e| e.extended_code))
+    }
+
     pub fn test_shm_lock(&self, db_name: &str, ofst: u8, n: u8, exclusive: bool, lock: bool) -> Result<i32> {
         let session = self.shared.enter()?;
         let inner = session.inner();
