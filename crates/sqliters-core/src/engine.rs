@@ -58250,6 +58250,10 @@ fn validate_fk_actions_triggers_static(
                         .from_cols
                         .iter()
                         .any(|&ci| ctbl.rowid_alias_col == Some(ci));
+                    // (sqlite3Update codes `sqlite3FkOldmask` before `sqlite3FkCheck`; the
+                    // later error message replaces the earlier one.)
+                    let oldmask =
+                        validate_fk_oldmask_static(db_set, db_id, &ctbl, &modified, chng_rowid);
                     validate_fk_check_static(
                         db_set,
                         db_id,
@@ -58258,6 +58262,7 @@ fn validate_fk_actions_triggers_static(
                         Some((&modified, chng_rowid)),
                         false,
                     )?;
+                    oldmask?;
                 }
                 if trig_depth >= db_set.trigger_depth_limit() {
                     return Err(SqliteError::new(
