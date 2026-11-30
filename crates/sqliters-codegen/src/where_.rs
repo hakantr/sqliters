@@ -659,6 +659,14 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
             let c_mask: Bitmask = if i_col >= BMS { 1u64 << (BMS - 1) } else { 1u64 << i_col };
             if !sent_warning {
                 // sqlite3_log(SQLITE_WARNING_AUTOINDEX, "automatic index on %s(%s)", ...)
+                let t = p.tab(table);
+                let msg = format!(
+                    "automatic index on {}({})",
+                    t.z_name,
+                    t.a_col.get(i_col as usize).map_or("", |c| c.z_cn_name.as_str())
+                );
+                // (SQLITE_WARNING_AUTOINDEX = SQLITE_WARNING | (1<<8))
+                sqliters_types::test_diagnostics::log_codegen(28 | (1 << 8), || msg);
                 sent_warning = true;
             }
             if (idx_cols & c_mask) == 0 {

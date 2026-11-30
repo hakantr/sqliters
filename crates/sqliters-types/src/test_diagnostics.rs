@@ -63,3 +63,64 @@ pub fn log(code: i32, message: impl FnOnce() -> String) {
         callback(code, &message());
     }
 }
+
+thread_local! {
+    /// While a statement is prepared: the sqlite3_log calls of each code generation pass.
+    static CODEGEN_LOG_PASSES: RefCell<Option<Vec<Vec<(i32, String)>>>> = const { RefCell::new(None) };
+}
+
+/// Starts collecting the code generator's log messages for one sqlite3_prepare.
+pub fn begin_codegen_log_capture() -> bool {
+    CODEGEN_LOG_PASSES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_some() {
+            return false;
+        }
+        *c = Some(Vec::new());
+        true
+    })
+}
+
+/// A new code generation pass of the statement being prepared begins.
+pub fn new_codegen_log_pass() {
+    CODEGEN_LOG_PASSES.with(|c| {
+        if let Some(passes) = c.borrow_mut().as_mut() {
+            passes.push(Vec::new());
+        }
+    });
+}
+
+/// sqlite3_log from the code generator: one prepare in C, so while a prepare collects them only
+/// the messages of its last pass, the program it keeps, are logged (see
+/// [`end_codegen_log_capture`]).
+pub fn log_codegen(code: i32, message: impl FnOnce() -> String) {
+    // (a code generation run outside a prepare or a program build is a probe of a statement
+    // that is prepared elsewhere: C runs the generator once, so a probe logs nothing)
+    let capturing = CODEGEN_LOG_PASSES.with(|c| c.borrow().is_some());
+    if !capturing {
+        let _ = (code, message);
+        return;
+    }
+    let msg = message();
+    CODEGEN_LOG_PASSES.with(|c| {
+        if let Some(passes) = c.borrow_mut().as_mut() {
+            if passes.is_empty() {
+                passes.push(Vec::new());
+            }
+            if let Some(p) = passes.last_mut() {
+                p.push((code, msg));
+            }
+        }
+    });
+}
+
+/// Ends the collection started by [`begin_codegen_log_capture`] and logs the messages of the
+/// last pass (earlier passes are probes of the same statement).
+pub fn end_codegen_log_capture() {
+    let passes = CODEGEN_LOG_PASSES.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    if let Some(last) = passes.into_iter().last() {
+        for (code, msg) in last {
+            log(code, || msg);
+        }
+    }
+}

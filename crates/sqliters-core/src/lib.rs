@@ -4314,6 +4314,16 @@ impl Connection {
     }
 
     pub fn prepare_with_mode(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
+        // (one sqlite3_prepare: the code generator's sqlite3_log calls of one pass only)
+        let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
+        let res = self.prepare_with_mode_logged(sql, mode);
+        if capture {
+            sqliters_types::test_diagnostics::end_codegen_log_capture();
+        }
+        res
+    }
+
+    fn prepare_with_mode_logged(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
         // sqlite3LocateCollSeq() -> callCollNeeded(): the callback runs when the statement
         // needs an undefined collation, and the statement is prepared again with what it
         // defined (once per collation name and prepare)
@@ -10629,6 +10639,28 @@ impl Statement {
     /// statement are dropped so that its step goes through the general read path, where the
     /// machine takes the place of the executor.
     fn c_machine_of(
+        inner: &ConnectionInner,
+        artifacts: &mut CompiledArtifacts,
+        raw_sql: &str,
+        is_explain: bool,
+        schema_use: Option<&cgen::SelectSchemaUse>,
+        bound_values: Option<&[Value]>,
+        prepared_vtab: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
+    ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
+        // (the machine program of a statement may be generated after sqlite3_prepare returned:
+        // the code generator's sqlite3_log calls of one pass only, as for a prepare)
+        let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
+        let res = Self::c_machine_of_logged(
+            inner, artifacts, raw_sql, is_explain, schema_use, bound_values, prepared_vtab,
+        );
+        if capture {
+            sqliters_types::test_diagnostics::end_codegen_log_capture();
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn c_machine_of_logged(
         inner: &ConnectionInner,
         artifacts: &mut CompiledArtifacts,
         raw_sql: &str,

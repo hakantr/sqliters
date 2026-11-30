@@ -9728,6 +9728,8 @@ pub fn sqlite_err_name(code: i32) -> &'static str {
         extended::SQLITE_CONSTRAINT_TRIGGER => "SQLITE_CONSTRAINT_TRIGGER",
         extended::SQLITE_NOTICE_RECOVER_WAL => "SQLITE_NOTICE_RECOVER_WAL",
         extended::SQLITE_NOTICE_RECOVER_ROLLBACK => "SQLITE_NOTICE_RECOVER_ROLLBACK",
+        // (SQLITE_WARNING | (1<<8))
+        284 => "SQLITE_WARNING_AUTOINDEX",
         other => match other & 0xff {
             1 => "SQLITE_ERROR",
             2 => "SQLITE_INTERNAL",

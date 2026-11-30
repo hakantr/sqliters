@@ -994,6 +994,7 @@ fn c_prepare_impl(
     function_list_authorization: Option<FunctionListAuthorization>,
     vtab_index_capture: Option<&std::cell::RefCell<Vec<CapturedVtabIndex>>>,
 ) -> (PrepareResult, usize, bool) {
+    sqliters_types::test_diagnostics::new_codegen_log_pass();
     let interrupted = deferred_vtab_connect.is_some();
     let host = EngineHost {
         bindings,
