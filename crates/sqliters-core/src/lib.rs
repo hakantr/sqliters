@@ -4954,7 +4954,6 @@ impl Connection {
     pub fn test_btree_instance(&self, db: DatabaseId) -> Result<Option<SchemaInstanceId>> {
         let session = self.shared.enter()?;
         let inner = session.inner();
-        inner.ensure_usable()?;
         Ok(inner.db_set.slot(db)
             .filter(|slot| slot.btree.is_some())
             .map(|slot| slot.schema_instance_id))
@@ -4964,9 +4963,9 @@ impl Connection {
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
     pub fn test_btree_pager_stats(&self, instance: SchemaInstanceId) -> Result<Option<[i64; 11]>> {
+        // (sqlite3PagerStats reads the counters whatever state the pager is in)
         let session = self.shared.enter()?;
         let inner = session.inner();
-        inner.ensure_usable()?;
         Ok(inner.db_set.slots().iter()
             .find(|slot| slot.schema_instance_id == instance)
             .and_then(|slot| slot.btree.as_ref())
@@ -4978,9 +4977,9 @@ impl Connection {
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
     pub fn test_pager_refcounts(&self) -> Result<Vec<i64>> {
+        // (sqlite3PagerStats reads the counters whatever state the pager is in)
         let session = self.shared.enter()?;
         let inner = session.inner();
-        inner.ensure_usable()?;
         Ok(inner.db_set.slots().iter()
             .map(|slot| slot.btree.as_ref().map_or(-1, |bt| bt.pager().test_stats()[0]))
             .collect())
