@@ -142,14 +142,13 @@ impl Btree {
             )));
         }
         let offset = ptrmap_offset(i_ptrmap, key, usable)?;
-        let ro = self.pager.read_page_unchecked(i_ptrmap)?;
-        let raw_type = ro[offset];
-        let parent = u32::from_be_bytes([
-            ro[offset + 1],
-            ro[offset + 2],
-            ro[offset + 3],
-            ro[offset + 4],
-        ]);
+        // (ptrmapGet: sqlite3PagerGet(pBt->pPager, iPtrmap, &pDbPage, 0))
+        let src = self.pager.pin_readonly_page(i_ptrmap)?;
+        let entry = self.pager.pinned_page(i_ptrmap, src).map(|ro| {
+            (ro[offset], u32::from_be_bytes([ro[offset + 1], ro[offset + 2], ro[offset + 3], ro[offset + 4]]))
+        });
+        self.pager.unpin_page(i_ptrmap, src);
+        let (raw_type, parent) = entry?;
         let e_type = PtrmapType::from_byte(raw_type)?;
         Ok((e_type, parent))
     }

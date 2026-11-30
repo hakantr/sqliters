@@ -2890,17 +2890,27 @@ impl Btree {
                 if hops > max_pages {
                     return Err(crate::corrupt_bkpt("overflow chain cycle"));
                 }
-                let raw = self.pager.read_page_unchecked(pgno)?;
-                let next_ovfl = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
                 let page_payload_len = total_len.saturating_sub(ovfl_stream_off).min(chunk_cap);
-                if cur_off < ovfl_stream_off + page_payload_len {
-                    let in_page_off = cur_off - ovfl_stream_off;
-                    let take = (page_payload_len - in_page_off).min(remaining_out.len());
-                    let src_start = 4 + in_page_off;
-                    remaining_out[..take].copy_from_slice(&raw[src_start..src_start + take]);
-                    remaining_out = &mut remaining_out[take..];
-                    cur_off += take;
-                }
+                let next_ovfl = if cur_off < ovfl_stream_off + page_payload_len {
+                    // (accessPayload: the page holding the wanted bytes is fetched through
+                    // the pager, PAGER_GET_READONLY)
+                    let src = self.pager.pin_readonly_page(pgno)?;
+                    let copied = (|| -> Result<u32> {
+                        let raw = self.pager.pinned_page(pgno, src)?;
+                        let next = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        let in_page_off = cur_off - ovfl_stream_off;
+                        let take = (page_payload_len - in_page_off).min(remaining_out.len());
+                        let src_start = 4 + in_page_off;
+                        remaining_out[..take].copy_from_slice(&raw[src_start..src_start + take]);
+                        remaining_out = &mut std::mem::take(&mut remaining_out)[take..];
+                        cur_off += take;
+                        Ok(next)
+                    })();
+                    self.pager.unpin_page(pgno, src);
+                    copied?
+                } else {
+                    self.bc_get_overflow_page(pgno)?
+                };
                 ovfl_stream_off += page_payload_len;
                 cur_ovfl = if next_ovfl == 0 {
                     None
@@ -2973,20 +2983,28 @@ impl Btree {
                 if hops > max_pages {
                     return Err(crate::corrupt_bkpt("overflow chain cycle"));
                 }
-                let next_ovfl = {
-                    let raw = self.pager.read_page_unchecked(pgno)?;
-                    u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
-                };
                 let page_payload_len = total_len.saturating_sub(ovfl_stream_off).min(chunk_cap);
-                if cur_off < ovfl_stream_off + page_payload_len {
-                    let in_page_off = cur_off - ovfl_stream_off;
-                    let take = (page_payload_len - in_page_off).min(remaining_in.len());
-                    let page_slice = self.pager.write_page(pgno)?;
-                    let dst_start = 4 + in_page_off;
-                    page_slice[dst_start..dst_start + take].copy_from_slice(&remaining_in[..take]);
-                    remaining_in = &remaining_in[take..];
-                    cur_off += take;
-                }
+                let next_ovfl = if cur_off < ovfl_stream_off + page_payload_len {
+                    // (accessPayload eOp==1: the page is fetched through the pager and made
+                    // writable)
+                    let src = self.pager.pin_readonly_page(pgno)?;
+                    let next = self.pager.pinned_page(pgno, src)
+                        .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]));
+                    let written = next.and_then(|next| {
+                        let in_page_off = cur_off - ovfl_stream_off;
+                        let take = (page_payload_len - in_page_off).min(remaining_in.len());
+                        let page_slice = self.pager.write_page(pgno)?;
+                        let dst_start = 4 + in_page_off;
+                        page_slice[dst_start..dst_start + take].copy_from_slice(&remaining_in[..take]);
+                        remaining_in = &remaining_in[take..];
+                        cur_off += take;
+                        Ok(next)
+                    });
+                    self.pager.unpin_page(pgno, src);
+                    written?
+                } else {
+                    self.bc_get_overflow_page(pgno)?
+                };
                 ovfl_stream_off += page_payload_len;
                 cur_ovfl = if next_ovfl == 0 {
                     None

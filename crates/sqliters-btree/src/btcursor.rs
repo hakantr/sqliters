@@ -595,7 +595,7 @@ impl Btree {
     }
 
     /// `getOverflowPage(pBt, ovfl, 0, &next)`: the number of the overflow page after `ovfl`.
-    fn bc_get_overflow_page(&mut self, ovfl: Pgno) -> Result<Pgno> {
+    pub(crate) fn bc_get_overflow_page(&mut self, ovfl: Pgno) -> Result<Pgno> {
         if self.is_auto_vacuum() {
             let usable = self.pager.usable_size();
             let lock_page = self.pager.lock_byte_page();
