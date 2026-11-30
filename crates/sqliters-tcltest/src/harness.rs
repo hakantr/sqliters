@@ -4742,7 +4742,7 @@ fn eval_statement_cached(host: &SharedHost, db_id: DbId, sql: &str) -> Option<bo
             let key = cache_sql(stmt.sql());
             !key.is_empty() && sql.starts_with(key) && (sql.len() == key.len() || key.ends_with(';'))
         })
-        .map(|stmt| !stmt.c_expired())
+        .map(|stmt| !stmt.c_reprepare_pending())
 }
 
 fn checkout_eval_statement(
