@@ -1197,6 +1197,30 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// The rest of `typetoken ::= typename LP signed RP` / `typename LP signed COMMA signed RP`
+    /// after the LP.
+    fn parse_typetoken_args(&mut self) -> Result<()> {
+        self.parse_signed_number()?;
+        if self.eat(TokenKind::Comma) {
+            self.parse_signed_number()?;
+        }
+        self.expect(TokenKind::Rp)?;
+        Ok(())
+    }
+
+    /// `signed ::= plus_num | minus_num`: an INTEGER or FLOAT with at most one sign.
+    fn parse_signed_number(&mut self) -> Result<()> {
+        if !self.eat(TokenKind::Plus) {
+            self.eat(TokenKind::Minus);
+        }
+        let tok = self.peek();
+        if !matches!(tok.kind, TokenKind::Integer | TokenKind::Float) {
+            return Err(self.syntax_err_at(tok, format!("near \"{}\": syntax error", tok.text)));
+        }
+        self.advance();
+        Ok(())
+    }
+
     fn parse_column_def(&mut self) -> Result<ColumnDef> {
         let name = self.parse_nm()?;
         let mut type_start: Option<usize> = None;
@@ -1209,14 +1233,12 @@ impl<'a> Parser<'a> {
             && !self.at(TokenKind::Semi)
         {
             if self.at(TokenKind::Lp) {
-                let lp_off = self.advance().offset;
+                // typetoken ::= typename LP signed RP | typename LP signed COMMA signed RP
                 if type_start.is_none() {
-                    type_start = Some(lp_off);
+                    break;
                 }
-                while !self.at(TokenKind::Rp) && !self.at(TokenKind::Eof) {
-                    self.advance();
-                }
-                self.expect(TokenKind::Rp)?;
+                self.advance();
+                self.parse_typetoken_args()?;
                 break;
             } else if Self::can_be_ident(self.peek().kind) || self.at(TokenKind::StringLiteral) {
                 let tok = self.advance();
@@ -3853,15 +3875,18 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::Lp)?;
                 let expr = self.parse_expr()?;
                 self.expect(TokenKind::As)?;
+                // CAST LP expr AS typetoken RP: typetoken is empty, or typename (ids) with an
+                // optional "(signed)" or "(signed, signed)"
                 let mut type_parts = Vec::new();
-                while !self.at(TokenKind::Rp) && !self.at(TokenKind::Eof) {
-                    if self.eat(TokenKind::Lp) {
-                        while !self.at(TokenKind::Rp) && !self.at(TokenKind::Eof) {
-                            self.advance();
-                        }
-                        self.expect(TokenKind::Rp)?;
-                    } else {
+                loop {
+                    if self.at(TokenKind::Lp) && !type_parts.is_empty() {
+                        self.advance();
+                        self.parse_typetoken_args()?;
+                        break;
+                    } else if Self::can_be_ident(self.peek().kind) || self.at(TokenKind::StringLiteral) {
                         type_parts.push(self.advance().text.to_owned());
+                    } else {
+                        break;
                     }
                 }
                 self.expect(TokenKind::Rp)?;
