@@ -1055,9 +1055,7 @@ fn eval_math_func(name: &str, args: &[ExprVal]) -> Result<ExprVal, String> {
     }
 }
 
-/// Tcl_PrintDouble (Tcl 8.6). With tcl_precision 0: the shortest digits that read back as
-/// `r`, in E format ("d.ddde+X", exponent unpadded) when the decimal exponent is below -4 or
-/// above 16, otherwise in F format with at least one digit after the point.
+// (the linked `tcl_precision` variable, read by Tcl_PrintDouble)
 thread_local! {
     static TCL_PRECISION: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -1067,6 +1065,10 @@ pub fn set_tcl_precision(p: u32) {
     TCL_PRECISION.with(|c| c.set(p));
 }
 
+/// Tcl_PrintDouble (Tcl 8.6). With tcl_precision 0: the shortest digits that read back as
+/// `r`; otherwise that many significant digits. E format ("d.ddde+X") is used when the
+/// decimal exponent is below -4 or above 16, otherwise F format with at least one digit
+/// after the point.
 pub fn tcl_print_double(r: f64) -> String {
     if r.is_nan() {
         return "NaN".to_owned();
