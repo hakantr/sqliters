@@ -7169,6 +7169,9 @@ pub struct Statement {
     /// The program was handed in by [`Statement::set_c_program`]: it is neither generated
     /// again nor given up for the engine's executor.
     c_machine_fixed: bool,
+    /// SQLITE_SCHEMA retries of the machine's write program in this step
+    /// (`sqlite3Step` -> `sqlite3Reprepare`, at most SQLITE_MAX_SCHEMA_RETRY).
+    c_write_schema_retries: usize,
     cached_read_vm: Option<VdbeVm>,
     write_vm_scratch: sqliters_vdbe::VdbeWriteScratch,
     compiled_function_generation: u64,
@@ -11812,6 +11815,7 @@ impl Statement {
             bound_limit_sort_skipped: false,
             c_machine_write: c_write,
             c_machine_fixed: false,
+            c_write_schema_retries: 0,
             cached_read_vm: None,
             write_vm_scratch: sqliters_vdbe::VdbeWriteScratch::default(),
             compiled_function_generation: inner.functions.function_generation(),
@@ -12474,6 +12478,7 @@ impl Statement {
     /// (unless cleanup I/O poisoned the connection).
     pub fn reset(&mut self) -> Result<()> {
         self.c_v1_expired_before_run = false;
+        self.c_write_schema_retries = 0;
         self.deferred_error = None;
         if self.profile_start.is_some() {
             // sqlite3_reset: checkProfileCallback
@@ -15650,7 +15655,8 @@ impl Statement {
                             && !inner.mutation_pipeline.is_trace_enabled()
                             && inner.db_set.open_blobs().is_empty())
                 });
-                if machine_write_ref.is_some() {
+                let machine_write_used = machine_write_ref.is_some();
+                if machine_write_used {
                     self.last_execution_path = "vdbe";
                 }
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
@@ -16230,6 +16236,22 @@ impl Statement {
                             // Reset/finalize transfer the outer statement error.
                             inner.c_error_byte_offset = i32::try_from(offset).unwrap_or(-1);
                             return Err(final_err.with_offset(offset));
+                        }
+                        // OP_Transaction found the schema cookie of the file changed:
+                        // sqlite3ResetOneSchema(), then sqlite3_step() prepares the statement
+                        // again (sqlite3Reprepare) and runs it once more
+                        if machine_write_used
+                            && self.mode == PrepareMode::V2
+                            && !self.c_machine_fixed
+                            && err.code == ErrorCode::Schema
+                            && final_err.code == ErrorCode::Schema
+                            && self.c_write_schema_retries < SQLITE_MAX_SCHEMA_RETRY
+                        {
+                            self.c_write_schema_retries += 1;
+                            inner.ensure_schemas_loaded_for_prepare(true)?;
+                            self.expired = true;
+                            self.lifecycle = StatementLifecycle::Ready;
+                            return self.start_execution_in_session(hid, shared, inner);
                         }
                         Err(final_err)
                     }

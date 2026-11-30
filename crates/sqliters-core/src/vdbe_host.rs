@@ -2745,7 +2745,17 @@ impl WriteHost<'_, '_> {
         let Some(slot) = self.ctx.db_set.slot(DatabaseId(i_db)) else {
             return Err(SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")));
         };
-        Ok((slot.schema.schema_cookie + u32::from(ahead == Some(i_db)), slot.c_generation))
+        let meta = slot.schema.schema_cookie + u32::from(ahead == Some(i_db));
+        // iMeta is read from the file once the b-tree is in a transaction: a schema another
+        // connection changed since this one loaded it fails the program's cookie check
+        // (SQLITE_SCHEMA, and the statement is prepared again)
+        let file_cookie = slot.btree.as_ref()
+            .filter(|bt| slot.schema.loaded && bt.transaction_state() != TransactionState::Open)
+            .map(|bt| bt.pager().header().schema_cookie);
+        Ok(match file_cookie {
+            Some(cookie) if ahead != Some(i_db) && cookie != meta => (cookie, slot.c_generation),
+            _ => (meta, slot.c_generation),
+        })
     }
 }
 
