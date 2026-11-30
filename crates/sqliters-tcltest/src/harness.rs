@@ -472,6 +472,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("fts5_test_matchinfo_alloc_fail", "fts5_test_matchinfo_alloc_fail"),
     ("sqlite3_fts5_register_origintext", "sqlite3_fts5_register_origintext"),
     ("sqlite3_fts5_register_str", "sqlite3_fts5_register_str"),
+    ("sqlite3_fts5_token_hash", "sqlite3_fts5_token_hash"),
     (
         "sqlite3_fts5_drop_corrupt_table",
         "sqlite3_fts5_drop_corrupt_table",
@@ -3462,6 +3463,20 @@ fn dispatch_host_builtin(
         "fts5_test_matchinfo_alloc_fail" => cmd_fts5_matchinfo_alloc_fail(host, invoked_name, args),
         "sqlite3_fts5_register_origintext" => cmd_fts5_register_origintext(host, invoked_name, args),
         "sqlite3_fts5_register_str" => cmd_fts5_register_str(host, invoked_name, args),
+        "sqlite3_fts5_token_hash" => {
+            // fts5_tcl.c f5tTokenHash: f5t_fts5HashKey(NSLOT, TOKEN) - the bytes as C's
+            // (signed) char
+            let [nslot, token] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} NSLOT TOKEN\"")));
+            };
+            let n_slot = parse_tcl_int(nslot.trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{nslot}\"")))? as i32;
+            let mut h: u32 = 13;
+            for &b in token.as_bytes().iter().rev() {
+                h = (h << 3) ^ h ^ (i32::from(b as i8) as u32);
+            }
+            Ok(if n_slot == 0 { 0 } else { (h % (n_slot as u32)) as i32 }.to_string())
+        }
         "sqlite3_fts5_drop_corrupt_table" => {
             cmd_fts5_drop_corrupt_table(host, interp, invoked_name, args)
         }
