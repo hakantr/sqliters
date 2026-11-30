@@ -1223,6 +1223,8 @@ pub(crate) struct ConnectionInner {
     pub(crate) mutation_pipeline: MutationPipeline,
     pub(crate) authorizer: AuthorizerSlot,
     pub(crate) trace_hook: Option<TraceHookCallback>,
+    /// The trace hook is the legacy `sqlite3_trace` one (expanded SQL text).
+    pub(crate) trace_legacy: bool,
     pub(crate) strict_subtype: bool,
     pub(crate) explicit_tx: bool,
     pub(crate) implicit_savepoint_tx: bool,
@@ -1308,6 +1310,8 @@ pub(crate) struct ConnectionShared {
     pub(crate) mirror_length_limit: std::sync::atomic::AtomicI32,
     /// `db->errByteOffset`: the byte offset of the most recent prepare error, -1 otherwise.
     pub(crate) mirror_error_offset: std::sync::atomic::AtomicI64,
+    /// `db->nVdbeExec`: statements of the connection inside a step right now.
+    pub(crate) steps_active: AtomicUsize,
     /// `sqlite3_collation_needed()`: called with the name of a collation sequence a statement
     /// needs that is not defined; it may define it.
     pub(crate) collation_needed: std::sync::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
@@ -4047,6 +4051,7 @@ impl Connection {
             mutation_pipeline: MutationPipeline::default(),
             authorizer: AuthorizerSlot::default(),
             trace_hook: None,
+            trace_legacy: false,
             strict_subtype: true,
             explicit_tx: false,
             implicit_savepoint_tx: false,
@@ -4104,6 +4109,7 @@ impl Connection {
             mirror_attached_limit: AtomicUsize::new(SQLITE_MAX_ATTACHED),
             mirror_length_limit: std::sync::atomic::AtomicI32::new(SQLITE_MAX_LENGTH as i32),
             mirror_error_offset: std::sync::atomic::AtomicI64::new(-1),
+            steps_active: AtomicUsize::new(0),
             collation_needed: std::sync::Mutex::new(None),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
@@ -5699,6 +5705,18 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        inner.trace_legacy = false;
+        inner.trace_hook = hook;
+        Ok(())
+    }
+
+    /// Installs or clears the legacy trace callback (`sqlite3_trace`): it is given the statement
+    /// text with its bound parameters expanded (`sqlite3VdbeExpandSql`).
+    pub fn trace_legacy_hook(&self, hook: Option<TraceHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.trace_legacy = hook.is_some();
         inner.trace_hook = hook;
         Ok(())
     }
@@ -11492,6 +11510,12 @@ impl Statement {
         self.mode
     }
 
+    /// `sqlite3_expanded_sql(pStmt)`: the statement text with each host parameter replaced by
+    /// a literal of its bound value (sqlite3VdbeExpandSql).
+    pub fn expanded_sql(&self) -> String {
+        expand_sql(&self.raw_sql, &self.params, &self.named_params, false)
+    }
+
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)`: the statement's `Vdbe.aCounter[op]`
     /// (FULLSCAN_STEP 1 ... FILTER_HIT 8), cleared after it is read when `reset` is set.
     /// SQLITE_STMTSTATUS_MEMUSED (99) and unknown ops report 0.
@@ -13036,6 +13060,15 @@ impl Statement {
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
+        // (db->nVdbeExec)
+        struct StepCount<'a>(&'a AtomicUsize);
+        impl Drop for StepCount<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        shared.steps_active.fetch_add(1, Ordering::AcqRel);
+        let _step_count = StepCount(&shared.steps_active);
         inner.ensure_usable()?;
         self.read_io_during_prepare = false;
         let prior_diagnostic = self.legacy_ddl_rollback_reader(inner).then(|| {
@@ -13277,10 +13310,16 @@ impl Statement {
             self.bound_limit_sort_skipped = false;
             // vdbeapi.c:865–867: a fresh VM can discard an idle interrupt.
             inner.clear_idle_interrupt(shared);
+            let traced = if inner.trace_hook.is_some() && inner.trace_legacy {
+                let nested = shared.steps_active.load(Ordering::Acquire) > 1;
+                std::borrow::Cow::Owned(expand_sql(&self.raw_sql, &self.params, &self.named_params, nested))
+            } else {
+                std::borrow::Cow::Borrowed(self.raw_sql.as_str())
+            };
             if let Some(ref mut cb) = inner.trace_hook
                 && let Err(e) =
                     execution_context::catch_infallible_callback_panic("trace_hook", || {
-                        cb(&self.raw_sql)
+                        cb(&traced)
                     })
             {
                 self.lifecycle = StatementLifecycle::Halted {
@@ -22594,4 +22633,81 @@ fn group64_named_collation_temp_concat_alias_reads_expression_index() {
             }
         }
     }
+}
+
+/// sqlite3VdbeExpandSql: inside a nested execution (`db->nVdbeExec>1`) every line is shown
+/// as an SQL comment ("-- "); otherwise each host parameter (findNextHostParameter) is replaced
+/// by its value: NULL, an integer, a real ("%!.15g"), a quoted string ("'%q'"), zeroblob(N)
+/// or a blob literal.
+pub(crate) fn expand_sql(raw: &str, params: &[Value], named: &HashMap<String, usize>, nested: bool) -> String {
+    use sqliters_codegen::tk::TK_VARIABLE;
+    use sqliters_codegen::tokenize::sqlite3_get_token;
+    let mut out = String::with_capacity(raw.len() + 16);
+    if nested {
+        let mut rest = raw;
+        while !rest.is_empty() {
+            let end = rest.find('\n').map_or(rest.len(), |i| i + 1);
+            out.push_str("-- ");
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+        return out;
+    }
+    if params.is_empty() {
+        return raw.to_owned();
+    }
+    let z = raw.as_bytes();
+    let mut i = 0usize;
+    let mut next_index = 1usize;
+    while i < z.len() {
+        // findNextHostParameter: the text before the next variable token
+        let mut n = 0usize;
+        let mut ntoken = 0usize;
+        while i + n < z.len() {
+            let (len, t) = sqlite3_get_token(&z[i + n..]);
+            if len == 0 {
+                n = z.len() - i;
+                break;
+            }
+            if t == TK_VARIABLE {
+                ntoken = len;
+                break;
+            }
+            n += len;
+        }
+        out.push_str(&raw[i..i + n]);
+        i += n;
+        if ntoken == 0 || i >= z.len() {
+            break;
+        }
+        let tok = &raw[i..i + ntoken];
+        let idx = if tok.starts_with('?') {
+            if ntoken > 1 { tok[1..].parse::<usize>().unwrap_or(0) } else { next_index }
+        } else {
+            named.get(tok).copied().unwrap_or(0)
+        };
+        i += ntoken;
+        next_index = next_index.max(idx + 1);
+        match idx.checked_sub(1).and_then(|k| params.get(k)) {
+            None | Some(Value::Null) => out.push_str("NULL"),
+            Some(Value::Integer(v)) => out.push_str(&v.to_string()),
+            Some(Value::Real(r)) => {
+                let b = sqliters_vdbe::printf::sqlite_printf(b"%!.15g", &[Value::Real(*r)]).unwrap_or_default();
+                out.push_str(&String::from_utf8_lossy(&b));
+            }
+            Some(Value::Text(t)) => {
+                out.push('\'');
+                out.push_str(&t.replace('\'', "''"));
+                out.push('\'');
+            }
+            Some(Value::Blob(b)) => {
+                out.push_str("x'");
+                for byte in b {
+                    out.push_str(&format!("{byte:02x}"));
+                }
+                out.push('\'');
+            }
+        }
+    }
+    out
 }
