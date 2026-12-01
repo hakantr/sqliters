@@ -3748,7 +3748,31 @@ impl<'scope> TclInterp<'scope> {
         if args.is_empty() {
             return Err(TclControl::Error("wrong # args to file".to_string()));
         }
-        match args[0].as_str() {
+        // (`file` is an ensemble: a subcommand may be abbreviated to a unique prefix)
+        const SUBCOMMANDS: [&str; 34] = [
+            "atime", "attributes", "channels", "copy", "delete", "dirname", "executable",
+            "exists", "extension", "isdirectory", "isfile", "join", "link", "lstat", "mkdir",
+            "mtime", "nativename", "normalize", "owned", "pathtype", "readable", "readlink",
+            "rename", "rootname", "separator", "size", "split", "stat", "system", "tail",
+            "tempfile", "type", "volumes", "writable",
+        ];
+        let sub = args[0].as_str();
+        let sub = if SUBCOMMANDS.contains(&sub) {
+            sub
+        } else {
+            let mut matches = SUBCOMMANDS.iter().filter(|c| !sub.is_empty() && c.starts_with(sub));
+            match (matches.next(), matches.next()) {
+                (Some(only), None) => only,
+                _ => {
+                    let (last, init) = SUBCOMMANDS.split_last().expect("subcommands");
+                    return Err(TclControl::Error(format!(
+                        "unknown or ambiguous subcommand \"{sub}\": must be {}, or {last}",
+                        init.join(", ")
+                    )));
+                }
+            }
+        };
+        match sub {
             "exists" => {
                 let p = self.resolve_path(args.get(1).map_or("", String::as_str));
                 Ok(if p.exists() { "1" } else { "0" }.to_string())
