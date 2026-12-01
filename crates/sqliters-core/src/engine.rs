@@ -12528,6 +12528,14 @@ struct SingleVtabQueryInfo<'a> {
     /// gives the planner (covering-index scans, ORDER BY through an index) — i.e. the rows come
     /// in the order C's plan produces them.
     plan_ctx: Option<(&'a [ResultColumn], &'a [OrderByTerm])>,
+    /// For a grouped single-table SELECT: every expression the scan must supply (result
+    /// columns, GROUP BY, HAVING, ORDER BY) as result columns, so a base table is planned as
+    /// wherePathSolver plans it (a covering index scan where one covers them); the groups take
+    /// their rows in that scan order.
+    group_plan_projection: Option<Vec<ResultColumn>>,
+    /// The GROUP BY terms as the order the scan may deliver (WHERE_GROUPBY: an index that
+    /// gives the groups in order saves the sorter).
+    group_plan_order: Vec<OrderByTerm>,
     allow_local_exists_covering: bool,
     allow_wr_autoindex_covering: bool,
     allow_reverse_index_order: bool,
@@ -12581,8 +12589,25 @@ impl<'a> SingleVtabQueryInfo<'a> {
         }
         if group_by.is_empty() && having.is_none() && windows.is_empty() {
             info.plan_ctx = Some((projection, order_by));
+        } else if !group_by.is_empty() && windows.is_empty() {
+            let as_column = |e: &Expr| ResultColumn::Expr { expr: e.clone(), alias: None, span_text: None };
+            let mut needed: Vec<ResultColumn> = projection.to_vec();
+            needed.extend(group_by.iter().map(as_column));
+            needed.extend(having.map(as_column));
+            needed.extend(order_by.iter().map(|ob| as_column(&ob.expr)));
+            info.group_plan_projection = Some(needed);
+            info.group_plan_order = group_by
+                .iter()
+                .map(|e| OrderByTerm { expr: e.clone(), desc: false, nulls_last: None })
+                .collect();
         }
         info
+    }
+
+    /// The result columns and ORDER BY a base table is planned with: those of a plain SELECT,
+    /// or every expression a grouped SELECT reads (with no ORDER BY for the scan).
+    fn base_table_plan_ctx(&self) -> Option<(&[ResultColumn], &[OrderByTerm])> {
+        self.plan_ctx.or_else(|| self.group_plan_projection.as_deref().map(|p| (p, &self.group_plan_order[..])))
     }
 
     fn record_col_name(&mut self, name: &str) {
@@ -18542,7 +18567,7 @@ fn eval_table_or_subquery(
                         let p = if matches!(indexed_by, Some(IndexHint::NotIndexed)) {
                             AccessPlan::FullScan
                         } else {
-                            let query_ctx = vtab_query_info.and_then(|q| q.plan_ctx);
+                            let query_ctx = vtab_query_info.and_then(SingleVtabQueryInfo::base_table_plan_ctx);
                             choose_access_plan_with_context(
                                 &tbl,
                                 &slot_ref.name,
@@ -18884,7 +18909,7 @@ fn read_table_with_plan_ctx(
     let db_page_count = bt_ref.pager().page_count();
     let db_enc = bt_ref.encoding();
     let slot_name = slot_ref.name.clone();
-    let query_ctx = query_info.and_then(|info| info.plan_ctx);
+    let query_ctx = query_info.and_then(SingleVtabQueryInfo::base_table_plan_ctx);
     let reverse_plain = reverse_plain_rowid_scan(ctx, db_id, tbl, where_hint, query_info);
 
     if let Some(hint) = indexed_by {
