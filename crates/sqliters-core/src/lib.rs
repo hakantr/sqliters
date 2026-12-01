@@ -8131,7 +8131,6 @@ fn apply_select_column_names(
     machine: Option<&sqliters_vdbe::vdbeaux::Program>,
 ) -> bool {
     use sqliters_codegen::consts::{SQLITE_FullColNames, SQLITE_ShortColNames};
-    use sqliters_syntax::{SelectCore, TableOrSubquery};
 
     if inner.db_set.c_flags_toggled() & (SQLITE_FullColNames | SQLITE_ShortColNames) == 0
         || artifacts.category != Some(StmtCategory::Read)
@@ -8147,20 +8146,11 @@ fn apply_select_column_names(
     } else {
         None
     };
-    let Some(Stmt::Select(select)) = artifacts.stmt.as_ref() else {
+    // (generateColumnNames: any SELECT, joins and FROM sub-queries included - the `*` of
+    // several sources expands to "alias.column" names under full_column_names)
+    let Some(Stmt::Select(_)) = artifacts.stmt.as_ref() else {
         return false;
     };
-    let SelectCore::Select { from: Some(from), .. } = &select.body.head else {
-        return false;
-    };
-    let TableOrSubquery::Table { name, table_args: None, .. } = &from.head else {
-        return false;
-    };
-    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !from.joins.is_empty()
-        || inner.db_set.find_user_table_in_set(name).is_none()
-    {
-        return false;
-    }
 
     let names = if let Some(program) = machine {
         vdbe_host::column_names(program)
