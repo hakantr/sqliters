@@ -524,15 +524,17 @@ fn step4a_all_creation_body_and_raise_rejection_rules() {
         assert_differential_error(sandbox.path(), label, base_setup, bad_sql);
     }
 
-    // Also verify our architectural requirement (`implementation_plan.md:661`):
-    // Qualified DML target inside a `TEMP` trigger is ALSO rejected with the exact message!
+    // A qualified DML target is allowed inside a `TEMP` trigger (C checks it only for triggers
+    // stored in a database schema), and rejected in an ordinary one.
     let conn = Connection::open_in_memory().unwrap();
     conn.execute(base_setup).unwrap();
-    let temp_qdml_err = conn
-        .execute("CREATE TEMP TRIGGER tr_temp_qdml AFTER INSERT ON t1 BEGIN INSERT INTO aux.t_aux VALUES(1); END;")
+    conn.execute("CREATE TEMP TRIGGER tr_temp_qdml AFTER INSERT ON t1 BEGIN INSERT INTO aux.t_aux VALUES(1); END;")
+        .unwrap();
+    let qdml_err = conn
+        .execute("CREATE TRIGGER tr_qdml AFTER INSERT ON t1 BEGIN INSERT INTO aux.t_aux VALUES(1); END;")
         .unwrap_err();
     assert_eq!(
-        temp_qdml_err.message,
+        qdml_err.message,
         "qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers"
     );
 
