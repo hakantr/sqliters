@@ -820,8 +820,10 @@ fn blob_read_write_inline_and_multipage_overflow_savepoint_rollback_and_wal() {
         let abort_err = rw.read_at(&mut verify_overwritten, 0).unwrap_err();
         assert_eq!(abort_err.code, ErrorCode::Abort);
 
-        // `rw.reopen(1)` re-binds to row 1 and sees the pre-savepoint `pattern`!
-        rw.reopen(1).unwrap();
+        // (C: the failed read above finalized the blob's statement - blobReadWrite() on
+        // SQLITE_ABORT - so reopen fails too; a new handle is opened on row 1)
+        assert_eq!(rw.reopen(1).unwrap_err().code, ErrorCode::Abort);
+        rw = conn.blob_open("main", "blobs", "large", 1, true).unwrap();
         let mut full_readback = vec![0u8; 12_000];
         rw.read_at(&mut full_readback, 0).unwrap();
         assert_eq!(full_readback, pattern);
@@ -880,8 +882,11 @@ fn blob_expiry_on_row_mutation_reopen_and_schema_invalidation() {
     let err = blob_20.write_at(&[1, 2, 3], 0).unwrap_err();
     assert_eq!(err.code, ErrorCode::Abort);
 
-    // 3. `blob_20.reopen(20)` recovers from row-level expiry and picks up the new 4-byte length!
-    blob_20.reopen(20).unwrap();
+    // 3. A handle on row 20 picks up the new 4-byte length.
+    // (C: the failed read above finalized the blob's statement - blobReadWrite() on
+    // SQLITE_ABORT - so reopen fails too; a new handle is opened on row 20)
+    assert_eq!(blob_20.reopen(20).unwrap_err().code, ErrorCode::Abort);
+    blob_20 = conn.blob_open("main", "c", "data", 20, true).unwrap();
     assert_eq!(blob_20.len(), 4);
     let mut buf4 = [0u8; 4];
     blob_20.read_at(&mut buf4, 0).unwrap();
@@ -895,8 +900,11 @@ fn blob_expiry_on_row_mutation_reopen_and_schema_invalidation() {
     blob_20.read_at(&mut buf4, 0).unwrap();
     assert_eq!(buf4, [0x99, 0x88, 0x77, 0x66]);
 
-    // `blob_10.reopen(30)` switches `blob_10` to row 30!
-    blob_10.reopen(30).unwrap();
+    // A handle on row 30.
+    // (C: the failed read above finalized the blob's statement - blobReadWrite() on
+    // SQLITE_ABORT - so reopen fails too; a new handle is opened on row 30)
+    assert_eq!(blob_10.reopen(30).unwrap_err().code, ErrorCode::Abort);
+    blob_10 = conn.blob_open("main", "c", "data", 30, false).unwrap();
     blob_10.read_at(&mut buf3, 0).unwrap();
     assert_eq!(buf3, [0x30, 0x30, 0x30]);
 
@@ -907,7 +915,10 @@ fn blob_expiry_on_row_mutation_reopen_and_schema_invalidation() {
         blob_10.read_at(&mut buf3, 0).unwrap_err().code,
         ErrorCode::Abort
     );
-    blob_10.reopen(30).unwrap();
+    // (C: the failed read above finalized the blob's statement - blobReadWrite() on
+    // SQLITE_ABORT - so reopen fails too; a new handle is opened on row 30)
+    assert_eq!(blob_10.reopen(30).unwrap_err().code, ErrorCode::Abort);
+    blob_10 = conn.blob_open("main", "c", "data", 30, false).unwrap();
 
     conn.execute(
         "INSERT INTO c VALUES (30, 2, X'DDEEFF')
@@ -918,7 +929,10 @@ fn blob_expiry_on_row_mutation_reopen_and_schema_invalidation() {
         blob_10.read_at(&mut buf3, 0).unwrap_err().code,
         ErrorCode::Abort
     );
-    blob_10.reopen(30).unwrap();
+    // (C: the failed read above finalized the blob's statement - blobReadWrite() on
+    // SQLITE_ABORT - so reopen fails too; a new handle is opened on row 30)
+    assert_eq!(blob_10.reopen(30).unwrap_err().code, ErrorCode::Abort);
+    blob_10 = conn.blob_open("main", "c", "data", 30, false).unwrap();
     blob_10.read_at(&mut buf3, 0).unwrap();
     assert_eq!(buf3, [0xDD, 0xEE, 0xFF]);
 
@@ -1017,14 +1031,17 @@ fn blob_trigger_expiry_table_clear_vacuum_detach_and_drop_table() {
     blob_2.read_at(&mut buf2, 0).unwrap();
     assert_eq!(buf2, [0x03, 0x04]);
 
-    // 2. `DELETE FROM main_t;` (`OP_Clear`) expires all blobs on `main_t`, but `reopen` works after inserting a new row.
+    // 2. `DELETE FROM main_t;` (`OP_Clear`) expires all blobs on `main_t`; a handle opens on a new row.
     conn.execute("DELETE FROM main_t; INSERT INTO main_t VALUES (5, X'5566');")
         .unwrap();
     assert_eq!(
         blob_2.read_at(&mut buf2, 0).unwrap_err().code,
         ErrorCode::Abort
     );
-    blob_1.reopen(5).unwrap();
+    // (C: the failed read above finalized the blob's statement - blobReadWrite() on
+    // SQLITE_ABORT - so reopen fails too; a new handle is opened on row 5)
+    assert_eq!(blob_1.reopen(5).unwrap_err().code, ErrorCode::Abort);
+    blob_1 = conn.blob_open("main", "main_t", "b", 5, false).unwrap();
     blob_1.read_at(&mut buf2, 0).unwrap();
     assert_eq!(buf2, [0x55, 0x66]);
     blob_1.close().unwrap();
