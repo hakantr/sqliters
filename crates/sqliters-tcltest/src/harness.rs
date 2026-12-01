@@ -8166,6 +8166,15 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
                         |value| value_to_tcl_scalar(value, &nullvalue),
                     )
                 };
+                // (dbEvalColumnValue: an INTEGER or REAL column is a wide-int or double object,
+                // whose representation a function returning it passes on to SQL)
+                if !exists && let Some(reps) = interp.numeric_reps.as_mut() {
+                    match row.get(0) {
+                        Some(sqliters_types::Value::Integer(_)) => { reps.insert(value.text.clone(), false); }
+                        Some(sqliters_types::Value::Real(_)) => { reps.insert(value.text.clone(), true); }
+                        _ => {}
+                    }
+                }
                 interp.last_result_is_bytearray = value.bytearray;
                 return Ok(value.text);
             }
