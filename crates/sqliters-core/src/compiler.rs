@@ -2577,11 +2577,64 @@ fn expr_covered_by_index_with_mode(
     alias: Option<&str>,
     require_direct: bool,
 ) -> bool {
-    if index_slot_for_expr(idx, expr, tbl, schema_name, alias).is_some() {
+    expr_covered_by_index_subt(expr, idx, tbl, schema_name, alias, require_direct, false)
+}
+
+/// The SQLITE_RESULT_SUBTYPE / SQLITE_SUBTYPE flags of a built-in function (`None` for one the
+/// table does not have).
+fn builtin_function_flags(name: &str, n_arg: usize) -> Option<u32> {
+    sqliters_codegen::builtin_funcs::BUILTIN_FUNCS
+        .iter()
+        .filter(|f| f.0.eq_ignore_ascii_case(name))
+        .find(|f| f.1 < 0 || f.1 as usize == n_arg)
+        .map(|f| f.2)
+}
+
+/// sqlite3ExprCanReturnSubtype(): a function with SQLITE_RESULT_SUBTYPE somewhere under
+/// functions, CASE, unary +, COLLATE and CAST.
+fn expr_can_return_subtype(expr: &Expr) -> bool {
+    match expr {
+        Expr::FunctionCall { name, args, .. } => {
+            builtin_function_flags(name, args.all_exprs().count())
+                .is_some_and(|f| f & sqliters_codegen::consts::SQLITE_RESULT_SUBTYPE as u32 != 0)
+                || args.all_exprs().any(expr_can_return_subtype)
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_some_and(expr_can_return_subtype)
+                || branches.iter().any(|(w, t)| expr_can_return_subtype(w) || expr_can_return_subtype(t))
+                || else_expr.as_deref().is_some_and(expr_can_return_subtype)
+        }
+        Expr::Unary { op: UnaryOp::Plus, expr } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+            expr_can_return_subtype(expr)
+        }
+        _ => false,
+    }
+}
+
+/// [`expr_covered_by_index_with_mode`] with `subt_arg`: the expression is an argument of a
+/// function that may read subtypes (EP_SubtArg), so an index value of it is not used when it
+/// can return a subtype (sqlite3IndexedExprLookup): its operands must be covered instead.
+fn expr_covered_by_index_subt(
+    expr: &Expr,
+    idx: &IndexSchema,
+    tbl: &TableSchema,
+    schema_name: &str,
+    alias: Option<&str>,
+    require_direct: bool,
+    subt_arg: bool,
+) -> bool {
+    if index_slot_for_expr(idx, expr, tbl, schema_name, alias).is_some()
+        && !(subt_arg && expr_can_return_subtype(expr))
+    {
         return true;
     }
     let covered = |subexpr| {
-        expr_covered_by_index_with_mode(subexpr, idx, tbl, schema_name, alias, require_direct)
+        expr_covered_by_index_subt(subexpr, idx, tbl, schema_name, alias, require_direct, false)
+    };
+    // (resolveSetExprSubtypeArg: the arguments of a SQLITE_SUBTYPE function, or of a function
+    // that is itself such an argument, through unary + too)
+    let covered_arg = |subexpr, parent_subt: bool| {
+        expr_covered_by_index_subt(subexpr, idx, tbl, schema_name, alias, require_direct, parent_subt)
     };
     match expr {
         Expr::Null
@@ -2606,6 +2659,7 @@ fn expr_covered_by_index_with_mode(
                 false
             }
         }
+        Expr::Unary { op: UnaryOp::Plus, expr: inner } => covered_arg(inner, subt_arg),
         Expr::Unary { expr: inner, .. }
         | Expr::Collate { expr: inner, .. }
         | Expr::IsNull { expr: inner, .. }
@@ -2661,8 +2715,11 @@ fn expr_covered_by_index_with_mode(
             .iter()
             .all(|e| covered(e)),
         Expr::FunctionCall {
-            args, filter, over, ..
+            name, args, filter, over, ..
         } => {
+            let subt_args = subt_arg
+                || builtin_function_flags(name, args.all_exprs().count())
+                    .is_some_and(|f| f & sqliters_codegen::consts::SQLITE_SUBTYPE as u32 != 0);
             let over_ok = match over {
                 None => true,
                 Some(WindowRef::Name(_)) => false,
@@ -2681,7 +2738,7 @@ fn expr_covered_by_index_with_mode(
             if !over_ok {
                 return false;
             }
-            let args_ok = args.all_exprs().all(|e| covered(e));
+            let args_ok = args.all_exprs().all(|e| covered_arg(e, subt_args));
             let filter_ok = filter
                 .as_deref()
                 .is_none_or(|f| covered(f));
