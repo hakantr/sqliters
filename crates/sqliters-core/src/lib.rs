@@ -1256,7 +1256,7 @@ pub(crate) struct ConnectionInner {
     pub(crate) count_changes: bool,
     pub(crate) wal_autocheckpoint_threshold: i32,
     pub(crate) c_error_byte_offset: i32,
-    #[cfg(feature = "test-diagnostics")]
+    /// `db->dbOptFlags`: the optimizations SQLITE_TESTCTRL_OPTIMIZATIONS disabled.
     c_test_optimization_disable_mask: u32,
     // An ordinary prepare or read error may outlive a later successful API call.
     c_retained_error_message: Option<String>,
@@ -4108,7 +4108,6 @@ impl Connection {
             count_changes: false,
             wal_autocheckpoint_threshold: SQLITE_DEFAULT_WAL_AUTOCHECKPOINT,
             c_error_byte_offset: -1,
-            #[cfg(feature = "test-diagnostics")]
             c_test_optimization_disable_mask: 0,
             c_retained_error_message: None,
             c_connection_diagnostic_code: ErrorCode::Ok,
