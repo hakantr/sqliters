@@ -4615,7 +4615,11 @@ impl<'scope> TclInterp<'scope> {
             if let Some(mut ch) = self.channels.remove(id) {
                 self.readable_events.retain(|(channel, _)| channel != id);
                 ch.close_bounded();
+            } else if !matches!(id.as_str(), "stdin" | "stdout" | "stderr") {
+                return Err(TclControl::Error(format!("can not find channel named \"{id}\"")));
             }
+        } else {
+            return Err(TclControl::Error("wrong # args: should be \"close channelId ?direction?\"".to_owned()));
         }
         Ok(String::new())
     }

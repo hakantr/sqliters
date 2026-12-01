@@ -268,6 +268,8 @@ enum StmtSlot {
 
 const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3", "sqlite3"),
+    // (tclsqlite.c: the undocumented "sqlite" alias of legacy scripts)
+    ("sqlite", "sqlite3"),
     ("run_thread_tests", "run_thread_tests"),
     ("sqlthread", "sqlthread"),
     ("do_test", "do_test"),
