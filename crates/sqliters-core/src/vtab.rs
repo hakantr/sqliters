@@ -2,7 +2,7 @@
 //! and eponymous `pragma_*` virtual table modules (`sqlite/src/vtab.c`, `pragma.c`, `dbstat.c`).
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use sqliters_ext::{
@@ -15,9 +15,9 @@ use sqliters_syntax::{
     parse_one,
 };
 use sqliters_types::{
-    DatabaseId, ErrorCode, Pgno, Result, SqliteError, VTabConfigOption, VTabConflictMode,
+    DatabaseId, ErrorCode, Result, SqliteError, VTabConfigOption, VTabConflictMode,
     VTabConstraintOp, VTabHostContext, VTabIndexInfo, VTabRiskFlags, VTabUpdateOperation, Value,
-    VirtualCursor, VirtualTable, VirtualTableModule, get_varint,
+    VirtualCursor, VirtualTable, VirtualTableModule,
 };
 
 use crate::db_set::{DatabaseSet, RelationRef};
@@ -3587,6 +3587,7 @@ impl VirtualTable for DbStatTable {
             default_schema: self.default_schema.clone(),
             rows: Vec::new(),
             pos: 0,
+            pending_error: None,
         }))
     }
 }
@@ -3649,99 +3650,34 @@ fn stat_best_index(info: &mut VTabIndexInfo) -> Result<()> {
     }
 
 
-impl DbStatCursor {
-    /// The pages of database `args[0]` (idxNum 0x01, else the table's database) as the
-    /// engine's dbstat helper lists them; with idxNum 0x02 one aggregate row per b-tree.
-    fn load_rows(&mut self, ctx: &mut dyn VTabHostContext, idx_num: i32, args: &[Value]) -> Result<()> {
-        let mut arg_pos = 0usize;
-        let schema_arg = if (idx_num & 0x01) != 0 {
-
-            let v = args.get(arg_pos).map(Value::to_text_lossy);
-            arg_pos += 1;
-            v
-        } else {
-            self.default_schema.clone()
-        };
-        let agg_arg = if (idx_num & 0x02) != 0 {
-            let v = args.get(arg_pos);
-            v.is_some_and(|val| val.truthiness() == Some(true) || val.to_integer_lossy() != 0)
-        } else {
-            false
-        };
-
-        let target_schema = schema_arg.unwrap_or_else(|| ctx.db_name().to_owned());
-        // Query an internal helper or inspect via CoreVTabHostContext
-        let sql = format!(
-            "PRAGMA {}.__sqliters_internal_dbstat({})",
-            quote_ident(&target_schema),
-            i32::from(agg_arg)
-        );
-        let raw_rows = ctx.query_sql(&sql, &[])?;
-        self.rows = raw_rows
-            .into_iter()
-            .filter_map(|r| {
-                if r.len() < 12 {
-                    return None;
-                }
-                Some(DbStatRow {
-                    name: r[0].to_text_lossy(),
-                    path: if r[1].is_null() {
-                        None
-                    } else {
-                        Some(r[1].to_text_lossy())
-                    },
-                    pageno: r[2].to_integer_lossy(),
-                    pagetype: if r[3].is_null() {
-                        None
-                    } else {
-                        Some(r[3].to_text_lossy())
-                    },
-                    ncell: r[4].to_integer_lossy(),
-                    payload: r[5].to_integer_lossy(),
-                    unused: r[6].to_integer_lossy(),
-                    mx_payload: r[7].to_integer_lossy(),
-                    pgoffset: if r[8].is_null() {
-                        None
-                    } else {
-                        Some(r[8].to_integer_lossy())
-                    },
-                    pgsize: r[9].to_integer_lossy(),
-                    schema: r[10].to_text_lossy(),
-                    aggregate: r[11].to_integer_lossy(),
-                })
-            })
-            .collect();
-        self.pos = 0;
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone)]
-struct DbStatRow {
-    name: String,
-    path: Option<String>,
-    pageno: i64,
-    pagetype: Option<String>,
-    ncell: i64,
-    payload: i64,
-    unused: i64,
-    mx_payload: i64,
-    pgoffset: Option<i64>,
-    pgsize: i64,
-    schema: String,
-    aggregate: i64,
-}
-
 #[derive(Debug)]
 struct DbStatCursor {
     default_schema: Option<String>,
-    rows: Vec<DbStatRow>,
+    /// the rows of the scan (`statColumn()` values) and their rowids
+    rows: Vec<(Vec<Value>, i64)>,
     pos: usize,
+    /// the error `statNext()` returns after the last row
+    pending_error: Option<SqliteError>,
+}
+
+impl DbStatCursor {
+    /// `sqlite3FindDbName()`: the name of the attached database `name` (case-insensitive;
+    /// the last match wins, and "main" names the first).
+    fn find_db_name(ctx: &mut dyn VTabHostContext, name: &str) -> Option<String> {
+        let rows = ctx.query_sql("SELECT seq, name FROM pragma_database_list", &[]).ok()?;
+        let dbs: Vec<(i64, String)> =
+            rows.into_iter().map(|r| (r[0].to_integer_lossy(), r[1].to_text_lossy())).collect();
+        dbs.iter()
+            .rev()
+            .find(|(seq, n)| n.eq_ignore_ascii_case(name) || (*seq == 0 && name.eq_ignore_ascii_case("main")))
+            .map(|(_, n)| n.clone())
+    }
 }
 
 impl VirtualCursor for DbStatCursor {
     /// `statFilter()` of dbstat.c with the plan of `statBestIndex()` (idxNum 0x01 schema=,
-    /// 0x02 name=, 0x04 aggregate=, 0x08 ORDER BY name; the arguments in that order).
+    /// 0x02 name=, 0x04 aggregate=, 0x08 ORDER BY name; the arguments in that order), then
+    /// `statNext()` over each b-tree its query lists (the engine walks one b-tree per call).
     fn filter_c(
         &mut self,
         ctx: &mut dyn VTabHostContext,
@@ -3750,79 +3686,78 @@ impl VirtualCursor for DbStatCursor {
         args: &[Value],
         _in_lists: &[Option<Vec<Value>>],
     ) -> Result<()> {
+        self.rows.clear();
+        self.pos = 0;
+        self.pending_error = None;
         let mut i_arg = 0usize;
-        let mut eng_idx = 0i32;
-        let mut eng_args: Vec<Value> = Vec::new();
-        if idx_num & 0x01 != 0 {
+        let schema = if idx_num & 0x01 != 0 {
             // "pCsr->iDb = sqlite3FindDbName(pTab->db, zDbase); if( pCsr->iDb<0 ){ isEof }"
             let v = args.get(i_arg).cloned().unwrap_or(Value::Null);
             i_arg += 1;
             if v.is_null() {
-                self.rows.clear();
-                self.pos = 0;
                 return Ok(());
             }
-            eng_idx |= 0x01;
-            eng_args.push(v);
-        }
+            match Self::find_db_name(ctx, &v.to_text_lossy()) {
+                Some(n) => n,
+                None => return Ok(()),
+            }
+        } else {
+            self.default_schema.clone().unwrap_or_else(|| ctx.db_name().to_owned())
+        };
         let mut z_name: Option<String> = None;
         if idx_num & 0x02 != 0 {
-            // "zName = (const char*)sqlite3_value_text(argv[iArg++]);" (NULL: no WHERE)
             let v = args.get(i_arg).cloned().unwrap_or(Value::Null);
             i_arg += 1;
             if !v.is_null() {
                 z_name = Some(v.to_text_lossy());
             }
         }
-        if idx_num & 0x04 != 0 {
-            // "pCsr->isAgg = sqlite3_value_double(argv[iArg++])!=0.0;"
-            let v = args.get(i_arg).cloned().unwrap_or(Value::Null);
-            eng_idx |= 0x02;
-            eng_args.push(Value::Integer(i64::from(v.to_real_lossy() != 0.0)));
-        }
-        match self.load_rows(ctx, eng_idx, &eng_args) {
-            Ok(()) => {}
-            Err(e) if e.message.starts_with("unknown database") => {
-                self.rows.clear();
-                self.pos = 0;
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        }
-        // The b-trees in the order of C's query: "SELECT 'sqlite_schema' AS name, ... UNION
-        // ALL SELECT name, rootpage, type FROM "%w".sqlite_schema WHERE rootpage!=0" (the
-        // engine's aggregate rows come sorted by name); the pages of one b-tree keep their order.
-        let schema = match eng_args.first() {
-            Some(v) if eng_idx & 0x01 != 0 => v.to_text_lossy(),
-            _ => self.default_schema.clone().unwrap_or_else(|| ctx.db_name().to_owned()),
-        };
-        // statNext: "nPage = sqlite3BtreeLastPage(pBt); if( nPage==0 ){ pCsr->isEof = 1; ..."
-        let page_count_sql = format!("PRAGMA {}.page_count", quote_ident(&schema));
-        if ctx
-            .query_sql(&page_count_sql, &[])
-            .ok()
-            .and_then(|r| r.into_iter().next())
-            .and_then(|r| r.into_iter().next())
-            .is_some_and(|v| v.to_integer_lossy() == 0)
-        {
-            self.rows.clear();
-            self.pos = 0;
-            return Ok(());
-        }
-        let order_sql = format!("SELECT name FROM {}.sqlite_schema WHERE rootpage!=0", quote_ident(&schema));
-        if let Ok(order) = ctx.query_sql(&order_sql, &[]) {
-            let mut names: Vec<String> = vec!["sqlite_schema".to_owned()];
-            names.extend(order.into_iter().filter_map(|r| r.first().map(Value::to_text_lossy)));
-            let pos = |n: &str| names.iter().position(|x| x == n).unwrap_or(usize::MAX);
-            self.rows.sort_by_key(|r| pos(&r.name));
-        }
-        if let Some(n) = z_name {
-            // "WHERE name=%Q" (BINARY)
-            self.rows.retain(|r| r.name == n);
+        // "pCsr->isAgg = sqlite3_value_double(argv[iArg++])!=0.0;"
+        let is_agg = idx_num & 0x04 != 0 && args.get(i_arg).is_some_and(|v| v.to_real_lossy() != 0.0);
+        let mut sql = format!(
+            "SELECT * FROM (SELECT 'sqlite_schema' AS name,1 AS rootpage,'table' AS type UNION ALL SELECT name,rootpage,type FROM \"{}\".sqlite_schema WHERE rootpage!=0)",
+            schema.replace('"', "\"\"")
+        );
+        if let Some(n) = &z_name {
+            sql.push_str(&format!("WHERE name='{}'", n.replace('\'', "''")));
         }
         if idx_num & 0x08 != 0 {
-            // " ORDER BY name" (the pages of one b-tree stay in path order)
-            self.rows.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+            sql.push_str(" ORDER BY name");
+        }
+        let roots = ctx.query_sql(&sql, &[])?;
+        'roots: for r in roots {
+            let name = r.first().cloned().unwrap_or(Value::Null);
+            // (u32)sqlite3_column_int64(pCsr->pStmt, 1)
+            let root = r.get(1).map_or(0, Value::to_integer_lossy) as u32;
+            let walk_sql = format!(
+                "PRAGMA \"{}\".__sqliters_internal_dbstat('{}:{root}')",
+                schema.replace('"', "\"\""),
+                u8::from(is_agg)
+            );
+            for w in ctx.query_sql(&walk_sql, &[])? {
+                match w.first().map(Value::to_text_lossy).as_deref() {
+                    Some("row") => {
+                        let mut row = Vec::with_capacity(12);
+                        row.push(name.clone());
+                        row.extend_from_slice(&w[1..10]);
+                        row.push(Value::Text(schema.clone()));
+                        row.push(Value::Integer(i64::from(is_agg)));
+                        self.rows.push((row, w[10].to_integer_lossy()));
+                    }
+                    Some("error") => {
+                        let code = ErrorCode::from_raw_primary(w[2].to_integer_lossy() as i32);
+                        self.pending_error = Some(SqliteError::new(code, w[1].to_text_lossy()));
+                        break 'roots;
+                    }
+                    // an empty database: the scan ends
+                    _ => break 'roots,
+                }
+            }
+        }
+        if self.rows.is_empty()
+            && let Some(e) = self.pending_error.take()
+        {
+            return Err(e);
         }
         Ok(())
     }
@@ -3841,6 +3776,11 @@ impl VirtualCursor for DbStatCursor {
         if self.pos < self.rows.len() {
             self.pos += 1;
         }
+        if self.pos >= self.rows.len()
+            && let Some(e) = self.pending_error.take()
+        {
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -3849,394 +3789,436 @@ impl VirtualCursor for DbStatCursor {
     }
 
     fn column(&self, col_idx: usize) -> Result<Value> {
-        let Some(row) = self.rows.get(self.pos) else {
-            return Ok(Value::Null);
-        };
-        let val = match col_idx {
-            0 => Value::Text(row.name.clone()),
-            1 => row.path.clone().map_or(Value::Null, Value::Text),
-            2 => Value::Integer(row.pageno),
-            3 => row.pagetype.clone().map_or(Value::Null, Value::Text),
-            4 => Value::Integer(row.ncell),
-            5 => Value::Integer(row.payload),
-            6 => Value::Integer(row.unused),
-            7 => Value::Integer(row.mx_payload),
-            8 => row.pgoffset.map_or(Value::Null, Value::Integer),
-            9 => Value::Integer(row.pgsize),
-            10 => Value::Text(row.schema.clone()),
-            11 => Value::Integer(row.aggregate),
-            _ => Value::Null,
-        };
-        Ok(val)
+        Ok(self.rows.get(self.pos).and_then(|(r, _)| r.get(col_idx).cloned()).unwrap_or(Value::Null))
     }
 
+    /// `statRowid()`: the page number (the last page seen, for an aggregate row)
     fn rowid(&self) -> Result<i64> {
-        Ok((self.pos + 1) as i64)
+        Ok(self.rows.get(self.pos).map_or(0, |(_, rowid)| *rowid))
     }
 }
 
-/// Computes `dbstat` rows directly from the B-Tree pages of `db_id` in `db_set`.
-pub fn compute_dbstat_rows_for_slot(
-    db_set: &mut DatabaseSet,
-    db_id: DatabaseId,
-    aggregate: bool,
-) -> Result<Vec<Vec<Value>>> {
-    let schema_name = db_set
-        .slot(db_id)
-        .map(|s| s.name.clone())
-        .ok_or_else(|| SqliteError::new(ErrorCode::Error, "unknown database"))?;
+/// The columns of the engine's internal dbstat walk (`PRAGMA __sqliters_internal_dbstat`).
+pub const DBSTAT_WALK_COLUMNS: [&str; 11] =
+    ["kind", "path", "pageno", "pagetype", "ncell", "payload", "unused", "mx_payload", "pgoffset", "pgsize", "rowid"];
 
-    if db_id == DatabaseId::TEMP && db_set.slot(db_id).is_some_and(|s| s.btree.is_none()) {
-        return Ok(Vec::new());
+/// `DBSTAT_PAGE_PADDING_BYTES`: zero bytes after each page copy, so decoding a corrupt
+/// page never reads past its buffer.
+const DBSTAT_PAGE_PADDING_BYTES: usize = 256;
+
+/// `StatCell`: size information for one cell of a b-tree page.
+#[derive(Default)]
+struct StatCell {
+    n_local: i64,
+    i_child_pg: u32,
+    a_ovfl: Vec<u32>,
+    n_last_ovfl: i64,
+    i_ovfl: usize,
+}
+
+/// `StatPage`: one page on the path to the current page.
+#[derive(Default)]
+struct StatPage {
+    i_pgno: u32,
+    a_pg: Vec<u8>,
+    i_cell: usize,
+    z_path: String,
+    flags: u8,
+    n_cell: usize,
+    n_unused: i64,
+    a_cell: Vec<StatCell>,
+    i_right_child_pg: u32,
+    n_mx_payload: i32,
+}
+
+/// The walk of one b-tree by `statNext()` (the cursor's per-btree state and values).
+struct StatWalk {
+    is_agg: bool,
+    pgsz: i64,
+    n_usable: i64,
+    db_size: u32,
+    a_page: Vec<StatPage>,
+    i_page: isize,
+    root: Option<u32>,
+    i_pageno: u32,
+    z_path: Option<String>,
+    z_pagetype: &'static str,
+    n_page: i64,
+    n_cell: i64,
+    n_mx_payload: i32,
+    n_unused: i64,
+    n_payload: i64,
+    i_offset: i64,
+    sz_page: i64,
+}
+
+fn get2byte(a: &[u8], off: usize) -> usize {
+    (usize::from(a.get(off).copied().unwrap_or(0)) << 8) | usize::from(a.get(off + 1).copied().unwrap_or(0))
+}
+
+fn get4byte(a: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([0, 1, 2, 3].map(|i| a.get(off + i).copied().unwrap_or(0)))
+}
+
+/// `sqlite3GetVarint()` over a padded buffer: (value, bytes read).
+fn stat_get_varint(a: &[u8], off: usize) -> (u64, usize) {
+    let byte = |i: usize| u64::from(a.get(off + i).copied().unwrap_or(0));
+    let mut v: u64 = 0;
+    for i in 0..8 {
+        let b = byte(i);
+        v = (v << 7) | (b & 0x7f);
+        if b & 0x80 == 0 {
+            return (v, i + 1);
+        }
+    }
+    ((v << 8) | byte(8), 9)
+}
+
+/// `getVarint32()`: a value too large for 32 bits reads as 0xffffffff.
+fn stat_get_varint32(a: &[u8], off: usize) -> (u32, usize) {
+    let (v, n) = stat_get_varint(a, off);
+    (u32::try_from(v).unwrap_or(u32::MAX), n)
+}
+
+/// `getLocalPayload()`
+fn stat_local_payload(n_usable: i32, flags: u8, n_total: i32) -> i32 {
+    let n_min_local = (n_usable - 12) * 32 / 255 - 23;
+    let n_max_local = if flags == 0x0D { n_usable - 35 } else { (n_usable - 12) * 64 / 255 - 23 };
+    let n_local = n_min_local.wrapping_add(n_total.wrapping_sub(n_min_local) % (n_usable - 4));
+    if n_local > n_max_local { n_min_local } else { n_local }
+}
+
+/// `sqlite3PagerGet()` of a page whose content dbstat copies: page 0 and the locking page
+/// are corrupt, a page past the end of the database reads as zeros.
+fn stat_pager_get(btree: &mut sqliters_btree::Btree, db_size: u32, pgsz: i64, pgno: u32) -> Result<Vec<u8>> {
+    let pager = btree.pager_mut();
+    if pgno == 0 || pgno == pager.lock_byte_page() {
+        return Err(SqliteError::corrupt_bkpt("dbstat page"));
+    }
+    if pgno > db_size {
+        if pgno > pager.mx_pgno() {
+            return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
+        }
+        return Ok(vec![0; pgsz as usize]);
+    }
+    pager.read_page_unchecked(pgno).map(<[u8]>::to_vec)
+}
+
+impl StatWalk {
+    /// `statGetPage()`
+    fn get_page(&mut self, btree: &mut sqliters_btree::Btree, pgno: u32, i: usize) -> Result<()> {
+        let mut data = stat_pager_get(btree, self.db_size, self.pgsz, pgno)?;
+        data.resize(self.pgsz as usize + DBSTAT_PAGE_PADDING_BYTES, 0);
+        self.a_page[i].a_pg = data;
+        Ok(())
     }
 
+    /// `statClearPage()`
+    fn clear_page(&mut self, i: usize) {
+        let a_pg = std::mem::take(&mut self.a_page[i].a_pg);
+        self.a_page[i] = StatPage { a_pg, ..StatPage::default() };
+    }
+
+    /// `statResetCounts()`
+    fn reset_counts(&mut self) {
+        self.n_cell = 0;
+        self.n_mx_payload = 0;
+        self.n_unused = 0;
+        self.n_payload = 0;
+        self.sz_page = 0;
+        self.n_page = 0;
+    }
+
+    /// `statSizeAndOffset()` (no ZIPVFS)
+    fn size_and_offset(&mut self) {
+        self.sz_page += self.pgsz;
+        self.i_offset = self.sz_page.wrapping_mul(i64::from(self.i_pageno.wrapping_sub(1)));
+    }
+
+    /// `statDecodePage()`
+    fn decode_page(&mut self, btree: &mut sqliters_btree::Btree, ip: usize) -> Result<()> {
+        let sz_page = self.pgsz as usize;
+        let n_usable = self.n_usable as i32;
+        let (db_size, pgsz) = (self.db_size, self.pgsz);
+        let p = &mut self.a_page[ip];
+        let a_data_owned = p.a_pg.clone();
+        let a_data = &a_data_owned[..];
+        let hdr = if p.i_pgno == 1 { 100 } else { 0 };
+        p.flags = a_data[hdr];
+        let corrupt = |p: &mut StatPage| {
+            p.flags = 0;
+            p.n_cell = 0;
+            p.a_cell.clear();
+            Ok(())
+        };
+        let (is_leaf, mut n_hdr) = match p.flags {
+            0x0A | 0x0D => (true, 8usize),
+            0x05 | 0x02 => (false, 12usize),
+            _ => return corrupt(p),
+        };
+        if p.i_pgno == 1 {
+            n_hdr += 100;
+        }
+        p.n_cell = get2byte(a_data, hdr + 3);
+        p.n_mx_payload = 0;
+        let mut n_unused = get2byte(a_data, hdr + 5) as i64 - n_hdr as i64 - 2 * p.n_cell as i64;
+        n_unused += i64::from(a_data[hdr + 7]);
+        let mut i_off = get2byte(a_data, hdr + 1);
+        while i_off != 0 {
+            if i_off >= sz_page {
+                return corrupt(p);
+            }
+            n_unused += get2byte(a_data, i_off + 2) as i64;
+            let i_next = get2byte(a_data, i_off);
+            if i_next < i_off + 4 && i_next > 0 {
+                return corrupt(p);
+            }
+            i_off = i_next;
+        }
+        p.n_unused = n_unused;
+        p.i_right_child_pg = if is_leaf { 0 } else { get4byte(a_data, hdr + 8) };
+
+        if p.n_cell > 0 {
+            let mut cells: Vec<StatCell> = Vec::with_capacity(p.n_cell + 1);
+            let flags = p.flags;
+            for i in 0..p.n_cell {
+                let mut cell = StatCell::default();
+                let mut i_off = get2byte(a_data, n_hdr + i * 2);
+                if i_off < n_hdr || i_off >= sz_page {
+                    return corrupt(p);
+                }
+                if !is_leaf {
+                    cell.i_child_pg = get4byte(a_data, i_off);
+                    i_off += 4;
+                }
+                if flags != 0x05 {
+                    let (n_payload, n) = stat_get_varint32(a_data, i_off);
+                    i_off += n;
+                    if flags == 0x0D {
+                        i_off += stat_get_varint(a_data, i_off).1;
+                    }
+                    if n_payload > p.n_mx_payload as u32 {
+                        p.n_mx_payload = n_payload as i32;
+                    }
+                    let n_local = stat_local_payload(n_usable, flags, n_payload as i32);
+                    if n_local < 0 {
+                        return corrupt(p);
+                    }
+                    cell.n_local = i64::from(n_local);
+                    if n_payload > n_local as u32 {
+                        let u4 = (n_usable - 4) as u32;
+                        let n_ovfl = (n_payload.wrapping_sub(n_local as u32).wrapping_add(u4 - 1) / u4) as usize;
+                        if i_off as i64 + i64::from(n_local) + 4 > i64::from(n_usable) || n_payload > 0x7fff_ffff {
+                            return corrupt(p);
+                        }
+                        cell.n_last_ovfl =
+                            i64::from(n_payload) - i64::from(n_local) - (n_ovfl as i64 - 1) * i64::from(u4);
+                        // (each overflow page number is read from the page before it)
+                        cell.a_ovfl.push(get4byte(a_data, i_off + n_local as usize));
+                        for _ in 1..n_ovfl {
+                            let prev = *cell.a_ovfl.last().unwrap_or(&0);
+                            let data = stat_pager_get(btree, db_size, pgsz, prev)?;
+                            cell.a_ovfl.push(get4byte(&data, 0));
+                        }
+                    }
+                }
+                cells.push(cell);
+            }
+            cells.push(StatCell::default());
+            p.a_cell = cells;
+        }
+        Ok(())
+    }
+
+    /// `statNext()`: `Ok(false)` at the end of the walk.
+    fn next(&mut self, btree: &mut sqliters_btree::Btree) -> Result<bool> {
+        self.z_path = None;
+        loop {
+            let rc: Result<()>;
+            if self.i_page < 0 {
+                // Start measuring space on the next btree
+                self.reset_counts();
+                let Some(i_root) = self.root.take() else { return Ok(false) };
+                if self.db_size == 0 {
+                    return Ok(false);
+                }
+                rc = self.get_page(btree, i_root, 0);
+                self.a_page[0].i_pgno = i_root;
+                self.a_page[0].i_cell = 0;
+                if !self.is_agg {
+                    self.a_page[0].z_path = "/".to_owned();
+                }
+                self.i_page = 0;
+                self.n_page = 1;
+            } else {
+                // Continue analyzing the btree previously started
+                let ip = self.i_page as usize;
+                if !self.is_agg {
+                    self.reset_counts();
+                }
+                while self.a_page[ip].i_cell < self.a_page[ip].n_cell {
+                    let ic = self.a_page[ip].i_cell;
+                    while self.a_page[ip].a_cell[ic].i_ovfl < self.a_page[ip].a_cell[ic].a_ovfl.len() {
+                        let cell = &self.a_page[ip].a_cell[ic];
+                        let i_ovfl = cell.i_ovfl;
+                        let last = i_ovfl == cell.a_ovfl.len() - 1;
+                        let n_last = cell.n_last_ovfl;
+                        self.n_page += 1;
+                        self.i_pageno = cell.a_ovfl[i_ovfl];
+                        self.size_and_offset();
+                        if !last {
+                            self.n_payload += self.n_usable - 4;
+                        } else {
+                            self.n_payload += n_last;
+                            self.n_unused += self.n_usable - 4 - n_last;
+                        }
+                        self.a_page[ip].a_cell[ic].i_ovfl += 1;
+                        if !self.is_agg {
+                            self.z_pagetype = "overflow";
+                            self.z_path = Some(format!("{}{:03x}+{:06x}", self.a_page[ip].z_path, ic, i_ovfl));
+                            return Ok(true);
+                        }
+                    }
+                    if self.a_page[ip].i_right_child_pg != 0 {
+                        break;
+                    }
+                    self.a_page[ip].i_cell += 1;
+                }
+                let p = &self.a_page[ip];
+                if p.i_right_child_pg == 0 || p.i_cell > p.n_cell {
+                    self.clear_page(ip);
+                    self.i_page -= 1;
+                    if self.is_agg && self.i_page < 0 {
+                        // the end of an aggregate over the whole btree
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                self.i_page += 1;
+                if self.i_page as usize >= self.a_page.len() {
+                    return Err(SqliteError::corrupt_bkpt("dbstat depth"));
+                }
+                let child = if p.i_cell == p.n_cell { p.i_right_child_pg } else { p.a_cell[p.i_cell].i_child_pg };
+                let child_path = (!self.is_agg).then(|| format!("{}{:03x}/", p.z_path, p.i_cell));
+                self.a_page[ip + 1].i_pgno = child;
+                rc = self.get_page(btree, child, ip + 1);
+                self.n_page += 1;
+                self.a_page[ip + 1].i_cell = 0;
+                if let Some(z) = child_path {
+                    self.a_page[ip + 1].z_path = z;
+                }
+                self.a_page[ip].i_cell += 1;
+            }
+
+            // the values of the page reached
+            rc?;
+            let ip = self.i_page as usize;
+            self.i_pageno = self.a_page[ip].i_pgno;
+            self.decode_page(btree, ip)?;
+            self.size_and_offset();
+            let p = &self.a_page[ip];
+            self.z_pagetype = match p.flags {
+                0x05 | 0x02 => "internal",
+                0x0D | 0x0A => "leaf",
+                _ => "corrupted",
+            };
+            self.n_cell += p.n_cell as i64;
+            self.n_unused += p.n_unused;
+            if p.n_mx_payload > self.n_mx_payload {
+                self.n_mx_payload = p.n_mx_payload;
+            }
+            if !self.is_agg {
+                self.z_path = Some(p.z_path.clone());
+            }
+            let n_payload: i64 = p.a_cell.iter().take(p.n_cell).map(|c| c.n_local).sum();
+            self.n_payload += n_payload;
+            if self.is_agg {
+                continue;
+            }
+            return Ok(true);
+        }
+    }
+
+    /// The row's columns path..pgsize and its rowid (`statColumn()`, `statRowid()`).
+    fn row(&self) -> Vec<Value> {
+        let agg = self.is_agg;
+        vec![
+            Value::Text("row".to_owned()),
+            if agg { Value::Null } else { self.z_path.clone().map_or(Value::Null, Value::Text) },
+            Value::Integer(if agg { self.n_page } else { i64::from(self.i_pageno) }),
+            if agg { Value::Null } else { Value::Text(self.z_pagetype.to_owned()) },
+            Value::Integer(self.n_cell),
+            Value::Integer(self.n_payload),
+            Value::Integer(self.n_unused),
+            Value::Integer(i64::from(self.n_mx_payload)),
+            if agg { Value::Null } else { Value::Integer(self.i_offset) },
+            Value::Integer(self.sz_page),
+            Value::Integer(i64::from(self.i_pageno)),
+        ]
+    }
+}
+
+/// The dbstat rows of one b-tree of `db_id` rooted at `root` (`statNext()` from the row of
+/// its root page until the walk ends): `[kind, path, pageno, pagetype, ncell, payload,
+/// unused, mx_payload, pgoffset, pgsize, rowid]`; kind "row", or a last row "empty" (the
+/// database has no pages: the scan ends) or "error" (pageno the code, path the message).
+pub fn dbstat_btree_rows(db_set: &mut DatabaseSet, db_id: DatabaseId, root: u32, is_agg: bool) -> Result<Vec<Vec<Value>>> {
     let slot = db_set
         .slot_mut(db_id)
         .ok_or_else(|| SqliteError::new(ErrorCode::Error, "unknown database"))?;
+    let pad = |mut r: Vec<Value>| {
+        r.resize(DBSTAT_WALK_COLUMNS.len(), Value::Null);
+        r
+    };
     let Some(ref mut btree) = slot.btree else {
-        return Ok(Vec::new());
+        return Ok(vec![pad(vec![Value::Text("empty".to_owned())])]);
     };
-    let _ = slot.schema.ensure_fresh_in_tx_for_schema(btree, &slot.name);
-
-    let page_size = i64::from(btree.pager().page_size());
-    let usable_size = i64::from(btree.pager().usable_size());
-    let page_count = btree.pager().page_count();
-
-    let mut roots: Vec<(String, Pgno)> = vec![("sqlite_schema".to_owned(), 1)];
-    for tbl in &slot.schema.tables {
-        if tbl.root_pgno > 1 {
-            roots.push((tbl.name.clone(), tbl.root_pgno));
-        }
+    let need_read_tx = btree.transaction_state() == sqliters_pager::TransactionState::Open;
+    if need_read_tx {
+        let _ = btree.begin_read();
     }
-    for idx in &slot.schema.indexes {
-        if idx.root_pgno > 1 {
-            roots.push((idx.name.clone(), idx.root_pgno));
-        }
-    }
-
-    let mut page_rows: Vec<DbStatRow> = Vec::new();
-    if page_count == 0 {
-        page_rows.push(DbStatRow {
-            name: "sqlite_schema".to_owned(),
-            path: Some("/".to_owned()),
-            pageno: 1,
-            pagetype: Some("leaf".to_owned()),
-            ncell: 0,
-            payload: 0,
-            unused: (usable_size - 108).max(0),
-            mx_payload: 0,
-            pgoffset: Some(0),
-            pgsize: page_size,
-            schema: schema_name.clone(),
-            aggregate: i64::from(aggregate),
-        });
-    } else {
-        let need_read_tx = btree.transaction_state() == sqliters_pager::TransactionState::Open;
-        if need_read_tx {
-            let _ = btree.begin_read();
-        }
-        let mut visited_pages = HashSet::new();
-        for (obj_name, root_pgno) in roots {
-            collect_btree_dbstat_pages(
-                btree,
-                &obj_name,
-                root_pgno,
-                "/",
-                page_size,
-                usable_size,
-                &schema_name,
-                aggregate,
-                &mut visited_pages,
-                &mut page_rows,
-            );
-        }
-        if need_read_tx {
-            let _ = btree.end_read_if_unused();
-        }
-    }
-
-    page_rows.sort_by_key(|r| r.pageno);
-
-    if aggregate {
-        let mut by_name: BTreeMap<String, DbStatRow> = BTreeMap::new();
-        for row in page_rows {
-            let entry = by_name
-                .entry(row.name.clone())
-                .or_insert_with(|| DbStatRow {
-                    name: row.name.clone(),
-                    path: None,
-                    pageno: 0,
-                    pagetype: None,
-                    ncell: 0,
-                    payload: 0,
-                    unused: 0,
-                    mx_payload: 0,
-                    pgoffset: None,
-                    pgsize: 0,
-                    schema: schema_name.clone(),
-                    aggregate: 1,
-                });
-            entry.pageno += 1;
-            entry.ncell += row.ncell;
-            entry.payload += row.payload;
-            entry.unused += row.unused;
-            entry.mx_payload = entry.mx_payload.max(row.mx_payload);
-            entry.pgsize += row.pgsize;
-        }
-        return Ok(by_name.into_values().map(dbstat_row_to_values).collect());
-    }
-
-    Ok(page_rows.into_iter().map(dbstat_row_to_values).collect())
-}
-
-fn dbstat_row_to_values(r: DbStatRow) -> Vec<Value> {
-    vec![
-        Value::Text(r.name),
-        r.path.map_or(Value::Null, Value::Text),
-        Value::Integer(r.pageno),
-        r.pagetype.map_or(Value::Null, Value::Text),
-        Value::Integer(r.ncell),
-        Value::Integer(r.payload),
-        Value::Integer(r.unused),
-        Value::Integer(r.mx_payload),
-        r.pgoffset.map_or(Value::Null, Value::Integer),
-        Value::Integer(r.pgsize),
-        Value::Text(r.schema),
-        Value::Integer(r.aggregate),
-    ]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_btree_dbstat_pages(
-    btree: &mut sqliters_btree::Btree,
-    obj_name: &str,
-    pgno: Pgno,
-    path: &str,
-    page_size: i64,
-    usable_size: i64,
-    schema_name: &str,
-    aggregate: bool,
-    visited: &mut HashSet<Pgno>,
-    out: &mut Vec<DbStatRow>,
-) {
-    if pgno == 0 || !visited.insert(pgno) {
-        return;
-    }
-    let Ok(page_buf) = btree
-        .pager_mut()
-        .read_page_unchecked(pgno)
-        .map(|p| p.to_vec())
-    else {
-        return;
+    let pager = btree.pager();
+    let mut walk = StatWalk {
+        is_agg,
+        pgsz: i64::from(pager.page_size()),
+        n_usable: i64::from(pager.usable_size()),
+        db_size: pager.page_count(),
+        a_page: (0..32).map(|_| StatPage::default()).collect(),
+        i_page: -1,
+        root: Some(root),
+        i_pageno: 0,
+        z_path: None,
+        z_pagetype: "",
+        n_page: 0,
+        n_cell: 0,
+        n_mx_payload: 0,
+        n_unused: 0,
+        n_payload: 0,
+        i_offset: 0,
+        sz_page: 0,
     };
-    let hdr_off = if pgno == 1 { 100usize } else { 0usize };
-    if hdr_off + 8 > page_buf.len() {
-        return;
+    let mut out = Vec::new();
+    if walk.db_size == 0 {
+        out.push(pad(vec![Value::Text("empty".to_owned())]));
     }
-    let flags = page_buf[hdr_off];
-    let is_interior = matches!(flags, 0x02 | 0x05);
-    let is_table = matches!(flags, 0x05 | 0x0d);
-    let hdr_size = if is_interior { 12usize } else { 8usize };
-    if hdr_off + hdr_size > page_buf.len() {
-        return;
-    }
-    let ncell = usize::from(u16::from_be_bytes([
-        page_buf[hdr_off + 3],
-        page_buf[hdr_off + 4],
-    ]));
-    let raw_content_off = u16::from_be_bytes([page_buf[hdr_off + 5], page_buf[hdr_off + 6]]);
-    let content_off = if raw_content_off == 0 {
-        65536usize
-    } else {
-        usize::from(raw_content_off)
-    };
-    let ptr_array_end = hdr_off + hdr_size + ncell * 2;
-    let mut unused = content_off.saturating_sub(ptr_array_end) as i64;
-
-    // Add freeblock bytes
-    let mut fb_off = usize::from(u16::from_be_bytes([
-        page_buf[hdr_off + 1],
-        page_buf[hdr_off + 2],
-    ]));
-    let mut fb_guard = 0usize;
-    while fb_off > 0 && fb_off + 4 <= page_buf.len() && fb_guard < 4096 {
-        let next_fb = usize::from(u16::from_be_bytes([page_buf[fb_off], page_buf[fb_off + 1]]));
-        let fb_sz = usize::from(u16::from_be_bytes([
-            page_buf[fb_off + 2],
-            page_buf[fb_off + 3],
-        ]));
-        unused += fb_sz as i64;
-        if next_fb <= fb_off {
-            break;
-        }
-        fb_off = next_fb;
-        fb_guard += 1;
-    }
-
-    let mut page_payload = 0i64;
-    let mut mx_payload = 0i64;
-    let mut children: Vec<(Pgno, String)> = Vec::new();
-    let mut overflow_roots: Vec<(Pgno, i64, String)> = Vec::new();
-
-    let u = usable_size as usize;
-    let max_local = if is_table && !is_interior {
-        u.saturating_sub(35)
-    } else {
-        ((u.saturating_sub(12)) * 64 / 255).saturating_sub(23)
-    };
-    let min_local = ((u.saturating_sub(12)) * 32 / 255).saturating_sub(23);
-
-    for cell_idx in 0..ncell {
-        let ptr_pos = hdr_off + hdr_size + cell_idx * 2;
-        if ptr_pos + 2 > page_buf.len() {
-            break;
-        }
-        let mut cell_off = usize::from(u16::from_be_bytes([
-            page_buf[ptr_pos],
-            page_buf[ptr_pos + 1],
-        ]));
-        if cell_off >= page_buf.len() {
-            continue;
-        }
-
-        if is_interior {
-            if cell_off + 4 > page_buf.len() {
-                continue;
-            }
-            let child_pgno = u32::from_be_bytes([
-                page_buf[cell_off],
-                page_buf[cell_off + 1],
-                page_buf[cell_off + 2],
-                page_buf[cell_off + 3],
-            ]);
-            children.push((child_pgno, format!("{path}{cell_idx:03x}/")));
-            cell_off += 4;
-        }
-
-        if is_interior && is_table {
-            // Interior table cells carry only child_pgno + rowid varint (no payload)
-            continue;
-        }
-
-        let Ok((payload_sz_u64, n_sz)) = get_varint(&page_buf[cell_off..]) else {
-            continue;
-        };
-        cell_off += n_sz;
-        if is_table && !is_interior {
-            let Ok((_, n_rowid)) = get_varint(&page_buf[cell_off..]) else {
-                continue;
-            };
-            cell_off += n_rowid;
-        }
-
-        let payload_sz = payload_sz_u64 as usize;
-        mx_payload = mx_payload.max(payload_sz as i64);
-        if payload_sz <= max_local {
-            page_payload += payload_sz as i64;
-        } else {
-            let k = min_local + (payload_sz - min_local) % (u.saturating_sub(4).max(1));
-            let local_bytes = if k <= max_local { k } else { min_local };
-            page_payload += local_bytes as i64;
-            let ovf_ptr_off = cell_off + local_bytes;
-            if ovf_ptr_off + 4 <= page_buf.len() {
-                let first_ovf = u32::from_be_bytes([
-                    page_buf[ovf_ptr_off],
-                    page_buf[ovf_ptr_off + 1],
-                    page_buf[ovf_ptr_off + 2],
-                    page_buf[ovf_ptr_off + 3],
-                ]);
-                let rem = (payload_sz - local_bytes) as i64;
-                overflow_roots.push((first_ovf, rem, format!("{path}{cell_idx:03x}+000000")));
-            }
-        }
-    }
-
-    if is_interior && hdr_off + 12 <= page_buf.len() {
-        let right_child = u32::from_be_bytes([
-            page_buf[hdr_off + 8],
-            page_buf[hdr_off + 9],
-            page_buf[hdr_off + 10],
-            page_buf[hdr_off + 11],
-        ]);
-        children.push((right_child, format!("{path}{ncell:03x}/")));
-    }
-
-    out.push(DbStatRow {
-        name: obj_name.to_owned(),
-        path: Some(path.to_owned()),
-        pageno: i64::from(pgno),
-        pagetype: Some(if is_interior { "internal" } else { "leaf" }.to_owned()),
-        ncell: ncell as i64,
-        payload: page_payload,
-        unused: unused.max(0),
-        mx_payload,
-        pgoffset: Some((i64::from(pgno) - 1) * page_size),
-        pgsize: page_size,
-        schema: schema_name.to_owned(),
-        aggregate: i64::from(aggregate),
-    });
-
-    for (ovf_pgno, mut rem_payload, base_path) in overflow_roots {
-        let mut cur_ovf = ovf_pgno;
-        let mut chain_idx = 0usize;
-        let max_per_ovf = (usable_size - 4).max(1);
-        while cur_ovf != 0 && rem_payload > 0 && visited.insert(cur_ovf) {
-            let Ok(ovf_buf) = btree
-                .pager_mut()
-                .read_page_unchecked(cur_ovf)
-                .map(|p| p.to_vec())
-            else {
-                break;
-            };
-            if ovf_buf.len() < 4 {
+    while walk.db_size != 0 {
+        match walk.next(btree) {
+            Ok(true) => out.push(walk.row()),
+            Ok(false) => break,
+            Err(e) => {
+                out.push(pad(vec![
+                    Value::Text("error".to_owned()),
+                    Value::Text(e.message.clone()),
+                    Value::Integer(e.code as i64),
+                ]));
                 break;
             }
-            let next_ovf = u32::from_be_bytes([ovf_buf[0], ovf_buf[1], ovf_buf[2], ovf_buf[3]]);
-            let chunk = rem_payload.min(max_per_ovf);
-            let ovf_unused = usable_size - 4 - chunk;
-            let ovf_path = if chain_idx == 0 {
-                base_path.clone()
-            } else {
-                format!(
-                    "{}+{:06x}",
-                    base_path.split('+').next().unwrap_or(&base_path),
-                    chain_idx
-                )
-            };
-            out.push(DbStatRow {
-                name: obj_name.to_owned(),
-                path: Some(ovf_path),
-                pageno: i64::from(cur_ovf),
-                pagetype: Some("overflow".to_owned()),
-                ncell: 0,
-                payload: chunk,
-                unused: ovf_unused.max(0),
-                mx_payload: 0,
-                pgoffset: Some((i64::from(cur_ovf) - 1) * page_size),
-                pgsize: page_size,
-                schema: schema_name.to_owned(),
-                aggregate: i64::from(aggregate),
-            });
-            rem_payload -= chunk;
-            cur_ovf = next_ovf;
-            chain_idx += 1;
         }
     }
-
-    for (child_pgno, child_path) in children {
-        collect_btree_dbstat_pages(
-            btree,
-            obj_name,
-            child_pgno,
-            &child_path,
-            page_size,
-            usable_size,
-            schema_name,
-            aggregate,
-            visited,
-            out,
-        );
+    if need_read_tx {
+        let _ = btree.end_read_if_unused();
     }
+    Ok(out)
 }
 
 // ============================================================================

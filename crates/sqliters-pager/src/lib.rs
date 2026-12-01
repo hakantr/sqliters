@@ -5199,6 +5199,11 @@ impl Pager {
 
     /// `sqlite3PagerMaxPageCount`-like setter of `mxPgno` for the duration of a statement of
     /// the port of C's VDBE (`Pgno::MAX`: no limit).
+    /// `pPager->mxPgno`
+    pub const fn mx_pgno(&self) -> Pgno {
+        self.mx_pgno
+    }
+
     pub fn set_mx_pgno(&mut self, mx: Pgno) {
         self.mx_pgno = mx;
     }

@@ -55142,23 +55142,18 @@ fn exec_pragma_rows(
             });
         }
         "__SQLITERS_INTERNAL_DBSTAT" => {
-            let agg = value.is_some_and(pragma_to_bool);
-            let rows = crate::vtab::compute_dbstat_rows_for_slot(ctx.db_set, db_id, agg)?;
+            // ('AGG:ROOT': the dbstat walk of one b-tree, see vtab::dbstat_btree_rows)
+            let arg = match value {
+                Some(PragmaValue::String(s) | PragmaValue::Ident(s)) => s.clone(),
+                Some(PragmaValue::Integer(i)) => i.to_string(),
+                None => String::new(),
+            };
+            let (agg, root) = arg.split_once(':').unwrap_or(("0", "1"));
+            let agg = agg.trim() == "1";
+            let root = root.trim().parse::<u32>().unwrap_or(1);
+            let rows = crate::vtab::dbstat_btree_rows(ctx.db_set, db_id, root, agg)?;
             return Ok(QueryOutput {
-                column_names: vec![
-                    "name".to_owned(),
-                    "path".to_owned(),
-                    "pageno".to_owned(),
-                    "pagetype".to_owned(),
-                    "ncell".to_owned(),
-                    "payload".to_owned(),
-                    "unused".to_owned(),
-                    "mx_payload".to_owned(),
-                    "pgoffset".to_owned(),
-                    "pgsize".to_owned(),
-                    "schema".to_owned(),
-                    "aggregate".to_owned(),
-                ],
+                column_names: crate::vtab::DBSTAT_WALK_COLUMNS.iter().map(|c| (*c).to_owned()).collect(),
                 rows,
             });
         }
@@ -58628,20 +58623,7 @@ fn infer_pragma_columns(name: &str, value: Option<&PragmaValue>) -> Vec<String> 
                 vec!["trusted_schema".to_owned()]
             }
         }
-        "__SQLITERS_INTERNAL_DBSTAT" => vec![
-            "name".to_owned(),
-            "path".to_owned(),
-            "pageno".to_owned(),
-            "pagetype".to_owned(),
-            "ncell".to_owned(),
-            "payload".to_owned(),
-            "unused".to_owned(),
-            "mx_payload".to_owned(),
-            "pgoffset".to_owned(),
-            "pgsize".to_owned(),
-            "schema".to_owned(),
-            "aggregate".to_owned(),
-        ],
+        "__SQLITERS_INTERNAL_DBSTAT" => crate::vtab::DBSTAT_WALK_COLUMNS.iter().map(|c| (*c).to_owned()).collect(),
         "COMPILE_OPTIONS" => vec!["compile_options".to_owned()],
         _ => Vec::new(),
     }
