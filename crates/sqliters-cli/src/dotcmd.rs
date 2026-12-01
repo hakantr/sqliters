@@ -690,6 +690,82 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     n
 }
 
+/// `.imposter INDEX IMPOSTER`: a WITHOUT ROWID table named IMPOSTER over the b-tree of INDEX
+/// (or of a WITHOUT ROWID table), its columns in storage order.
+fn dot_cmd_imposter(p: &mut ShellState, z_index: &str, z_imposter: &str) -> i32 {
+    let col_int = |v: Option<&Value>| v.map_or(0, |v| match v {
+        Value::Null => 0,
+        other => other.to_integer_lossy() as i32,
+    });
+    let z_sql = format!(
+        "SELECT rootpage, 0 FROM sqlite_schema WHERE type='index' AND lower(name)=lower({q})\
+         UNION ALL SELECT rootpage, 1 FROM sqlite_schema WHERE type='table' AND lower(name)=lower({q})\
+            AND sql LIKE '%without%rowid%'",
+        q = sql_q(z_index)
+    );
+    let (mut tnum, mut is_wo) = (0, 0);
+    if let Ok(mut stmt) = p.db().prepare(&z_sql)
+        && let Ok(sqliters::StepResult::Row(row)) = stmt.step()
+    {
+        let v = row.into_values();
+        tnum = col_int(v.first());
+        is_wo = col_int(v.get(1));
+    }
+    let mut z_collist: Option<String> = None;
+    let mut len_pk = 0usize;
+    let mut i = 0;
+    if let Ok(mut stmt) = p.db().prepare(&format!("PRAGMA index_xinfo={}", sql_q(z_index))) {
+        while let Ok(sqliters::StepResult::Row(row)) = stmt.step() {
+            let v = row.into_values();
+            i += 1;
+            let z_col = match v.get(2) {
+                None | Some(Value::Null) => {
+                    if col_int(v.get(1)) == -1 { "_ROWID_".to_owned() } else { format!("expr{i}") }
+                }
+                Some(c) => text_of(c),
+            };
+            if is_wo != 0 && len_pk == 0 && col_int(v.get(5)) == 0 && let Some(cl) = &z_collist {
+                len_pk = cl.len();
+            }
+            z_collist = Some(match z_collist {
+                None => sql_w(&z_col),
+                Some(cl) => format!("{cl},{}", sql_w(&z_col)),
+            });
+        }
+    }
+    let Some(z_collist) = z_collist.filter(|_| i != 0 && tnum != 0) else {
+        ceprintln!("no such index: \"{z_index}\"");
+        return 1;
+    };
+    if len_pk == 0 {
+        len_pk = 100_000;
+    }
+    let mut pk_end = len_pk.min(z_collist.len());
+    while !z_collist.is_char_boundary(pk_end) {
+        pk_end -= 1;
+    }
+    let z_sql = format!(
+        "CREATE TABLE {}({z_collist},PRIMARY KEY({}))WITHOUT ROWID",
+        sql_w(z_imposter),
+        &z_collist[..pk_end]
+    );
+    match p.db().test_control_imposter("main", 2, i64::from(tnum)) {
+        Ok(()) => {
+            let res = p.db().execute(&z_sql);
+            let _ = p.db().test_control_imposter("main", 0, 0);
+            match &res {
+                Err(e) => ceprintln!("Error in [{z_sql}]: {}", e.message),
+                Ok(_) => p.stdouts(&format!("{z_sql};\n")),
+            }
+            i32::from(res.is_err())
+        }
+        Err(e) => {
+            ceprintln!("SQLITE_TESTCTRL_IMPOSTER returns {}", e.code as i32);
+            1
+        }
+    }
+}
+
 /// `lintDotCommand()`: `.lint fkey-indexes ?-verbose? ?-groupbyparent?`.
 fn lint_dot_command(p: &mut ShellState, az: &[String]) -> i32 {
     let n = az.get(1).map_or(0, String::len);
@@ -3251,7 +3327,18 @@ fn meta_command_body(
     } else if c == b'i' && pfx(a0, "import") {
         rc = crate::import::dot_cmd_import(p);
     } else if c == b'i' && pfx(a0, "imposter") {
-        return unsupported(p, "imposter");
+        if !(n_arg == 3 || (n_arg == 2 && az[1].eq_ignore_ascii_case("off"))) {
+            ceprint!("Usage: .imposter INDEX IMPOSTER\n       .imposter off\n");
+            return 1;
+        }
+        if !p.open_db(false) {
+            return 1;
+        }
+        if n_arg == 2 {
+            let _ = p.db().test_control_imposter("main", 0, 1);
+            return 0;
+        }
+        rc = dot_cmd_imposter(p, &az[1], &az[2]);
     } else if c == b'i' && (pfx(a0, "indices") || pfx(a0, "indexes")) {
         let mut all_flag = false;
         let mut sys_flag = false;
