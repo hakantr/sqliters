@@ -2330,6 +2330,24 @@ pub fn bootstrap_tester(
     let _ = interp.set_var("DB", ptr_token);
 
     interp.eval(TESTER_TCL_PRELUDE)?;
+    // The CLI helpers of tester.tcl (shell*.test): taken from the file itself. The shell under
+    // test is this build's own, `sqliters`, next to the test executable.
+    let tester = host.borrow().sqlite_test_dir.join("tester.tcl");
+    if let Ok(text) = std::fs::read_to_string(&tester) {
+        for name in ["catchcmd", "catchsafecmd", "catchcmdex", "test_find_binary", "test_find_cli",
+            "test_cli_invocation", "test_find_sqldiff", "do_test_with_ansi_output"]
+        {
+            if let Some(def) = tester_tcl_proc(&text, name) {
+                interp.eval(&def)?;
+            }
+        }
+        interp.eval(concat!(
+            "proc test_binary_name {nm} {\n",
+            "  if {$nm eq \"sqlite3\"} { set nm sqliters }\n",
+            "  file normalize [file join $::cmdlinearg(TESTFIXTURE_HOME) $nm]\n",
+            "}\n",
+        ))?;
+    }
     // tester.tcl ends with `source $testdir/thread_common.tcl`: thread_procs and thread_spawn.
     // Its run_thread_tests proc would hide the harness's own command, so it gets another name.
     let thread_common = host.borrow().sqlite_test_dir.join("thread_common.tcl");
@@ -6131,6 +6149,13 @@ fn cmd_sorter_test_sort4_helper(host: &SharedHost, args: &[String]) -> TclResult
         return Err(TclControl::Error("checksum mismatch".to_owned()));
     }
     Ok(String::new())
+}
+
+/// The text of `proc NAME ...` in tester.tcl: from its line to the next "}" line at column 0.
+fn tester_tcl_proc(text: &str, name: &str) -> Option<String> {
+    let start = text.find(&format!("\nproc {name} "))? + 1;
+    let end = text[start..].find("\n}\n")? + start + 3;
+    Some(text[start..end].to_owned())
 }
 
 /// test_delete.c `sqlite3Delete83Name()`: the 8.3 form of a name - at most three characters

@@ -4892,6 +4892,9 @@ impl<'scope> TclInterp<'scope> {
             self.bg_children.push(child);
             return Ok(pid);
         }
+        if let Some(res) = self.exec_with_redirections(args) {
+            return res;
+        }
         let output = Command::new(&args[0])
             .args(&args[1..])
             .current_dir(&self.cwd)
@@ -4917,6 +4920,171 @@ impl<'scope> TclInterp<'scope> {
             out_str.pop();
         }
         Ok(out_str)
+    }
+
+    /// Tcl `exec` with its leading switches (-keepnewline, -ignorestderr, --) and I/O
+    /// redirections (<, <<, >, >>, 2>, 2>>, 2>@1, >&); `None` when none is used (the plain
+    /// path above handles that).
+    fn exec_with_redirections(&mut self, args: &[String]) -> Option<TclResult<String>> {
+        let mut i = 0;
+        let mut keep_newline = false;
+        let mut ignore_stderr = false;
+        while i < args.len() && args[i].starts_with('-') {
+            match args[i].as_str() {
+                "-keepnewline" => keep_newline = true,
+                "-ignorestderr" => ignore_stderr = true,
+                "--" => {
+                    i += 1;
+                    break;
+                }
+                _ => break,
+            }
+            i += 1;
+        }
+        let rest = &args[i..];
+        let is_redirect = |a: &str| {
+            a.starts_with('<') || a.starts_with('>') || a.starts_with("2>") || a == "|"
+        };
+        if i == 0 && !rest.iter().any(|a| is_redirect(a)) {
+            return None;
+        }
+        let mut words: Vec<String> = Vec::new();
+        let mut stdin_data: Option<Vec<u8>> = None;
+        let mut stdout_file: Option<(String, bool)> = None;
+        let mut stderr_file: Option<(String, bool)> = None;
+        let mut stderr_to_stdout = false;
+        let mut j = 0;
+        // (the target of a redirection is the rest of its word, or the next word)
+        let mut target = |j: &mut usize, op_len: usize| -> Option<String> {
+            let word = &rest[*j];
+            if word.len() > op_len {
+                Some(word[op_len..].to_owned())
+            } else {
+                *j += 1;
+                rest.get(*j).cloned()
+            }
+        };
+        while j < rest.len() {
+            let w = rest[j].as_str();
+            if w == "|" {
+                return Some(Err(TclControl::Error("exec pipelines are not supported".to_owned())));
+            } else if w.starts_with("<<") {
+                let Some(v) = target(&mut j, 2) else { return Some(Err(TclControl::Error("can't specify \"<<\" as last word in command".to_owned()))) };
+                stdin_data = Some(v.into_bytes());
+            } else if w.starts_with('<') {
+                let Some(f) = target(&mut j, 1) else { return Some(Err(TclControl::Error("can't specify \"<\" as last word in command".to_owned()))) };
+                match std::fs::read(self.resolve_path(&f)) {
+                    Ok(data) => stdin_data = Some(data),
+                    Err(_) => return Some(Err(TclControl::Error(format!("couldn't read file \"{f}\": no such file or directory")))),
+                }
+            } else if w == "2>@1" {
+                stderr_to_stdout = true;
+            } else if w.starts_with("2>>") {
+                let f = target(&mut j, 3)?;
+                stderr_file = Some((f, true));
+            } else if w.starts_with("2>") {
+                let f = target(&mut j, 2)?;
+                stderr_file = Some((f, false));
+            } else if w.starts_with(">&") {
+                let f = target(&mut j, 2)?;
+                stdout_file = Some((f, false));
+                stderr_to_stdout = true;
+            } else if w.starts_with(">>") {
+                let f = target(&mut j, 2)?;
+                stdout_file = Some((f, true));
+            } else if w.starts_with('>') {
+                let f = target(&mut j, 1)?;
+                stdout_file = Some((f, false));
+            } else {
+                words.push(rest[j].clone());
+            }
+            j += 1;
+        }
+        let Some((prog, prog_args)) = words.split_first() else {
+            return Some(Err(TclControl::Error("wrong # args: should be \"exec ?-option ...? arg ?arg ...?\"".to_owned())));
+        };
+        let mut cmd = Command::new(prog);
+        cmd.args(prog_args).current_dir(&self.cwd);
+        cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() });
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return Some(Err(TclControl::Error(format!("couldn't execute \"{prog}\": {e}")))),
+        };
+        if let Some(data) = stdin_data
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let writer = std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = stdin.write_all(&data);
+            });
+            let output = child.wait_with_output();
+            let _ = writer.join();
+            return Some(self.finish_exec(output, keep_newline, ignore_stderr, stdout_file, stderr_file, stderr_to_stdout));
+        }
+        let output = child.wait_with_output();
+        Some(self.finish_exec(output, keep_newline, ignore_stderr, stdout_file, stderr_file, stderr_to_stdout))
+    }
+
+    fn finish_exec(
+        &mut self,
+        output: std::io::Result<std::process::Output>,
+        keep_newline: bool,
+        ignore_stderr: bool,
+        stdout_file: Option<(String, bool)>,
+        stderr_file: Option<(String, bool)>,
+        stderr_to_stdout: bool,
+    ) -> TclResult<String> {
+        let output = output.map_err(|e| TclControl::Error(e.to_string()))?;
+        let write_to = |this: &Self, file: &(String, bool), data: &[u8]| {
+            use std::io::Write as _;
+            let path = this.resolve_path(&file.0);
+            let f = if file.1 {
+                std::fs::OpenOptions::new().append(true).create(true).open(path)
+            } else {
+                std::fs::File::create(path)
+            };
+            if let Ok(mut f) = f {
+                let _ = f.write_all(data);
+            }
+        };
+        let mut out = output.stdout.clone();
+        let mut err = output.stderr.clone();
+        if stderr_to_stdout {
+            // (the two streams interleave in C; the harness appends stderr after stdout)
+            out.extend_from_slice(&err);
+            err.clear();
+        }
+        if let Some(f) = &stdout_file {
+            write_to(self, f, &out);
+            out.clear();
+        }
+        if let Some(f) = &stderr_file {
+            write_to(self, f, &err);
+            err.clear();
+        }
+        // TclCleanupChildren: the result is stdout, then the standard error output; an abnormal
+        // exit without error output adds "child process exited abnormally"
+        let mut result = String::from_utf8_lossy(&out).into_owned();
+        let abnormal = !output.status.success();
+        let has_err = !err.is_empty() && !ignore_stderr;
+        if has_err {
+            result.push_str(&String::from_utf8_lossy(&err));
+        }
+        if !keep_newline && result.ends_with('\n') {
+            result.pop();
+        }
+        if abnormal && !has_err {
+            if !result.is_empty() {
+                result.push('\n');
+            }
+            result.push_str("child process exited abnormally");
+        }
+        if abnormal || has_err {
+            Err(TclControl::Error(result))
+        } else {
+            Ok(result)
+        }
     }
 
     fn cmd_exit(&mut self, args: &[String]) -> TclResult<String> {
