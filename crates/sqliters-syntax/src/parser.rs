@@ -3574,10 +3574,35 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                                 self.expect(TokenKind::Rp)?;
-                                lhs = Expr::InList {
-                                    expr: Box::new(lhs),
-                                    list,
-                                    negated,
+                                // parse.y: a list that is one sub-select, "x IN ((SELECT ...))",
+                                // is the sub-select on the right of IN (as PostgreSQL reads it)
+                                lhs = if list.len() == 1 && matches!(list[0], Expr::Subquery(_)) {
+                                    let Some(Expr::Subquery(subq)) = list.pop() else { unreachable!() };
+                                    Expr::InSubquery { expr: Box::new(lhs), subquery: subq, negated }
+                                } else if list.len() == 1
+                                    && parse_time_constant(&list[0])
+                                    && !matches!(list[0], Expr::Collate { .. })
+                                    && !matches!(lhs, Expr::RowValue(_))
+                                {
+                                    // parse.y: "A IN (constant)" is "A == +constant" (NOT IN: the
+                                    // NOT of that)
+                                    let Some(rhs) = list.pop() else { unreachable!() };
+                                    let eq = Expr::Binary {
+                                        left: Box::new(lhs),
+                                        op: BinaryOp::Eq,
+                                        right: Box::new(Expr::Unary { op: UnaryOp::Plus, expr: Box::new(rhs) }),
+                                    };
+                                    if negated {
+                                        Expr::Unary { op: UnaryOp::Not, expr: Box::new(eq) }
+                                    } else {
+                                        eq
+                                    }
+                                } else {
+                                    Expr::InList {
+                                        expr: Box::new(lhs),
+                                        list,
+                                        negated,
+                                    }
                                 };
                             }
                         } else {
@@ -4188,6 +4213,40 @@ pub fn split_vtab_raw_args(inner_sql: &str) -> Vec<String> {
 /// `ExprHasProperty(p, EP_HasFunc)`: the expression has a function call in it, LIKE / GLOB /
 /// REGEXP / MATCH, CURRENT_* and `->` / `->>` being functions in C's tree. The property
 /// propagates from operands (EP_Propagate) but not out of a subquery.
+/// sqlite3ExprIsConstant() at parse time (exprNodeIsConstant without a function lookup): a
+/// literal, a parameter, TRUE/FALSE, the CURRENT_* keywords (SQLITE_FUNC_SLOCHNG) and any
+/// operator, CAST, COLLATE, CASE or list over such terms. A sub-query, a column and any other
+/// function call are not (a deterministic function would be, with its arguments: only the
+/// code generator, which sees the function registry, knows).
+fn parse_time_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Integer(_)
+        | Expr::OversizedHex(_)
+        | Expr::Float(_)
+        | Expr::String(_)
+        | Expr::Blob(_)
+        | Expr::Bind(_)
+        | Expr::CurrentTimeKw(_) => true,
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
+            parse_time_constant(expr)
+        }
+        Expr::Binary { left, right, .. } => parse_time_constant(left) && parse_time_constant(right),
+        Expr::Between { expr, low, high, .. } => {
+            parse_time_constant(expr) && parse_time_constant(low) && parse_time_constant(high)
+        }
+        Expr::InList { expr, list, .. } => parse_time_constant(expr) && list.iter().all(parse_time_constant),
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_none_or(parse_time_constant)
+                && branches.iter().all(|(w, t)| parse_time_constant(w) && parse_time_constant(t))
+                && else_expr.as_deref().is_none_or(parse_time_constant)
+        }
+        Expr::RowValue(items) => items.iter().all(parse_time_constant),
+        _ => false,
+    }
+}
+
 fn expr_has_func(e: &Expr) -> bool {
     match e {
         Expr::FunctionCall { .. } | Expr::Like { .. } | Expr::CurrentTimeKw(_) => true,
