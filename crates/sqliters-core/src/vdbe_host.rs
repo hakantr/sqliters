@@ -2440,6 +2440,50 @@ pub(crate) fn insert_from_recursive_cte(stmt: Option<&Stmt>) -> bool {
     ins.ctes.iter().chain(source_ctes).any(names_itself)
 }
 
+/// An INSERT, UPDATE or DELETE the engine's validator refused: whether it is valid is decided
+/// by C's code generator. A statement it compiles runs its program on the machine (UTF-8
+/// databases, programs the machine runs); one it refuses fails with C's error; `None` leaves
+/// the engine's error.
+pub(crate) fn refused_write_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+) -> Result<Option<Arc<Program>>> {
+    if !matches!(stmt, Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)))
+        || inner.authorizer.is_some()
+        || inner.effective_encoding() != TextEncoding::Utf8
+        || inner.mutation_pipeline.is_trace_enabled()
+        || !inner.db_set.open_blobs().is_empty()
+    {
+        return Ok(None);
+    }
+    match crate::cgen::c_prepare(inner, raw_sql).0 {
+        PrepareResult::Program(p) => {
+            if p.explain != 0 {
+                return Ok(None);
+            }
+            if let Some(why) = sqliters_vdbe::vdbe::unsupported_reason_write(&p) {
+                trace(&format!("fallback: {why}"), raw_sql);
+                return Ok(None);
+            }
+            trace("machine: write the engine refused", raw_sql);
+            Ok(Some(Arc::new(*p)))
+        }
+        PrepareResult::Error { code, message, offset } => {
+            if let Some(name) = message.strip_prefix("no such function: ")
+                && (inner.functions.has_scalar_name(name)
+                    || inner.functions.has_aggregate_name(name)
+                    || sqliters_vdbe::builtin_scalar_flags(name, inner.runtime.enable_test_functions).is_some())
+            {
+                return Ok(None);
+            }
+            Err(SqliteError::with_extended(code, message)
+                .with_offset(usize::try_from(offset).unwrap_or(SqliteError::NO_OFFSET)))
+        }
+        PrepareResult::Unsupported(_) => Ok(None),
+    }
+}
+
 /// A COLLATE clause of the statement names a collating sequence the connection does not
 /// have: whether that is an error, and when, is the code generator's decision, since
 /// sqlite3LocateCollSeq runs only where the sequence is used (a comparison, a compound

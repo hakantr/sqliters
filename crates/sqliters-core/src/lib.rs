@@ -11920,6 +11920,7 @@ impl Statement {
         // machine. `err` stays when the generator leaves the statement to the engine.
         let schema_free_fallback = std::cell::RefCell::new(None);
         let row_case_fallback = std::cell::RefCell::new(None);
+        let refused_write = std::cell::RefCell::new(None);
         let c_read_decides = |inner: &mut ConnectionInner, stmt: Option<Stmt>, err: SqliteError| -> Result<CompiledArtifacts> {
             let err = refine_prepare_error(inner, stmt.as_ref(), &raw_sql, err);
             if err.code == ErrorCode::Error && err.message.starts_with("no such table:")
@@ -11934,6 +11935,12 @@ impl Statement {
             {
                 row_case_fallback.replace(Some(program));
                 return Ok(artifacts);
+            }
+            if err.code == ErrorCode::Error
+                && let Some(program) = vdbe_host::refused_write_program(inner, stmt.as_ref(), &raw_sql)?
+            {
+                refused_write.replace(Some(program));
+                return Ok(write_artifacts(stmt));
             }
             if !vdbe_host::exec_switch_on() || !matches!(stmt, Some(Stmt::Select(_))) {
                 return Err(err);
@@ -12059,6 +12066,8 @@ impl Statement {
             },
         };
 
+        // (an INSERT / UPDATE / DELETE the engine refused and C's generator compiled)
+        let c_write = c_write.or_else(|| refused_write.into_inner());
         if !inner.db_set.is_temp_open()
             && artifacts.stmt.as_ref().is_some_and(creates_temp_table)
         {
