@@ -466,7 +466,18 @@ pub trait ScopedScalarSql {
 
     /// Prepare the first statement of `sql` (an error is the prepare's) and, if it is
     /// read-only, step it to its end, as sha1_query() / sha3_query() run their SQL.
-    fn query_one(&mut self, _sql: &str) -> Result<ScopedQuery> {
+    fn query_one(&mut self, sql: &str) -> Result<ScopedQuery> {
+        self.run_statement(sql, true)
+    }
+
+    /// Prepare the first statement of `sql` (an error is the prepare's) and step it to its
+    /// end whatever it does (`sqlite3_prepare_v2()` + `sqlite3_step()` until not SQLITE_ROW).
+    fn run_one(&mut self, sql: &str) -> Result<ScopedQuery> {
+        self.run_statement(sql, false)
+    }
+
+    #[doc(hidden)]
+    fn run_statement(&mut self, _sql: &str, _readonly_only: bool) -> Result<ScopedQuery> {
         Err(SqliteError::misuse("no SQL access here"))
     }
 }
@@ -477,18 +488,8 @@ struct ScopedScalarSession<'a> {
 }
 
 impl ScopedScalarSql for ScopedScalarSession<'_> {
-    fn query_one(&mut self, sql: &str) -> Result<ScopedQuery> {
+    fn run_statement(&mut self, sql: &str, readonly_only: bool) -> Result<ScopedQuery> {
         let (parsed, _) = parse_one_for_prepare(sql)?;
-        // (as execute_one: no DDL or settings beyond a read-only PRAGMA)
-        let allowed = matches!(
-            parsed.as_ref(),
-            None | Some(Stmt::Select(_) | Stmt::Begin { .. } | Stmt::Commit
-                | Stmt::Rollback { savepoint: None } | Stmt::Pragma { .. }
-                | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
-        );
-        if !allowed {
-            return Err(SqliteError::new(ErrorCode::Locked, "database table is locked"));
-        }
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
         let mut stmt = Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2)?;
@@ -502,8 +503,7 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
             rows: Vec::new(),
             step_error: None,
         };
-        // (a PRAGMA that is not read-only stays outside the loan, unrun)
-        if q.has_statement && q.readonly {
+        if q.has_statement && (q.readonly || !readonly_only) {
             loop {
                 match stmt.step_in_session(self.shared, inner) {
                     Ok(StepResult::Row(row)) => q.rows.push(row),
@@ -525,17 +525,8 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         first_row_only: bool,
         binding: &mut dyn FnMut(&str) -> Option<Value>,
     ) -> Result<(usize, QueryResult)> {
-        let (parsed, _) = parse_one_for_prepare(sql)?;
-        // DDL, mutable connection settings and raw handle control are outside
-        // this loan. Ordinary SQL still uses the real prepare and authorizer.
-        match parsed.as_ref() {
-            None | Some(Stmt::Select(_) | Stmt::Begin { .. } | Stmt::Commit
-                | Stmt::Rollback { savepoint: None }) => {}
-            Some(Stmt::Insert(insert)) if insert.returning.is_empty() => {}
-            Some(Stmt::Update(update)) if update.returning.is_empty() => {}
-            Some(Stmt::Delete(delete)) if delete.returning.is_empty() => {}
-            _ => return Err(SqliteError::new(ErrorCode::Locked, "database table is locked")),
-        }
+        // (any statement: the engine's own checks refuse what C refuses while another
+        // statement runs, such as DROP TABLE under an active reader)
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
         let mut stmt = Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2)?;
