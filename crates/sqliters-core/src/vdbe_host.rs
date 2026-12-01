@@ -1787,6 +1787,125 @@ pub(crate) fn nondeterministic_group_read_program(
         .ok()?
 }
 
+/// where.c serves a WHERE term on an indexed expression, or on an indexed VIRTUAL generated
+/// column, from the index: the value stored in the index entry is the one compared (and read,
+/// sqlite3IndexedExprLookup), not the expression computed again from the row. The engine
+/// computes the expression, which gives another answer when an index entry holds a different
+/// value than its row computes (a real computed again, an entry written by another
+/// expression): a read with such a term runs C's program.
+pub(crate) fn computed_index_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Option<Arc<Program>> {
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    if !select_has_computed_index_term(select, &inner.db_set) {
+        return None;
+    }
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
+        .ok()?
+}
+
+fn select_has_computed_index_term(
+    select: &sqliters_syntax::SelectStmt,
+    db_set: &crate::db_set::DatabaseSet,
+) -> bool {
+    use sqliters_syntax::{BinaryOp, Expr, IndexHint, JoinConstraint, SelectCore, TableOrSubquery};
+
+    fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match expr {
+            Expr::Binary { left, op: BinaryOp::And, right } => {
+                conjuncts(left, out);
+                conjuncts(right, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut found = select.ctes.iter().any(|cte| select_has_computed_index_term(&cte.query, db_set));
+    let cores = std::iter::once(&select.body.head)
+        .chain(select.body.compounds.iter().map(|(_, core)| core));
+    for core in cores {
+        if found {
+            break;
+        }
+        let SelectCore::Select { from: Some(from), selection, .. } = core else { continue };
+        let mut tables = Vec::new();
+        let mut terms = Vec::new();
+        if let Some(selection) = selection {
+            conjuncts(selection, &mut terms);
+        }
+        let items = std::iter::once(&from.head).chain(from.joins.iter().map(|j| &j.right));
+        for item in items {
+            match item {
+                TableOrSubquery::Table { name, alias, table_args: None, indexed_by } => {
+                    if matches!(indexed_by, Some(IndexHint::NotIndexed)) {
+                        continue;
+                    }
+                    let Some((db_id, table)) = db_set.find_user_table_in_set(name) else { continue };
+                    let Some(slot) = db_set.slot(db_id) else { continue };
+                    let indexes: Vec<_> = slot.schema.indexes_for_table(&table.name).into_iter()
+                        .filter(|idx| idx.columns.iter().any(|ic| {
+                            ic.expr.is_some()
+                                || ic.col_idx.and_then(|c| table.columns.get(c)).is_some_and(|col| {
+                                    col.generated.as_ref().is_some_and(|(_, stored)| !*stored)
+                                })
+                        }))
+                        .collect();
+                    if !indexes.is_empty() {
+                        tables.push((table, slot.name.clone(), alias.clone().unwrap_or_else(|| name.name.clone()), indexes));
+                    }
+                }
+                TableOrSubquery::Subquery { query, .. } => {
+                    found |= select_has_computed_index_term(query, db_set);
+                }
+                _ => {}
+            }
+        }
+        for join in &from.joins {
+            if let Some(JoinConstraint::On(on)) = &join.constraint {
+                conjuncts(on, &mut terms);
+            }
+        }
+        let side_matches = |side: &Expr| {
+            tables.iter().any(|(table, schema_name, label, indexes)| {
+                indexes.iter().any(|idx| {
+                    crate::compiler::index_slot_for_expr(idx, side, table, schema_name, Some(label)).is_some()
+                        || matches!(side, Expr::Column(col)
+                            if col.table.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(label))
+                                && table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(&col.column))
+                                    .is_some_and(|pos| table.columns[pos].generated.as_ref()
+                                        .is_some_and(|(_, stored)| !*stored)
+                                        && idx.columns.iter().any(|ic| ic.col_idx == Some(pos))))
+                })
+            })
+        };
+        found |= !tables.is_empty() && terms.iter().any(|term| match term {
+            Expr::Binary { left, op: BinaryOp::Eq | BinaryOp::Is | BinaryOp::Lt | BinaryOp::Le
+                | BinaryOp::Gt | BinaryOp::Ge, right } => side_matches(left) || side_matches(right),
+            Expr::InList { expr, negated: false, .. }
+            | Expr::InSubquery { expr, negated: false, .. }
+            | Expr::Between { expr, negated: false, .. }
+            | Expr::IsNull { expr, .. } => side_matches(expr),
+            _ => false,
+        });
+    }
+    if !found {
+        crate::dml_c::walk_select_level(select, &mut |expr| {
+            if !found
+                && let Expr::Subquery(query)
+                | Expr::Exists { subquery: query, .. }
+                | Expr::InSubquery { subquery: query, .. } = expr
+            {
+                found = select_has_computed_index_term(query, db_set);
+            }
+            crate::dml_c::Walk::Shallow
+        });
+    }
+    found
+}
+
 /// A direct rowid-table join must keep its two cursors between ResultRow and
 /// the next step, so a write on the same connection can move either cursor.
 #[allow(non_upper_case_globals)]

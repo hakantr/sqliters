@@ -11178,6 +11178,10 @@ impl Statement {
                 inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
             )
         }).or_else(|| {
+            vdbe_host::computed_index_read_program(
+                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
+            )
+        }).or_else(|| {
             vdbe_host::live_table_join_read_program(
                 inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
             )
