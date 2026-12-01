@@ -8925,6 +8925,28 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
 
 #[allow(non_upper_case_globals)]
 /// Reuse C's parser diagnostics when legacy preparation has already rejected a statement.
+/// An aggregate function in the ORDER BY of a SELECT: C's code generator fails with
+/// "misuse of aggregate: NAME()" when the query is not an aggregate (sqlite3ExprCodeTarget of a
+/// TK_AGG_FUNCTION without its AggInfo), where the engine would make it one. Only such
+/// statements ask the C code generator.
+fn c_rejects_aggregate_order_by(inner: &ConnectionInner, sel: &SelectStmt, sql: &str) -> Option<SqliteError> {
+    if !sel.order_by.iter().any(|ob| crate::compiler::expr_contains_aggregate_with_functions(&ob.expr, &inner.functions)) {
+        return None;
+    }
+    let sqliters_codegen::PrepareResult::Error { code, message, offset } = cgen::c_prepare_diagnostic(inner, sql)
+    else {
+        return None;
+    };
+    if code != ErrorCode::Error as i32 || !message.starts_with("misuse of aggregate") {
+        return None;
+    }
+    let e = SqliteError::with_extended(code, message);
+    Some(match usize::try_from(offset) {
+        Ok(offset) => e.with_offset(offset),
+        Err(_) => e,
+    })
+}
+
 fn refine_prepare_error(
     inner: &mut ConnectionInner,
     stmt: Option<&Stmt>,
@@ -8943,6 +8965,21 @@ fn refine_prepare_error(
             cgen::c_prepare_diagnostic(inner, sql)
         && code == ErrorCode::Error as i32
         && (message == "row value misused" || message.starts_with("sub-select returns "))
+    {
+        let e = SqliteError::with_extended(code, message);
+        return match usize::try_from(offset) {
+            Ok(offset) => e.with_offset(offset),
+            Err(_) => e,
+        };
+    }
+    // An aggregate where none may be: resolveSelectStep checks the GROUP BY terms after
+    // resolving them with aggregates allowed ("aggregate functions are not allowed in the
+    // GROUP BY clause", no offset); which message and where, C's code generator decides.
+    if error.message.starts_with("misuse of aggregate function ")
+        && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
+            cgen::c_prepare_diagnostic(inner, sql)
+        && code == ErrorCode::Error as i32
+        && (message.starts_with("misuse of aggregate") || message.starts_with("aggregate functions are not allowed"))
     {
         let e = SqliteError::with_extended(code, message);
         return match usize::try_from(offset) {
@@ -11885,7 +11922,15 @@ impl Statement {
             _ => None,
         };
         let mut artifacts = match nested_from_artifacts.unwrap_or_else(|| try_compile(inner, stmt_opt.clone())) {
-            Ok(a) => a,
+            Ok(a) => {
+                if let Some(Stmt::Select(sel)) = &stmt_opt
+                    && let Some(err) = c_rejects_aggregate_order_by(inner, sel, &raw_sql)
+                {
+                    tr_failed(inner);
+                    return Err(err);
+                }
+                a
+            }
             // CREATE VIRTUAL TABLE with an unknown module: C compiles the statement and fails
             // at OP_VCreate, after OP_ParseSchema changed the schema; in autocommit mode
             // sqlite3RollbackAll() then resets all schemas (the engine fails at prepare).
