@@ -1750,15 +1750,16 @@ pub(crate) fn distinct_order_read_program(
         .ok()?
 }
 
-/// How many times, and for which rows, a function runs is C's code generator's decision:
-/// a result column that a GROUP BY term names (by number, by alias or as the same expression:
-/// iOrderByCol) is coded as the register holding that GROUP BY value (sqlite3ExprToRegister in
-/// sqlite3Select) and not evaluated again for the output row, and a sub-select, view or CTE in
-/// FROM is flattened, run as a co-routine or materialized, with the result columns its outer
-/// query does not use left out (disableUnusedSubqueryResultColumns). The engine evaluates its
-/// own way, which shows only when a function that is not deterministic runs (its calls and
-/// their results): a grouped read, or one with such a FROM term, that calls one (in the
-/// statement or in the views it reads) runs C's program.
+/// How many times, in which order and for which rows a function runs is C's code generator's
+/// decision: WHERE terms are coded in where.c's order (terms on index columns before the
+/// table row is read, the ones that cannot be used later), a result column that a GROUP BY
+/// term names (by number, by alias or as the same expression: iOrderByCol) is coded as the
+/// register holding that GROUP BY value (sqlite3ExprToRegister in sqlite3Select), and a
+/// sub-select, view or CTE in FROM is flattened, run as a co-routine or materialized, with the
+/// result columns its outer query does not use left out (disableUnusedSubqueryResultColumns).
+/// The engine evaluates its own way, which shows only when a function that is not
+/// deterministic runs (its calls and their results): a read from tables that calls one (in
+/// the statement or in the views it reads) runs C's program.
 pub(crate) fn volatile_read_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
@@ -1772,7 +1773,7 @@ pub(crate) fn volatile_read_program(
     struct Scan<'a> {
         inner: &'a ConnectionInner,
         volatile: bool,
-        derived: bool,
+        reads_tables: bool,
         depth: usize,
     }
     impl Scan<'_> {
@@ -1788,8 +1789,7 @@ pub(crate) fn volatile_read_program(
                 return;
             }
             self.depth += 1;
-            self.derived |= !select.ctes.is_empty();
-            let mut views = Vec::new();
+                        let mut views = Vec::new();
             crate::dml_c::walk_select(select, &mut |expr| {
                 if let Expr::FunctionCall { name, args, over: None, .. } = expr
                     && !self.deterministic(name, args.all_exprs().count())
@@ -1802,18 +1802,18 @@ pub(crate) fn volatile_read_program(
             while let Some(sel) = stack.pop() {
                 stack.extend(sel.ctes.iter().map(|cte| &cte.query));
                 for core in std::iter::once(&sel.body.head).chain(sel.body.compounds.iter().map(|(_, c)| c)) {
-                    let SelectCore::Select { from, group_by, .. } = core else { continue };
-                    self.derived |= !group_by.is_empty();
+                    let SelectCore::Select { from, .. } = core else { continue };
                     let Some(from) = from else { continue };
+                    self.reads_tables = true;
                     for item in std::iter::once(&from.head).chain(from.joins.iter().map(|j| &j.right)) {
                         match item {
                             TableOrSubquery::Subquery { query, .. } => {
-                                self.derived = true;
+                                self.reads_tables = true;
                                 stack.push(query);
                             }
                             TableOrSubquery::Table { name, table_args: None, .. } => {
                                 if let Some((_, view)) = self.inner.db_set.find_view_in_set(name) {
-                                    self.derived = true;
+                                    self.reads_tables = true;
                                     views.push(view.select.clone());
                                 }
                             }
@@ -1829,9 +1829,9 @@ pub(crate) fn volatile_read_program(
         }
     }
     let Some(Stmt::Select(select)) = stmt else { return None };
-    let mut scan = Scan { inner, volatile: false, derived: false, depth: 0 };
+    let mut scan = Scan { inner, volatile: false, reads_tables: false, depth: 0 };
     scan.select(select);
-    if !(scan.volatile && scan.derived) {
+    if !(scan.volatile && scan.reads_tables) {
         return None;
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
