@@ -1958,8 +1958,9 @@ fn select_has_computed_index_term(
 /// An ORDER BY term that names an application-defined collating sequence: whether an index
 /// built with that sequence gives the order (and is scanned as it is, even when the
 /// sequence has been redefined since and the index was not rebuilt) or the rows are sorted
-/// by calling the sequence, is where.c's decision, for every attached database alike. Such a
-/// read runs C's program.
+/// by calling the sequence, is where.c's decision, for every attached database alike. The
+/// engine's compiled read takes that order from an index of main or temp only, so a read of
+/// a table in another attached database runs C's program.
 pub(crate) fn app_collation_order_read_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
@@ -1980,7 +1981,16 @@ pub(crate) fn app_collation_order_read_program(
         }
         false
     });
-    if !names_app_collation {
+    let reads_attached = {
+        use sqliters_syntax::{SelectCore, TableOrSubquery};
+        matches!(&select.body.head, SelectCore::Select { from: Some(from), .. }
+            if std::iter::once(&from.head).chain(from.joins.iter().map(|j| &j.right)).any(|item| {
+                matches!(item, TableOrSubquery::Table { name, table_args: None, .. }
+                    if inner.db_set.find_user_table_in_set(name)
+                        .is_some_and(|(db_id, _)| db_id != DatabaseId::MAIN && db_id != DatabaseId::TEMP))
+            }))
+    };
+    if !names_app_collation || !reads_attached {
         return Ok(None);
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
