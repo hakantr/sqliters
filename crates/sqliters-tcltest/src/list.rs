@@ -111,79 +111,127 @@ pub fn format_list_elem(s: &str) -> String {
     format_list_elem_at(s, true)
 }
 
-/// [`format_list_elem`] for the first element of a list (`first`) or a later one.
+/// [`format_list_elem`] for the first element of a list (`first`) or a later one: Tcl 8.6's
+/// `TclScanElement()` then `TclConvertElement()` (tclUtil.c, COMPAT mode), `first` being the
+/// absence of TCL_DONT_QUOTE_HASH.
 fn format_list_elem_at(s: &str, first: bool) -> String {
+    #[derive(PartialEq)]
+    enum Conversion {
+        None,
+        Brace,
+        Escape,
+        Mask,
+    }
     if s.is_empty() {
         return "{}".to_string();
     }
-
-    let needs_quoting = (first && s.starts_with('#'))
-        || s.bytes().any(|b| {
-            is_tcl_list_space(b)
-                || matches!(b, b'{' | b'}' | b'[' | b']' | b'$' | b';' | b'"' | b'\\')
-        });
-
-    if !needs_quoting {
-        return s.to_string();
+    let b = s.as_bytes();
+    let quote_hash = first && b[0] == b'#';
+    // TclScanElement()
+    let mut nesting = 0i32;
+    let mut forbid_none = false;
+    let mut require_escape = false;
+    let mut prefer_escape = false;
+    let mut prefer_brace = quote_hash;
+    if b[0] == b'{' || b[0] == b'"' {
+        forbid_none = true;
+        prefer_brace = true;
     }
-
-    if can_brace_elem(s) {
-        let mut res = String::with_capacity(s.len() + 2);
-        res.push('{');
-        res.push_str(s);
-        res.push('}');
-        return res;
-    }
-
-    let mut res = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '{' | '}' | '[' | ']' | '$' | ';' | '"' | '\\' | ' ' => {
-                res.push('\\');
-                res.push(ch);
-            }
-            '\n' => res.push_str("\\n"),
-            '\r' => res.push_str("\\r"),
-            '\t' => res.push_str("\\t"),
-            '\x07' => res.push_str("\\a"),
-            '\x08' => res.push_str("\\b"),
-            '\x0c' => res.push_str("\\f"),
-            '\x0b' => res.push_str("\\v"),
-            '#' if res.is_empty() => res.push_str("\\#"),
-            other => res.push(other),
-        }
-    }
-    res
-}
-
-fn can_brace_elem(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut depth = 0i32;
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if i + 1 >= bytes.len() {
-                // Trailing backslash would escape closing brace
-                return false;
+    while i < b.len() {
+        match b[i] {
+            b'{' => nesting += 1,
+            b'}' => {
+                if nesting < 1 {
+                    require_escape = true;
+                }
+                nesting -= 1;
             }
-            if bytes[i + 1] == b'\n' {
-                // Backslash-newline gets collapsed even inside braces in TCL
-                return false;
+            b']' | b'"' => {
+                forbid_none = true;
+                prefer_escape = true;
             }
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'{' {
-            depth += 1;
-        } else if bytes[i] == b'}' {
-            depth -= 1;
-            if depth < 0 {
-                return false;
+            b'[' | b'$' | b';' => {
+                forbid_none = true;
+                prefer_brace = true;
             }
+            b'\\' => {
+                if i + 1 == b.len() {
+                    require_escape = true;
+                } else if b[i + 1] == b'\n' {
+                    require_escape = true;
+                    i += 1;
+                } else {
+                    if matches!(b[i + 1], b'{' | b'}' | b'\\') {
+                        i += 1;
+                    }
+                    forbid_none = true;
+                    prefer_brace = true;
+                }
+            }
+            c if is_tcl_list_space(c) => {
+                forbid_none = true;
+                prefer_brace = true;
+            }
+            _ => {}
         }
         i += 1;
     }
-    depth == 0
+    if nesting != 0 {
+        require_escape = true;
+    }
+    let mut conversion = if require_escape {
+        Conversion::Escape
+    } else if forbid_none {
+        if prefer_escape && !prefer_brace { Conversion::Mask } else { Conversion::Brace }
+    } else {
+        Conversion::None
+    };
+    // TclConvertElement()
+    let mut res = String::with_capacity(s.len() + 8);
+    let mut rest = s;
+    if quote_hash && conversion != Conversion::Brace {
+        if conversion == Conversion::Escape {
+            res.push_str("\\#");
+            rest = &s[1..];
+        } else {
+            conversion = Conversion::Brace;
+        }
+    }
+    match conversion {
+        Conversion::None => return s.to_string(),
+        Conversion::Brace => return format!("{{{s}}}"),
+        Conversion::Escape | Conversion::Mask => {}
+    }
+    for ch in rest.chars() {
+        match ch {
+            ']' | '[' | '$' | ';' | ' ' | '\\' | '"' => res.push('\\'),
+            '{' | '}' if conversion == Conversion::Escape => res.push('\\'),
+            '\x0c' => {
+                res.push_str("\\f");
+                continue;
+            }
+            '\n' => {
+                res.push_str("\\n");
+                continue;
+            }
+            '\r' => {
+                res.push_str("\\r");
+                continue;
+            }
+            '\t' => {
+                res.push_str("\\t");
+                continue;
+            }
+            '\x0b' => {
+                res.push_str("\\v");
+                continue;
+            }
+            _ => {}
+        }
+        res.push(ch);
+    }
+    res
 }
 
 #[inline]
