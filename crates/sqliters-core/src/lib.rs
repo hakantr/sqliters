@@ -11162,31 +11162,28 @@ impl Statement {
                 inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param,
             )
         };
-        let program = result?.or_else(|| {
-            vdbe_host::reverse_order_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
-            )
-        }).or_else(|| {
-            vdbe_host::in_operator_index_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
-            )
-        }).or_else(|| {
-            vdbe_host::distinct_order_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
-            )
-        }).or_else(|| {
-            vdbe_host::volatile_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
-            )
-        }).or_else(|| {
-            vdbe_host::computed_index_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
-            )
-        }).or_else(|| {
-            vdbe_host::app_collation_order_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
-            )
-        }).or_else(|| {
+        let mut program = result?;
+        // (C's code generator decides these reads: its program runs, or its error is the
+        // prepare's)
+        type ReadRule = fn(
+            &ConnectionInner, Option<&Stmt>, &str, usize, Option<&[Value]>,
+        ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>;
+        let rules: [ReadRule; 7] = [
+            vdbe_host::reverse_order_read_program,
+            vdbe_host::in_operator_index_read_program,
+            vdbe_host::distinct_order_read_program,
+            vdbe_host::volatile_read_program,
+            vdbe_host::computed_index_read_program,
+            vdbe_host::app_collation_order_read_program,
+            vdbe_host::untrusted_generated_column_read_program,
+        ];
+        for rule in rules {
+            if program.is_some() {
+                break;
+            }
+            program = rule(inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values)?;
+        }
+        let program = program.or_else(|| {
             vdbe_host::live_table_join_read_program(
                 inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
             )

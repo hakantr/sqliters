@@ -1591,16 +1591,16 @@ pub(crate) fn reverse_order_read_program(
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
-) -> Option<Arc<Program>> {
+) -> Result<Option<Arc<Program>>> {
     use sqliters_syntax::{SelectCore, TableOrSubquery};
 
     if inner.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder == 0 {
-        return None;
+        return Ok(None);
     }
-    let Some(Stmt::Select(select)) = stmt else { return None };
-    let SelectCore::Select { from: Some(from), .. } = &select.body.head else { return None };
+    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
+    let SelectCore::Select { from: Some(from), .. } = &select.body.head else { return Ok(None) };
     if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty() {
-        return None;
+        return Ok(None);
     }
     let plain = |source: &TableOrSubquery| {
         let TableOrSubquery::Table { name, table_args: None, .. } = source else { return false };
@@ -1609,11 +1609,11 @@ pub(crate) fn reverse_order_read_program(
         })
     };
     if !plain(&from.head) || !from.joins.iter().all(|join| plain(&join.right)) {
-        return None;
+        return Ok(None);
     }
     read_machine_program(
         inner, stmt, raw_sql, n_param, ReadMachineScope::LiveTableJoin, bound_values, None,
-    ).ok()?
+    )
 }
 
 /// where.c may drive the loop of a table with the values of `x IN (...)` when x is the rowid
@@ -1628,7 +1628,7 @@ pub(crate) fn in_operator_index_read_program(
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
-) -> Option<Arc<Program>> {
+) -> Result<Option<Arc<Program>>> {
     use sqliters_syntax::{BinaryOp, Expr, SelectCore, TableOrSubquery};
 
     fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -1640,17 +1640,18 @@ pub(crate) fn in_operator_index_read_program(
             other => out.push(other),
         }
     }
-    let Some(Stmt::Select(select)) = stmt else { return None };
+    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
     let SelectCore::Select { from: Some(from), selection: Some(selection), .. } = &select.body.head
     else {
-        return None;
+        return Ok(None);
     };
     if !from.joins.is_empty() || !select.body.compounds.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let TableOrSubquery::Table { name, table_args: None, alias, .. } = &from.head else { return None };
-    let (db_id, table) = inner.db_set.find_user_table_in_set(name)?;
-    let indexes = inner.db_set.slot(db_id)?.schema.indexes_for_table(&table.name);
+    let TableOrSubquery::Table { name, table_args: None, alias, .. } = &from.head else { return Ok(None) };
+    let Some((db_id, table)) = inner.db_set.find_user_table_in_set(name) else { return Ok(None) };
+    let Some(slot) = inner.db_set.slot(db_id) else { return Ok(None) };
+    let indexes = slot.schema.indexes_for_table(&table.name);
     let label = alias.as_deref().unwrap_or(&name.name);
     let drives_loop = |expr: &Expr| {
         let lhs = match expr {
@@ -1681,10 +1682,9 @@ pub(crate) fn in_operator_index_read_program(
     let mut terms = Vec::new();
     conjuncts(selection, &mut terms);
     if !terms.into_iter().any(drives_loop) {
-        return None;
+        return Ok(None);
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
-        .ok()?
 }
 
 /// A DISTINCT without ORDER BY asks where.c to order its loop by the result set
@@ -1699,23 +1699,24 @@ pub(crate) fn distinct_order_read_program(
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
-) -> Option<Arc<Program>> {
+) -> Result<Option<Arc<Program>>> {
     use sqliters_syntax::{Expr, ResultColumn, SelectCore, TableOrSubquery};
 
-    let Some(Stmt::Select(select)) = stmt else { return None };
+    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
     let SelectCore::Select { distinct: true, from: Some(from), projection, group_by, .. } =
         &select.body.head
     else {
-        return None;
+        return Ok(None);
     };
     if !from.joins.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty()
         || !group_by.is_empty()
     {
-        return None;
+        return Ok(None);
     }
-    let TableOrSubquery::Table { name, table_args: None, alias, .. } = &from.head else { return None };
-    let (db_id, table) = inner.db_set.find_user_table_in_set(name)?;
-    let indexes = inner.db_set.slot(db_id)?.schema.indexes_for_table(&table.name);
+    let TableOrSubquery::Table { name, table_args: None, alias, .. } = &from.head else { return Ok(None) };
+    let Some((db_id, table)) = inner.db_set.find_user_table_in_set(name) else { return Ok(None) };
+    let Some(slot) = inner.db_set.slot(db_id) else { return Ok(None) };
+    let indexes = slot.schema.indexes_for_table(&table.name);
     let label = alias.as_deref().unwrap_or(&name.name);
     fn skip(mut e: &sqliters_syntax::Expr) -> &sqliters_syntax::Expr {
         while let sqliters_syntax::Expr::Collate { expr, .. } = e {
@@ -1744,10 +1745,9 @@ pub(crate) fn distinct_order_read_program(
         }
     });
     if !helps {
-        return None;
+        return Ok(None);
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
-        .ok()?
 }
 
 /// How many times, in which order and for which rows a function runs is C's code generator's
@@ -1766,7 +1766,7 @@ pub(crate) fn volatile_read_program(
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
-) -> Option<Arc<Program>> {
+) -> Result<Option<Arc<Program>>> {
     use sqliters_syntax::{Expr, SelectCore, SelectStmt, TableOrSubquery};
     use sqliters_types::FunctionFlags;
 
@@ -1828,14 +1828,13 @@ pub(crate) fn volatile_read_program(
             self.depth -= 1;
         }
     }
-    let Some(Stmt::Select(select)) = stmt else { return None };
+    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
     let mut scan = Scan { inner, volatile: false, reads_tables: false, depth: 0 };
     scan.select(select);
     if !(scan.volatile && scan.reads_tables) {
-        return None;
+        return Ok(None);
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
-        .ok()?
 }
 
 /// where.c serves a WHERE term on an indexed expression, or on an indexed VIRTUAL generated
@@ -1850,13 +1849,12 @@ pub(crate) fn computed_index_read_program(
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
-) -> Option<Arc<Program>> {
-    let Some(Stmt::Select(select)) = stmt else { return None };
+) -> Result<Option<Arc<Program>>> {
+    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
     if !select_has_computed_index_term(select, &inner.db_set) {
-        return None;
+        return Ok(None);
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
-        .ok()?
 }
 
 fn select_has_computed_index_term(
@@ -1968,10 +1966,10 @@ pub(crate) fn app_collation_order_read_program(
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
-) -> Option<Arc<Program>> {
+) -> Result<Option<Arc<Program>>> {
     use sqliters_syntax::Expr;
 
-    let Some(Stmt::Select(select)) = stmt else { return None };
+    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
     let names_app_collation = select.order_by.iter().any(|term| {
         let mut expr = &term.expr;
         while let Expr::Collate { expr: inner_expr, collation } = expr {
@@ -1983,10 +1981,70 @@ pub(crate) fn app_collation_order_read_program(
         false
     });
     if !names_app_collation {
-        return None;
+        return Ok(None);
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
-        .ok()?
+}
+
+/// A generated column of a table outside TEMP is resolved with NC_FromDDL where a query uses
+/// it, so a function there tagged SQLITE_DIRECTONLY, or one not tagged SQLITE_INNOCUOUS
+/// while trusted_schema is off, is an "unsafe use" (sqlite3ExprFunctionUsable) when, and
+/// only when, the statement reads that column. A read from such a table runs C's program,
+/// which decides it.
+pub(crate) fn untrusted_generated_column_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Result<Option<Arc<Program>>> {
+    use sqliters_syntax::{Expr, SelectCore, TableOrSubquery};
+    use sqliters_types::FunctionFlags;
+
+    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
+    let trusted = inner.db_set.trusted_schema();
+    let unsafe_call = |expr: &Expr| {
+        let mut found = false;
+        crate::dml_c::walk_expr(expr, &mut |e| {
+            if let Expr::FunctionCall { name, args, .. } = e
+                && let Some(def) = inner.functions.find_scalar(name, args.all_exprs().count())
+                && (def.flags.contains(FunctionFlags::DIRECTONLY)
+                    || (!trusted && !def.flags.contains(FunctionFlags::INNOCUOUS)))
+            {
+                found = true;
+            }
+            crate::dml_c::Walk::Deep
+        });
+        found
+    };
+    let mut stack = vec![select];
+    let mut hit = false;
+    while let Some(sel) = stack.pop() {
+        stack.extend(sel.ctes.iter().map(|cte| &cte.query));
+        for core in std::iter::once(&sel.body.head).chain(sel.body.compounds.iter().map(|(_, c)| c)) {
+            let SelectCore::Select { from: Some(from), .. } = core else { continue };
+            for item in std::iter::once(&from.head).chain(from.joins.iter().map(|j| &j.right)) {
+                match item {
+                    TableOrSubquery::Table { name, table_args: None, .. } => {
+                        if let Some((db_id, table)) = inner.db_set.find_user_table_in_set(name)
+                            && db_id != DatabaseId::TEMP
+                            && table.columns.iter().any(|col| {
+                                col.generated.as_ref().is_some_and(|(expr, _)| unsafe_call(expr))
+                            })
+                        {
+                            hit = true;
+                        }
+                    }
+                    TableOrSubquery::Subquery { query, .. } => stack.push(query),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !hit {
+        return Ok(None);
+    }
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
 }
 
 /// A direct rowid-table join must keep its two cursors between ResultRow and
