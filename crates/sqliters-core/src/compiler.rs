@@ -6049,11 +6049,13 @@ fn resolve_order_by_source(
     while let Expr::Collate { expr, .. } = inner {
         inner = expr;
     }
-    if let Expr::Integer(ord) = inner
-        && *ord >= 1
-        && (*ord as usize) <= expanded.len()
-    {
-        let idx = (*ord as usize) - 1;
+    // (sqlite3ExprIsInteger: a +N or -N term is a column number too; one out of range is the
+    // engine's error to report)
+    if let Some(ord) = crate::engine::strip_collate_and_unary_plus(inner) {
+        if ord < 1 || (ord as usize) > expanded.len() {
+            return None;
+        }
+        let idx = (ord as usize) - 1;
         return Some((OrderBySource::ProjCol(idx), expanded[idx].0.clone()));
     }
     if let Expr::Column(ColumnRef {

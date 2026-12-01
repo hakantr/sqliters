@@ -8003,7 +8003,7 @@ fn is_literal_limit_one(limit: &LimitClause) -> bool {
     }
 }
 
-fn strip_collate_and_unary_plus(mut e: &Expr) -> Option<i64> {
+pub(crate) fn strip_collate_and_unary_plus(mut e: &Expr) -> Option<i64> {
     loop {
         match e {
             Expr::Collate { expr, .. } => e = expr,
@@ -8031,6 +8031,8 @@ fn strip_collate_and_unary_plus(mut e: &Expr) -> Option<i64> {
     loop {
         match e {
             Expr::Integer(i) if fits(*i) => return Some(*i * sign),
+            // (the parser folds `-N` into one literal: C's TK_UMINUS over an EP_IntValue N)
+            Expr::Integer(i) if *i < 0 && fits(-*i) => return Some(*i * sign),
             Expr::Unary { op: UnaryOp::Plus, expr } => e = expr,
             Expr::Unary { op: UnaryOp::Negate, expr } => {
                 sign = -sign;

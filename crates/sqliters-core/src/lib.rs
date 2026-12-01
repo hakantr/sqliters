@@ -8962,6 +8962,19 @@ fn refine_prepare_error(
             Err(_) => e,
         };
     }
+    // An ORDER BY / GROUP BY column number below 1 (or above 65535) is reported at its term
+    // (resolveOutOfRangeError with the expression), one beyond the result columns without a
+    // position: C's code generator knows which.
+    if error.offset.is_none()
+        && error.message.contains(" BY term out of range - should be between 1 and ")
+        && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
+            cgen::c_prepare_diagnostic(inner, sql)
+        && code == ErrorCode::Error as i32
+        && message == error.message
+        && let Ok(offset) = usize::try_from(offset)
+    {
+        return error.with_offset(offset);
+    }
     // An aggregate where none may be: resolveSelectStep checks the GROUP BY terms after
     // resolving them with aggregates allowed ("aggregate functions are not allowed in the
     // GROUP BY clause", no offset); which message and where, C's code generator decides.
