@@ -469,6 +469,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("database_may_be_corrupt", "noop_zero"),
     ("extra_schema_checks", "extra_schema_checks"),
     ("sqlite3_sleep", "sqlite3_sleep"),
+    ("sqlite3_global_recover", "sqlite3_global_recover"),
     ("sqlite3_test_control_fault_install", "sqlite3_test_control_fault_install"),
     ("reset_prng_state", "reset_prng_state"),
     ("save_prng_state", "save_prng_state"),
@@ -2491,6 +2492,15 @@ fn dispatch_host_builtin(
         "sqlite3_open" | "sqlite3_open16" => cmd_api_open(host, interp, builtin == "sqlite3_open16", args),
         "sqlite3_open_v2" => cmd_api_open_v2(host, interp, args),
         "sqlite3_libversion_number" => Ok(sqliters_types::SQLITE_VERSION_NUMBER.to_string()),
+        "sqlite3_global_recover" => {
+            // test_global_recover (test1.c): no arguments, the result's code name
+            if !args.is_empty() {
+                return Err(TclControl::Error("wrong # args: should be \"sqlite3_global_recover\"".to_owned()));
+            }
+            #[allow(deprecated)]
+            let rc = sqliters_core::global_recover();
+            Ok(if rc == 0 { "SQLITE_OK".to_owned() } else { rc.to_string() })
+        }
         "tcl_objproc" => {
             // test1.c runAsObjProc(): run COMMAND through its objProc interface
             if args.is_empty() {

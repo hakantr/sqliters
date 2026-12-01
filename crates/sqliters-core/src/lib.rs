@@ -613,6 +613,13 @@ pub fn cancel_auto_extension(ext: &AutoExtension) -> i32 {
 }
 
 /// `sqlite3_reset_auto_extension()`.
+/// `sqlite3_global_recover()`: deprecated, kept for compatibility; it does nothing and
+/// returns SQLITE_OK.
+#[deprecated(note = "sqlite3_global_recover() does nothing")]
+pub fn global_recover() -> i32 {
+    0
+}
+
 pub fn reset_auto_extension() {
     AUTO_EXTENSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
