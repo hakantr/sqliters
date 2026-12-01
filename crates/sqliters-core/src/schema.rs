@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -1302,10 +1303,11 @@ impl Schema {
         // (table, index, tnum) of the indexes linked to their tables so far, for
         // sqlite3IndexHasDuplicateRootPage(): an automatic index has tnum 0 until its row
         // is read, except the PRIMARY KEY of a WITHOUT ROWID table (the table's root).
-        let mut linked_index_roots: Vec<(String, String, Pgno)> = Vec::new();
-        let has_duplicate_root = |linked: &[(String, String, Pgno)], table: &str, index: &str, tnum: Pgno| {
-            linked.iter().any(|(t, i, r)| *r == tnum && t.eq_ignore_ascii_case(table) && !i.eq_ignore_ascii_case(index))
-        };
+        let mut linked_index_roots = LinkedIndexRoots::default();
+        // (ASCII-case-folded names of the automatic indexes the tables so far imply, and the
+        // first explicit index row of each name: lookups that stay linear in the schema size)
+        let mut auto_index_names: HashSet<String> = HashSet::new();
+        let mut explicit_index_pos: HashMap<String, usize> = HashMap::new();
 
         for (rowid, payload) in raw_rows {
             let cols = decode_record_with_encoding(&payload, enc)?;
@@ -1375,7 +1377,8 @@ impl Schema {
                     return Err(corrupt(Some("string or blob too big")));
                 }
                 // (a statement ended by ';' must be the last thing in the column: zEnd[0])
-                let parsed = sqliters_syntax::with_schema_parse(|| parse_one(sql_text)).map(|(st, tail)| {
+                let parsed = schema_parse_one(sql_text).map(|(st, tail_len)| {
+                    let tail = &sql_text[sql_text.len() - tail_len..];
                     let consumed = &sql_text[..sql_text.len() - tail.len()];
                     let tail_ok = if consumed.trim_end().ends_with(';') {
                         tail.is_empty()
@@ -1458,12 +1461,11 @@ impl Schema {
                     }
                     return Err(corrupt(None));
                 }
-                let auto_known = pending_auto_by_table
-                    .iter()
-                    .any(|(_, autos)| autos.iter().any(|a| a.name.eq_ignore_ascii_case(&name)));
-                let explicit = raw_index_rows
-                    .iter_mut()
-                    .find(|(_, n, _, _, sql, _)| sql.is_some() && n.eq_ignore_ascii_case(&name));
+                let auto_known = auto_index_names.contains(&name.to_ascii_lowercase());
+                let explicit = explicit_index_pos
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+                    .and_then(|pos| raw_index_rows.get_mut(pos));
                 if !auto_known && explicit.is_none() {
                     if writable_schema {
                         continue;
@@ -1476,18 +1478,14 @@ impl Schema {
                 {
                     entry.3 = rootpage;
                 }
-                let duplicate = has_duplicate_root(&linked_index_roots, &tbl_name, &name, rootpage);
+                let duplicate = linked_index_roots.has_duplicate_root(&tbl_name, &name, rootpage);
                 if (!root_valid || rootpage < 2 || rootpage > max_page || duplicate)
                     && !writable_schema
                     && extra_schema_checks()
                 {
                     return Err(corrupt(Some("invalid rootpage")));
                 }
-                if let Some(entry) = linked_index_roots.iter_mut()
-                    .find(|(t, i, _)| t.eq_ignore_ascii_case(&tbl_name) && i.eq_ignore_ascii_case(&name))
-                {
-                    entry.2 = rootpage;
-                }
+                linked_index_roots.set_root(&tbl_name, &name, rootpage);
             }
 
             match kind.as_str() {
@@ -1523,7 +1521,8 @@ impl Schema {
                                 tbl.raw_sql = sql_text;
                                 for auto in &autos {
                                     let tnum = if tbl.without_rowid && auto.origin == "pk" { rootpage } else { 0 };
-                                    linked_index_roots.push((name.clone(), auto.name.clone(), tnum));
+                                    linked_index_roots.push(&name, &auto.name, tnum);
+                                    auto_index_names.insert(auto.name.to_ascii_lowercase());
                                 }
                                 pending_auto_by_table.push((name, autos));
                                 tables.push(tbl);
@@ -1564,13 +1563,14 @@ impl Schema {
                     // sqlite3CreateIndex() while db->init.busy: pIndex->tnum = newTnum, and a
                     // root page another index of the table has is "invalid rootpage"
                     if sql_opt.is_some() {
-                        if has_duplicate_root(&linked_index_roots, &tbl_name, &name, rootpage) {
+                        if linked_index_roots.has_duplicate_root(&tbl_name, &name, rootpage) {
                             if writable_schema {
                                 continue;
                             }
                             return Err(corrupt(Some("invalid rootpage")));
                         }
-                        linked_index_roots.push((tbl_name.clone(), name.clone(), rootpage));
+                        linked_index_roots.push(&tbl_name, &name, rootpage);
+                        explicit_index_pos.entry(name.to_ascii_lowercase()).or_insert(raw_index_rows.len());
                     }
                     raw_index_rows.push((rowid, name, tbl_name, rootpage, sql_opt, pre_parsed));
                 }
@@ -1827,16 +1827,24 @@ impl Schema {
         }
 
         let mut indexes = Vec::new();
+        // (the first table and the first automatic-index list of each ASCII-case-folded name,
+        // and the names of the indexes built so far)
+        let mut table_pos: HashMap<String, usize> = HashMap::new();
+        for (i, t) in tables.iter().enumerate() {
+            table_pos.entry(t.name.to_ascii_lowercase()).or_insert(i);
+        }
+        let mut pending_pos: HashMap<String, usize> = HashMap::new();
+        for (i, (tn, _)) in pending_auto_by_table.iter().enumerate() {
+            pending_pos.entry(tn.to_ascii_lowercase()).or_insert(i);
+        }
+        let mut index_names: HashSet<String> = HashSet::new();
         for (rowid, idx_name, tbl_name, rootpage, sql_opt, mut pre_parsed) in raw_index_rows {
             // (sqlite3CreateIndex builds the index on the table its statement names)
             let target = match &pre_parsed {
                 Some(Ok((Some(Stmt::CreateIndex(ci)), _))) => ci.table_name.clone(),
                 _ => tbl_name.clone(),
             };
-            let Some(tbl) = tables
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&target))
-            else {
+            let Some(tbl) = table_pos.get(&target.to_ascii_lowercase()).map(|&i| &tables[i]) else {
                 continue;
             };
 
@@ -1855,25 +1863,27 @@ impl Schema {
                     }
                 };
                 // sqlite3CreateIndex(): sqlite3FindIndex() runs while the schema is read too
-                if indexes.iter().any(|i: &IndexSchema| i.name.eq_ignore_ascii_case(&idx_name)) {
+                if index_names.contains(&idx_name.to_ascii_lowercase()) {
                     return Err(SqliteError::corrupt(format!(
                         "malformed database schema ({idx_name}) - index {idx_name} already exists"
                     )));
                 }
                 let mut idx = build_index_schema_from_ast(&ci, tbl, rootpage)?;
                 idx.schema_rowid = rowid;
+                index_names.insert(idx_name.to_ascii_lowercase());
                 idx.name = idx_name;
                 idx.raw_sql = Some(sql_text);
                 indexes.push(idx);
             } else {
                 // SQLite internal autoindex (`sql IS NULL`): match against inline constraints of `tbl_name`
-                if let Some((_, autos)) = pending_auto_by_table
-                    .iter()
-                    .find(|(tn, _)| tn.eq_ignore_ascii_case(&tbl_name))
+                if let Some((_, autos)) = pending_pos
+                    .get(&tbl_name.to_ascii_lowercase())
+                    .map(|&i| &pending_auto_by_table[i])
                     && let Some(auto) = autos
                         .iter()
                         .find(|a| a.name.eq_ignore_ascii_case(&idx_name))
                 {
+                    index_names.insert(idx_name.to_ascii_lowercase());
                     indexes.push(IndexSchema {
                         schema_rowid: rowid,
                         name: idx_name,
@@ -3667,9 +3677,34 @@ type ParsedRow = Result<(Option<Stmt>, bool)>;
 fn take_parsed(pre: &mut Option<ParsedRow>, sql: &str) -> ParsedRow {
     pre.take()
         .unwrap_or_else(|| {
-            sqliters_syntax::with_schema_parse(|| parse_one(sql))
-                .map(|(st, tail)| (st, tail.trim().is_empty()))
+            schema_parse_one(sql).map(|(st, tail_len)| (st, sql[sql.len() - tail_len..].trim().is_empty()))
         })
+}
+
+thread_local! {
+    /// The statements of schema rows parsed on this thread, by their text: a schema that is
+    /// read again after a change (each CREATE in a transaction) parses only its new rows,
+    /// as C's OP_ParseSchema does.
+    static SCHEMA_PARSE_CACHE: std::cell::RefCell<HashMap<String, (Option<Stmt>, usize)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// `parse_one()` of a schema row's SQL (in schema-parse mode): the statement and the length
+/// of the text after it.
+fn schema_parse_one(sql: &str) -> Result<(Option<Stmt>, usize)> {
+    if let Some(hit) = SCHEMA_PARSE_CACHE.with(|c| c.borrow().get(sql).cloned()) {
+        return Ok(hit);
+    }
+    let (st, tail) = sqliters_syntax::with_schema_parse(|| parse_one(sql))?;
+    let entry = (st, tail.len());
+    SCHEMA_PARSE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 16384 {
+            c.clear();
+        }
+        c.insert(sql.to_owned(), entry.clone());
+    });
+    Ok(entry)
 }
 
 /// `(type, name, tbl_name)` the object a CREATE statement builds is checked against
@@ -4404,4 +4439,46 @@ pub(crate) fn set_schema_sql_length_limit(limit: i32) {
 
 fn schema_sql_length_limit() -> i32 {
     SCHEMA_SQL_LENGTH_LIMIT.with(std::cell::Cell::get)
+}
+
+/// The (table, index, tnum) of the indexes linked to their tables while the schema loads
+/// (sqlite3IndexHasDuplicateRootPage()), with ASCII-case-folded lookups.
+#[derive(Default)]
+struct LinkedIndexRoots {
+    entries: Vec<(String, String, Pgno)>,
+    /// the first entry of each (table, index)
+    first: HashMap<(String, String), usize>,
+    /// the index names of each (table, tnum)
+    by_root: HashMap<(String, Pgno), Vec<String>>,
+}
+
+impl LinkedIndexRoots {
+    fn push(&mut self, table: &str, index: &str, tnum: Pgno) {
+        let (t, i) = (table.to_ascii_lowercase(), index.to_ascii_lowercase());
+        self.first.entry((t.clone(), i.clone())).or_insert(self.entries.len());
+        self.by_root.entry((t, tnum)).or_default().push(i);
+        self.entries.push((table.to_owned(), index.to_owned(), tnum));
+    }
+
+    /// Another index of `table` has root page `tnum`.
+    fn has_duplicate_root(&self, table: &str, index: &str, tnum: Pgno) -> bool {
+        let i = index.to_ascii_lowercase();
+        self.by_root
+            .get(&(table.to_ascii_lowercase(), tnum))
+            .is_some_and(|names| names.iter().any(|n| *n != i))
+    }
+
+    /// The first entry of (`table`, `index`) gets root page `tnum`.
+    fn set_root(&mut self, table: &str, index: &str, tnum: Pgno) {
+        let (t, i) = (table.to_ascii_lowercase(), index.to_ascii_lowercase());
+        let Some(&pos) = self.first.get(&(t.clone(), i.clone())) else { return };
+        let old = self.entries[pos].2;
+        if let Some(names) = self.by_root.get_mut(&(t.clone(), old))
+            && let Some(k) = names.iter().position(|n| *n == i)
+        {
+            names.swap_remove(k);
+        }
+        self.by_root.entry((t, tnum)).or_default().push(i);
+        self.entries[pos].2 = tnum;
+    }
 }

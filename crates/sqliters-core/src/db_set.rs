@@ -1065,14 +1065,10 @@ impl DatabaseSet {
             let (Some(b), Some(a)) = (before.get(i), after.get(i)) else {
                 continue;
             };
-            let gone: Vec<&String> = b
-                .iter()
-                .filter(|n| !a.iter().any(|x| x.eq_ignore_ascii_case(n)))
-                .collect();
-            let mut new: Vec<&String> = a
-                .iter()
-                .filter(|n| !b.iter().any(|x| x.eq_ignore_ascii_case(n)))
-                .collect();
+            let fold = |v: &[String]| v.iter().map(|n| n.to_ascii_lowercase()).collect::<std::collections::HashSet<_>>();
+            let (b_set, a_set) = (fold(b), fold(a));
+            let gone: Vec<&String> = b.iter().filter(|n| !a_set.contains(&n.to_ascii_lowercase())).collect();
+            let mut new: Vec<&String> = a.iter().filter(|n| !b_set.contains(&n.to_ascii_lowercase())).collect();
             if gone.is_empty() && new.is_empty() {
                 continue;
             }
