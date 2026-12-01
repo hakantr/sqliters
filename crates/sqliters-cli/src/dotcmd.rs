@@ -690,6 +690,34 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     n
 }
 
+/// `intckDatabaseCmd()`: `.intck STEPS_PER_UNLOCK` runs the incremental integrity check of
+/// the main database, printing what it finds, and unlocks every STEPS_PER_UNLOCK steps.
+fn intck_database_cmd(p: &mut ShellState, n_step_per_unlock: i64) -> i32 {
+    use sqliters::core::misc_ext::intck::Intck;
+    let mut ck = match Intck::open(p.db(), Some("main")) {
+        Ok(ck) => ck,
+        Err(e) => return e.code as i32,
+    };
+    let (mut n_step, mut n_error) = (0i64, 0i64);
+    while ck.step(p.db()) == 0 {
+        if let Some(z_msg) = ck.message() {
+            p.outs(&format!("{z_msg}\n"));
+            n_error += 1;
+        }
+        n_step += 1;
+        if n_step_per_unlock != 0 && n_step % n_step_per_unlock == 0 {
+            ck.unlock(p.db());
+        }
+    }
+    let (rc, z_err) = ck.error();
+    if let Some(z_err) = z_err {
+        ceprintln!("{z_err}");
+    }
+    ck.close(p.db());
+    p.outs(&format!("{n_step} steps, {n_error} errors\n"));
+    rc
+}
+
 /// `.imposter INDEX IMPOSTER`: a WITHOUT ROWID table named IMPOSTER over the b-tree of INDEX
 /// (or of a WITHOUT ROWID table), its columns in storage order.
 fn dot_cmd_imposter(p: &mut ShellState, z_index: &str, z_imposter: &str) -> i32 {
@@ -3408,7 +3436,25 @@ fn meta_command_body(
         exec_quiet(p, &sql);
         p.mode_pop();
     } else if c == b'i' && pfx(a0, "intck") {
-        return unsupported(p, "intck");
+        if !p.open_db(false) {
+            return 1;
+        }
+        let mut i_arg: i64 = 0;
+        if n_arg == 2 {
+            i_arg = crate::integer_value(&az[1]);
+            if i_arg == 0 {
+                if az[1] == "register" {
+                    let _ = sqliters::core::misc_ext::intck::register(p.db(), true);
+                    return 0;
+                }
+                i_arg = -1;
+            }
+        }
+        if (n_arg != 1 && n_arg != 2) || i_arg < 0 {
+            ceprint!("Usage: .intck STEPS_PER_UNLOCK\n");
+            return 1;
+        }
+        rc = intck_database_cmd(p, i_arg);
     } else if c == b'l' && n >= 5 && pfx(a0, "limits") {
         if !p.open_db(false) {
             return 1;

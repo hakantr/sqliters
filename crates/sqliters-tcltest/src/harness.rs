@@ -98,6 +98,8 @@ enum HostCmdTarget {
     Backup(u64),
     /// The unlock command test_superlock.c's sqlite3demo_superlock creates.
     Superlock(u64),
+    /// An object command of test_intck.c's sqlite3_intck.
+    Intck(u64),
 }
 
 #[derive(Default, Clone)]
@@ -443,6 +445,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_uri", "sqlite3_config_uri"),
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
+    ("sqlite3_intck", "sqlite3_intck"),
+    ("test_do_intck", "test_do_intck"),
     ("sqlite3_config", "sqlite3_config"),
     ("sorter_test_fakeheap", "sorter_test_fakeheap"),
     ("sorter_test_sort4_helper", "sorter_test_sort4_helper"),
@@ -1352,6 +1356,7 @@ pub struct SqliteTestHost {
     backups: HashMap<u64, TclBackupHandle>,
     /// sqlite3demo_superlock: the connection holding each superlock, and whether it is WAL.
     superlocks: HashMap<u64, (Connection, bool)>,
+    intcks: HashMap<u64, (sqliters_core::misc_ext::intck::Intck, Rc<Connection>)>,
     next_backup_id: u64,
     active_evals: usize,
     default_page_size: u32,
@@ -1563,6 +1568,7 @@ impl SqliteTestHost {
             next_incrblob_id: 1,
             backups: HashMap::new(),
             superlocks: HashMap::new(),
+            intcks: HashMap::new(),
             next_backup_id: 1,
             active_evals: 0,
             default_page_size: TESTFIXTURE_DEFAULT_PAGE_SIZE,
@@ -1772,6 +1778,12 @@ pub(crate) fn delete_host_cmd_if_exists(host: &SharedHost, interp: &mut TclInter
     match target {
         Some(HostCmdTarget::Db(db_id)) => invoke_db_delete_hook(host, db_id),
         Some(HostCmdTarget::Backup(backup_id)) => invoke_backup_delete_hook(host, backup_id),
+        Some(HostCmdTarget::Intck(id)) => {
+            let ck = host.borrow_mut().intcks.remove(&id);
+            if let Some((ck, conn)) = ck {
+                ck.close(&conn);
+            }
+        }
         _ => {}
     }
 }
@@ -1797,6 +1809,13 @@ pub(crate) fn rename_or_delete_host_cmd(
                 let lock = host.borrow_mut().superlocks.remove(&id);
                 if let Some((conn, wal)) = lock {
                     superunlock(conn, wal);
+                }
+            }
+            HostCmdTarget::Intck(id) => {
+                // (testIntckFree)
+                let ck = host.borrow_mut().intcks.remove(&id);
+                if let Some((ck, conn)) = ck {
+                    ck.close(&conn);
                 }
             }
             HostCmdTarget::Builtin(_) => {}
@@ -2414,6 +2433,7 @@ pub fn invoke_host_cmd(
         HostCmdTarget::Backup(backup_id) => {
             Some(dispatch_backup_method(host, interp, cmd, backup_id, args))
         }
+        HostCmdTarget::Intck(id) => Some(dispatch_intck_method(host, cmd, id, args)),
         HostCmdTarget::Superlock(id) => {
             // superunlock_cmd: no arguments; the command deletes itself
             if !args.is_empty() {
@@ -2689,6 +2709,8 @@ fn dispatch_host_builtin(
             Ok(String::new())
         }
         "sorter_test_sort4_helper" => cmd_sorter_test_sort4_helper(host, args),
+        "sqlite3_intck" => cmd_sqlite3_intck(host, args),
+        "test_do_intck" => cmd_test_do_intck(host, args),
         "sqlite3_config_cis" => {
             // test_malloc.c test_config_cis(): sqlite3_config(SQLITE_CONFIG_COVERING_INDEX_SCAN, B)
             let [flag] = args else {
@@ -6139,6 +6161,107 @@ fn cmd_file_control_external_reader(host: &SharedHost, args: &[String]) -> TclRe
         Ok(v) => Ok(v.to_string()),
         Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
     }
+}
+
+/// test_intck.c `sqlite3_intck DB DBNAME`: an object command intckN over an integrity check.
+fn cmd_sqlite3_intck(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [db, z_db] = args else {
+        return Err(TclControl::Error("wrong # args: should be \"sqlite3_intck DB DBNAME\"".to_owned()));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    let z_db = (!z_db.is_empty()).then_some(z_db.as_str());
+    let ck = sqliters_core::misc_ext::intck::Intck::open(&conn, z_db)
+        .map_err(|e| TclControl::Error(e.code.as_str().to_owned()))?;
+    let mut h = host.borrow_mut();
+    let mut i_name = 0;
+    let name = loop {
+        let n = format!("intck{i_name}");
+        i_name += 1;
+        if !h.cmd_table.contains_key(&n) {
+            break n;
+        }
+    };
+    let id = h.next_backup_id;
+    h.next_backup_id += 1;
+    h.intcks.insert(id, (ck, conn));
+    h.cmd_table.insert(name.clone(), HostCmdTarget::Intck(id));
+    Ok(name)
+}
+
+/// The sub-commands of an intckN object command (testIntckCmd).
+fn dispatch_intck_method(host: &SharedHost, cmd: &str, id: u64, args: &[String]) -> TclResult<String> {
+    const SUBS: [(&str, usize); 6] =
+        [("close", 0), ("step", 0), ("message", 0), ("error", 0), ("unlock", 0), ("test_sql", 1)];
+    let Some(sub) = args.first() else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{cmd} SUB-COMMAND ...\"")));
+    };
+    // (Tcl_GetIndexFromObjStruct: a unique prefix is accepted)
+    let matches: Vec<&(&str, usize)> = SUBS.iter().filter(|(n, _)| n.starts_with(sub.as_str())).collect();
+    let (name, n_arg) = match SUBS.iter().find(|(n, _)| *n == sub) {
+        Some(x) => *x,
+        None if matches.len() == 1 && !sub.is_empty() => *matches[0],
+        _ => {
+            return Err(TclControl::Error(format!(
+                "bad SUB-COMMAND \"{sub}\": must be close, step, message, error, unlock, or test_sql"
+            )));
+        }
+    };
+    if args.len() != 1 + n_arg {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{cmd} {sub}{}\"", if n_arg == 1 { " " } else { "" })));
+    }
+    if name == "close" {
+        let ck = {
+            let mut h = host.borrow_mut();
+            h.cmd_table.remove(cmd);
+            h.intcks.remove(&id)
+        };
+        if let Some((ck, conn)) = ck {
+            ck.close(&conn);
+        }
+        return Ok(String::new());
+    }
+    let (mut ck, conn) = host.borrow_mut().intcks.remove(&id).ok_or_else(|| TclControl::Error(format!("invalid command name \"{cmd}\"")))?;
+    let result = match name {
+        "step" => sqlite_err_name(ck.step(&conn)).to_owned(),
+        "message" => ck.message().unwrap_or_default(),
+        "error" => {
+            let (rc, z_err) = ck.error();
+            crate::list::format_list(&[sqlite_err_name(rc).to_owned(), z_err.unwrap_or_default()])
+        }
+        "unlock" => sqlite_err_name(ck.unlock(&conn)).to_owned(),
+        _ => {
+            let z_obj = (!args[1].is_empty()).then_some(args[1].as_str());
+            ck.test_sql(&conn, z_obj).unwrap_or_default()
+        }
+    };
+    host.borrow_mut().intcks.insert(id, (ck, conn));
+    Ok(result)
+}
+
+/// test_intck.c `test_do_intck DB DBNAME`: the messages of a whole integrity check.
+fn cmd_test_do_intck(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [db, z_db] = args else {
+        return Err(TclControl::Error("wrong # args: should be \"test_do_intck DB DBNAME\"".to_owned()));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    let mut msgs: Vec<String> = Vec::new();
+    let (rc, z_err) = match sqliters_core::misc_ext::intck::Intck::open(&conn, Some(z_db)) {
+        Ok(mut ck) => {
+            while ck.step(&conn) == 0 {
+                if let Some(m) = ck.message() {
+                    msgs.push(m);
+                }
+            }
+            let r = ck.error();
+            ck.close(&conn);
+            r
+        }
+        Err(e) => (e.code as i32, None),
+    };
+    if rc != 0 {
+        return Err(TclControl::Error(z_err.unwrap_or_else(|| sqlite_err_name(rc).to_owned())));
+    }
+    Ok(crate::list::format_list(&msgs))
 }
 
 /// test1.c `sorter_test_sort4_helper DB SQL1 NSTEP SQL2`: steps SQL1 NSTEP times checking
