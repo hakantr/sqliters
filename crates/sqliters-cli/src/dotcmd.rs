@@ -2929,8 +2929,7 @@ pub fn do_meta_command(z_line: &[u8], p: &mut ShellState) -> i32 {
 /// `output_file_open(p, zFile)` for `p->traceOut`.
 fn trace_output_file_open(p: &mut ShellState, z_file: &str) -> Option<crate::TraceOut> {
     if z_file == "stdout" {
-        let pending = p.stdout.pending.get_or_insert_with(Default::default).clone();
-        Some(crate::TraceOut::Stdout(pending))
+        Some(crate::TraceOut::Stdout(p.stdout.handle()))
     } else if z_file == "stderr" {
         Some(crate::TraceOut::Stderr)
     } else if z_file == "off" || p.b_safe_mode {

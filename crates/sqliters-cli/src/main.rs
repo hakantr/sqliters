@@ -240,54 +240,17 @@ pub enum Redirect {
     Null,
 }
 
-/// A writer with the buffering of a C `FILE*` on a non-terminal: a fixed buffer that is filled
-/// completely before it is written out (so the chunk boundaries are those of stdio).
-pub struct StdioBuf<W: Write> {
+/// The buffer of a C `FILE*` on a non-terminal: a fixed buffer that is filled completely
+/// before it is written out (so the chunk boundaries are those of stdio).
+pub struct StdioCore<W: Write> {
     inner: W,
     buf: Vec<u8>,
     cap: usize,
-    /// Text written to the same C `FILE*` from a callback that cannot reach this writer (the
-    /// `.trace stdout` callback): it goes out first, in the order it was written.
-    pub pending: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
 }
 
-impl<W: Write> StdioBuf<W> {
-    pub fn new(inner: W, cap: usize) -> Self {
-        Self {
-            inner,
-            buf: Vec::with_capacity(cap),
-            cap,
-            pending: None,
-        }
-    }
-
-    fn take_pending(&mut self) {
-        let Some(pending) = &self.pending else { return };
-        let bytes = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
-        if !bytes.is_empty() {
-            self.put(&bytes);
-        }
-    }
-}
-
-impl<W: Write> Write for StdioBuf<W> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.take_pending();
-        self.put(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.take_pending();
-        if !self.buf.is_empty() {
-            let _ = self.inner.write_all(&self.buf);
-            self.buf.clear();
-        }
-        self.inner.flush()
-    }
-}
-
-impl<W: Write> StdioBuf<W> {
-    fn put(&mut self, data: &[u8]) {
+impl<W: Write> StdioCore<W> {
+    /// fwrite()
+    pub fn put(&mut self, data: &[u8]) {
         let mut d = data;
         if self.buf.len() + d.len() < self.cap {
             self.buf.extend_from_slice(d);
@@ -308,13 +271,59 @@ impl<W: Write> StdioBuf<W> {
         }
         self.buf.extend_from_slice(d);
     }
+
+    /// fflush()
+    pub fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let _ = self.inner.write_all(&self.buf);
+            self.buf.clear();
+        }
+        self.inner.flush()
+    }
+}
+
+/// A C `FILE*` (stdout, a pipe) with stdio buffering; callbacks that write to the same
+/// `FILE*` (`.trace stdout`, `.log stdout`) share its buffer through [`StdioBuf::handle`].
+pub struct StdioBuf<W: Write> {
+    core: std::sync::Arc<std::sync::Mutex<StdioCore<W>>>,
+}
+
+impl<W: Write> StdioBuf<W> {
+    pub fn new(inner: W, cap: usize) -> Self {
+        Self {
+            core: std::sync::Arc::new(std::sync::Mutex::new(StdioCore {
+                inner,
+                buf: Vec::with_capacity(cap),
+                cap,
+            })),
+        }
+    }
+
+    /// The shared buffer, for a callback.
+    pub fn handle(&self) -> std::sync::Arc<std::sync::Mutex<StdioCore<W>>> {
+        std::sync::Arc::clone(&self.core)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StdioCore<W>> {
+        self.core.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<W: Write> Write for StdioBuf<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.lock().put(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.lock().flush()
+    }
 }
 
 /// `p->traceOut`: where `.trace` writes (output_file_open()).
 #[derive(Clone)]
 pub enum TraceOut {
-    /// `stdout`: the shell's own stdout buffer (see [`StdioBuf::pending`])
-    Stdout(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
+    /// `stdout`: the shell's own stdout buffer (see [`StdioBuf::handle`])
+    Stdout(std::sync::Arc<std::sync::Mutex<StdioCore<io::Stdout>>>),
     Stderr,
     File(std::sync::Arc<std::sync::Mutex<File>>),
 }
@@ -322,14 +331,32 @@ pub enum TraceOut {
 impl TraceOut {
     fn write(&self, text: &str) {
         match self {
-            TraceOut::Stdout(pending) => {
-                pending.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(text.as_bytes());
+            TraceOut::Stdout(core) => {
+                // (cli_printf(stdout, ...): captured while a capture is active)
+                if !capture_append(text.as_bytes()) {
+                    core.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(text.as_bytes());
+                }
             }
             TraceOut::Stderr => {
-                let _ = io::stderr().write_all(text.as_bytes());
+                if !capture_append(text.as_bytes()) {
+                    let _ = io::stderr().write_all(text.as_bytes());
+                }
             }
             TraceOut::File(f) => {
                 let _ = f.lock().unwrap_or_else(|e| e.into_inner()).write_all(text.as_bytes());
+            }
+        }
+    }
+
+    /// fflush()
+    fn flush(&self) {
+        match self {
+            TraceOut::Stdout(core) => {
+                let _ = core.lock().unwrap_or_else(std::sync::PoisonError::into_inner).flush();
+            }
+            TraceOut::Stderr => {}
+            TraceOut::File(f) => {
+                let _ = f.lock().unwrap_or_else(|e| e.into_inner()).flush();
             }
         }
     }
@@ -1721,7 +1748,11 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
                     if rest.is_empty() {
                         break;
                     }
-                    match db.prepare(rest) {
+                    // (this prepare only re-checks what the batch reported: not logged again)
+                    let quiet = sqliters::types::log::suppress();
+                    let prepared = db.prepare(rest);
+                    drop(quiet);
+                    match prepared {
                         // (a statement after the one that failed was never prepared by the
                         // batch: only a prepare error that is the batch's error counts)
                         Err(pe) if pe.message != err.message || pe.code != err.code => break,
@@ -2475,6 +2506,7 @@ fn shell_main(argv: &[String]) -> i32 {
         sqliters::types::log::config_log(Some(std::sync::Arc::new(move |code: i32, msg: &str| {
             if let Some(out) = log_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
                 out.write(&format!("({code}) {msg}\n"));
+                out.flush();
             }
         })));
     }

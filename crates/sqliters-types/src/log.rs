@@ -18,9 +18,32 @@ pub fn log_enabled() -> bool {
     LOG_CALLBACK.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
 }
 
+thread_local! {
+    static SUPPRESSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While the returned guard lives, this thread logs nothing (`SQLITE_PREPARE_DONT_LOG` for a
+/// prepare that only re-checks what an earlier one reported).
+pub fn suppress() -> LogSuppression {
+    SUPPRESSED.with(|c| c.set(c.get() + 1));
+    LogSuppression(())
+}
+
+/// See [`suppress`].
+pub struct LogSuppression(());
+
+impl Drop for LogSuppression {
+    fn drop(&mut self) {
+        SUPPRESSED.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
 /// `sqlite3_log(iErrCode, zFormat, ...)`: hands the message to the log callback; the message
 /// is only formatted when there is one.
 pub fn log(code: i32, message: impl FnOnce() -> String) {
+    if SUPPRESSED.with(std::cell::Cell::get) > 0 {
+        return;
+    }
     let callback = LOG_CALLBACK.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     // (a Tcl test runner's sqlite3_config_log callback is kept per thread)
     #[cfg(feature = "test-diagnostics")]

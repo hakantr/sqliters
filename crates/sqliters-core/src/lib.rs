@@ -11198,6 +11198,11 @@ impl Statement {
             Some(handle) => registry.adopt_program(program, handle.0),
             None => registry.release_stmt(program),
         }
+        // sqlite3RunParser(): a failed prepare is logged, with the SQL from the start of the
+        // statement ("%s in \"%s\"", pParse->zErrMsg, pParse->zTail)
+        if let Err(e) = &result {
+            sqliters_types::log::log(e.extended_code, || format!("{} in \"{sql}\"", e.message));
+        }
         result
     }
 
