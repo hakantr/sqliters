@@ -1429,7 +1429,8 @@ impl<'a> Parser<'a> {
             } else if self.eat(TokenKind::Collate) {
                 constraints.push(ColumnConstraint::Collate(self.parse_collation_name()?));
             } else if self.eat(TokenKind::References) {
-                let ref_table = self.parse_ident()?;
+                // (ccons ::= REFERENCES nm eidlist_opt refargs: an id, a string or a join keyword)
+                let ref_table = self.parse_nm()?;
                 let mut ref_columns = Vec::new();
                 if self.eat(TokenKind::Lp) {
                     loop {
@@ -1575,7 +1576,8 @@ impl<'a> Parser<'a> {
             }
             self.expect(TokenKind::Rp)?;
             self.expect(TokenKind::References)?;
-            let ref_table = self.parse_ident()?;
+            // (tcons ::= FOREIGN KEY LP eidlist RP REFERENCES nm ...)
+            let ref_table = self.parse_nm()?;
             let mut ref_columns = Vec::new();
             if self.eat(TokenKind::Lp) {
                 loop {
