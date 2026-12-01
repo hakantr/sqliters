@@ -103,14 +103,21 @@ fn is_core_sql_test(stem: &str) -> bool {
         || stem.starts_with("rtree")
 }
 
-fn infer_source_root(path: &Path) -> &'static str {
+fn infer_source_root(path: &Path) -> String {
     let s = path.to_string_lossy();
     if s.contains("sqlite/ext/fts5/test") {
-        "sqlite/ext/fts5/test"
+        "sqlite/ext/fts5/test".to_owned()
     } else if s.contains("sqlite/ext/rtree") {
-        "sqlite/ext/rtree"
+        "sqlite/ext/rtree".to_owned()
+    } else if s.contains("sqlite/test/") || s.starts_with("sqlite/test") {
+        "sqlite/test".to_owned()
     } else {
-        "sqlite/test"
+        // (another directory of tests, as ext/intck or ext/session: the file's own, so that
+        // [file dirname [info script]] finds its helper scripts; the repository root joins
+        // an absolute path unchanged)
+        path.parent()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .map_or_else(|| "sqlite/test".to_owned(), |d| d.to_string_lossy().into_owned())
     }
 }
 
@@ -405,7 +412,7 @@ fn main() {
                         let raw = fs::read_to_string(path).unwrap_or_default();
                         let stripped = strip_test_comments(&raw);
                         let src_root = infer_source_root(path);
-                        let rep = evaluate_test_script_in_root(src_root, stem, &stripped);
+                        let rep = evaluate_test_script_in_root(&src_root, stem, &stripped);
                         results
                             .lock()
                             .unwrap()
