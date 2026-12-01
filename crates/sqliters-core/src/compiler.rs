@@ -1881,26 +1881,17 @@ fn single_conjunct_implies(
     if expr_ast_equiv_for_table(q, p, tbl, schema_name, alias) {
         return true;
     }
-    // `OR` in `q`: `(A OR B)` implies `P` if both `A` implies `P` and `B` implies `P`
-    if let Expr::Binary {
-        left,
-        op: BinaryOp::Or,
-        right,
-    } = q
-    {
-        return single_conjunct_implies(left, p, tbl, schema_name, alias)
-            && single_conjunct_implies(right, p, tbl, schema_name, alias);
-    }
-    // `OR` in `p`: `Q` implies `(P1 OR P2)` if `Q` is syntactically equivalent to `P1` or `P2`
+    // `OR` in `p`: `Q` implies `(P1 OR P2)` if it implies `P1` or `P2`
     // (`sqlite3ExprImpliesExpr` in `sqlite/src/expr.c`).
     if let Expr::Binary {
         left,
         op: BinaryOp::Or,
         right,
     } = p
+        && (single_conjunct_implies(q, left, tbl, schema_name, alias)
+            || single_conjunct_implies(q, right, tbl, schema_name, alias))
     {
-        return expr_ast_equiv_for_table(q, left, tbl, schema_name, alias)
-            || expr_ast_equiv_for_table(q, right, tbl, schema_name, alias);
+        return true;
     }
 
     // If `p` is `X IS NOT NULL`, any null-rejecting comparison on `X` implies `p`
@@ -1913,35 +1904,9 @@ fn single_conjunct_implies(
         return true;
     }
 
-    // `sqlite3ExprImpliesExpr`: compare `(X op_q C_q)` against `(X op_p C_p)` for constant literals
-    if let Some((q_lhs, q_op, q_val)) = extract_expr_op_const(q)
-        && let Some((p_lhs, p_op, p_val)) = extract_expr_op_const(p)
-        && expr_ast_equiv_for_table(q_lhs, p_lhs, tbl, schema_name, alias)
-        && let Some(ord) = compare_const_literals(&q_val, &p_val)
-    {
-        use std::cmp::Ordering;
-        return match (q_op, p_op) {
-            (BinaryOp::Eq, BinaryOp::Eq) => ord == Ordering::Equal,
-            (BinaryOp::Eq, BinaryOp::Ne) => ord != Ordering::Equal,
-            (BinaryOp::Eq, BinaryOp::Gt) => ord == Ordering::Greater,
-            (BinaryOp::Eq, BinaryOp::Ge) => ord == Ordering::Greater || ord == Ordering::Equal,
-            (BinaryOp::Eq, BinaryOp::Lt) => ord == Ordering::Less,
-            (BinaryOp::Eq, BinaryOp::Le) => ord == Ordering::Less || ord == Ordering::Equal,
-            (BinaryOp::Gt, BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Ne) => {
-                ord == Ordering::Greater || ord == Ordering::Equal
-            }
-            (BinaryOp::Ge, BinaryOp::Ge) => ord == Ordering::Greater || ord == Ordering::Equal,
-            (BinaryOp::Ge, BinaryOp::Gt | BinaryOp::Ne) => ord == Ordering::Greater,
-            (BinaryOp::Lt, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Ne) => {
-                ord == Ordering::Less || ord == Ordering::Equal
-            }
-            (BinaryOp::Le, BinaryOp::Le) => ord == Ordering::Less || ord == Ordering::Equal,
-            (BinaryOp::Le, BinaryOp::Lt | BinaryOp::Ne) => ord == Ordering::Less,
-            _ => false,
-        };
-    }
-
-    // `X BETWEEN low AND high` implies `X >= low` and `X <= high`
+    // (sqlite3ExprImpliesExpr compares the expressions as written, with no reasoning about
+    // the values of constants; whereUsablePartialIndex also sees the virtual terms
+    // exprAnalyze adds:) `X BETWEEN low AND high` gives `X >= low` and `X <= high`
     if let Expr::Between {
         expr: b_target,
         low,
@@ -1966,87 +1931,7 @@ fn single_conjunct_implies(
         }
     }
 
-    // `X IN (c1, c2, ...)` implies `p` if every `X = ci` implies `p`
-    if let Expr::InList {
-        expr: in_lhs,
-        list,
-        negated: false,
-    } = q
-        && !list.is_empty()
-    {
-        return list.iter().all(|item| {
-            let eq = Expr::Binary {
-                left: in_lhs.clone(),
-                op: BinaryOp::Eq,
-                right: Box::new(item.clone()),
-            };
-            single_conjunct_implies(&eq, p, tbl, schema_name, alias)
-        });
-    }
-
     false
-}
-
-fn extract_expr_op_const(expr: &Expr) -> Option<(&Expr, BinaryOp, Value)> {
-    let Expr::Binary { left, op, right } = expr else {
-        return None;
-    };
-    match op {
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le => {
-        }
-        _ => return None,
-    }
-    if let Some(v) = eval_const_literal_for_implication(right) {
-        return Some((left.as_ref(), *op, v));
-    }
-    if let Some(v) = eval_const_literal_for_implication(left) {
-        let flipped = match op {
-            BinaryOp::Eq => BinaryOp::Eq,
-            BinaryOp::Ne => BinaryOp::Ne,
-            BinaryOp::Gt => BinaryOp::Lt,
-            BinaryOp::Ge => BinaryOp::Le,
-            BinaryOp::Lt => BinaryOp::Gt,
-            BinaryOp::Le => BinaryOp::Ge,
-            _ => return None,
-        };
-        return Some((right.as_ref(), flipped, v));
-    }
-    None
-}
-
-fn eval_const_literal_for_implication(expr: &Expr) -> Option<Value> {
-    match expr {
-        Expr::Integer(i) => Some(Value::Integer(*i)),
-        Expr::Float(f) => Some(Value::Real(*f)),
-        // (a literal above SQLITE_LIMIT_LENGTH is left to OP_String8, which fails)
-        Expr::String(s) if s.len() as i64 > i64::from(sqliters_types::limits::current_length_limit()) => None,
-        Expr::String(s) => Some(Value::Text(s.clone())),
-        Expr::Bool(b) => Some(Value::Integer(i64::from(*b))),
-        Expr::Unary {
-            op: UnaryOp::Negate,
-            expr: inner,
-        } => match inner.as_ref() {
-            Expr::Integer(i) => i.checked_neg().map(Value::Integer),
-            Expr::Float(f) => Some(Value::Real(-*f)),
-            _ => None,
-        },
-        Expr::Unary {
-            op: UnaryOp::Plus,
-            expr: inner,
-        } => eval_const_literal_for_implication(inner),
-        _ => None,
-    }
-}
-
-fn compare_const_literals(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    match (a, b) {
-        (Value::Integer(x), Value::Integer(y)) => Some(x.cmp(y)),
-        (Value::Real(x), Value::Real(y)) => x.partial_cmp(y),
-        (Value::Integer(x), Value::Real(y)) => (*x as f64).partial_cmp(y),
-        (Value::Real(x), Value::Integer(y)) => x.partial_cmp(&(*y as f64)),
-        (Value::Text(x), Value::Text(y)) => Some(x.cmp(y)),
-        _ => None,
-    }
 }
 
 fn expr_rejects_null_of_target(
