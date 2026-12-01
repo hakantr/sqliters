@@ -2408,6 +2408,19 @@ pub(crate) fn insert_from_recursive_cte(stmt: Option<&Stmt>) -> bool {
     ins.ctes.iter().chain(source_ctes).any(names_itself)
 }
 
+/// A COLLATE clause of the statement names a collating sequence the connection does not
+/// have: whether that is an error, and when, is the code generator's decision, since
+/// sqlite3LocateCollSeq runs only where the sequence is used (a comparison, a compound
+/// SELECT, an ORDER BY), not where it is named (an assigned value). Such a write is
+/// compiled by C's code generator: its program runs, or its error is the prepare's.
+pub(crate) fn names_unknown_collation(inner: &ConnectionInner, raw_sql: &str) -> bool {
+    let Ok(tokens) = sqliters_syntax::tokenize(raw_sql) else { return false };
+    tokens.windows(2).any(|pair| {
+        pair[0].kind == sqliters_syntax::TokenKind::Collate
+            && !inner.collations.has_collation(&sqliters_syntax::dequote(pair[1].text))
+    })
+}
+
 /// The route of an INSERT / UPDATE / DELETE (also with a WITH prefix): C's compile result —
 /// the program or C's error — decides before the engine's own prepare (diagnostic switch
 /// `SQLITERS_VDBE_EXEC`). The second value: C's `sqlite3Init()` loaded the schemas during the
@@ -2425,12 +2438,17 @@ pub(crate) fn machine_write_program(
         && inner.effective_encoding() == TextEncoding::Utf8
         && insert_from_recursive_cte(stmt);
     let scoped_text = !standard_write && text_register_write(stmt);
+    let collation_scope = !use_codegen_switch
+        && inner.effective_encoding() == TextEncoding::Utf8
+        && names_unknown_collation(inner, raw_sql);
     let fk_scope = if !standard_write && inner.foreign_keys {
         crate::engine::parent_fk_counter_program_scope(stmt, &inner.db_set)
     } else {
         None
     };
-    if !use_codegen_switch && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope {
+    if !use_codegen_switch && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope
+        && !collation_scope
+    {
         return (WriteRoute::Engine, false);
     }
     if !matches!(
@@ -2474,7 +2492,9 @@ pub(crate) fn machine_write_program(
         trace("fallback: application-defined BINARY collation", raw_sql);
         return (WriteRoute::Engine, false);
     }
-    if !standard_write && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope {
+    if !standard_write && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope
+        && !collation_scope
+    {
         trace("fallback: UTF-16 database", raw_sql);
         return (WriteRoute::Engine, false);
     }
@@ -2497,6 +2517,7 @@ pub(crate) fn machine_write_program(
             if p.explain != 0
                 || !(standard_write
                     || recursive_scope
+                    || collation_scope
                     || returning_program
                     || scoped_text && text_register_write_program(&p, &inner.collations)
                     || fk_program)
@@ -2505,7 +2526,7 @@ pub(crate) fn machine_write_program(
             }
             let unsupported = if fk_program {
                 sqliters_vdbe::vdbe::unsupported_reason_fk_action_write(&p, inner.effective_encoding() as u8)
-            } else if returning_program && !standard_write && !recursive_scope {
+            } else if returning_program && !standard_write && !recursive_scope && !collation_scope {
                 sqliters_vdbe::vdbe::unsupported_reason_returning_write(&p, inner.effective_encoding() as u8)
             } else {
                 sqliters_vdbe::vdbe::unsupported_reason_write(&p)
@@ -2528,7 +2549,9 @@ pub(crate) fn machine_write_program(
             trace("machine", raw_sql);
             WriteRoute::Program(Arc::new(*p))
         }
-        PrepareResult::Error { .. } if !standard_write && !recursive_scope => WriteRoute::Engine,
+        PrepareResult::Error { .. } if !standard_write && !recursive_scope && !collation_scope => {
+            WriteRoute::Engine
+        }
         PrepareResult::Error { code, message, offset } => {
             // A function the engine's library has and the generator's function table does not
             // (testfixture functions of `enable_test_functions`): the engine runs the statement.
