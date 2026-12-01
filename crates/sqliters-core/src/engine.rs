@@ -41562,6 +41562,9 @@ fn exec_drop_table(ctx: &mut ExecContext<'_>, if_exists: bool, name: &QualifiedN
 }
 
 fn exec_create_index(ctx: &mut ExecContext<'_>, ci: &CreateIndexStmt) -> Result<()> {
+    // sqlite3CreateIndex(): "if( sqlite3HasExplicitNulls(pParse, pList) ) goto
+    // exit_create_index;" before the table or the index name is looked at
+    has_explicit_nulls(&ci.columns)?;
     if (!*ctx.writable_schema && is_reserved_sqlite_name(&ci.name.name))
         || ctx.db_set.is_reserved_shadow_name(&ci.name.name)
     {
