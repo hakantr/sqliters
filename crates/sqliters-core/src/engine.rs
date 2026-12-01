@@ -42860,8 +42860,9 @@ fn refill_index_from_sorter(
 
 /// `sqlite3GenerateIndexKey` reads a stored column with `OP_Column` and drops the
 /// `OP_RealAffinity` behind it: the key of a REAL column whose value the table holds as an
-/// integer is that integer. `keys` were computed from the logical row (where such a value is
-/// a real); this puts the stored form back for the plain (not VIRTUAL) columns of the key.
+/// integer is that integer, and the default of a column the record lacks is the value
+/// sqlite3ValueFromExpr() gives it. `keys` were computed from the logical row (where such a
+/// value is a real); this puts the stored form back for the plain (not VIRTUAL) columns.
 fn index_keys_take_stored_form(
     tbl: &TableSchema,
     idx: &IndexSchema,
@@ -42900,8 +42901,18 @@ fn index_keys_take_stored_form(
                 .filter(|c| !c.generated.as_ref().is_some_and(|(_, stored)| !*stored))
                 .count()
         };
-        if let Some(Value::Integer(iv)) = phys.as_ref().and_then(|p| p.get(slot)) {
-            keys[k] = Value::Integer(*iv);
+        match phys.as_ref().and_then(|p| p.get(slot)) {
+            Some(Value::Integer(iv)) => keys[k] = Value::Integer(*iv),
+            // A column the record does not hold (ADD COLUMN): OP_Column gives its default as
+            // sqlite3ValueFromExpr() made it, an integer while it fits in 6 bytes
+            None => {
+                if let Some(Value::Real(r)) = keys.get(k)
+                    && let Some(i) = sqliters_types::real_affinity_storage_int(*r)
+                {
+                    keys[k] = Value::Integer(i);
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
