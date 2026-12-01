@@ -443,6 +443,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_uri", "sqlite3_config_uri"),
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
+    ("sqlite3_config", "sqlite3_config"),
+    ("sorter_test_fakeheap", "sorter_test_fakeheap"),
+    ("sorter_test_sort4_helper", "sorter_test_sort4_helper"),
     ("sqlite3_simulate_device", "sqlite3_simulate_device"),
     ("test_sqlite3_log", "test_sqlite3_log"),
     ("test_wal_recovery_alloc_fail", "test_wal_recovery_alloc_fail"),
@@ -2604,6 +2607,31 @@ fn dispatch_host_builtin(
             host.borrow_mut().sqlite_initialized = invoked_name == "sqlite3_initialize";
             Ok("SQLITE_OK".to_owned())
         }
+        "sqlite3_config" => {
+            // test_mutex.c test_config(): singlethread / multithread / serialized or an integer;
+            // sqlite3_config() is SQLITE_MISUSE while the library is initialized (the threading
+            // mode has no further effect on this harness)
+            let [option] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} \"")));
+            };
+            let known = ["singlethread", "multithread", "serialized"];
+            if !known.contains(&option.as_str()) && parse_tcl_int(option.trim()).is_none() {
+                return Err(TclControl::Error(format!(
+                    "bad flag \"{option}\": must be singlethread, multithread, or serialized"
+                )));
+            }
+            Ok(if host.borrow().sqlite_initialized { "SQLITE_MISUSE" } else { "SQLITE_OK" }.to_owned())
+        }
+        "sorter_test_fakeheap" => {
+            // test1.c: sets or clears sqlite3GlobalConfig.pHeap, which the 3.54 sorter does not
+            // read
+            let [flag] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} BOOL\"")));
+            };
+            parse_tcl_bool(flag).map_err(TclControl::Error)?;
+            Ok(String::new())
+        }
+        "sorter_test_sort4_helper" => cmd_sorter_test_sort4_helper(host, args),
         "sqlite3_config_cis" => {
             // test_malloc.c test_config_cis(): sqlite3_config(SQLITE_CONFIG_COVERING_INDEX_SCAN, B)
             let [flag] = args else {
@@ -6054,6 +6082,55 @@ fn cmd_file_control_external_reader(host: &SharedHost, args: &[String]) -> TclRe
         Ok(v) => Ok(v.to_string()),
         Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
     }
+}
+
+/// test1.c `sorter_test_sort4_helper DB SQL1 NSTEP SQL2`: steps SQL1 NSTEP times checking
+/// that its first and last columns are the same integer, then compares a checksum of those
+/// with one of the first column of every row of SQL2.
+fn cmd_sorter_test_sort4_helper(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [db, sql1, n_step, sql2] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sorter_test_sort4_helper DB SQL1 NSTEP SQL2\"".to_owned(),
+        ));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+    let n_step = parse_tcl_int(n_step.trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{n_step}\"")))?;
+    let sql_error = |e: SqliteError| TclControl::Error(format!("sql error: {}", sqlite_err_text(&e)));
+    // sqlite3_column_int(): the 64-bit integer value truncated to an int
+    let col_int = |v: Option<&Value>| v.map_or(0, Value::to_integer_lossy) as i32;
+    let mut cksum1: u32 = 0;
+    {
+        let mut stmt = conn.prepare(sql1).map_err(sql_error)?;
+        let ib = stmt.column_count().saturating_sub(1);
+        let mut i_step = 0;
+        while i_step < n_step {
+            match stmt.step().map_err(sql_error)? {
+                StepResult::Row(row) => {
+                    let values = row.into_values();
+                    let a = col_int(values.first());
+                    if a != col_int(values.get(ib)) {
+                        return Err(TclControl::Error("data error: (a!=b)".to_owned()));
+                    }
+                    cksum1 = cksum1.wrapping_add(cksum1 << 3).wrapping_add(a as u32);
+                }
+                StepResult::Done => break,
+            }
+            i_step += 1;
+        }
+    }
+    let mut cksum2: u32 = 0;
+    {
+        let mut stmt = conn.prepare(sql2).map_err(sql_error)?;
+        while let StepResult::Row(row) = stmt.step().map_err(sql_error)? {
+            let a = col_int(row.into_values().first());
+            cksum2 = cksum2.wrapping_add(cksum2 << 3).wrapping_add(a as u32);
+        }
+    }
+    if cksum1 != cksum2 {
+        return Err(TclControl::Error("checksum mismatch".to_owned()));
+    }
+    Ok(String::new())
 }
 
 /// test_delete.c `sqlite3Delete83Name()`: the 8.3 form of a name - at most three characters
