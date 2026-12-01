@@ -3911,13 +3911,10 @@ pub(crate) fn step(
         host.sort_worker_conn_id = vm.prog.worker_file_sort.then_some(shared.conn_id);
         host.prepared_functions = prepared_functions.as_ref();
         {
-            // At a tableless scalar invocation there is no outer storage
-            // cursor or transaction borrowed by this bytecode program.
-            if vm.prog.read_only && vm.prog.n_cursor == 0
-                && !vm.prog.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction)
-            {
-                host.scoped_connection = Some(shared);
-            }
+            // A function of this statement may run SQL on the connection (sqlite3_exec from
+            // an xFunc): the machine's cursors and transaction stay its own, and the host
+            // lends the whole connection while the function runs.
+            host.scoped_connection = Some(shared);
         }
         let r = vm.exec(&mut host);
         // (the engine's tick counter, `Connection::progress_op_count`)
