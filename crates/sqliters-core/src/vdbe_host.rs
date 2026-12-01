@@ -1750,44 +1750,88 @@ pub(crate) fn distinct_order_read_program(
         .ok()?
 }
 
-/// A result column that a GROUP BY term names (by number, by alias or as the same
-/// expression: iOrderByCol) is coded by sqlite3Select as the register that holds the value of
-/// that GROUP BY term for the group (sqlite3ExprToRegister), so it is not evaluated again for
-/// the output row; ORDER BY keys and the other columns are evaluated as written. The engine
-/// evaluates its own way, which shows only when a function that is not deterministic runs
-/// (its calls and their results): a grouped read that calls one runs C's program.
-pub(crate) fn nondeterministic_group_read_program(
+/// How many times, and for which rows, a function runs is C's code generator's decision:
+/// a result column that a GROUP BY term names (by number, by alias or as the same expression:
+/// iOrderByCol) is coded as the register holding that GROUP BY value (sqlite3ExprToRegister in
+/// sqlite3Select) and not evaluated again for the output row, and a sub-select, view or CTE in
+/// FROM is flattened, run as a co-routine or materialized, with the result columns its outer
+/// query does not use left out (disableUnusedSubqueryResultColumns). The engine evaluates its
+/// own way, which shows only when a function that is not deterministic runs (its calls and
+/// their results): a grouped read, or one with such a FROM term, that calls one (in the
+/// statement or in the views it reads) runs C's program.
+pub(crate) fn volatile_read_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
 ) -> Option<Arc<Program>> {
-    use sqliters_syntax::{Expr, SelectCore};
+    use sqliters_syntax::{Expr, SelectCore, SelectStmt, TableOrSubquery};
     use sqliters_types::FunctionFlags;
 
-    let Some(Stmt::Select(select)) = stmt else { return None };
-    let grouped = std::iter::once(&select.body.head)
-        .chain(select.body.compounds.iter().map(|(_, core)| core))
-        .any(|core| matches!(core, SelectCore::Select { group_by, .. } if !group_by.is_empty()));
-    if !grouped {
-        return None;
+    struct Scan<'a> {
+        inner: &'a ConnectionInner,
+        volatile: bool,
+        derived: bool,
+        depth: usize,
     }
-    let deterministic = |name: &str, n_arg: usize| match inner.functions.find_scalar(name, n_arg) {
-        Some(def) => def.flags.0 & FunctionFlags::DETERMINISTIC.0 != 0,
-        None => sqliters_vdbe::builtin_scalar_flags(name, inner.runtime.enable_test_functions)
-            .is_none_or(|flags| flags.0 & FunctionFlags::DETERMINISTIC.0 != 0),
-    };
-    let mut volatile = false;
-    crate::dml_c::walk_select(select, &mut |expr| {
-        if let Expr::FunctionCall { name, args, over: None, .. } = expr
-            && !deterministic(name, args.all_exprs().count())
-        {
-            volatile = true;
+    impl Scan<'_> {
+        fn deterministic(&self, name: &str, n_arg: usize) -> bool {
+            match self.inner.functions.find_scalar(name, n_arg) {
+                Some(def) => def.flags.0 & FunctionFlags::DETERMINISTIC.0 != 0,
+                None => sqliters_vdbe::builtin_scalar_flags(name, self.inner.runtime.enable_test_functions)
+                    .is_none_or(|flags| flags.0 & FunctionFlags::DETERMINISTIC.0 != 0),
+            }
         }
-        crate::dml_c::Walk::Deep
-    });
-    if !volatile {
+        fn select(&mut self, select: &SelectStmt) {
+            if self.depth > 32 {
+                return;
+            }
+            self.depth += 1;
+            self.derived |= !select.ctes.is_empty();
+            let mut views = Vec::new();
+            crate::dml_c::walk_select(select, &mut |expr| {
+                if let Expr::FunctionCall { name, args, over: None, .. } = expr
+                    && !self.deterministic(name, args.all_exprs().count())
+                {
+                    self.volatile = true;
+                }
+                crate::dml_c::Walk::Deep
+            });
+            let mut stack = vec![select];
+            while let Some(sel) = stack.pop() {
+                stack.extend(sel.ctes.iter().map(|cte| &cte.query));
+                for core in std::iter::once(&sel.body.head).chain(sel.body.compounds.iter().map(|(_, c)| c)) {
+                    let SelectCore::Select { from, group_by, .. } = core else { continue };
+                    self.derived |= !group_by.is_empty();
+                    let Some(from) = from else { continue };
+                    for item in std::iter::once(&from.head).chain(from.joins.iter().map(|j| &j.right)) {
+                        match item {
+                            TableOrSubquery::Subquery { query, .. } => {
+                                self.derived = true;
+                                stack.push(query);
+                            }
+                            TableOrSubquery::Table { name, table_args: None, .. } => {
+                                if let Some((_, view)) = self.inner.db_set.find_view_in_set(name) {
+                                    self.derived = true;
+                                    views.push(view.select.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for view in views {
+                self.select(&view);
+            }
+            self.depth -= 1;
+        }
+    }
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let mut scan = Scan { inner, volatile: false, derived: false, depth: 0 };
+    scan.select(select);
+    if !(scan.volatile && scan.derived) {
         return None;
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
