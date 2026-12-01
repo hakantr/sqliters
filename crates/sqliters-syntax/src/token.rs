@@ -427,7 +427,9 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token<'_>>> {
                 }
             }
             b'/' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                // (tokenize.c CC_SLASH: `/*` opens a comment only when something follows it;
+                // at the end of the input it is a `/` token, and the `*` the next one)
+                if i + 2 < bytes.len() && bytes[i + 1] == b'*' && bytes[i + 2] != 0 {
                     i += 2;
                     while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                         i += 1;
