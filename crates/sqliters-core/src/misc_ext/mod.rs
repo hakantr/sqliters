@@ -8,3 +8,4 @@ pub mod basexx;
 pub mod sha;
 pub mod stmtrand;
 pub mod intck;
+pub mod diskused;

@@ -3528,7 +3528,30 @@ fn meta_command_body(
     } else if c == b'd' && n >= 3 && pfx(a0, "dbtotxt") {
         rc = dot_cmd_dbtotxt(p);
     } else if c == b'd' && n == 8 && pfx(a0, "diskused") {
-        return unsupported(p, "diskused");
+        if !p.open_db(false) {
+            return 1;
+        }
+        let mut z_schema: Option<String> = None;
+        for ii in 1..az.len() {
+            let z = &az[ii];
+            if z.starts_with('-') {
+                p.dot_cmd_error(ii, Some("unknown option"), None);
+                return 1;
+            }
+            if z_schema.is_some() {
+                p.dot_cmd_error(ii, Some("unknown argument"), None);
+                return 1;
+            }
+            z_schema = Some(z.clone());
+        }
+        let z_sql = format!(
+            "SELECT diskused({})",
+            z_schema.as_deref().map_or_else(|| "NULL".to_owned(), sql_q)
+        );
+        p.mode_push();
+        p.mode_change(crate::MODE_BATCH);
+        let _ = crate::shell_exec(p, &z_sql);
+        p.mode_pop();
     } else if c == b'd' && pfx(a0, "dump") {
         rc = dot_cmd_dump(p);
     } else if c == b'e' && pfx(a0, "echo") {
