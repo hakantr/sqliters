@@ -1616,6 +1616,70 @@ pub(crate) fn reverse_order_read_program(
     ).ok()?
 }
 
+/// where.c drives the loop of a table with the rows of `x IN (SELECT ...)` when x is the
+/// rowid or the first column of an index (codeINTerm walks the ephemeral IN table, or an
+/// index of the sub-select's table, in key order and seeks with each key); the engine's
+/// planner has no sub-select IN term, it scans the table and tests each row. A read of one
+/// table with such a term runs C's program.
+pub(crate) fn in_subquery_index_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Option<Arc<Program>> {
+    use sqliters_syntax::{BinaryOp, Expr, SelectCore, TableOrSubquery};
+
+    fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match expr {
+            Expr::Binary { left, op: BinaryOp::And, right } => {
+                conjuncts(left, out);
+                conjuncts(right, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let SelectCore::Select { from: Some(from), selection: Some(selection), .. } = &select.body.head
+    else {
+        return None;
+    };
+    if !from.joins.is_empty() || !select.body.compounds.is_empty() {
+        return None;
+    }
+    let TableOrSubquery::Table { name, table_args: None, alias, .. } = &from.head else { return None };
+    let (db_id, table) = inner.db_set.find_user_table_in_set(name)?;
+    let indexes = inner.db_set.slot(db_id)?.schema.indexes_for_table(&table.name);
+    let label = alias.as_deref().unwrap_or(&name.name);
+    let drives_loop = |expr: &Expr| {
+        let Expr::InSubquery { expr: lhs, negated: false, .. } = expr else { return false };
+        let Expr::Column(col) = lhs.as_ref() else { return false };
+        if col.table.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(label)) {
+            return false;
+        }
+        match table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(&col.column)) {
+            Some(pos) => {
+                table.rowid_alias_col == Some(pos)
+                    || indexes.iter().any(|idx| {
+                        idx.where_clause.is_none()
+                            && idx.columns.first().is_some_and(|ic| ic.col_idx == Some(pos))
+                    })
+            }
+            None => {
+                !table.without_rowid
+                    && ["rowid", "oid", "_rowid_"].iter().any(|r| col.column.eq_ignore_ascii_case(r))
+            }
+        }
+    };
+    let mut terms = Vec::new();
+    conjuncts(selection, &mut terms);
+    if !terms.into_iter().any(drives_loop) {
+        return None;
+    }
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
+        .ok()?
+}
+
 /// A direct rowid-table join must keep its two cursors between ResultRow and
 /// the next step, so a write on the same connection can move either cursor.
 #[allow(non_upper_case_globals)]
