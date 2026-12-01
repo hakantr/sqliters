@@ -2014,7 +2014,15 @@ fn main() -> ExitCode {
     let argv: Vec<String> = env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let rc = shell_main(&argv);
+    // The engine recurses where C loops (nested triggers up to SQLITE_MAX_TRIGGER_DEPTH,
+    // deep expressions), with larger frames: the shell runs on a thread with the stack the
+    // test executables use.
+    let rc = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || shell_main(&argv))
+        .expect("spawn the shell thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     ExitCode::from((rc & 0xff) as u8)
 }
 
