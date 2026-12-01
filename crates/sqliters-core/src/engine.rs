@@ -19204,7 +19204,16 @@ fn materialize_index_hits(
     tbl: &TableSchema,
     index: &IndexSchema,
     idx_hits: Vec<Vec<Value>>,
+    covering: Option<TextEncoding>,
 ) -> Result<Vec<(TableRowKey, Vec<u8>)>> {
+    // A covering index scan reads the index only (C codes no table seek): an entry whose row
+    // is missing from the table (a corrupt index) still yields the index's values. The row
+    // is built from the index when the table has no such row; only the indexed columns are
+    // read from it.
+    let synthesize = covering.filter(|_| {
+        tbl.columns.iter().all(|c| c.generated.is_none())
+            && index.columns.iter().all(|ic| ic.expr.is_none())
+    });
     let mut rows = Vec::with_capacity(idx_hits.len());
     for hit in idx_hits {
         if tbl.without_rowid {
@@ -19213,11 +19222,23 @@ fn materialize_index_hits(
             if let Some(payload) = seek_table_raw_entry(ctx, db_id, tbl, &rkey)? {
                 rows.push((rkey, payload));
             }
-        } else if let Some(Value::Integer(rid)) = hit.last()
-            && let Some(ref mut bt) = ctx.db_set.slot_mut(db_id).unwrap().btree
-            && let Some(payload) = bt.seek_table_rowid(tbl.root_pgno, *rid)?
-        {
-            rows.push((TableRowKey::Rowid(*rid), payload));
+        } else if let Some(Value::Integer(rid)) = hit.last() {
+            let rid = *rid;
+            let Some(ref mut bt) = ctx.db_set.slot_mut(db_id).unwrap().btree else { continue };
+            if let Some(payload) = bt.seek_table_rowid(tbl.root_pgno, rid)? {
+                rows.push((TableRowKey::Rowid(rid), payload));
+            } else if let Some(enc) = synthesize {
+                let mut vals = vec![Value::Null; tbl.columns.len()];
+                for (k, ic) in index.columns.iter().enumerate() {
+                    if let (Some(ci), Some(v)) = (ic.col_idx, hit.get(k))
+                        && tbl.rowid_alias_col != Some(ci)
+                        && ci < vals.len()
+                    {
+                        vals[ci] = v.clone();
+                    }
+                }
+                rows.push((TableRowKey::Rowid(rid), sqliters_types::record::encode_record_with_encoding(&vals, enc)));
+            }
         }
     }
     Ok(rows)
@@ -19261,7 +19282,7 @@ fn execute_access_plan(
             }
             Ok(entries)
         }
-        AccessPlan::IndexFullScan { index, .. } => {
+        AccessPlan::IndexFullScan { index, is_covering } => {
             if tbl.without_rowid && index.origin == "pk" && index.root_pgno == tbl.root_pgno {
                 return scan_table_raw_entries(ctx, db_id, tbl);
             }
@@ -19272,7 +19293,7 @@ fn execute_access_plan(
             for rec_bytes in entries {
                 decoded_hits.push(decode_record_with_encoding(&rec_bytes, db_enc)?);
             }
-            materialize_index_hits(ctx, db_id, tbl, index, decoded_hits)
+            materialize_index_hits(ctx, db_id, tbl, index, decoded_hits, is_covering.then_some(db_enc))
         }
         AccessPlan::RowidSeek { key_expr } => {
             ctx.stmt_tx.c_rowid_seek = None;
@@ -19377,7 +19398,7 @@ fn execute_access_plan(
         AccessPlan::IndexSeek {
             index,
             prefix_exprs,
-            ..
+            is_covering,
         } => {
             let mut prefix_vals = Vec::with_capacity(prefix_exprs.len());
             for (i, ke) in prefix_exprs.iter().enumerate() {
@@ -19428,7 +19449,7 @@ fn execute_access_plan(
                     },
                 )?;
             }
-            materialize_index_hits(ctx, db_id, tbl, index, idx_hits)
+            materialize_index_hits(ctx, db_id, tbl, index, idx_hits, is_covering.then_some(db_enc))
         }
         AccessPlan::IndexRangeScan {
             index,
@@ -19438,7 +19459,7 @@ fn execute_access_plan(
             lower,
             upper,
             skip_scan_cols,
-            ..
+            is_covering,
         } => {
             let orders =
                 if tbl.without_rowid && index.origin == "pk" && index.root_pgno == tbl.root_pgno {
@@ -19643,7 +19664,7 @@ fn execute_access_plan(
                 };
                 all_hits.extend(hits);
             }
-            materialize_index_hits(ctx, db_id, tbl, index, all_hits)
+            materialize_index_hits(ctx, db_id, tbl, index, all_hits, is_covering.then_some(db_enc))
         }
         AccessPlan::MultiIndexOr { branches } => {
             let mut combined = Vec::new();
