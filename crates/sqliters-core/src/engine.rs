@@ -26100,6 +26100,68 @@ fn validate_dml_matching_triggers_hex(
     Ok(())
 }
 
+/// OP_IdxDelete of the entry `keys` of `idx`: the exact key, else (sqlite3VdbeFindIndexKey) the
+/// entry whose fields other than the indexed expressions and virtual columns are the same (a
+/// real computed again may differ in its last bits from the stored one), else
+/// SQLITE_CORRUPT_INDEX unless the schema is writable.
+fn idx_delete_c(
+    ctx: &mut ExecContext<'_>,
+    db_id: DatabaseId,
+    tbl: &TableSchema,
+    idx: &IndexSchema,
+    keys: &[Value],
+    orders: &[KeySortOrder],
+) -> Result<()> {
+    let writable = ctx.db_set.writable_schema_effective();
+    let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
+        return Ok(());
+    };
+    if bt.delete_index(idx.root_pgno, keys, orders)? {
+        return Ok(());
+    }
+    // (the index fields that are expressions or virtual columns)
+    let masked: Vec<bool> = idx
+        .columns
+        .iter()
+        .map(|ic| {
+            ic.expr.is_some()
+                || ic.col_idx.and_then(|c| tbl.columns.get(c)).is_some_and(|c| {
+                    c.generated.as_ref().is_some_and(|(_, stored)| !*stored)
+                })
+        })
+        .collect();
+    if masked.iter().any(|m| *m) {
+        let enc = bt.encoding();
+        let mut found: Option<Vec<Value>> = None;
+        for rec in bt.scan_index(idx.root_pgno)? {
+            let vals = decode_record_with_encoding(&rec, enc)?;
+            if vals.len() != keys.len() {
+                continue;
+            }
+            let same = vals.iter().zip(keys).enumerate().all(|(i, (a, b))| {
+                masked.get(i).copied().unwrap_or(false)
+                    || sqliters_vdbe::vdbemem::sqlite3_mem_compare(
+                        &sqliters_vdbe::vdbemem::Mem::from_value(a),
+                        &sqliters_vdbe::vdbemem::Mem::from_value(b),
+                        None,
+                    ) == 0
+            });
+            if same {
+                found = Some(vals);
+                break;
+            }
+        }
+        if let Some(vals) = found {
+            bt.delete_index(idx.root_pgno, &vals, orders)?;
+            return Ok(());
+        }
+    }
+    if writable {
+        return Ok(());
+    }
+    Err(SqliteError::with_extended(sqliters_types::extended::SQLITE_CORRUPT_INDEX, ErrorCode::Corrupt.as_str()))
+}
+
 /// Deletes `rkey` AND all its secondary index entries from `tbl` in `db_id`.
 fn remove_row_and_indexes(
     ctx: &mut ExecContext<'_>,
@@ -26163,9 +26225,7 @@ fn remove_row_and_indexes_opt(
                 deferred_idx = Some((idx.root_pgno, keys, orders));
                 continue;
             }
-            if let Some(ref mut bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) {
-                bt.delete_index(idx.root_pgno, &keys, &orders)?;
-            }
+            idx_delete_c(ctx, db_id, tbl, idx, &keys, &orders)?;
         }
     }
     if let Some((root, keys, orders)) = deferred_idx {
@@ -27725,12 +27785,12 @@ fn validate_and_write_row_inner(
                     } else {
                         None
                     };
-                    if let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) {
-                        if let Some((key_info, failure)) = declared_key {
+                    if let Some((key_info, failure)) = declared_key {
+                        if let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) {
                             delete_rowid_update_index_key(bt, idx.root_pgno, &keys, enc, &key_info, failure.as_ref())?;
-                        } else {
-                            bt.delete_index(idx.root_pgno, &keys, &idx.key_sort_orders())?;
                         }
+                    } else {
+                        idx_delete_c(ctx, db_id, tbl, idx, &keys, &idx.key_sort_orders())?;
                     }
                 }
             }
