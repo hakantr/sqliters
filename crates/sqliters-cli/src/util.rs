@@ -301,31 +301,3 @@ pub fn is_pure_non_returning_batch_sql(sql: &str) -> bool {
 /// `sqlite3_keyword_check()`.
 pub use sqliters::core::qrf::keyword_check;
 
-/// `true` when the first keyword of `sql` (after white space and comments) is `kw`.
-pub fn first_keyword_is(sql: &str, kw: &str) -> bool {
-    let b = sql.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        let c = b[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-        } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i += 2;
-        } else {
-            let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            return b[start..i].eq_ignore_ascii_case(kw.as_bytes());
-        }
-    }
-    false
-}
