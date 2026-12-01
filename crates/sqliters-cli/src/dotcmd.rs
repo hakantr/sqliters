@@ -690,6 +690,155 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     n
 }
 
+/// `tryToCloneData()`: copies the rows of `z_table` into `new_db`, going backwards (by rowid)
+/// when stepping forward fails.
+fn try_to_clone_data(p: &mut ShellState, new_db: &Connection, z_table: &str) {
+    let mut z_query = format!("SELECT * FROM \"{}\"", z_table.replace('"', "\"\""));
+    let mut p_query = match p.db().prepare(&z_query) {
+        Ok(s) => s,
+        Err(e) => {
+            ceprintln!("Error {}: {} on [{z_query}]", e.extended_code, e.message);
+            return;
+        }
+    };
+    let n = p_query.column_count().max(1);
+    let mut z_insert = format!("INSERT OR IGNORE INTO \"{z_table}\" VALUES(?");
+    for _ in 1..n {
+        z_insert.push_str(",?");
+    }
+    z_insert.push_str(");");
+    let mut p_insert = match new_db.prepare(&z_insert) {
+        Ok(s) => s,
+        Err(e) => {
+            ceprintln!("Error {}: {} on [{z_insert}]", e.extended_code, e.message);
+            return;
+        }
+    };
+    let spin_rate = 10000;
+    let mut cnt = 0u64;
+    for _k in 0..2 {
+        let done = loop {
+            match p_query.step() {
+                Ok(sqliters::StepResult::Row(row)) => {
+                    for (i, v) in row.into_values().into_iter().enumerate() {
+                        let _ = p_insert.bind(i + 1, v);
+                    }
+                    if let Err(e) = p_insert.step() {
+                        ceprintln!("Error {}: {}", e.extended_code, e.message);
+                    }
+                    let _ = p_insert.reset();
+                    cnt += 1;
+                    if cnt % spin_rate == 0 {
+                        // (printf(): not captured)
+                        let spin = b"|/-\\"[((cnt / spin_rate) % 4) as usize];
+                        let _ = p.stdout.write_all(&[spin, 8]);
+                        let _ = p.stdout.flush();
+                    }
+                }
+                Ok(sqliters::StepResult::Done) => break true,
+                Err(_) => break false,
+            }
+        };
+        if done {
+            break;
+        }
+        z_query = format!("SELECT * FROM \"{}\" ORDER BY rowid DESC;", z_table.replace('"', "\"\""));
+        match p.db().prepare(&z_query) {
+            Ok(s) => p_query = s,
+            Err(_) => {
+                ceprint!("Warning: cannot step \"{z_table}\" backwards");
+                break;
+            }
+        }
+    }
+}
+
+/// `tryToCloneSchema()`: creates in `new_db` the objects of sqlite_schema that match
+/// `z_where` (sqlite_sequence is not created; it appears with the tables that need it),
+/// copying the rows of each when `with_data`.
+fn try_to_clone_schema(p: &mut ShellState, new_db: &Connection, z_where: &str, with_data: bool) {
+    let clone_one = |p: &mut ShellState, z_name: &str, z_sql: &str, create: bool| {
+        if create {
+            p.stdouts(&format!("{z_name}... "));
+            let _ = p.stdout.flush();
+            if let Err(e) = new_db.execute(z_sql) {
+                ceprintln!("Error: {}\nSQL: [{z_sql}]", e.message);
+            }
+        }
+        if with_data {
+            try_to_clone_data(p, new_db, z_name);
+        }
+        p.stdouts("done\n");
+    };
+    // Forward scan.
+    let z_query = format!("SELECT name, sql FROM sqlite_schema WHERE {z_where} ORDER BY rowid ASC");
+    let mut p_query = match p.db().prepare(&z_query) {
+        Ok(s) => s,
+        Err(e) => {
+            ceprintln!("Error: ({}) {} on [{z_query}]", e.extended_code, e.message);
+            return;
+        }
+    };
+    let text = |x: Option<&Value>| match x {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(text_of(v)),
+    };
+    let forward_done = loop {
+        match p_query.step() {
+            Ok(sqliters::StepResult::Row(row)) => {
+                let v = row.into_values();
+                let (Some(z_name), Some(z_sql)) = (text(v.first()), text(v.get(1))) else { continue };
+                let create = !z_name.eq_ignore_ascii_case("sqlite_sequence");
+                clone_one(p, &z_name, &z_sql, create);
+            }
+            Ok(sqliters::StepResult::Done) => break true,
+            Err(_) => break false,
+        }
+    };
+    drop(p_query);
+    if forward_done {
+        return;
+    }
+    let z_query = format!("SELECT name, sql FROM sqlite_schema WHERE {z_where} ORDER BY rowid DESC");
+    let mut p_query = match p.db().prepare(&z_query) {
+        Ok(s) => s,
+        Err(e) => {
+            ceprintln!("Error: ({}) {} on [{z_query}]", e.extended_code, e.message);
+            return;
+        }
+    };
+    while let Ok(sqliters::StepResult::Row(row)) = p_query.step() {
+        let v = row.into_values();
+        let (Some(z_name), Some(z_sql)) = (text(v.first()), text(v.get(1))) else { continue };
+        if z_name.eq_ignore_ascii_case("sqlite_sequence") {
+            continue;
+        }
+        clone_one(p, &z_name, &z_sql, true);
+    }
+}
+
+/// `tryToClone()`: recovers what it can of the main database into the new file `z_new_db`.
+fn try_to_clone(p: &mut ShellState, z_new_db: &str) {
+    if std::path::Path::new(z_new_db).exists() {
+        ceprintln!("File \"{z_new_db}\" already exists.");
+        return;
+    }
+    let new_db = match Connection::open(z_new_db) {
+        Ok(db) => db,
+        Err(e) => {
+            ceprintln!("Cannot create output database: {}", e.message);
+            return;
+        }
+    };
+    let _ = p.db().execute("PRAGMA writable_schema=ON;");
+    let _ = new_db.execute("BEGIN EXCLUSIVE;");
+    try_to_clone_schema(p, &new_db, "type='table'", true);
+    try_to_clone_schema(p, &new_db, "type!='table'", false);
+    let _ = new_db.execute("COMMIT;");
+    let _ = p.db().execute("PRAGMA writable_schema=OFF;");
+    drop(new_db);
+}
+
 /// `testcase_glob()`: GLOB for `.check --glob`; a run of whitespace in the pattern matches
 /// one or more whitespace characters, `#` matches an optionally signed integer, and trailing
 /// whitespace in the text is ignored.
@@ -2630,7 +2779,15 @@ fn meta_command_body(
     } else if c == b'c' && n >= 3 && pfx(a0, "check") {
         rc = dot_cmd_check(p);
     } else if c == b'c' && pfx(a0, "clone") {
-        return unsupported(p, "clone");
+        if p.fail_if_safe_mode("cannot run .clone in safe mode") {
+            return 1;
+        }
+        if n_arg == 2 {
+            try_to_clone(p, &az[1]);
+        } else {
+            ceprintln!("Usage: .clone FILENAME");
+            rc = 1;
+        }
     } else if c == b'c' && pfx(a0, "connection") {
         if n_arg == 1 {
             for i in 0..p.aux.len() {
