@@ -415,6 +415,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("file_control_chunksize_test", "file_control_chunksize_test"),
     ("file_control_reservebytes", "file_control_reservebytes"),
     ("sqlite3_delete_database", "sqlite3_delete_database"),
+    ("unregister_devsim", "unregister_devsim"),
     ("vfs_shmlock", "vfs_shmlock"),
     ("vfs_set_readmark", "vfs_set_readmark"),
     ("sqlite3_pager_refcounts", "sqlite3_pager_refcounts"),
@@ -2637,6 +2638,15 @@ fn dispatch_host_builtin(
             Ok("SQLITE_OK".to_owned())
         }
         "sqlite3_simulate_device" => cmd_simulate_device(host, args),
+        "unregister_devsim" => {
+            // test6.c dsUnregisterObjCmd -> devsym_unregister(): sqlite3_vfs_unregister() of the
+            // devsym VFS (open connections keep using it); its device settings go back to 0
+            if !args.is_empty() {
+                return Err(TclControl::Error("wrong # args: should be \"unregister_devsim\"".to_owned()));
+            }
+            host.borrow_mut().named_vfs.remove("devsym");
+            Ok(String::new())
+        }
         "test_sqlite3_log" => cmd_test_sqlite3_log(host, invoked_name, args),
         command @ ("test_wal_recovery_alloc_fail" | "test_wal_checkpoint_alloc_fail") => {
             use sqliters_types::test_diagnostics::{WalAllocationSite, configure_wal_allocation_fault};
