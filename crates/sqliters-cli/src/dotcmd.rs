@@ -690,6 +690,189 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     n
 }
 
+/// `lintDotCommand()`: `.lint fkey-indexes ?-verbose? ?-groupbyparent?`.
+fn lint_dot_command(p: &mut ShellState, az: &[String]) -> i32 {
+    let n = az.get(1).map_or(0, String::len);
+    if n < 1 || !"fkey-indexes".get(..n).is_some_and(|pre| pre.eq_ignore_ascii_case(&az[1])) {
+        ceprintln!("Usage {} sub-command ?switches...?", az[0]);
+        ceprintln!("Where sub-commands are:");
+        ceprintln!("    fkey-indexes");
+        return 1;
+    }
+    lint_fkey_indexes(p, az)
+}
+
+/// `lintFkeyIndexes()`: reports the indexes the foreign keys of the main database lack.
+fn lint_fkey_indexes(p: &mut ShellState, az: &[String]) -> i32 {
+    use std::collections::HashMap;
+    const Z_SQL: &str = concat!(
+        "SELECT ",
+        "     'EXPLAIN QUERY PLAN SELECT 1 FROM ' || quote(s.name) || ' WHERE '",
+        "  || group_concat(quote(s.name) || '.' || quote(f.[from]) || '=?' ",
+        "  || fkey_collate_clause(",
+        "       f.[table], COALESCE(f.[to], p.[name]), s.name, f.[from]),' AND ')",
+        ", ",
+        "     'SEARCH ' || s.name || ' USING COVERING INDEX*('",
+        "  || group_concat('*=?', ' AND ') || ')'",
+        ", ",
+        "     s.name  || '(' || group_concat(f.[from],  ', ') || ')'",
+        ", ",
+        "     f.[table] || '(' || group_concat(COALESCE(f.[to], p.[name])) || ')'",
+        ", ",
+        "     'CREATE INDEX ' || quote(s.name ||'_'|| group_concat(f.[from], '_'))",
+        "  || ' ON ' || quote(s.name) || '('",
+        "  || group_concat(quote(f.[from]) ||",
+        "        fkey_collate_clause(",
+        "          f.[table], COALESCE(f.[to], p.[name]), s.name, f.[from]), ', ')",
+        "  || ');'",
+        ", ",
+        "     f.[table] ",
+        "FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS f ",
+        "LEFT JOIN pragma_table_info AS p ON (pk-1=seq AND p.arg=f.[table]) ",
+        "GROUP BY s.name, f.id ",
+        "ORDER BY (CASE WHEN ? THEN f.[table] ELSE s.name END)",
+    );
+    const Z_GLOB_IPK: &str = "SEARCH * USING INTEGER PRIMARY KEY (rowid=?)";
+    let mut b_verbose = false;
+    let mut b_group_by_parent = false;
+    let mut z_indent = "";
+    for arg in az.iter().skip(2) {
+        let n = arg.len();
+        let is = |opt: &str| n > 1 && opt.get(..n).is_some_and(|pre| pre.eq_ignore_ascii_case(arg));
+        if is("-verbose") {
+            b_verbose = true;
+        } else if is("-groupbyparent") {
+            b_group_by_parent = true;
+            z_indent = "    ";
+        } else {
+            ceprintln!("Usage: {} {} ?-verbose? ?-groupbyparent?", az[0], az[1]);
+            return 1;
+        }
+    }
+    // fkey_collate_clause(PARENT, PARENT-COL, CHILD, CHILD-COL) reads
+    // sqlite3_table_column_metadata() while the query runs; that cannot reach the connection
+    // here, so the collations of the columns the foreign keys name are looked up first.
+    type CollKey = (String, Option<String>);
+    let mut colls: HashMap<CollKey, Option<Option<String>>> = HashMap::new();
+    {
+        let db = p.db();
+        let pairs = query_text(
+            db,
+            "SELECT f.[table], COALESCE(f.[to], p.[name]), s.name, f.[from] \
+             FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS f \
+             LEFT JOIN pragma_table_info AS p ON (pk-1=seq AND p.arg=f.[table])",
+        )
+        .unwrap_or_default();
+        for r in pairs {
+            for (t, c) in [(0, 1), (2, 3)] {
+                let Some(tab) = r.get(t).cloned().flatten() else { continue };
+                let col = r.get(c).cloned().flatten();
+                let key = (tab.to_ascii_lowercase(), col.as_ref().map(|c| c.to_ascii_lowercase()));
+                colls.entry(key).or_insert_with(|| {
+                    // (Some(collation) for SQLITE_OK: a NULL column name gives no collation)
+                    db.table_column_metadata(Some("main"), &tab, col.as_deref())
+                        .ok()
+                        .map(|m| col.as_ref().map(|_| m.collation))
+                });
+            }
+        }
+    }
+    let colls = std::sync::Arc::new(colls);
+    let rc = p.db().create_scalar_function("fkey_collate_clause", 4, sqliters::FunctionFlags::NONE, move |args| {
+        let text = |i: usize| match &args[i].value {
+            Value::Null => None,
+            v => Some(v.to_text_lossy()),
+        };
+        let look = |t: Option<String>, c: Option<String>| -> Option<Option<String>> {
+            let t = t?;
+            colls.get(&(t.to_ascii_lowercase(), c.map(|c| c.to_ascii_lowercase()))).cloned().flatten()
+        };
+        let mut out = String::new();
+        if let (Some(parent_seq), Some(child_seq)) = (look(text(0), text(1)), look(text(2), text(3))) {
+            let differ = match (&parent_seq, &child_seq) {
+                (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+                (None, None) => false,
+                _ => true,
+            };
+            if differ {
+                out = format!(" COLLATE {}", parent_seq.unwrap_or_default());
+            }
+        }
+        Ok(sqliters::RuntimeValue::plain(Value::Text(out)))
+    });
+    let mut stmt = match rc.and_then(|()| p.db().prepare(Z_SQL)) {
+        Ok(s) => s,
+        Err(e) => {
+            ceprintln!("{}", e.message);
+            return 1;
+        }
+    };
+    let _ = stmt.bind(1, Value::Integer(i64::from(b_group_by_parent)));
+    let mut z_prev: Option<String> = None;
+    let mut err: Option<sqliters::SqliteError> = None;
+    loop {
+        let row = match stmt.step() {
+            Ok(sqliters::StepResult::Row(row)) => row.into_values(),
+            Ok(sqliters::StepResult::Done) => break,
+            Err(_) => break,
+        };
+        let col = |i: usize| match row.get(i) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(text_of(v)),
+        };
+        let (Some(z_eqp), Some(z_glob)) = (col(0), col(1)) else { continue };
+        let (z_from, z_target, z_ci, z_parent) =
+            (col(2).unwrap_or_default(), col(3).unwrap_or_default(), col(4).unwrap_or_default(), col(5));
+        let mut res = -1;
+        match p.db().prepare(&z_eqp) {
+            Ok(mut explain) => {
+                if let Ok(sqliters::StepResult::Row(r)) = explain.step() {
+                    let plan = r.into_values().get(3).filter(|v| !matches!(v, Value::Null)).map(text_of);
+                    res = i32::from(plan.is_some_and(|z_plan| {
+                        sqliters::vdbe::functions::sqlite_glob_match(&z_glob, &z_plan)
+                            || sqliters::vdbe::functions::sqlite_glob_match(Z_GLOB_IPK, &z_plan)
+                    }));
+                }
+                if let Err(e) = explain.finalize() {
+                    err = Some(e);
+                    break;
+                }
+            }
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+        if res < 0 {
+            ceprint!("Error: internal error");
+            break;
+        }
+        if b_group_by_parent
+            && (b_verbose || res == 0)
+            && z_prev.as_deref().is_none_or(|prev| !z_parent.as_deref().unwrap_or("").eq_ignore_ascii_case(prev))
+        {
+            p.outs(&format!("-- Parent table {}\n", z_parent.as_deref().unwrap_or("")));
+            z_prev = Some(z_parent.clone().unwrap_or_default());
+        }
+        if res == 0 {
+            p.outs(&format!("{z_indent}{z_ci} --> {z_target}\n"));
+        } else if b_verbose {
+            p.outs(&format!("{z_indent}/* no extra indexes required for {z_from} -> {z_target} */\n"));
+        }
+    }
+    if let Some(e) = &err {
+        ceprintln!("{}", e.message);
+    }
+    let fin = stmt.finalize();
+    if err.is_none()
+        && let Err(e) = fin
+    {
+        ceprintln!("{}", e.message);
+        return 1;
+    }
+    i32::from(err.is_some())
+}
+
 /// `tryToCloneData()`: copies the rows of `z_table` into `new_db`, going backwards (by rowid)
 /// when stepping forward fails.
 fn try_to_clone_data(p: &mut ShellState, new_db: &Connection, z_table: &str) {
@@ -3177,7 +3360,10 @@ fn meta_command_body(
             }
         }
     } else if c == b'l' && n > 2 && pfx(a0, "lint") {
-        return unsupported(p, "lint");
+        if !p.open_db(false) {
+            return 1;
+        }
+        lint_dot_command(p, &az);
     } else if c == b'l' && pfx(a0, "load") {
         return unsupported(p, "load");
     } else if c == b'l' && pfx(a0, "log") {
