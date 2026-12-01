@@ -761,6 +761,11 @@ impl ExecContext<'_> {
         args: &[RuntimeValue],
     ) -> Result<RuntimeValue> {
         self.publish();
+        // (an application function that runs SQL runs it on this statement's connection)
+        if let Some(invocation) = self.functions.scoped_scalar(name, args.len()) {
+            let strict = self.strict_subtype;
+            return invocation.call(args, strict, &mut EngineScopedSql { ctx: self });
+        }
         let res = self.functions.call_scalar_in_schema(
             name,
             args,
@@ -5262,6 +5267,72 @@ where
 
 /// Executes internal sub-SQL on behalf of a [`crate::vtab::CoreVTabHostContext`] callback
 /// within the outer statement's active transaction and statement subsavepoint.
+/// The SQL access an application function gets while the engine runs a statement (a Tcl
+/// function that calls `db eval`): C runs the nested statement on the same connection,
+/// inside the transaction of the running one, so it sees what that statement wrote so far.
+/// A SELECT runs through the engine's nested query; other statements stay refused.
+pub(crate) struct EngineScopedSql<'a, 'c> {
+    pub(crate) ctx: &'a mut ExecContext<'c>,
+}
+
+/// The parameters of `sql` numbered as sqlite3ExprAssignVarNumber numbers them (`?` the next
+/// number, `?NNN` that number, a name its first number), with the value `bind` gives a name.
+fn scoped_sql_parameters(sql: &str, bind: &mut dyn FnMut(&str) -> Option<Value>) -> Vec<Value> {
+    let Ok(tokens) = sqliters_syntax::tokenize(sql) else { return Vec::new() };
+    let mut names: Vec<(usize, String)> = Vec::new();
+    let mut n_var = 0usize;
+    for token in tokens.iter().filter(|t| t.kind == sqliters_syntax::TokenKind::Variable) {
+        let text = token.text;
+        if text == "?" {
+            n_var += 1;
+        } else if let Some(number) = text.strip_prefix('?').and_then(|n| n.parse::<usize>().ok()) {
+            n_var = n_var.max(number);
+        } else if !names.iter().any(|(_, name)| name == text) {
+            n_var += 1;
+            names.push((n_var, text.to_owned()));
+        }
+    }
+    let mut params = vec![Value::Null; n_var];
+    for (index, name) in names {
+        if let Some(value) = bind(&name) {
+            params[index - 1] = value;
+        }
+    }
+    params
+}
+
+impl crate::ScopedScalarSql for EngineScopedSql<'_, '_> {
+    fn execute_one(
+        &mut self,
+        sql: &str,
+        _first_row_only: bool,
+        binding: &mut dyn FnMut(&str) -> Option<Value>,
+    ) -> Result<(usize, crate::QueryResult)> {
+        let (stmt, tail) = parse_one(sql)?;
+        let consumed = sql.len() - tail.len();
+        let text = &sql[..consumed];
+        let mut result = crate::QueryResult { column_names: Vec::new(), rows: Vec::new() };
+        match stmt {
+            None => {}
+            Some(Stmt::Select(_)) => {
+                let params = scoped_sql_parameters(text, binding);
+                result.rows = query_internal_vtab_sql(self.ctx, text, &params)?
+                    .into_iter()
+                    .map(crate::Row::new)
+                    .collect();
+            }
+            // (a nested write needs its own statement journal, so that its failure rolls back
+            // only its own changes: not done yet)
+            Some(_) => {
+                return Err(SqliteError::misuse(
+                    "reentrant call into active Connection on the same thread",
+                ));
+            }
+        }
+        Ok((consumed, result))
+    }
+}
+
 pub fn execute_internal_vtab_sql(
     ctx: &mut ExecContext<'_>,
     sql: &str,

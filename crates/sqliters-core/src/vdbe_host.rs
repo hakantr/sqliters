@@ -3218,9 +3218,15 @@ impl WriteHost<'_, '_> {
     }
 
     fn call_scoped_function(
-        &mut self, _func: &FuncDef, _args: &[RuntimeValue],
+        &mut self, func: &FuncDef, args: &[RuntimeValue],
     ) -> Option<Result<RuntimeValue>> {
-        None
+        if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0 {
+            return None;
+        }
+        let invocation = self.ctx.functions.scoped_scalar(&func.name, args.len())?;
+        self.ctx.publish();
+        let strict = self.ctx.strict_subtype;
+        Some(invocation.call(args, strict, &mut crate::engine::EngineScopedSql { ctx: self.ctx }))
     }
 
     fn svc(&mut self) -> ExecutionContext<'_> {
