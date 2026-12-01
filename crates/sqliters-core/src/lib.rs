@@ -2979,8 +2979,8 @@ impl ConnectionInner {
         let had_tx = !self.is_autocommit()
             || self.db_set.slots().iter().any(|s| s.btree.as_ref()
                 .is_some_and(|bt| bt.transaction_state() == TransactionState::Write));
-        let rb = self.with_default_exec_ctx(shared, summary, |ctx| rollback_all_databases(ctx, true));
-        if let Err(e) = rb { return self.poison_with(e); }
+        // (sqlite3RollbackAll() returns nothing: a failed rollback leaves the pager's error state)
+        let _ = self.with_default_exec_ctx(shared, summary, |ctx| rollback_all_databases(ctx, true));
         self.db_set.set_c_pragma_flags_at_prepare(0, sqliters_codegen::consts::SQLITE_DeferFKs);
         self.deferred_fk_suspects.clear();
         // main.c:1556 calls the hook before VdbeHalt enables autocommit.
@@ -3115,9 +3115,10 @@ impl ConnectionInner {
                     };
                     rollback_all_databases(&mut ctx, false)
                 };
-                if let Err(rb_err) = rb_res {
-                    return self.poison_with(rb_err);
-                }
+                // vdbeaux.c sqlite3VdbeHalt -> sqlite3RollbackAll(), which returns nothing: a
+                // rollback that fails leaves the pager in its error state, which the next
+                // unlock clears; the connection itself goes on
+                let _ = rb_res;
                 self.explicit_tx = false;
                 self.implicit_savepoint_tx = false;
                 self.in_user_btree_tx = false;
