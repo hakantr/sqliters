@@ -446,6 +446,13 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
     ("sqlite3_intck", "sqlite3_intck"),
+    ("sqlite3_auto_extension_sqr", "sqlite3_auto_extension_sqr"),
+    ("sqlite3_auto_extension_cube", "sqlite3_auto_extension_cube"),
+    ("sqlite3_auto_extension_broken", "sqlite3_auto_extension_broken"),
+    ("sqlite3_cancel_auto_extension_sqr", "sqlite3_cancel_auto_extension_sqr"),
+    ("sqlite3_cancel_auto_extension_cube", "sqlite3_cancel_auto_extension_cube"),
+    ("sqlite3_cancel_auto_extension_broken", "sqlite3_cancel_auto_extension_broken"),
+    ("sqlite3_reset_auto_extension", "sqlite3_reset_auto_extension"),
     ("test_do_intck", "test_do_intck"),
     ("sqlite3_config", "sqlite3_config"),
     ("sorter_test_fakeheap", "sorter_test_fakeheap"),
@@ -2710,6 +2717,21 @@ fn dispatch_host_builtin(
         }
         "sorter_test_sort4_helper" => cmd_sorter_test_sort4_helper(host, args),
         "sqlite3_intck" => cmd_sqlite3_intck(host, args),
+        "sqlite3_auto_extension_sqr" | "sqlite3_auto_extension_cube" | "sqlite3_auto_extension_broken" => {
+            // test_autoext.c: sqlite3_auto_extension(sqr_init / cube_init / broken_init)
+            let ext = test_auto_extension(invoked_name.rsplit('_').next().unwrap_or(""));
+            Ok(sqliters_core::auto_extension(&ext).to_string())
+        }
+        "sqlite3_cancel_auto_extension_sqr"
+        | "sqlite3_cancel_auto_extension_cube"
+        | "sqlite3_cancel_auto_extension_broken" => {
+            let ext = test_auto_extension(invoked_name.rsplit('_').next().unwrap_or(""));
+            Ok(sqliters_core::cancel_auto_extension(&ext).to_string())
+        }
+        "sqlite3_reset_auto_extension" => {
+            sqliters_core::reset_auto_extension();
+            Ok(String::new())
+        }
         "test_do_intck" => cmd_test_do_intck(host, args),
         "sqlite3_config_cis" => {
             // test_malloc.c test_config_cis(): sqlite3_config(SQLITE_CONFIG_COVERING_INDEX_SCAN, B)
@@ -6161,6 +6183,35 @@ fn cmd_file_control_external_reader(host: &SharedHost, args: &[String]) -> TclRe
         Ok(v) => Ok(v.to_string()),
         Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
     }
+}
+
+/// test_autoext.c's extensions: sqr_init and cube_init register sqr(X) / cube(X) (X*X, X*X*X
+/// as reals), broken_init fails with "broken autoext!". One instance each, so that cancelling
+/// finds the registered one.
+fn test_auto_extension(which: &str) -> sqliters_core::AutoExtension {
+    use std::sync::OnceLock;
+    static SQR: OnceLock<sqliters_core::AutoExtension> = OnceLock::new();
+    static CUBE: OnceLock<sqliters_core::AutoExtension> = OnceLock::new();
+    static BROKEN: OnceLock<sqliters_core::AutoExtension> = OnceLock::new();
+    fn power(name: &'static str, n: i32) -> sqliters_core::AutoExtension {
+        Arc::new(move |db: &Connection| {
+            let _ = db.create_scalar_function(name, 1, sqliters_types::FunctionFlags::NONE, move |args| {
+                let r = args[0].value.to_real_lossy();
+                Ok(RuntimeValue::plain(Value::Real(if n == 2 { r * r } else { r * r * r })))
+            });
+            Ok(())
+        })
+    }
+    let cell = match which {
+        "sqr" => &SQR,
+        "cube" => &CUBE,
+        _ => &BROKEN,
+    };
+    Arc::clone(cell.get_or_init(|| match which {
+        "sqr" => power("sqr", 2),
+        "cube" => power("cube", 3),
+        _ => Arc::new(|_db: &Connection| Err((1, Some("broken autoext!".to_owned())))),
+    }))
 }
 
 /// test_intck.c `sqlite3_intck DB DBNAME`: an object command intckN over an integrity check.

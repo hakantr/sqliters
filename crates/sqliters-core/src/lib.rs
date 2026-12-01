@@ -531,6 +531,42 @@ fn call_scoped_scalar_in_session(
     Some(result)
 }
 
+/// An automatic extension (`sqlite3_auto_extension`): run on each new connection; an error
+/// is `(result code, message)`.
+pub type AutoExtension = Arc<dyn Fn(&Connection) -> std::result::Result<(), (i32, Option<String>)> + Send + Sync>;
+
+static AUTO_EXTENSIONS: Mutex<Vec<AutoExtension>> = Mutex::new(Vec::new());
+
+fn auto_extensions() -> Vec<AutoExtension> {
+    AUTO_EXTENSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// `sqlite3_auto_extension(xInit)`: registers `ext` (once) for every connection opened later.
+pub fn auto_extension(ext: &AutoExtension) -> i32 {
+    let mut list = AUTO_EXTENSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !list.iter().any(|e| Arc::ptr_eq(e, ext)) {
+        list.push(Arc::clone(ext));
+    }
+    0
+}
+
+/// `sqlite3_cancel_auto_extension(xInit)`: 1 when `ext` was registered and is removed.
+pub fn cancel_auto_extension(ext: &AutoExtension) -> i32 {
+    let mut list = AUTO_EXTENSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match list.iter().rposition(|e| Arc::ptr_eq(e, ext)) {
+        Some(i) => {
+            list.remove(i);
+            1
+        }
+        None => 0,
+    }
+}
+
+/// `sqlite3_reset_auto_extension()`.
+pub fn reset_auto_extension() {
+    AUTO_EXTENSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+}
+
 /// Outcome of [`Statement::step`] (`SQLITE_ROW` vs `SQLITE_DONE`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepResult {
@@ -4160,7 +4196,18 @@ impl Connection {
             inner: Mutex::new(inner),
         });
 
-        Ok(Self { shared })
+        let conn = Self { shared };
+        // openDatabase(): sqlite3AutoLoadExtensions(db) runs the automatic extensions in the
+        // order they were registered; the first that fails makes the open fail
+        for ext in auto_extensions() {
+            if let Err((rc, msg)) = ext(&conn) {
+                return Err(SqliteError::with_extended(
+                    rc,
+                    format!("automatic extension loading failed: {}", msg.unwrap_or_default()),
+                ));
+            }
+        }
+        Ok(conn)
     }
 
     /// Consumes this [`Connection`] facade and attempts to close the underlying database
