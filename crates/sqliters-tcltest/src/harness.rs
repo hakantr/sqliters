@@ -8344,17 +8344,27 @@ fn db_function_cmd(
             ));
         };
         // (a shimmered literal shares its integer representation only when the result is
-        // that literal object)
-        let shimmered: std::collections::HashSet<String> = with_active_interp(|i| {
-            i.result_literal
-                .as_ref()
-                .filter(|lit| i.shimmered_literals.contains(*lit))
-                .map(|lit| std::iter::once(lit.clone()).collect())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+        // that literal object; a result that is the literal object itself has only the
+        // literal's representation, whatever other objects with the same text have)
+        let (literal_result, shimmered): (Option<String>, std::collections::HashSet<String>) =
+            with_active_interp(|i| {
+                let shimmered = i.result_literal
+                    .as_ref()
+                    .filter(|lit| i.shimmered_literals.contains(*lit))
+                    .map(|lit| std::iter::once(lit.clone()).collect())
+                    .unwrap_or_default();
+                (i.result_literal.clone(), shimmered)
+            })
+            .unwrap_or_default();
         let typed = |s: &str| -> Value {
             if ret_type == "any" && !is_bytearray {
+                if literal_result.as_deref() == Some(s) {
+                    return if shimmered.contains(s) {
+                        tcl_return_to_sqlite_value(s, "integer", false)
+                    } else {
+                        Value::Text(s.to_owned())
+                    };
+                }
                 // (a string without a numeric representation is TEXT)
                 return match reps.get(s) {
                     Some(false) => tcl_return_to_sqlite_value(s, "integer", false),

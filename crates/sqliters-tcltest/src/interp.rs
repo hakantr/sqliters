@@ -528,6 +528,9 @@ struct ScopedInterpGuard<'eval, 'outer, 'scope> {
 impl Drop for ScopedInterpGuard<'_, '_, '_> {
     fn drop(&mut self) {
         self.original.swap_state(&mut self.scoped);
+        // (the result of the scoped evaluation is the interpreter's result: keep whether it is
+        // a literal object, which is not part of the swapped state)
+        self.original.result_literal = self.scoped.result_literal.take();
     }
 }
 
