@@ -690,6 +690,180 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     n
 }
 
+/// `.sha3sum ?OPTIONS? ?LIKE-PATTERN?`: a SHA3 hash of the database content, per table with a
+/// pattern. shell.c.in runs sha3_query() over the queries it builds; that function runs SQL
+/// from inside a statement, which the engine cannot, so the queries are hashed here as
+/// sha3QueryFunc() hashes them and the result rows are produced by an equivalent SELECT
+/// (shell_exec() without an error message, as in C).
+fn dot_cmd_sha3sum(p: &mut ShellState, az: &[String]) -> i32 {
+    let like_noesc = |pat: &str, s: &str| sqliters::vdbe::sqlite_like_match(pat, s, None);
+    let mut z_like: Option<String> = None;
+    let mut b_schema = false;
+    let mut b_separate = false;
+    let mut i_size = 224;
+    let mut b_debug = false;
+    for arg in az.iter().skip(1) {
+        if let Some(z) = arg.strip_prefix('-') {
+            let z = z.strip_prefix('-').unwrap_or(z);
+            if z == "schema" {
+                b_schema = true;
+            } else if matches!(z, "sha3-224" | "sha3-256" | "sha3-384" | "sha3-512") {
+                i_size = z[5..].parse().unwrap_or(256);
+            } else if z == "debug" {
+                b_debug = true;
+            } else {
+                ceprintln!("Unknown option \"{arg}\" on \"{}\"", az[0]);
+                let a0 = az[0].clone();
+                show_help(p, Some(&a0));
+                return 1;
+            }
+        } else if z_like.is_some() {
+            ceprint!("Usage: .sha3sum ?OPTIONS? ?LIKE-PATTERN?\n");
+            return 1;
+        } else {
+            z_like = Some(arg.clone());
+            b_separate = true;
+            if sqliters::vdbe::sqlite_like_match("sqlite\\_%", arg, Some('\\')) {
+                b_schema = true;
+            }
+        }
+    }
+    let z_sql = if b_schema {
+        "SELECT lower(name) as tname FROM sqlite_schema WHERE type='table' AND coalesce(rootpage,0)>1 UNION ALL SELECT 'sqlite_schema' ORDER BY 1 collate nocase"
+    } else {
+        "SELECT lower(name) as tname FROM sqlite_schema WHERE type='table' AND coalesce(rootpage,0)>1 AND name NOT LIKE 'sqlite__%' ESCAPE '_' ORDER BY 1 collate nocase"
+    };
+    // (appendText(&sSql, zText, '\''): a quoted SQL literal)
+    let quote = |t: &str, q: char| format!("{q}{}{q}", t.replace(q, &format!("{q}{q}")));
+    let tables: Vec<String> = query_text(p.db(), z_sql)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect();
+    let mut s_sql = String::from("WITH [sha3sum$query](a,b) AS(");
+    let mut z_sep = "VALUES(";
+    let mut rows: Vec<(String, String)> = Vec::new();
+    // (sQuery is reset by length only: a table that adds nothing reuses the previous text)
+    let mut s_query = String::new();
+    for z_tab in tables {
+        if z_like.as_deref().is_some_and(|pat| !like_noesc(pat, &z_tab)) {
+            continue;
+        }
+        if !z_tab.starts_with("sqlite_") {
+            s_query = format!("SELECT * FROM {} NOT INDEXED;", quote(&z_tab, '"'));
+        } else if z_tab == "sqlite_schema" {
+            s_query = "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name;".to_owned();
+        } else if z_tab == "sqlite_sequence" {
+            s_query = "SELECT name,seq FROM sqlite_sequence ORDER BY name;".to_owned();
+        } else if z_tab == "sqlite_stat1" {
+            s_query = "SELECT tbl,idx,stat FROM sqlite_stat1 ORDER BY tbl,idx;".to_owned();
+        } else if z_tab == "sqlite_stat4" {
+            s_query = format!("SELECT * FROM {z_tab} ORDER BY tbl, idx, rowid;\n");
+        }
+        s_sql.push_str(z_sep);
+        s_sql.push_str(&quote(&s_query, '\''));
+        s_sql.push(',');
+        s_sql.push_str(&quote(&z_tab, '\''));
+        z_sep = "),(";
+        rows.push((s_query.clone(), z_tab));
+    }
+    let z_sql = if b_separate {
+        format!("{s_sql})) SELECT lower(hex(sha3_query(a,{i_size}))) AS hash, b AS label   FROM [sha3sum$query]")
+    } else {
+        format!("{s_sql})) SELECT lower(hex(sha3_query(group_concat(a,''),{i_size}))) AS hash   FROM [sha3sum$query]")
+    };
+    if b_debug {
+        p.outs(&format!("{z_sql}\n"));
+    } else if rows.is_empty() {
+        // (the statement C runs is then a syntax error, reported nowhere)
+        let _ = crate::shell_exec(p, &z_sql);
+    } else {
+        let hex = |d: Vec<u8>| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut selects: Vec<String> = Vec::new();
+        if b_separate {
+            for (a, b) in &rows {
+                // (a failing sha3_query() ends the statement after the rows before it)
+                let Ok(d) = sqliters::core::misc_ext::sha::sha3_query_digest(p.db(), a, i_size) else { break };
+                selects.push(format!("SELECT {} AS hash, {} AS label", quote(&hex(d), '\''), quote(b, '\'')));
+            }
+        } else {
+            let all: String = rows.iter().map(|(a, _)| a.as_str()).collect();
+            if let Ok(d) = sqliters::core::misc_ext::sha::sha3_query_digest(p.db(), &all, i_size) {
+                selects.push(format!("SELECT {} AS hash", quote(&hex(d), '\'')));
+            }
+        }
+        if !selects.is_empty() {
+            let _ = crate::shell_exec(p, &selects.join(" UNION ALL "));
+        }
+    }
+    // the reversible to-blob-to-text check
+    let z_rev = format!(
+        "SELECT lower(name) as tname FROM sqlite_schema\nWHERE type='table' AND coalesce(rootpage,0)>1\nAND name NOT LIKE 'sqlite__%' ESCAPE '_'{}\nORDER BY 1 collate nocase",
+        if z_like.is_some() { " AND name LIKE $tspec" } else { "" }
+    );
+    let z_rev = format!(
+        concat!(
+            "with tabcols as materialized(\n",
+            "select tname, cname\n",
+            "from (",
+            " select printf('\"%w\"',ss.tname) as tname,",
+            " printf('\"%w\"',ti.name) as cname\n",
+            " from ({}) ss\n inner join pragma_table_info(tname) ti))\n",
+            "select 'SELECT total(bad_text_count) AS bad_text_count\n",
+            "FROM ('||group_concat(query, ' UNION ALL ')||')' as btc_query\n",
+            " from (select 'SELECT COUNT(*) AS bad_text_count\n",
+            "FROM '||tname||' WHERE '\n",
+            "||group_concat('CAST(CAST('||cname||' AS BLOB) AS TEXT)<>'||cname\n",
+            "|| ' AND typeof('||cname||')=''text'' ',\n",
+            "' OR ') as query, tname from tabcols group by tname)"
+        ),
+        z_rev
+    );
+    if b_debug {
+        p.outs(&format!("{z_rev}\n"));
+    }
+    let mut rc = 0;
+    match p.db().prepare(&z_rev) {
+        Err(_) => rc = 1,
+        Ok(mut stmt) => {
+            if let Some(pat) = &z_like {
+                let _ = stmt.bind(1, Value::Text(pat.clone()));
+            }
+            if let Ok(sqliters::StepResult::Row(row)) = stmt.step() {
+                let z_gen = match row.into_values().into_iter().next() {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(text_of(&v)),
+                };
+                drop(stmt);
+                let check = z_gen.as_deref().map(|q| p.db().prepare(q));
+                if b_debug {
+                    p.outs(&format!("{}\n", z_gen.as_deref().unwrap_or("(null)")));
+                }
+                match check {
+                    // (sqlite3_prepare_v2() of a NULL query: SQLITE_MISUSE)
+                    None | Some(Err(_)) => rc = 1,
+                    Some(Ok(mut check)) => {
+                        if let Ok(sqliters::StepResult::Row(r)) = check.step() {
+                            let n = r.into_values().into_iter().next().map_or(0.0, |v| v.to_real_lossy());
+                            if n > 0.0 {
+                                let sz = (n + 0.5) as i32;
+                                ceprintln!(
+                                    "Digest includes {sz} invalidly encoded text field{}.",
+                                    if sz > 1 { "s" } else { "" }
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if rc != 0 {
+        ceprint!(".sha3sum failed.\n");
+    }
+    rc
+}
+
 /// `intckDatabaseCmd()`: `.intck STEPS_PER_UNLOCK` runs the incremental integrity check of
 /// the main database, printing what it finds, and unlocks every STEPS_PER_UNLOCK steps.
 fn intck_database_cmd(p: &mut ShellState, n_step_per_unlock: i64) -> i32 {
@@ -3883,7 +4057,10 @@ fn meta_command_body(
             p.mode.spec.z_row_sep = Some(az[2].clone());
         }
     } else if c == b's' && n >= 4 && pfx(a0, "sha3sum") {
-        return unsupported(p, "sha3sum");
+        if !p.open_db(false) {
+            return 1;
+        }
+        rc = dot_cmd_sha3sum(p, &az);
     } else if c == b's' && (pfx(a0, "shell") || pfx(a0, "system")) {
         if p.fail_if_safe_mode(&format!("cannot run .{a0} in safe mode")) {
             return 1;

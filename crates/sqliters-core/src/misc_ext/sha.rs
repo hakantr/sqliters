@@ -175,6 +175,45 @@ fn sha3_update_from_value(p: &mut Sha3, v: &RuntimeValue) {
     }
 }
 
+/// `sha3QueryFunc()` run outside a function call: the digest of the statements in `sql` (each
+/// statement's text, then its rows), or the error message the function would give. Used by
+/// the shell's `.sha3sum`, which runs its queries itself.
+pub fn sha3_query_digest(conn: &Connection, sql: &str, i_size: i32) -> std::result::Result<Vec<u8>, String> {
+    if !matches!(i_size, 224 | 256 | 384 | 512) {
+        return Err(size_error().message);
+    }
+    let mut cx = Sha3::new(i_size);
+    let mut rest = sql;
+    while !rest.is_empty() {
+        let mut stmt = match conn.prepare(rest) {
+            Ok(s) => s,
+            Err(e) => return Err(format!("error SQL statement [{rest}]: {}", e.message)),
+        };
+        let consumed = rest.len() - stmt.tail().len();
+        if consumed == 0 {
+            break;
+        }
+        rest = &rest[consumed..];
+        if stmt.sql().trim().is_empty() {
+            continue;
+        }
+        if !stmt.c_stmt_readonly() {
+            return Err(format!("non-query: [{}]", stmt.sql()));
+        }
+        let z = stmt.sql().to_owned();
+        cx.update(format!("S{}:", z.len()).as_bytes());
+        cx.update(z.as_bytes());
+        while let Ok(crate::StepResult::Row(row)) = stmt.step() {
+            cx.update(b"R");
+            for v in row.into_values() {
+                sha3_update_from_value(&mut cx, &RuntimeValue::plain(v));
+            }
+        }
+        let _ = stmt.finalize();
+    }
+    Ok(cx.finish())
+}
+
 fn size_error() -> SqliteError {
     SqliteError::new(ErrorCode::Error, "SHA3 size should be one of: 224 256 384 512")
 }
