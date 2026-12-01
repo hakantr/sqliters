@@ -683,9 +683,11 @@ fn test_group21_23_65_udf_window_panic_isolation_and_reentrancy_protection() {
         &conn,
         "SELECT read_sub(emit_sub('x')), read_nosub(emit_sub('x'));",
     );
+    // (SQLITE_SUBTYPE does not gate what sqlite3_value_subtype() returns: C does not clear
+    // the subtype of an argument to a function registered without it)
     assert_eq!(
         sub_rows,
-        vec![vec![Value::Integer(0x4A), Value::Integer(0)]]
+        vec![vec![Value::Integer(0x4A), Value::Integer(0x4A)]]
     );
 }
 

@@ -8,7 +8,7 @@
 //!   resolution, `IN [schema.]table`, `sqlite_schema.sql` normalization parity, and DML alias vs
 //!   `RETURNING` scope/wildcard rules differentially verified against C SQLite 3.54.1.
 //! - **Group 65**: `RuntimeValue { value: Value, subtype: u8 }` ephemeral subtype contract, `SUBTYPE(X)`,
-//!   low-8-bit `0xff` truncation, `FunctionFlags::SUBTYPE` argument stripping,
+//!   low-8-bit `0xff` truncation, `FunctionFlags::SUBTYPE` (arguments keep their subtype, as in C),
 //!   `FunctionFlags::RESULT_SUBTYPE` strict enforcement (`SQLITE_STRICT_SUBTYPE`), disk record codec
 //!   non-persistence, and subquery/CTE/compound boundaries differentially verified against C SQLite 3.54.1.
 #![forbid(unsafe_code)]
@@ -2212,7 +2212,9 @@ fn group65_strict_result_subtype_and_custom_udf_subtype_flags_c_parity() {
     })
     .unwrap();
 
-    // Verify `0x255 & 0xff == 0x55 (85)` and SUBTYPE stripping on BOTH compiled VDBE and interpreter!
+    // Verify `0x255 & 0xff == 0x55 (85)` on BOTH compiled VDBE and interpreter. A function
+    // without SQLITE_SUBTYPE still sees its argument's subtype: the flag only keeps the planner
+    // from optimizations that could lose it (C does not clear it at the call).
     let vdbe_udf = conn
         .query(
             "SELECT
@@ -2229,7 +2231,7 @@ fn group65_strict_result_subtype_and_custom_udf_subtype_flags_c_parity() {
         &[
             Value::Integer(0x55),
             Value::Integer(0x55),
-            Value::Integer(0),
+            Value::Integer(0x55),
             Value::Text("x".into()),
         ]
     );
