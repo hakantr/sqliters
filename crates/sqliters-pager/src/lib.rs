@@ -3804,7 +3804,10 @@ impl Pager {
                 if let Some(ref mut wal) = self.wal {
                     let _ = wal.end_read_transaction();
                 }
-                if self.locking_mode == LockingMode::Normal {
+                // (pager_unlock in WAL mode only ends the read transaction: the database lock
+                // stays, so no other connection can take EXCLUSIVE and delete the WAL file
+                // while this one has it open)
+                if self.locking_mode == LockingMode::Normal && self.wal.is_none() {
                     if self.uses_persistent_rollback_journal() {
                         let _ = self.close_journal_before_unlock();
                     }
