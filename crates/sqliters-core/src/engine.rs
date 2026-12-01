@@ -51296,9 +51296,10 @@ fn rewrite_fk_ref_table_in_create_table_sql(
     let tokens = tokenize(sql)?;
     let mut edits = Vec::new();
     for i in 0..tokens.len() {
+        // (`REFERENCES nm`: a string literal names the table too)
         if tokens[i].kind == TokenKind::References
             && i + 1 < tokens.len()
-            && token_matches_ident(&tokens[i + 1], old_tbl)
+            && token_matches_ddl_nm(&tokens[i + 1], old_tbl)
         {
             let t = &tokens[i + 1];
             edits.push((
