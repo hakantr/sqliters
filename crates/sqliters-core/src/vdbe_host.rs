@@ -1460,9 +1460,12 @@ enum ReadMachineScope {
     LiveTableJoin,
 }
 
-/// Legacy expressions do not prepare a row-valued subquery as a CASE operand.
-/// Its read program keeps the subquery's registers, collation and ResultRow
-/// boundaries together, including on UTF-16 databases.
+/// A read the engine refuses with "row value misused" or a sub-select size error: whether the
+/// row values are misused is decided by C's code generator, which accepts a row-valued
+/// subquery as a CASE operand, and a WHERE term `(..) = (..)` / `(..) IS (..)` that
+/// exprAnalyze splits into one term per field (tag-20220128a) even when a field is a row
+/// value itself. A statement it compiles runs its program, which keeps the subquery's
+/// registers, collation and ResultRow boundaries together, including on UTF-16 databases.
 pub(crate) fn row_case_read_program(
     inner: &ConnectionInner,
     stmt: &Stmt,
@@ -1470,12 +1473,7 @@ pub(crate) fn row_case_read_program(
     n_param: usize,
     bound_values: Option<&[Value]>,
 ) -> Result<Option<Arc<Program>>> {
-    let Stmt::Select(select) = stmt else {
-        return Ok(None);
-    };
-    if !select_has_row_case(select)
-        && !crate::engine::any_referenced_view_select(select, &inner.db_set, select_has_row_case)
-    {
+    if !matches!(stmt, Stmt::Select(_)) {
         return Ok(None);
     }
     read_machine_program(inner, Some(stmt), sql, n_param, ReadMachineScope::RowCase, bound_values, None)
@@ -1566,32 +1564,6 @@ pub(crate) fn scalar_when_row_subquery_error(
         }
         _ => None,
     }
-}
-
-fn select_has_row_case(select: &sqliters_syntax::SelectStmt) -> bool {
-    use crate::dml_c::{Walk, walk_select};
-    use sqliters_syntax::Expr;
-
-    let mut has_row_case = false;
-    walk_select(select, &mut |expr| {
-        if let Expr::Case { operand: Some(operand), branches, .. } = expr {
-            match operand.as_ref() {
-                Expr::Subquery(_) => {
-                    has_row_case |= branches.iter().any(|(when, _)| {
-                        matches!(when, Expr::RowValue(_) | Expr::Subquery(_))
-                    });
-                }
-                Expr::RowValue(_) => {
-                    has_row_case |= branches.iter().any(|(when, _)| {
-                        matches!(when, Expr::Subquery(_))
-                    });
-                }
-                _ => {}
-            }
-        }
-        Walk::Deep
-    });
-    has_row_case
 }
 
 /// `PRAGMA reverse_unordered_selects` (SQLITE_ReverseOrder) makes wherePathSolver set
