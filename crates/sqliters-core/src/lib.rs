@@ -8831,6 +8831,22 @@ fn refine_prepare_error(
     if error.code != ErrorCode::Error {
         return error;
     }
+    // A row value of the wrong size: which of the two messages C gives, and where, depends on
+    // whether the sub-selects of the statement were expanded (sqlite3SelectExpand: SELECT,
+    // INSERT ... SELECT) before resolveExprStep compared the sizes, or only when they are
+    // coded (UPDATE / DELETE WHERE, a scalar sub-select): the C code generator decides.
+    if (error.message == "row value misused" || error.message.starts_with("sub-select returns "))
+        && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
+            cgen::c_prepare_diagnostic(inner, sql)
+        && code == ErrorCode::Error as i32
+        && (message == "row value misused" || message.starts_with("sub-select returns "))
+    {
+        let e = SqliteError::with_extended(code, message);
+        return match usize::try_from(offset) {
+            Ok(offset) => e.with_offset(offset),
+            Err(_) => e,
+        };
+    }
     if let Some(Stmt::Select(select)) = stmt {
         if let Some(diagnostic) = vdbe_host::scalar_when_row_subquery_error(inner, select, sql, &error.message) {
             return diagnostic;
