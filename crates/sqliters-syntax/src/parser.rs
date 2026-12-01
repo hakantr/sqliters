@@ -1392,7 +1392,7 @@ impl<'a> Parser<'a> {
                     let lit = self.peek();
                     let min_int = sign_tok.kind == TokenKind::Minus
                         && lit.kind == TokenKind::Integer
-                        && lit.text.trim_start_matches('0') == "9223372036854775808";
+                        && lit.text.replace('_', "").trim_start_matches('0') == "9223372036854775808";
                     let base = self.parse_primary_expr()?;
                     if min_int {
                         Expr::Integer(i64::MIN)
@@ -3733,7 +3733,7 @@ impl<'a> Parser<'a> {
                             TokenKind::Integer
                                 if !t.text.starts_with("0x")
                                     && !t.text.starts_with("0X")
-                                    && t.text.trim_start_matches('0') == "9223372036854775808" =>
+                                    && t.text.replace('_', "").trim_start_matches('0') == "9223372036854775808" =>
                             {
                                 int_count += 1;
                             }

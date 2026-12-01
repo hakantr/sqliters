@@ -739,16 +739,6 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token<'_>>> {
                 {
                     i += 2;
                     while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
-                        if bytes[i] == b'_'
-                            && (bytes[i - 1] == b'_'
-                                || i + 1 >= bytes.len()
-                                || !bytes[i + 1].is_ascii_hexdigit())
-                        {
-                            return Err(SqliteError::syntax(
-                                "invalid underscore in hex literal",
-                                start,
-                            ));
-                        }
                         i += 1;
                     }
                 } else {
@@ -799,6 +789,21 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token<'_>>> {
                     return Err(SqliteError::syntax(
                         format!("unrecognized token: \"{}\"", &sql[start..i]),
                         start,
+                    ));
+                }
+                // A number with a digit separator is a TK_QNUMBER; sqlite3DequoteNumber accepts
+                // each `_` only between two digits (hex digits after 0x) and reports the token
+                // otherwise, with no error offset.
+                let text = &bytes[start..i];
+                let hex = text.len() > 1 && text[0] == b'0' && (text[1] == b'x' || text[1] == b'X');
+                let digit = |c: u8| if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() };
+                if text.iter().enumerate().any(|(k, &c)| {
+                    c == b'_'
+                        && (k == 0 || !digit(text[k - 1]) || text.get(k + 1).is_none_or(|&n| !digit(n)))
+                }) {
+                    return Err(SqliteError::new(
+                        sqliters_types::ErrorCode::Error,
+                        format!("unrecognized token: \"{}\"", &sql[start..i]),
                     ));
                 }
                 tokens.push(Token {
