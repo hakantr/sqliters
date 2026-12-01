@@ -821,8 +821,9 @@ fn lint_fkey_indexes(p: &mut ShellState, az: &[String]) -> i32 {
             Some(v) => Some(text_of(v)),
         };
         let (Some(z_eqp), Some(z_glob)) = (col(0), col(1)) else { continue };
-        let (z_from, z_target, z_ci, z_parent) =
-            (col(2).unwrap_or_default(), col(3).unwrap_or_default(), col(4).unwrap_or_default(), col(5));
+        // (cli_printf() is vfprintf() on this platform: a NULL %s prints "(null)")
+        let shown = |v: Option<String>| v.unwrap_or_else(|| "(null)".to_owned());
+        let (z_from, z_target, z_ci, z_parent) = (shown(col(2)), shown(col(3)), shown(col(4)), col(5));
         let mut res = -1;
         match p.db().prepare(&z_eqp) {
             Ok(mut explain) => {
@@ -847,11 +848,13 @@ fn lint_fkey_indexes(p: &mut ShellState, az: &[String]) -> i32 {
             ceprint!("Error: internal error");
             break;
         }
-        if b_group_by_parent
-            && (b_verbose || res == 0)
-            && z_prev.as_deref().is_none_or(|prev| !z_parent.as_deref().unwrap_or("").eq_ignore_ascii_case(prev))
-        {
-            p.outs(&format!("-- Parent table {}\n", z_parent.as_deref().unwrap_or("")));
+        // (sqlite3_stricmp(): a NULL parent differs from any previous name)
+        let differs = match (&z_parent, &z_prev) {
+            (_, None) | (None, Some(_)) => true,
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        };
+        if b_group_by_parent && (b_verbose || res == 0) && differs {
+            p.outs(&format!("-- Parent table {}\n", z_parent.as_deref().unwrap_or("(null)")));
             z_prev = Some(z_parent.clone().unwrap_or_default());
         }
         if res == 0 {
