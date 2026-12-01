@@ -3316,16 +3316,6 @@ fn unsupported(
             if k.enc != 1 && !prog.references_like && !utf16_key_allowed {
                 return Some("UTF-16 key".to_owned());
             }
-            // An application-defined collation can fail in this engine (its callback returns a
-            // `Result`); the machine has no path for that error yet.
-            if let Some(c) = k.a_coll.iter().flatten().find(|c| builtin_coll(&c.name).is_none()) {
-                return Some(format!("application-defined collation {}", c.name));
-            }
-        }
-        if let P4::CollSeq(c) = &op.p4
-            && builtin_coll(&c.name).is_none()
-        {
-            return Some(format!("application-defined collation {}", c.name));
         }
     }
     None
