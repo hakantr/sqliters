@@ -2002,8 +2002,8 @@ impl<'a> Parser<'a> {
                     | TokenKind::Order
                     | TokenKind::Limit
             ) {
-                let mut order_by = self.parse_optional_order_by()?;
-                let mut limit = self.parse_optional_limit()?;
+                let mut order_by = Vec::new();
+                let mut limit = None;
                 let mut compounds = Vec::new();
                 while let Some(op) = self.eat_compound_op() {
                     if !order_by.is_empty() {
@@ -2024,9 +2024,13 @@ impl<'a> Parser<'a> {
                             ),
                         ));
                     }
-                    compounds.push((op, self.parse_select_core()?));
-                    order_by = self.parse_optional_order_by()?;
-                    limit = self.parse_optional_limit()?;
+                    let rhs = self.parse_select_core()?;
+                    let values_arm = matches!(rhs, SelectCore::Values(_));
+                    compounds.push((op, rhs));
+                    if !values_arm {
+                        order_by = self.parse_optional_order_by()?;
+                        limit = self.parse_optional_limit()?;
+                    }
                 }
                 InsertSource::Select(Box::new(SelectStmt {
                     ctes: Vec::new(),
@@ -2268,8 +2272,8 @@ impl<'a> Parser<'a> {
                             | TokenKind::Order
                             | TokenKind::Limit
                     ) {
-                        let mut order_by = self.parse_optional_order_by()?;
-                        let mut limit = self.parse_optional_limit()?;
+                        let mut order_by = Vec::new();
+                        let mut limit = None;
                         let mut compounds = Vec::new();
                         while let Some(op) = self.eat_compound_op() {
                             if !order_by.is_empty() {
@@ -2290,9 +2294,13 @@ impl<'a> Parser<'a> {
                                     ),
                                 ));
                             }
-                            compounds.push((op, self.parse_select_core()?));
-                            order_by = self.parse_optional_order_by()?;
-                            limit = self.parse_optional_limit()?;
+                            let rhs = self.parse_select_core()?;
+                            let values_arm = matches!(rhs, SelectCore::Values(_));
+                            compounds.push((op, rhs));
+                            if !values_arm {
+                                order_by = self.parse_optional_order_by()?;
+                                limit = self.parse_optional_limit()?;
+                            }
                         }
                         InsertSource::Select(Box::new(SelectStmt {
                             ctes: Vec::new(),
@@ -2686,8 +2694,10 @@ impl<'a> Parser<'a> {
 
     fn parse_select_after_with(&mut self, ctes: Vec<CommonTableExpr>) -> Result<SelectStmt> {
         let head = self.parse_select_core()?;
-        let mut order_by = self.parse_optional_order_by()?;
-        let mut limit = self.parse_optional_limit()?;
+        // (parse.y: ORDER BY and LIMIT belong to `oneselect ::= SELECT ...`, not to `values`)
+        let values_arm = matches!(head, SelectCore::Values(_));
+        let mut order_by = if values_arm { Vec::new() } else { self.parse_optional_order_by()? };
+        let mut limit = if values_arm { None } else { self.parse_optional_limit()? };
         let mut compounds = Vec::new();
         while let Some(op) = self.eat_compound_op() {
             if !order_by.is_empty() {
@@ -2709,9 +2719,12 @@ impl<'a> Parser<'a> {
                 ));
             }
             let rhs = self.parse_select_core()?;
+            let values_arm = matches!(rhs, SelectCore::Values(_));
             compounds.push((op, rhs));
-            order_by = self.parse_optional_order_by()?;
-            limit = self.parse_optional_limit()?;
+            if !values_arm {
+                order_by = self.parse_optional_order_by()?;
+                limit = self.parse_optional_limit()?;
+            }
         }
 
         Ok(SelectStmt {
