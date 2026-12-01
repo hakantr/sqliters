@@ -1256,6 +1256,88 @@ impl Schema {
         res
     }
 
+    /// OP_ParseSchema of a CREATE TABLE (`tbl_name='%q' AND type!='trigger'`): the table
+    /// and its automatic indexes are read from their rows into this schema, which otherwise
+    /// stays as it is (an imposter table, the loaded statistics). `Ok(false)` when the rows
+    /// are not just a CREATE TABLE and its automatic indexes: the caller then reads the
+    /// whole schema.
+    pub fn parse_created_table(&mut self, btree: &mut Btree, tbl_name: &str) -> Result<bool> {
+        let enc = btree.encoding();
+        let mut table_row: Option<(i64, String, Pgno, String)> = None;
+        let mut auto_rows: Vec<(i64, String, Pgno)> = Vec::new();
+        for (rowid, payload) in scan_table_incremental(btree, 1)? {
+            let cols = decode_record_with_encoding(&payload, enc)?;
+            let text = |i: usize| match cols.get(i) {
+                Some(Value::Text(t)) => Some(t.as_str()),
+                _ => None,
+            };
+            if text(2) != Some(tbl_name) || text(0) == Some("trigger") {
+                continue;
+            }
+            let (Some(name), Some(Value::Integer(root))) = (text(1), cols.get(3)) else {
+                return Ok(false);
+            };
+            let Ok(root) = Pgno::try_from(*root) else { return Ok(false) };
+            match (text(0), cols.get(4)) {
+                (Some("table"), Some(Value::Text(sql))) if table_row.is_none() => {
+                    table_row = Some((rowid, name.to_owned(), root, sql.clone()));
+                }
+                (Some("index"), None | Some(Value::Null)) => auto_rows.push((rowid, name.to_owned(), root)),
+                _ => return Ok(false),
+            }
+        }
+        let Some((rowid, name, rootpage, sql_text)) = table_row else { return Ok(false) };
+        if name != tbl_name || self.find_user_table(&name).is_some() {
+            return Ok(false);
+        }
+        let Ok((Some(Stmt::CreateTable(ct)), tail_len)) = schema_parse_one(&sql_text) else {
+            return Ok(false);
+        };
+        if !sql_text[sql_text.len() - tail_len..].trim().is_empty() || ct.name.schema.is_some() || ct.name.name != name {
+            return Ok(false);
+        }
+        let honor_desc = index_honors_desc(btree);
+        let Ok((mut tbl, autos)) = with_index_desc_rule(honor_desc, || build_table_schema_from_ast(&ct, rootpage)) else {
+            return Ok(false);
+        };
+        let mut new_indexes = Vec::with_capacity(auto_rows.len());
+        for (idx_rowid, idx_name, idx_root) in auto_rows {
+            let Some(auto) = autos.iter().find(|a| a.name.eq_ignore_ascii_case(&idx_name)) else {
+                return Ok(false);
+            };
+            new_indexes.push(IndexSchema {
+                schema_rowid: idx_rowid,
+                name: idx_name,
+                table_name: name.clone(),
+                root_pgno: idx_root,
+                unique: auto.unique,
+                conflict: auto.conflict,
+                columns: auto.columns.clone(),
+                where_clause: None,
+                is_autoindex: true,
+                origin: auto.origin,
+                raw_sql: None,
+                table_without_rowid: tbl.without_rowid,
+                trailing_pk_cols: auto.trailing_pk_cols.clone(),
+                stat1: None,
+            });
+        }
+        for col in &ct.columns {
+            for constraint in &col.constraints {
+                if let ColumnConstraint::Collate(c) = constraint {
+                    self.c_collation_entries.push(c.clone());
+                }
+            }
+        }
+        tbl.schema_rowid = rowid;
+        tbl.name = name;
+        tbl.raw_sql = sql_text;
+        self.tables.push(tbl);
+        self.indexes.extend(new_indexes);
+        self.schema_cookie = btree.pager().header().schema_cookie;
+        Ok(true)
+    }
+
     fn load_inner(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
         // sqlite3InitOne() first builds the schema table from its CREATE statement, which
         // sqlite3RunParser() rejects above SQLITE_LIMIT_SQL_LENGTH

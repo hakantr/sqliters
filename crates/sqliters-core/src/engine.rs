@@ -40509,7 +40509,9 @@ fn exec_create_table_started(
 
     if db_id == DatabaseId::TEMP {
         ctx.db_set.reload_temp_schema_preserving_bindings()?;
-    } else {
+    } else if need_seq || !slot_parse_created_table(slot, &ct.name.name)? {
+        // (OP_ParseSchema of the new rows only, as C; with sqlite_sequence created too, or
+        // rows this does not handle: the whole schema)
         slot.reload_schema()?;
     }
     ctx.db_set.rebind_all_collations(ctx.collations);
@@ -40517,6 +40519,12 @@ fn exec_create_table_started(
     *ctx.v1_expire_generation += 1;
     *ctx.schema_changed_in_tx = true;
     Ok(())
+}
+
+/// [`crate::schema::Schema::parse_created_table`] on a database slot.
+fn slot_parse_created_table(slot: &mut crate::db_set::DbSlot, tbl_name: &str) -> Result<bool> {
+    let Some(bt) = slot.btree.as_mut() else { return Ok(false) };
+    slot.schema.parse_created_table(bt, tbl_name)
 }
 
 fn exec_create_virtual_table(
