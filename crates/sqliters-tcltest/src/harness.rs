@@ -2327,6 +2327,16 @@ pub fn bootstrap_tester(
     let _ = interp.set_var("DB", ptr_token);
 
     interp.eval(TESTER_TCL_PRELUDE)?;
+    // tester.tcl ends with `source $testdir/thread_common.tcl`: thread_procs and thread_spawn.
+    // Its run_thread_tests proc would hide the harness's own command, so it gets another name.
+    let thread_common = host.borrow().sqlite_test_dir.join("thread_common.tcl");
+    if let Ok(script) = std::fs::read_to_string(&thread_common) {
+        let script = script.replace("proc run_thread_tests ", "proc tester_thread_common_run_thread_tests ");
+        match interp.eval(&script) {
+            Ok(_) | Err(TclControl::Return { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
