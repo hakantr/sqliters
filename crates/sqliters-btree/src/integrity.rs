@@ -420,6 +420,11 @@ impl IntegrityCk<'_> {
         if self.mx_err == 0 || i_page == 0 {
             return Ok((0, None));
         }
+        if i_page > self.n_ck_page {
+            // (a cursor of the row-level pass entering this page fails as well: getAndInitPage
+            // returns SQLITE_CORRUPT for a page number past btreePagecount)
+            self.unwalkable = true;
+        }
         if self.check_ref(i_page) {
             return Ok((0, None));
         }

@@ -53673,7 +53673,9 @@ fn exec_integrity_check(
         let selected: Vec<&Obj<'_>> = c_table_hash_order(&names)
             .into_iter()
             .map(|i| &objs[i])
+            // (tableSkipIntegrityCheck: with no table named, an imposter table is skipped)
             .filter(|o| match (obj, &o.2) {
+                (None, Obj::Table(t)) => !t.imposter,
                 (None, _) => true,
                 (Some(name), Obj::SchemaTable) => Schema::is_schema_table_name(name),
                 (Some(name), _) => name.eq_ignore_ascii_case(o.1),
@@ -53697,10 +53699,11 @@ fn exec_integrity_check(
             })
             .collect();
 
-        // Root pages: every selected table followed by its indexes.
+        // Root pages: every selected table followed by its indexes, as pragma.c fills aRoot[]
+        // (a root two objects claim is checked twice: "2nd reference to page N").
         let mut roots: Vec<Pgno> = Vec::new();
         let push_root = |roots: &mut Vec<Pgno>, pg: Pgno| {
-            if pg > 0 && !roots.contains(&pg) {
+            if pg > 0 {
                 roots.push(pg);
             }
         };
@@ -53724,7 +53727,7 @@ fn exec_integrity_check(
         if !partial {
             // Trees the catalog knows but no listed table owns must not look unused.
             for idx in &sch.indexes {
-                if idx.root_pgno > 1 {
+                if idx.root_pgno > 1 && !roots.contains(&idx.root_pgno) {
                     push_root(&mut roots, idx.root_pgno);
                 }
             }
