@@ -1,6 +1,6 @@
 //! Small SQL functions the SQLite shell registers in `open_db()` (shell.c.in, 3.54.1):
 //! strtod(X), dtostr(X[,N]) and usleep(X), plus ext/misc/strdup.c's strdup(X).
-use sqliters::{Connection, FunctionFlags, Result, RuntimeValue, Value};
+use sqliters::{Connection, FunctionFlags, Result, RuntimeValue, SqliteError, Value};
 
 /// C `strtod(z, 0)` (glibc): the longest prefix that is a number; 0.0 when there is none.
 fn c_strtod(z: &[u8]) -> f64 {
@@ -131,6 +131,87 @@ pub(crate) fn register_prompt_test(db: &Connection, env: crate::prompt::SharedPr
             None => RuntimeValue::null(),
         })
     })
+}
+
+/// `editFunc()`: edit(VALUE[,EDITOR]) writes VALUE to a temporary file, runs EDITOR (else
+/// $VISUAL) on it with system(), and returns the file's new content (a BLOB for a BLOB,
+/// otherwise text, with CR LF turned back into LF unless VALUE held CR LF).
+fn edit_func(args: &[RuntimeValue]) -> Result<RuntimeValue> {
+    let fail = |msg: &str| Err(SqliteError::new(sqliters::ErrorCode::Error, msg));
+    let z_editor = if args.len() == 2 {
+        match &args[1].value {
+            Value::Null => None,
+            v => Some(v.to_text_lossy()),
+        }
+    } else {
+        std::env::var_os("VISUAL").map(|v| v.to_string_lossy().into_owned())
+    };
+    let Some(z_editor) = z_editor else {
+        return fail("no editor for edit()");
+    };
+    if matches!(args[0].value, Value::Null) {
+        return fail("NULL input to edit()");
+    }
+    // (SQLITE_FCNTL_TEMPFILENAME: a name in the VFS's temporary directory)
+    let mut r = [0u8; 8];
+    sqliters::types::prng::randomness(&mut r);
+    let dir = sqliters::vfs::temporary_directory()
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let z_temp_file = dir.join(format!("etilqs_{:x}", u64::from_ne_bytes(r)));
+    let result = (|| {
+        let b_bin = matches!(args[0].value, Value::Blob(_));
+        let (data, has_crlf) = match &args[0].value {
+            Value::Blob(b) => (b.clone(), false),
+            v => {
+                let t = v.to_text_lossy();
+                let crlf = t.contains("\r\n");
+                (t.into_bytes(), crlf)
+            }
+        };
+        if std::fs::write(&z_temp_file, &data).is_err() {
+            return fail("edit() cannot open temp file");
+        }
+        let z_cmd = format!("{z_editor} \"{}\"", z_temp_file.display());
+        let ok = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&z_cmd)
+            .status()
+            .is_ok_and(|st| st.success());
+        if !ok {
+            return fail("EDITOR returned non-zero");
+        }
+        let Ok(mut p) = std::fs::read(&z_temp_file) else {
+            return fail("edit() cannot reopen temp file after edit");
+        };
+        if b_bin {
+            return Ok(RuntimeValue::plain(Value::Blob(p)));
+        }
+        if !has_crlf {
+            // (a new CR LF goes back to LF)
+            let mut j = 0;
+            let mut i = 0;
+            while i < p.len() {
+                if p[i] == b'\r' && p.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                p[j] = p[i];
+                j += 1;
+                i += 1;
+            }
+            p.truncate(j);
+        }
+        Ok(RuntimeValue::plain(Value::Text(String::from_utf8_lossy(&p).into_owned())))
+    })();
+    let _ = std::fs::remove_file(&z_temp_file);
+    result
+}
+
+/// edit(VALUE) and edit(VALUE,EDITOR) (registered unless the system has no system()).
+pub(crate) fn register_edit(db: &Connection) -> Result<()> {
+    for n_arg in [1, 2] {
+        db.create_scalar_function("edit", n_arg, FunctionFlags::NONE, edit_func)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn register_shell_funcs(db: &Connection) -> Result<()> {

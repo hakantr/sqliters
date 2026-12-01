@@ -436,6 +436,8 @@ pub struct ShellState {
     #[cfg(unix)]
     pub fsdir_max_length: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pub exit_code: Option<i32>,
+    /// What safeModeAuth() objected to while the current statement was prepared.
+    pub safe_mode_violation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// `nTestRun` / `nTestErr`: the `.check` commands run and failed.
     pub n_test_run: u32,
     pub n_test_err: u32,
@@ -705,6 +707,12 @@ impl ShellState {
         }
     }
 
+    /// The safe-mode violation the authorizer saw while the last statement was prepared,
+    /// cleared.
+    pub fn take_safe_mode_violation(&self) -> Option<String> {
+        self.safe_mode_violation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
     /// `failIfSafeMode()`: prints the message and returns true when the shell must exit(1).
     pub fn fail_if_safe_mode(&mut self, msg: &str) -> bool {
         if self.b_safe_mode {
@@ -857,6 +865,8 @@ impl ShellState {
                 let _ = shell_funcs::register_shell_funcs(db);
                 let _ = shell_funcs::register_prompt_test(db, std::sync::Arc::clone(&self.prompt_env));
                 let _ = dotcmd::register_schema_helpers(db);
+                #[cfg(unix)]
+                let _ = shell_funcs::register_edit(db);
                 let _ = sqliters::core::misc_ext::decimal::register_decimal(db);
                 let _ = sqliters::core::misc_ext::basexx::register_basexx(db);
                 let _ = sqliters::core::misc_ext::regexp::register_regexp(db);
@@ -872,6 +882,16 @@ impl ShellState {
                 let _ = db.db_config_defensive(Some(!testmode_on));
                 if self.busy_timeout > 0 {
                     let _ = db.busy_timeout(self.busy_timeout as u64);
+                }
+                if self.b_safe_mode_persist {
+                    // sqlite3_set_authorizer(p->db, safeModeAuth, p)
+                    let violation = std::sync::Arc::clone(&self.safe_mode_violation);
+                    let _ = db.set_authorizer(Some(Box::new(move |op, _a1, a2, _a3, _a4| {
+                        if let Some(msg) = safe_mode_auth(op, a2) {
+                            *violation.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg);
+                        }
+                        sqliters::AuthorizerResult::Ok
+                    })));
                 }
             }
             self.dbcfg_shadow = dotcmd::DBCFG_DEFAULTS;
@@ -1541,6 +1561,7 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
                 "string or blob too big",
             ))
         } else {
+            let _ = p.take_safe_mode_violation();
             p.db().prepare(z)
         };
         let mut stmt = match prep {
@@ -1570,10 +1591,12 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
             continue;
         }
         let is_explain = qrf::stmt_isexplain(stmt_sql);
-        if p.b_safe_mode && util::first_keyword_is(stmt_sql, "attach") {
-            // safeModeAuth(): SQLITE_ATTACH is refused in safe mode (the shell exits).
+        if let Some(msg) = p.take_safe_mode_violation()
+            && p.b_safe_mode
+        {
+            // safeModeAuth(): failIfSafeMode() exits while the statement is prepared
             let _ = stmt.finalize();
-            p.fail_if_safe_mode("cannot run ATTACH in safe mode");
+            p.fail_if_safe_mode(&msg);
             return Ok(());
         }
         if p.mode.auto_eqp != 0 && is_explain == 0 && p.dot.n_arg == 0 {
@@ -2218,6 +2241,7 @@ fn shell_main(argv: &[String]) -> i32 {
         #[cfg(unix)]
         fsdir_max_length: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(dotcmd::LIMIT_DEFAULTS[0])),
         exit_code: None,
+        safe_mode_violation: std::sync::Arc::default(),
         n_test_run: 0,
         n_test_err: 0,
         z_testcase: String::new(),
@@ -2594,6 +2618,26 @@ fn shell_main(argv: &[String]) -> i32 {
 
 /// `sqlite3_sourceid()` as the C shell prints it: the engine's identifier without the
 /// " (sqliters)" marker that the port appends.
+/// `safeModeAuth()`: the message failIfSafeMode() prints for an operation safe mode forbids
+/// (ATTACH, and the functions that reach the file system or load code).
+fn safe_mode_auth(op: sqliters::AuthorizerAction, z_a2: Option<&str>) -> Option<String> {
+    const AZ_PROHIBITED_FUNCTIONS: [&str; 8] = [
+        "edit", "fts3_tokenizer", "load_extension", "readfile", "realpath", "writefile",
+        "zipfile", "zipfile_cds",
+    ];
+    match op {
+        sqliters::AuthorizerAction::Attach => Some("cannot run ATTACH in safe mode".to_owned()),
+        sqliters::AuthorizerAction::Function => {
+            let name = z_a2?;
+            AZ_PROHIBITED_FUNCTIONS
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(name))
+                .map(|f| format!("cannot use the {f}() function in safe mode"))
+        }
+        _ => None,
+    }
+}
+
 pub fn source_id() -> &'static str {
     SQLITE_SOURCE_ID
         .strip_suffix(" (sqliters)")
