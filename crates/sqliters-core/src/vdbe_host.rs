@@ -1480,7 +1480,7 @@ enum ReadMachineScope {
 /// exprAnalyze splits into one term per field (tag-20220128a) even when a field is a row
 /// value itself. A statement it compiles runs its program, which keeps the subquery's
 /// registers, collation and ResultRow boundaries together, including on UTF-16 databases.
-pub(crate) fn row_case_read_program(
+pub(crate) fn refused_read_program(
     inner: &ConnectionInner,
     stmt: &Stmt,
     sql: &str,

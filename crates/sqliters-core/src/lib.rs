@@ -8204,7 +8204,7 @@ fn schema_free_read_fallback(
     Ok(Some((artifacts, program)))
 }
 
-fn row_case_read_fallback(
+fn refused_read_fallback(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
     sql: &str,
@@ -8232,13 +8232,14 @@ fn row_case_read_fallback(
         artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
         return Ok(Some((artifacts, program)));
     }
-    if error.code != ErrorCode::Error
-        || !(error.message == "row value misused" || error.message.starts_with("sub-select returns "))
-    {
+    // (the engine's validator refused the SELECT: whether it is valid is decided by C's code
+    // generator, for row values, names and every other check of the prepare; a statement it
+    // compiles runs its program, one it refuses keeps C's error)
+    if error.code != ErrorCode::Error {
         return Ok(None);
     }
     let mut artifacts = read_artifacts(Some(stmt.clone()), Vec::new());
-    let Some(program) = vdbe_host::row_case_read_program(inner, stmt, sql, artifacts.max_param, bound_values)? else {
+    let Some(program) = vdbe_host::refused_read_program(inner, stmt, sql, artifacts.max_param, bound_values)? else {
         return Ok(None);
     };
     artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
@@ -11924,7 +11925,7 @@ impl Statement {
                 return Ok(artifacts);
             }
             if let Some((artifacts, program)) =
-                row_case_read_fallback(inner, stmt.as_ref(), &raw_sql, None, &err)?
+                refused_read_fallback(inner, stmt.as_ref(), &raw_sql, None, &err)?
             {
                 row_case_fallback.replace(Some(program));
                 return Ok(artifacts);
@@ -13266,7 +13267,7 @@ impl Statement {
             let mut recover_row_case = |inner: &mut ConnectionInner, err: SqliteError| {
                 let err = refine_prepare_error(inner, parsed_stmt.as_ref(), &self.raw_sql, err);
                 let Some((artifacts, program)) =
-                    row_case_read_fallback(inner, parsed_stmt.as_ref(), &self.raw_sql, Some(&self.params), &err)?
+                    refused_read_fallback(inner, parsed_stmt.as_ref(), &self.raw_sql, Some(&self.params), &err)?
                 else {
                     return Err(err);
                 };
