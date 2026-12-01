@@ -2419,6 +2419,13 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(TokenKind::Rp)?;
+            // sqlite3MultiValues(): a row with another number of terms than the first
+            if rows.first().is_some_and(|first: &Vec<Expr>| first.len() != row.len()) {
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    "all VALUES must have the same number of terms",
+                ));
+            }
             rows.push(row);
             if !self.eat(TokenKind::Comma) {
                 break;
