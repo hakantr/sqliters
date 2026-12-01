@@ -127,6 +127,18 @@ pub(crate) struct DmlScanCounts {
     pub(crate) matched: usize,
 }
 
+/// A statement run's auxiliary function data (shared by clones of the tracker).
+#[derive(Default, Clone)]
+pub struct StmtFunctionAux(
+    std::sync::Arc<std::sync::Mutex<sqliters_vdbe::function_aux::FunctionAuxDataStore>>,
+);
+
+impl std::fmt::Debug for StmtFunctionAux {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StmtFunctionAux")
+    }
+}
+
 /// Per-statement tracking of `DatabaseId` slots locked or dirtied during a single execution.
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
@@ -273,6 +285,9 @@ pub struct StmtTxTracker {
     /// application-defined function whose arguments are constant (address of the call), as C
     /// factors such an expression out of the loops (`sqlite3ExprIsConstant`, okConstFactor).
     pub once_functions: HashMap<usize, RuntimeValue>,
+    /// The statement's `Vdbe.pAuxData`: what functions keep with sqlite3_set_auxdata() during
+    /// this run (by call site, or statement-wide under a negative key).
+    pub function_aux: StmtFunctionAux,
     /// Request to the next virtual-table scan that is opened: 1 = let the cursor step row
     /// by row (`VirtualCursor::set_lazy`), 2 = the same if the scan needs no sorting by
     /// the engine. Cleared when the scan is opened; `vtab_lazy_on` says what it got.
@@ -24564,6 +24579,26 @@ fn eval_expr_rt(
                 if is_vtab_col {
                     let vals: Vec<Value> = a_vals.into_iter().map(|rv| rv.value).collect();
                     return call_fts5_aux(ctx, name, &vals).map(RuntimeValue::plain);
+                }
+            }
+            // A function that keeps auxiliary data gets the statement's store, keyed by this
+            // call site (its constant arguments' data survives the call, as with OP_Function's
+            // constant mask)
+            if ctx.functions.scalar_uses_auxiliary_data(name, a_vals.len()) {
+                let mut constant_mask = 0u32;
+                for (index, arg) in expr_list.iter().take(u32::BITS as usize).enumerate() {
+                    if expr_is_c_constant(arg, ctx.functions) {
+                        constant_mask |= 1 << index;
+                    }
+                }
+                ctx.publish();
+                let store = std::sync::Arc::clone(&ctx.stmt_tx.function_aux.0);
+                let mut store = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut aux = store.for_call(once_key, constant_mask);
+                if let Some(result) = ctx.functions.call_scalar_with_auxiliary_data(
+                    name, &a_vals, ctx.strict_subtype, &mut aux,
+                ) {
+                    return result;
                 }
             }
             ctx.call_scalar_rt(name, &a_vals)

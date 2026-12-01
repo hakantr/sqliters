@@ -4,7 +4,9 @@ use std::any::Any;
 
 struct Entry {
     instruction: usize,
-    argument: usize,
+    /// `AuxData.iAuxArg`: an argument index, or a negative key for data shared by every call
+    /// of the statement.
+    argument: i64,
     value: Box<dyn Any + Send + Sync>,
 }
 
@@ -65,21 +67,34 @@ pub struct FunctionAuxData<'stmt> {
 
 impl FunctionAuxData<'_> {
     pub fn get<T: Any>(&self, argument: usize) -> Option<&T> {
-        self.store.entries.iter().rev()
-            .find(|entry| entry.instruction == self.instruction && entry.argument == argument)?
-            .value.downcast_ref()
+        self.get_keyed(argument as i64)
     }
 
     pub fn set<T: Any + Send + Sync>(&mut self, argument: usize, value: T) {
+        self.set_keyed(argument as i64, value);
+    }
+
+    /// `sqlite3_get_auxdata(pCtx, iArg)`: an argument's data at this call site, or for a
+    /// negative `key` the data any call of the statement set under that key.
+    pub fn get_keyed<T: Any>(&self, key: i64) -> Option<&T> {
+        self.store.entries.iter().rev()
+            .find(|entry| entry.argument == key && (entry.instruction == self.instruction || key < 0))?
+            .value.downcast_ref()
+    }
+
+    /// `sqlite3_set_auxdata(pCtx, iArg, pAux, xDelete)`: data with a negative `key` lasts
+    /// until the statement is reset or finalized.
+    pub fn set_keyed<T: Any + Send + Sync>(&mut self, key: i64, value: T) {
         let value = Box::new(value);
+        let instruction = self.instruction;
         if let Some(entry) = self.store.entries.iter_mut().rev().find(|entry| {
-            entry.instruction == self.instruction && entry.argument == argument
+            entry.argument == key && (entry.instruction == instruction || key < 0)
         }) {
             entry.value = value;
         } else {
-            self.store.entries.push(Entry { instruction: self.instruction, argument, value });
+            self.store.entries.push(Entry { instruction, argument: key, value });
+            self.changed = true;
         }
-        self.changed = true;
     }
 }
 
@@ -91,7 +106,8 @@ impl Drop for FunctionAuxData<'_> {
             for index in (0..self.store.entries.len()).rev() {
                 let entry = &self.store.entries[index];
                 if entry.instruction == self.instruction
-                    && (entry.argument >= u32::BITS as usize
+                    && entry.argument >= 0
+                    && (entry.argument >= i64::from(u32::BITS)
                         || self.constant_mask & (1 << entry.argument) == 0)
                 {
                     self.store.entries.remove(index);

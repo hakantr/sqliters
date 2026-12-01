@@ -6079,6 +6079,29 @@ impl Connection {
         )
     }
 
+    /// Registers a scalar SQL function whose callback reaches the statement's auxiliary data
+    /// (`sqlite3_get_auxdata` / `sqlite3_set_auxdata`): per argument at the call site, or under
+    /// a negative key for the whole statement.
+    pub fn create_scalar_function_with_aux_data(
+        &self,
+        name: &str,
+        num_args: i32,
+        flags: FunctionFlags,
+        callback: fn(
+            &[RuntimeValue],
+            &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>,
+        ) -> Result<RuntimeValue>,
+    ) -> Result<()> {
+        self.register_scalar_callback(
+            name,
+            Self::checked_function_arity(name, num_args)?,
+            flags,
+            flags,
+            Arc::new(|_| Err(SqliteError::new(ErrorCode::Internal, "missing SQL auxiliary data context"))),
+            Some(callback),
+        )
+    }
+
     fn checked_function_arity(name: &str, num_args: i32) -> Result<Option<usize>> {
         // sqlite3CreateFunc checks the UTF-8 byte length, independently of the arity.
         if name.len() > 255 || !(-1..=SQLITE_MAX_FUNCTION_ARG as i32).contains(&num_args) {
