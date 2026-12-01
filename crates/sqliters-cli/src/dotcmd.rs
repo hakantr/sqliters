@@ -3028,7 +3028,16 @@ fn meta_command_body(
             ceprintln!("Usage: .log FILENAME");
             rc = 1;
         } else {
-            return unsupported(p, "log");
+            let mut z_file = az[1].as_str();
+            if p.b_safe_mode && z_file != "on" && z_file != "off" {
+                p.stdouts("cannot set .log to anything other than \"on\" or \"off\"\n");
+                z_file = "off";
+            }
+            if z_file == "on" {
+                z_file = "stdout";
+            }
+            let target = trace_output_file_open(p, z_file);
+            *p.log_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = target;
         }
     } else if c == b'm' && pfx(a0, "mode") {
         rc = dot_cmd_mode(p);

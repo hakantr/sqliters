@@ -1050,6 +1050,15 @@ fn eval_scalar_function_plain(
             check_arity(name, args, 0, 0)?;
             Ok(Value::Text(SQLITE_VERSION.to_owned()))
         }
+        "SQLITE_LOG" => {
+            // errlogFunc(): sqlite3_log(sqlite3_value_int(argv[0]), "%s", sqlite3_value_text(argv[1]))
+            check_arity(name, args, 2, 2)?;
+            sqliters_types::log::log(args[0].to_integer_lossy() as i32, || match &args[1] {
+                Value::Null => String::new(),
+                v => v.to_text_lossy(),
+            });
+            Ok(Value::Null)
+        }
         "SQLITE_SOURCE_ID" => {
             check_arity(name, args, 0, 0)?;
             let source_id = SQLITE_SOURCE_ID
@@ -1267,7 +1276,7 @@ fn scalar_function_arity_with_flag(
         }
         "COALESCE" | "IIF" | "IF" => Some((2, usize::MAX)),
         "IFNULL" | "NULLIF" | "INSTR" | "GLOB" | "LIKELIHOOD" | "->" | "->>" | "JSON_PATCH"
-        | "JSONB_PATCH" | "POW" | "POWER" | "ATAN2" | "MOD" | "TIMEDIFF" => Some((2, 2)),
+        | "JSONB_PATCH" | "POW" | "POWER" | "ATAN2" | "MOD" | "TIMEDIFF" | "SQLITE_LOG" => Some((2, 2)),
         "RANDSTR" | "TEST_SET_SUBTYPE" | "TEST_BAD_SUBTYPE" if enable_test_functions => {
             Some((2, 2))
         }

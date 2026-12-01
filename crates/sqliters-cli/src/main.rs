@@ -436,6 +436,8 @@ pub struct ShellState {
     #[cfg(unix)]
     pub fsdir_max_length: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pub exit_code: Option<i32>,
+    /// `p->pLog`: where shellLog() writes the library's log messages (`.log`).
+    pub log_out: std::sync::Arc<std::sync::Mutex<Option<TraceOut>>>,
     /// What safeModeAuth() objected to while the current statement was prepared.
     pub safe_mode_violation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// `nTestRun` / `nTestErr`: the `.check` commands run and failed.
@@ -2242,11 +2244,22 @@ fn shell_main(argv: &[String]) -> i32 {
         fsdir_max_length: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(dotcmd::LIMIT_DEFAULTS[0])),
         exit_code: None,
         safe_mode_violation: std::sync::Arc::default(),
+        log_out: std::sync::Arc::default(),
         n_test_run: 0,
         n_test_err: 0,
         z_testcase: String::new(),
         capture_writer: CaptureWriter,
     };
+    // main_init(): sqlite3_config(SQLITE_CONFIG_LOG, shellLog, p); shellLog() writes
+    // "(CODE) MESSAGE" to p->pLog while `.log` has one open
+    {
+        let log_out = std::sync::Arc::clone(&p.log_out);
+        sqliters::types::log::config_log(Some(std::sync::Arc::new(move |code: i32, msg: &str| {
+            if let Some(out) = log_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+                out.write(&format!("({code}) {msg}\n"));
+            }
+        })));
+    }
     let mut z_init_file: Option<String> = None;
     let mut warn_inmemory_db = false;
     let mut read_stdin = true;
