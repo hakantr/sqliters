@@ -7980,6 +7980,7 @@ fn db_function_cmd(
     }
     let (conn, _) = checkout_db_conn(host, db_id)?;
     let cmd_words = parse_list(script_cmd).unwrap_or_else(|_| vec![script_cmd.clone()]);
+    let script_text = script_cmd.clone();
     conn.register_scoped_scalar_function(func_name, n_arg, flags, move |vals, sql| {
         let mut call_words = cmd_words.clone();
         let mut word_types = vec![false; call_words.len()];
@@ -8000,7 +8001,14 @@ fn db_function_cmd(
                 call_words.push(text);
             }
         }
-        let call_line = format_list(&call_words);
+        // tclSqlFunc: a script that is not safeToUseEvalObjv() ('$', '[' or ';') and gets no
+        // argument is Tcl_EvalObjEx()'d as the script string itself, with substitutions
+        let unsafe_script = script_text.contains(['$', '[', ';']);
+        let call_line = if vals.is_empty() && unsafe_script {
+            script_text.clone()
+        } else {
+            format_list(&call_words)
+        };
         let words = word_types.contains(&true).then_some((call_words.as_slice(), word_types.as_slice()));
         let Some((eval_res, is_bytearray, reps)) = eval_tcl_scalar_typed(&call_line, db_id, sql, reps, words) else {
             return Err(SqliteError::new(
