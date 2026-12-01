@@ -856,6 +856,7 @@ impl ShellState {
                 let _ = sqliters::core::misc_ext::sha::register_sha(db);
                 let _ = shell_funcs::register_shell_funcs(db);
                 let _ = shell_funcs::register_prompt_test(db, std::sync::Arc::clone(&self.prompt_env));
+                let _ = dotcmd::register_schema_helpers(db);
                 let _ = sqliters::core::misc_ext::decimal::register_decimal(db);
                 let _ = sqliters::core::misc_ext::basexx::register_basexx(db);
                 let _ = sqliters::core::misc_ext::regexp::register_regexp(db);
@@ -1995,7 +1996,7 @@ pub fn open_chr_source(z: &str) -> Option<Box<dyn BufRead>> {
 
 /// `find_home_dir()`: the home directory of the user in the password database
 /// (`getpwuid(getuid())`), else `$HOME`.
-fn find_home_dir() -> Option<String> {
+pub(crate) fn find_home_dir() -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     if let Ok(md) = std::fs::metadata("/proc/self") {
         let uid = md.uid();

@@ -312,6 +312,60 @@ fn shell_complete_sql(sql: &str, flags: i32) -> String {
     out
 }
 
+/// The helper SQL functions open_db() registers that need no access to the connection while
+/// they run: shell_complete_sql(SQL[,FLAGS]), shell_format_schema(SQL,FLAGS) and
+/// shell_temp_filename(SUFFIX).
+pub(crate) fn register_schema_helpers(db: &Connection) -> sqliters::Result<()> {
+    use sqliters::{FunctionFlags, RuntimeValue};
+    for n_arg in [1, 2] {
+        db.create_scalar_function("shell_complete_sql", n_arg, FunctionFlags::NONE, |args| {
+            let flags = if args.len() == 2 { (0x7 & args[1].value.to_integer_lossy()) as i32 } else { 0 };
+            Ok(match &args[0].value {
+                Value::Null => RuntimeValue::null(),
+                v => RuntimeValue::plain(Value::Text(shell_complete_sql(&v.to_text_lossy(), flags))),
+            })
+        })?;
+    }
+    db.create_scalar_function("shell_format_schema", 2, FunctionFlags::NONE, |args| {
+        let flags = args[1].value.to_integer_lossy() as i32;
+        if flags & 0x01 == 0 {
+            // sqlite3_result_value(pCtx, apVal[0])
+            return Ok(RuntimeValue::plain(args[0].value.clone()));
+        }
+        let z_sql = match &args[0].value {
+            Value::Null => String::new(),
+            v => v.to_text_lossy(),
+        };
+        Ok(RuntimeValue::plain(Value::Text(if z_sql.is_empty() {
+            String::new()
+        } else {
+            shell_format_schema(&z_sql, flags)
+        })))
+    })?;
+    db.create_scalar_function("shell_temp_filename", 1, FunctionFlags::NONE, |args| {
+        // newTempFile(): HOME/temp-<31 random [0-9a-z]>.SUFFIX
+        let suffix = match &args[0].value {
+            Value::Null => String::new(),
+            v => v.to_text_lossy(),
+        };
+        const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let mut z_rand = String::with_capacity(31);
+        let mut r = 0u64;
+        for i in 0..31 {
+            if i % 12 == 0 {
+                let mut b = [0u8; 8];
+                sqliters::types::prng::randomness(&mut b);
+                r = u64::from_ne_bytes(b);
+            }
+            z_rand.push(char::from(DIGITS[(r % 36) as usize]));
+            r /= 36;
+        }
+        let home = crate::find_home_dir().unwrap_or_default();
+        Ok(RuntimeValue::plain(Value::Text(format!("{home}/temp-{z_rand}.{suffix}"))))
+    })?;
+    Ok(())
+}
+
 /// `shellFakeSchema()`.
 fn shell_fake_schema(db: &Connection, z_schema: Option<&str>, z_name: &str) -> Option<String> {
     let sql = format!(
@@ -409,7 +463,7 @@ fn ws_to_eol(z: &[u8]) -> bool {
 }
 
 /// `shell_format_schema(SQL,FLAGS)`.
-fn shell_format_schema(z_sql: &str, flags: i32) -> String {
+pub(crate) fn shell_format_schema(z_sql: &str, flags: i32) -> String {
     if flags & 0x01 == 0 {
         return z_sql.to_owned();
     }
