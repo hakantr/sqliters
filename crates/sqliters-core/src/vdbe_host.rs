@@ -1581,10 +1581,11 @@ pub(crate) fn scalar_when_row_subquery_error(
 }
 
 /// `PRAGMA reverse_unordered_selects` (SQLITE_ReverseOrder) makes wherePathSolver set
-/// revMask on every loop of an unordered join, OR-term (MULTI-INDEX OR) loops included; the
-/// engine's join walk models only a few of those shapes, so a join of plain tables with no
-/// ORDER BY runs C's program.
-pub(crate) fn reverse_order_join_read_program(
+/// revMask on every loop of a query without ORDER BY: rowid and index ranges, IN loops
+/// (walked from their last value), OR-term (MULTI-INDEX OR) loops and joins. The engine
+/// reverses only a plain full scan, so a read of plain tables with no ORDER BY runs C's
+/// program.
+pub(crate) fn reverse_order_read_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
@@ -1598,9 +1599,7 @@ pub(crate) fn reverse_order_join_read_program(
     }
     let Some(Stmt::Select(select)) = stmt else { return None };
     let SelectCore::Select { from: Some(from), .. } = &select.body.head else { return None };
-    if from.joins.is_empty() || !select.ctes.is_empty() || !select.body.compounds.is_empty()
-        || !select.order_by.is_empty()
-    {
+    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty() {
         return None;
     }
     let plain = |source: &TableOrSubquery| {
