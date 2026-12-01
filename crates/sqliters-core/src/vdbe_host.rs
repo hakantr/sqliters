@@ -1957,6 +1957,38 @@ fn select_has_computed_index_term(
     found
 }
 
+/// An ORDER BY term that names an application-defined collating sequence: whether an index
+/// built with that sequence gives the order (and is scanned as it is, even when the
+/// sequence has been redefined since and the index was not rebuilt) or the rows are sorted
+/// by calling the sequence, is where.c's decision, for every attached database alike. Such a
+/// read runs C's program.
+pub(crate) fn app_collation_order_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Option<Arc<Program>> {
+    use sqliters_syntax::Expr;
+
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let names_app_collation = select.order_by.iter().any(|term| {
+        let mut expr = &term.expr;
+        while let Expr::Collate { expr: inner_expr, collation } = expr {
+            if Collation::from_name(collation).is_none() && inner.collations.get_custom(collation).is_some() {
+                return true;
+            }
+            expr = inner_expr;
+        }
+        false
+    });
+    if !names_app_collation {
+        return None;
+    }
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
+        .ok()?
+}
+
 /// A direct rowid-table join must keep its two cursors between ResultRow and
 /// the next step, so a write on the same connection can move either cursor.
 #[allow(non_upper_case_globals)]
