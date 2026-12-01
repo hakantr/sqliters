@@ -3288,7 +3288,8 @@ impl<'a> Parser<'a> {
     fn parse_optional_index_hint(&mut self) -> Result<Option<IndexHint>> {
         if self.eat(TokenKind::Indexed) {
             self.expect(TokenKind::By)?;
-            Ok(Some(IndexHint::IndexedBy(self.parse_ident()?)))
+            // (indexed_by ::= INDEXED BY nm: an id, a string or a join keyword)
+            Ok(Some(IndexHint::IndexedBy(self.parse_nm()?)))
         } else if self.at(TokenKind::Not) && self.peek_n(1).kind == TokenKind::Indexed {
             self.advance();
             self.advance();
