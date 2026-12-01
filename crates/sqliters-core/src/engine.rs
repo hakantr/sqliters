@@ -127,6 +127,45 @@ pub(crate) struct DmlScanCounts {
     pub(crate) matched: usize,
 }
 
+/// Whether a sub-select reads nothing outside itself (C codes such a sub-select under
+/// `OP_Once`: it runs once per run of its program frame). Decided once per sub-select.
+fn once_select_is_contained(ctx: &mut ExecContext<'_>, sub: &SelectStmt, ctes: &CteStore) -> bool {
+    let key = sub as *const SelectStmt as usize;
+    if let Some((known_sel, known)) = ctx.stmt_tx.once_select_contained.get(&key)
+        && **known_sel == *sub
+    {
+        return *known;
+    }
+    let contained = crate::dml_c::select_is_self_contained_in_scope(ctx.db_set, sub, ctes);
+    ctx.stmt_tx.once_select_contained.insert(key, (Box::new(sub.clone()), contained));
+    contained
+}
+
+/// The OP_Once value kept for `sub` in the current program frame, if any.
+fn once_select_value(ctx: &ExecContext<'_>, sub: &SelectStmt) -> Option<Value> {
+    let key = (sub as *const SelectStmt as usize, ctx.stmt_tx.current_frame_id());
+    ctx.stmt_tx.once_select_values.get(&key).filter(|(s, _)| **s == *sub).map(|(_, v)| v.clone())
+}
+
+/// Keeps the OP_Once value of `sub` for the current program frame.
+fn set_once_select_value(ctx: &mut ExecContext<'_>, sub: &SelectStmt, v: Value) {
+    let key = (sub as *const SelectStmt as usize, ctx.stmt_tx.current_frame_id());
+    ctx.stmt_tx.once_select_values.insert(key, (Box::new(sub.clone()), v));
+}
+
+impl StmtTxTracker {
+    /// Starts an OP_Program frame with fresh OP_Once flags.
+    pub(crate) fn push_frame_id(&mut self) {
+        self.next_frame_id += 1;
+        self.frame_ids.push(self.next_frame_id);
+    }
+
+    /// The current program frame (0: the statement's own program).
+    pub(crate) fn current_frame_id(&self) -> u64 {
+        self.frame_ids.last().copied().unwrap_or(0)
+    }
+}
+
 /// A statement run's auxiliary function data (shared by clones of the tracker).
 #[derive(Default, Clone)]
 pub struct StmtFunctionAux(
@@ -281,6 +320,16 @@ pub struct StmtTxTracker {
     /// updated after that see the same value even when the sub-select reads the table being
     /// updated.
     pub once_subqueries: Vec<(usize, Option<Value>)>,
+    /// `OP_Once` for an uncorrelated scalar or EXISTS sub-select anywhere in the statement:
+    /// its value in this run of the program frame (by sub-select address and frame), and
+    /// whether each sub-select was found self-contained.
+    /// (Keyed by address: the engine evaluates transient copies of sub-selects too, so an
+    /// entry also keeps the sub-select it was made for and is used only for an equal one.)
+    pub once_select_values: HashMap<(usize, u64), (Box<SelectStmt>, Value)>,
+    pub once_select_contained: HashMap<usize, (Box<SelectStmt>, bool)>,
+    /// Ids of the `subprogram_stack` frames (each OP_Program run has fresh OP_Once flags).
+    pub frame_ids: Vec<u64>,
+    pub next_frame_id: u64,
     /// `OP_Once` at the start of the program: the value of each call of a deterministic
     /// application-defined function whose arguments are constant (address of the call), as C
     /// factors such an expression out of the loops (`sqlite3ExprIsConstant`, okConstFactor).
@@ -24618,6 +24667,10 @@ fn eval_expr_rt(
             {
                 return Ok(RuntimeValue::plain(v));
             }
+            let once_frame = once_slot.is_none() && once_select_is_contained(ctx, sub, ctes);
+            if once_frame && let Some(v) = once_select_value(ctx, sub) {
+                return Ok(RuntimeValue::plain(v));
+            }
             let sub_out = exec_select(ctx, sub, params, scopes, ctes)?;
             if sub_out.column_names.len() > 1 {
                 return Err(SqliteError::new(
@@ -24643,11 +24696,25 @@ fn eval_expr_rt(
             {
                 ctx.stmt_tx.once_subqueries[i].1 = Some(v.clone());
             }
+            if once_frame {
+                set_once_select_value(ctx, sub, v.clone());
+            }
             Ok(RuntimeValue::plain(v))
         }
         Expr::Exists { subquery, negated } => {
-            let sub_out = exec_select(ctx, subquery, params, scopes, ctes)?;
-            let exists = !sub_out.rows.is_empty();
+            // (OP_Once: an uncorrelated EXISTS runs once per run of its program frame)
+            let once_frame = once_select_is_contained(ctx, subquery, ctes);
+            let cached = if once_frame { once_select_value(ctx, subquery) } else { None };
+            let exists = if let Some(v) = cached {
+                matches!(v, Value::Integer(1))
+            } else {
+                let sub_out = exec_select(ctx, subquery, params, scopes, ctes)?;
+                let exists = !sub_out.rows.is_empty();
+                if once_frame {
+                    set_once_select_value(ctx, subquery, Value::Integer(i64::from(exists)));
+                }
+                exists
+            };
             Ok(RuntimeValue::plain(Value::Integer(i64::from(
                 if *negated { !exists } else { exists },
             ))))
@@ -26778,6 +26845,7 @@ fn run_single_trigger(
     ctx.stmt_tx
         .subprogram_stack
         .push(Some((trig_inst, trig.schema_rowid)));
+    ctx.stmt_tx.push_frame_id();
     let saved_last_rowid = ctx.runtime.last_insert_rowid;
     let saved_last_changes = ctx.runtime.last_changes;
 
@@ -26788,6 +26856,7 @@ fn run_single_trigger(
     c_program_frame(ctx, false);
 
     let _ = ctx.stmt_tx.subprogram_stack.pop();
+    let _ = ctx.stmt_tx.frame_ids.pop();
     ctx.runtime.last_insert_rowid = saved_last_rowid;
     ctx.runtime.last_changes = saved_last_changes;
     ctx.publish();
@@ -29468,6 +29537,7 @@ where
     // (the OP_Init of a foreign key action program has no P4: it traces the statement's SQL)
     trace_subprogram(ctx, None)?;
     ctx.stmt_tx.subprogram_stack.push(None);
+    ctx.stmt_tx.push_frame_id();
     ctx.stmt_tx.close_write_cursor();
     let saved_last_rowid = ctx.runtime.last_insert_rowid;
     let saved_last_changes = ctx.runtime.last_changes;
@@ -29475,6 +29545,7 @@ where
     let res = f(ctx);
     c_program_frame(ctx, false);
     let _ = ctx.stmt_tx.subprogram_stack.pop();
+    let _ = ctx.stmt_tx.frame_ids.pop();
     ctx.runtime.last_insert_rowid = saved_last_rowid;
     ctx.runtime.last_changes = saved_last_changes;
     ctx.publish();

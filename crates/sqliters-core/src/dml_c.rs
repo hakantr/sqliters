@@ -732,6 +732,12 @@ pub(crate) fn collect_uncorrelated_scalar_subqueries(
     }
 }
 
+/// [`select_is_self_contained`] for a sub-select evaluated where `ctes` are in scope (a name
+/// a CTE binds is not certified as a base table).
+pub(crate) fn select_is_self_contained_in_scope(db_set: &DatabaseSet, sel: &SelectStmt, ctes: &CteStore) -> bool {
+    select_is_self_contained_with_ctes(db_set, sel, Some(ctes), false, 1)
+}
+
 pub(crate) fn select_is_self_contained(db_set: &DatabaseSet, sel: &SelectStmt) -> bool {
     select_is_self_contained_with_ctes(db_set, sel, None, false, 0)
 }
@@ -745,6 +751,22 @@ fn select_is_self_contained_with_ctes(
 ) -> bool {
     if !sel.ctes.is_empty() || !sel.body.compounds.is_empty() {
         return false;
+    }
+    // A sub-select without FROM refers to no table of its own: it is self-contained when its
+    // expressions read no column at all (only constants, functions and such sub-selects).
+    if let SelectCore::Select { from: None, windows, projection, .. } = &sel.body.head {
+        if !windows.is_empty() || projection.iter().any(|rc| !matches!(rc, ResultColumn::Expr { .. })) {
+            return false;
+        }
+        return select_exprs_are_local(
+            sel,
+            |sub| {
+                nested_scalar_depth.checked_sub(1).is_some_and(|depth| {
+                    select_is_self_contained_with_ctes(db_set, sub, ctes, false, depth)
+                })
+            },
+            |_| false,
+        );
     }
     let SelectCore::Select {
         from: Some(fc),
