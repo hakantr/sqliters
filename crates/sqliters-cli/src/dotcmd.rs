@@ -636,9 +636,131 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     n
 }
 
-/// `display_stats()`: the engine keeps none of the C library's memory / statement counters,
-/// so only the labels that do not depend on them could be shown; nothing is printed.
-pub fn display_stats(_p: &mut ShellState) {}
+/// `displayLinuxIoStats()`: the lines of /proc/PID/io the shell knows, relabelled.
+fn display_linux_io_stats(p: &mut ShellState) {
+    const A_TRANS: [(&str, &str); 7] = [
+        ("rchar: ", "Bytes received by read():"),
+        ("wchar: ", "Bytes sent to write():"),
+        ("syscr: ", "Read() system calls:"),
+        ("syscw: ", "Write() system calls:"),
+        ("read_bytes: ", "Bytes read from storage:"),
+        ("write_bytes: ", "Bytes written to storage:"),
+        ("cancelled_write_bytes: ", "Cancelled write bytes:"),
+    ];
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{}/io", std::process::id())) else {
+        return;
+    };
+    for line in text.split_inclusive('\n') {
+        if let Some((pattern, desc)) = A_TRANS.iter().find(|(pat, _)| line.starts_with(pat)) {
+            p.outs(&format!("{desc:<36} {}", &line[pattern.len()..]));
+        }
+    }
+}
+
+/// `displayStatLine()`: one sqlite3_status64() line. The engine keeps no process-wide
+/// allocator counters (SQLITE_STATUS_*), so the values are zero.
+fn display_stat_line(p: &mut ShellState, z_label: &str, z_format: &str) {
+    let (i_cur, i_hiwtr) = (0i64, 0i64);
+    let z_line = if z_format.matches('%').count() > 1 {
+        z_format.replacen("%lld", &i_cur.to_string(), 1).replacen("%lld", &i_hiwtr.to_string(), 1)
+    } else {
+        z_format.replacen("%lld", &i_hiwtr.to_string(), 1)
+    };
+    p.outs(&format!("{z_label:<36} {z_line}\n"));
+}
+
+/// `display_stats()`: the statistics `.stats` selects, for the statement just run (`stmt`) and
+/// the connection.
+pub fn display_stats(p: &mut ShellState, mut stmt: Option<&mut sqliters::Statement>) {
+    let b_reset = p.m_stats & CLISTAT_RESET != 0;
+    if let Some(stmt) = stmt.as_deref_mut()
+        && p.m_stats & CLISTAT_XSTMT != 0
+    {
+        let n_col = stmt.column_count();
+        p.outs(&format!("{:<36} {n_col}\n", "Number of output columns:"));
+        for i in 0..n_col {
+            let name = stmt.column_names().get(i).cloned().unwrap_or_default();
+            p.outs(&format!("{:<36} {name}\n", format!("Column {i} name:")));
+            // (a NULL decltype prints as "(null)", as sqlite3_snprintf's %s does)
+            let decl = stmt.column_decltype(i).unwrap_or_else(|| "(null)".to_owned());
+            p.outs(&format!("{:<36} {decl}\n", format!("Column {i} declared type:")));
+        }
+    }
+    if let Some(stmt) = stmt.as_deref_mut()
+        && p.m_stats & CLISTAT_VMSTEP != 0
+    {
+        let i_cur = stmt.stmt_status(4, b_reset);
+        p.outs(&format!("VM-steps: {i_cur}\n"));
+    }
+    if p.m_stats & CLISTAT_MEM != 0 {
+        display_stat_line(p, "Memory Used:", "%lld (max %lld) bytes");
+        display_stat_line(p, "Number of Outstanding Allocations:", "%lld (max %lld)");
+    }
+    if p.m_stats & CLISTAT_XMEM != 0 {
+        if p.has_flag(crate::SHFLG_PAGECACHE) {
+            display_stat_line(p, "Number of Pcache Pages Used:", "%lld (max %lld) pages");
+        }
+        display_stat_line(p, "Number of Pcache Overflow Bytes:", "%lld (max %lld) bytes");
+        display_stat_line(p, "Largest Allocation:", "%lld bytes");
+        display_stat_line(p, "Largest Pcache Allocation:", "%lld bytes");
+        if p.db.is_some() {
+            let status = |p: &ShellState, op: i32, reset: bool| -> (i32, i32) {
+                p.db().db_status64(op, reset).map_or((-1, -1), |(c, h)| (c as i32, h as i32))
+            };
+            if p.has_flag(crate::SHFLG_LOOKASIDE) {
+                let (i_cur, i_hiwtr) = status(p, 0, b_reset);
+                p.outs(&format!("Lookaside Slots Used:                {i_cur} (max {i_hiwtr})\n"));
+                let (_, i_hiwtr) = status(p, 4, b_reset);
+                p.outs(&format!("Successful lookaside attempts:       {i_hiwtr}\n"));
+                let (_, i_hiwtr) = status(p, 5, b_reset);
+                p.outs(&format!("Lookaside failures due to size:      {i_hiwtr}\n"));
+                let (_, i_hiwtr) = status(p, 6, b_reset);
+                p.outs(&format!("Lookaside failures due to OOM:       {i_hiwtr}\n"));
+            }
+            let (i_cur, _) = status(p, 1, b_reset);
+            p.outs(&format!("Pager Heap Usage:                    {i_cur} bytes\n"));
+            let (i_cur, _) = status(p, 7, true);
+            p.outs(&format!("Page cache hits:                     {i_cur}\n"));
+            let (i_cur, _) = status(p, 8, true);
+            p.outs(&format!("Page cache misses:                   {i_cur}\n"));
+            let i_cur64 = p.db().db_status64(13, false).map_or(-1, |(c, _)| c);
+            let (i_cur, _) = status(p, 9, true);
+            p.outs(&format!("Page cache writes:                   {i_cur}\n"));
+            let (i_cur, _) = status(p, 12, true);
+            p.outs(&format!("Page cache spills:                   {i_cur}\n"));
+            p.outs(&format!("Temporary data spilled to disk:      {i_cur64}\n"));
+            let _ = p.db().db_status64(13, true);
+            let (i_cur, _) = status(p, 2, b_reset);
+            p.outs(&format!("Schema Heap Usage:                   {i_cur} bytes\n"));
+            let (i_cur, _) = status(p, 3, b_reset);
+            p.outs(&format!("Statement Heap/Lookaside Usage:      {i_cur} bytes\n"));
+        }
+    }
+    if let Some(stmt) = stmt.as_deref_mut()
+        && p.m_stats & CLISTAT_STMT != 0
+    {
+        let i_cur = stmt.stmt_status(1, b_reset);
+        p.outs(&format!("Fullscan Steps:                      {i_cur}\n"));
+        let i_cur = stmt.stmt_status(2, b_reset);
+        p.outs(&format!("Sort Operations:                     {i_cur}\n"));
+        let i_cur = stmt.stmt_status(3, b_reset);
+        p.outs(&format!("Autoindex Inserts:                   {i_cur}\n"));
+        let i_hit = stmt.stmt_status(8, b_reset);
+        let i_miss = stmt.stmt_status(7, b_reset);
+        if i_hit != 0 || i_miss != 0 {
+            p.outs(&format!("Bloom filter bypass taken:           {i_hit}/{}\n", i_hit + i_miss));
+        }
+        let i_cur = stmt.stmt_status(5, b_reset);
+        p.outs(&format!("Reprepare operations:                {i_cur}\n"));
+        let i_cur = stmt.stmt_status(6, b_reset);
+        p.outs(&format!("Number of times run:                 {i_cur}\n"));
+        let i_cur = stmt.stmt_status(99, b_reset);
+        p.outs(&format!("Memory used by prepared stmt:        {i_cur}\n"));
+    }
+    if p.m_stats & CLISTAT_IO != 0 {
+        display_linux_io_stats(p);
+    }
+}
 
 /// `modeTitleDsply()`.
 fn mode_title_dsply(p: &ShellState, b_all: bool) -> u64 {
@@ -3094,7 +3216,7 @@ fn meta_command_body(
         let saved = p.m_stats;
         if n_arg == 1 {
             p.m_stats = CLISTAT_ALL;
-            display_stats(p);
+            display_stats(p, None);
             p.m_stats = saved;
             return 0;
         }
@@ -3135,7 +3257,7 @@ fn meta_command_body(
         }
         p.m_stats = m_new;
         if b_once {
-            display_stats(p);
+            display_stats(p, None);
             p.m_stats = saved;
         }
     } else if c == b't' && n > 1 && pfx(a0, "tables") {

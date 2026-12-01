@@ -54,6 +54,8 @@ pub const CLISTAT_ON: u8 = 0x17;
 pub const CLISTAT_ALL: u8 = 0x7f;
 pub const CLISTAT_RESET: u8 = 0x80;
 
+pub const SHFLG_PAGECACHE: u32 = 0x0000_0001;
+pub const SHFLG_LOOKASIDE: u32 = 0x0000_0002;
 pub const SHFLG_BACKSLASH: u32 = 0x0000_0004;
 pub const SHFLG_PRESERVE_ROWID: u32 = 0x0000_0008;
 pub const SHFLG_COUNT_CHANGES: u32 = 0x0000_0020;
@@ -1483,7 +1485,7 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
             run_qrf(p, &mut stmt, is_explain, &s2)
         };
         if p.m_stats != 0 {
-            dotcmd::display_stats(p);
+            dotcmd::display_stats(p, Some(&mut stmt));
         }
         if p.mode.scanstats_on != 0 {
             // The scan-status styles are "not available in this build" of the C shell either:
@@ -2049,7 +2051,8 @@ fn shell_main(argv: &[String]) -> i32 {
         pipe_out: None,
         n_err: 0,
         writable_schema: false,
-        shell_flgs: 0,
+        // (main_init: lookaside memory is used unless -lookaside turns it off)
+        shell_flgs: SHFLG_LOOKASIDE,
         z_err_prefix: None,
         mode: Mode::default(),
         mode_stack: Vec::new(),
@@ -2145,11 +2148,21 @@ fn shell_main(argv: &[String]) -> i32 {
                     let _ = boolean_value(v);
                 }
             }
-            "-pagecache" | "-lookaside" => {
+            "-pagecache" => {
                 i += 1;
                 let _ = option_value!(i);
                 i += 1;
                 let _ = option_value!(i);
+                p.shell_flgs |= SHFLG_PAGECACHE;
+            }
+            "-lookaside" => {
+                i += 1;
+                let sz = integer_value(option_value!(i)).max(0) as i32;
+                i += 1;
+                let n = integer_value(option_value!(i)).max(0) as i32;
+                if i64::from(sz) * i64::from(n) == 0 {
+                    p.shell_flgs &= !SHFLG_LOOKASIDE;
+                }
             }
             "-deserialize" => p.open_deserialize = true,
             "-maxsize" if i + 1 < argc => {

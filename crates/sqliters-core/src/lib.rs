@@ -4914,7 +4914,6 @@ impl Connection {
     /// engine's executor keeps suspect rows instead of the counters; they are checked as the
     /// commit would check them).
     #[doc(hidden)]
-    #[cfg(feature = "test-diagnostics")]
     pub fn test_deferred_fks_pending(&self) -> Result<bool> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
@@ -4929,6 +4928,56 @@ impl Connection {
             Ok(()) => Ok(false),
             Err(e) if e.code == ErrorCode::Constraint => Ok(true),
             Err(e) => Err(e),
+        }
+    }
+
+    /// `sqlite3_db_status64(db, op, &cur, &hiwtr, resetFlag)` (status.c): `(current,
+    /// highwater)` for a SQLITE_DBSTATUS_* verb, or SQLITE_ERROR for an unknown one. The
+    /// engine has no lookaside allocator and does not measure schema or statement heap
+    /// memory, so those verbs report zero.
+    pub fn db_status64(&self, op: i32, reset: bool) -> Result<(i64, i64)> {
+        const LOOKASIDE_USED: i32 = 0;
+        const CACHE_USED: i32 = 1;
+        const SCHEMA_USED: i32 = 2;
+        const STMT_USED: i32 = 3;
+        const LOOKASIDE_HIT: i32 = 4;
+        const LOOKASIDE_MISS_FULL: i32 = 6;
+        const CACHE_HIT: i32 = 7;
+        const CACHE_MISS: i32 = 8;
+        const CACHE_WRITE: i32 = 9;
+        const DEFERRED_FKS: i32 = 10;
+        const CACHE_USED_SHARED: i32 = 11;
+        const CACHE_SPILL: i32 = 12;
+        const TEMPBUF_SPILL: i32 = 13;
+        match op {
+            LOOKASIDE_USED | SCHEMA_USED | STMT_USED | LOOKASIDE_HIT..=LOOKASIDE_MISS_FULL => Ok((0, 0)),
+            CACHE_USED | CACHE_USED_SHARED => {
+                let session = self.shared.enter()?;
+                let inner = session.inner();
+                let used: u64 = inner.db_set.slots().iter()
+                    .filter_map(|slot| slot.btree.as_ref())
+                    .map(|btree| btree.pager().cache_memory_used())
+                    .sum();
+                Ok((used as i64, 0))
+            }
+            CACHE_HIT | CACHE_MISS | CACHE_WRITE | CACHE_SPILL => {
+                let which = match op {
+                    CACHE_HIT => sqliters_pager::PAGER_STAT_HIT,
+                    CACHE_MISS => sqliters_pager::PAGER_STAT_MISS,
+                    CACHE_WRITE => sqliters_pager::PAGER_STAT_WRITE,
+                    _ => sqliters_pager::PAGER_STAT_SPILL,
+                };
+                let mut session = self.shared.enter()?;
+                let inner = session.inner_mut();
+                let n = inner.db_set.slots_mut().iter_mut()
+                    .filter_map(|slot| slot.btree.as_mut())
+                    .map(|btree| btree.pager_mut().cache_stat(which, reset))
+                    .fold(0u64, u64::wrapping_add);
+                Ok((n as i64, 0))
+            }
+            TEMPBUF_SPILL => Ok((self.test_tempbuf_spill(reset)? as i64, 0)),
+            DEFERRED_FKS => Ok((i64::from(self.test_deferred_fks_pending()?), 0)),
+            _ => Err(SqliteError::new(ErrorCode::Error, "SQL logic error")),
         }
     }
 
