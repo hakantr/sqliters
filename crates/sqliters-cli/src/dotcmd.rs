@@ -268,7 +268,7 @@ fn db_int(db: &Connection, sql: &str) -> i64 {
 }
 
 /// `appendCompletion()`.
-fn append_completion(out: &mut String, z_base: &str, e_flags: i32) {
+pub(crate) fn append_completion(out: &mut String, z_base: &str, e_flags: i32) {
     let r = sqlite3_incomplete(z_base.as_bytes());
     let cc = ((r >> 16) & 0xff) as u8;
     let n_paren = (r >> 32) as i32;
@@ -3186,19 +3186,20 @@ fn meta_command_body(
             if zf.starts_with('-') && !no_opt {
                 let mut z = if zf.starts_with("--") { &zf[1..] } else { zf };
                 if z == "-hard-reset" {
+                    crate::prompt::set_env_override("SQLITE_PS1", None);
+                    crate::prompt::set_env_override("SQLITE_PS2", None);
                     z = &z[5..];
                 }
                 if z == "-reset" {
                     p.prompts = [None, None];
                 } else if z == "-show" {
-                    let a = p.prompts[0]
-                        .clone()
-                        .unwrap_or_else(|| "sqlite> ".to_owned());
-                    let b = p.prompts[1]
-                        .clone()
-                        .unwrap_or_else(|| "   ...> ".to_owned());
+                    let a = p.prompt_string(false);
+                    let b = p.prompt_string(true);
                     p.stdouts(&format!("Main prompt:  '{a}'\nContinuation: '{b}'\n"));
-                } else if z == "-color" || z == "-no-color" {
+                } else if z == "-color" {
+                    crate::prompt::set_env_override("NO_COLOR", None);
+                } else if z == "-no-color" {
+                    crate::prompt::set_env_override("NO_COLOR", Some("1"));
                 } else if z == "-" {
                     no_opt = true;
                 } else {

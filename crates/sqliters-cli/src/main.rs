@@ -74,6 +74,7 @@ macro_rules! ceprintln {
 }
 
 mod completion;
+mod prompt;
 mod shell_funcs;
 #[cfg(unix)]
 mod fileio_funcs;
@@ -424,6 +425,8 @@ pub struct ShellState {
     pub stdout_tty_width: i32,
     pub argv0: String,
     pub prompts: [Option<String>; 2],
+    /// What `expand_prompt()` reads, shared with the shell_prompt_test() SQL function.
+    pub prompt_env: prompt::SharedPromptEnv,
     pub busy_timeout: i64,
     /// Shell-side copies of `sqlite3_db_config` booleans the engine has no switch for (shown
     /// by `.dbconfig`; index = position in the `.dbconfig` list).
@@ -754,6 +757,32 @@ impl ShellState {
         capture_end();
     }
 
+    /// Copies into `prompt_env` the state `expand_prompt()` reads.
+    pub fn sync_prompt_env(&self) {
+        let mut env = self.prompt_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        env.prompts.clone_from(&self.prompts);
+        env.aux_filename = self.db_filename().map(str::to_owned);
+        env.aux_m_flgs = 0;
+        env.delimit_nonprint = false;
+        env.db_open = self.db.is_some();
+        if let Some(db) = &self.db {
+            env.autocommit = db.is_autocommit();
+            env.readonly = db.db_readonly("main");
+            env.db_filename = db.db_filename("main").map(|f| f.to_string_lossy().into_owned());
+        } else {
+            env.autocommit = true;
+            env.readonly = -1;
+            env.db_filename = None;
+        }
+    }
+
+    /// `prompt_string(p, bContinue)` with the current state.
+    pub fn prompt_string(&self, b_continue: bool) -> String {
+        self.sync_prompt_env();
+        let env = self.prompt_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        prompt::prompt_string(&env, b_continue)
+    }
+
     /// The database file name of the active connection (`p->pAuxDb->zDbFilename`).
     pub fn db_filename(&self) -> Option<&str> {
         self.aux[self.i_aux].z_db_filename.as_deref()
@@ -826,6 +855,7 @@ impl ShellState {
                 let _ = db.register_collation("uint", collations::uint);
                 let _ = sqliters::core::misc_ext::sha::register_sha(db);
                 let _ = shell_funcs::register_shell_funcs(db);
+                let _ = shell_funcs::register_prompt_test(db, std::sync::Arc::clone(&self.prompt_env));
                 let _ = sqliters::core::misc_ext::decimal::register_decimal(db);
                 let _ = sqliters::core::misc_ext::basexx::register_basexx(db);
                 let _ = sqliters::core::misc_ext::regexp::register_regexp(db);
@@ -1431,6 +1461,7 @@ fn bind_prepared_stmt(p: &ShellState, stmt: &mut sqliters::Statement) {
 
 /// `shell_exec()`: runs every statement of `z_sql` and renders the results.
 pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> {
+    p.sync_prompt_env();
     // (The "count" mode prints a row count for every statement, also those without rows.)
     let plain = p.mode.auto_eqp == 0
         && p.m_stats == 0
@@ -1821,14 +1852,12 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
     while err_cnt == 0 || !p.bail_on_error || interactive_in {
         let _ = p.out().flush();
         if interactive_in {
-            let prompt = if have_sql {
-                p.prompts[1]
-                    .clone()
-                    .unwrap_or_else(|| "   ...> ".to_owned())
-            } else {
-                p.prompts[0]
-                    .clone()
-                    .unwrap_or_else(|| "sqlite> ".to_owned())
+            // one_input_line(): the prompt expanded with the statement text so far
+            p.sync_prompt_env();
+            let prompt = {
+                let env = p.prompt_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let z_base = prompt::prompt_string(&env, have_sql);
+                prompt::expand_prompt(&env, Some(&String::from_utf8_lossy(&z_sql)), &z_base)
             };
             p.stdouts(&prompt);
             let _ = p.stdout.flush();
@@ -2181,6 +2210,7 @@ fn shell_main(argv: &[String]) -> i32 {
         stdout_tty_width: -1,
         argv0: argv0.clone(),
         prompts: [None, None],
+        prompt_env: std::sync::Arc::default(),
         busy_timeout: 0,
         dbcfg_shadow: dotcmd::DBCFG_DEFAULTS,
         limits: dotcmd::LIMIT_DEFAULTS,

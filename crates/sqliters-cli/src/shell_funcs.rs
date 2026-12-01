@@ -115,6 +115,24 @@ fn c_dtostr(r: f64, n: usize) -> String {
     format!("{mant}e{}{:02}", if e < 0 { '-' } else { '+' }, e.unsigned_abs())
 }
 
+/// shell_prompt_test(PROMPT,PRIOR,FILENAME,FLAGS) (`shellExpandPrompt()`), registered with
+/// any number of arguments.
+pub(crate) fn register_prompt_test(db: &Connection, env: crate::prompt::SharedPromptEnv) -> Result<()> {
+    db.create_scalar_function("shell_prompt_test", -1, FunctionFlags::NONE, move |args| {
+        let text = |v: &Value| match v {
+            Value::Null => None,
+            other => Some(other.to_text_lossy()),
+        };
+        let texts: Vec<Option<String>> = args.iter().take(3).map(|a| text(&a.value)).collect();
+        let flags = args.get(3).map_or(0, |a| a.value.to_integer_lossy() as i32);
+        let env = env.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(match crate::prompt::shell_expand_prompt(&env, &texts, flags) {
+            Some(z) => RuntimeValue::plain(Value::Text(z)),
+            None => RuntimeValue::null(),
+        })
+    })
+}
+
 pub(crate) fn register_shell_funcs(db: &Connection) -> Result<()> {
     db.create_scalar_function("strtod", 1, FunctionFlags::NONE, |args| {
         let z = match &args[0].value {
