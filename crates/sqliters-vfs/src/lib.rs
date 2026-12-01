@@ -5159,6 +5159,8 @@ mod tests {
         mapping.copy_into(500, &mut bytes).unwrap();
         assert_eq!(bytes, [57; 16]);
         assert!(file.unfetch_all().is_err());
+        // (unixTruncate() rounds the size up to the chunk size: clear it to truncate to 508)
+        file.set_chunk_size(0).unwrap();
         file.truncate(508).unwrap();
         assert!(mapping.copy_into(500, &mut bytes).is_err());
         mapping.copy_into(500, &mut bytes[..8]).unwrap();
