@@ -2482,9 +2482,10 @@ pub(crate) struct CteStore {
     scope_caches: Vec<CteScopeCache>,
     /// Outer `EvalRow` stack depth at the point each `WITH` scope was entered.
     scope_outer_depths: Vec<usize>,
-    /// Active 1-row working tables during recursive CTE queue steps (`(scope_idx, cte_idx, QueryOutput)`).
+    /// Active 1-row working tables during recursive CTE queue steps (`(scope key, cte_idx,
+    /// QueryOutput)`, see [`CteStore::scope_key`]).
     working: Vec<(usize, usize, QueryOutput)>,
-    /// Active CTE evaluation chain `(scope_idx, cte_idx)` to detect circular references.
+    /// Active CTE evaluation chain `(scope key, cte_idx)` to detect circular references.
     resolving: Vec<(usize, usize)>,
     /// Optional outer row limit hint for non-`MATERIALIZED` recursive CTE co-routine short-circuiting.
     limit_hint: Option<CteStreamHint>,
@@ -2693,11 +2694,18 @@ impl CteStore {
     }
 
     fn find_working(&self, s_idx: usize, c_idx: usize) -> Option<&QueryOutput> {
+        let key = self.scope_key(s_idx);
         self.working
             .iter()
             .rev()
-            .find(|(ws, wc, _)| *ws == s_idx && *wc == c_idx)
+            .find(|(ws, wc, _)| *ws == key && *wc == c_idx)
             .map(|(_, _, q)| q)
+    }
+
+    /// The identity of the `WITH` scope at `s_idx` (its cache, shared by every slice of this
+    /// store): a scope index alone names different scopes in different slices.
+    fn scope_key(&self, s_idx: usize) -> usize {
+        self.scope_caches.get(s_idx).map_or(usize::MAX, |c| Rc::as_ptr(c) as *const () as usize)
     }
 }
 
@@ -7281,7 +7289,7 @@ fn resolve_cte(
         return Ok(Some(working_out.clone()));
     }
     let cte = ctes.scopes[s_idx][c_idx].clone();
-    if ctes.resolving.contains(&(s_idx, c_idx)) {
+    if ctes.resolving.contains(&(ctes.scope_key(s_idx), c_idx)) {
         return Err(SqliteError::new(
             ErrorCode::Error,
             format!("circular reference: {}", cte.name),
@@ -7316,7 +7324,7 @@ fn resolve_cte(
     let nested = ctes.enter_cte_select(ctx.db_set.expr_depth_limit())?;
     let mut eval_ctes = nested.slice_to_scope(s_idx);
     eval_ctes.resolving = ctes.resolving.clone();
-    eval_ctes.resolving.push((s_idx, c_idx));
+    eval_ctes.resolving.push((ctes.scope_key(s_idx), c_idx));
 
     let mut cte_out = match classify_cte_recursion(&cte) {
         CteRecursionKind::NonRecursive => {
@@ -7508,7 +7516,7 @@ fn exec_recursive_cte(
     // Validate recursive arm(s) column counts and collect arm column names even if seed returns 0 rows!
     let mut dummy_working_ctes = rec_ctes.clone();
     dummy_working_ctes.working.push((
-        s_idx,
+        rec_ctes.scope_key(s_idx),
         c_idx,
         QueryOutput {
             column_names: working_col_names.clone(),
@@ -7725,7 +7733,7 @@ fn exec_recursive_cte(
         // Run every recursive arm in order with `cur_row` as the single row in the working table
         let mut step_ctes = rec_ctes.clone();
         step_ctes.working.push((
-            s_idx,
+            rec_ctes.scope_key(s_idx),
             c_idx,
             QueryOutput {
                 column_names: working_col_names.clone(),
@@ -22126,10 +22134,11 @@ fn infer_cte_meta_guarded(
     let Some((s_idx, c_idx)) = ctes.locate(name) else {
         return Vec::new();
     };
-    if visited.contains(&(s_idx, c_idx)) {
+    let key = (ctes.scope_key(s_idx), c_idx);
+    if visited.contains(&key) {
         return Vec::new();
     }
-    visited.push((s_idx, c_idx));
+    visited.push(key);
     let cte = &ctes.scopes[s_idx][c_idx];
     let sub_ctes = ctes.slice_to_scope(s_idx).with_scope(&cte.query.ctes);
     let res =
@@ -22559,7 +22568,7 @@ fn static_schema_cols_for_tos_uncached(
             if name.schema.is_none()
                 && let Some((s_idx, c_idx)) = ctes.locate(&name.name)
             {
-                if visited.contains(&(s_idx, c_idx)) {
+                if visited.contains(&(ctes.scope_key(s_idx), c_idx)) {
                     return None;
                 }
                 let cte = &ctes.scopes[s_idx][c_idx];
@@ -22567,7 +22576,7 @@ fn static_schema_cols_for_tos_uncached(
                 let cnames: Vec<String> = if let Some(ref explicit) = cte.columns {
                     disambiguate_view_column_names(explicit)
                 } else {
-                    visited.push((s_idx, c_idx));
+                    visited.push((ctes.scope_key(s_idx), c_idx));
                     let sub_ctes = ctes.slice_to_scope(s_idx).with_scope(&cte.query.ctes);
                     let names = static_select_col_names(
                         &cte.query.body,
@@ -63514,14 +63523,15 @@ fn resolve_cte_columns_static(
         return Ok(w.column_names.clone());
     }
     let cte = &ctes.scopes[s_idx][c_idx];
-    if visited_ctes.contains(&(s_idx, c_idx)) {
+    let key = (ctes.scope_key(s_idx), c_idx);
+    if visited_ctes.contains(&key) {
         return Err(SqliteError::new(
             ErrorCode::Error,
             format!("circular reference: {}", cte.name),
         ));
     }
     let nested_ctes = ctes.enter_cte_select(db_set.expr_depth_limit())?;
-    visited_ctes.push((s_idx, c_idx));
+    visited_ctes.push(key);
 
     let mut eval_ctes = nested_ctes.slice_to_scope(s_idx);
     eval_ctes.working.clone_from(&nested_ctes.working);
@@ -63644,7 +63654,7 @@ fn resolve_cte_columns_static(
             };
 
             rec_ctes.working.push((
-                s_idx,
+                rec_ctes.scope_key(s_idx),
                 c_idx,
                 QueryOutput {
                     column_names: working_cols.clone(),
