@@ -1743,6 +1743,50 @@ pub(crate) fn distinct_order_read_program(
         .ok()?
 }
 
+/// A result column that a GROUP BY term names (by number, by alias or as the same
+/// expression: iOrderByCol) is coded by sqlite3Select as the register that holds the value of
+/// that GROUP BY term for the group (sqlite3ExprToRegister), so it is not evaluated again for
+/// the output row; ORDER BY keys and the other columns are evaluated as written. The engine
+/// evaluates its own way, which shows only when a function that is not deterministic runs
+/// (its calls and their results): a grouped read that calls one runs C's program.
+pub(crate) fn nondeterministic_group_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Option<Arc<Program>> {
+    use sqliters_syntax::{Expr, SelectCore};
+    use sqliters_types::FunctionFlags;
+
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let grouped = std::iter::once(&select.body.head)
+        .chain(select.body.compounds.iter().map(|(_, core)| core))
+        .any(|core| matches!(core, SelectCore::Select { group_by, .. } if !group_by.is_empty()));
+    if !grouped {
+        return None;
+    }
+    let deterministic = |name: &str, n_arg: usize| match inner.functions.find_scalar(name, n_arg) {
+        Some(def) => def.flags.0 & FunctionFlags::DETERMINISTIC.0 != 0,
+        None => sqliters_vdbe::builtin_scalar_flags(name, inner.runtime.enable_test_functions)
+            .is_none_or(|flags| flags.0 & FunctionFlags::DETERMINISTIC.0 != 0),
+    };
+    let mut volatile = false;
+    crate::dml_c::walk_select(select, &mut |expr| {
+        if let Expr::FunctionCall { name, args, over: None, .. } = expr
+            && !deterministic(name, args.all_exprs().count())
+        {
+            volatile = true;
+        }
+        crate::dml_c::Walk::Deep
+    });
+    if !volatile {
+        return None;
+    }
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
+        .ok()?
+}
+
 /// A direct rowid-table join must keep its two cursors between ResultRow and
 /// the next step, so a write on the same connection can move either cursor.
 #[allow(non_upper_case_globals)]
