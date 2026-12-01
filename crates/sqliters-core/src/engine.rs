@@ -18852,14 +18852,6 @@ fn read_table_with_plan_ctx(
                     && idx.where_clause.is_none()
                     && tbl.foreign_keys.is_empty()
                     && tbl.columns.iter().all(|col| col.generated.is_none());
-                let order_literal_in = plain_named_scan
-                    && query_ctx.is_some_and(|(_, order_by)| order_by.is_empty())
-                    && ctx.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReverseOrder
-                        == 0
-                    && matches!(where_hint,
-                        Some(Expr::InList { expr, list, negated: false })
-                            if matches!(expr.as_ref(), Expr::Column(_))
-                                && list.iter().all(is_in_order_literal));
                 let reverse_full_scan = plain_named_scan
                     && where_hint.is_none()
                     && query_info.is_some_and(|info| info.allow_reverse_index_order)
@@ -18886,8 +18878,6 @@ fn read_table_with_plan_ctx(
                     });
                 let scan_order = if reverse_full_scan {
                     IndexScanOrder::Reverse
-                } else if order_literal_in {
-                    IndexScanOrder::LiteralIn
                 } else {
                     IndexScanOrder::Forward
                 };
@@ -19218,7 +19208,6 @@ fn is_in_order_literal(expr: &Expr) -> bool {
 enum IndexScanOrder {
     Forward,
     Reverse,
-    LiteralIn,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19531,20 +19520,18 @@ fn execute_access_plan(
                 if distinct_vals.is_empty() {
                     return Ok(Vec::new());
                 }
-                // wherecode.c:codeINTerm walks the ephemeral literal keys in
-                // index direction, after expr.c has applied the IN affinity.
-                if scan_order == IndexScanOrder::LiteralIn
-                    && *col_pos == 0
-                    && *skip_scan_cols == 0
-                    && prefix_exprs.is_empty()
-                    && prefix_in_lists.len() == 1
-                    && let Some(order) = orders.first()
+                // wherecode.c:codeINTerm walks the keys of the ephemeral IN index (made
+                // after expr.c has applied the IN affinity) in key order: OP_Rewind, or
+                // OP_Last when the loop runs backwards (bRev) or the index column is DESC,
+                // but not both.
+                if let Some(order) = orders.get(*col_pos)
                     && order.custom_collation.is_none()
                     && ctx.collations.get_custom(order.collation_name()).is_none()
                 {
+                    let backwards = order.desc != (scan_order == IndexScanOrder::Reverse);
                     distinct_vals.sort_by(|a, b| {
                         let cmp = a.cmp_sqlite_with_encoding(b, coll, db_enc);
-                        if order.desc { cmp.reverse() } else { cmp }
+                        if backwards { cmp.reverse() } else { cmp }
                     });
                 }
                 let mut next_prefixes = Vec::with_capacity(eq_prefixes.len() * distinct_vals.len());
