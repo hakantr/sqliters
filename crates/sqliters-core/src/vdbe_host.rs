@@ -1680,6 +1680,69 @@ pub(crate) fn in_subquery_index_read_program(
         .ok()?
 }
 
+/// A DISTINCT without ORDER BY asks where.c to order its loop by the result set
+/// (sqlite3WhereBegin: WHERE_DISTINCTBY, pOrderBy = the result set), so the planner weighs a
+/// scan of any index that might help with that order (indexMightHelpWithOrderBy: one of its
+/// key columns, or the rowid, is a result column), covering or not, against the sorting cost
+/// of the distinct set. The engine's planner has no such cost model; a DISTINCT read of one
+/// table with such an index runs C's program.
+pub(crate) fn distinct_order_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Option<Arc<Program>> {
+    use sqliters_syntax::{Expr, ResultColumn, SelectCore, TableOrSubquery};
+
+    let Some(Stmt::Select(select)) = stmt else { return None };
+    let SelectCore::Select { distinct: true, from: Some(from), projection, group_by, .. } =
+        &select.body.head
+    else {
+        return None;
+    };
+    if !from.joins.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty()
+        || !group_by.is_empty()
+    {
+        return None;
+    }
+    let TableOrSubquery::Table { name, table_args: None, alias, .. } = &from.head else { return None };
+    let (db_id, table) = inner.db_set.find_user_table_in_set(name)?;
+    let indexes = inner.db_set.slot(db_id)?.schema.indexes_for_table(&table.name);
+    let label = alias.as_deref().unwrap_or(&name.name);
+    fn skip(mut e: &sqliters_syntax::Expr) -> &sqliters_syntax::Expr {
+        while let sqliters_syntax::Expr::Collate { expr, .. } = e {
+            e = expr;
+        }
+        e
+    }
+    let helps = projection.iter().any(|item| {
+        let ResultColumn::Expr { expr, .. } = item else { return false };
+        let Expr::Column(col) = skip(expr) else { return false };
+        if col.table.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(label)) {
+            return false;
+        }
+        match table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(&col.column)) {
+            Some(pos) => {
+                table.rowid_alias_col == Some(pos)
+                    || indexes.iter().any(|idx| {
+                        idx.where_clause.is_none()
+                            && idx.columns.iter().any(|ic| ic.col_idx == Some(pos))
+                    })
+            }
+            None => {
+                !table.without_rowid
+                    && ["rowid", "oid", "_rowid_"].iter().any(|r| col.column.eq_ignore_ascii_case(r))
+            }
+        }
+    });
+    if !helps {
+        return None;
+    }
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
+        .ok()?
+}
+
 /// A direct rowid-table join must keep its two cursors between ResultRow and
 /// the next step, so a write on the same connection can move either cursor.
 #[allow(non_upper_case_globals)]
