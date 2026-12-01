@@ -438,9 +438,23 @@ pub struct QueryResult {
     pub rows: Vec<Row>,
 }
 
+/// One statement a query function ran through [`ScopedScalarSql::query_one`].
+pub struct ScopedQuery {
+    /// Bytes of the SQL text the statement took (`pzTail`), its text (`sqlite3_sql()`) and
+    /// whether there was a statement at all (only white space or comments otherwise).
+    pub consumed: usize,
+    pub sql: String,
+    pub has_statement: bool,
+    /// `sqlite3_stmt_readonly()`; a statement that is not read-only is not run.
+    pub readonly: bool,
+    pub column_count: usize,
+    /// The rows stepped before the statement ended, and the error that ended it, if any.
+    pub rows: Vec<Row>,
+    pub step_error: Option<SqliteError>,
+}
+
 /// A callback's temporary access to its already-active SQL session.
 #[doc(hidden)]
-#[cfg(feature = "test-diagnostics")]
 pub trait ScopedScalarSql {
     /// Execute one ordinary statement and report how much SQL was consumed.
     fn execute_one(
@@ -449,16 +463,62 @@ pub trait ScopedScalarSql {
         first_row_only: bool,
         binding: &mut dyn FnMut(&str) -> Option<Value>,
     ) -> Result<(usize, QueryResult)>;
+
+    /// Prepare the first statement of `sql` (an error is the prepare's) and, if it is
+    /// read-only, step it to its end, as sha1_query() / sha3_query() run their SQL.
+    fn query_one(&mut self, _sql: &str) -> Result<ScopedQuery> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
 }
 
-#[cfg(feature = "test-diagnostics")]
 struct ScopedScalarSession<'a> {
     shared: &'a Arc<ConnectionShared>,
     inner: &'a mut ConnectionInner,
 }
 
-#[cfg(feature = "test-diagnostics")]
 impl ScopedScalarSql for ScopedScalarSession<'_> {
+    fn query_one(&mut self, sql: &str) -> Result<ScopedQuery> {
+        let (parsed, _) = parse_one_for_prepare(sql)?;
+        // (as execute_one: no DDL or settings beyond a read-only PRAGMA)
+        let allowed = matches!(
+            parsed.as_ref(),
+            None | Some(Stmt::Select(_) | Stmt::Begin { .. } | Stmt::Commit
+                | Stmt::Rollback { savepoint: None } | Stmt::Pragma { .. }
+                | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
+        );
+        if !allowed {
+            return Err(SqliteError::new(ErrorCode::Locked, "database table is locked"));
+        }
+        let inner = &mut *self.inner;
+        inner.ensure_usable()?;
+        let mut stmt = Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2)?;
+        let consumed = sql.len() - stmt.tail().len();
+        let mut q = ScopedQuery {
+            consumed,
+            sql: stmt.sql().to_owned(),
+            has_statement: parsed.is_some(),
+            readonly: stmt.c_stmt_readonly(),
+            column_count: stmt.column_count(),
+            rows: Vec::new(),
+            step_error: None,
+        };
+        // (a PRAGMA that is not read-only stays outside the loan, unrun)
+        if q.has_statement && q.readonly {
+            loop {
+                match stmt.step_in_session(self.shared, inner) {
+                    Ok(StepResult::Row(row)) => q.rows.push(row),
+                    Ok(StepResult::Done) => break,
+                    Err(e) => {
+                        q.step_error = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = stmt.finalize_in_session(self.shared, inner);
+        Ok(q)
+    }
+
     fn execute_one(
         &mut self,
         sql: &str,
@@ -514,7 +574,6 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
     }
 }
 
-#[cfg(feature = "test-diagnostics")]
 fn call_scoped_scalar_in_session(
     shared: &Arc<ConnectionShared>,
     inner: &mut ConnectionInner,
@@ -6175,7 +6234,6 @@ impl Connection {
 
     /// Registers a fixture callback that can borrow the active session at a supported call site.
     #[doc(hidden)]
-    #[cfg(feature = "test-diagnostics")]
     pub fn register_scoped_scalar_function(
         &self,
         name: &str,
@@ -16635,7 +16693,6 @@ impl Statement {
                     let encoding = inner.effective_encoding();
                     let rt_snapshot = vm.runtime_ctx;
                     let prepared_functions = inner.functions.function_registry_at(*function_generation);
-                    #[cfg(feature = "test-diagnostics")]
                     let scoped_step = self.compiled_vdbe.as_ref().filter(|program| {
                         use sqliters_vdbe::{Opcode, P4};
                         let functions = prepared_functions.as_ref().unwrap_or(&inner.functions);
@@ -16667,8 +16724,6 @@ impl Statement {
                         vm.runtime_ctx.nested_changes = services.runtime.nested_changes;
                         result
                     });
-                    #[cfg(not(feature = "test-diagnostics"))]
-                    let scoped_step = None;
                     if let Some(result) = scoped_step {
                         result
                     } else {

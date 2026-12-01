@@ -2254,7 +2254,6 @@ pub(crate) fn column_decltypes(prog: &Program) -> Vec<Option<String>> {
 pub(crate) struct MachineHost<'a> {
     inner: &'a mut ConnectionInner,
     prepared_functions: Option<&'a FunctionRegistry>,
-    #[cfg(feature = "test-diagnostics")]
     scoped_connection: Option<&'a Arc<crate::ConnectionShared>>,
     sort_worker_conn_id: Option<u64>,
     pub encoding: TextEncoding,
@@ -2266,7 +2265,6 @@ impl<'a> MachineHost<'a> {
         MachineHost {
             inner,
             prepared_functions: None,
-            #[cfg(feature = "test-diagnostics")]
             scoped_connection: None,
             sort_worker_conn_id: None,
             encoding,
@@ -2310,7 +2308,6 @@ impl<'a> MachineHost<'a> {
         }
     }
 
-    #[cfg(feature = "test-diagnostics")]
     fn call_scoped_function(
         &mut self, func: &FuncDef, args: &[RuntimeValue],
     ) -> Option<Result<RuntimeValue>> {
@@ -2369,7 +2366,6 @@ macro_rules! host_common {
             {
                 return self.fts5_aux(&func.name, args);
             }
-            #[cfg(feature = "test-diagnostics")]
             if let Some(result) = self.call_scoped_function(func, args) {
                 return result;
             }
@@ -2706,7 +2702,6 @@ impl WriteHost<'_, '_> {
         self.ctx.interrupt_flag
     }
 
-    #[cfg(feature = "test-diagnostics")]
     fn call_scoped_function(
         &mut self, _func: &FuncDef, _args: &[RuntimeValue],
     ) -> Option<Result<RuntimeValue>> {
@@ -3915,7 +3910,6 @@ pub(crate) fn step(
         let mut host = MachineHost::new(inner);
         host.sort_worker_conn_id = vm.prog.worker_file_sort.then_some(shared.conn_id);
         host.prepared_functions = prepared_functions.as_ref();
-        #[cfg(feature = "test-diagnostics")]
         {
             // At a tableless scalar invocation there is no outer storage
             // cursor or transaction borrowed by this bytecode program.

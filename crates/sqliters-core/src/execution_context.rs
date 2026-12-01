@@ -33,7 +33,6 @@ where
 pub type ScalarFunctionCallback =
     Arc<dyn Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync>;
 
-#[cfg(feature = "test-diagnostics")]
 pub(crate) type ScopedScalarCallback = Arc<
     dyn Fn(&[RuntimeValue], Option<&mut dyn crate::ScopedScalarSql>) -> Result<RuntimeValue>
         + Send
@@ -142,7 +141,6 @@ struct RegisteredScalar {
     // Invocation can preserve a copied value's subtype independently of planner metadata.
     runtime_flags: FunctionFlags,
     auxiliary_callback: Option<ScalarAuxiliaryCallback>,
-    #[cfg(feature = "test-diagnostics")]
     scoped_callback: Option<ScopedScalarCallback>,
     introduced_at: u64,
 }
@@ -156,14 +154,12 @@ impl std::fmt::Debug for RegisteredScalar {
     }
 }
 
-#[cfg(feature = "test-diagnostics")]
 pub(crate) struct ScopedScalarInvocation {
     name: String,
     flags: FunctionFlags,
     callback: ScopedScalarCallback,
 }
 
-#[cfg(feature = "test-diagnostics")]
 impl ScopedScalarInvocation {
     pub(crate) fn call(
         self,
@@ -275,17 +271,13 @@ impl FunctionRegistry {
             existing.definition = def;
             existing.runtime_flags = runtime_flags;
             existing.auxiliary_callback = auxiliary_callback;
-            #[cfg(feature = "test-diagnostics")]
-            {
-                existing.scoped_callback = None;
-            }
+            existing.scoped_callback = None;
         } else {
             self.function_generation += 1;
             let entry = RegisteredScalar {
                 definition: def,
                 runtime_flags,
                 auxiliary_callback,
-                #[cfg(feature = "test-diagnostics")]
                 scoped_callback: None,
                 introduced_at: self.function_generation,
             };
@@ -297,7 +289,6 @@ impl FunctionRegistry {
         }
     }
 
-    #[cfg(feature = "test-diagnostics")]
     pub(crate) fn attach_scoped_scalar(
         &mut self,
         name: &str,
@@ -310,7 +301,6 @@ impl FunctionRegistry {
         entry.scoped_callback = Some(callback);
     }
 
-    #[cfg(feature = "test-diagnostics")]
     pub(crate) fn scoped_scalar(
         &self,
         name: &str,
@@ -327,7 +317,6 @@ impl FunctionRegistry {
         })
     }
 
-    #[cfg(feature = "test-diagnostics")]
     pub(crate) fn has_scoped_scalar(&self, name: &str, argc: usize) -> bool {
         self.find_scalar_entry(name, argc)
             .is_some_and(|entry| entry.scoped_callback.is_some())
@@ -1514,10 +1503,8 @@ pub struct ExecutionContext<'a> {
     pub strict_subtype: bool,
 }
 
-#[cfg(feature = "test-diagnostics")]
 pub(crate) struct TablelessStorage;
 
-#[cfg(feature = "test-diagnostics")]
 impl sqliters_vdbe::BtreeAccess for TablelessStorage {
     fn btree_ref(&self, _db: DatabaseId) -> Result<&sqliters_btree::Btree> {
         Err(SqliteError::new(ErrorCode::Internal, "tableless program accessed a B-tree"))
@@ -1528,7 +1515,6 @@ impl sqliters_vdbe::BtreeAccess for TablelessStorage {
     }
 }
 
-#[cfg(feature = "test-diagnostics")]
 pub(crate) struct ScopedReadServices<'a> {
     pub(crate) shared: &'a Arc<crate::ConnectionShared>,
     pub(crate) inner: &'a mut crate::ConnectionInner,
@@ -1536,7 +1522,6 @@ pub(crate) struct ScopedReadServices<'a> {
     pub(crate) runtime: VmRuntimeContext,
 }
 
-#[cfg(feature = "test-diagnostics")]
 impl ScopedReadServices<'_> {
     pub(crate) fn refresh_changes(&mut self) {
         let current = &self.inner.runtime;
@@ -1559,7 +1544,6 @@ impl ScopedReadServices<'_> {
     }
 }
 
-#[cfg(feature = "test-diagnostics")]
 impl ExecutionServices for ScopedReadServices<'_> {
     fn check_interrupted(&mut self) -> Result<()> {
         self.services().check_interrupted()
