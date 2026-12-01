@@ -40709,17 +40709,22 @@ fn exec_create_virtual_table(
         slot.name.clone()
     };
 
+    // (sqlite3VtabFinishParse codes OP_Expire after the sqlite_schema row and the cookie
+    // change and before OP_VCreate, which reports a missing module: every prepared statement
+    // of the connection is expired from here on)
     let Some(module) = ctx
         .db_set
         .vtab_registry()
         .get_module(module_name)
     else {
+        ctx.db_set.c_expire_all();
         return Err(SqliteError::new(
             ErrorCode::Error,
             format!("no such module: {module_name}"),
         ));
     };
     if module.is_eponymous_only() {
+        ctx.db_set.c_expire_all();
         return Err(SqliteError::new(
             ErrorCode::Error,
             format!("no such module: {module_name}"),
@@ -40752,6 +40757,7 @@ fn exec_create_virtual_table(
             ));
         }
     }
+    ctx.db_set.c_expire_all();
 
     let (vt, declared) = {
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, &name.name);
