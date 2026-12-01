@@ -387,6 +387,8 @@ pub struct ShellState {
     pub open_flags_set: bool,
     pub open_nofollow: bool,
     pub open_deserialize: bool,
+    /// `p->openMode==SHELL_OPEN_HEXDB`: the database is "dbtotxt" output (`.open --hexdb`).
+    pub open_hexdb: bool,
     /// `szMax`: the --maxsize of a deserialized database (0: none)
     pub sz_max: i64,
     pub b_safe_mode: bool,
@@ -487,6 +489,146 @@ impl ShellState {
 
     pub fn outs(&mut self, s: &str) {
         self.out_bytes(s.as_bytes());
+    }
+
+    /// `cli_exit(rc)`: the captured output goes to stdout, then the process exits.
+    pub fn cli_exit(&mut self, rc: i32) -> ! {
+        if let Some(b) = capture_end() {
+            let _ = self.stdout.write_all(&b);
+        }
+        let _ = self.stdout.flush();
+        std::process::exit(rc)
+    }
+
+    /// `shell_out_of_memory()`.
+    pub fn shell_out_of_memory(&mut self) -> ! {
+        ceprint!("Error: out of memory\n");
+        self.cli_exit(1)
+    }
+
+    /// `readHexDb()`: the database image in "dbtotxt" format read from the database file name,
+    /// or else from the current input (whose line number advances); `None` after reporting an
+    /// error.
+    pub fn read_hex_db(&mut self) -> Option<Vec<u8>> {
+        // (sqlite3_fgets(zLine, 1000, in): lines of at most 999 bytes)
+        fn fgets(r: &mut dyn BufRead) -> Option<Vec<u8>> {
+            let mut line = Vec::new();
+            while line.len() < 999 {
+                let Ok(buf) = r.fill_buf() else { break };
+                if buf.is_empty() {
+                    break;
+                }
+                let window = &buf[..buf.len().min(999 - line.len())];
+                let n = window.iter().position(|&c| c == b'\n').map_or(window.len(), |i| i + 1);
+                line.extend_from_slice(&window[..n]);
+                r.consume(n);
+                if line.ends_with(b"\n") {
+                    break;
+                }
+            }
+            if line.is_empty() { None } else { Some(line) }
+        }
+        let mut file_in: Option<BufReader<File>> = None;
+        let mut n_line: i64;
+        if let Some(name) = self.db_filename().map(str::to_owned) {
+            match File::open(&name) {
+                Ok(f) => file_in = Some(BufReader::new(f)),
+                Err(_) => {
+                    ceprintln!("cannot open \"{name}\" for reading");
+                    return None;
+                }
+            }
+            n_line = 0;
+        } else {
+            n_line = self.lineno;
+        }
+        let stdin = io::stdin();
+        let mut stdin_lock;
+        let from_input = file_in.is_none();
+        let r: &mut dyn BufRead = if let Some(f) = file_in.as_mut() {
+            f
+        } else if let Some(i) = self.input.as_mut() {
+            i.as_mut()
+        } else {
+            stdin_lock = stdin.lock();
+            &mut stdin_lock
+        };
+        let result = (|| {
+            n_line += 1;
+            let line = fgets(r)?;
+            let mut v = [0i64; 2];
+            if c_sscanf(&line, "| size %d pagesize %d", &mut v) != 2 {
+                return None;
+            }
+            let (n, pgsz) = (v[0], v[1]);
+            if n < 0 {
+                return None;
+            }
+            if !(512..=65536).contains(&pgsz) || pgsz & (pgsz - 1) != 0 {
+                ceprint!("invalid pagesize\n");
+                return None;
+            }
+            let sz = (n + pgsz - 1) & !(pgsz - 1);
+            Some(sz)
+        })();
+        let sz = match result {
+            // (sqlite3_malloc64() refuses more than SQLITE_MAX_ALLOCATION_SIZE)
+            Some(sz) if sz > 2_147_483_391 => {
+                drop(file_in);
+                self.shell_out_of_memory();
+            }
+            Some(sz) => sz,
+            None => {
+                if from_input {
+                    let r: &mut dyn BufRead = if let Some(i) = self.input.as_mut() {
+                        i.as_mut()
+                    } else {
+                        stdin_lock = stdin.lock();
+                        &mut stdin_lock
+                    };
+                    while let Some(line) = fgets(r) {
+                        n_line += 1;
+                        if line.starts_with(b"| end ") {
+                            break;
+                        }
+                    }
+                    self.lineno = n_line;
+                }
+                ceprintln!("Error on line {n_line} of --hexdb input");
+                return None;
+            }
+        };
+        let mut a = vec![0u8; sz as usize];
+        let r: &mut dyn BufRead = if let Some(f) = file_in.as_mut() {
+            f
+        } else if let Some(i) = self.input.as_mut() {
+            i.as_mut()
+        } else {
+            stdin_lock = stdin.lock();
+            &mut stdin_lock
+        };
+        let mut i_offset: i64 = 0;
+        n_line += 1;
+        while let Some(line) = fgets(r) {
+            let mut v = [0i64; 17];
+            if c_sscanf(&line, "| page %d offset %d", &mut v) == 2 {
+                i_offset = v[1];
+            } else if line.starts_with(b"| end ") {
+                break;
+            } else if c_sscanf(&line, "| %d: %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", &mut v) == 17 {
+                let i_off = i_offset + v[0];
+                if i_off >= 0 && i_off + 16 <= sz {
+                    for ii in 0..16 {
+                        a[(i_off as usize) + ii] = (v[ii + 1] & 0xff) as u8;
+                    }
+                }
+            }
+            n_line += 1;
+        }
+        if from_input {
+            self.lineno = n_line;
+        }
+        Some(a)
     }
 
     /// `sqlite3_fgets(zLine, 2000, p->in)`: the next raw line of input with its newline (at
@@ -816,14 +958,30 @@ impl ShellState {
                 self.open_readonly = false;
                 self.open_flags_set = true;
             }
-            let res = open_connection(
-                name.as_deref(),
-                self.open_readonly,
-                self.open_create,
-                self.open_nofollow,
-                self.open_deserialize,
-                self.sz_max,
-            );
+            let res = if self.open_hexdb {
+                // sqlite3_open(0, &p->db), then the "dbtotxt" image is deserialized into it
+                let res = Connection::open_in_memory();
+                if let Ok(c) = &res
+                    && let Some(data) = self.read_hex_db()
+                {
+                    if let Err(e) = c.deserialize(&data, false) {
+                        ceprintln!("Error: sqlite3_deserialize() returns {}", e.code as i32);
+                    }
+                    if self.sz_max > 0 {
+                        let _ = c.file_control_size_limit("main", self.sz_max);
+                    }
+                }
+                res
+            } else {
+                open_connection(
+                    name.as_deref(),
+                    self.open_readonly,
+                    self.open_create,
+                    self.open_nofollow,
+                    self.open_deserialize,
+                    self.sz_max,
+                )
+            };
             match res {
                 Ok(c) => self.db = Some(c),
                 Err(e) => {
@@ -948,6 +1106,64 @@ fn open_connection(
             Connection::open_with_flags(path, flags)
         }
     }
+}
+
+/// The part of sscanf() readHexDb() uses: literal characters, white space (any amount,
+/// including none), `%d` and `%x` (an int, as glibc stores a long into it). Returns the number
+/// of conversions made before the first mismatch.
+fn c_sscanf(input: &[u8], fmt: &str, out: &mut [i64]) -> usize {
+    let mut i = 0usize;
+    let mut n = 0usize;
+    let f = fmt.as_bytes();
+    let mut k = 0usize;
+    while k < f.len() {
+        let c = f[k];
+        if c.is_ascii_whitespace() {
+            while i < input.len() && input[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            k += 1;
+        } else if c == b'%' && k + 1 < f.len() {
+            let radix = if f[k + 1] == b'x' { 16 } else { 10 };
+            k += 2;
+            while i < input.len() && input[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            let neg = i < input.len() && input[i] == b'-';
+            if i < input.len() && (input[i] == b'-' || input[i] == b'+') {
+                i += 1;
+            }
+            if radix == 16 && i + 1 < input.len() && input[i] == b'0' && (input[i + 1] | 0x20) == b'x'
+                && input.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+            {
+                i += 2;
+            }
+            let digits_start = i;
+            let mut val: i64 = 0;
+            while i < input.len() && (input[i] as char).is_digit(radix) {
+                val = val.saturating_mul(i64::from(radix)).saturating_add(i64::from((input[i] as char).to_digit(radix).unwrap_or(0)));
+                i += 1;
+            }
+            if i == digits_start {
+                let _ = start;
+                return n;
+            }
+            let val = if neg { val.saturating_neg() } else { val };
+            out[n] = i64::from(val as i32);
+            n += 1;
+            if n == out.len() {
+                return n;
+            }
+        } else {
+            if i >= input.len() || input[i] != c {
+                return n;
+            }
+            i += 1;
+            k += 1;
+        }
+    }
+    n
 }
 
 /// `line_is_all_whitespace()`.
@@ -2201,6 +2417,7 @@ fn shell_main(argv: &[String]) -> i32 {
         open_flags_set: false,
         open_nofollow: false,
         open_deserialize: false,
+        open_hexdb: false,
         sz_max: 0,
         b_safe_mode: false,
         trace_out: None,

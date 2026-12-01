@@ -3221,6 +3221,7 @@ fn meta_command_body(
         let mut create = !p.b_safe_mode;
         let mut nofollow = false;
         let mut deser = false;
+        let mut hexdb = false;
         // (--maxsize sets p->szMax, which .open then resets to 0 before it opens the
         // database: only the command line's -maxsize limits a --deserialize database)
         let mut sz_max: i64 = 0;
@@ -3241,11 +3242,11 @@ fn meta_command_body(
             } else if option_match(z, "nofollow") {
                 nofollow = true;
             } else if option_match(z, "deserialize") {
-                deser = true;
+                (deser, hexdb) = (true, false);
             } else if option_match(z, "hexdb") {
-                ceprintln!("Error: --hexdb is not supported by this shell");
-                return 1;
+                (deser, hexdb) = (false, true);
             } else if option_match(z, "normal") {
+                (deser, hexdb) = (false, false);
             } else if option_match(z, "maxsize") && i_name + 1 < n_arg {
                 i_name += 1;
                 sz_max = crate::integer_value(&az[i_name]);
@@ -3272,8 +3273,13 @@ fn meta_command_body(
         p.open_flags_set = true;
         p.open_nofollow = nofollow;
         p.open_deserialize = deser;
+        p.open_hexdb = hexdb;
         let _ = sz_max;
         p.sz_max = 0;
+        if z_fn.is_none() && hexdb {
+            // (a --hexdb database without a file name comes from the following input lines)
+            p.open_db(true);
+        }
         if let Some(f) = z_fn {
             if new_flag && !p.b_safe_mode {
                 let del = f
@@ -3285,6 +3291,7 @@ fn meta_command_body(
                 let _ = std::fs::remove_file(format!("{del}-shm"));
             }
             if p.b_safe_mode
+                && !hexdb
                 && f != ":memory:"
                 && p.fail_if_safe_mode("cannot open disk-based database files in safe mode")
             {
