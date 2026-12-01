@@ -1616,12 +1616,13 @@ pub(crate) fn reverse_order_read_program(
     ).ok()?
 }
 
-/// where.c drives the loop of a table with the rows of `x IN (SELECT ...)` when x is the
-/// rowid or the first column of an index (codeINTerm walks the ephemeral IN table, or an
-/// index of the sub-select's table, in key order and seeks with each key); the engine's
-/// planner has no sub-select IN term, it scans the table and tests each row. A read of one
-/// table with such a term runs C's program.
-pub(crate) fn in_subquery_index_read_program(
+/// where.c may drive the loop of a table with the values of `x IN (...)` when x is the rowid
+/// or the first column of an index (codeINTerm walks the ephemeral IN table, or an index of
+/// the sub-select's table, in key order, backwards for a DESC column, and seeks with each
+/// key), and which index it drives, if any, is its cost decision. The engine's planner has no
+/// sub-select IN term and weighs IN lists its own way, so the rows came out in another
+/// order. A read of one table with such a term runs C's program.
+pub(crate) fn in_operator_index_read_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
@@ -1652,7 +1653,12 @@ pub(crate) fn in_subquery_index_read_program(
     let indexes = inner.db_set.slot(db_id)?.schema.indexes_for_table(&table.name);
     let label = alias.as_deref().unwrap_or(&name.name);
     let drives_loop = |expr: &Expr| {
-        let Expr::InSubquery { expr: lhs, negated: false, .. } = expr else { return false };
+        let lhs = match expr {
+            Expr::InSubquery { expr, negated: false, .. }
+            | Expr::InTable { expr, negated: false, .. } => expr,
+            Expr::InList { expr, list, negated: false } if list.len() > 1 => expr,
+            _ => return false,
+        };
         let Expr::Column(col) = lhs.as_ref() else { return false };
         if col.table.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(label)) {
             return false;
@@ -1660,6 +1666,7 @@ pub(crate) fn in_subquery_index_read_program(
         match table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(&col.column)) {
             Some(pos) => {
                 table.rowid_alias_col == Some(pos)
+                    || (table.without_rowid && table.without_rowid_pk_cols.first().is_some_and(|ic| ic.col_idx == Some(pos)))
                     || indexes.iter().any(|idx| {
                         idx.where_clause.is_none()
                             && idx.columns.first().is_some_and(|ic| ic.col_idx == Some(pos))
