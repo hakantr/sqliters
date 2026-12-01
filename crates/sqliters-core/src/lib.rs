@@ -8979,7 +8979,9 @@ fn refine_prepare_error(
         && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
             cgen::c_prepare_diagnostic(inner, sql)
         && code == ErrorCode::Error as i32
-        && (message.starts_with("misuse of aggregate") || message.starts_with("aggregate functions are not allowed"))
+        && (message.starts_with("misuse of aggregate")
+            || message.starts_with("misuse of aliased aggregate")
+            || message.starts_with("aggregate functions are not allowed"))
     {
         let e = SqliteError::with_extended(code, message);
         return match usize::try_from(offset) {
@@ -11923,7 +11925,15 @@ impl Statement {
         };
         let mut artifacts = match nested_from_artifacts.unwrap_or_else(|| try_compile(inner, stmt_opt.clone())) {
             Ok(a) => {
-                if let Some(Stmt::Select(sel)) = &stmt_opt
+                let select = match &stmt_opt {
+                    Some(Stmt::Select(sel)) => Some(sel),
+                    Some(Stmt::Insert(ins)) => match &ins.source {
+                        sqliters_syntax::InsertSource::Select(sel) => Some(sel.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(sel) = select
                     && let Some(err) = c_rejects_aggregate_order_by(inner, sel, &raw_sql)
                 {
                     tr_failed(inner);
