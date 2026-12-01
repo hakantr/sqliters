@@ -14,6 +14,65 @@
     clippy::while_let_loop
 )]
 
+/// `cli_output_capture`: while it is set (`.testcase`, `.output memory`), the text the shell
+/// writes to stdout or stderr through cli_printf()/cli_puts()/cli_write() is appended to it
+/// instead.
+static CLI_OUTPUT_CAPTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+fn cli_output_capture() -> std::sync::MutexGuard<'static, Option<Vec<u8>>> {
+    CLI_OUTPUT_CAPTURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Appends `b` to the capture; false when no capture is active.
+pub fn capture_append(b: &[u8]) -> bool {
+    match cli_output_capture().as_mut() {
+        Some(v) => {
+            v.extend_from_slice(b);
+            true
+        }
+        None => false,
+    }
+}
+
+/// `cli_output_capture = sqlite3_str_new(0)` (any previous capture is dropped).
+pub fn capture_begin() {
+    *cli_output_capture() = Some(Vec::new());
+}
+
+/// Ends the capture, returning its text.
+pub fn capture_end() -> Option<Vec<u8>> {
+    cli_output_capture().take()
+}
+
+/// The captured text so far (`sqlite3_str_value(cli_output_capture)`), if capturing.
+pub fn capture_value() -> Option<Vec<u8>> {
+    cli_output_capture().clone()
+}
+
+/// `cli_printf(stderr, ...)`: captured while a capture is active.
+macro_rules! ceprint {
+    ($($arg:tt)*) => {{
+        let text = format!($($arg)*);
+        if !$crate::capture_append(text.as_bytes()) {
+            eprint!("{text}");
+        }
+    }};
+}
+
+/// `cli_printf(stderr, "...\n", ...)`.
+macro_rules! ceprintln {
+    () => {
+        ceprint!("\n")
+    };
+    ($($arg:tt)*) => {{
+        let mut text = format!($($arg)*);
+        text.push('\n');
+        if !$crate::capture_append(text.as_bytes()) {
+            eprint!("{text}");
+        }
+    }};
+}
+
 mod completion;
 mod shell_funcs;
 #[cfg(unix)]
@@ -177,8 +236,6 @@ pub struct Mode {
 pub enum Redirect {
     File(io::BufWriter<File>),
     Pipe(Child),
-    /// `.output memory`: the text is kept until `.output --show`.
-    Memory(Vec<u8>),
     Null,
 }
 
@@ -376,19 +433,40 @@ pub struct ShellState {
     #[cfg(unix)]
     pub fsdir_max_length: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pub exit_code: Option<i32>,
+    /// `nTestRun` / `nTestErr`: the `.check` commands run and failed.
+    pub n_test_run: u32,
+    pub n_test_err: u32,
+    /// `zTestcase`: the name of the active `.testcase` (empty: none).
+    pub z_testcase: String,
+    /// The sink `p->out` is while a capture is active.
+    pub capture_writer: CaptureWriter,
+}
+
+/// Writes into `cli_output_capture`.
+#[derive(Default)]
+pub struct CaptureWriter;
+
+impl Write for CaptureWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        capture_append(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl ShellState {
     /// `p->out`.
     pub fn out(&mut self) -> &mut dyn Write {
         match &mut self.redirect {
+            None if cli_output_capture().is_some() => &mut self.capture_writer,
             None => &mut self.stdout,
             Some(Redirect::File(f)) => f,
             Some(Redirect::Pipe(_)) => match &mut self.pipe_out {
                 Some(w) => w,
                 None => &mut self.stdout,
             },
-            Some(Redirect::Memory(v)) => v,
             Some(Redirect::Null) => &mut self.stdout,
         }
     }
@@ -404,9 +482,33 @@ impl ShellState {
         self.out_bytes(s.as_bytes());
     }
 
+    /// `sqlite3_fgets(zLine, 2000, p->in)`: the next raw line of input with its newline (at
+    /// most 1999 bytes), `None` at the end of the input.
+    pub fn read_raw_input_line(&mut self) -> Option<Vec<u8>> {
+        let r = self.input.as_mut()?;
+        let mut line = Vec::new();
+        while line.len() < 1999 {
+            let Ok(buf) = r.fill_buf() else { break };
+            if buf.is_empty() {
+                break;
+            }
+            let room = 1999 - line.len();
+            let window = &buf[..buf.len().min(room)];
+            let n = window.iter().position(|&c| c == b'\n').map_or(window.len(), |i| i + 1);
+            line.extend_from_slice(&window[..n]);
+            r.consume(n);
+            if line.ends_with(b"\n") {
+                break;
+            }
+        }
+        if line.is_empty() { None } else { Some(line) }
+    }
+
     /// `cli_printf(stdout, ...)`.
     pub fn stdouts(&mut self, s: &str) {
-        let _ = self.stdout.write_all(s.as_bytes());
+        if !capture_append(s.as_bytes()) {
+            let _ = self.stdout.write_all(s.as_bytes());
+        }
     }
 
     pub fn has_flag(&self, f: u32) -> bool {
@@ -588,15 +690,15 @@ impl ShellState {
         {
             let i = self.dot.ai_ofst[i_arg];
             let n_prompt = brief.len() + 5;
-            eprintln!("{loc} {}", self.dot.z_orig);
+            ceprintln!("{loc} {}", self.dot.z_orig);
             if i > n_prompt {
-                eprintln!("{loc} {:w$}{brief} ---^", "", w = 1 + i - n_prompt);
+                ceprintln!("{loc} {:w$}{brief} ---^", "", w = 1 + i - n_prompt);
             } else {
-                eprintln!("{loc} {:i$}^--- {brief}", "");
+                ceprintln!("{loc} {:i$}^--- {brief}", "");
             }
         }
         if let Some(d) = z_detail {
-            eprintln!("{loc} {d}");
+            ceprintln!("{loc} {d}");
         }
     }
 
@@ -604,7 +706,7 @@ impl ShellState {
     pub fn fail_if_safe_mode(&mut self, msg: &str) -> bool {
         if self.b_safe_mode {
             let loc = self.error_location();
-            eprintln!("{loc} {msg}");
+            ceprintln!("{loc} {msg}");
             self.exit_code = Some(1);
             return true;
         }
@@ -642,13 +744,14 @@ impl ShellState {
                 }
                 let _ = f.flush();
             }
-            Some(Redirect::Null | Redirect::Memory(_)) | None => {
+            Some(Redirect::Null) | None => {
                 if self.mode.e_mode == MODE_WWW {
                     self.stdouts("</PRE></BODY></HTML>\n");
                 }
             }
         }
         self.outfile.clear();
+        capture_end();
     }
 
     /// The database file name of the active connection (`p->pAuxDb->zDbFilename`).
@@ -692,7 +795,7 @@ impl ShellState {
                         | sqliters::ErrorCode::Misuse => e.message.clone(),
                         _ => "unable to open database file".to_owned(),
                     };
-                    eprintln!(
+                    ceprintln!(
                         "Error: unable to open database \"{}\": {}",
                         name.as_deref().unwrap_or(""),
                         msg
@@ -703,14 +806,14 @@ impl ShellState {
                     }
                     match Connection::open_in_memory() {
                         Ok(c) => {
-                            eprintln!(
+                            ceprintln!(
                                 "Notice: using substitute in-memory database instead of \"{}\"",
                                 name.as_deref().unwrap_or("")
                             );
                             self.db = Some(c);
                         }
                         Err(_) => {
-                            eprintln!("Also: unable to open substitute in-memory database.");
+                            ceprintln!("Also: unable to open substitute in-memory database.");
                             self.exit_code = Some(1);
                             return false;
                         }
@@ -769,7 +872,7 @@ fn open_connection(
                 if let Ok(data) = std::fs::read(path)
                 {
                     if let Err(e) = c.deserialize(&data, false) {
-                        eprintln!("Error: sqlite3_deserialize() returns {}", e.code as i32);
+                        ceprintln!("Error: sqlite3_deserialize() returns {}", e.code as i32);
                     }
                     if sz_max > 0 {
                         let _ = c.file_control_size_limit("main", sz_max);
@@ -1163,7 +1266,7 @@ pub fn boolean_value(z_arg: &str) -> i32 {
     if z_arg.eq_ignore_ascii_case("off") || z_arg.eq_ignore_ascii_case("no") {
         return 0;
     }
-    eprintln!("ERROR: Not a boolean value: \"{z_arg}\". Assuming \"no\".");
+    ceprintln!("ERROR: Not a boolean value: \"{z_arg}\". Assuming \"no\".");
     0
 }
 
@@ -1491,7 +1594,7 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
             // The scan-status styles are "not available in this build" of the C shell either:
             // the message goes to stderr and the SQL line fails with the connection's
             // (unset) error message.
-            eprintln!("Stats query failed: not available in this build");
+            ceprintln!("Stats query failed: not available in this build");
             let _ = stmt.finalize();
             return Err(ShellSqlError {
                 err: SqliteError::new(sqliters::ErrorCode::Error, "not an error"),
@@ -1666,7 +1769,7 @@ pub fn run_one_sql_line(
             } else {
                 format!("{kind}:")
             };
-            eprintln!("{prefix} {tail}");
+            ceprintln!("{prefix} {tail}");
             1
         }
         Ok(()) => {
@@ -1687,16 +1790,19 @@ pub fn run_one_sql_line(
 /// `echo_group_input()`.
 fn echo_group_input(p: &mut ShellState, z: &[u8]) {
     if p.mode.m_flags & MFLG_ECHO != 0 {
+        // (.echo should not be captured by .testcase)
+        let saved = capture_end();
         p.out_bytes(z);
         p.out_bytes(b"\n");
         let _ = p.out().flush();
+        *cli_output_capture() = saved;
     }
 }
 
 /// `process_input()`: reads `p.input` to its end. Returns true when there was an error.
 pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
     if p.input_nesting == MAX_INPUT_NESTING {
-        eprintln!(
+        ceprintln!(
             "{z_src}: Input nesting limit ({MAX_INPUT_NESTING}) reached at line {}. Check recursion.",
             p.lineno
         );
@@ -1899,7 +2005,7 @@ fn process_sqliterc(p: &mut ShellState, override_file: Option<&str>) {
         match find_home_dir() {
             Some(h) => rc_file = Some(format!("{h}/.sqliterc")),
             None => {
-                eprintln!("-- warning: cannot find home directory; cannot read ~/.sqliterc");
+                ceprintln!("-- warning: cannot find home directory; cannot read ~/.sqliterc");
                 return;
             }
         }
@@ -1911,7 +2017,7 @@ fn process_sqliterc(p: &mut ShellState, override_file: Option<&str>) {
         Ok(f) => {
             p.input = Some(Box::new(BufReader::new(f)));
             if p.stdin_is_interactive {
-                eprintln!("-- Loading resources from {rc_file}");
+                ceprintln!("-- Loading resources from {rc_file}");
             }
             if process_input(p, &rc_file) && p.bail_on_error {
                 p.exit_code = Some(1);
@@ -1919,7 +2025,7 @@ fn process_sqliterc(p: &mut ShellState, override_file: Option<&str>) {
         }
         Err(_) => {
             if override_file.is_some() {
-                eprintln!("cannot open: \"{rc_file}\"");
+                ceprintln!("cannot open: \"{rc_file}\"");
                 if p.bail_on_error {
                     p.exit_code = Some(1);
                 }
@@ -1982,15 +2088,15 @@ const Z_OPTIONS: &str = concat!(
 
 /// `usage()`.
 fn usage(argv0: &str, show_detail: bool) {
-    eprint!(
+    ceprint!(
         "Usage: {argv0} [OPTIONS] [FILENAME [SQL...]]\n\
          FILENAME is the name of an SQLite database. A new database is created\n\
          if the file does not previously exist. Defaults to :memory:.\n"
     );
     if show_detail {
-        eprint!("OPTIONS include:\n{Z_OPTIONS}");
+        ceprint!("OPTIONS include:\n{Z_OPTIONS}");
     } else {
-        eprintln!("Use the -help option for additional information");
+        ceprintln!("Use the -help option for additional information");
     }
 }
 
@@ -2081,6 +2187,10 @@ fn shell_main(argv: &[String]) -> i32 {
         #[cfg(unix)]
         fsdir_max_length: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(dotcmd::LIMIT_DEFAULTS[0])),
         exit_code: None,
+        n_test_run: 0,
+        n_test_err: 0,
+        z_testcase: String::new(),
+        capture_writer: CaptureWriter,
     };
     let mut z_init_file: Option<String> = None;
     let mut warn_inmemory_db = false;
@@ -2093,7 +2203,7 @@ fn shell_main(argv: &[String]) -> i32 {
     macro_rules! option_value {
         ($i:expr) => {{
             if $i >= argc {
-                eprintln!("{}: Error: missing argument to {}", argv0, argv[argc - 1]);
+                ceprintln!("{}: Error: missing argument to {}", argv0, argv[argc - 1]);
                 return 1;
             }
             argv[$i].as_str()
@@ -2139,6 +2249,7 @@ fn shell_main(argv: &[String]) -> i32 {
                 i += 1;
                 let n = atoi(option_value!(i));
                 if n < 2 {
+                    // (sqlite3_fprintf(stderr): not captured)
                     eprintln!("minimum --screenwidth is 2");
                     return 1;
                 }
@@ -2149,7 +2260,7 @@ fn shell_main(argv: &[String]) -> i32 {
                 let v = option_value!(i);
                 if z == "-vfs" && !matches!(v, "unix" | "unix-none" | "unix-dotfile" | "unix-excl")
                 {
-                    eprintln!("no such VFS: \"{v}\"");
+                    ceprintln!("no such VFS: \"{v}\"");
                     return 1;
                 }
                 if z == "-cmdline-edit" {
@@ -2261,7 +2372,7 @@ fn shell_main(argv: &[String]) -> i32 {
                 {
                     Some(k) => p.mode.spec.e_esc = k as u8,
                     None => {
-                        eprintln!(
+                        ceprintln!(
                             "unknown control character escape mode \"{z_esc}\" - choices: {}",
                             dotcmd::QRF_ESC_NAMES.join(" ")
                         );
@@ -2356,8 +2467,8 @@ fn shell_main(argv: &[String]) -> i32 {
                 p.b_safe_mode_persist = true;
             }
             _ => {
-                eprintln!("{argv0}: Error: unknown option: {z}");
-                eprintln!("Use -help for a list of options.");
+                ceprintln!("{argv0}: Error: unknown option: {z}");
+                ceprintln!("Use -help for a list of options.");
                 return finish(&mut p, 1);
             }
         }
@@ -2460,12 +2571,25 @@ pub fn source_id() -> &'static str {
 
 /// The tail of `main()`: closes everything and returns the exit code.
 fn finish(p: &mut ShellState, rc: i32) -> i32 {
+    let mut rc = rc;
     p.output_reset();
     let _ = p.stdout.flush();
     if let Some(db) = p.db.take()
         && let Err(e) = db.try_close()
     {
-        eprintln!("Error: sqlite3_close() returns {}: {}", 5, e);
+        ceprintln!("Error: sqlite3_close() returns {}: {}", 5, e);
+    }
+    if p.n_test_run != 0 {
+        let _ = write!(
+            p.stdout,
+            "{} test{} run with {} error{}\n",
+            p.n_test_run,
+            if p.n_test_run == 1 { "" } else { "s" },
+            p.n_test_err,
+            if p.n_test_err == 1 { "" } else { "s" }
+        );
+        let _ = p.stdout.flush();
+        rc = i32::from(p.n_test_err > 0);
     }
     rc
 }

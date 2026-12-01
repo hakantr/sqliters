@@ -87,13 +87,13 @@ impl ImportCtx {
                     break;
                 }
                 if pc == c_quote && c != i32::from(b'\r') {
-                    eprintln!(
+                    ceprintln!(
                         "{}:{}: unescaped {} character",
                         self.z_file, self.n_line, c_quote as u8 as char
                     );
                 }
                 if c == EOF {
-                    eprintln!(
+                    ceprintln!(
                         "{}:{}: unterminated {}-quoted field",
                         self.z_file, start_line, c_quote as u8 as char
                     );
@@ -336,7 +336,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
     }
     let Some(z_table) = z_table else {
         let loc = p.error_location();
-        eprintln!(
+        ceprintln!(
             "{loc} Missing {} argument\n",
             if z_file.is_none() { "FILE" } else { "TABLE" }
         );
@@ -353,7 +353,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
         };
     }
     if c_col_sep & 0x80 != 0 {
-        eprintln!("Error: .import column separator must be ASCII");
+        ceprintln!("Error: .import column separator must be ASCII");
         return 1;
     }
     if c_row_sep == 0 {
@@ -366,7 +366,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
         c_row_sep = i32::from(b'\n');
     }
     if c_row_sep & 0x80 != 0 {
-        eprintln!("Error: .import row separator must be ASCII");
+        ceprintln!("Error: .import row separator must be ASCII");
         return 1;
     }
     let mut ctx_file = z_file.clone();
@@ -389,14 +389,14 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
                     Some(o) => input = Box::new(BufReader::new(o)),
                     None => {
                         let loc = p.error_location();
-                        eprintln!("{loc} cannot open \"{z_file}\"");
+                        ceprintln!("{loc} cannot open \"{z_file}\"");
                         return 1;
                     }
                 }
             }
             Err(_) => {
                 let loc = p.error_location();
-                eprintln!("{loc} cannot open \"{z_file}\"");
+                ceprintln!("{loc} cannot open \"{z_file}\"");
                 return 1;
             }
         }
@@ -437,7 +437,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
             let saved = p.lineno;
             p.lineno = i_start;
             let loc = p.error_location();
-            eprintln!("{loc} Content terminator \"{}\" not found.", &z_file[2..]);
+            ceprintln!("{loc} Content terminator \"{}\" not found.", &z_file[2..]);
             p.lineno = saved;
             return 1;
         }
@@ -449,7 +449,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
             Ok(f) if f.metadata().is_ok_and(|m| !m.is_dir()) => input = Box::new(BufReader::new(f)),
             _ => {
                 let loc = p.error_location();
-                eprintln!("{loc} cannot open \"{z_file}\"");
+                ceprintln!("{loc} cannot open \"{z_file}\"");
                 return 1;
             }
         }
@@ -505,13 +505,13 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
             }
             let (col_defs, renames) = auto_columns(&names);
             if let Some(r) = renames {
-                eprintln!(
+                ceprintln!(
                     "Columns renamed during .import {} due to duplicates:\n{r}",
                     s_ctx.z_file
                 );
             }
             let Some(col_defs) = col_defs else {
-                eprintln!("{}: empty file", s_ctx.z_file);
+                ceprintln!("{}: empty file", s_ctx.z_file);
                 finish_child(&mut child);
                 return 1;
             };
@@ -524,7 +524,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
                 p.outs(&format!("{z_create}\n"));
             }
             if let Err(e) = p.db().execute_batch(&z_create) {
-                eprintln!("{z_create} failed:\n{}", e.message);
+                ceprintln!("{z_create} failed:\n{}", e.message);
                 finish_child(&mut child);
                 return 1;
             }
@@ -549,7 +549,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
         },
         Ok(None) => 0,
         Err(e) => {
-            eprintln!("Error: {}", e.message);
+            ceprintln!("Error: {}", e.message);
             finish_child(&mut child);
             return 1;
         }
@@ -572,7 +572,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
     let mut stmt = match p.db().prepare(&z_sql) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Error: {}", e.message);
+            ceprintln!("Error: {}", e.message);
             finish_child(&mut child);
             return 1;
         }
@@ -610,7 +610,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
                 if i == 0 && matches!(z.as_deref(), Some("\n" | "\r\n")) {
                     break;
                 }
-                eprintln!(
+                ceprintln!(
                     "{}:{}: expected {} columns but found {} - filling the rest with NULL",
                     s_ctx.z_file,
                     start_line,
@@ -633,7 +633,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
                     break;
                 }
             }
-            eprintln!(
+            ceprintln!(
                 "{}:{}: expected {} columns but found {} - extras ignored",
                 s_ctx.z_file, start_line, n_col, i
             );
@@ -642,7 +642,7 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
             let r1 = stmt.step().map(|_| ());
             let r2 = stmt.reset();
             if let Err(e) = r1.and(r2) {
-                eprintln!(
+                ceprintln!(
                     "{}:{}: INSERT failed: {}",
                     s_ctx.z_file, start_line, e.message
                 );

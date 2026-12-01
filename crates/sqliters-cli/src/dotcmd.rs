@@ -636,6 +636,280 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     n
 }
 
+/// `testcase_glob()`: GLOB for `.check --glob`; a run of whitespace in the pattern matches
+/// one or more whitespace characters, `#` matches an optionally signed integer, and trailing
+/// whitespace in the text is ignored.
+fn testcase_glob(z_glob: &[u8], z: &[u8]) -> bool {
+    let at = |s: &[u8], i: usize| s.get(i).copied().unwrap_or(0);
+    let is_space = |c: u8| c.is_ascii_whitespace() || c == 0x0b;
+    let (mut g, mut i) = (0usize, 0usize);
+    loop {
+        let c = at(z_glob, g);
+        if c == 0 {
+            break;
+        }
+        g += 1;
+        if is_space(c) {
+            if !is_space(at(z, i)) {
+                return false;
+            }
+            while is_space(at(z_glob, g)) {
+                g += 1;
+            }
+            while is_space(at(z, i)) {
+                i += 1;
+            }
+        } else if c == b'*' {
+            let mut c = at(z_glob, g);
+            g += 1;
+            while c == b'*' || c == b'?' {
+                if c == b'?' {
+                    let zc = at(z, i);
+                    i += 1;
+                    if zc == 0 {
+                        return false;
+                    }
+                }
+                c = at(z_glob, g);
+                g += 1;
+            }
+            if c == 0 {
+                return true;
+            } else if c == b'[' {
+                while at(z, i) != 0 && !testcase_glob(&z_glob[g - 1..], &z[i..]) {
+                    i += 1;
+                }
+                return at(z, i) != 0;
+            }
+            loop {
+                let mut c2 = at(z, i);
+                i += 1;
+                if c2 == 0 {
+                    return false;
+                }
+                while c2 != c {
+                    c2 = at(z, i);
+                    i += 1;
+                    if c2 == 0 {
+                        return false;
+                    }
+                }
+                if testcase_glob(&z_glob[g.min(z_glob.len())..], &z[i.min(z.len())..]) {
+                    return true;
+                }
+            }
+        } else if c == b'?' {
+            let zc = at(z, i);
+            i += 1;
+            if zc == 0 {
+                return false;
+            }
+        } else if c == b'[' {
+            let mut prior_c = 0u8;
+            let mut seen = false;
+            let mut invert = false;
+            let c = at(z, i);
+            i += 1;
+            if c == 0 {
+                return false;
+            }
+            let mut c2 = at(z_glob, g);
+            g += 1;
+            if c2 == b'^' {
+                invert = true;
+                c2 = at(z_glob, g);
+                g += 1;
+            }
+            if c2 == b']' {
+                if c == b']' {
+                    seen = true;
+                }
+                c2 = at(z_glob, g);
+                g += 1;
+            }
+            while c2 != 0 && c2 != b']' {
+                if c2 == b'-' && at(z_glob, g) != b']' && at(z_glob, g) != 0 && prior_c > 0 {
+                    c2 = at(z_glob, g);
+                    g += 1;
+                    if c >= prior_c && c <= c2 {
+                        seen = true;
+                    }
+                    prior_c = 0;
+                } else {
+                    if c == c2 {
+                        seen = true;
+                    }
+                    prior_c = c2;
+                }
+                c2 = at(z_glob, g);
+                g += 1;
+            }
+            if c2 == 0 || seen == invert {
+                return false;
+            }
+        } else if c == b'#' {
+            if (at(z, i) == b'-' || at(z, i) == b'+') && at(z, i + 1).is_ascii_digit() {
+                i += 1;
+            }
+            if !at(z, i).is_ascii_digit() {
+                return false;
+            }
+            i += 1;
+            while at(z, i).is_ascii_digit() {
+                i += 1;
+            }
+        } else {
+            let zc = at(z, i);
+            i += 1;
+            if c != zc {
+                return false;
+            }
+        }
+    }
+    while is_space(at(z, i)) {
+        i += 1;
+    }
+    at(z, i) == 0
+}
+
+/// `dotCmdCheck()`: `.check [OPTIONS] PATTERN` verifies the output captured since `.testcase`.
+fn dot_cmd_check(p: &mut ShellState) -> i32 {
+    let n_arg = p.dot.n_arg;
+    let az = p.dot.az_arg.clone();
+    let i_start = p.lineno;
+    if p.z_testcase.is_empty() {
+        p.dot_cmd_error(0, Some("no .testcase is active"), None);
+        return 1;
+    }
+    let mut b_keep = false;
+    let mut z_check: Option<String> = None;
+    let mut e_check = 0;
+    for i in 1..n_arg {
+        let z_full = az[i].as_str();
+        let z = if z_full.starts_with("--") && z_full.len() > 2 { &z_full[1..] } else { z_full };
+        if z == "-keep" {
+            b_keep = true;
+        } else if z == "-show" {
+            if let Some(b) = crate::capture_value() {
+                let _ = p.stdout.write_all(&b);
+            }
+            b_keep = true;
+        } else if let Some(k) = z.strip_prefix('-').and_then(|o| ["glob", "notglob", "exact"].iter().position(|x| *x == o)) {
+            if e_check != 0 && e_check != k + 1 {
+                p.dot_cmd_error(i, Some("incompatible with prior options"), None);
+                return 1;
+            }
+            e_check = k + 1;
+        } else if z_check.is_some() {
+            p.dot_cmd_error(i, Some("unknown option"), None);
+            return 1;
+        } else {
+            z_check = Some(az[i].clone());
+        }
+    }
+    let Some(z_check) = z_check else {
+        p.dot_cmd_error(0, Some("no PATTERN specified"), None);
+        return 1;
+    };
+    let z_test = crate::capture_value().unwrap_or_default();
+    p.n_test_run += 1;
+    let z_pattern: Vec<u8> = if let Some(end_mark) = z_check.strip_prefix("<<").filter(|m| !m.is_empty()) {
+        // (the pattern is the lines that follow, up to one beginning with ENDMARK)
+        let mut pattern = Vec::new();
+        while let Some(line) = p.read_raw_input_line() {
+            if line.contains(&b'\n') {
+                p.lineno += 1;
+            }
+            if line.starts_with(end_mark.as_bytes()) {
+                break;
+            }
+            pattern.extend_from_slice(&line);
+        }
+        pattern
+    } else {
+        z_check.clone().into_bytes()
+    };
+    let is_ok = match e_check {
+        1 | 2 => {
+            let mut glob = b"*".to_vec();
+            glob.extend_from_slice(&z_pattern);
+            glob.push(b'*');
+            testcase_glob(&glob, &z_test) == (e_check == 1)
+        }
+        3 => z_test == z_pattern,
+        _ => {
+            // leading and trailing \n and \r are skipped on both sides
+            let trim = |s: &[u8]| -> Vec<u8> {
+                let mut a = 0;
+                while a < s.len() && matches!(s[a], b'\n' | b'\r') {
+                    a += 1;
+                }
+                let mut b = s.len();
+                while b > a && matches!(s[b - 1], b'\n' | b'\r') {
+                    b -= 1;
+                }
+                s[a..b].to_vec()
+            };
+            trim(&z_pattern) == trim(&z_test)
+        }
+    };
+    if !is_ok {
+        // (sqlite3_fprintf(stderr): not captured)
+        eprintln!(
+            "{}:{}: .check failed for testcase {}",
+            p.z_in_file.as_deref().unwrap_or("(null)"),
+            i_start,
+            p.z_testcase
+        );
+        p.n_test_err += 1;
+        eprintln!("Expected: [{}]", String::from_utf8_lossy(&z_pattern));
+        eprintln!("Got:      [{}]", String::from_utf8_lossy(&z_test));
+    }
+    if !b_keep {
+        p.output_reset();
+        p.z_testcase.clear();
+    }
+    0
+}
+
+/// `dotCmdTestcase()`: `.testcase [--error-prefix TEXT] NAME` starts capturing the output.
+fn dot_cmd_testcase(p: &mut ShellState) -> i32 {
+    let n_arg = p.dot.n_arg;
+    let az = p.dot.az_arg.clone();
+    let mut z_name: Option<String> = None;
+    let mut i = 1;
+    while i < n_arg {
+        let z_full = az[i].as_str();
+        let z = if z_full.starts_with("--") && z_full.len() > 2 { &z_full[1..] } else { z_full };
+        if option_match(z, "error-prefix") {
+            if i + 1 >= n_arg {
+                p.dot_cmd_error(i, Some("missing argument"), None);
+                return 1;
+            }
+            i += 1;
+            p.z_err_prefix = if az[i].is_empty() { None } else { Some(az[i].clone()) };
+        } else if z_name.is_some() {
+            p.dot_cmd_error(i, Some("unknown option"), None);
+            return 1;
+        } else {
+            z_name = Some(az[i].clone());
+        }
+        i += 1;
+    }
+    p.output_reset();
+    crate::capture_begin();
+    // (zTestcase is a 30-byte buffer)
+    let name = z_name.unwrap_or_else(|| {
+        format!("{}:{}", p.z_in_file.as_deref().unwrap_or("(null)"), p.lineno)
+    });
+    let mut end = name.len().min(29);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    p.z_testcase = name[..end].to_owned();
+    0
+}
+
 /// `displayLinuxIoStats()`: the lines of /proc/PID/io the shell knows, relabelled.
 fn display_linux_io_stats(p: &mut ShellState) {
     const A_TRANS: [(&str, &str); 7] = [
@@ -1383,7 +1657,7 @@ fn open_out_file(z_file: &str) -> Option<std::fs::File> {
     match std::fs::File::create(z_file) {
         Ok(f) => Some(f),
         Err(_) => {
-            eprintln!("Error: cannot open \"{z_file}\"");
+            ceprintln!("Error: cannot open \"{z_file}\"");
             None
         }
     }
@@ -1401,7 +1675,7 @@ fn dot_cmd_output(p: &mut ShellState) -> i32 {
     }
     let mut b_once = 0;
     if c == b'e' || c == b'w' {
-        eprintln!("Error: .{} is not supported by this shell", az[0]);
+        ceprintln!("Error: .{} is not supported by this shell", az[0]);
         return 1;
     } else if n >= 2 && pfx(&az[0], "once") {
         b_once = 1;
@@ -1422,11 +1696,11 @@ fn dot_cmd_output(p: &mut ShellState) -> i32 {
                 bom = true;
             } else if z == "-plain" {
             } else if c == b'o' && matches!(z, "-e" | "-w" | "-x") {
-                eprintln!("Error: .{} {z} is not supported by this shell", az[0]);
+                ceprintln!("Error: .{} {z} is not supported by this shell", az[0]);
                 return 1;
             } else if z == "-show" {
-                if let Some(Redirect::Memory(buf)) = &p.redirect {
-                    let b = buf.clone();
+                // (sqlite3_fprintf(stdout): not captured)
+                if let Some(b) = crate::capture_value() {
                     let _ = p.stdout.write_all(&b);
                 }
             } else if z == "-keep" {
@@ -1485,7 +1759,7 @@ fn dot_cmd_output(p: &mut ShellState) -> i32 {
     }
     let Some(z_file) = z_file else { return 0 };
     if z_file == "memory" {
-        p.redirect = Some(Redirect::Memory(Vec::new()));
+        crate::capture_begin();
         return 0;
     }
     if let Some(cmd) = z_file.strip_prefix('|') {
@@ -1506,7 +1780,7 @@ fn dot_cmd_output(p: &mut ShellState) -> i32 {
                 p.outfile = z_file.clone();
             }
             Err(_) => {
-                eprintln!("Error: cannot open pipe \"{cmd}\"");
+                ceprintln!("Error: cannot open pipe \"{cmd}\"");
                 return 1;
             }
         }
@@ -1523,7 +1797,7 @@ fn dot_cmd_output(p: &mut ShellState) -> i32 {
     } else {
         match open_out_file(&z_file) {
             None => {
-                eprintln!("Error: cannot write to \"{z_file}\"");
+                ceprintln!("Error: cannot write to \"{z_file}\"");
                 return 1;
             }
             Some(f) => {
@@ -1717,7 +1991,7 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
             }
             Ok(None) => {}
             // shellPrepare()
-            Err(e) => eprintln!("sql error: {} ({})", e.message, e.code as i32),
+            Err(e) => ceprintln!("sql error: {} ({})", e.message, e.code as i32),
         }
     }
     let data_only = p.has_flag(SHFLG_DUMP_DATA_ONLY);
@@ -1830,12 +2104,12 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
         } else if option_match(a, "nosys") {
             b_no_sys = true;
         } else if a.starts_with('-') {
-            eprintln!("Unknown option: \"{a}\"");
+            ceprintln!("Unknown option: \"{a}\"");
             return 1;
         } else if z_name.is_none() {
             z_name = Some(a.clone());
         } else {
-            eprintln!("Usage: .schema ?--indent? ?--nosys? ?LIKE-PATTERN?");
+            ceprintln!("Usage: .schema ?--indent? ?--nosys? ?LIKE-PATTERN?");
             return 1;
         }
     }
@@ -1854,7 +2128,7 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
     let dbs = match database_list(p.db()) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("Error: {}", e.message);
+            ceprintln!("Error: {}", e.message);
             return 1;
         }
     };
@@ -1877,9 +2151,9 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
                 // save_err_msg(db, "in prepare", rc, zSql) through shellEmitError().
                 let rc = e.code as i32;
                 if rc > 1 {
-                    eprintln!("Error: in prepare, {} ({rc})", e.message);
+                    ceprintln!("Error: in prepare, {} ({rc})", e.message);
                 } else {
-                    eprintln!("Error: in prepare, {}", e.message);
+                    ceprintln!("Error: in prepare, {}", e.message);
                 }
                 return 1;
             }
@@ -1997,7 +2271,7 @@ fn dot_cmd_dbtotxt(p: &mut ShellState) -> i32 {
     };
     let fail = |msg: Option<String>| {
         if let Some(m) = msg {
-            eprintln!("ERROR: {m}");
+            ceprintln!("ERROR: {m}");
         }
         1
     };
@@ -2173,7 +2447,7 @@ fn trace_output_file_open(p: &mut ShellState, z_file: &str) -> Option<crate::Tra
             Ok(f) => Some(crate::TraceOut::File(std::sync::Arc::new(std::sync::Mutex::new(f)))),
             Err(_) => {
                 let _ = p.stdout.flush();
-                eprintln!("Error: cannot open \"{z_file}\"");
+                ceprintln!("Error: cannot open \"{z_file}\"");
                 None
             }
         }
@@ -2182,7 +2456,7 @@ fn trace_output_file_open(p: &mut ShellState, z_file: &str) -> Option<crate::Tra
 
 fn unsupported(p: &mut ShellState, name: &str) -> i32 {
     let _ = p.stdout.flush();
-    eprintln!("Error: the \".{name}\" command is not supported by this shell");
+    ceprintln!("Error: the \".{name}\" command is not supported by this shell");
     1
 }
 
@@ -2213,7 +2487,7 @@ fn meta_command_body(
                     zf.as_str()
                 };
                 if z == "-append" {
-                    eprintln!("Error: the appendvfs is not supported by this shell");
+                    ceprintln!("Error: the appendvfs is not supported by this shell");
                     return 1;
                 } else if z == "-async" {
                     b_async = true;
@@ -2231,12 +2505,12 @@ fn meta_command_body(
                 z_db = z_dest;
                 z_dest = Some(zf);
             } else {
-                eprintln!("Usage: .backup ?DB? ?OPTIONS? FILENAME");
+                ceprintln!("Usage: .backup ?DB? ?OPTIONS? FILENAME");
                 return 1;
             }
         }
         let Some(z_dest) = z_dest else {
-            eprintln!("missing FILENAME argument on .backup");
+            ceprintln!("missing FILENAME argument on .backup");
             return 1;
         };
         let z_db = z_db.unwrap_or("main");
@@ -2246,7 +2520,7 @@ fn meta_command_body(
         ) {
             Ok(d) => d,
             Err(_) => {
-                eprintln!("Error: cannot open \"{z_dest}\"");
+                ceprintln!("Error: cannot open \"{z_dest}\"");
                 return 1;
             }
         };
@@ -2259,7 +2533,7 @@ fn meta_command_body(
         match run_backup(p.db(), z_db, &dest, "main", false) {
             Ok(()) => rc = 0,
             Err((_, msg)) => {
-                eprintln!("Error: {msg}");
+                ceprintln!("Error: {msg}");
                 rc = 1;
             }
         }
@@ -2268,11 +2542,11 @@ fn meta_command_body(
         if n_arg == 2 {
             p.bail_on_error = boolean_value(&az[1]) != 0;
         } else {
-            eprintln!("Usage: .bail on|off");
+            ceprintln!("Usage: .bail on|off");
             rc = 1;
         }
     } else if c == b'b' && n >= 3 && pfx(a0, "binary") {
-        eprintln!("The \".binary\" command is deprecated.");
+        ceprintln!("The \".binary\" command is deprecated.");
         rc = 1;
     } else if c == b'b' && n >= 3 && pfx(a0, "breakpoint") {
     } else if c == b'c' && a0 == "cd" {
@@ -2281,11 +2555,11 @@ fn meta_command_body(
         }
         if n_arg == 2 {
             if std::env::set_current_dir(&az[1]).is_err() {
-                eprintln!("Cannot change to directory \"{}\"", az[1]);
+                ceprintln!("Cannot change to directory \"{}\"", az[1]);
                 rc = 1;
             }
         } else {
-            eprintln!("Usage: .cd DIRECTORY");
+            ceprintln!("Usage: .cd DIRECTORY");
             rc = 1;
         }
     } else if c == b'c' && n >= 3 && pfx(a0, "changes") {
@@ -2296,11 +2570,11 @@ fn meta_command_body(
                 p.shell_flgs &= !SHFLG_COUNT_CHANGES;
             }
         } else {
-            eprintln!("Usage: .changes on|off");
+            ceprintln!("Usage: .changes on|off");
             rc = 1;
         }
     } else if c == b'c' && n >= 3 && pfx(a0, "check") {
-        return unsupported(p, "check");
+        rc = dot_cmd_check(p);
     } else if c == b'c' && pfx(a0, "clone") {
         return unsupported(p, "clone");
     } else if c == b'c' && pfx(a0, "connection") {
@@ -2339,20 +2613,20 @@ fn meta_command_body(
             let i = usize::from(az[2].as_bytes()[0] - b'0');
             if i >= p.aux.len() {
             } else if p.i_aux == i {
-                eprintln!("cannot close the active database connection");
+                ceprintln!("cannot close the active database connection");
                 rc = 1;
             } else if let Some(db) = p.aux[i].db.take() {
                 let _ = db.try_close();
             }
         } else {
-            eprintln!("Usage: .connection [close] [CONNECTION-NUMBER]");
+            ceprintln!("Usage: .connection [close] [CONNECTION-NUMBER]");
             rc = 1;
         }
     } else if c == b'c' && n == 4 && (a0 == "crlf" || a0 == "crnl") {
         if n_arg == 2 {
             p.mode.m_flags &= !MFLG_CRLF;
         }
-        eprintln!(
+        ceprintln!(
             "crlf is {}",
             if p.mode.m_flags & MFLG_CRLF != 0 {
                 "ON"
@@ -2366,7 +2640,7 @@ fn meta_command_body(
         }
         match database_list(p.db()) {
             Err(e) => {
-                eprintln!("Error: {}", e.message);
+                ceprintln!("Error: {}", e.message);
                 rc = 1;
             }
             Ok(list) => {
@@ -2445,7 +2719,7 @@ fn meta_command_body(
                 p.mode.m_flags &= !MFLG_ECHO;
             }
         } else {
-            eprintln!("Usage: .echo on|off");
+            ceprintln!("Usage: .echo on|off");
             rc = 1;
         }
     } else if c == b'e' && pfx(a0, "eqp") {
@@ -2456,13 +2730,18 @@ fn meta_command_body(
                 other => boolean_value(other) as u8,
             };
         } else {
-            eprintln!("Usage: .eqp off|on|trace|trigger|full");
+            ceprintln!("Usage: .eqp off|on|trace|trigger|full");
             rc = 1;
         }
     } else if c == b'e' && pfx(a0, "exit") {
         if n_arg > 1 {
             let code = integer_value(&az[1]) as i32;
             if code != 0 {
+                // cli_exit(): the captured output goes to stdout first
+                if let Some(b) = crate::capture_end() {
+                    let _ = p.stdout.write_all(&b);
+                    let _ = p.stdout.flush();
+                }
                 p.exit_code = Some(code);
                 return 2;
             }
@@ -2486,7 +2765,7 @@ fn meta_command_body(
             na = 1;
         }
         if na != 1 {
-            eprintln!("Usage: .fullschema ?--indent?");
+            ceprintln!("Usage: .fullschema ?--indent?");
             return 1;
         }
         if !p.open_db(false) {
@@ -2561,7 +2840,7 @@ fn meta_command_body(
             p.mode.m_flags |= MFLG_HDR;
             p.mode.spec.e_title = A_MODE_INFO[usize::from(p.mode.e_mode)].e_hdr;
         } else {
-            eprintln!("Usage: .headers off|on|always");
+            ceprintln!("Usage: .headers off|on|always");
             rc = 1;
         }
     } else if c == b'h' && pfx(a0, "help") {
@@ -2656,7 +2935,7 @@ fn meta_command_body(
                 p.stdouts(&format!("{name:>20} {v}\n"));
             }
         } else if n_arg > 3 {
-            eprintln!("Usage: .limit NAME ?NEW-VALUE?");
+            ceprintln!("Usage: .limit NAME ?NEW-VALUE?");
             return 1;
         } else {
             let mut i_limit: Option<usize> = None;
@@ -2667,13 +2946,13 @@ fn meta_command_body(
                     if i_limit.is_none() {
                         i_limit = Some(i);
                     } else {
-                        eprintln!("ambiguous limit: \"{}\"", az[1]);
+                        ceprintln!("ambiguous limit: \"{}\"", az[1]);
                         return 1;
                     }
                 }
             }
             let Some(i_limit) = i_limit else {
-                eprintln!(
+                ceprintln!(
                     "unknown limit: \"{}\"\nenter \".limits\" with no arguments for a list.",
                     az[1]
                 );
@@ -2692,7 +2971,7 @@ fn meta_command_body(
         return unsupported(p, "load");
     } else if c == b'l' && pfx(a0, "log") {
         if n_arg != 2 {
-            eprintln!("Usage: .log FILENAME");
+            ceprintln!("Usage: .log FILENAME");
             rc = 1;
         } else {
             return unsupported(p, "log");
@@ -2701,10 +2980,10 @@ fn meta_command_body(
         rc = dot_cmd_mode(p);
     } else if c == b'n' && a0 == "nonce" {
         if n_arg != 2 {
-            eprintln!("Usage: .nonce NONCE");
+            ceprintln!("Usage: .nonce NONCE");
             rc = 1;
         } else {
-            eprintln!("line {}: incorrect nonce: \"{}\"", p.lineno, az[1]);
+            ceprintln!("line {}: incorrect nonce: \"{}\"", p.lineno, az[1]);
             p.exit_code = Some(1);
             return 1;
         }
@@ -2712,7 +2991,7 @@ fn meta_command_body(
         if n_arg == 2 {
             p.mode.spec.z_null = Some(az[1].clone());
         } else {
-            eprintln!("Usage: .nullvalue STRING");
+            ceprintln!("Usage: .nullvalue STRING");
             rc = 1;
         }
     } else if c == b'o' && pfx(a0, "open") && n >= 2 {
@@ -2731,7 +3010,7 @@ fn meta_command_body(
             if option_match(z, "new") {
                 new_flag = true;
             } else if option_match(z, "append") && !p.b_safe_mode {
-                eprintln!("Error: the appendvfs is not supported by this shell");
+                ceprintln!("Error: the appendvfs is not supported by this shell");
                 return 1;
             } else if option_match(z, "readonly") {
                 readonly = true;
@@ -2744,17 +3023,17 @@ fn meta_command_body(
             } else if option_match(z, "deserialize") {
                 deser = true;
             } else if option_match(z, "hexdb") {
-                eprintln!("Error: --hexdb is not supported by this shell");
+                ceprintln!("Error: --hexdb is not supported by this shell");
                 return 1;
             } else if option_match(z, "normal") {
             } else if option_match(z, "maxsize") && i_name + 1 < n_arg {
                 i_name += 1;
                 sz_max = crate::integer_value(&az[i_name]);
             } else if z.starts_with('-') {
-                eprintln!("unknown option: {z}");
+                ceprintln!("unknown option: {z}");
                 return 1;
             } else if z_fn.is_some() {
-                eprintln!("extra argument: \"{z}\"");
+                ceprintln!("extra argument: \"{z}\"");
                 return 1;
             } else {
                 z_fn = Some(z);
@@ -2764,7 +3043,7 @@ fn meta_command_body(
         if let Some(db) = p.db.take()
             && let Err(e) = db.try_close()
         {
-            eprintln!("Error: sqlite3_close() returns 5: {e}");
+            ceprintln!("Error: sqlite3_close() returns 5: {e}");
         }
         let cur = p.i_aux;
         p.aux[cur].z_db_filename = None;
@@ -2944,7 +3223,7 @@ fn meta_command_body(
             return 1;
         }
         if n_arg != 2 {
-            eprintln!("Usage: .read FILE");
+            ceprintln!("Usage: .read FILE");
             return 1;
         }
         let saved_in = p.input.take();
@@ -2966,14 +3245,14 @@ fn meta_command_body(
                     let _ = child.wait();
                 }
                 Err(_) => {
-                    eprintln!("Error: cannot open \"{}\"", az[1]);
+                    ceprintln!("Error: cannot open \"{}\"", az[1]);
                     rc = 1;
                 }
             }
         } else {
             match crate::open_chr_source(&az[1]) {
                 None => {
-                    eprintln!("Error: cannot open \"{}\"", az[1]);
+                    ceprintln!("Error: cannot open \"{}\"", az[1]);
                     rc = 1;
                 }
                 Some(r) => {
@@ -2993,7 +3272,7 @@ fn meta_command_body(
         } else if n_arg == 3 {
             (az[2].as_str(), az[1].as_str())
         } else {
-            eprintln!("Usage: .restore ?DB? FILE");
+            ceprintln!("Usage: .restore ?DB? FILE");
             return 1;
         };
         let src = match Connection::open_with_flags(
@@ -3002,7 +3281,7 @@ fn meta_command_body(
         ) {
             Ok(s) => s,
             Err(_) => {
-                eprintln!("Error: cannot open \"{z_src}\"");
+                ceprintln!("Error: cannot open \"{z_src}\"");
                 return 1;
             }
         };
@@ -3013,9 +3292,9 @@ fn meta_command_body(
             Ok(()) => rc = 0,
             Err((code, msg)) => {
                 if code == 5 || code == 6 {
-                    eprintln!("Error: source database is busy");
+                    ceprintln!("Error: source database is busy");
                 } else {
-                    eprintln!("Error: {msg}");
+                    ceprintln!("Error: {msg}");
                 }
                 rc = 1;
             }
@@ -3031,9 +3310,9 @@ fn meta_command_body(
             if !p.open_db(false) {
                 return 1;
             }
-            eprintln!("Warning: .scanstats not available in this build.");
+            ceprintln!("Warning: .scanstats not available in this build.");
         } else {
-            eprintln!("Usage: .scanstats on|off|est");
+            ceprintln!("Usage: .scanstats on|off|est");
             rc = 1;
         }
     } else if c == b's' && pfx(a0, "schema") {
@@ -3045,7 +3324,7 @@ fn meta_command_body(
         return unsupported(p, "selftest");
     } else if c == b's' && pfx(a0, "separator") {
         if !(2..=3).contains(&n_arg) {
-            eprintln!("Usage: .separator COL ?ROW?");
+            ceprintln!("Usage: .separator COL ?ROW?");
             rc = 1;
         }
         if n_arg >= 2 {
@@ -3061,7 +3340,7 @@ fn meta_command_body(
             return 1;
         }
         if n_arg < 2 {
-            eprintln!("Usage: .system COMMAND");
+            ceprintln!("Usage: .system COMMAND");
             return 1;
         }
         let mut cmd = String::new();
@@ -3084,11 +3363,11 @@ fn meta_command_body(
             Err(_) => -1,
         };
         if x != 0 {
-            eprintln!("System command returns {x}");
+            ceprintln!("System command returns {x}");
         }
     } else if c == b's' && pfx(a0, "show") {
         if n_arg != 1 {
-            eprintln!("Usage: .show");
+            ceprintln!("Usage: .show");
             return 1;
         }
         const BOOL: [&str; 4] = ["off", "on", "trigger", "full"];
@@ -3272,7 +3551,7 @@ fn meta_command_body(
         let dbs = match database_list(p.db()) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("Error: {}", e.message);
+                ceprintln!("Error: {}", e.message);
                 return 1;
             }
         };
@@ -3300,7 +3579,7 @@ fn meta_command_body(
         exec_quiet(p, &sql);
         p.mode_pop();
     } else if c == b't' && a0 == "testcase" {
-        return unsupported(p, "testcase");
+        rc = dot_cmd_testcase(p);
     } else if c == b't' && n >= 8 && pfx(a0, "testctrl") {
         return unsupported(p, "testctrl");
     } else if c == b't' && n > 4 && pfx(a0, "timeout") {
@@ -3317,7 +3596,7 @@ fn meta_command_body(
                 2 * boolean_value(&az[1]) as u8
             };
         } else {
-            eprintln!("Usage: .timer on|off|once");
+            ceprintln!("Usage: .timer on|off|once");
             rc = 1;
         }
     } else if c == b't' && pfx(a0, "trace") {
@@ -3340,7 +3619,7 @@ fn meta_command_body(
                 } else if option_match(z, "close") {
                     m_type |= sqliters::core::TRACE_CLOSE;
                 } else {
-                    eprintln!("Unknown option \"{z}\" on \".trace\"");
+                    ceprintln!("Unknown option \"{z}\" on \".trace\"");
                     return 1;
                 }
             } else {
@@ -3379,7 +3658,7 @@ fn meta_command_body(
         }
         p.mode.spec.a_width = a;
     } else {
-        eprintln!(
+        ceprintln!(
             "Error: unknown command or invalid arguments:  \"{a0}\". Enter \".help\" for help"
         );
         rc = 1;
