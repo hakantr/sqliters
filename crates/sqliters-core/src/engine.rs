@@ -7414,7 +7414,8 @@ fn resolve_cte(
         }
         cte_out.column_names = disambiguate_view_column_names(explicit_cols);
     } else {
-        cte_out.column_names = disambiguate_view_column_names(&cte_out.column_names);
+        cte_out.column_names =
+            disambiguate_view_column_names(&source_column_names(&cte.query.body, &cte_out.column_names, false));
     }
 
     if use_cache && let Some(cache_rc) = ctes.scope_caches.get(s_idx) {
@@ -7510,7 +7511,7 @@ fn exec_recursive_cte(
             }
             disambiguate_view_column_names(explicit)
         }
-        None => disambiguate_view_column_names(&head_col_names),
+        None => disambiguate_view_column_names(&source_column_names(&cte.query.body, &head_col_names, false)),
     };
 
     // Validate recursive arm(s) column counts and collect arm column names even if seed returns 0 rows!
@@ -11017,7 +11018,8 @@ pub(crate) fn scalar_self_join_cte_columns(
         return None;
     }
     let columns = cte.columns.clone().unwrap_or_else(|| {
-        static_select_col_names(&cte.query.body, &[], db_set, ctes, &mut Vec::new())
+        let names = static_select_col_names(&cte.query.body, &[], db_set, ctes, &mut Vec::new());
+        source_column_names(&cte.query.body, &names, false)
     });
     Some(disambiguate_view_column_names(&columns))
 }
@@ -12133,6 +12135,49 @@ fn eval_from_clause_inner(
     Ok(left_rows)
 }
 
+/// selectColumnsFromExprList(): the name a result column has as a column of a sub-query,
+/// view or CTE. An expression without AS whose core (COLLATE, likely() and the like skipped)
+/// is a column reference is named by that column, where the result of the statement itself
+/// is named by the expression's text ("a COLLATE nocase"). likely() and its kind are skipped
+/// only where the SELECT was resolved first (a view: `skip_likely`), not in a FROM sub-query
+/// or a CTE. `names` are the statement's own result names; only the explicit (not `*`) result
+/// columns of the leftmost SELECT change.
+fn source_column_names(body: &SelectBody, names: &[String], skip_likely: bool) -> Vec<String> {
+    let mut out = names.to_vec();
+    let SelectCore::Select { projection, .. } = &body.head else { return out };
+    if projection.len() != names.len()
+        || projection.iter().any(|rc| !matches!(rc, ResultColumn::Expr { .. }))
+    {
+        return out;
+    }
+    for (i, rc) in projection.iter().enumerate() {
+        let ResultColumn::Expr { expr, alias: None, .. } = rc else { continue };
+        let mut core = expr;
+        loop {
+            match core {
+                Expr::Collate { expr, .. } => core = expr,
+                Expr::FunctionCall { name, distinct: false, args: FunctionArgs::Exprs(es), filter: None, over: None }
+                    if skip_likely
+                        && !es.is_empty()
+                        && (name.eq_ignore_ascii_case("likely")
+                            || name.eq_ignore_ascii_case("unlikely")
+                            || name.eq_ignore_ascii_case("likelihood")) =>
+                {
+                    core = &es[0];
+                }
+                _ => break,
+            }
+        }
+        if std::ptr::eq(core, expr) {
+            continue;
+        }
+        if let Expr::Column(c) = core {
+            out[i] = c.column.clone();
+        }
+    }
+    out
+}
+
 fn disambiguate_view_column_names(raw_names: &[String]) -> Vec<String> {
     // (the names taken so far, case-folded, and per base name the smallest suffix that may
     // still be free: the set only grows, so the first free suffix never decreases)
@@ -12358,7 +12403,8 @@ fn eval_view_query_output(
         }
         out.column_names = disambiguate_view_column_names(explicit_cols);
     } else {
-        out.column_names = disambiguate_view_column_names(&out.column_names);
+        out.column_names =
+            disambiguate_view_column_names(&source_column_names(&fixed_sel.body, &out.column_names, true));
     }
     let res = (out, meta, schema_lbl);
     ctes.runtime_view_cache
@@ -18682,7 +18728,8 @@ fn eval_table_or_subquery(
             };
             let bind_origins: Option<Rc<[bool]>> = bind_origins.iter().any(|origin| *origin)
                 .then(|| bind_origins.into());
-            let disambig_names = disambiguate_view_column_names(&sub_out.column_names);
+            let disambig_names =
+                disambiguate_view_column_names(&source_column_names(&query.body, &sub_out.column_names, false));
             let cols: Rc<[ScopedColumn]> = disambig_names
                 .into_iter()
                 .enumerate()
@@ -20403,7 +20450,8 @@ fn schema_cols_for_tos(
             }
             let sub_meta = infer_select_stmt_meta(query, outer_scopes, ctx.db_set, ctes);
             let sub_out = exec_select(ctx, query, params, outer_scopes, ctes).ok()?;
-            let disambig_names = disambiguate_view_column_names(&sub_out.column_names);
+            let disambig_names =
+                disambiguate_view_column_names(&source_column_names(&query.body, &sub_out.column_names, false));
             Some(
                 disambig_names
                     .into_iter()
@@ -22465,8 +22513,11 @@ fn static_view_scoped_cols(
     let mut inner_visited = visited.to_vec();
     let meta =
         infer_select_body_meta_guarded(&fixed_sel.body, &[], db_set, &sub_ctes, &mut inner_visited);
-    let select_names =
-        static_select_col_names(&fixed_sel.body, &[], db_set, &sub_ctes, &mut inner_visited);
+    let select_names = source_column_names(
+        &fixed_sel.body,
+        &static_select_col_names(&fixed_sel.body, &[], db_set, &sub_ctes, &mut inner_visited),
+        true,
+    );
     let final_names = if let Some(ref explicit) = view.columns {
         if explicit.len() != select_names.len() {
             return None;
@@ -22609,7 +22660,7 @@ fn static_schema_cols_for_tos_uncached(
                         visited,
                     );
                     visited.pop();
-                    disambiguate_view_column_names(&names)
+                    disambiguate_view_column_names(&source_column_names(&cte.query.body, &names, false))
                 };
                 return Some(
                     cnames
@@ -22698,8 +22749,11 @@ fn static_schema_cols_for_tos_uncached(
                 &sub_ctes,
                 visited,
             );
-            let raw_cnames =
-                static_select_col_names(&query.body, outer_scopes, db_set, &sub_ctes, visited);
+            let raw_cnames = source_column_names(
+                &query.body,
+                &static_select_col_names(&query.body, outer_scopes, db_set, &sub_ctes, visited),
+                false,
+            );
             let cnames = disambiguate_view_column_names(&raw_cnames);
             Some(
                 cnames
@@ -63505,7 +63559,7 @@ fn validate_tos_static(
                 functions,
                 visited_ctes,
             )?;
-            let sub_cols = disambiguate_view_column_names(&sub_cols);
+            let sub_cols = disambiguate_view_column_names(&source_column_names(&query.body, &sub_cols, false));
             let sub_meta = infer_select_stmt_meta(query, outer_scopes, db_set, &nested_ctes);
             Ok(sub_cols
                 .into_iter()
@@ -63610,7 +63664,7 @@ fn resolve_cte_columns_static(
                     Ok(disambiguate_view_column_names(explicit_cols))
                 }
             } else {
-                Ok(disambiguate_view_column_names(&q_cols))
+                Ok(disambiguate_view_column_names(&source_column_names(&cte.query.body, &q_cols, false)))
             }
         }
         CteRecursionKind::Recursive { first_rec_idx } => {
@@ -63675,7 +63729,7 @@ fn resolve_cte_columns_static(
                 }
                 disambiguate_view_column_names(explicit_cols)
             } else {
-                disambiguate_view_column_names(&seed_cols)
+                disambiguate_view_column_names(&source_column_names(&cte.query.body, &seed_cols, false))
             };
 
             rec_ctes.working.push((
@@ -65464,7 +65518,7 @@ fn resolve_view_columns_static(
         }
         disambiguate_view_column_names(explicit_cols)
     } else {
-        disambiguate_view_column_names(&raw_cols)
+        disambiguate_view_column_names(&source_column_names(&fixed_sel.body, &raw_cols, true))
     };
 
     let mut sub_refs = Vec::new();
