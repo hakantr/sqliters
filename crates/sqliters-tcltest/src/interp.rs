@@ -3942,7 +3942,7 @@ impl<'scope> TclInterp<'scope> {
                     let p = self.resolve_path(f);
                     if p.is_dir() && !p.is_symlink() {
                         // (without -force Tcl deletes only an empty directory)
-                        let r = if force { fs::remove_dir_all(&p) } else { fs::remove_dir(&p) };
+                        let r = if force { tcl_remove_dir_all(&p) } else { fs::remove_dir(&p) };
                         if let Err(e) = r
                             && !force
                         {
@@ -6088,4 +6088,29 @@ fn tcl_auto_translate(b: &[u8]) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// `file delete -force` of a directory (tclUnixFCmd.c DoRemoveDirectory + TraverseUnixTree):
+/// a directory the user cannot write is made writable first, then its entries go.
+fn tcl_remove_dir_all(p: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            let mode = meta.permissions().mode();
+            if mode & 0o200 == 0 {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode((mode & 0o777) | 0o200));
+            }
+        }
+    }
+    for entry in fs::read_dir(p)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            tcl_remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    fs::remove_dir(p)
 }
