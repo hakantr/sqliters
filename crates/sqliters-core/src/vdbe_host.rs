@@ -144,6 +144,20 @@ pub(crate) fn machine_program_with_prepare(
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, prepared)
 }
 
+/// A SELECT that reads a virtual table: the planner of C's code generator talks to the
+/// modules (xBestIndex with every term where.c offers, LIMIT / OFFSET terms, IN handled
+/// at once, the right-hand values) and the machine runs its program.
+pub(crate) fn virtual_table_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+    prepared: Option<Box<Program>>,
+) -> Result<Option<Arc<Program>>> {
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, prepared)
+}
+
 fn has_two_named_sort_collations(op: &VdbeOp) -> bool {
     matches!(&op.p4, P4::KeyInfo(key) if key.a_coll.iter().flatten()
         .filter(|coll| Collation::from_name(&coll.name).is_none()).nth(1).is_some())

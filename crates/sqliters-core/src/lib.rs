@@ -7622,6 +7622,16 @@ fn small_int_extremum_bind_mask(
     }
 }
 
+/// A SELECT of the OFF lane that reads a virtual table runs C's program (see
+/// [`vdbe_host::virtual_table_read_program`]): the engine's own scan does not offer the
+/// modules what where.c offers.
+fn virtual_table_machine_read(inner: &ConnectionInner, stmt: Option<&Stmt>) -> bool {
+    !vdbe_host::exec_switch_on()
+        && !inner.authorizer.is_some()
+        && matches!(stmt, Some(Stmt::Select(select))
+            if engine::select_reads_virtual_table(select, &inner.db_set))
+}
+
 #[derive(Default)]
 struct VtabReadPrepare {
     machine: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
@@ -7667,7 +7677,9 @@ fn check_c_prepare_error(
     {
         return Ok(VtabReadPrepare::default());
     }
+    let machine_vtab = virtual_table_machine_read(inner, stmt);
     let engine_vtab = !vdbe_host::exec_switch_on()
+        && !machine_vtab
         && !inner.authorizer.is_some()
         && !cgen::prepare_dump_requested(sql);
     if engine_vtab && (engine::prepares_engine_vtab_read(stmt, &inner.db_set)
@@ -7723,7 +7735,7 @@ fn check_c_prepare_error(
             })
         }
         sqliters_codegen::PrepareResult::Program(prog)
-            if vdbe_host::exec_switch_on()
+            if (vdbe_host::exec_switch_on() || machine_vtab)
                 && inner.effective_encoding() == TextEncoding::Utf8
                 && !cgen::prepare_dump_requested(sql)
                 && is_single_vtab_scan_select(stmt, &prog) =>
@@ -11133,6 +11145,10 @@ impl Statement {
             Ok(Some(program))
         } else if schema_use.is_some_and(|usage| usage.has_like) {
             vdbe_host::like_machine_program(inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values)
+        } else if !vdbe_host::exec_switch_on() && virtual_table_machine_read(inner, artifacts.stmt.as_ref()) {
+            vdbe_host::virtual_table_read_program(
+                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values, prepared_vtab,
+            )
         } else if vdbe_host::exec_switch_on() {
             let bound_values = bound_values.filter(|_| {
                 small_int_extremum_bind_mask(inner, artifacts.stmt.as_ref(), schema_use, raw_sql) != 0

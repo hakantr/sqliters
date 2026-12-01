@@ -14075,6 +14075,52 @@ fn engine_vtab_read<'a>(
     })
 }
 
+/// Whether a SELECT reads a virtual table (a declared one, or a table-valued function) in
+/// any of its FROM clauses, CTEs or sub-selects.
+pub(crate) fn select_reads_virtual_table(select: &SelectStmt, db_set: &DatabaseSet) -> bool {
+    fn visit(select: &SelectStmt, db_set: &DatabaseSet, ctes: &mut Vec<String>) -> bool {
+        let depth = ctes.len();
+        ctes.extend(select.ctes.iter().map(|cte| cte.name.to_ascii_lowercase()));
+        let mut found = select.ctes.iter().any(|cte| visit(&cte.query, db_set, ctes));
+        let cores = std::iter::once(&select.body.head)
+            .chain(select.body.compounds.iter().map(|(_, core)| core));
+        for core in cores {
+            if found {
+                break;
+            }
+            let SelectCore::Select { from: Some(from), .. } = core else { continue };
+            let items = std::iter::once(&from.head).chain(from.joins.iter().map(|j| &j.right));
+            for item in items {
+                found |= match item {
+                    TableOrSubquery::Table { name, table_args, .. } => {
+                        table_args.is_some()
+                            || ((name.schema.is_some()
+                                || !ctes.contains(&name.name.to_ascii_lowercase()))
+                                && db_set.find_virtual_table_in_set(name).is_some())
+                    }
+                    TableOrSubquery::TableFunction { .. } => true,
+                    TableOrSubquery::Subquery { query, .. } => visit(query, db_set, ctes),
+                };
+            }
+        }
+        if !found {
+            crate::dml_c::walk_select_level(select, &mut |expr| {
+                if !found
+                    && let Expr::Subquery(query)
+                    | Expr::Exists { subquery: query, .. }
+                    | Expr::InSubquery { subquery: query, .. } = expr
+                {
+                    found = visit(query, db_set, ctes);
+                }
+                crate::dml_c::Walk::Shallow
+            });
+        }
+        ctes.truncate(depth);
+        found
+    }
+    visit(select, db_set, &mut Vec::new())
+}
+
 pub(crate) fn prepares_engine_vtab_read(stmt: Option<&Stmt>, db_set: &DatabaseSet) -> bool {
     engine_vtab_read(stmt, db_set, false, false).is_some()
 }
