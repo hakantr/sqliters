@@ -99,6 +99,17 @@ pub use db_set::{
     TempTriggerBinding,
 };
 pub use driver::{AuthorizerAction, AuthorizerCallback, AuthorizerResult, AuthorizerSlot};
+
+/// `sqlite3_config(SQLITE_CONFIG_COVERING_INDEX_SCAN, on)`: `sqlite3GlobalConfig.bUseCis`, which
+/// lets the planner scan a covering index in place of the table.
+pub fn set_global_covering_index_scan(on: bool) {
+    sqliters_codegen::consts::set_global_use_cis(on);
+}
+
+/// `sqlite3GlobalConfig.bUseCis`
+pub fn global_covering_index_scan() -> bool {
+    sqliters_codegen::consts::global_use_cis()
+}
 pub use engine::{QueryOutput, SQLITE_DEFAULT_WAL_AUTOCHECKPOINT};
 pub use execution_context::{
     CollationCallback, CollationRegistry, CommitCoordinatorHooks, CommitHookCallback,

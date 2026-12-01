@@ -2351,6 +2351,7 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
                     && !p.idx(probe).b_unordered
                     && p.idx(probe).sz_idx_row < p.tab(tab).sz_tab_row
                     && (w.wctrl_flags as i32 & WHERE_ONEPASS_DESIRED) == 0
+                    && crate::consts::global_use_cis()
                     && p.db.optimization_enabled(SQLITE_CoverIdxScan))
             {
                 b.p_new.i_sort_idx = if b_help { this_sort_idx as u8 } else { 0 };

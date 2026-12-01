@@ -76,6 +76,19 @@ pub const SQLITE_WindowFunc: u64 = 2;
 pub const SQLITE_GroupByOrder: u64 = 4;
 pub const SQLITE_DistinctOpt: u64 = 16;
 pub const SQLITE_CoverIdxScan: u64 = 32;
+
+/// `sqlite3GlobalConfig.bUseCis` (`SQLITE_CONFIG_COVERING_INDEX_SCAN`, on by default).
+static GLOBAL_USE_CIS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `sqlite3_config(SQLITE_CONFIG_COVERING_INDEX_SCAN, b)`
+pub fn set_global_use_cis(on: bool) {
+    GLOBAL_USE_CIS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `sqlite3GlobalConfig.bUseCis`
+pub fn global_use_cis() -> bool {
+    GLOBAL_USE_CIS.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub const SQLITE_OrderByIdxJoin: u64 = 64;
 pub const SQLITE_Transitive: u64 = 128;
 pub const SQLITE_OmitNoopJoin: u64 = 0x100;

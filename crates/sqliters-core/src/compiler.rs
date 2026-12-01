@@ -865,7 +865,8 @@ fn choose_single_term_plan(
             let satisfies_ob = !ctx.order_by.is_empty()
                 && index_satisfies_order_by(&idx, tbl, schema_name, alias, selection, ctx.order_by);
             let eligible_full_scan = forced_idx_name.is_some()
-                || (is_covering && idx_sz < tab_sz)
+                // (where.c: "... && sqlite3GlobalConfig.bUseCis && OptimizationEnabled(...)")
+                || (is_covering && idx_sz < tab_sz && crate::global_covering_index_scan())
                 || idx.where_clause.is_some()
                 || satisfies_ob;
             if eligible_full_scan {
