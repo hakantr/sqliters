@@ -1049,6 +1049,7 @@ impl ShellState {
                 // shell.c.in:5236–5238: these collations belong to each shell DB.
                 let _ = db.register_collation("uint", collations::uint);
                 let _ = sqliters::core::misc_ext::sha::register_sha(db);
+                let _ = sqliters::core::misc_ext::sha::register_sha_query(db);
                 let _ = sqliters::core::misc_ext::stmtrand::register_stmtrand(db);
                 let _ = shell_funcs::register_shell_funcs(db);
                 let _ = shell_funcs::register_prompt_test(db, std::sync::Arc::clone(&self.prompt_env));
