@@ -4783,9 +4783,6 @@ struct PragmaVTabCursor {
     schema_val: Value,
 }
 
-fn quote_ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
 
 const PRAGMA_SQL_PREFIX: &str = "PRAGMA ";
 
