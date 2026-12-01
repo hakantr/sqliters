@@ -602,7 +602,18 @@ pub fn vdbe_record_compare_string(a_key1: &[u8], p: &mut UnpackedRecord<'_>) -> 
 
 /// `sqlite3VdbeMemFromBtree(pCur, offset, amt, pMem)`: `amt` bytes of the payload of the
 /// entry the cursor is on.
+/// `SQLITE_MAX_ALLOCATION_SIZE`: sqlite3Malloc refuses a request this large or larger.
+const SQLITE_MAX_ALLOCATION_SIZE: u32 = 2_147_483_391;
+
+fn allocation_too_large() -> SqliteError {
+    SqliteError::new(sqliters_types::ErrorCode::NoMem, sqliters_types::ErrorCode::NoMem.as_str())
+}
+
 pub fn sqlite3_vdbe_mem_from_btree(bt: &mut Btree, cur: &mut BtCursor, offset: u32, amt: u32) -> Result<Vec<u8>> {
+    // (sqlite3VdbeMemFromBtree: the size is checked against the allocator before the record)
+    if amt >= SQLITE_MAX_ALLOCATION_SIZE {
+        return Err(allocation_too_large());
+    }
     if u64::from(amt) + u64::from(offset) > bt.bc_max_record_size() as u64 {
         return Err(corrupt());
     }
@@ -626,6 +637,9 @@ pub fn sqlite3_vdbe_mem_from_btree_zero_offset(
             out.extend_from_slice(&local[..amt as usize]);
             return Ok(());
         }
+    }
+    if amt >= SQLITE_MAX_ALLOCATION_SIZE {
+        return Err(allocation_too_large());
     }
     if u64::from(amt) > bt.bc_max_record_size() as u64 {
         return Err(corrupt());
