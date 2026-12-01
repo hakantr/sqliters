@@ -393,13 +393,11 @@ impl Blob {
         let Some(hid) = self.handle_id else {
             return 0;
         };
-        if let Ok(session) = self.shared.enter()
-            && let Some(state) = session.inner().db_set.open_blobs().get(&hid.0)
-        {
-            if state.expired || state.table_invalidated {
-                return 0;
-            }
-            return state.byte_len;
+        // sqlite3_blob_bytes(): the size the handle was opened (or reopened) with while its
+        // statement exists, even after the row changed; 0 once a failed read, write or reopen
+        // has finalized it
+        if let Ok(session) = self.shared.enter() {
+            return session.inner().db_set.open_blobs().get(&hid.0).map_or(0, |state| state.byte_len);
         }
         self.byte_len
     }

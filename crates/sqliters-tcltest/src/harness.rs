@@ -1909,7 +1909,7 @@ pub(crate) fn incrblob_read(
     if to_read > 0 {
         ch.blob
             .read_at(&mut buf, ch.pos)
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            .map_err(|e| incrblob_read_error(chan_id, &e))?;
         ch.pos += to_read;
     }
     let mut s: String = buf.into_iter().map(char::from).collect();
@@ -1917,6 +1917,45 @@ pub(crate) fn incrblob_read(
         s.pop();
     }
     Ok(s)
+}
+
+/// The error of Tcl's `read` / `gets` when an incrblob channel's input fails: tclsqlite.c's
+/// incrblobInput() hands the SQLite result code back as the channel's errno, and Tcl reports
+/// it as `error reading "CHAN": ` followed by Tcl_ErrnoMsg() of that number.
+fn incrblob_read_error(chan_id: &str, e: &SqliteError) -> TclControl {
+    const TCL_ERRNO_MSG: [&str; 29] = [
+        "",
+        "not owner",
+        "no such file or directory",
+        "no such process",
+        "interrupted system call",
+        "I/O error",
+        "no such device or address",
+        "argument list too long",
+        "exec format error",
+        "bad file number",
+        "no children",
+        "resource temporarily unavailable",
+        "not enough memory",
+        "permission denied",
+        "bad address in system call argument",
+        "block device required",
+        "mount device busy",
+        "file already exists",
+        "cross-domain link",
+        "no such device",
+        "not a directory",
+        "illegal operation on a directory",
+        "invalid argument",
+        "file table overflow",
+        "too many open files",
+        "inappropriate device for ioctl",
+        "text file or pseudo-device busy",
+        "file too large",
+        "no space left on device",
+    ];
+    let msg = TCL_ERRNO_MSG.get(e.code as usize).copied().unwrap_or("unknown error");
+    TclControl::Error(format!("error reading \"{chan_id}\": {msg}"))
 }
 
 /// Tcl `gets` on an incrblob channel: the bytes up to the next newline (dropped), or to the end
@@ -1929,7 +1968,7 @@ pub(crate) fn incrblob_gets(host: &SharedHost, chan_id: &str) -> TclResult<(Stri
     let avail = ch.blob.len().saturating_sub(ch.pos);
     let mut buf = vec![0u8; avail];
     if avail > 0 {
-        ch.blob.read_at(&mut buf, ch.pos).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+        ch.blob.read_at(&mut buf, ch.pos).map_err(|e| incrblob_read_error(chan_id, &e))?;
     }
     let (line, consumed, at_eof) = match buf.iter().position(|&b| b == b'\n') {
         Some(nl) => (&buf[..nl], nl + 1, false),
