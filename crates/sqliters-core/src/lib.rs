@@ -11168,8 +11168,9 @@ impl Statement {
         type ReadRule = fn(
             &ConnectionInner, Option<&Stmt>, &str, usize, Option<&[Value]>,
         ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>;
-        let rules: [ReadRule; 7] = [
+        let rules: [ReadRule; 8] = [
             vdbe_host::reverse_order_read_program,
+            vdbe_host::grouped_descending_read_program,
             vdbe_host::in_operator_index_read_program,
             vdbe_host::distinct_order_read_program,
             vdbe_host::volatile_read_program,

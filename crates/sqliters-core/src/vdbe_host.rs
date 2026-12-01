@@ -2047,6 +2047,28 @@ pub(crate) fn untrusted_generated_column_read_program(
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
 }
 
+/// With both GROUP BY and ORDER BY, sqlite3Select gives each GROUP BY term the direction of
+/// the ORDER BY term in its place, so the grouping loop may walk an index backwards (and the
+/// rows of each group, an aggregate such as group_concat() sees them, come in that order);
+/// the engine groups in ascending order. A grouped read with a DESC ORDER BY term runs C's
+/// program.
+pub(crate) fn grouped_descending_read_program(
+    inner: &ConnectionInner,
+    stmt: Option<&Stmt>,
+    raw_sql: &str,
+    n_param: usize,
+    bound_values: Option<&[Value]>,
+) -> Result<Option<Arc<Program>>> {
+    use sqliters_syntax::SelectCore;
+
+    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
+    let grouped = matches!(&select.body.head, SelectCore::Select { group_by, .. } if !group_by.is_empty());
+    if !grouped || !select.body.compounds.is_empty() || !select.order_by.iter().any(|term| term.desc) {
+        return Ok(None);
+    }
+    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, None)
+}
+
 /// A direct rowid-table join must keep its two cursors between ResultRow and
 /// the next step, so a write on the same connection can move either cursor.
 #[allow(non_upper_case_globals)]
