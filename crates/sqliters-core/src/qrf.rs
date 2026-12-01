@@ -762,13 +762,31 @@ struct Qrf<'a, 's> {
     graph: Vec<EqpRow>,
     n_ins: u32,
     jtrans: Option<Connection>,
+    /// `pOut` is a `sqlite3_str_new(db)`: it fails with SQLITE_TOOBIG once its text would
+    /// reach the connection's SQLITE_LIMIT_LENGTH, after which it stays empty.
+    mx_alloc: usize,
+    out_toobig: bool,
 }
 
 impl Qrf<'_, '_> {
     fn write(&mut self) {
+        if self.out.len() >= self.mx_alloc {
+            self.out_toobig = true;
+        }
+        if self.out_toobig {
+            self.out.clear();
+            return;
+        }
         if !self.out.is_empty() {
             let _ = self.w.write_all(&self.out);
             self.out.clear();
+        }
+    }
+
+    /// `qrfStrErr()` for a value rendered into its own `sqlite3_str_new(db)`.
+    fn check_str_len(&mut self, len: usize) {
+        if len >= self.mx_alloc {
+            self.i_err = Some((18, "string or blob too big".to_owned()));
         }
     }
 
@@ -1544,6 +1562,7 @@ impl Qrf<'_, '_> {
                 let name = self.names[i].clone();
                 let mut s = Vec::new();
                 self.encode_text(&mut s, &name);
+                self.check_str_len(s.len());
                 let w;
                 let mut n_nl = 0;
                 if self.spec.n_title_limit != 0 {
@@ -1566,9 +1585,13 @@ impl Qrf<'_, '_> {
             self.spec.e_text = saved;
         }
         while let Some(vals) = row {
+            if self.i_err.is_some() {
+                break;
+            }
             for (i, v) in vals.iter().enumerate().take(n_column) {
                 let mut s = Vec::new();
                 self.render_value(Some(&mut s), v);
+                self.check_str_len(s.len());
                 let (w, n_nl) = display_width(&s);
                 // The cell is a C string from here on.
                 let s = cstr(&s).to_vec();
@@ -1585,6 +1608,9 @@ impl Qrf<'_, '_> {
             }
             self.n_row += 1;
             row = self.src.step();
+        }
+        if self.i_err.is_some() {
+            return;
         }
 
         if self.spec.b_titles == QRF_NO {
@@ -2354,6 +2380,7 @@ pub fn format_query_result(
         .map(|s| cstr(s.as_bytes()).to_vec())
         .collect();
     let n_col = stmt.column_count();
+    let mx_alloc = stmt.connection_length_limit();
     let mut src = StmtSource { stmt, err: None };
     let mut spec = spec_in.clone();
     let mut null = spec.z_null.clone().unwrap_or_default().into_bytes();
@@ -2509,6 +2536,8 @@ pub fn format_query_result(
         graph: Vec::new(),
         n_ins: 0,
         jtrans: None,
+        mx_alloc: mx_alloc.max(1),
+        out_toobig: false,
     };
     match style {
         QRF_STYLE_BOX | QRF_STYLE_COLUMN | QRF_STYLE_MARKDOWN | QRF_STYLE_TABLE => qrf.columnar(),
@@ -2572,13 +2601,18 @@ pub fn format_query_result(
         _ => {}
     }
     qrf.write();
+    // qrfStrErr(p, p->pOut)
+    if qrf.out_toobig {
+        qrf.i_err = Some((18, "string or blob too big".to_owned()));
+    }
     let own_err = qrf.i_err.take();
     drop(qrf);
     if let Some(e) = src.err.take() {
         return Err(e);
     }
-    if let Some((_, msg)) = own_err {
-        return Err(SqliteError::new(sqliters_types::ErrorCode::Error, msg));
+    if let Some((code, msg)) = own_err {
+        let code = if code == 18 { sqliters_types::ErrorCode::TooBig } else { sqliters_types::ErrorCode::Error };
+        return Err(SqliteError::new(code, msg));
     }
     Ok(())
 }

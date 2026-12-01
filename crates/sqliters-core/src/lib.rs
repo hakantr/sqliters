@@ -12056,6 +12056,12 @@ impl Statement {
         expand_sql(&self.raw_sql, &self.params, &self.named_params, false)
     }
 
+    /// `db->aLimit[SQLITE_LIMIT_LENGTH]` of the statement's connection: the largest string an
+    /// `sqlite3_str_new(db)` buffer may hold.
+    pub fn connection_length_limit(&self) -> usize {
+        usize::try_from(self.shared.mirror_length_limit.load(Ordering::Relaxed)).unwrap_or(0)
+    }
+
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)`: the statement's `Vdbe.aCounter[op]`
     /// (FULLSCAN_STEP 1 ... FILTER_HIT 8), cleared after it is read when `reset` is set.
     /// SQLITE_STMTSTATUS_MEMUSED (99) and unknown ops report 0.
