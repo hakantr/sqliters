@@ -315,8 +315,56 @@ fn shell_complete_sql(sql: &str, flags: i32) -> String {
 /// The helper SQL functions open_db() registers that need no access to the connection while
 /// they run: shell_complete_sql(SQL[,FLAGS]), shell_format_schema(SQL,FLAGS) and
 /// shell_temp_filename(SUFFIX).
-pub(crate) fn register_schema_helpers(db: &Connection) -> sqliters::Result<()> {
+pub(crate) fn register_schema_helpers(
+    db: &Connection,
+    out: std::sync::Arc<std::sync::Mutex<crate::OutSink>>,
+) -> sqliters::Result<()> {
     use sqliters::{FunctionFlags, RuntimeValue};
+    let text_arg = |v: &Value| match v {
+        Value::Null => None,
+        v => Some(v.to_text_lossy()),
+    };
+    // shell_add_schema(S,X,N): shellFakeSchema() of a view runs PRAGMA table_info on this
+    // connection, which a function can do only where the connection is lent to it.
+    db.register_scoped_scalar_function("shell_add_schema", 3, FunctionFlags::NONE, move |args, mut sql| {
+        let z_in = text_arg(&args[0].value);
+        let z_schema = text_arg(&args[1].value);
+        let z_name = text_arg(&args[2].value);
+        let mut run = |q: &str| match sql.as_mut() {
+            Some(s) => scoped_query_text(Some(&mut **s), q),
+            None => Vec::new(),
+        };
+        Ok(match add_schema_name(&mut run, z_in.as_deref(), z_schema.as_deref(), z_name.as_deref()) {
+            Some(r) => RuntimeValue::plain(Value::Text(r)),
+            // (sqlite3_result_value(pCtx, apVal[0]))
+            None => RuntimeValue::plain(args[0].value.clone()),
+        })
+    })?;
+    // shell_module_schema(X): the fake schema of an eponymous virtual table (the .log is
+    // suspended meanwhile).
+    db.register_scoped_scalar_function("shell_module_schema", 1, FunctionFlags::NONE, move |args, mut sql| {
+        let Some(z_name) = text_arg(&args[0].value) else { return Ok(RuntimeValue::null()) };
+        let _quiet = sqliters::types::log::suppress();
+        let mut run = |q: &str| match sql.as_mut() {
+            Some(s) => scoped_query_text(Some(&mut **s), q),
+            None => Vec::new(),
+        };
+        Ok(match fake_schema_with(&mut run, None, &z_name) {
+            Some(f) => RuntimeValue::plain(Value::Text(format!("/* {f} */"))),
+            None => RuntimeValue::null(),
+        })
+    })?;
+    // shell_putsnl(X): X and a newline to p->out, then X.
+    db.create_scalar_function("shell_putsnl", 1, FunctionFlags::NONE, move |args| {
+        let mut line = match &args[0].value {
+            // (cli_printf "%s" of NULL on Linux)
+            Value::Null => b"(null)".to_vec(),
+            v => sqliters::core::qrf::value_text(v),
+        };
+        line.push(b'\n');
+        out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write(&line);
+        Ok(RuntimeValue::plain(args[0].value.clone()))
+    })?;
     for n_arg in [1, 2] {
         db.create_scalar_function("shell_complete_sql", n_arg, FunctionFlags::NONE, |args| {
             let flags = if args.len() == 2 { (0x7 & args[1].value.to_integer_lossy()) as i32 } else { 0 };
@@ -366,14 +414,41 @@ pub(crate) fn register_schema_helpers(db: &Connection) -> sqliters::Result<()> {
     Ok(())
 }
 
+/// The rows of `sql` as text, run through a function's loan of the connection (none: no rows).
+fn scoped_query_text(sql: Option<&mut dyn sqliters::core::ScopedScalarSql>, q: &str) -> Vec<Vec<Option<String>>> {
+    let Some(sql) = sql else { return Vec::new() };
+    let Ok(r) = sql.query_one(q) else { return Vec::new() };
+    r.rows
+        .into_iter()
+        .map(|row| {
+            row.into_values()
+                .into_iter()
+                .map(|v| match v {
+                    Value::Null => None,
+                    v => Some(text_of(&v)),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// `shellFakeSchema()`.
 fn shell_fake_schema(db: &Connection, z_schema: Option<&str>, z_name: &str) -> Option<String> {
+    fake_schema_with(&mut |q| query_text(db, q).unwrap_or_default(), z_schema, z_name)
+}
+
+/// `shellFakeSchema()` over a query runner.
+fn fake_schema_with(
+    run: &mut dyn FnMut(&str) -> Vec<Vec<Option<String>>>,
+    z_schema: Option<&str>,
+    z_name: &str,
+) -> Option<String> {
     let sql = format!(
         "PRAGMA {}.table_info={};",
         sql_w(z_schema.unwrap_or("main")),
         sql_q(z_name)
     );
-    let rows = query_text(db, &sql).unwrap_or_default();
+    let rows = run(&sql);
     let mut s = String::new();
     if let Some(sc) = z_schema {
         let q = quote_char(sc) && !sc.eq_ignore_ascii_case("temp");
@@ -407,6 +482,19 @@ fn shell_add_schema(
     z_schema: Option<&str>,
     z_name: Option<&str>,
 ) -> String {
+    add_schema_name(&mut |q| query_text(db, q).unwrap_or_default(), Some(z_in), z_schema, z_name)
+        .unwrap_or_else(|| z_in.to_owned())
+}
+
+/// `shellAddSchemaName()` over a query runner: `None` where the function returns its
+/// argument unchanged.
+fn add_schema_name(
+    run: &mut dyn FnMut(&str) -> Vec<Vec<Option<String>>>,
+    z_in: Option<&str>,
+    z_schema: Option<&str>,
+    z_name: Option<&str>,
+) -> Option<String> {
+    let z_in = z_in?;
     const PREFIX: [&str; 6] = [
         "TABLE",
         "INDEX",
@@ -435,15 +523,15 @@ fn shell_add_schema(
                 append_completion(&mut out, &base, 1);
                 if let Some(name) = z_name
                     && pre.starts_with('V')
-                    && let Some(fake) = shell_fake_schema(db, z_schema, name)
+                    && let Some(fake) = fake_schema_with(run, z_schema, name)
                 {
                     out.push_str(&format!("\n/* {fake} */"));
                 }
-                return out;
+                return Some(out);
             }
         }
     }
-    z_in.to_owned()
+    None
 }
 
 /// `wsToEol()`.
@@ -2441,6 +2529,7 @@ fn dot_cmd_output(p: &mut ShellState) -> i32 {
                 let stdin = child.stdin.take();
                 p.pipe_out = stdin.map(|s| StdioBuf::new(s, 4096));
                 p.redirect = Some(Redirect::Pipe(child));
+                p.sync_out_sink();
                 if bom {
                     p.out_bytes(b"\xef\xbb\xbf");
                 }
@@ -2468,7 +2557,8 @@ fn dot_cmd_output(p: &mut ShellState) -> i32 {
                 return 1;
             }
             Some(f) => {
-                p.redirect = Some(Redirect::File(std::io::BufWriter::with_capacity(4096, f)));
+                p.redirect = Some(Redirect::File(crate::StdioBuf::new(f, 4096)));
+                p.sync_out_sink();
                 if bom {
                     p.out_bytes(b"\xef\xbb\xbf");
                 }
@@ -2748,6 +2838,8 @@ struct SchemaRow {
     tbl_name: String,
     name: String,
     rowid: f64,
+    /// a module row's rowid column (its name: text sorts after every number)
+    rowid_text: Option<String>,
     snum: i32,
     sname: String,
 }
@@ -2800,7 +2892,54 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
         }
     };
     if b_debug {
-        p.outs("SQL: (not shown: the schema query is evaluated by the shell);\n");
+        // (the statement C builds and runs; the shell evaluates it itself below)
+        let mut z_sql = String::from("SELECT shell_complete_sql(sql,1) FROM");
+        let mut z_div = "(";
+        let mut i_schema = 0;
+        for (z_db, _) in &dbs {
+            i_schema += 1;
+            z_sql.push_str(z_div);
+            z_div = " UNION ALL ";
+            if z_db.eq_ignore_ascii_case("main") {
+                z_sql.push_str(&format!("SELECT shell_format_schema(shell_add_schema(sql,NULL,name),{b_indent})"));
+            } else {
+                z_sql.push_str(&format!(
+                    "SELECT shell_format_schema(shell_add_schema(sql,{},name),{b_indent})",
+                    sql_q(z_db)
+                ));
+            }
+            i_schema += 1;
+            z_sql.push_str(&format!(
+                " AS sql, type, tbl_name, name, rowid, {i_schema} AS snum, {} as sname",
+                sql_q(z_db)
+            ));
+            z_sql.push_str(&format!(" FROM {}.sqlite_schema", sql_w(z_db)));
+        }
+        if z_name.is_some() {
+            z_sql.push_str(
+                " UNION ALL SELECT shell_module_schema(name), 'table', name, name, name, 9e+99, 'main' FROM pragma_module_list",
+            );
+        }
+        z_sql.push_str(") WHERE ");
+        if let Some(name) = &z_name {
+            let b_glob = name.contains(['*', '?', '[']);
+            if name.contains('.') {
+                // (appended unformatted: the query compares the text '%%s.%%s')
+                z_sql.push_str("lower(format('%%s.%%s',sname,tbl_name))");
+            } else {
+                z_sql.push_str("lower(tbl_name)");
+            }
+            if b_glob {
+                z_sql.push_str(&format!(" GLOB {} AND ", sql_q(name)));
+            } else {
+                z_sql.push_str(&format!(" LIKE {} ESCAPE '\\' AND ", sql_q(name)));
+            }
+        }
+        if b_no_sys {
+            z_sql.push_str(" name NOT LIKE 'sqlite__%' ESCAPE '_' AND ");
+        }
+        z_sql.push_str("sql IS NOT NULL ORDER BY snum, rowid");
+        p.outs(&format!("SQL: {z_sql};\n"));
         return 0;
     }
     let mut rows: Vec<SchemaRow> = Vec::new();
@@ -2856,6 +2995,7 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
                     Value::Integer(i) => *i as f64,
                     _ => 0.0,
                 },
+                rowid_text: None,
                 snum: i_schema,
                 sname: z_db.clone(),
             });
@@ -2868,23 +3008,29 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
             let Some(name) = m.first().cloned().flatten() else {
                 continue;
             };
-            let fake = shell_fake_schema(p.db(), None, &name).map(|f| format!("/* {f} */"));
+            // (shell_module_schema() turns the .log off meanwhile)
+            let fake = {
+                let _quiet = sqliters::types::log::suppress();
+                shell_fake_schema(p.db(), None, &name).map(|f| format!("/* {f} */"))
+            };
             rows.push(SchemaRow {
                 sql: fake,
                 tbl_name: name.clone(),
                 name: name.clone(),
                 rowid: 0.0,
+                rowid_text: Some(name.clone()),
                 snum: i32::MAX,
                 sname: "main".to_owned(),
             });
         }
     }
     rows.sort_by(|a, b| {
-        a.snum.cmp(&b.snum).then(
-            a.rowid
-                .partial_cmp(&b.rowid)
-                .unwrap_or(std::cmp::Ordering::Equal),
-        )
+        a.snum.cmp(&b.snum).then(match (&a.rowid_text, &b.rowid_text) {
+            (None, None) => a.rowid.partial_cmp(&b.rowid).unwrap_or(std::cmp::Ordering::Equal),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.as_bytes().cmp(y.as_bytes()),
+        })
     });
     for r in &rows {
         if let Some(name) = &z_name {

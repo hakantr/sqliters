@@ -235,7 +235,7 @@ pub struct Mode {
 
 /// Where `p->out` goes when it is not standard output.
 pub enum Redirect {
-    File(io::BufWriter<File>),
+    File(StdioBuf<File>),
     Pipe(Child),
     Null,
 }
@@ -316,6 +316,35 @@ impl<W: Write> Write for StdioBuf<W> {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.lock().flush()
+    }
+}
+
+/// `p->out` as an SQL function sees it (shell_putsnl()): [`ShellState::sync_out_sink`] keeps
+/// it in step with `.output` / `.once`.
+#[derive(Clone)]
+pub enum OutSink {
+    Stdout(std::sync::Arc<std::sync::Mutex<StdioCore<io::Stdout>>>),
+    File(std::sync::Arc<std::sync::Mutex<StdioCore<File>>>),
+    Pipe(std::sync::Arc<std::sync::Mutex<StdioCore<std::process::ChildStdin>>>),
+    Null,
+}
+
+impl OutSink {
+    /// `cli_printf(p->out, ...)`
+    pub fn write(&self, b: &[u8]) {
+        fn put<W: Write>(core: &std::sync::Mutex<StdioCore<W>>, b: &[u8]) {
+            core.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(b);
+        }
+        match self {
+            OutSink::Stdout(core) => {
+                if !capture_append(b) {
+                    put(core, b);
+                }
+            }
+            OutSink::File(core) => put(core, b),
+            OutSink::Pipe(core) => put(core, b),
+            OutSink::Null => {}
+        }
     }
 }
 
@@ -467,6 +496,8 @@ pub struct ShellState {
     pub exit_code: Option<i32>,
     /// `p->pLog`: where shellLog() writes the library's log messages (`.log`).
     pub log_out: std::sync::Arc<std::sync::Mutex<Option<TraceOut>>>,
+    /// `p->out` for the SQL functions that write to it (see [`OutSink`])
+    pub out_sink: std::sync::Arc<std::sync::Mutex<OutSink>>,
     /// What safeModeAuth() objected to while the current statement was prepared.
     pub safe_mode_violation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// `nTestRun` / `nTestErr`: the `.check` commands run and failed.
@@ -505,6 +536,20 @@ impl ShellState {
             },
             Some(Redirect::Null) => &mut self.stdout,
         }
+    }
+
+    /// Points [`Self::out_sink`] at the current `p->out`.
+    pub fn sync_out_sink(&self) {
+        let sink = match &self.redirect {
+            None => OutSink::Stdout(self.stdout.handle()),
+            Some(Redirect::File(f)) => OutSink::File(f.handle()),
+            Some(Redirect::Pipe(_)) => match &self.pipe_out {
+                Some(w) => OutSink::Pipe(w.handle()),
+                None => OutSink::Stdout(self.stdout.handle()),
+            },
+            Some(Redirect::Null) => OutSink::Null,
+        };
+        *self.out_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
     }
 
     pub fn out_bytes(&mut self, b: &[u8]) {
@@ -934,6 +979,7 @@ impl ShellState {
         }
         self.outfile.clear();
         capture_end();
+        self.sync_out_sink();
     }
 
     /// Copies into `prompt_env` the state `expand_prompt()` reads.
@@ -1053,7 +1099,7 @@ impl ShellState {
                 let _ = sqliters::core::misc_ext::stmtrand::register_stmtrand(db);
                 let _ = shell_funcs::register_shell_funcs(db);
                 let _ = shell_funcs::register_prompt_test(db, std::sync::Arc::clone(&self.prompt_env));
-                let _ = dotcmd::register_schema_helpers(db);
+                let _ = dotcmd::register_schema_helpers(db, std::sync::Arc::clone(&self.out_sink));
                 #[cfg(unix)]
                 let _ = shell_funcs::register_edit(db);
                 let _ = sqliters::core::misc_ext::decimal::register_decimal(db);
@@ -2495,11 +2541,13 @@ fn shell_main(argv: &[String]) -> i32 {
         exit_code: None,
         safe_mode_violation: std::sync::Arc::default(),
         log_out: std::sync::Arc::default(),
+        out_sink: std::sync::Arc::new(std::sync::Mutex::new(OutSink::Null)),
         n_test_run: 0,
         n_test_err: 0,
         z_testcase: String::new(),
         capture_writer: CaptureWriter,
     };
+    p.sync_out_sink();
     // main_init(): sqlite3_config(SQLITE_CONFIG_LOG, shellLog, p); shellLog() writes
     // "(CODE) MESSAGE" to p->pLog while `.log` has one open
     {
