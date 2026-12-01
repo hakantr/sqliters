@@ -2502,6 +2502,13 @@ pub fn build_table_schema_from_ast(
                 on_update,
                 deferred,
             } => {
+                // sqlite3CreateForeignKey(): the column counts first, then the child columns
+                if !ref_columns.is_empty() && ref_columns.len() != fk_cols.len() {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "number of columns in foreign key does not match the number of columns in the referenced table",
+                    ));
+                }
                 let mut from_cols = Vec::with_capacity(fk_cols.len());
                 let mut from_col_names = Vec::with_capacity(fk_cols.len());
                 for cname in fk_cols {
@@ -2517,12 +2524,6 @@ pub fn build_table_schema_from_ast(
                     };
                     from_cols.push(ci);
                     from_col_names.push(cs.name.clone());
-                }
-                if !ref_columns.is_empty() && ref_columns.len() != from_cols.len() {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        "number of columns in foreign key does not match the number of columns in the referenced table",
-                    ));
                 }
                 let fk_id = foreign_keys.len();
                 foreign_keys.push(ForeignKeySchema {
