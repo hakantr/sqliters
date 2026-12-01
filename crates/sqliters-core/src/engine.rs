@@ -7964,7 +7964,7 @@ fn exec_compound_select(
         let enc = ctx.encoding();
         let col_customs: Vec<Option<sqliters_types::CustomCollation>> =
             default_specs.iter().map(|sp| sp.custom_collation.clone()).collect();
-        sort_materialized_output(
+        sort_materialized_output_in(
             &mut acc_rows,
             &all_arm_col_names,
             &col_collations,
@@ -7972,6 +7972,7 @@ fn exec_compound_select(
             order_by,
             ctx.collations,
             enc,
+            Some(body),
         )?;
     }
     let acc_rows = if let Some((limit, offset)) = evaluated_limit {
@@ -21250,13 +21251,48 @@ fn subst_order_by_aliases_in_expr(
     }
 }
 
+/// resolveOrderByTermToExprList() over the arms of a compound, leftmost first: the column of
+/// the first arm whose result expression is the ORDER BY term (sqlite3ExprCompare: a COLLATE
+/// on either side does not matter; a column reference matches the same column however it is
+/// qualified). Arms with a `*` are skipped (their columns are not their expressions).
+fn compound_order_term_arm_match(term: &Expr, body: &SelectBody) -> Option<usize> {
+    fn skip_collate(mut e: &Expr) -> &Expr {
+        while let Expr::Collate { expr, .. } = e {
+            e = expr;
+        }
+        e
+    }
+    let term = skip_collate(term);
+    let same = |a: &Expr| {
+        let a = skip_collate(a);
+        match (a, term) {
+            (Expr::Column(x), Expr::Column(y)) => {
+                x.column.eq_ignore_ascii_case(&y.column)
+                    && match (&x.table, &y.table) {
+                        (Some(p), Some(q)) => p.eq_ignore_ascii_case(q),
+                        _ => true,
+                    }
+            }
+            _ => a == term,
+        }
+    };
+    std::iter::once(&body.head).chain(body.compounds.iter().map(|(_, arm)| arm)).find_map(|arm| {
+        let SelectCore::Select { projection, .. } = arm else { return None };
+        projection.iter().enumerate().find_map(|(i, rc)| match rc {
+            ResultColumn::Expr { expr, .. } if same(expr) => Some(i),
+            ResultColumn::Expr { .. } => None,
+            _ => None,
+        }).filter(|_| projection.iter().all(|rc| matches!(rc, ResultColumn::Expr { .. })))
+    })
+}
+
 fn resolve_compound_order_by_specs(
     all_arm_col_names: &[Vec<String>],
     col_collations: &[Collation],
     order_by: &[OrderByTerm],
     collations: Option<&CollationRegistry>,
 ) -> Result<Vec<(usize, KeySortOrder)>> {
-    resolve_compound_order_by_specs_custom(all_arm_col_names, col_collations, &[], order_by, collations)
+    resolve_compound_order_by_specs_custom(all_arm_col_names, col_collations, &[], order_by, collations, None)
 }
 
 /// [`resolve_compound_order_by_specs`] with the application-defined collations of the result
@@ -21267,6 +21303,7 @@ fn resolve_compound_order_by_specs_custom(
     col_customs: &[Option<sqliters_types::CustomCollation>],
     order_by: &[OrderByTerm],
     collations: Option<&CollationRegistry>,
+    body: Option<&SelectBody>,
 ) -> Result<Vec<(usize, KeySortOrder)>> {
     let width = all_arm_col_names.first().map_or(0, Vec::len);
     let mut specs = Vec::with_capacity(order_by.len());
@@ -21326,6 +21363,7 @@ fn resolve_compound_order_by_specs_custom(
                     arm_cols.iter().position(|cn| cn.eq_ignore_ascii_case(&lbl))
                 })
             })
+            .or_else(|| body.and_then(|b| compound_order_term_arm_match(&ob.expr, b)))
             .ok_or_else(|| {
                 SqliteError::new(
                     ErrorCode::Error,
@@ -21367,6 +21405,27 @@ fn compare_compound_order_rows(
     Ok(Ordering::Equal)
 }
 
+fn sort_materialized_output_in(
+    rows: &mut [Vec<Value>],
+    all_arm_col_names: &[Vec<String>],
+    col_collations: &[Collation],
+    col_customs: &[Option<sqliters_types::CustomCollation>],
+    order_by: &[OrderByTerm],
+    collations: &CollationRegistry,
+    enc: TextEncoding,
+    body: Option<&SelectBody>,
+) -> Result<()> {
+    let specs = resolve_compound_order_by_specs_custom(
+        all_arm_col_names,
+        col_collations,
+        col_customs,
+        order_by,
+        Some(collations),
+        body,
+    )?;
+    fallible_sort_by(rows, |a, b| compare_compound_order_rows(a, b, &specs, enc))
+}
+
 fn sort_materialized_output(
     rows: &mut [Vec<Value>],
     all_arm_col_names: &[Vec<String>],
@@ -21376,14 +21435,7 @@ fn sort_materialized_output(
     collations: &CollationRegistry,
     enc: TextEncoding,
 ) -> Result<()> {
-    let specs = resolve_compound_order_by_specs_custom(
-        all_arm_col_names,
-        col_collations,
-        col_customs,
-        order_by,
-        Some(collations),
-    )?;
-    fallible_sort_by(rows, |a, b| compare_compound_order_rows(a, b, &specs, enc))
+    sort_materialized_output_in(rows, all_arm_col_names, col_collations, col_customs, order_by, collations, enc, None)
 }
 
 fn select_limit_integer(value: Value) -> Result<i64> {
@@ -60932,7 +60984,8 @@ fn validate_select_stmt_static(
             };
             let matched = all_arm_cols
                 .iter()
-                .any(|arm| arm.iter().any(|cn| cn.eq_ignore_ascii_case(&target_label)));
+                .any(|arm| arm.iter().any(|cn| cn.eq_ignore_ascii_case(&target_label)))
+                || compound_order_term_arm_match(&ob.expr, &stmt.body).is_some();
             if !matched {
                 return Err(SqliteError::new(
                     ErrorCode::Error,
