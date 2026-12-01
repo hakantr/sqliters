@@ -235,9 +235,11 @@ pub(crate) fn where_names_one_rowid(
     terms.iter().any(|t| match t {
         Expr::Binary {
             left,
-            op: BinaryOp::Eq | BinaryOp::Is,
+            op: op @ (BinaryOp::Eq | BinaryOp::Is),
             right,
-        } => (is_rowid(left) && no_columns(right)) || (is_rowid(right) && no_columns(left)),
+        } if *op == BinaryOp::Eq || crate::compiler::truth_test_rhs(right).is_none() => {
+            (is_rowid(left) && no_columns(right)) || (is_rowid(right) && no_columns(left))
+        }
         // parse.y: `x IN (y)` with one constant is `x == y`.
         Expr::InList {
             expr,

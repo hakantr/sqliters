@@ -23562,6 +23562,18 @@ fn eval_expr_rt(
                 ));
             }
 
+            // (TK_TRUTH: X IS [NOT] TRUE/FALSE tests the truth of X)
+            if matches!(op, BinaryOp::Is | BinaryOp::IsNot)
+                && !is_row_value_expr(left)
+                && let Some(keyword) = crate::compiler::truth_test_rhs(right)
+            {
+                let lv = eval_expr(ctx, left, params, scopes, ctes, agg_group)?;
+                let truth = lv.truthiness_with_encoding(ctx.encoding());
+                let is = truth == Some(keyword);
+                let res = if *op == BinaryOp::Is { is } else { !is };
+                return Ok(RuntimeValue::plain(Value::Integer(i64::from(res))));
+            }
+
             if matches!(
                 op,
                 BinaryOp::Lt
@@ -23848,12 +23860,14 @@ fn eval_expr_rt(
                     return Err(SqliteError::new(ErrorCode::Error, "row value misused"));
                 }
                 let eq_res = if n == 1 {
+                    // (sqlite3ExprCodeIN: the comparisons take the collation of the left
+                    // operand only, sqlite3ExprCollSeq(pLeft))
                     eval_scalar_comparison_in_scopes(
                         ctx,
                         Opcode::Eq,
                         lhs_e,
                         &lv_vec[0],
-                        item,
+                        &Expr::Null,
                         &iv_vec[0],
                         affs[0],
                         scopes,

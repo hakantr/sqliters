@@ -7771,10 +7771,12 @@ fn is_single_vtab_scan_select(
                 simple_filter(left) && simple_filter(right)
             }
             Expr::Binary {
-                left, op: BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
-                    | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Is | BinaryOp::IsNot,
+                left, op: op @ (BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                    | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Is | BinaryOp::IsNot),
                 right,
-            } => operand(left) && operand(right),
+            } => operand(left) && operand(right)
+                && !(matches!(op, BinaryOp::Is | BinaryOp::IsNot)
+                    && crate::compiler::truth_test_rhs(right).is_some()),
             Expr::Between { expr, negated: false, low, high } => {
                 matches!(expr.as_ref(), Expr::Column(_)) && operand(low) && operand(high)
             }

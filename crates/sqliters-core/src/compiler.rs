@@ -2692,6 +2692,31 @@ fn expr_covered_by_index_with_mode(
     }
 }
 
+/// `X IS [NOT] TRUE` / `FALSE` (resolveExprStep: TK_IS with a TK_TRUEFALSE right operand is
+/// TK_TRUTH): the keyword on the right, `None` for any other IS.
+pub(crate) fn truth_test_rhs(right: &Expr) -> Option<bool> {
+    let mut e = right;
+    while let Expr::Collate { expr, .. } = e {
+        e = expr;
+    }
+    match e {
+        Expr::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+/// The TK_TRUTH test `left IS [NOT] <keyword>` as an IS comparison with 1 of the left operand
+/// made boolean by NOT (NULL stays NULL, so IS gives 0 and IS NOT gives 1 for it).
+pub(crate) fn lowered_truth_test(left: &Expr, is_not: bool, keyword: bool) -> Expr {
+    let not = |e: Expr| Expr::Unary { op: UnaryOp::Not, expr: Box::new(e) };
+    let inner = not(left.clone());
+    Expr::Binary {
+        left: Box::new(if keyword { not(inner) } else { inner }),
+        op: if is_not { BinaryOp::IsNot } else { BinaryOp::Is },
+        right: Box::new(Expr::Integer(1)),
+    }
+}
+
 pub fn index_satisfies_order_by(
     idx: &IndexSchema,
     tbl: &TableSchema,
@@ -6449,6 +6474,12 @@ fn compile_expr(
             }
         },
         Expr::Binary { left, op, right } => {
+            if matches!(op, BinaryOp::Is | BinaryOp::IsNot)
+                && let Some(keyword) = truth_test_rhs(right)
+            {
+                let lowered = lowered_truth_test(left, *op == BinaryOp::IsNot, keyword);
+                return compile_expr(prog, &lowered, binding, functions, dest);
+            }
             if matches!(op, BinaryOp::JsonExtract | BinaryOp::JsonExtractText) {
                 let fname = match op {
                     BinaryOp::JsonExtract => "->",

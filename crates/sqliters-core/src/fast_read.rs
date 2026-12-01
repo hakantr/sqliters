@@ -2370,6 +2370,12 @@ fn compile_fast_expr(expr: &Expr, scope: &FastCompileScope<'_>) -> Option<FastEx
                     right: Box::new(compile_fast_expr(right, scope)?),
                 });
             }
+            // (X IS TRUE is a truth test, not a comparison with 1)
+            if matches!(op, BinaryOp::Is | BinaryOp::IsNot)
+                && crate::compiler::truth_test_rhs(right).is_some()
+            {
+                return None;
+            }
             if let Some(cop) = map_binary_cmp_op(*op) {
                 let (l_aff, l_coll) = scope.expr_meta(left);
                 let (r_aff, r_coll) = scope.expr_meta(right);
