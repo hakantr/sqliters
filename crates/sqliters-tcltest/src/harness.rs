@@ -10038,6 +10038,7 @@ fn cmd_load_static_extension(
             "eval" => crate::vtab_helpers::register_eval_extension(&conn, db_cmd_name.clone()),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
+            "stmtrand" => sqliters_core::misc_ext::stmtrand::register_stmtrand(&conn),
             "regexp" => sqliters_core::misc_ext::regexp::register_regexp(&conn),
             "basexx" | "base64" | "base85" => sqliters_core::misc_ext::basexx::register_basexx(&conn),
             other => {
