@@ -40,6 +40,32 @@ pub struct RangeBound {
     pub inclusive: bool,
 }
 
+thread_local! {
+    /// `db->dbOptFlags` of the connection preparing or running a statement on this thread
+    /// (`sqlite3_test_control(SQLITE_TESTCTRL_OPTIMIZATIONS)`): the optimizations turned off.
+    static OPT_DISABLED_MASK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes `mask` the disabled-optimization mask while it lives (restoring the previous one).
+pub(crate) struct OptMaskGuard(u32);
+
+impl OptMaskGuard {
+    pub(crate) fn set(mask: u32) -> Self {
+        Self(OPT_DISABLED_MASK.with(|m| m.replace(mask)))
+    }
+}
+
+impl Drop for OptMaskGuard {
+    fn drop(&mut self) {
+        OPT_DISABLED_MASK.with(|m| m.set(self.0));
+    }
+}
+
+/// `OptimizationEnabled(db, mask)`
+pub(crate) fn optimization_enabled(flag: u64) -> bool {
+    OPT_DISABLED_MASK.with(|m| u64::from(m.get()) & flag == 0)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QueryPlanContext<'a> {
     pub projection: Option<&'a [ResultColumn]>,
@@ -865,8 +891,11 @@ fn choose_single_term_plan(
             let satisfies_ob = !ctx.order_by.is_empty()
                 && index_satisfies_order_by(&idx, tbl, schema_name, alias, selection, ctx.order_by);
             let eligible_full_scan = forced_idx_name.is_some()
-                // (where.c: "... && sqlite3GlobalConfig.bUseCis && OptimizationEnabled(...)")
-                || (is_covering && idx_sz < tab_sz && crate::global_covering_index_scan())
+                // (where.c: "... && sqlite3GlobalConfig.bUseCis && OptimizationEnabled(pWInfo->pParse->db, SQLITE_CoverIdxScan)")
+                || (is_covering
+                    && idx_sz < tab_sz
+                    && crate::global_covering_index_scan()
+                    && optimization_enabled(sqliters_codegen::consts::SQLITE_CoverIdxScan))
                 || idx.where_clause.is_some()
                 || satisfies_ob;
             if eligible_full_scan {

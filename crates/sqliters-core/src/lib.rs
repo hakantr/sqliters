@@ -9506,6 +9506,7 @@ impl ConnectionInner {
         f: impl FnOnce(&mut ExecContext<'_>) -> R,
     ) -> R {
         self.runtime.text_encoding = self.effective_encoding();
+        let _opt_mask = compiler::OptMaskGuard::set(self.c_test_optimization_disable_mask);
         let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
             shared.publish_mirrors(rt, exp, imp, rb);
         };
@@ -11100,7 +11101,10 @@ impl Statement {
         // (its `P4_VTAB` operands) are noted for it.
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
-        let result = Self::prepare_program_in_session(shared, inner, sql, mode);
+        let result = {
+            let _opt_mask = compiler::OptMaskGuard::set(inner.c_test_optimization_disable_mask);
+            Self::prepare_program_in_session(shared, inner, sql, mode)
+        };
         let registry = inner.db_set.vtab_registry_mut();
         registry.enter_stmt(prev_stmt);
         match result.as_ref().ok().and_then(|stmt| stmt.handle_id) {
