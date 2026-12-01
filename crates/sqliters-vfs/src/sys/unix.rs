@@ -504,19 +504,10 @@ pub(crate) fn sync_fd(file: &File, full: bool, data_only: bool) -> Result<()> {
 pub(crate) fn sync_directory(dir_path: &Path) -> Result<()> {
     let dir = match File::open(dir_path) {
         Ok(d) => d,
-        // Mirrors `openDirectory` in `os_unix.c` (`lines 3945-3952, 6859-6868`) where an
-        // unopenable parent directory (`ENOENT` or `EACCES` in restricted sandboxes) maps to
-        // `SQLITE_CANTOPEN` and is treated as benign, while real `fsync` errors return
-        // `SQLITE_IOERR_DIR_FSYNC`.
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
-            return Ok(());
-        }
-        Err(e) => {
-            return Err(SqliteError::with_extended(
-                extended::SQLITE_IOERR_DIR_FSYNC,
-                e.to_string(),
-            ));
-        }
+        // `osOpenDirectory` fails with SQLITE_CANTOPEN whatever the errno (ENOENT, EACCES,
+        // EMFILE ...), which unixSync and unixDelete both treat as benign (`os_unix.c`
+        // 3945-3952, 6859-6868); a real `fsync` error is SQLITE_IOERR_DIR_FSYNC.
+        Err(_) => return Ok(()),
     };
     let fd = dir.as_raw_fd();
     let sync_res = loop {

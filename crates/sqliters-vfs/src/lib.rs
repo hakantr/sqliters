@@ -2924,9 +2924,11 @@ impl VfsFile for OsFile {
             } else {
                 parent
             };
+            // (unixSync: "Many systems (examples: AIX) are unable to fsync a directory, so
+            // ignore errors on the fsync")
             #[cfg(unix)]
             {
-                sys::unix::sync_directory(dir_target)?;
+                let _ = sys::unix::sync_directory(dir_target);
             }
             #[cfg(not(unix))]
             {
@@ -4020,15 +4022,10 @@ impl OsVfs {
     }
 }
 
-fn native_open_error(error: std::io::Error, path: Option<&Path>) -> SqliteError {
-    let message = if error.kind() == ErrorKind::PermissionDenied {
-        ErrorCode::CantOpen.as_str().to_owned()
-    } else if let Some(path) = path {
-        format!("{}: {error}", path.display())
-    } else {
-        error.to_string()
-    };
-    SqliteError::new(ErrorCode::CantOpen, message)
+/// unixOpen(): a file that cannot be opened is SQLITE_CANTOPEN ("unable to open database
+/// file"; C writes the OS error to the log, unixLogError).
+fn native_open_error(_error: std::io::Error, _path: Option<&Path>) -> SqliteError {
+    SqliteError::new(ErrorCode::CantOpen, ErrorCode::CantOpen.as_str())
 }
 
 thread_local! {
@@ -4267,6 +4264,21 @@ impl Vfs for OsVfs {
                         sys::unix::apply_created_file_mode(&f, mode, owner);
                     }
                     f
+                }
+                // (isNewJrnl && errno==EACCES && the file does not exist: the directory is
+                // not writable)
+                Err(err)
+                    if err.kind() == ErrorKind::PermissionDenied
+                        && flags.contains(OpenFlags::CREATE)
+                        && (flags.contains(OpenFlags::MAIN_JOURNAL)
+                            || flags.contains(OpenFlags::SUPER_JOURNAL)
+                            || flags.contains(OpenFlags::WAL))
+                        && fs::symlink_metadata(&target_path).is_err() =>
+                {
+                    return Err(SqliteError::with_extended(
+                        extended::SQLITE_READONLY_DIRECTORY,
+                        ErrorCode::ReadOnly.as_str(),
+                    ));
                 }
                 Err(err)
                     if (err.kind() == ErrorKind::PermissionDenied
