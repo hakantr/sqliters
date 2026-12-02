@@ -1174,81 +1174,7 @@ pub fn unsupported_reason_row_case_read(
     unsupported(prog, false, key_scope, row_case_encoding, builtin_collations)
 }
 
-/// select.c's unordered DISTINCT probes its private index before storing the same key.
-fn unordered_distinct_key(
-    prog: &Program, open: &VdbeOp, key: &KeyInfo, supports_collation: impl Fn(&CollSeq) -> bool,
-) -> bool {
-    let n = i32::from(key.n_key_field);
-    if open.opcode != OP_OpenEphemeral || open.p2 != 0 || open.p3 != 0
-        || open.p5 != BTREE_UNORDERED || n == 0 || i32::from(key.n_all_field) != n + 1
-        || !key.a_coll.get(..n as usize).is_some_and(|fields| {
-            fields.iter().all(|field| field.as_deref().is_some_and(&supports_collation))
-        })
-    {
-        return false;
-    }
-    prog.a_op.windows(3).any(|ops| {
-        let [found, record, insert] = ops else { return false };
-        found.opcode == OP_Found && found.p1 == open.p1 && found.p4 == P4::Int32(n)
-            && record.opcode == OP_MakeRecord && record.p1 == found.p3 && record.p2 == n
-            && matches!(record.p4, P4::NotUsed)
-            && insert.opcode == OP_IdxInsert && insert.p1 == open.p1
-            && insert.p2 == record.p3 && insert.p3 == found.p3 && insert.p4 == P4::Int32(n)
-            && insert.p5 == OPFLAG_USESEEKRESULT
-    })
-}
 
-/// The ordered RHS set for IN is filled by SRT_Set and probed at the same
-/// width. Other ordered ephemeral keys, such as the LIMIT sorter, keep the
-/// ordinary key admission check.
-fn ordered_in_key(
-    prog: &Program, open: &VdbeOp, key: &KeyInfo, supports_collation: impl Fn(&CollSeq) -> bool,
-) -> bool {
-    let width = i32::from(key.n_key_field);
-    if open.opcode != OP_OpenEphemeral || open.p2 != width || open.p3 != 0
-        || open.p5 != 0 || width == 0 || i32::from(key.n_all_field) != width + 1
-        || !key.a_sort_flags.get(..width as usize).is_some_and(|flags| flags.iter().all(|&flag| flag == 0))
-        || !key.a_coll.get(..width as usize).is_some_and(|fields| {
-            fields.iter().all(|field| field.as_deref().is_some_and(&supports_collation))
-        })
-    {
-        return false;
-    }
-
-    let mut written = false;
-    let mut probed = false;
-    for (index, op) in prog.a_op.iter().enumerate() {
-        if op.opcode == OP_OpenDup && op.p2 == open.p1 {
-            return false;
-        }
-        if op.p1 != open.p1 {
-            continue;
-        }
-        match op.opcode {
-            OP_IdxInsert => {
-                let Some(record) = index.checked_sub(1).and_then(|i| prog.a_op.get(i)) else {
-                    return false;
-                };
-                if op.p4 != P4::Int32(width) || op.p5 != 0 || record.opcode != OP_MakeRecord
-                    || record.p1 != op.p3 || record.p2 != width || record.p3 != op.p2
-                    || !matches!(&record.p4, P4::Dynamic(affinity) if affinity.len() == width as usize)
-                {
-                    return false;
-                }
-                written = true;
-            }
-            OP_Found | OP_NotFound => {
-                if op.p4 != P4::Int32(width) {
-                    return false;
-                }
-                probed = true;
-            }
-            OP_IdxDelete => return false,
-            _ => {}
-        }
-    }
-    written && probed
-}
 
 fn in_list_value_output(value: &VdbeOp) -> Option<i32> {
     match value.opcode {
@@ -1300,216 +1226,7 @@ fn constant_values_set(
     })
 }
 
-/// An IN list driving an integer lookup is a private one-column set. Its
-/// records use integer affinity and database encoding before index insertion.
-fn integer_probe_list_key(
-    prog: &Program, open_index: usize, open: &VdbeOp, key: &KeyInfo,
-    supports_collation: impl Fn(&CollSeq) -> bool,
-) -> bool {
-    if open.opcode != OP_OpenEphemeral || open.p2 != 1 || open.p3 != 0 || open.p5 != 0
-        || key.n_key_field != 1 || key.n_all_field != 2
-        || !matches!(key.a_coll.as_slice(), [collation, None]
-            if collation.as_deref().is_none_or(&supports_collation))
-        || key.a_sort_flags != [0, 0]
-    {
-        return false;
-    }
-    let ops = &prog.a_op;
-    let cursor = open.p1;
-    let Some([begin, once]) = open_index.checked_sub(2).and_then(|start| ops.get(start..open_index)) else {
-        return false;
-    };
-    let reusable = matches!(&begin.p4, P4::SubrtnSig(signature)
-        if signature.b_complete && signature.i_table == cursor
-            && signature.z_aff.as_bytes() == [SQLITE_AFF_INTEGER]);
-    if begin.opcode != OP_BeginSubrtn || begin.p1 != 0
-        || (begin.p4 != P4::NotUsed && !reusable)
-        || once.opcode != OP_Once || once.p3 != 0
-    {
-        return false;
-    }
-    let ret = once.p2 as usize;
-    let Some([null_row, return_op, scan, column, skip_null, probe]) = ret.checked_sub(1)
-        .and_then(|start| start.checked_add(6).and_then(|end| ops.get(start..end))) else {
-        return false;
-    };
-    let step_index = skip_null.p2 as usize;
-    let Some(step) = ops.get(step_index) else { return false };
-    let secondary = probe.opcode != OP_SeekRowid;
-    let seek = if secondary {
-        // A SELECT set is already normalized by its integer-affinity record.
-        // Literal lists may still have a separate affinity at the index seek.
-        let seek_index = if probe.opcode == OP_Affinity {
-            if probe.p1 != column.p3 || probe.p2 != 1 || probe.p5 != 0
-                || !matches!(&probe.p4, P4::Dynamic(affinity)
-                    if matches!(affinity.as_slice(), [SQLITE_AFF_INTEGER | SQLITE_AFF_NUMERIC]))
-            {
-                return false;
-            }
-            ret + 5
-        } else if reusable {
-            ret + 4
-        } else {
-            return false;
-        };
-        let Some([seek, stop]) = ops.get(seek_index..seek_index + 2) else { return false };
-        if !matches!((seek.opcode, stop.opcode), (OP_SeekGE, OP_IdxGT) | (OP_SeekLE, OP_IdxLT))
-            || seek.p4 != P4::Int32(1) || stop.p1 != seek.p1 || stop.p2 != seek.p2
-            || stop.p3 != seek.p3 || stop.p4 != P4::Int32(1) || stop.p5 != 0
-            || !ops.get(seek_index + 2..step_index).is_some_and(|body| body.iter().any(|next| {
-                matches!((seek.opcode, next.opcode), (OP_SeekGE, OP_Next) | (OP_SeekLE, OP_Prev))
-                    && next.p1 == seek.p1 && next.p2 as usize == seek_index + 1
-            }))
-        {
-            return false;
-        }
-        seek
-    } else {
-        if probe.p4 != P4::NotUsed {
-            return false;
-        }
-        probe
-    };
-    if null_row.opcode != OP_NullRow || null_row.p1 != cursor
-        || return_op.opcode != OP_Return || return_op.p1 != begin.p2
-        || return_op.p2 as usize != open_index - 1 || return_op.p3 != 1
-        || !matches!((scan.opcode, step.opcode), (OP_Rewind, OP_Next) | (OP_Last, OP_Prev))
-        || scan.p1 != cursor || scan.p2 as usize != step_index + 1 || scan.p5 != 0
-        || column.opcode != OP_Column || column.p1 != cursor || column.p2 != 0
-        || column.p4 != P4::NotUsed || column.p5 != 0
-        || skip_null.opcode != OP_IsNull || skip_null.p1 != column.p3
-        || seek.p1 == cursor || seek.p3 != column.p3
-        || seek.p2 != skip_null.p2 || seek.p5 != 0
-        || step_index < ret + 5 || step.p1 != cursor || step.p2 as usize != ret + 2
-        || step.p3 != 0 || step.p5 != 0
-    {
-        return false;
-    }
 
-    let build = open_index + 1..ret - 1;
-    let Some(entries) = ops.get(build.clone()) else { return false };
-    let direct_records = !entries.is_empty() && entries.len() % 3 == 0 && entries.chunks_exact(3).all(|entry| {
-        let [value, record, insert] = entry else { return false };
-        in_list_value_output(value).is_some_and(|output| stores_integer_set_record(record, insert, cursor, output))
-    });
-    if !(direct_records || (reusable && constant_values_set(ops, entries, open_index, ret, cursor))) {
-        return false;
-    }
-
-    let mut physical_read = false;
-    for (index, op) in ops.iter().enumerate() {
-        if (op.opcode == OP_OpenDup && op.p2 == cursor)
-            || (matches!(op.opcode, OP_DeferredSeek | OP_SorterData) && op.p3 == cursor)
-        {
-            return false;
-        }
-        let opens = matches!(op.opcode, OP_OpenRead | OP_OpenWrite | OP_ReopenIdx | OP_OpenDup
-            | OP_OpenAutoindex | OP_OpenEphemeral | OP_SorterOpen | OP_OpenPseudo | OP_VOpen);
-        if opens && op.p1 == seek.p1 {
-            let compatible = if secondary {
-                op.p5 == OPFLAG_SEEKEQ
-                    && matches!(&op.p4, P4::KeyInfo(index_key)
-                        if index_key.enc == key.enc && index_key.n_key_field > 0
-                            && matches!(index_key.a_coll.first(), Some(None)))
-            } else {
-                op.p5 == 0 && matches!(op.p4, P4::Int32(n) if n > 0)
-            };
-            if physical_read || index >= ret || op.opcode != OP_OpenRead || op.p2 <= 1
-                || op.p3 != 0 || !compatible
-            {
-                return false;
-            }
-            physical_read = true;
-        }
-        if op.p1 != cursor || index == open_index {
-            continue;
-        }
-        if opens {
-            return false;
-        }
-        let expected = match op.opcode {
-            OP_IdxInsert => build.contains(&index),
-            OP_NullRow => index == ret - 1,
-            OP_Rewind | OP_Last => index == ret + 1,
-            OP_Column => index == ret + 2,
-            OP_Next | OP_Prev => index == step_index,
-            OP_IdxDelete | OP_NotFound | OP_Found | OP_NoConflict | OP_SeekLT | OP_SeekLE
-            | OP_SeekGE | OP_SeekGT | OP_SeekRowid | OP_NotExists | OP_IfNoHope | OP_Insert
-            | OP_Delete | OP_IdxLE | OP_IdxGT | OP_IdxLT | OP_IdxGE | OP_RowData | OP_Rowid
-            | OP_IdxRowid | OP_DeferredSeek | OP_Count | OP_Sort | OP_ResetSorter | OP_SorterInsert => false,
-            _ => true,
-        };
-        if !expected {
-            return false;
-        }
-    }
-    physical_read
-}
-
-/// SRT_DistFifo packs the row in the database encoding before probing its
-/// private duplicate set, and inserts from those same normalized registers.
-fn recursive_fifo_key(
-    prog: &Program, open_index: usize, open: &VdbeOp, key: &KeyInfo,
-    supports_collation: impl Fn(&CollSeq) -> bool,
-) -> bool {
-    let width = i32::from(key.n_key_field);
-    let fields = usize::from(key.n_all_field);
-    if open.opcode != OP_OpenEphemeral || open.p2 != width || open.p3 != 0 || open.p5 != 0
-        || width == 0 || fields != width as usize + 1
-        || key.a_sort_flags.len() != fields || key.a_sort_flags.iter().any(|&flag| flag != 0)
-        || !matches!(key.a_coll.split_last(), Some((None, collations))
-            if collations.len() == width as usize && collations.iter().all(|c|
-                c.as_deref().is_some_and(&supports_collation)))
-    {
-        return false;
-    }
-
-    let Some([current, queue]) = open_index.checked_sub(2).and_then(|i| prog.a_op.get(i..open_index)) else {
-        return false;
-    };
-    if current.opcode != OP_OpenPseudo || current.p3 != width || current.p5 != 0
-        || queue.opcode != OP_OpenEphemeral || queue.p1.checked_add(1) != Some(open.p1)
-        || queue.p2 != width || queue.p3 != 0 || queue.p5 != 0 || queue.p4 != P4::NotUsed
-    {
-        return false;
-    }
-
-    let mut producers = 0;
-    for (index, op) in prog.a_op.iter().enumerate() {
-        if (op.opcode == OP_OpenDup && op.p2 == open.p1)
-            || (matches!(op.opcode, OP_DeferredSeek | OP_SorterData) && op.p3 == open.p1)
-        {
-            return false;
-        }
-        if op.p1 != open.p1 || index == open_index {
-            continue;
-        }
-        match op.opcode {
-            OP_Found => {
-                if !fifo_duplicate_producer(&prog.a_op, index, width, queue.p1) {
-                    return false;
-                }
-                producers += 1;
-            }
-            OP_IdxInsert => {
-                if !index.checked_sub(1).and_then(|i| prog.a_op.get(i))
-                    .is_some_and(|found| found.opcode == OP_Found && found.p1 == open.p1)
-                {
-                    return false;
-                }
-            }
-            OP_OpenRead | OP_ReopenIdx | OP_OpenDup | OP_OpenAutoindex | OP_OpenEphemeral
-            | OP_SorterOpen | OP_OpenPseudo | OP_NotFound | OP_NoConflict | OP_IdxDelete
-            | OP_SeekLT | OP_SeekLE | OP_SeekGE | OP_SeekGT | OP_SeekRowid | OP_NotExists
-            | OP_IfNoHope | OP_Insert | OP_Delete | OP_IdxLE | OP_IdxGT | OP_IdxLT | OP_IdxGE
-            | OP_Rewind | OP_Last | OP_Next | OP_Prev | OP_Sort | OP_SeekEnd
-            | OP_Column | OP_RowData | OP_Rowid | OP_IdxRowid | OP_DeferredSeek => return false,
-            _ => {}
-        }
-    }
-    // The seed and recursive SELECT each fill the same FIFO.
-    producers >= 2
-}
 
 fn fifo_duplicate_producer(ops: &[VdbeOp], probe: usize, width: i32, queue: i32) -> bool {
     let Some([record, found, index, rowid, insert]) = probe.checked_sub(1)
@@ -1526,82 +1243,6 @@ fn fifo_duplicate_producer(ops: &[VdbeOp], probe: usize, width: i32, queue: i32)
         && insert.p3 == rowid.p2 && insert.p4 == P4::NotUsed && insert.p5 == OPFLAG_APPEND
 }
 
-/// An ordered recursive CTE dequeues from an index keyed by its ORDER BY
-/// columns and a sequence number. UNION also tracks all admitted result rows.
-fn recursive_priority_key(
-    prog: &Program, index: usize, supports_collation: impl Fn(&CollSeq) -> bool,
-) -> bool {
-    let ops = &prog.a_op;
-    let Some(previous) = index.checked_sub(1).and_then(|i| ops.get(i)) else {
-        return false;
-    };
-    let queue_index = if previous.opcode == OP_OpenPseudo { index } else { index - 1 };
-    let Some(current) = queue_index.checked_sub(1).and_then(|i| ops.get(i)) else {
-        return false;
-    };
-    let queue = &ops[queue_index];
-    let P4::KeyInfo(key) = &queue.p4 else {
-        return false;
-    };
-    let columns = current.p3;
-    let order = usize::from(key.n_key_field).saturating_sub(1);
-    if current.opcode != OP_OpenPseudo || current.p5 != 0 || columns <= 0
-        || queue.opcode != OP_OpenEphemeral || queue.p3 != 0 || queue.p5 != 0
-        || order == 0 || queue.p2 as usize != order + 2 || usize::from(key.n_all_field) != order + 2
-        || key.a_coll.len() != order + 2 || key.a_sort_flags.len() != order + 2
-        || !key.a_coll[..order].iter().all(|coll| coll.as_deref().is_some_and(&supports_collation))
-        || key.a_coll[order..].iter().any(Option::is_some)
-        || key.a_sort_flags[..order].iter().any(|flags| flags & !(KEYINFO_ORDER_DESC | KEYINFO_ORDER_BIGNULL) != 0)
-        || key.a_sort_flags[order..].iter().any(|&flags| flags != 0)
-    {
-        return false;
-    }
-    let distinct = ops.get(queue_index + 1).filter(|op|
-        op.opcode == OP_OpenEphemeral && queue.p1.checked_add(1) == Some(op.p1));
-    if let Some(seen) = distinct {
-        let P4::KeyInfo(seen_key) = &seen.p4 else {
-            return false;
-        };
-        if seen.p2 != columns || seen.p3 != 0 || seen.p5 != 0 || seen_key.enc != key.enc
-            || i32::from(seen_key.n_key_field) != columns || i32::from(seen_key.n_all_field) != columns + 1
-            || seen_key.a_sort_flags.len() != columns as usize + 1
-            || seen_key.a_sort_flags.iter().any(|&flags| flags != 0)
-            || !matches!(seen_key.a_coll.split_last(), Some((None, fields)) if fields.len() == columns as usize
-                && fields.iter().all(|coll| coll.as_deref().is_some_and(&supports_collation)))
-        {
-            return false;
-        }
-    } else if index != queue_index {
-        return false;
-    }
-    if ops.iter().any(|op| op.opcode == OP_OpenDup
-        && (op.p2 == queue.p1 || distinct.is_some_and(|seen| op.p2 == seen.p1)))
-    {
-        return false;
-    }
-    let has_dequeue = ops.windows(4).any(|part| {
-        let [rewind, null_row, payload, delete] = part else { return false };
-        rewind.opcode == OP_Rewind && rewind.p1 == queue.p1
-            && null_row.opcode == OP_NullRow && null_row.p1 == current.p1
-            && payload.opcode == OP_Column && payload.p1 == queue.p1
-            && payload.p2 == order as i32 + 1 && payload.p3 == current.p2
-            && delete.opcode == OP_Delete && delete.p1 == queue.p1 && delete.p5 == 0
-    });
-    if !has_dequeue {
-        return false;
-    }
-    let mut producers = 0;
-    for (i, insert) in ops.iter().enumerate().filter(|(_, op)| op.opcode == OP_IdxInsert && op.p1 == queue.p1) {
-        if !priority_queue_producer(ops, i, insert, order, columns, distinct) {
-            return false;
-        }
-        producers += 1;
-    }
-    producers >= 2 && distinct.is_none_or(|seen| {
-        ops.iter().filter(|op| op.p1 == seen.p1 && op.opcode == OP_IdxInsert).count() == producers
-            && ops.iter().filter(|op| op.p1 == seen.p1 && op.opcode == OP_Found).count() == producers
-    })
-}
 
 fn priority_queue_producer(
     ops: &[VdbeOp], index: usize, insert: &VdbeOp, order: usize,
@@ -1646,14 +1287,6 @@ fn priority_queue_producer(
     })
 }
 
-/// ORDER BY LIMIT keeps an ordered private index with a sequence field
-/// and evicts the last entry before appending a better candidate.
-fn limit_sort_key(prog: &Program, open: &VdbeOp, key: &KeyInfo, builtin_collations: bool) -> bool {
-    (key.a_coll.iter().flatten().all(|collation| {
-        collation.name.eq_ignore_ascii_case("BINARY") && collation.enc == key.enc
-    }) || (builtin_collations && builtin_order_key(key)))
-        && ordered_limit_index(prog, open, key)
-}
 
 fn ordered_limit_index(prog: &Program, open: &VdbeOp, key: &KeyInfo) -> bool {
     let order_width = i32::from(key.n_key_field);
@@ -1760,16 +1393,6 @@ enum ReadKeyScope {
     ReturningWrite,
 }
 
-fn group_compare_width(prog: &Program, index: usize, op: &VdbeOp, key: &KeyInfo) -> Option<usize> {
-    let width = usize::try_from(op.p3).ok()?;
-    (op.opcode == OP_Compare
-        && op.p5 == 0
-        && (1..=usize::from(key.n_key_field)).contains(&width)
-        && prog.a_op.get(index + 1).is_some_and(|next| next.opcode == OP_Jump)
-        && key.a_sort_flags.get(..width).is_some()
-        && key.a_coll.get(..width).is_some())
-    .then_some(width)
-}
 
 fn builtin_read_key_collation(coll: &CollSeq, key_encoding: u8) -> bool {
     (coll.name.eq_ignore_ascii_case("BINARY") && coll.enc == key_encoding)
@@ -2044,100 +1667,6 @@ pub fn custom_file_sort_open(
         .then_some(pc)
 }
 
-/// A partial ORDER BY compares the satisfied prefix to detect a new block,
-/// then puts only the remaining fields into that block's sorter.
-fn partial_order_pairs(prog: &Program, encoding: u8) -> Vec<(usize, usize)> {
-    let ops = &prog.a_op;
-    ops.windows(6).enumerate().filter_map(|(start, window)| {
-        let [record, first, compare, jump, flush, reset] = window else { return None };
-        if record.opcode != OP_MakeRecord || record.p4 != P4::NotUsed || record.p5 != 0
-            || compare.opcode != OP_Compare || compare.p5 != 0 || jump.opcode != OP_Jump
-            || flush.opcode != OP_Gosub || reset.opcode != OP_ResetSorter
-            || compare.p3 <= 0 || compare.p2.checked_add(compare.p3) != Some(record.p1)
-            || usize::try_from(jump.p1).ok() != Some(start + 4) || jump.p1 != jump.p3
-        {
-            return None;
-        }
-        let cursor = reset.p1;
-        let (open_index, open) = ops[..start].iter().enumerate().find(|(_, op)| {
-            op.p1 == cursor && matches!(op.opcode, OP_SorterOpen | OP_OpenEphemeral)
-        })?;
-        let (P4::KeyInfo(prefix), P4::KeyInfo(suffix)) = (&compare.p4, &open.p4) else {
-            return None;
-        };
-        let prefix_width = compare.p3 as usize;
-        let suffix_width = usize::from(suffix.n_key_field);
-        let fields = usize::from(suffix.n_all_field);
-        let Ok(record_width) = usize::try_from(record.p2) else { return None };
-        if open.p2 != record.p2 || open.p3 != 0 || open.p5 != 0
-            || prefix.enc != encoding || suffix.enc != encoding
-            || !builtin_order_key(prefix) || !builtin_order_key(suffix)
-            || usize::from(prefix.n_key_field) != prefix_width + suffix_width
-            || usize::from(prefix.n_all_field) != prefix_width + fields
-            || prefix.a_sort_flags.iter().any(|&flag| flag != 0)
-            || prefix.a_coll[prefix_width..prefix_width + suffix_width] != suffix.a_coll[..suffix_width]
-            || record_width > fields
-        {
-            return None;
-        }
-
-        let (remember, insert, insert_index) = if open.opcode == OP_SorterOpen {
-            let [remember, insert] = ops.get(start + 6..start + 8)? else { return None };
-            if record_width < suffix_width || first.opcode != OP_SequenceTest || first.p1 != cursor
-                || usize::try_from(first.p2).ok() != Some(start + 6)
-                || usize::try_from(jump.p2).ok() != Some(start + 7)
-                || insert.opcode != OP_SorterInsert
-            {
-                return None;
-            }
-            (remember, insert, start + 7)
-        } else {
-            let sequence_register = record.p1.checked_add(i32::from(suffix.n_key_field))?;
-            let payload_end = record.p1.checked_add(record.p2)?;
-            // A deferred result column may be loaded after the sequence, but
-            // it must write only the record's non-key payload.
-            let seq = ops[..start].iter().rev().find(|op| {
-                !(op.opcode == OP_Column && op.p1 != cursor
-                    && op.p3 > sequence_register && op.p3 < payload_end)
-            })?;
-            let [done, remember, bound, last, skip, delete, insert] = ops.get(start + 6..start + 13)? else {
-                return None;
-            };
-            if record_width <= suffix_width || seq.opcode != OP_Sequence || seq.p1 != cursor
-                || seq.p2 != sequence_register
-                || first.opcode != OP_IfNot || first.p1 != seq.p2
-                || usize::try_from(first.p2).ok() != Some(start + 7)
-                || done.opcode != OP_IfNot || bound.opcode != OP_IfNotZero || done.p1 != bound.p1
-                || usize::try_from(jump.p2).ok() != Some(start + 8)
-                || usize::try_from(bound.p2).ok() != Some(start + 12)
-                || last.opcode != OP_Last || last.p1 != cursor || last.p2 != 0
-                || skip.opcode != OP_IdxLE || skip.p1 != cursor || skip.p3 != record.p1
-                || skip.p4 != P4::Int32(i32::from(suffix.n_key_field))
-                || delete.opcode != OP_Delete || delete.p1 != cursor || delete.p2 != 0 || delete.p5 != 0
-                || insert.opcode != OP_IdxInsert
-            {
-                return None;
-            }
-            (remember, insert, start + 12)
-        };
-        if remember.opcode != OP_Move || remember.p1 != compare.p2 || remember.p2 != compare.p1 || remember.p3 != compare.p3
-            || insert.p1 != cursor || insert.p2 != record.p3 || insert.p3 != record.p1
-            || insert.p4 != P4::Int32(record.p2) || insert.p5 != 0
-        {
-            return None;
-        }
-        let drain_start = usize::try_from(flush.p2).ok()?;
-        if drain_start <= insert_index
-            || !ops.get(insert_index + 1..drain_start)?.iter().any(|op| {
-                op.opcode == OP_Gosub && op.p1 == flush.p1 && op.p2 == flush.p2
-            })
-            || !partial_order_drain(ops, drain_start, flush.p1, open)
-        {
-            return None;
-        }
-        Some((open_index, start + 2))
-    }).collect()
-}
 
 fn partial_order_drain(ops: &[VdbeOp], start: usize, return_reg: i32, open: &VdbeOp) -> bool {
     let cursor = open.p1;
@@ -2168,130 +1697,8 @@ fn partial_order_drain(ops: &[VdbeOp], start: usize, return_reg: i32, open: &Vdb
         })
 }
 
-/// GROUP BY shares one KeyInfo between its sorter and register comparison. Keep
-/// additional UTF-16 collation support tied to that pair.
-fn builtin_group_key(prog: &Program, key: &Arc<KeyInfo>) -> bool {
-    if !key.a_coll.iter().flatten().all(|coll| builtin_read_key_collation(coll, key.enc)) {
-        return false;
-    }
-    let shares_key = |op: &VdbeOp| {
-        matches!(&op.p4, P4::KeyInfo(other) if Arc::ptr_eq(key, other))
-    };
-    prog.a_op.iter().any(|op| op.opcode == OP_SorterOpen && shares_key(op))
-        && prog.a_op.iter().enumerate().any(|(index, op)| {
-            shares_key(op)
-                && group_compare_width(prog, index, op, key)
-                    .is_some_and(|width| key.a_coll[..width].iter().all(Option::is_some))
-        })
-}
 
-/// GROUP BY can consume consecutive rows from a physical index instead of a
-/// sorter. The comparison must use the same collations as the scanned fields.
-fn streamed_group_key(prog: &Program, index: usize, op: &VdbeOp, key: &KeyInfo) -> bool {
-    let Some(width) = group_compare_width(prog, index, op, key) else {
-        return false;
-    };
-    let Some(start) = index.checked_sub(width) else {
-        return false;
-    };
-    let columns = &prog.a_op[start..index];
-    let cursor = columns[0].p1;
-    let jump = &prog.a_op[index + 1];
-    if jump.p1 != jump.p3 || !columns.iter().enumerate().all(|(field, column)| {
-        column.opcode == OP_Column && column.p1 == cursor
-            && column.p2 == field as i32 && column.p3 == op.p2 + field as i32
-    }) {
-        return false;
-    }
-    let source_key = prog.a_op[..start].iter().rev().find_map(|open| {
-        match &open.p4 {
-            P4::KeyInfo(source) if open.opcode == OP_OpenRead && open.p1 == cursor
-                && open.p2 > 1 && open.p3 == 0 => Some(source),
-            _ => None,
-        }
-    });
-    source_key.is_some_and(|source| {
-        source.enc == key.enc && width <= usize::from(source.n_key_field)
-            && source.a_coll.get(..width).is_some_and(|collations| {
-                collations.iter().zip(&key.a_coll[..width]).all(|(physical, group)| {
-                    group.as_deref().is_some_and(|group| {
-                        builtin_read_key_collation(group, key.enc)
-                            && physical.as_deref().map_or_else(
-                                || group.name.eq_ignore_ascii_case("BINARY"),
-                                |physical| physical.enc == group.enc
-                                    && physical.name.eq_ignore_ascii_case(&group.name),
-                            )
-                    })
-                })
-            })
-    }) && prog.a_op[index + 2..].iter().any(|next| {
-        matches!(next.opcode, OP_Next | OP_Prev) && next.p1 == cursor
-            && usize::try_from(next.p2).is_ok_and(|target| target <= start)
-    })
-}
 
-/// WHERE_MULTI_OR visits one rowid table through a reusable index cursor. Each
-/// branch seeks with its own KeyInfo and passes an unseen rowid to the body.
-fn rowid_or_index_cursor(prog: &Program, cursor: i32, encoding: u8) -> bool {
-    let ops = &prog.a_op;
-    let mut branches = Vec::new();
-    for (index, op) in ops.iter().enumerate() {
-        if op.opcode == OP_OpenDup && op.p2 == cursor {
-            return false;
-        }
-        if op.p1 != cursor {
-            continue;
-        }
-        match op.opcode {
-            OP_ReopenIdx => branches.push(index),
-            OP_OpenRead | OP_OpenWrite | OP_OpenDup | OP_OpenAutoindex | OP_OpenEphemeral
-            | OP_OpenPseudo | OP_SorterOpen | OP_VOpen => return false,
-            _ => {}
-        }
-    }
-    let [first, ..] = branches.as_slice() else { return false };
-    let first = *first;
-    if branches.len() == 1 {
-        return mixed_rowid_or_cursor(ops, first, encoding);
-    }
-    let Some([null, ret]) = first.checked_sub(2).and_then(|start| ops.get(start..first)) else {
-        return false;
-    };
-    let end = ret.p1 as usize;
-    let Some(goto) = ops.get(end) else { return false };
-    let Some(body_return) = (goto.p2 as usize).checked_sub(1).and_then(|at| ops.get(at)) else {
-        return false;
-    };
-    if null.opcode != OP_Null || null.p1 != 0 || null.p2 <= 0 || null.p3 != 0
-        || ret.opcode != OP_Integer || ret.p2 <= 0 || ret.p2 == null.p2
-        || end <= *branches.last().unwrap() || goto.opcode != OP_Goto || goto.p2 as usize <= end + 1
-        || body_return.opcode != OP_Return || body_return.p1 != ret.p2
-        || body_return.p2 as usize != end + 1 || body_return.p3 != 0
-    {
-        return false;
-    }
-
-    let mut table = None;
-    let mut root_keys = BTreeMap::new();
-    for (branch, &start) in branches.iter().enumerate() {
-        let stop = branches.get(branch + 1).copied().unwrap_or(end);
-        let open = &ops[start];
-        if *root_keys.entry(open.p2).or_insert(&open.p4) != &open.p4 {
-            return false;
-        }
-        let Some((branch_table, set, call)) = rowid_or_secondary_branch(ops, start, stop, encoding) else {
-            return false;
-        };
-        let set_number = if stop == end { -1 } else { branch as i32 };
-        if *table.get_or_insert(branch_table) != branch_table
-            || set.p1 != null.p2 || set.p4 != P4::Int32(set_number)
-            || call.p1 != ret.p2 || call.p2 as usize != end + 1
-        {
-            return false;
-        }
-    }
-    table.is_some_and(|table| rowid_or_table_read(&ops[..first], table))
-}
 
 fn rowid_or_table_read(ops: &[VdbeOp], table: i32) -> bool {
     ops.iter().any(|op| op.opcode == OP_OpenRead && op.p1 == table
@@ -2404,60 +1811,6 @@ enum WithoutRowidOrPhase {
     Last,
 }
 
-/// WITHOUT ROWID multi-index OR locates rows with the table's full primary
-/// key and tracks duplicates in a private index with the same KeyInfo.
-fn without_rowid_or_admissions(prog: &Program, encoding: u8) -> Vec<WithoutRowidOrAdmission> {
-    let ops = &prog.a_op;
-    ops.windows(3).enumerate().filter_map(|(start, group)| {
-        let [table, seen, ret] = group else { return None };
-        let P4::KeyInfo(key) = &table.p4 else { return None };
-        if table.opcode != OP_OpenRead || table.p2 <= 1 || table.p3 != 0 || table.p5 != 0
-            || seen.opcode != OP_OpenEphemeral || seen.p2 != i32::from(key.n_key_field)
-            || seen.p3 != 0 || seen.p5 != 0 || seen.p4 != table.p4 || key.n_key_field < 2
-            || !without_rowid_or_key(key, encoding)
-            || ret.opcode != OP_Integer || ret.p2 <= 0 || seen.p1 == table.p1
-        {
-            return None;
-        }
-        let first_pc = start + 3;
-        let end = usize::try_from(ret.p1).ok()?;
-        let goto = ops.get(end)?;
-        let body_end = usize::try_from(goto.p2).ok()?.checked_sub(1)?;
-        let body_return = ops.get(body_end)?;
-        if goto.opcode != OP_Goto || body_end <= end + 1
-            || body_return.opcode != OP_Return || body_return.p1 != ret.p2
-            || body_return.p2 as usize != end + 1 || body_return.p3 != 0
-        {
-            return None;
-        }
-        let (reopens, seen_operations, secondary, in_sets) =
-            without_rowid_or_arms(ops, first_pc..end, table, seen, ret, encoding)?;
-        let cursors: Vec<_> = [table.p1, seen.p1].into_iter().chain(secondary).collect();
-        if ops.iter().enumerate().any(|(pc, op)| {
-            (op.opcode == OP_OpenDup && cursors.contains(&op.p2))
-                || (matches!(op.opcode, OP_DeferredSeek | OP_SorterData) && op.p3 == seen.p1)
-                || (cursors.contains(&op.p1)
-                && match op.opcode {
-                    OP_OpenRead => pc != start,
-                    OP_OpenEphemeral => pc != start + 1,
-                    OP_ReopenIdx => !reopens.contains(&pc),
-                    OP_OpenWrite | OP_OpenDup | OP_OpenAutoindex | OP_OpenPseudo | OP_SorterOpen
-                    | OP_VOpen | OP_Insert | OP_Delete | OP_IdxDelete | OP_ResetSorter => true,
-                    OP_IdxInsert => !seen_operations.contains(&pc),
-                    OP_Found if op.p1 == seen.p1 => !seen_operations.contains(&pc),
-                    OP_NotFound | OP_NoConflict | OP_SeekLT | OP_SeekLE | OP_SeekGE | OP_SeekGT
-                    | OP_SeekRowid | OP_NotExists | OP_IfNoHope | OP_IdxLE | OP_IdxGT | OP_IdxLT
-                    | OP_IdxGE | OP_Rewind | OP_Last | OP_Next | OP_Prev | OP_Sort | OP_SeekEnd
-                    | OP_Column | OP_RowData | OP_Rowid | OP_IdxRowid | OP_DeferredSeek
-                    | OP_SorterInsert | OP_NewRowid | OP_Count if op.p1 == seen.p1 => true,
-                    _ => false,
-                })
-        }) {
-            return None;
-        }
-        Some(WithoutRowidOrAdmission { seen: start + 1, reopens, in_sets })
-    }).collect()
-}
 
 fn without_rowid_or_key(key: &KeyInfo, encoding: u8) -> bool {
     key.enc == encoding && key.n_key_field > 0 && key.n_key_field <= key.n_all_field
@@ -3035,36 +2388,6 @@ fn without_rowid_or_filter(
     })
 }
 
-/// A WITHOUT ROWID FK action collects the child's physical primary key
-/// before looking up those records in its writable table cursor.
-fn fk_action_primary_key_set(ops: &[VdbeOp], open: &VdbeOp, key: &KeyInfo) -> bool {
-    let width = usize::from(key.n_key_field);
-    if open.opcode != OP_OpenEphemeral || open.p2 != width as i32 || open.p3 != 0 || open.p5 != 0
-        || width == 0
-    {
-        return false;
-    }
-    if !ops.iter().any(|op| op.opcode == OP_IdxInsert && op.p1 == open.p1)
-        || !ops.iter().any(|op| op.opcode == OP_Param)
-    {
-        return false;
-    }
-
-    ops.windows(2).any(|pair| {
-        let (record, seek) = (&pair[0], &pair[1]);
-        record.opcode == OP_RowData && record.p1 == open.p1
-            && seek.opcode == OP_NotFound && seek.p3 == record.p2
-            && matches!(&seek.p4, P4::Int32(0))
-            && ops.iter().any(|op| {
-                let P4::KeyInfo(physical) = &op.p4 else { return false };
-                op.opcode == OP_OpenWrite && op.p1 == seek.p1 && op.p2 > 1 && op.p3 == 0
-                    && without_rowid_or_key(physical, key.enc)
-                    && physical.n_key_field == key.n_key_field
-                    && (key.n_all_field == key.n_key_field || key.n_all_field == physical.n_all_field)
-                    && physical.a_coll == key.a_coll && physical.a_sort_flags == key.a_sort_flags
-            })
-    })
-}
 
 fn unsupported(
     prog: &Program, write: bool, key_scope: ReadKeyScope, row_case_encoding: Option<u8>,
@@ -3073,21 +2396,11 @@ fn unsupported(
     if !prog.p_program.is_empty() && !write {
         return Some("sub-programs".to_owned());
     }
-    let has_group_sorter = matches!(key_scope, ReadKeyScope::BinaryGroup | ReadKeyScope::BuiltinGroup)
-        && prog.a_op.iter().any(|op| op.opcode == OP_SorterOpen);
-    let partial_order = match row_case_encoding {
-        Some(encoding) if builtin_collations && key_scope == ReadKeyScope::BinarySorter => partial_order_pairs(prog, encoding),
-        _ => Vec::new(),
-    };
-    let without_rowid_or = match row_case_encoding {
-        Some(encoding) if !write && builtin_collations => without_rowid_or_admissions(prog, encoding),
-        _ => Vec::new(),
-    };
-    let mut reopen_or_checked = BTreeMap::new();
+    let _ = (key_scope, row_case_encoding, builtin_collations);
     let operations = std::iter::once(prog.a_op.as_slice())
         .chain(prog.p_program.iter().map(|program| program.a_op.as_slice()))
-        .flat_map(|ops| ops.iter().map(move |op| (ops, op)));
-    for (index, (ops, op)) in operations.enumerate() {
+        .flat_map(|ops| ops.iter());
+    for op in operations {
         let ok = (op.opcode == OP_Expire && (op.p2 == 0 || op.p2 == 1)) || matches!(
             op.opcode,
             OP_Init
@@ -3313,86 +2626,6 @@ fn unsupported(
                 }
             }
             _ => {}
-        }
-        if let P4::KeyInfo(k) = &op.p4 {
-            let binary_in_key_encoding =
-                |c: &CollSeq| c.name.eq_ignore_ascii_case("BINARY") && c.enc == k.enc;
-            let binary_sort = key_scope != ReadKeyScope::Utf8
-                && op.opcode == OP_SorterOpen
-                && k.a_coll.iter().flatten().all(|c| binary_in_key_encoding(c));
-            let binary_group_compare = has_group_sorter
-                && group_compare_width(prog, index, op, k).is_some_and(|width| {
-                    k.a_coll[..width].iter().all(|c| c.as_deref().is_some_and(binary_in_key_encoding))
-                });
-            let builtin_group = key_scope == ReadKeyScope::BuiltinGroup
-                && row_case_encoding == Some(k.enc)
-                && (op.opcode == OP_SorterOpen
-                    || group_compare_width(prog, index, op, k).is_some_and(|width| {
-                        k.a_coll[..width].iter().all(Option::is_some)
-                    }))
-                && builtin_group_key(prog, k);
-            let streamed_group = key_scope == ReadKeyScope::BuiltinGroup
-                && row_case_encoding == Some(k.enc) && streamed_group_key(prog, index, op, k);
-            let distinct = matches!(key_scope, ReadKeyScope::BinaryDistinct | ReadKeyScope::BuiltinDistinct)
-                && matches!(k.enc, 2 | 3)
-                && unordered_distinct_key(prog, op, k, |coll| {
-                    binary_in_key_encoding(coll)
-                        || (key_scope == ReadKeyScope::BuiltinDistinct && row_case_encoding == Some(k.enc)
-                            && builtin_read_key_collation(coll, k.enc))
-                });
-            // Static BINARY fields (including implicit rowid tails) have no CollSeq.
-            let physical_index = row_case_encoding == Some(k.enc)
-                && op.p2 > 1 && op.p3 == 0
-                && k.n_key_field > 0 && k.n_key_field <= k.n_all_field
-                && k.a_coll.len() == usize::from(k.n_all_field)
-                && k.a_coll.iter().flatten().all(|c| {
-                    binary_in_key_encoding(c) || (builtin_collations && builtin_read_key_collation(c, k.enc))
-                })
-                && (op.opcode == OP_OpenRead || (op.opcode == OP_ReopenIdx
-                    && (without_rowid_or.iter().any(|group| group.reopens.contains(&index))
-                        || *reopen_or_checked.entry(op.p1)
-                            .or_insert_with(|| rowid_or_index_cursor(prog, op.p1, k.enc)))));
-            let without_rowid_or_set = row_case_encoding == Some(k.enc)
-                && without_rowid_or.iter().any(|group| index == group.seen || group.in_sets.contains(&index));
-            let membership = row_case_encoding == Some(k.enc)
-                && ordered_in_key(prog, op, k, |coll| {
-                    binary_in_key_encoding(coll) || (builtin_collations && builtin_read_key_collation(coll, k.enc))
-                });
-            let builtin_sort = builtin_collations && row_case_encoding == Some(k.enc)
-                && builtin_order_sorter(prog, op, k);
-            let limit_sort = row_case_encoding == Some(k.enc) && limit_sort_key(prog, op, k, builtin_collations);
-            let partial_sort = partial_order.iter().any(|&(open, compare)| index == open || index == compare);
-            let recursive_fifo = row_case_encoding == Some(k.enc)
-                && recursive_fifo_key(prog, index, op, k, |coll| {
-                    binary_in_key_encoding(coll) || (builtin_collations && builtin_read_key_collation(coll, k.enc))
-                });
-            let rowid_list = row_case_encoding == Some(k.enc)
-                && integer_probe_list_key(prog, index, op, k, |coll| {
-                    binary_in_key_encoding(coll) || (builtin_collations && builtin_read_key_collation(coll, k.enc))
-                });
-            let recursive_priority = row_case_encoding == Some(k.enc)
-                && recursive_priority_key(prog, index, |coll| {
-                    binary_in_key_encoding(coll) || (builtin_collations && builtin_read_key_collation(coll, k.enc))
-                });
-            let utf16_key_allowed = if key_scope == ReadKeyScope::ForeignKeyWrite {
-                row_case_encoding == Some(k.enc)
-                    && ((matches!(op.opcode, OP_OpenRead | OP_OpenWrite)
-                            && op.p2 > 1 && op.p3 == 0
-                            && k.n_key_field > 0 && k.n_key_field <= k.n_all_field
-                            && k.a_coll.len() == usize::from(k.n_all_field)
-                            && k.a_coll.iter().flatten().all(|c| builtin_read_key_collation(c, k.enc)))
-                        || (index >= prog.a_op.len() && fk_action_primary_key_set(ops, op, k)))
-            } else if key_scope == ReadKeyScope::ReturningWrite {
-                row_case_encoding == Some(k.enc)
-                    && k.a_coll.iter().flatten().all(|c| builtin_read_key_collation(c, k.enc))
-            } else {
-                binary_sort || binary_group_compare || builtin_group || streamed_group
-                    || distinct || physical_index || without_rowid_or_set
-                    || membership || builtin_sort || limit_sort || partial_sort || recursive_fifo || rowid_list || recursive_priority
-            };
-            if k.enc != 1 && !prog.references_like && !utf16_key_allowed {
-                return Some("UTF-16 key".to_owned());
-            }
         }
     }
     None
