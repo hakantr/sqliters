@@ -1433,6 +1433,34 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
     );
     let _ = conn.register_test_fts5_sql_functions();
     let _ = conn.register_test_fts5_structure();
+    // test_func.c randStr(): randstr(MIN, MAX) returns a random string of MIN..=MAX characters
+    // (registered with SQLITE_UTF8 only, like every function of registerTestFunctions()).
+    let _ = conn.create_scalar_function("randstr", 2, FunctionFlags::NONE, |args| {
+        const Z_SRC: &[u8] =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-!,:*^+=_|?/<> ";
+        const BUF_LEN: i32 = 1000; // unsigned char zBuf[1000]
+        // sqlite3_value_int(): the low 32 bits of the integer value
+        let mut i_min = args[0].value.to_integer_lossy() as i32;
+        i_min = i_min.clamp(0, BUF_LEN - 1);
+        let mut i_max = args[1].value.to_integer_lossy() as i32;
+        if i_max < i_min {
+            i_max = i_min;
+        }
+        if i_max >= BUF_LEN {
+            i_max = BUF_LEN - 1;
+        }
+        let mut n = i_min;
+        if i_max > i_min {
+            // sqlite3_randomness(sizeof(r), &r); r &= 0x7fffffff;
+            let r = (sqliters_types::prng::random_u32() as i32) & 0x7fff_ffff;
+            n += r % (i_max + 1 - i_min);
+        }
+        let mut buf = vec![0u8; n as usize];
+        sqliters_types::prng::randomness(&mut buf);
+        let text: String =
+            buf.iter().map(|&b| char::from(Z_SRC[usize::from(b) % Z_SRC.len()])).collect();
+        Ok(Value::Text(text).into())
+    });
     // test_func.c test_getsubtype(V): sqlite3_result_int(context, sqlite3_value_subtype(V))
     let _ = conn.create_scalar_function("test_getsubtype", 1, FunctionFlags::NONE, |args| {
         Ok(Value::Integer(i64::from(args[0].subtype)).into())

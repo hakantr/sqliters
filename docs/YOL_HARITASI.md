@@ -83,6 +83,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.
 - [ ] **F1.7 UTF-16 veritabanları makinede.** "UTF-16 database/key" retleri kalkar.
 - [ ] **F1.8 Uygulama fonksiyonları ve collation'lar.**
+  - [x] `randstr` C'deki gibi koşucunun uygulama fonksiyonu (test_func.c `randStr`); 19 dosyada 44 bin deyim artık C yolunda (savepoint betik hatası → 139/139, pragma3 18 → 23/23).
   - "needs a collation" retleri kalkar; collation geri çağrı hatası C'deki gibi döner (C-23).
   - Collation'a bağlı sıralama politikası kuralları kalkar.
   - Motor kitaplığında ya da testfixture'da olup C fonksiyon tablosunda olmayan fonksiyonlar `FuncDef` olarak kaydedilir (func.c ve test_func.c karşılığı).
