@@ -984,9 +984,14 @@ impl Program {
     }
 
     /// The program reaches the connection beyond its b-trees: virtual-table methods (which can
-    /// run SQL of their own) or `sqlite3Checkpoint` (OP_Checkpoint).
+    /// run SQL of their own), `sqlite3Checkpoint` (OP_Checkpoint) or attach.c's functions.
     pub fn needs_connection(&self) -> bool {
-        self.uses_vtab() || self.a_op.iter().any(|op| op.opcode == crate::opcodes::OP_Checkpoint)
+        self.uses_vtab()
+            || self.a_op.iter().any(|op| {
+                op.opcode == crate::opcodes::OP_Checkpoint
+                    || matches!(&op.p4, P4::FuncCtx(c)
+                        if matches!(c.p_func.user_data, crate::attach_c::ATTACH_FUNC | crate::attach_c::DETACH_FUNC))
+            })
     }
 
     /// `sqlite3VdbeList(p)` run to completion: one row per instruction. With `explain==1` the

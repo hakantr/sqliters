@@ -81,6 +81,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.
 - [ ] **F1.4 ATTACH/DETACH ve VACUUM.**
+  - [x] ATTACH/DETACH makinede: `codeAttach`'in programı `sqlite_attach`/`sqlite_detach`'i (`attachFunc`/`detachFunc` portları, `engine::attach_func`/`detach_func`) bağlantı bağlamıyla çağırıyor. 98 dosya d4 ile aynı.
   - ATTACH/DETACH: attach.c'nin `sqlite_attach`/`sqlite_detach` fonksiyonları.
   - VACUUM: `OP_Vacuum` → `sqlite3RunVacuum` (vacuum.c, `OP_SqlExec`).
 - [ ] **F1.5 PRAGMA'ların tamamı pragma.c portundan.**

@@ -424,6 +424,9 @@ pub struct StmtTxTracker {
     pub prepared_incremental_vacuum: Option<i32>,
     /// `OP_Expire 0, 1`: advisory expiration requested for all prepared statements on the connection.
     pub advisory_expired_all: bool,
+    /// (attachFunc -> sqlite3Init) the column collating-sequence names of every catalog, for
+    /// the connection's registry once the statement is done
+    pub c_collation_entries: Vec<String>,
 }
 
 impl StmtTxTracker {
@@ -1488,7 +1491,18 @@ fn exec_attach_database(
     if let Some(key_expr) = key {
         let _ = eval_attach_text_arg(ctx, key_expr, params)?;
     }
+    attach_func(ctx, &z_file, &z_name)?;
+    // `ATTACH` emits `OP_Expire 1` (`attach.c:414`): expires ONLY the `ATTACH` statement itself for V1
+    // (`attach2-3.1`).
+    *ctx.expire_self_only = true;
+    Ok(())
+}
 
+/// `attachFunc(context, NotUsed, argv)` (attach.c): the SQL function `sqlite_attach(F, N, K)`
+/// that an ATTACH program calls: attach the database file `z_file` as `z_name`, then
+/// `sqlite3Init()` every schema of the connection.
+pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str) -> Result<()> {
+    let (z_file, z_name) = (z_file.to_owned(), z_name.to_owned());
     if ctx.db_set.attached_count() >= ctx.db_set.max_attached() {
         return Err(SqliteError::new(
             ErrorCode::Error,
@@ -1653,10 +1667,14 @@ fn exec_attach_database(
     // C's attachFunc() ends with sqlite3Init(): every schema of the connection, the new one
     // included, is loaded (state of C's connection mirrored for the code generator port)
     ctx.db_set.c_mark_schemas_loaded();
-
-    // `ATTACH` emits `OP_Expire 1` (`attach.c:414`): expires ONLY the `ATTACH` statement itself for V1
-    // (`attach2-3.1`) while bumping `schema_generation` so V2 statements reprepare cleanly.
-    *ctx.expire_self_only = true;
+    ctx.db_set.rebind_all_collations(ctx.collations);
+    // (sqlite3Init: the column CollSeq entries of every catalog, the new one included, are
+    // created; they survive a later DETACH. The caller records them in the registry.)
+    let n = ctx.db_set.slot_count();
+    for i in std::iter::once(0).chain((1..n).rev()) {
+        ctx.stmt_tx.c_collation_entries.extend(ctx.db_set.slots()[i].schema.c_collation_entries.iter().cloned());
+    }
+    // (the engine's compiled statements are built for the old set of databases)
     *ctx.schema_generation += 1;
     Ok(())
 }
@@ -1668,6 +1686,16 @@ fn exec_detach_database(
     params: &[Value],
 ) -> Result<()> {
     let z_name = eval_attach_text_arg(ctx, schema_name, params)?;
+    detach_func(ctx, &z_name)?;
+    // `DETACH` emits `OP_Expire 0` (`attach.c:461`): expires all prepared statements on the connection.
+    *ctx.v1_expire_generation += 1;
+    Ok(())
+}
+
+/// `detachFunc(context, NotUsed, argv)` (attach.c): the SQL function `sqlite_detach(D)` that a
+/// DETACH program calls.
+pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()> {
+    let z_name = z_name.to_owned();
     let Some(db_id) = ctx.db_set.find_open_db_id_for_detach(&z_name) else {
         return Err(SqliteError::new(
             ErrorCode::Error,
@@ -1708,10 +1736,8 @@ fn exec_detach_database(
     ctx.db_set.invalidate_blobs_for_instance(detached_inst_id);
     ctx.deferred_fk_suspects
         .retain(|(inst, _, _, _)| *inst != detached_inst_id);
-
-    // `DETACH` emits `OP_Expire 0` (`attach.c:461`): expires all prepared statements on the connection.
+    // (the engine's compiled statements are built for the old set of databases)
     *ctx.schema_generation += 1;
-    *ctx.v1_expire_generation += 1;
     Ok(())
 }
 
@@ -3264,7 +3290,6 @@ pub(crate) fn execute_nolock_stmt(
             key,
         } => {
             exec_attach_database(ctx, expr, schema_name, key.as_ref(), params)?;
-            ctx.db_set.rebind_all_collations(ctx.collations);
             Ok(QueryOutput::default())
         }
         Stmt::DetachDatabase { schema_name } => {

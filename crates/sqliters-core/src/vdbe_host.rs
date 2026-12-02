@@ -3974,6 +3974,14 @@ impl VdbeHost for WriteHost<'_, '_> {
         Ok(())
     }
 
+    fn attach(&mut self, z_file: &str, z_name: &str) -> Result<()> {
+        crate::engine::attach_func(self.ctx, z_file, z_name)
+    }
+
+    fn detach(&mut self, z_name: &str) -> Result<()> {
+        crate::engine::detach_func(self.ctx, z_name)
+    }
+
     fn incr_vacuum(&mut self, i_db: usize) -> Result<bool> {
         let bt = self
             .btree(i_db)
@@ -4762,6 +4770,11 @@ pub(crate) fn step(
             host.ctx.progress.add_ops(vm.n_vm_step - steps_before);
             r
         });
+        // attachFunc -> sqlite3Init: the column CollSeq entries of every catalog survive a later
+        // DETACH
+        for name in std::mem::take(&mut stmt_tx.c_collation_entries) {
+            inner.collations.note_entry(&name);
+        }
         pragma_schema_error_offset = stmt_tx.pragma_schema_error_offset;
         result
     } else {

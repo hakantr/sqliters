@@ -1207,7 +1207,12 @@ fn code_attach(
         n_arg,
         func_flags: SQLITE_UTF8 as u32,
         name: z_func.to_owned(),
-        user_data: 0,
+        // (C: the static attach_func / detach_func, told apart by address)
+        user_data: if is_attach {
+            sqliters_vdbe::attach_c::ATTACH_FUNC
+        } else {
+            sqliters_vdbe::attach_c::DETACH_FUNC
+        },
         x_finalize: false,
         x_value: false,
         vtab_scalar: None,

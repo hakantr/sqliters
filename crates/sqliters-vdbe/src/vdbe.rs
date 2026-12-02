@@ -107,6 +107,14 @@ pub trait VdbeHost {
     }
     /// `sqlite3BtreeIncrVacuum(db->aDb[iDb].pBt)`: `Ok(true)` after one step, `Ok(false)` for
     /// SQLITE_DONE (nothing left to do).
+    /// `attachFunc` (attach.c): attach the database file `z_file` as `z_name`.
+    fn attach(&mut self, _z_file: &str, _z_name: &str) -> Result<()> {
+        Err(internal("vdbe: sqlite_attach needs the connection"))
+    }
+    /// `detachFunc` (attach.c): detach the database `z_name`.
+    fn detach(&mut self, _z_name: &str) -> Result<()> {
+        Err(internal("vdbe: sqlite_detach needs the connection"))
+    }
     fn incr_vacuum(&mut self, _i_db: usize) -> Result<bool> {
         Err(internal("vdbe: OP_IncrVacuum needs the host's btree"))
     }
@@ -3070,7 +3078,7 @@ fn unsupported(
         .chain(prog.p_program.iter().map(|program| program.a_op.as_slice()))
         .flat_map(|ops| ops.iter().map(move |op| (ops, op)));
     for (index, (ops, op)) in operations.enumerate() {
-        let ok = (op.opcode == OP_Expire && ((op.p1 != 0 && op.p2 == 1) || ((write || op.p1 == 0) && (op.p2 == 0 || op.p2 == 1)))) || matches!(
+        let ok = (op.opcode == OP_Expire && (op.p2 == 0 || op.p2 == 1)) || matches!(
             op.opcode,
             OP_Init
                 | OP_Goto
@@ -7682,6 +7690,19 @@ impl Vdbe {
                     if func.user_data == crate::analyze_c::ANALYZE_STAT_FUNC {
                         // statInitFuncdef / statPushFuncdef / statGetFuncdef (analyze.c)
                         out = mem_from_runtime(crate::analyze_c::call(&func.name, &self.a_mem[p2..p2 + argc])?);
+                    } else if func.user_data == crate::attach_c::ATTACH_FUNC {
+                        // attachFunc: "zFile = sqlite3_value_text(argv[0]); zName =
+                        // sqlite3_value_text(argv[1]); if( zFile==0 ) zFile = ""; ..."
+                        let z_file = crate::attach_c::value_text(&self.a_mem[p2]).unwrap_or_default();
+                        let z_name = crate::attach_c::value_text(&self.a_mem[p2 + 1]).unwrap_or_default();
+                        host.attach(&z_file, &z_name)?;
+                        out = Mem::null();
+                    } else if func.user_data == crate::attach_c::DETACH_FUNC {
+                        // detachFunc: "const char *zName = (const char *)sqlite3_value_text(argv[0]);
+                        // if( zName==0 ) zName = "";"
+                        let z_name = crate::attach_c::value_text(&self.a_mem[p2]).unwrap_or_default();
+                        host.detach(&z_name)?;
+                        out = Mem::null();
                     } else if let Some(callback) = &func.vtab_scalar {
                         let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc]
                             .iter().map(Mem::to_runtime_value).collect();

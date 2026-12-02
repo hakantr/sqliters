@@ -9316,7 +9316,11 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
     // wal_checkpoint: OP_Checkpoint opens no transaction of its own (sqlite3Checkpoint)
     let checkpoint = !inner.authorizer.is_some()
         && matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("wal_checkpoint"));
-    if !defer_query && !function_list_query && !constant_query && !checkpoint
+    // ATTACH / DETACH (codeAttach): a call of attach.c's sqlite_attach / sqlite_detach and
+    // OP_Expire
+    let attach = !inner.authorizer.is_some()
+        && matches!(stmt, Some(Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }));
+    if !defer_query && !function_list_query && !constant_query && !checkpoint && !attach
         && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
         return Ok(None);
     }
@@ -10966,7 +10970,8 @@ impl Statement {
         self.last_execution_path = "vdbe";
         let (result, pragma_schema_error_offset) =
             vdbe_host::step(inner, shared, hid, &mut vm, (&self.params, &self.param_text_encodings), true, &self.raw_sql, function_generation);
-        if vm.expired_on_reset { self.expired = true; }
+        // OP_Expire of this statement ("p->expired = pOp->p2+1"), or of every statement
+        if vm.expired_on_reset || vm.expired { self.expired = true; }
         match result {
             Ok(Some(row)) => {
                 if vm.prog.uses_vtab() {
@@ -11087,7 +11092,8 @@ impl Statement {
         };
         let (res, pragma_schema_error_offset) =
             vdbe_host::step(inner, shared, hid, vm, (&self.params, &self.param_text_encodings), false, &self.raw_sql, *function_generation);
-        if vm.expired_on_reset { self.expired = true; }
+        // OP_Expire of this statement ("p->expired = pOp->p2+1"), or of every statement
+        if vm.expired_on_reset || vm.expired { self.expired = true; }
         if let Ok(Some(row)) = res {
             if vm.prog.uses_vtab() {
                 let keys = vdbe_host::positioned_vtab_keys(inner, vm);
@@ -14857,15 +14863,10 @@ impl Statement {
                     },
                 );
                 inner.runtime.stmt_timestamp_ms = prev_ts;
-                if res.is_ok() && matches!(stmt_clone, Stmt::AttachDatabase { .. }) {
-                    // attach.c:271 -> sqlite3Init: the newly attached catalog's
-                    // column CollSeq entries survive a later DETACH.
-                    let n = inner.db_set.slot_count();
-                    for i in std::iter::once(0).chain((1..n).rev()) {
-                        for name in &inner.db_set.slots()[i].schema.c_collation_entries {
-                            inner.collations.note_entry(name);
-                        }
-                    }
+                // attach.c:271 -> sqlite3Init: the newly attached catalog's column CollSeq
+                // entries survive a later DETACH.
+                for name in std::mem::take(&mut stmt_tx.c_collation_entries) {
+                    inner.collations.note_entry(&name);
                 }
                 if expires_all && res.is_ok() {
                     inner.advisory_expire_generation += 1;
