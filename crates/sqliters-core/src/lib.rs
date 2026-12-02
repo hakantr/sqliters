@@ -14725,6 +14725,10 @@ impl Statement {
                     // execution later aborts before returning a result row.
                     self.expired = true;
                 }
+                if self.c_explain.is_some() {
+                    // sqlite3Step -> sqlite3VdbeList: the rows are the listing of C's program
+                    self.last_execution_path = "vdbe";
+                }
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
                 let default_main_optimize = !inner.authorizer.is_some()
                     && matches!(&stmt_clone, Stmt::Pragma { name, .. }
