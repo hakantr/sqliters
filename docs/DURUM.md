@@ -37,7 +37,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - **Makinede:** tam `OP_ParseSchema` (P4 boş, p5 – `renameReloadSchema`), `OP_VRename` (sanal tablo `xRename`), `OP_SqlExec` (ADD COLUMN'un CHECK doğrulaması; iç içe yürütme, C-01).
 2. **Diğer kalanlar (sayaç: `target/c-ref-runs/d6-routes.md`, deyim örnekleri `SQLITERS_ROUTE_SQL=1` ile):**
    - "generator: sqlite_stat1 was written and not re-read by ANALYZE" (100 deyim);
-   - `rtreecheck()` fonksiyonu (makine `needs_connection` ile çağırabilir);
+   - `rtreecheck()` fonksiyonu: `WriteHost` üzerinden motorun `eval_rtreecheck_in_engine`'i çağrılabiliyor. Ama `SELECT rtreecheck(..)` B-ağacına dokunmadığı için şemasız okuma yolundan (`MachineHost`, bağlantı bağlamı yok) koşuyor. 2026-12-03 denemesi bu yüzden 18 rtree dosyasını bozdu ve geri alındı. Önce şemasız yol `needs_connection` programlarını bağlantı bağlamıyla çalıştırmalı.
    - `lock_status` ve hata ayıklama pragmaları (Faz 3, `SQLITE_DEBUG`);
    - yetkilendirici (F1.6, C-03);
    - REINDEX;
