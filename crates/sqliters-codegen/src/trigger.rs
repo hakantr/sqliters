@@ -424,21 +424,44 @@ fn str_hash(z: &str) -> u32 {
     h
 }
 
+/// One element of a [`CHash`] (`HashElem`): the key, its `strHash()`, the data and the links
+/// of the element list.
+#[derive(Debug, Clone)]
+struct HashElem<T> {
+    key: String,
+    h: u32,
+    data: T,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 /// A C `Hash` (hash.c) as far as its element order matters: `sqlite3TriggerList()` walks the
 /// TEMP schema's `trigHash` from `first` to the end; REINDEX and ANALYZE walk `tblHash`.
+/// The elements form hash.c's doubly linked list; `ht` holds hash.c's buckets (count and
+/// chain head) and `index` finds an element by its key (case-insensitive, as
+/// `findElementWithHash()` compares keys with sqlite3StrICmp()).
 #[derive(Debug, Clone)]
 pub struct CHash<T> {
-    /// The elements in list order (`first`, `next`, ...): (key, hash, data)
-    order: Vec<(String, u32, T)>,
-    /// `ht[]`: per bucket (count, key of the chain head)
-    ht: Vec<(u32, Option<String>)>,
+    /// The elements (`None`: removed)
+    elems: Vec<Option<HashElem<T>>>,
+    /// `first`
+    first: Option<usize>,
+    /// `count`
+    count: usize,
+    /// `ht[]`: per bucket (count, chain head)
+    ht: Vec<(u32, Option<usize>)>,
+    /// Lower-case key -> element
+    index: std::collections::HashMap<String, usize>,
 }
 
 impl<T> Default for CHash<T> {
     fn default() -> Self {
         CHash {
-            order: Vec::new(),
+            elems: Vec::new(),
+            first: None,
+            count: 0,
             ht: Vec::new(),
+            index: std::collections::HashMap::new(),
         }
     }
 }
@@ -447,97 +470,154 @@ impl<T> Default for CHash<T> {
 pub type TrigHash = CHash<TriggerId>;
 
 impl<T: Copy> CHash<T> {
+    fn elem(&self, i: usize) -> &HashElem<T> {
+        self.elems[i].as_ref().expect("live hash element")
+    }
+    fn elem_mut(&mut self, i: usize) -> &mut HashElem<T> {
+        self.elems[i].as_mut().expect("live hash element")
+    }
+    /// The element indexes in list order (`first`, `next`, ...).
+    fn walk(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.count);
+        let mut cur = self.first;
+        while let Some(i) = cur {
+            out.push(i);
+            cur = self.elem(i).next;
+        }
+        out
+    }
     /// The data in iteration order.
     pub fn ids(&self) -> Vec<T> {
-        self.order.iter().map(|e| e.2).collect()
+        self.walk().into_iter().map(|i| self.elem(i).data).collect()
     }
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.count == 0
     }
     /// The keys in iteration order.
     pub fn keys(&self) -> Vec<String> {
-        self.order.iter().map(|e| e.0.clone()).collect()
+        self.walk().into_iter().map(|i| self.elem(i).key.clone()).collect()
     }
-    /// A hash used for its iteration order only: the data in this order (no buckets).
+    /// A hash used for its iteration order only: the data in this order (no buckets, no keys).
     pub fn set_order(&mut self, data: Vec<T>) {
-        self.ht.clear();
-        self.order = data.into_iter().map(|d| (String::new(), 0, d)).collect();
+        *self = CHash::default();
+        let mut prev: Option<usize> = None;
+        for d in data {
+            let i = self.elems.len();
+            self.elems.push(Some(HashElem { key: String::new(), h: 0, data: d, prev, next: None }));
+            match prev {
+                Some(p) => self.elem_mut(p).next = Some(i),
+                None => self.first = Some(i),
+            }
+            prev = Some(i);
+            self.count += 1;
+        }
     }
     /// `sqlite3HashFind(pH, zName)`
     pub fn find(&self, key: &str) -> Option<T> {
-        self.order.iter().find(|e| e.0.eq_ignore_ascii_case(key)).map(|e| e.2)
+        self.index.get(&key.to_ascii_lowercase()).map(|&i| self.elem(i).data)
     }
-    /// `insertElement(pH, pEntry, pNew)`
-    fn insert_element(&mut self, bucket: Option<usize>, elem: (String, u32, T)) {
+    /// `insertElement(pH, pEntry, pNew)`: link `new` into the list before the head of its
+    /// bucket chain, or at the front of the list.
+    fn insert_element(&mut self, bucket: Option<usize>, new: usize) {
         let head = match bucket {
             Some(b) => {
                 let e = &mut self.ht[b];
-                let head = if e.0 > 0 { e.1.clone() } else { None };
+                let head = if e.0 > 0 { e.1 } else { None };
                 e.0 += 1;
-                e.1 = Some(elem.0.clone());
+                e.1 = Some(new);
                 head
             }
             None => None,
         };
-        match head.and_then(|k| self.order.iter().position(|e| e.0 == k)) {
-            Some(pos) => self.order.insert(pos, elem),
-            None => self.order.insert(0, elem),
+        match head {
+            Some(h) => {
+                let hp = self.elem(h).prev;
+                {
+                    let n = self.elem_mut(new);
+                    n.next = Some(h);
+                    n.prev = hp;
+                }
+                match hp {
+                    Some(p) => self.elem_mut(p).next = Some(new),
+                    None => self.first = Some(new),
+                }
+                self.elem_mut(h).prev = Some(new);
+            }
+            None => {
+                let f = self.first;
+                {
+                    let n = self.elem_mut(new);
+                    n.next = f;
+                    n.prev = None;
+                }
+                if let Some(f) = f {
+                    self.elem_mut(f).prev = Some(new);
+                }
+                self.first = Some(new);
+            }
         }
     }
-    /// `sqlite3HashInsert(pH, pKey, data)` of a new key.
+    /// `sqlite3HashInsert(pH, pKey, data)` of a new key (an existing key: the data is replaced).
     pub fn insert(&mut self, key: &str, id: T) {
-        if let Some(e) = self
-            .order
-            .iter_mut()
-            .find(|e| e.0.eq_ignore_ascii_case(key))
-        {
-            // an existing key: the data is replaced
-            e.2 = id;
+        let lower = key.to_ascii_lowercase();
+        if let Some(&i) = self.index.get(&lower) {
+            self.elem_mut(i).data = id;
             return;
         }
         let h = str_hash(key);
-        let count = self.order.len() + 1;
-        if count >= 5 && count > 2 * self.ht.len() {
+        let i = self.elems.len();
+        self.elems.push(Some(HashElem { key: key.to_owned(), h, data: id, prev: None, next: None }));
+        self.index.insert(lower, i);
+        self.count += 1;
+        if self.count >= 5 && self.count > 2 * self.ht.len() {
             // rehash(pH, pH->count*3), at most SQLITE_MALLOC_SOFT_LIMIT bytes of buckets
-            let mut new_size = count * 3;
+            let mut new_size = self.count * 3;
             if new_size * 16 > 1024 {
                 new_size = 1024 / 16;
             }
             if new_size != self.ht.len() {
-                let old = std::mem::take(&mut self.order);
+                // (the elements of the old list, in list order, are inserted anew)
+                let old = self.walk();
                 self.ht = vec![(0, None); new_size];
+                self.first = None;
                 for e in old {
-                    let b = (e.1 as usize) % new_size;
+                    let b = (self.elem(e).h as usize) % new_size;
                     self.insert_element(Some(b), e);
                 }
             }
         }
         let bucket = if self.ht.is_empty() { None } else { Some((h as usize) % self.ht.len()) };
-        self.insert_element(bucket, (key.to_owned(), h, id));
+        self.insert_element(bucket, i);
     }
-    /// `sqlite3HashInsert(pH, pKey, 0)`: remove the element of that key
-    /// (`removeElementGivenHash`).
+    /// `sqlite3HashInsert(pH, pKey, 0)`: remove the element of that key (`removeElement`).
     pub fn remove(&mut self, key: &str) {
-        let Some(pos) = self
-            .order
-            .iter()
-            .position(|e| e.0.eq_ignore_ascii_case(key))
-        else {
+        let Some(i) = self.index.remove(&key.to_ascii_lowercase()) else {
             return;
         };
-        let (k, h, _) = self.order.remove(pos);
+        let (prev, next, h) = {
+            let e = self.elem(i);
+            (e.prev, e.next, e.h)
+        };
+        match prev {
+            Some(p) => self.elem_mut(p).next = next,
+            None => self.first = next,
+        }
+        if let Some(n) = next {
+            self.elem_mut(n).prev = prev;
+        }
         if !self.ht.is_empty() {
             let b = (h as usize) % self.ht.len();
-            let next = self.order.get(pos).map(|e| e.0.clone());
             let e = &mut self.ht[b];
-            if e.1.as_deref() == Some(k.as_str()) {
+            if e.1 == Some(i) {
                 e.1 = next;
             }
             e.0 -= 1;
         }
-        if self.order.is_empty() {
+        self.elems[i] = None;
+        self.count -= 1;
+        if self.count == 0 {
             // sqlite3HashClear(pH)
-            self.ht.clear();
+            *self = CHash::default();
         }
     }
 }

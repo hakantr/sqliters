@@ -52,6 +52,9 @@ struct EngineHost<'a> {
     /// The virtual-table instances handed to the generator: id -> (database, table)
     vtabs: std::cell::RefCell<Vec<(u64, String, String)>>,
     vtab_index_capture: Option<&'a std::cell::RefCell<Vec<CapturedVtabIndex>>>,
+    /// The imposter tables of every database (lower case), computed on first use: the
+    /// generator asks for each table of a schema it loads.
+    imposters: std::cell::OnceCell<Vec<(usize, String)>>,
 }
 
 #[derive(Debug)]
@@ -407,9 +410,17 @@ impl Host for EngineHost<'_> {
     }
 
     fn table_is_imposter(&self, i_db: usize, name: &str) -> bool {
-        self.db_set.slots().get(i_db).is_some_and(|slot| {
-            slot.schema.tables.iter().any(|t| t.imposter && t.name.eq_ignore_ascii_case(name))
-        })
+        let imposters = self.imposters.get_or_init(|| {
+            self.db_set
+                .slots()
+                .iter()
+                .enumerate()
+                .flat_map(|(i, slot)| {
+                    slot.schema.tables.iter().filter(|t| t.imposter).map(move |t| (i, t.name.to_ascii_lowercase()))
+                })
+                .collect()
+        });
+        !imposters.is_empty() && imposters.iter().any(|(i, n)| *i == i_db && n.eq_ignore_ascii_case(name))
     }
 
     fn temp_trigger_detached(&self, name: &str) -> bool {
@@ -1027,6 +1038,7 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
         deferred_vtab_connect: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
+        imposters: std::cell::OnceCell::new(),
     };
     let mut db = make_db(inner, &host);
     db.x_auth = false;
@@ -1060,6 +1072,7 @@ pub(crate) fn reparse_rename_index(
         deferred_vtab_connect: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
+        imposters: std::cell::OnceCell::new(),
     };
     let mut db = Db::new(&host);
     db.a_db = database_infos(ctx.db_set);
@@ -1142,6 +1155,7 @@ fn c_prepare_impl(
         deferred_vtab_connect,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture,
+        imposters: std::cell::OnceCell::new(),
     };
     if schema_dump_on() && !C_QUIET.with(std::cell::Cell::get) && sql.contains("/*#schemadump*/") {
         // Verification aid: the schema objects as the generator loads them, on stderr.
@@ -1194,6 +1208,7 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::engine::ExecContext<'_>, sql: 
         deferred_vtab_connect: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
+        imposters: std::cell::OnceCell::new(),
     };
     let mut db = Db::new(&host);
     db.enc = ctx.encoding() as u8;
@@ -1237,6 +1252,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
         deferred_vtab_connect: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
+        imposters: std::cell::OnceCell::new(),
     };
     let mut db = Db::new(&host);
     db.enc = ctx.encoding() as u8;
