@@ -54,8 +54,10 @@ def parse(path):
     for line in text.splitlines():
         m = C_TOTAL.match(line)
         if m:
-            total = int(m.group(2))
-            passed = total - int(m.group(1))
+            # tester.tcl finalize_testing counts itself (`set nTest [incr_ntest]`);
+            # tclsuite does not, so drop that one test to compare like with like.
+            total = max(int(m.group(2)) - 1, 0)
+            passed = max(total - int(m.group(1)), 0)
             continue
         m = C_FAILS.match(line)
         if m:

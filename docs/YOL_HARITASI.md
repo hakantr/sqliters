@@ -36,11 +36,11 @@ Sıra gerekçesi:
   - `report.py list|summary|compare`: dosya listesi, dosya başına sonuç ve karşılaştırma tablosu (Markdown).
   - Liste: `sqlite/test/*.test` ve `sqlite/ext/**/*.test`; sürücü dosyaları (`all`, `quick`, `permutations`…) ve `ext/jni` hariç. Toplam 1543 dosya.
   - Sonuçlar `target/c-ref-runs/<etiket>/` altına yazılır. Eski `target/perf-work/...` düzeneğinin yerini alır.
-- [ ] F0.5 Taban ölçüm:
-  - Kapsam: `sqlite/test/*.test` (1211) ve `sqlite/ext/*/test/*.test` (207).
-  - Koşucular: C testfixture; Rust'ta bugünkü iki yol (varsayılan ve `SQLITERS_VDBE_EXEC=1`).
-  - Workspace testleri.
-  - Sonuçlar `benchmarks/tek-c-yolu/taban.md`'ye yazılır. Faz 1'in "gerileme yok" ölçütü bu tablodur.
+- [x] F0.5 Taban ölçüm (`benchmarks/tek-c-yolu/taban.md`, dosya listesi `taban-dosyalar.md`).
+  - C: 1367 dosya test koşuyor, 1363'ü tam geçiyor.
+  - Rust, C ile tam eşit dosya: motor 755, C yolu 788 (en az birinde 794).
+  - Geçen alt test: motor 588 319, C yolu 701 858; C 1 819 802.
+  - Ölçüt dosya başına iki hattın iyisidir.
 - [ ] F0.6 Sürüm 3.55.0:
   - `sqliters-types/src/limits.rs` (`SQLITE_VERSION`, kaynak kimliği), `Cargo.toml` açıklaması, README'ler.
   - Rust testlerinin kurduğu `target/sqlite-ref/amalg` ve `c_*_helper` ikilileri trunk'tan yeniden kurulur.

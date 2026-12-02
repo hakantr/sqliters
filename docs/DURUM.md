@@ -8,7 +8,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 - **Faz:** 0 (zemin).
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tam denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı henüz ölçülmedi.
+- **Son tam denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
 
@@ -26,13 +26,9 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **F0.5 Taban ölçüm, sürüyor.**
-   - Başlangıç: 2026-12-02 ~03:10, `target/c-ref-runs/taban.sh`.
-   - Etiketler: `taban-c` (C testfixture), `taban-rs` (bugünkü varsayılan yol), `taban-rsv` (`SQLITERS_VDBE_EXEC=1`).
-   - Rust ikilileri `target/c-ref-runs/bin/taban-775194a/`'ya donduruldu.
-   - Bitince `python3 -I tools/c-ref/report.py compare taban-c taban-rs taban-rsv` çıktısı `benchmarks/tek-c-yolu/taban.md`'ye yazılır.
-2. **F0.6** Sürüm dizgeleri 3.55.0'a çekilsin. Rust testlerinin kendi kurduğu `target/sqlite-ref/amalg` ve `c_*_helper` ikilileri trunk'tan yeniden kurulsun; 3.54.1'e sabitlenmiş beklentiler güncellensin.
-3. **F1.1** Varsayılan yolun C'nin yolu yapılması ve motora düşüşlerin nedenleriyle sayılması.
+1. **F0.6** Sürüm dizgeleri 3.55.0'a çekilsin. Rust testlerinin kendi kurduğu `target/sqlite-ref/amalg` ve `c_*_helper` ikilileri trunk'tan yeniden kurulsun; 3.54.1'e sabitlenmiş beklentiler güncellensin.
+2. **F0.7** Eski denetim düzeneğine arşiv notu.
+3. **F1.1** Varsayılan yolun C'nin yolu yapılması ve motora düşüşlerin nedenleriyle sayılması. İlk hedef, yalnız motor hattında C ile eşit olan 6 dosya: `in7`, `orderby1`, `seekscan1`, `selectE`, `tkt3922`, `unionall3`.
 
 ## Yarım iş
 
