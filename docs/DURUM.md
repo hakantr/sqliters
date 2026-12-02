@@ -5,10 +5,11 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 ## Son durum
 
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
-- **Faz:** 1 (F1.1 tamam). Varsayılan yol C'nin yolu; motor yalnız düşüş durumlarında çalışıyor.
+- **Faz:** 1. F1.1 tamam; F1.3'te CREATE TABLE makinede. Faz 2'den 6 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tam denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
+- **Son tek yol denetimi:** d1 (`1fb8ca6`), `benchmarks/tek-c-yolu/denetim.md`.
+- **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
 
@@ -26,24 +27,23 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **Faz 2, testi başarısız olan trunk düzeltmeleri (C commit'i → Rust portu):**
-   - unionall3 → 935f63e (`select.c` `srcListHasCoroutine`; yama hazır: oturum scratchpad'inde `fix_unionall3.py`);
-   - selectE → c788573/34a05a3;
-   - in7 → c143087/e55553e;
-   - orderby1 → 3863fd3;
-   - tkt3922 → ac429ff;
-   - seekscan1 → 0ccc01d.
-2. **F1.x, en çok dosyayı etkileyen düşüş nedenleri** (`benchmarks/tek-c-yolu/f11-dusus-nedenleri.md`):
-   - CREATE/DROP TABLE, CREATE VIRTUAL TABLE, VIEW/TRIGGER (F1.3);
-   - `integrity_check` ve diğer PRAGMA'lar (F1.5);
+1. **F1.3 DROP TABLE / DROP INDEX / DROP VIEW / DROP TRIGGER makinede.**
+   - Makinede `OP_Destroy` port edilecek. C'deki karşılıkları: `sqlite3BtreeDropTable`; autovacuum'da kök taşınırsa `sqlite3RootPageMoved` ve `resetSchemaOnFault`; `nVdbeRead > nVDestroy+1` ise SQLITE_LOCKED.
+   - `OP_DropTable`, `OP_DropIndex` ve `OP_DropTrigger` port edilecek (`sqlite3UnlinkAndDelete*`).
+   - Bunlar için `VdbeHost`'a yeni yöntemler gerekiyor; `WriteHost` bunları çekirdek kataloğuna uygulayacak.
+   - Yönlendirme listeleri: `lib.rs` `c_write_of` ve `vdbe_host.rs` `machine_write_program`.
+2. **Sonra:**
+   - CREATE VIEW/TRIGGER/VIRTUAL TABLE, ALTER (F1.3);
+   - `integrity_check` ve PRAGMA'lar (F1.5);
    - EXPLAIN (F1.11);
-   - `randstr` gibi test fonksiyonları (F1.8).
-3. **Workspace testleri.** Bilinen başarısızlıklar:
-   - T-01…T-06;
-   - Y-01…Y-05;
-   - M-11.
-
-   Başka başarısızlık gerilemedir. Liste: `target/c-ref-runs/f11-cargo-fails.txt`.
+   - imposter kipi (C-30).
+3. **Ölçüm düzeni.**
+   - Uzun koşudan önce `tools/c-ref/freeze.sh <etiket>` ile ikililer dondurulur; tclsuite, testfixture ve sqliters birlikte kopyalanır.
+   - Son tam denetim: d1, düzeltilmiş hâliyle 818 dosya C ile tam eşit.
+   - `bae3a2b`'den sonra 5–9 açık daha kapanınca yeni tam denetim yapılır.
+4. **Workspace testlerinde bilinen başarısızlıklar:**
+   - T-01…T-06, Y-01…Y-05, M-11;
+   - liste: `target/c-ref-runs/ct-cargo-fails.txt`, eksi bu commit'lerde düzelen iki test.
 
 ## Yarım iş
 
