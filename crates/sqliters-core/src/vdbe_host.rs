@@ -3183,6 +3183,15 @@ macro_rules! host_common {
 }
 
 impl VdbeHost for MachineHost<'_> {
+    /// `sqlite3ExpirePreparedStatements(db, iCode)` (OP_Expire with P1 0)
+    fn expire_prepared_statements(&mut self, advisory: bool) {
+        if advisory {
+            self.inner.advisory_expire_generation += 1;
+        } else {
+            self.inner.db_set.c_expire_all();
+        }
+    }
+
     fn query_only(&self) -> bool {
         self.inner.db_set.c_query_only()
     }

@@ -3051,7 +3051,7 @@ fn unsupported(
         .chain(prog.p_program.iter().map(|program| program.a_op.as_slice()))
         .flat_map(|ops| ops.iter().map(move |op| (ops, op)));
     for (index, (ops, op)) in operations.enumerate() {
-        let ok = (op.opcode == OP_Expire && ((op.p1 != 0 && op.p2 == 1) || (write && (op.p2 == 0 || op.p2 == 1)))) || matches!(
+        let ok = (op.opcode == OP_Expire && ((op.p1 != 0 && op.p2 == 1) || ((write || op.p1 == 0) && (op.p2 == 0 || op.p2 == 1)))) || matches!(
             op.opcode,
             OP_Init
                 | OP_Goto

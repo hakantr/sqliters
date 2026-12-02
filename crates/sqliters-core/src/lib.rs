@@ -9282,7 +9282,13 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
     let defer_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
         if name.eq_ignore_ascii_case("defer_foreign_keys"));
     let function_list_query = !inner.authorizer.is_some() && is_function_list_pragma(stmt);
-    if !defer_query && !function_list_query
+    // The pragmas whose whole program is a frozen row or nothing (pragma.c computes the value
+    // while it prepares the statement): the machine runs that program, OP_Expire included.
+    let constant_query = !inner.authorizer.is_some()
+        && matches!(stmt, Some(Stmt::Pragma { name, value, .. })
+            if sqliters_codegen::pragma::prepare_constant(name)
+                && !(value.is_some() && name.eq_ignore_ascii_case("auto_vacuum")));
+    if !defer_query && !function_list_query && !constant_query
         && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
         return Ok(None);
     }
@@ -9345,6 +9351,10 @@ fn prepare_constant_pragma(
 ) -> Result<Option<Box<QueryOutput>>> {
     use sqliters_vdbe::opcodes::{OP_Int64, OP_Integer, OP_String8};
     let Some(Stmt::Pragma { schema, name, value }) = stmt else { return Ok(None); };
+    if row_program {
+        // (the machine runs C's program; sqlite3Pragma already ran its file control)
+        return Ok(None);
+    }
     if !inner.authorizer.is_some() {
         let db = match inner.db_set.resolve_schema_or_err(schema.as_deref()) {
             Ok(db) => db,
@@ -9371,9 +9381,6 @@ fn prepare_constant_pragma(
         }
     }
     if name.eq_ignore_ascii_case("function_list") {
-        if row_program {
-            return Ok(None);
-        }
         if schema.is_some() {
             // Resolve the qualifier before authorization and preserve its SQL error offset.
             let _ = prepare_pragma_program(inner, sql)?;
