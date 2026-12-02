@@ -2210,12 +2210,22 @@ fn read_machine_program(
     inner: &ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, n_param: usize, scope: ReadMachineScope, bound_values: Option<&[Value]>,
     precompiled: Option<Box<Program>>,
 ) -> Result<Option<Arc<Program>>> {
-    let Some(Stmt::Select(select)) = stmt else { return Ok(None) };
+    // (a SELECT, or one of the pragmas whose program only reads: PRAGMA integrity_check and
+    // quick_check, pragma.c PragTyp_INTEGRITY_CHECK)
+    let select = match stmt {
+        Some(Stmt::Select(select)) => Some(select),
+        Some(Stmt::Pragma { name, .. })
+            if name.eq_ignore_ascii_case("integrity_check") || name.eq_ignore_ascii_case("quick_check") =>
+        {
+            None
+        }
+        _ => return Ok(None),
+    };
     if let Some(blocker) = read_codegen_blocker(inner) {
         trace(blocker, raw_sql);
         return Ok(None);
     }
-    if crate::engine::schema_free_read_has_collation_override(select, &inner.collations) {
+    if select.is_some_and(|select| crate::engine::schema_free_read_has_collation_override(select, &inner.collations)) {
         trace("fallback: registered scalar collation override", raw_sql);
         return Ok(None);
     }

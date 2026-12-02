@@ -87,6 +87,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - V6b'de "not supported" denen 14 dal port edilir.
   - Makinede port edilecek opcode'lar: `IntegrityCk` kök kapsamı, `JournalMode` değişimi, `Checkpoint`, `IncrVacuum`, `Pagecount`, `MaxPgcnt`.
   - Kalkacak motor ayrıcalıkları: "C değeri hesaplar, motor yazar" (`default_cache_size`, `auto_vacuum`) ve "sabit satır" kısayolları.
+  - [x] `PRAGMA integrity_check` / `quick_check` makinede (`OP_IntegrityCk`): 222 dosya d3 ile aynı.
 - [ ] **F1.6 Yetkilendirici C'deki gibi.**
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.
