@@ -13643,8 +13643,14 @@ impl Statement {
     /// on a statement in `Halted` (`Done` or post-error) automatically rewinds under the held
     /// connection lease, preserves bound parameters, and starts a fresh execution.
     pub fn step(&mut self) -> Result<StepResult> {
+        if self.engine_route_reason.is_some() {
+            vdbe_host::take_c_compile_error();
+        }
         let res = self.step_inner();
-        if self.last_execution_path == "engine" && self.engine_route_reason.is_some() {
+        if self.last_execution_path == "engine" && self.engine_route_reason.is_some()
+            // (a re-prepare that C's generator rejected: the step fails with C's error)
+            && !(res.is_err() && vdbe_host::take_c_compile_error())
+        {
             self.ran_on_engine = true;
         }
         self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);

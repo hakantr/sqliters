@@ -149,9 +149,23 @@ pub fn route_stats() -> Vec<(String, u64)> {
     out
 }
 
+thread_local! {
+    /// (route statistics) C's code generator rejected the statement with an error since the
+    /// last `take_c_compile_error`: the statement fails with C's error, the engine runs nothing
+    static C_COMPILE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// See [`C_COMPILE_ERROR`].
+pub(crate) fn take_c_compile_error() -> bool {
+    C_COMPILE_ERROR.with(|c| c.replace(false))
+}
+
 fn trace(what: &str, sql: &str) {
     if route_stats_on() && what.starts_with("fallback") {
         LAST_FALLBACK.with(|r| *r.borrow_mut() = Some(what.to_owned()));
+    }
+    if route_stats_on() && what.starts_with("machine: C compile error") {
+        C_COMPILE_ERROR.with(|c| c.set(true));
     }
     if trace_on() {
         let first: String = sql.chars().take(200).map(|c| if c == '\n' { ' ' } else { c }).collect();
