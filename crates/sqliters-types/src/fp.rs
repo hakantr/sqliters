@@ -603,7 +603,10 @@ pub fn sqlite_atof_with_encoding(bytes: &[u8], encoding: TextEncoding) -> (f64, 
     let mut ascii = Vec::with_capacity(bytes.len() / 2);
     for unit in bytes.chunks_exact(2) {
         if unit[hi] != 0 {
-            return (sqlite_atof(&ascii).0, -100);
+            // sqlite3MemRealValueRCSlowPath (trunk 695a96e): "if( i<n && rc>0 ){ rc |= -16; }"
+            // -- only a prefix was converted; adjust rc to what sqlite3AtoF() would have done
+            let (value, rc) = sqlite_atof(&ascii);
+            return (value, if rc > 0 { rc | -16 } else { rc });
         }
         ascii.push(unit[lo]);
     }
