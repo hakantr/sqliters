@@ -105,6 +105,11 @@ pub trait VdbeHost {
     fn checkpoint(&mut self, _i_db: usize, _mode: i32) -> Result<(i64, i64, i64)> {
         Err(internal("vdbe: OP_Checkpoint needs the connection"))
     }
+    /// `sqlite3BtreeIncrVacuum(db->aDb[iDb].pBt)`: `Ok(true)` after one step, `Ok(false)` for
+    /// SQLITE_DONE (nothing left to do).
+    fn incr_vacuum(&mut self, _i_db: usize) -> Result<bool> {
+        Err(internal("vdbe: OP_IncrVacuum needs the host's btree"))
+    }
     fn btree_last_page(&mut self, _i_db: usize) -> Result<u32> {
         Err(internal("vdbe: OP_Pagecount needs the host's btree"))
     }
@@ -3141,6 +3146,7 @@ fn unsupported(
                 | OP_Pagecount
                 | OP_MaxPgcnt
                 | OP_Checkpoint
+                | OP_IncrVacuum
                 | OP_ReopenIdx
                 | OP_OpenRead
                 | OP_OpenDup
@@ -6009,6 +6015,14 @@ impl Vdbe {
                             "cannot commit - no transaction is active"
                         },
                     ));
+                }
+
+                OP_IncrVacuum => {
+                    // "rc = sqlite3BtreeIncrVacuum(pBt); if( rc ){ if( rc!=SQLITE_DONE ) goto
+                    // abort_due_to_error; rc = SQLITE_OK; goto jump_to_p2; }"
+                    if !host.incr_vacuum(op.p1 as usize)? {
+                        jump_check!(op.p2);
+                    }
                 }
 
                 OP_Checkpoint => {

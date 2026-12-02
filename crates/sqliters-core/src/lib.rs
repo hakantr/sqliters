@@ -9249,7 +9249,8 @@ fn prepare_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Opti
 
 /// The pragma.c programs that write the database header: the PragTyp_HEADER_VALUE setters
 /// (`user_version`, `application_id`, `schema_version`), `default_cache_size = N` and
-/// `auto_vacuum = N`. C's program is compiled once with its prepare-time effects
+/// `auto_vacuum = N`, and `incremental_vacuum`. C's program is compiled once with its
+/// prepare-time effects
 /// (`sqlite3BtreeSetCacheSize`, `sqlite3BtreeSetAutoVacuum`, ...) and the machine runs it:
 /// a write program when it opens a write transaction, a data-free one otherwise.
 fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
@@ -9258,10 +9259,13 @@ fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>,
     if inner.authorizer.is_some() {
         return Ok(None);
     }
-    let Some(Stmt::Pragma { name, value: Some(_), .. }) = stmt else { return Ok(None); };
-    if !["user_version", "application_id", "schema_version", "default_cache_size", "auto_vacuum"]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
+    let Some(Stmt::Pragma { name, value, .. }) = stmt else { return Ok(None); };
+    // (incremental_vacuum: a write transaction and one OP_IncrVacuum step per result row)
+    if !(name.eq_ignore_ascii_case("incremental_vacuum")
+        || value.is_some()
+            && ["user_version", "application_id", "schema_version", "default_cache_size", "auto_vacuum"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n)))
     {
         return Ok(None);
     }

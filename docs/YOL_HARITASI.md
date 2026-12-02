@@ -100,6 +100,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
     - Yazma makinesi `OP_Expire`'ın kendi deyimini eskitmesini taşıyor.
     - `OP_SetCookie(7)` btree'nin `incrVacuum` bayrağını güncelliyor.
   - [x] `PRAGMA wal_checkpoint` makinede (`OP_Checkpoint` → `sqlite3Checkpoint`). Motorun döngüsü `engine::sqlite3_checkpoint` olarak ayrıldı ve iki yol da onu kullanıyor. Program işlem açmıyor; bağlantı bağlamıyla çalışıyor (`Program::needs_connection`). 38 dosya d3 ile aynı.
+  - [x] `PRAGMA incremental_vacuum` makinede (`OP_IncrVacuum` → `sqlite3BtreeIncrVacuum`). Her adım bir satır döndürüyor; yazma VM'i adımlar arasında park ediliyor. Motorun `IncrementalVacuum` yolu bu pragma için kullanılmıyor.
 - [ ] **F1.6 Yetkilendirici C'deki gibi.**
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.

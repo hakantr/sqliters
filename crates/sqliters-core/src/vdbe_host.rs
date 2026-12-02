@@ -3965,6 +3965,13 @@ impl VdbeHost for WriteHost<'_, '_> {
         Ok(())
     }
 
+    fn incr_vacuum(&mut self, i_db: usize) -> Result<bool> {
+        let bt = self
+            .btree(i_db)
+            .ok_or_else(|| SqliteError::new(ErrorCode::Internal, "vdbe: OP_IncrVacuum without its btree"))?;
+        bt.incremental_vacuum_step()
+    }
+
     fn checkpoint(&mut self, i_db: usize, mode: i32) -> Result<(i64, i64, i64)> {
         use sqliters_pager::WalCheckpointMode;
         let mode = match mode {
