@@ -983,6 +983,12 @@ impl Program {
         self.a_op.iter().any(|op| matches!(op.opcode, crate::opcodes::OP_VOpen | crate::opcodes::OP_VCheck))
     }
 
+    /// The program reaches the connection beyond its b-trees: virtual-table methods (which can
+    /// run SQL of their own) or `sqlite3Checkpoint` (OP_Checkpoint).
+    pub fn needs_connection(&self) -> bool {
+        self.uses_vtab() || self.a_op.iter().any(|op| op.opcode == crate::opcodes::OP_Checkpoint)
+    }
+
     /// `sqlite3VdbeList(p)` run to completion: one row per instruction. With `explain==1` the
     /// rows are `addr, opcode, p1, p2, p3, p4, p5, comment` — first the main program, then each
     /// trigger sub-program in the order its `OP_Program` is first met; with `explain==2` the

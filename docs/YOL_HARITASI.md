@@ -99,6 +99,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
     - Programdan `SetCookie` değerini okuyan iki kısa yol bu pragmalar için devre dışı: `prepare_default_cache_pragma`, `prepare_auto_vacuum_pragma`. Yetkilendirici varken hâlâ çalışıyorlar.
     - Yazma makinesi `OP_Expire`'ın kendi deyimini eskitmesini taşıyor.
     - `OP_SetCookie(7)` btree'nin `incrVacuum` bayrağını güncelliyor.
+  - [x] `PRAGMA wal_checkpoint` makinede (`OP_Checkpoint` → `sqlite3Checkpoint`). Motorun döngüsü `engine::sqlite3_checkpoint` olarak ayrıldı ve iki yol da onu kullanıyor. Program işlem açmıyor; bağlantı bağlamıyla çalışıyor (`Program::needs_connection`). 38 dosya d3 ile aynı.
 - [ ] **F1.6 Yetkilendirici C'deki gibi.**
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.

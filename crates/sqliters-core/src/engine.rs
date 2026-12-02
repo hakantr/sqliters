@@ -56636,76 +56636,7 @@ fn exec_pragma_rows(
                         .unwrap_or(WalCheckpointMode::Passive)
                 }
             };
-            let all_schemas = schema.is_none();
-            let targets = if all_schemas {
-                0..ctx.db_set.slot_count()
-            } else {
-                db_id.index()..db_id.index() + 1
-            };
-            let mut res = WalCheckpointResult::not_wal();
-            let mut busy = CheckpointBusy::new();
-            for db_id in targets.map(DatabaseId) {
-                if db_id == DatabaseId::TEMP {
-                    continue;
-                }
-                let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
-                let bt_state = ctx
-                    .db_set
-                    .slot(db_id)
-                    .and_then(|s| s.btree.as_ref())
-                    .map_or(TransactionState::Open, Btree::transaction_state);
-                if bt_state != TransactionState::Open
-                    || ((ctx.activity.other_read_db_mask | ctx.activity.other_write_db_mask) & bit)
-                        != 0
-                {
-                    return Err(SqliteError::new(
-                        ErrorCode::Locked,
-                        "database table is locked",
-                    ));
-                }
-                let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
-                    if all_schemas {
-                        continue;
-                    }
-                    return Err(SqliteError::misuse("database slot closed"));
-                };
-                if bt.pager().db_kind() == DatabaseKind::NamedDisk
-                    && (!bt.pager().is_header_loaded()
-                        || (bt.pager().journal_mode() == JournalMode::Wal
-                            && bt.pager().wal().is_none()))
-                {
-                    // (sqlite3PagerCheckpoint opens the WAL with "PRAGMA table_list"; C's
-                    // pager has opened the WAL by then even when the read lock is busy, and the
-                    // checkpoint then meets the same lock: SQLITE_BUSY)
-                    match ctx.busy_policy.retry_btree(bt, |b| b.begin_read()) {
-                        Ok(()) => bt.end_read_if_unused()?,
-                        Err(e) if e.code == ErrorCode::Busy => {
-                            res.busy = true;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                let checkpoint = if bt.pager().wal().is_none() {
-                    WalCheckpointResult::not_wal()
-                } else {
-                    // sqlite3Checkpoint: "if( rc==SQLITE_BUSY ){ bBusy = 1; rc = SQLITE_OK; }"
-                    match ctx.busy_policy.checkpoint_btree(bt, mode, &mut busy) {
-                        Ok(c) => c,
-                        Err(e) if e.extended_code == ErrorCode::Busy as i32 => {
-                            res.busy = true;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                };
-                res.busy |= checkpoint.busy;
-                // sqlite3Checkpoint reports the first schema's counters for an unqualified PRAGMA.
-                if !all_schemas || db_id == DatabaseId::MAIN {
-                    res.n_log = checkpoint.n_log;
-                    res.n_ckpt = checkpoint.n_ckpt;
-                }
-            }
+            let res = sqlite3_checkpoint(ctx, (!schema.is_none()).then_some(db_id), mode)?;
             Ok(QueryOutput {
                 column_names: vec![
                     "busy".to_owned(),
@@ -66352,4 +66283,85 @@ fn c_eponymous_vtab_name(db_set: &DatabaseSet, name: &str) -> Option<String> {
         .get_module(name)
         .or_else(|| crate::vtab::VTabRegistry::lazy_module(name).map(|(_, m)| m))?;
     module.is_eponymous().then(|| module.name().to_owned())
+}
+
+/// `sqlite3Checkpoint(db, iDb, eMode, pnLog, pnCkpt)` (main.c): checkpoint database `i_db`, or
+/// every database when it is `None` (`SQLITE_MAX_DB`). A database that is busy makes the result
+/// busy; the counters are those of the first database checkpointed
+/// (`sqlite3BtreeCheckpoint`: SQLITE_LOCKED while a transaction is open on it).
+pub(crate) fn sqlite3_checkpoint(
+    ctx: &mut ExecContext<'_>,
+    i_db: Option<DatabaseId>,
+    mode: WalCheckpointMode,
+) -> Result<WalCheckpointResult> {
+    let all_schemas = i_db.is_none();
+    let targets = match i_db {
+        None => 0..ctx.db_set.slot_count(),
+        Some(db_id) => db_id.index()..db_id.index() + 1,
+    };
+    let mut res = WalCheckpointResult::not_wal();
+    let mut busy = CheckpointBusy::new();
+    for db_id in targets.map(DatabaseId) {
+        if db_id == DatabaseId::TEMP {
+            continue;
+        }
+        let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
+        let bt_state = ctx
+            .db_set
+            .slot(db_id)
+            .and_then(|s| s.btree.as_ref())
+            .map_or(TransactionState::Open, Btree::transaction_state);
+        if bt_state != TransactionState::Open
+            || ((ctx.activity.other_read_db_mask | ctx.activity.other_write_db_mask) & bit)
+                != 0
+        {
+            return Err(SqliteError::new(
+                ErrorCode::Locked,
+                "database table is locked",
+            ));
+        }
+        let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
+            if all_schemas {
+                continue;
+            }
+            return Err(SqliteError::misuse("database slot closed"));
+        };
+        if bt.pager().db_kind() == DatabaseKind::NamedDisk
+            && (!bt.pager().is_header_loaded()
+                || (bt.pager().journal_mode() == JournalMode::Wal
+                    && bt.pager().wal().is_none()))
+        {
+            // (sqlite3PagerCheckpoint opens the WAL with "PRAGMA table_list"; C's
+            // pager has opened the WAL by then even when the read lock is busy, and the
+            // checkpoint then meets the same lock: SQLITE_BUSY)
+            match ctx.busy_policy.retry_btree(bt, |b| b.begin_read()) {
+                Ok(()) => bt.end_read_if_unused()?,
+                Err(e) if e.code == ErrorCode::Busy => {
+                    res.busy = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let checkpoint = if bt.pager().wal().is_none() {
+            WalCheckpointResult::not_wal()
+        } else {
+            // sqlite3Checkpoint: "if( rc==SQLITE_BUSY ){ bBusy = 1; rc = SQLITE_OK; }"
+            match ctx.busy_policy.checkpoint_btree(bt, mode, &mut busy) {
+                Ok(c) => c,
+                Err(e) if e.extended_code == ErrorCode::Busy as i32 => {
+                    res.busy = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        res.busy |= checkpoint.busy;
+        // sqlite3Checkpoint reports the first schema's counters for an unqualified PRAGMA.
+        if !all_schemas || db_id == DatabaseId::MAIN {
+            res.n_log = checkpoint.n_log;
+            res.n_ckpt = checkpoint.n_ckpt;
+        }
+    }
+    Ok(res)
 }

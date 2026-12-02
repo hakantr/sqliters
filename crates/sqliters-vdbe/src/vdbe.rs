@@ -100,6 +100,11 @@ pub trait VdbeHost {
     /// `sqlite3BtreeGetMeta(db->aDb[iDb].pBt, iCookie, &iMeta)`
     fn get_meta(&mut self, i_db: usize, i_cookie: i32) -> Result<u32>;
     /// `sqlite3BtreeLastPage(db->aDb[iDb].pBt)`: the page count of the open transaction
+    /// `sqlite3Checkpoint(db, iDb, eMode, &aRes[1], &aRes[2])`: `i_db` 12 (`SQLITE_MAX_DB`)
+    /// checkpoints every database. Returns `(busy, nLog, nCkpt)`; SQLITE_BUSY is the busy flag.
+    fn checkpoint(&mut self, _i_db: usize, _mode: i32) -> Result<(i64, i64, i64)> {
+        Err(internal("vdbe: OP_Checkpoint needs the connection"))
+    }
     fn btree_last_page(&mut self, _i_db: usize) -> Result<u32> {
         Err(internal("vdbe: OP_Pagecount needs the host's btree"))
     }
@@ -3135,6 +3140,7 @@ fn unsupported(
                 | OP_ReadCookie
                 | OP_Pagecount
                 | OP_MaxPgcnt
+                | OP_Checkpoint
                 | OP_ReopenIdx
                 | OP_OpenRead
                 | OP_OpenDup
@@ -6003,6 +6009,17 @@ impl Vdbe {
                             "cannot commit - no transaction is active"
                         },
                     ));
+                }
+
+                OP_Checkpoint => {
+                    // "aRes[0] = 0; aRes[1] = aRes[2] = -1; rc = sqlite3Checkpoint(db, pOp->p1,
+                    // pOp->p2, &aRes[1], &aRes[2]); if( rc ){ if( rc!=SQLITE_BUSY ) goto
+                    // abort_due_to_error; rc = SQLITE_OK; aRes[0] = 1; }"
+                    let (busy, n_log, n_ckpt) = host.checkpoint(op.p1 as usize, op.p2)?;
+                    let p3 = op.p3 as usize;
+                    for (i, v) in [busy, n_log, n_ckpt].into_iter().enumerate() {
+                        self.a_mem[p3 + i].set_int64(v);
+                    }
                 }
 
                 OP_Pagecount => {

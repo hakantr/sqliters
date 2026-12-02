@@ -9309,7 +9309,10 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
         && matches!(stmt, Some(Stmt::Pragma { name, value, .. })
             if sqliters_codegen::pragma::prepare_constant(name)
                 && !(value.is_some() && name.eq_ignore_ascii_case("auto_vacuum")));
-    if !defer_query && !function_list_query && !constant_query
+    // wal_checkpoint: OP_Checkpoint opens no transaction of its own (sqlite3Checkpoint)
+    let checkpoint = !inner.authorizer.is_some()
+        && matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("wal_checkpoint"));
+    if !defer_query && !function_list_query && !constant_query && !checkpoint
         && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
         return Ok(None);
     }

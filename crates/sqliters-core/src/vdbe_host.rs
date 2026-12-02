@@ -3965,6 +3965,21 @@ impl VdbeHost for WriteHost<'_, '_> {
         Ok(())
     }
 
+    fn checkpoint(&mut self, i_db: usize, mode: i32) -> Result<(i64, i64, i64)> {
+        use sqliters_pager::WalCheckpointMode;
+        let mode = match mode {
+            -1 => WalCheckpointMode::Noop,
+            1 => WalCheckpointMode::Full,
+            2 => WalCheckpointMode::Restart,
+            3 => WalCheckpointMode::Truncate,
+            _ => WalCheckpointMode::Passive,
+        };
+        // (iDb SQLITE_MAX_DB: every database)
+        let i_db = (i_db < 12).then_some(DatabaseId(i_db));
+        let res = crate::engine::sqlite3_checkpoint(self.ctx, i_db, mode)?;
+        Ok((i64::from(res.busy), i64::from(res.n_log), i64::from(res.n_ckpt)))
+    }
+
     fn destroy_btree(&mut self, i_db: usize, i_table: u32) -> Result<u32> {
         // "if( db->nVdbeRead > db->nVDestroy+1 ){ rc = SQLITE_LOCKED; p->errorAction = OE_Abort;"
         if self.ctx.activity.other_readers > 0 {
@@ -4715,7 +4730,7 @@ pub(crate) fn step(
         inner.runtime.stmt_timestamp_ms = Some(inner.db_set.main_btree().pager().vfs().current_unix_millis());
     }
     let mut pragma_schema_error_offset = None;
-    let res = if vm.prog.uses_vtab() {
+    let res = if vm.prog.needs_connection() {
         // Virtual tables: their methods run SQL of their own and reach the connection through
         // the engine's statement context (`ExecContext`), as in a statement that writes.
         let summary = inner.activity.summary_excluding(hid, &inner.db_set);
