@@ -11287,6 +11287,8 @@ impl Statement {
                         | Stmt::DropIndex { .. }
                         | Stmt::DropView { .. }
                         | Stmt::DropTrigger { .. }
+                        | Stmt::CreateView(_)
+                        | Stmt::CreateTrigger(_)
                         | Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback { .. }

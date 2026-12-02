@@ -2678,6 +2678,8 @@ pub(crate) fn machine_write_program(
                 | Stmt::DropIndex { .. }
                 | Stmt::DropView { .. }
                 | Stmt::DropTrigger { .. }
+                | Stmt::CreateView(_)
+                | Stmt::CreateTrigger(_)
                 | Stmt::Begin { .. }
                 | Stmt::Commit
                 | Stmt::Rollback { .. }
@@ -4051,7 +4053,10 @@ impl VdbeHost for WriteHost<'_, '_> {
                 n_init_row += 1;
                 let row = inner_vm.result_row();
                 let root = row.get(3).map(Mem::int_value).unwrap_or(0);
-                if (root <= 0 || (mx_page > 0 && root as u32 > mx_page))
+                // sqlite3InitCallback(): "if( sqlite3GetUInt32(argv[3], &db->init.newTnum)==0
+                // || (db->init.newTnum>pData->mxPage && pData->mxPage>0) )" - a view or a
+                // trigger has rootpage 0
+                if (root < 0 || root > i64::from(u32::MAX) || (mx_page > 0 && root as u32 > mx_page))
                     && crate::schema::extra_schema_checks()
                 {
                     return Err(SqliteError::corrupt(

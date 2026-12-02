@@ -27,7 +27,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **F1.3: CREATE VIEW ve CREATE TRIGGER makinede.**
+1. **F1.3: CREATE VIEW ve CREATE TRIGGER makinede (tamam, `docs/YOL_HARITASI.md`). Sırada CREATE TABLE AS ve CREATE INDEX'in artımlı `OP_ParseSchema`'sı.**
    - Kod üreteci bunlar için de `OP_ParseSchema` üretiyor (WHERE `tbl_name=… AND type!='trigger'` ve `type='trigger' AND name=…`).
    - Yönlendirme listeleri: `lib.rs` `c_write_of`, `vdbe_host.rs` `machine_write_program`.
    - `parse_schema` şimdilik yalnız CREATE TABLE için artımlı; diğer WHERE'lerde tam yeniden yükleme yapıyor. Gerekirse artımlı hâle getirilir.
