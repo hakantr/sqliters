@@ -1258,7 +1258,7 @@ fn resolve_compound_order_by(p: &mut Parse, select: SelectId) -> i32 {
                 continue;
             }
             let mut i_col;
-            if let Some(v) = sqlite3_expr_is_integer(p, pe, false, false) {
+            if let Some(v) = sqlite3_expr_is_integer(p, pe, false, true) {
                 i_col = v;
                 if i_col <= 0 || i_col > p.l(e_list).n_expr() {
                     let n = p.l(e_list).n_expr();
@@ -1377,7 +1377,7 @@ fn resolve_order_group_by(p: &mut Parse, nc: NcId, select: SelectId, order_by: E
                 continue;
             }
         }
-        if let Some(i_col) = sqlite3_expr_is_integer(p, pe2, false, false) {
+        if let Some(i_col) = sqlite3_expr_is_integer(p, pe2, false, true) {
             // The ORDER BY term is an integer constant. Again, set the column number so that
             // sqlite3ResolveOrderGroupBy() will convert the order-by term to a copy of the
             // result-set expression

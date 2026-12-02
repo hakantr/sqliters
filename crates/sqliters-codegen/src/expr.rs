@@ -1834,6 +1834,11 @@ pub fn sqlite3_expr_is_integer(p: &mut Parse, mut e: ExprId, mut use_parse: bool
         }
         let x = p.e(e);
         if x.has(EP_IntValue) {
+            // pParse==0 with bRSI: a TK_INTEGER whose op2 is set is the compile-time
+            // reduction of a constant expression ("123 NOTNULL"), not an integer literal.
+            if b_rsi && !use_parse && x.op2 != 0 {
+                return None;
+            }
             return Some(x.i_value.wrapping_mul(i_sign));
         }
         if x.op == TK_UPLUS {

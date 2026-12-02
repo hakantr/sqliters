@@ -114,7 +114,13 @@ fn sqlite3_p_expr_is_null(p: &mut Parse, op: u8, p_left: ExprId) -> ExprId {
     match p.e(x).op {
         TK_INTEGER | TK_STRING | TK_FLOAT | TK_BLOB => {
             // sqlite3ExprDeferredDelete(pParse, pLeft);
-            return sqlite3_expr_int32(p, (op == TK_NOTNULL) as i32);
+            // (op2 marks the integer as the reduction of a constant expression: it is not an
+            // ORDER BY / GROUP BY column number, sqlite3ExprIsInteger() with bRSI)
+            let e = sqlite3_expr_int32(p, (op == TK_NOTNULL) as i32);
+            if e.nn() {
+                p.em(e).op2 = 1;
+            }
+            return e;
         }
         _ => {}
     }
