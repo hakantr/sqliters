@@ -29,3 +29,11 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
   - table.test 59 s → 110 s; kod üretecinin her hazırlamada şemayı yeniden ayrıştırması, `docs/ACIK_MADDELER.md` P-01.
   - Tam koşuda daha yavaş görünen FTS5 dosyaları (fts5update 81 → 278 s) yük dalgalanmasıydı: tek başına koşulunca eski ve yeni ikili 68 s.
 - **İkililer:** `target/c-ref-runs/bin/d2/`. Düşüş tablosu `target/c-ref-runs/d2-routes.md`.
+
+## d3 (2026-12-02; CREATE VIEW/TRIGGER, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u ve ANALYZE makinede)
+
+- **Tcl:** C ile tam eşit dosya 818, d2 ile aynı.
+  - İlerleyen: `tkt3080` 5 → 6/6 (C ile eşit), `vtab1` 210 → 211.
+  - Gerileyen: `createtab-4.1` (SQLITE_LIMIT_SCHEMA, makinenin `OP_ParseSchema`'sında eksikti). Denetimden sonra düzeltildi; `createtab` 63/63.
+- **`cargo test`:** 82 bilinen başarısızlık; yeni yok.
+- **Süre:** tam koşuda %50'den fazla yavaşlayan dosya yok.

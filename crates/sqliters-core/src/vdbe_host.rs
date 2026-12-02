@@ -4134,6 +4134,20 @@ impl VdbeHost for WriteHost<'_, '_> {
             self.ctx.db_set.c_reset_all_schemas();
             return Err(e);
         }
+        // sqlite3InitCallback(): "if( pX->tblHash.count + pX->idxHash.count +
+        // pX->trigHash.count > db->aLimit[SQLITE_LIMIT_SCHEMA] )" stops the schema query with
+        // "too many schema objects"; OP_ParseSchema then resets every schema
+        let limit = self.ctx.db_set.c_limits[13];
+        if let Some(e) = self
+            .ctx
+            .db_set
+            .slot(DatabaseId(i_db))
+            .and_then(|slot| crate::schema::c_schema_limit_error(slot.schema.c_object_count(), limit))
+        {
+            self.ctx.db_set.c_schema_load_failed = true;
+            self.ctx.db_set.c_clear_all_schemas();
+            return Err(e);
+        }
         self.note_c_schema_change(i_db, &tbl_before, true);
         self.ctx.db_set.rebind_all_collations(self.ctx.collations);
         *self.ctx.schema_generation += 1;
