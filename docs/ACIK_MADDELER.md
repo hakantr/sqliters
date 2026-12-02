@@ -68,6 +68,10 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [ ] **C-30 Imposter tabloları (`SQLITE_TESTCTRL_IMPOSTER`).** C, deyimi `db->init.busy` ile hazırlar. `sqlite3EndTable()` tabloyu `init.newTnum` köküyle yalnız şemaya bağlar, kod üretmez. Üreticinin bağladığı tablonun bağlantı kataloğuna geçmesi port edilmedi. Bu kipte CREATE TABLE şimdilik motorda (`fallback: imposter table (init.busy)`). Testler: imposter1, intreal, expridx1, intck1/2.
 - [ ] **C-31** Şema yüklenmemiş bir bağlantıda `SQLITE_LIMIT_COLUMN` < 5 iken C, şema tablosunun CREATE metnini ayrıştırırken "malformed database schema (sqlite_master) - too many columns on sqlite_master" verir (`sqlite3InitOne`). Rust bu durumda iç UPDATE'in "too many columns in set list" hatasını veriyor.
 
+- [ ] **C-32 journal_mode değişimi pager'da C'nin yapısında değil.** `OP_JournalMode` makinede çalışıyor; mod değişimini motorun `engine::apply_journal_mode_on_slot`'u yapıyor (`set_journal_mode` → `stage_*_journal_mode`, "coordinated" çok veritabanlı sahneleme).
+  - C'nin sırası: `sqlite3PagerOkToChangeJournalMode` → WAL'a giriş/çıkışta `sqlite3PagerCloseWal` → `sqlite3BtreeSetVersion` (işlem + sayfa 1 baytları 18/19) → `sqlite3PagerSetJournalMode`. İşlem, deyimin `sqlite3VdbeHalt` commit'inde biter.
+  - Port edilecekler: bu fonksiyonlar pager/btree'de C'deki adlarıyla; sahneleme ve `coordinated_journal_mode` kalkar. Testler: jrnlmode*, wal*, e_walckpt, attach4.
+
 - [ ] **P-01 Kod üretecinin şeması deyimler arasında kalıcı değil.** C şemayı bağlantı boyunca bir kez ayrıştırır (`DB_SchemaLoaded`). Rust kod üreteci ise her hazırlamada bütün `sqlite_schema` satırlarını yeniden ayrıştırıyor (`build_tab::init_parse`). Çok tablolu şemalarda her deyim O(n) oluyor; table.test (2000 tablo) d1'de 59 s, d2'de 110 s. Faz 7'de kalıcı şema (C'nin `Schema` nesnesi) port edilecek.
 
 ## T — Trunk farkları (Faz 2'de port edilecek)

@@ -115,6 +115,11 @@ pub trait VdbeHost {
     fn detach(&mut self, _z_name: &str) -> Result<()> {
         Err(internal("vdbe: sqlite_detach needs the connection"))
     }
+    /// OP_JournalMode with a new mode (`eNew` = P3, a PAGER_JOURNALMODE_* value): change the
+    /// journal mode of database `i_db` and return the name of the mode it ends with.
+    fn set_journal_mode(&mut self, _i_db: usize, _e_new: i32) -> Result<&'static str> {
+        Err(internal("vdbe: OP_JournalMode change needs the connection"))
+    }
     /// `sqlite3RunVacuum(&p->zErrMsg, db, iDb, pOut)`: `into` is the value of the register
     /// OP_Vacuum P2 names (VACUUM INTO).
     fn vacuum(&mut self, _i_db: usize, _into: Option<Value>) -> Result<()> {
@@ -3289,7 +3294,6 @@ fn unsupported(
             OP_ParseSchema if op.p5 != 0 || !matches!(op.p4, P4::Dynamic(_)) => {
                 return Some("ParseSchema full reload".to_owned());
             }
-            OP_JournalMode if op.p3 != -1 => return Some("JournalMode change".to_owned()),
             OP_Transaction if op.p2 != 0 && !write => return Some("write transaction".to_owned()),
             OP_IdxInsert if op.p5 & OPFLAG_PREFORMAT != 0 => return Some("OPFLAG_PREFORMAT (index)".to_owned()),
             OP_Function | OP_PureFunc => {
@@ -6155,10 +6159,13 @@ impl Vdbe {
                 }
 
                 OP_JournalMode => {
-                    if op.p3 != -1 {
-                        return Err(internal("OP_JournalMode change is not ported"));
-                    }
-                    let mode = host.journal_mode_name(op.p1 as usize);
+                    // Change the journal mode of database P1 to P3 (PAGER_JOURNALMODE_QUERY -1:
+                    // no change) and store the final journal mode's name in register P2.
+                    let mode = if op.p3 == -1 {
+                        host.journal_mode_name(op.p1 as usize)
+                    } else {
+                        host.set_journal_mode(op.p1 as usize, op.p3)?
+                    };
                     let out = &mut self.a_mem[op.p2 as usize];
                     out.set_str(mode.as_bytes());
                     out.change_encoding(host.text_encoding() as u8);

@@ -7477,6 +7477,8 @@ pub struct Statement {
     c_prepared_auto_vacuum: Option<PreparedAutoVacuum>,
     /// C's VACUUM program (`sqlite3Vacuum`), run by the VACUUM lease
     c_vacuum: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
+    /// C's program of a PRAGMA the no-lock lease runs (journal_mode)
+    c_nolock_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
 }
 
 impl fmt::Debug for Statement {
@@ -9272,6 +9274,23 @@ fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>,
         return Ok(None);
     }
     Ok(prepare_pragma_program(inner, sql)?.map(|program| Arc::new(*program)))
+}
+
+/// pragma.c's journal_mode program: OP_JournalMode of each database the pragma names, then
+/// OP_ResultRow. It runs on the no-lock lease.
+fn prepare_nolock_pragma_program(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
+    -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
+{
+    if inner.authorizer.is_some()
+        || !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("journal_mode"))
+    {
+        return Ok(None);
+    }
+    let Some(program) = prepare_pragma_program(inner, sql)? else { return Ok(None); };
+    if sqliters_vdbe::vdbe::unsupported_reason_write(&program).is_some() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(*program)))
 }
 
 /// `sqlite3Vacuum`: C's VACUUM program (the INTO expression, then OP_Vacuum).
@@ -11917,6 +11936,7 @@ impl Statement {
         };
         let c_integer_collation = prepare_integer_collation_select(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
         let c_vacuum = prepare_vacuum_program(inner, stmt_opt.as_ref(), &raw_sql)?;
+        let c_nolock_program = prepare_nolock_pragma_program(inner, stmt_opt.as_ref(), &raw_sql)?;
         let c_header_write = prepare_header_write_pragma(inner, stmt_opt.as_ref(), &raw_sql)?;
         let (c_prepared_default_cache, c_prepared_auto_vacuum) = if c_header_write.is_some() {
             (None, None)
@@ -12348,6 +12368,7 @@ impl Statement {
             c_prepared_default_cache,
             c_prepared_auto_vacuum,
             c_vacuum,
+            c_nolock_program,
         })
     }
 
@@ -13326,6 +13347,7 @@ impl Statement {
             )?;
             let c_integer_collation = prepare_integer_collation_select(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
             self.c_vacuum = prepare_vacuum_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
+            self.c_nolock_program = prepare_nolock_pragma_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
             let c_header_write = if self.c_machine_fixed {
                 None
             } else {
@@ -14814,8 +14836,9 @@ impl Statement {
                     // execution later aborts before returning a result row.
                     self.expired = true;
                 }
-                if self.c_explain.is_some() {
+                if self.c_explain.is_some() || self.c_nolock_program.is_some() {
                     // sqlite3Step -> sqlite3VdbeList: the rows are the listing of C's program
+                    // (or C's program runs)
                     self.last_execution_path = "vdbe";
                 }
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
@@ -14876,6 +14899,10 @@ impl Statement {
                             Ok(QueryOutput::default())
                         } else if default_main_optimize {
                             engine::execute_optimize(ctx, &self.raw_sql)
+                        } else if let Some(prog) = &self.c_nolock_program {
+                            vdbe_host::run_nolock_pragma_program(
+                                ctx, prog, (&self.params, &self.param_text_encodings), &self.raw_sql,
+                            )
                         } else {
                             execute_nolock_stmt(ctx, &stmt_clone, &self.params)
                         }

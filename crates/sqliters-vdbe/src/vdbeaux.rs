@@ -989,6 +989,7 @@ impl Program {
         self.uses_vtab()
             || self.a_op.iter().any(|op| {
                 matches!(op.opcode, crate::opcodes::OP_Checkpoint | crate::opcodes::OP_Vacuum)
+                    || (op.opcode == crate::opcodes::OP_JournalMode && op.p3 != -1)
                     || matches!(&op.p4, P4::FuncCtx(c)
                         if matches!(c.p_func.user_data, crate::attach_c::ATTACH_FUNC | crate::attach_c::DETACH_FUNC))
             })

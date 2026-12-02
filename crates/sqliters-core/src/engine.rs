@@ -261,6 +261,8 @@ pub struct StmtTxTracker {
     pub(crate) temp_ddl_expired: bool,
     /// All participants passed the preflight for a shared journal-mode transition.
     pub(crate) coordinated_journal_mode: bool,
+    /// (OP_JournalMode) the program changes the journal mode of one database only
+    pub(crate) journal_mode_single_target: bool,
     /// A preparation whose cleanup failed must not be retried or leave the connection usable.
     pub(crate) journal_mode_cleanup_error: Option<SqliteError>,
     /// Inner schema token from an automatic PRAGMA table filter, for legacy sqlite3_step.
@@ -53391,7 +53393,7 @@ pub(crate) fn run_vacuum(
     Ok(QueryOutput::default())
 }
 
-fn can_coordinate_journal_mode(ctx: &ExecContext<'_>, target: JournalMode) -> bool {
+pub(crate) fn can_coordinate_journal_mode(ctx: &ExecContext<'_>, target: JournalMode) -> bool {
     if !is_in_autocommit(ctx) || ctx.activity.other_readers != 0 {
         return false;
     }
@@ -53433,7 +53435,7 @@ fn can_coordinate_journal_mode(ctx: &ExecContext<'_>, target: JournalMode) -> bo
     has_wal_transition
 }
 
-fn apply_journal_mode_on_slot(
+pub(crate) fn apply_journal_mode_on_slot(
     ctx: &mut ExecContext<'_>,
     db_id: DatabaseId,
     target_opt: Option<JournalMode>,

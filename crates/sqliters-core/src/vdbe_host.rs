@@ -3982,6 +3982,22 @@ impl VdbeHost for WriteHost<'_, '_> {
         crate::engine::detach_func(self.ctx, z_name)
     }
 
+    fn set_journal_mode(&mut self, i_db: usize, e_new: i32) -> Result<&'static str> {
+        use sqliters_pager::JournalMode;
+        // PAGER_JOURNALMODE_DELETE 0, PERSIST 1, OFF 2, TRUNCATE 3, MEMORY 4, WAL 5
+        let target = match e_new {
+            0 => JournalMode::Delete,
+            1 => JournalMode::Persist,
+            2 => JournalMode::Off,
+            3 => JournalMode::Truncate,
+            4 => JournalMode::Memory,
+            _ => JournalMode::Wal,
+        };
+        let single_target = self.ctx.stmt_tx.journal_mode_single_target;
+        crate::engine::apply_journal_mode_on_slot(self.ctx, DatabaseId(i_db), Some(target), single_target)
+            .map(|mode| mode.as_str())
+    }
+
     fn vacuum(&mut self, i_db: usize, into: Option<Value>) -> Result<()> {
         use crate::engine::{run_vacuum, VacuumFail, VacuumInto, VacuumTarget};
         match run_vacuum(self.ctx, VacuumTarget::Index(i_db), into.map(VacuumInto::Value)) {
@@ -4485,6 +4501,57 @@ fn with_write_host<R>(
         }
     }
     result
+}
+
+/// Runs C's program of a PRAGMA on the no-lock lease (PRAGMA journal_mode: OP_JournalMode for
+/// each database it names, then OP_ResultRow) and returns its rows.
+pub(crate) fn run_nolock_pragma_program(
+    ctx: &mut ExecContext<'_>,
+    prog: &Arc<Program>,
+    params: (&[Value], &[Option<TextEncoding>]),
+    sql: &str,
+) -> Result<crate::engine::QueryOutput> {
+    use sqliters_vdbe::opcodes::OP_JournalMode;
+    // The engine's journal-mode change stages a change of several databases together
+    // (`engine::apply_journal_mode_on_slot`): how many the program changes decides it.
+    let targets: Vec<i32> = prog.a_op.iter().filter(|op| op.opcode == OP_JournalMode).map(|op| op.p3).collect();
+    ctx.stmt_tx.journal_mode_single_target = targets.len() == 1;
+    if targets.len() > 1
+        && let Some(&mode) = targets.first()
+        && mode >= 0
+    {
+        let target = match mode {
+            0 => sqliters_pager::JournalMode::Delete,
+            1 => sqliters_pager::JournalMode::Persist,
+            2 => sqliters_pager::JournalMode::Off,
+            3 => sqliters_pager::JournalMode::Truncate,
+            4 => sqliters_pager::JournalMode::Memory,
+            _ => sqliters_pager::JournalMode::Wal,
+        };
+        ctx.stmt_tx.coordinated_journal_mode = crate::engine::can_coordinate_journal_mode(ctx, target);
+    }
+    let encoding = ctx.encoding();
+    let mut vm = Vdbe::new(Arc::clone(prog));
+    vm.rewind();
+    bind_machine_parameters(&mut vm, params, encoding);
+    vm.trace_sql(sql);
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
+    let mut rows = Vec::new();
+    let r = loop {
+        match vm.exec(&mut host) {
+            Ok(true) => rows.push(vm.result_row().iter().map(Mem::to_value).collect()),
+            Ok(false) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    if vm.not_halted {
+        vm.halt(&mut host);
+    }
+    host.ctx.progress.add_ops(vm.n_vm_step);
+    if vm.expired_on_reset || vm.expired {
+        *host.ctx.expire_self_only = true;
+    }
+    r.map(|()| crate::engine::QueryOutput { column_names: column_names(prog).unwrap_or_default(), rows })
 }
 
 /// Runs C's VACUUM program (sqlite3Vacuum: the INTO expression, then OP_Vacuum). The failure
