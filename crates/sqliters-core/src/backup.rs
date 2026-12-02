@@ -663,6 +663,9 @@ impl Backup {
                         }
                     }
                 }
+                // (C's schema objects of every database of the connection are cleared, with
+                // the history the generator replays for them)
+                dst_inner.db_set.c_clear_all_schemas();
                 let _ = dst_inner.db_set.reconcile_temp_triggers();
                 dst_inner
                     .db_set
