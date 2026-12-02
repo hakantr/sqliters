@@ -2225,6 +2225,15 @@ fn read_machine_program(
         trace(blocker, raw_sql);
         return Ok(None);
     }
+    if select.is_none()
+        && ["BINARY", "NOCASE", "RTRIM"].iter().any(|name| inner.collations.get_custom(name).is_some())
+    {
+        // C compares the index keys of the pragma's program (integrity_check) with the
+        // application's replacement of a built-in collating sequence; the machine binds the
+        // three built-ins itself (docs/ACIK_MADDELER.md Y-01, F1.8)
+        trace("fallback: application-defined built-in collation", raw_sql);
+        return Ok(None);
+    }
     if select.is_some_and(|select| crate::engine::schema_free_read_has_collation_override(select, &inner.collations)) {
         trace("fallback: registered scalar collation override", raw_sql);
         return Ok(None);

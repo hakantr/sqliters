@@ -37,3 +37,13 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
   - Gerileyen: `createtab-4.1` (SQLITE_LIMIT_SCHEMA, makinenin `OP_ParseSchema`'sında eksikti). Denetimden sonra düzeltildi; `createtab` 63/63.
 - **`cargo test`:** 82 bilinen başarısızlık; yeni yok.
 - **Süre:** tam koşuda %50'den fazla yavaşlayan dosya yok.
+
+## d4 (2026-12-02; F1.5: sabit satırlı, okuyan ve başlık yazan pragmalar ile integrity_check makinede, EXPLAIN sayacı)
+
+- **Tcl:** C ile tam eşit dosya 819 (d3: 818); yeni eşitlenen `createtab`. `ioerr2` alt test sayısı 2640 → 2637 (C: 2619).
+- **`cargo test`:** 92 başarısızlık (d3: 82). 10 yeni başarısızlık denetimden sonra düzeltildi:
+  - backup sonrası C şema geçmişi temizlenmiyordu: `backup_page_size_conversion_and_wal_page_size_mismatch_guard`;
+  - yerleşik collation'ı değiştiren uygulamada okuyan pragmalar (Y-01): `group64_registered_binary_*` ×6;
+  - kaldırılan quick_check kısa yolunun yönlendirme testleri: `tests::*quick_check*` ×3.
+- **Denetimden sonra bulunan veri kaybı:** açık işlem içinde ifade günlüksüz bir yazma programı, kapatılmayan bir ifade savepoint'i bırakıyordu (2c2920b ile başladı). Örnek: `BEGIN; PRAGMA user_version=5; INSERT …; SAVEPOINT b; ROLLBACK TO b` INSERT'ü siliyordu. 22100aa ile düzeltildi; regresyon testi eklendi. Tcl dosyaları bu durumu yakalamamıştı; savepoint6 ancak incremental_vacuum makineye geçince yakaladı.
+- **Süre:** %50'den fazla yavaşlayan dosya yok.

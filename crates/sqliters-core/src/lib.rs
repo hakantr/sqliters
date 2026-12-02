@@ -21797,10 +21797,11 @@ mod tests {
             }
             stmt.finalize().unwrap();
 
-            for fallback in ["PRAGMA quick_check(t)", "PRAGMA main.integrity_check(t)",
-                             "PRAGMA main.quick_check(typed)"] {
-                let mut statement = db.prepare(fallback).unwrap();
-                assert!(statement.c_program_for_testing().is_none());
+            // (every form of the pragma runs C's program)
+            for other in ["PRAGMA quick_check(t)", "PRAGMA main.integrity_check(t)",
+                          "PRAGMA main.quick_check(typed)"] {
+                let mut statement = db.prepare(other).unwrap();
+                assert_eq!(statement.c_program_for_testing().is_some(), use_machine);
                 assert_eq!(statement.step().unwrap(),
                     StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
                 statement.finalize().unwrap();
@@ -21972,7 +21973,7 @@ mod tests {
             stmt.finalize().unwrap();
 
             let mut sized = db.prepare("PRAGMA main.quick_check(sized)").unwrap();
-            assert!(sized.c_program_for_testing().is_none());
+            assert!(sized.c_program_for_testing().is_some());
             assert_eq!(sized.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
             sized.finalize().unwrap();
         }
@@ -22208,7 +22209,7 @@ mod tests {
         stmt.finalize().unwrap();
 
         let mut other = db.prepare("PRAGMA main.quick_check(outside)").unwrap();
-        assert!(other.c_program_for_testing().is_none());
+        assert!(other.c_program_for_testing().is_some());
         assert_eq!(other.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
         other.finalize().unwrap();
 
