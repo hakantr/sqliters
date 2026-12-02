@@ -74,6 +74,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] DROP TABLE/INDEX/VIEW/TRIGGER makinede. Makineye `OP_Destroy` (kök taşıma, SQLITE_LOCKED, `resetSchemaOnFault`) ve `OP_DropTable`/`DropIndex`/`DropTrigger` eklendi; nesne bellek içi şemadan yerinde çıkarılıyor. `OP_ParseSchema` CREATE TABLE için artımlı. Sanal tablo DROP'u (`OP_VDestroy`) motorda.
   - [x] CREATE VIEW ve CREATE TRIGGER makinede. `OP_ParseSchema` kök sayfası 0 olan satırları (görünüm, tetikleyici) C'deki gibi kabul ediyor.
   - [x] CREATE TABLE AS makinede.
+  - [x] CREATE VIRTUAL TABLE makinede: `OP_VCreate` (`sqlite3VtabCallCreate`), P4'süz `OP_VBegin`. Modülün kendi SQL'i (gölge tablolar) şimdilik çekirdeğin iç yürütmesiyle çalışıyor (F1.10).
   - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.

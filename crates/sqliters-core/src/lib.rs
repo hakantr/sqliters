@@ -11290,6 +11290,7 @@ impl Statement {
                         | Stmt::CreateView(_)
                         | Stmt::CreateTrigger(_)
                         | Stmt::CreateTableAs { .. }
+                        | Stmt::CreateVirtualTable { .. }
                         | Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback { .. }

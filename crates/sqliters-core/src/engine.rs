@@ -40909,6 +40909,90 @@ fn exec_create_virtual_table(
     Ok(())
 }
 
+/// `sqlite3VtabCallCreate(db, iDb, zTab, pzErr)` (`OP_VCreate`): the virtual table `table`,
+/// read into the schema by the statement's OP_ParseSchema, is created by its module
+/// (`vtabCallConstructor` with xCreate) and joins the transaction (`addToVTrans`).
+pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, table: &str) -> Result<()> {
+    let (db_name, module_name, args) = {
+        let slot = ctx
+            .db_set
+            .slot(db_id)
+            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+        let def = slot
+            .schema
+            .virtual_tables
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(table))
+            .ok_or_else(|| SqliteError::new(ErrorCode::Internal, format!("OP_VCreate: no virtual table {table}")))?;
+        (slot.name.clone(), def.module_name.clone(), def.args.clone())
+    };
+    // "if( pMod==0 || pMod->pModule->xCreate==0 || pMod->pModule->xDestroy==0 )"
+    let module = match ctx.db_set.vtab_registry().get_module(&module_name) {
+        Some(m) if !m.is_eponymous_only() => m,
+        _ => {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("no such module: {module_name}"),
+            ));
+        }
+    };
+    let (vt, declared) = {
+        let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, table);
+        let vt = crate::vtab::catch_callback_panic("virtual table create", || {
+            module.create(&mut host_ctx, &args)
+        })?;
+        let declared = Arc::new(host_ctx.take_declared_schema()?);
+        (vt, declared)
+    };
+    // (the catalogue now holds the table and whatever xCreate added)
+    if db_id == DatabaseId::TEMP {
+        ctx.db_set.reload_temp_schema_preserving_bindings()?;
+    } else {
+        ctx.db_set
+            .slot_mut(db_id)
+            .ok_or_else(|| SqliteError::misuse("database slot closed"))?
+            .reload_schema()?;
+    }
+    let shadow_suffixes = module
+        .shadow_table_suffixes()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let table_name = ctx
+        .db_set
+        .slot(db_id)
+        .and_then(|s| s.schema.virtual_tables.iter().find(|v| v.name.eq_ignore_ascii_case(table)).map(|v| v.name.clone()))
+        .unwrap_or_else(|| table.to_owned());
+    ctx.db_set
+        .vtab_registry_mut()
+        .insert_connected(crate::vtab::ConnectedVTabEntry {
+            db_name: db_name.clone(),
+            table_name: table_name.clone(),
+            module_name: module_name.clone(),
+            module_risk_flags: module.risk_flags(),
+            is_eponymous: module.is_eponymous(),
+            is_eponymous_only: module.is_eponymous_only(),
+            is_read_only: module.is_read_only(),
+            shadow_suffixes,
+            declared,
+            state: crate::vtab::VTabInstanceState::Available(vt),
+            in_tx: false,
+            tx_seq: 0,
+            instance_id: 0,
+            busy_addr: 0,
+            p4_id: 0,
+            stmt_refs: 0,
+            unlock_pending: false,
+        });
+    // addToVTrans(): the new table joins the transaction without an xBegin call
+    ctx.db_set.vtab_registry_mut().mark_joined_tx(&db_name, &table_name);
+    ctx.db_set.rebind_all_collations(ctx.collations);
+    *ctx.schema_generation += 1;
+    *ctx.v1_expire_generation += 1;
+    *ctx.schema_changed_in_tx = true;
+    Ok(())
+}
+
 fn exec_create_table_as(
     ctx: &mut ExecContext<'_>,
     temp: bool,

@@ -460,6 +460,11 @@ pub trait VdbeHost {
     fn unlink_schema_object(&mut self, _opcode: u8, _i_db: usize, _name: &str) -> Result<()> {
         Err(internal("OP_DropTable is not supported on this host"))
     }
+    /// `OP_VCreate`: `sqlite3VtabCallCreate(db, iDb, zTab, &p->zErrMsg)` - run the module's
+    /// xCreate for the virtual table `name` OP_ParseSchema has just read into the schema.
+    fn vtab_create(&mut self, _i_db: usize, _name: &str) -> Result<()> {
+        Err(internal("OP_VCreate is not supported on this host"))
+    }
     /// `sqlite3ResetOneSchema(db, iDb, p)` after an error in a statement whose `OP_Destroy`
     /// moved a root page (`resetSchemaOnFault`).
     fn reset_one_schema(&mut self, _i_db: usize) {}
@@ -3220,6 +3225,7 @@ fn unsupported(
                     | OP_SetCookie
                     | OP_ParseSchema
                     | OP_Destroy
+                    | OP_VCreate
                     | OP_DropTable
                     | OP_DropIndex
                     | OP_DropTrigger
@@ -5992,6 +5998,15 @@ impl Vdbe {
                     }
                 }
 
+                OP_VCreate => {
+                    // zTab = sqlite3_value_text(&sMem), a copy of the static string in P2
+                    let name = match self.a_mem[op.p2 as usize].to_value() {
+                        Value::Text(t) => t,
+                        other => other.to_text_lossy(),
+                    };
+                    host.vtab_create(op.p1 as usize, &name)?;
+                }
+
                 OP_DropTable | OP_DropIndex | OP_DropTrigger => {
                     let name = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
                     host.unlink_schema_object(op.opcode, op.p1 as usize, &name)?;
@@ -6803,10 +6818,11 @@ impl Vdbe {
 
                 OP_VBegin => {
                     // rc = sqlite3VtabBegin(db, pVTab); sqlite3VtabImportErrmsg(p, pVTab->pVtab)
-                    let P4::Vtab(vt) = &op.p4 else {
-                        return Err(internal("OP_VBegin without P4_VTAB"));
-                    };
-                    host.vtab_begin(vt)?;
+                    // (sqlite3VtabBegin(db, 0) - CREATE VIRTUAL TABLE - is SQLITE_OK unless a
+                    // module's xSync runs, which no statement of this connection can do here)
+                    if let P4::Vtab(vt) = &op.p4 {
+                        host.vtab_begin(vt)?;
+                    }
                 }
 
                 OP_VUpdate => {

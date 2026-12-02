@@ -2681,6 +2681,7 @@ pub(crate) fn machine_write_program(
                 | Stmt::CreateView(_)
                 | Stmt::CreateTrigger(_)
                 | Stmt::CreateTableAs { .. }
+                | Stmt::CreateVirtualTable { .. }
                 | Stmt::Begin { .. }
                 | Stmt::Commit
                 | Stmt::Rollback { .. }
@@ -3982,6 +3983,13 @@ impl VdbeHost for WriteHost<'_, '_> {
         *self.ctx.schema_generation += 1;
         *self.ctx.v1_expire_generation += 1;
         *self.ctx.schema_changed_in_tx = true;
+        Ok(())
+    }
+
+    fn vtab_create(&mut self, i_db: usize, name: &str) -> Result<()> {
+        let tbl_before = self.ctx.db_set.c_tbl_names();
+        crate::engine::vtab_call_create(self.ctx, DatabaseId(i_db), name)?;
+        self.note_c_schema_change(i_db, &tbl_before, false);
         Ok(())
     }
 
