@@ -1603,8 +1603,9 @@ fn group51_vacuum_ast_into_modes_errors_and_rowid_semantics() {
         conn.execute("VACUUM temp;").unwrap(); // valid no-op
         let err_nosuch = conn.execute("VACUUM nosuchdb;").unwrap_err();
         assert!(err_nosuch.message.contains("unknown database nosuchdb"));
+        // (trunk's parser reads `VACUUM into;` as VACUUM INTO without its expression)
         let err_into_as_schema = conn.execute("VACUUM into;").unwrap_err();
-        assert!(err_into_as_schema.message.contains("unknown database into"));
+        assert!(err_into_as_schema.message.contains("near \";\": syntax error"), "{err_into_as_schema:?}");
 
         // Prepare-time validation of `INTO <expr>`:
         let err_col = conn

@@ -47,3 +47,9 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
   - kaldırılan quick_check kısa yolunun yönlendirme testleri: `tests::*quick_check*` ×3.
 - **Denetimden sonra bulunan veri kaybı:** açık işlem içinde ifade günlüksüz bir yazma programı, kapatılmayan bir ifade savepoint'i bırakıyordu (2c2920b ile başladı). Örnek: `BEGIN; PRAGMA user_version=5; INSERT …; SAVEPOINT b; ROLLBACK TO b` INSERT'ü siliyordu. 22100aa ile düzeltildi; regresyon testi eklendi. Tcl dosyaları bu durumu yakalamamıştı; savepoint6 ancak incremental_vacuum makineye geçince yakaladı.
 - **Süre:** %50'den fazla yavaşlayan dosya yok.
+
+## d5 (2026-12-02; wal_checkpoint, incremental_vacuum, ATTACH/DETACH, VACUUM makinede; savepoint ve backup düzeltmeleri)
+
+- **Tcl:** C ile tam eşit dosya 818 (d4: 819). Tek fark `aggorderby` zaman aşımı (1500 sn). Aynı ikili tek başına 981 sn'de 32/32 geçiyor; d4 ikilisi de 988 sn. Fark, denetim sırasında paralel worktree derleme ve koşularının yarattığı yükten. Aynı yük birçok dosyayı yaklaşık 2 kat yavaş gösterdi; `trans.test` iki ikiliyle de tek başına 94 sn.
+- **`cargo test`:** 83 başarısızlık (d4: 92). d4'ün 10 yeni başarısızlığı düzeldi. 1 yeni: `group51_vacuum_ast_into_modes_errors_and_rowid_semantics`. Test, `VACUUM into;` için eski C'nin "unknown database into" iletisini bekliyordu; trunk C ve artık Rust "near \";\": syntax error" veriyor. Test güncellendi.
+- **Ders:** tam denetim sırasında aynı makinede başka derleme ya da koşu yapılmamalı; süre karşılaştırması bozuluyor.

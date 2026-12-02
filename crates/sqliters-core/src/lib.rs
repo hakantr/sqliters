@@ -19085,7 +19085,7 @@ impl Drop for Statement {
         if self.ran_on_engine
             && let Some(reason) = &self.engine_route_reason
         {
-            vdbe_host::note_engine_statement(reason);
+            vdbe_host::note_engine_statement(reason, &self.raw_sql);
         }
         let Some(hid) = self.handle_id.take() else {
             return;

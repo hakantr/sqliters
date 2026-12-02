@@ -126,9 +126,15 @@ pub(crate) fn route_stats_enabled() -> bool {
 }
 
 /// Counts one statement that ran on the engine for `reason`.
-pub(crate) fn note_engine_statement(reason: &str) {
+pub(crate) fn note_engine_statement(reason: &str, sql: &str) {
     if let Ok(mut stats) = ROUTE_STATS.lock() {
         *stats.entry(reason.to_owned()).or_insert(0) += 1;
+    }
+    // (SQLITERS_ROUTE_SQL: each statement that ran on the engine, for finding the cause)
+    static SQL_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SQL_ON.get_or_init(|| std::env::var_os("SQLITERS_ROUTE_SQL").is_some()) {
+        let first: String = sql.chars().take(160).map(|c| if c == '\n' { ' ' } else { c }).collect();
+        eprintln!("route-sql\t{reason}\t{first}");
     }
 }
 
