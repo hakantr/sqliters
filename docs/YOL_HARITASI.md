@@ -77,6 +77,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] CREATE VIRTUAL TABLE makinede: `OP_VCreate` (`sqlite3VtabCallCreate`), P4'süz `OP_VBegin`. Modülün kendi SQL'i (gölge tablolar) şimdilik çekirdeğin iç yürütmesiyle çalışıyor (F1.10).
   - [x] Sanal tablo DROP'u makinede: `OP_VDestroy` (`sqlite3VtabCallDestroy`; tabloda başka deyimin açık imleci varken SQLITE_LOCKED).
   - [x] ANALYZE makinede: analyze.c'nin `stat_init`/`stat_push`/`stat_get` fonksiyonları (STAT4'süz, `sqliters-vdbe/src/analyze_c.rs`) ve `OP_LoadAnalysis` (`sqlite3AnalysisLoad`). Motorun kendi istatistik hesabı artık kullanılmıyor.
+  - [x] REINDEX makinede (`sqlite3Reindex` → `sqlite3RefillIndex`). 24 dosya d6 ile aynı.
   - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.

@@ -2726,6 +2726,7 @@ pub(crate) fn machine_write_program(
                 | Stmt::CreateTableAs { .. }
                 | Stmt::CreateVirtualTable { .. }
                 | Stmt::Analyze(_)
+                | Stmt::Reindex(_)
                 | Stmt::Begin { .. }
                 | Stmt::Commit
                 | Stmt::Rollback { .. }
