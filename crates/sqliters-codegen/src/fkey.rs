@@ -835,6 +835,7 @@ fn fk_action_trigger(p: &mut Parse, tab: TableId, f: FkRef, changes: ExprListId)
         i_schema: tab_db,
         i_tab_schema: tab_db,
         step_list: vec![step],
+        n_select: 0,
     });
     match p.fk_action_triggers.iter_mut().find(|x| x.0 == f.0 && x.1 == f.1) {
         Some(x) => {

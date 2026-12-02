@@ -126,6 +126,7 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [x] 935f63e `srcListHasCoroutine` (unionall3 5 → 12/12)
   - [x] c788573 + 34a05a3 `selectExpanderWalk`, GROUP BY/HAVING of the converted compound (selectE 19 → 26/26)
   - [x] 3863fd3 reduced constant (`123 NOTNULL`) is no ORDER BY / GROUP BY column number (orderby1 66 → 67/67)
+  - [x] e55553e + c143087 DESC-index vector IN uses OP_Rewind; trigger programs start at the parse-time `nSelect` (in7 66 → 71/71)
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`

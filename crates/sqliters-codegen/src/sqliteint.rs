@@ -746,6 +746,12 @@ pub struct Trigger {
     pub i_tab_schema: i32,
     /// Link list of trigger program steps
     pub step_list: Vec<TriggerStep>,
+    /// `nSelect`: a copy of the Parse.nSelect value from when the trigger and its steps were
+    /// parsed. There are no Select.selId values equal to or greater than this anywhere in the
+    /// trigger program. Initializing the Parse.nSelect field to this value before coding the
+    /// trigger program based on these structures ensures that no duplicate selId values are
+    /// assigned.
+    pub n_select: i32,
 }
 
 /// `struct Returning`: information about a RETURNING clause (`pParse->u1.d.pReturning`).

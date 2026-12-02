@@ -1051,7 +1051,7 @@ fn sqlite3_expr_code_in(p: &mut Parse, e: ExprId, dest_if_false: i32, dest_if_nu
     if dest_step6 != 0 {
         p.v.resolve_label(dest_step6);
     }
-    let addr_top = if e_type == IN_INDEX_INDEX_DESC {
+    let addr_top = if e_type == IN_INDEX_INDEX_DESC && n_vector == 1 {
         p.v.add_op2(OP_Last, i_tab, dest_if_false)
     } else {
         p.v.add_op2(OP_Rewind, i_tab, dest_if_false)

@@ -698,6 +698,7 @@ pub fn sqlite3_begin_trigger(
         i_schema: i_db,
         i_tab_schema,
         step_list: Vec::new(),
+        n_select: 0,
     });
     p.p_new_trigger = true;
 }
@@ -769,6 +770,7 @@ pub fn sqlite3_finish_trigger(p: &mut Parse, step_list: Vec<TriggerStep>, all: &
     let z_name = trig.z_name.clone().unwrap_or_default();
     let i_db = trig.i_schema;
     trig.step_list = step_list;
+    trig.n_select = p.n_select;
     if trig.step_list.len() as i32 > p.db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] {
         p.error_msg(format!(
             "trigger \"{}\" contains too many steps",
@@ -1124,6 +1126,7 @@ fn code_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32
     let mut st = SubParseState {
         is_nested_trigger: true,
         current_trigger: Some(trigger),
+        n_select: p.trig(trigger).n_select,
         ..SubParseState::default()
     };
     swap_sub_parse(p, &mut st);
