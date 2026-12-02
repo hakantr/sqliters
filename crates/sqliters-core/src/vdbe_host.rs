@@ -3993,6 +3993,13 @@ impl VdbeHost for WriteHost<'_, '_> {
         Ok(())
     }
 
+    fn vtab_destroy(&mut self, i_db: usize, name: &str) -> Result<()> {
+        let tbl_before = self.ctx.db_set.c_tbl_names();
+        crate::engine::vtab_call_destroy(self.ctx, DatabaseId(i_db), name)?;
+        self.note_c_schema_change(i_db, &tbl_before, false);
+        Ok(())
+    }
+
     fn reset_one_schema(&mut self, i_db: usize) {
         // sqlite3ResetOneSchema(): the schema of iDb and of TEMP is cleared
         for i in [i_db, 1] {

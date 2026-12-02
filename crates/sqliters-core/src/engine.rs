@@ -40909,6 +40909,34 @@ fn exec_create_virtual_table(
     Ok(())
 }
 
+/// `sqlite3VtabCallDestroy(db, iDb, zTab)` (`OP_VDestroy`): SQLITE_LOCKED while a cursor of
+/// another statement is open on the table (`pVtab->nRef>0`); else the module's xDestroy runs
+/// and the table is disconnected. The program removes it from the schema (OP_DropTable).
+pub(crate) fn vtab_call_destroy(ctx: &mut ExecContext<'_>, db_id: DatabaseId, table: &str) -> Result<()> {
+    let db_name = ctx
+        .db_set
+        .slot(db_id)
+        .map(|s| s.name.clone())
+        .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+    let key = vtab_cursor_key(&db_name, table);
+    // (an entry 1 stands for "a virtual table", when more tables have cursors than fit)
+    if ctx.activity.other_vtab_cursors.iter().any(|&k| k == key || k == 1) {
+        return Err(SqliteError::new(ErrorCode::Locked, "database table is locked"));
+    }
+    crate::vtab::ensure_vtab_connected_unheld(ctx, db_id, table, false)?;
+    let mut vt = ctx.db_set.vtab_registry_mut().checkout_vtab_instance(&db_name, table)?;
+    let destroy_res = {
+        let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, table);
+        crate::vtab::catch_callback_panic("virtual table destroy", || vt.destroy(&mut host_ctx))
+    };
+    if let Err(e) = destroy_res {
+        ctx.db_set.vtab_registry_mut().restore_vtab(&db_name, table, vt);
+        return Err(e);
+    }
+    ctx.db_set.vtab_registry_mut().remove_connected(&db_name, table);
+    Ok(())
+}
+
 /// `sqlite3VtabCallCreate(db, iDb, zTab, pzErr)` (`OP_VCreate`): the virtual table `table`,
 /// read into the schema by the statement's OP_ParseSchema, is created by its module
 /// (`vtabCallConstructor` with xCreate) and joins the transaction (`addToVTrans`).

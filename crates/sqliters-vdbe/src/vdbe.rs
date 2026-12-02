@@ -465,6 +465,11 @@ pub trait VdbeHost {
     fn vtab_create(&mut self, _i_db: usize, _name: &str) -> Result<()> {
         Err(internal("OP_VCreate is not supported on this host"))
     }
+    /// `OP_VDestroy`: `sqlite3VtabCallDestroy(db, iDb, zTab)` - SQLITE_LOCKED while a cursor
+    /// is open on the table, else its module's xDestroy.
+    fn vtab_destroy(&mut self, _i_db: usize, _name: &str) -> Result<()> {
+        Err(internal("OP_VDestroy is not supported on this host"))
+    }
     /// `sqlite3ResetOneSchema(db, iDb, p)` after an error in a statement whose `OP_Destroy`
     /// moved a root page (`resetSchemaOnFault`).
     fn reset_one_schema(&mut self, _i_db: usize) {}
@@ -3226,6 +3231,7 @@ fn unsupported(
                     | OP_ParseSchema
                     | OP_Destroy
                     | OP_VCreate
+                    | OP_VDestroy
                     | OP_DropTable
                     | OP_DropIndex
                     | OP_DropTrigger
@@ -6005,6 +6011,13 @@ impl Vdbe {
                         other => other.to_text_lossy(),
                     };
                     host.vtab_create(op.p1 as usize, &name)?;
+                }
+
+                OP_VDestroy => {
+                    // db->nVDestroy++; rc = sqlite3VtabCallDestroy(db, pOp->p1, pOp->p4.z);
+                    // db->nVDestroy--;
+                    let name = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                    host.vtab_destroy(op.p1 as usize, &name)?;
                 }
 
                 OP_DropTable | OP_DropIndex | OP_DropTrigger => {
