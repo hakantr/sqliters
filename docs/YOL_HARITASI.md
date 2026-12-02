@@ -15,6 +15,7 @@ Her maddenin bir kimliği vardır (F1.3 gibi). Biten madde `[x]` yapılır ve ya
 | 4 | Eksik C özelliklerinin portu | `docs/OZELLIKLER.md`'de "yok" kalmadı (karar ve kapsam dışı hariç) |
 | 5 | CLI ve araçlar | C kabuğunun bütün komutları; analyzer, sqldiff, dbhash |
 | 6 | Test paketinin tamamı | C'de geçen her test dosyası Rust'ta aynı sayılarla geçiyor |
+| U | C eşliğinden hemen sonra: upstream hata, şikâyet ve istek ön raporu | Liste ve ön rapor hazır; kullanıcıyla madde madde görüşülmek üzere sırada |
 | 7 | Performans ≤ C | Her iş yükünde süre ≤ C; bellek ve ikili boyutu raporlu |
 | 8 | Kapanış ve ileri sürüm | İkili küçültme; `docs/ILERI_SURUM.md` işleri |
 
@@ -193,6 +194,29 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
   - `unsafe` yalnız `sqliters-vfs/src/sys/` içinde ve gerekçeli olmalı;
   - Miri'nin desteklediği alt kümede Miri;
   - bozuk dosya fuzz korpusu (`ileriPlanlama/SQLiteIleriSeviyeStresHata.md` §14).
+
+## Faz U — Upstream hata, şikâyet ve istek ön raporu (C eşliğinden hemen sonra)
+
+Kullanıcı kararı (2026-12-02): tam C eşliği sağlanınca, yani Faz 1–6'nın çıkış koşulları karşılanınca hemen yapılır. O noktaya kadar iş durmadan sürer.
+
+- [ ] FU.1 Kaynakların toplanması:
+  - SQLite hata takip sistemi (sqlite.org bug kayıtları ve trunk check-in'lerindeki `[bugs:…]` bağlantıları);
+  - SQLite forumundaki hata bildirimleri, kullanıcı şikâyetleri ve özellik istekleri;
+  - açık ve kapalı durumları.
+
+  Liste `docs/upstream/hata-istek-listesi.md`'ye yazılır. Her kayıt için şu alanlar tutulur: kimlik, bağlantı, tarih, özet, C'deki durum (düzeltildiği check-in ya da açık), sqliters'taki durum.
+- [ ] FU.2 Sınıflandırma:
+  - (a) C'de düzeltilmiş hata: sqliters'a port edildi mi?
+  - (b) C'de hâlâ açık hata: sqliters'ta da var mı? C'yle birebir kuralı gereği burada C'den ayrılmak bir karardır; seçenekler `x-` feature ya da upstream'i beklemek.
+  - (c) kullanıcı şikâyeti;
+  - (d) özellik isteği.
+- [ ] FU.3 Ön rapor (`docs/upstream/on-rapor.md`). Her madde için:
+  - giderilip giderilmediği ya da giderilme yolu;
+  - isteğin gerekliliği;
+  - yapılabilirliği (maliyet, risk);
+  - C uyumuna ve dosya biçimine etkisi;
+  - öneri.
+- [ ] FU.4 Ön rapor kullanıcıyla madde madde görüşülür. Kararlar `docs/DURUM.md` → "Karar bekleyen konular"a ve ilgili faz maddelerine yazılır.
 
 ## Faz 7 — Performans ≤ C
 

@@ -51,6 +51,8 @@ Yok.
 
 ## Karar bekleyen konular
 
+- **Sıradaki görüşme (Faz U):** Tam C eşliği sağlanınca SQLite hata, şikâyet ve istek listesi ile ön rapor hazırlanır ve kullanıcıyla görüşülmek üzere sıraya konur. Kullanıcı kararı 2026-12-02: o noktaya kadar iş durmadan sürer.
+
 Kullanıcı konuları teker teker konuşmak istiyor. Açık kararlar:
 
 - `ICU`, `MEMSYS3/5`, `LOAD_EXTENSION` için yaklaşım (`docs/OZELLIKLER.md`, "karar" satırları).
