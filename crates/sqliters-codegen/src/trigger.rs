@@ -614,7 +614,36 @@ pub fn sqlite3_begin_trigger(
     }
     let tab = crate::delete::sqlite3_src_list_lookup(p, table_name);
     if tab.is_null() {
-        // The table does not exist.
+        // The table does not exist. (detachTempTriggers(): a TEMP trigger on a table of a
+        // database that was detached stays in the TEMP schema of C's connection, its
+        // pTabSchema pointing at TEMP; this rebuild of the schema reproduces that trigger
+        // instead of dropping it as an orphan.)
+        if i_db == 1 && p.db.init_busy && p.db.host.temp_trigger_detached(&tok_name) {
+            // (C never reloads this trigger: the "no such table" of the lookup above does not
+            // apply to the in-memory copy it keeps)
+            p.n_err = 0;
+            p.z_err_msg = None;
+            p.rc = SQLITE_OK;
+            if tr_tm == TK_INSTEAD as i32 {
+                tr_tm = TK_BEFORE as i32;
+            }
+            let when = sqlite3_expr_dup(p, when, EXPRDUP_REDUCE);
+            let table = p.src(table_name).a[0].z_name.clone().unwrap_or_default();
+            p.new_trigger = Some(Trigger {
+                z_name: Some(tok_name),
+                table,
+                op: op as u8,
+                tr_tm: if tr_tm == TK_BEFORE as i32 { TRIGGER_BEFORE as u8 } else { TRIGGER_AFTER as u8 },
+                b_returning: false,
+                p_when: when,
+                p_columns: columns,
+                i_schema: i_db,
+                i_tab_schema: 1,
+                step_list: Vec::new(),
+                n_select: 0,
+            });
+            p.p_new_trigger = true;
+        }
         return;
     }
     if p.tab(tab).is_virtual() {
