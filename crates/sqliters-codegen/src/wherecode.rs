@@ -1264,7 +1264,9 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
             std::mem::swap(&mut n_btm, &mut n_top);
         }
 
-        if i_level > 0 && (l_ws_flags & WHERE_IN_SEEKSCAN as u32) != 0 {
+        if (i_level > 0 || (w.wctrl_flags as i32 & WHERE_OR_SUBCLAUSE) != 0)
+            && (l_ws_flags & WHERE_IN_SEEKSCAN as u32) != 0
+        {
             // In case OP_SeekScan is used, ensure that the index cursor does not point to a
             // valid row for the first iteration of this loop.
             p.v.add_op1(OP_NullRow, i_idx_cur);
