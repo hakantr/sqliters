@@ -466,7 +466,8 @@ impl Host for EngineHost<'_> {
         // analysisLoader() sees the rows in the order its "SELECT tbl,idx,stat FROM
         // sqlite_stat1" scan returned them: reversed under PRAGMA reverse_unordered_selects
         self.db_set.slots().get(i_db).map_or_else(Vec::new, |s| {
-            let mut rows = s.schema.stat1_rows.clone();
+            // (C's in-memory statistics: the rows it read, not the ones written since)
+            let mut rows = s.c_stat_rows.clone().unwrap_or_else(|| s.schema.stat1_rows.clone());
             if s.c_stat_reverse {
                 rows.reverse();
             }
@@ -733,9 +734,7 @@ impl Host for EngineHost<'_> {
     fn table_unsupported(&self, i_db: usize, name: &str) -> Option<&'static str> {
         // C's in-memory statistics are not known to be the engine's (see DbSlot)
         let slot = self.db_set.slots().get(i_db)?;
-        if slot.c_stat_dirty {
-            Some("sqlite_stat1 was written and not re-read by ANALYZE")
-        } else if slot.c_stat_stale.contains(name) {
+        if slot.c_stat_stale.contains(name) {
             Some("table whose removed sqlite_stat1 rows C still remembers")
         } else {
             None

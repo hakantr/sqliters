@@ -139,6 +139,10 @@ pub struct DbSlot {
     /// them). C's code generator (the port) then reports the tables of this database as
     /// unsupported.
     pub c_stat_dirty: bool,
+    /// The `sqlite_stat1` rows C's in-memory statistics come from while `c_stat_dirty` is set:
+    /// the rows as they were when a statement first wrote the table after C last read it
+    /// (sqlite3AnalysisLoad reads them again only at ANALYZE or a schema load).
+    pub c_stat_rows: Option<Vec<(String, Option<String>, String)>>,
     /// Tables and indexes (lower case; an index as "<table>\u{1}<index>") that had
     /// statistics the last time C read `sqlite_stat1` into its current schema objects.
     pub c_stat_seen: std::collections::HashSet<String>,
@@ -193,6 +197,7 @@ impl DbSlot {
         self.c_generation += 1;
         self.c_loaded = false;
         self.c_stat_dirty = false;
+        self.c_stat_rows = None;
         self.c_stat_seen.clear();
         self.c_stat_stale.clear();
         self.c_incremental.clear();
@@ -425,6 +430,7 @@ impl DatabaseSet {
                 late_drop_tx_gen: 0,
                 c_loaded: false,
                 c_stat_dirty: false,
+                c_stat_rows: None,
                 c_stat_seen: Default::default(),
                 c_stat_stale: Default::default(),
                 c_incremental: Default::default(),
@@ -446,6 +452,7 @@ impl DatabaseSet {
                 late_drop_tx_gen: 0,
                 c_loaded: false,
                 c_stat_dirty: false,
+                c_stat_rows: None,
                 c_stat_seen: Default::default(),
                 c_stat_stale: Default::default(),
                 c_incremental: Default::default(),
@@ -991,6 +998,7 @@ impl DatabaseSet {
             slot.c_stat_seen = cur;
             if after_analyze {
                 slot.c_stat_dirty = false;
+                slot.c_stat_rows = None;
             }
         }
     }
@@ -1127,6 +1135,10 @@ impl DatabaseSet {
     pub fn c_mark_stat_dirty(&mut self, i_db: Option<usize>) {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if i_db.is_none_or(|d| d == i) {
+                if slot.c_stat_rows.is_none() {
+                    // (the statement is being prepared: the table still holds what C read)
+                    slot.c_stat_rows = Some(slot.schema.stat1_rows.clone());
+                }
                 slot.c_stat_dirty = true;
             }
         }
@@ -1157,6 +1169,7 @@ impl DatabaseSet {
                 {
                     slot.c_generation += 1;
                     slot.c_stat_dirty = false;
+                    slot.c_stat_rows = None;
                     slot.c_stat_seen.clear();
                     slot.c_stat_stale.clear();
                     slot.c_incremental.clear();
@@ -1267,6 +1280,7 @@ impl DatabaseSet {
                 slot.c_stat_reverse = rev;
                 slot.c_generation += 1;
                 slot.c_stat_dirty = false;
+                slot.c_stat_rows = None;
                 // (the reload read the statistics: C's objects have the ones there are now)
                 slot.c_stat_seen = c_stat_names(slot);
                 slot.c_stat_stale.clear();
@@ -2333,6 +2347,7 @@ impl DatabaseSet {
             late_drop_tx_gen: 0,
             c_loaded: false,
             c_stat_dirty: false,
+                c_stat_rows: None,
             c_stat_seen: Default::default(),
             c_stat_stale: Default::default(),
             c_incremental: Default::default(),
