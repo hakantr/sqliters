@@ -9251,6 +9251,13 @@ fn prepare_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Opti
     finish_pragma_prepare(inner, result)
 }
 
+/// [`prepare_pragma_program`] for a program the machine runs: the generator also makes
+/// sqlite3Pragma's file control call (the engine's prepare makes its own otherwise).
+fn prepare_machine_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
+    let (result, _, _) = cgen::c_prepare_with_file_control(inner, sql);
+    finish_pragma_prepare(inner, result)
+}
+
 /// The pragma.c programs that write the database header: the PragTyp_HEADER_VALUE setters
 /// (`user_version`, `application_id`, `schema_version`), `default_cache_size = N` and
 /// `auto_vacuum = N`, and `incremental_vacuum`. C's program is compiled once with its
@@ -9273,7 +9280,7 @@ fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>,
     {
         return Ok(None);
     }
-    Ok(prepare_pragma_program(inner, sql)?.map(|program| Arc::new(*program)))
+    Ok(prepare_machine_pragma_program(inner, sql)?.map(|program| Arc::new(*program)))
 }
 
 /// pragma.c's journal_mode program: OP_JournalMode of each database the pragma names, then
@@ -9286,7 +9293,7 @@ fn prepare_nolock_pragma_program(inner: &mut ConnectionInner, stmt: Option<&Stmt
     {
         return Ok(None);
     }
-    let Some(program) = prepare_pragma_program(inner, sql)? else { return Ok(None); };
+    let Some(program) = prepare_machine_pragma_program(inner, sql)? else { return Ok(None); };
     if sqliters_vdbe::vdbe::unsupported_reason_write(&program).is_some() {
         return Ok(None);
     }
@@ -9355,11 +9362,19 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
     // OP_Expire
     let attach = !inner.authorizer.is_some()
         && matches!(stmt, Some(Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }));
-    if !defer_query && !function_list_query && !constant_query && !checkpoint && !attach
+    // A pragma the build does not know: "No error messages are generated if an unknown pragma
+    // is issued" (pragmaLocate() finds nothing; the program does nothing). The engine still
+    // answers lock_status (SQLITE_DEBUG/SQLITE_TEST in C) and its own internal pragma.
+    let unknown = !inner.authorizer.is_some()
+        && matches!(stmt, Some(Stmt::Pragma { name, .. })
+            if !sqliters_codegen::pragma::pragma_names().any(|known| known.eq_ignore_ascii_case(name))
+                && !name.eq_ignore_ascii_case("lock_status")
+                && !name.to_ascii_lowercase().starts_with("__sqliters"));
+    if !defer_query && !function_list_query && !constant_query && !checkpoint && !attach && !unknown
         && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
         return Ok(None);
     }
-    let Some(program) = prepare_pragma_program(inner, sql)? else { return Ok(None); };
+    let Some(program) = prepare_machine_pragma_program(inner, sql)? else { return Ok(None); };
     if program.btree_mask != 0 || sqliters_vdbe::vdbe::unsupported_reason(&program).is_some() {
         return Ok(None);
     }

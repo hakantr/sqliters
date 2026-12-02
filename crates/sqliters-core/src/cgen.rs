@@ -775,6 +775,9 @@ pub(crate) fn take_c_rowest_clamped() -> Vec<(usize, String)> {
 thread_local! {
     /// [`c_prepare_quiet`] is running: no verification dumps.
     static C_QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The prepare is the one whose program runs: sqlite3Pragma's file control
+    /// (SQLITE_FCNTL_PRAGMA) belongs to it.
+    static C_FILE_CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`c_prepare`] for a side effect of C's prepare only (the program is not used): the
@@ -783,6 +786,15 @@ pub(crate) fn c_prepare_quiet(inner: &ConnectionInner, sql: &str) -> (PrepareRes
     C_QUIET.with(|c| c.set(true));
     let r = c_prepare(inner, sql);
     C_QUIET.with(|c| c.set(false));
+    r
+}
+
+/// [`c_prepare_quiet`] for the prepare whose program the machine runs: sqlite3Pragma first
+/// offers the pragma to the VFS (SQLITE_FCNTL_PRAGMA), as C does.
+pub(crate) fn c_prepare_with_file_control(inner: &ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
+    C_FILE_CONTROL.with(|c| c.set(true));
+    let r = c_prepare_quiet(inner, sql);
+    C_FILE_CONTROL.with(|c| c.set(false));
     r
 }
 
@@ -1149,7 +1161,8 @@ fn c_prepare_impl(
         busy_timeout: match inner.busy_policy { crate::engine::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
         wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
         default_locking_mode: i64::from(inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
-        explain_file_control: is_explain(sql) && !C_QUIET.with(std::cell::Cell::get),
+        explain_file_control: (is_explain(sql) && !C_QUIET.with(std::cell::Cell::get))
+            || C_FILE_CONTROL.with(std::cell::Cell::get),
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks,
         deferred_vtab_connect,
