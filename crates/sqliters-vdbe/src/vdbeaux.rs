@@ -143,6 +143,8 @@ pub struct P4Table {
 pub struct P4Index {
     /// `zName`
     pub name: String,
+    /// `nColumn`: the number of columns in the index, the rowid / PRIMARY KEY ones included
+    pub n_column: u16,
 }
 
 /// A virtual-table instance named by a `P4_VTAB` operand. `id` identifies the connected
@@ -978,7 +980,7 @@ impl Program {
 
     /// The program opens a virtual-table cursor (`OP_VOpen`).
     pub fn uses_vtab(&self) -> bool {
-        self.a_op.iter().any(|op| op.opcode == crate::opcodes::OP_VOpen)
+        self.a_op.iter().any(|op| matches!(op.opcode, crate::opcodes::OP_VOpen | crate::opcodes::OP_VCheck))
     }
 
     /// `sqlite3VdbeList(p)` run to completion: one row per instruction. With `explain==1` the

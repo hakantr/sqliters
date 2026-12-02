@@ -3130,6 +3130,7 @@ fn unsupported(
                 | OP_MakeRecord
                 | OP_Count
                 | OP_IntegrityCk
+                | OP_IFindKey
                 | OP_Transaction
                 | OP_ReadCookie
                 | OP_Pagecount
@@ -3264,11 +3265,6 @@ fn unsupported(
             }
             OP_JournalMode if op.p3 != -1 => return Some("JournalMode change".to_owned()),
             OP_Transaction if op.p2 != 0 && !write => return Some("write transaction".to_owned()),
-            OP_IntegrityCk if op.p5 != 0 || op.p2 != 2
-                || !matches!(&op.p4, P4::IntArray(roots) if matches!(roots.as_slice(), [0, root] if *root > 1)) =>
-            {
-                return Some("integrity check root scope".to_owned());
-            }
             OP_IdxInsert if op.p5 & OPFLAG_PREFORMAT != 0 => return Some("OPFLAG_PREFORMAT (index)".to_owned()),
             OP_Function | OP_PureFunc => {
                 if let P4::FuncCtx(c) = &op.p4
@@ -5202,24 +5198,42 @@ impl Vdbe {
                 // P4 keeps the root payload directly. The first zero is C's
                 // partial-check marker and its row-count cell remains zero.
                 OP_IntegrityCk => {
+                    // Do an analysis of the database file P5 and store a text description of
+                    // the problems found in register P1+1 (NULL when there are none). P1 holds
+                    // the number of errors still allowed, P3 starts the registers that receive
+                    // the entry count of each tree. P4 lists the root pages (C's aRoot[1..]: a
+                    // first entry 0 makes it a partial check of one table).
                     let P4::IntArray(roots) = &op.p4 else {
                         return Err(internal("IntegrityCk without roots"));
                     };
-                    let [0, root] = roots.as_slice() else {
-                        return Err(internal("unsupported IntegrityCk roots"));
-                    };
-                    if op.p5 != 0 || op.p2 != 2 || *root <= 1 {
-                        return Err(internal("unsupported IntegrityCk database"));
-                    }
+                    let n_root = op.p2 as usize;
+                    let roots = &roots[..n_root.min(roots.len())];
+                    let partial = roots.first() == Some(&0);
                     let budget = op.p1 as usize;
                     let counts = op.p3 as usize;
                     let errors_left = self.a_mem[budget].int_value();
-                    let report = host.btree(0).ok_or_else(|| internal("IntegrityCk without main b-tree"))?
-                        .integrity_check_report(&[*root], true, (errors_left + 1) as usize)?;
-                    self.a_mem[counts].set_int64(0);
-                    self.a_mem[counts + 1].set_int64(report.row_counts[0]);
+                    let mx_err = usize::try_from(errors_left.saturating_add(1)).unwrap_or(0);
+                    let bt = host
+                        .btree(usize::from(op.p5))
+                        .ok_or_else(|| internal("IntegrityCk without its b-tree"))?;
+                    // sqlite3BtreeIntegrityCheck(db, db->aDb[pOp->p5].pBt, &aRoot[1],
+                    //     &aMem[pOp->p3], nRoot, (int)pnErr->u.i+1, &nErr, &z)
+                    let report = if partial {
+                        bt.integrity_check_report(&roots[1..], true, mx_err)?
+                    } else {
+                        bt.integrity_check_report(roots, false, mx_err)?
+                    };
+                    // "sqlite3MemSetArrayInt64(aCnt, i, sCheck.nRow)" for every tree reached (the
+                    // leading 0 of a partial check counts nothing)
+                    let offset = usize::from(partial);
+                    let reached = if report.n_checked == 0 { 0 } else { report.n_checked + offset };
+                    for i in 0..reached {
+                        let n = if i < offset { 0 } else { report.row_counts[i - offset] };
+                        self.a_mem[counts + i].set_int64(n);
+                    }
                     self.a_mem[budget + 1].set_null();
                     if !report.messages.is_empty() {
+                        // "pnErr->u.i -= nErr-1"
                         self.a_mem[budget].set_int64(errors_left - (report.messages.len() as i64 - 1));
                         let message = report.messages.join("\n");
                         self.a_mem[budget + 1].set_str(message.as_bytes());
@@ -7203,6 +7217,33 @@ impl Vdbe {
                         return Err(error);
                     }
                     rc?;
+                }
+
+                OP_IFindKey => {
+                    // (always follows an OP_Found with the same P1, P2 and P3; integrity_check)
+                    let P4::Index(x) = &op.p4 else {
+                        return Err(internal("OP_IFindKey without P4_INDEX"));
+                    };
+                    if self.expired {
+                        // abort_due_to_expired
+                        return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
+                    }
+                    let ci = op.p1 as usize;
+                    let c = csr!(ci);
+                    let Some(ki) = c.key_info.clone() else {
+                        return Err(internal("index cursor without KeyInfo"));
+                    };
+                    let mask = host.index_expr_mask(c.i_db as usize, &x.name);
+                    let p3 = op.p3 as usize;
+                    let n_field = usize::from(x.n_column);
+                    let bt = btree_of!(c);
+                    // "rc = sqlite3VdbeFindIndexKey(pC->uc.pCursor, pOp->p4.pIdx, &r, &res, 1);
+                    // if( rc || res!=0 ){ rc = SQLITE_OK; goto jump_to_p2; }"
+                    let res = find_index_key(bt, &mut c.cur, mask, &ki, &self.a_mem[p3..p3 + n_field], true);
+                    if !matches!(res, Ok(0)) {
+                        jump_check!(op.p2);
+                    }
+                    csr!(ci).null_row = false;
                 }
 
                 OP_IdxDelete => {

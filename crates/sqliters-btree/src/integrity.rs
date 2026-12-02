@@ -27,6 +27,9 @@ pub struct IntegrityReport {
     /// page that cannot be read or fails `btreeInitPage` (`getAndInitPage`). C fails the
     /// statement when the row-level pass walks into such a page.
     pub unwalkable: Vec<bool>,
+    /// How many entries of `roots` the check reached before it ran out of its error budget
+    /// (C writes `aCnt[i]` only for those).
+    pub n_checked: usize,
 }
 
 /// Message prefix in effect (`IntegrityCk.zPfx`).
@@ -707,6 +710,7 @@ impl Btree {
                 messages: Vec::new(),
                 row_counts,
                 unwalkable: vec![false; roots.len()],
+                n_checked: 0,
             });
         }
 
@@ -778,10 +782,12 @@ impl Btree {
             }
         }
         let mut unwalkable = vec![false; roots.len()];
+        let mut n_checked = 0;
         for (i, &root) in roots.iter().enumerate() {
             if ck.mx_err == 0 {
                 break;
             }
+            n_checked = i + 1;
             ck.n_row = 0;
             ck.unwalkable = false;
             if root != 0 {
@@ -817,6 +823,7 @@ impl Btree {
             messages: ck.messages,
             row_counts,
             unwalkable,
+            n_checked,
         })
     }
 }

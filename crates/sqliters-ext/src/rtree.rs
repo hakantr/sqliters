@@ -2670,6 +2670,30 @@ fn rtree_query_stat1(
 }
 
 impl VirtualTable for RTreeTable {
+    /// `rtreeIntegrity`: `rtreeCheckTable(pRtree->db, pRtree->zDb, pRtree->zName, pzErr)`,
+    /// whose report is prefixed with "In RTree %s.%s:\n".
+    fn integrity(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        _schema: &str,
+        _table: &str,
+        _is_quick: bool,
+    ) -> Result<Option<String>> {
+        let (db, name, n_dim, coord_int) = {
+            let rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+            (rt.db_name.clone(), rt.name.clone(), rt.n_dim, rt.coord_int)
+        };
+        // rtreeCheckTable: the number of dimensions comes from the column count of the table
+        // (nDim of the connected table). C takes "check.bInt = (sqlite3_column_type(pStmt, 1)==
+        // SQLITE_INTEGER)" from the first row of "SELECT * FROM %Q.%Q"; that row is a cell of
+        // this table, typed by its coordinate type. (C reads it through the table itself, which
+        // the port cannot re-enter yet - docs/ACIK_MADDELER.md C-01: a tree whose first row
+        // cannot be read leaves bInt 0 in C.)
+        let is_int = coord_int;
+        let report = run_rtreecheck(|sql, p| ctx.query_sql(sql, p), &db, &name, n_dim, is_int)?;
+        Ok((report != "ok").then(|| format!("In RTree {db}.{name}:\n{report}")))
+    }
+
     /// `rtreeBestIndex` as the port of C's code generator calls it: also reports
     /// `needToFreeIdxStr`, which C sets on the R-Tree scan plan (idxNum 2) even without an
     /// idxStr.

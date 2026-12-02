@@ -108,6 +108,7 @@ fn p4(f: &[&str], subs: &[Arc<SubProgram>], tokens: &[u64], cur: usize) -> Resul
         })),
         "X" => P4::Index(Arc::new(P4Index {
             name: text(a.first().ok_or("missing index")?)?,
+            n_column: 0,
         })),
         "F" => P4::FuncDef(Arc::new(func(a)?)),
         "G" => P4::FuncCtx(Box::new(FuncCtx {

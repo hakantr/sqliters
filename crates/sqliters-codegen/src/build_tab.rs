@@ -258,6 +258,9 @@ pub fn sqlite3_start_table(
     // program is discarded: no code here.)
     if !p.db.init_busy && !p.in_declare_vtab() {
         crate::ddl::start_table_code(p, i_db, is_view, is_virtual);
+    } else if p.init_imposter {
+        // "}else if( db->init.imposterTable ){ pTable->tabFlags |= TF_Imposter; ..."
+        p.tabm(tab).tab_flags |= TF_Imposter;
     }
 }
 

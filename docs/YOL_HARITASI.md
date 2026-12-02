@@ -87,7 +87,11 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - V6b'de "not supported" denen 14 dal port edilir.
   - Makinede port edilecek opcode'lar: `IntegrityCk` kök kapsamı, `JournalMode` değişimi, `Checkpoint`, `IncrVacuum`, `Pagecount`, `MaxPgcnt`.
   - Kalkacak motor ayrıcalıkları: "C değeri hesaplar, motor yazar" (`default_cache_size`, `auto_vacuum`) ve "sabit satır" kısayolları.
-  - [ ] `PRAGMA integrity_check` / `quick_check` makinede. 5c4a869 yönlendirmeyi açtı, ama kod üreteci programı yalnız EXPLAIN için üretiyor (`22 if p.explain != 0`); deyim hâlâ motorda ("generator: PRAGMA handler"). Sırada: kısıt kalkar, `OP_IFindKey` port edilir.
+  - [x] `PRAGMA integrity_check` / `quick_check` makinede: kod üreteci programı artık çalıştırmak için de üretiyor.
+    - Makinede: `OP_IntegrityCk`'in tamamı (`sqlite3BtreeIntegrityCheck`; çoklu kök, P5 veritabanı, satır sayıları) ve `OP_IFindKey`.
+    - `OP_VCheck` sanal tablo bağlamında çalışıyor; R-Tree `xIntegrity` port edildi.
+    - Kod üreteci impostor tabloları `TF_Imposter` ile işaretliyor.
+    - 222 dosya d3 ile aynı. Program trunk'tan geride: T-07.
   - [x] Sabit satırlı pragmalar (bayraklar, `cache_size`, `page_size`, `synchronous`, `journal_size_limit`, `temp_store`, `encoding`, `threads`…) makinede. Program C'deki gibi çalışıyor (`OP_Expire` dahil); programın sabitini okuyup sonucu çekirdekte kuran kısa yol bu pragmalar için kalktı. 376 dosya d3 ile aynı.
   - [x] Okuyan pragmalar makinede: `page_count`, `max_page_count`, `freelist_count`, `user_version`/`application_id`/`schema_version`/`default_cache_size` sorguları, `table_info(t)`, `index_list`, `index_info`, `foreign_key_list`, `foreign_key_check`. Makineye `OP_Pagecount`, `OP_MaxPgcnt` ve `sqlite3BtreeGetMeta`'nın bütün başlık alanları eklendi.
 - [ ] **F1.6 Yetkilendirici C'deki gibi.**
