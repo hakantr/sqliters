@@ -7,7 +7,8 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
 - **Faz:** 1. F1.1 tamam.
   - F1.3: bütün CREATE/DROP, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u ve ANALYZE makinede.
-  - F1.5: sabit satırlı, okuyan ve başlık yazan PRAGMA'lar, integrity_check, wal_checkpoint ve incremental_vacuum makinede.
+  - F1.4: ATTACH/DETACH ve VACUUM makinede.
+  - F1.5: PRAGMA'ların hemen hepsi makinede: sabit satırlı, okuyan, başlık yazan, integrity_check, wal_checkpoint, incremental_vacuum, journal_mode, bilinmeyen pragmalar.
   - Faz 2'den 6 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
@@ -30,25 +31,23 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **F1.4: ATTACH/DETACH makinede.**
-   - Kod üreteci `codeAttach`'i üretiyor: `sqlite_attach`/`sqlite_detach` çağrısı ve `OP_Expire`.
-   - Yapılacak:
-     - motorun `exec_attach_database`/`exec_detach_database`'ini değer alan `attachFunc`/`detachFunc` portlarına ayırmak;
-     - makinede bu iki FuncDef'i `analyze_c` gibi işaretle ayırıp (`FuncDef.user_data`) bağlantı bağlamıyla çağırmak (`Program::needs_connection`).
-2. **F1.5'in kalanı:**
-   - `journal_mode` değişimi: C'nin `OP_JournalMode` sırası (`sqlite3PagerCloseWal`, `sqlite3BtreeSetVersion`, `sqlite3PagerSetJournalMode`) pager'a port edilecek.
-   - `lock_status` ve hata ayıklama bayrakları (Faz 3).
-   - `default_synchronous` (C'de olmayan pragma), argümansız `table_info`, `index_xinfo`, `data_version`.
+1. **F1.5'in kalanı (küçük):**
+   - argümansız `table_info`, `index_xinfo`, `data_version`, `temp_store`, `foreign_keys`;
+   - `lock_status` ve hata ayıklama bayrakları: C'nin debug derlemesinde var, pragma tablosunda yok (Faz 3, özellik).
+2. **ALTER TABLE (F1.3'ün kalanı):**
+   - tam `OP_ParseSchema` (p5);
+   - `OP_VRename`;
+   - `OP_SqlExec`;
+   - alter.c'nin `sqlite_rename_*` / `sqlite_drop_column` fonksiyonları ("fallback: rtreecheck()" ile aynı yerde reddediliyor).
 3. **Sonra:**
-   - VACUUM (`OP_Vacuum`, `OP_SqlExec`);
-   - ALTER (tam `OP_ParseSchema`, p5; `OP_VRename`);
    - REINDEX;
+   - sayaçta "not routed: Select/Insert/Update/…" kalanları: makinenin hiç denemediği deyimler, nedenleri iz eklenerek bulunacak;
    - yetkilendirici (F1.6), UTF-16 (F1.7), uygulama collation'ları (F1.8).
 4. **Ölçüm.**
-   - Son tam denetim: d4 (`benchmarks/tek-c-yolu/denetim.md`). Sonraki tam denetim 5–9 adım sonra.
+   - Son tam denetim: d5 (`benchmarks/tek-c-yolu/denetim.md`). Sonraki tam denetim 5–9 adım sonra.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
    - Paralel geliştirme gerekirse ayrı worktree: `git worktree add ../sqliters-wt` ve `sqlite` için sembolik bağ. Test ikilileri `target/c-ref-runs/bin/<etiket>/` altında `tclsuite`, `testfixture` ve `sqliters` birlikte durmalı.
-5. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d4-cargo-fails.txt`. Ondan 10'u d4'ten sonra düzeldi (9fc9769).
+5. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d5-cargo-fails.txt`.
 
 ## Yarım iş
 
