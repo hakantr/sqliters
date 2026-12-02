@@ -94,6 +94,11 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
     - 222 dosya d3 ile aynı. Program trunk'tan geride: T-07.
   - [x] Sabit satırlı pragmalar (bayraklar, `cache_size`, `page_size`, `synchronous`, `journal_size_limit`, `temp_store`, `encoding`, `threads`…) makinede. Program C'deki gibi çalışıyor (`OP_Expire` dahil); programın sabitini okuyup sonucu çekirdekte kuran kısa yol bu pragmalar için kalktı. 376 dosya d3 ile aynı.
   - [x] Okuyan pragmalar makinede: `page_count`, `max_page_count`, `freelist_count`, `user_version`/`application_id`/`schema_version`/`default_cache_size` sorguları, `table_info(t)`, `index_list`, `index_info`, `foreign_key_list`, `foreign_key_check`. Makineye `OP_Pagecount`, `OP_MaxPgcnt` ve `sqlite3BtreeGetMeta`'nın bütün başlık alanları eklendi.
+  - [x] Başlık yazan pragmalar makinede: `user_version=`, `application_id=`, `schema_version=`, `default_cache_size=`, `auto_vacuum=`.
+    - Program bir kez derleniyor, hazırlık etkileri bir kez uygulanıyor.
+    - Programdan `SetCookie` değerini okuyan iki kısa yol bu pragmalar için devre dışı: `prepare_default_cache_pragma`, `prepare_auto_vacuum_pragma`. Yetkilendirici varken hâlâ çalışıyorlar.
+    - Yazma makinesi `OP_Expire`'ın kendi deyimini eskitmesini taşıyor.
+    - `OP_SetCookie(7)` btree'nin `incrVacuum` bayrağını güncelliyor.
 - [ ] **F1.6 Yetkilendirici C'deki gibi.**
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.

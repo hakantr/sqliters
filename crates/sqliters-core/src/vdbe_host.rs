@@ -3945,6 +3945,15 @@ impl VdbeHost for WriteHost<'_, '_> {
                 }
             }
         }
+        if i_cookie == 7 && bt.auto_vacuum_mode() != sqliters_pager::AutoVacuumMode::None {
+            // sqlite3BtreeUpdateMeta(): "if( idx==BTREE_INCR_VACUUM ){ pBt->incrVacuum =
+            // (u8)iMeta; }"
+            let _ = bt.set_configured_auto_vacuum(if val != 0 {
+                sqliters_pager::AutoVacuumMode::Incremental
+            } else {
+                sqliters_pager::AutoVacuumMode::Full
+            });
+        }
         if i_cookie == 1 {
             slot.schema.schema_cookie = (val as u32).wrapping_sub(u32::from(p5));
             *self.ctx.schema_changed_in_tx = true;
@@ -4500,6 +4509,11 @@ fn finish_write_vm(
     if r.is_err() && vm.not_halted {
         // (the engine's write statement does not repeat a busy OP_Transaction: it ends here)
         vm.halt(host);
+    }
+    if vm.expired_on_reset || vm.expired {
+        // OP_Expire: "p->expired = pOp->p2+1" (or every statement, this one included); the
+        // next sqlite3_step() of the statement prepares it again
+        *host.ctx.expire_self_only = true;
     }
     // sqlite3VdbeHalt: "if( p->rc==SQLITE_OK || (p->errorAction==OE_Fail && !isSpecialError) )
     //   (void)sqlite3VdbeCheckFkImmediate(p);" (rc = SQLITE_CONSTRAINT_FOREIGNKEY, OE_Abort)

@@ -9247,6 +9247,27 @@ fn prepare_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Opti
     finish_pragma_prepare(inner, result)
 }
 
+/// The pragma.c programs that write the database header: the PragTyp_HEADER_VALUE setters
+/// (`user_version`, `application_id`, `schema_version`), `default_cache_size = N` and
+/// `auto_vacuum = N`. C's program is compiled once with its prepare-time effects
+/// (`sqlite3BtreeSetCacheSize`, `sqlite3BtreeSetAutoVacuum`, ...) and the machine runs it:
+/// a write program when it opens a write transaction, a data-free one otherwise.
+fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
+    -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
+{
+    if inner.authorizer.is_some() {
+        return Ok(None);
+    }
+    let Some(Stmt::Pragma { name, value: Some(_), .. }) = stmt else { return Ok(None); };
+    if !["user_version", "application_id", "schema_version", "default_cache_size", "auto_vacuum"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+    {
+        return Ok(None);
+    }
+    Ok(prepare_pragma_program(inner, sql)?.map(|program| Arc::new(*program)))
+}
+
 fn finish_pragma_prepare(
     inner: &mut ConnectionInner, result: sqliters_codegen::PrepareResult,
 ) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
@@ -11866,8 +11887,19 @@ impl Statement {
             None
         };
         let c_integer_collation = prepare_integer_collation_select(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
-        let c_prepared_default_cache = prepare_default_cache_pragma(inner, stmt_opt.as_ref(), &raw_sql)?;
-        let c_prepared_auto_vacuum = prepare_auto_vacuum_pragma(inner, stmt_opt.as_ref(), &raw_sql)?;
+        let c_header_write = prepare_header_write_pragma(inner, stmt_opt.as_ref(), &raw_sql)?;
+        let (c_prepared_default_cache, c_prepared_auto_vacuum) = if c_header_write.is_some() {
+            (None, None)
+        } else {
+            (
+                prepare_default_cache_pragma(inner, stmt_opt.as_ref(), &raw_sql)?,
+                prepare_auto_vacuum_pragma(inner, stmt_opt.as_ref(), &raw_sql)?,
+            )
+        };
+        let (c_header_write, c_header_data_free) = match c_header_write {
+            Some(program) if program.read_only => (None, Some(program)),
+            program => (program, None),
+        };
         // C's ALTER TABLE (RENAME TO, RENAME COLUMN, DROP COLUMN of a non-TEMP table) reads
         // `temp.sqlite_schema` in a nested statement, which opens the temp database while the
         // statement is prepared (`sqlite3OpenTempDatabase()`, also under EXPLAIN: the nested
@@ -12118,7 +12150,7 @@ impl Statement {
         };
 
         // (an INSERT / UPDATE / DELETE the engine refused and C's generator compiled)
-        let c_write = c_write.or_else(|| refused_write.into_inner());
+        let c_write = c_write.or_else(|| refused_write.into_inner()).or(c_header_write);
         if !inner.db_set.is_temp_open()
             && artifacts.stmt.as_ref().is_some_and(creates_temp_table)
         {
@@ -12128,7 +12160,9 @@ impl Statement {
             let temp = inner.db_set.ensure_temp_open(encoding, inner.writable_schema)?;
             temp.schema.loaded = true;
         }
-        apply_prepare_auto_vacuum_pragma(inner, &mut artifacts, c_prepared_auto_vacuum);
+        if c_write.is_none() && c_header_data_free.is_none() {
+            apply_prepare_auto_vacuum_pragma(inner, &mut artifacts, c_prepared_auto_vacuum);
+        }
         if let Some(prog) = &c_explain {
             // sqlite3VdbeList lists instructions; it does not run their transactions.
             artifacts.category = Some(StmtCategory::NoLockPragma);
@@ -12148,7 +12182,9 @@ impl Statement {
         )?;
         let c_machine = if authorized_program.is_some() {
             authorized_program
-        } else if let Some(program) = c_row_pragma.or(c_integer_collation.filter(|p| p.n_var as usize == artifacts.max_param)) {
+        } else if let Some(program) = c_row_pragma.or(c_header_data_free)
+            .or(c_integer_collation.filter(|p| p.n_var as usize == artifacts.max_param))
+        {
             apply_data_free_program(&mut artifacts, &program);
             Some(program)
         } else if let Some(program) = row_case_fallback.into_inner() {
@@ -13258,9 +13294,23 @@ impl Statement {
                 inner, parsed_stmt.as_ref(), &self.raw_sql, c_row_pragma.is_some(),
             )?;
             let c_integer_collation = prepare_integer_collation_select(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
-            self.c_prepared_default_cache = prepare_default_cache_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-            let c_prepared_auto_vacuum = prepare_auto_vacuum_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
+            let c_header_write = if self.c_machine_fixed {
+                None
+            } else {
+                prepare_header_write_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?
+            };
+            let c_prepared_auto_vacuum = if c_header_write.is_some() {
+                self.c_prepared_default_cache = None;
+                None
+            } else {
+                self.c_prepared_default_cache = prepare_default_cache_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
+                prepare_auto_vacuum_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?
+            };
             self.c_prepared_auto_vacuum = c_prepared_auto_vacuum;
+            let (c_header_write, c_header_data_free) = match c_header_write {
+                Some(program) if program.read_only => (None, Some(program)),
+                program => (program, None),
+            };
             let shared = Arc::clone(&self.shared);
             let try_compile = |inner: &mut ConnectionInner,
                                parsed_stmt: &Option<Stmt>|
@@ -13317,7 +13367,10 @@ impl Statement {
                 };
                 let _ = cgen::take_c_temp_opened();
                 let _ = cgen::take_c_rowest_clamped();
-                let res = Self::c_write_of(&shared, inner, parsed_stmt.as_ref(), &self.raw_sql, bound_partial)?;
+                let res = match c_header_write {
+                    Some(program) => Some(program),
+                    None => Self::c_write_of(&shared, inner, parsed_stmt.as_ref(), &self.raw_sql, bound_partial)?,
+                };
                 if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
                     let enc = inner.effective_encoding();
                     inner.db_set.ensure_temp_open(enc, inner.writable_schema)?;
@@ -13375,7 +13428,9 @@ impl Statement {
                 }
                 Err(err) => recover_row_case(inner, err)?,
             };
-            apply_prepare_auto_vacuum_pragma(inner, &mut artifacts, c_prepared_auto_vacuum);
+            if c_write.is_none() && c_header_data_free.is_none() {
+                apply_prepare_auto_vacuum_pragma(inner, &mut artifacts, c_prepared_auto_vacuum);
+            }
             let authorized_program = prepare_authorized_function_list(
                 inner, parsed_stmt.as_ref(), &self.raw_sql, &mut artifacts, &mut c_prepared_pragma,
             )?;
@@ -13388,7 +13443,9 @@ impl Statement {
             }
             let c_machine = if authorized_program.is_some() {
                 authorized_program
-            } else if let Some(program) = c_row_pragma.or(c_integer_collation.filter(|p| p.n_var as usize == artifacts.max_param)) {
+            } else if let Some(program) = c_row_pragma.or(c_header_data_free)
+                .or(c_integer_collation.filter(|p| p.n_var as usize == artifacts.max_param))
+            {
                 apply_data_free_program(&mut artifacts, &program);
                 Some(program)
             } else if let Some(program) = row_case_fallback {
@@ -16434,6 +16491,10 @@ impl Statement {
                 }
 
                 if self.c_prepared_default_cache.is_some() || self.c_prepared_auto_vacuum.is_some() { self.expired = true; }
+                if expire_self_only {
+                    // OP_Expire with P1 set ran in C's program (sqlite3VdbeRunOnlyOnce, ATTACH)
+                    self.expired = true;
+                }
                 let mut touched_write_instances =
                     mask_to_instances(&inner.db_set, stmt_tx.touched_write_mask);
                 merge_instances(&mut touched_write_instances, &initial_insts);
