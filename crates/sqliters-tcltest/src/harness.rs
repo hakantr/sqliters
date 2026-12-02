@@ -1461,6 +1461,41 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
             buf.iter().map(|&b| char::from(Z_SRC[usize::from(b) % Z_SRC.len()])).collect();
         Ok(Value::Text(text).into())
     });
+    // test_func.c test_error(): sqlite3_result_error(argv[0]); with a second argument
+    // sqlite3_result_error_code(argv[1]), which replaces a NULL message with sqlite3ErrStr(rc).
+    // A code <= 0 leaves isError non-positive: the statement does not fail and the result is
+    // the message.
+    for n_arg in [1, 2] {
+        let _ = conn.create_scalar_function("test_error", n_arg, FunctionFlags::NONE, |args| {
+            use sqliters_types::{ErrorCode, SqliteError, extended};
+            let raw_code = args.get(1).map(|arg| arg.value.to_integer_lossy() as i32);
+            let message = match (&args[0].value, raw_code) {
+                (Value::Null, Some(code)) => match code {
+                    extended::SQLITE_ABORT_ROLLBACK => "abort due to ROLLBACK",
+                    100 => ErrorCode::Row.as_str(),
+                    101 => ErrorCode::Done.as_str(),
+                    _ => match code & 0xff {
+                        2 | 16 | 22 | 24 | 29..=255 => "unknown error",
+                        primary => ErrorCode::from_raw_primary(primary).as_str(),
+                    },
+                }
+                .to_owned(),
+                (Value::Null, None) => String::new(),
+                (value, _) => {
+                    let mut text = value.to_text_lossy();
+                    if let Some(end) = text.find('\0') {
+                        text.truncate(end);
+                    }
+                    text
+                }
+            };
+            match raw_code {
+                Some(code) if code <= 0 => Ok(Value::Text(message).into()),
+                Some(code) => Err(SqliteError::with_extended(code, message)),
+                None => Err(SqliteError::new(ErrorCode::Error, message)),
+            }
+        });
+    }
     // test_func.c test_getsubtype(V): sqlite3_result_int(context, sqlite3_value_subtype(V))
     let _ = conn.create_scalar_function("test_getsubtype", 1, FunctionFlags::NONE, |args| {
         Ok(Value::Integer(i64::from(args[0].subtype)).into())
