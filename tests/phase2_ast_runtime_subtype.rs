@@ -17323,7 +17323,8 @@ fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
             }
             let mut st = db.prepare("CREATE INDEX item_value ON item(value);").unwrap();
             assert_eq!(st.step().unwrap(), StepResult::Done);
-            let exp_path = if is_on && enc_pragma.is_empty() && !force_auth { "vdbe" } else { "engine" };
+            // (UTF-16 databases run on the machine too; only the authorizer keeps the engine)
+            let exp_path = if is_on && !force_auth { "vdbe" } else { "engine" };
             assert_eq!(st.last_execution_path(), exp_path);
             assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), exp_vm);
             assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);

@@ -53,3 +53,8 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
 - **Tcl:** C ile tam eşit dosya 818 (d4: 819). Tek fark `aggorderby` zaman aşımı (1500 sn). Aynı ikili tek başına 981 sn'de 32/32 geçiyor; d4 ikilisi de 988 sn. Fark, denetim sırasında paralel worktree derleme ve koşularının yarattığı yükten. Aynı yük birçok dosyayı yaklaşık 2 kat yavaş gösterdi; `trans.test` iki ikiliyle de tek başına 94 sn.
 - **`cargo test`:** 83 başarısızlık (d4: 92). d4'ün 10 yeni başarısızlığı düzeldi. 1 yeni: `group51_vacuum_ast_into_modes_errors_and_rowid_semantics`. Test, `VACUUM into;` için eski C'nin "unknown database into" iletisini bekliyordu; trunk C ve artık Rust "near \";\": syntax error" veriyor. Test güncellendi.
 - **Ders:** tam denetim sırasında aynı makinede başka derleme ya da koşu yapılmamalı; süre karşılaştırması bozuluyor.
+
+## d6 (2026-12-03; UTF-16 makinede, küçük pragmalar, sayaç düzeltmeleri)
+
+- **Tcl:** C ile tam eşit dosya 819 (d5: 818; d5'in tek farkı yükten gelen `aggorderby` zaman aşımıydı). d4'e göre yavaşlayan dosya yok (bu denetim sırasında makinede başka iş koşmadı).
+- **`cargo test`:** 83 başarısızlık (d5: 83). `group51_vacuum_*` düzeldi. Yeni çıkan `group65_bea52d9_create_index_off_on_utf16_and_engine_parity`, UTF-16'nın motorda kalacağını varsayıyordu; beklenti güncellendi. VM adımı ve geri çağrı sayaçları C ile aynı.
