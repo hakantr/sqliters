@@ -1,0 +1,123 @@
+# C SQLite referansı: kurulum, derleme tarifi ve güncelleme
+
+Bu belge, sqliters'ın 1:1 karşılaştırıldığı C SQLite referansının nereden alındığını, nasıl derlendiğini ve nasıl güncelleneceğini anlatır. Yeni bir ajan referansı bu tariften birebir yeniden kurabilmelidir.
+
+## Geçerli referans
+
+| Alan | Değer |
+|---|---|
+| Hat | SQLite trunk (`github.com/sqlite/sqlite`, `master` dalı; Fossil deposunun aynası) |
+| Git commit | `5af112c82714899ad06dc9cf97124a2df7ef9e89` |
+| Fossil check-in | `f39db0687e78bd8bf5c45f197ea89fa7cf14ab840676db64e4d0f5dcf2715452` |
+| Sürüm | `3.55.0` (check-in zamanı 2026-12-01 22:23:33 UTC) |
+| Kaynak ağacı | `sqlite/` (git'e dahil değil; `.gitignore`) |
+| Kayıt | `target/sqlite-ref/REFERENCE.txt` |
+
+Önceki referans 3.54.1'di (check-in `555e07ef…`). O kaynak `target/upstream/sqlite-3.54.1/`, eski ikililer `target/sqlite-ref-3.54.1/` altında duruyor. Yalnız fark incelemek için tutulurlar; yeni karşılaştırmalarda kullanılmazlar.
+
+## Dizin düzeni
+
+```
+sqlite/                         trunk kaynağı (git klonu; 2026-09-01'den beri geçmiş)
+sqlite/bld/                     varsayılan configure derlemesi (CLI, analyzer, amalgamation)
+sqlite/bld-test/                testfixture derlemesi (--all --debug --memsys5)
+target/sqlite-ref/testfixture   C Tcl test koşucusu (sqlite/test/*.test için referans)
+target/sqlite-ref/sqlite3_ext   CLI eşliği referansı (Rust CLI ile aynı derleme seçenekleri)
+target/sqlite-ref/sqlite3       düz CLI (ek -D seçeneği yok)
+target/sqlite-ref/sqlite3_analyzer
+target/sqlite-ref/cbin/sqlite3  PATH'e konacak düz CLI bağlantısı
+target/sqlite-ref/amalg/        Rust testlerinin kendi kurduğu amalgamation (yoksa testler oluşturur)
+```
+
+`target/` altındaki her şey yeniden üretilebilir; silinirse bu tarifle geri kurulur.
+
+## Ön koşullar
+
+- `gcc`, `make`, `tclsh8.6` ve `tcl8.6-dev` gerekir. `tcl8.6-dev` olmadan `configure`, `tclConfig.sh` dosyasını bulamaz ve testfixture derlenmez.
+- `sudo` şifresiz çalışır; eksik paket kurulabilir: `sudo apt-get install -y tcl8.6-dev`.
+
+## Derleme tarifi
+
+```bash
+cd /home/hakan/github/sqliters
+
+# 1) Kaynak (ilk kurulum; güncelleme için aşağıdaki bölüme bakın)
+git clone --shallow-since=2026-09-01 https://github.com/sqlite/sqlite.git sqlite
+
+# 2) Varsayılan derleme: CLI, analyzer, amalgamation (sqlite3.c, shell.c)
+mkdir -p sqlite/bld && cd sqlite/bld && ../configure && make -j8 sqlite3 sqlite3_analyzer sqlite3.c shell.c && cd ../..
+
+# 3) testfixture: eski referansla aynı seçenek kümesi
+#    (DEBUG, FTS3/4/5, RTREE, GEOPOLY, SESSION, PREUPDATE_HOOK, MEMSYS5, DBPAGE/DBSTAT/STMT/BYTECODE vtab, CARRAY, PERCENTILE ...)
+mkdir -p sqlite/bld-test && cd sqlite/bld-test && ../configure --all --debug --memsys5 && make -j8 testfixture && cd ../..
+
+# 4) Referans ikilileri
+B=sqlite/bld; R=target/sqlite-ref; mkdir -p $R/cbin
+gcc -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_MATH_FUNCTIONS \
+    -I$B $B/shell.c $B/sqlite3.c -lm -o $R/sqlite3_ext
+gcc -O2 -I$B $B/shell.c $B/sqlite3.c -lm -o $R/sqlite3
+cp sqlite/bld-test/testfixture $R/testfixture
+cp $B/sqlite3_analyzer $R/sqlite3_analyzer
+ln -sf ../sqlite3 $R/cbin/sqlite3
+```
+
+### Doğrulama
+
+```bash
+echo 'SELECT sqlite_version(), sqlite_source_id();' | target/sqlite-ref/sqlite3_ext
+printf 'sqlite3 db :memory:\nputs [db eval {PRAGMA compile_options}]\n' > /tmp/co.tcl && target/sqlite-ref/testfixture /tmp/co.tcl
+```
+
+- testfixture'ın `PRAGMA compile_options` çıktısı 3.54.1 referansıyla aynı. Tek fark `MAX_MMAP_SIZE`'tır: trunk'ta 64 bit varsayılanı `0x1000000000` (64 GiB) oldu.
+- `sqlite3_ext`'in seçenekleri Rust CLI'nın bugünkü seçenekleriyle aynıdır. Fark yine yalnız `MAX_MMAP_SIZE`'tır.
+
+## Test ortamı (C ve Rust için aynı)
+
+Her iki koşucu da aynı ortamda çalışır:
+
+```bash
+ulimit -n 1024        # makinenin 524288 sınırında misc7-6 C'de de bitmiyor
+env -i PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:/usr/bin:/bin HOME=$HOME LC_ALL=C TZ=UTC \
+    TMPDIR=<geçici dizin> CARGO_MANIFEST_DIR=/home/hakan/github/sqliters \
+    <testfixture | target/debug/tclsuite> /home/hakan/github/sqliters/sqlite/test/<ad>.test
+```
+
+- Her koşu kendi boş geçici dizininde başlar; test dosyaları göreli yollar kullanır.
+- C ve Rust aynı `sqlite/test/*.test` dosyasını koşar. Karşılaştırma alt test sayıları ve başarısız alt test adlarıyla yapılır.
+- Workspace testleri: `PATH=target/sqlite-ref/cbin:$PATH cargo test --workspace --no-fail-fast -j 8`.
+
+## Referansı güncelleme (yeni trunk noktası)
+
+1. `git -C sqlite fetch origin master`. Yeni commit'i ve Fossil kimliğini (`manifest.uuid`) not edin.
+2. Farkı çıkarın: `git -C sqlite diff --stat <eski> <yeni> -- src ext tool test`. Davranışı etkileyen her C değişikliği için Rust karşılığında bir port maddesi açın; dosya eşlemesi `README.tr.md` içindeki tablodadır.
+3. `git -C sqlite checkout <yeni>` ile kaynağı ilerletin. Ardından yukarıdaki derleme tarifini baştan uygulayın.
+4. Bu belgedeki "Geçerli referans" tablosunu ve `target/sqlite-ref/REFERENCE.txt`'yi güncelleyin.
+5. `crates/sqliters-types/src/limits.rs` içindeki `SQLITE_VERSION`/kaynak kimliğini ve `Cargo.toml` açıklamasını yeni sürüme çekin.
+6. Taban ölçümünü yenileyin: tüm test dosyaları C'de ve Rust'ta (`docs/DURUM.md` → "Taban ölçüm").
+
+Referans yalnız yukarıdaki adımlarla ve bir commit'le değişir. Ara noktaya geçmek, eski noktada kalmak gibi kararlar `docs/DURUM.md`'ye yazılır.
+
+## 3.54.1 → trunk farkı (ilk geçiş)
+
+`git log 5752022..5af112c` aralığı: 846 commit (784'ü birleştirme dışı). Değişen dosya sayıları:
+
+| Dizin | Değişen dosya |
+|---|---|
+| `src/` | 60 |
+| `ext/` | 165 |
+| `test/` | 190 |
+| `tool/` | 7 |
+
+`src/` içindeki değişiklik büyüklüğü sırası: `shell.c.in`, `treeview.c`, `alter.c`, `where.c`, `fkey.c`, `select.c`, `expr.c`, `json.c`, `vdbe.c`, `sqliteInt.h`, `wherecode.c`, `vdbeaux.c`, `build.c`, `pragma.c`, `func.c`, `trigger.c`, `main.c`, `btree.c`, `window.c`, `whereexpr.c` ve diğerleri.
+
+Öne çıkan yeni yetenekler:
+- `sqlite3_result_str()`
+- `OP_NoWriter`
+- `SQLITE_DBCONFIG_VDBE_TRACE`
+- JSON'da 64 bitten büyük tamsayı kabulü
+- pragma sanal tablolarında `schema` gizli sütunu
+- CLI: `.safe`, `.check -v`, `dualrep()`, `capable()`, tryeval eklentisi
+
+Bunların dışında ALTER/FK/RETURNING/WAL/secure_delete ve FTS3/FTS5/R-Tree bozuk kayıt sertleştirmeleri gibi çok sayıda hata düzeltmesi var.
+
+Port sırası ve takibi `docs/YOL_HARITASI.md` → Faz 2'dedir.

@@ -1,0 +1,106 @@
+# Açık maddeler (2026-12-02 devri)
+
+Bu liste, 2026-11-28 ile 2026-12-02 arasında `c-esligi-acik-maddeler` dalında ertelenmiş açıklardır. Kaynağı ajan hafızasındaki iş kuyruğu ve `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md` (b31–b38 denetimleri). Tek C yolu kararından sonra açıklar yeniden sınıflandırıldı.
+
+Sınıflar:
+- **M (motor)**: yalnız motor (OFF) hattında görülen fark. Motor silinince madde kendiliğinden kapanmaz. Aynı test, C yolunda yeniden ölçülür (Faz 1 → 1.6). Fark C yolunda da varsa madde C sınıfına taşınır.
+- **C (C yolu)**: C portunda eksik ya da yanlış olan bir karar. Port edilerek kapatılır.
+- **H (koşucu)**: Tcl test koşucusunda (`sqliters-tcltest`) eksik komut veya tip modeli.
+- **K (CLI)**: `sqliters-cli` eksikleri.
+
+Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böylece sonraki ajan neyin neden kapandığını görür.
+
+## C — C yolunda port edilecek kararlar
+
+- [ ] **C-01 Bağlantıya yeniden giriş.** C'de bir uygulama fonksiyonu, sanal tablo ya da geri çağrı aynı bağlantıda SQL hazırlayıp yürütebilir. İç içe DML statement journal kullanır.
+  - Testler: tkt3718, misc8, hook-3, tkt3080, e_blobclose, bestindexE, progress-1.5/1.7, tkt-f7772, eval, bestindex6/B, misuse-1.4 (`x_sqlite_exec`), tkt-b72787b1 (fonksiyon başka bir deyimi adımlıyor), vtab1-23.x.
+  - Tek yolda bu, `sqlite3_prepare`/`step`'in aynı `sqlite3*` üzerinde yeniden girilebilir olmasıdır (main.c/vdbeapi.c modeli).
+- [ ] **C-02** Eskimiş şemayla (SQLITE_SCHEMA) `OP_Transaction`'da düşen DDL programı yeniden hazırlanmıyor (schema3, exists-*-1.x.2). Bağa bağlı yeniden hazırlama kuralı (expmask; reprepare-1.2/1.3/1.4) da eksik.
+- [ ] **C-03 Yetkilendirici iki fazı.**
+  - Önce bütün ağacın çözümleme READ'leri gelir; ardından üretim fazında alt sorguların SQLITE_SELECT'i.
+  - Kullanılmayan tablo için `READ ""`.
+  - SQLITE_RECURSIVE yalnız kullanılan özyinelemeli CTE'de verilir.
+  - Ayrıca: ANALYZE loadAnalysis çalışma zamanı auth'u ve CREATE INDEX'in DEFAULT ifadeleri için FUNCTION auth'u.
+  - Testler: auth-1.313, 4.3, 4.5, 7.2, 8.x, 9.3, 3.2.
+  - Okuma yolu yetkilendirici varken motora düşüyor ("fallback: authorizer").
+- [ ] **C-04** `SF_NestedFrom`: parantezli join listesi sağ terim ya da takma adlı/ON'lu terim olarak gelince. Testler: join2-1.7, joinB/C/H/7/9, selectD (~400 alt test). Parser ve üretici birlikte ele alınır.
+- [ ] **C-05** `OP_Column` TOOBIG kararı C'de yazmacın szMalloc/lookaside modeline bağlı (length-limit5 r4/r5/r7).
+- [ ] **C-06** `SQLITE_LIMIT_LENGTH`'i aşan fonksiyon hata metni `""` olur.
+- [ ] **C-07** Saklı CHECK içindeki bilinmeyen fonksiyon hatası prepare anında verilir: "unknown function: f()" (check-7.5).
+- [ ] **C-08** SELECT çözümleme sırası: C, ON koşullarını sonuç kümesi ve HAVING'den sonra, WHERE içinde çözer.
+- [ ] **C-09** `sqlite3TriggerStepSrc`, tetikleyici UPDATE hedefindeki takma adı atar.
+- [ ] **C-10 Sanal tablo kilitleri.** DROP kilidi açık imleç sayısıyla belirlenir (vtab1-23.2). Yok edilmiş bir VTable, `VOpen`'da SQLITE_LOCKED verir.
+- [ ] **C-11** LOCAL indeks hücresinin kayıt karşılaştırması: C `aKey1` ile sayfa içini okur, Rust sıfırla doldurur. Sonuç: pragma-22'de 2 fazla "row missing".
+- [ ] **C-12** Hücre ofsetleri C'de `maskPage` ile, aralık denetimsiz okunur; Rust `raw_cell_offset` bunları reddediyor. Testler: pragma6-1.2, corruptE, corruptI-3.2. btree'de ~20 yer.
+- [ ] **C-13** Bozuk sayfalarda btree delete/overwrite eşliği: corruptC-2.2/2.9, corruptN-4.2/7.x, rtreefuzz001 hata metinleri.
+- [ ] **C-14 Hata durumu modeli.** `ConnectionInner::poison_with()` kaldırılır; C'deki gibi yapılır:
+  - `sqlite3VdbeHalt` başarısız deyimde `sqlite3RollbackAll(SQLITE_ABORT_ROLLBACK)` yapar.
+  - pager ERROR durumu bir sonraki unlock'ta temizlenir.
+  - Test: ioerr2-6.
+- [ ] **C-15** Pager `dbSize`/`dbOrigSize` C'deki gibi dosya boyutundan hesaplanır: journal başlığındaki ilk boyut, hangi sayfaların journal'a yazılacağı, geri alma kesme boyutu (fallocate-1.7, tkt2285 benzeri). `tx_orig_page_count` 26 yerde kullanılıyor.
+- [ ] **C-16** Ekli veritabanında `ORDER BY x COLLATE app` bayat kapsayan indeksi taramalı (e_reindex). Nitelemesiz `REINDEX t1` yalnız ilk bulunan tabloyu yeniden kurmalı.
+- [ ] **C-17** `PRAGMA optimize` için `TF_MaybeReanalyze` (busy-3.5/3.7).
+- [ ] **C-18 ALTER yeniden adlandırma ayrıntıları.**
+  - Yeniden adlandırma kipinde adlı WINDOW tanımları ve frame'ler (altertab3-19/20).
+  - altertab-33.1: trigger UPDATE-FROM'un ON'undaki `(SELECT a)`.
+  - `sqlite_rename_quotefix` (alterqf).
+  - altercol-13.1.5/13.1.7/23.0/23.20.
+  - fkey1-8.3.
+- [ ] **C-19** Şema yüklenirken üretilmiş sütunlar çözümlenir; hatalı olan NULL ile değiştirilir (gencol1-15.20). `trusted_schema=OFF` iken güvensiz fonksiyonlu şemanın yeniden yüklenmesi "malformed database schema … unsafe use of f()" vermeli.
+- [ ] **C-20** WAL başlıklı deserialize imajı EXCLUSIVE kipte WAL açmalı (memdb1-830).
+- [ ] **C-21** `VfsFile` `io_methods_version` eksik; `pagerFixMaplimit` buna bakıyor (sort5-1.0, testvfs `-iversion`).
+- [ ] **C-22** Collation'a verilen metnin C işaretçi hizası (utf16align-1.2). Mem tampon kimliği sınıfı.
+- [ ] **C-23** Uygulama collation'ının geri çağrı hatası makinede bir hata yoluyla dönmeli (collate4; vdbe.rs "application-defined collation"). Bugün program reddediliyor.
+- [ ] **C-24 `sqlite3_log` eşliği.** C'nin log mesajlarının tamamı:
+  - prepare hataları
+  - "statement aborts at"
+  - CORRUPT/CANTOPEN/MISUSE BKPT satırları
+  - autoindex uyarısı
+  - WAL/journal kurtarma bildirimleri
+  - os_unix hataları
+- [ ] **C-25** Sanal tablolar için `table_column_metadata`.
+- [ ] **C-26** `incrblob_err-4`: soğuk, çok taşma sayfalı blob okuması C'den çok daha az sayılan G/Ç yapıyor (5 ve 80 yineleme).
+- [ ] **C-27** Tek işlemde CREATE TABLE deyim başına O(n): 2000 tablo dakikalar sürüyor (table-15). Artımlı ayrıştırma b7078d1 ile başladı; codegen şeması her deyimde baştan kuruluyor olabilir.
+- [ ] **C-28** Sonuç satırlarındaki geçersiz UTF-8 TEXT ham baytlarıyla korunmalı. CLI C gibi ham baytı basmalı, `.sha3sum` aynı karmayı vermeli.
+- [ ] **C-29** FTS5 kalanları: fts5aa-16.2 (yeniden giriş), fts5corrupt3/5, fts5vocab2. walcrash3 (1 alt test).
+
+## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
+
+- [ ] **M-01** VM sayaçları: `stmt_status` VM_STEP/SORT/AUTOINDEX, `sqlite_search_count`, `sqlite_found_count`, FULLSCAN_STEP. Testler: where, where9, autoindex1, fkey2-15, interrupt, notnull2, nulls1, pushdown, incrblob-2.x.9, rowid-4.5, like-9.2/10.x.
+- [ ] **M-02** Kapsayan indeks taraması tabloyu okuyor (intck2 OFF 19/23).
+- [ ] **M-03** İlişkisiz alt sorgular satır başına yeniden değerlendiriliyor (C: `OP_Once`).
+- [ ] **M-04** `reverse_unordered_selects` aralık taramalarında uygulanmıyor (whereA-2.2/3.2).
+- [ ] **M-05** Önceden hesaplanmış toplamlar alt tipi kaybediyor (subtype2-4.3.1).
+- [ ] **M-06** trustschema1-1.140: sanal üretilmiş sütunlar her satırda çözülüyor.
+- [ ] **M-07** Sıralamalar geçici dosyaya taşmıyor (dbstatus2 4.4/4.6).
+- [ ] **M-08** Bozuk sayfaların okunma sırası (corruptL OFF), memdb-6.6 satır sırası, stat-2.1 indeks sayfa düzeni, selectH (kullanılmayan alt sorgu sütunları).
+- [ ] **M-09** e_fkey yavaşlığı (OFF 149 s; C 0.5 s).
+- [ ] **M-10** Motor derlenmiş programını inceleyen testler (`sqliters_core` group64_named_collation_*, `c_align_*_tests.rs` gibi) motorla birlikte kaldırılır ya da C yolu testlerine çevrilir.
+
+## H — Tcl test koşucusu
+
+- [ ] **H-01 Hata enjeksiyonu.**
+  - `sqlite3_memdebug_fail` (malloc), `do_malloc_test` (bugün no-op), ioerr/`faultsim`, `crashsql`.
+  - testvfs (`-iversion` dahil), `test_syscall` (syscall, sysfault, oserror, unixexcl, tkt3457, wal64k).
+  - Rust'ta tahsis hatası modeli gerekir: C'deki `sqlite3Malloc` çağrı noktalarında sayaçlı hata (yalnız test feature'ında).
+- [ ] **H-02 Eksik komutlar.**
+  - `db serialize`, `btree_pager_stats` (~1500 alt test), `btree_cursor`, `btree_open`.
+  - `sqlite3_status`, `sqlite3_memory_highwater/used`, `sqlite3_config` (ve `_cis`), `sqlite3_prepare_v3`.
+  - `sorter_test_*`, `pcache_stats`, `file_control_*` (chunksize, reservebytes, data_version, lasterrno, lockproxy, tempfilename).
+  - `sqlite_abort`, `sqlite3_delete_database`, `test_getsubtype`, `inttoptr`.
+  - `sqlite3_register_cksumvfs`, `unregister_devsim`, `c_misuse_test`, `c_realloc_test`, `c_collation_test`.
+  - `init_wrapper_*`, `test_superlock`, multiplex VFS shim, `SQLITE_CONFIG_PAGECACHE` (pcache2).
+- [ ] **H-03** Tcl değişken/liste öğesi iç temsilleri ve saf metin tiplemesi (types3, index9-1.5/2.1, tclsqlite-9.2/9.3, e_expr-22.1.1).
+- [ ] **H-04** `lappend` çağrı başına O(n): aggorderby'nin 70000 terimi debug derlemede ~16 dk sürüyor.
+- [ ] **H-05** Sarmalayıcısı olmayan test dosyaları: 2026-11-27'de 643 dosya vardı. Trunk'ta 1211 `test/*.test` ve 207 `ext/*/test/*.test` var. Tek koşucu doğrudan bütün dosyaları koşar (Faz 0).
+
+## K — CLI
+
+- [ ] **K-01 Eksik nokta komutları.**
+  - `.archive`/`.ar` (zipfile + sqlar + zlib'in saf Rust portu).
+  - `.load`, `.recover`, `.expert`, `.selftest`, `.testctrl`, `.filectrl`, `.progress`, `.auth`, `.vfsname/.vfsinfo/.vfslist`.
+  - Trunk'ta yeni olanlar: `.safe`, `.check -v`.
+- [ ] **K-02** `.eqp full` için `sqlite3_stmt_explain`.
+- [ ] **K-03** `.stats` bellek satırları ayırıcıya bağlı. Model kararı Faz 3'te (lookaside/memsys).
+- [ ] **K-04** `test-diagnostics` olmadan yapılan derlemede 38 uyarı var.
+- [ ] **K-05** Trunk'ta yeni CLI fonksiyonları: `dualrep()`, `capable()`, tryeval.

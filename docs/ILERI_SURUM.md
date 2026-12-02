@@ -1,0 +1,135 @@
+# İleri sürüm: C eşliğinden sonraki işler
+
+Bu belge, C SQLite eşliği tamamlandıktan sonra ele alınacak işleri tek yerde toplar. Üç kaynaktan gelir:
+
+1. `ileriPlanlama/` deposu (yerel, ayrı git; ana depoda `.git/info/exclude` ile dışarıda).
+2. `benchmarks/yol_haritasi_ve_plan.md` performans yol haritası (yerel, `.gitignore` kapsamında).
+3. Kullanıcının konuşmalarda verdiği fikirler.
+
+## Temel kural
+
+C'de olmayan her yetenek **isteğe bağlı** bir Cargo feature'ıdır ve `x-` önekiyle adlandırılır (bkz. `docs/OZELLIKLER.md` §1.4). Bu feature'lar şu sınırlara uyar:
+
+- Hiçbiri `default` profilinde ya da C eşleşmeli profillerde (`cli-ref`, `configure-cli`, `testfixture`, `full`) açık değildir.
+- Feature kapalıyken SQL sonuçları, hata/uyarı metinleri ve veritabanı dosya baytları C ile birebir aynı kalır. Bunun kanıtı, eşleşmeli profillerin C testlerinden geçmesidir.
+- Dosya biçimini değiştiren bir yetenek kendi sürüm/biçim kararını taşır. Feature'ı kapatmak, o biçimde yazılmış dosyayı standart SQLite dosyasına dönüştürmez (`ileriPlanlama/mimari.md` §1).
+- Harici crate yasağı ve `#![forbid(unsafe_code)]` politikası bu işler için de geçerlidir. FFI gerektiren bir iş ancak ayrı bir katmanda ve kullanıcının açık kararıyla yapılır.
+
+## A. Yayın sonrası ilk öncelik
+
+| Kimlik | İş | Kaynak |
+|---|---|---|
+| İS-01 | **STAT4 eşliği.** C'nin `SQLITE_ENABLE_STAT4` derlemesiyle ayrı bir profil. `sqlite_stat4` kayıtları, C↔Rust karşılıklı dosya açılışı, dengesiz veri dağılımlarında plan karşılaştırması; STAT4 isteyen upstream testleri. Bu bir C özelliği olduğu için Faz 4'te `stat4` feature'ı olarak yapılır, burada yalnız öncelik kaydı tutulur. | `ileriPlanlama/oncelikler.md` (commit edilmemiş ek), `docs/OZELLIKLER.md` §2.1 |
+
+## B. Modüler gelişmiş özellikler (K10)
+
+Sıra kesin değildir; hedef uygulamanın ihtiyacına göre değişebilir (`ileriPlanlama/oncelikler.md` §13).
+
+| Kimlik | Modül | Özet | Ayrıntı |
+|---|---|---|---|
+| K10-1 | ExtensionRegistry | Statik Rust uzantı kaydı; diğer modüllerin temeli. Ad/arity/bayrak/sürüm, izin kümeleri. | `mimari.md` §17, G-04 |
+| K10-2 | Bounded Execution | Sınırlı bellek, tahsisatsız yürütme, kaynak yöneticisi (query resource governor), iptal ve geri basınç | `mimari.md` §12, §16.4, §16.9 |
+| K10-3 | CDC | Değişiklik yakalama ve reaktif abonelik (preupdate/session altyapısı üzerine) | `mimari.md` §13 |
+| K10-4 | Derleme zamanı SQL | Derleme anında SQL doğrulama ve statik sorgular; "statik VDBE üretimi" | `mimari.md` §15 |
+| K10-5 | Geo | Mekansal uzantılar (C'deki R-Tree/Geopoly'nin ötesi), HES bağlantısı | `mimari.md` §11, G-12 |
+| K10-6 | Vector | Benzerlik arama. Önce C trunk'taki `ext/vec1` port edilir (C özelliği, Faz 4); HNSW/DiskANN gibi ileri yapılar burada | `mimari.md` §11 |
+| K10-7 | Columnar | Hibrit sütunlu depolama (PAX / sayfa içi sütunsal yaprak); P3 `performans-2` ile ortak | `mimari.md` §9, G-14 |
+| K10-8 | PageCodec | Sayfa şifreleme ve sıkıştırma; ayrı güvenlik ve depolama projesi, sıradan feature değil | `mimari.md` §14 |
+
+Bu modüller, eski yol haritasında (`ileriPlanlama/yol_haritasi.md`) M9-A…M9-H olarak geçer. Aynı belgenin M9-I…M9-Q maddeleri §C'deki YS kimlikleridir. M8 (çekirdek performans: varint SWAR, kayıt çözme, WAL sağlama toplamı, B-Tree, sayfa önbelleği, VDBE, SIMD taşınabilirliği) Faz 7'ye girer.
+
+### M10 — İleri performans ve özel mimari
+
+| Kimlik | İş | Not |
+|---|---|---|
+| M10-A | Paralel sorgu motoru | C'de yok; tek iş parçacıklı C sonucu referans kalır |
+| M10-B | GPU hızlandırma | Ayrı fizibilite |
+| M10-C | Kalıcı vektör indeksleri (HNSW/DiskANN benzeri) | `vec1` portundan (Faz 4) sonra; kendi biçim ve kurtarma kuralı olur |
+| M10-D | Uyarlamalı sorgu yürütme | `mimari.md` §16.1 |
+| M10-E | Özel fiziksel sütunlu depolama | K10-7 ve P3 `performans-2` ile birlikte |
+| M10-F | Statik VDBE ve küçük çalışma zamanı | K10-4 ile ilişkili |
+
+Diğer yeni teknik yetenek adayları (`mimari.md` §16):
+- uyarlamalı sorgu yürütme
+- uyarlamalı sayfa önbelleği (2Q/ARC)
+- öngörülü prefetch
+- çevrimiçi backup/snapshot
+- gözlemlenebilirlik ve profilleme
+- gelişmiş veri doğrulama
+- güvenli uzantı çalıştırma
+
+Bu adayların hiçbiri C davranışını değiştirmemelidir. Değiştirenler `x-` feature'ıdır.
+
+## C. Projeler arası entegrasyon (GPUI ve RGİK)
+
+Ayrıntılar `ileriPlanlama/2026-11-17-*.md` dosyalarındadır. Kimlikler:
+
+- **G-01…G-15**, geliştirme listesi:
+  - G-01: sağlayıcı sözleşmesi
+  - G-02: SQLite dosya sağlayıcısı
+  - G-03: kaynak/iptal/bütçe köprüsü
+  - G-04: özellik/kayıt izolasyonu
+  - G-05: kayıpsız değer köprüsü
+  - G-06: artımlı sorgu oturumu
+  - G-07: locale/Unicode adaptörü
+  - G-08: form/commit sağlayıcısı
+  - G-09: görüntü metadata/validation
+  - G-10: önizleme/dönüşüm işi
+  - G-11: MBTiles/GPKG profil tüketimi
+  - G-12: Geo/HES
+  - G-13: raster ve dış tablo batch'i
+  - G-14: sütunlu blok adaptörü
+  - G-15: ayrı C ABI uzantı fizibilitesi (`.load` için de gerekli)
+- **YS-01…YS-09**: karşı projelerin istekleri (YS-06 yok).
+- **SD-01…SD-07**: SQLiters'ın sağlayacağı destekler.
+
+Öncelik sırası P1 → P3'tür. P1 olanlar: G-01…G-05 ve YS-05.
+
+## D. Performans yolu (`benchmarks/yol_haritasi_ve_plan.md`)
+
+Eski performans dalları (P1-A/B/C, `performans-*`) motor (OFF) hattına göre ölçülmüştü. Örneğin `fast_read.rs` motorun hızlı okuma yoludur. Tek C yolunda bu ölçümler geçersizdir.
+
+Yeni taban şöyle kurulur: tek yol tamamlanınca (Faz 1) C'ye karşı `speedtest1` + `speedbench` (W01–W14) + `./sqltest` ölçülür (Faz 7).
+
+Eski dallar, tek yol üzerine yeniden kurulacak deney izleri olarak korunur. Her biri yalnız C ile aynı çıktıyı koruyarak hız kazandırırsa kabul edilir:
+
+| İz | İçerik | Kısıt |
+|---|---|---|
+| swar | Yazmaç içi bit paralelliği: JSON tarama, kayıt başlığı, NOCASE, LIKE, WAL sağlama toplamı | `forbid(unsafe)` |
+| simd | Çalışma zamanı CPU tespitli AVX2 çekirdekleri | Yalnız yaprak `sqliters-simd` crate'inde `core::arch`; kullanıcı kararı gerekir |
+| asm | Satır içi `asm!` | Önceki ölçümde kazanç yoktu; önerilmez |
+| morsel | Sıfır tahsisli satır, kısa metin SSO, yaprak içi aralık toplama | |
+| io-mmap | `mmap` okuma penceresi, `pwritev` WAL yazımı, tek sahip oturum kapısı | `PRAGMA mmap_size` C semantiğiyle |
+| pgo | LLVM PGO, `target-cpu`, `panic=abort`, ikili/RAM küçültme | `llvm-tools` kurulumu gerekir |
+| hibrit | Kanıtlanmış kazananların birleşimi | |
+
+P3 biçim türevleri `x-` feature'ı ya da ayrı daldır. C dosya biçimiyle uyumsuz oldukları için C eşleşmeli profillere giremezler:
+- `performans-1`: O(1) sabit ofsetli kayıt başlığı ve yaprak parmak izi.
+- `performans-2`: PAX / sütunsal yaprak.
+
+Kapanış raporu: C'nin CPU ve RAM'de önde kaldığı her nokta için donanım ve bellek düzeyinde kanıtlı açıklama.
+
+## E. Kullanıcı fikirleri (konuşma kayıtlarından)
+
+| Kimlik | Fikir | Durum / öneri |
+|---|---|---|
+| KF-01 | R-Tree düğüm yazımını başka bir çekirdeğe vermek; anında yazım (C) ile ertelenmiş yazım arasında seçim. Çalışma zamanı ile derleme zamanı seçimi karşılaştırılacak (2026-11-12). | R-Tree C'ye port edildi (anında yazım). Ertelenmiş yazım `x-rtree-deferred-write` adayıdır. O günkü öneri çalışma zamanı seçimiydi; ölçüm W12 ile yapılacak. |
+| KF-02 | Sayfalardaki kullanılmayan baytlar başka bir yerde değerlendiriliyor mu, kurtarma için kullanılabilir mi (2026-11-13)? | Sayfa ortası boş baytlar C'de de rastgele kalır; kurtarma (`.recover`) bunları okur. Sayfa sonu "reserve" baytlarını C'de `cksumvfs` kullanır (sağlama toplamı). Kurtarma amaçlı ileri kullanım, `cksumvfs` portundan sonra `x-` feature'ı olarak araştırılır. |
+| KF-03 | Uyum ve performans bittikten sonra, davranışı değiştirmeden ikili boyutunu düşürmek; kullanılmayan kod ve tanımları temizlemek (2026-11-13). | Faz 8 son adımı. |
+| KF-04 | UTF-16 gibi kapsam dışı bırakılmış konuları açmak (2026-11-27). | UTF-16 açıldı. Kalan kapsam dışı konular (FTS3/4, shared cache, deserialize ayrıntıları, deprecated API'ler, `load_extension`, testvfs ve hata enjeksiyonu altyapısı, sarmalayıcısı olmayan test dosyaları) Faz 4 ve Faz 6'ya alındı. |
+
+## F. İleri stres ve doğrulama sistemi
+
+`ileriPlanlama/SQLiteIleriSeviyeStresHata.md` (32 bölüm) uzun vadeli test sistemini tanımlar:
+- fiziksel biçim/B-tree/pager, WAL/wal-index testleri
+- deterministik zamanlayıcıyla eşzamanlılık
+- akıllı SQL üreteci ve bağımsız doğrulama yöntemleri
+- planlayıcı karmaşıklık testleri
+- hata enjeksiyonu VFS'i ve güç kesintisi modeli
+- yapısal fuzzing ve durum bağımlı fuzzing
+- test gücü ölçümü (mutasyon)
+- otomatik kök neden analizi ve test küçültme
+- platform/derleme matrisi
+- performans regresyon politikası
+
+Bunlardan C test paketinin gerektirdikleri (hata enjeksiyonu, testvfs, crash testleri) Faz 6'dadır. Geri kalanı burada sıra bekler. `mimari.md` §10'daki deterministik simülasyon testi (`dst`) de bu kapsamdadır.

@@ -1,0 +1,178 @@
+# Özellik matrisi ve Cargo feature tasarımı
+
+Hedef: C SQLite'ın derleme zamanında açılıp kapanan bütün yeteneklerini sqliters'ta aynı biçimde sunmak. C'deki her `#ifdef SQLITE_ENABLE_X` / `#ifndef SQLITE_OMIT_X` bloğunun Rust portunda aynı yerde bir `#[cfg(feature = "...")]` karşılığı olur. Hangi özelliklerin derleneceğini kullanıcı Cargo feature'larıyla seçer.
+
+Bu belge iki şey içerir:
+
+1. Feature tasarımının kuralları.
+2. C seçeneklerinin tam listesi; her seçeneğin Cargo adı ve bugünkü durumu.
+
+Durum sütunu taban ölçümle (Faz 0) ve her port adımıyla güncellenir.
+
+## 1. Tasarım kuralları
+
+### 1.1 Ad eşlemesi
+
+| C | Cargo | Varsayılan |
+|---|---|---|
+| `SQLITE_ENABLE_X` | `x` (küçük harf, `_` → `-`), ör. `SQLITE_ENABLE_STAT4` → `stat4` | kapalı (opt-in) |
+| `SQLITE_OMIT_X` | `x` adlı **varsayılan açık** feature, ör. `SQLITE_OMIT_JSON` → `json` | açık; `default-features = false` ile kapanır |
+
+Cargo feature'ları toplamsaldır: bir bağımlı açarsa herkes için açılır. Bu yüzden "omit" seçenekleri feature'ı açmakla değil, kapatmakla temsil edilir. Böylece C'nin "OMIT" anlamı toplamsal kurala uyar.
+
+`SQLITE_DEFAULT_*` ve `SQLITE_MAX_*` gibi değerli seçenekler Cargo feature'ı olamaz. Bunlar:
+- `sqliters-types/src/limits.rs` içinde C varsayılanıyla sabit tutulur;
+- istenirse derleme zamanı ortam değişkeniyle değiştirilir (`SQLITERS_MAX_MMAP_SIZE=...`). Bu değişkenler `option_env!` ve bir `const` ayrıştırıcıyla okunur. Harici crate kullanılmaz.
+
+### 1.2 Tek gerçek kaynağı
+
+- Etkin seçeneklerin listesi tek yerde üretilir: `sqliters-types` içinde `ctime.c`'nin portu, `cfg!(feature = ...)` ile. Liste C'nin sırasını ve biçimini korur.
+- `PRAGMA compile_options`, `sqlite_compileoption_used()`/`_get()` ve Tcl test koşucusunun `sqlite_options` dizisi (`test_config.c` portu) bu listeden beslenir. Böylece `ifcapable` C'deki gibi çalışır.
+- Bugünkü sabit liste (`SQLITE_REFERENCE_COMPILE_OPTIONS`) bir taklittir ve kaldırılacaktır (Faz 3).
+
+### 1.3 Profiller (feature demetleri)
+
+Her profil, aynı `-D` bayraklarıyla derlenmiş bir C referansıyla eşleşir. Testler o profilin C karşılığına karşı koşulur.
+
+| Profil | İçerik | C karşılığı |
+|---|---|---|
+| `default` | C kütüphanesinin bayraksız varsayılanı: bütün OMIT-feature'ları açık, ENABLE'lar kapalı | `gcc sqlite3.c` (bayraksız) → `target/sqlite-ref/sqlite3` |
+| `cli-ref` | `default` + `fts5 rtree dbstat-vtab math-functions` | `target/sqlite-ref/sqlite3_ext` |
+| `configure-cli` | `./configure && make sqlite3` seçenekleri (FTS3/4, RTREE, DBPAGE/DBSTAT/STMT/BYTECODE vtab, EXPLAIN_COMMENTS, OFFSET_SQL_FUNC, PERCENTILE, UNKNOWN_SQL_FUNCTION, STRICT_SUBTYPE, DQS=0, HAVE_ZLIB) | `sqlite/bld/sqlite3` |
+| `testfixture` | `configure --all --debug --memsys5` seçenekleri | `target/sqlite-ref/testfixture` |
+| `full` | Taşınabilir bütün ENABLE'lar | eşleşen `-D` listesiyle elle derlenen C |
+| `minimal` | Seçilmiş OMIT'ler kapalı (ör. `json`, `window-func`, `virtual-table`) | eşleşen `-DSQLITE_OMIT_*` ile C |
+
+### 1.4 Uygulama kuralları
+
+1. `cfg` kapısı C'deki `#if` bloğunun karşılığı olan yerde durur. Kapsamı da aynıdır. "Kolay olsun" diye başka bir yere taşınmaz.
+2. Bir feature'ın kapalı olması diğer davranışları değiştirmez. Kanıtı, o profilin C karşılığıyla 1:1 test geçişidir.
+3. Her feature `Cargo.toml`'da tek yerde tanımlanır (kök `sqliters` crate'i) ve ilgili alt crate'lere iletilir (`sqliters-codegen/fts5` gibi).
+4. Yeni bir C yeteneği port edilirken önce feature'ı ve `ctime` kaydı eklenir. Ardından kod, sonra testler gelir. Feature kapalı derleme de CI matrisinde kalır.
+5. C'de olmayan yetenekler (bkz. `docs/ILERI_SURUM.md`) ayrı bir ad alanındadır: `x-` önekiyle (`x-rtree-deferred-write` gibi). Hiçbiri varsayılan ya da C eşleşmeli profillerde açık değildir.
+
+## 2. ENABLE seçenekleri
+
+"C blok" sütunu, trunk `src/` + `ext/` içindeki `#if…SQLITE_ENABLE_X` satır sayısıdır; port işinin kabaca büyüklüğünü gösterir.
+
+Durum değerleri:
+- **var**: port edilmiş ve testli
+- **kısmi**: bir kısmı port edilmiş
+- **yok**: port edilmemiş
+- **doğrulanacak**: kodda iz var ama C'ye karşı ölçülmedi
+- **kapsam dışı**: gerekçesiyle birlikte
+
+Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzden o derlemede kapalı olan blokların çoğu **atlandı**. Örneğin `crates/sqliters-codegen/src/analyze.rs` STAT4'süz port edilmiştir.
+
+### 2.1 SQL, planlayıcı ve çekirdek
+
+| C seçeneği | Cargo | C blok | Durum | Not |
+|---|---|---|---|---|
+| `STAT4` | `stat4` | 68 | yok | Kullanıcının yayın sonrası ilk önceliği (`ileriPlanlama/oncelikler.md`). `sqlite_stat4`, `analyze3/5/6/8/9/B/C/D/E/F/G` testleri, dengesiz veri planları. |
+| `UPDATE_DELETE_LIMIT` | `update-delete-limit` | 14 | doğrulanacak | `DELETE … ORDER BY … LIMIT`; parse.y kuralları |
+| `ORDERED_SET_AGGREGATES` | `ordered-set-aggregates` | 2 | yok | `WITHIN GROUP` söz dizimi |
+| `NULL_TRIM` | `null-trim` | 9 | doğrulanacak | Kayıt sonundaki NULL'ların kırpılması (dosya baytları değişir) |
+| `SORTER_REFERENCES` | `sorter-references` | 16 | doğrulanacak | |
+| `CURSOR_HINTS` | `cursor-hints` | 16 | yok | |
+| `COSTMULT` | `costmult` | 4 | yok | |
+| `QPSG` | `qpsg` | 1 | yok | Sorgu planlayıcı kararlılık garantisi |
+| `COLUMN_USED_MASK` | `column-used-mask` | 6 | yok | |
+| `HIDDEN_COLUMNS` | `hidden-columns` | 5 | doğrulanacak | |
+| `OFFSET_SQL_FUNC` | `offset-sql-func` | 6 | doğrulanacak | `sqlite_offset()` |
+| `UNKNOWN_SQL_FUNCTION` | `unknown-sql-function` | 8 | yok | |
+| `NORMALIZE` | `normalize` | 14 | yok | `sqlite3_normalized_sql` |
+| `MATH_FUNCTIONS` | `math-functions` | 5 | var | |
+| `PERCENTILE` | `percentile` | 4 | var | |
+| `COLUMN_METADATA` | `column-metadata` | 13 | kısmi | sanal tablolar eksik |
+| `EXPLAIN_COMMENTS` | `explain-comments` | 18 | yok | testfixture'da açık; `EXPLAIN` çıktısı değişir |
+| `STMT_SCANSTATUS` | `stmt-scanstatus` | 32 | kısmi | |
+| `TUNING` | `tuning` | 3 | yok | |
+
+### 2.2 Sanal tablolar ve uzantılar
+
+| C seçeneği / modül | Cargo | C blok | Durum | Not |
+|---|---|---|---|---|
+| `FTS5` (`ext/fts5`) | `fts5` | 6 | var | yazma/okuma yolu portları (H5/H7) |
+| `RTREE` (`ext/rtree`) | `rtree` | 8 | var | H4 portu |
+| `GEOPOLY` | `geopoly` | 5 | yok | yalnız ad listesinde geçiyor |
+| `FTS3`, `FTS4` (+`FTS3_PARENTHESIS`, `FTS3_TOKENIZER`; `fts3tokenize`, `fts4aux`) | `fts3`, `fts4`, `fts3-parenthesis`, `fts3-tokenizer` | 31 | yok | 2026-11-27'de "kapsam dışı büyük iş" olarak bırakılmıştı |
+| `SESSION` (`ext/session`) | `session` | 6 | yok | changeset/patchset, sqldiff |
+| `PREUPDATE_HOOK` | `preupdate-hook` | 35 | yok | `bind2/hook/hook2/incrblob4/tclsqlite` testlerinin parçaları |
+| `RBU` (`ext/rbu`) | `rbu` | 3 | yok | |
+| `ICU`, `ICU_COLLATIONS` (`ext/icu`) | `icu` | 12 | karar | ICU bir C kütüphanesidir; harici bağımlılık politikası gereği saf Rust karşılığı ya da kapsam dışı kararı gerekir |
+| `DBSTAT_VTAB` | `dbstat-vtab` | 3 | var | statNext/statDecodePage portu |
+| `DBPAGE_VTAB` | `dbpage-vtab` | 3 | var | |
+| `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | doğrulanacak | |
+| `BYTECODE_VTAB` (`bytecode`, `tables_used`) | `bytecode-vtab` | 7 | yok | |
+| `CARRAY` | `carray` | 5 | yok | `sqlite3_carray_bind`, işaretçi bağlama |
+| `ext/vec1` (vektör arama) | `vec1` | – | yok | trunk'ta var; K10 "Vector" maddesiyle ilişkili |
+| `MEMSTATVTAB` | `memstatvtab` | 1 | yok | |
+
+### 2.3 Depolama, VFS ve eşzamanlılık
+
+| C seçeneği | Cargo | C blok | Durum | Not |
+|---|---|---|---|---|
+| `SNAPSHOT` | `snapshot` | 23 | doğrulanacak | `sqlite3_snapshot_*` |
+| `UNLOCK_NOTIFY` | `unlock-notify` | 15 | yok | paylaşımlı önbellek gerekir |
+| `SETLK_TIMEOUT` | `setlk-timeout` | 56 | doğrulanacak | |
+| `LOCKING_STYLE` | `locking-style` | 42 | yok | macOS/AFP kilit stilleri |
+| `8_3_NAMES` | `8-3-names` | 11 | kısmi | kod var; C referansı gibi derleme sabitiyle kapalı |
+| `ATOMIC_WRITE`, `BATCH_ATOMIC_WRITE` | `atomic-write`, `batch-atomic-write` | 21 | yok | F2FS batch atomic |
+| `MEMORY_MANAGEMENT` | `memory-management` | 13 | yok | `sqlite3_release_memory` |
+| `OVERSIZE_CELL_CHECK` | `oversize-cell-check` | 2 | yok | |
+| `URI_00_ERROR` | `uri-00-error` | 2 | yok | |
+| `MULTIPLEX` (test VFS) | `multiplex` | – | yok | `multiplex.test` |
+| `VFSTRACE` | `vfstrace` | – | yok | CLI `.vfstrace` |
+| `FILESTAT`, `WALSTAT` | `filestat`, `walstat` | 13 | yok | |
+| `SORTER_MMAP` | `sorter-mmap` | 1 | yok | |
+| `CORRUPT_PGNO` | `corrupt-pgno` | 2 | yok | |
+
+### 2.4 Bellek, tanı ve hata ayıklama
+
+| C seçeneği | Cargo | C blok | Durum | Not |
+|---|---|---|---|---|
+| `DEBUG` | `debug` | – | kısmi | `PRAGMA vdbe_trace/parser_trace`, ek iddialar; testfixture'da açık |
+| `API_ARMOR` | `api-armor` | 139 | yok | MISUSE dönüşleri; Rust API'sinde tür güvenliği bunun bir kısmını karşılar, kalanı port edilir |
+| `EXPENSIVE_ASSERT`, `TREETRACE`, `WHERETRACE` | `expensive-assert`, `treetrace`, `wheretrace` | 6 | yok | |
+| `IOTRACE`, `SQLLOG` | `iotrace`, `sqllog` | 15 | yok | |
+| `MEMSYS3`, `MEMSYS5` | `memsys3`, `memsys5` | 13 | karar | C ayırıcıları. Rust'ta `SQLITE_CONFIG_HEAP` davranışı ve durum sayaçları için muhasebe katmanı olarak değerlendirilecek |
+| `LOAD_EXTENSION` | `load-extension` | 28 | karar | C `.so` yüklemek C ABI ve FFI ister; `ILERI_SURUM.md` G-15 |
+| `MODULE_COMMENTS`, `MULTITHREADED_CHECKS` | – | 2 | yok | |
+| `ZIPVFS`, `CEROD` | – | 9 | kapsam dışı | Hwaci'nin kapalı kaynaklı ürünleri |
+
+## 3. OMIT seçenekleri (varsayılan açık feature'lar)
+
+Bugün sqliters'ta bunların hepsi her zaman derleniyor; kapatma desteği yok. Faz 3'te her biri varsayılan açık bir feature olur. Kapatıldığında C'nin `-DSQLITE_OMIT_X` derlemesiyle aynı davranmalıdır.
+
+| C seçeneği (C blok) | Cargo |
+|---|---|
+| `VIRTUALTABLE` (121), `WINDOWFUNC` (80), `WAL` (71), `UTF16` (66), `AUTHORIZATION` (52), `SUBQUERY` (47), `AUTOVACUUM` (47), `SHARED_CACHE` (42), `TRIGGER` (39), `VIEW` (36), `DEPRECATED` (34), `FLOATING_POINT` (33), `GENERATED_COLUMNS` (28), `LOAD_EXTENSION` (27), `TRACE` (25), `EXPLAIN` (23), `INCRBLOB` (20), `FOREIGN_KEY` (17), `CTE` (15), `PROGRESS_CALLBACK` (14), `PAGER_PRAGMAS` (12), `DISKIO` (12), `DESERIALIZE` (12), `AUTOINCREMENT` (11), `CAST` (10), `ALTERTABLE` (10), `UPSERT` (9), `DECLTYPE` (8), `COMPILEOPTION_DIAGS` (8), `INTEGRITY_CHECK` (7), `DATETIME_FUNCS` (7), `BLOB_LITERAL` (7), `LOCALTIME` (6), `JSON` (6), `COMPLETE` (6), `CHECK` (6), `AUTOMATIC_INDEX` (6), `ANALYZE` (6), `VACUUM` (5), `GET_TABLE` (5), `COMPOUND_SELECT` (5), `ATTACH` (5), `OR_OPTIMIZATION` (4), `MEMORYDB` (4), `LIKE_OPTIMIZATION` (4), `HEX_INTEGER` (4), `XFER_OPT` (3), `TEMPDB` (3), `REINDEX` (3), `RANDOMNESS` (3), `PRAGMA` (3), `TRUNCATE_OPTIMIZATION` (2), `TCL_VARIABLE` (2), `SCHEMA_VERSION_PRAGMAS` (2), `SCHEMA_PRAGMAS` (2), `QUICKBALANCE` (2), `FLAG_PRAGMAS` (2), `BETWEEN_OPTIMIZATION` (2), `AUTORESET` (2), `INTROSPECTION_PRAGMAS` (1), `CASE_SENSITIVE_LIKE_PRAGMA` (1) | adın küçük harf-tire hali: `virtual-table`, `window-func`, `wal`, `utf16`, `authorization`, … |
+
+C'ye özgü ve Rust'ta karşılığı olmayan OMIT'ler: `WSD`, `SEH`, `AUTOINIT`, `LOOKASIDE`/`TWOSIZE_LOOKASIDE`, `SHUTDOWN_DIRECTORIES`, `AUXILIARY_SAFETY_CHECKS`. Lookaside, `sqlite3_db_status` sayaçlarında görünür. Testler bu sayaçları denetlediği için davranış (sayaç) modeli port edilir, ayırıcının kendisi edilmez. Karar Faz 3'te kayda geçer.
+
+## 4. CLI'ya gömülü uzantılar (`shell.c.in` INCLUDE listesi)
+
+Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature'larla gelir. CLI'nın varsayılan profili C kabuğunun içerdiklerinin tamamıdır.
+
+| Uzantı | Durum | Uzantı | Durum |
+|---|---|---|---|
+| `qrf` (çıktı biçimleme) | var | `shathree`, `sha1` | var |
+| `uint`, `decimal`, `ieee754`, `base64`, `base85` | var (doğrulanacak) | `regexp`, `series`, `fileio`, `completion` | var |
+| `appendvfs` | doğrulanacak | `zipfile`, `sqlar` (`.archive`) | yok (zlib'in saf Rust portu gerekir) |
+| `expert` (`.expert`) | yok | `intck` (`.intck`) | var |
+| `stmtrand`, `diskused` | var | `vfstrace`, `memtrace`, `pcachetrace` | yok |
+| `recover`, `dbdata` (`.recover`) | yok | `tryeval` (trunk'ta yeni) | yok |
+| `optname`, `strdup`, `sqlite3_stdio` | C'ye özgü yardımcılar | | |
+
+`ext/misc` altındaki diğer yüklenebilir uzantılar (`csv`, `uuid`, `spellfix`, `closure`, `amatch`, `fuzzer`, `unionvtab`, `cksumvfs`, `vtablog`, `zorder`, `totype`, `nextchar`, `rot13`, `wholenumber`, `prefixes`, `qpvtab`, `randomjson`, `remember`, `urifuncs`, `vfsstat`, `vfslog`, `tmstmpvfs`, `btreeinfo`, `memstat`, `mmapwarm`, `explain`, `eval`, `noop`, `anycollseq`, `compress`, `fossildelta`, `normalize`, `templatevtab`) testfixture'a gömülüdür ve testlerde kullanılır. Her biri `sqliters-ext` içinde ayrı bir `ext-<ad>` feature'ı olur. Port sırasını, onları kullanan test dosyalarının sayısı belirler (Faz 4).
+
+## 5. Araçlar
+
+| C aracı | Durum |
+|---|---|
+| `sqlite3` CLI (`shell.c.in`) | kısmi: `.archive`, `.load`, `.recover`, `.expert`, `.selftest`, `.testctrl`, `.filectrl`, `.progress`, `.auth`, `.vfs*` eksik veya doğrulanmadı |
+| `sqlite3_analyzer` | yok |
+| `sqldiff` | yok (`session` ister) |
+| `dbhash` | yok |
+| `sqlite3_rsync` | yok |
+| `speedtest1` | performans ölçümü için C'de koşulur; Rust karşılığı Faz 7'de |

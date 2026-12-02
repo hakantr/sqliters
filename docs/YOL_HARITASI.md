@@ -1,0 +1,207 @@
+# Yol haritası: tek C yolu, tam özellik, C'den hızlı
+
+Bu plan 2026-12-02'de yeniden kuruldu. Önceki planların (`implementation_plan.md` v16, `benchmarks/yol_haritasi_ve_plan.md`, `ileriPlanlama/`) yerini alır. Eski planlardaki güvenlik, VFS ve doğrulama kuralları geçerliliğini korur. Değişen şey yürütme mimarisi ve iş sırasıdır.
+
+Her maddenin bir kimliği vardır (F1.3 gibi). Biten madde `[x]` yapılır ve yanına commit kimliği yazılır. Nerede kalındığını `docs/DURUM.md` gösterir.
+
+## Fazlar
+
+| Faz | Amaç | Çıkış koşulu |
+|---|---|---|
+| 0 | Zemin: trunk referansı, belgeler, tek hatlı koşucu, taban ölçüm | Taban tablosu kayıtlı |
+| 1 | Tek C yolu: motorun kaldırılması | Motor kodu yok; motora düşüş yok; denetim tabanın altında değil |
+| 2 | 3.54.1 → trunk farkının portu | Değişen her C dosyasının karşılığı port edildi |
+| 3 | Feature altyapısı (C derleme seçenekleri ↔ Cargo) | `compile_options` feature'lardan üretiliyor; profiller C karşılıklarıyla eşleşiyor |
+| 4 | Eksik C özelliklerinin portu | `docs/OZELLIKLER.md`'de "yok" kalmadı (karar ve kapsam dışı hariç) |
+| 5 | CLI ve araçlar | C kabuğunun bütün komutları; analyzer, sqldiff, dbhash |
+| 6 | Test paketinin tamamı | C'de geçen her test dosyası Rust'ta aynı sayılarla geçiyor |
+| 7 | Performans ≤ C | Her iş yükünde süre ≤ C; bellek ve ikili boyutu raporlu |
+| 8 | Kapanış ve ileri sürüm | İkili küçültme; `docs/ILERI_SURUM.md` işleri |
+
+Sıra gerekçesi:
+- Faz 1 önce gelir, çünkü silinecek motora trunk yaması ya da `cfg` kapısı eklemek boşa iştir.
+- Faz 2, C yolundaki dosyalar için Faz 1 ile iç içe yürüyebilir. Bir yol hâlâ motordaysa, o yolu ilgilendiren trunk değişikliği o yol taşındıktan sonra yapılır.
+- Faz 3'ün iskeleti Faz 4'ten önce kurulur.
+
+---
+
+## Faz 0 — Zemin
+
+- [x] F0.1 `tek-c-yolu` dalı (`775194a`'dan).
+- [x] F0.2 C trunk referansı: `sqlite/` git klonu, `target/sqlite-ref/` ikilileri, `tcl8.6-dev` (`docs/REFERANS_C.md`).
+- [x] F0.3 Belgeler: `AGENTS.md`, `CLAUDE.md`, `docs/*.md`.
+- [ ] F0.4 Tek hatlı koşucu betikleri (`tools/c-ref/`):
+  - `run-c.sh <dosya>`, `run-rs.sh <dosya>`: bir test dosyasını C'de ve Rust'ta koşar.
+  - `run-all.sh <etiket>`: bütün dosyaları paralel koşar (`-P 6`, `ulimit -n 1024`).
+  - `compare.py`: dosya başına alt test sayılarını ve başarısız alt test adlarını karşılaştırır.
+  - Eski `target/perf-work/...` düzeneğinin yerini alır.
+- [ ] F0.5 Taban ölçüm:
+  - Kapsam: `sqlite/test/*.test` (1211) ve `sqlite/ext/*/test/*.test` (207).
+  - Koşucular: C testfixture; Rust'ta bugünkü iki yol (varsayılan ve `SQLITERS_VDBE_EXEC=1`).
+  - Workspace testleri.
+  - Sonuçlar `benchmarks/tek-c-yolu/taban.md`'ye yazılır. Faz 1'in "gerileme yok" ölçütü bu tablodur.
+- [ ] F0.6 Sürüm 3.55.0:
+  - `sqliters-types/src/limits.rs` (`SQLITE_VERSION`, kaynak kimliği), `Cargo.toml` açıklaması, README'ler.
+  - Rust testlerinin kurduğu `target/sqlite-ref/amalg` ve `c_*_helper` ikilileri trunk'tan yeniden kurulur.
+  - 3.54.1'e sabitlenmiş beklentiler güncellenir.
+- [ ] F0.7 Eski denetim düzeneğinin (`target/perf-work/f2a7b86-c-esligi.cSEJFQ`) arşivlendiği `KAYIT.md`'ye not edilir.
+
+## Faz 1 — Tek C yolu
+
+Motor envanteri (2026-12-02):
+- Kod üretici neredeyse bütün dilbilgisini port etmiş durumda.
+- Çekirdek ise makineye yalnız SELECT, INSERT, UPDATE, DELETE, CREATE INDEX ve işlem deyimlerini yolluyor (`sqliters-core/src/lib.rs` `c_write_of`, `vdbe_host.rs` `machine_write_program`).
+- Geri kalan DDL, ATTACH/DETACH, VACUUM, PRAGMA'ların çoğu ve yetkilendiricili/UTF-16 bağlantılar motorda yürüyor.
+- Makinenin kendisi de motorun bağlamı içinde çalışıyor: `ExecContext`, `StmtTxTracker`, commit/rollback, halt.
+
+Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni C portuyla kapatılır. Bir kategori bitince ona ait motor kodu silinir. En sonda motor tamamen kalkar.
+
+- [ ] **F1.1 Varsayılan yol C'nin yolu.**
+  - `SQLITERS_VDBE_EXEC` kalkar; makine her zaman denenir.
+  - Motora her düşüş nedeniyle birlikte sayılır (`fallback:` izi + sayaç).
+  - Taban koşusunda "neden → test dosyası" tablosu çıkarılır. Bu tablo F1.2–F1.10'un iş listesidir.
+- [ ] **F1.2 Prepare = C prepare.**
+  - Motorun prepare işi kalkar: `validate_and_infer_columns`, `driver` yetki yürüyüşü, `truth_is`, `compiler`/`fast_read` derlemesi (`lib.rs` `compile_parsed_stmt`).
+  - Sütun meta verisi, hata metni ve deyim sınıfı (`readonly`, `isexplain`) kod üreticisinden gelir (prepare.c, `sqlite3LockAndPrepare`).
+- [ ] **F1.3 DDL makinede.**
+  - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
+  - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
+  - İlgili `engine.rs` `exec_*` fonksiyonları silinir.
+- [ ] **F1.4 ATTACH/DETACH ve VACUUM.**
+  - ATTACH/DETACH: attach.c'nin `sqlite_attach`/`sqlite_detach` fonksiyonları.
+  - VACUUM: `OP_Vacuum` → `sqlite3RunVacuum` (vacuum.c, `OP_SqlExec`).
+- [ ] **F1.5 PRAGMA'ların tamamı pragma.c portundan.**
+  - V6b'de "not supported" denen 14 dal port edilir.
+  - Makinede port edilecek opcode'lar: `IntegrityCk` kök kapsamı, `JournalMode` değişimi, `Checkpoint`, `IncrVacuum`, `Pagecount`, `MaxPgcnt`.
+  - Kalkacak motor ayrıcalıkları: "C değeri hesaplar, motor yazar" (`default_cache_size`, `auto_vacuum`) ve "sabit satır" kısayolları.
+- [ ] **F1.6 Yetkilendirici C'deki gibi.**
+  - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
+  - `docs/ACIK_MADDELER.md` C-03 burada kapanır.
+- [ ] **F1.7 UTF-16 veritabanları makinede.** "UTF-16 database/key" retleri kalkar.
+- [ ] **F1.8 Uygulama fonksiyonları ve collation'lar.**
+  - "needs a collation" retleri kalkar; collation geri çağrı hatası C'deki gibi döner (C-23).
+  - Collation'a bağlı sıralama politikası kuralları kalkar.
+  - Motor kitaplığında ya da testfixture'da olup C fonksiyon tablosunda olmayan fonksiyonlar `FuncDef` olarak kaydedilir (func.c ve test_func.c karşılığı).
+  - "rtreecheck", `sqlite_rename_*` ve `sqlite_offset` retleri kalkar.
+- [ ] **F1.9 Bağlantı ve deyim yaşam döngüsü (main.c, vdbeapi.c, vdbeaux.c).**
+  - Motor bağlamının makinenin kullandığı parçaları C'nin `sqlite3`/`Vdbe`/`Btree` durumuna taşınır:
+    - `ExecContext`, `StmtTxTracker`, `SqlSavepoint`, `check_deferred_fks`, `commit_all_databases`/`rollback_*`, `c_statement_halt`, vtab savepoint.
+  - Kapsam: `sqlite3VdbeHalt`, `vdbeCommit`, statement journal, `OP_Savepoint`.
+  - `poison_with` kalkar (C-14). Okuma programında alt program (tetikleyici) çalışır.
+- [ ] **F1.10 Sanal tablolar ve yeniden giriş.**
+  - `vtab.rs` `ExecContext`'ten ayrılır.
+  - Modüllerin kendi SQL'i ve gölge tablo G/Ç'si, C'deki gibi aynı bağlantıda normal `prepare`/`step` ile çalışır. `shadow_*_direct` ve `EngineScopedSql` kalkar.
+  - Bu, bağlantıya yeniden girişi gerektirir (C-01): fonksiyonlar, vtab'lar, hook'lar, `eval`.
+- [ ] **F1.11 EXPLAIN/EQP yalnız C listesinden.** `CExplain::Unsupported` ve motorun plan listesi kalkar.
+- [ ] **F1.12 Silme ve terim temizliği.**
+  - Silinecek dosyalar: `engine.rs` (66k), `compiler.rs`, `fast_read.rs` (+`int_kernel`), `window.rs`, `dml_c.rs`, `truth_is.rs`, `cscan.rs`, `alter_cons.rs`, `driver.rs`'in yürüyüş kısmı.
+    - Önce paylaşılan küçük yardımcılar taşınır: `is_window_bound_constant`, `reject_window_in_ddl_expr`, `expr_column_label`.
+  - `vdbe_host.rs` içinden silinecekler:
+    - ~2000 satırlık yönlendirme kuralları ve `ReadRule` dizisi;
+    - ~660 satırlık motor yardımcıları.
+  - `sqliters-vdbe/src/lib.rs` içindeki eski VM: `VdbeProgram`, `VdbeVm`, eski `P4`, nokta planları.
+  - Motora özgü API'ler: `last_execution_path`, mutation trace, `progress_op_count`, `completed_sort_count`, `select_uses_temp_sort`, `set_c_program` test kâhini. C karşılığı olanlar C API'sinin portuyla yer değiştirir.
+  - Motor programını inceleyen testler: `c_align_m*` `ForceMachine`/`machine_runs`, `group64_named_collation_*`, `tests/phase2_ast_runtime_subtype.rs`'teki "engine" beklentileri.
+  - Koşucudaki anahtar kullanımları.
+  - Yorum ve belgelerde "ON/OFF hattı", "lane", "motor" terimleri.
+- [ ] **F1.13 Ayrıştırıcı tekliği.** C'de tek ayrıştırıcı vardır (parse.y). `sqliters-syntax`'ın AST'si motor silinince kimin kullandığına göre ya kaldırılır ya da `complete.c`/`tokenize.c` portuna indirgenir.
+- [ ] **F1.14 Rust API = C API'sinin portu.**
+  - `Connection`/`Statement` üzerindeki karşılıklar: `sqlite3_prepare_v2/v3`, `step`, `column_*`, `bind_*`, `reset`, `finalize`, `changes`, `last_insert_rowid`, hook'lar, `db_status`/`stmt_status`.
+  - Ek API'ler C karşılığıyla adlandırılır.
+- [ ] **F1.15 Yeniden ölçüm.**
+  - `docs/ACIK_MADDELER.md` M-01…M-10 C yolunda ölçülür; kalan farklar C sınıfına taşınır.
+  - Tam denetim tek yolla yapılır: hiçbir dosya tabandaki iki hattın en iyisinin altına düşmemeli. Düşen dosya açık madde olur.
+
+## Faz 2 — 3.54.1 → trunk farkı
+
+Taban 3.54.1 (`5752022`), hedef `5af112c8`. Değişen her dosya için `git -C sqlite diff 5752022 5af112c8 -- <dosya>` okunur ve Rust karşılığına port edilir. Sonra ilgili trunk testleri koşulur.
+
+Değişen satır sayısıyla `src/` dosyaları:
+
+- [ ] F2.1 Kod üretici:
+  - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
+  - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
+- [ ] F2.2 VDBE: `vdbe.c` 216, `vdbeaux.c` 176, `vdbeblob.c` 104, `vdbemem.c` 96, `vdbeapi.c`, `vdbesort.c`, `vdbevtab.c`, `vdbeInt.h`
+- [ ] F2.3 Depolama: `btree.c` 116, `wal.c` 88, `pager.c`, `pcache1.c`, `memdb.c`, `os_unix.c`, `backup.c`, `btmutex.c`, `vacuum.c`
+- [ ] F2.4 Fonksiyonlar ve çekirdek: `json.c` 289, `func.c` 121, `main.c` 117, `date.c`, `printf.c`, `util.c`, `hash.c`, `global.c`, `mutex.c`, `loadext.c`, `carray.c`, `dbpage.c`, `dbstat.c`, `vtab.c`
+- [ ] F2.5 Kabuk: `shell.c.in` 2140 (`.safe`, `.check -v`, `dualrep()`, `capable()`, tryeval, QRF düzeltmeleri)
+- [ ] F2.6 Tanı: `treeview.c` 914 (yalnız `debug` feature'ında; `sqlite3ShowSelectAsSql`)
+- [ ] F2.7 Test kodu: `test1.c`, `test_config.c`, `test_delete.c`, `test_vfs.c`. Bunlar koşucu komutlarıdır (`sqliters-tcltest`).
+- [ ] F2.8 `ext/` (165 dosya): FTS5, R-Tree, JSON vtab, misc. FTS3, session, rbu ve vec1 Faz 4'te doğrudan trunk'tan port edilir.
+- [ ] F2.9 Yeni ya da değişen testler (190 dosya) Faz 0 taban tablosuna eklenir.
+
+## Faz 3 — Feature altyapısı
+
+Tasarım `docs/OZELLIKLER.md` §1'dedir.
+
+- [ ] F3.1 Kök `Cargo.toml`'da feature tanımları ve alt crate'lere iletim. İsimler C seçeneklerinden türetilir.
+- [ ] F3.2 `ctime.c` portu: etkin seçenek listesi `cfg!`'den üretilir. Sabit `SQLITE_REFERENCE_COMPILE_OPTIONS` listesi kalkar. Değerli seçenekler (`DEFAULT_*`, `MAX_*`) `option_env!` ile okunur.
+- [ ] F3.3 Koşucudaki `sqlite_options` dizisi (`test_config.c` portu) bu listeden üretilir; `ifcapable` C'deki gibi çalışır.
+- [ ] F3.4 Port edilmiş isteğe bağlı kod `cfg` kapısına alınır: `fts5`, `rtree`, `dbstat-vtab`, `dbpage-vtab`, `percentile`, `math-functions`, `8-3-names` ve diğerleri.
+- [ ] F3.5 OMIT seçenekleri varsayılan açık feature olur. C'deki her `#ifndef SQLITE_OMIT_X` bloğunun karşılığı kapıya alınır.
+- [ ] F3.6 Profiller (`default`, `cli-ref`, `configure-cli`, `testfixture`, `full`, `minimal`) ve her biri için eşleşen C derlemesi `tools/c-ref/` altında betikle kurulur.
+- [ ] F3.7 Derleme matrisi betiği: her profil derlenir ve testler o profilin C karşılığına karşı koşulur.
+- [ ] F3.8 Kararlar kayda geçer: lookaside ve memsys (sayaç modeli), `load-extension`, `icu`.
+- [ ] F3.9 Envanter aracı: her C dosyasındaki `#if SQLITE_ENABLE_*/OMIT_*` bloklarını listeler ve Rust'ta C satır referanslı karşılığı olup olmadığını raporlar. Faz 4'ün iş listesini bu üretir.
+
+## Faz 4 — Eksik C özellikleri
+
+Öncelik sırası kullanıcının kayıtlarına göredir. STAT4 ilk sıradadır (`ileriPlanlama/oncelikler.md`).
+
+- [ ] F4.1 `stat4`: analyze.c, where.c `whereKeyStats`, `sqlite_stat4`; analyze3/5/6/8/9/B–G testleri.
+- [ ] F4.2 `preupdate-hook`, ardından `session` (`ext/session`; changeset/patchset, rebase). CDC'nin (K10-3) ve `sqldiff`'in temeli.
+- [ ] F4.3 `explain-comments`, `bytecode-vtab` (`bytecode`, `tables_used`), `stmtvtab` doğrulaması, `carray` (işaretçi bağlama dahil).
+- [ ] F4.4 `fts3`, `fts4` (+`fts3-parenthesis`, `fts3-tokenizer`, `fts3tokenize`, `fts4aux`).
+- [ ] F4.5 `geopoly`.
+- [ ] F4.6 `rbu`.
+- [ ] F4.7 Planlayıcı ve SQL seçenekleri: `update-delete-limit`, `ordered-set-aggregates`, `null-trim`, `sorter-references`, `cursor-hints`, `costmult`, `qpsg`, `column-used-mask`, `hidden-columns`, `offset-sql-func`, `unknown-sql-function`, `normalize`, `column-metadata` (vtab), `stmt-scanstatus`, `tuning`.
+- [ ] F4.8 Depolama ve eşzamanlılık: `snapshot`, `shared-cache` + `unlock-notify`, `setlk-timeout`, `atomic-write`/`batch-atomic-write`, `memory-management`, `oversize-cell-check`, `uri-00-error`, `filestat`/`walstat`, `sorter-mmap`, `corrupt-pgno`, `locking-style`.
+- [ ] F4.9 Tanı: `debug` (`vdbe_trace`, `parser_trace`, iddialar), `api-armor`, `treetrace`/`wheretrace`/`iotrace`/`sqllog`.
+- [ ] F4.10 `vec1` (trunk'taki vektör uzantısı).
+- [ ] F4.11 testfixture'a gömülü `ext/misc` uzantıları; sıra, onları kullanan test dosyası sayısına göre. `cksumvfs` öncelikli (C açığı).
+- [ ] F4.12 "Karar" maddeleri (`icu`, `memsys3/5`, `load-extension`), kullanıcı kararına göre.
+
+## Faz 5 — CLI ve araçlar
+
+- [ ] F5.1 `docs/ACIK_MADDELER.md` K-01…K-05.
+- [ ] F5.2 zlib'in saf Rust portu (inflate/deflate). `zipfile`, `sqlar` ve `.archive` buna bağlı.
+- [ ] F5.3 `.recover` (`ext/recover`, `dbdata`), `.expert` (`ext/expert`).
+- [ ] F5.4 `sqlite3_analyzer` (`tool/spaceanal.tcl` mantığı), `sqldiff`, `dbhash`, `sqlite3_rsync`.
+- [ ] F5.5 CLI eşlik testleri: `./sqltest` (168 doğruluk işi) ve `shell*.test`.
+
+## Faz 6 — Test paketinin tamamı
+
+- [ ] F6.1 Hata enjeksiyonu altyapısı (H-01): tahsis hatası (C'nin `sqlite3Malloc` noktalarında sayaçlı; yalnız test feature'ında), testvfs, `test_syscall`, ioerr/`faultsim`, crash (`crashsql`).
+- [ ] F6.2 Eksik koşucu komutları (H-02), Tcl tip modeli (H-03), `lappend` hızı (H-04).
+- [ ] F6.3 Test paketinin tamamı her profil için: C'de geçen her dosya Rust'ta aynı alt test sayısıyla geçer. Kabul edilen tek istisna C'nin kendi rastgele değerleridir; her biri listelenir.
+- [ ] F6.4 Rust tarafı testleri: workspace testleri ve C alt süreçli uyumluluk testleri (WAL çok süreçli, çökme kurtarma) yeşil.
+- [ ] F6.5 Bellek güvenliği denetimi:
+  - `unsafe` yalnız `sqliters-vfs/src/sys/` içinde ve gerekçeli olmalı;
+  - Miri'nin desteklediği alt kümede Miri;
+  - bozuk dosya fuzz korpusu (`ileriPlanlama/SQLiteIleriSeviyeStresHata.md` §14).
+
+## Faz 7 — Performans ≤ C
+
+- [ ] F7.1 Taban: C'ye karşı `speedtest1` (C'nin `test/speedtest1.c`; Rust karşılığı API üzerinden), `speedbench` W01–W14 ve `./sqltest` CLI işleri. Süre, tepe RSS ve ikili boyutu ölçülür. Kayıt `benchmarks/tek-c-yolu/`'na.
+- [ ] F7.2 Profilleme: VDBE dağıtımı, `Mem` temsili, kayıt çözme, btree imleci, pager ve önbellek. Her adım tek değişiklik, tek ölçüm, tek commit.
+- [ ] F7.3 Deney izleri (`docs/ILERI_SURUM.md` §D): swar, morsel, io-mmap, pgo, hibrit. simd yalnız kullanıcı kararıyla. Her iz C çıktısını değiştirmeden ölçülür.
+- [ ] F7.4 Kapanış raporu: C'nin önde kaldığı her nokta için donanım ve bellek düzeyinde kanıtlı açıklama.
+
+## Faz 8 — Kapanış ve ileri sürüm
+
+- [ ] F8.1 Davranışı değiştirmeden ikili boyutu küçültme; kullanılmayan kod ve tanımların temizliği (KF-03).
+- [ ] F8.2 Platform matrisi: Windows ve macOS VFS (`implementation_plan.md` Faz 1.1 kuralları), 32 bit.
+- [ ] F8.3 `docs/ILERI_SURUM.md` işleri: İS-01, K10 modülleri, G/YS/SD entegrasyonları, P3 biçim türevleri, KF-01/KF-02, ileri stres sistemi.
+
+---
+
+## Sürekli kurallar
+
+- **Her commit'ten sonra:**
+  - ilgili madde `[x]` yapılır ve commit kimliği yazılır;
+  - `docs/DURUM.md` güncellenir.
+- **Her 5–9 kapanan açıkta:**
+  - tam denetim: bütün test dosyaları C ve Rust ile, `cargo test --workspace`;
+  - sonuç `benchmarks/tek-c-yolu/denetim.md`'ye yazılır.
+- **Yeni açık bulununca:** `docs/ACIK_MADDELER.md`'ye kimlikle eklenir.
+- **Trunk ilerletilirse:** `docs/REFERANS_C.md`'deki güncelleme adımları uygulanır ve fark Faz 2 biçiminde listelenir.
