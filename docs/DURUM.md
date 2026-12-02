@@ -7,6 +7,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
 - **Faz:** 0 (zemin).
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
+- **Koşucu:** `tools/c-ref/` (tek hat).
 - **Son tam denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı henüz ölçülmedi.
 
 ## Yapılanlar
@@ -25,11 +26,13 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-`docs/YOL_HARITASI.md` → Faz 0'ın açık maddeleri, şu sırayla:
-
-1. **F0.4 Tek hatlı koşucu.** Lane parametresi kalksın. C için `target/sqlite-ref/testfixture`, Rust için `target/debug/tclsuite`. Betikler `tools/c-ref/` altında, depoda dursun.
-2. **F0.5 Taban ölçüm.** `sqlite/test/*.test` ve `sqlite/ext/*/test/*.test` dosyalarının hepsi C'de ve Rust'ta (bugünkü varsayılan hat ile `SQLITERS_VDBE_EXEC=1` hattı). Dosya başına geçen/toplam alt test sayıları `benchmarks/tek-c-yolu/taban.md`'ye yazılsın.
-3. **F0.6** Sürüm dizgeleri 3.55.0'a çekilsin. Rust testlerinin kendi kurduğu `target/sqlite-ref/amalg` trunk'tan yeniden kurulsun; 3.54.1'e sabitlenmiş beklentiler güncellensin.
+1. **F0.5 Taban ölçüm, sürüyor.**
+   - Başlangıç: 2026-12-02 ~03:10, `target/c-ref-runs/taban.sh`.
+   - Etiketler: `taban-c` (C testfixture), `taban-rs` (bugünkü varsayılan yol), `taban-rsv` (`SQLITERS_VDBE_EXEC=1`).
+   - Rust ikilileri `target/c-ref-runs/bin/taban-775194a/`'ya donduruldu.
+   - Bitince `python3 -I tools/c-ref/report.py compare taban-c taban-rs taban-rsv` çıktısı `benchmarks/tek-c-yolu/taban.md`'ye yazılır.
+2. **F0.6** Sürüm dizgeleri 3.55.0'a çekilsin. Rust testlerinin kendi kurduğu `target/sqlite-ref/amalg` ve `c_*_helper` ikilileri trunk'tan yeniden kurulsun; 3.54.1'e sabitlenmiş beklentiler güncellensin.
+3. **F1.1** Varsayılan yolun C'nin yolu yapılması ve motora düşüşlerin nedenleriyle sayılması.
 
 ## Yarım iş
 

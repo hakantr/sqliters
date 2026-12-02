@@ -29,12 +29,13 @@ Sıra gerekçesi:
 
 - [x] F0.1 `tek-c-yolu` dalı (`775194a`'dan).
 - [x] F0.2 C trunk referansı: `sqlite/` git klonu, `target/sqlite-ref/` ikilileri, `tcl8.6-dev` (`docs/REFERANS_C.md`).
-- [x] F0.3 Belgeler: `AGENTS.md`, `CLAUDE.md`, `docs/*.md`.
-- [ ] F0.4 Tek hatlı koşucu betikleri (`tools/c-ref/`):
-  - `run-c.sh <dosya>`, `run-rs.sh <dosya>`: bir test dosyasını C'de ve Rust'ta koşar.
-  - `run-all.sh <etiket>`: bütün dosyaları paralel koşar (`-P 6`, `ulimit -n 1024`).
-  - `compare.py`: dosya başına alt test sayılarını ve başarısız alt test adlarını karşılaştırır.
-  - Eski `target/perf-work/...` düzeneğinin yerini alır.
+- [x] F0.3 Belgeler: `AGENTS.md`, `CLAUDE.md`, `docs/*.md` (`2be07c2`).
+- [x] F0.4 Tek hatlı koşucu betikleri (`tools/c-ref/`; commit bu maddeyle):
+  - `run-one.sh <c|rs> <dosya> <çıktı>`: bir test dosyasını C'de ya da Rust'ta koşar.
+  - `run-all.sh <c|rs> <etiket> [liste]`: bütün dosyaları paralel koşar (`JOBS`, varsayılan 6). Rust ikilisi `TCLSUITE`, ek ortam `RS_ENV` ile verilir.
+  - `report.py list|summary|compare`: dosya listesi, dosya başına sonuç ve karşılaştırma tablosu (Markdown).
+  - Liste: `sqlite/test/*.test` ve `sqlite/ext/**/*.test`; sürücü dosyaları (`all`, `quick`, `permutations`…) ve `ext/jni` hariç. Toplam 1543 dosya.
+  - Sonuçlar `target/c-ref-runs/<etiket>/` altına yazılır. Eski `target/perf-work/...` düzeneğinin yerini alır.
 - [ ] F0.5 Taban ölçüm:
   - Kapsam: `sqlite/test/*.test` (1211) ve `sqlite/ext/*/test/*.test` (207).
   - Koşucular: C testfixture; Rust'ta bugünkü iki yol (varsayılan ve `SQLITERS_VDBE_EXEC=1`).

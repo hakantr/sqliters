@@ -84,6 +84,7 @@ env -i PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:/usr/bin:/bin HOM
 
 - Her koşu kendi boş geçici dizininde başlar; test dosyaları göreli yollar kullanır.
 - C ve Rust aynı `sqlite/test/*.test` dosyasını koşar. Karşılaştırma alt test sayıları ve başarısız alt test adlarıyla yapılır.
+- Betikler: `tools/c-ref/run-one.sh`, `run-all.sh`, `report.py` bu ortamı kurar (`docs/YOL_HARITASI.md` F0.4).
 - Workspace testleri: `PATH=target/sqlite-ref/cbin:$PATH cargo test --workspace --no-fail-fast -j 8`.
 
 ## Referansı güncelleme (yeni trunk noktası)
