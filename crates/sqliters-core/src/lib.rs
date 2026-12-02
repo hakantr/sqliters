@@ -11289,6 +11289,7 @@ impl Statement {
                         | Stmt::DropTrigger { .. }
                         | Stmt::CreateView(_)
                         | Stmt::CreateTrigger(_)
+                        | Stmt::CreateTableAs { .. }
                         | Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback { .. }
