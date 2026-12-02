@@ -69,6 +69,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - Motorun prepare işi kalkar: `validate_and_infer_columns`, `driver` yetki yürüyüşü, `truth_is`, `compiler`/`fast_read` derlemesi (`lib.rs` `compile_parsed_stmt`).
   - Sütun meta verisi, hata metni ve deyim sınıfı (`readonly`, `isexplain`) kod üreticisinden gelir (prepare.c, `sqlite3LockAndPrepare`).
 - [ ] **F1.3 DDL makinede.**
+  - [x] CREATE TABLE makinede: `OP_SetCookie` `BTREE_TEXT_ENCODING` portu. Imposter kipi şimdilik motorda (C-30).
   - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.

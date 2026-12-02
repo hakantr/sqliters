@@ -11270,6 +11270,7 @@ impl Statement {
                         | Stmt::Update(_)
                         | Stmt::Delete(_)
                         | Stmt::CreateIndex(_)
+                        | Stmt::CreateTable(_)
                         | Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback { .. }

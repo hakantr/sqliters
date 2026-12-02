@@ -64,6 +64,9 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [ ] **C-28** Sonuç satırlarındaki geçersiz UTF-8 TEXT ham baytlarıyla korunmalı. CLI C gibi ham baytı basmalı, `.sha3sum` aynı karmayı vermeli.
 - [ ] **C-29** FTS5 kalanları: fts5aa-16.2 (yeniden giriş), fts5corrupt3/5, fts5vocab2. walcrash3 (1 alt test).
 
+- [ ] **C-30 Imposter tabloları (`SQLITE_TESTCTRL_IMPOSTER`).** C, deyimi `db->init.busy` ile hazırlar. `sqlite3EndTable()` tabloyu `init.newTnum` köküyle yalnız şemaya bağlar, kod üretmez. Üreticinin bağladığı tablonun bağlantı kataloğuna geçmesi port edilmedi. Bu kipte CREATE TABLE şimdilik motorda (`fallback: imposter table (init.busy)`). Testler: imposter1, intreal, expridx1, intck1/2.
+- [ ] **C-31** Şema yüklenmemiş bir bağlantıda `SQLITE_LIMIT_COLUMN` < 5 iken C, şema tablosunun CREATE metnini ayrıştırırken "malformed database schema (sqlite_master) - too many columns on sqlite_master" verir (`sqlite3InitOne`). Rust bu durumda iç UPDATE'in "too many columns in set list" hatasını veriyor.
+
 ## T — Trunk farkları (Faz 2'de port edilecek)
 
 Kaynak 3.54.1'den trunk'a geçince Rust testlerinde ortaya çıkan farklar (F0.6, 2026-12-02). Rust bu noktada 3.54.1 C ile aynıdır. Dosya karşılaştırma testleri artık C kabuğunu her koşuda çalıştırıyor (`crates/sqliters-core/src/c_reference_tests.rs`). Bu testlerin 88'inin 88'i, eski 3.54.1 kabuğuna karşı yalnız başlıktaki sürüm baytlarında ayrıştı.

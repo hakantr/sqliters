@@ -2673,6 +2673,7 @@ pub(crate) fn machine_write_program(
                 | Stmt::Update(_)
                 | Stmt::Delete(_)
                 | Stmt::CreateIndex(_)
+                | Stmt::CreateTable(_)
                 | Stmt::Begin { .. }
                 | Stmt::Commit
                 | Stmt::Rollback { .. }
@@ -2684,6 +2685,14 @@ pub(crate) fn machine_write_program(
     }
     if inner.authorizer.is_some() {
         trace("fallback: authorizer", raw_sql);
+        return (WriteRoute::Engine, false);
+    }
+    if matches!(stmt, Some(Stmt::CreateTable(_))) && inner.db_set.imposter.is_some() {
+        // SQLITE_TESTCTRL_IMPOSTER: C prepares the statement with db->init.busy set, so
+        // sqlite3EndTable() only links the table (rooted at init.newTnum) into the schema and
+        // codes nothing. Linking a table from the generator into the connection's catalog is
+        // not ported yet (docs/ACIK_MADDELER.md C-30).
+        trace("fallback: imposter table (init.busy)", raw_sql);
         return (WriteRoute::Engine, false);
     }
     if stmt.and_then(|stmt| crate::engine::MixedIndexWrite::from_stmt(stmt, true)).is_some_and(|write| {
@@ -3840,6 +3849,12 @@ impl VdbeHost for WriteHost<'_, '_> {
                 2 => hdr.schema_format = val as u32,
                 3 => hdr.default_cache_size = val,
                 4 => hdr.largest_root_btree_page = val as u32,
+                // BTREE_TEXT_ENCODING: sqlite3BtreeUpdateMeta() stores the value as given
+                // (sqlite3StartTable() stamps ENC(db) with the first table)
+                5 => {
+                    hdr.text_encoding_unset = false;
+                    hdr.text_encoding_stored = if val as u32 == hdr.text_encoding { 0 } else { val as u32 };
+                }
                 6 => hdr.user_version = val,
                 7 => hdr.incremental_vacuum_mode = val as u32,
                 8 => hdr.application_id = val,

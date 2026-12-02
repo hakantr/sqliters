@@ -545,9 +545,13 @@ fn test_column_limit_prepare_boundaries() {
             assert!(err.message.contains("too many columns on wide_bad"));
         }
 
-        conn.set_column_limit(4);
+        // C: under SQLITE_LIMIT_COLUMN 4 no table can be created at all: loading the schema
+        // fails ("too many columns on sqlite_master", sqlite_master has 5 columns) and
+        // sqlite3EndTable()'s nested "UPDATE sqlite_master SET <5 columns>" fails with
+        // "too many columns in set list". The table is created before the limit is lowered.
         conn.execute("CREATE TABLE t(c1 INT, c2 INT, c3 INT, c4 INT);")
             .unwrap();
+        conn.set_column_limit(4);
 
         let e_alter = conn
             .prepare("ALTER TABLE t ADD COLUMN c5 INT;")
