@@ -312,20 +312,17 @@ fn convert_compound_select_to_subquery(p: &mut Parse, _w: &mut Walker, sel: Sele
         x.p_e_list = el;
         x.op = TK_SELECT;
         x.p_where = ExprId::NULL;
+        x.p_group_by = ExprListId::NULL;
+        x.p_having = ExprId::NULL;
     }
-    {
-        let n = p.sm(new);
-        n.p_group_by = ExprListId::NULL;
-        n.p_having = ExprId::NULL;
-        n.p_order_by = ExprListId::NULL;
-    }
+    p.sm(new).p_order_by = ExprListId::NULL;
     {
         let x = p.sm(sel);
         x.p_prior = SelectId::NULL;
         x.p_next = SelectId::NULL;
         x.p_with = WithId::NULL;
         x.p_win_defn = WindowId::NULL;
-        x.sel_flags &= !SF_Compound;
+        x.sel_flags &= !(SF_Compound | SF_Distinct);
         x.sel_flags |= SF_Converted;
     }
     let prior = p.s(new).p_prior;
@@ -922,7 +919,7 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
             p.p_with = saved_with;
             return 2;
         }
-    } else if sqlite3_walk_select(p, w, sel) != 0 {
+    } else if select_expander_walk(p, w, sel) != 0 {
         p.p_with = saved_with;
         return 2;
     }
@@ -1140,7 +1137,10 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                     w.e_code = 1; // Turn on Select.selId renumbering
                     if p.src(tab_list).a[i].is_subquery {
                         let sub = p.src(tab_list).a[i].p_subq.as_ref().expect("subquery").p_select;
-                        sqlite3_walk_select(p, w, sub);
+                        let has_compound = p.has_compound;
+                        p.has_compound = true;
+                        select_expander_walk(p, w, sub);
+                        p.has_compound = has_compound;
                     }
                     w.e_code = e_code_orig;
                     p.tabm(tab).view_busy = false;
@@ -1875,18 +1875,30 @@ pub fn sqlite3_generate_column_names(p: &mut Parse, select: SelectId) {
 ///
 /// If anything goes wrong, an error message is written into the Parse. The calling function
 /// can detect the problem by looking at pParse->nErr and/or pParse->db->mallocFailed.
-fn sqlite3_select_expand(p: &mut Parse, sel: SelectId) {
-    let mut w = Walker { x_expr_callback: Some(sqlite3_expr_walk_noop), ..Walker::default() };
+/// `selectExpanderWalk(pWalker, pSelect)`: the first argument is a Walker object created by
+/// sqlite3SelectExpand(). This function uses the walker to expand the SELECT statement passed
+/// as the second argument. If necessary, it also converts any compound SELECT statements that
+/// have COLLATE clauses on ORDER BY expressions to sub-queries. Return the return value of
+/// sqlite3WalkSelect().
+fn select_expander_walk(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
     if p.has_compound {
         w.x_select_callback = Some(convert_compound_select_to_subquery);
         w.x_select_callback2 = None;
-        sqlite3_walk_select(p, &mut w, sel);
+        // (walker.c walks window definitions only when xSelectCallback2 is
+        // sqlite3SelectPopWith)
+        w.walk_win_defn = false;
+        sqlite3_walk_select(p, w, sel);
     }
     w.x_select_callback = Some(select_expander);
     w.x_select_callback2 = Some(sqlite3_select_pop_with);
     w.walk_win_defn = true;
+    sqlite3_walk_select(p, w, sel)
+}
+
+fn sqlite3_select_expand(p: &mut Parse, sel: SelectId) {
+    let mut w = Walker { x_expr_callback: Some(sqlite3_expr_walk_noop), ..Walker::default() };
     w.e_code = 0;
-    sqlite3_walk_select(p, &mut w, sel);
+    select_expander_walk(p, &mut w, sel);
 }
 
 /// `selectAddSubqueryTypeInfo(pWalker, p)`: this is a Walker.xSelectCallback callback for
