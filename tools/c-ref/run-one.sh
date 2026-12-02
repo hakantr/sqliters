@@ -12,6 +12,7 @@ case $kind in
   *)  echo "unknown runner $kind" >&2; exit 2 ;;
 esac
 case $test in /*) ;; *) test=$ROOT/$test ;; esac
+case $out in /*) ;; *) out=$PWD/$out ;; esac
 mkdir -p "$(dirname "$out")" "$ROOT/target/c-ref-runs/tmp"
 tmp=$(mktemp -d "$ROOT/target/c-ref-runs/tmp/run-XXXXXX")
 start=$(date +%s)
