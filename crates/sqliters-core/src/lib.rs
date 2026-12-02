@@ -3156,6 +3156,20 @@ impl ConnectionInner {
         match effective_effect {
             ConflictResolutionEffect::Rollback => {
                 let was_autocommit = self.is_autocommit();
+                // sqlite3VdbeHalt(): a special error (IOERR, INTERRUPT; NOMEM / FULL without a
+                // statement journal) and OE_Rollback inside a transaction call
+                // sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); in autocommit mode, with this
+                // statement the only writer, the transaction ends with
+                // sqlite3RollbackAll(db, SQLITE_OK).
+                let special = matches!(
+                    err.code,
+                    ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::NoMem | ErrorCode::Full
+                );
+                let trip_code = if !special && was_autocommit && summary.other_writers == 0 {
+                    0
+                } else {
+                    extended::SQLITE_ABORT_ROLLBACK
+                };
                 let schema_changed =
                     self.schema_changed_in_tx || self.schema_generation != snap.schema_gen_before;
                 let mut expire_self_unused = false;
@@ -3207,7 +3221,7 @@ impl ConnectionInner {
                         trace_v2: &mut self.trace_v2,
                         publish_mirrors: &mut publish_fn,
                     };
-                    rollback_all_databases(&mut ctx, false)
+                    crate::engine::rollback_all_databases_trip(&mut ctx, false, trip_code)
                 };
                 // vdbeaux.c sqlite3VdbeHalt -> sqlite3RollbackAll(), which returns nothing: a
                 // rollback that fails leaves the pager in its error state, which the next
@@ -3359,7 +3373,8 @@ impl ConnectionInner {
                                     ctx.runtime.last_changes = n;
                                 }
                                 let rb_res = if disp == CommitFailureDisposition::LeaveOpen {
-                                    rollback_all_databases(&mut ctx, false)
+                                    // vdbeCommit() failed: "sqlite3RollbackAll(db, SQLITE_OK)"
+                                    crate::engine::rollback_all_databases_trip(&mut ctx, false, 0)
                                 } else {
                                     Ok(())
                                 };
@@ -3496,11 +3511,8 @@ impl ConnectionInner {
                             if let Some(slot) = self.db_set.slot_mut(db_id)
                                 && let Some(ref mut bt) = slot.btree
                                 && bt.transaction_state() == TransactionState::Write
-                                && let Err(rb_err) = bt.rollback_with_trip(
-                                    extended::SQLITE_ABORT_ROLLBACK,
-                                    write_only,
-                                    retain_read,
-                                )
+                                // autocommit, the only writer: "sqlite3RollbackAll(db, SQLITE_OK)"
+                                && let Err(rb_err) = bt.rollback_with_trip(0, write_only, retain_read)
                             {
                                 return self.poison_with(rb_err);
                             }

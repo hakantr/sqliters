@@ -1715,10 +1715,22 @@ fn exec_detach_database(
     Ok(())
 }
 
-/// Rolls back all active `Read` and `Write` transactions across every slot in `ctx.db_set`.
+/// Rolls back all active `Read` and `Write` transactions across every slot in `ctx.db_set`
+/// (`sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK)`).
 pub(crate) fn rollback_all_databases(
     ctx: &mut ExecContext<'_>,
     reload_schemas_if_changed: bool,
+) -> Result<()> {
+    rollback_all_databases_trip(ctx, reload_schemas_if_changed, extended::SQLITE_ABORT_ROLLBACK)
+}
+
+/// `sqlite3RollbackAll(db, tripCode)`: `trip_code` 0 (SQLITE_OK) saves the cursors of the other
+/// statements instead of tripping them (`sqlite3BtreeRollback`), as `sqlite3VdbeHalt` does for
+/// a statement that fails in autocommit mode.
+pub(crate) fn rollback_all_databases_trip(
+    ctx: &mut ExecContext<'_>,
+    reload_schemas_if_changed: bool,
+    trip_code: i32,
 ) -> Result<()> {
     // main.c `sqlite3RollbackAll`: `db->flags &= ~(SQLITE_DeferFKs|SQLITE_CorruptRdOnly)`.
     ctx.db_set.set_corrupt_rdonly(false);
@@ -1733,7 +1745,14 @@ pub(crate) fn rollback_all_databases(
             let res = match bt.transaction_state() {
                 TransactionState::Open => Ok(()),
                 TransactionState::Read => {
-                    let trip_res = bt.trip_cursors(extended::SQLITE_ABORT_ROLLBACK, write_only);
+                    let trip_res = if trip_code == 0 {
+                        match bt.save_cursors_for_mutation(None, None) {
+                            Ok(()) => Ok(()),
+                            Err(e) => bt.trip_cursors(e.extended_code, false).and(Err(e)),
+                        }
+                    } else {
+                        bt.trip_cursors(trip_code, write_only)
+                    };
                     let end_res = if !retain_read {
                         bt.end_read_if_unused()
                     } else {
@@ -1742,7 +1761,7 @@ pub(crate) fn rollback_all_databases(
                     end_res.and(trip_res)
                 }
                 TransactionState::Write => {
-                    bt.rollback_with_trip(extended::SQLITE_ABORT_ROLLBACK, write_only, retain_read)
+                    bt.rollback_with_trip(trip_code, write_only, retain_read)
                 }
             };
             if let Err(e) = res

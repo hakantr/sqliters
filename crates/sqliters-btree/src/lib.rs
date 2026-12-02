@@ -849,7 +849,22 @@ impl Btree {
         retain_read: bool,
         vacuum_cleanup: Option<(bool, &mut sqliters_pager::VacuumErrorCleanup)>,
     ) -> Result<()> {
-        let trip_res = self.trip_cursors(trip_code, write_only);
+        // sqlite3BtreeRollback(): "if( tripCode==SQLITE_OK ){ rc = tripCode = saveAllCursors(pBt,
+        // 0, 0); if( rc ) writeOnly = 0; }" - with SQLITE_OK the cursors of other statements are
+        // saved (they go on after the rollback); they are tripped only if saving fails.
+        let (trip_code, write_only, save_res) = if trip_code == 0 {
+            match self.save_cursors_for_mutation(None, None) {
+                Ok(()) => (0, write_only, Ok(())),
+                Err(e) => (e.extended_code, false, Err(e)),
+            }
+        } else {
+            (trip_code, write_only, Ok(()))
+        };
+        let trip_res = if trip_code != 0 {
+            save_res.and(self.trip_cursors(trip_code, write_only))
+        } else {
+            Ok(())
+        };
         self.vc_close_all();
         // `btreeClearHasContent`
         self.has_content = None;

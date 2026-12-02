@@ -4034,7 +4034,7 @@ pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Re
             // "sqlite3SystemError(db, rc); p->rc = rc; sqlite3RollbackAll(db, SQLITE_OK);
             //  p->nChange = 0;"
             let had_write_tx = ctx.db_set.any_in_write_transaction();
-            let _ = crate::engine::rollback_all_databases(ctx, true);
+            let _ = crate::engine::rollback_all_databases_trip(ctx, true, 0);
             *ctx.rollback_count += 1;
             *ctx.in_user_btree_tx = false;
             *ctx.schema_changed_in_tx = false;
@@ -4431,7 +4431,7 @@ pub(crate) fn halt_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
     let auto_commit = !*ctx.explicit_tx && !*ctx.implicit_savepoint_tx;
     if !read_only && auto_commit && ctx.activity.other_writers == 0 && ctx.db_set.any_in_write_transaction() {
         let had_write_tx = ctx.db_set.any_in_write_transaction();
-        let _ = crate::engine::rollback_all_databases(ctx, true);
+        let _ = crate::engine::rollback_all_databases_trip(ctx, true, 0);
         *ctx.rollback_count += 1;
         *ctx.in_user_btree_tx = false;
         ctx.deferred_fk_suspects.clear();
