@@ -6,13 +6,14 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
 - **Faz:** 1. F1.1 tamam.
-  - F1.3: bütün CREATE/DROP, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u ve ANALYZE makinede.
+  - F1.3: bütün CREATE/DROP, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u ve ANALYZE makinede. ALTER kalıyor.
   - F1.4: ATTACH/DETACH ve VACUUM makinede.
-  - F1.5: PRAGMA'ların hemen hepsi makinede: sabit satırlı, okuyan, başlık yazan, integrity_check, wal_checkpoint, incremental_vacuum, journal_mode, bilinmeyen pragmalar.
-  - Faz 2'den 6 trunk düzeltmesi port edildi.
+  - F1.5: PRAGMA'ların hemen hepsi makinede.
+  - F1.7: UTF-16 veritabanları makinede; yalnız uygulama collation'ı kayıtlıyken motor.
+  - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d4 (819 dosya C ile tam eşit), `benchmarks/tek-c-yolu/denetim.md`.
+- **Son tek yol denetimi:** d6 (819 dosya C ile tam eşit, `cargo test` 83 başarısızlık), `benchmarks/tek-c-yolu/denetim.md`.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -31,23 +32,22 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **F1.5'in kalanı (küçük):**
-   - argümansız `table_info`, `index_xinfo`, `data_version`, `temp_store`, `foreign_keys`;
-   - `lock_status` ve hata ayıklama bayrakları: C'nin debug derlemesinde var, pragma tablosunda yok (Faz 3, özellik).
-2. **ALTER TABLE (F1.3'ün kalanı):**
-   - tam `OP_ParseSchema` (p5);
-   - `OP_VRename`;
-   - `OP_SqlExec`;
-   - alter.c'nin `sqlite_rename_*` / `sqlite_drop_column` fonksiyonları ("fallback: rtreecheck()" ile aynı yerde reddediliyor).
-3. **Sonra:**
+1. **ALTER TABLE'ı C yoluna almak (F1.3'ün kalanı, sayaçta 68 dosya).** Kod üreteci `alter.rs`'te ALTER'ın kendi kodunu üretiyor. Eksikler:
+   - **alter.c'nin SQL fonksiyonları:** `renameTableFunc`, `renameColumnFunc`, `renameTestFunc`, `dropColumnFunc`, `renameQuotefixFunc`. Bunlar ayrıştırıcının `PARSE_MODE_RENAME` kipinde token eşlemesine (`sqlite3RenameTokenMap`/`sqlite3RenameExprUnmap`/`renameTokenFind`), `renameEditSql`'e ve deyim yürüyücülerine (`renameWalkTrigger`, `renameColumnExprCb`, …) dayanıyor. Bu düzenek kod üretecinde yok; motorun kendi ALTER'ı ayrı bir uygulama. Önce ayrıştırıcıda token eşleme port edilecek, sonra fonksiyonlar. Makine bunları analyze_c/attach_c'deki gibi işaretli FuncDef'lerle çağıracak.
+   - **Makinede:** tam `OP_ParseSchema` (P4 boş, p5 – `renameReloadSchema`), `OP_VRename` (sanal tablo `xRename`), `OP_SqlExec` (ADD COLUMN'un CHECK doğrulaması; iç içe yürütme, C-01).
+2. **Diğer kalanlar (sayaç: `target/c-ref-runs/d6-routes.md`, deyim örnekleri `SQLITERS_ROUTE_SQL=1` ile):**
+   - "generator: sqlite_stat1 was written and not re-read by ANALYZE" (100 deyim);
+   - `rtreecheck()` fonksiyonu (makine `needs_connection` ile çağırabilir);
+   - `lock_status` ve hata ayıklama pragmaları (Faz 3, `SQLITE_DEBUG`);
+   - yetkilendirici (F1.6, C-03);
    - REINDEX;
-   - sayaçta "not routed: Select/Insert/Update/…" kalanları: makinenin hiç denemediği deyimler, nedenleri iz eklenerek bulunacak;
-   - yetkilendirici (F1.6), UTF-16 (F1.7), uygulama collation'ları (F1.8).
-4. **Ölçüm.**
-   - Son tam denetim: d5 (`benchmarks/tek-c-yolu/denetim.md`). Sonraki tam denetim 5–9 adım sonra.
+   - "open blob handle".
+   - Hata senaryolarında (BUSY, IOERR) motorda sayılan deyimler var. Nedeni: okuma işlemi VM'den önce çekirdekte açılıyor; C'de `OP_Transaction`'da. Bu, motorun kaldırılması (F1.12) ile birlikte VM'e taşınacak.
+3. **Ölçüm.**
+   - Son tam denetim: d6. Sonraki tam denetim 5–9 adım sonra. Denetim sırasında makinede başka ağır iş koşulmaz; süre karşılaştırması bozuluyor.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
-   - Paralel geliştirme gerekirse ayrı worktree: `git worktree add ../sqliters-wt` ve `sqlite` için sembolik bağ. Test ikilileri `target/c-ref-runs/bin/<etiket>/` altında `tclsuite`, `testfixture` ve `sqliters` birlikte durmalı.
-5. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d5-cargo-fails.txt`.
+   - Paralel geliştirme gerekirse ayrı worktree (`sqlite` için sembolik bağ; test ikilileri `target/c-ref-runs/bin/<etiket>/` altında birlikte).
+4. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d6-cargo-fails.txt` (83).
 
 ## Yarım iş
 
