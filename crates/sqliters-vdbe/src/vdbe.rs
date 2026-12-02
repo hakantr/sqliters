@@ -315,6 +315,14 @@ pub trait VdbeHost {
     /// `db->xUpdateCallback(db->pUpdateArg, op, zDb, pTab->zName, iRowid)` with `op`
     /// `SQLITE_INSERT` (18), `SQLITE_UPDATE` (23) or `SQLITE_DELETE` (9); `zDb` is the name of
     /// database `i_db`. For `SQLITE_DELETE` the host checks `HasRowid(pTab)`.
+    /// `Btree.hasIncrblobCur`: the connection has incremental-blob handles open.
+    fn has_incrblob(&self) -> bool {
+        false
+    }
+    /// `invalidateIncrblobCursors(p, pgnoRoot, iRow, isClearTable)`: the blob handles on row
+    /// `row` of the table rooted at `root` in database `i_db` (every row when `clear`) are
+    /// invalidated.
+    fn invalidate_incrblob(&mut self, _i_db: usize, _root: u32, _row: i64, _clear: bool) {}
     fn update_hook(&mut self, _op: i32, _i_db: usize, _table: &str, _rowid: i64) -> Result<()> {
         Ok(())
     }
@@ -6007,6 +6015,11 @@ impl Vdbe {
                     c.cache_status = CACHE_STALE;
                     col_cache_ctr = col_cache_ctr.wrapping_add(1);
                     rc?;
+                    // sqlite3BtreeInsert: "if( pCur->pKeyInfo==0 ){ ... if( p->hasIncrblobCur ){
+                    // invalidateIncrblobCursors(p, pCur->pgnoRoot, pX->nKey, 0); }"
+                    if c.is_table && host.has_incrblob() {
+                        host.invalidate_incrblob(c.i_db as usize, c.pgno_root, n_key, false);
+                    }
                     // Invoke the update-hook if required.
                     if let Some(t) = hook_tab {
                         let i_db = c.i_db as usize;
@@ -6239,6 +6252,7 @@ impl Vdbe {
 
                 OP_Delete => {
                     let ci = op.p1 as usize;
+                    let has_incrblob = host.has_incrblob();
                     save_cursors!(ci);
                     let hook_tab = match &op.p4 {
                         P4::Table(t) if host.has_update_hook() => Some(Arc::clone(t)),
@@ -6254,11 +6268,21 @@ impl Vdbe {
                         // (sqlite3BtreeDelete: btreeRestoreCursorPosition of an index cursor)
                         restore_cursor_position(bt, c)?;
                     }
+                    // sqlite3BtreeDelete: "if( pCur->pKeyInfo==0 && p->hasIncrblobCur ){
+                    // invalidateIncrblobCursors(p, pCur->pgnoRoot, pCur->info.nKey, 0); }"
+                    let blob_row = if c.is_table && has_incrblob {
+                        Some(bt.bc_integer_key(&mut c.cur)?)
+                    } else {
+                        None
+                    };
                     let rc = bt.bc_delete(&mut c.cur, op.p5 as u8);
                     c.cache_status = CACHE_STALE;
                     col_cache_ctr = col_cache_ctr.wrapping_add(1);
                     c.seek_result = 0;
                     rc?;
+                    if let Some(row) = blob_row {
+                        host.invalidate_incrblob(c.i_db as usize, c.pgno_root, row, false);
+                    }
                     if op.p2 as u16 & OPFLAG_NCHANGE != 0 {
                         self.n_change += 1;
                         // "if( db->xUpdateCallback && ALWAYS(pTab!=0) && HasRowid(pTab) )"
@@ -6608,6 +6632,11 @@ impl Vdbe {
                         return Err(internal("database has no b-tree"));
                     };
                     let n = bt.bc_clear_table(op.p1 as Pgno, op.p3 != 0)? as i64;
+                    // sqlite3BtreeClearTable: "if( p->hasIncrblobCur ){
+                    // invalidateIncrblobCursors(p, (Pgno)iTable, 0, 1); }"
+                    if host.has_incrblob() {
+                        host.invalidate_incrblob(op.p2 as usize, op.p1 as u32, 0, true);
+                    }
                     if op.p3 != 0 {
                         self.n_change += n;
                         if op.p3 > 0 {

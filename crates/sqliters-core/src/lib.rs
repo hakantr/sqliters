@@ -16272,8 +16272,7 @@ impl Statement {
                     // These can change without expiring a prepared statement.
                     self.c_machine_fixed
                         || (!inner.authorizer.is_some()
-                            && !inner.mutation_pipeline.is_trace_enabled()
-                            && inner.db_set.open_blobs().is_empty())
+                            && !inner.mutation_pipeline.is_trace_enabled())
                 });
                 let machine_write_used = machine_write_ref.is_some();
                 if machine_write_used {

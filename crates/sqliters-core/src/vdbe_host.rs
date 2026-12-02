@@ -2760,11 +2760,6 @@ pub(crate) fn machine_write_program(
         trace("fallback: mutation trace", raw_sql);
         return (WriteRoute::Engine, false);
     }
-    if !inner.db_set.open_blobs().is_empty() {
-        // (an open incremental blob handle: the engine invalidates it when its row changes)
-        trace("fallback: open blob handle", raw_sql);
-        return (WriteRoute::Engine, false);
-    }
     if matches!(stmt, Some(Stmt::CreateIndex(_))) && inner.collations.get_custom("BINARY").is_some() {
         trace("fallback: application-defined BINARY collation", raw_sql);
         return (WriteRoute::Engine, false);
@@ -3997,6 +3992,23 @@ impl VdbeHost for WriteHost<'_, '_> {
             self.ctx.stmt_tx.temp_ddl_expired = self.ctx.stmt_tx.exec_depth <= 1;
         }
         Ok(())
+    }
+
+    fn has_incrblob(&self) -> bool {
+        !self.ctx.db_set.open_blobs().is_empty()
+    }
+
+    fn invalidate_incrblob(&mut self, i_db: usize, root: u32, row: i64, clear: bool) {
+        let Some(slot) = self.ctx.db_set.slot(DatabaseId(i_db)) else { return };
+        let instance = slot.schema_instance_id;
+        let Some(table) = slot.schema.tables.iter().find(|t| t.root_pgno == root).map(|t| t.name.clone()) else {
+            return;
+        };
+        if clear {
+            self.ctx.db_set.expire_blobs_for_table_clear(instance, &table);
+        } else {
+            self.ctx.db_set.expire_blobs_for_row(instance, &table, row);
+        }
     }
 
     fn attach(&mut self, z_file: &str, z_name: &str) -> Result<()> {
