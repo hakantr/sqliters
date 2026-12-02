@@ -681,6 +681,11 @@ pub fn sqlite3_mark_all_shadow_tables_of(p: &mut Parse, tab: TableId) {
 pub fn sqlite3_shadow_table_name(p: &mut Parse, z_name: &str) -> bool {
     let Some(z_tail) = z_name.rfind('_') else { return false };
     let z_copy = &z_name[..z_tail];
+    // sqlite3FindTable() sees the schemas C's connection has loaded; this Parse loads them on
+    // first use, and the callers (sqlite3CheckObjectName()) run before sqlite3ReadSchema().
+    if !p.db.schema_not_loaded && !p.db.init_busy {
+        crate::build_tab::sqlite3_init(p);
+    }
     let tab = crate::schema::sqlite3_find_table(p, z_copy, None);
     if tab.is_null() {
         return false;
