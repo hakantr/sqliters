@@ -11291,6 +11291,7 @@ impl Statement {
                         | Stmt::CreateTrigger(_)
                         | Stmt::CreateTableAs { .. }
                         | Stmt::CreateVirtualTable { .. }
+                        | Stmt::Analyze(_)
                         | Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback { .. }

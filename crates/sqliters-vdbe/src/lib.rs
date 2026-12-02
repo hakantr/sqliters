@@ -2,6 +2,7 @@
 //! disassembler (`EXPLAIN`), and register-based execution machine ported from `sqlite/src/vdbe.c`.
 #![forbid(unsafe_code)]
 
+pub mod analyze_c;
 mod func_c;
 pub mod functions;
 pub mod opcodes;

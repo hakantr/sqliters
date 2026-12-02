@@ -2682,6 +2682,7 @@ pub(crate) fn machine_write_program(
                 | Stmt::CreateTrigger(_)
                 | Stmt::CreateTableAs { .. }
                 | Stmt::CreateVirtualTable { .. }
+                | Stmt::Analyze(_)
                 | Stmt::Begin { .. }
                 | Stmt::Commit
                 | Stmt::Rollback { .. }
@@ -3997,6 +3998,21 @@ impl VdbeHost for WriteHost<'_, '_> {
         let tbl_before = self.ctx.db_set.c_tbl_names();
         crate::engine::vtab_call_destroy(self.ctx, DatabaseId(i_db), name)?;
         self.note_c_schema_change(i_db, &tbl_before, false);
+        Ok(())
+    }
+
+    fn load_analysis(&mut self, i_db: usize) -> Result<()> {
+        // sqlite3AnalysisLoad(): the statistics of sqlite_stat1 replace those of the schema
+        // objects, and the record of C's statistics state follows (c_note_stats)
+        self.ctx.db_set.c_note_analyzed(i_db);
+        if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i_db))
+            && let Some(ref mut bt) = slot.btree
+        {
+            slot.schema.reload_stat1(bt)?;
+        }
+        self.ctx.db_set.c_note_stats(true);
+        *self.ctx.schema_generation = self.ctx.schema_generation.wrapping_add(1);
+        *self.ctx.v1_expire_generation = self.ctx.v1_expire_generation.wrapping_add(1);
         Ok(())
     }
 

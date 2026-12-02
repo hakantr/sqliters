@@ -18,7 +18,9 @@ fn stat_funcdef(name: &str, n_arg: i16) -> Arc<FuncDef> {
         n_arg,
         func_flags: SQLITE_UTF8 as u32,
         name: name.to_owned(),
-        user_data: 0,
+        // (C: pUserData 0; the machine tells analyze.c's FuncDefs apart by this mark, as C
+        // does by their address)
+        user_data: sqliters_vdbe::analyze_c::ANALYZE_STAT_FUNC,
         x_finalize: false,
         x_value: false,
         vtab_scalar: None,

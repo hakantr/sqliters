@@ -470,6 +470,11 @@ pub trait VdbeHost {
     fn vtab_destroy(&mut self, _i_db: usize, _name: &str) -> Result<()> {
         Err(internal("OP_VDestroy is not supported on this host"))
     }
+    /// `OP_LoadAnalysis`: `sqlite3AnalysisLoad(db, iDb)` - read `sqlite_stat1` into the
+    /// schema's tables and indexes.
+    fn load_analysis(&mut self, _i_db: usize) -> Result<()> {
+        Err(internal("OP_LoadAnalysis is not supported on this host"))
+    }
     /// `sqlite3ResetOneSchema(db, iDb, p)` after an error in a statement whose `OP_Destroy`
     /// moved a root page (`resetSchemaOnFault`).
     fn reset_one_schema(&mut self, _i_db: usize) {}
@@ -3232,6 +3237,7 @@ fn unsupported(
                     | OP_Destroy
                     | OP_VCreate
                     | OP_VDestroy
+                    | OP_LoadAnalysis
                     | OP_DropTable
                     | OP_DropIndex
                     | OP_DropTrigger
@@ -6020,6 +6026,10 @@ impl Vdbe {
                     host.vtab_destroy(op.p1 as usize, &name)?;
                 }
 
+                OP_LoadAnalysis => {
+                    host.load_analysis(op.p1 as usize)?;
+                }
+
                 OP_DropTable | OP_DropIndex | OP_DropTrigger => {
                     let name = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
                     host.unlink_schema_object(op.opcode, op.p1 as usize, &name)?;
@@ -7561,7 +7571,10 @@ impl Vdbe {
                     let p2 = op.p2 as usize;
                     let func = &ctx.p_func;
                     let mut out: Mem;
-                    if let Some(callback) = &func.vtab_scalar {
+                    if func.user_data == crate::analyze_c::ANALYZE_STAT_FUNC {
+                        // statInitFuncdef / statPushFuncdef / statGetFuncdef (analyze.c)
+                        out = mem_from_runtime(crate::analyze_c::call(&func.name, &self.a_mem[p2..p2 + argc])?);
+                    } else if let Some(callback) = &func.vtab_scalar {
                         let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc]
                             .iter().map(Mem::to_runtime_value).collect();
                         out = mem_from_runtime(callback.call(&args)?);
