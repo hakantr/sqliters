@@ -2727,9 +2727,7 @@ fn group64_file_sorter_worker_adopts_utf16_encoding_at_step() {
                 rows.push(row.get_i64(0).unwrap());
             }
             assert_eq!(rows, expected, "{encoding}, threads={threads}");
-            if std::env::var_os("SQLITERS_VDBE_EXEC").as_deref() == Some(std::ffi::OsStr::new("1"))
-                && threads == 1
-            {
+            if threads == 1 {
                 assert!(statement.machine_stmt_status(4, false) > 0, "{encoding}");
             }
             statement.reset().unwrap();
@@ -3501,9 +3499,7 @@ fn group65_machine_window_finalizes_accumulator_before_next_partition() {
                              ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM v"
     ).unwrap();
     let machine = stmt.c_program_for_testing().is_some();
-    if std::env::var_os("SQLITERS_VDBE_EXEC").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        assert!(machine);
-    }
+    assert!(machine);
     for (position, expected) in [2, 6, 1].into_iter().enumerate() {
         let StepResult::Row(row) = stmt.step().unwrap() else {
             panic!("missing window result");
@@ -3520,10 +3516,6 @@ fn group65_machine_window_finalizes_accumulator_before_next_partition() {
 #[test]
 fn group65_v1_machine_retains_application_aggregate_callback_error() {
     use sqliters::WindowAggregateInstance;
-
-    if std::env::var_os("SQLITERS_VDBE_EXEC").is_none() {
-        return;
-    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Callback {
@@ -16602,7 +16594,7 @@ fn group65_create_index_progress_callbacks_cancel_and_returning_reprepare() {
     use sqliters::types::RowMutationOp;
     use sqliters::vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
 
-    let is_on = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
+    let is_on = true;
 
     let schema = "PRAGMA foreign_keys=ON;
         CREATE TABLE parent(id INTEGER PRIMARY KEY);
@@ -17302,7 +17294,7 @@ fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
     use sqliters::AuthorizerResult;
     use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};
 
-    let is_on = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
+    let is_on = true;
 
     // 1. Verify 10 / 6 / 2 row profiles (35 / 26 / 17 callbacks, 116 / 80 / 44 VM_STEP, SORT=1)
     //    across UTF-8, UTF-16le, and forced Engine (`authorizer`), recording actual execution path.

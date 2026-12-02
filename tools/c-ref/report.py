@@ -4,6 +4,8 @@
   report.py list                      test files, one per line (repo-relative)
   report.py summary <label>           TSV per file: file status passed total secs failed-names
   report.py compare <ref> <label>...  Markdown: totals and files whose result differs from <ref>
+  report.py routes <label>            Markdown: statements that ran on the engine, by reason
+                                      (runs made with SQLITERS_ROUTE_STATS=1)
 
 Results live in target/c-ref-runs/<label>/ (see run-all.sh).
 """
@@ -142,6 +144,25 @@ def compare(ref, labels):
             print(f'| {name} | {bc} | ' + ' | '.join(cells) + ' |')
 
 
+def routes(label):
+    by_reason = {}
+    files_by_reason = {}
+    for path in glob.glob(os.path.join(RUNS, label, '*.txt')):
+        name = os.path.basename(path)[:-4].replace('__', '/')
+        for line in open(path, errors='replace'):
+            if not line.startswith('route-stats\t'):
+                continue
+            _, count, reason = line.rstrip('\n').split('\t', 2)
+            by_reason[reason] = by_reason.get(reason, 0) + int(count)
+            files_by_reason.setdefault(reason, set()).add(name)
+    print('| Neden | Deyim | Dosya | Örnek dosyalar |')
+    print('|---|---|---|---|')
+    for reason, count in sorted(by_reason.items(), key=lambda kv: (-len(files_by_reason[kv[0]]), -kv[1])):
+        files = sorted(files_by_reason[reason])
+        sample = ', '.join(os.path.basename(f)[:-5] for f in files[:6])
+        print(f'| {reason.replace("|", "/")} | {count} | {len(files)} | {sample} |')
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -150,6 +171,8 @@ def main():
         print('\n'.join(list_files()))
     elif cmd == 'summary' and len(sys.argv) == 3:
         summary(sys.argv[2])
+    elif cmd == 'routes' and len(sys.argv) == 3:
+        routes(sys.argv[2])
     elif cmd == 'compare' and len(sys.argv) >= 4:
         compare(sys.argv[2], sys.argv[3:])
     else:

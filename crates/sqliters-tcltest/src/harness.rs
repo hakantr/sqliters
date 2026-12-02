@@ -5186,8 +5186,7 @@ fn db_eval(
         // virtual tables; a statement reused from the cache is not prepared again)
         // (the engine's executor asks the modules itself when the machine does not run the
         // statement: there the probe stays outside the interpreter, as before)
-        let machine_runs = std::env::var_os("SQLITERS_VDBE_EXEC").is_some();
-        let memo_guard = BestIndexMemoGuard(machine_runs && sqliters_core::begin_best_index_memo());
+        let memo_guard = BestIndexMemoGuard(sqliters_core::begin_best_index_memo());
         let sort_key = (db_id.0, cache_sql(rem).to_owned());
         let cached = eval_statement_cached(host, db_id, rem);
         let sort_count = match EVAL_SORT_COUNTS.with(|m| m.borrow().get(&sort_key).copied()) {
@@ -5200,10 +5199,8 @@ fn db_eval(
                 n
             }
             _ => {
-                let n = if machine_runs {
+                let n = {
                     let _interp_guard = enter_interp_scope(interp);
-                    conn.select_temp_sort_count(rem)
-                } else {
                     conn.select_temp_sort_count(rem)
                 };
                 EVAL_SORT_COUNTS.with(|m| m.borrow_mut().insert(sort_key, n));

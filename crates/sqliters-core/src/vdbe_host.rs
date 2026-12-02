@@ -1,14 +1,13 @@
-//! The connection as the port of C's virtual machine sees it (`sqliters_vdbe::vdbe`), and the
-//! diagnostic switch that routes statements through it.
+//! The connection as the port of C's virtual machine sees it (`sqliters_vdbe::vdbe`).
 //!
-//! Step M1 of the port of C's code generator and VDBE: the machine executes the programs of
-//! `sqliters-codegen` for read statements. The engine's executor and fast paths remain the
-//! execution path; only when the environment variable `SQLITERS_VDBE_EXEC` is set (read once
-//! per process) does a statement run through generator + machine — and then only when the
-//! generator supports the whole statement and every opcode of its program is ported.
-//! `SQLITERS_VDBE_TRACE` (with the switch on) prints `vm: machine :: <sql>` or
-//! `vm: fallback: <reason> :: <sql>` on stderr for every prepared statement. Both variables are
-//! temporary port aids and go away at the switch-over.
+//! Every statement goes to C's path first: the program of `sqliters-codegen` runs on the port
+//! of C's virtual machine. A statement the generator or the machine cannot handle yet still
+//! falls back to the old engine executor; those fallbacks are being removed one by one
+//! (`docs/YOL_HARITASI.md`, phase 1).
+//! - `SQLITERS_VDBE_TRACE` prints `vm: machine :: <sql>` or `vm: fallback: <reason> :: <sql>` on
+//!   stderr for every prepared statement.
+//! - `SQLITERS_ROUTE_STATS` counts the statements that ran on the engine, by fallback reason
+//!   ([`route_stats`]); the Tcl test runner prints the counts at the end of a run.
 
 use std::sync::{Arc, atomic::AtomicI32};
 
@@ -35,14 +34,15 @@ use crate::db_set::{DatabaseSet, TempStoreMode};
 use crate::execution_context::{CollationRegistry, ExecutionContext, FunctionRegistry, ProgressTracker};
 use crate::schema::TableSchema;
 
-/// True if the environment variable `SQLITERS_VDBE_EXEC` is set: statements the generator and
-/// the machine support completely are executed by the machine.
+/// True: statements the generator and the machine support completely are executed by the
+/// machine. Only in-crate tests can still force the engine (`ForceMachine`), until the engine
+/// is removed (phase 1.12).
 pub(crate) fn exec_switch_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("SQLITERS_VDBE_EXEC").is_some());
     #[cfg(test)]
-    let on = FORCE.with(std::cell::Cell::get).unwrap_or(on);
-    on
+    if let Some(on) = FORCE.with(std::cell::Cell::get) {
+        return on;
+    }
+    true
 }
 
 thread_local! {
@@ -97,7 +97,56 @@ fn trace_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("SQLITERS_VDBE_TRACE").is_some())
 }
 
+fn route_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SQLITERS_ROUTE_STATS").is_some())
+}
+
+thread_local! {
+    /// The last fallback reason traced on this thread (only with `SQLITERS_ROUTE_STATS`).
+    static LAST_FALLBACK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Statements that ran on the engine, by fallback reason (only with `SQLITERS_ROUTE_STATS`).
+static ROUTE_STATS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The fallback reason recorded since the last call (and clears it), when route statistics are
+/// on.
+pub(crate) fn take_fallback_reason() -> Option<String> {
+    if !route_stats_on() {
+        return None;
+    }
+    LAST_FALLBACK.with(|r| r.borrow_mut().take())
+}
+
+/// True when route statistics are collected (`SQLITERS_ROUTE_STATS`).
+pub(crate) fn route_stats_enabled() -> bool {
+    route_stats_on()
+}
+
+/// Counts one statement that ran on the engine for `reason`.
+pub(crate) fn note_engine_statement(reason: &str) {
+    if let Ok(mut stats) = ROUTE_STATS.lock() {
+        *stats.entry(reason.to_owned()).or_insert(0) += 1;
+    }
+}
+
+/// Statements that ran on the engine since the process started, by fallback reason, most
+/// frequent first (empty unless `SQLITERS_ROUTE_STATS` is set).
+pub fn route_stats() -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = ROUTE_STATS
+        .lock()
+        .map(|s| s.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .unwrap_or_default();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
 fn trace(what: &str, sql: &str) {
+    if route_stats_on() && what.starts_with("fallback") {
+        LAST_FALLBACK.with(|r| *r.borrow_mut() = Some(what.to_owned()));
+    }
     if trace_on() {
         let first: String = sql.chars().take(200).map(|c| if c == '\n' { ' ' } else { c }).collect();
         eprintln!("vm: {what} :: {first}");

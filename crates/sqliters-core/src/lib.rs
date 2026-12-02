@@ -24,6 +24,7 @@ pub mod schema;
 pub mod trigger;
 mod truth_is;
 pub(crate) mod vdbe_host;
+pub use vdbe_host::route_stats;
 pub mod vtab;
 pub mod window;
 
@@ -7427,6 +7428,10 @@ pub struct Statement {
     compiled_read_schemas: Option<PreparedReadSchemas>,
     c_small_int_bind_mask: u32,
     last_execution_path: &'static str,
+    /// Why the statement would run on the engine (only with `SQLITERS_ROUTE_STATS`).
+    engine_route_reason: Option<String>,
+    /// A step of the statement ran on the engine (only with `SQLITERS_ROUTE_STATS`).
+    ran_on_engine: bool,
     expired: bool,
     c_v1_expired_before_run: bool,
     c_v1_late_drop_expired: bool,
@@ -11371,10 +11376,29 @@ impl Statement {
         // (its `P4_VTAB` operands) are noted for it.
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
-        let result = {
+        let stats = vdbe_host::route_stats_enabled();
+        if stats {
+            vdbe_host::take_fallback_reason();
+        }
+        let mut result = {
             let _opt_mask = compiler::OptMaskGuard::set(inner.c_test_optimization_disable_mask);
             Self::prepare_program_in_session(shared, inner, sql, mode)
         };
+        if stats && let Ok(stmt) = result.as_mut() {
+            stmt.engine_route_reason = Some(vdbe_host::take_fallback_reason().unwrap_or_else(|| {
+                match stmt.stmt.as_ref() {
+                    Some(Stmt::Pragma { name, .. }) => {
+                        format!("not routed: Pragma {}", name.to_ascii_lowercase())
+                    }
+                    Some(s) => {
+                        let kind = format!("{s:?}");
+                        let kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
+                        format!("not routed: {kind}")
+                    }
+                    None => "not routed: (no statement)".to_owned(),
+                }
+            }));
+        }
         let registry = inner.db_set.vtab_registry_mut();
         registry.enter_stmt(prev_stmt);
         match result.as_ref().ok().and_then(|stmt| stmt.handle_id) {
@@ -12202,6 +12226,8 @@ impl Statement {
             compiled_read_schemas,
             c_small_int_bind_mask,
             last_execution_path: "none",
+            engine_route_reason: None,
+            ran_on_engine: false,
             expired: false,
             c_v1_expired_before_run: false,
             c_v1_late_drop_expired: false,
@@ -13458,6 +13484,9 @@ impl Statement {
     /// connection lease, preserves bound parameters, and starts a fresh execution.
     pub fn step(&mut self) -> Result<StepResult> {
         let res = self.step_inner();
+        if self.last_execution_path == "engine" && self.engine_route_reason.is_some() {
+            self.ran_on_engine = true;
+        }
         self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
         res.map_err(|e| self.shared.c_errmsg(e))
     }
@@ -18870,6 +18899,11 @@ fn try_fast_compiled_main_write_fields(
 
 impl Drop for Statement {
     fn drop(&mut self) {
+        if self.ran_on_engine
+            && let Some(reason) = &self.engine_route_reason
+        {
+            vdbe_host::note_engine_statement(reason);
+        }
         let Some(hid) = self.handle_id.take() else {
             return;
         };

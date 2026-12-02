@@ -86,6 +86,22 @@ Kaynak 3.54.1'den trunk'a geçince Rust testlerinde ortaya çıkan farklar (F0.6
 - [ ] **T-06** `ALTER TABLE ADD COLUMN … CHECK(...)` trunk'ta var olan satırları tarayıp CHECK'i doğruluyor (2026-11-13). Rust'ta da port edilecek.
   - `tests/phase2_ast_runtime_subtype.rs` `integrity_check_distinguishes_blob_defaults_from_stored_values` bu yolla tohum dosya kuruyordu. Trunk C artık "CHECK constraint failed" veriyor; testin tohumu başka bir yolla kurulmalı.
 
+## Y — Varsayılan yol C yolu olunca `cargo test`'te açığa çıkanlar (F1.1, 2026-12-02)
+
+Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl tam koşusunda (`f11`) bu dosyalar zaten C yolunda başarısızdı; yani F1.1 yeni hata getirmedi, motorun örttüğünü gösterdi.
+
+- [ ] **Y-01 Uygulama collation'ları (30 test).**
+  - Testler: `tests/phase*` içindeki `group64_*` (29) ve `test_group21_fallible_and_panicking_collation_error_propagation_and_rollback`.
+  - Belirtiler:
+    - hatalı ya da paniğe giren collation geri çağrısının hatası sorguya yansımıyor (`unwrap_err` → `Ok`);
+    - tutulan geri çağrı sırası farklı;
+    - `group64_registered_binary_rowid_update_seeks_old_key_once`'ta SQLITE_CORRUPT var.
+  - F1.8 ve C-23 ile kapanır.
+- [ ] **Y-02 `integrity_check` prepare yaşam döngüsü (4 test).** `sqliters-core` `tests::main_check_pragma_*` ×3 ve `main_integrity_check_has_c_one_shot_prepare_lifecycle`. F1.5 ile kapanır.
+- [ ] **Y-03 Tcl sarmalayıcıları.** `window1` (T-03), `with2`, `json502`, `altertrig` (T-02), `tempdb2` (T-05), `fts5limits`, `fts5secure`, `collate7` (`test_collation_v2_comparator_and_destructor_order`).
+- [ ] **Y-04** `step4b_before_after_firing_order_old_new_rowid_affinities_generated_and_counters` (tetikleyici sayaçları).
+- [ ] **Y-05** `test_without_rowid_virtual_table_single_and_composite_pk` (sanal tablo hatası beklenirken `Ok`).
+
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
 - [ ] **M-01** VM sayaçları: `stmt_status` VM_STEP/SORT/AUTOINDEX, `sqlite_search_count`, `sqlite_found_count`, FULLSCAN_STEP. Testler: where, where9, autoindex1, fkey2-15, interrupt, notnull2, nulls1, pushdown, incrblob-2.x.9, rowid-4.5, like-9.2/10.x.

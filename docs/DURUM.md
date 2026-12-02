@@ -5,7 +5,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 ## Son durum
 
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
-- **Faz:** 0 tamam; Faz 1 başlıyor.
+- **Faz:** 1 (F1.1 tamam). Varsayılan yol C'nin yolu; motor yalnız düşüş durumlarında çalışıyor.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
 - **Son tam denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
@@ -26,14 +26,24 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **F1.1** Varsayılan yol C'nin yolu olsun.
-   - `SQLITERS_VDBE_EXEC` kalkar; `vdbe_host::exec_switch_on` her zaman doğru döner, `#[cfg(test)]` zorlama F1.12'ye kadar kalır.
-   - Motora düşüşler nedenleriyle sayılır. Bugünkü `trace("fallback: …")` noktalarına ek olarak çekirdeğin hiç yönlendirmediği deyim türleri de sayılır. Sayaç ortam değişkeniyle açılır ve tclsuite sonunda özet basar.
-   - Ardından tam koşu yapılır ve "neden → dosya" tablosu `benchmarks/tek-c-yolu/` altına yazılır.
-   - İlk hedef, yalnız motor hattında C ile eşit olan 6 dosya: `in7`, `orderby1`, `seekscan1`, `selectE`, `tkt3922`, `unionall3`.
-2. Workspace testlerinde bilinen başarısızlıklar şunlar; başka başarısızlık gerilemedir:
-   - T-01…T-06 (trunk farkları);
-   - M-11 (`int_kernel`, motor).
+1. **Faz 2, testi başarısız olan trunk düzeltmeleri (C commit'i → Rust portu):**
+   - unionall3 → 935f63e (`select.c` `srcListHasCoroutine`; yama hazır: oturum scratchpad'inde `fix_unionall3.py`);
+   - selectE → c788573/34a05a3;
+   - in7 → c143087/e55553e;
+   - orderby1 → 3863fd3;
+   - tkt3922 → ac429ff;
+   - seekscan1 → 0ccc01d.
+2. **F1.x, en çok dosyayı etkileyen düşüş nedenleri** (`benchmarks/tek-c-yolu/f11-dusus-nedenleri.md`):
+   - CREATE/DROP TABLE, CREATE VIRTUAL TABLE, VIEW/TRIGGER (F1.3);
+   - `integrity_check` ve diğer PRAGMA'lar (F1.5);
+   - EXPLAIN (F1.11);
+   - `randstr` gibi test fonksiyonları (F1.8).
+3. **Workspace testleri.** Bilinen başarısızlıklar:
+   - T-01…T-06;
+   - Y-01…Y-05;
+   - M-11.
+
+   Başka başarısızlık gerilemedir. Liste: `target/c-ref-runs/f11-cargo-fails.txt`.
 
 ## Yarım iş
 

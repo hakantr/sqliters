@@ -488,6 +488,10 @@ fn main() {
         sub_passed + sub_failed,
         sub_failed
     );
+    // `SQLITERS_ROUTE_STATS`: statements that still ran on the engine, by fallback reason.
+    for (reason, count) in sqliters_core::route_stats() {
+        println!("route-stats\t{count}\t{reason}");
+    }
     if files_failed > 0 {
         std::process::exit(1);
     }

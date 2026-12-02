@@ -58,10 +58,12 @@ Motor envanteri (2026-12-02):
 
 Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni C portuyla kapatılır. Bir kategori bitince ona ait motor kodu silinir. En sonda motor tamamen kalkar.
 
-- [ ] **F1.1 Varsayılan yol C'nin yolu.**
-  - `SQLITERS_VDBE_EXEC` kalkar; makine her zaman denenir.
-  - Motora her düşüş nedeniyle birlikte sayılır (`fallback:` izi + sayaç).
-  - Taban koşusunda "neden → test dosyası" tablosu çıkarılır. Bu tablo F1.2–F1.10'un iş listesidir.
+- [x] **F1.1 Varsayılan yol C'nin yolu.**
+  - `SQLITERS_VDBE_EXEC` kalktı; makine her zaman denenir.
+  - Motora her düşüş nedeniyle birlikte sayılır (`SQLITERS_ROUTE_STATS=1`, tclsuite sonunda `route-stats` satırları).
+  - Tam koşu `f11`, `taban-rsv` ile dosya dosya aynı. Neden tablosu: `benchmarks/tek-c-yolu/f11-dusus-nedenleri.md`.
+  - `cargo test`'te açığa çıkanlar `docs/ACIK_MADDELER.md` Y-01…Y-05'te.
+  - Yalnız motorda C ile eşit 6 dosyanın hepsi trunk'ta değişmiş testler; Faz 2'de C düzeltme commit'leri port edilerek kapanır (unionall3 → 935f63e, selectE → c788573/34a05a3, in7 → c143087/e55553e, orderby1 → 3863fd3, tkt3922 → ac429ff, seekscan1 → 0ccc01d).
 - [ ] **F1.2 Prepare = C prepare.**
   - Motorun prepare işi kalkar: `validate_and_infer_columns`, `driver` yetki yürüyüşü, `truth_is`, `compiler`/`fast_read` derlemesi (`lib.rs` `compile_parsed_stmt`).
   - Sütun meta verisi, hata metni ve deyim sınıfı (`readonly`, `isexplain`) kod üreticisinden gelir (prepare.c, `sqlite3LockAndPrepare`).
