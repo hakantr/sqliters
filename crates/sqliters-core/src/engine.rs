@@ -2177,7 +2177,7 @@ pub(crate) fn classify_stmt_category(stmt: &Stmt) -> StmtCategory {
             "TABLE_INFO" | "TABLE_XINFO" if value.is_none() => StmtCategory::NoLockPragma,
             "INTEGRITY_CHECK" | "QUICK_CHECK" | "PAGE_COUNT" | "MAX_PAGE_COUNT"
             | "FREELIST_COUNT" | "FOREIGN_KEY_LIST" | "FOREIGN_KEY_CHECK" | "TABLE_INFO"
-            | "TABLE_XINFO" | "INDEX_LIST" | "INDEX_INFO" => StmtCategory::Read,
+            | "TABLE_XINFO" | "INDEX_LIST" | "INDEX_INFO" | "INDEX_XINFO" | "DATA_VERSION" => StmtCategory::Read,
             "INCREMENTAL_VACUUM" => StmtCategory::IncrementalVacuum,
             "USER_VERSION" | "APPLICATION_ID" | "DEFAULT_CACHE_SIZE" | "SCHEMA_VERSION" => {
                 if value.is_some() {
