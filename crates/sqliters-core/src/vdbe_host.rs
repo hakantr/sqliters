@@ -3982,6 +3982,22 @@ impl VdbeHost for WriteHost<'_, '_> {
         crate::engine::detach_func(self.ctx, z_name)
     }
 
+    fn vacuum(&mut self, i_db: usize, into: Option<Value>) -> Result<()> {
+        use crate::engine::{run_vacuum, VacuumFail, VacuumInto, VacuumTarget};
+        match run_vacuum(self.ctx, VacuumTarget::Index(i_db), into.map(VacuumInto::Value)) {
+            Ok(_) => Ok(()),
+            Err(VacuumFail::Clean(e)) => Err(e),
+            Err(VacuumFail::LockRecoveryPending(e)) => {
+                self.ctx.stmt_tx.vacuum_fail = Some(1);
+                Err(e)
+            }
+            Err(VacuumFail::Poison(e)) => {
+                self.ctx.stmt_tx.vacuum_fail = Some(2);
+                Err(e)
+            }
+        }
+    }
+
     fn incr_vacuum(&mut self, i_db: usize) -> Result<bool> {
         let bt = self
             .btree(i_db)
@@ -4469,6 +4485,42 @@ fn with_write_host<R>(
         }
     }
     result
+}
+
+/// Runs C's VACUUM program (sqlite3Vacuum: the INTO expression, then OP_Vacuum). The failure
+/// keeps the kind `run_vacuum` gave it.
+pub(crate) fn run_vacuum_program(
+    ctx: &mut ExecContext<'_>,
+    prog: &Arc<Program>,
+    params: (&[Value], &[Option<TextEncoding>]),
+    sql: &str,
+) -> std::result::Result<crate::engine::QueryOutput, crate::engine::VacuumFail> {
+    use crate::engine::VacuumFail;
+    let encoding = ctx.encoding();
+    let mut vm = Vdbe::new(Arc::clone(prog));
+    vm.rewind();
+    bind_machine_parameters(&mut vm, params, encoding);
+    vm.trace_sql(sql);
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
+    let r = loop {
+        match vm.exec(&mut host) {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    if vm.not_halted {
+        vm.halt(&mut host);
+    }
+    host.ctx.progress.add_ops(vm.n_vm_step);
+    match r {
+        Ok(()) => Ok(crate::engine::QueryOutput::default()),
+        Err(e) => Err(match host.ctx.stmt_tx.vacuum_fail.take() {
+            Some(1) => VacuumFail::LockRecoveryPending(e),
+            Some(2) => VacuumFail::Poison(e),
+            _ => VacuumFail::Clean(e),
+        }),
+    }
 }
 
 /// Step a nested point write while leaving the enclosing statement's journal

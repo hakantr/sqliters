@@ -7475,6 +7475,8 @@ pub struct Statement {
     /// default_cache_size changes the cache at prepare; only this cookie is written on step.
     c_prepared_default_cache: Option<i32>,
     c_prepared_auto_vacuum: Option<PreparedAutoVacuum>,
+    /// C's VACUUM program (`sqlite3Vacuum`), run by the VACUUM lease
+    c_vacuum: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
 }
 
 impl fmt::Debug for Statement {
@@ -9270,6 +9272,20 @@ fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>,
         return Ok(None);
     }
     Ok(prepare_pragma_program(inner, sql)?.map(|program| Arc::new(*program)))
+}
+
+/// `sqlite3Vacuum`: C's VACUUM program (the INTO expression, then OP_Vacuum).
+fn prepare_vacuum_program(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
+    -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
+{
+    if inner.authorizer.is_some() || !matches!(stmt, Some(Stmt::Vacuum { .. })) {
+        return Ok(None);
+    }
+    let Some(program) = prepare_pragma_program(inner, sql)? else { return Ok(None); };
+    if sqliters_vdbe::vdbe::unsupported_reason_write(&program).is_some() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(*program)))
 }
 
 fn finish_pragma_prepare(
@@ -11900,6 +11916,7 @@ impl Statement {
             None
         };
         let c_integer_collation = prepare_integer_collation_select(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
+        let c_vacuum = prepare_vacuum_program(inner, stmt_opt.as_ref(), &raw_sql)?;
         let c_header_write = prepare_header_write_pragma(inner, stmt_opt.as_ref(), &raw_sql)?;
         let (c_prepared_default_cache, c_prepared_auto_vacuum) = if c_header_write.is_some() {
             (None, None)
@@ -12330,6 +12347,7 @@ impl Statement {
             c_prepared_pragma,
             c_prepared_default_cache,
             c_prepared_auto_vacuum,
+            c_vacuum,
         })
     }
 
@@ -13307,6 +13325,7 @@ impl Statement {
                 inner, parsed_stmt.as_ref(), &self.raw_sql, c_row_pragma.is_some(),
             )?;
             let c_integer_collation = prepare_integer_collation_select(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
+            self.c_vacuum = prepare_vacuum_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
             let c_header_write = if self.c_machine_fixed {
                 None
             } else {
@@ -14988,6 +15007,9 @@ impl Statement {
                     unreachable!("StmtCategory::Vacuum requires Stmt::Vacuum");
                 };
                 inner.activity.start(hid, true, true);
+                if self.c_vacuum.is_some() {
+                    self.last_execution_path = "vdbe";
+                }
                 let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let mut expire_self_only = false;
                 let mut stmt_tx = StmtTxTracker::default();
@@ -14996,13 +15018,19 @@ impl Statement {
                     summary,
                     &mut stmt_tx,
                     &mut expire_self_only,
-                    |ctx| {
-                        engine::exec_vacuum_checked(
+                    |ctx| match &self.c_vacuum {
+                        Some(prog) => vdbe_host::run_vacuum_program(
+                            ctx,
+                            prog,
+                            (&self.params, &self.param_text_encodings),
+                            &self.raw_sql,
+                        ),
+                        None => engine::exec_vacuum_checked(
                             ctx,
                             vac_schema.as_deref(),
                             vac_into.as_ref(),
                             &self.params,
-                        )
+                        ),
                     },
                 );
                 inner.activity.remove(hid);

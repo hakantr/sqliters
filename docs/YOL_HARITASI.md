@@ -82,6 +82,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.
 - [ ] **F1.4 ATTACH/DETACH ve VACUUM.**
   - [x] ATTACH/DETACH makinede: `codeAttach`'in programı `sqlite_attach`/`sqlite_detach`'i (`attachFunc`/`detachFunc` portları, `engine::attach_func`/`detach_func`) bağlantı bağlamıyla çağırıyor. 98 dosya d4 ile aynı.
+  - [x] VACUUM makinede: `sqlite3Vacuum`'un programı (INTO ifadesi, sonra `OP_Vacuum`) çalışıyor. `OP_Vacuum`, `engine::run_vacuum`'u (`sqlite3RunVacuum` girişi) bağlantı bağlamıyla çağırıyor. Yeniden kurma motorun görüntü kurucusunda kalıyor; C'nin `execSql` yolu (`OP_SqlExec`) C-01 ile gelecek. 57 dosya d4 ile aynı.
   - ATTACH/DETACH: attach.c'nin `sqlite_attach`/`sqlite_detach` fonksiyonları.
   - VACUUM: `OP_Vacuum` → `sqlite3RunVacuum` (vacuum.c, `OP_SqlExec`).
 - [ ] **F1.5 PRAGMA'ların tamamı pragma.c portundan.**

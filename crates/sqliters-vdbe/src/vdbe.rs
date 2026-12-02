@@ -115,6 +115,11 @@ pub trait VdbeHost {
     fn detach(&mut self, _z_name: &str) -> Result<()> {
         Err(internal("vdbe: sqlite_detach needs the connection"))
     }
+    /// `sqlite3RunVacuum(&p->zErrMsg, db, iDb, pOut)`: `into` is the value of the register
+    /// OP_Vacuum P2 names (VACUUM INTO).
+    fn vacuum(&mut self, _i_db: usize, _into: Option<Value>) -> Result<()> {
+        Err(internal("vdbe: OP_Vacuum needs the connection"))
+    }
     fn incr_vacuum(&mut self, _i_db: usize) -> Result<bool> {
         Err(internal("vdbe: OP_IncrVacuum needs the host's btree"))
     }
@@ -3155,6 +3160,7 @@ fn unsupported(
                 | OP_MaxPgcnt
                 | OP_Checkpoint
                 | OP_IncrVacuum
+                | OP_Vacuum
                 | OP_ReopenIdx
                 | OP_OpenRead
                 | OP_OpenDup
@@ -6023,6 +6029,13 @@ impl Vdbe {
                             "cannot commit - no transaction is active"
                         },
                     ));
+                }
+
+                OP_Vacuum => {
+                    // "rc = sqlite3RunVacuum(&p->zErrMsg, db, pOp->p1, pOp->p2 ? &aMem[pOp->p2] : 0);
+                    // if( rc ) goto abort_due_to_error;"
+                    let into = (op.p2 != 0).then(|| self.a_mem[op.p2 as usize].to_value());
+                    host.vacuum(op.p1 as usize, into)?;
                 }
 
                 OP_IncrVacuum => {

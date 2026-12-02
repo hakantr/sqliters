@@ -988,7 +988,7 @@ impl Program {
     pub fn needs_connection(&self) -> bool {
         self.uses_vtab()
             || self.a_op.iter().any(|op| {
-                op.opcode == crate::opcodes::OP_Checkpoint
+                matches!(op.opcode, crate::opcodes::OP_Checkpoint | crate::opcodes::OP_Vacuum)
                     || matches!(&op.p4, P4::FuncCtx(c)
                         if matches!(c.p_func.user_data, crate::attach_c::ATTACH_FUNC | crate::attach_c::DETACH_FUNC))
             })

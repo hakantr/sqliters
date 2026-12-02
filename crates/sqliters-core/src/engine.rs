@@ -427,6 +427,9 @@ pub struct StmtTxTracker {
     /// (attachFunc -> sqlite3Init) the column collating-sequence names of every catalog, for
     /// the connection's registry once the statement is done
     pub c_collation_entries: Vec<String>,
+    /// How the VACUUM that OP_Vacuum ran failed (`VacuumFail`): 1 lock recovery pending,
+    /// 2 poison; `None` for a clean failure
+    pub vacuum_fail: Option<u8>,
 }
 
 impl StmtTxTracker {
@@ -52924,6 +52927,28 @@ pub(crate) fn exec_vacuum_checked(
     into: Option<&Expr>,
     params: &[Value],
 ) -> std::result::Result<QueryOutput, VacuumFail> {
+    run_vacuum(ctx, VacuumTarget::Schema(vac_schema), into.map(|e| VacuumInto::Expr(e, params)))
+}
+
+/// The database a VACUUM rebuilds: named, or by index (OP_Vacuum P1).
+pub(crate) enum VacuumTarget<'a> {
+    Schema(Option<&'a str>),
+    Index(usize),
+}
+
+/// The file name of VACUUM INTO: an expression the engine evaluates, or the value C's program
+/// computed (the register OP_Vacuum P2 names).
+pub(crate) enum VacuumInto<'a> {
+    Expr(&'a Expr, &'a [Value]),
+    Value(Value),
+}
+
+/// `sqlite3RunVacuum(pzErrMsg, db, iDb, pOut)` (vacuum.c).
+pub(crate) fn run_vacuum(
+    ctx: &mut ExecContext<'_>,
+    target: VacuumTarget<'_>,
+    into: Option<VacuumInto<'_>>,
+) -> std::result::Result<QueryOutput, VacuumFail> {
     if !is_in_autocommit(ctx) {
         return Err(VacuumFail::Clean(SqliteError::new(
             ErrorCode::Error,
@@ -52936,10 +52961,13 @@ pub(crate) fn exec_vacuum_checked(
             "cannot VACUUM - SQL statements in progress",
         )));
     }
-    let db_id = ctx
-        .db_set
-        .resolve_schema_or_err(vac_schema)
-        .map_err(VacuumFail::Clean)?;
+    let db_id = match target {
+        VacuumTarget::Schema(vac_schema) => ctx
+            .db_set
+            .resolve_schema_or_err(vac_schema)
+            .map_err(VacuumFail::Clean)?,
+        VacuumTarget::Index(i_db) => DatabaseId(i_db),
+    };
 
     if db_id == DatabaseId::TEMP && !ctx.db_set.is_temp_open() {
         if into.is_none() {
@@ -52951,7 +52979,7 @@ pub(crate) fn exec_vacuum_checked(
             .map_err(VacuumFail::Clean)?;
     }
 
-    if let Some(into_expr) = into {
+    if let Some(into_expr) = &into {
         let opened_read = {
             let slot = ctx
                 .db_set
@@ -52984,7 +53012,10 @@ pub(crate) fn exec_vacuum_checked(
                     .ok_or_else(|| SqliteError::misuse("vacuum btree closed"))?;
                 slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name)?;
             }
-            let out_val = eval_expr(ctx, into_expr, params, &[], &CteStore::default(), None)?;
+            let out_val = match into_expr {
+                VacuumInto::Expr(e, params) => eval_expr(ctx, e, params, &[], &CteStore::default(), None)?,
+                VacuumInto::Value(v) => v.clone(),
+            };
             let Value::Text(out_name) = out_val else {
                 return Err(SqliteError::new(ErrorCode::Error, "non-text filename"));
             };
