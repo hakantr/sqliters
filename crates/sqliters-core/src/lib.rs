@@ -16108,7 +16108,13 @@ impl Statement {
                         self.stmt.as_ref(),
                         Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
                     );
-                    if !stmt_is_dml && (!inner.is_autocommit() || pre_summary.other_writers > 0) {
+                    // C's program opens a statement transaction only with a statement journal
+                    // (OP_Transaction: "if( p->usesStmtJournal && ... ) sqlite3BtreeBeginStmt"),
+                    // and ExecContext::ensure_write_db opens it then. A subsavepoint opened here
+                    // for a program without one would never be closed, and a later ROLLBACK TO
+                    // would return to it.
+                    let stmt_journal = self.c_machine_write.as_ref().is_none_or(|p| p.uses_stmt_journal);
+                    if !stmt_is_dml && stmt_journal && (!inner.is_autocommit() || pre_summary.other_writers > 0) {
                         let sp_idx = inner.savepoints.len();
                         let ensure_res = inner
                             .db_set
@@ -22496,6 +22502,8 @@ mod c_align_v1_tests;
 mod c_align_v2_tests;
 #[cfg(test)]
 mod c_align_v3_tests;
+#[cfg(test)]
+mod tek_c_yolu_tests;
 #[cfg(test)]
 mod c_align_m1_tests;
 #[cfg(test)]
