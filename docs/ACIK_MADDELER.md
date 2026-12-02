@@ -73,7 +73,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - Port edilecekler: bu fonksiyonlar pager/btree'de C'deki adlarıyla; sahneleme ve `coordinated_journal_mode` kalkar. Testler: jrnlmode*, wal*, e_walckpt, attach4.
 
 - [ ] **P-01 Kod üretecinin şeması deyimler arasında kalıcı değil.** C şemayı bağlantı boyunca bir kez ayrıştırır (`DB_SchemaLoaded`). Rust kod üreteci ise her hazırlamada bütün `sqlite_schema` satırlarını yeniden ayrıştırıyor (`build_tab::init_parse`). Çok tablolu şemalarda her deyim O(n) oluyor; table.test (2000 tablo) d1'de 59 s, d2'de 110 s. Faz 7'de kalıcı şema (C'nin `Schema` nesnesi) port edilecek.
-- [ ] **P-02 aggorderby.test C'de 1 sn'nin altında, Rust'ta ~980 sn.** d4 ve d5 ikilileri aynı (988 / 981 sn); C ise 1 sn'nin altında. Patolojik bir yol var; ölçülüp nedeni bulunacak (Faz 7, ama boyutu yüzünden öncelikli). Benzer büyük oranlar: rtree4 (C 75 sn, Rust ~1070 sn), sqllimits1 (C 2 sn, Rust ~570 sn).
+- [ ] **P-02 rtree4.test C'de 75 sn, Rust'ta ~1000 sn.** (`aggorderby` ve `sqllimits1`'in yavaşlığı koşucunun karesel `lappend`'inden geliyordu; 2026-12-03'te düzeldi: 973 → 8 sn, 565 → 98 sn.) rtree4'ün nedeni ayrıca ölçülecek (Faz 7).
 
 ## T — Trunk farkları (Faz 2'de port edilecek)
 

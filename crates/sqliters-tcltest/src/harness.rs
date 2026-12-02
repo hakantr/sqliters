@@ -9871,7 +9871,7 @@ impl Drop for TclFunctionDestructor {
             if let Ok(text) = interp.eval(&self.0) {
                 FUNCTION_DESTRUCTOR_RESULTS.with(|stack| {
                     if let Some(slot) = stack.borrow_mut().last_mut() {
-                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray });
+                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false });
                     }
                 });
             }
@@ -10771,6 +10771,7 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
         TclScalar {
             text: bytes.iter().copied().map(char::from).collect(),
             bytearray: true,
+            canonical_list: false,
         }
     } else {
         value_to_tcl_str(value, nullvalue).into()

@@ -106,6 +106,18 @@ pub fn format_list<S: AsRef<str>>(items: &[S]) -> String {
     out
 }
 
+/// Appends `items` to the canonical list `out` (the result of [`format_list`]): the same text
+/// as formatting the whole list again, without parsing `out`.
+pub fn append_list_elems<S: AsRef<str>>(out: &mut String, items: &[S]) {
+    for item in items {
+        let first = out.is_empty();
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(&format_list_elem_at(item.as_ref(), first));
+    }
+}
+
 /// Formats a single element for a canonical TCL list.
 pub fn format_list_elem(s: &str) -> String {
     format_list_elem_at(s, true)

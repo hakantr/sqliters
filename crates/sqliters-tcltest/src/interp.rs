@@ -46,11 +46,14 @@ pub type TclResult<T> = Result<T, TclControl>;
 pub(crate) struct TclScalar {
     pub(crate) text: String,
     pub(crate) bytearray: bool,
+    /// `text` is a canonical list that `lappend` built (`format_list` of its own elements):
+    /// appending to it does not need the list parsed again.
+    pub(crate) canonical_list: bool,
 }
 
 impl From<String> for TclScalar {
     fn from(text: String) -> Self {
-        Self { text, bytearray: false }
+        Self { text, bytearray: false, canonical_list: false }
     }
 }
 
@@ -1664,6 +1667,7 @@ impl<'scope> TclInterp<'scope> {
             frame.vars.insert(pname.clone(), VarSlot::Scalar(TclScalar {
                 text: val,
                 bytearray: bytearrays.get(i).copied().unwrap_or(false),
+                canonical_list: false,
             }));
         }
 
@@ -1714,6 +1718,7 @@ impl<'scope> TclInterp<'scope> {
             [name, text] => self.set_scalar(name, TclScalar {
                 text: text.clone(),
                 bytearray: bytearrays.get(1).copied().unwrap_or(false),
+                canonical_list: false,
             }),
             _ => return Err(TclControl::Error(
                 "wrong # args: should be \"set varName ?newValue?\"".to_string(),
@@ -1786,15 +1791,24 @@ impl<'scope> TclInterp<'scope> {
                 "wrong # args: should be \"lappend varName ?value ...?\"".to_string(),
             ));
         }
-        let mut items = match self.get_var(&args[0]) {
-            Ok(s) => parse_list(&s).map_err(TclControl::Error)?,
-            Err(_) => Vec::new(),
+        // (Tcl_ListObjAppendElement keeps the list representation; a value lappend built is a
+        // canonical list, so the new elements are formatted onto its text)
+        let formatted = match self.get_scalar(&args[0]) {
+            Ok(current) if current.canonical_list && !current.bytearray => {
+                let mut text = current.text;
+                crate::list::append_list_elems(&mut text, &args[1..]);
+                text
+            }
+            Ok(current) => {
+                let mut items = parse_list(&current.text).map_err(TclControl::Error)?;
+                items.extend(args[1..].iter().cloned());
+                format_list(&items)
+            }
+            Err(_) => format_list(&args[1..]),
         };
-        for v in &args[1..] {
-            items.push(v.clone());
-        }
-        let formatted = format_list(&items);
-        self.set_var(&args[0], formatted).map_err(TclControl::Error)
+        self.set_scalar(&args[0], TclScalar { text: formatted, bytearray: false, canonical_list: true })
+            .map(|value| value.text)
+            .map_err(TclControl::Error)
     }
 
     fn cmd_trace(&mut self, args: &[String]) -> TclResult<String> {
@@ -2304,7 +2318,7 @@ impl<'scope> TclInterp<'scope> {
             && !var_name.is_empty()
         {
             let bytearray = matches!(code, 0 | 2) && self.last_result_is_bytearray;
-            self.set_scalar(var_name, TclScalar { text: val, bytearray })
+            self.set_scalar(var_name, TclScalar { text: val, bytearray, canonical_list: false })
                 .map_err(TclControl::Error)?;
         }
         self.last_result_is_bytearray = false;

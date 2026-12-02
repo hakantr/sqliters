@@ -325,6 +325,7 @@ impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
                 let value = TclScalar {
                     text: text.clone(),
                     bytearray: types.get(1).copied().unwrap_or(false),
+                    canonical_list: false,
                 };
                 self.context.set_auxdata(Box::new(value));
                 Ok(String::new())
