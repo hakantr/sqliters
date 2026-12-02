@@ -430,15 +430,23 @@ impl Mem {
         self.flags = (self.flags & !(MEM_TYPE_MASK | MEM_ZERO)) | f;
     }
 
-    /// `sqlite3VdbeIntegerAffinity`
-    pub fn integer_affinity(&mut self) {
+    /// `sqlite3VdbeIntegerAffinity(pMem, bFromText)`: the MEM is already a MEM_Real or
+    /// MEM_IntReal. Try to make it a MEM_Int if we can: only if the REAL has no fractional part
+    /// and the value can be exactly expressed as a signed 64-bit integer.
+    ///
+    /// `from_text` is true if the MEM was originally text. Then -9223372036854775808.0 is not
+    /// converted: text with that value would already have become an integer, so the original
+    /// text was some nearby value with the same IEEE 754 representation. A value that started
+    /// out as REAL may become -9223372036854775808.
+    pub fn integer_affinity(&mut self, from_text: bool) {
         if self.flags & MEM_INT_REAL != 0 {
             self.set_type_flag(MEM_INT);
         } else {
             let ix = sqlite3_real_to_i64(self.r);
             // Only mark the value as an integer if (1) the round-trip conversion real->int->real
-            // is a no-op, and (2) the integer is not the largest or smallest possible.
-            if self.r == ix as f64 && ix > SMALLEST_INT64 && ix < LARGEST_INT64 {
+            // is a no-op, and (2) the integer is not the largest (nor, for text, the smallest)
+            // possible.
+            if self.r == ix as f64 && ix < LARGEST_INT64 && (!from_text || ix > SMALLEST_INT64) {
                 self.i = ix;
                 self.set_type_flag(MEM_INT);
             }
@@ -536,7 +544,7 @@ impl Mem {
             self.r = r_value;
             self.flags |= MEM_REAL;
             if b_try_for_int {
-                self.integer_affinity();
+                self.integer_affinity(true);
             }
         }
         // TEXT->NUMERIC is many->one.  Hence, it is important to invalidate the string
@@ -579,7 +587,7 @@ impl Mem {
                         self.apply_numeric_affinity(true);
                     }
                 } else if affinity <= SQLITE_AFF_REAL {
-                    self.integer_affinity();
+                    self.integer_affinity(false);
                 }
             }
         } else if affinity == SQLITE_AFF_TEXT {
