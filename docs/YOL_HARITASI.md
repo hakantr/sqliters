@@ -30,7 +30,7 @@ Sıra gerekçesi:
 - [x] F0.1 `tek-c-yolu` dalı (`775194a`'dan).
 - [x] F0.2 C trunk referansı: `sqlite/` git klonu, `target/sqlite-ref/` ikilileri, `tcl8.6-dev` (`docs/REFERANS_C.md`).
 - [x] F0.3 Belgeler: `AGENTS.md`, `CLAUDE.md`, `docs/*.md` (`2be07c2`).
-- [x] F0.4 Tek hatlı koşucu betikleri (`tools/c-ref/`; commit bu maddeyle):
+- [x] F0.4 Tek hatlı koşucu betikleri (`tools/c-ref/`; `dadbaed`, dondurma için `freeze.sh`):
   - `run-one.sh <c|rs> <dosya> <çıktı>`: bir test dosyasını C'de ya da Rust'ta koşar.
   - `run-all.sh <c|rs> <etiket> [liste]`: bütün dosyaları paralel koşar (`JOBS`, varsayılan 6). Rust ikilisi `TCLSUITE`, ek ortam `RS_ENV` ile verilir.
   - `report.py list|summary|compare`: dosya listesi, dosya başına sonuç ve karşılaştırma tablosu (Markdown).
@@ -38,8 +38,9 @@ Sıra gerekçesi:
   - Sonuçlar `target/c-ref-runs/<etiket>/` altına yazılır. Eski `target/perf-work/...` düzeneğinin yerini alır.
 - [x] F0.5 Taban ölçüm (`benchmarks/tek-c-yolu/taban.md`, dosya listesi `taban-dosyalar.md`).
   - C: 1367 dosya test koşuyor, 1363'ü tam geçiyor.
-  - Rust, C ile tam eşit dosya: motor 755, C yolu 788 (en az birinde 794).
-  - Geçen alt test: motor 588 319, C yolu 701 858; C 1 819 802.
+  - Rust, C ile tam eşit dosya: motor 779, C yolu 812 (en az birinde 818).
+  - Geçen alt test: motor 592 371, C yolu 705 910; C 1 819 802.
+  - Sayılar düzeltildi; ilk ölçümde dondurulmuş dizinde `testfixture` eksikti.
   - Ölçüt dosya başına iki hattın iyisidir.
 - [x] F0.6 Sürüm 3.55.0:
   - Sürüm, sürüm numarası, kaynak kimliği ve FTS5 kaynak kimliği; test beklentileri.
@@ -83,7 +84,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.
 - [ ] **F1.7 UTF-16 veritabanları makinede.** "UTF-16 database/key" retleri kalkar.
 - [ ] **F1.8 Uygulama fonksiyonları ve collation'lar.**
-  - [x] `randstr` C'deki gibi koşucunun uygulama fonksiyonu (test_func.c `randStr`); 19 dosyada 44 bin deyim artık C yolunda (savepoint betik hatası → 139/139, pragma3 18 → 23/23).
+  - [x] `randstr` C'deki gibi koşucunun uygulama fonksiyonu (test_func.c `randStr`); 19 dosyada 44 bin deyim artık C yolunda (sonuçlar değişmedi. Commit mesajındaki savepoint/pragma3 ilerlemesi yanlış atıftı: o fark, dondurulmuş dizinde eksik olan `testfixture`'dan geliyordu).
   - "needs a collation" retleri kalkar; collation geri çağrı hatası C'deki gibi döner (C-23).
   - Collation'a bağlı sıralama politikası kuralları kalkar.
   - Motor kitaplığında ya da testfixture'da olup C fonksiyon tablosunda olmayan fonksiyonlar `FuncDef` olarak kaydedilir (func.c ve test_func.c karşılığı).

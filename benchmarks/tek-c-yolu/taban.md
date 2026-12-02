@@ -31,18 +31,20 @@ Rust karşılaştırması bu 1367 dosya üzerinden yapılır.
 
 | Sınıf | `rs` (motor) dosya | `rsv` (C yolu) dosya | C alt testi (`rsv` sınıfında) |
 |---|---|---|---|
-| C ile tam eşit | 755 | 788 | 498 598 |
-| Geçiyor ama C'den az alt test koşuyor | 94 | 97 | 353 216 |
+| C ile tam eşit | 779 | 812 | 505 790 |
+| Geçiyor ama C'den az alt test koşuyor | 95 | 98 | 353 244 |
 | Geçiyor, C'den fazla alt test | 6 | 6 | 10 675 |
-| Başarısız alt test var | 179 | 144 | 169 438 |
-| Betik hatası (dosya yarıda kesiliyor) | 106 | 106 | 221 004 |
+| Başarısız alt test var | 175 | 140 | 168 369 |
+| Betik hatası (dosya yarıda kesiliyor) | 85 | 85 | 214 853 |
 | Zaman aşımı (1500 s) | 7 | 6 | 119 669 |
 | Hiç test koşmuyor (SKIP) | 218 | 218 | 446 717 |
 | Sonuç yok | 2 | 2 | 485 |
-| **Geçen alt test toplamı** | **588 319** | **701 858** | C: 1 819 802 |
+| **Geçen alt test toplamı** | **592 371** | **705 910** | C: 1 819 802 |
+
+> **Düzeltme (2026-12-02):** İlk sürümde dondurulmuş ikili dizininde (`target/c-ref-runs/bin/<etiket>/`) `testfixture` yoktu. tclsuite, çok süreçli ve kabuk testlerinde bu ikiliyi kendi dizininden başlatıyor; bu yüzden 29 dosya (`savepoint`, `pragma3`, `wal*`, `lock*`, `schema3`, `busy2`, `fts5multiclient`…) yanlışlıkla "betik hatası" sayıldı. Eksik ikili eklenip bu dosyalar yeniden koşuldu ve yukarıdaki sayılar düzeltildi. Eski sayılar: C ile tam eşit 755/788, geçen 588 319/701 858. Dondurma artık `tools/c-ref/freeze.sh` ile yapılıyor.
 
 Başlıca bulgular:
-- **Tam eşit dosyalar.** En az bir hatta C ile tam eşit olan 794 dosya var. Yalnız motor hattında eşit olan 6 dosya: `in7`, `orderby1`, `seekscan1`, `selectE`, `tkt3922`, `unionall3`. Bunlar Faz 1'de C yolunun kapatacağı ilk farklar.
+- **Tam eşit dosyalar.** En az bir hatta C ile tam eşit olan 818 dosya var. Yalnız motor hattında eşit olan 6 dosya: `in7`, `orderby1`, `seekscan1`, `selectE`, `tkt3922`, `unionall3`. Bunlar Faz 1'de C yolunun kapatacağı ilk farklar.
 - **Hiç koşmayan dosyalar** özellik eksikliğidir ve `docs/OZELLIKLER.md` ile örtüşür:
   - `test/` altında 220 dosya. İlk sıradakiler: fts3/fts4 (95), shared cache (9), crash (8), thread (6), snapshot (6), analyze/skipscan (STAT4), walsetlk, notify (unlock_notify), ioerr, atomic, zipfile, wherelimit (UPDATE_DELETE_LIMIT), scanstatus, cursorhint, loadext.
   - `ext/vec1` (54), `ext/rbu` (45), `ext/session` (44), `ext/recover` (14).

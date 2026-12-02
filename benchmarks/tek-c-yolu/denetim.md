@@ -6,8 +6,9 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
 
 - **Kapsam:** F1.1 ve altı trunk düzeltmesinin portu sonrası. Bu düzeltmeler 935f63e, c788573+34a05a3, 3863fd3, e55553e+c143087, ac429ff ve 0ccc01d.
 - **Tcl (1367 test koşan dosya):**
-  - C ile tam eşit dosya: 788'den (`f11`) 794'e çıktı.
-  - Geçen alt test: 701 858'den 701 881'e çıktı.
+  - C ile tam eşit dosya: 812'den (`f11`) 818'e çıktı.
+  - Geçen alt test: 705 910'dan 705 933'e çıktı.
+  - Düzeltilmiş sayılar: ilk kayıtta 788 → 794 ve 701 858 → 701 881 yazıyordu. 29 dosya, dondurulmuş dizinde `testfixture` eksik olduğu için yanlışlıkla betik hatası sayılmıştı; ayrıntı `taban.md`'de.
   - Gerileme yok. Değişen dosyalar: `unionall3`, `selectE`, `orderby1`, `in7`, `tkt3922` ve `seekscan1` tam geçiyor; `indexA` 152'den 153'e çıktı.
 - **`cargo test`:** 84 başarısızlık.
   - Bilinenler: T-01…T-06, Y-01…Y-05, M-11.
