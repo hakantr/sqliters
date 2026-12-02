@@ -109,6 +109,9 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.
 - [ ] **F1.7 UTF-16 veritabanları makinede.** "UTF-16 database/key" retleri kalkar.
+  - [x] UTF-16 veritabanlarının genel kısıtı kalktı: okuma ve yazma programları makinede.
+    - BLOB'lar C'deki gibi veritabanı kodlamasını alıyor (`OP_Blob`, fonksiyon sonuçları, `sqlite3VdbeChangeEncoding`).
+    - Kalanlar: VDBE'nin "UTF-16 key" kısıtı (14 dosya) ve uygulama collation'ı kayıtlıyken motor (Y-01, F1.8). 38 dosya d5 ile aynı.
 - [ ] **F1.8 Uygulama fonksiyonları ve collation'lar.**
   - [x] `randstr` C'deki gibi koşucunun uygulama fonksiyonu (test_func.c `randStr`); 19 dosyada 44 bin deyim artık C yolunda (sonuçlar değişmedi. Commit mesajındaki savepoint/pragma3 ilerlemesi yanlış atıftı: o fark, dondurulmuş dizinde eksik olan `testfixture`'dan geliyordu).
   - "needs a collation" retleri kalkar; collation geri çağrı hatası C'deki gibi döner (C-23).

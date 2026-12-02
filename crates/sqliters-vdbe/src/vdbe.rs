@@ -4665,16 +4665,20 @@ impl Vdbe {
                 }
 
                 OP_Blob => {
+                    let encoding = host.text_encoding() as u8;
                     let m = &mut self.a_mem[op.p2 as usize];
                     match &op.p4 {
                         P4::Dynamic(z) => {
                             let n = (op.p1.max(0) as usize).min(z.len());
                             m.set_blob(&z[..n]);
+                            // "pOut->enc = encoding;"
+                            m.enc = encoding;
                         }
                         P4::Static(z) => {
                             let z = z.as_bytes();
                             let n = (op.p1.max(0) as usize).min(z.len());
                             m.set_blob(&z[..n]);
+                            m.enc = encoding;
                         }
                         _ => {
                             m.set_zero_blob(op.p1);
@@ -7780,8 +7784,13 @@ impl Vdbe {
                         )?;
                         out = mem_from_runtime(rv);
                     }
-                    // vdbeapi.c:sqlite3_result_text/value stores text in pCtx->enc.
+                    // vdbeapi.c:sqlite3_result_text/value stores text in pCtx->enc; OP_Function:
+                    // "if( pOut->flags & (MEM_Str|MEM_Blob) ) sqlite3VdbeChangeEncoding(pOut,
+                    // encoding)" (a blob only takes the encoding)
                     let encoding = host.text_encoding();
+                    if out.flags & (MEM_STR | MEM_BLOB) == MEM_BLOB {
+                        out.enc = encoding as u8;
+                    }
                     if out.flags & MEM_STR != 0 && out.enc != encoding as u8 {
                         if let Value::Text(text) = out.to_value() {
                             out.z.clear();

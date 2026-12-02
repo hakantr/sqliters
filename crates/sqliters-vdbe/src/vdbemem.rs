@@ -344,7 +344,12 @@ impl Mem {
 
     /// sqlite3VdbeChangeEncoding, for a text cell only.
     pub fn change_encoding(&mut self, encoding: u8) {
-        if self.flags & MEM_STR != 0 && self.enc != encoding {
+        // "if( !(pMem->flags&MEM_Str) ){ pMem->enc = desiredEnc; return SQLITE_OK; }"
+        if self.flags & MEM_STR == 0 {
+            self.enc = encoding;
+            return;
+        }
+        if self.enc != encoding {
             self.z = crate::utf::translate_bytes(&self.z, self.enc, encoding);
             self.enc = encoding;
             self.flags |= MEM_TERM;

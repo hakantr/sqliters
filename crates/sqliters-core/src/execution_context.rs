@@ -1068,6 +1068,11 @@ impl CollationRegistry {
     }
 
     /// Removes a custom collation by name, returning `true` if it was present.
+    /// The application registered a collating sequence (`sqlite3_create_collation`).
+    pub(crate) fn has_application_collation(&self) -> bool {
+        !self.custom.is_empty() || !self.enc_slots.is_empty()
+    }
+
     pub fn unregister_collation(&mut self, name: &str) -> bool {
         self.note_entry(name);
         if Collation::from_name(name).is_some() {
