@@ -122,6 +122,8 @@ Taban 3.54.1 (`5752022`), hedef `5af112c8`. Değişen her dosya için `git -C sq
 
 Değişen satır sayısıyla `src/` dosyaları:
 
+- Testi başarısız trunk düzeltmeleri (C commit'i → Rust portu):
+  - [x] 935f63e `srcListHasCoroutine` (unionall3 5 → 12/12)
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`

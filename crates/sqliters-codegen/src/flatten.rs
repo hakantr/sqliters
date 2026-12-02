@@ -654,6 +654,30 @@ fn compound_has_different_affinities(p: &Parse, sel: SelectId) -> bool {
     false
 }
 
+/// `srcListHasCoroutine(pSrc, iExcept)`: return true if the FROM clause `src`, other than item
+/// `i_except`, contains a subquery implemented using a co-routine. Such co-routines may have
+/// been coded while the SQL text was being parsed, before query planning.
+fn src_list_has_coroutine(p: &Parse, src: SrcListId, i_except: Option<usize>) -> bool {
+    for (i, item) in p.src(src).a.iter().enumerate() {
+        if Some(i) == i_except {
+            continue;
+        }
+        if item.via_coroutine {
+            return true;
+        }
+        if item.is_subquery {
+            let mut sub = item.p_subq.as_ref().map_or(SelectId::NULL, |q| q.p_select);
+            while sub.nn() {
+                if src_list_has_coroutine(p, p.s(sub).p_src, None) {
+                    return true;
+                }
+                sub = p.s(sub).p_prior;
+            }
+        }
+    }
+    false
+}
+
 /// `sqlite3SubqueryDetach(db, pItem)`: for a FROM-clause item that is a subquery, remove the
 /// subquery from the item and return it.
 fn sqlite3_subquery_detach(p: &mut Parse, src: SrcListId, i: usize) -> SelectId {
@@ -837,6 +861,9 @@ pub fn flatten_subquery(p: &mut Parse, sel: SelectId, i_from: usize, is_agg: boo
                 return false;
             }
             if p.db.optimization_disabled(SQLITE_FlttnUnionAll) {
+                return false;
+            }
+            if p.s(sel).p_order_by.nn() && src_list_has_coroutine(p, src, Some(i_from)) {
                 return false;
             }
             let mut m = vec![0i32; p.n_tab as usize + 1];
