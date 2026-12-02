@@ -89,6 +89,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - Kalkacak motor ayrıcalıkları: "C değeri hesaplar, motor yazar" (`default_cache_size`, `auto_vacuum`) ve "sabit satır" kısayolları.
   - [ ] `PRAGMA integrity_check` / `quick_check` makinede. 5c4a869 yönlendirmeyi açtı, ama kod üreteci programı yalnız EXPLAIN için üretiyor (`22 if p.explain != 0`); deyim hâlâ motorda ("generator: PRAGMA handler"). Sırada: kısıt kalkar, `OP_IFindKey` port edilir.
   - [x] Sabit satırlı pragmalar (bayraklar, `cache_size`, `page_size`, `synchronous`, `journal_size_limit`, `temp_store`, `encoding`, `threads`…) makinede. Program C'deki gibi çalışıyor (`OP_Expire` dahil); programın sabitini okuyup sonucu çekirdekte kuran kısa yol bu pragmalar için kalktı. 376 dosya d3 ile aynı.
+  - [x] Okuyan pragmalar makinede: `page_count`, `max_page_count`, `freelist_count`, `user_version`/`application_id`/`schema_version`/`default_cache_size` sorguları, `table_info(t)`, `index_list`, `index_info`, `foreign_key_list`, `foreign_key_check`. Makineye `OP_Pagecount`, `OP_MaxPgcnt` ve `sqlite3BtreeGetMeta`'nın bütün başlık alanları eklendi.
 - [ ] **F1.6 Yetkilendirici C'deki gibi.**
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.

@@ -99,6 +99,15 @@ pub trait VdbeHost {
     fn begin_read_trans(&mut self, i_db: usize) -> Result<(u32, i32)>;
     /// `sqlite3BtreeGetMeta(db->aDb[iDb].pBt, iCookie, &iMeta)`
     fn get_meta(&mut self, i_db: usize, i_cookie: i32) -> Result<u32>;
+    /// `sqlite3BtreeLastPage(db->aDb[iDb].pBt)`: the page count of the open transaction
+    fn btree_last_page(&mut self, _i_db: usize) -> Result<u32> {
+        Err(internal("vdbe: OP_Pagecount needs the host's btree"))
+    }
+    /// `sqlite3BtreeMaxPageCount(db->aDb[iDb].pBt, mxPage)`: sets the limit when `mx_page`
+    /// is not 0 and returns it
+    fn btree_max_page_count(&mut self, _i_db: usize, _mx_page: u32) -> Result<u32> {
+        Err(internal("vdbe: OP_MaxPgcnt needs the host's btree"))
+    }
     /// The collating sequence `name` of the connection (the three built-ins are bound by the
     /// machine itself).
     fn find_collation(&mut self, name: &str) -> Option<CollRt>;
@@ -3123,6 +3132,8 @@ fn unsupported(
                 | OP_IntegrityCk
                 | OP_Transaction
                 | OP_ReadCookie
+                | OP_Pagecount
+                | OP_MaxPgcnt
                 | OP_ReopenIdx
                 | OP_OpenRead
                 | OP_OpenDup
@@ -5978,6 +5989,31 @@ impl Vdbe {
                             "cannot commit - no transaction is active"
                         },
                     ));
+                }
+
+                OP_Pagecount => {
+                    // out2: r[P2]=sqlite3BtreeLastPage(db->aDb[P1].pBt)
+                    let n = host.btree_last_page(op.p1 as usize)?;
+                    let out = &mut self.a_mem[op.p2 as usize];
+                    out.set_flags(MEM_INT);
+                    out.i = i64::from(n);
+                }
+
+                OP_MaxPgcnt => {
+                    // Do not let the maximum page count fall below the current page count, and
+                    // do not change it when P3 is 0.
+                    let i_db = op.p1 as usize;
+                    let mut new_max = 0u32;
+                    if op.p3 != 0 {
+                        new_max = host.btree_last_page(i_db)?;
+                        if new_max < op.p3 as u32 {
+                            new_max = op.p3 as u32;
+                        }
+                    }
+                    let n = host.btree_max_page_count(i_db, new_max)?;
+                    let out = &mut self.a_mem[op.p2 as usize];
+                    out.set_flags(MEM_INT);
+                    out.i = i64::from(n);
                 }
 
                 OP_ReadCookie => {

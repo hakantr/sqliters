@@ -2210,12 +2210,12 @@ fn read_machine_program(
     inner: &ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, n_param: usize, scope: ReadMachineScope, bound_values: Option<&[Value]>,
     precompiled: Option<Box<Program>>,
 ) -> Result<Option<Arc<Program>>> {
-    // (a SELECT, or one of the pragmas whose program only reads: PRAGMA integrity_check and
-    // quick_check, pragma.c PragTyp_INTEGRITY_CHECK)
+    // (a SELECT, or a pragma whose program only reads: integrity_check, page_count,
+    // freelist_count, the header values, table_info, ...)
     let select = match stmt {
         Some(Stmt::Select(select)) => Some(select),
-        Some(Stmt::Pragma { name, .. })
-            if name.eq_ignore_ascii_case("integrity_check") || name.eq_ignore_ascii_case("quick_check") =>
+        Some(stmt @ Stmt::Pragma { .. })
+            if crate::engine::classify_stmt_category(stmt) == crate::engine::StmtCategory::Read =>
         {
             None
         }
@@ -2935,14 +2935,42 @@ macro_rules! host_common {
                 return Ok(0);
             };
             let h = bt.pager().header();
+            // "*pMeta = get4byte(&pBt->pPage1->aData[36 + idx*4])", BTREE_DATA_VERSION apart
             Ok(match i_cookie {
+                0 => h.total_freelist_pages,
                 1 => h.schema_cookie,
                 2 => h.schema_format,
+                3 => h.default_cache_size as u32,
+                4 => h.largest_root_btree_page,
+                5 => if h.text_encoding_unset {
+                    0
+                } else if h.text_encoding_stored != 0 {
+                    h.text_encoding_stored
+                } else {
+                    h.text_encoding
+                },
                 6 => h.user_version as u32,
+                7 => h.incremental_vacuum_mode,
                 8 => h.application_id as u32,
                 15 => bt.data_version(),
                 _ => return Err(SqliteError::new(ErrorCode::Internal, "vdbe: OP_ReadCookie of this cookie is not ported")),
             })
+        }
+
+        fn btree_last_page(&mut self, i_db: usize) -> Result<u32> {
+            // btreePagecount(p->pBt)
+            Ok(self.btree(i_db).map_or(0, |bt| bt.pager().page_count()))
+        }
+
+        fn btree_max_page_count(&mut self, i_db: usize, mx_page: u32) -> Result<u32> {
+            // sqlite3PagerMaxPageCount(): "if( mxPage>0 ) pPager->mxPgno = mxPage"
+            let Some(slot) = self.dbs().slot_mut(DatabaseId(i_db)) else {
+                return Ok(0);
+            };
+            if mx_page > 0 {
+                slot.max_page_count = mx_page;
+            }
+            Ok(slot.max_page_count)
         }
 
         fn find_collation(&mut self, name: &str) -> Option<CollRt> {
