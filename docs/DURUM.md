@@ -5,10 +5,10 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 ## Son durum
 
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
-- **Faz:** 1. F1.1 tamam; F1.3'te CREATE TABLE makinede. Faz 2'den 6 trunk düzeltmesi port edildi.
+- **Faz:** 1. F1.1 tamam; F1.3'te CREATE TABLE ve DROP TABLE/INDEX/VIEW/TRIGGER makinede. Faz 2'den 6 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d1 (`1fb8ca6`), `benchmarks/tek-c-yolu/denetim.md`.
+- **Son tek yol denetimi:** d2, `benchmarks/tek-c-yolu/denetim.md`.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -27,23 +27,23 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **F1.3 DROP TABLE / DROP INDEX / DROP VIEW / DROP TRIGGER makinede.**
-   - Makinede `OP_Destroy` port edilecek. C'deki karşılıkları: `sqlite3BtreeDropTable`; autovacuum'da kök taşınırsa `sqlite3RootPageMoved` ve `resetSchemaOnFault`; `nVdbeRead > nVDestroy+1` ise SQLITE_LOCKED.
-   - `OP_DropTable`, `OP_DropIndex` ve `OP_DropTrigger` port edilecek (`sqlite3UnlinkAndDelete*`).
-   - Bunlar için `VdbeHost`'a yeni yöntemler gerekiyor; `WriteHost` bunları çekirdek kataloğuna uygulayacak.
-   - Yönlendirme listeleri: `lib.rs` `c_write_of` ve `vdbe_host.rs` `machine_write_program`.
+1. **F1.3: CREATE VIEW ve CREATE TRIGGER makinede.**
+   - Kod üreteci bunlar için de `OP_ParseSchema` üretiyor (WHERE `tbl_name=… AND type!='trigger'` ve `type='trigger' AND name=…`).
+   - Yönlendirme listeleri: `lib.rs` `c_write_of`, `vdbe_host.rs` `machine_write_program`.
+   - `parse_schema` şimdilik yalnız CREATE TABLE için artımlı; diğer WHERE'lerde tam yeniden yükleme yapıyor. Gerekirse artımlı hâle getirilir.
 2. **Sonra:**
-   - CREATE VIEW/TRIGGER/VIRTUAL TABLE, ALTER (F1.3);
+   - CREATE INDEX'in `OP_ParseSchema`'sı da artımlı yapılabilir;
+   - CREATE VIRTUAL TABLE ve sanal tablo DROP'u (`OP_VCreate`/`OP_VDestroy`, F1.10);
+   - ALTER (tam `OP_ParseSchema`, p5);
+   - ANALYZE (`OP_LoadAnalysis`);
+   - VACUUM (`OP_Vacuum`);
+   - ATTACH/DETACH;
    - `integrity_check` ve PRAGMA'lar (F1.5);
-   - EXPLAIN (F1.11);
-   - imposter kipi (C-30).
-3. **Ölçüm düzeni.**
-   - Uzun koşudan önce `tools/c-ref/freeze.sh <etiket>` ile ikililer dondurulur; tclsuite, testfixture ve sqliters birlikte kopyalanır.
-   - Son tam denetim: d1, düzeltilmiş hâliyle 818 dosya C ile tam eşit.
-   - `bae3a2b`'den sonra 5–9 açık daha kapanınca yeni tam denetim yapılır.
-4. **Workspace testlerinde bilinen başarısızlıklar:**
-   - T-01…T-06, Y-01…Y-05, M-11;
-   - liste: `target/c-ref-runs/ct-cargo-fails.txt`, eksi bu commit'lerde düzelen iki test.
+   - EXPLAIN (F1.11).
+3. **Ölçüm.**
+   - Son tam denetim: d2 (`benchmarks/tek-c-yolu/denetim.md`); 818 dosya C ile tam eşit.
+   - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
+4. **Workspace testleri:** bilinen başarısızlıkların listesi `target/c-ref-runs/d2-cargo-fails.txt` (82: T, Y, M-11 ve c_align trunk farkları).
 
 ## Yarım iş
 

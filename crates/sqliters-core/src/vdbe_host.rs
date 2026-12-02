@@ -2674,6 +2674,10 @@ pub(crate) fn machine_write_program(
                 | Stmt::Delete(_)
                 | Stmt::CreateIndex(_)
                 | Stmt::CreateTable(_)
+                | Stmt::DropTable { .. }
+                | Stmt::DropIndex { .. }
+                | Stmt::DropView { .. }
+                | Stmt::DropTrigger { .. }
                 | Stmt::Begin { .. }
                 | Stmt::Commit
                 | Stmt::Rollback { .. }
@@ -3255,6 +3259,29 @@ pub(crate) struct WriteHost<'a, 'c> {
 }
 
 impl WriteHost<'_, '_> {
+    /// The bookkeeping of C's in-memory schema history that the engine's DDL keeps
+    /// (`DatabaseSet::c_note_tbl_hash_change`, `c_note_created`), for a schema change made by
+    /// OP_ParseSchema (`created`: the new tables of database `i_db` came from a CREATE
+    /// statement) or OP_DropTable / OP_DropIndex / OP_DropTrigger. `before` is
+    /// `c_tbl_names()` before the in-memory schema changed.
+    fn note_c_schema_change(&mut self, i_db: usize, before: &[Vec<String>], created: bool) {
+        if created {
+            let after = self.ctx.db_set.c_tbl_names();
+            if let (Some(b), Some(a)) = (before.get(i_db), after.get(i_db)) {
+                let old: std::collections::HashSet<String> = b.iter().map(|n| n.to_ascii_lowercase()).collect();
+                let new: Vec<String> = a
+                    .iter()
+                    .filter(|n| !old.contains(&n.to_ascii_lowercase()))
+                    .cloned()
+                    .collect();
+                for name in new {
+                    self.ctx.db_set.c_note_created(i_db, &name);
+                }
+            }
+        }
+        self.ctx.db_set.c_note_tbl_hash_change(before);
+    }
+
     fn dbs(&mut self) -> &mut DatabaseSet {
         self.ctx.db_set
     }
@@ -3877,6 +3904,93 @@ impl VdbeHost for WriteHost<'_, '_> {
         Ok(())
     }
 
+    fn destroy_btree(&mut self, i_db: usize, i_table: u32) -> Result<u32> {
+        // "if( db->nVdbeRead > db->nVDestroy+1 ){ rc = SQLITE_LOCKED; p->errorAction = OE_Abort;"
+        if self.ctx.activity.other_readers > 0 {
+            let mut e = SqliteError::new(ErrorCode::Locked, "database table is locked");
+            e.conflict_effect = sqliters_types::ConflictResolutionEffect::Abort;
+            return Err(e);
+        }
+        let slot = self
+            .ctx
+            .db_set
+            .slot_mut(DatabaseId(i_db))
+            .ok_or_else(|| SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")))?;
+        let bt = slot.btree.as_mut().ok_or_else(|| SqliteError::misuse("database has no b-tree"))?;
+        // sqlite3BtreeDropTable(db->aDb[iDb].pBt, pOp->p1, &iMoved)
+        let Some(mv) = bt.drop_tree_relocating(i_table)? else {
+            return Ok(0);
+        };
+        // sqlite3RootPageMoved(db, iDb, iMoved, pOp->p1): the tables and indexes of the
+        // in-memory schema rooted at the moved page now root at the freed one (the codegen
+        // updates the sqlite_schema rows itself, destroyRootPage()).
+        for t in slot.schema.tables.iter_mut().filter(|t| t.root_pgno == mv.from) {
+            t.root_pgno = mv.to;
+        }
+        for idx in slot.schema.indexes.iter_mut().filter(|i| i.root_pgno == mv.from) {
+            idx.root_pgno = mv.to;
+        }
+        let inst = slot.schema_instance_id;
+        self.ctx.db_set.update_blob_root_page(inst, mv.from, mv.to);
+        Ok(mv.from)
+    }
+
+    fn unlink_schema_object(&mut self, opcode: u8, i_db: usize, name: &str) -> Result<()> {
+        // sqlite3UnlinkAndDeleteTable / Index / Trigger: the object leaves the in-memory schema
+        // and DBFLAG_SchemaChange is set; the rest of the schema stays as it is.
+        if opcode == sqliters_vdbe::opcodes::OP_DropTable
+            && let Some(inst) = self.ctx.db_set.slot(DatabaseId(i_db)).map(|s| s.schema_instance_id)
+        {
+            self.ctx.db_set.invalidate_blobs_for_table(inst, name);
+        }
+        let tbl_before = self.ctx.db_set.c_tbl_names();
+        let reload_res = if i_db == 1 {
+            // (the TEMP schema keeps the bindings of its triggers to other databases)
+            self.ctx.db_set.reload_temp_schema_preserving_bindings()
+        } else if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i_db)) {
+            let sc = &mut slot.schema;
+            let is = |n: &str| n.eq_ignore_ascii_case(name);
+            if opcode == sqliters_vdbe::opcodes::OP_DropTable {
+                // sqlite3UnlinkAndDeleteTable(): the table leaves tblHash; deleteTable() frees
+                // its indexes (idxHash) and with them their statistics.
+                sc.tables.retain(|t| !is(&t.name));
+                sc.views.retain(|v| !is(&v.name));
+                sc.virtual_tables.retain(|v| !is(&v.name));
+                sc.indexes.retain(|i| !is(&i.table_name));
+                sc.stat1_rows.retain(|r| !is(&r.0));
+            } else if opcode == sqliters_vdbe::opcodes::OP_DropIndex {
+                // sqlite3UnlinkAndDeleteIndex()
+                sc.indexes.retain(|i| !is(&i.name));
+                sc.stat1_rows.retain(|r| r.1.as_deref().is_none_or(|i| !is(i)));
+            } else {
+                // sqlite3UnlinkAndDeleteTrigger()
+                sc.triggers.retain(|t| !is(&t.name));
+            }
+            Ok(())
+        } else {
+            Ok(())
+        };
+        if let Err(e) = reload_res {
+            self.ctx.db_set.c_reset_all_schemas();
+            return Err(e);
+        }
+        self.note_c_schema_change(i_db, &tbl_before, false);
+        self.ctx.db_set.rebind_all_collations(self.ctx.collations);
+        *self.ctx.schema_generation += 1;
+        *self.ctx.v1_expire_generation += 1;
+        *self.ctx.schema_changed_in_tx = true;
+        Ok(())
+    }
+
+    fn reset_one_schema(&mut self, i_db: usize) {
+        // sqlite3ResetOneSchema(): the schema of iDb and of TEMP is cleared
+        for i in [i_db, 1] {
+            if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i)) {
+                slot.c_clear_schema();
+            }
+        }
+    }
+
     fn expire_prepared_statements(&mut self, advisory: bool) {
         if advisory {
             self.ctx.stmt_tx.advisory_expired_all = true;
@@ -3955,10 +4069,27 @@ impl VdbeHost for WriteHost<'_, '_> {
             self.ctx.db_set.c_reset_all_schemas();
             return Err(e);
         }
+        let tbl_before = self.ctx.db_set.c_tbl_names();
+        // sqlite3InitCallback() runs for the rows the WHERE clause selects only. The rows of a
+        // CREATE TABLE ("tbl_name='%q' AND type!='trigger'", sqlite3EndTable()) are read into
+        // the catalog incrementally; other rows make the whole schema be read again.
+        let created_table = where_sql
+            .strip_prefix("tbl_name='")
+            .and_then(|rest| rest.strip_suffix("' AND type!='trigger'"))
+            .filter(|q| !q.replace("''", "").contains('\''))
+            .map(|q| q.replace("''", "'"));
         let reload_res = if i_db == 1 {
             self.ctx.db_set.reload_temp_schema_preserving_bindings()
         } else if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i_db)) {
-            slot.reload_schema()
+            let incremental = match (&created_table, slot.btree.as_mut()) {
+                (Some(tbl), Some(bt)) => slot.schema.parse_created_table(bt, tbl),
+                _ => Ok(false),
+            };
+            match incremental {
+                Ok(true) => Ok(()),
+                Ok(false) => slot.reload_schema(),
+                Err(e) => Err(e),
+            }
         } else {
             Ok(())
         };
@@ -3966,6 +4097,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             self.ctx.db_set.c_reset_all_schemas();
             return Err(e);
         }
+        self.note_c_schema_change(i_db, &tbl_before, true);
         self.ctx.db_set.rebind_all_collations(self.ctx.collations);
         *self.ctx.schema_generation += 1;
         *self.ctx.v1_expire_generation += 1;

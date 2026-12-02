@@ -1334,7 +1334,11 @@ impl Schema {
         tbl.raw_sql = sql_text;
         self.tables.push(tbl);
         self.indexes.extend(new_indexes);
+        // (what a full load of the schema records: the cookie, and that the file has pages -
+        // a first table may have been created in an empty database)
         self.schema_cookie = btree.pager().header().schema_cookie;
+        self.had_pages = btree.pager().page_count() > 0;
+        self.loaded = true;
         Ok(true)
     }
 

@@ -448,6 +448,21 @@ pub trait VdbeHost {
     }
     /// `OP_Expire` with `p1 == 0`: expire all prepared statements on the connection.
     fn expire_prepared_statements(&mut self, _advisory: bool) {}
+    /// `OP_Destroy`: "if( db->nVdbeRead > db->nVDestroy+1 ) rc = SQLITE_LOCKED", else
+    /// `sqlite3BtreeDropTable(db->aDb[i_db].pBt, i_table, &iMoved)` and, when a root page moved
+    /// into the freed slot (auto-vacuum), `sqlite3RootPageMoved(db, iDb, iMoved, iTable)` on
+    /// the in-memory schema. Returns iMoved (0 when nothing moved).
+    fn destroy_btree(&mut self, _i_db: usize, _i_table: u32) -> Result<u32> {
+        Err(internal("OP_Destroy is not supported on this host"))
+    }
+    /// `OP_DropTable` / `OP_DropIndex` / `OP_DropTrigger` (`opcode`):
+    /// `sqlite3UnlinkAndDeleteTable` / `Index` / `Trigger(db, iDb, zName)`.
+    fn unlink_schema_object(&mut self, _opcode: u8, _i_db: usize, _name: &str) -> Result<()> {
+        Err(internal("OP_DropTable is not supported on this host"))
+    }
+    /// `sqlite3ResetOneSchema(db, iDb, p)` after an error in a statement whose `OP_Destroy`
+    /// moved a root page (`resetSchemaOnFault`).
+    fn reset_one_schema(&mut self, _i_db: usize) {}
     /// `OP_JournalMode` with `p3 == -1` (`PAGER_JOURNALMODE_QUERY`): current journal mode name.
     fn journal_mode_name(&mut self, _i_db: usize) -> &'static str {
         "delete"
@@ -1003,6 +1018,9 @@ pub struct Vdbe {
     /// `OP_Savepoint` (`p->pc` is the instruction to repeat) or a deferred foreign key
     /// violation found by `OP_AutoCommit` / `OP_Savepoint`.
     pub not_halted: bool,
+    /// `resetSchemaOnFault`: `iDb+1` once an `OP_Destroy` of this step moved a root page;
+    /// an error then resets that schema.
+    reset_schema_on_fault: usize,
     /// `p->rc` of a statement the machine halted itself after its transaction failed to
     /// commit (`OP_AutoCommit`, `OP_Savepoint` RELEASE).
     pub halt_rc: Option<SqliteError>,
@@ -3201,6 +3219,10 @@ fn unsupported(
                     | OP_CreateBtree
                     | OP_SetCookie
                     | OP_ParseSchema
+                    | OP_Destroy
+                    | OP_DropTable
+                    | OP_DropIndex
+                    | OP_DropTrigger
                     | OP_JournalMode
             ));
         if !ok {
@@ -3622,6 +3644,7 @@ impl Vdbe {
             tr_sql: String::new(),
             tr_undef: false,
             not_halted: false,
+            reset_schema_on_fault: 0,
             halt_rc: None,
             value_lists: Vec::new(),
         }
@@ -4214,6 +4237,7 @@ impl Vdbe {
             return Ok(false);
         }
         self.not_halted = false;
+        self.reset_schema_on_fault = 0;
         self.app_aggregate_callback_error = false;
         self.unpark_cursors(host);
         // "if( db->xProgress ){ iPrior = p->aCounter[SQLITE_STMTSTATUS_VM_STEP];
@@ -4235,6 +4259,10 @@ impl Vdbe {
                 }
             }
             self.halt(host);
+        }
+        if r.is_err() && self.reset_schema_on_fault > 0 {
+            // abort_due_to_error: "if( resetSchemaOnFault>0 ){ sqlite3ResetOneSchema(...) }"
+            host.reset_one_schema(self.reset_schema_on_fault - 1);
         }
         // vdbe_return: the progress handler once more, then the step counter.
         // When `defer_done_progress` is true, terminal (`Ok(false)` / `Err`) progress checks
@@ -5948,6 +5976,25 @@ impl Vdbe {
                         self.expired = false;
                         self.expired_on_reset = false;
                     }
+                }
+
+                OP_Destroy => {
+                    // (out2Prerelease: pOut->flags = MEM_Null)
+                    self.a_mem[op.p2 as usize].set_null();
+                    let i_db = op.p3 as usize;
+                    let i_moved = host.destroy_btree(i_db, op.p1 as u32)?;
+                    let out = &mut self.a_mem[op.p2 as usize];
+                    out.set_flags(MEM_INT);
+                    out.i = i64::from(i_moved);
+                    if i_moved != 0 {
+                        // All OP_Destroy operations occur on the same btree
+                        self.reset_schema_on_fault = i_db + 1;
+                    }
+                }
+
+                OP_DropTable | OP_DropIndex | OP_DropTrigger => {
+                    let name = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                    host.unlink_schema_object(op.opcode, op.p1 as usize, &name)?;
                 }
 
                 OP_CreateBtree => {

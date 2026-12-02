@@ -11283,6 +11283,10 @@ impl Statement {
                         | Stmt::Delete(_)
                         | Stmt::CreateIndex(_)
                         | Stmt::CreateTable(_)
+                        | Stmt::DropTable { .. }
+                        | Stmt::DropIndex { .. }
+                        | Stmt::DropView { .. }
+                        | Stmt::DropTrigger { .. }
                         | Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback { .. }

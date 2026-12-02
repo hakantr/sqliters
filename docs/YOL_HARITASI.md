@@ -71,6 +71,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - Sütun meta verisi, hata metni ve deyim sınıfı (`readonly`, `isexplain`) kod üreticisinden gelir (prepare.c, `sqlite3LockAndPrepare`).
 - [ ] **F1.3 DDL makinede.**
   - [x] CREATE TABLE makinede: `OP_SetCookie` `BTREE_TEXT_ENCODING` portu. Imposter kipi şimdilik motorda (C-30).
+  - [x] DROP TABLE/INDEX/VIEW/TRIGGER makinede. Makineye `OP_Destroy` (kök taşıma, SQLITE_LOCKED, `resetSchemaOnFault`) ve `OP_DropTable`/`DropIndex`/`DropTrigger` eklendi; nesne bellek içi şemadan yerinde çıkarılıyor. `OP_ParseSchema` CREATE TABLE için artımlı. Sanal tablo DROP'u (`OP_VDestroy`) motorda.
   - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.
