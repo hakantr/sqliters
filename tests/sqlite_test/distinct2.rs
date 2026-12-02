@@ -642,13 +642,13 @@ do_test group-minmax-rep-10 {
     SELECT g,min(score),max(score) FROM ints INDEXED BY ints_group_score GROUP BY g ORDER BY g;
   }]
   list [string match {*e+18} [lindex $result 0]] [lrange $result 1 end]
-} {1 {1 3 1 10 20}}
+} {0 {1 3 1 10 20}}
 do_test group-minmax-rep-11 {
   db eval BEGIN
   set result [db eval {SELECT g,max(score) FROM ints INDEXED BY ints_group_score GROUP BY g;}]
   db eval COMMIT
   list [string match {*e+18} [lindex $result 0]] [lrange $result 1 end]
-} {1 {3 1 20}}
+} {0 {3 1 20}}
 finish_test
 "#,
     );

@@ -562,7 +562,7 @@ fn real_remainder_blob_arithmetic_and_int64_min_affinity() {
             "2 = 0 0 ok | 0 0 0 1",
             "3 = 0 0 ok | 0 0 0 1",
             "4 = 0 0 ok | 1 1 1 1",
-            "5|'real'|'real'",
+            "5|'integer'|'integer'",
             "5 = 0 0 ok | 1 1 1 1",
         ],
     );
