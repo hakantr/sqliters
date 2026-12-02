@@ -66,7 +66,7 @@ fn c_sqlite3_cli() -> &'static Path {
                 .arg("shell.c")
                 .current_dir(&amalg_dir)
                 .output()
-                .expect("generate SQLite 3.54.1 amalgamation");
+                .expect("generate SQLite reference amalgamation");
             assert!(
                 make_out.status.success(),
                 "amalgamation build failed:\n{}",

@@ -1312,7 +1312,7 @@ fn test_group5_activity_tracker_lock_transitions_returning_lock7_drop_vacuum_and
     );
     assert_eq!(
         rs_ret_str, c_ret_str,
-        "early reset on RETURNING DML must match C SQLite 3.54.1 100%"
+        "early reset on RETURNING DML must match C SQLite (reference) 100%"
     );
 
     // 4. Explicit `BEGIN; INSERT ...;`:
@@ -1824,7 +1824,7 @@ fn test_group7_prepare_v2_vs_v1_validation_reprepare_autoreset_reset_bind_and_cl
     let rs_cb_str = format!("CB_RC=0 R1={r1_p}:{r1_x} R2={r2_p}:{r2_x} R3={r3_p}:{r3_x}\n");
     assert_eq!(
         rs_cb_str, c_cb_str,
-        "clear_bindings in Row + autoreset must match C SQLite 3.54.1 100%"
+        "clear_bindings in Row + autoreset must match C SQLite (reference) 100%"
     );
     cb_stmt.finalize().unwrap();
     rs_cb.try_close().unwrap();

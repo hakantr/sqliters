@@ -5,14 +5,6 @@
 //! code, clean page layout); nothing here depends on files outside the repository.
 use crate::Connection;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 struct TempDb(std::path::PathBuf);
 
 impl TempDb {
@@ -38,7 +30,7 @@ impl Drop for TempDb {
     }
 }
 
-fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_hash: u64) {
+fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
     let db = TempDb::new(name);
     let conn = Connection::open(&db.0).unwrap();
     for sql in stmts {
@@ -47,8 +39,11 @@ fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_has
     }
     assert!(conn.try_close().is_ok());
     let bytes = std::fs::read(&db.0).unwrap();
-    assert_eq!(bytes.len(), c_size, "{name}: file size");
-    assert_eq!(fnv1a(&bytes), c_hash, "{name}: file content differs from C");
+    let c_db = TempDb::new(&format!("{name}-c"));
+    let c_stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
+    crate::c_reference_tests::c_run_script(&c_db.0, &c_stmts);
+    let c_bytes = std::fs::read(&c_db.0).unwrap();
+    crate::c_reference_tests::assert_same_file(name, "database file", &bytes, &c_bytes);
 }
 
 /// Random-order inserts into a table tree (class B4): an overfull leaf in the middle of the tree is balanced with its two neighbours (`balance_nonroot`, left-biased packing, pages numbered in ascending order) instead of being split in two.
@@ -62,8 +57,6 @@ fn file_table_random_inserts_redistribute_over_three_siblings_1024() {
             "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);",
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<1500) INSERT INTO t SELECT (x*7919)%4507+1, printf('%0*d', 20 + (x*7919)%90, x) FROM c;",
         ],
-        133120,
-        0x982aefa3711740f8,
     );
 }
 
@@ -79,8 +72,6 @@ fn file_index_split_points_and_root_split_512() {
             "CREATE INDEX tk ON t(k);",
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<900) INSERT INTO t SELECT x, printf('%0*d', 6 + (x*31)%40, (x*7919)%100003) FROM c;",
         ],
-        69632,
-        0xee8baa4bc117c2ed,
     );
 }
 
@@ -95,8 +86,6 @@ fn file_table_interior_pages_packed_on_append_512() {
             "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);",
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<6000) INSERT INTO t SELECT x, printf('%020d', x) FROM c;",
         ],
-        175104,
-        0x297fe329ea7bcdf5,
     );
 }
 
@@ -117,8 +106,6 @@ fn file_growing_updates_and_freeblock_reuse_4096() {
             "UPDATE t SET a=a||'x' WHERE id%4=1;",
             "DELETE FROM t WHERE id%11=2;",
         ],
-        258048,
-        0x6ffd3eb2f8b60d7b,
     );
 }
 
@@ -138,8 +125,6 @@ fn file_overflow_rows_overwrite_replace_and_grow_1024() {
             "DELETE FROM t WHERE id%10=5;",
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<40) INSERT INTO t SELECT 200+x, zeroblob(700+x*90), x FROM c;",
         ],
-        290816,
-        0x2d7d46195e317d71,
     );
 }
 
@@ -168,8 +153,6 @@ fn file_replace_on_table_without_index_builds_new_chain_1024() {
             "REPLACE INTO t VALUES(38, zeroblob(2260));",
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<10) INSERT INTO t SELECT 100+x, zeroblob(3000) FROM c;",
         ],
-        117760,
-        0xe1141c2f1874c66a,
     );
 }
 
@@ -190,8 +173,6 @@ fn file_two_pass_update_that_reads_no_old_column_1024() {
             "UPDATE t SET n=9 WHERE id IN (SELECT id FROM t WHERE id%4=0);",
             "UPDATE t SET a=zeroblob(length(a)), n=1 WHERE id IN (SELECT id FROM t WHERE id%3=0);",
         ],
-        135168,
-        0xcb4a0fc137644c01,
     );
 }
 
@@ -286,8 +267,6 @@ fn file_without_rowid_update_and_replace_in_place_512() {
             "REPLACE INTO t VALUES('24353', 'rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr');",
             "REPLACE INTO t VALUES('95624', 'rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr');",
         ],
-        41984,
-        0xb048e4e1d8cf0cb5,
     );
 }
 
@@ -307,8 +286,6 @@ fn file_auto_vacuum_inserts_with_overflow_and_index_1024() {
             "UPDATE t SET b=zeroblob(length(b)+400) WHERE id%5=0;",
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<200) INSERT INTO t SELECT 5000+x, printf('%0*d', 8 + (x*7)%50, x), zeroblob((x*37)%2500) FROM c;",
         ],
-        605184,
-        0x9a793a46c7f35ac7,
     );
 }
 
@@ -433,8 +410,6 @@ fn file_schema_table_root_on_page_one_512() {
             "CREATE TABLE u28(a, bzzzzzzzzzzzzzzzzzzzzzzzzzzzz);",
             "CREATE TABLE u29(a, bzzzzzzzzzzzzzzzzzzzzzzzzzzzzz);",
         ],
-        51200,
-        0xe9907d6fab62c609,
     );
 }
 

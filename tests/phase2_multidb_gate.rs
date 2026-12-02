@@ -487,9 +487,9 @@ fn test_gate2_1_c_sqlite_3541_reference_and_phase2_manifest() {
     let c_version = parts[0];
     let c_source_id = parts[1];
 
-    assert_eq!(c_version, "3.54.1");
-    assert_eq!(SQLITE_VERSION, "3.54.1");
-    assert_eq!(SQLITE_VERSION_NUMBER, 3_054_001);
+    assert_eq!(c_version, "3.55.0");
+    assert_eq!(SQLITE_VERSION, "3.55.0");
+    assert_eq!(SQLITE_VERSION_NUMBER, 3_055_000);
     assert!(
         SQLITE_SOURCE_ID.starts_with(c_source_id),
         "Rust SQLITE_SOURCE_ID ({SQLITE_SOURCE_ID}) must match C ({c_source_id})"
@@ -645,8 +645,8 @@ fn test_gate2_1_c_sqlite_3541_reference_and_phase2_manifest() {
         "{{\n\
   \"phase\": \"2\",\n\
   \"gate\": \"GATE-2\",\n\
-  \"sqlite_version\": \"3.54.1\",\n\
-  \"sqlite_version_number\": 3054001,\n\
+  \"sqlite_version\": \"3.55.0\",\n\
+  \"sqlite_version_number\": 3055000,\n\
   \"c_sqlite_source_id\": \"{}\",\n\
   \"rust_sqlite_source_id\": \"{}\",\n\
   \"c_reference_binary\": \"{}\",\n\
@@ -1299,7 +1299,7 @@ fn test_gate2_3_name_resolution_vdbe_vs_interpreter_c_parity_and_autovacuum() {
             }
             assert_eq!(
                 vdbe_out, c_out,
-                "Rust vs C SQLite 3.54.1 output mismatch on query: {q}"
+                "Rust vs C SQLite (reference) output mismatch on query: {q}"
             );
         }
 

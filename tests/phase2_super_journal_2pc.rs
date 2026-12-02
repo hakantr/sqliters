@@ -1009,7 +1009,7 @@ fn test_trailer_binary_format_non_ascii_i8_checksum_sector_align_persist_truncat
         assert_eq!(
             super_journal_checksum(c_trailer_name.as_bytes()),
             c_cksum,
-            "signed i8 checksum must match C SQLite 3.54.1 bit-for-bit on non-ASCII UTF-8"
+            "signed i8 checksum must match C SQLite (reference) bit-for-bit on non-ASCII UTF-8"
         );
         assert_eq!(c_sj_pgno, LockGeometry::PRODUCTION.sj_pgno(4096));
 
@@ -2518,7 +2518,7 @@ fn test_bidirectional_c_sqlite_3541_and_rust_2pc_crash_interoperability() {
             assert_eq!(
                 kv.get("FIRST_MJ_PRESENT").map(String::as_str),
                 Some("1"),
-                "C SQLite 3.54.1 must preserve Rust's `-mj` after 1st DB recovery (mode={jmode_str}, main_first={main_first})"
+                "C SQLite (reference) must preserve Rust's `-mj` after 1st DB recovery (mode={jmode_str}, main_first={main_first})"
             );
             assert_eq!(kv.get("SECOND_INTEGRITY").map(String::as_str), Some("ok"));
             assert_eq!(
@@ -2528,7 +2528,7 @@ fn test_bidirectional_c_sqlite_3541_and_rust_2pc_crash_interoperability() {
             assert_eq!(
                 kv.get("SECOND_MJ_PRESENT").map(String::as_str),
                 Some("0"),
-                "C SQLite 3.54.1 must delete Rust's `-mj` after 2nd DB recovery (mode={jmode_str}, main_first={main_first})"
+                "C SQLite (reference) must delete Rust's `-mj` after 2nd DB recovery (mode={jmode_str}, main_first={main_first})"
             );
         }
 

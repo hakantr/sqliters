@@ -231,8 +231,8 @@ fn pragma_programs_match_c_for_schema_headers_and_flags() {
     let reference = Command::new("sqlite3")
         .args([":memory:", "SELECT sqlite_version()"])
         .output()
-        .expect("C SQLite 3.54.1 must be on PATH");
-    assert_eq!(reference.stdout, b"3.54.1\n");
+        .expect("C SQLite (reference) must be on PATH");
+    assert_eq!(reference.stdout, b"3.55.0\n");
     let setup = "CREATE TABLE t(a INTEGER PRIMARY KEY,b TEXT DEFAULT 'x',c INT GENERATED ALWAYS AS (a+1) STORED, UNIQUE(b), FOREIGN KEY(b) REFERENCES t(b)); CREATE INDEX ix ON t(b COLLATE NOCASE DESC,a+1) WHERE b IS NOT NULL; CREATE VIEW v AS SELECT a,b FROM t;";
     let names = [
         "analysis_limit",

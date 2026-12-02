@@ -4,12 +4,6 @@
 use crate::Connection;
 use sqliters_types::Value;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
 struct TempDb(std::path::PathBuf);
 
 impl TempDb {
@@ -70,14 +64,13 @@ fn file_after(name: &str, stmts: &[&str]) -> Vec<u8> {
     std::fs::read(&db.0).unwrap()
 }
 
-fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_hash: u64) {
+fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
     let bytes = file_after(name, stmts);
-    assert_eq!(bytes.len(), c_size, "{name}: file size");
-    assert_eq!(
-        fnv1a(&bytes),
-        c_hash,
-        "{name}: file bytes differ from the file C writes"
-    );
+    let c_db = TempDb::new(&format!("{name}-c"));
+    let c_stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
+    crate::c_reference_tests::c_run_script(&c_db.0, &c_stmts);
+    let c_bytes = std::fs::read(&c_db.0).unwrap();
+    crate::c_reference_tests::assert_same_file(name, "database file", &bytes, &c_bytes);
 }
 
 /// H1 change counter in every journal mode, H3 VACUUM cookie: the database file is byte-identical to the one C writes.
@@ -102,8 +95,6 @@ fn file_g_h1_modes() {
             "VACUUM;",
             "INSERT INTO t VALUES(5,'x');",
         ],
-        12288,
-        0x6647d70264054ed7,
     );
 }
 
@@ -131,8 +122,6 @@ fn file_g_h3_cookie_attach() {
             "PRAGMA temp.schema_version;",
             "PRAGMA schema_version;",
         ],
-        12288,
-        0x05c90ef85b035709,
     );
 }
 
@@ -142,8 +131,6 @@ fn file_n01_rtree_create() {
     assert_file_is_what_c_writes(
         "n01_rtree_create",
         &["CREATE VIRTUAL TABLE b USING rtree(id, x0, x1, y0, y1);"],
-        16384,
-        0x94b4d246f2bd95a7,
     );
 }
 
@@ -156,8 +143,6 @@ fn file_n02_rtree_one_insert() {
             "CREATE VIRTUAL TABLE b USING rtree(id, x0, x1, y0, y1);",
             "INSERT INTO b VALUES(1,7330.114,7436.864,902.618,1115.304);",
         ],
-        16384,
-        0xdcd767bfecde919e,
     );
 }
 
@@ -167,8 +152,6 @@ fn file_o01_fts5_create() {
     assert_file_is_what_c_writes(
         "o01_fts5_create",
         &["CREATE VIRTUAL TABLE f USING fts5(title, body);"],
-        24576,
-        0x5424b169244cd06c,
     );
 }
 
@@ -195,8 +178,6 @@ fn file_g_v3_jsonb() {
             "UPDATE j SET d = jsonb_replace(d, '$.a', 'r') WHERE id = 1;",
             "SELECT id, hex(d), json(d) FROM j ORDER BY id;",
         ],
-        8192,
-        0x5d2185de897a1fae,
     );
 }
 
@@ -209,8 +190,6 @@ fn file_g_v1_c01() {
             "CREATE TABLE a(r REAL);",
             "INSERT INTO a VALUES(2),(2.0),('3'),(1e15),(1.5),(140737488355327),(140737488355328),(-140737488355328),(-140737488355329),(0),(1),(1.0);",
         ],
-        8192,
-        0x2643dc97bf742b96,
     );
 }
 
@@ -224,8 +203,6 @@ fn file_g_v1_c05() {
             "CREATE TRIGGER t BEFORE INSERT ON a BEGIN SELECT 1;\nEND;",
             "INSERT INTO a VALUES(2),(2.0);",
         ],
-        8192,
-        0x52486f5cc13871f5,
     );
 }
 
@@ -243,8 +220,6 @@ fn file_g_v1_c10() {
             "CREATE TABLE d(r REAL);",
             "INSERT INTO d SELECT * FROM b;",
         ],
-        20480,
-        0x0b31b570678f49ff,
     );
 }
 
@@ -260,8 +235,6 @@ fn file_g_v1_c12() {
             "INSERT INTO a VALUES(2,3) ON CONFLICT DO UPDATE SET r=10;",
             "INSERT INTO a VALUES(2,3) ON CONFLICT DO UPDATE SET r=10;",
         ],
-        8192,
-        0x89220c2776cbac37,
     );
 }
 
@@ -274,8 +247,6 @@ fn file_g_v1_c14() {
             "CREATE TABLE a(n NUMERIC, i INTEGER, r REAL);",
             "INSERT INTO a VALUES(2.0, 3.0, 4.0),('5.0','6.0','7.0');",
         ],
-        8192,
-        0xb1a2766daa34ffa6,
     );
 }
 
@@ -294,8 +265,6 @@ fn file_g_v1_c23() {
             "INSERT INTO e SELECT r, x FROM b WHERE x>0;",
             "CREATE TABLE f AS SELECT * FROM b;",
         ],
-        24576,
-        0x67256e4b25468791,
     );
 }
 
@@ -311,8 +280,6 @@ fn file_g_v1_c24() {
             "ALTER TABLE a DROP COLUMN x;",
             "INSERT INTO a(r) VALUES(9);",
         ],
-        8192,
-        0x7429b4623141bfd2,
     );
 }
 
@@ -327,8 +294,6 @@ fn file_g_v1_c27() {
             "CREATE TRIGGER t AFTER INSERT ON a BEGIN INSERT INTO lg VALUES(new.r);\nUPDATE a SET x=new.r WHERE rowid=new.rowid;\nEND;",
             "INSERT INTO a VALUES(2,1),(3.0,2);",
         ],
-        12288,
-        0x7f444f4c78d6b052,
     );
 }
 
@@ -341,8 +306,6 @@ fn file_g_v1_c30() {
             "CREATE TABLE a(r REAL, x);",
             "INSERT INTO a VALUES(1e300,1),(-5,2),(9007199254740993,3),(1e19,4),('abc',5),(x'00',6),(NULL,7),(4503599627370496,8),('7',9),('7.0',10),(' 8 ',11);",
         ],
-        8192,
-        0x2b747ae1adfa275b,
     );
 }
 
@@ -355,8 +318,6 @@ fn file_g_v1_c32() {
             "CREATE TABLE a(r FLOAT, d DOUBLE, n NUMERIC, i INT, t TEXT, b BLOB, z);",
             "INSERT INTO a VALUES(2,2,2,2,2,2,2),(2.0,2.0,2.0,2.0,2.0,2.0,2.0);",
         ],
-        8192,
-        0x1856c38ec08047da,
     );
 }
 
@@ -376,8 +337,6 @@ fn file_g_w4_modes() {
             "PRAGMA journal_mode=PERSIST;",
             "INSERT INTO t VALUES(4, 'w');",
         ],
-        8192,
-        0xf01228a56b2dd31c,
     );
 }
 
@@ -391,8 +350,6 @@ fn file_t08_index_then_table_order() {
             "CREATE INDEX ibig ON t(big);",
             "INSERT INTO t VALUES(1, hex(zeroblob(3000)));",
         ],
-        24576,
-        0x6b06a27f8b3a43dc,
     );
 }
 
@@ -402,8 +359,6 @@ fn file_x05_empty_db_vacuum() {
     assert_file_is_what_c_writes(
         "x05_empty_db_vacuum",
         &["VACUUM;"],
-        4096,
-        0x95581004531d7e78,
     );
 }
 

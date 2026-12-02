@@ -42,7 +42,7 @@ fn sqlite_ref_bin() -> PathBuf {
     let bin = workspace_root().join("target/sqlite-ref/sqlite3");
     assert!(
         bin.exists(),
-        "C SQLite 3.54.1 reference binary missing at {}",
+        "C SQLite (reference) reference binary missing at {}",
         bin.display()
     );
     bin

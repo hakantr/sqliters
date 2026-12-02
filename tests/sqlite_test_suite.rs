@@ -25,6 +25,9 @@ mod alterdropcol;
 #[path = "sqlite_test/alterdropcol2.rs"]
 mod alterdropcol2;
 #[allow(non_snake_case)]
+#[path = "sqlite_test/alterdropcol3.rs"]
+mod alterdropcol3;
+#[allow(non_snake_case)]
 #[path = "sqlite_test/altertrig.rs"]
 mod altertrig;
 #[allow(non_snake_case)]
@@ -66,9 +69,6 @@ mod analyzeF;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/analyzeG.rs"]
 mod analyzeG;
-#[allow(non_snake_case)]
-#[path = "sqlite_test/analyzer1.rs"]
-mod analyzer1;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/attach.rs"]
 mod attach;
@@ -373,6 +373,9 @@ mod fts5_ext_fts5corruptA;
 #[path = "sqlite_test/fts5_ext_fts5corruptB.rs"]
 mod fts5_ext_fts5corruptB;
 #[allow(non_snake_case)]
+#[path = "sqlite_test/fts5_ext_fts5corruptC.rs"]
+mod fts5_ext_fts5corruptC;
+#[allow(non_snake_case)]
 #[path = "sqlite_test/fts5_ext_fts5corruptbig.rs"]
 mod fts5_ext_fts5corruptbig;
 #[allow(non_snake_case)]
@@ -396,6 +399,9 @@ mod fts5_ext_fts5ea;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/fts5_ext_fts5eb.rs"]
 mod fts5_ext_fts5eb;
+#[allow(non_snake_case)]
+#[path = "sqlite_test/fts5_ext_fts5error.rs"]
+mod fts5_ext_fts5error;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/fts5_ext_fts5expr.rs"]
 mod fts5_ext_fts5expr;
@@ -598,6 +604,9 @@ mod fts5_ext_fts5secure7;
 #[path = "sqlite_test/fts5_ext_fts5secure8.rs"]
 mod fts5_ext_fts5secure8;
 #[allow(non_snake_case)]
+#[path = "sqlite_test/fts5_ext_fts5secure9.rs"]
+mod fts5_ext_fts5secure9;
+#[allow(non_snake_case)]
 #[path = "sqlite_test/fts5_ext_fts5securefault.rs"]
 mod fts5_ext_fts5securefault;
 #[allow(non_snake_case)]
@@ -633,6 +642,9 @@ mod fts5_ext_fts5tokenizer2;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/fts5_ext_fts5tokenizer3.rs"]
 mod fts5_ext_fts5tokenizer3;
+#[allow(non_snake_case)]
+#[path = "sqlite_test/fts5_ext_fts5tokfail.rs"]
+mod fts5_ext_fts5tokfail;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/fts5_ext_fts5trigram.rs"]
 mod fts5_ext_fts5trigram;
@@ -678,6 +690,9 @@ mod fts5_ext_fts5vocab;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/fts5_ext_fts5vocab2.rs"]
 mod fts5_ext_fts5vocab2;
+#[allow(non_snake_case)]
+#[path = "sqlite_test/fts5_ext_fts5vocab3.rs"]
+mod fts5_ext_fts5vocab3;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/func.rs"]
 mod func;
@@ -1497,6 +1512,9 @@ mod walro2;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/walrofault.rs"]
 mod walrofault;
+#[allow(non_snake_case)]
+#[path = "sqlite_test/walroshm.rs"]
+mod walroshm;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/walseh1.rs"]
 mod walseh1;

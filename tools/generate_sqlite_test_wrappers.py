@@ -1024,13 +1024,48 @@ WAL_TEST_SPECS: dict[str, dict[str, Any]] = {
         "observed_passed_subtests": 0,
         "expected_subtest_count": 0,
     },
-    "sqlite/test/analyzer1.test": {
+    # --- Added in SQLite trunk after 3.54.1 (reference 5af112c8): measured by tools/c-ref ---
+    "sqlite/test/walroshm.test": {
         "status": "ignored",
-        "required_capabilities": ["analyze", "vtab"],
-        "external_dependencies": ["dbstat", "sqlite3_analyzer"],
-        "ignore_reason": "requires Phase 7 dbstat virtual table and sqlite3_analyzer utility",
-        "observed_passed_subtests": 0,
-        "expected_subtest_count": 4,
+        "required_capabilities": ["wal"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
+    },
+    "sqlite/test/alterdropcol3.test": {
+        "status": "ignored",
+        "required_capabilities": ["altertable"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
+    },
+    "sqlite/ext/fts5/test/fts5corruptC.test": {
+        "status": "ignored",
+        "required_capabilities": ["fts5"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
+    },
+    "sqlite/ext/fts5/test/fts5error.test": {
+        "status": "ignored",
+        "required_capabilities": ["fts5"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
+    },
+    "sqlite/ext/fts5/test/fts5secure9.test": {
+        "status": "ignored",
+        "required_capabilities": ["fts5"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
+    },
+    "sqlite/ext/fts5/test/fts5tokfail.test": {
+        "status": "ignored",
+        "required_capabilities": ["fts5"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
+    },
+    "sqlite/ext/fts5/test/fts5vocab3.test": {
+        "status": "ignored",
+        "required_capabilities": ["fts5", "vtab"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
     },
     # --- Phase 7 JSON, Virtual Table, FTS5, and R-Tree suites ---
     "sqlite/ext/fts5/test/fts5aa.test": {
@@ -2502,8 +2537,8 @@ WAL_TEST_SPECS: dict[str, dict[str, Any]] = {
         "required_capabilities": ["json1", "vtab"],
         "external_dependencies": [],
         "ignore_reason": None,
-        "observed_passed_subtests": 184,
-        "expected_subtest_count": 184,
+        "observed_passed_subtests": 192,
+        "expected_subtest_count": 192,
     },
     "sqlite/test/json502.test": {
         "status": "active",

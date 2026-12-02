@@ -478,7 +478,7 @@ int main(int argc, char **argv) {
                 .expect("read ./sqlite/manifest.uuid")
                 .trim()
                 .to_owned();
-            assert_eq!(got_version.as_deref(), Some("3.54.1"));
+            assert_eq!(got_version.as_deref(), Some("3.55.0"));
             let sourceid = got_sourceid.expect("SOURCEID output");
             assert!(
                 sourceid.contains(&expected_uuid),
@@ -1016,7 +1016,7 @@ int main(int argc, char **argv) {
             LockGeometry::PRODUCTION.pending_byte_offset(),
             "shared",
         );
-        assert_eq!(excl_rc, 5); // SQLITE_BUSY in child C SQLite 3.54.1 process!
+        assert_eq!(excl_rc, 5); // SQLITE_BUSY in child C SQLite (reference) process!
 
         handles[0].close().unwrap();
 

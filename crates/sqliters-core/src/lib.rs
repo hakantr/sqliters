@@ -22332,6 +22332,8 @@ mod backup_c_align_5j_tests;
 #[cfg(test)]
 mod backup_locking_tests;
 #[cfg(test)]
+mod c_reference_tests;
+#[cfg(test)]
 mod c_align_5g_tests;
 #[cfg(test)]
 mod c_align_5h_tests;

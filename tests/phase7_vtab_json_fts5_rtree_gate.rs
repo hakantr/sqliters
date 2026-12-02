@@ -42,7 +42,7 @@ use sqliters_types::{
 
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-const SQLITE_3541_EXPECTED_VERSION: &str = "3.54.1";
+const SQLITE_REF_EXPECTED_VERSION: &str = "3.55.0";
 
 struct TempSandbox {
     dir: PathBuf,
@@ -87,7 +87,7 @@ fn ensure_c_sqlite_ref_binary() -> &'static Path {
                 .map(|o| {
                     o.status.success()
                         && String::from_utf8_lossy(&o.stdout)
-                            .starts_with(SQLITE_3541_EXPECTED_VERSION)
+                            .starts_with(SQLITE_REF_EXPECTED_VERSION)
                 })
                 .unwrap_or(false);
         if !valid {
@@ -131,7 +131,7 @@ fn ensure_c_sqlite_ext_binary() -> &'static Path {
                 .map(|o| {
                     o.status.success()
                         && String::from_utf8_lossy(&o.stdout)
-                            .starts_with(SQLITE_3541_EXPECTED_VERSION)
+                            .starts_with(SQLITE_REF_EXPECTED_VERSION)
                 })
                 .unwrap_or(false);
         if !valid {
@@ -345,7 +345,7 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
             .trim()
             .split_once('|')
             .expect("version|source_id format");
-        assert_eq!(c_ver, SQLITE_3541_EXPECTED_VERSION);
+        assert_eq!(c_ver, SQLITE_REF_EXPECTED_VERSION);
         assert!(
             c_src_id.contains(&manifest_uuid),
             "unexpected C {label} sqlite_source_id: {c_src_id}"
@@ -555,8 +555,8 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
     assert_eq!(active_ids.len(), 131, "expected 131 active manifest suites");
     assert_eq!(
         ignored_ids.len(),
-        204,
-        "expected 204 ignored manifest suites"
+        210,
+        "expected 210 ignored manifest suites"
     );
     assert_eq!(
         p7_by_family["json"],
@@ -570,8 +570,8 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
     );
     assert_eq!(
         p7_by_family["fts5"],
-        (148, 26),
-        "expected 26/148 active fts5*"
+        (153, 26),
+        "expected 26/153 active fts5*"
     );
     assert_eq!(
         p7_by_family["rtree"],
@@ -612,7 +612,7 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
         "{{\n\
   \"phase\": \"7\",\n\
   \"gate\": \"GATE-7\",\n\
-  \"sqlite_version\": \"{SQLITE_3541_EXPECTED_VERSION}\",\n\
+  \"sqlite_version\": \"{SQLITE_REF_EXPECTED_VERSION}\",\n\
   \"sqlite_manifest_uuid\": \"{}\",\n\
   \"c_reference_binaries\": {{\n\
     \"sqlite3\": \"{}\",\n\
@@ -680,7 +680,7 @@ fn phase7_gate_2_multi_root_tcl_suites_and_pragma5() {
         ("sqlite/test", "pragma5", 7),
         ("sqlite/test", "windowB", 72),
         ("sqlite/test", "json101", 281),
-        ("sqlite/test", "json501", 184),
+        ("sqlite/test", "json501", 192),
         ("sqlite/test", "jsonb01", 40),
         ("sqlite/test", "vtab2", 15),
         ("sqlite/test", "vtab6", 76),
@@ -1412,11 +1412,11 @@ fn phase7_gate_4_cli_to_c_sqlite354_sequential_smoke_test() {
     );
     assert!(
         c_ok,
-        "C SQLite 3.54.1 CLI verification failed:\nstdout: {c_stdout}\nstderr: {c_stderr}"
+        "C SQLite (reference) CLI verification failed:\nstdout: {c_stdout}\nstderr: {c_stderr}"
     );
     assert_eq!(
         c_stdout.trim(),
         "ok\nwal\n1|Kalem|{\"etiket\":\"kirtasiye\"}",
-        "unexpected C SQLite 3.54.1 smoke output"
+        "unexpected C SQLite (reference) smoke output"
     );
 }

@@ -1,6 +1,6 @@
 [package]
 name = "sqliters-syntax"
-description = "SQLite 3.54.1 lexical scanner, sqlite3_complete state machine, SQL AST, and Pratt/recursive-descent parser"
+description = "SQLite lexical scanner, sqlite3_complete state machine, SQL AST, and Pratt/recursive-descent parser"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -41,11 +41,12 @@ Sıra gerekçesi:
   - Rust, C ile tam eşit dosya: motor 755, C yolu 788 (en az birinde 794).
   - Geçen alt test: motor 588 319, C yolu 701 858; C 1 819 802.
   - Ölçüt dosya başına iki hattın iyisidir.
-- [ ] F0.6 Sürüm 3.55.0:
-  - `sqliters-types/src/limits.rs` (`SQLITE_VERSION`, kaynak kimliği), `Cargo.toml` açıklaması, README'ler.
-  - Rust testlerinin kurduğu `target/sqlite-ref/amalg` ve `c_*_helper` ikilileri trunk'tan yeniden kurulur.
-  - 3.54.1'e sabitlenmiş beklentiler güncellenir.
-- [ ] F0.7 Eski denetim düzeneğinin (`target/perf-work/f2a7b86-c-esligi.cSEJFQ`) arşivlendiği `KAYIT.md`'ye not edilir.
+- [x] F0.6 Sürüm 3.55.0:
+  - Sürüm, sürüm numarası, kaynak kimliği ve FTS5 kaynak kimliği; test beklentileri.
+  - Sarmalayıcılar trunk listesinden üretildi: `analyzer1` çıktı, 7 yeni dosya izlemede.
+  - Dosya karşılaştırma testleri her koşuda C kabuğunu çalıştırıyor (`c_reference_tests.rs`).
+  - Kalan trunk farkları `docs/ACIK_MADDELER.md` T-01…T-06'da.
+- [x] F0.7 Eski denetim düzeneğinin (`target/perf-work/f2a7b86-c-esligi.cSEJFQ`) arşivlendiği `KAYIT.md`'ye not edilir.
 
 ## Faz 1 — Tek C yolu
 

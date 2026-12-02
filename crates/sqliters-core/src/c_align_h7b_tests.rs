@@ -9,14 +9,6 @@
 //! files outside the repository.
 use crate::Connection;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 struct TempDb(std::path::PathBuf);
 
 impl TempDb {
@@ -42,7 +34,7 @@ impl Drop for TempDb {
     }
 }
 
-fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_hash: u64) {
+fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
     let db = TempDb::new(name);
     let conn = Connection::open(&db.0).unwrap();
     for sql in stmts {
@@ -52,8 +44,11 @@ fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_has
     }
     assert!(conn.try_close().is_ok());
     let bytes = std::fs::read(&db.0).unwrap();
-    assert_eq!(bytes.len(), c_size, "{name}: file size");
-    assert_eq!(fnv1a(&bytes), c_hash, "{name}: file content differs from C");
+    let c_db = TempDb::new(&format!("{name}-c"));
+    let c_stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
+    crate::c_reference_tests::c_run_script(&c_db.0, &c_stmts);
+    let c_bytes = std::fs::read(&c_db.0).unwrap();
+    crate::c_reference_tests::assert_same_file(name, "database file", &bytes, &c_bytes);
 }
 
 /// Runs the statements like `sqlite3_exec` (prepare, step until done or error: the rows a statement returns before
@@ -177,8 +172,6 @@ fn fts5_locale_tables_write_the_file_c_writes() {
             "CREATE VIRTUAL TABLE t5 USING fts5(a, locale=2);",
             "CREATE VIRTUAL TABLE t5 USING fts5(a, locale=1, contentless_unindexed=1, content='');",
         ],
-        98304,
-        0x3dde50b8f236908a,
     );
 }
 
@@ -213,8 +206,6 @@ fn fts5_update_of_a_row_missing_from_content_file() {
             "SELECT * FROM ft_content ORDER BY id;",
             "SELECT changes(), total_changes();",
         ],
-        24576,
-        0x6f73cf1dadb5e446,
     );
 }
 
@@ -264,8 +255,6 @@ fn fts5_writes_on_a_corrupt_index_file() {
             "SELECT count(*) FROM ft_content;",
             "SELECT hex(block) FROM ft_data WHERE id = 1;",
         ],
-        24576,
-        0x49db3eaabce4fd59,
     );
 }
 
@@ -294,8 +283,6 @@ fn fts5_update_scan_reads_the_rank_column_file() {
             "SELECT rowid, a, b FROM ft;",
             "INSERT INTO ft(ft) VALUES('integrity-check');",
         ],
-        24576,
-        0x596606e2e536222e,
     );
 }
 
@@ -321,8 +308,6 @@ fn fts5_contentless_unindexed_update_keeps_unassigned_columns_file() {
             "SELECT changes(), total_changes();",
             "INSERT INTO ft(ft) VALUES('integrity-check');",
         ],
-        24576,
-        0xb0fa9ebb045c0eed,
     );
 }
 

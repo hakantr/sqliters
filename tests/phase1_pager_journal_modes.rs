@@ -442,7 +442,7 @@ int main(int argc, char **argv) {
             .expect("invoke c_pager_helper exec");
         assert!(
             out.status.success(),
-            "C SQLite 3.54.1 failed on `{sql}`:\nstdout: {}\nstderr: {}",
+            "C SQLite (reference) failed on `{sql}`:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );

@@ -6,14 +6,6 @@
 //! outside the repository.
 use crate::Connection;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 struct TempDb(std::path::PathBuf);
 
 impl TempDb {
@@ -39,7 +31,7 @@ impl Drop for TempDb {
     }
 }
 
-fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_hash: u64) {
+fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
     let db = TempDb::new(name);
     let conn = Connection::open(&db.0).unwrap();
     for sql in stmts {
@@ -49,8 +41,11 @@ fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_has
     }
     assert!(conn.try_close().is_ok());
     let bytes = std::fs::read(&db.0).unwrap();
-    assert_eq!(bytes.len(), c_size, "{name}: file size");
-    assert_eq!(fnv1a(&bytes), c_hash, "{name}: file content differs from C");
+    let c_db = TempDb::new(&format!("{name}-c"));
+    let c_stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
+    crate::c_reference_tests::c_run_script(&c_db.0, &c_stmts);
+    let c_bytes = std::fs::read(&c_db.0).unwrap();
+    crate::c_reference_tests::assert_same_file(name, "database file", &bytes, &c_bytes);
 }
 
 /// Runs the statements; `c_out` is what the C shell prints for them (rows as `a|b`, one per line; the lines of an
@@ -111,8 +106,6 @@ fn pages_written_out_before_commit_keep_their_content_when_freed() {
             "DELETE FROM x;",
             "COMMIT;",
         ],
-        3338240,
-        0x5197db254cf92700,
     );
 }
 
@@ -130,8 +123,6 @@ fn small_cache_1024_byte_pages_spill_and_free() {
             "DELETE FROM x;",
             "COMMIT;",
         ],
-        472064,
-        0x4ac6cb81f23ade5d,
     );
 }
 
@@ -150,8 +141,6 @@ fn spill_with_two_indexes_then_delete_all() {
             "DELETE FROM x;",
             "COMMIT;",
         ],
-        659456,
-        0xe6710263795591ae,
     );
 }
 
@@ -1068,8 +1057,6 @@ fn single_row_statements_spill_then_delete_all() {
             "DELETE FROM x;",
             "COMMIT;",
         ],
-        159744,
-        0x8d3b1faeb778391c,
     );
 }
 
@@ -1089,8 +1076,6 @@ fn cache_size_changed_inside_the_transaction() {
             "DELETE FROM x;",
             "COMMIT;",
         ],
-        1007616,
-        0x04a8fa42b5edc7ec,
     );
 }
 
@@ -1108,8 +1093,6 @@ fn cache_spill_off_keeps_every_dirty_page_in_memory() {
             "DELETE FROM x;",
             "COMMIT;",
         ],
-        454656,
-        0x44cb763bc07c8faf,
     );
 }
 
@@ -1127,8 +1110,6 @@ fn cache_spill_size_delays_the_first_write() {
             "DELETE FROM x;",
             "COMMIT;",
         ],
-        2232320,
-        0xcfb0824c85ee6e42,
     );
 }
 
@@ -1146,8 +1127,6 @@ fn wal_mode_spilled_frames_then_delete_all() {
             "DELETE FROM x;",
             "COMMIT;",
         ],
-        675840,
-        0xc37ebaab55d1c33b,
     );
 }
 
@@ -1165,8 +1144,6 @@ fn rollback_after_spill_restores_the_file() {
             "ROLLBACK;",
             "INSERT INTO x VALUES(2, 'after');",
         ],
-        8192,
-        0xcbc99183a3f4dba5,
     );
 }
 
@@ -1182,8 +1159,6 @@ fn page_one_read_again_brings_the_change_counter_of_the_file() {
             "CREATE TABLE u(a);",
             "CREATE TABLE v(a);",
         ],
-        16384,
-        0x850cb4f46d81d079,
     );
 }
 

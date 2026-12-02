@@ -1,6 +1,6 @@
 [package]
 name = "sqliters-types"
-description = "Core SQLite 3.54.1 types, error codes, limits, varint, record format, and bitvec"
+description = "Core SQLite types, error codes, limits, varint, record format, and bitvec"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

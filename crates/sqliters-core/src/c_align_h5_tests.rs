@@ -8,14 +8,6 @@
 //! own plan encoding); nothing here depends on files outside the repository.
 use crate::Connection;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 struct TempDb(std::path::PathBuf);
 
 impl TempDb {
@@ -41,7 +33,7 @@ impl Drop for TempDb {
     }
 }
 
-fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_hash: u64) {
+fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
     let db = TempDb::new(name);
     let conn = Connection::open(&db.0).unwrap();
     for sql in stmts {
@@ -51,8 +43,11 @@ fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_has
     }
     assert!(conn.try_close().is_ok());
     let bytes = std::fs::read(&db.0).unwrap();
-    assert_eq!(bytes.len(), c_size, "{name}: file size");
-    assert_eq!(fnv1a(&bytes), c_hash, "{name}: file content differs from C");
+    let c_db = TempDb::new(&format!("{name}-c"));
+    let c_stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
+    crate::c_reference_tests::c_run_script(&c_db.0, &c_stmts);
+    let c_bytes = std::fs::read(&c_db.0).unwrap();
+    crate::c_reference_tests::assert_same_file(name, "database file", &bytes, &c_bytes);
 }
 
 /// Runs the statements; `c_out` is what the C shell prints for them (rows as `a|b`, one per line; the lines of an
@@ -259,8 +254,6 @@ fn fts5_autocommit_inserts_automerge_and_crisis_merge() {
             "INSERT INTO ft VALUES('k50 k15 k23 k22 k51 k15', 'k52 k42');",
             "INSERT INTO ft VALUES('k53 k58 k54 k3 k39 k31', 'k25 k22');",
         ],
-        53248,
-        0xd2327cb6aac3ba27,
     );
 }
 
@@ -275,8 +268,6 @@ fn fts5_one_transaction_leaf_layout_and_doclist_index() {
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<6000) INSERT INTO ft(rowid, a, b) SELECT x, 'w'||(x%7)||' v'||(x%31)||' u'||(x%211)||' t'||x||' common', 'p'||(x%5)||' q'||(x%13) FROM c;",
             "COMMIT;",
         ],
-        507904,
-        0x7b074952d9833ec8,
     );
 }
 
@@ -343,8 +334,6 @@ fn fts5_pgsz_64_multi_level_doclist_index_and_merges() {
             "INSERT INTO ft VALUES('k9 k23 k39 k48 k6');",
             "INSERT INTO ft(ft, rank) VALUES('merge', -8);",
         ],
-        331776,
-        0x492891d9675f2755,
     );
 }
 
@@ -481,8 +470,6 @@ fn fts5_updates_and_deletes_flush_points_in_a_transaction() {
             "DELETE FROM ft WHERE rowid % 7 = 3;",
             "UPDATE ft SET b = b || ' more' WHERE rowid % 11 = 2;",
         ],
-        69632,
-        0xb61eeead559f8487,
     );
 }
 
@@ -578,8 +565,6 @@ fn fts5_secure_delete_edits_leaves_in_place() {
             "DELETE FROM ft WHERE rowid=96;",
             "DELETE FROM ft WHERE rowid % 5 = 0;",
         ],
-        69632,
-        0x7d75be68d95efe0c,
     );
 }
 
@@ -700,8 +685,6 @@ fn fts5_secure_delete_detail_none_position_lists_over_leaves() {
             "DELETE FROM ft WHERE rowid=98;",
             "DELETE FROM f2 WHERE rowid=39;",
         ],
-        139264,
-        0xf24f19aec6cc4545,
     );
 }
 
@@ -956,8 +939,6 @@ fn fts5_contentless_delete_tombstones_and_origins() {
             "UPDATE ft SET a='new text', b='x' WHERE rowid BETWEEN 400 AND 420;",
             "INSERT INTO ft(ft) VALUES('optimize');",
         ],
-        98304,
-        0xc0b97623c0beac52,
     );
 }
 
@@ -980,8 +961,6 @@ fn fts5_prefix_indexes_detail_column_and_none() {
             "DELETE FROM f3 WHERE rowid < 50;",
             "UPDATE f3 SET b = a WHERE rowid % 13 = 0;",
         ],
-        266240,
-        0xf8db1fce778fe8be,
     );
 }
 
@@ -1009,8 +988,6 @@ fn fts5_flush_before_statement_savepoint_survives_rollback() {
             "INSERT INTO ft VALUES('last', 'w');",
             "COMMIT;",
         ],
-        24576,
-        0xd472ad910866c3ad,
     );
 }
 
@@ -1030,8 +1007,6 @@ fn fts5_rebuild_delete_all_external_content_512() {
             "INSERT INTO ft(ft) VALUES('delete-all');",
             "INSERT INTO ft(ft) VALUES('rebuild');",
         ],
-        61440,
-        0xdc2832586ea1f100,
     );
 }
 
@@ -1053,8 +1028,6 @@ fn fts5_hashsize_flush_inside_a_statement_and_config_values() {
             "COMMIT;",
             "INSERT INTO ft(ft, rank) VALUES('merge', 4);",
         ],
-        172032,
-        0x20f646ccdd971311,
     );
 }
 
@@ -1200,8 +1173,6 @@ fn fts5_contentless_delete_placeholder_docsize_row_keeps_the_previous_origin() {
             "DELETE FROM fd WHERE rowid % 5 = 1;",
             "COMMIT;",
         ],
-        32768,
-        0x30d7a8f829d62b00,
     );
 }
 
@@ -1234,8 +1205,6 @@ fn savepoint_rollbacks_follow_the_sub_journal_of_c() {
             "WITH RECURSIVE c(x) AS (SELECT 3000 UNION ALL SELECT x+1 FROM c WHERE x<3119) INSERT INTO ft(rowid, a, b) SELECT x, 'last l' || (x % 19), 'end' FROM c;",
             "COMMIT;",
         ],
-        303104,
-        0x25f51f68cc0847fd,
     );
 }
 

@@ -28,7 +28,7 @@ unsafe_code = "forbid"
 
 [package]
 name = "sqliters"
-description = "Pure safe Rust port of SQLite 3.54.1, binary-compatible with SQLite format 3"
+description = "Pure safe Rust port of SQLite (trunk, 3.55.0), binary-compatible with SQLite format 3"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

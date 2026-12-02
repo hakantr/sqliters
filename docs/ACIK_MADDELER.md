@@ -64,6 +64,28 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [ ] **C-28** Sonuç satırlarındaki geçersiz UTF-8 TEXT ham baytlarıyla korunmalı. CLI C gibi ham baytı basmalı, `.sha3sum` aynı karmayı vermeli.
 - [ ] **C-29** FTS5 kalanları: fts5aa-16.2 (yeniden giriş), fts5corrupt3/5, fts5vocab2. walcrash3 (1 alt test).
 
+## T — Trunk farkları (Faz 2'de port edilecek)
+
+Kaynak 3.54.1'den trunk'a geçince Rust testlerinde ortaya çıkan farklar (F0.6, 2026-12-02). Rust bu noktada 3.54.1 C ile aynıdır. Dosya karşılaştırma testleri artık C kabuğunu her koşuda çalıştırıyor (`crates/sqliters-core/src/c_reference_tests.rs`). Bu testlerin 88'inin 88'i, eski 3.54.1 kabuğuna karşı yalnız başlıktaki sürüm baytlarında ayrıştı.
+
+- [ ] **T-01 Bayt düzeyi dosya farkları: 31 test.** Rust (3.54.1 davranışı) ile trunk C'nin yazdığı dosya aynı boyutta, ama farklı.
+  - Etkilenen testler:
+    - indeks ve WITHOUT ROWID sayfaları: `c_align_h2` ×4, `h3` ×10, `h6` ×2, `h6b` ×3, `5g` `file_g_v1_c23`;
+    - R-Tree: `h4` ×2;
+    - FTS5: `h5` ×6, `h6b` ×1, `h7b` ×1.
+  - Aday trunk değişiklikleri:
+    - 6 bayta sığan REAL değerlerin indeks ve WITHOUT ROWID kayıtlarında tamsayı saklanması (2026-11-24);
+    - `balance_nonroot` (77e097e);
+    - FTS5 bozuk kayıt ve flush düzeltmeleri;
+    - R-Tree'nin double→float yeniden denetimi.
+  - `alter_rename_table_and_column_1024`'te sayfa 1'deki şema metni farklı; `alter.c` değişiklikleri.
+- [ ] **T-02** `altertrig-5.x`: geçici tetikleyicili tabloda RENAME ("error in trigger ttr after rename", "no such table: temp.tt").
+- [ ] **T-03** `window1-59.x`: hiçbir çerçeveye girmeyen satırların toplamlara verilmemesi; kayan `sum()` taşma direnci (window.c).
+- [ ] **T-04** `index6-10/11`: EQP'de C "USING COVERING INDEX", Rust "USING INDEX" diyor (where.c, kısmi indeks kapsaması).
+- [ ] **T-05** `tempdb2-3`: koşucuda `vfs_open_tempfile` ve `sqlite3_vfs_list` yok (trunk test1.c).
+- [ ] **T-06** `ALTER TABLE ADD COLUMN … CHECK(...)` trunk'ta var olan satırları tarayıp CHECK'i doğruluyor (2026-11-13). Rust'ta da port edilecek.
+  - `tests/phase2_ast_runtime_subtype.rs` `integrity_check_distinguishes_blob_defaults_from_stored_values` bu yolla tohum dosya kuruyordu. Trunk C artık "CHECK constraint failed" veriyor; testin tohumu başka bir yolla kurulmalı.
+
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
 - [ ] **M-01** VM sayaçları: `stmt_status` VM_STEP/SORT/AUTOINDEX, `sqlite_search_count`, `sqlite_found_count`, FULLSCAN_STEP. Testler: where, where9, autoindex1, fkey2-15, interrupt, notnull2, nulls1, pushdown, incrblob-2.x.9, rowid-4.5, like-9.2/10.x.
@@ -75,6 +97,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [ ] **M-07** Sıralamalar geçici dosyaya taşmıyor (dbstatus2 4.4/4.6).
 - [ ] **M-08** Bozuk sayfaların okunma sırası (corruptL OFF), memdb-6.6 satır sırası, stat-2.1 indeks sayfa düzeni, selectH (kullanılmayan alt sorgu sütunları).
 - [ ] **M-09** e_fkey yavaşlığı (OFF 149 s; C 0.5 s).
+- [ ] **M-11** `tests::int_kernel_covering_aggregates_match_general_row_code` (`fast_read` tam sayı çekirdeği) 775194a'da da başarısız. Motorla birlikte silinir.
 - [ ] **M-10** Motor derlenmiş programını inceleyen testler (`sqliters_core` group64_named_collation_*, `c_align_*_tests.rs` gibi) motorla birlikte kaldırılır ya da C yolu testlerine çevrilir.
 
 ## H — Tcl test koşucusu

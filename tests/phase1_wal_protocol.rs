@@ -420,7 +420,7 @@ fn c_wal_helper() -> &'static Path {
         assert!(ver_out.status.success());
         let ver_str = String::from_utf8_lossy(&ver_out.stdout);
         assert!(
-            ver_str.contains("VERSION=3.54.1"),
+            ver_str.contains("VERSION=3.55.0"),
             "unexpected C SQLite version: {ver_str}"
         );
 

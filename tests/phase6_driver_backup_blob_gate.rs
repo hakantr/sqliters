@@ -39,7 +39,7 @@ use sqliters_types::{ErrorCode, LockGeometry, Result, SqliteError, Value, format
 
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-const SQLITE_3541_EXPECTED_VERSION: &str = "3.54.1";
+const SQLITE_REF_EXPECTED_VERSION: &str = "3.55.0";
 
 struct TempSandbox {
     dir: PathBuf,
@@ -78,7 +78,7 @@ fn ensure_c_sqlite_ref_binary() -> PathBuf {
         match Command::new(&bin_path).arg("--version").output() {
             Ok(out) if out.status.success() => {
                 let v = String::from_utf8_lossy(&out.stdout);
-                !v.starts_with(SQLITE_3541_EXPECTED_VERSION)
+                !v.starts_with(SQLITE_REF_EXPECTED_VERSION)
             }
             _ => true,
         }
@@ -166,7 +166,7 @@ fn phase6_gate_1_capability_and_manifest_audit() {
     assert!(ok, "C sqlite3 version query failed: {ver_err}");
     let ver_line = ver_out.trim();
     let (c_ver, c_src_id) = ver_line.split_once('|').expect("version|source_id");
-    assert_eq!(c_ver, SQLITE_3541_EXPECTED_VERSION);
+    assert_eq!(c_ver, SQLITE_REF_EXPECTED_VERSION);
     let manifest_uuid = fs::read_to_string(workspace_root.join("sqlite/manifest.uuid"))
         .expect("read sqlite/manifest.uuid")
         .trim()
@@ -347,8 +347,8 @@ finish_test
     );
     assert_eq!(
         ignored_suites.len(),
-        204,
-        "expected 204 ignored manifest suites"
+        210,
+        "expected 210 ignored manifest suites"
     );
 
     let phase6_promoted_suites = [

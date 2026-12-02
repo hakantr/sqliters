@@ -99,7 +99,7 @@ fn c_sqlite3_cli() -> &'static Path {
                 .arg("shell.c")
                 .current_dir(&amalg_dir)
                 .output()
-                .expect("generate out-of-tree SQLite 3.54.1 amalgamation");
+                .expect("generate out-of-tree SQLite reference amalgamation");
             assert!(
                 make_out.status.success(),
                 "amalgamation build failed:\n{}",
@@ -219,9 +219,9 @@ fn phase4_gate_c_reference_and_manifest_audit() {
     assert!(ok_ver, "reference CLI version query failed: {ver_err}");
     let ver_line = ver_out.trim();
     let (c_ver, c_source_id) = ver_line.split_once('|').expect("version|source_id");
-    assert_eq!(c_ver, "3.54.1");
-    assert_eq!(SQLITE_VERSION, "3.54.1");
-    assert_eq!(SQLITE_VERSION_NUMBER, 3_054_001);
+    assert_eq!(c_ver, "3.55.0");
+    assert_eq!(SQLITE_VERSION, "3.55.0");
+    assert_eq!(SQLITE_VERSION_NUMBER, 3_055_000);
 
     let manifest_uuid = fs::read_to_string(workspace_root.join("sqlite/manifest.uuid"))
         .expect("read sqlite/manifest.uuid")
@@ -442,8 +442,8 @@ finish_test
         "{{\n\
   \"phase\": \"4\",\n\
   \"gate\": \"GATE-4\",\n\
-  \"sqlite_version\": \"3.54.1\",\n\
-  \"sqlite_version_number\": 3054001,\n\
+  \"sqlite_version\": \"3.55.0\",\n\
+  \"sqlite_version_number\": 3055000,\n\
   \"c_sqlite_source_id\": \"{}\",\n\
   \"rust_sqlite_source_id\": \"{}\",\n\
   \"c_reference_binary\": \"{}\",\n\
@@ -858,7 +858,7 @@ SELECT msg FROM av.ship_log ORDER BY rowid;
     assert!(ok_cr, "C inspect on Rust DB failed: {err_cr}");
     assert_eq!(
         out_cr, out_cc,
-        "Rust Phase 4 DB state diverged from C SQLite 3.54.1"
+        "Rust Phase 4 DB state diverged from C SQLite (reference)"
     );
 
     // 4. Rust `Connection` opens C-SQLite-produced WAL `.db` files, runs triggers on them, and verifies integrity!

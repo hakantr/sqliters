@@ -2,13 +2,13 @@
 //! `sqlite/src/sqlite.h.in`, and `sqlite/src/sqliteLimit.h`.
 
 /// Human-readable SQLite version string (`SQLITE_VERSION`).
-pub const SQLITE_VERSION: &str = "3.54.1";
+pub const SQLITE_VERSION: &str = "3.55.0";
 
-/// Numeric SQLite version (`X*1_000_000 + Y*1_000 + Z` = `3_054_001`).
-pub const SQLITE_VERSION_NUMBER: u32 = 3_054_001;
+/// Numeric SQLite version (`X*1_000_000 + Y*1_000 + Z` = `3_055_000`).
+pub const SQLITE_VERSION_NUMBER: u32 = 3_055_000;
 
 /// Canonical Fossil check-in identifier from `sqlite/manifest.uuid`.
-pub const SQLITE_SOURCE_ID: &str = "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76 (sqliters)";
+pub const SQLITE_SOURCE_ID: &str = "2026-12-01 22:23:33 f39db0687e78bd8bf5c45f197ea89fa7cf14ab840676db64e4d0f5dcf2715452 (sqliters)";
 
 /// 16-byte magic header at offset 0 of every SQLite 3 database file.
 pub const SQLITE_FILE_HEADER: &[u8; 16] = b"SQLite format 3\0";

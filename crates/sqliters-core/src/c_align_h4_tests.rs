@@ -6,14 +6,6 @@
 //! cache, nested statements not counted); nothing here depends on files outside the repository.
 use crate::Connection;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 struct TempDb(std::path::PathBuf);
 
 impl TempDb {
@@ -39,7 +31,7 @@ impl Drop for TempDb {
     }
 }
 
-fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_hash: u64) {
+fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
     let db = TempDb::new(name);
     let conn = Connection::open(&db.0).unwrap();
     for sql in stmts {
@@ -49,8 +41,11 @@ fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_has
     }
     assert!(conn.try_close().is_ok());
     let bytes = std::fs::read(&db.0).unwrap();
-    assert_eq!(bytes.len(), c_size, "{name}: file size");
-    assert_eq!(fnv1a(&bytes), c_hash, "{name}: file content differs from C");
+    let c_db = TempDb::new(&format!("{name}-c"));
+    let c_stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
+    crate::c_reference_tests::c_run_script(&c_db.0, &c_stmts);
+    let c_bytes = std::fs::read(&c_db.0).unwrap();
+    crate::c_reference_tests::assert_same_file(name, "database file", &bytes, &c_bytes);
 }
 
 /// Runs the statements; `c_out` is what the C shell prints for them (rows as `a|b`, one per line; the lines of an
@@ -110,8 +105,6 @@ fn rtree_insert_one_transaction_4096() {
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<3000) INSERT INTO b SELECT x, (x*7919)%1000, (x*7919)%1000 + (x*13)%9, (x*104729)%1000, (x*104729)%1000 + (x*17)%7 FROM c;",
             "COMMIT;",
         ],
-        155648,
-        0xb317e290874b9954,
     );
 }
 
@@ -523,8 +516,6 @@ fn rtree_autocommit_inserts_512() {
             "INSERT INTO b VALUES(398, 262, 264);",
             "INSERT INTO b VALUES(399, 181, 184);",
         ],
-        17920,
-        0xf74dfd9af5753940,
     );
 }
 
@@ -744,8 +735,6 @@ fn rtree_delete_reinsert_order_1024() {
             "DELETE FROM b WHERE id = 899;",
             "COMMIT;",
         ],
-        80896,
-        0xe0260839d87ddab2,
     );
 }
 
@@ -763,8 +752,6 @@ fn rtree_update_coordinates_and_rowid_1024() {
             "UPDATE OR REPLACE b SET id = id + 1 WHERE id < 60;",
             "UPDATE b SET y0 = 0, y1 = 1000 WHERE id BETWEEN 100 AND 130;",
         ],
-        52224,
-        0xf15ca9152915f342,
     );
 }
 
@@ -782,8 +769,6 @@ fn rtree_i32_aux_columns_1024() {
             "DELETE FROM b WHERE id % 4 = 1;",
             "INSERT INTO b VALUES(NULL, 1, 2, 3, 4, 5, 6), (NULL, '7', 8.9, '1e1', 20, x'00', 3.5);",
         ],
-        44032,
-        0x50d08fdd000c61e1,
     );
 }
 
@@ -798,8 +783,6 @@ fn rtree_drop_table_autocommit() {
             "DROP TABLE b;",
             "CREATE TABLE z(a);",
         ],
-        32768,
-        0x6c308eba401d4e8e,
     );
 }
 
@@ -821,8 +804,6 @@ fn rtree_five_dimensions_savepoints_4096() {
             "ROLLBACK;",
             "INSERT INTO b VALUES(5000, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);",
         ],
-        172032,
-        0xa52a9dbc6d230b3d,
     );
 }
 
@@ -837,8 +818,6 @@ fn rtree_negative_zero_bounding_box_1024() {
             "INSERT INTO b VALUES(1, -0.0, 0.0, -0.0, 5);",
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<160) INSERT INTO b SELECT x+1, x%20, x%20+1, x%17, x%17+2 FROM c;",
         ],
-        13312,
-        0xfe6fd51c4f488bcc,
     );
 }
 
@@ -861,8 +840,6 @@ fn free_list_page_reused_inside_a_savepoint_is_not_restored() {
             "INSERT INTO k VALUES(2);",
             "COMMIT;",
         ],
-        44032,
-        0xb351f0136301a213,
     );
 }
 
@@ -926,8 +903,6 @@ fn transaction_savepoint_is_not_a_pager_savepoint_512() {
             "DELETE FROM a WHERE rowid=59;",
             "RELEASE s;",
         ],
-        11264,
-        0x56b0599382d318c6,
     );
 }
 
@@ -962,8 +937,6 @@ fn rtree_rename_with_view_and_trigger_1024() {
             "UPDATE rb_new SET x1 = x1 + 10 WHERE id % 4 = 0;",
             "SELECT changes(), total_changes(), last_insert_rowid();",
         ],
-        24576,
-        0x17fe3c9be1aede2f,
     );
 }
 

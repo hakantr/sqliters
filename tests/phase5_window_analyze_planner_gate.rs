@@ -31,7 +31,7 @@ use sqliters_types::{LockGeometry, Value, format_sqlite_real};
 
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-const SQLITE_3541_EXPECTED_VERSION: &str = "3.54.1";
+const SQLITE_REF_EXPECTED_VERSION: &str = "3.55.0";
 
 struct TempSandbox {
     dir: PathBuf,
@@ -70,7 +70,7 @@ fn ensure_c_sqlite_ref_binary() -> PathBuf {
         match Command::new(&bin_path).arg("--version").output() {
             Ok(out) if out.status.success() => {
                 let v = String::from_utf8_lossy(&out.stdout);
-                !v.starts_with(SQLITE_3541_EXPECTED_VERSION)
+                !v.starts_with(SQLITE_REF_EXPECTED_VERSION)
             }
             _ => true,
         }
@@ -188,7 +188,7 @@ fn phase5_gate_c_reference_and_manifest_audit() {
     assert!(ok, "C sqlite3 version query failed: {ver_err}");
     let ver_line = ver_out.trim();
     let (c_ver, c_src_id) = ver_line.split_once('|').expect("version|source_id");
-    assert_eq!(c_ver, SQLITE_3541_EXPECTED_VERSION);
+    assert_eq!(c_ver, SQLITE_REF_EXPECTED_VERSION);
     let manifest_uuid = fs::read_to_string(workspace_root.join("sqlite/manifest.uuid"))
         .expect("read sqlite/manifest.uuid")
         .trim()
@@ -322,20 +322,20 @@ fn phase5_gate_c_reference_and_manifest_audit() {
         p3_active, 15,
         "expected 15 active Phase 3 manifest suites (including promoted upfrom2 & view)"
     );
-    assert_eq!(p3_ignored, 2, "expected 2 ignored Phase 3 manifest suites");
+    assert_eq!(p3_ignored, 3, "expected 3 ignored Phase 3 manifest suites (alterdropcol3 from trunk)");
     assert_eq!(
         p4_active, 18,
         "expected 18 active Phase 4 manifest suites (including promoted trigger1, trigger6 & triggerE)"
     );
     assert_eq!(p4_ignored, 0, "expected 0 ignored Phase 4 manifest suites");
     assert_eq!(
-        p5_total, 31,
-        "expected 31 Phase 5 wrappers (17 window*.test + 14 analyze*.test/analyzer1.test)"
+        p5_total, 30,
+        "expected 30 Phase 5 wrappers (17 window*.test + 13 analyze*.test; analyzer1.test left trunk)"
     );
     assert_eq!(p5_active, 19, "expected 19 active Phase 5 manifest suites");
     assert_eq!(
-        p5_ignored, 12,
-        "expected 12 ignored Phase 5 manifest suites"
+        p5_ignored, 11,
+        "expected 11 ignored Phase 5 manifest suites"
     );
     assert_eq!(
         p5_active_ids,
@@ -362,7 +362,7 @@ fn phase5_gate_c_reference_and_manifest_audit() {
         ]
     );
     assert_eq!(manifest_active_total, 131);
-    assert_eq!(manifest_ignored_total, 204);
+    assert_eq!(manifest_ignored_total, 210);
 
     let uname_out = Command::new("uname")
         .arg("-srmo")
@@ -659,7 +659,7 @@ ORDER BY sale_id;
     assert!(ok_cr, "C inspect on Rust DB failed: {err_cr}");
     assert_eq!(
         out_cr, out_cc,
-        "Rust Phase 5 on-disk DB state diverged from C SQLite 3.54.1"
+        "Rust Phase 5 on-disk DB state diverged from C SQLite (reference)"
     );
 
     // 4. Rust `Connection` opens C-SQLite-produced DB files and runs the verification queries identically!

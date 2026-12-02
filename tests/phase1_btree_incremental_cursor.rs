@@ -516,7 +516,7 @@ fn c_cursor_helper() -> &'static Path {
             .output()
             .expect("run c_btree_cursor_helper version");
         assert!(ver_out.status.success());
-        assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "3.54.1");
+        assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "3.55.0");
         helper_bin
     })
 }
@@ -863,11 +863,11 @@ fn test_table_cursor_mid_scan_mutations_forward_and_reverse_match_c_sqlite() {
 
     assert_eq!(
         rs_visited_fwd, c_visited_fwd,
-        "forward mid-scan visited row sequence must match C SQLite 3.54.1 100%"
+        "forward mid-scan visited row sequence must match C SQLite (reference) 100%"
     );
     assert_eq!(
         rs_final_fwd, c_final_fwd,
-        "forward mid-scan final table state must match C SQLite 3.54.1 100%"
+        "forward mid-scan final table state must match C SQLite (reference) 100%"
     );
 
     // --- Part B: Reverse scan (`cursor_last` -> `cursor_prev`) with deletes, merges, and splits ---
@@ -955,11 +955,11 @@ fn test_table_cursor_mid_scan_mutations_forward_and_reverse_match_c_sqlite() {
 
     assert_eq!(
         rs_visited_rev, c_visited_rev,
-        "reverse mid-scan visited row sequence must match C SQLite 3.54.1 100%"
+        "reverse mid-scan visited row sequence must match C SQLite (reference) 100%"
     );
     assert_eq!(
         rs_final_rev, c_final_rev,
-        "reverse mid-scan final table state must match C SQLite 3.54.1 100%"
+        "reverse mid-scan final table state must match C SQLite (reference) 100%"
     );
 }
 

@@ -6,14 +6,6 @@
 //! repository.
 use crate::Connection;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 struct TempDb(std::path::PathBuf);
 
 impl TempDb {
@@ -44,34 +36,28 @@ impl Drop for TempDb {
     }
 }
 
-fn assert_files_are_what_c_writes(
-    name: &str,
-    stmts: &[&str],
-    c_size: usize,
-    c_hash: u64,
-    c_into: Option<(usize, u64)>,
-) {
+fn assert_files_are_what_c_writes(name: &str, stmts: &[&str], vacuum_into: bool) {
     let db = TempDb::new(name);
     let into = db.into_path();
     let conn = Connection::open(&db.0).unwrap();
     for sql in stmts {
         let sql = sql.replace("@INTO@", &into.to_string_lossy());
-        // (a statement may fail, as it does in the C shell that produced the expected file:
-        // the script goes on)
+        // (a statement may fail, as it does in the C shell: the script goes on)
         let _ = conn.query(&sql, &[]);
     }
     assert!(conn.try_close().is_ok());
     let bytes = std::fs::read(&db.0).unwrap();
-    assert_eq!(bytes.len(), c_size, "{name}: file size");
-    assert_eq!(fnv1a(&bytes), c_hash, "{name}: file content differs from C");
-    if let Some((size, hash)) = c_into {
+    let c_db = TempDb::new(&format!("{name}-c"));
+    let c_into = c_db.into_path();
+    let c_stmts: Vec<String> =
+        stmts.iter().map(|s| s.replace("@INTO@", &c_into.to_string_lossy())).collect();
+    crate::c_reference_tests::c_run_script(&c_db.0, &c_stmts);
+    let c_bytes = std::fs::read(&c_db.0).unwrap();
+    crate::c_reference_tests::assert_same_file(name, "database file", &bytes, &c_bytes);
+    if vacuum_into {
         let bytes = std::fs::read(&into).unwrap();
-        assert_eq!(bytes.len(), size, "{name}: size of the VACUUM INTO file");
-        assert_eq!(
-            fnv1a(&bytes),
-            hash,
-            "{name}: VACUUM INTO file differs from C"
-        );
+        let c_bytes = std::fs::read(&c_into).unwrap();
+        crate::c_reference_tests::assert_same_file(name, "VACUUM INTO file", &bytes, &c_bytes);
     }
 }
 
@@ -132,9 +118,7 @@ fn create_index_sorter_then_bulk_append_1024() {
             "CREATE INDEX tc ON t(c);",
             "CREATE UNIQUE INDEX tu ON t(b, id);",
         ],
-        428032,
-        0xf76748b221b665a7,
-        None,
+        false,
     );
 }
 
@@ -154,9 +138,7 @@ fn create_index_expression_partial_desc_collation_512() {
             "CREATE UNIQUE INDEX u1 ON t(b);",
             "CREATE INDEX c2 ON t(c);",
         ],
-        433664,
-        0x7c23a33271d249b4,
-        None,
+        false,
     );
 }
 
@@ -174,9 +156,7 @@ fn create_index_keeps_stored_form_of_real_columns_1024() {
             "CREATE INDEX tv ON t(v);",
             "CREATE INDEX tp ON t(d, a) WHERE b>5;",
         ],
-        105472,
-        0xcec2e203a2689ca6,
-        None,
+        false,
     );
 }
 
@@ -203,9 +183,7 @@ fn reindex_forms_and_order_1024() {
             "REINDEX u;",
             "REINDEX;",
         ],
-        208896,
-        0xc96b2dad73aa8f2a,
-        None,
+        false,
     );
 }
 
@@ -226,9 +204,7 @@ fn transfer_copy_into_empty_table_with_indexes_1024() {
             "CREATE INDEX db ON d(b);",
             "INSERT INTO d SELECT * FROM s;",
         ],
-        491520,
-        0xba8e95ed7cc27da1,
-        None,
+        false,
     );
 }
 
@@ -254,9 +230,7 @@ fn transfer_copy_new_rowids_and_non_empty_destination_512() {
             "INSERT INTO s3 SELECT rowid, a FROM s;",
             "INSERT INTO d3 SELECT * FROM s3;",
         ],
-        268800,
-        0xe0c2a44d005b42ba,
-        None,
+        false,
     );
 }
 
@@ -292,9 +266,7 @@ fn vacuum_every_object_kind_1024() {
             "DELETE FROM big WHERE id%5=0;",
             "VACUUM;",
         ],
-        388096,
-        0x9d9a91f3ebe18600,
-        None,
+        false,
     );
 }
 
@@ -332,9 +304,7 @@ fn vacuum_changes_page_size_and_auto_vacuum_4096() {
             "PRAGMA auto_vacuum=1;",
             "VACUUM;",
         ],
-        390144,
-        0xf6de3e17897e86fc,
-        None,
+        false,
     );
 }
 
@@ -370,9 +340,7 @@ fn vacuum_into_file_1024() {
             "DELETE FROM big WHERE id%5=0;",
             "VACUUM INTO '@INTO@';",
         ],
-        522240,
-        0x9167db1d4062a98d,
-        Some((388096, 0xd5c7697e8c53461b)),
+        true,
     );
 }
 
@@ -399,9 +367,7 @@ fn alter_rename_table_and_column_1024() {
             "ALTER TABLE c RENAME COLUMN note TO \"the note\";",
             "ALTER TABLE other RENAME TO o2;",
         ],
-        25600,
-        0x553e58cb0b3452b1,
-        None,
+        false,
     );
 }
 
@@ -428,9 +394,7 @@ fn alter_drop_column_rewrites_rows_in_place_1024() {
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<400) INSERT INTO w SELECT printf('%05d', x), x%2, 'drop'||x, x%3 FROM c;",
             "ALTER TABLE w DROP COLUMN b;",
         ],
-        34816,
-        0xfbf0f8760202d4ea,
-        None,
+        false,
     );
 }
 
@@ -446,9 +410,7 @@ fn unique_replace_constraints_index_order_512() {
             "INSERT OR REPLACE INTO t SELECT a+3, b, a+1000, d+5 FROM t WHERE a<200;",
             "DELETE FROM t WHERE a%3=0;",
         ],
-        28160,
-        0x5773f5903ed7cd7f,
-        None,
+        false,
     );
 }
 
@@ -473,9 +435,7 @@ fn replace_select_over_consecutive_rowids_overwrites_1024() {
             "UPDATE d SET k=6, a=printf('%03600d', 8) WHERE id IN (SELECT id FROM s WHERE id BETWEEN 70 AND 110);",
             "UPDATE d SET k=6, a=printf('%03600d', 9) WHERE id IN (SELECT id FROM s WHERE id BETWEEN 70 AND 110);",
         ],
-        502784,
-        0x97234cf9e1f59e9d,
-        None,
+        false,
     );
 }
 

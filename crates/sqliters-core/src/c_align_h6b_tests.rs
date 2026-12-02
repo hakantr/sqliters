@@ -7,14 +7,6 @@
 //! outside the repository.
 use crate::Connection;
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 struct TempDb(std::path::PathBuf);
 
 impl TempDb {
@@ -40,7 +32,7 @@ impl Drop for TempDb {
     }
 }
 
-fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_hash: u64) {
+fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
     let db = TempDb::new(name);
     let conn = Connection::open(&db.0).unwrap();
     for sql in stmts {
@@ -50,8 +42,11 @@ fn assert_file_is_what_c_writes(name: &str, stmts: &[&str], c_size: usize, c_has
     }
     assert!(conn.try_close().is_ok());
     let bytes = std::fs::read(&db.0).unwrap();
-    assert_eq!(bytes.len(), c_size, "{name}: file size");
-    assert_eq!(fnv1a(&bytes), c_hash, "{name}: file content differs from C");
+    let c_db = TempDb::new(&format!("{name}-c"));
+    let c_stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();
+    crate::c_reference_tests::c_run_script(&c_db.0, &c_stmts);
+    let c_bytes = std::fs::read(&c_db.0).unwrap();
+    crate::c_reference_tests::assert_same_file(name, "database file", &bytes, &c_bytes);
 }
 
 /// Runs the statements; `c_out` is what the C shell prints for them (rows as `a|b`, one per line; the lines of an
@@ -925,8 +920,6 @@ fn fts5_rows_inserted_in_one_transaction_larger_than_the_cache() {
             "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<40000) INSERT INTO f(rowid, title, body) SELECT x, printf('w%d x%d y%d', x%977, x%31, x), printf('t%d u%d common v%d', x%13, x%1009, (x*7919)%10007) FROM c;",
             "COMMIT;",
         ],
-        4136960,
-        0xff2f5274d1a9fe81,
     );
 }
 
@@ -942,8 +935,6 @@ fn replace_on_a_unique_conflict_deletes_through_the_index_cursor() {
             "INSERT OR REPLACE INTO t SELECT a+3, b, a+1000, d+5 FROM t WHERE a<200;",
             "DELETE FROM t WHERE a%3=0;",
         ],
-        28160,
-        0x5773f5903ed7cd7f,
     );
 }
 
@@ -959,8 +950,6 @@ fn unique_index_with_null_keys_and_small_pages() {
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<600) INSERT INTO t SELECT x, printf('%0*d', 10 + (x*7919)%50, (x*31)%1009), (x*104729)%10007, CASE WHEN x%7=0 THEN NULL WHEN x%3=0 THEN x*1.5 ELSE 'v'||(x%97) END FROM c;",
             "DELETE FROM t WHERE id%3=0;",
         ],
-        43520,
-        0xdaa4e30225b93a01,
     );
 }
 
@@ -985,8 +974,6 @@ fn update_and_delete_loops_on_indexes_ranges_and_in_lists() {
             "DELETE FROM t;",
             "COMMIT;",
         ],
-        483328,
-        0x4c8b0bb41dbcb6bc,
     );
 }
 
@@ -1010,8 +997,6 @@ fn row_triggers_and_upsert_under_a_small_cache() {
             "DELETE FROM t;",
             "COMMIT;",
         ],
-        307200,
-        0x97c2ec23bf5646f2,
     );
 }
 
@@ -1032,8 +1017,6 @@ fn vacuum_copies_back_page_by_page_under_a_small_cache() {
             "DELETE FROM t WHERE a % 3 = 0;",
             "VACUUM;",
         ],
-        217088,
-        0x6d2085ea074600fe,
     );
 }
 
@@ -1075,8 +1058,6 @@ fn wal_commit_after_rollback_to_the_transaction_savepoint() {
             "ROLLBACK TO s;",
             "RELEASE s;",
         ],
-        1024,
-        0xaffa933ac04e7f92,
     );
 }
 

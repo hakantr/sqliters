@@ -200,7 +200,7 @@ fn assert_c_rust_parity_or_record_diff<T: PartialEq + std::fmt::Debug>(
     let report_path = diff_dir.join(format!("{scenario}.json"));
     let _ = fs::write(&report_path, &report);
     panic!(
-        "C SQLite 3.54.1 <-> Rust parity mismatch in `{scenario}` (diff report saved to {}):\nexpected C: {expected_c:?}\nobserved Rust: {observed_rust:?}\nWAL: {wal_summary}",
+        "C SQLite (reference) <-> Rust parity mismatch in `{scenario}` (diff report saved to {}):\nexpected C: {expected_c:?}\nobserved Rust: {observed_rust:?}\nWAL: {wal_summary}",
         report_path.display()
     );
 }
@@ -1514,13 +1514,13 @@ fn c_reference_3_54_1_verification_and_phase1_2_manifest() {
     }
 
     // 1. Version & SQLITE_SOURCE_ID checks (`implementation_plan.md:996-997`).
-    assert_eq!(kv.get("LIBVERSION").map(String::as_str), Some("3.54.1"));
-    assert_eq!(kv.get("SQL_VERSION").map(String::as_str), Some("3.54.1"));
+    assert_eq!(kv.get("LIBVERSION").map(String::as_str), Some("3.55.0"));
+    assert_eq!(kv.get("SQL_VERSION").map(String::as_str), Some("3.55.0"));
     assert_eq!(
         kv.get("LIBVERSION_NUM").map(String::as_str),
-        Some("3054001")
+        Some("3055000")
     );
-    assert_eq!(SQLITE_VERSION, "3.54.1");
+    assert_eq!(SQLITE_VERSION, "3.55.0");
 
     let c_source_id = kv.get("SOURCEID").expect("C SOURCEID");
     assert!(c_source_id.len() >= 80, "invalid C SOURCEID: {c_source_id}");
@@ -1631,9 +1631,9 @@ fn c_reference_3_54_1_verification_and_phase1_2_manifest() {
             ignored_wal_wrappers += 1;
         }
     }
-    assert_eq!(total_wal_wrappers, 43);
+    assert_eq!(total_wal_wrappers, 44);
     assert!(active_wal_wrappers >= 6);
-    assert_eq!(active_wal_wrappers + ignored_wal_wrappers, 43);
+    assert_eq!(active_wal_wrappers + ignored_wal_wrappers, 44);
 
     let uname_out = Command::new("uname")
         .arg("-srmo")
@@ -1663,8 +1663,8 @@ fn c_reference_3_54_1_verification_and_phase1_2_manifest() {
     let manifest_json = format!(
         "{{\n\
   \"phase\": \"1.2\",\n\
-  \"sqlite_version\": \"3.54.1\",\n\
-  \"sqlite_version_number\": 3054001,\n\
+  \"sqlite_version\": \"3.55.0\",\n\
+  \"sqlite_version_number\": 3055000,\n\
   \"c_sqlite_source_id\": \"{}\",\n\
   \"rust_sqlite_source_id\": \"{}\",\n\
   \"c_reference_binary\": \"{}\",\n\
@@ -1754,7 +1754,7 @@ fn c_reference_3_54_1_verification_and_phase1_2_manifest() {
         .join("phase1_2_manifest.json");
     fs::write(&manifest_out, &manifest_json).expect("write phase1_2_manifest.json");
     let read_back = fs::read_to_string(&manifest_out).expect("read back phase1_2_manifest.json");
-    assert!(read_back.contains("\"sqlite_version\": \"3.54.1\""));
+    assert!(read_back.contains("\"sqlite_version\": \"3.55.0\""));
     assert!(read_back.contains("\"wal\": true"));
     assert!(read_back.contains("\"autoreset\": true"));
 }

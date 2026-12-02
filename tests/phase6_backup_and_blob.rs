@@ -71,7 +71,7 @@ fn check_c_sqlite_integrity_if_available(db_path: &Path) {
     let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlite-ref/sqlite3");
     assert!(
         bin.exists(),
-        "C SQLite 3.54.1 reference binary must exist at {}",
+        "C SQLite (reference) reference binary must exist at {}",
         bin.display()
     );
     let out = Command::new(bin)

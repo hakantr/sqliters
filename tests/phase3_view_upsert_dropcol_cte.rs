@@ -96,7 +96,7 @@ fn c_sqlite3_cli() -> &'static Path {
                 .arg("shell.c")
                 .current_dir(&amalg_dir)
                 .output()
-                .expect("generate out-of-tree SQLite 3.54.1 amalgamation");
+                .expect("generate out-of-tree SQLite reference amalgamation");
             assert!(
                 make_out.status.success(),
                 "amalgamation build failed:\n{}",
@@ -217,9 +217,9 @@ fn phase3_gate_c_reference_and_manifest_audit() {
     assert!(ok_ver, "reference CLI version query failed: {ver_err}");
     let ver_line = ver_out.trim();
     let (c_ver, c_source_id) = ver_line.split_once('|').expect("version|source_id");
-    assert_eq!(c_ver, "3.54.1");
-    assert_eq!(SQLITE_VERSION, "3.54.1");
-    assert_eq!(SQLITE_VERSION_NUMBER, 3_054_001);
+    assert_eq!(c_ver, "3.55.0");
+    assert_eq!(SQLITE_VERSION, "3.55.0");
+    assert_eq!(SQLITE_VERSION_NUMBER, 3_055_000);
 
     let manifest_uuid = fs::read_to_string(workspace_root.join("sqlite/manifest.uuid"))
         .expect("read sqlite/manifest.uuid")
@@ -337,13 +337,13 @@ fn phase3_gate_c_reference_and_manifest_audit() {
 
     p3_active_ids.sort();
     assert_eq!(
-        p3_total, 17,
-        "expected 17 Phase 3 wrappers (view*, upsert*, upfrom*, alterdropcol*, withM)"
+        p3_total, 18,
+        "expected 18 Phase 3 wrappers (view*, upsert*, upfrom*, alterdropcol*, withM)"
     );
     assert_eq!(p3_active, 15, "expected 15 active Phase 3 manifest suites");
     assert_eq!(
-        p3_ignored, 2,
-        "expected 2 ignored Phase 3 manifest suites (upsertfault, upfromfault)"
+        p3_ignored, 3,
+        "expected 3 ignored Phase 3 manifest suites (upsertfault, upfromfault, alterdropcol3 from trunk)"
     );
     assert_eq!(
         p3_active_ids,
@@ -389,8 +389,8 @@ fn phase3_gate_c_reference_and_manifest_audit() {
         "{{\n\
   \"phase\": \"3\",\n\
   \"gate\": \"GATE-3\",\n\
-  \"sqlite_version\": \"3.54.1\",\n\
-  \"sqlite_version_number\": 3054001,\n\
+  \"sqlite_version\": \"3.55.0\",\n\
+  \"sqlite_version_number\": 3055000,\n\
   \"c_sqlite_source_id\": \"{}\",\n\
   \"rust_sqlite_source_id\": \"{}\",\n\
   \"c_reference_binary\": \"{}\",\n\
@@ -706,7 +706,7 @@ SELECT wh_id, region, bonus FROM av.warehouses ORDER BY wh_id;
     assert!(ok_cr, "C inspect on Rust DB failed: {err_cr}");
     assert_eq!(
         out_cr, out_cc,
-        "Rust DB state diverged from C SQLite 3.54.1"
+        "Rust DB state diverged from C SQLite (reference)"
     );
 
     // 2. Rust `Connection` opens C-SQLite-produced WAL `.db` files and verifies identical rows & integrity!
