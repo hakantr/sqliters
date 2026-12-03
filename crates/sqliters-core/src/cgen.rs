@@ -1072,6 +1072,55 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
     result
 }
 
+/// `sqlite3_prepare()` of a statement that a running statement runs on the same connection
+/// (`OP_SqlExec` -> `sqlite3_exec()`): the statement at the start of `sql`, and the offset of
+/// the rest. `no_auth`: P1 & 0x0001 (no authorizer); `analysis_limit`: P1 & 0x0002.
+pub(crate) fn prepare_nested(
+    st: &DbState<'_>,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+    sql: &str,
+    no_auth: bool,
+    analysis_limit: Option<i32>,
+) -> (PrepareResult, usize) {
+    let effects = take_c_pragma_effects();
+    let temp = take_c_temp_opened();
+    let rowest = take_c_rowest_clamped();
+    let quiet = C_QUIET.with(|c| c.replace(true));
+    let host = EngineHost {
+        bindings: PrepareBindings::Unbound,
+        function_list_authorization: None,
+        functions,
+        collations,
+        db_set: st.db_set,
+        busy_timeout: None,
+        wal_autocheckpoint: 0,
+        default_locking_mode: 0,
+        explain_file_control: false,
+        schema_loaded: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: false,
+        deferred_vtab_connect: None,
+        vtab_misses: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture: None,
+        imposters: std::cell::OnceCell::new(),
+    };
+    let mut db = make_db_from(st, &host);
+    if no_auth {
+        db.x_auth = false;
+    }
+    if let Some(n) = analysis_limit {
+        db.n_analysis_limit = n;
+    }
+    db.schema_not_loaded = false;
+    let r = sqliters_codegen::prepare_tail(db, sql);
+    C_QUIET.with(|c| c.set(quiet));
+    C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
+    C_TEMP_OPENED.with(|c| c.set(temp));
+    C_ROWEST.with(|c| *c.borrow_mut() = rowest);
+    r
+}
+
 /// Run one of alter.c's SQL functions ([`sqliters_vdbe::alter_c`]) on the connection state `st`:
 /// the code generator's port (`sqliters_codegen::rename`) parses the schema SQL against the
 /// current schema (C: `sqlite3_context_db_handle(context)`).

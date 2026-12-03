@@ -115,6 +115,12 @@ pub trait VdbeHost {
     fn detach(&mut self, _z_name: &str) -> Result<()> {
         Err(internal("vdbe: sqlite_detach needs the connection"))
     }
+    /// `OP_SqlExec`: "rc = sqlite3_exec(db, pOp->p4.z, 0, 0, &zErr);" - run the statements of
+    /// `sql` on the connection and discard their rows. `flags` is P1 (0x0001: no authorizer and
+    /// no trace; 0x0002: analysis limit `limit`, P2).
+    fn sql_exec(&mut self, _flags: i32, _limit: i32, _sql: &str) -> Result<()> {
+        Err(internal("vdbe: OP_SqlExec needs the connection"))
+    }
     /// `db->nVdbeRead>1` (OP_DbLock): another statement of the connection is reading.
     fn other_statement_reading(&self) -> bool {
         false
@@ -2634,12 +2640,15 @@ fn unsupported(
                     | OP_JournalMode
                     | OP_DbLock
                     | OP_NoWriter
+                    | OP_SqlExec
             ));
         if !ok {
             return Some(format!("opcode {}", sqlite3_opcode_name(op.opcode)));
         }
         match op.opcode {
             OP_CreateBtree if !matches!(op.p3, 1 | 2) => return Some("CreateBtree flags".to_owned()),
+            // (the nested ANALYZE of PRAGMA optimize writes: not yet)
+            OP_SqlExec if op.p1 & 0x0001 == 0 => return Some("opcode SqlExec".to_owned()),
             OP_Transaction if op.p2 != 0 && !write => return Some("write transaction".to_owned()),
             OP_IdxInsert if op.p5 & OPFLAG_PREFORMAT != 0 => return Some("OPFLAG_PREFORMAT (index)".to_owned()),
             OP_Function | OP_PureFunc => {
@@ -5378,6 +5387,13 @@ impl Vdbe {
                         self.expired = false;
                         self.expired_on_reset = false;
                     }
+                }
+
+                OP_SqlExec => {
+                    // (zErr || rc: "sqlite3VdbeError(p, "%s", zErr); goto abort_due_to_error;" -
+                    // the nested statement's error)
+                    let sql = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                    host.sql_exec(op.p1, op.p2, &sql)?;
                 }
 
                 OP_DbLock => {

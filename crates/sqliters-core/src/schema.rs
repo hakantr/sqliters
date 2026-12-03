@@ -2253,7 +2253,9 @@ pub fn build_table_schema_from_ast(
                     });
                 }
                 ColumnConstraint::Generated { expr: e, stored: s } => {
-                    reject_raise_outside_trigger_expr(e)?;
+                    // (C's schema load does not code the expression: a RAISE() is refused when
+                    // a statement codes it - CREATE TABLE's OP_SqlExec - not when the table is
+                    // read)
                     reject_window_in_ddl_expr(e)?;
                     generated = Some((e.clone(), *s));
                 }

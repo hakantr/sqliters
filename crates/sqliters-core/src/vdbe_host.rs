@@ -3611,6 +3611,47 @@ impl WriteHost<'_, '_> {
 }
 
 impl VdbeHost for WriteHost<'_, '_> {
+    /// `OP_SqlExec`: `sqlite3_exec()` on the connection - each statement of `sql` is prepared
+    /// and run to its end by a VM of its own on this host; its rows are discarded.
+    fn sql_exec(&mut self, flags: i32, limit: i32, sql: &str) -> Result<()> {
+        let mut rest = sql.to_owned();
+        loop {
+            if rest.trim().is_empty() {
+                return Ok(());
+            }
+            let (res, tail) = {
+                let ctx = &*self.ctx;
+                crate::cgen::prepare_nested(
+                    &crate::cgen::DbState::of_ctx(ctx),
+                    ctx.functions,
+                    ctx.collations,
+                    &rest,
+                    flags & 0x0001 != 0,
+                    (flags & 0x0002 != 0).then_some(limit),
+                )
+            };
+            let prog = match res {
+                PrepareResult::Program(p) => p,
+                PrepareResult::Error { code, message, .. } => return Err(SqliteError::with_extended(code, message)),
+                PrepareResult::Unsupported(why) => {
+                    return Err(SqliteError::new(ErrorCode::Internal, format!("OP_SqlExec: {why}")));
+                }
+            };
+            let mut vm = Vdbe::new(Arc::new(*prog));
+            vm.rewind();
+            let r = (|| -> Result<()> {
+                while vm.exec(self)? {}
+                Ok(())
+            })();
+            self.ctx.progress.add_ops(vm.n_vm_step);
+            r?;
+            if tail == 0 || tail >= rest.len() {
+                return Ok(());
+            }
+            rest = rest[tail..].to_owned();
+        }
+    }
+
     /// `db->nVdbeRead>1`
     fn other_statement_reading(&self) -> bool {
         self.ctx.activity.other_readers > 0
