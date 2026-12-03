@@ -33,7 +33,8 @@ fn truth_comparison_syntax_and_blob_encoding() {
                         NULL IS FALSE, NULL IS NOT FALSE, 2 IS DISTINCT FROM TRUE,
                         2 IS (missing NOT IN ()), 2 IS (abs(1) NOT IN ());"
             ),
-            vec![1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0]
+            // trunk: "x NOT IN ()" is the integer constant 1, so "2 IS (missing NOT IN ())" is 0
+            vec![1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0]
         );
         assert_eq!(
             integers(

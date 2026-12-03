@@ -902,7 +902,8 @@ fn with_recursive_materialized_soft_keyword_priority_queue_and_interrupt() {
                 ) SELECT 2 FROM c,c,c,c,c,c,c,c,c
             ) SELECT 3 FROM c,c,c,c,c,c,c,c,c
          ) SELECT 4 FROM c,c,c,c,c,c,c,c,c;",
-        "VIEWs and/or subqueries nested too deep",
+        // trunk with1.test: "too many FROM clause terms, max: 200"
+        "too many FROM clause terms, max: 200",
     );
 
     // 7. Unbounded recursive CTE cancelled via `InterruptHandle` returns `ErrorCode::Interrupt` promptly

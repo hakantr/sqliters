@@ -87,10 +87,9 @@ fn unicode_range_bound_preserves_c_utf16be_result() {
         q.bind(1, "߿%").unwrap();
         let got = rows(&mut q);
         assert_eq!(got[0][0], Value::Text("߿".into()));
-        assert_eq!(got.len(), if enc == "UTF-16be" { 2 } else { 1 });
-        if enc == "UTF-16be" {
-            assert_eq!(got[1][0], Value::Text("ࠀ".into()));
-        }
+        // trunk cb5e5b1: the LIKE prefix stops before U+07FF, so the UTF-16be range no longer
+        // takes U+0800 (3.54.1 returned it as a second row)
+        assert_eq!(got.len(), 1);
     }
 }
 

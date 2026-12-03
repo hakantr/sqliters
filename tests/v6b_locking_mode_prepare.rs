@@ -33,7 +33,8 @@ fn memory_pager_stays_exclusive_while_connection_default_changes() {
         .unwrap();
     assert_eq!(
         qualified.rows[0].values(),
-        &[Value::Text("exclusive".into()), Value::Null]
+        // trunk 2439a84: the schema hidden column returns the schema argument
+        &[Value::Text("exclusive".into()), Value::Text("main".into())]
     );
     let unqualified = conn
         .query(

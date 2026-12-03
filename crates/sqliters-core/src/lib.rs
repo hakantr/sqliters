@@ -22034,9 +22034,9 @@ mod tests {
 
             let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
             let program = stmt.c_program_for_testing().unwrap();
-            assert_eq!(program.a_op.len(), 33);
+            assert_eq!(program.a_op.len(), 34);
             let op = &program.a_op[17];
-            assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5), (OP_IsType, 1, 22, 0, 0x1c));
+            assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5), (OP_IsType, 1, 23, 0, 0x1c));
             assert_eq!(op.p4, P4::Int32(5));
             assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
             assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
@@ -22066,11 +22066,11 @@ mod tests {
 
             let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
             let program = stmt.c_program_for_testing().unwrap();
-            assert_eq!(program.a_op.len(), 36);
+            assert_eq!(program.a_op.len(), 37);
             for (pc, p1, p3, p5) in [(17, 1, 0, 0x1b), (20, -1, 3, 0x1c)] {
                 let op = &program.a_op[pc];
                 assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5),
-                    (OP_IsType, p1, 25, p3, p5));
+                    (OP_IsType, p1, 26, p3, p5));
                 assert_eq!(op.p4, P4::Int32(5));
             }
             let op = &program.a_op[19];
@@ -22113,11 +22113,11 @@ mod tests {
 
             let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
             let program = stmt.c_program_for_testing().unwrap();
-            assert_eq!(program.a_op.len(), 37);
+            assert_eq!(program.a_op.len(), 38);
             for (pc, p1, p3, p5) in [(17, 1, 0, 0x1b), (21, -1, 3, 0x1c)] {
                 let op = &program.a_op[pc];
                 assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5),
-                    (OP_IsType, p1, 26, p3, p5));
+                    (OP_IsType, p1, 27, p3, p5));
                 assert_eq!(op.p4, P4::Int32(5));
             }
             let column = &program.a_op[18];
@@ -22196,8 +22196,8 @@ mod tests {
             ("BLOB(32)", 28, 0),
             ("bLoB ( 16 )", 28, 0),
             ("opaque BLOB", 28, 0),
-            ("BLOB TEXT", 33, 1),
-            ("BLOB INT", 36, 2),
+            ("BLOB TEXT", 34, 1),
+            ("BLOB INT", 37, 2),
         ] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -22235,17 +22235,17 @@ mod tests {
             )).unwrap();
             let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
             let program = stmt.c_program_for_testing().unwrap();
-            assert_eq!(program.a_op.len(), 35);
+            assert_eq!(program.a_op.len(), 36);
             let type_check = &program.a_op[17];
             assert_eq!((type_check.opcode, type_check.p1, type_check.p2, type_check.p3, type_check.p5),
-                (OP_IsType, 1, 24, 0, 0x0d));
+                (OP_IsType, 1, 25, 0, 0x0d));
             assert_eq!(type_check.p4, P4::Int32(5));
             let column = &program.a_op[18];
             assert_eq!((column.opcode, column.p1, column.p2, column.p3, column.p5),
                 (OP_Column, 1, 0, 3, 0));
             let not_null = &program.a_op[19];
-            assert_eq!((not_null.opcode, not_null.p1, not_null.p2), (OP_NotNull, 3, 24));
-            assert_eq!(program.a_op[24].opcode, OP_Next);
+            assert_eq!((not_null.opcode, not_null.p1, not_null.p2), (OP_NotNull, 3, 25));
+            assert_eq!(program.a_op[25].opcode, OP_Next);
             assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
             assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
             stmt.reset().unwrap();
@@ -22274,8 +22274,8 @@ mod tests {
 
             let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
             let program = stmt.c_program_for_testing().unwrap();
-            assert_eq!(program.a_op.len(), 38);
-            for (pc, target, mask) in [(17, 22, 0x0d), (22, 27, 0x1c)] {
+            assert_eq!(program.a_op.len(), 39);
+            for (pc, target, mask) in [(17, 22, 0x0d), (22, 28, 0x1c)] {
                 let op = &program.a_op[pc];
                 assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5),
                     (OP_IsType, 1, target, 0, mask));
@@ -22285,7 +22285,7 @@ mod tests {
             assert_eq!((program.a_op[19].opcode, program.a_op[19].p2), (OP_NotNull, 22));
             assert_eq!((program.a_op[21].opcode, program.a_op[21].p2), (OP_Goto, 24));
             assert_eq!(program.a_op[24].opcode, OP_ResultRow);
-            assert_eq!(program.a_op[27].opcode, OP_Next);
+            assert_eq!(program.a_op[28].opcode, OP_Next);
             assert_eq!(stmt.step().unwrap(), StepResult::Row(Row::new(vec![Value::Text("ok".into())])));
             assert!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false) > 0);
             stmt.reset().unwrap();
@@ -22314,9 +22314,9 @@ mod tests {
 
             let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
             let program = stmt.c_program_for_testing().unwrap();
-            assert_eq!(program.a_op.len(), 41);
-            for (pc, p1, p2, p3, mask) in [(17, 1, 22, 0, 0x0d), (22, 1, 30, 0, 0x1b),
-                                          (25, -1, 30, 3, 0x1c)] {
+            assert_eq!(program.a_op.len(), 42);
+            for (pc, p1, p2, p3, mask) in [(17, 1, 22, 0, 0x0d), (22, 1, 31, 0, 0x1b),
+                                          (25, -1, 31, 3, 0x1c)] {
                 let op = &program.a_op[pc];
                 assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5), (OP_IsType, p1, p2, p3, mask));
                 assert_eq!(op.p4, P4::Int32(5));
@@ -22357,9 +22357,9 @@ mod tests {
 
             let mut stmt = db.prepare("PRAGMA main.quick_check(t)").unwrap();
             let program = stmt.c_program_for_testing().unwrap();
-            assert_eq!(program.a_op.len(), 43);
-            for (pc, p1, p2, p3, mask) in [(17, 1, 23, 0, 0x0d), (23, 1, 32, 0, 0x1b),
-                                          (27, -1, 32, 3, 0x1c)] {
+            assert_eq!(program.a_op.len(), 44);
+            for (pc, p1, p2, p3, mask) in [(17, 1, 23, 0, 0x0d), (23, 1, 33, 0, 0x1b),
+                                          (27, -1, 33, 3, 0x1c)] {
                 let op = &program.a_op[pc];
                 assert_eq!((op.opcode, op.p1, op.p2, op.p3, op.p5), (OP_IsType, p1, p2, p3, mask));
                 assert_eq!(op.p4, P4::Int32(5));

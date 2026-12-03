@@ -129,7 +129,8 @@ fn locking_mode_tvf_rechecks_the_hidden_schema_constraint() {
     let implicit = db
         .query("SELECT schema FROM pragma_locking_mode('aux')", &[])
         .unwrap();
-    assert_eq!(implicit.rows[0].values(), &[Value::Null]);
+    // trunk 2439a84: the schema hidden column returns the schema argument
+    assert_eq!(implicit.rows[0].values(), &[Value::Text("aux".into())]);
     let contradictory = db
         .query(
             "SELECT locking_mode FROM pragma_locking_mode('aux') WHERE schema = 'main'",
