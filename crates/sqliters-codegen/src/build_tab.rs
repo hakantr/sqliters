@@ -1418,10 +1418,13 @@ pub fn sqlite3_create_index(
         i_db = p.tab(tab).i_db as usize;
     }
 
-    if p.tab(tab).z_name.len() >= 7
-        && p.tab(tab).z_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_")
-        && !p.db.init_busy
-        && tbl_name.nn()
+    // (trunk dcb8522) a shadow table may not be indexed either when shadow tables are
+    // read-only (defensive mode)
+    if !p.db.init_busy
+        && ((p.tab(tab).z_name.len() >= 7
+            && p.tab(tab).z_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_")
+            && tbl_name.nn())
+            || ((p.tab(tab).tab_flags & TF_Shadow) != 0 && crate::ddl::sqlite3_read_only_shadow_tables(p)))
     {
         let n = p.tab(tab).z_name.clone();
         p.error_msg(format!("table {n} may not be indexed"));
