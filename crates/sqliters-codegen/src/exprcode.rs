@@ -2130,7 +2130,8 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
             in_reg
         }
         TK_RAISE => {
-            if p.p_trigger_tab.is_null() && p.nested == 0 {
+            // (trunk 4acc047: also not in SQL of a nested parse)
+            if p.p_trigger_tab.is_null() {
                 p.error_msg("RAISE() may only be used within a trigger-program");
                 return 0;
             }
@@ -2143,8 +2144,7 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
             } else {
                 let left = p.e(e).p_left;
                 let r1 = sqlite3_expr_code_temp(p, left, &mut reg_free1);
-                let code = if p.p_trigger_tab.nn() { SQLITE_CONSTRAINT_TRIGGER } else { SQLITE_ERROR };
-                p.v.add_op3(OP_Halt, code, aff, r1);
+                p.v.add_op3(OP_Halt, SQLITE_CONSTRAINT_TRIGGER, aff, r1);
             }
             sqlite3_release_temp_reg(p, reg_free1);
             sqlite3_release_temp_reg(p, reg_free2);
