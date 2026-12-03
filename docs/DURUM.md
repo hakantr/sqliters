@@ -13,7 +13,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d6 (819 dosya C ile tam eşit, `cargo test` 83 başarısızlık), `benchmarks/tek-c-yolu/denetim.md`.
+- **Son tek yol denetimi:** d7 (819 dosya C ile tam eşit; `cargo test` 82 başarısızlık, REINDEX düzeltmesinden sonra), `benchmarks/tek-c-yolu/denetim.md`.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -32,7 +32,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **ALTER TABLE'ı C yoluna almak (F1.3'ün kalanı, sayaçta 68 dosya).** Kod üreteci `alter.rs`'te ALTER'ın kendi kodunu üretiyor. Eksikler:
+1. **ALTER TABLE'ı C yoluna almak (F1.3'ün kalanı, sayaçta 68 dosya). Adımlar `docs/YOL_HARITASI.md`'de (F1.3, "ALTER TABLE C yolunda").** Kod üreteci `alter.rs`'te ALTER'ın kendi kodunu üretiyor. Eksikler:
    - **alter.c'nin SQL fonksiyonları:** `renameTableFunc`, `renameColumnFunc`, `renameTestFunc`, `dropColumnFunc`, `renameQuotefixFunc`. Bunlar ayrıştırıcının `PARSE_MODE_RENAME` kipinde token eşlemesine (`sqlite3RenameTokenMap`/`sqlite3RenameExprUnmap`/`renameTokenFind`), `renameEditSql`'e ve deyim yürüyücülerine (`renameWalkTrigger`, `renameColumnExprCb`, …) dayanıyor. Bu düzenek kod üretecinde yok; motorun kendi ALTER'ı ayrı bir uygulama. Önce ayrıştırıcıda token eşleme port edilecek, sonra fonksiyonlar. Makine bunları analyze_c/attach_c'deki gibi işaretli FuncDef'lerle çağıracak.
    - **Makinede:** tam `OP_ParseSchema` (P4 boş, p5 – `renameReloadSchema`), `OP_VRename` (sanal tablo `xRename`), `OP_SqlExec` (ADD COLUMN'un CHECK doğrulaması; iç içe yürütme, C-01).
 2. **Diğer kalanlar (sayaç: `target/c-ref-runs/d6-routes.md`, deyim örnekleri `SQLITERS_ROUTE_SQL=1` ile):**
@@ -44,10 +44,10 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - "open blob handle".
    - Hata senaryolarında (BUSY, IOERR) motorda sayılan deyimler var. Nedeni: okuma işlemi VM'den önce çekirdekte açılıyor; C'de `OP_Transaction`'da. Bu, motorun kaldırılması (F1.12) ile birlikte VM'e taşınacak.
 3. **Ölçüm.**
-   - Son tam denetim: d6. Sonraki tam denetim 5–9 adım sonra. Denetim sırasında makinede başka ağır iş koşulmaz; süre karşılaştırması bozuluyor.
+   - Son tam denetim: d7. Sonraki tam denetim 5–9 adım sonra. Denetim sırasında makinede başka ağır iş koşulmaz; süre karşılaştırması bozuluyor.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
    - Paralel geliştirme gerekirse ayrı worktree (`sqlite` için sembolik bağ; test ikilileri `target/c-ref-runs/bin/<etiket>/` altında birlikte).
-4. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d6-cargo-fails.txt` (83).
+4. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d7-cargo-fails.txt` (87; bunlardan 5 group64 REINDEX testi 07e221c ile düzeldi).
 
 ## Yarım iş
 
