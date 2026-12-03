@@ -1697,7 +1697,8 @@ impl Rtree {
 
         // If aData[0] is not an SQL NULL value, it is the rowid of a record to delete from
         // the r-tree table.
-        if !old.is_null() {
+        // (rtree.c:3292: skipped when the REPLACE deletion above already failed)
+        if rc.is_ok() && !old.is_null() {
             rc = self.rtree_delete_rowid(ctx, value_to_i64(old));
         }
 
