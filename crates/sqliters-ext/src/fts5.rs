@@ -3489,21 +3489,41 @@ impl VirtualTableModule for Fts5VocabModule {
             }
         };
 
+        // (trunk e7dfb3c) WITHOUT ROWID with the primary keys of FTS5_VOCAB_*_SCHEMA
         let decl = match vtype {
-            VocabType::Row => "CREATE TABLE x(term, doc, cnt)",
-            VocabType::Col => "CREATE TABLE x(term, col, doc, cnt)",
-            VocabType::Instance => "CREATE TABLE x(term, doc, col, offset)",
+            VocabType::Row => "CREATE TABlE vocab(term, doc, cnt, PRIMARY KEY(term)) WITHOUT ROWID",
+            VocabType::Col => "CREATE TABlE vocab(term, col, doc, cnt, PRIMARY KEY(term, col)) WITHOUT ROWID",
+            VocabType::Instance => {
+                "CREATE TABlE vocab(term, doc, col, offset, PRIMARY KEY(term, doc, col, offset)) WITHOUT ROWID"
+            }
         };
         ctx.declare_vtab(decl)?;
         let _ = ctx.set_vtab_config(VTabConfigOption::Innocuous);
+        // (trunk 248b8a3) "pRet->bUtf8 = fts5VocabIsUtf8(db);"
+        let b_utf8 = fts5_vocab_is_utf8(ctx);
         Ok(Box::new(Fts5VocabTable {
             aux_registry: Arc::clone(&self.aux_registry),
             busy: Arc::new(AtomicBool::new(false)),
             target_db,
             target_tbl,
             vtype,
+            b_utf8,
         }))
     }
+}
+
+/// `fts5VocabIsUtf8(db)` (trunk 248b8a3): true if the main database encoding of db is known to
+/// be UTF-8. False if it is some other encoding or if it cannot be determined.
+///
+/// Terms are stored in the FTS5 index in UTF-8 and are visited in memcmp() order of that
+/// representation. That is the same as the order of the BINARY collation only if the database
+/// encoding is UTF-8.
+fn fts5_vocab_is_utf8(ctx: &mut dyn VTabHostContext) -> bool {
+    ctx.query_sql("PRAGMA encoding", &[])
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .and_then(|r| r.into_iter().next())
+        .is_some_and(|v| v.to_text_lossy().eq_ignore_ascii_case("UTF-8"))
 }
 
 fn unquote_sql_token(s: &str) -> Result<String> {
@@ -3532,6 +3552,8 @@ struct Fts5VocabTable {
     target_db: Option<String>,
     target_tbl: String,
     vtype: VocabType,
+    /// True if the database encoding is UTF-8 (trunk 248b8a3)
+    b_utf8: bool,
 }
 
 impl VirtualTable for Fts5VocabTable {
@@ -3556,8 +3578,9 @@ impl VirtualTable for Fts5VocabTable {
                 // term column
                 match c.op {
                     VTabConstraintOp::Eq => i_term_eq = Some(i),
-                    VTabConstraintOp::Le | VTabConstraintOp::Lt => i_term_le = Some(i),
-                    VTabConstraintOp::Ge | VTabConstraintOp::Gt => i_term_ge = Some(i),
+                    // (trunk 248b8a3) range constraints only when the encoding is UTF-8
+                    VTabConstraintOp::Le | VTabConstraintOp::Lt if self.b_utf8 => i_term_le = Some(i),
+                    VTabConstraintOp::Ge | VTabConstraintOp::Gt if self.b_utf8 => i_term_ge = Some(i),
                     _ => {}
                 }
             }
@@ -3587,7 +3610,9 @@ impl VirtualTable for Fts5VocabTable {
         // (column 0). So if the user has requested this specifically - "ORDER BY term" or
         // "ORDER BY term ASC" - set the sqlite3_index_info.orderByConsumed flag to tell the
         // core the results are already in sorted order.
-        if info.order_by.len() == 1 && info.order_by[0].i_column == 0 && !info.order_by[0].desc {
+        // (trunk 248b8a3) This is only true for BINARY order if the database encoding is UTF-8.
+        // Otherwise, range constraints and sorting are left to the SQLite core.
+        if self.b_utf8 && info.order_by.len() == 1 && info.order_by[0].i_column == 0 && !info.order_by[0].desc {
             info.order_by_consumed = true;
         }
         info.idx_num = idx_num;
@@ -3605,8 +3630,8 @@ impl VirtualTable for Fts5VocabTable {
             }
             match c.op {
                 VTabConstraintOp::Eq => i_term_eq = Some(i),
-                VTabConstraintOp::Le | VTabConstraintOp::Lt => i_term_le = Some(i),
-                VTabConstraintOp::Ge | VTabConstraintOp::Gt => i_term_ge = Some(i),
+                VTabConstraintOp::Le | VTabConstraintOp::Lt if self.b_utf8 => i_term_le = Some(i),
+                VTabConstraintOp::Ge | VTabConstraintOp::Gt if self.b_utf8 => i_term_ge = Some(i),
                 _ => {}
             }
         }
@@ -3631,7 +3656,9 @@ impl VirtualTable for Fts5VocabTable {
                 info.estimated_cost /= 2.0;
             }
         }
-        if info.order_by.len() == 1 && info.order_by[0].i_column == 0 && !info.order_by[0].desc {
+        // (trunk 248b8a3) This is only true for BINARY order if the database encoding is UTF-8.
+        // Otherwise, range constraints and sorting are left to the SQLite core.
+        if self.b_utf8 && info.order_by.len() == 1 && info.order_by[0].i_column == 0 && !info.order_by[0].desc {
             info.order_by_consumed = true;
         }
         info.idx_num = idx_num;
