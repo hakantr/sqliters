@@ -466,7 +466,8 @@ const fn is_space(b: u8) -> bool {
 /// The end of the slice and an embedded NUL both act as the C string terminator.
 /// Return code: `> 0` the whole text is a number; `0` no prefix is a number; `< 0` a prefix is a
 /// number but other text follows. Low bits (also of the negative codes): 1 = a prefix is
-/// valid, 2 = has a decimal point or exponent, 4 = exact zero, 8 = more than ~19 digits.
+/// valid, 2 = has a decimal point or exponent (or other text that disqualifies it as an
+/// integer), 4 = exact zero, 8 = more than ~19 digits, 0x10 = a special value ("Inf").
 #[must_use]
 pub fn sqlite_atof(z: &[u8]) -> (f64, i32) {
     let at = |i: usize| -> u8 { z.get(i).copied().unwrap_or(0) };
@@ -534,6 +535,12 @@ pub fn sqlite_atof(z: &[u8]) -> (f64, i32) {
         }
         m_state |= 2;
     } else if m_state == 0 {
+        // (trunk 732a2f0) "if( sqlite3StrICmp((const char*)z,"Inf")==0 ){ *pResult = neg ?
+        // -INFINITY : INFINITY; return 0x13; }"
+        let end = z.iter().position(|&b| b == 0).unwrap_or(z.len());
+        if z.get(i..end).is_some_and(|rest| rest.eq_ignore_ascii_case(b"Inf")) {
+            return (if neg { f64::NEG_INFINITY } else { f64::INFINITY }, 0x13);
+        }
         return (0.0, 0);
     }
 

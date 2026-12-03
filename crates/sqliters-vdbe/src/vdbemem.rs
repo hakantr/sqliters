@@ -543,6 +543,10 @@ impl Mem {
         if rc <= 0 {
             return;
         }
+        // (trunk 689ad79) "if( rc&0x10 ) return;": "Inf" is not taken as a float here
+        if rc & 0x10 != 0 {
+            return;
+        }
         if (rc & 2) == 0 && self.also_an_int(r_value) {
             self.flags |= MEM_INT;
         } else {

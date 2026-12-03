@@ -751,6 +751,10 @@ pub fn parse_numeric_text(s: &str) -> Option<Value> {
     if rc <= 0 {
         return None;
     }
+    // (trunk 689ad79) "if( rc&0x10 ) return;": "Inf" is not taken as a float by affinity
+    if rc & 0x10 != 0 {
+        return None;
+    }
     if rc & 2 == 0 {
         // alsoAnInt(): the text looks like an integer.
         let iv = if r < -9_223_372_036_854_774_784.0 {
