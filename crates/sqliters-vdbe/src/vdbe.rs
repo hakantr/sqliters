@@ -6072,6 +6072,9 @@ impl Vdbe {
                     }
                     pc_.deferred_moveto = false;
                     pc_.cache_status = CACHE_STALE;
+                    // (trunk ee31b82) "pC->seekResult = 0;  /* Cursor moved.  Results are
+                    // stale. */"
+                    pc_.seek_result = 0;
                     let out = &mut self.a_mem[op.p2 as usize];
                     out.set_flags(MEM_INT);
                     out.i = v;
