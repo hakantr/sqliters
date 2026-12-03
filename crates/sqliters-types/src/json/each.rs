@@ -245,11 +245,11 @@ impl JsonEachCursor {
         n
     }
 
-    /// `jsonEachColumn()`: the value of a column. The second part is the subtype.
-    pub fn column(&self, i_column: i32) -> Result<(Value, u8)> {
+    /// `jsonEachColumn()`: the value of a column, with its subtype.
+    pub fn column_rt(&self, i_column: i32) -> Result<RuntimeValue> {
         let mut cx = JsonCtx::new(0, None);
         let n_parent = self.a_parent.len();
-        let plain = |v: Value| Ok((v, 0u8));
+        let plain = |v: Value| Ok(RuntimeValue::plain(v));
         match i_column {
             JEACH_KEY => {
                 if n_parent == 0 {
@@ -260,14 +260,14 @@ impl JsonEachCursor {
                     }
                     if self.e_type == JSONB_OBJECT {
                         let r = return_from_blob(&mut cx, &self.s_parse, self.i, 1)?;
-                        return Ok((r.value, r.subtype));
+                        return Ok(r);
                     }
                     debug_assert!(self.e_type == JSONB_ARRAY);
                     return plain(Value::Integer(i64::from(self.i_root_key)));
                 }
                 if self.e_type == JSONB_OBJECT {
                     let r = return_from_blob(&mut cx, &self.s_parse, self.i, 1)?;
-                    Ok((r.value, r.subtype))
+                    Ok(r)
                 } else if self.e_type == JSONB_ARRAY {
                     plain(Value::Integer(self.a_parent[n_parent - 1].i_key))
                 } else {
@@ -280,7 +280,7 @@ impl JsonEachCursor {
                 if (self.s_parse.at(i) & 0x0f) >= JSONB_ARRAY {
                     r.subtype = JSON_SUBTYPE as u8;
                 }
-                Ok((r.value, r.subtype))
+                Ok(r)
             }
             JEACH_TYPE => {
                 let i = self.skip_label();
@@ -291,7 +291,7 @@ impl JsonEachCursor {
                 let i = self.skip_label();
                 if (self.s_parse.at(i) & 0x0f) < JSONB_ARRAY {
                     let r = return_from_blob(&mut cx, &self.s_parse, i, 1)?;
-                    return Ok((r.value, r.subtype));
+                    return Ok(r);
                 }
                 plain(Value::Null)
             }
@@ -332,6 +332,22 @@ impl JsonEachCursor {
                 plain(Value::Text(String::from_utf8_lossy(&self.path.buf[..n]).into_owned()))
             }
         }
+    }
+
+    /// The value of a column and its subtype.
+    pub fn column(&self, i_column: i32) -> Result<(Value, u8)> {
+        let r = self.column_rt(i_column)?;
+        Ok((r.value, r.subtype))
+    }
+
+    /// The bytes of a TEXT column value that are not valid UTF-8 (a JSON string can hold a
+    /// lone surrogate, which `jsonReturnFromBlob()` writes as 3 bytes).
+    pub fn column_raw_text(&self, i_column: i32) -> Option<Vec<u8>> {
+        if !matches!(i_column, JEACH_KEY | JEACH_VALUE | JEACH_ATOM) {
+            return None;
+        }
+        let r = self.column_rt(i_column).ok()?;
+        r.raw_utf8_text().map(<[u8]>::to_vec)
     }
 
     /// The subtype `jsonEachColumn()` sets on `i_column`.

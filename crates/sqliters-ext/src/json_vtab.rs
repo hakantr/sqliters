@@ -275,6 +275,10 @@ impl VirtualCursor for JsonWalkCursor {
         Ok(self.cursor.column(col_idx as i32)?.0)
     }
 
+    fn column_raw_text(&self, col_idx: usize) -> Option<Vec<u8>> {
+        self.cursor.column_raw_text(col_idx as i32)
+    }
+
     fn column_subtype(&self, col_idx: usize) -> u8 {
         self.cursor.column_subtype(col_idx as i32)
     }

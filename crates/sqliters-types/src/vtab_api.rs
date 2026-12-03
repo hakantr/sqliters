@@ -1030,6 +1030,13 @@ pub trait VirtualCursor: Send + Sync {
     /// Returns the value of column `col_idx` for the current row (`xColumn`).
     fn column(&self, col_idx: usize) -> Result<Value>;
 
+    /// The bytes of a TEXT column value that are not valid UTF-8 (`sqlite3_result_text()` takes
+    /// any bytes), when [`Self::column`] returned the lossy text of them. `None` when the
+    /// value is exactly what `column` returned.
+    fn column_raw_text(&self, _col_idx: usize) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Returns the ephemeral result subtype (`sqlite3_result_subtype`) for column `col_idx`
     /// of the current row (`0` when no subtype applies, e.g. `74` for JSON values).
     fn column_subtype(&self, _col_idx: usize) -> u8 {

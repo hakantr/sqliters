@@ -6281,6 +6281,11 @@ impl Vdbe {
                             let st = vc.cur.column_subtype(op.p2 as usize);
                             let m = &mut self.a_mem[p3];
                             m.set_from_value(&v);
+                            if matches!(v, Value::Text(_))
+                                && let Some(raw) = vc.cur.column_raw_text(op.p2 as usize)
+                            {
+                                *m = mem_from_runtime(RuntimeValue::from_utf8_text(raw));
+                            }
                             if st != 0 {
                                 m.flags |= MEM_SUBTYPE;
                                 m.e_subtype = st;

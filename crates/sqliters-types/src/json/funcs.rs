@@ -1028,6 +1028,23 @@ fn json_function_def(upper: &str) -> Option<(JsonFn, i32)> {
     })
 }
 
+/// `JFUNCTION()`'s `bWS` and `bRS` of the built-in JSON scalar function `upper`: whether it calls
+/// `sqlite3_result_subtype()` (`SQLITE_RESULT_SUBTYPE`) and whether it reads argument subtypes
+/// (`SQLITE_SUBTYPE`).
+pub fn json_subtype_flags(upper: &str) -> Option<(bool, bool)> {
+    Some(match upper {
+        "JSON" | "JSON_EXTRACT" | "->" | "JSON_PATCH" | "JSON_REMOVE" => (true, false),
+        "JSONB" | "JSONB_EXTRACT" | "->>" | "JSONB_PATCH" | "JSONB_REMOVE" => (false, false),
+        "JSON_ARRAY" | "JSONB_ARRAY" | "JSON_OBJECT" | "JSONB_OBJECT" | "JSON_QUOTE"
+        | "JSON_ARRAY_INSERT" | "JSON_INSERT" | "JSON_REPLACE" | "JSON_SET" => (true, true),
+        "JSONB_ARRAY_INSERT" | "JSONB_INSERT" | "JSONB_REPLACE" | "JSONB_SET" => (false, true),
+        "JSON_ARRAY_LENGTH" | "JSON_ERROR_POSITION" | "JSON_PRETTY" | "JSON_TYPE" | "JSON_VALID" => {
+            (false, false)
+        }
+        _ => return None,
+    })
+}
+
 /// The user-data flags of the built-in JSON scalar function `upper`, if it is one.
 pub fn json_function_flags(upper: &str) -> Option<i32> {
     json_function_def(upper).map(|(_, f)| f)

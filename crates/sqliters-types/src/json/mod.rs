@@ -20,7 +20,7 @@ use crate::{ErrorCode, Result, RuntimeValue, SqliteError, Value};
 pub use each::*;
 pub use funcs::{
     JsonGroupAccum, call_json_function, eval_json_arrow, eval_json_arrow_path_str,
-    eval_jsonb_value_into, json_function_flags, CompiledJsonArrowPath,
+    eval_jsonb_value_into, json_function_flags, json_subtype_flags, CompiledJsonArrowPath,
 };
 
 /// `JSON_SUBTYPE`: Ascii for "J". The "subtype" set for text JSON values passed through using
@@ -1686,7 +1686,7 @@ impl JsonParse<'_> {
                     // Parse object
                     let i_this = self.n_blob;
                     self.blob_append_node(JSONB_OBJECT, u64::from(self.n_json.wrapping_sub(i)), None);
-                    self.i_depth += 1;
+                    self.i_depth = self.i_depth.wrapping_add(1);
                     if u32::from(self.i_depth) > JSON_MAX_DEPTH {
                         self.i_err = i;
                         return -1;
@@ -1834,7 +1834,7 @@ impl JsonParse<'_> {
                     if self.oom {
                         return -1;
                     }
-                    self.i_depth += 1;
+                    self.i_depth = self.i_depth.wrapping_add(1);
                     if u32::from(self.i_depth) > JSON_MAX_DEPTH {
                         self.i_err = i;
                         return -1;
@@ -2414,7 +2414,7 @@ pub fn translate_blob_to_text(p: &mut JsonParse<'_>, i: u32, out: &mut JsonStrin
             out.append_char(b'[');
             let mut j = i + n;
             let i_end = j + sz;
-            p.i_depth += 1;
+            p.i_depth = p.i_depth.wrapping_add(1);
             if u32::from(p.i_depth) > JSON_MAX_DEPTH {
                 out.too_deep();
             }
@@ -2436,7 +2436,7 @@ pub fn translate_blob_to_text(p: &mut JsonParse<'_>, i: u32, out: &mut JsonStrin
             out.append_char(b'{');
             let mut j = i + n;
             let i_end = j + sz;
-            p.i_depth += 1;
+            p.i_depth = p.i_depth.wrapping_add(1);
             if u32::from(p.i_depth) > JSON_MAX_DEPTH {
                 out.too_deep();
             }
@@ -2729,7 +2729,7 @@ pub fn lookup_step(p_parse: &mut JsonParse<'_>, i_root: u32, z_path: PathPtr<'_>
                     return JSON_LOOKUP_ERROR;
                 }
                 debug_assert!(j > 0);
-                p_parse.i_depth += 1;
+                p_parse.i_depth = p_parse.i_depth.wrapping_add(1);
                 if u32::from(p_parse.i_depth) >= JSON_MAX_DEPTH {
                     return JSON_LOOKUP_TOODEEP;
                 }
@@ -2835,7 +2835,7 @@ pub fn lookup_step(p_parse: &mut JsonParse<'_>, i_root: u32, z_path: PathPtr<'_>
         let i_end = j + sz;
         while j < i_end {
             if kk == 0 {
-                p_parse.i_depth += 1;
+                p_parse.i_depth = p_parse.i_depth.wrapping_add(1);
                 if u32::from(p_parse.i_depth) >= JSON_MAX_DEPTH {
                     return JSON_LOOKUP_TOODEEP;
                 }

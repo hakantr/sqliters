@@ -210,17 +210,22 @@ fn builtin_scalar_flags_upper(upper: &str, enable_test_functions: bool) -> Optio
             Some(FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS | FunctionFlags::SUBTYPE)
         }
         "COALESCE" | "IFNULL" | "NULLIF" | "IIF" | "IF" | "MIN" | "MAX" | "LIKELY" | "UNLIKELY"
-        | "LIKELIHOOD" | "->" | "->>" | "JSON" | "JSON_ARRAY" | "JSON_ARRAY_INSERT"
-        | "JSON_EXTRACT" | "JSON_INSERT" | "JSON_OBJECT" | "JSON_PATCH" | "JSON_QUOTE"
-        | "JSON_REMOVE" | "JSON_REPLACE" | "JSON_SET" => Some(
+        | "LIKELIHOOD" => Some(
             FunctionFlags::DETERMINISTIC
                 | FunctionFlags::INNOCUOUS
                 | FunctionFlags::SUBTYPE
                 | FunctionFlags::RESULT_SUBTYPE,
         ),
-        "JSONB_ARRAY" | "JSONB_ARRAY_INSERT" | "JSONB_INSERT" | "JSONB_OBJECT"
-        | "JSONB_REPLACE" | "JSONB_SET" => {
-            Some(FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS | FunctionFlags::SUBTYPE)
+        // JFUNCTION() of json.c: bRS*SQLITE_SUBTYPE | bWS*SQLITE_RESULT_SUBTYPE
+        _ if let Some((result_subtype, reads_subtype)) = sqliters_types::json::json_subtype_flags(upper) => {
+            let mut flags = FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS;
+            if reads_subtype {
+                flags |= FunctionFlags::SUBTYPE;
+            }
+            if result_subtype {
+                flags |= FunctionFlags::RESULT_SUBTYPE;
+            }
+            Some(flags)
         }
         "TEST_SET_SUBTYPE" if enable_test_functions => Some(
             FunctionFlags::DETERMINISTIC | FunctionFlags::SUBTYPE | FunctionFlags::RESULT_SUBTYPE,
@@ -1996,14 +2001,15 @@ impl AggregateKind {
     #[inline]
     pub fn function_flags(self) -> FunctionFlags {
         match self {
-            Self::JsonGroupArray | Self::JsonGroupObject => {
+            // WAGGREGATE() of json.c: SQLITE_SUBTYPE|SQLITE_RESULT_SUBTYPE for all four
+            Self::JsonGroupArray
+            | Self::JsonGroupObject
+            | Self::JsonbGroupArray
+            | Self::JsonbGroupObject => {
                 FunctionFlags::DETERMINISTIC
                     | FunctionFlags::INNOCUOUS
                     | FunctionFlags::SUBTYPE
                     | FunctionFlags::RESULT_SUBTYPE
-            }
-            Self::JsonbGroupArray | Self::JsonbGroupObject => {
-                FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS | FunctionFlags::SUBTYPE
             }
             _ => FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS,
         }
