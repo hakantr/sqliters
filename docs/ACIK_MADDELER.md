@@ -98,7 +98,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [x] **C-38** `printf('%.0e %.0e', 8.5e2, 9.5e3)`: C `9e+02 1e+04`, Rust `8e+02 9e+03` (fptest01.sql). Kapandı: trunk bcbbcee (`sqlite3FpDecode` yuvarlamadan önce iki basamak fazla çeviriyor), port a77195c.
 - [x] **C-39** `sha3_query()` içteki deyimin hatasını iletmiyor: `sha3_query('SELECT abs(-9223372036854775808)')` C'de "integer overflow" (sha1.sql). Kapandı: trunk eb14d27'nin portu (sha1.sql 16/0).
 - [x] **C-40** `SQLITE_LIMIT_CTES` yok (trunk dac1b8d): `.limit` listesinde `ctes 50000` satırı eksik (`cli_c_parity_5j` `dot_limit`). Kapandı: bb85c91 (with1, with2 de C ile aynı).
-- [ ] **C-41** Ayrılmış şemada dbstat: C "no such database: aux2", Rust "no such table: aux2.sqlite_schema" (misc005.sql 1110).
+- [x] **C-41** Ayrılmış şemada dbstat: C "no such database: aux2", Rust "no such table: aux2.sqlite_schema" (misc005.sql 1110). Kapandı: trunk dbstat.c farkı (5af112c, fbc8069, 9b0f74e).
 - [x] **C-42 Panikler.** Kapandı (alt ajan, doğrulandı):
   - `select.rs:2330`: `countOfViewOptimization`'da C'nin pencere fonksiyonu denetimi (select.c:7558) eksikti (952c55a);
   - `fts5_index.rs`: bütünlük denetiminde sayfa numarası sınırı (fts5_index.c:8842) eksikti (70b2f36);
