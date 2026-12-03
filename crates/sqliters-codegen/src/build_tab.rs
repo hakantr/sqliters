@@ -1338,7 +1338,8 @@ pub fn sqlite3_create_index(
             return;
         }
         have_name = true;
-        if !p.db.init_busy {
+        // "if( !db->init.busy && !IN_RENAME_OBJECT && (db->mDbFlags & DBFLAG_Vacuum)==0 )"
+        if !p.db.init_busy && !p.in_rename_object() {
             let t = crate::delete::sqlite3_src_list_lookup(p, tbl_name);
             if p.unsupported.is_some() {
                 return;
@@ -1485,6 +1486,10 @@ pub fn sqlite3_create_index(
     //
     // TODO: Issue a warning if two or more columns of the index are identical.
     // TODO: Issue a warning if the table primary key is used as part of the index key.
+    if p.in_rename_object() {
+        // "pIndex->aColExpr = pList; pList = 0;"
+        x.a_col_expr = list;
+    }
     for i in 0..n_list {
         let le = p.l(list).a[i].p_expr;
         sqlite3_string_to_id(p, le);
@@ -1540,8 +1545,16 @@ pub fn sqlite3_create_index(
         x.a_sort_order[i] = p.l(list).a[i].sort_flags & sort_order_mask;
     }
 
-    // Rename reparsing needs name resolution and diagnostics, without building an index.
     if p.in_rename_object() {
+        // The rename functions need the index object; nothing is coded or linked into the
+        // schema: "if( db->init.busy || pTblName==0 ){ ... pTab->pIndex = pIndex; } else if(
+        // IN_RENAME_OBJECT ){ pParse->pNewIndex = pIndex; }"
+        let ix = p.new_idx(x);
+        if p.db.init_busy || tbl_name.is_null() {
+            p.tabm(tab).p_index.insert(0, ix);
+        } else {
+            p.p_new_index = ix;
+        }
         return;
     }
 

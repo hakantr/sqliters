@@ -54,13 +54,11 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 **ALTER portu, adım 2 (kancalar).** Tamam olanlar:
 - adım 1: `crates/sqliters-codegen/src/rename.rs`, 43616d5;
 - parse.y'nin kancaları, 90ea9a0;
-- build.c'de CREATE INDEX dışındaki bütün kancalar, ce84599.
+- build.c'nin bütün kancaları: ce84599 ve CREATE INDEX commit'i.
 
-Sırada sqlite3CreateIndex'in kancaları (build.c 4153, 4232, 4271, 4362, 4526, 4536, 4644):
-- `Parse.p_new_index` var, ama Rust `sqlite3_create_index` yeniden adlandırma kipinde erken dönüyor (`build_tab.rs`, "Rename reparsing needs name resolution…");
-- C ise indeksi kurup `pNewIndex`'e koyuyor (build.c 4526–4528, 4644–4646).
-
-Sonra resolve.c 22, trigger.c 13, expr.c 8, select.c 7, window.c 2 kanca; ardından adım 3 (alter.c fonksiyonları).
+Sırada:
+- resolve.c 22, trigger.c 13, expr.c 8, select.c 7, window.c 2 kanca (`grep -n IN_RENAME_OBJECT sqlite/src/<dosya>.c`);
+- ardından adım 3 (alter.c fonksiyonları).
 
 ## Karar bekleyen konular
 
