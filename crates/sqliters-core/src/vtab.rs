@@ -1157,9 +1157,25 @@ pub struct CoreVTabHostContext<'a, 'b, 'c> {
     /// For an UPDATE: `true` for every column the statement does not assign
     /// (`sqlite3_value_nochange`).
     pub nochange_cols: Vec<bool>,
+    /// `pCtx->pVTable->pMod->pModule->xUpdate!=0`: the module can be written (it is not
+    /// read-only); the caller sets it before xCreate / xConnect
+    pub module_has_update: bool,
     ordinary_counted_sql: bool,
     syncing: bool,
     sync_error: Option<SqliteError>,
+}
+
+/// vtabCallConstructor(): "if( SQLITE_OK!=rc ){ if( zErr==0 ){ *pzErr = sqlite3MPrintf(db,
+/// "vtable constructor failed: %s", zModuleName); } }" - an xCreate / xConnect that fails
+/// without a message gets this one (`z_module_name` is the table name).
+pub fn constructor_failed(err: SqliteError, z_module_name: &str) -> SqliteError {
+    if err.message.is_empty() {
+        let mut e = SqliteError::new(err.code, format!("vtable constructor failed: {z_module_name}"));
+        e.extended_code = err.extended_code;
+        e
+    } else {
+        err
+    }
 }
 
 impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
@@ -1177,6 +1193,7 @@ impl<'a, 'b, 'c> CoreVTabHostContext<'a, 'b, 'c> {
             uses_all_schemas: false,
             conflict_mode: VTabConflictMode::Abort,
             nochange_cols: Vec::new(),
+            module_has_update: false,
             ordinary_counted_sql: false,
             syncing: false,
             sync_error: None,
@@ -1337,6 +1354,13 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         }
         let (table_schema, hidden_cols) =
             parse_declare_vtab_sql(self.table_name, create_table_sql)?;
+        // sqlite3_declare_vtab(): "if( !HasRowid(pNew) && pCtx->pVTable->pMod->pModule->xUpdate!=0
+        // && sqlite3PrimaryKeyIndex(pNew)->nKeyCol!=1 ) rc = SQLITE_ERROR;" WITHOUT ROWID virtual
+        // tables must either be read-only (xUpdate==0) or else must have a single-column
+        // PRIMARY KEY. (No error message is set: xConnect fails with the bare code.)
+        if table_schema.without_rowid && self.module_has_update && table_schema.without_rowid_pk_cols.len() != 1 {
+            return Err(SqliteError::new(ErrorCode::Error, ""));
+        }
         self.declared = Some(VTabDeclaredSchema {
             table_schema,
             hidden_cols,
@@ -1949,9 +1973,11 @@ pub fn ensure_vtab_connected(
             })?;
         let (vt_box, declared) = {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &vt_def.name);
+            host_ctx.module_has_update = !module.is_read_only();
             let vt_box = catch_callback_panic("vtab xConnect", || {
                 module.connect(&mut host_ctx, &vt_def.args)
-            })?;
+            })
+            .map_err(|e| constructor_failed(e, &vt_def.name))?;
             let declared = Arc::new(host_ctx.take_declared_schema()?);
             (vt_box, declared)
         };
@@ -2001,8 +2027,10 @@ pub fn ensure_vtab_connected(
             let mod_name = module.name().to_owned();
             let (vt_box, declared) = {
                 let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &mod_name);
+                host_ctx.module_has_update = !module.is_read_only();
                 let vt_box =
-                    catch_callback_panic("vtab xConnect", || module.connect(&mut host_ctx, &[]))?;
+                    catch_callback_panic("vtab xConnect", || module.connect(&mut host_ctx, &[]))
+                        .map_err(|e| constructor_failed(e, &mod_name))?;
                 let declared = Arc::new(host_ctx.take_declared_schema()?);
                 (vt_box, declared)
             };

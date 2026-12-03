@@ -939,11 +939,15 @@ fn test_without_rowid_virtual_table_single_and_composite_pk() {
     conn.register_virtual_table_module(Arc::new(WithoutRowidVTabModule { composite_pk: true }))
         .unwrap();
 
-    conn.execute_batch(
-        "CREATE VIRTUAL TABLE t_wor USING wor_single;
-         CREATE VIRTUAL TABLE t_wor_comp USING wor_composite;",
-    )
-    .unwrap();
+    conn.execute_batch("CREATE VIRTUAL TABLE t_wor USING wor_single;").unwrap();
+    // sqlite3_declare_vtab(): a WITHOUT ROWID virtual table must be read-only (no xUpdate) or
+    // have a single-column PRIMARY KEY; the declaration fails with a bare SQLITE_ERROR and
+    // vtabCallConstructor() reports "vtable constructor failed: %s"
+    let err = conn
+        .execute_batch("CREATE VIRTUAL TABLE t_wor_comp USING wor_composite;")
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Error);
+    assert_eq!(err.message, "vtable constructor failed: t_wor_comp");
 
     // Single-column PK WITHOUT ROWID virtual table supports INSERT / UPDATE / DELETE
     conn.execute_batch(
@@ -958,12 +962,6 @@ fn test_without_rowid_virtual_table_single_and_composite_pk() {
     );
     // `rowid` does not exist on a WITHOUT ROWID virtual table
     assert!(conn.execute_batch("SELECT rowid FROM t_wor;").is_err());
-
-    // Composite-PK WITHOUT ROWID virtual table is read-only (`ErrorCode::ReadOnly`)
-    let err = conn
-        .execute_batch("INSERT INTO t_wor_comp VALUES ('a', 'b', 1);")
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::ReadOnly);
 }
 
 // ============================================================================

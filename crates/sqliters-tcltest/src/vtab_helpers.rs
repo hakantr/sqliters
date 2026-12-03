@@ -1215,6 +1215,12 @@ impl VirtualTableModule for TclVtabTestModule {
         "tcl"
     }
 
+    /// test_bestindex.c register_tcl_module: "if( objc==3 ){ pMod = &tclModuleUpdate; }" -
+    /// only the module registered with an update default has an xUpdate
+    fn is_read_only(&self) -> bool {
+        !self.allow_update
+    }
+
     /// (tclModule's xCreate is its xConnect: an eponymous table always exists, and without a
     /// default command its constructor fails with "wrong number of arguments")
     fn is_eponymous(&self) -> bool {

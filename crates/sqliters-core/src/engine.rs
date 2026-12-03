@@ -40900,9 +40900,11 @@ fn exec_create_virtual_table(
 
     let (vt, declared) = {
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, &name.name);
+        host_ctx.module_has_update = !module.is_read_only();
         let vt = crate::vtab::catch_callback_panic("virtual table create", || {
             module.create(&mut host_ctx, args)
-        })?;
+        })
+        .map_err(|e| crate::vtab::constructor_failed(e, &name.name))?;
         let declared = Arc::new(host_ctx.take_declared_schema()?);
         (vt, declared)
     };
@@ -41015,9 +41017,11 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
     };
     let (vt, declared) = {
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, table);
+        host_ctx.module_has_update = !module.is_read_only();
         let vt = crate::vtab::catch_callback_panic("virtual table create", || {
             module.create(&mut host_ctx, &args)
-        })?;
+        })
+        .map_err(|e| crate::vtab::constructor_failed(e, table))?;
         let declared = Arc::new(host_ctx.take_declared_schema()?);
         (vt, declared)
     };
