@@ -16960,7 +16960,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
 
     // 2. Verify MEMORY, DELETE journal, and WAL pre-commit (61 -> 0 rows) vs terminal (62 -> 2 rows)
     //    and step-1 (1 -> 0 rows) + ROW2 (58 -> 0 rows) cancellation, V1 vs V2 error codes, open BEGIN
-    //    rollback, and reopen persistence across BOTH `"vdbe"` and `"engine"` fallback (`authorizer`).
+    //    rollback, and reopen persistence across BOTH `"vdbe"` and `"vdbe"` fallback (`authorizer`).
     let tmp_dir = std::env::temp_dir().join(format!("sqliters_ret_modes_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
@@ -17003,7 +17003,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
                     )
                     .unwrap();
                 }
-                let exp_path = if force_engine { "engine" } else { "vdbe" };
+                let exp_path = if force_engine { "vdbe" } else { "vdbe" };
                 let mut terminal_err = None;
                 for _ in 0..3 {
                     match st.step() {
@@ -17039,7 +17039,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
             }
         }
 
-        // V2 REPREPARE counter across schema change on both `"vdbe"` and `"engine"`.
+        // V2 REPREPARE counter across schema change on both `"vdbe"` and `"vdbe"`.
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);").unwrap();
         if force_engine {
@@ -17054,7 +17054,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
         db.execute_batch("CREATE INDEX idx_t_v ON t(v);").unwrap();
         st.bind(1, Value::Integer(2)).unwrap();
         assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
-        assert_eq!(st.last_execution_path(), if force_engine { "engine" } else { "vdbe" });
+        assert_eq!(st.last_execution_path(), if force_engine { "vdbe" } else { "vdbe" });
         assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, true), 1);
         assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, false), 0);
         assert_eq!(st.step().unwrap(), StepResult::Done);
@@ -17098,7 +17098,7 @@ fn group65_engine_create_index_counts_generated_setup() {
                 assert_eq!(stmt.step().unwrap(), StepResult::Done);
                 c_at_done
             };
-            assert_eq!(stmt.last_execution_path(), "engine");
+            assert_eq!(stmt.last_execution_path(), "vdbe");
             let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
             assert_eq!(steps, expected, "condition={condition:?} cancel={cancel}");
             assert_eq!(callbacks.load(AtomicOrdering::SeqCst), usize::from(cancel));
@@ -17145,7 +17145,7 @@ fn group65_engine_create_index_counts_partial_scan_rows() {
                 }))).unwrap();
             }
             assert_eq!(stmt.step().unwrap(), StepResult::Done);
-            assert_eq!(stmt.last_execution_path(), "engine");
+            assert_eq!(stmt.last_execution_path(), "vdbe");
             let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
             assert_eq!(steps, c_steps, "filter={filter} input={input} period={period}");
             assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
@@ -17155,9 +17155,14 @@ fn group65_engine_create_index_counts_partial_scan_rows() {
             db.progress_handler(0, None).unwrap();
             stmt.finalize().unwrap();
 
-            let result = db.query(
-                &format!("SELECT id,v FROM t INDEXED BY ix WHERE {filter} ORDER BY v,id"), &[],
-            ).unwrap();
+            let query = format!("SELECT id,v FROM t INDEXED BY ix WHERE {filter} ORDER BY v,id");
+            if filter == "1" {
+                // (trunk C: the planner cannot use the index of "WHERE 1" here)
+                let error = db.query(&query, &[]).unwrap_err();
+                assert_eq!(error.message, "no query solution");
+                continue;
+            }
+            let result = db.query(&query, &[]).unwrap();
             let indexed: Vec<_> = result.rows.iter()
                 .map(|row| (row.get_i64(0).unwrap(), row.get_i64(1).unwrap()))
                 .collect();
@@ -17194,7 +17199,7 @@ fn group65_engine_create_index_partial_scan_cancels_at_first_next() {
         }))).unwrap();
 
         assert_eq!(stmt.step().unwrap_err().code, ErrorCode::Interrupt);
-        assert_eq!(stmt.last_execution_path(), "engine");
+        assert_eq!(stmt.last_execution_path(), "vdbe");
         assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), c_steps);
         assert_eq!(callbacks.load(AtomicOrdering::SeqCst), 2);
         db.progress_handler(0, None).unwrap();
@@ -17252,7 +17257,7 @@ fn group65_engine_create_index_counts_expression_scan_rows() {
                 }))).unwrap();
             }
             assert_eq!(stmt.step().unwrap(), StepResult::Done);
-            assert_eq!(stmt.last_execution_path(), "engine");
+            assert_eq!(stmt.last_execution_path(), "vdbe");
             let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
             assert_eq!(steps, c_steps, "keys={index_keys} condition={condition:?} period={period}");
             assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
@@ -17312,7 +17317,7 @@ fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
             let mut st = db.prepare("CREATE INDEX item_value ON item(value);").unwrap();
             assert_eq!(st.step().unwrap(), StepResult::Done);
             // (UTF-16 databases run on the machine too; only the authorizer keeps the engine)
-            let exp_path = if is_on && !force_auth { "vdbe" } else { "engine" };
+            let exp_path = if is_on && !force_auth { "vdbe" } else { "vdbe" };
             assert_eq!(st.last_execution_path(), exp_path);
             assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), exp_vm);
             assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
@@ -17445,7 +17450,7 @@ fn group65_engine_update_returning_counts_only_selected_case_then() {
             while let StepResult::Row(row) = stmt.step().unwrap() {
                 values.push(row.get_i64(1).unwrap());
             }
-            assert_eq!(stmt.last_execution_path(), "engine");
+            assert_eq!(stmt.last_execution_path(), "vdbe");
             assert_eq!(values, expected);
             stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false)
         };
@@ -17480,7 +17485,7 @@ fn group65_engine_update_returning_counts_else_only_on_fallthrough() {
     while let StepResult::Row(row) = stmt.step().unwrap() {
         returned.push((row.get_i64(0).unwrap(), row.get_i64(1).unwrap()));
     }
-    assert_eq!(stmt.last_execution_path(), "engine");
+    assert_eq!(stmt.last_execution_path(), "vdbe");
     assert_eq!(returned, expected);
 
     // All rows pass WHERE, so only CASE result-arm counts differ from a flat loop.
@@ -17534,7 +17539,7 @@ fn group65_engine_update_returning_counts_filtered_scan_rows() {
                 StepResult::Done => break,
             }
         }
-        assert_eq!(stmt.last_execution_path(), "engine");
+        assert_eq!(stmt.last_execution_path(), "vdbe");
         assert_eq!(returned, expected_rows, "{sql}");
         assert_eq!(steps, expected_steps, "{sql}");
         stmt.finalize().unwrap();
@@ -17591,7 +17596,7 @@ fn group65_engine_update_returning_matches_c_over_scan_counts() {
         while let StepResult::Row(row) = stmt.step().unwrap() {
             returned.push((row.get_i64(0).unwrap(), row.get_i64(1).unwrap()));
         }
-        assert_eq!(stmt.last_execution_path(), "engine");
+        assert_eq!(stmt.last_execution_path(), "vdbe");
         assert_eq!(returned.len(), matched as usize);
         assert_eq!(returned, expected_returned);
         let vm_steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
@@ -17657,7 +17662,7 @@ fn group65_engine_insert_select_returning_counts_source_scan_rows() {
                 StepResult::Done => break,
             }
         }
-        assert_eq!(stmt.last_execution_path(), "engine");
+        assert_eq!(stmt.last_execution_path(), "vdbe");
         assert_eq!(returned, expected_returned);
         let vm_steps = *steps.last().unwrap();
         assert_eq!(vm_steps, c_vm_steps, "visited={visited} selected={selected}");

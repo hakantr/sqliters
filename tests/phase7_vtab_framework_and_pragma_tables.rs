@@ -485,6 +485,10 @@ impl VirtualTable for ShadowKvTable {
         Ok(())
     }
 
+    fn has_rename(&self) -> bool {
+        true
+    }
+
     fn rename(&mut self, ctx: &mut dyn VTabHostContext, new_name: &str) -> Result<()> {
         let old_shadow = format!("{}_data", self.table_name);
         let new_shadow = format!("{new_name}_data");
