@@ -71,7 +71,10 @@ fn to_base64(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `fromBase64()`
+/// `fromBase64()` (trunk 7ccd590): whitespace is ignored wherever it appears, including inside
+/// a group of four base64 digits. A pad character fills one position of its group with zero
+/// bits. Any other non-base64 character inside a group ends the decode. Each group yields only
+/// the whole bytes encoded by the base64 digits actually present in it.
 fn from_base64(input: &[u8]) -> Vec<u8> {
     let byte = |i: usize| input.get(i).copied().unwrap_or(0);
     let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
@@ -81,7 +84,7 @@ fn from_base64(input: &[u8]) -> Vec<u8> {
     }
     let mut p = 0usize;
     while nc_in > 0 && byte(p) != b'=' {
-        const NBOI: [i32; 5] = [0, 0, 1, 2, 3];
+        const NBOI: [usize; 5] = [0, 0, 1, 2, 3];
         // skipNonB64()
         let mut use_ = p;
         let mut nc = nc_in;
@@ -93,46 +96,43 @@ fn from_base64(input: &[u8]) -> Vec<u8> {
             }
             use_ += 1;
         }
+        let mut qv: u64 = 0;
+        let mut nac = 0u32;
+        let mut ndg = 0usize;
         nc_in -= (use_ - p) as i64;
         p = use_;
-        let mut nti = nc_in.min(4) as i32;
-        nc_in -= i64::from(nti);
-        let mut nbo = NBOI[nti as usize];
-        if nbo == 0 {
-            break;
-        }
-        let mut qv: u64 = 0;
-        for nac in 0..4 {
-            let c = if nac < nti {
-                let c = byte(p);
-                p += 1;
-                c
-            } else {
-                B64_NUMERALS[0]
-            };
-            let mut bdp = bx_dv(c);
-            match bdp {
-                ND | WS | PC => {
-                    if bdp == ND {
-                        nc_in = 0;
-                    }
-                    if bdp == ND || bdp == WS {
-                        nti = nac;
-                    }
-                    bdp = 0;
-                    nbo -= 1;
-                }
-                _ => {}
+        if nc_in >= 4 {
+            // Fast path: a complete group of four base64 digits.
+            let (d0, d1, d2, d3) = (bx_dv(byte(p)), bx_dv(byte(p + 1)), bx_dv(byte(p + 2)), bx_dv(byte(p + 3)));
+            if (d0 | d1 | d2 | d3) < 0x80 {
+                qv = u64::from(d0) << 18 | u64::from(d1) << 12 | u64::from(d2) << 6 | u64::from(d3);
+                out.extend_from_slice(&[(qv >> 16) as u8, (qv >> 8) as u8, qv as u8]);
+                p += 4;
+                nc_in -= 4;
+                continue;
             }
-            qv = (qv << 6) | u64::from(bdp);
         }
-        let b = [(qv >> 16) as u8, (qv >> 8) as u8, qv as u8];
-        if nbo > 0 {
-            out.extend_from_slice(&b[..nbo.min(3) as usize]);
-        } else {
-            // (`pOut += nbo` also moves back when every character of the group was a pad)
-            out.truncate(out.len().saturating_sub(nbo.unsigned_abs() as usize));
+        // Gather up to four group positions: digits and pad characters.
+        while nac < 4 && nc_in > 0 {
+            let bdp = bx_dv(byte(p));
+            if bdp < 0x80 {
+                qv = qv << 6 | u64::from(bdp);
+                nac += 1;
+                ndg += 1;
+            } else if bdp == PC {
+                qv <<= 6;
+                nac += 1;
+            } else if bdp != WS {
+                // Dark non-digits terminate the decode.
+                nc_in = 0;
+                break;
+            }
+            p += 1;
+            nc_in -= 1;
         }
+        qv <<= 6 * (4 - nac);
+        let nbo = NBOI[ndg];
+        out.extend_from_slice(&[(qv >> 16) as u8, (qv >> 8) as u8, qv as u8][..nbo]);
     }
     out
 }
