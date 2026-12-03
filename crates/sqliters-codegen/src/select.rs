@@ -3331,6 +3331,10 @@ fn reset_accumulator(p: &mut Parse, agg: AggInfoId) {
     if p.n_err != 0 {
         return;
     }
+    // (trunk e0b8a4a) "if( pAggInfo->nFunc ){ sqlite3MayAbort(pParse); }"
+    if p.agg(agg).n_func() != 0 {
+        crate::build::sqlite3_may_abort(p);
+    }
     let first = p.agg(agg).i_first_reg;
     p.v.add_op3(OP_Null, 0, first, first + n_reg - 1);
     for i in 0..p.agg(agg).a_func.len() {
