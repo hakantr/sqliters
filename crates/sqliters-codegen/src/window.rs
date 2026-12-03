@@ -1343,7 +1343,8 @@ fn window_code_range_test(p: &mut Parse, s: &WindowCodeArg, mut op: u8, csr1: i3
     let reg2 = sqlite3_get_temp_reg(p); // Reg. for csr2.peerVal
     p.n_mem += 1;
     let reg_string = p.n_mem; // Reg. for constant value ''
-    let mut arith = OP_Add; // OP_Add or OP_Subtract
+    let mut reg_arith = reg1; // Register to add regVal to (trunk 8c7ca7d)
+    let mut b_desc = false; // True for DESC ORDER BY
     let addr_done = p.v.make_label(); // Address past OP_Ge
 
     // Read the peer-value from each cursor into a register
@@ -1357,7 +1358,8 @@ fn window_code_range_test(p: &mut Parse, s: &WindowCodeArg, mut op: u8, csr1: i3
             OP_Gt => OP_Lt,
             _ => OP_Ge,
         };
-        arith = OP_Subtract;
+        b_desc = true;
+        reg_arith = reg2;
     }
 
     // If the BIGNULL flag is set for the ORDER BY, then it is required to consider NULL
@@ -1387,15 +1389,16 @@ fn window_code_range_test(p: &mut Parse, s: &WindowCodeArg, mut op: u8, csr1: i3
         p.v.add_op2(OP_IsNull, reg2, if op == OP_Gt || op == OP_Ge { addr_done } else { lbl });
     }
 
-    // Register reg1 currently contains csr1.peerVal (the peer-value from csr1). This block
-    // adds (or subtracts for DESC) the numeric value in regVal from it. Or, if reg1 is not
-    // numeric (it is a NULL, a text value or a blob), then leave reg1 as it is.
+    // Register regArith currently contains a peer-value - csr1.peerVal for ASC, or
+    // csr2.peerVal for DESC. This block adds the numeric value in regVal to it. Or, if
+    // regArith is not numeric (it is a NULL, a text value or a blob), then leave it as it is.
+    // (trunk 8c7ca7d: adding to csr2.peerVal for DESC avoids an integer overflow)
     p.v.add_op4(OP_String8, 0, reg_string, 0, P4::Static(""));
-    let addr_ge = p.v.add_op3(OP_Ge, reg_string, 0, reg1);
-    if (op == OP_Ge && arith == OP_Add) || (op == OP_Le && arith == OP_Subtract) {
+    let addr_ge = p.v.add_op3(OP_Ge, reg_string, 0, reg_arith);
+    if (op == OP_Ge && !b_desc) || (op == OP_Le && b_desc) {
         p.v.add_op3(op, reg2, lbl, reg1);
     }
-    p.v.add_op3(arith, reg_val, reg1, reg1);
+    p.v.add_op3(OP_Add, reg_val, reg_arith, reg_arith);
     p.v.jump_here(addr_ge);
 
     // Compare registers reg2 and reg1, taking the jump if required. Note that control skips
