@@ -1542,8 +1542,9 @@ impl YyParser {
                 if ddl_supported(p) {
                     let src = sqlite3_src_list_append(p, SrcListId::NULL, Some(&tbl), None);
                     crate::build_tab::sqlite3_create_index(p, Some(&n1), Some(&n2), src, list, oe, Some(&start), wh, SQLITE_SO_ASC, noerr != 0, SQLITE_IDXTYPE_APPDEF as u8);
-                    if p.in_rename_object() && p.p_new_index.nn() {
-                        let ix = p.p_new_index;
+                    if p.in_rename_object()
+                        && let Some(&ix) = p.p_new_index.last()
+                    {
                         crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::IndexName(ix), &tbl);
                     }
                 }

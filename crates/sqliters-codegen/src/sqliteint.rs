@@ -1525,9 +1525,12 @@ pub struct Parse<'a> {
     pub e_parse_mode: u8,
     /// `pRename`: the RenameToken list of PARSE_MODE_RENAME (the head is the last element)
     pub p_rename: Vec<crate::rename::RenameToken>,
-    /// `pNewIndex`: the index CREATE INDEX builds in PARSE_MODE_RENAME (set by the build.c
-    /// step of the rename port; NULL until then)
-    pub p_new_index: IndexId,
+    /// `pNewIndex`: the indexes CREATE INDEX builds in PARSE_MODE_RENAME (C's list linked by
+    /// `pNext`; the head, the most recent one, is the last element)
+    pub p_new_index: Vec<IndexId>,
+    /// The `RenameCtx` of the walk an alter.c rename function runs on this parse (C passes it
+    /// as `pWalker->u.pRename`)
+    pub rename_ctx: crate::rename::RenameCtx,
     /// Expression tree height of current sub-select
     pub n_height: i32,
     /// Address of current OP_Explain opcode
@@ -1738,7 +1741,8 @@ impl<'a> Parse<'a> {
             explain: 0,
             e_parse_mode: PARSE_MODE_NORMAL as u8,
             p_rename: Vec::new(),
-            p_new_index: IndexId::NULL,
+            p_new_index: Vec::new(),
+            rename_ctx: crate::rename::RenameCtx::default(),
             n_height: 0,
             addr_explain: 0,
             p_v_list: VList::default(),

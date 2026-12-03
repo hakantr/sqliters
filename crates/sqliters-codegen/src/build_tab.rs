@@ -1549,19 +1549,6 @@ pub fn sqlite3_create_index(
         x.a_sort_order[i] = p.l(list).a[i].sort_flags & sort_order_mask;
     }
 
-    if p.in_rename_object() {
-        // The rename functions need the index object; nothing is coded or linked into the
-        // schema: "if( db->init.busy || pTblName==0 ){ ... pTab->pIndex = pIndex; } else if(
-        // IN_RENAME_OBJECT ){ pParse->pNewIndex = pIndex; }"
-        let ix = p.new_idx(x);
-        if p.db.init_busy || tbl_name.is_null() {
-            p.tabm(tab).p_index.insert(0, ix);
-        } else {
-            p.p_new_index = ix;
-        }
-        return;
-    }
-
     // Append the table key to the end of the index. For WITHOUT ROWID tables (when pPk!=0)
     // this will be the declared PRIMARY KEY. For normal tables (when pPk==0) this will be the
     // rowid.
@@ -1666,7 +1653,12 @@ pub fn sqlite3_create_index(
                 if idx_type == SQLITE_IDXTYPE_PRIMARYKEY as u8 {
                     p.idxm(other).idx_type = idx_type;
                 }
-                // (the new Index object is dropped)
+                if p.in_rename_object() {
+                    // "pIndex->pNext = pParse->pNewIndex; pParse->pNewIndex = pIndex;": the
+                    // rename functions walk this index too
+                    p.p_new_index.push(ix);
+                }
+                // (otherwise the new Index object is dropped)
                 reorder_replace_indexes(p, tab);
                 return;
             }
@@ -1674,8 +1666,9 @@ pub fn sqlite3_create_index(
     }
 
     // Link the new Index structure to its table and to the other in-memory database
-    // structures.
-    if p.db.init_busy {
+    // structures. (Not in a rename: "if( !IN_RENAME_OBJECT ){ ... }")
+    if p.in_rename_object() {
+    } else if p.db.init_busy {
         if tbl_name.nn() {
             p.idxm(ix).tnum = p.init_new_tnum;
             // (sqlite3IndexHasDuplicateRootPage: the engine opened the file; a corrupt schema
@@ -1702,6 +1695,9 @@ pub fn sqlite3_create_index(
     }
     if p.db.init_busy || tbl_name.is_null() {
         p.tabm(tab).p_index.insert(0, ix);
+    } else if p.in_rename_object() {
+        // "pParse->pNewIndex = pIndex;"
+        p.p_new_index.push(ix);
     }
     reorder_replace_indexes(p, tab);
 }
