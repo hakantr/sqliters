@@ -2182,7 +2182,8 @@ fn tombstone_bounds_and_recursion_guards() {
             ),
             (
                 r#"SELECT rowid + 1, rowid, * FROM v_t3 WHERE null > rowid;"#,
-                r#"ERR:SQL logic error"#,
+                // trunk e7dfb3c: fts5vocab is WITHOUT ROWID
+                r#"ERR:no such column: rowid"#,
             ),
             (
                 r#"CREATE VIRTUAL TABLE v_bad USING fts5vocab(rc1, 'unknown');"#,

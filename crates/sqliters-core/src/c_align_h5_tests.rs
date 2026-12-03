@@ -1403,8 +1403,10 @@ fn fts5vocab_plans_and_term_limits_are_those_of_c() {
             "SELECT term FROM v WHERE term = 5;",
             "SELECT term, doc FROM v WHERE term > 'bb';",
         ],
-        "SCAN v VIRTUAL TABLE INDEX 7:\nSCAN v VIRTUAL TABLE INDEX 257:\nSCAN v VIRTUAL TABLE INDEX 1541:\nUSE TEMP B-TREE FOR ORDER BY\nSCAN v VIRTUAL TABLE INDEX 0:\nSCAN v VIRTUAL TABLE INDEX 515:\nUSE TEMP B-TREE FOR ORDER BY\nSCAN vi VIRTUAL TABLE INDEX 271:\nSCAN vc VIRTUAL TABLE INDEX 1027:\nSCAN v VIRTUAL TABLE INDEX 257:\nSCAN v VIRTUAL TABLE INDEX 0:\naa|2|3\nbb|2|2\ncc|1|1\ndd|1|1\nx|1|1\nz|1|1\naa|a|1|1\naa|b|2|2\nx|a|1|1\nbb|1|a|1\nbb|2|a|0\ncc|1|a|2\ncc|1\ndd|1\nx|1\nz|1\n",
-        &[],
+        "SCAN v VIRTUAL TABLE INDEX 7:\nSCAN v VIRTUAL TABLE INDEX 257:\nSCAN v VIRTUAL TABLE INDEX 1541:\nUSE TEMP B-TREE FOR ORDER BY\nSCAN v VIRTUAL TABLE INDEX 1:\nSCAN v VIRTUAL TABLE INDEX 515:\nUSE TEMP B-TREE FOR ORDER BY\nSCAN vi VIRTUAL TABLE INDEX 271:\nSCAN vc VIRTUAL TABLE INDEX 1027:\nSCAN v VIRTUAL TABLE INDEX 257:\naa|2|3\nbb|2|2\ncc|1|1\ndd|1|1\nx|1|1\nz|1|1\naa|a|1|1\naa|b|2|2\nx|a|1|1\nbb|1|a|1\nbb|2|a|0\ncc|1|a|2\ncc|1\ndd|1\nx|1\nz|1\n",
+        // trunk e7dfb3c: fts5vocab is WITHOUT ROWID, so "SELECT rowid FROM v" fails and
+        // count(*) scans with idxNum 1 (the PRIMARY KEY column term is used)
+        &["no such column: rowid"],
     );
 }
 

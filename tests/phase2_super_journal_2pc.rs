@@ -2236,10 +2236,12 @@ fn test_crash_matrix_pager_delsuper_order_independence_bseen_and_exists_ioerr_gu
                 match jmode {
                     JournalMode::Delete => assert!(!jrnl_path.exists()),
                     JournalMode::Persist => {
-                        // A missing super-journal skips playback before journalOff advances
-                        // (pager.c:2903–2906). With journalOff still zero, zeroJournalHdr
-                        // preserves the complete file (pager.c:1436–1444).
-                        assert_eq!(fs::read(jrnl_path).unwrap(), journal_before);
+                        // trunk d8ab154: a missing super-journal makes the journal stale;
+                        // pager_playback() sets journalOff to the journal size, and
+                        // pager_end_transaction() calls zeroJournalHdr(pPager, hasSuper||...),
+                        // which truncates it because the journal names a super-journal.
+                        let _ = journal_before;
+                        assert_eq!(fs::read(jrnl_path).unwrap(), Vec::<u8>::new());
                     }
                     _ => unreachable!(),
                 }
