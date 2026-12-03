@@ -156,11 +156,12 @@ pub fn sqlite3_upsert_analyze_target(p: &mut Parse, tab_list: SrcListId, upsert:
                 // Continue the search with the next index.
                 continue;
             }
-            if (nn as i32) < BMS && m_target != (1u64 << nn) - 1 {
+            // (trunk 07f6351) "if( mTarget!=(nn<BMS ? MASKBIT(nn)-1 : ALLBITS) )"
+            if m_target != (if (nn as i32) < BMS { (1u64 << nn) - 1 } else { u64::MAX }) {
                 // Every column of the index matches a term of the conflict target, but some
                 // term of the target matches no column of the index. This can happen if the
                 // index contains the same column twice, as in UNIQUE(b,b) versus a conflict
-                // target of (b,c). Not a match. Targets with BMS or more terms are not
+                // target of (b,c). Not a match. Only the first BMS terms of the target are
                 // checked this way.
                 continue;
             }
