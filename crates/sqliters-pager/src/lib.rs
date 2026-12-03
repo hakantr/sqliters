@@ -1795,7 +1795,8 @@ impl Pager {
     /// is also read again with the next transaction (the header is no longer loaded), as lockBtree
     /// reads it after the cache was cleared.
     pub fn clear_cache(&mut self) {
-        if self.db_kind == DatabaseKind::NamedDisk && !self.is_memdb_backing {
+        // (a deserialized MemDB store has a file name, so `tempFile` is 0 for it too)
+        if (self.db_kind == DatabaseKind::NamedDisk && !self.is_memdb_backing) || self.is_memstore {
             self.pcache_reset();
             self.header_loaded = false;
             self.invalidate_mapping();

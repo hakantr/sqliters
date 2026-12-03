@@ -453,6 +453,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_recover_init", "sqlite3_recover_init"),
     ("sqlite3_recover_init_sql", "sqlite3_recover_init_sql"),
     ("sqlite3_dbdata_init", "sqlite3_dbdata_init"),
+    ("create_null_module", "create_null_module"),
     ("sqlite3_auto_extension_sqr", "sqlite3_auto_extension_sqr"),
     ("sqlite3_auto_extension_cube", "sqlite3_auto_extension_cube"),
     ("sqlite3_auto_extension_broken", "sqlite3_auto_extension_broken"),
@@ -2805,6 +2806,15 @@ fn dispatch_host_builtin(
         "sqlite3_intck" => cmd_sqlite3_intck(host, args),
         "sqlite3_recover_init" | "sqlite3_recover_init_sql" => cmd_sqlite3_recover_init(host, invoked_name, args),
         "sqlite3_dbdata_init" => cmd_sqlite3_dbdata_init(host, invoked_name, args),
+        "create_null_module" => {
+            // test1.c `create_null_module DB NAME`: sqlite3_create_module(db, zName, 0, 0)
+            let [db, name] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB DBNAME\"")));
+            };
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+            let _ = conn.unregister_module(name);
+            Ok(String::new())
+        }
         "sqlite3_auto_extension_sqr" | "sqlite3_auto_extension_cube" | "sqlite3_auto_extension_broken" => {
             // test_autoext.c: sqlite3_auto_extension(sqr_init / cube_init / broken_init)
             let ext = test_auto_extension(invoked_name.rsplit('_').next().unwrap_or(""));
