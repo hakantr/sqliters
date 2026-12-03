@@ -192,13 +192,14 @@ fn hash_query(
     active: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>,
     hash_empty_statement: bool,
     feed: &mut dyn FnMut(&[u8]),
-) -> std::result::Result<bool, String> {
+) -> std::result::Result<bool, SqliteError> {
+    let err = |msg: String| SqliteError::new(ErrorCode::Error, msg);
     if active.with(std::cell::Cell::get).is_some() {
         active.with(|a| a.set(Some(true)));
         return Ok(false);
     }
     let Some(sql) = sql else {
-        return Err(format!("{name} cannot run SQL from here"));
+        return Err(err(format!("{name} cannot run SQL from here")));
     };
     let mut rest = z_sql;
     let mut recursive = false;
@@ -213,10 +214,10 @@ fn hash_query(
         let q = match q {
             Ok(q) => q,
             Err(e) => {
-                // (zSql is then the text after the statement that failed to prepare)
+                // (trunk eb14d27) "error SQL statement [%.*s]", (int)(zSql-zStart), zStart: the
+                // text of the statement that failed to prepare, up to its tail
                 let end = sqliters_syntax::first_statement_end_offset(rest).min(rest.len());
-                let tail = &rest[end..];
-                return Err(format!("error SQL statement [{tail}]: {}", e.message));
+                return Err(err(format!("error SQL statement [{}]: {}", &rest[..end], e.message)));
             }
         };
         rest = &rest[q.consumed.min(rest.len())..];
@@ -230,7 +231,7 @@ fn hash_query(
             continue;
         }
         if !q.readonly {
-            return Err(format!("non-query: [{}]", q.sql));
+            return Err(err(format!("non-query: [{}]", q.sql)));
         }
         feed(format!("S{}:", q.sql.len()).as_bytes());
         feed(q.sql.as_bytes());
@@ -240,9 +241,15 @@ fn hash_query(
                 feed_value(&RuntimeValue::plain(v), feed);
             }
         }
+        // (trunk eb14d27) "rc = sqlite3_finalize(pStmt); if( rc ){ ... Do not return a hash for a
+        // query that failed: sqlite3_result_error(context, sqlite3_errmsg(db), -1);
+        // sqlite3_result_error_code(context, rc); return; }"
+        if let Some(e) = q.step_error {
+            return Err(e);
+        }
     }
     if recursive {
-        return Err(format!("recursive use of {name}"));
+        return Err(err(format!("recursive use of {name}")));
     }
     Ok(true)
 }
@@ -284,7 +291,7 @@ pub fn register_sha_query(conn: &Connection) -> Result<()> {
         match hash_query(sql, &z_sql, "sha1_query()", &SHA1_QUERY_ACTIVE, true, &mut |b| buf.extend_from_slice(b)) {
             Ok(false) => Ok(RuntimeValue::null()),
             Ok(true) => Ok(RuntimeValue::plain(Value::Text(sha1(&buf).iter().map(|b| format!("{b:02x}")).collect()))),
-            Err(msg) => Err(SqliteError::new(ErrorCode::Error, msg)),
+            Err(e) => Err(e),
         }
     })?;
     for n_arg in [1, 2] {
@@ -301,7 +308,7 @@ pub fn register_sha_query(conn: &Connection) -> Result<()> {
             match hash_query(sql, &z_sql, "sha3_query()", &SHA3_QUERY_ACTIVE, false, &mut |b| cx.update(b)) {
                 Ok(false) => Ok(RuntimeValue::null()),
                 Ok(true) => Ok(RuntimeValue::plain(Value::Blob(cx.finish()))),
-                Err(msg) => Err(SqliteError::new(ErrorCode::Error, msg)),
+                Err(e) => Err(e),
             }
         })?;
     }
@@ -320,7 +327,11 @@ pub fn sha3_query_digest(conn: &Connection, sql: &str, i_size: i32) -> std::resu
     while !rest.is_empty() {
         let mut stmt = match conn.prepare(rest) {
             Ok(s) => s,
-            Err(e) => return Err(format!("error SQL statement [{rest}]: {}", e.message)),
+            Err(e) => {
+                // (trunk eb14d27) the text of the statement that failed, not what follows it
+                let end = sqliters_syntax::first_statement_end_offset(rest).min(rest.len());
+                return Err(format!("error SQL statement [{}]: {}", &rest[..end], e.message));
+            }
         };
         let consumed = rest.len() - stmt.tail().len();
         if consumed == 0 {
@@ -336,13 +347,27 @@ pub fn sha3_query_digest(conn: &Connection, sql: &str, i_size: i32) -> std::resu
         let z = stmt.sql().to_owned();
         cx.update(format!("S{}:", z.len()).as_bytes());
         cx.update(z.as_bytes());
-        while let Ok(crate::StepResult::Row(row)) = stmt.step() {
-            cx.update(b"R");
-            for v in row.into_values() {
-                sha3_update_from_value(&mut cx, &RuntimeValue::plain(v));
+        let mut failed = None;
+        loop {
+            match stmt.step() {
+                Ok(crate::StepResult::Row(row)) => {
+                    cx.update(b"R");
+                    for v in row.into_values() {
+                        sha3_update_from_value(&mut cx, &RuntimeValue::plain(v));
+                    }
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
             }
         }
         let _ = stmt.finalize();
+        // (trunk eb14d27) do not return a hash for a query that failed
+        if let Some(e) = failed {
+            return Err(e.message);
+        }
     }
     Ok(cx.finish())
 }
