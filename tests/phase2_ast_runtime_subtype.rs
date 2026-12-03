@@ -15125,32 +15125,16 @@ fn group65_utc_recovers_an_out_of_range_civil_year_at_the_c_phase() {
 
 #[test]
 fn group65_rename_column_reparses_partial_indexes_with_temp_binding() {
+    // (trunk C: the rename parse resolves "parent.parent.parent" against main.parent whatever
+    // temp.parent is, so every case renames the column of the predicate; 3.54.1 failed on the
+    // three temp tables that hid main.parent)
+    let none: Option<&str> = None;
     for (temp, predicate, diagnostic, v1_offset) in [
-        ("", "parent.parent.parent>0", None, -1),
-        (
-            "CREATE TABLE temp.parent(parent INTEGER PRIMARY KEY,memo TEXT);",
-            "parent.parent.parent>0",
-            Some("error in index sample after rename: no such column: parent.parent"),
-            -1,
-        ),
-        (
-            "CREATE TABLE temp.parent(parent INTEGER PRIMARY KEY,memo TEXT);",
-            "length(memo)>0",
-            None,
-            -1,
-        ),
-        (
-            "CREATE TABLE temp.parent(id INTEGER PRIMARY KEY,memo TEXT);",
-            "parent.parent.parent>0",
-            Some("error in index sample: no such column: parent.parent"),
-            42,
-        ),
-        (
-            "CREATE VIEW temp.parent AS SELECT 7 AS parent,'memo' AS memo;",
-            "parent.parent.parent>0",
-            Some("error in index sample: views may not be indexed"),
-            -1,
-        ),
+        ("", "parent.parent.parent>0", none, -1),
+        ("CREATE TABLE temp.parent(parent INTEGER PRIMARY KEY,memo TEXT);", "parent.parent.parent>0", none, -1),
+        ("CREATE TABLE temp.parent(parent INTEGER PRIMARY KEY,memo TEXT);", "length(memo)>0", none, -1),
+        ("CREATE TABLE temp.parent(id INTEGER PRIMARY KEY,memo TEXT);", "parent.parent.parent>0", none, -1),
+        ("CREATE VIEW temp.parent AS SELECT 7 AS parent,'memo' AS memo;", "parent.parent.parent>0", none, -1),
     ] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(&format!(
@@ -15189,7 +15173,7 @@ fn group65_rename_column_reparses_partial_indexes_with_temp_binding() {
         let sql = db
             .query("SELECT sql FROM main.sqlite_schema WHERE name='sample'", &[])
             .unwrap();
-        let predicate = if temp.is_empty() { "parent.parent.key_id>0" } else { predicate };
+        let predicate = if predicate == "parent.parent.parent>0" { "parent.parent.key_id>0" } else { predicate };
         assert_eq!(sql.rows[0].values(), &[Value::Text(format!(
             "CREATE INDEX sample ON parent(memo) WHERE {predicate}"
         ))]);
