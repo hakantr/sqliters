@@ -32,7 +32,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **Son tam denetim: d10** (`caa6273`): 833 dosya C ile tam eşit, `cargo test` 57 başarısızlık, motora düşen deyim 658. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de. Sonraki denetim (d11) 5–9 adım sonra; d10'dan bu yana 6 adım (48cbbb8, cdf125e, 89f2991, 492b6a2, 8693e4b, 0207ac0).
+1. **Son tam denetim: d11** (`0437077`): 834 dosya C ile tam eşit, `cargo test` 58 başarısızlık, motora düşen deyim 632. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de. d11'den sonra c01-ic-ice'ta 10'dan fazla adım birikti (fkey, DML, date.c, F2.5, C-42 …); d12 bunlar tek-c-yolu'na alınınca koşulacak.
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
    - C-01 ve F1.6 tarafı tamam: VRename 40f62fa, check_type 4cbb779, yetkilendirici 902ff46 / 48cbbb8 / cdf125e.
    - Ama yazma deyimleri iki düşüşte hâlâ motora gidiyor, ALTER da dahil: "UTF-16 veritabanında uygulama collation'ı" (Y-01/F1.8) ve mutasyon izi (`set_mutation_trace_enabled`, C'de yok).
@@ -56,9 +56,9 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 6. **Ölçüm.**
    - Tam denetim 5–9 adımda bir. Denetim sırasında makinede başka ağır iş koşulmaz; o sırada geliştirme ayrı worktree'de `nice -n 19`, `-j 4` ve `JOBS=3` ile yapılır.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
-7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d10-cargo-fails.txt` (57).
-8. **Port edilmemiş trunk farkları** (`docs/YOL_HARITASI.md` F2 listesi). Kalan: date.c (date 1766/1796; Rust tarafı date.c'nin satır satır portu değil), shell.c.in (F2.5, alt ajan `f25-kabuk` worktree'sinde). Tamamlanan bu oturumda: LIKE (8693e4b), AtoF "Inf" (0207ac0), fkey.c (d363875), insert/update/delete (98a5ccf), 83a2765 (85fbec4), dbad999 (9189dac), gencol (4fb6b95), regexp (33b5c73), decimal (f5263c1).
-9. **CLI betik testleri (K-06):** `tools/c-ref/run-sql.sh`. F2.5'in büyük kısmı port edildi (3374f95); 12 betik C ile aynı. Kalanlar çoğunlukla çekirdekte (C-36…C-44). Önce C-42'deki panikler.
+7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d11-cargo-fails.txt` (58). 3.54.1 beklentisi taşıyan testler Y-02'de.
+8. **Port edilmemiş trunk farkları** (`docs/YOL_HARITASI.md` F2 listesi). Kalan: shell.c.in'in küçük kalanı (F2.5) ve listede işaretsiz dosyalar. Tamamlanan bu oturumda: LIKE (8693e4b), AtoF "Inf" (0207ac0), fkey.c (d363875), insert/update/delete (98a5ccf), 83a2765 (85fbec4), dbad999 (9189dac), gencol (4fb6b95), regexp (33b5c73), decimal (f5263c1), date.c (34e6193), F2.5 kabuk (3374f95).
+9. **CLI betik testleri (K-06):** `tools/c-ref/run-sql.sh`. F2.5'in büyük kısmı port edildi (3374f95). Kalanlar çoğunlukla çekirdekte: C-36, C-37, C-39, C-40, C-41, C-43 (C-38, C-42, C-44 kapandı).
 
 ## Yarım iş
 

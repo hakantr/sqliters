@@ -107,3 +107,13 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
   - Kapanan 23 test, dosya baytlarını C ile karşılaştıran c_align testleri (bbe31d3'ün `editPage` düzeltmesi).
 - **Ham sonuçlar:** `target/c-ref-runs/d10/`, `d10.tsv`, `d10-routes.md`, `d10-cargo-test.log`; ikililer `target/c-ref-runs/bin/d10/`.
 - **d10'dan sonra:** 48cbbb8 (yetkilendiricili ATTACH/DETACH), cdf125e (yetkilendiricili PRAGMA), 89f2991 (iç içe trace/profile), 492b6a2 (AnalysisLoad'ın stat1 SELECT'i).
+
+## d11 (2026-12-03, `0437077`; LIKE trunk portları 8693e4b, AtoF "Inf" 0207ac0, yetkilendiricili ATTACH/DETACH ve PRAGMA, iç içe trace, AnalysisLoad)
+
+- **Tcl:** C ile tam eşit dosya 834 (d10: 833). Yeni eşitlenen: like4. Kötüleşen yok.
+- **Motora düşen deyim:** 658 → 632.
+- **Süre:** dosya sürelerinin toplamı 21052 → 20017 sn, duvar saati 4238 sn.
+- **CLI betikleri (yeni ölçüt, K-06):** `tools/c-ref/run-sql.sh`; sonuç `target/c-ref-runs/d11-sql.tsv`. Bu commit'te F2.5 henüz yoktu.
+- **`cargo test`:** 58 başarısızlık (d10: 57). Yeni: `test_p1a_c_sqlite_3541_equivalence_edge_cases` (3.54.1 beklentisi; AtoF'un "Inf" okuması, Y-02).
+- **Ham sonuçlar:** `target/c-ref-runs/d11/`, `d11.tsv`, `d11-routes.md`, `d11-cargo-test.log`; ikililer `target/c-ref-runs/bin/d11/`.
+- **d11'den sonra (c01-ic-ice):** fkey.c (d363875), insert/update/delete (98a5ccf), 83a2765 (85fbec4), dbad999 (9189dac), gencol (4fb6b95), regexp (33b5c73), decimal (f5263c1), F2.5 kabuk (1cd2dad…3374f95), date.c portu (34e6193), C-42 panikleri.
