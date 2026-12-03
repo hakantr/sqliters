@@ -161,3 +161,19 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
   - bağlanamayan sanal tablo 10/6, imposter 9/5 (C-30), silinmiş sqlite_stat1 satırları 7/4, bozuk sqlite_sequence 5/2, Explain 4/1, şema metni yüklenemeyen nesne 2/2, DETACH 1.
 - **Sayılmayanlar:** iç kullanımlar bu sayaçta yok: modüllerin gölge tablo G/Ç'si (`shadow_*_direct`), CREATE VIRTUAL TABLE'ın xCreate yolu, VACUUM'un yeniden kurulumu, adım yolundaki `try_fast_*` kısayolları.
 - **Ham sonuçlar:** `target/c-ref-runs/ne1/`, `ne1.tsv`, `ne1-routes.md`.
+
+## d15 (2026-12-03, `419f5c1`; json/recover/dbdata, dbpage-vtab feature, lock_status, okuma işlemini makinenin açması, "pre-vm" sayımı)
+
+- **Tcl:** C ile tam eşit dosya 875 (d14: 864). Yeni eşitlenenler: fts5limits, dbdata ve recover* (recoverbuild, recoverclobber, recovercorrupt, recovercorrupt3, recovercorrupt4, recoverpgsz, recoverrowid, recoverslowidx, recoversql). Kötüleşen yok.
+- **Motora düşen deyim:** 670 → 94. Düşüşün çoğu, VM'den önceki kilit/işlem hatalarının artık motor sayılmaması ve okuma işlemini makinenin kendisinin açması (419f5c1).
+- **Süre:** dosya sürelerinin toplamı 19674 sn (d14: 21270), duvar saati 4152 sn.
+- **CLI betikleri:** misc001 3, misc003 1, misc004 12 hata (d14: 6, 1, 20); if.sql 3 hata (d14 ile aynı); misc002/misc005 hatasız.
+- **`cargo test`:** 56 başarısızlık (d14: 59). 3 yeni, üçü de `cargo test --workspace`'in feature birleşmesinden (kabuğun açtığı `dbpage-vtab`, tcltest'in açtığı `test-diagnostics`); testler derlemenin C karşılığına bağlandı (05b5f92).
+- **Ham sonuçlar:** `target/c-ref-runs/d15/`, `d15.tsv`, `d15-routes.md`, `d15-cargo-test.log`; ikililer `target/c-ref-runs/bin/d15/`.
+
+## ne2 — motor kapalı ölçüm (2026-12-03, `419f5c1`, `SQLITERS_NO_ENGINE=1`)
+
+- **Bağımlılık:** C ile tam eşit dosya 855 (ne1: 802; d15 normal: 875). 20 dosya motora bağlı.
+- **Nedenler** (deyim): UTF-16 + uygulama collation'ı 17, bağlanamayan sanal tablo 10, imposter 9, silinmiş sqlite_stat1 satırları 7, bozuk sqlite_sequence 5, Explain 4, şema metni yüklenemeyen nesne 2, temp_store/table_list/DETACH birer.
+- **Sonra kapananlar** (419f5c1 sonrası, dosya dosya C ve motor kapalı koşularla doğrulandı): UTF-16 collation (fb0a577), sanal tablo bağlama (8d75c74), imposter C-30 (4c7dbd5), sqlite_sequence (df4af25), yeniden hazırlama ve V1 SQLITE_SCHEMA sayımı (696b734, e4dbd85). auth ve pragma da motor kapalıyken tam. Motora bağlı kalan 4 dosya (analyze, analyzeC, existsexpr2, pragma4) ile şema metni düşüşü P-01'e (kalıcı şema) bağlı.
+- **Ham sonuçlar:** `target/c-ref-runs/ne2/`, `ne2.tsv`.

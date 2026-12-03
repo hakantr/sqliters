@@ -9,11 +9,12 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - F1.3: bütün CREATE/DROP, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u, ANALYZE ve ALTER makinede. ALTER'da motora düşenler: `OP_VRename`, `sqlite_check_type()` (C-01) ve yetkilendirici (F1.6).
   - F1.4: ATTACH/DETACH ve VACUUM makinede.
   - F1.5: PRAGMA'ların hemen hepsi makinede.
-  - F1.7: UTF-16 veritabanları makinede; yalnız uygulama collation'ı kayıtlıyken motor.
+  - F1.7: UTF-16 veritabanları makinede, uygulama collation'ı kayıtlıyken de (fb0a577).
+  - F1.10: üretecin istediği sanal tablo bağlanıp deyim yeniden hazırlanıyor (8d75c74). C-30 imposter tabloları makinede (4c7dbd5).
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d14 (`f34906a`): 864 dosya C ile tam eşit; `cargo test` 59 başarısızlık; motora düşen deyim 670. Motor kapalı ölçüm ne1: 802 dosya (62 dosya motora bağımlı). Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
+- **Son tek yol denetimi:** d15 (`419f5c1`): 875 dosya C ile tam eşit; `cargo test` 56 başarısızlık; motora düşen deyim 94. Motor kapalı ölçüm ne2: 855 dosya (20 dosya motora bağımlı; 16'sı sonradan kapandı). Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -32,13 +33,11 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **Motoru kaldırma (Faz 1, kullanıcı önerisi 2026-12-03).** `SQLITERS_NO_ENGINE=1` motorda çalışan her adımı hataya çeviriyor (c3a0db0). ne1'in neden listesi `benchmarks/tek-c-yolu/denetim.md`'de. Sıra:
-   - (a) "not routed" deyimler (Select/Insert/Update/Delete/CreateTable; kilit, attach, wal, bozuk veritabanı testleri): adım yolundaki `try_fast_compiled_main_write`/`try_fast_read_plan`/`try_fast_compiled_main_read` kısayolları ve yönlendirme kuralları; önce nedenleri tek tek izlenir (`SQLITERS_VDBE_TRACE`, `SQLITERS_ROUTE_SQL`);
-   - (b) motora düşen pragmalar (data_version, table_info, index_xinfo, quick_check, auto_vacuum, integrity_check…);
-   - (c) Y-01, C-30, bağlanamayan sanal tablo, sqlite_stat1, sqlite_sequence, Explain;
-   - (d) sayaçta görünmeyen iç kullanımlar (F1.10: `shadow_*_direct`, vtab xCreate, VACUUM);
-   - her grup kapanınca motor kodu aynı commit'te silinir; sonunda engine.rs/compiler.rs/fast_read.rs (84 bin satır) kalkar.
-   - Her adımdan sonra `SQLITERS_NO_ENGINE=1` ile ilgili dosyalar, 5–9 adımda bir tam ne koşusu.
+1. **Motoru kaldırma (Faz 1, kullanıcı önerisi 2026-12-03).** `SQLITERS_NO_ENGINE=1` motorda çalışan her adımı hataya çeviriyor (c3a0db0). Durum (ne2 ve sonrası):
+   - Sayılan düşüşlerden kalanlar yalnız P-01'e (üretecin kalıcı şeması) bağlı: silinmiş sqlite_stat1 satırları (analyze, analyzeC, existsexpr2; Explain dahil), `table_list`'in gizli görünüm geçmişi (pragma4) ve yüklenemeyen şema metni (C-33: trustschema1, gencol1, corruptC). P-01 Faz 7'den öne alınmalı: C'nin `Schema` nesnesi bağlantıda kalıcı tutulur, `sqlite3ResetOneSchema`/`ResetAllSchemasOfConnection` noktalarında sıfırlanır.
+   - Sayılmayan iç kullanımlar (F1.10): modüllerin kendi SQL'i (`execute_internal_vtab_sql`/`query_internal_vtab_sql`), `shadow_*_direct` doğrudan btree erişimleri, CREATE VIRTUAL TABLE'ın xCreate yolu, VACUUM'un yeniden kurulumu. Yarım iş: modüllerin tek deyimlik SELECT/INSERT/UPDATE/DELETE'ini makinede koşturma (aşağıda "Yarım iş").
+   - Adım yolundaki `try_fast_*` kısayolları yalnız motor programı olan deyimlerde çalışıyor; düşüşler bitince silinir.
+   - Her grup kapanınca motor kodu aynı commit'te silinir; sonunda engine.rs/compiler.rs/fast_read.rs (84 bin satır) kalkar. Her adımdan sonra `SQLITERS_NO_ENGINE=1` ile ilgili dosyalar, 5–9 adımda bir tam ne koşusu.
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
    - C-01 ve F1.6 tarafı tamam: VRename 40f62fa, check_type 4cbb779, yetkilendirici 902ff46 / 48cbbb8 / cdf125e.
    - Ama yazma deyimleri bir düşüşte hâlâ motora gidiyor, ALTER da dahil: mutasyon izi (`set_mutation_trace_enabled`, C'de yok). "UTF-16 veritabanında uygulama collation'ı" düşüşü fb0a5775 ile kalktı.
@@ -73,7 +72,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Yarım iş
 
-Yok. F1.6'nın ana kısmı tamam: 16840df, 902ff46, d0a7a37. Kalanı "Sıradaki iş"te.
+- **F1.10 ilk adım (commit edilmedi, f25 çalışma ağacında):** modülün tek deyimlik SELECT/INSERT/UPDATE/DELETE'i `vdbe_host::run_module_statement` ile C'nin üreteci + makinede koşuyor; olmazsa motor. Dosyalar: `crates/sqliters-core/src/engine.rs` (`execute_internal_vtab_sql_impl`, `query_internal_vtab_sql`, `is_module_dml_or_query`), `crates/sqliters-core/src/vdbe_host.rs`. Sıradaki adım: FTS5/R-Tree dosyalarını normal ve motor kapalı kipte d15 ile karşılaştırmak (`m1` koşusu), farkları gidermek, commit.
 
 ## Karar bekleyen konular
 
