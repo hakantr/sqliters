@@ -110,9 +110,6 @@ fn operator_mask(op: u8) -> u16 {
     }
 }
 
-/// The validity result of `sqlite3AtoF(z, &r)`: true if the text is a number with nothing
-/// but white space after it (the function returns a positive value).
-#[allow(unused_assignments)] // (mState is tracked as in C)
 /// `isNumericPrefix(z, N, bHasSpace)` (trunk 1e4e45d): could the N-byte pattern prefix `z`
 /// (no wildcards) start a number SQLite renders from a MEM_Int or MEM_Real, "Inf" and "-Inf"
 /// included?
@@ -136,77 +133,9 @@ fn is_numeric_prefix(z: &[u8], b_has_space: bool) -> bool {
     n > 0 && n <= 3 && z.eq_ignore_ascii_case(&b"inf"[..n])
 }
 
+/// `sqlite3AtoF(z, &r)>0`: the whole text is a number (white space aside).
 fn atof_is_num(z: &[u8]) -> bool {
-    let at = |i: usize| -> u8 { if i < z.len() { z[i] } else { 0 } };
-    let is_space = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
-    let mut i = 0;
-    let mut m_state = 0;
-    loop {
-        // start_of_text:
-        if at(i).is_ascii_digit() {
-            m_state = 1;
-        } else if at(i) == b'-' || at(i) == b'+' {
-            i += 1;
-            if at(i).is_ascii_digit() {
-                m_state = 1;
-            }
-        } else if is_space(at(i)) {
-            while is_space(at(i)) {
-                i += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    while at(i).is_ascii_digit() {
-        i += 1;
-    }
-    // if decimal point is present
-    if at(i) == b'.' {
-        i += 1;
-        if at(i).is_ascii_digit() {
-            m_state |= 1;
-            while at(i).is_ascii_digit() {
-                i += 1;
-            }
-        } else if m_state == 0 {
-            return false;
-        }
-        m_state |= 2;
-    } else if m_state == 0 {
-        return false;
-    }
-    // if exponent is present
-    if at(i) == b'e' || at(i) == b'E' {
-        let save = i;
-        i += 1;
-        let mut signed = false;
-        if at(i) == b'-' || at(i) == b'+' {
-            i += 1;
-            signed = true;
-        }
-        if at(i).is_ascii_digit() {
-            while at(i).is_ascii_digit() {
-                i += 1;
-            }
-        } else {
-            // Leave z[0] at 'e' or '+' or '-', so that the return is 0 or -1
-            i = if signed { save + 1 } else { save };
-        }
-    }
-    // return true if number and no extra non-whitespace characters after
-    if at(i) == 0 && i >= z.len() {
-        return true;
-    }
-    if is_space(at(i)) {
-        while is_space(at(i)) {
-            i += 1;
-        }
-        if i >= z.len() {
-            return true;
-        }
-    }
-    false
+    sqliters_types::fp::sqlite_atof(z).1 > 0
 }
 
 /// `sqlite3IsLikeFunction(db, pExpr, pIsNocase, aWc)`: pExpr points to an expression which
@@ -1720,5 +1649,8 @@ mod tests {
         assert!(!atof_is_num(b""));
         assert!(!atof_is_num(b"-"));
         assert!(!atof_is_num(b"."));
+        // (trunk 732a2f0) sqlite3AtoF() reads "Inf"
+        assert!(atof_is_num(b"-inf"));
+        assert!(!atof_is_num(b"infinity"));
     }
 }

@@ -1720,25 +1720,6 @@ impl<'a> AuthWalkCtx<'a> {
         Ok(())
     }
 
-    fn authorize_column_def(
-        &mut self,
-        col_def: &mut sqliters_syntax::ColumnDef,
-        ctes: &HashMap<String, Vec<String>>,
-        scopes: &[Vec<AuthSourceTable>],
-    ) -> Result<()> {
-        for cc in &mut col_def.constraints {
-            match cc {
-                sqliters_syntax::ColumnConstraint::Default(e)
-                | sqliters_syntax::ColumnConstraint::Check { expr: e, .. }
-                | sqliters_syntax::ColumnConstraint::Generated { expr: e, .. } => {
-                    self.authorize_expr(e, ctes, scopes)?;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     fn authorize_create_index(&mut self, ci: &mut CreateIndexStmt) -> Result<bool> {
         let db_id = if let Some(ref s) = ci.name.schema {
             self.db_set.find_db_id(s).unwrap_or(DatabaseId::MAIN)
