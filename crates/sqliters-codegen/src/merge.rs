@@ -27,8 +27,13 @@ pub(crate) fn multi_select_coll_seq(p: &mut Parse, sel: SelectId, i_col: i32) ->
     let prior = p.s(sel).p_prior;
     let mut ret = if prior.nn() { multi_select_coll_seq(p, prior, i_col) } else { None };
     // iCol must be less than p->pEList->nExpr. Otherwise an error would have been thrown
-    // during the processing of the sqlite3_prepare().
-    if ret.is_none() && i_col < p.l(p.s(sel).p_e_list).n_expr() {
+    // during name resolution and we would not have gotten this far. (trunk a8bdc0b) If p is
+    // really a multi-row VALUES statement, it is guaranteed not to have any collation
+    // sequences. So leave pRet set to 0 in this case.
+    if ret.is_none()
+        && i_col < p.l(p.s(sel).p_e_list).n_expr()
+        && ((p.s(sel).sel_flags & SF_Values) == 0 || p.src(p.s(sel).p_src).a.is_empty())
+    {
         let e = p.l(p.s(sel).p_e_list).a[i_col as usize].p_expr;
         ret = sqlite3_expr_coll_seq(p, e);
     }
