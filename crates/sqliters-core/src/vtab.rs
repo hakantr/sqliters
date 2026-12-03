@@ -1537,7 +1537,16 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         if !prog.read_only || sqliters_vdbe::vdbe::unsupported_reason(&prog).is_some() {
             return self.query_sql(sql, &[]);
         }
-        match crate::vdbe_host::run_shadow_query(self.ctx, std::sync::Arc::new(*prog), &[], false) {
+        // (the statement pragmaVtabFilter prepares is traced as C traces a nested statement)
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
+        let result = crate::vdbe_host::run_shadow_query(self.ctx, std::sync::Arc::new(*prog), &[], false);
+        if let Ok(rows) = &result {
+            for _ in rows {
+                crate::vdbe_host::nested_trace_row(self.ctx, &trace, sql)?;
+            }
+        }
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
+        match result {
             Ok(rows) => Ok(rows),
             // (OP_Transaction found the schema changed by another connection: C's
             // sqlite3_step() prepares the PRAGMA again on the reloaded schema. Reloading it
@@ -4912,12 +4921,16 @@ impl VirtualCursor for PragmaVTabCursor {
             .map(|name| format!("{}.", quote_string_literal(name)))
             .unwrap_or_default();
 
+        // pragma.c pragmaVtabFilter: "if( type0<=SQLITE_FLOAT ) sqlite3_str_appendf(&acc, "=%s",
+        // pCsr->azArg[0]); else sqlite3_str_appendf(&acc, "=%Q", pCsr->azArg[0]);"
         let pragma_sql = if !self.arg_val.is_null() {
-            format!(
-                "{PRAGMA_SQL_PREFIX}{schema_prefix}{}({})",
-                self.spec.pragma_name,
-                quote_string_literal(&self.arg_val.to_text_lossy())
-            )
+            let arg = self.arg_val.to_text_lossy();
+            let arg = if matches!(self.arg_val, Value::Integer(_) | Value::Real(_)) {
+                arg
+            } else {
+                quote_string_literal(&arg)
+            };
+            format!("{PRAGMA_SQL_PREFIX}{schema_prefix}{}={arg}", self.spec.pragma_name)
         } else {
             format!("{PRAGMA_SQL_PREFIX}{schema_prefix}{}", self.spec.pragma_name)
         };

@@ -3638,11 +3638,21 @@ impl WriteHost<'_, '_> {
             };
             let mut vm = Vdbe::new(Arc::new(*prog));
             vm.rewind();
+            // (P1&1: "db->mTrace = 0" while the statements run)
+            let stmt_sql = if tail == 0 || tail >= rest.len() { rest.clone() } else { rest[..tail].to_owned() };
+            let trace = if flags & 0x0001 == 0 { Some(nested_trace_start(self.ctx, &stmt_sql)?) } else { None };
             let r = (|| -> Result<()> {
-                while vm.exec(self)? {}
+                while vm.exec(self)? {
+                    if let Some(t) = &trace {
+                        nested_trace_row(self.ctx, t, &stmt_sql)?;
+                    }
+                }
                 Ok(())
             })();
             self.ctx.progress.add_ops(vm.n_vm_step);
+            if let Some(t) = trace {
+                nested_trace_end(self.ctx, t, &stmt_sql)?;
+            }
             r?;
             if tail == 0 || tail >= rest.len() {
                 return Ok(());
@@ -3687,10 +3697,12 @@ impl WriteHost<'_, '_> {
         let mut vm = Vdbe::new(Arc::new(*prog));
         vm.rewind();
         let mut out = Mem::null();
+        let trace = nested_trace_start(self.ctx, &sql)?;
         // "if( sqlite3_step(pStmt)==SQLITE_ROW ){ ... if( sqlite3_stricmp(zVal, zType)!=0 )
         // sqlite3_result_int(ctx, 1); }"
         let step = vm.exec(self);
         if let Ok(true) = step {
+            nested_trace_row(self.ctx, &trace, &sql)?;
             let z_val = vm.result_row().first().and_then(value_text).unwrap_or_default();
             if !z_val.eq_ignore_ascii_case(&z_type) {
                 out = Mem::from_value(&Value::Integer(1));
@@ -3701,6 +3713,7 @@ impl WriteHost<'_, '_> {
             vm.halt(self);
         }
         self.ctx.progress.add_ops(vm.n_vm_step);
+        nested_trace_end(self.ctx, trace, &sql)?;
         step?;
         Ok(out)
     }
@@ -6026,4 +6039,73 @@ pub(crate) fn estimate_engine_returning_step0(
     } else {
         23
     }
+}
+
+/// A statement that a running statement prepares and steps on the connection
+/// (`sqlite3_prepare` + `sqlite3_step`: the statements of OP_SqlExec, of alter.c's
+/// checkTypeFunc, of a pragma table): its `sqlite3_stmt` number in trace_v2 events and the
+/// start time of its SQLITE_TRACE_PROFILE / xProfile event.
+pub(crate) struct NestedTrace {
+    id: u64,
+    start: Option<std::time::Instant>,
+}
+
+/// vdbe.c `OP_Init` of a nested statement ("db->nVdbeExec>1") and sqlite3Step's startTime:
+/// the legacy callback gets `sqlite3VdbeExpandSql()` with each line commented out ("-- "),
+/// the trace_v2 callback SQLITE_TRACE_STMT with "-- %s".
+pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result<NestedTrace> {
+    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    let id = *ctx.next_handle_id;
+    *ctx.next_handle_id += 1;
+    if ctx.trace_legacy {
+        if let Some(cb) = ctx.trace_hook.as_mut() {
+            let z = crate::expand_sql(sql, &[], &std::collections::HashMap::new(), true);
+            catch_infallible_callback_panic("trace_hook", || cb(&z))?;
+        }
+    } else {
+        let z = format!("-- {sql}");
+        if let Some(cb) = ctx.trace_hook.as_mut() {
+            catch_infallible_callback_panic("trace_hook", || cb(&z))?;
+        }
+        if let Some((mask, cb)) = ctx.trace_v2.as_mut()
+            && *mask & crate::TRACE_STMT != 0
+        {
+            let event = crate::TraceV2Event::Stmt { stmt: id, sql: &z, text: TraceStmtText { sql, expanded: sql } };
+            catch_infallible_callback_panic("trace_v2", || cb(event))?;
+        }
+    }
+    let profiled = ctx.trace_xprofile
+        || ctx.trace_v2.as_ref().is_some_and(|(mask, _)| mask & crate::TRACE_PROFILE != 0);
+    Ok(NestedTrace { id, start: profiled.then(std::time::Instant::now) })
+}
+
+/// OP_ResultRow of a nested statement: "if( db->mTrace & SQLITE_TRACE_ROW )
+/// db->trace.xV2(SQLITE_TRACE_ROW, db->pTraceArg, p, 0);"
+pub(crate) fn nested_trace_row(ctx: &mut ExecContext<'_>, t: &NestedTrace, sql: &str) -> Result<()> {
+    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    if let Some((mask, cb)) = ctx.trace_v2.as_mut()
+        && *mask & crate::TRACE_ROW != 0
+    {
+        let event = crate::TraceV2Event::Row { stmt: t.id, text: TraceStmtText { sql, expanded: sql } };
+        catch_infallible_callback_panic("trace_v2", || cb(event))?;
+    }
+    Ok(())
+}
+
+/// The finalize of a nested statement (sqlite3VdbeReset -> invokeProfileCallback):
+/// db->xProfile, then SQLITE_TRACE_PROFILE.
+pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &str) -> Result<()> {
+    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    let Some(start) = t.start else { return Ok(()) };
+    let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+    if let Some(cb) = ctx.profile_hook.as_mut() {
+        catch_infallible_callback_panic("profile_hook", || cb(sql, nanos))?;
+    }
+    if let Some((mask, cb)) = ctx.trace_v2.as_mut()
+        && *mask & crate::TRACE_PROFILE != 0
+    {
+        let event = crate::TraceV2Event::Profile { stmt: t.id, nanos, text: TraceStmtText { sql, expanded: sql } };
+        catch_infallible_callback_panic("trace_v2", || cb(event))?;
+    }
+    Ok(())
 }

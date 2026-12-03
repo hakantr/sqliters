@@ -2981,6 +2981,10 @@ impl ConnectionInner {
                         deferred_fk_suspects: &mut self.deferred_fk_suspects,
                         trace_hook: &mut self.trace_hook,
                         trace_v2: &mut self.trace_v2,
+                        trace_legacy: self.trace_legacy,
+                        trace_xprofile: self.trace_xprofile,
+                        profile_hook: &mut self.profile_hook,
+                        next_handle_id: &mut self.next_handle_id,
                         publish_mirrors: &mut publish_fn,
                     };
                     // vdbeaux.c `sqlite3VdbeHalt`: the statement commits (xSync of the virtual
@@ -3250,6 +3254,10 @@ impl ConnectionInner {
                         deferred_fk_suspects: &mut self.deferred_fk_suspects,
                         trace_hook: &mut self.trace_hook,
                         trace_v2: &mut self.trace_v2,
+                        trace_legacy: self.trace_legacy,
+                        trace_xprofile: self.trace_xprofile,
+                        profile_hook: &mut self.profile_hook,
+                        next_handle_id: &mut self.next_handle_id,
                         publish_mirrors: &mut publish_fn,
                     };
                     crate::engine::rollback_all_databases_trip(&mut ctx, false, trip_code)
@@ -3389,6 +3397,10 @@ impl ConnectionInner {
                             deferred_fk_suspects: &mut self.deferred_fk_suspects,
                             trace_hook: &mut self.trace_hook,
                             trace_v2: &mut self.trace_v2,
+                            trace_legacy: self.trace_legacy,
+                            trace_xprofile: self.trace_xprofile,
+                            profile_hook: &mut self.profile_hook,
+                            next_handle_id: &mut self.next_handle_id,
                             publish_mirrors: &mut publish_fn,
                         };
                         let dml_changes = snap.is_dml.then_some(ctx.runtime.last_changes);
@@ -9925,6 +9937,10 @@ impl ConnectionInner {
             deferred_fk_suspects: &mut self.deferred_fk_suspects,
             trace_hook: &mut self.trace_hook,
             trace_v2: &mut self.trace_v2,
+            trace_legacy: self.trace_legacy,
+            trace_xprofile: self.trace_xprofile,
+            profile_hook: &mut self.profile_hook,
+            next_handle_id: &mut self.next_handle_id,
             publish_mirrors: &mut publish_fn,
         };
         let res = f(&mut ctx);

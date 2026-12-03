@@ -682,6 +682,15 @@ pub struct ExecContext<'a> {
     pub trace_hook: &'a mut Option<crate::TraceHookCallback>,
     /// `sqlite3_trace_v2`: the event mask and the callback (`db->mTrace`, `db->trace.xV2`).
     pub trace_v2: &'a mut Option<(u32, crate::TraceV2Callback)>,
+    /// `db->mTrace & SQLITE_TRACE_LEGACY`: `trace_hook` is a legacy sqlite3_trace() callback
+    pub trace_legacy: bool,
+    /// `db->mTrace & SQLITE_TRACE_XPROFILE`
+    pub trace_xprofile: bool,
+    /// `db->xProfile`
+    pub profile_hook: &'a mut Option<Box<dyn FnMut(&str, i64) + Send>>,
+    /// The connection's handle counter: a statement a running one prepares (OP_SqlExec, the
+    /// statement of an alter.c function or of a pragma table) takes its trace_v2 id from it.
+    pub next_handle_id: &'a mut u64,
     pub publish_mirrors: &'a mut dyn FnMut(&VmRuntimeContext, bool, bool, u64),
 }
 

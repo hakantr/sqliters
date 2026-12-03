@@ -19,7 +19,8 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
     - `OP_SqlExec` P1&1 (6db3cb4);
     - pragma sanal tablolarının PRAGMA'sı C'nin üreticisi ve makinesiyle (0d95489, 07c0e07). Kalan: makinenin koşamadığı program ve SQLITE_SCHEMA sonrası yeniden hazırlama motorun sorgusuna gidiyor.
     - `sqlite_check_type()` (4cbb779), `OP_VRename` (40f62fa).
-  - Kalan ortak eksik: **iç içe deyimlerin trace/profile olayları.** C'de `sqlite3_exec`/`sqlite3_prepare` ile bağlantıda koşan her iç deyim bunları üretir; Rust iç deyimler için hiç olay üretmiyor. Bunlar:
+  - **İç içe deyimlerin trace/profile olayları:** makinede koşan iç deyimlerde tamam (OP_SqlExec P1 0/2, checkTypeFunc, pragma tablosu; vdbe_host `nested_trace_*`). Kalan: `sqlite3AnalysisLoad`'ın stat1 sorgusu (motor iç deyim olarak koşmuyor) ve modüllerin gölge tablo deyimleri.
+  - Eski not: C'de `sqlite3_exec`/`sqlite3_prepare` ile bağlantıda koşan her iç deyim bunları üretir; Rust iç deyimler için hiç olay üretmiyor. Bunlar:
     - `sqlite3AnalysisLoad`'ın stat1 sorgusu;
     - `OP_SqlExec` P1=0'ın ANALYZE'ı;
     - modüllerin gölge tablo deyimleri.
