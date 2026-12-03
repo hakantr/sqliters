@@ -3124,7 +3124,6 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
             }
             match z {
                 "preserve-rowids" => p.shell_flgs |= SHFLG_PRESERVE_ROWID,
-                "newlines" => {}
                 "data-only" => p.shell_flgs |= SHFLG_DUMP_DATA_ONLY,
                 "nosys" => p.shell_flgs |= SHFLG_DUMP_NO_SYS,
                 _ => {
