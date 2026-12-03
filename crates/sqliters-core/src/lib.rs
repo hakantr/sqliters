@@ -9378,8 +9378,8 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
         && matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("wal_checkpoint"));
     // ATTACH / DETACH (codeAttach): a call of attach.c's sqlite_attach / sqlite_detach and
     // OP_Expire
-    let attach = !inner.authorizer.is_some()
-        && matches!(stmt, Some(Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }));
+    // (codeAttach asks the authorizer itself: sqlite3AuthCheck(SQLITE_ATTACH / SQLITE_DETACH))
+    let attach = matches!(stmt, Some(Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }));
     // A pragma the build does not know: "No error messages are generated if an unknown pragma
     // is issued" (pragmaLocate() finds nothing; the program does nothing). The engine still
     // answers lock_status (SQLITE_DEBUG/SQLITE_TEST in C) and its own internal pragma.
