@@ -916,11 +916,18 @@ fn table_list(p: &mut Parse, right: Option<&str>, z_db: Option<&str>) {
     }
 }
 
-// pragma.c:385, integrityCheckResultRow.
-fn integrity_check_result_row(v: &mut Vdbe) -> i32 {
+// pragma.c:389, integrityCheckResultRow(v, iCur, iCol). (trunk 13f31dd) If iCol is not
+// negative, then after the result row has been output, also load column iCol of cursor iCur
+// into register 3, to ensure the cursor's column cache is valid after it is invalidated by
+// the OP_ResultRow.
+fn integrity_check_result_row(v: &mut Vdbe, i_cur: i32, i_col: i32) -> i32 {
     v.add_op2(OP_ResultRow, 3, 1);
     let addr = v.add_op3(OP_IfPos, 1, v.current_addr() + 2, 1);
     v.add_op0(OP_Halt);
+    if i_col >= 0 {
+        v.add_op3(OP_Column, i_cur, i_col, 3);
+        v.typeof_column(3, OPFLAG_TYPEOFARG as u16);
+    }
     addr
 }
 
@@ -1004,7 +1011,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
         let banner = format!("*** in database {} ***\n", p.db.a_db[i].z_db_s_name);
         p.v.load_string(3, &banner);
         p.v.add_op3(OP_Concat, 2, 3, 3);
-        integrity_check_result_row(&mut p.v);
+        integrity_check_result_row(&mut p.v, 0, -1);
         p.v.jump_here(addr);
 
         // Check that the indexes all have the right number of rows
@@ -1027,7 +1034,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     let z_name = p.idx(ix).z_name.clone();
                     p.v.load_string(4, &z_name);
                     p.v.add_op3(OP_Concat, 4, 2, 3);
-                    integrity_check_result_row(&mut p.v);
+                    integrity_check_result_row(&mut p.v, 0, -1);
                     p.v.jump_here(addr);
                 }
                 cnt += 1;
@@ -1035,12 +1042,29 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
         }
 
         // Make sure all the indices are constructed correctly.
+        let mut cnt = obj_tab.nn() as i32;
         for &tab in &tabs {
-            if table_skip_integrity_check(p, tab, obj_tab) || !p.tab(tab).is_ordinary() {
+            if table_skip_integrity_check(p, tab, obj_tab) {
+                continue;
+            }
+            // (trunk 97c66fe) Count the indexes the same way as for aRoot[] above
+            if p.tab(tab).has_rowid() {
+                cnt += 1;
+            }
+            let reg_idx_cnt = 8 + cnt; // reg[regIdxCnt+j] is the size of index j
+            let mut n_part_idx = 0; // Number of partial indexes
+            for &ix in &p.tab(tab).p_index {
+                cnt += 1;
+                if p.idx(ix).p_part_idx_where.nn() {
+                    n_part_idx += 1;
+                }
+            }
+            if !p.tab(tab).is_ordinary() {
                 continue;
             }
             let has_rowid = p.tab(tab).has_rowid();
-            let (pk, r2) = if is_quick || has_rowid {
+            // (trunk 67a23f5) quick_check also verifies the PRIMARY KEY order
+            let (pk, r2) = if has_rowid {
                 (IndexId::NULL, 0)
             } else {
                 let pk = sqlite3_primary_key_index(p, tab);
@@ -1052,11 +1076,17 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
             let (mut i_data_cur, mut i_idx_cur) = (0, 0);
             sqlite3_open_table_and_indices(p, tab, OP_OpenRead, 0, 1, None, &mut i_data_cur, &mut i_idx_cur);
             // reg[7] counts the number of entries in the table.
-            // reg[8+i] counts the number of entries in the i-th index
             p.v.add_op2(OP_Integer, 0, 7);
             let idxs = p.tab(tab).p_index.clone();
-            for j in 0..idxs.len() as i32 {
-                p.v.add_op2(OP_Integer, 0, 8 + j); // index entries counter
+            // (trunk 97c66fe, 138f51a) Count the rows that satisfy the WHERE clause of each
+            // partial index. After the loop, compare each count with the number of entries in
+            // that index.
+            let mut reg_part_cnt = 0; // Row counts for the partial indexes
+            if !is_quick && n_part_idx > 0 {
+                reg_part_cnt = sqlite3_get_temp_range(p, n_part_idx);
+                for i_part in 0..n_part_idx {
+                    p.v.add_op2(OP_Integer, 0, reg_part_cnt + i_part);
+                }
             }
             p.v.add_op2(OP_Rewind, i_data_cur, 0);
             let loop_top = p.v.add_op2(OP_AddImm, 7, 1);
@@ -1064,34 +1094,25 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
             // Fetch the right-most column from the table. This will cause the entire record
             // header to be parsed and sanity checked.
             let mx_col = if has_rowid {
-                let table = p.tab(tab);
-                let mut mx_col = -1;
-                for col in &table.a_col {
-                    if col.col_flags & COLFLAG_VIRTUAL as u16 == 0 {
-                        mx_col += 1;
-                    }
-                }
-                if mx_col == i32::from(table.i_p_key) {
-                    mx_col -= 1;
-                }
-                mx_col
+                // (trunk 13f31dd) "mxCol = pTab->nNVCol-1;"
+                i32::from(p.tab(tab).n_nv_col) - 1
             } else {
+                // COLFLAG_VIRTUAL columns are not included in the WITHOUT ROWID PK index
+                // column-count, so there is no need to account for them in this case.
                 let pk = sqlite3_primary_key_index(p, tab);
                 i32::from(p.idx(pk).n_column) - 1
             };
-            if mx_col >= 0 {
-                p.v.add_op3(OP_Column, i_data_cur, mx_col, 3);
-                p.v.typeof_column(3, OPFLAG_TYPEOFARG as u16);
-            }
+            p.v.add_op3(OP_Column, i_data_cur, mx_col, 3);
+            p.v.typeof_column(3, OPFLAG_TYPEOFARG as u16);
 
-            if !is_quick && pk.nn() {
+            if pk.nn() {
                 // Verify WITHOUT ROWID keys are in ascending order
                 let n_key_col = i32::from(p.idx(pk).n_key_col);
                 let a1 = p.v.add_op4_int(OP_IdxGT, i_data_cur, 0, r2, n_key_col);
                 p.v.add_op1(OP_IsNull, r2);
                 let z_err = format!("row not in PRIMARY KEY order for {}", p.tab(tab).z_name);
                 p.v.load_string(3, &z_err);
-                integrity_check_result_row(&mut p.v);
+                integrity_check_result_row(&mut p.v, i_data_cur, mx_col);
                 p.v.jump_here(a1);
                 p.v.jump_here(a1 + 1);
                 for j in 0..n_key_col {
@@ -1197,7 +1218,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     p.v.load_string(3, &format!("TEXT value in {z_tab}.{z_col}"));
                 }
                 p.v.resolve_label(label_error);
-                integrity_check_result_row(&mut p.v);
+                integrity_check_result_row(&mut p.v, i_data_cur, mx_col);
                 p.v.resolve_label(label_ok);
             }
 
@@ -1216,7 +1237,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                 p.i_self_tab = 0;
                 let z_err = format!("CHECK constraint failed in {}", p.tab(tab).z_name);
                 p.v.load_string(3, &z_err);
-                integrity_check_result_row(&mut p.v);
+                integrity_check_result_row(&mut p.v, 0, -1);
                 p.v.resolve_label(addr_ck_ok);
             }
 
@@ -1224,6 +1245,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                 // Validate index entries for the current row
                 let mut prior = IndexId::NULL;
                 let mut r1 = -1;
+                let mut i_part = 0;
                 for (j, &ix) in idxs.iter().enumerate() {
                     let j = j as i32;
                     let ck_uniq = p.v.make_label();
@@ -1235,7 +1257,11 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     prior = ix;
                     let (n_column, n_key_col) = (i32::from(p.idx(ix).n_column), i32::from(p.idx(ix).n_key_col));
                     let z_idx = p.idx(ix).z_name.clone();
-                    p.v.add_op2(OP_AddImm, 8 + j, 1); // increment entry count
+                    if p.idx(ix).p_part_idx_where.nn() {
+                        // Count this row for the partial index (trunk 97c66fe)
+                        p.v.add_op2(OP_AddImm, reg_part_cnt + i_part, 1);
+                        i_part += 1;
+                    }
                     // Verify that an index entry exists for the current table row
                     p.v.add_op4_int(OP_Found, i_idx_cur + j, ck_uniq, r1, n_column);
                     let jmp2 = p.v.add_op3(OP_IFindKey, i_idx_cur + j, ck_uniq, r1);
@@ -1243,7 +1269,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     let z_err = format!("index {z_idx} stores an imprecise floating-point value for row ");
                     p.v.load_string(3, &z_err);
                     p.v.add_op3(OP_Concat, 7, 3, 3);
-                    integrity_check_result_row(&mut p.v);
+                    integrity_check_result_row(&mut p.v, 0, -1);
                     p.v.add_op2(OP_Goto, 0, ck_uniq);
 
                     p.v.jump_here(jmp2);
@@ -1253,7 +1279,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     p.v.add_op3(OP_Concat, 4, 3, 3);
                     let jmp5 = p.v.load_string(4, &z_idx);
                     p.v.add_op3(OP_Concat, 4, 3, 3);
-                    let jmp4 = integrity_check_result_row(&mut p.v);
+                    let jmp4 = integrity_check_result_row(&mut p.v, 0, -1);
                     p.v.resolve_label(ck_uniq);
 
                     // The OP_IdxRowid opcode only works correctly if the index record does
@@ -1317,6 +1343,25 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
             }
             p.v.add_op2(OP_Next, i_data_cur, loop_top);
             p.v.jump_here(loop_top - 1);
+            if reg_part_cnt != 0 {
+                // Report any partial index whose size differs from its row count. The per-row
+                // checks above find missing entries, so this finds the surplus ones.
+                p.v.load_string(2, "wrong # of entries in index ");
+                let mut i_part = 0;
+                for (j, &ix) in idxs.iter().enumerate() {
+                    if p.idx(ix).p_part_idx_where.is_null() {
+                        continue;
+                    }
+                    let addr = p.v.add_op3(OP_Eq, reg_part_cnt + i_part, 0, reg_idx_cnt + j as i32);
+                    let z_name = p.idx(ix).z_name.clone();
+                    p.v.load_string(4, &z_name);
+                    p.v.add_op3(OP_Concat, 4, 2, 3);
+                    integrity_check_result_row(&mut p.v, 0, -1);
+                    p.v.jump_here(addr);
+                    i_part += 1;
+                }
+                sqlite3_release_temp_range(p, reg_part_cnt, n_part_idx);
+            }
             if pk.nn() {
                 let n_key_col = i32::from(p.idx(pk).n_key_col);
                 sqlite3_release_temp_range(p, r2, n_key_col);
@@ -1343,7 +1388,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
             p.v.add_op3(OP_VCheck, i as i32, 3, i32::from(is_quick));
             p.v.append_p4(p4_table_of(p, tab));
             let a1 = p.v.add_op1(OP_IsNull, 3);
-            integrity_check_result_row(&mut p.v);
+            integrity_check_result_row(&mut p.v, 0, -1);
             p.v.jump_here(a1);
         }
     }
