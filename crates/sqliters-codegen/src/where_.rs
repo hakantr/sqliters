@@ -101,15 +101,18 @@ fn where_or_insert(set: &mut WhereOrSet, prereq: Bitmask, r_run: LogEst, n_out: 
                 set.a[k].n_out = n_out;
                 k
             } else {
+                // (trunk 3e6bbea) The set is full. Replace the most expensive entry, but
+                // only if the new entry is less expensive than it.
                 let mut k = 0;
                 for i in 1..set.n as usize {
-                    if set.a[k].r_run > set.a[i].r_run {
+                    if set.a[k].r_run < set.a[i].r_run {
                         k = i;
                     }
                 }
                 if set.a[k].r_run <= r_run {
                     return false;
                 }
+                set.a[k].n_out = n_out;
                 k
             }
         }
@@ -168,9 +171,17 @@ fn where_right_subexpr_is_column(p: &Parse, e: ExprId) -> ExprId {
 /// sequence of the comparison.
 fn index_in_affinity_ok(p: &mut Parse, term: &WhereTerm, idxaff: u8) -> Option<String> {
     let mut x = term.p_expr;
-    if sqlite3_expr_is_vector(p, p.e(x).p_left) {
-        let i_field = (term.i_field - 1) as usize;
-        let l = p.l(p.e(p.e(x).p_left).x_list()).a[i_field].p_expr;
+    // (trunk 90687aa) "if( ExprUseXSelect(pX) )": a non-vector "a IN (SELECT b COLLATE ...)"
+    // also compares against the result column of the sub-select.
+    if p.e(x).use_x_select() {
+        let mut i_field = 0usize;
+        let l;
+        if sqlite3_expr_is_vector(p, p.e(x).p_left) {
+            i_field = (term.i_field - 1) as usize;
+            l = p.l(p.e(p.e(x).p_left).x_list()).a[i_field].p_expr;
+        } else {
+            l = p.e(x).p_left;
+        }
         let r = p.l(p.s(p.e(x).x_select()).p_e_list).a[i_field].p_expr;
         // Expr inexpr; inexpr.flags = 0; inexpr.op = TK_EQ; inexpr.pLeft = ...; inexpr.pRight = ...
         x = p.new_expr(Expr { op: TK_EQ, p_left: l, p_right: r, ..Expr::default() });
@@ -182,6 +193,24 @@ fn index_in_affinity_ok(p: &mut Parse, term: &WhereTerm, idxaff: u8) -> Option<S
     None
 }
 
+/// `whereVectorTermCollSeq(pParse, pX)` (trunk 1fbc68e): pX is the expression of a WHERE clause
+/// term for which the LHS is a vector. Return the collation sequence used by the comparison that
+/// the term applies to the leftmost column of the comparison (see whereRangeVectorLen for
+/// handling of subsequent columns).
+fn where_vector_term_coll_seq(p: &mut Parse, x: ExprId) -> Option<Arc<sqliters_vdbe::vdbeaux::CollSeq>> {
+    debug_assert!(p.e(p.e(x).p_left).op == TK_VECTOR);
+    if p.e(x).op == TK_IN {
+        return sqlite3_expr_compare_coll_seq(p, x);
+    }
+    let (xl, xr) = (p.e(x).p_left, p.e(x).p_right);
+    let mut l = sqlite3_vector_field_subexpr(p, xl, 0);
+    let mut r = sqlite3_vector_field_subexpr(p, xr, 0);
+    if p.e(x).has(EP_Commuted) {
+        std::mem::swap(&mut l, &mut r);
+    }
+    sqlite3_binary_compare_coll_seq(p, l, r)
+}
+
 /// `whereScanNext(pScan)`: advance to the next WhereTerm that matches according to the
 /// criteria established when the pScan object was initialized by whereScanInit(). Return
 /// NULL if there are no more matching WhereTerms.
@@ -189,12 +218,16 @@ fn index_in_affinity_ok(p: &mut Parse, term: &WhereTerm, idxaff: u8) -> Option<S
 /// "X=Y" that whereScanNext() might use to add Y to the equivalence class of X. True if
 /// zCollName is NULL, the collation sequence of pTerm is BINARY, or it is zCollName.
 fn where_scan_equiv_coll_ok(p: &mut Parse, term_expr: ExprId, z_coll_name: Option<&str>) -> bool {
-    let Some(z_coll_name) = z_coll_name else { return true };
-    match crate::expr::sqlite3_expr_compare_coll_seq(p, term_expr) {
+    // (trunk 28c1e46) the BINARY test comes first; a NULL zCollName then rejects the term
+    let coll = crate::expr::sqlite3_expr_compare_coll_seq(p, term_expr);
+    match coll {
         // sqlite3IsBinary(pColl)
         None => true,
         Some(coll) if coll.name.eq_ignore_ascii_case("BINARY") => true,
-        Some(coll) => coll.name.eq_ignore_ascii_case(z_coll_name),
+        Some(coll) => match z_coll_name {
+            None => false,
+            Some(z) => coll.name.eq_ignore_ascii_case(z),
+        },
     }
 }
 
@@ -253,7 +286,15 @@ fn where_scan_next(p: &mut Parse, w: &WhereInfo, scan: &mut WhereScan) -> Option
                                     k += 1;
                                     continue;
                                 }
-                                let coll = sqlite3_expr_compare_coll_seq(p, x);
+                                // (trunk 5964010, 1fbc68e) a vector inequality such as (a,b)>(?,?)
+                                // constrains only the first field
+                                let l = p.e(x).p_left;
+                                debug_assert!(l.nn());
+                                let coll = if p.e(l).op == TK_VECTOR {
+                                    where_vector_term_coll_seq(p, x)
+                                } else {
+                                    sqlite3_expr_compare_coll_seq(p, x)
+                                };
                                 coll.map_or_else(|| "BINARY".to_owned(), |c| c.name.clone())
                             };
                             if !z_coll_name.eq_ignore_ascii_case(&z_scan_coll) {
@@ -657,6 +698,7 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
     let table = p.src(tab_list).a[i_from].p_s_tab;
     let i_loop = w.a[i_level].p_w_loop;
     let mut idx_cols: Bitmask = 0;
+    let mut pk_cols: Bitmask = 0; // PK cols whose key collation keeps them unique
     let n_term = w.a_wc[wc].a.len();
     for k in 0..n_term {
         let term = w.a_wc[wc].a[k].clone();
@@ -691,6 +733,35 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
                 l.a_l_term.push(Some(TermRef::new(wc, k)));
                 n_key_col += 1;
                 idx_cols |= c_mask;
+
+                // (trunk 2a9537b, 8ff8b39) For a WITHOUT ROWID table, all PRIMARY KEY columns
+                // must be present in the automatic index, sorted with either BINARY or the
+                // same collation used by the PK index itself, to guarantee each entry is
+                // unique. If the current field matches that criteria, set the corresponding
+                // bit in pkCols.
+                if !p.tab(table).has_rowid()
+                    && i_col < BMS - 1
+                    && (p.tab(table).a_col[i_col as usize].col_flags & COLFLAG_PRIMKEY as u16) != 0
+                {
+                    let pk = sqlite3_primary_key_index(p, table);
+                    let x = sqlite3_expr_compare_coll_seq(p, e);
+                    let mut b_ok = true;
+                    if !sqlite3_is_binary(x.as_deref()) {
+                        // A PK column might appear more than once, with different
+                        // collations. Every appearance must use the same collation.
+                        let xname = x.as_ref().map_or("BINARY", |c| c.name.as_str());
+                        let pki = p.idx(pk);
+                        for i_pk in 0..pki.n_key_col as usize {
+                            if pki.ai_column[i_pk] as i32 == i_col && !pki.az_coll[i_pk].eq_ignore_ascii_case(xname) {
+                                b_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if b_ok {
+                        pk_cols |= c_mask;
+                    }
+                }
             }
         }
     }
@@ -710,18 +781,21 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
     let mut extra_cols: Bitmask = if p.tab(table).is_view() { !idx_cols } else { col_used & (!idx_cols | (1u64 << (BMS - 1))) };
     let n_col = p.tab(table).a_col.len() as i32;
     let has_rowid = p.tab(table).has_rowid();
+    // (trunk d9af1e2) bHighCols: True to add all columns >= BMS-1
+    let mut b_high_cols = col_used & (1u64 << (BMS - 1)) != 0;
     if !has_rowid {
         // For WITHOUT ROWID tables, ensure that all PRIMARY KEY columns are either in the
-        // idxCols mask or in the extraCols mask
+        // pkCols mask or in the extraCols mask. A column that is already an index key but is
+        // not in pkCols is added a second time, using the BINARY collating sequence.
         for i in 0..n_col {
             if (p.tab(table).a_col[i as usize].col_flags & COLFLAG_PRIMKEY as u16) == 0 {
                 continue;
             }
             if i >= BMS - 1 {
-                extra_cols |= 1u64 << (BMS - 1);
+                b_high_cols = true;
                 break;
             }
-            if idx_cols & (1u64 << i) != 0 {
+            if pk_cols & (1u64 << i) != 0 {
                 continue;
             }
             extra_cols |= 1u64 << i;
@@ -733,7 +807,7 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
             n_key_col += 1;
         }
     }
-    if col_used & (1u64 << (BMS - 1)) != 0 {
+    if b_high_cols {
         n_key_col += n_col - BMS + 1;
     }
 
@@ -780,7 +854,7 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
             idx.a_coll_static.push(true);
         }
     }
-    if col_used & (1u64 << (BMS - 1)) != 0 {
+    if b_high_cols {
         for i in BMS - 1..n_col {
             idx.ai_column.push(i as i16);
             idx.az_coll.push("BINARY".to_owned());
@@ -1966,6 +2040,27 @@ fn expr_is_covered_by_index(p: &Parse, e: ExprId, idx: IndexId, i_tab_cur: i32) 
     false
 }
 
+/// `whereTermImpliedByPartialIndex(pCk, pExpr)` (trunk c335152): return true if pExpr is a term of
+/// the WHERE clause pCk->pWC (not merely a copy of such a term) and is identical to one of the
+/// AND-connected terms of the WHERE clause of partial index pCk->pIdx. Such a term is never
+/// evaluated when pCk->pIdx drives the loop, because the whereApplyPartialIndexConstraints()
+/// routine marks it as already coded. Hence any columns used by the term do not need to be in
+/// the index. (`Walker.m != 0` stands for "pCk->pWC!=0"; `Walker.v_expr` holds the pWC->a[i].pExpr.)
+fn where_term_implied_by_partial_index(p: &mut Parse, w: &Walker, e: ExprId) -> bool {
+    if !w.v_expr.contains(&e) {
+        return false;
+    }
+    let mut part = p.idx(w.p_idx).p_part_idx_where;
+    while p.e(part).op == TK_AND {
+        let r = p.e(part).p_right;
+        if sqlite3_expr_compare(p, false, e, r, w.i2) == 0 {
+            return true;
+        }
+        part = p.e(part).p_left;
+    }
+    sqlite3_expr_compare(p, false, e, part, w.i2) == 0
+}
+
 /// `whereIsCoveringIndexWalkCallback(pWalk, pExpr)`: information passed in is pWalk->u.pCovIdxCk
 /// (`p_idx`, `i2` = iTabCur, `b1` = bExpr, `b2` = bUnidx). Call it pCk.
 ///
@@ -1984,6 +2079,10 @@ fn expr_is_covered_by_index(p: &Parse, e: ExprId, idx: IndexId, i_tab_cur: i32) 
 /// then prune the search.
 fn where_is_covering_index_walk_callback(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
     let idx = w.p_idx;
+    // (trunk c335152) "if( pCk->pWC && whereTermImpliedByPartialIndex(pCk, pExpr) ) return WRC_Prune;"
+    if w.m != 0 && where_term_implied_by_partial_index(p, w, e) {
+        return WRC_Prune;
+    }
     if p.e(e).op == TK_COLUMN || p.e(e).op == TK_AGG_COLUMN {
         if p.e(e).i_table != w.i2 {
             return WRC_Continue;
@@ -2013,13 +2112,14 @@ fn where_is_covering_index_walk_callback(p: &mut Parse, w: &mut Walker, e: ExprI
 /// Return 0 if pIdx is not a covering index, WHERE_IDX_ONLY if pIdx is a covering index,
 /// WHERE_EXPRIDX if pIdx might be a covering index but uses expressions (the final
 /// determination is made in sqlite3WhereEnd()).
-fn where_is_covering_index(p: &mut Parse, w: &WhereInfo, idx: IndexId, i_tab_cur: i32) -> u32 {
+fn where_is_covering_index(p: &mut Parse, w: &WhereInfo, idx: IndexId, i_tab_cur: i32, p_wc: Option<WcId>) -> u32 {
     if w.p_select.is_null() {
         // We don't have access to the full query, so we cannot check to see if pIdx is
         // covering. Assume it is not.
         return 0;
     }
-    if !p.idx(idx).b_has_expr {
+    // (trunk c335152) "if( pIdx->bHasExpr==0 && pWC==0 )"
+    if !p.idx(idx).b_has_expr && p_wc.is_none() {
         let ix = p.idx(idx);
         let mut i = 0;
         while i < ix.n_column as usize {
@@ -2041,6 +2141,8 @@ fn where_is_covering_index(p: &mut Parse, w: &WhereInfo, idx: IndexId, i_tab_cur
         i2: i_tab_cur,
         b1: false,
         b2: false,
+        m: u32::from(p_wc.is_some()),
+        v_expr: p_wc.map_or_else(Vec::new, |wc| w.a_wc[wc].a.iter().map(|t| t.p_expr).collect()),
         ..Walker::default()
     };
     sqlite3_walk_select(p, &mut wk, w.p_select);
@@ -2107,28 +2209,46 @@ fn where_part_idx_expr(
         if i_column < 0 {
             return;
         }
-        let aff = p.tab(p.idx(idx).p_table).a_col[i_column as usize].affinity;
-        if aff >= SQLITE_AFF_TEXT {
-            if let Some((sl, i)) = item {
-                let (jointype, i_cursor) = {
-                    let it = &p.src(sl).a[i];
-                    (it.jointype as i32, it.i_cursor)
-                };
-                let b_null_row = (jointype & (JT_LEFT | JT_LTORJ)) != 0;
-                let dup = sqlite3_expr_dup(p, right, 0);
-                p.p_idx_part_expr.push(IndexedExpr {
-                    p_expr: dup,
-                    i_data_cur: i_cursor,
-                    i_idx_cur,
-                    i_idx_col: i_column,
-                    b_maybe_null_row: b_null_row,
-                    aff,
-                });
-            } else if i_column < BMS - 1
-                && let Some(m) = mask_ref
-            {
-                *m &= !(1u64 << i_column);
-            }
+        // (trunk 39315a4) take the column affinity and STRICT tables into account
+        let p_left_tab = p.idx(idx).p_table;
+        let aff_left = p.tab(p_left_tab).a_col[i_column as usize].affinity;
+        if aff_left < SQLITE_AFF_TEXT {
+            return;
+        }
+        let aff_right = sqlite3_expr_affinity(p, right);
+        if aff_right != 0 && aff_right != aff_left {
+            return;
+        }
+        if let Some((sl, i)) = item {
+            let (jointype, i_cursor) = {
+                let it = &p.src(sl).a[i];
+                (it.jointype as i32, it.i_cursor)
+            };
+            let b_null_row = (jointype & (JT_LEFT | JT_LTORJ)) != 0;
+            let right = sqlite3_expr_dup(p, right, 0);
+            let p_expr = if (p.tab(p_left_tab).tab_flags & TF_Strict) != 0 {
+                let z_type = crate::schema::sqlite3_column_type(&p.tab(p_left_tab).a_col[i_column as usize], None)
+                    .map(|s| s.to_owned());
+                // Because affLeft>=SQLITE_AFF_TEXT
+                let z_type = z_type.expect("strict column has a type");
+                let c = sqlite3_expr_alloc_str(p, TK_CAST, Some(&z_type), 1);
+                sqlite3_expr_attach_subtrees(p, c, right, ExprId::NULL);
+                c
+            } else {
+                right
+            };
+            p.p_idx_part_expr.push(IndexedExpr {
+                p_expr,
+                i_data_cur: i_cursor,
+                i_idx_cur,
+                i_idx_col: i_column,
+                b_maybe_null_row: b_null_row,
+                aff: aff_left,
+            });
+        } else if i_column < BMS - 1
+            && let Some(m) = mask_ref
+        {
+            *m &= !(1u64 << i_column);
         }
     }
 }
@@ -2177,7 +2297,12 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
         // An INDEXED BY clause specifies a particular index to use
         vec![src.p_ib_index]
     } else if !p.tab(tab).has_rowid() {
-        p.tab(tab).p_index.clone()
+        if src.not_indexed {
+            // (trunk 99774ca) NOT INDEXED on a WITHOUT ROWID table: only the PRIMARY KEY index
+            vec![sqlite3_primary_key_index(p, tab)]
+        } else {
+            p.tab(tab).p_index.clone()
+        }
     } else {
         // There is no INDEXED BY clause. Create a fake Index object in local variable sPk to
         // represent the rowid primary key index. Make this fake index the first in a chain of
@@ -2199,8 +2324,8 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
         let pk = p.new_idx(s_pk);
         let mut v = vec![pk];
         if !src.not_indexed {
-            // The real indices of the table are only considered if the NOT INDEXED qualifier
-            // is omitted from the FROM clause
+            // (trunk 99774ca: C chains sPk.pNext = pFirst unconditionally and stops the probe
+            // loop after sPk when NOT INDEXED is given)
             v.extend(p.tab(tab).p_index.iter().copied());
         }
         v
@@ -2336,23 +2461,38 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
             }
         } else {
             let mut m: Bitmask;
+            let mut p_part_wc: Option<WcId> = None; // WHERE terms that pProbe might imply
             if p.idx(probe).is_covering {
                 m = 0;
                 b.p_new.ws_flags = (WHERE_IDX_ONLY | WHERE_INDEXED) as u32;
             } else {
                 m = src.col_used & p.idx(probe).col_not_idxed;
-                if part.nn() {
+                // (trunk 9919c36) not for an OR-scan sub-clause
+                if part.nn() && (w.wctrl_flags as i32 & WHERE_OR_SUBCLAUSE) == 0 {
                     where_part_idx_expr(p, probe, part, Some(&mut m), 0, None);
+                    // (trunk c335152) WHERE clause terms implied by the partial index WHERE
+                    // clause are not evaluated, so the columns they use need not be in the
+                    // index. But this does not apply to outer joins. See the call to
+                    // whereApplyPartialIndexConstraints() in wherecode.c.
+                    if (src.jointype as i32 & (JT_LEFT | JT_LTORJ | JT_RIGHT)) == 0 && wc == 0 {
+                        p_part_wc = Some(wc);
+                    }
                 }
                 b.p_new.ws_flags = WHERE_INDEXED as u32;
-                if m == (1u64 << 63) || (p.idx(probe).b_has_expr && !p.idx(probe).b_has_v_col && m != 0) {
-                    let is_cov = where_is_covering_index(p, w, probe, src.i_cursor);
+                // (trunk cb2ed4c) the bitmask test comes first
+                if m == 0 {
+                    if p.tab(tab).has_rowid() || w.p_select.nn() {
+                        b.p_new.ws_flags = (WHERE_IDX_ONLY | WHERE_INDEXED) as u32;
+                    }
+                } else if m == (1u64 << 63)
+                    || (p.idx(probe).b_has_expr && !p.idx(probe).b_has_v_col)
+                    || p_part_wc.is_some()
+                {
+                    let is_cov = where_is_covering_index(p, w, probe, src.i_cursor, p_part_wc);
                     if is_cov != 0 {
                         m = 0;
                         b.p_new.ws_flags |= is_cov;
                     }
-                } else if m == 0 && (p.tab(tab).has_rowid() || w.p_select.nn()) {
-                    b.p_new.ws_flags = (WHERE_IDX_ONLY | WHERE_INDEXED) as u32;
                 }
             }
 
@@ -2454,13 +2594,15 @@ fn where_loop_add_or(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuilder,
 
     let mut k = 0;
     while k < n_term && rc == SQLITE_OK {
-        let (e_operator, or_info) = {
+        let (e_operator, or_info, t_expr) = {
             let t = &w.a_wc[wc].a[k];
-            (t.e_operator, t.p_or_info)
+            (t.e_operator, t.p_or_info, t.p_expr)
         };
+        // (trunk 58f8fe5) do not run the OR optimization on the left operand of a LEFT JOIN
         if (e_operator & WO_OR) != 0
             && let Some(oi) = or_info
             && (oi.indexable & b.p_new.mask_self) != 0
+            && (!p.e(t_expr).has(EP_OuterON) || p.e(t_expr).w == i_cur)
         {
             let or_wc = oi.wc;
             let n_or = w.a_wc[or_wc].a.len();
@@ -2671,8 +2813,14 @@ impl IndexInfoHidden for HiddenCalls<'_, '_> {
         let t = term_from_where_clause(self.w, self.h.wc, self.term_offsets[i_cons as usize]).expect("term");
         let x = self.w.term(t).p_expr;
         let mut c = None;
-        if self.p.e(x).p_left.nn() {
-            c = crate::expr::sqlite3_expr_compare_coll_seq(self.p, x);
+        let l = self.p.e(x).p_left;
+        if l.nn() {
+            // (trunk 1fbc68e) a vector LHS: the collation of the leftmost column only
+            if self.p.e(l).op == TK_VECTOR {
+                c = where_vector_term_coll_seq(self.p, x);
+            } else {
+                c = crate::expr::sqlite3_expr_compare_coll_seq(self.p, x);
+            }
         }
         Some(c.map_or_else(|| "BINARY".to_owned(), |c| c.name.clone()))
     }
@@ -3099,15 +3247,16 @@ fn where_loop_add_virtual_one(
                 mx_term = i_term;
             }
             if info.a_constraint_usage[i].omit {
-                if i < 16 && ((1 << i) & m_no_omit) == 0 {
+                if i < 16 && i_term < 16 && ((1 << i) & m_no_omit) == 0 {
                     b.p_new.vt_omit_mask |= 1 << i_term;
                 }
                 if w.term(t).e_match_op == crate::vtab::SQLITE_INDEX_CONSTRAINT_OFFSET {
                     b.p_new.vt_b_omit_offset = true;
                 }
             }
-            if smaskbit32(i as i32) & hidden.m_handle_in != 0 {
-                b.p_new.vt_m_handle_in |= 1u32.checked_shl(i_term as u32).unwrap_or(0);
+            // (trunk d969ced) "iTerm<32 &&" bounds check on the bitmask
+            if i_term < 32 && (smaskbit32(i as i32) & hidden.m_handle_in) != 0 {
+                b.p_new.vt_m_handle_in |= 1u32 << i_term;
             } else if (w.term(t).e_operator & WO_IN) != 0 {
                 // A virtual table that is constrained by an IN clause may not consume the
                 // ORDER BY clause because (1) the order of IN terms is not necessarily
@@ -3373,7 +3522,7 @@ fn where_loop_add_all(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuilder
 /// in which the subquery returns its rows. Return true if at least one term was matched.
 #[allow(clippy::too_many_arguments)]
 fn where_path_match_subquery_ob(
-    p: &Parse,
+    p: &mut Parse,
     l: &WhereLoop,
     i_loop: i32,
     i_cur: i32,
@@ -3391,8 +3540,11 @@ fn where_path_match_subquery_ob(
     }
     let mut j_sub = 0usize;
     while j_sub < p.l(sub_ob).a.len() && i_ob < p.l(order_by).a.len() {
-        let sub_item = &p.l(sub_ob).a[j_sub];
-        if sub_item.i_order_by_col == 0 {
+        let (sub_i_order_by_col, sub_item_expr, sf_sub) = {
+            let it = &p.l(sub_ob).a[j_sub];
+            (it.i_order_by_col, it.p_expr, it.sort_flags)
+        };
+        if sub_i_order_by_col == 0 {
             break;
         }
         let ob_expr = p.l(order_by).a[i_ob].p_expr;
@@ -3402,12 +3554,16 @@ fn where_path_match_subquery_ob(
         if p.e(ob_expr).i_table != i_cur {
             break;
         }
-        if p.e(ob_expr).i_column as i32 != sub_item.i_order_by_col as i32 - 1 {
+        if p.e(ob_expr).i_column as i32 != sub_i_order_by_col as i32 - 1 {
+            break;
+        }
+        // (trunk a3afdc5) the collations used must match as well
+        if !sqlite3_expr_coll_seq_match(p, ob_expr, sub_item_expr) {
             break;
         }
         if (wctrl_flags as i32 & WHERE_GROUPBY) == 0 {
             let sf_ob = p.l(order_by).a[i_ob].sort_flags; // sortFlags for iOB
-            let sf_sub = sub_item.sort_flags; // sortFlags for jSub
+            // sf_sub: sortFlags for jSub
             if (sf_sub & KEYINFO_ORDER_BIGNULL) != (sf_ob & KEYINFO_ORDER_BIGNULL) {
                 break;
             }
@@ -3583,7 +3739,7 @@ fn where_path_satisfies_order_by(
                     n_column = 1;
                 }
                 index = IndexId::NULL;
-                n_key_col = 0;
+                n_key_col = 1; // (trunk 14913b9) was 0
             } else {
                 index = w.loops[cur_loop].p_index;
                 if index.is_null() || p.idx(index).b_unordered {
@@ -3728,7 +3884,16 @@ fn where_path_satisfies_order_by(
                     }
                 }
                 if is_match && (sf & KEYINFO_ORDER_BIGNULL) != 0 {
-                    if j == n_eq {
+                    // (trunk 8351ef7, 14913b9) If this is the PK of a WITHOUT ROWID table, do
+                    // not use any field past nKeyCol for a NULLS LAST sort. If ALTER TABLE has
+                    // been used to add columns to the table, this field may not be present in
+                    // all records, which causes problems for the seeks used by NULLS LAST
+                    // sorts.
+                    if j == n_eq
+                        && (j < n_key_col as usize
+                            || p.tab(p.idx(index).p_table).has_rowid()
+                            || p.idx(index).idx_type != SQLITE_IDXTYPE_PRIMARYKEY as u8)
+                    {
                         w.loops[cur_loop].ws_flags |= WHERE_BIGNULL_SORT as u32;
                     } else {
                         is_match = false;
@@ -3741,7 +3906,8 @@ fn where_path_satisfies_order_by(
                     ob_sat |= 1u64 << i;
                 } else {
                     // No match found
-                    if j == 0 || j < n_key_col as usize {
+                    // assert( nKeyCol>0 )  (trunk 14913b9: "j==0 ||" removed)
+                    if j < n_key_col as usize {
                         is_order_distinct = false;
                     }
                     break;
@@ -4338,8 +4504,13 @@ fn where_interstage_heuristic(w: &mut WhereInfo) {
         }
         let (ws_flags, i_tab) = (w.loops[k].ws_flags, w.loops[k].i_tab);
         if (ws_flags & WHERE_VIRTUALTABLE as u32) != 0 {
-            // Treat a vtab scan as similar to a full-table scan
-            break;
+            // (trunk b86c166) A vtab loop that uses no constraints is similar to a full-table
+            // scan, so break out of the loop. One that does use constraints is treated like an
+            // index - so continue with the next loop.
+            if w.loops[k].n_l_term() == 0 {
+                break;
+            }
+            continue;
         }
         if (ws_flags & (WHERE_COLUMN_EQ | WHERE_COLUMN_NULL | WHERE_COLUMN_IN) as u32) != 0 {
             for l in w.loops.iter_mut() {
@@ -4646,6 +4817,17 @@ fn where_add_indexed_expr(p: &mut Parse, idx: IndexId, i_idx_cur: i32, tab_list:
             e = p.l(p.idx(idx).a_col_expr).a[i].p_expr;
         } else if j >= 0 && (p.tab(tab).a_col[j as usize].col_flags & COLFLAG_VIRTUAL as u16) != 0 {
             e = crate::build_tab::sqlite3_column_expr(p, tab, j as usize);
+            // (trunk ad20823) The index affinity string does not distinguish REAL from the
+            // other numeric affinities, so check for that mismatch here.
+            if (p.tab(tab).a_col[j as usize].affinity == SQLITE_AFF_REAL) != (sqlite3_expr_affinity(p, e) == SQLITE_AFF_REAL) {
+                continue;
+            }
+            // (trunk 4c43c51, 86d061f) CAST(x AS NUMERIC) leaves a large REAL value unchanged,
+            // but storing that value in the column converts it to INTEGER.
+            let x = sqlite3_expr_skip_collate_and_likely(p, e);
+            if x.nn() && p.e(x).op == TK_CAST && sqlite3_expr_affinity(p, x) == SQLITE_AFF_NUMERIC {
+                continue;
+            }
         } else {
             continue;
         }
@@ -4982,7 +5164,8 @@ pub fn sqlite3_where_begin(
 
     // Check to see if there are any SEARCH loops that might benefit from using a Bloom
     // filter.
-    if w.n_level >= 2 && p.db.optimization_enabled(SQLITE_BloomFilter) {
+    // (trunk d8d097a) "&& !sqlite3WhereMightRerunAfterWrite(pWInfo)"
+    if w.n_level >= 2 && p.db.optimization_enabled(SQLITE_BloomFilter) && !sqlite3_where_might_rerun_after_write(p, &w) {
         where_check_if_bloom_filter_is_useful(p, &mut w);
     }
 
@@ -5225,6 +5408,34 @@ pub fn sqlite3_where_begin(
 
 /// `sqlite3WhereEnd(pWInfo)`: generate the end of the WHERE loop. See comments on
 /// sqlite3WhereBegin() for additional information.
+/// `disableIndexedExprs(pParse, iIdxCur)` (trunk 1d2b2b4): disable all entries on the
+/// Parse.pIdxEpr list that use index cursor iIdxCur. This is done when the loop that owns the
+/// cursor ends, since the cursor is not valid, and might never have been opened, after that.
+fn disable_indexed_exprs(p: &mut Parse, i_idx_cur: i32) {
+    for ie in p.p_idx_epr.iter_mut() {
+        if ie.i_idx_cur == i_idx_cur {
+            ie.i_data_cur = -1;
+            ie.i_idx_cur = -1;
+        }
+    }
+}
+
+/// `sqlite3WhereMightRerunAfterWrite(pWInfo)` (trunk d8d097a): return true if pWInfo is for a
+/// correlated subquery inside of a statement that writes to the database. Such a subquery runs
+/// once for each row and can see rows that earlier runs caused to be written. Structures built
+/// on the first run, such as Bloom filters and automatic indexes, might be out of date by the
+/// time a later run uses them.
+pub fn sqlite3_where_might_rerun_after_write(p: &Parse, w: &WhereInfo) -> bool {
+    if w.p_select.is_null() {
+        return false; // NEVER(pWInfo->pSelect==0)
+    }
+    if (p.s(w.p_select).sel_flags & SF_Correlated) == 0 {
+        return false;
+    }
+    // DbMaskNonZero(sqlite3ParseToplevel(pWInfo->pParse)->writeMask)
+    p.write_mask != 0
+}
+
 pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
     let tab_list = w.p_tab_list;
     let i_end = p.v.current_addr();
@@ -5279,6 +5490,16 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
             // row, it should break out of itself as well as other EXISTS-to-JOIN loops...
             p.v.add_op2(OP_Goto, 0, level.addr_brk);
         }
+        // (trunk 349d143, aa48138) An inner loop matched no rows on this auto-index driven
+        // loop and there are outer loops. So delete the auto-index entry to avoid future
+        // unnecessary work.
+        if level.addr_delete_cont != 0 {
+            let i_bypass = p.v.add_op0(OP_Goto);
+            p.v.resolve_label(level.addr_delete_cont);
+            p.v.add_op1(OP_Delete, level.i_idx_cur);
+            p.v.change_p5(OPFLAG_SAVEPOSITION as u16);
+            p.v.jump_here(i_bypass);
+        }
 
         // The common case: Advance to the next row
         let level = w.a[i].clone();
@@ -5309,32 +5530,35 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
         if (l_ws_flags & WHERE_IN_ABLE as u32) != 0 && !level.a_in_loop.is_empty() {
             for j in (0..level.a_in_loop.len()).rev() {
                 let p_in = level.a_in_loop[j];
-                p.v.jump_here(p_in.addr_in_top + 1);
-                if p_in.e_end_loop_op != OP_Noop {
-                    if p_in.n_prefix != 0 {
-                        let b_early_out =
-                            (l_ws_flags & WHERE_VIRTUALTABLE as u32) == 0 && (l_ws_flags & WHERE_IN_EARLYOUT as u32) != 0;
-                        if level.i_left_join != 0 {
-                            // For LEFT JOIN queries, cursor pIn->iCur might have been disabled
-                            // by OP_NullRow. This occurs for WHERE clauses such as "a = ? AND
-                            // b IN (...)", where the index is on (a, b). When the
-                            // OP_IfNullRow jump is taken, the pIn->iBase register is NULLed
-                            // out as a side effect. But as that register is not used when
-                            // the jump is taken, the side-effect is harmless.
-                            let a = p.v.current_addr() + 2 + b_early_out as i32;
-                            p.v.add_op3(OP_IfNullRow, p_in.i_cur, a, p_in.i_base);
-                        }
-                        if b_early_out {
-                            let a = p.v.current_addr() + 2;
-                            p.v.add_op4_int(OP_IfNoHope, level.i_idx_cur, a, p_in.i_base, p_in.n_prefix);
-                            // Retarget the OP_IsNull against the left operand of IN so it
-                            // jumps past the OP_IfNoHope. This is because the OP_IsNull also
-                            // bypasses the OP_Affinity opcode that is required by OP_IfNoHope.
-                            p.v.jump_here(p_in.addr_in_top + 1);
-                        }
-                    }
-                    p.v.add_op2(p_in.e_end_loop_op, p_in.i_cur, p_in.addr_in_top);
+                // (trunk 5feff8c) The second and subsequent components of a row-value IN
+                // operator have eEndLoopOp==OP_Noop. Nothing to do for them.
+                if p_in.e_end_loop_op == OP_Noop {
+                    continue;
                 }
+                if p_in.n_prefix != 0 {
+                    let b_early_out =
+                        (l_ws_flags & WHERE_VIRTUALTABLE as u32) == 0 && (l_ws_flags & WHERE_IN_EARLYOUT as u32) != 0;
+                    if level.i_left_join != 0 {
+                        // For LEFT JOIN queries, cursor pIn->iCur might have been disabled by
+                        // OP_NullRow. This occurs for WHERE clauses such as "a = ? AND b IN
+                        // (...)", where the index is on (a, b). When the OP_IfNullRow jump is
+                        // taken, the pIn->iBase register is NULLed out as a side effect. But
+                        // as that register is not used when the jump is taken, the
+                        // side-effect is harmless.
+                        let a = p.v.current_addr() + 2 + b_early_out as i32;
+                        p.v.add_op3(OP_IfNullRow, p_in.i_cur, a, p_in.i_base);
+                    }
+                    if b_early_out {
+                        let a = p.v.current_addr() + 2;
+                        p.v.add_op4_int(OP_IfNoHope, level.i_idx_cur, a, p_in.i_base, p_in.n_prefix);
+                    }
+                }
+                // The OP_IsNull opcodes that test the components of the RHS of the IN
+                // operator jump directly here to the end-of-loop opcode. They must jump past
+                // the OP_IfNoHope above, because they may also jump past the OP_Affinity
+                // codes that prepare the key used by IfNoHope.
+                p.v.resolve_label(p_in.lbl_null);
+                p.v.add_op2(p_in.e_end_loop_op, p_in.i_cur, p_in.addr_in_top);
                 p.v.jump_here(p_in.addr_in_top - 1);
             }
         }
@@ -5407,6 +5631,10 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
         // NULL.
         if level.p_rj.is_some() {
             sqlite3_where_right_join_loop(p, &mut w, i);
+            // (trunk 1d2b2b4)
+            if (w.loops[k].ws_flags & WHERE_INDEXED as u32) != 0 && p.idx(w.loops[k].p_index).b_has_expr {
+                disable_indexed_exprs(p, level.i_idx_cur);
+            }
             continue;
         }
 
@@ -5435,12 +5663,7 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
         if idx.nn() {
             let last = if w.e_one_pass as i32 == ONEPASS_OFF || !p.tab(p.idx(idx).p_table).has_rowid() { i_end } else { w.i_end_where };
             if p.idx(idx).b_has_expr {
-                for ie in p.p_idx_epr.iter_mut() {
-                    if ie.i_idx_cur == level.i_idx_cur {
-                        ie.i_data_cur = -1;
-                        ie.i_idx_cur = -1;
-                    }
-                }
+                disable_indexed_exprs(p, level.i_idx_cur);
             }
             let start = level.addr_body + 1;
             let mut a = start;

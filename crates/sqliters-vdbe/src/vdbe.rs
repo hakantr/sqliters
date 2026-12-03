@@ -5652,6 +5652,11 @@ impl Vdbe {
                         c.is_table = is_table;
                         *c.cur = cur;
                         c.is_ordered = op.p5 != BTREE_UNORDERED;
+                        // (trunk 349d143) "if( pOp->opcode==OP_OpenAutoindex )
+                        // sqlite3BtreeCursorHintFlags(pCx->uc.pCursor, BTREE_SEEK_EQ);"
+                        if op.opcode == OP_OpenAutoindex {
+                            c.cur.hint_flags(BTREE_SEEK_EQ);
+                        }
                     }
                     csr!(ci).null_row = true;
                 }

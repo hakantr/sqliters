@@ -74,6 +74,8 @@ pub const DBFLAG_EncodingFixed: i32 = 64;
 pub const SQLITE_QueryFlattener: u64 = 1;
 pub const SQLITE_WindowFunc: u64 = 2;
 pub const SQLITE_GroupByOrder: u64 = 4;
+/// (`SQLITE_JoinMiss`, bit 4) unwind join loops on a lookup miss (the tree-tracker optimization)
+pub const SQLITE_JoinMiss: u64 = 8;
 pub const SQLITE_DistinctOpt: u64 = 16;
 pub const SQLITE_CoverIdxScan: u64 = 32;
 

@@ -793,6 +793,7 @@ pub fn sqlite3_window_code_init(p: &mut Parse, sel: SelectId) {
     sqlite3_get_vdbe(p);
 
     let eph = p.w(m_win).i_eph_csr;
+    sqlite3_may_abort(p); // (trunk e0b8a4a)
     p.v.add_op2(OP_OpenEphemeral, eph, n_eph_expr);
     p.v.add_op2(OP_OpenDup, eph + 1, eph);
     p.v.add_op2(OP_OpenDup, eph + 2, eph);

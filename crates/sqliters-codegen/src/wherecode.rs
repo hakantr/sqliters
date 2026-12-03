@@ -486,6 +486,11 @@ fn remove_unindexable_in_clause_terms(p: &mut Parse, w: &WhereInfo, i_eq: usize,
                 n_rhs += 1;
             }
         }
+        // (trunk b1f3151) If terms on the SELECT on the RHS of a vector IN are removed, then
+        // the subquery cannot be reused for other things, since it is now different.
+        if (n_rhs as usize) < p.l(orig_rhs).n_expr() as usize {
+            p.em(new).flags &= !EP_Subrtn; // See bug 2026-10-16T22:07:15Z
+        }
         if orig_lhs.nn() {
             let left = p.e(new).p_left;
             p.em(left).x = lhs.0;
@@ -585,6 +590,7 @@ fn code_in_term(p: &mut Parse, w: &mut WhereInfo, t: TermRef, i_level: usize, i_
         w.loops[i_loop].ws_flags |= WHERE_IN_EARLYOUT as u32;
     }
 
+    let lbl_null = p.v.make_label(); // (trunk 5feff8c)
     let mut i_map = 0usize; // Index in aiMap[]
     for i in i_eq..w.loops[i_loop].n_l_term() {
         let ti = w.loops[i_loop].a_l_term[i].expect("term");
@@ -604,9 +610,10 @@ fn code_in_term(p: &mut Parse, w: &mut WhereInfo, t: TermRef, i_level: usize, i_
                 };
                 p_in.addr_in_top = p.v.add_op3(OP_Column, i_tab, i_col, i_out);
             }
-            p.v.add_op1(OP_IsNull, i_out);
+            p.v.add_op2(OP_IsNull, i_out, lbl_null);
             if i == i_eq {
                 p_in.i_cur = i_tab;
+                p_in.lbl_null = lbl_null;
                 p_in.e_end_loop_op = if b_rev { OP_Prev } else { OP_Next };
                 if i_eq > 0 {
                     p_in.i_base = i_target - i as i32;
@@ -930,6 +937,124 @@ fn where_expr_is_ready(p: &Parse, w: &WhereInfo, i_level: usize, jtype: i32, e: 
     true
 }
 
+/// `sqlite3ExprContainsSubquery(p)` (expr.c; placed here because expr.rs is being edited by
+/// another change set): walk an expression tree. Return true if the expression contains a
+/// subquery of some kind.
+fn sqlite3_expr_contains_subquery(p: &mut Parse, e: ExprId) -> bool {
+    let mut w = Walker {
+        e_code: 1,
+        x_expr_callback: Some(crate::walker::sqlite3_expr_walk_noop),
+        x_select_callback: Some(sqlite3_select_walk_fail),
+        ..Walker::default()
+    };
+    crate::walker::sqlite3_walk_expr(p, &mut w, e);
+    w.e_code == 0
+}
+
+/// `findNoMatchContinuation(pWInfo, iLevel)` (trunk 349d143 .. d8d097a): find the best address
+/// for an inner loop to jump to if its join constraint matches no rows.
+///
+/// This is an optimization. The default behavior is to continue with the inner-most of the
+/// outer loops. But if the join constraint is not influenced by the inner-most outer loop, we
+/// might as well skip that loop too, and continue with the second inner-most outer loop. And
+/// so forth through subsequent outer loops.
+///
+/// Return 0 to use the default behavior (continue with the inner-most outer loop). Or return
+/// an optimized address to jump to instead if we can do better.
+///
+/// If the inner-most outer loop that influences iLevel is also the only loop that influences
+/// iLevel, and if that loop uses an automatic index, then also arrange to delete the
+/// currently used entry from that automatic index, since we know that it can never be
+/// successful.
+///
+/// This optimization inspired by the paper: "TreeTracker Join: Simple, Optimal, Fast" by Hu,
+/// Wang, and Miranker, 2025.
+fn find_no_match_continuation(p: &mut Parse, w: &mut WhereInfo, i_level: usize) -> i32 {
+    if i_level < 2 {
+        // If there are less than two outer loops, this optimization is no help
+        return 0;
+    }
+
+    // The OP_SeekGE and OP_SeekLE opcodes only work right for this optimization on a pure
+    // equality constraint, so skip the optimization for anything else.
+    let i_loop = w.a[i_level].p_w_loop;
+    let ws = w.loops[i_loop].ws_flags;
+    if (ws & WHERE_CONSTRAINT as u32) != WHERE_COLUMN_EQ as u32 {
+        return 0;
+    }
+    if ws & WHERE_SKIPSCAN as u32 != 0 {
+        return 0;
+    }
+    if ws & WHERE_BIGNULL_SORT as u32 != 0 {
+        return 0;
+    }
+
+    // Find a mask of all outer tables that influence the key. At the same time, check to see
+    // if any keys values are computed from subqueries and fail out (return 0) if there are
+    // any.
+    let mut m_key: Bitmask = 0;
+    let n_l_term = w.loops[i_loop].n_l_term();
+    for i in 0..n_l_term {
+        let t = w.loops[i_loop].a_l_term[i].expect("term");
+        let e = w.term(t).p_expr;
+        if sqlite3_expr_contains_subquery(p, e) {
+            return 0;
+        }
+        m_key |= w.term(t).prereq_right;
+    }
+
+    // Look back through outer loops. Find the inner-most outer loop that influences the key.
+    // Make iParent be the index of that inner-most outer loop.
+    let tab_list = w.p_tab_list;
+    let mut i_parent = i_level - 1;
+    while i_parent > 0 && (w.loops[w.a[i_parent].p_w_loop].mask_self & m_key) == 0 {
+        i_parent -= 1;
+    }
+
+    // Everything needs to be an INNER join. Fail if there are any OUTER joins in between
+    // iParent and iLevel.
+    for i in i_parent..=i_level {
+        if (p.src(tab_list).a[w.a[i].i_from as usize].jointype as i32 & JT_OUTER) != 0 {
+            return 0;
+        }
+    }
+
+    // If we reach this point, that means the conditions of the optimization have been met.
+    // Even so, disallow the optimization if it is disabled.
+    if !p.db.optimization_enabled(SQLITE_JoinMiss) {
+        return 0;
+    }
+
+    // If the inner-most outer loop that influences the key for iLevel is controlled by an
+    // automatic index and if the automatic index is the only outer loop that influences the
+    // key, then arrange to delete the automatic index entry if there is no match on the key.
+    let parent_loop = w.a[i_parent].p_w_loop;
+    if (w.loops[parent_loop].ws_flags & WHERE_AUTO_INDEX as u32) != 0
+        && (m_key & m_key.wrapping_sub(1)) == 0
+        && !sqlite3_where_might_rerun_after_write(p, w)
+    {
+        let parent_cur = w.a[i_parent].i_tab_cur;
+        let mut i = 0;
+        while i < n_l_term {
+            let t = w.loops[i_loop].a_l_term[i].expect("term");
+            let right = p.e(w.term(t).p_expr).p_right;
+            if sqlite3_expr_is_table_constant(p, right, parent_cur) == 0 {
+                break;
+            }
+            i += 1;
+        }
+        if i == n_l_term {
+            if w.a[i_parent].addr_delete_cont == 0 {
+                w.a[i_parent].addr_delete_cont = p.v.make_label();
+            }
+            return w.a[i_parent].addr_delete_cont;
+        }
+    }
+
+    // testcase( iParent<iLevel-1 );
+    w.a[i_parent].addr_cont
+}
+
 /// `SQLITE_STMTSTATUS_FULLSCAN_STEP`
 const SQLITE_STMTSTATUS_FULLSCAN_STEP: u8 = 1;
 
@@ -962,6 +1087,8 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
     w.a[i_level].addr_nxt = addr_brk;
     let addr_cont = p.v.make_label();
     w.a[i_level].addr_cont = addr_cont;
+    // addrCont enhanced for no-matching rows (trunk 349d143)
+    let mut addr_miss = find_no_match_continuation(p, w, i_level);
 
     // If this is the right table of a LEFT OUTER JOIN, allocate and initialize a memory cell
     // that records if this table matches any row of the left table of the join.
@@ -987,6 +1114,7 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
     } else if (l_ws_flags & WHERE_VIRTUALTABLE as u32) != 0 {
         // Case 1: The table is a virtual-table. Use the VFilter and VNext to access the data.
         let n_constraint = w.loops[i_loop].n_l_term();
+        sqlite3_may_abort(p); // (trunk e0b8a4a)
         let i_reg = sqlite3_get_temp_range(p, n_constraint as i32 + 2); // P3 Value for OP_VFilter
         let mut addr_not_found = w.a[i_level].addr_brk;
         for j in 0..n_constraint {
@@ -1094,12 +1222,15 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
             sqlite3_release_temp_reg(p, i_release_reg);
         }
         let addr_nxt = w.a[i_level].addr_nxt;
+        if addr_miss == 0 {
+            addr_miss = addr_nxt;
+        }
         if w.a[i_level].reg_filter != 0 {
-            p.v.add_op2(OP_MustBeInt, i_rowid_reg, addr_nxt);
-            p.v.add_op4_int(OP_Filter, w.a[i_level].reg_filter, addr_nxt, i_rowid_reg, 1);
+            p.v.add_op2(OP_MustBeInt, i_rowid_reg, addr_miss);
+            p.v.add_op4_int(OP_Filter, w.a[i_level].reg_filter, addr_miss, i_rowid_reg, 1);
             filter_pull_down(p, w, i_level, addr_nxt, not_ready);
         }
-        p.v.add_op3(OP_SeekRowid, i_cur, addr_nxt, i_rowid_reg);
+        p.v.add_op3(OP_SeekRowid, i_cur, addr_miss, i_rowid_reg);
         w.a[i_level].op = OP_Noop;
     } else if (l_ws_flags & WHERE_IPK as u32) != 0 && (l_ws_flags & WHERE_COLUMN_RANGE as u32) != 0 {
         // Case 3: We have an inequality comparison against the ROWID field.
@@ -1242,7 +1373,11 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
         // "big-null" sort (either ASC NULLS LAST or DESC NULLS FIRST). For cases where the
         // cursor would iterate from the beginning of the index (no start constraints) the
         // range that includes the NULLs is scanned after the rest.
-        if (l_ws_flags & (WHERE_TOP_LIMIT | WHERE_BTM_LIMIT) as u32) == 0 && (l_ws_flags & WHERE_BIGNULL_SORT as u32) != 0 {
+        // (trunk 93f9f2f) do not run WHERE_IN_SEEKSCAN and WHERE_BIGNULL_SORT at the same time
+        if (l_ws_flags & (WHERE_TOP_LIMIT | WHERE_BTM_LIMIT) as u32) == 0
+            && (l_ws_flags & WHERE_IN_SEEKSCAN as u32) == 0
+            && (l_ws_flags & WHERE_BIGNULL_SORT as u32) != 0
+        {
             n_extra_reg = 1;
             b_seek_past_null = true;
             p.n_mem += 1;
@@ -1289,6 +1424,9 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
             z_end_aff = Some(z_start_aff[n_eq as usize..].to_vec());
         }
         let addr_nxt = if reg_bignull != 0 { w.a[i_level].addr_bignull } else { w.a[i_level].addr_nxt };
+        if addr_miss == 0 {
+            addr_miss = addr_nxt;
+        }
 
         let mut start_eq = match p_range_start {
             None => true,
@@ -1338,7 +1476,7 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
                 p.v.add_op2(OP_Integer, 1, reg_bignull);
             }
             if w.a[i_level].reg_filter != 0 {
-                p.v.add_op4_int(OP_Filter, w.a[i_level].reg_filter, addr_nxt, reg_base, n_eq);
+                p.v.add_op4_int(OP_Filter, w.a[i_level].reg_filter, addr_miss, reg_base, n_eq);
                 filter_pull_down(p, w, i_level, addr_nxt, not_ready);
             }
 
@@ -1358,7 +1496,7 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
                     addr_seek_scan = 0;
                 }
             }
-            p.v.add_op4_int(op, i_idx_cur, addr_nxt, reg_base, n_constraint);
+            p.v.add_op4_int(op, i_idx_cur, addr_miss, reg_base, n_constraint);
             if reg_bignull != 0 {
                 let a = p.v.current_addr() + 2;
                 p.v.add_op2(OP_Goto, 0, a);

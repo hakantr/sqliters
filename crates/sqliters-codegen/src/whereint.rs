@@ -307,6 +307,8 @@ pub struct InLoop {
     pub i_base: i32,
     /// Number of prior entries in the key
     pub n_prefix: i32,
+    /// Jump here if RHS value is NULL (trunk 5feff8c)
+    pub lbl_null: i32,
     /// IN Loop terminator. OP_Next or OP_Prev
     pub e_end_loop_op: u8,
 }
@@ -346,6 +348,8 @@ pub struct WhereLevel {
     pub addr_skip: i32,
     /// Jump here to continue with the next loop cycle
     pub addr_cont: i32,
+    /// Delete auto-index entry then same as addrCont (trunk 349d143)
+    pub addr_delete_cont: i32,
     /// First instruction of interior of the loop
     pub addr_first: i32,
     /// Beginning of the body of this loop
