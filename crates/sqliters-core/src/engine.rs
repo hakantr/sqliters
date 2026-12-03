@@ -35675,7 +35675,7 @@ fn conflict_action_to_vtab_mode(act: Option<ConflictAction>) -> sqliters_types::
     }
 }
 
-fn eval_rtreecheck_in_engine(
+pub(crate) fn eval_rtreecheck_in_engine(
     ctx: &mut ExecContext<'_>,
     args: &[RuntimeValue],
 ) -> Result<RuntimeValue> {

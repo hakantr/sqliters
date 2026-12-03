@@ -991,7 +991,8 @@ impl Program {
                 matches!(op.opcode, crate::opcodes::OP_Checkpoint | crate::opcodes::OP_Vacuum)
                     || (op.opcode == crate::opcodes::OP_JournalMode && op.p3 != -1)
                     || matches!(&op.p4, P4::FuncCtx(c)
-                        if matches!(c.p_func.user_data, crate::attach_c::ATTACH_FUNC | crate::attach_c::DETACH_FUNC))
+                        if matches!(c.p_func.user_data, crate::attach_c::ATTACH_FUNC | crate::attach_c::DETACH_FUNC)
+                            || c.p_func.name.eq_ignore_ascii_case("rtreecheck"))
             })
     }
 

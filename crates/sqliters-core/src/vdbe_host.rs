@@ -2340,9 +2340,9 @@ fn read_machine_program(
                 trace(&format!("fallback: {why}"), raw_sql);
                 return Ok(None);
             }
-            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("rtreecheck") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_quotefix"))) {
+            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_quotefix"))) {
                 // (evaluated by the engine's executor, not by the function library)
-                trace("fallback: rtreecheck()", raw_sql);
+                trace("fallback: sqlite_rename_column() / sqlite_rename_quotefix()", raw_sql);
                 return Ok(None);
             }
             if p.n_var as usize != n_param {
@@ -2807,8 +2807,8 @@ pub(crate) fn machine_write_program(
                 trace(&format!("fallback: {why}"), raw_sql);
                 return (WriteRoute::Engine, loaded);
             }
-            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("rtreecheck") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_quotefix"))) {
-                trace("fallback: rtreecheck()", raw_sql);
+            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_quotefix"))) {
+                trace("fallback: sqlite_rename_column() / sqlite_rename_quotefix()", raw_sql);
                 return (WriteRoute::Engine, loaded);
             }
             // (a virtual table the program scans gets C's idxNum / idxStr / argv through
@@ -2881,6 +2881,12 @@ pub(crate) struct MachineHost<'a> {
 }
 
 impl<'a> MachineHost<'a> {
+    /// (rtreecheck() needs the connection's statement context: Program::needs_connection
+    /// runs such a program on WriteHost)
+    fn call_rtreecheck(&mut self, _args: &[RuntimeValue], marker: SqliteError) -> Result<RuntimeValue> {
+        Err(marker)
+    }
+
     pub(crate) fn new(inner: &'a mut ConnectionInner) -> MachineHost<'a> {
         let encoding = inner.effective_encoding();
         MachineHost {
@@ -3029,7 +3035,13 @@ macro_rules! host_common {
                     args, svc.runtime, svc.strict_subtype,
                 );
             }
-            self.svc().call_scalar(&func.name, args)
+            match self.svc().call_scalar(&func.name, args) {
+                // rtreecheck(): rtreeCheckTable runs SQL of its own on the connection
+                Err(e) if e.code == ErrorCode::Internal && e.message == "__sqliters_builtin_rtreecheck__" => {
+                    self.call_rtreecheck(args, e)
+                }
+                r => r,
+            }
         }
 
         fn call_pure_function(
@@ -3061,7 +3073,13 @@ macro_rules! host_common {
             if let Some(result) = svc.functions.call_scalar_with_auxiliary_data(
                 &func.name, args, svc.strict_subtype, auxiliary_data,
             ) {
-                return result;
+                return match result {
+                    // rtreecheck(): rtreeCheckTable runs SQL of its own on the connection
+                    Err(e) if e.code == ErrorCode::Internal && e.message == "__sqliters_builtin_rtreecheck__" => {
+                        self.call_rtreecheck(args, e)
+                    }
+                    r => r,
+                };
             }
             match pure_context {
                 Some(context) => self.call_pure_function(func, args, context),
@@ -3340,6 +3358,11 @@ pub(crate) struct WriteHost<'a, 'c> {
 }
 
 impl WriteHost<'_, '_> {
+    /// rtreecheck(): `rtreeCheckTable` on the connection (rtree.c).
+    fn call_rtreecheck(&mut self, args: &[RuntimeValue], _marker: SqliteError) -> Result<RuntimeValue> {
+        crate::engine::eval_rtreecheck_in_engine(self.ctx, args)
+    }
+
     /// The bookkeeping of C's in-memory schema history that the engine's DDL keeps
     /// (`DatabaseSet::c_note_tbl_hash_change`, `c_note_created`), for a schema change made by
     /// OP_ParseSchema (`created`: the new tables of database `i_db` came from a CREATE
