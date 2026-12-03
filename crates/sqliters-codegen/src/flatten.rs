@@ -137,8 +137,12 @@ fn propagate_constant_expr_rewrite(p: &mut Parse, w: &mut Walker, e: ExprId) -> 
     if w.b1 {
         let op = p.e(e).op;
         if (op >= TK_EQ && op <= TK_GE) || op == TK_IS {
-            let l = p.e(e).p_left;
-            propagate_constant_expr_rewrite_one(p, w, l, false);
+            // (trunk a421680) not into the LHS when the RHS has TEXT affinity
+            let r = p.e(e).p_right;
+            if sqlite3_expr_affinity(p, r) != SQLITE_AFF_TEXT {
+                let l = p.e(e).p_left;
+                propagate_constant_expr_rewrite_one(p, w, l, false);
+            }
             let l = p.e(e).p_left;
             if sqlite3_expr_affinity(p, l) != SQLITE_AFF_TEXT {
                 let r = p.e(e).p_right;
