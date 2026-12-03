@@ -4967,14 +4967,16 @@ impl VirtualCursor for PragmaVTabCursor {
         if col_idx < self.spec.visible_cols {
             return Ok(row.get(col_idx).cloned().unwrap_or(Value::Null));
         }
+        // pragmaVtabColumn(): "int k = i - pTab->iHidden; if( (pTab->pName->mPragFlg &
+        // PragFlg_Result1)==0 ) k++; sqlite3_result_text(ctx, pCsr->azArg[k], ...)" (trunk
+        // 2439a84: a schema-only pragma reads its schema from azArg[1]); azArg[] holds the
+        // text of the arguments
+        let text = |v: &Value| if v.is_null() { Value::Null } else { Value::Text(v.to_text_lossy()) };
         if self.spec.has_arg && col_idx == self.spec.visible_cols {
-            return Ok(self.arg_val.clone());
+            return Ok(text(&self.arg_val));
         }
         if self.spec.has_schema && col_idx == self.spec.visible_cols + usize::from(self.spec.has_arg) {
-            // pragma.c:3048–3051 indexes azArg by the hidden-column offset.
-            // Schema-only pragmas store their input in azArg[1], while this
-            // column reads azArg[0]. Preserve C's NULL result.
-            return Ok(if self.spec.has_arg { self.schema_val.clone() } else { self.arg_val.clone() });
+            return Ok(text(&self.schema_val));
         }
         Ok(Value::Null)
     }
