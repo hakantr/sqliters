@@ -12,6 +12,7 @@
 #![allow(clippy::collapsible_if, clippy::collapsible_else_if, clippy::needless_range_loop, clippy::manual_range_contains)]
 
 pub mod alter;
+pub mod auth;
 pub mod analyze;
 pub mod build;
 pub mod build_tab;

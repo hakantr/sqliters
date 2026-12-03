@@ -128,17 +128,6 @@ pub fn sqlite3_materialize_view(p: &mut Parse, view: TableId, where_: ExprId, or
 /// ```
 pub fn sqlite3_delete_from(p: &mut Parse, tab_list: SrcListId, where_: ExprId, order_by: ExprListId, limit: ExprId) {
     let _ = (order_by, limit);
-    let mut i_data_cur = 0; // VDBE cursor for the canonical data source
-    let mut i_idx_cur = 0; // Cursor number of the first index
-    let mut mem_cnt = 0; // Memory cell used for change counting
-    let mut ai_cur_one_pass = [-1i32; 2]; // The write cursors opened by WHERE_ONEPASS
-    let mut i_pk = 0; // First of nPk registers holding PRIMARY KEY value
-    let mut n_pk: i32 = 1; // Number of columns in the PRIMARY KEY
-    let mut i_eph_cur = 0; // Ephemeral table holding all primary key values
-    let mut i_row_set = 0; // Register for rowset of rows to delete
-    let mut addr_bypass = 0; // Address of jump over the delete logic
-    let mut addr_loop = 0; // Top of the delete loop
-    let mut addr_eph_open = 0; // Instruction to open the Ephemeral table
 
     if p.n_err != 0 {
         return;
@@ -159,7 +148,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, tab_list: SrcListId, where_: ExprId, o
         return;
     }
     let is_view = p.tab(tab).is_view();
-    let mut b_complex = !trigger.is_empty() || crate::fkey::sqlite3_fk_required(p, tab, None, false) != 0;
+    let b_complex = !trigger.is_empty() || crate::fkey::sqlite3_fk_required(p, tab, None, false) != 0;
 
     // (sqlite3LimitWhere: SQLITE_ENABLE_UPDATE_DELETE_LIMIT is not part of the reference
     // build; the DELETE grammar has no ORDER BY / LIMIT)
@@ -173,8 +162,13 @@ pub fn sqlite3_delete_from(p: &mut Parse, tab_list: SrcListId, where_: ExprId, o
         return;
     }
     let i_db = p.tab(tab).i_db;
-    // (sqlite3AuthCheck(pParse, SQLITE_DELETE, ...): statements of a connection with an
-    // authorizer are not given to the generator, rcauth==SQLITE_OK)
+    let rcauth = {
+        let (z_tab, z_db) = (p.tab(tab).z_name.clone(), p.db.a_db[i_db as usize].z_db_s_name.clone());
+        crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_DELETE, Some(&z_tab), None, Some(&z_db))
+    };
+    if rcauth == crate::auth::SQLITE_DENY {
+        return;
+    }
 
     // Assign cursor numbers to the table and all its indices.
     let i_tab_cur = p.n_tab;
@@ -182,6 +176,48 @@ pub fn sqlite3_delete_from(p: &mut Parse, tab_list: SrcListId, where_: ExprId, o
     p.n_tab += 1;
     let n_idx = p.tab(tab).p_index.len() as i32;
     p.n_tab += n_idx;
+
+    // Start the view context ("sqlite3AuthContextPush(pParse, &sContext, pTab->zName)"); every
+    // exit from here on pops it (delete_from_cleanup)
+    let auth_ctx = if is_view {
+        let z = p.tab(tab).z_name.clone();
+        Some(crate::auth::sqlite3_auth_context_push(p, Some(&z)))
+    } else {
+        None
+    };
+    delete_from_body(p, tab, tab_list, where_, &trigger, is_view, b_complex, i_db, i_tab_cur, rcauth);
+    if let Some(saved) = auth_ctx {
+        crate::auth::sqlite3_auth_context_pop(p, saved);
+    }
+}
+
+/// The code generation of [`sqlite3_delete_from`] once the authorizer allowed it (the part
+/// of sqlite3DeleteFrom() between sqlite3AuthContextPush and delete_from_cleanup).
+#[allow(clippy::too_many_arguments)]
+fn delete_from_body(
+    p: &mut Parse,
+    tab: TableId,
+    tab_list: SrcListId,
+    where_: ExprId,
+    trigger: &[TriggerId],
+    is_view: bool,
+    mut b_complex: bool,
+    i_db: i32,
+    i_tab_cur: i32,
+    rcauth: i32,
+) {
+    let n_idx = p.tab(tab).p_index.len() as i32;
+    let mut i_data_cur = 0; // VDBE cursor for the canonical data source
+    let mut i_idx_cur = 0; // Cursor number of the first index
+    let mut mem_cnt = 0; // Memory cell used for change counting
+    let mut ai_cur_one_pass = [-1i32; 2]; // The write cursors opened by WHERE_ONEPASS
+    let mut i_pk = 0; // First of nPk registers holding PRIMARY KEY value
+    let mut n_pk: i32 = 1; // Number of columns in the PRIMARY KEY
+    let mut i_eph_cur = 0; // Ephemeral table holding all primary key values
+    let mut i_row_set = 0; // Register for rowset of rows to delete
+    let mut addr_bypass = 0; // Address of jump over the delete logic
+    let mut addr_loop = 0; // Top of the delete loop
+    let mut addr_eph_open = 0; // Instruction to open the Ephemeral table
 
     // Begin generating code.
     sqlite3_get_vdbe(p);
@@ -212,7 +248,10 @@ pub fn sqlite3_delete_from(p: &mut Parse, tab_list: SrcListId, where_: ExprId, o
 
     // Special case: A DELETE without a WHERE clause deletes everything. It is easier just to
     // erase the whole table.
-    if where_.is_null() && !b_complex && !p.tab(tab).is_virtual() {
+    // "rcauth==SQLITE_OK": R-17228-37124, if the callback returns SQLITE_IGNORE for
+    // SQLITE_DELETE the DELETE proceeds, but the truncate optimization is disabled and all
+    // rows are deleted individually
+    if rcauth == SQLITE_OK && where_.is_null() && !b_complex && !p.tab(tab).is_virtual() {
         debug_assert!(!is_view);
         let (tnum, z_name, has_rowid) = {
             let t = p.tab(tab);

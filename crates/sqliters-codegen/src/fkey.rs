@@ -516,13 +516,20 @@ pub fn sqlite3_fk_check(p: &mut Parse, tab: TableId, reg_old: i32, reg_new: i32,
             Some(a) => a,
             None => vec![fkey.a_col[0].0],
         };
-        for c in ai_col.iter_mut().take(fkey.a_col.len()) {
-            if *c == p.tab(tab).i_p_key as i32 {
-                *c = -1;
+        for i in 0..fkey.a_col.len().min(ai_col.len()) {
+            if ai_col[i] == p.tab(tab).i_p_key as i32 {
+                ai_col[i] = -1;
             }
-            // (sqlite3AuthReadCol: no authorizer)
+            // "Request permission to read the parent key columns. If the authorization
+            // callback returns SQLITE_IGNORE, behave as if any values read from the parent
+            // table are NULL."
+            if p.db.x_auth {
+                let i_col = if idx.nn() { p.idx(idx).ai_column[i] as usize } else { p.tab(to).i_p_key as usize };
+                let (z_to, z_col) = (p.tab(to).z_name.clone(), p.tab(to).a_col[i_col].z_cn_name.clone());
+                let rcauth = crate::auth::sqlite3_auth_read_col(p, &z_to, &z_col, i_db as usize);
+                b_ignore = rcauth == crate::auth::SQLITE_IGNORE;
+            }
         }
-        let _ = &mut b_ignore;
 
         // Take a shared-cache advisory read-lock on the parent table. Allocate a cursor
         // to use for scanning the parent table.
@@ -766,7 +773,7 @@ fn fk_action_trigger(p: &mut Parse, tab: TableId, f: FkRef, changes: ExprListId)
                 let dflt = if cf & COLFLAG_GENERATED as u16 != 0 {
                     ExprId::NULL
                 } else {
-                    crate::build_tab::sqlite3_column_expr(p, from, i_from_col as usize)
+                    crate::auth::sqlite3_column_expr_auth(p, from, i_from_col as usize)
                 };
                 new = if dflt.nn() { sqlite3_expr_dup(p, dflt, 0) } else { sqlite3_expr_alloc_str(p, TK_NULL, None, 0) };
             } else {

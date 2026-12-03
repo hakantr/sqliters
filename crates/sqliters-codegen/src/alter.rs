@@ -148,7 +148,13 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
         p.error_msg(format!("view {n} may not be altered"));
         return;
     }
-    // (sqlite3AuthCheck: the generator is not used with an authorizer)
+    // Invoke the authorization callback.
+    {
+        let z_tab = p.tab(tab).z_name.clone();
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ALTER_TABLE, Some(&z_db), Some(&z_tab), None) != SQLITE_OK {
+            return;
+        }
+    }
 
     if crate::select::sqlite3_view_get_column_names(p, tab) != 0 {
         return;
@@ -287,7 +293,13 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
     let col = p.tab(new).a_col[n_col - 1].clone();
     let mut dflt = crate::build_tab::sqlite3_column_expr(p, new, n_col - 1);
     let tab = crate::schema::sqlite3_find_table(p, &z_tab, Some(&z_db));
-    // (sqlite3AuthCheck: the generator is not used with an authorizer)
+    // Invoke the authorization callback.
+    {
+        let z_tab = p.tab(tab).z_name.clone();
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ALTER_TABLE, Some(&z_db), Some(&z_tab), None) != SQLITE_OK {
+            return;
+        }
+    }
 
     // Check that the new column is not specified as PRIMARY KEY or UNIQUE. If there is a
     // NOT NULL constraint, then the default value for the new column must not be NULL.
@@ -515,7 +527,13 @@ pub fn sqlite3_alter_rename_column(p: &mut Parse, src: SrcListId, old: &Token, n
     // Which schema holds the table to be altered
     let i_schema = p.tab(tab).i_db;
     let z_db = p.db.a_db[i_schema as usize].z_db_s_name.clone();
-    // (sqlite3AuthCheck: the generator is not used with an authorizer)
+    // Invoke the authorization callback.
+    {
+        let z_tab = p.tab(tab).z_name.clone();
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ALTER_TABLE, Some(&z_db), Some(&z_tab), None) != SQLITE_OK {
+            return;
+        }
+    }
 
     // Make sure the old name really is a column name in the table to be altered. Set iCol to
     // be the index of the column being renamed
@@ -645,7 +663,13 @@ pub fn sqlite3_alter_drop_column(p: &mut Parse, src: SrcListId, name: &Token) {
     // Edit the sqlite_schema table
     let i_db = p.tab(tab).i_db;
     let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
-    // (sqlite3AuthCheck: the generator is not used with an authorizer)
+    // Invoke the authorization callback.
+    {
+        let z_tab = p.tab(tab).z_name.clone();
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ALTER_TABLE, Some(&z_db), Some(&z_tab), Some(&z_col)) != SQLITE_OK {
+            return;
+        }
+    }
     rename_test_schema(p, &z_db, i_db == 1, "", 0);
     rename_fix_quotes(p, &z_db, i_db == 1);
     let z_tab = p.tab(tab).z_name.clone();
@@ -746,13 +770,19 @@ fn alter_find_col(p: &mut Parse, tab: TableId, col: &Token) -> Option<i32> {
         p.error_msg(format!("no such column: {z_name}"));
         return None;
     }
-    // (sqlite3AuthCheck: the generator is not used with an authorizer)
+    // "if( sqlite3AuthCheck(pParse, SQLITE_ALTER_TABLE, zDb, pTab->zName, zCol) ){ pTab = 0; }"
+    // - pTab is a local: a denial leaves its error and the caller goes on
+    {
+        let z_db = p.db.a_db[p.tab(tab).i_db as usize].z_db_s_name.clone();
+        let (z_tab, z_col) = (p.tab(tab).z_name.clone(), p.tab(tab).a_col[i_col as usize].z_cn_name.clone());
+        crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ALTER_TABLE, Some(&z_db), Some(&z_tab), Some(&z_col));
+    }
     Some(i_col)
 }
 
 /// `alterFindTable(pParse, pSrc, piDb, pzDb, bAuth)`: find the table named by pSrc; it must be
 /// an ordinary table that may be altered.
-fn alter_find_table(p: &mut Parse, src: SrcListId) -> Option<(TableId, i32, String)> {
+fn alter_find_table(p: &mut Parse, src: SrcListId, b_auth: bool) -> Option<(TableId, i32, String)> {
     let tab = crate::schema::sqlite3_locate_table_item(p, 0, src, 0);
     if tab.is_null() {
         return None;
@@ -761,6 +791,12 @@ fn alter_find_table(p: &mut Parse, src: SrcListId) -> Option<(TableId, i32, Stri
     let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
     if is_real_table(p, tab, 2) || is_alterable_table(p, tab) {
         return None;
+    }
+    if b_auth {
+        let z_tab = p.tab(tab).z_name.clone();
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ALTER_TABLE, Some(&z_db), Some(&z_tab), None) != SQLITE_OK {
+            return None;
+        }
     }
     Some((tab, i_db, z_db))
 }
@@ -773,7 +809,7 @@ pub fn sqlite3_alter_drop_constraint(
     cons: Option<&Token>,
     col: Option<&Token>,
 ) {
-    let Some((tab, i_db, z_db)) = alter_find_table(p, src) else {
+    let Some((tab, i_db, z_db)) = alter_find_table(p, src, cons.is_some()) else {
         return;
     };
     let z_arg = if let Some(c) = cons {
@@ -832,7 +868,7 @@ fn alter_rtrim_fragment(z: &[u8]) -> usize {
 /// `sqlite3AlterSetNotNull(pParse, pSrc, pCol, pFirst)`: ALTER TABLE pSrc ALTER COLUMN pCol
 /// SET NOT NULL ... (pFirst is the NOT token).
 pub fn sqlite3_alter_set_not_null(p: &mut Parse, src: SrcListId, col: &Token, first: &Token) {
-    let Some((tab, i_db, z_db)) = alter_find_table(p, src) else {
+    let Some((tab, i_db, z_db)) = alter_find_table(p, src, false) else {
         return;
     };
     let Some(i_col) = alter_find_col(p, tab, col) else {
@@ -888,7 +924,7 @@ pub fn sqlite3_alter_add_constraint(
     z_expr: (usize, usize),
     e: ExprId,
 ) {
-    let Some((tab, i_db, z_db)) = alter_find_table(p, src) else {
+    let Some((tab, i_db, z_db)) = alter_find_table(p, src, true) else {
         return;
     };
 

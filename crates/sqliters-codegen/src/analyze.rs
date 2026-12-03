@@ -163,7 +163,14 @@ fn analyze_one_table(
         return;
     }
     let i_db = p.tab(tab).i_db;
-    // (sqlite3AuthCheck(SQLITE_ANALYZE): the generator is not used with an authorizer)
+    {
+        let (z_tab, z_db) = (p.tab(tab).z_name.clone(), p.db.a_db[i_db as usize].z_db_s_name.clone());
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ANALYZE, Some(&z_tab), None, Some(&z_db))
+            != SQLITE_OK
+        {
+            return;
+        }
+    }
 
     // Establish a read-lock on the table at the shared-cache level. Open a read-only cursor
     // on the table. Also allocate a cursor number to use for scanning indexes (iIdxCur). No

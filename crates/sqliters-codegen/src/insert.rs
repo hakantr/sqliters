@@ -363,7 +363,14 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
         return;
     }
     let i_db = p.tab(tab).i_db;
-    // (sqlite3AuthCheck(pParse, SQLITE_INSERT, ...): no authorizer)
+    {
+        let (z_tab, z_db) = (p.tab(tab).z_name.clone(), p.db.a_db[i_db as usize].z_db_s_name.clone());
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_INSERT, Some(&z_tab), None, Some(&z_db))
+            != SQLITE_OK
+        {
+            return;
+        }
+    }
     let without_rowid = !p.tab(tab).has_rowid();
 
     // Figure out if we have any triggers and if the table being inserted into is a view
@@ -719,7 +726,7 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
                 } else if column.is_null() {
                     // Hidden columns that are not explicitly named in the INSERT get their
                     // default value
-                    let x = crate::build_tab::sqlite3_column_expr(p, tab, i as usize);
+                    let x = crate::auth::sqlite3_column_expr_auth(p, tab, i as usize);
                     sqlite3_expr_code_factorable(p, x, i_reg_store);
                     i += 1;
                     i_reg_store += 1;
@@ -730,7 +737,7 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
                 let j = a_tab_col_map[i as usize];
                 if j == 0 {
                     // A column not named in the insert column list gets its default value
-                    let x = crate::build_tab::sqlite3_column_expr(p, tab, i as usize);
+                    let x = crate::auth::sqlite3_column_expr_auth(p, tab, i as usize);
                     sqlite3_expr_code_factorable(p, x, i_reg_store);
                     i += 1;
                     i_reg_store += 1;
@@ -739,7 +746,7 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
                 k = j - 1;
             } else if n_column == 0 {
                 // This is INSERT INTO ... DEFAULT VALUES. Load the default value.
-                let x = crate::build_tab::sqlite3_column_expr(p, tab, i as usize);
+                let x = crate::auth::sqlite3_column_expr_auth(p, tab, i as usize);
                 sqlite3_expr_code_factorable(p, x, i_reg_store);
                 i += 1;
                 i_reg_store += 1;
@@ -1058,7 +1065,7 @@ pub fn sqlite3_generate_constraint_checks(
                     OE_Replace => {
                         let addr1 = p.v.add_op1(OP_NotNull, i_reg);
                         n_seen_replace += 1;
-                        let x = crate::build_tab::sqlite3_column_expr(p, tab, i as usize);
+                        let x = crate::auth::sqlite3_column_expr_auth(p, tab, i as usize);
                         sqlite3_expr_code_copy(p, x, i_reg);
                         p.v.jump_here(addr1);
                     }
@@ -1887,8 +1894,19 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
     if (p.db.flags & SQLITE_CountRows) != 0 {
         return false; // xfer opt does not play well with PRAGMA count_changes
     }
-    // (db->xAuth: statements of a connection with an authorizer are not given to the
-    // generator)
+    if p.db.x_auth {
+        let i_db = p.tab(src).i_db;
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_SELECT, None, None, None) != SQLITE_OK {
+            return false;
+        }
+        let z_src = p.tab(src).z_name.clone();
+        for i in 0..p.tab(src).a_col.len() {
+            let z_col = p.tab(src).a_col[i].z_cn_name.clone();
+            if crate::auth::sqlite3_auth_read_col(p, &z_src, &z_col, i_db as usize) != SQLITE_OK {
+                return false;
+            }
+        }
+    }
 
     // If we get this far, it means that the xfer optimization is at least a possibility,
     // though it might not work if the destination has a UNIQUE index or the destination is

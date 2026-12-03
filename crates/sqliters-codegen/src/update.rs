@@ -261,7 +261,21 @@ pub fn sqlite3_update(
             p.check_schema = true;
             return;
         }
-        // (sqlite3AuthCheck(pParse, SQLITE_UPDATE, ...): no authorizer)
+        {
+            let z_tab = p.tab(tab).z_name.clone();
+            let z_col = if j < 0 { "ROWID".to_owned() } else { p.tab(tab).a_col[j as usize].z_cn_name.clone() };
+            let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
+            let rc = crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_UPDATE, Some(&z_tab), Some(&z_col), Some(&z_db));
+            if rc != SQLITE_OK {
+                if rc == crate::auth::SQLITE_DENY {
+                    return;
+                } else if j < 0 || j == p.tab(tab).i_p_key as i32 {
+                    chng_rowid = false;
+                } else {
+                    a_x_ref[j as usize] = -1;
+                }
+            }
+        }
     }
     let chng_key = chng_rowid || chng_pk;
 
@@ -367,6 +381,23 @@ pub fn sqlite3_update(
         p.n_mem += n_col as i32;
     }
 
+    // Start the view context ("sqlite3AuthContextPush(pParse, &sContext, pTab->zName)");
+    // every exit from here on pops it (update_cleanup)
+    let mut auth_ctx = if is_view {
+        let z = p.tab(tab).z_name.clone();
+        Some(crate::auth::sqlite3_auth_context_push(p, Some(&z)))
+    } else {
+        None
+    };
+    macro_rules! update_cleanup {
+        () => {{
+            if let Some(saved) = auth_ctx.take() {
+                crate::auth::sqlite3_auth_context_pop(p, saved);
+            }
+            return;
+        }};
+    }
+
     // If we are trying to update a view, realize that view into an ephemeral table.
     if n_change_from == 0 && is_view {
         sqlite3_materialize_view(p, tab, where_, ExprListId::NULL, ExprId::NULL, i_data_cur);
@@ -374,12 +405,12 @@ pub fn sqlite3_update(
 
     // Resolve the column names in all the expressions in the WHERE clause.
     if n_change_from == 0 && crate::resolve::sqlite3_resolve_expr_names(p, snc, where_) != 0 {
-        return;
+        update_cleanup!();
     }
 
     if p.tab(tab).is_virtual() {
         update_virtual_table(p, tab_list, tab, changes, row_id_expr, &a_x_ref, where_, on_error);
-        return;
+        update_cleanup!();
     }
 
     // Jump to labelBreak to abandon further processing of this UPDATE
@@ -458,7 +489,7 @@ pub fn sqlite3_update(
                 flags |= WHERE_ONEPASS_MULTIROW as u16;
             }
             let Some(w) = crate::where_::sqlite3_where_begin(p, tab_list, where_, ExprListId::NULL, ExprListId::NULL, SelectId::NULL, flags, i_idx_cur) else {
-                return;
+                update_cleanup!();
             };
 
             // A one-pass strategy that might update more than one row may not be used if
@@ -803,6 +834,9 @@ pub fn sqlite3_update(
     // Return the number of rows that were changed, if we are tracking that information.
     if reg_row_count != 0 {
         crate::delete::sqlite3_code_change_count(p, reg_row_count, "rows updated");
+    }
+    if let Some(saved) = auth_ctx.take() {
+        crate::auth::sqlite3_auth_context_pop(p, saved);
     }
 }
 

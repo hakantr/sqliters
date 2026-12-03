@@ -226,8 +226,24 @@ pub fn sqlite3_start_table(
         p.check_schema = true;
         return;
     }
-    // (if( db->init.iDb==1 ) isTemp = 1: only read by the authorizer; sqlite3AuthCheck: the
-    // generator is not used with an authorizer)
+    // "if( db->init.iDb==1 ) isTemp = 1;"
+    let is_temp = is_temp || p.init_i_db == 1;
+    {
+        use crate::auth::*;
+        const A_CODE: [i32; 4] =
+            [SQLITE_CREATE_TABLE, SQLITE_CREATE_TEMP_TABLE, SQLITE_CREATE_VIEW, SQLITE_CREATE_TEMP_VIEW];
+        // (goto begin_table_error: "pParse->checkSchema = 1;")
+        let schema_table = schema_table(i32::from(is_temp));
+        if sqlite3_auth_check(p, SQLITE_INSERT, Some(schema_table), None, Some(&z_db)) != SQLITE_OK {
+            p.check_schema = true;
+            return;
+        }
+        let code = A_CODE[usize::from(is_temp) + 2 * usize::from(is_view)];
+        if !is_virtual && sqlite3_auth_check(p, code, Some(&z_name), None, Some(&z_db)) != SQLITE_OK {
+            p.check_schema = true;
+            return;
+        }
+    }
 
     // Make sure the new table name does not collide with an existing index or table name in
     // the same database. Note that the name collision checks are skipped while the schema is
@@ -451,6 +467,11 @@ pub fn sqlite3_add_default_value(p: &mut Parse, e: ExprId, z_start: usize, z_end
         let x = p.new_expr(x);
         let dflt = sqlite3_expr_dup(p, x, EXPRDUP_REDUCE);
         sqlite3_column_set_expr(p, tab, i_col, dflt);
+        // "Reject unauthorized functions from DEFAULT clauses": "if( db->init.busy==0 &&
+        // db->xAuth!=0 ){ sqlite3FuncAuth(pParse, pExpr); }"
+        if !p.db.init_busy && p.db.x_auth {
+            crate::auth::sqlite3_func_auth(p, e);
+        }
     }
     if p.in_rename_object() {
         crate::rename::sqlite3_rename_expr_unmap(p, e);
@@ -1448,6 +1469,20 @@ pub fn sqlite3_create_index(
         // turns "sqlite_autoindex..." into "sqlite_butoindex...".
         let prefix = if p.e_parse_mode != PARSE_MODE_NORMAL as u8 { "sqlite_butoindex" } else { "sqlite_autoindex" };
         z_name = format!("{prefix}_{}_{}", p.tab(tab).z_name, n);
+    }
+
+    // Check for authorization to create an index.
+    if !p.in_rename_object() {
+        use crate::auth::*;
+        let z_db = p.db.a_db[i_db].z_db_s_name.clone();
+        if sqlite3_auth_check(p, SQLITE_INSERT, Some(schema_table(i_db as i32)), None, Some(&z_db)) != SQLITE_OK {
+            return;
+        }
+        let code = if i_db == 1 { SQLITE_CREATE_TEMP_INDEX } else { SQLITE_CREATE_INDEX };
+        let z_tab = p.tab(tab).z_name.clone();
+        if sqlite3_auth_check(p, code, Some(&z_name), Some(&z_tab), Some(&z_db)) != SQLITE_OK {
+            return;
+        }
     }
 
     // If pList==0, it means this routine was called to make a primary key out of the last

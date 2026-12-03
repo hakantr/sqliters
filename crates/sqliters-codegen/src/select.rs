@@ -1754,7 +1754,11 @@ pub fn sqlite3_view_get_column_names(p: &mut Parse, tab: TableId) -> i32 {
         let ssrc = p.s(sel).p_src;
         sqlite3_src_list_assign_cursors(p, ssrc);
         p.tabm(tab).view_busy = true;
+        // "xAuth = db->xAuth; db->xAuth = 0; pSelTab = sqlite3ResultSetOfSelect(...);
+        // db->xAuth = xAuth;"
+        let x_auth = std::mem::replace(&mut p.db.x_auth, false);
         let sel_tab = sqlite3_result_set_of_select(p, sel, SQLITE_AFF_NONE);
+        p.db.x_auth = x_auth;
         p.n_tab = n_tab;
         p.n_select = n_select;
         if sel_tab.is_null() {
@@ -2843,7 +2847,10 @@ fn generate_with_recursive_query(p: &mut Parse, sel: SelectId, dest: &mut Select
         return;
     }
 
-    // (sqlite3AuthCheck(pParse, SQLITE_RECURSIVE, ...): authorization is done by the engine)
+    // Obtain authorization to do a recursive query
+    if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_RECURSIVE, None, None, None) != SQLITE_OK {
+        return;
+    }
 
     // Process the LIMIT and OFFSET clauses, if they exist
     let addr_break = p.v.make_label();
@@ -3795,7 +3802,9 @@ pub fn sqlite3_select(p: &mut Parse, sel: SelectId, dest: &mut SelectDest) -> i3
     if sel.is_null() || p.n_err != 0 {
         return 1;
     }
-    // (sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0): the engine authorizes)
+    if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_SELECT, None, None, None) != SQLITE_OK {
+        return 1;
+    }
     let mut b_pop = true;
     let rc = sqlite3_select_body(p, sel, dest, &mut b_pop);
     // select_end:
@@ -4086,8 +4095,22 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
     //
     // tag-select-0400
     for i in 0..p.src(tab_list).a.len() {
-        // (Authorize unreferenced tables: sqlite3AuthCheck(pParse, SQLITE_READ, ...): the
-        // engine authorizes. tag-select-0410)
+        // Authorize unreferenced tables: issue SQLITE_READ authorizations with a fake column
+        // name ("") for any table that appears in the FROM clause without any column of it
+        // being used. tag-select-0410
+        {
+            let it = &p.src(tab_list).a[i];
+            if it.col_used == 0 && let Some(z_name) = it.z_name.clone() {
+                let z_db = if it.fixed_schema {
+                    Some(p.db.a_db[it.i_fixed_db as usize].z_db_s_name.clone())
+                } else if it.is_subquery {
+                    None
+                } else {
+                    it.z_database.clone()
+                };
+                crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_READ, Some(&z_name), Some(""), z_db.as_deref());
+            }
+        }
 
         // Generate code for all sub-queries in the FROM clause
         if !p.src(tab_list).a[i].is_subquery {
@@ -4134,6 +4157,10 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
         if p.n_err != 0 {
             return rc;
         }
+
+        // "zSavedAuthContext = pParse->zAuthContext; pParse->zAuthContext = pItem->zName;"
+        let item_name = p.src(tab_list).a[i].z_name.clone();
+        let saved_auth_context = std::mem::replace(&mut p.z_auth_context, item_name);
 
         // Generate byte-code to implement the subquery tag-select-0480
         if from_clause_term_can_be_coroutine(p, tab_list, i, p.s(sel).sel_flags) {
@@ -4234,9 +4261,11 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
             }
         }
         if p.n_err != 0 {
+            p.z_auth_context = saved_auth_context;
             return rc;
         }
         p.n_height -= sqlite3_select_expr_height(p, sel);
+        p.z_auth_context = saved_auth_context;
     }
 
     // Various elements of the SELECT copied into local variables for convenience

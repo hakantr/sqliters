@@ -472,8 +472,16 @@ pub fn sqlite3_refill_index(p: &mut Parse, ix: IndexId, mem_root_page: i32) {
     let i_idx = p.n_tab;
     p.n_tab += 1;
     let i_db = p.idx(ix).i_db;
-    // (sqlite3AuthCheck(SQLITE_REINDEX): the generator is not used with an authorizer;
-    // sqlite3TableLock: shared-cache table locks are not used)
+    {
+        let z_name = p.idx(ix).z_name.clone();
+        let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_REINDEX, Some(&z_name), None, Some(&z_db))
+            != SQLITE_OK
+        {
+            return;
+        }
+    }
+    // (sqlite3TableLock: shared-cache table locks are not used)
     crate::select::sqlite3_get_vdbe(p);
     let tnum: i32 = if mem_root_page >= 0 {
         mem_root_page
@@ -841,7 +849,33 @@ pub fn sqlite3_drop_table(p: &mut Parse, name: SrcListId, is_view: bool, no_err:
     if p.tab(tab).is_virtual() && crate::select::sqlite3_view_get_column_names(p, tab) != 0 {
         return;
     }
-    // (sqlite3AuthCheck: the generator is not used with an authorizer)
+    {
+        use crate::auth::*;
+        let z_tab = schema_table(i_db);
+        let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
+        let mut z_arg2: Option<String> = None;
+        if sqlite3_auth_check(p, SQLITE_DELETE, Some(z_tab), None, Some(&z_db)) != SQLITE_OK {
+            return;
+        }
+        let code = if is_view {
+            if i_db == 1 { SQLITE_DROP_TEMP_VIEW } else { SQLITE_DROP_VIEW }
+        } else if p.tab(tab).is_virtual() {
+            // "zArg2 = sqlite3GetVTable(db, pTab)->pMod->zName;"
+            z_arg2 = crate::vtab::sqlite3_get_vtable(p, tab).map(|v| v.module_name.clone());
+            SQLITE_DROP_VTABLE
+        } else if i_db == 1 {
+            SQLITE_DROP_TEMP_TABLE
+        } else {
+            SQLITE_DROP_TABLE
+        };
+        let z_name = p.tab(tab).z_name.clone();
+        if sqlite3_auth_check(p, code, Some(&z_name), z_arg2.as_deref(), Some(&z_db)) != SQLITE_OK {
+            return;
+        }
+        if sqlite3_auth_check(p, SQLITE_DELETE, Some(&z_name), None, Some(&z_db)) != SQLITE_OK {
+            return;
+        }
+    }
     if table_may_not_be_dropped(p, tab) {
         let n = p.tab(tab).z_name.clone();
         p.error_msg(format!("table {n} may not be dropped"));
@@ -899,7 +933,19 @@ pub fn sqlite3_drop_index(p: &mut Parse, name: SrcListId, if_exists: bool) {
         return;
     }
     let i_db = p.idx(ix).i_db;
-    // (sqlite3AuthCheck: the generator is not used with an authorizer)
+    {
+        use crate::auth::*;
+        let tab = p.idx(ix).p_table;
+        let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
+        if sqlite3_auth_check(p, SQLITE_DELETE, Some(schema_table(i_db)), None, Some(&z_db)) != SQLITE_OK {
+            return;
+        }
+        let code = if i_db == 1 { SQLITE_DROP_TEMP_INDEX } else { SQLITE_DROP_INDEX };
+        let (z_idx, z_tab) = (p.idx(ix).z_name.clone(), p.tab(tab).z_name.clone());
+        if sqlite3_auth_check(p, code, Some(&z_idx), Some(&z_tab), Some(&z_db)) != SQLITE_OK {
+            return;
+        }
+    }
 
     // Generate code to remove the index and from the schema table
     crate::select::sqlite3_get_vdbe(p);
@@ -975,7 +1021,25 @@ pub fn sqlite3_drop_trigger_ptr(p: &mut Parse, trig: TriggerId) {
         let t = p.trig(trig);
         (t.i_schema, t.z_name.clone().unwrap_or_default())
     };
-    // (tableOfTrigger + sqlite3AuthCheck: the generator is not used with an authorizer)
+    // "pTable = tableOfTrigger(pTrigger)": sqlite3HashFind(&pTrigger->pTabSchema->tblHash,
+    // pTrigger->table)
+    let (z_table, i_tab_schema) = (p.trig(trig).table.clone(), p.trig(trig).i_tab_schema);
+    let table = if i_tab_schema >= 0 && (i_tab_schema as usize) < p.a_schema.len() {
+        p.a_schema[i_tab_schema as usize].tbl_hash.get(&z_table.to_ascii_lowercase()).copied()
+    } else {
+        None
+    };
+    if let Some(table) = table {
+        use crate::auth::*;
+        let code = if i_db == 1 { SQLITE_DROP_TEMP_TRIGGER } else { SQLITE_DROP_TRIGGER };
+        let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
+        let z_tab_name = p.tab(table).z_name.clone();
+        if sqlite3_auth_check(p, code, Some(&z_name), Some(&z_tab_name), Some(&z_db)) != SQLITE_OK
+            || sqlite3_auth_check(p, SQLITE_DELETE, Some(schema_table(i_db)), None, Some(&z_db)) != SQLITE_OK
+        {
+            return;
+        }
+    }
 
     // Generate code to destroy the database record of the trigger.
     crate::select::sqlite3_get_vdbe(p);
@@ -1210,8 +1274,18 @@ fn code_attach(
     {
         return;
     }
-    // (sqlite3AuthCheck(SQLITE_ATTACH / SQLITE_DETACH): the generator is not used with an
-    // authorizer)
+    // "if( ALWAYS(pAuthArg) ){ ... zAuthArg = pAuthArg->op==TK_STRING ? pAuthArg->u.zToken : 0;
+    // rc = sqlite3AuthCheck(pParse, type, zAuthArg, 0, 0); if(rc!=SQLITE_OK ) goto attach_end; }"
+    // (pAuthArg: the file name of ATTACH, the schema name of DETACH)
+    let auth_arg = if is_attach { filename } else { key };
+    if auth_arg.nn() {
+        let z_auth_arg =
+            if p.e(auth_arg).op == TK_STRING as u8 { Some(p.e(auth_arg).tok().to_owned()) } else { None };
+        let code = if is_attach { crate::auth::SQLITE_ATTACH } else { crate::auth::SQLITE_DETACH };
+        if crate::auth::sqlite3_auth_check(p, code, z_auth_arg.as_deref(), None, None) != SQLITE_OK {
+            return;
+        }
+    }
     crate::select::sqlite3_get_vdbe(p);
     let reg_args = crate::expr::sqlite3_get_temp_range(p, 4);
     crate::exprcode::sqlite3_expr_code(p, filename, reg_args);

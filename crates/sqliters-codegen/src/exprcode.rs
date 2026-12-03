@@ -1160,8 +1160,9 @@ pub fn sqlite3_column_default(p: &mut Parse, tab: TableId, i: i32, i_reg: i32) {
         (c.i_dflt != 0, c.affinity)
     };
     if has_dflt {
-        // sqlite3ValueFromExpr(db, sqlite3ColumnExpr(pTab,pCol), enc, pCol->affinity, &pValue)
-        let x = crate::build_tab::sqlite3_column_expr(p, tab, i as usize);
+        // sqlite3ValueFromExpr(db, sqlite3ColumnExprAuth(pTab,pCol,pParse), enc,
+        // pCol->affinity, &pValue)
+        let x = crate::auth::sqlite3_column_expr_auth(p, tab, i as usize);
         if let Some(v) = crate::build_tab::sqlite3_value_from_expr(p, x, aff) {
             p.v.append_p4(P4::Mem(v));
         }

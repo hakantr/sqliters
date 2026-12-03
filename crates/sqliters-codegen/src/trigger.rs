@@ -785,7 +785,20 @@ pub fn sqlite3_begin_trigger(
         p.error_msg(format!("cannot create INSTEAD OF trigger on table: {n}"));
         return;
     }
-    // (sqlite3AuthCheck: no authorizer at schema load)
+    if !p.in_rename_object() {
+        use crate::auth::*;
+        let i_tab_db = p.tab(tab).i_db;
+        let z_db = p.db.a_db[i_tab_db as usize].z_db_s_name.clone();
+        let z_db_trig = if is_temp { p.db.a_db[1].z_db_s_name.clone() } else { z_db.clone() };
+        let code = if i_tab_db == 1 || is_temp { SQLITE_CREATE_TEMP_TRIGGER } else { SQLITE_CREATE_TRIGGER };
+        let z_tab = p.tab(tab).z_name.clone();
+        if sqlite3_auth_check(p, code, Some(&z_name), Some(&z_tab), Some(&z_db_trig)) != SQLITE_OK {
+            return;
+        }
+        if sqlite3_auth_check(p, SQLITE_INSERT, Some(schema_table(i_tab_db)), None, Some(&z_db)) != SQLITE_OK {
+            return;
+        }
+    }
 
     // INSTEAD OF triggers can only appear on views and BEFORE triggers cannot appear on
     // views. So we might as well translate every INSTEAD OF trigger into a BEFORE trigger. It
@@ -1161,6 +1174,7 @@ pub struct SubParseState {
     current_trigger: Option<TriggerId>,
     nested: u8,
     n_select: i32,
+    z_auth_context: Option<String>,
 }
 
 fn swap_sub_parse(p: &mut Parse, s: &mut SubParseState) {
@@ -1204,6 +1218,7 @@ fn swap_sub_parse(p: &mut Parse, s: &mut SubParseState) {
     std::mem::swap(&mut p.current_trigger, &mut s.current_trigger);
     std::mem::swap(&mut p.nested, &mut s.nested);
     std::mem::swap(&mut p.n_select, &mut s.n_select);
+    std::mem::swap(&mut p.z_auth_context, &mut s.z_auth_context);
 }
 
 /// `codeTriggerProgram(pParse, pStepList, orconf)`: generate VDBE code for the statements
@@ -1278,6 +1293,8 @@ fn code_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32
         is_nested_trigger: true,
         current_trigger: Some(trigger),
         n_select: p.trig(trigger).n_select,
+        // "sSubParse.zAuthContext = pTrigger->zName;"
+        z_auth_context: p.trig(trigger).z_name.clone(),
         ..SubParseState::default()
     };
     swap_sub_parse(p, &mut st);

@@ -199,7 +199,23 @@ pub fn sqlite3_vtab_begin_parse(
     if p.s_name_token.z != Token::NO_Z && module_name.z != Token::NO_Z {
         p.s_name_token.n = module_name.z + module_name.n - p.s_name_token.z;
     }
-    // (sqlite3AuthCheck(SQLITE_CREATE_VTABLE): the engine authorizes)
+    // "Creating a virtual table invokes the authorization callback twice. The first
+    // invocation, to obtain permission to INSERT a row into the sqlite_schema table, has
+    // already been made by sqlite3StartTable(). The second call, to obtain permission to
+    // create the table, is made now." (the result is not looked at: an error ends the parse)
+    if !p.tab(tab).vtab_args.is_empty() {
+        let i_db = p.tab(tab).i_db;
+        let z_name = p.tab(tab).z_name.clone();
+        let z_mod = p.tab(tab).vtab_args[0].clone();
+        let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
+        crate::auth::sqlite3_auth_check(
+            p,
+            crate::auth::SQLITE_CREATE_VTABLE,
+            Some(&z_name),
+            z_mod.as_deref(),
+            Some(&z_db),
+        );
+    }
 }
 
 /// `addArgumentToVtab(pParse)`: this routine takes the module argument that has been

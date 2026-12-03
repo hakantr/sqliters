@@ -1228,6 +1228,19 @@ pub trait Host {
     fn pragma_temp_directory(&self) -> Option<String> { None }
     /// C's live aCollSeq hash order, including entries whose comparator was removed.
     fn pragma_module_names(&self) -> Option<Vec<String>> { None }
+    /// `db->xAuth(db->pAuthArg, code, zArg1, zArg2, zArg3, zAuthContext)`: the connection's
+    /// authorizer callback (called only when `Db::x_auth` is set). Its return value as C
+    /// gets it: SQLITE_OK, SQLITE_DENY, SQLITE_IGNORE or anything else (a malfunction).
+    fn authorize(
+        &self,
+        _code: i32,
+        _z_arg1: Option<&str>,
+        _z_arg2: Option<&str>,
+        _z_arg3: Option<&str>,
+        _z_auth_context: Option<&str>,
+    ) -> i32 {
+        SQLITE_OK
+    }
     /// An explicit decision already returned by the authorizer for this direct pragma.
     fn pragma_function_list_authorization(&self) -> Option<crate::pragma::FunctionListAuthorization> {
         None
@@ -1545,6 +1558,9 @@ pub struct Parse<'a> {
     pub n_select: i32,
     /// Table triggers are being coded for
     pub p_trigger_tab: TableId,
+    /// `zAuthContext`: the sixth argument of the authorizer callback (the name of the trigger
+    /// or view whose code is being generated)
+    pub z_auth_context: Option<String>,
     /// Holding area for temporary registers
     pub a_temp_reg: [i32; 8],
     /// The last token parsed
@@ -1780,6 +1796,7 @@ impl<'a> Parse<'a> {
             n_max_arg: 0,
             n_select: 0,
             p_trigger_tab: TableId::NULL,
+            z_auth_context: None,
             a_temp_reg: [0; 8],
             s_last_token: Token::EMPTY,
             n_var: 0,

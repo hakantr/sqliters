@@ -724,9 +724,21 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
     }
 
     // lookupname_end:
-    let _ = (schema, fj_match);
     if cnt == 1 {
-        // (sqlite3AuthRead: authorization is done by the engine)
+        if p.db.x_auth {
+            // (sqlite3SchemaToIndex(db, pSchema): negative for a subquery or other
+            // temporary table)
+            let i_db = schema.unwrap_or(-1);
+            let src_list = p.nc(nc).p_src_list;
+            if fj_match.nn() {
+                for k in 0..p.l(fj_match).a.len() {
+                    let fe = p.l(fj_match).a[k].p_expr;
+                    crate::auth::sqlite3_auth_read(p, fe, i_db, src_list);
+                }
+            } else if p.e(e).op == TK_COLUMN as u8 || p.e(e).op == TK_TRIGGER as u8 {
+                crate::auth::sqlite3_auth_read(p, e, i_db, src_list);
+            }
+        }
         // Increment the nRef value on all name contexts from TopNC up to the point where the
         // name matched.
         let mut t = top_nc;
@@ -984,7 +996,24 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                             p.em(e).i_table = if d.name.as_bytes()[0] == b'u' { 8388608 } else { 125829120 };
                         }
                     }
-                    // (sqlite3AuthCheck(pParse, SQLITE_FUNCTION, ...): the engine authorizes)
+                    {
+                        let auth = crate::auth::sqlite3_auth_check(
+                            p,
+                            crate::auth::SQLITE_FUNCTION,
+                            None,
+                            Some(&d.name),
+                            None,
+                        );
+                        if auth != SQLITE_OK {
+                            if auth == crate::auth::SQLITE_DENY {
+                                let msg = format!("not authorized to use function: {}", p.e(e).tok());
+                                p.error_msg_expr(msg, e);
+                                p.ncm(nc).n_nc_err += 1;
+                            }
+                            p.em(e).op = TK_NULL;
+                            return WRC_Prune;
+                        }
+                    }
 
                     // If the function may call sqlite3_value_subtype(), then set the
                     // EP_SubtArg flag on all of its argument expressions. This prevents
@@ -1544,7 +1573,14 @@ fn resolve_select_step(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                 && (p.s(sub).sel_flags & SF_Resolved) == 0
             {
                 let n_ref = if outer_nc.nn() { p.nc(outer_nc).n_ref } else { 0 };
+                // "const char *zSavedContext = pParse->zAuthContext; if( pItem->zName )
+                // pParse->zAuthContext = pItem->zName; ... pParse->zAuthContext = zSavedContext;"
+                let saved_context = p.z_auth_context.clone();
+                if let Some(z) = p.src(src).a[i].z_name.clone() {
+                    p.z_auth_context = Some(z);
+                }
                 sqlite3_resolve_select_names(p, sub, outer_nc);
+                p.z_auth_context = saved_context;
                 if p.n_err != 0 {
                     p.a_nc.truncate(nc_mark);
                     return WRC_Abort;

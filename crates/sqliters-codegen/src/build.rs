@@ -149,7 +149,11 @@ pub fn sqlite3_vdbe_make_ready(p: &mut Parse) -> Program {
 
 /// `sqlite3BeginTransaction(pParse, type)`: generate VDBE code for a BEGIN statement.
 pub fn sqlite3_begin_transaction(p: &mut Parse, ty: i32) {
-    // (sqlite3AuthCheck(pParse, SQLITE_TRANSACTION, "BEGIN", 0, 0): the engine authorizes)
+    if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_TRANSACTION, Some("BEGIN"), None, None)
+        != SQLITE_OK
+    {
+        return;
+    }
     sqlite3_get_vdbe(p);
     if ty != TK_DEFERRED as i32 {
         for i in 0..p.db.a_db.len() {
@@ -176,7 +180,10 @@ pub fn sqlite3_begin_transaction(p: &mut Parse, ty: i32) {
 /// generated for a COMMIT.
 pub fn sqlite3_end_transaction(p: &mut Parse, e_type: i32) {
     let is_rollback = e_type == TK_ROLLBACK as i32;
-    // (sqlite3AuthCheck(pParse, SQLITE_TRANSACTION, isRollback ? "ROLLBACK" : "COMMIT", 0, 0))
+    let z = if is_rollback { "ROLLBACK" } else { "COMMIT" };
+    if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_TRANSACTION, Some(z), None, None) != SQLITE_OK {
+        return;
+    }
     sqlite3_get_vdbe(p);
     p.v.add_op2(OP_AutoCommit, 1, is_rollback as i32);
 }
@@ -187,7 +194,12 @@ pub fn sqlite3_savepoint(p: &mut Parse, op: i32, name: &Token) {
     // zName = sqlite3NameFromToken(pParse->db, pName)
     let z_name = sqlite3_dequote(p.tok_str(name));
     sqlite3_get_vdbe(p);
-    // (sqlite3AuthCheck(pParse, SQLITE_SAVEPOINT, az[op], zName, 0): the engine authorizes)
+    const AZ: [&str; 3] = ["BEGIN", "RELEASE", "ROLLBACK"];
+    if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_SAVEPOINT, Some(AZ[op as usize]), Some(&z_name), None)
+        != SQLITE_OK
+    {
+        return;
+    }
     p.v.add_op4(OP_Savepoint, op, 0, 0, P4::dynamic(&z_name));
 }
 

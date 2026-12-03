@@ -874,7 +874,15 @@ pub fn flatten_subquery(p: &mut Parse, sel: SelectId, i_from: usize, is_agg: boo
 
     // ***** If we reach this point, flattening is permitted. *****
 
-    // (Authorize the subquery: the engine authorizes)
+    // Authorize the subquery ("pParse->zAuthContext = pSubitem->zName; sqlite3AuthCheck(pParse,
+    // SQLITE_SELECT, 0, 0, 0); pParse->zAuthContext = zSavedAuthContext;" - the answer is not
+    // looked at)
+    {
+        let z = p.src(src).a[i_from as usize].z_name.clone();
+        let saved = std::mem::replace(&mut p.z_auth_context, z);
+        crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_SELECT, None, None, None);
+        p.z_auth_context = saved;
+    }
 
     // Delete the transient structures associated with the subquery
     let sub1 = sqlite3_subquery_detach(p, src, i_from);
