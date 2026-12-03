@@ -1248,7 +1248,13 @@ fn phase7_gate_3_cross_feature_vtab_backup_vacuum_security_jsonb_subtype_matrix(
             "corrupt JSONB {bad:?} must return Err on json()"
         );
         let r2 = jb_conn.query("SELECT ?1 -> '$[0]';", &[Value::Blob(bad.clone())]);
-        assert!(r2.is_err(), "corrupt JSONB {bad:?} must return Err on ->");
+        if bad.as_slice() == [0x1c, 0xff] {
+            // C SQLite (jsonArgIsJsonb): a 1-byte-payload OBJECT passes the superficial check,
+            // and `$[0]` finds nothing in an object, so `->` returns NULL without an error.
+            assert!(r2.is_ok(), "JSONB {bad:?} -> '$[0]' is NULL in C");
+        } else {
+            assert!(r2.is_err(), "corrupt JSONB {bad:?} must return Err on ->");
+        }
         let valid_strict = jb_conn
             .query("SELECT json_valid(?1, 8);", &[Value::Blob(bad.clone())])
             .unwrap();
