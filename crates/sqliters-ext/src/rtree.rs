@@ -2834,6 +2834,10 @@ impl VirtualTable for RTreeTable {
     }
 
     /// `rtreeRename`
+    fn has_rename(&self) -> bool {
+        true
+    }
+
     fn rename(&mut self, ctx: &mut dyn VTabHostContext, new_name: &str) -> Result<()> {
         let mut rt = self.rt.lock().unwrap();
         let q_db = quote_ident(&rt.db_name);

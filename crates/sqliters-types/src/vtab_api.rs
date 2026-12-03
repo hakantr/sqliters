@@ -896,6 +896,12 @@ pub trait VirtualTable: Send + Sync {
         Ok(())
     }
 
+    /// `pModule->xRename!=0`: whether this table implements [`Self::rename`]. ALTER TABLE ...
+    /// RENAME TO codes `OP_VRename` only for such a table (alter.c `sqlite3AlterRenameTable`).
+    fn has_rename(&self) -> bool {
+        false
+    }
+
     /// Notifies the virtual table that it is being renamed to `new_name` (`xRename`).
     fn rename(&mut self, _ctx: &mut dyn VTabHostContext, _new_name: &str) -> Result<()> {
         Ok(())

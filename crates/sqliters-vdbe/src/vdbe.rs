@@ -537,6 +537,12 @@ pub trait VdbeHost {
     fn vtab_create(&mut self, _i_db: usize, _name: &str) -> Result<()> {
         Err(internal("OP_VCreate is not supported on this host"))
     }
+    /// `OP_VRename`: the module's `xRename(pVtab, zNew)` for the virtual table of `vt`, with
+    /// `SQLITE_LegacyAlter` set while it runs (vdbe.c 8975-8990); the module's error message
+    /// is the statement's (`sqlite3VtabImportErrmsg`).
+    fn vtab_rename(&mut self, _vt: &P4Vtab, _new_name: &str) -> Result<()> {
+        Err(internal("OP_VRename is not supported on this host"))
+    }
     /// `OP_VDestroy`: `sqlite3VtabCallDestroy(db, iDb, zTab)` - SQLITE_LOCKED while a cursor
     /// is open on the table, else its module's xDestroy.
     fn vtab_destroy(&mut self, _i_db: usize, _name: &str) -> Result<()> {
@@ -2638,6 +2644,7 @@ fn unsupported(
                     | OP_Destroy
                     | OP_VCreate
                     | OP_VDestroy
+                    | OP_VRename
                     | OP_LoadAnalysis
                     | OP_DropTable
                     | OP_DropIndex
@@ -5437,6 +5444,23 @@ impl Vdbe {
                     // db->nVDestroy--;
                     let name = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
                     host.vtab_destroy(op.p1 as usize, &name)?;
+                }
+
+                OP_VRename => {
+                    // pVtab = pOp->p4.pVtab->pVtab; pName = &aMem[pOp->p1];
+                    // rc = sqlite3VdbeChangeEncoding(pName, SQLITE_UTF8);
+                    // rc = pVtab->pModule->xRename(pVtab, pName->z);
+                    let P4::Vtab(vt) = &op.p4 else {
+                        return Err(internal("OP_VRename without P4_VTAB"));
+                    };
+                    let name = match self.a_mem[op.p1 as usize].to_value() {
+                        Value::Text(t) => t,
+                        other => other.to_text_lossy(),
+                    };
+                    host.vtab_rename(vt, &name)?;
+                    // "p->expired = 0;" (the ALTER TABLE statements of xRename expired every
+                    // statement of the connection, this one included)
+                    self.expired = false;
                 }
 
                 OP_LoadAnalysis => {

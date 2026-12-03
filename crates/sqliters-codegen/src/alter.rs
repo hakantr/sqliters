@@ -155,10 +155,12 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
     }
     let mut vtab: Option<(u64, String)> = None;
     if p.tab(tab).is_virtual() {
+        // "pVTab = sqlite3GetVTable(db, pTab); if( pVTab->pVtab->pModule->xRename==0 ){
+        // pVTab = 0; }"
         match crate::vtab::sqlite3_get_vtable(p, tab) {
-            Some(v) if v.has_rename == Some(true) => vtab = Some((v.id, p.tab(tab).z_name.clone())),
-            Some(v) if v.has_rename == Some(false) => {}
-            _ => {
+            Some(v) if v.has_rename => vtab = Some((v.id, p.tab(tab).z_name.clone())),
+            Some(_) => {}
+            None => {
                 p.not_supported("ALTER TABLE RENAME of a virtual table without a connection");
                 return;
             }

@@ -2298,6 +2298,10 @@ impl VirtualTable for EchoTestTable {
         Ok(())
     }
 
+    fn has_rename(&self) -> bool {
+        true
+    }
+
     fn rename(&mut self, ctx: &mut dyn VTabHostContext, new_name: &str) -> Result<()> {
         let backing = self
             .meta

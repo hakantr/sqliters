@@ -175,10 +175,13 @@ pub fn sqlite3_code_verify_named_schema(p: &mut Parse, z_db: Option<&str>) {
     }
 }
 
-/// `sqlite3ReadOnlyShadowTables(db)`: true if shadow tables are read-only (SQLITE_Defensive
-/// outside of a virtual table constructor and of a running statement).
+/// `sqlite3ReadOnlyShadowTables(db)` (build.c 3592): true if shadow tables are read-only
+/// (SQLITE_Defensive outside of a virtual table constructor and of a running statement).
+/// "(db->flags & SQLITE_Defensive)!=0 && db->pVtabCtx==0 && db->nVdbeExec==0 &&
+/// !sqlite3VtabInSync(db)" - no statement is prepared here while xSync runs, so
+/// sqlite3VtabInSync() is 0.
 pub fn sqlite3_read_only_shadow_tables(p: &Parse) -> bool {
-    (p.db.flags & SQLITE_Defensive) != 0 && p.vtab_ctx.is_empty()
+    (p.db.flags & SQLITE_Defensive) != 0 && p.vtab_ctx.is_empty() && p.db.n_vdbe_exec == 0
 }
 
 /// `identLength(z)`: the number of bytes of `z` as an identifier in double quotes.

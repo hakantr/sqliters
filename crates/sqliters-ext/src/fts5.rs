@@ -3353,6 +3353,10 @@ impl VirtualTable for Fts5Table {
         }
     }
 
+    fn has_rename(&self) -> bool {
+        true
+    }
+
     fn rename(&mut self, ctx: &mut dyn VTabHostContext, new_name: &str) -> Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // `sqlite3Fts5StorageRename`

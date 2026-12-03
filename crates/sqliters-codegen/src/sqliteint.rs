@@ -889,8 +889,8 @@ pub struct VTable {
     pub has_find_function: bool,
     /// `pMod->pModule->xUpdate!=0`
     pub has_update: bool,
-    /// `pModule->xRename!=0` (None: the engine does not know for this module)
-    pub has_rename: Option<bool>,
+    /// `pModule->xRename!=0`
+    pub has_rename: bool,
 }
 
 /// `SQLITE_VTABRISK_*`: allowed values for VTable.eVtabRisk
@@ -1356,6 +1356,10 @@ impl Host for NoHost {
 pub struct Db<'a> {
     /// sqlite3.errByteOffset, retained when prepare fails without sqlite3ErrorMsg.
     pub err_byte_offset: i32,
+    /// `nVdbeExec`: the number of statements of the connection inside sqlite3_step() - a
+    /// statement prepared while one runs (an SQL function of alter.c, `OP_SqlExec`, the
+    /// statements of a virtual table module) sees 1 or more.
+    pub n_vdbe_exec: i32,
     /// `flags`: flags settable by pragmas (`SQLITE_ShortColNames`, `SQLITE_DqsDML`, …)
     pub flags: u64,
     /// `mDbFlags`: `DBFLAG_*`
@@ -1416,6 +1420,7 @@ impl<'a> Db<'a> {
         a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = 65000;
         Db {
             err_byte_offset: -1,
+            n_vdbe_exec: 0,
             flags: SQLITE_ShortColNames | SQLITE_EnableTrigger | SQLITE_EnableView | SQLITE_CacheSpill
                 | SQLITE_TrustedSchema | SQLITE_DqsDML | SQLITE_DqsDDL | SQLITE_AutoIndex | SQLITE_Comments,
             m_db_flags: 0,

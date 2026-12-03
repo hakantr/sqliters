@@ -555,6 +555,8 @@ impl Host for EngineHost<'_> {
             Ok(supported) => supported,
             Err(error) => return VtabConnect::Err(error.message),
         };
+        // pModule->xRename!=0
+        let has_rename = vt.has_rename();
         // An address names the instance (C lists `vtab:%p`): the one of the registry entry (a
         // module's table object can have size zero)
         let id = entry.p4_id;
@@ -578,16 +580,7 @@ impl Host for EngineHost<'_> {
                 },
                 has_find_function: d.find_function || has_scalar_overloads,
                 has_update: !entry.is_read_only && !entry.is_eponymous_only,
-                // xRename of the modules C's reference build has (fts5, rtree, geopoly have
-                // one; generate_series, json_each/json_tree, dbstat, the pragma tables do not)
-                has_rename: match entry.module_name.to_ascii_lowercase().as_str() {
-                    "fts5" | "rtree" | "rtree_i32" | "geopoly" => Some(true),
-                    "generate_series" | "json_each" | "json_tree" | "jsonb_each" | "jsonb_tree"
-                    | "dbstat" | "fts5vocab" | "sqlite_dbpage" | "sqlite_stmt" | "carray"
-                    | "fts5_vocab" => Some(false),
-                    m if m.starts_with("pragma_") => Some(false),
-                    _ => None,
-                },
+                has_rename,
             },
             declare: Some(d.declare_sql.clone()).filter(|s| !s.is_empty()),
         }
@@ -1106,6 +1099,8 @@ pub(crate) fn prepare_nested(
         imposters: std::cell::OnceCell::new(),
     };
     let mut db = make_db_from(st, &host);
+    // (a statement prepared while the calling statement is inside sqlite3_step())
+    db.n_vdbe_exec = 1;
     if no_auth {
         db.x_auth = false;
     }
@@ -1153,7 +1148,9 @@ pub(crate) fn run_alter_function(
         vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
-    let db = make_db_from(st, &host);
+    let mut db = make_db_from(st, &host);
+    // (the function runs inside the statement's sqlite3_step())
+    db.n_vdbe_exec = 1;
     // (the rename parses of CREATE INDEX change C's live tables: sqlite3DefaultRowEst() in
     // sqlite3CreateIndex(); the caller records them)
     let saved_rowest = take_c_rowest_clamped();

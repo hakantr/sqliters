@@ -3880,6 +3880,35 @@ impl VdbeHost for WriteHost<'_, '_> {
         crate::vtab::vtab_begin_if_needed(self.ctx, &db, &vt.name)
     }
 
+    /// vdbe.c `OP_VRename` (8970): "isLegacy = (db->flags & SQLITE_LegacyAlter); db->flags |=
+    /// SQLITE_LegacyAlter; rc = pVtab->pModule->xRename(pVtab, pName->z); if( isLegacy==0 )
+    /// db->flags &= ~(u64)SQLITE_LegacyAlter;". The program has rewritten the catalogue by
+    /// now (the nested UPDATEs of sqlite3AlterRenameTable), and the ALTER TABLE statements
+    /// xRename runs read it again: the connected instance takes the new name first, so that
+    /// they find the table under one name, and gets the old one back when xRename fails.
+    fn vtab_rename(&mut self, vt: &P4Vtab, new_name: &str) -> Result<()> {
+        let db = self.vtab_db(vt)?;
+        let ctx = &mut *self.ctx;
+        ctx.db_set.vtab_registry_mut().rename_connected(&db, &vt.name, new_name);
+        let mut table = ctx.db_set.vtab_registry_mut().checkout_vtab_instance(&db, new_name)?;
+        let was_legacy = *ctx.legacy_alter_table;
+        *ctx.legacy_alter_table = true;
+        let r = {
+            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db, new_name);
+            crate::vtab::catch_callback_panic("virtual table rename", || {
+                table.rename(&mut host_ctx, new_name)
+            })
+        };
+        if !was_legacy {
+            *ctx.legacy_alter_table = false;
+        }
+        ctx.db_set.vtab_registry_mut().restore_vtab(&db, new_name, table);
+        if r.is_err() {
+            ctx.db_set.vtab_registry_mut().rename_connected(&db, new_name, &vt.name);
+        }
+        r
+    }
+
     fn vtab_update(&mut self, vt: &P4Vtab, args: &[Value], nochange: &[bool], on_conflict: u8) -> Result<i64> {
         use sqliters_types::{VTabConflictMode, VTabUpdateOperation};
         let db = self.vtab_db(vt)?;
