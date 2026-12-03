@@ -17071,13 +17071,14 @@ fn group65_engine_create_index_counts_generated_setup() {
     // C SQLite 3.54.1 at the first Goto (progress cancellation) and at DONE
     // on an empty table, where no row contributes to the scan count.
     for (condition, c_at_goto, c_at_done) in [
-        ("", 3, 26),
-        ("WHERE v IS NOT NULL", 3, 26),
-        ("WHERE v IS NULL", 3, 26),
-        ("WHERE v >= w", 3, 26),
-        ("WHERE v >= 4", 4, 27),
-        ("WHERE v >= 4 AND v < 7", 5, 28),
-        ("WHERE 1", 3, 26),
+        // (trunk C, release build: CREATE INDEX also runs OP_NoWriter)
+        ("", 3, 27),
+        ("WHERE v IS NOT NULL", 3, 27),
+        ("WHERE v IS NULL", 3, 27),
+        ("WHERE v >= w", 3, 27),
+        ("WHERE v >= 4", 4, 28),
+        ("WHERE v >= 4 AND v < 7", 5, 29),
+        ("WHERE 1", 3, 27),
     ] {
         for cancel in [true, false] {
             let db = Connection::open_in_memory().unwrap();
@@ -17118,14 +17119,15 @@ fn group65_engine_create_index_counts_partial_scan_rows() {
     use sqliters::AuthorizerResult;
     use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};
 
-    // C SQLite 3.54.1 with the handler disabled and with period 4.
+    // trunk C (release build) with the handler disabled and with period 4.
     // The column comparison also visits a different number of predicate opcodes.
     for (filter, input, c_steps, c_callbacks, expected_rows) in [
-        ("v >= 4", "(1,1,4),(2,2,4),(3,2,4),(4,3,4)", 39, 14, &[][..]),
-        ("v >= 4", "(1,2,4),(2,3,4),(3,4,4),(4,5,4)", 55, 18, &[(3, 4), (4, 5)][..]),
-        ("v >= 4", "(1,4,4),(2,5,4),(3,6,4),(4,7,4)", 71, 22, &[(1, 4), (2, 5), (3, 6), (4, 7)][..]),
-        ("v >= w", "(1,2,3),(2,3,4),(3,4,3),(4,5,4)", 58, 19, &[(3, 4), (4, 5)][..]),
-        ("1", "(1,2,4),(2,3,4),(3,4,4),(4,5,4)", 62, 20, &[(1, 2), (2, 3), (3, 4), (4, 5)][..]),
+        // (trunk C, release build)
+        ("v >= 4", "(1,1,4),(2,2,4),(3,2,4),(4,3,4)", 40, 15, &[][..]),
+        ("v >= 4", "(1,2,4),(2,3,4),(3,4,4),(4,5,4)", 56, 19, &[(3, 4), (4, 5)][..]),
+        ("v >= 4", "(1,4,4),(2,5,4),(3,6,4),(4,7,4)", 72, 23, &[(1, 4), (2, 5), (3, 6), (4, 7)][..]),
+        ("v >= w", "(1,2,3),(2,3,4),(3,4,3),(4,5,4)", 59, 19, &[(3, 4), (4, 5)][..]),
+        ("1", "(1,2,4),(2,3,4),(3,4,4),(4,5,4)", 63, 20, &[(1, 2), (2, 3), (3, 4), (4, 5)][..]),
     ] {
         for period in [0, 4] {
             let db = Connection::open_in_memory().unwrap();
@@ -17175,8 +17177,9 @@ fn group65_engine_create_index_partial_scan_cancels_at_first_next() {
 
     // The second callback with period 4 runs at Next for both C profiles.
     for (input, c_steps) in [
-        ("(1,2),(2,3),(3,4),(4,5)", 21),
-        ("(1,4),(2,5),(3,6),(4,7)", 25),
+        // (trunk C, release build)
+        ("(1,2),(2,3),(3,4),(4,5)", 22),
+        ("(1,4),(2,5),(3,6),(4,7)", 26),
     ] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(&format!(
@@ -17207,27 +17210,27 @@ fn group65_engine_create_index_counts_expression_scan_rows() {
     use sqliters::AuthorizerResult;
     use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};
 
-    // C SQLite 3.54.1 with the handler disabled and with period 4.
+    // trunk C (release build) with the handler disabled and with period 4.
     let input = "(1,2,7),(2,3,1),(3,4,6),(4,5,2)";
     for (keys, values, condition, c_steps, c_callbacks, expected_rows) in [
         (
-            &["(v*2+1)"][..], input, "", 72, 23,
+            &["(v*2+1)"][..], input, "", 73, 23,
             &[(1, 5), (2, 7), (3, 9), (4, 11)][..],
         ),
         (
-            &["(v-1)"][..], input, "", 67, 21,
+            &["(v-1)"][..], input, "", 68, 22,
             &[(1, 1), (2, 2), (3, 3), (4, 4)][..],
         ),
         (
-            &["(abs(v))"][..], "(1,-4,7),(2,2,1),(3,-1,6),(4,0,2)", "", 66, 21,
+            &["(abs(v))"][..], "(1,-4,7),(2,2,1),(3,-1,6),(4,0,2)", "", 67, 21,
             &[(4, 0), (3, 1), (2, 2), (1, 4)][..],
         ),
         (
-            &["(v+1)", "(v*w)"][..], "(1,2,7),(2,2,1),(3,4,6),(4,5,2)", "", 79, 24,
+            &["(v+1)", "(v*w)"][..], "(1,2,7),(2,2,1),(3,4,6),(4,5,2)", "", 80, 25,
             &[(2, 3), (1, 3), (3, 5), (4, 6)][..],
         ),
         (
-            &["(v*2+1)"][..], input, "WHERE v>=4", 61, 20,
+            &["(v*2+1)"][..], input, "WHERE v>=4", 62, 20,
             &[(3, 9), (4, 11)][..],
         ),
     ] {
@@ -17280,10 +17283,11 @@ fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
 
     let is_on = true;
 
-    // 1. Verify 10 / 6 / 2 row profiles (35 / 26 / 17 callbacks, 116 / 80 / 44 VM_STEP, SORT=1)
+    // 1. Verify 10 / 6 / 2 row profiles (35 / 26 / 17 callbacks, 117 / 81 / 45 VM_STEP, SORT=1;
+    //    trunk C, release build)
     //    across UTF-8, UTF-16le, and forced Engine (`authorizer`), recording actual execution path.
     for (enc_pragma, force_auth) in [("", false), ("PRAGMA encoding='UTF-16le';", false), ("", true)] {
-        for (rows, exp_vm, exp_cb) in [(10usize, 116u32, 35usize), (6, 80, 26), (2, 44, 17)] {
+        for (rows, exp_vm, exp_cb) in [(10usize, 117u32, 35usize), (6, 81, 26), (2, 45, 17)] {
             let db = Connection::open_in_memory().unwrap();
             if !enc_pragma.is_empty() {
                 db.execute_batch(enc_pragma).unwrap();
@@ -17407,7 +17411,8 @@ fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
     let mut u_fail = db.prepare("CREATE UNIQUE INDEX item_u ON item(value);").unwrap();
     let e = u_fail.step().unwrap_err();
     assert_eq!(e.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_UNIQUE);
-    assert_eq!(u_fail.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 41);
+    // (trunk C, release build)
+    assert_eq!(u_fail.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), 42);
     assert_eq!(u_fail.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
     assert!(!db.is_autocommit());
     assert_eq!(u_fail.reset().unwrap_err().extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_UNIQUE);

@@ -947,7 +947,8 @@ fn atomic_alter_rename_table_and_column_view_rewriting_legacy_matrix_and_rollbac
 
     // 3. Multi-DB atomic rollback when a TEMP view fails post-rename validation!
     // Create `u1(a, b)` and `u2(a, c)` in `main`, a `main` view `mv_u`, AND a `temp` view `tv_using` with `JOIN USING(a)`.
-    // Renaming `u1.a` to `a_renamed` updates `mv_u`, leaves `USING(a)` untouched (`alter.c`), and then fails validation on `tv_using`!
+    // Renaming `u1.a` to `a_renamed` is refused because `tv_using` joins on it (`alter.c`
+    // renameColumnJoinCheck, trunk f852f38)!
     // BOTH `main` (table `u1` AND `mv_u`) AND `temp` (`tv_using`) must roll back atomically!
     conn.execute_batch(
         "CREATE TABLE u1(a INT, b INT);
@@ -977,7 +978,8 @@ fn atomic_alter_rename_table_and_column_view_rewriting_legacy_matrix_and_rollbac
     assert_err_msg(
         &mut conn,
         "ALTER TABLE u1 RENAME COLUMN a TO a_renamed;",
-        "error in view tv_using after rename",
+        // (trunk f852f38: renameColumnJoinCheck refuses the rename before any edit)
+        "cannot rename a because it appears in a USING clause of VIEW tv_using",
     );
     conn.execute_batch("COMMIT;").unwrap();
 

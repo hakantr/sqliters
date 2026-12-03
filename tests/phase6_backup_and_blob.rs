@@ -936,14 +936,12 @@ fn blob_expiry_on_row_mutation_reopen_and_schema_invalidation() {
     blob_10.read_at(&mut buf3, 0).unwrap();
     assert_eq!(buf3, [0xDD, 0xEE, 0xFF]);
 
-    // 6. `ALTER TABLE` invalidates the table for open blobs so even `reopen` returns `ErrorCode::Abort`!
+    // 6. `ALTER TABLE ... ADD COLUMN` writes only `sqlite_schema`: C's open blob handle on `c`
+    // keeps reading (its cursor is not invalidated, blobReadWrite()).
     conn.execute("ALTER TABLE c ADD COLUMN extra INT DEFAULT 0;")
         .unwrap();
-    assert_eq!(
-        blob_10.read_at(&mut buf3, 0).unwrap_err().code,
-        ErrorCode::Abort
-    );
-    assert_eq!(blob_10.reopen(30).unwrap_err().code, ErrorCode::Abort);
+    blob_10.read_at(&mut buf3, 0).unwrap();
+    assert_eq!(buf3, [0xDD, 0xEE, 0xFF]);
 
     // While `blob_10` and `blob_20` are still open (even expired), `conn.try_close()` returns `ErrorCode::Busy`!
     let close_err = conn.try_close().unwrap_err();
