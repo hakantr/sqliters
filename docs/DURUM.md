@@ -6,14 +6,14 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
 - **Faz:** 1. F1.1 tamam.
-  - F1.3: bütün CREATE/DROP, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u ve ANALYZE makinede. ALTER kalıyor.
+  - F1.3: bütün CREATE/DROP, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u, ANALYZE ve ALTER makinede. ALTER'da motora düşenler: `OP_VRename`, `sqlite_check_type()` (C-01) ve yetkilendirici (F1.6).
   - F1.4: ATTACH/DETACH ve VACUUM makinede.
   - F1.5: PRAGMA'ların hemen hepsi makinede.
   - F1.7: UTF-16 veritabanları makinede; yalnız uygulama collation'ı kayıtlıyken motor.
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d7 (819 dosya C ile tam eşit; `cargo test` 82 başarısızlık, REINDEX düzeltmesinden sonra), `benchmarks/tek-c-yolu/denetim.md`.
+- **Son tek yol denetimi:** d8 (819 dosya C ile tam eşit; `cargo test` 84 başarısızlık), `benchmarks/tek-c-yolu/denetim.md`. d8'den sonra 8 açık kapandı; d9 sırada.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -39,6 +39,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - VACUUM'un `execSql`'i;
    - ALTER'ın 5. adımı: motorun ALTER'ının silinmesi; ayrıca F1.6 yetkilendirici de gerekiyor.
    - Sayaç (wt-alter1 rotaları): "fallback: opcode SqlExec" 9 dosya, "opcode VRename" 8 dosya, "sqlite_check_type" 2 dosya.
+   - Yapılanlar: `OP_SqlExec` P1&1 (6db3cb4); pragma sanal tablolarının PRAGMA'sı C yolunda (0d95489, 07c0e07). Pragma tablosunda kalan: makinenin koşamadığı program ve SQLITE_SCHEMA sonrası yeniden hazırlama motora gidiyor.
 2. **Diğer kalanlar (sayaç: `target/c-ref-runs/d6-routes.md`, deyim örnekleri `SQLITERS_ROUTE_SQL=1` ile):**
    - "generator: sqlite_stat1 was written and not re-read by ANALYZE" (100 deyim);
    - ~~`rtreecheck()`~~: 2026-12-03'te makineye alındı (ikinci deneme). Fonksiyon `call_function` yolundan çağrılıyordu.
@@ -51,11 +52,11 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - Son tam denetim: d7. Sonraki tam denetim 5–9 adım sonra. Denetim sırasında makinede başka ağır iş koşulmaz; süre karşılaştırması bozuluyor.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
    - Paralel geliştirme gerekirse ayrı worktree (`sqlite` için sembolik bağ; test ikilileri `target/c-ref-runs/bin/<etiket>/` altında birlikte).
-4. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d7-cargo-fails.txt` (87; bunlardan 5 group64 REINDEX testi 07e221c ile düzeldi).
+4. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d8-cargo-fails.txt` (84). ALTER makineye geçince çıkan yeni başarısızlıklar düzeltildi (ce52ad2, 0d95489, 1e668a7, b5f65c3, 07c0e07); 2026-12-03 koşusunda 80.
 
 ## Yarım iş
 
-Yok. ALTER portunun 1–4. adımları tamam (3ace9e1 … 695cf7a); C-01'in ilk parçası `OP_SqlExec` (P1&1) makinede (6db3cb4).
+Yok. ALTER portunun 1–4. adımları tamam (3ace9e1 … 695cf7a); C-01'in ilk parçaları `OP_SqlExec` (P1&1, 6db3cb4) ve pragma tabloları (0d95489) makinede.
 
 ## Karar bekleyen konular
 

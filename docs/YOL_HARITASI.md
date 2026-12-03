@@ -90,6 +90,10 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
        - kısıt fonksiyonları ve `sqlite_fail` port edildi;
        - ALTER kullanan 93 dosyada 8 dosya iyileşti, kötüleşen yok.
        - Motorda kalanlar: `OP_VRename` ve `sqlite_check_type()` (C-01), yetkilendirici (F1.6).
+       - Makineye geçişten sonra düzeltilenler (2026-12-03):
+         - başarısız şema değişikliğinden sonra C'nin bellekteki şeması önde kalıyor (ce52ad2);
+         - `OP_OpenWrite` `minWriteFileFormat`'ı düşürüyor: DROP COLUMN'un yeniden yazdığı kayıtlar C'nin baytlarıyla (b5f65c3);
+         - ADD COLUMN'un `pragma_quick_check` denetimi C yolunda (0d95489, 07c0e07).
     5. Motorun ALTER'ı (`exec_alter_*`, `rename_*_internal_function`) kalkar. C-01 (`OP_VRename`, `sqlite_check_type`) ve F1.6 (yetkilendirici) kapanınca.
   - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.

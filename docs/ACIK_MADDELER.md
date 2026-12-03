@@ -15,6 +15,9 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [ ] **C-01 Bağlantıya yeniden giriş.** C'de bir uygulama fonksiyonu, sanal tablo ya da geri çağrı aynı bağlantıda SQL hazırlayıp yürütebilir. İç içe DML statement journal kullanır.
   - Testler: tkt3718, misc8, hook-3, tkt3080, e_blobclose, bestindexE, progress-1.5/1.7, tkt-f7772, eval, bestindex6/B, misuse-1.4 (`x_sqlite_exec`), tkt-b72787b1 (fonksiyon başka bir deyimi adımlıyor), vtab1-23.x.
   - Tek yolda bu, `sqlite3_prepare`/`step`'in aynı `sqlite3*` üzerinde yeniden girilebilir olmasıdır (main.c/vdbeapi.c modeli).
+  - Yapılanlar:
+    - `OP_SqlExec` P1&1 (6db3cb4);
+    - pragma sanal tablolarının PRAGMA'sı C'nin üreticisi ve makinesiyle (0d95489, 07c0e07). Kalan: makinenin koşamadığı program ve SQLITE_SCHEMA sonrası yeniden hazırlama motorun sorgusuna gidiyor.
   - R-Tree `xIntegrity` (`rtreeCheckTable`): C, `bInt`'i tablonun kendisinden "SELECT * FROM %Q.%Q" ile okur. Port tabloya yeniden giremediği için bunu tablonun koordinat türünden alıyor. Fark yalnız ilk satırı okunamayan bozuk bir `rtree_i32` ağacında (C'de `bInt` 0).
 - [ ] **C-02** Eskimiş şemayla (SQLITE_SCHEMA) `OP_Transaction`'da düşen DDL programı yeniden hazırlanmıyor (schema3, exists-*-1.x.2). Bağa bağlı yeniden hazırlama kuralı (expmask; reprepare-1.2/1.3/1.4) da eksik.
 - [ ] **C-03 Yetkilendirici iki fazı.**
