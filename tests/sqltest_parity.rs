@@ -684,9 +684,11 @@ fn test_negative_zero_real_preservation_and_equality() {
         .query_row("SELECT x FROM t_real;", &[])
         .unwrap()
         .unwrap();
+    // Trunk 7c7c4ef: a REAL column keeps the sign of -0.0 (sqlite3VdbeIntegerAffinity no longer
+    // turns -0.0 into the integer 0); C's ieee754(x) of the stored value is ieee754(-1,-3071).
     match r_row.get(0) {
-        Some(Value::Real(r)) => assert_eq!(r.to_bits(), 0.0_f64.to_bits()),
-        other => panic!("expected REAL-affinity column to normalize -0.0 -> +0.0, got {other:?}"),
+        Some(Value::Real(r)) => assert_eq!(r.to_bits(), (-0.0_f64).to_bits()),
+        other => panic!("expected REAL-affinity column to keep -0.0, got {other:?}"),
     }
 }
 
