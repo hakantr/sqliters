@@ -71,8 +71,14 @@ impl Percentile {
             a[i1]
         } else {
             let i2 = if ix == i1 as f64 || i1 == a.len() - 1 { i1 } else { i1 + 1 };
-            let (v1, v2) = (a[i1], a[i2]);
-            v1 + (v2 - v1) * (ix - i1 as f64)
+            // (trunk 27eb88c) "if( i1==i2 ){ vx = p->a[i1]; }else{ double f = ix - (double)i1;
+            // vx = (1.0-f)*p->a[i1] + f*p->a[i2]; }": no v2-v1 difference that can overflow
+            if i1 == i2 {
+                a[i1]
+            } else {
+                let f = ix - i1 as f64;
+                (1.0 - f) * a[i1] + f * a[i2]
+            }
         };
         RuntimeValue::plain(Value::Real(vx))
     }
