@@ -1393,6 +1393,10 @@ pub(crate) struct ConnectionInner {
     pub(crate) writable_schema: bool,
     pub(crate) working_dir: Option<PathBuf>,
     pub(crate) busy_policy: BusyPolicy,
+    /// The read transactions a read program began itself (OP_Transaction:
+    /// `sqlite3BtreeBeginTrans(pBt, 0)` on a database the statement's step had not begun one
+    /// on); `vdbe_host::step` adds them to the statement's activity.
+    pub(crate) machine_lazy_reads: Vec<SchemaInstanceId>,
     pub(crate) rollback_count: u64,
     pub(crate) deferred_fk_suspects: engine::FkSuspects,
     pub(crate) schema_generation: u64,
@@ -2779,6 +2783,19 @@ impl ConnectionInner {
         shared: &ConnectionShared,
     ) -> Result<()> {
         let _removed = self.activity.remove(hid);
+        // (the read transactions the statement's program began itself are ended as those its
+        // step began: `vdbe_host::step` recorded them in the statement's activity)
+        let outcome = match (outcome, _removed.as_ref()) {
+            (ActivityFinish::ReadDone { lease_cursors, mut read_instances }, Some(lease)) => {
+                read_instances.merge_slice(&lease.read_instances);
+                ActivityFinish::ReadDone { lease_cursors, read_instances }
+            }
+            (ActivityFinish::ReadAborted { lease_cursors, mut read_instances }, Some(lease)) => {
+                read_instances.merge_slice(&lease.read_instances);
+                ActivityFinish::ReadAborted { lease_cursors, read_instances }
+            }
+            (outcome, _) => outcome,
+        };
         let summary = self.activity.summary_excluding(hid, &self.db_set);
         if summary.other_active == 0 {
             // `sqlite3VdbeHalt` → `closeAllCursors`: the cursors of the statement give their
@@ -4269,6 +4286,7 @@ impl Connection {
             writable_schema: false,
             working_dir: None,
             busy_policy: BusyPolicy::default(),
+            machine_lazy_reads: Vec::new(),
             rollback_count: 0,
             deferred_fk_suspects: engine::FkSuspects::default(),
             schema_generation: 0,

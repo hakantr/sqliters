@@ -3384,12 +3384,26 @@ impl VdbeHost for MachineHost<'_> {
         let Some(slot) = self.inner.db_set.slot(DatabaseId(i_db)) else {
             return Err(SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")));
         };
-        // The engine's read step has begun the read transaction of every database the
-        // statement names (`sqlite3BtreeBeginTrans(pBt, 0)` is then a no-op, as in C when
-        // the b-tree is already in a transaction). A database that is not in one was not
-        // seen by the engine: the statement is given back to the engine's executor.
+        // OP_Transaction: "rc = sqlite3BtreeBeginTrans(pBt, pOp->p2, &iMeta)". The step usually
+        // began the read transactions before the program ran (then this is a no-op, as in C
+        // when the b-tree is already in a transaction); one it did not begin is begun here,
+        // and iMeta is then read from the file, so a schema another connection changed fails
+        // the program's cookie check (SQLITE_SCHEMA).
         if slot.btree.as_ref().is_some_and(|bt| bt.transaction_state() == TransactionState::Open) {
-            return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
+            let inst = slot.schema_instance_id;
+            let inner = &mut *self.inner;
+            let bt = inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()).expect("checked");
+            inner.busy_policy.retry_btree(bt, |b| b.begin_read())?;
+            inner.machine_lazy_reads.push(inst);
+            let slot = inner.db_set.slot(DatabaseId(i_db)).expect("checked");
+            let meta = slot.schema.schema_cookie + u32::from(ahead == Some(i_db));
+            let file_cookie = slot.btree.as_ref()
+                .filter(|_| slot.schema.loaded)
+                .map(|bt| bt.pager().header().schema_cookie);
+            return Ok(match file_cookie {
+                Some(cookie) if ahead != Some(i_db) && cookie != meta => (cookie, slot.c_generation),
+                _ => (meta, slot.c_generation),
+            });
         }
         Ok((slot.schema.schema_cookie + u32::from(ahead == Some(i_db)), slot.c_generation))
     }
@@ -5434,6 +5448,11 @@ pub(crate) fn step(
         let r = vm.exec(&mut host);
         // (the engine's tick counter, `Connection::progress_op_count`)
         host.prog().add_ops(vm.n_vm_step - steps_before);
+        // the read transactions OP_Transaction began belong to this statement
+        if !inner.machine_lazy_reads.is_empty() {
+            let lazy = std::mem::take(&mut inner.machine_lazy_reads);
+            inner.activity.update_instances(hid, &lazy, &[]);
+        }
         r
     };
     inner.runtime.stmt_timestamp_ms = prev_ts;
