@@ -3664,6 +3664,80 @@ fn dot_cmd_dbtotxt(p: &mut ShellState) -> i32 {
     0
 }
 
+/// `recoverDatabaseCmd()` (shell.c.in): recover data from the database. A script to construct a
+/// new database containing all recovered data is output on `p.out`. The callback of the
+/// extension is `recoverSqlCb()`: it prints the statement completed (`appendCompletion()`)
+/// and followed by `;`.
+fn recover_database_cmd(p: &mut ShellState, az: &[String]) -> i32 {
+    use sqliters::core::misc_ext::recover::{Recover, RecoverConfig};
+    let n_arg = az.len();
+    let mut z_recovery_db = String::new(); // Name of "recovery" database. Debug only
+    let mut z_laf = "lost_and_found".to_owned();
+    let mut b_freelist = true; // 0 if --ignore-freelist is specified
+    let mut b_rowids = true; // 0 if --no-rowids
+    let mut b_unsafe = false; // 1 if --unsafe
+
+    let mut i = 1;
+    while i < n_arg {
+        let z = az[i].as_str();
+        if option_match(z, "ignore-freelist") {
+            b_freelist = false;
+        } else if option_match(z, "recovery-db") {
+            // This option determines the name of the ATTACH-ed database used internally by the
+            // recovery extension. The default is "" which means to use a temporary database
+            // that is automatically deleted when closed. This option is undocumented and might
+            // disappear at any moment.
+            if i + 1 >= n_arg {
+                p.dot_cmd_error(i, Some("missing argument"), None);
+                return 1;
+            }
+            i += 1;
+            z_recovery_db = az[i].clone();
+        } else if option_match(z, "lost-and-found") {
+            if i + 1 >= n_arg {
+                p.dot_cmd_error(i, Some("missing argument"), None);
+                return 1;
+            }
+            i += 1;
+            z_laf = az[i].clone();
+        } else if option_match(z, "no-rowids") {
+            b_rowids = false;
+        } else if option_match(z, "unsafe") {
+            b_unsafe = true;
+        } else {
+            p.dot_cmd_error(i, Some("unknown mode"), Some("Use \".help .recover\" for more info"));
+            return 1;
+        }
+        i += 1;
+    }
+
+    let mut rec = Recover::init_sql(p.db(), Some("main"));
+
+    if !p.b_safe_mode {
+        rec.config(&RecoverConfig::StateDb(z_recovery_db)); // Debug use only
+    }
+    rec.config(&RecoverConfig::LostAndFound(Some(z_laf)));
+    rec.config(&RecoverConfig::Rowids(b_rowids));
+    rec.config(&RecoverConfig::FreelistCorrupt(b_freelist));
+
+    p.outs(".dbconfig defensive off\n");
+    if !b_unsafe {
+        p.outs(".safe\n");
+    }
+    rec.run(&mut |z_sql: &str| {
+        let mut z_out = z_sql.to_owned();
+        append_completion(&mut z_out, z_sql, 0);
+        p.outs(&format!("{z_out};\n"));
+        0
+    });
+    if rec.errcode() != 0 {
+        let z_err = rec.errmsg().unwrap_or_default();
+        let err_code = rec.errcode();
+        ceprintln!("sql error: {z_err} ({err_code})");
+    }
+    rec.finish()
+}
+
 /// `.backup` / `.save` and `.restore`: copies with the online backup API.
 fn run_backup(
     src: &Connection,
@@ -4708,6 +4782,11 @@ fn meta_command_body(
         }
         p.input = saved_in;
         p.lineno = saved_lineno;
+    } else if c == b'r' && pfx(a0, "recover") {
+        if !p.open_db(false) {
+            return 1;
+        }
+        rc = recover_database_cmd(p, az);
     } else if c == b'r' && n >= 3 && pfx(a0, "restore") {
         if p.fail_if_safe_mode("cannot run .restore in safe mode") {
             return 1;
