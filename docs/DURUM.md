@@ -32,7 +32,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **Son tam denetim: d10** (`caa6273`): 833 dosya C ile tam eşit, `cargo test` 57 başarısızlık, motora düşen deyim 658. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de. Sonraki denetim (d11) 5–9 adım sonra; d10'dan bu yana 4 adım.
+1. **Son tam denetim: d10** (`caa6273`): 833 dosya C ile tam eşit, `cargo test` 57 başarısızlık, motora düşen deyim 658. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de. Sonraki denetim (d11) 5–9 adım sonra; d10'dan bu yana 6 adım (48cbbb8, cdf125e, 89f2991, 492b6a2, 8693e4b, 0207ac0).
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
    - C-01 ve F1.6 tarafı tamam: VRename 40f62fa, check_type 4cbb779, yetkilendirici 902ff46 / 48cbbb8 / cdf125e.
    - Ama yazma deyimleri iki düşüşte hâlâ motora gidiyor, ALTER da dahil: "UTF-16 veritabanında uygulama collation'ı" (Y-01/F1.8) ve mutasyon izi (`set_mutation_trace_enabled`, C'de yok).
@@ -57,6 +57,8 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - Tam denetim 5–9 adımda bir. Denetim sırasında makinede başka ağır iş koşulmaz; o sırada geliştirme ayrı worktree'de `nice -n 19`, `-j 4` ve `JOBS=3` ile yapılır.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
 7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d10-cargo-fails.txt` (57).
+8. **Port edilmemiş trunk farkları** (`docs/YOL_HARITASI.md` F2 listesi): fkey.c (fkey8 125/166), date.c (date 1766/1796; Rust tarafı date.c'nin satır satır portu değil), regexp.c, decimal.c. Tamamlanan: LIKE (8693e4b), AtoF "Inf" (0207ac0).
+9. **CLI betik testleri (K-06):** `tools/c-ref/run-sql.sh`; 25 betiğin 15'i C'den farklı. Önce `.if` komutu (5 betiği açar), sonra misc003 paniği.
 
 ## Yarım iş
 

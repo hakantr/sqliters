@@ -178,3 +178,11 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 - [ ] **K-03** `.stats` bellek satırları ayırıcıya bağlı. Model kararı Faz 3'te (lookaside/memsys).
 - [ ] **K-04** `test-diagnostics` olmadan yapılan derlemede 38 uyarı var.
 - [ ] **K-05** Trunk'ta yeni CLI fonksiyonları: `dualrep()`, `capable()`, tryeval.
+- [ ] **K-06 CLI betik testleri (`sqlite/test/*.sql`) denetime girmemişti.**
+  - testrunner.tcl bunları `sqlite3 --noinit FILE .q` ile koşuyor (`add_sql_jobs`). Koşucu: `tools/c-ref/run-sql.sh <c|rs> <etiket>`. C tarafı testrunner'ın kullandığı `sqlite/bld/sqlite3`'tür (varsayılan configure: math, dbstat, recover, percentile …).
+  - İlk ölçüm (2026-12-03, `0207ac0`): C 25 betiğin 24'ünü geçiyor (misc004'ün tek hatası: o derlemede FTS5 yok). Rust'ta 10 betik C ile aynı, 15'i farklı:
+    - `.if` komutu yok (trunk): dotcmd01, fkey08, fkey09, misc002, zipfile3 hiç koşmuyor; if.sql 73'te 8 koşup 7 hata.
+    - misc003 panikliyor; modeA çıktı vermeden duruyor.
+    - Hatalı: complete_sql 4, havingtowhere 19, misc001 22, misc004 85, misc005 12, negzero 3, overflow1 1, sha1 5.
+    - Eksik koşan: fptest01 17'de 13, import01 16'da 1.
+  - Rust CLI'nin derleme seçenekleri `sqlite3_ext`'e göre (FTS5, RTREE, DBSTAT, MATH); testrunner'ın CLI'si percentile, recover, bytecode/stmt vtab da içeriyor. Karşılaştırmada bu fark ayrıca ele alınacak.

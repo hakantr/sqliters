@@ -191,7 +191,7 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [ ] fkey.c (10 check-ins: 7177fbb, 9dcd8b5, 6a1f950, 8339fbc, 3fe3f1b, 0290d4b, 0fa90d6, 61a8c15, e8eff0e + insert/update/delete parts): `fkParentChildEq`, the immediate-before-deferred pass, `pTrigCoded` in `isSetNullAction`, `fkTriggersExist`, collation-aware self-reference check. fkey8 125/166.
   - [ ] date.c (cc269bf, 97ce088, 99d1584, 285a0a6, 781d8c5, 3bce126): the port's date functions are not a line-by-line port of date.c (`sqliters-vdbe/src/functions.rs`); port date.c as such, then the delta. date.test 1766/1796.
   - [ ] ext/misc regexp.c (3e5b45b, 47b4187, e3a9db8) and decimal.c (a315fb4, 4e512bf, 848cad0): regexp2 50/78, decimal 51/59.
-  - [ ] util.c 732a2f0 `sqlite3AtoF` understands "Inf".
+  - [x] util.c 732a2f0 `sqlite3AtoF` understands "Inf"; vdbe.c 689ad79 affinity does not take it (port 0207ac0).
   - [x] bbe31d3 `editPage` moves only the remaining cell pointers; with `BTS_FAST_SECURE` a page allocated at the end of the file is zeroed (securedel2 19 → 23/23; index leaf page free-gap bytes, C-35)
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
@@ -199,7 +199,7 @@ Değişen satır sayısıyla `src/` dosyaları:
 - [ ] F2.2 VDBE: `vdbe.c` 216, `vdbeaux.c` 176, `vdbeblob.c` 104, `vdbemem.c` 96, `vdbeapi.c`, `vdbesort.c`, `vdbevtab.c`, `vdbeInt.h`
 - [ ] F2.3 Depolama: `btree.c` 116, `wal.c` 88, `pager.c`, `pcache1.c`, `memdb.c`, `os_unix.c`, `backup.c`, `btmutex.c`, `vacuum.c`
 - [ ] F2.4 Fonksiyonlar ve çekirdek: `json.c` 289, `func.c` 121, `main.c` 117, `date.c`, `printf.c`, `util.c`, `hash.c`, `global.c`, `mutex.c`, `loadext.c`, `carray.c`, `dbpage.c`, `dbstat.c`, `vtab.c`
-- [ ] F2.5 Kabuk: `shell.c.in` 2140 (`.safe`, `.check -v`, `dualrep()`, `capable()`, tryeval, QRF düzeltmeleri)
+- [ ] F2.5 Kabuk: `shell.c.in` 2140 (`.safe`, `.check -v`, `.if`, `dualrep()`, `capable()`, tryeval, QRF düzeltmeleri). Ölçüt: `tools/c-ref/run-sql.sh` ile `sqlite/test/*.sql` (K-06).
 - [ ] F2.6 Tanı: `treeview.c` 914 (yalnız `debug` feature'ında; `sqlite3ShowSelectAsSql`)
 - [ ] F2.7 Test kodu: `test1.c`, `test_config.c`, `test_delete.c`, `test_vfs.c`. Bunlar koşucu komutlarıdır (`sqliters-tcltest`).
 - [ ] F2.8 `ext/` (165 dosya): FTS5, R-Tree, JSON vtab, misc. FTS3, session, rbu ve vec1 Faz 4'te doğrudan trunk'tan port edilir.
