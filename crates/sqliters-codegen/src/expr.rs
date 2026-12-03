@@ -1711,20 +1711,100 @@ pub fn sqlite3_expr_covered_by_index(p: &mut Parse, e: ExprId, i_cur: i32, idx: 
 
 /// `exprNodeIsConstantOrGroupBy(pWalker, pExpr)`: sqlite3WalkExpr() callback used by
 /// sqlite3ExprIsConstantOrGroupBy().
-fn expr_node_is_constant_or_group_by(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
-    let group_by = w.p_group_by;
-    // Check if pExpr is identical to any GROUP BY term. If so, consider it constant.
+/// `exprIsBinaryGroupByTerm(pParse, pExpr, pGroupBy)` (trunk 7c8a0d3): true if pExpr is a copy
+/// of a term of pGroupBy that sorts using the BINARY collating sequence.
+fn expr_is_binary_group_by_term(p: &mut Parse, e: ExprId, group_by: ExprListId) -> bool {
     for i in 0..p.l(group_by).a.len() {
         let g = p.l(group_by).a[i].p_expr;
         if sqlite3_expr_compare(p, false, e, g, -1) < 2 {
             let coll = sqlite3_expr_nn_coll_seq(p, g);
             if coll.name.eq_ignore_ascii_case("BINARY") {
-                return WRC_Prune;
+                return true;
             }
         }
     }
+    false
+}
+
+/// Bits returned by `exprScanOperand()`.
+const GBOP_GROUPBY: i32 = 0x01; // The operand is a GROUP BY term
+const GBOP_INEXACT: i32 = 0x02; // That GROUP BY term might be a number
+const GBOP_NOAFF: i32 = 0x04; // That GROUP BY term has no affinity
+const GBOP_TEXT: i32 = 0x08; // The operand has TEXT affinity
+
+/// `exprScanOperand(pWalker, pOp)`: the GBOP_* bits that describe operand `op`.
+fn expr_scan_operand(p: &mut Parse, group_by: ExprListId, op: ExprId) -> i32 {
+    let mut m = 0;
+    if op.nn() {
+        let aff = sqlite3_expr_affinity(p, op);
+        if expr_is_binary_group_by_term(p, op, group_by) {
+            m |= GBOP_GROUPBY;
+            if aff <= SQLITE_AFF_NONE {
+                m |= GBOP_NOAFF;
+            }
+            if aff != SQLITE_AFF_TEXT && p.e(op).op != TK_CONCAT {
+                m |= GBOP_INEXACT;
+            }
+        }
+        if aff == SQLITE_AFF_TEXT {
+            m |= GBOP_TEXT;
+        }
+    }
+    m
+}
+
+/// `exprGroupByOperandUnsafe(pWalker, pExpr)` (trunk 7c8a0d3): pExpr is not itself a GROUP BY
+/// term. True if it has an operand that is a GROUP BY term, and the value of pExpr might depend
+/// on which member of a group that operand was taken from (1 and 1.0, -0.0 and 0.0 are in the
+/// same BINARY group). A GROUP BY term that might be a number may only be an operand of a
+/// comparison or of a logical operator; a comparison of a GROUP BY term without affinity
+/// against a TEXT operand is unsafe too.
+fn expr_group_by_operand_unsafe(p: &mut Parse, group_by: ExprListId, e: ExprId) -> bool {
+    let mut b_cmp = false; // True for a comparison operator
+    let mut b_other = false; // True for any operator or function that is not a comparison or a logical operator
+    match p.e(e).op {
+        TK_EQ | TK_NE | TK_LT | TK_LE | TK_GT | TK_GE | TK_IS | TK_ISNOT | TK_IN | TK_BETWEEN => b_cmp = true,
+        TK_ISNULL | TK_NOTNULL | TK_AND | TK_OR | TK_NOT => {}
+        _ => b_other = true,
+    }
+    let (left, right) = (p.e(e).p_left, p.e(e).p_right);
+    let mut m = expr_scan_operand(p, group_by, left);
+    m |= expr_scan_operand(p, group_by, right);
+    // (sub-selects were handled by the caller)
+    let list = p.e(e).x_list();
+    if list.nn() {
+        for i in 0..p.l(list).a.len() {
+            let a = p.l(list).a[i].p_expr;
+            m |= expr_scan_operand(p, group_by, a);
+        }
+    }
+    if m & GBOP_GROUPBY == 0 {
+        return false;
+    }
+    // Any other operator or function is unsafe if it has an operand that is a GROUP BY term
+    // that might be a number.
+    if b_other {
+        return m & GBOP_INEXACT != 0;
+    }
+    // A comparison is unsafe if a GROUP BY operand without affinity is compared against an
+    // operand with TEXT affinity.
+    b_cmp && (m & (GBOP_NOAFF | GBOP_TEXT)) == (GBOP_NOAFF | GBOP_TEXT)
+}
+
+fn expr_node_is_constant_or_group_by(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
+    let group_by = w.p_group_by;
+    // Check if pExpr is identical to any GROUP BY term. If so, consider it constant.
+    if expr_is_binary_group_by_term(p, e, group_by) {
+        return WRC_Prune;
+    }
     // Check if pExpr is a sub-select. If so, consider it variable.
     if p.e(e).use_x_select() {
+        w.e_code = 0;
+        return WRC_Abort;
+    }
+    // (trunk 7c8a0d3) An operator applied to a GROUP BY term is constant only if its value is
+    // the same for every member of a group.
+    if expr_group_by_operand_unsafe(p, group_by, e) {
         w.e_code = 0;
         return WRC_Abort;
     }
