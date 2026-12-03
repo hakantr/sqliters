@@ -1523,6 +1523,9 @@ pub struct Parse<'a> {
     pub e_parse_mode: u8,
     /// `pRename`: the RenameToken list of PARSE_MODE_RENAME (the head is the last element)
     pub p_rename: Vec<crate::rename::RenameToken>,
+    /// `pNewIndex`: the index CREATE INDEX builds in PARSE_MODE_RENAME (set by the build.c
+    /// step of the rename port; NULL until then)
+    pub p_new_index: IndexId,
     /// Expression tree height of current sub-select
     pub n_height: i32,
     /// Address of current OP_Explain opcode
@@ -1733,6 +1736,7 @@ impl<'a> Parse<'a> {
             explain: 0,
             e_parse_mode: PARSE_MODE_NORMAL as u8,
             p_rename: Vec::new(),
+            p_new_index: IndexId::NULL,
             n_height: 0,
             addr_explain: 0,
             p_v_list: VList::default(),

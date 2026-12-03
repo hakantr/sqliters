@@ -101,7 +101,11 @@ fn token_expr(p: &mut Parse, op: u8, t: Token) -> ExprId {
     } else {
         e.z_token = Some(z);
     }
-    p.new_expr(e)
+    let e = p.new_expr(e);
+    if p.in_rename_object() {
+        crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::Expr(e), &t);
+    }
+    e
 }
 
 /// `sqlite3PExprIsNull(pParse, op, pLeft)`: create a TK_ISNULL or TK_NOTNULL expression,
@@ -648,18 +652,29 @@ impl YyParser {
             118 | 120 => {
                 // fullname ::= nm ; xfullname ::= nm
                 let t = m!(0).tok;
-                m!(0).id = sqlite3_src_list_append(p, SrcListId::NULL, Some(&t), None).0;
+                let l = sqlite3_src_list_append(p, SrcListId::NULL, Some(&t), None);
+                if p.in_rename_object() && l.nn() {
+                    crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::SrcName(l, 0), &t);
+                }
+                m!(0).id = l.0;
             }
             119 | 121 => {
                 // fullname ::= nm DOT nm ; xfullname ::= nm DOT nm
                 let (t, d) = (m!(-2).tok, m!(0).tok);
-                m!(-2).id = sqlite3_src_list_append(p, SrcListId::NULL, Some(&t), Some(&d)).0;
+                let l = sqlite3_src_list_append(p, SrcListId::NULL, Some(&t), Some(&d));
+                if p.in_rename_object() && l.nn() {
+                    crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::SrcName(l, 0), &d);
+                }
+                m!(-2).id = l.0;
             }
             122 => {
                 // xfullname ::= nm AS nm
                 let (t, a) = (m!(-2).tok, m!(0).tok);
                 let l = sqlite3_src_list_append(p, SrcListId::NULL, Some(&t), None);
                 if l.nn() {
+                    if p.in_rename_object() {
+                        crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::SrcName(l, 0), &t);
+                    }
                     let alias = sqlite3_dequote(p.tok_str(&a));
                     p.srcm(l).a[0].z_alias = Some(alias);
                 }
@@ -670,6 +685,9 @@ impl YyParser {
                 let (t, d, a) = (m!(-4).tok, m!(-2).tok, m!(0).tok);
                 let l = sqlite3_src_list_append(p, SrcListId::NULL, Some(&t), Some(&d));
                 if l.nn() {
+                    if p.in_rename_object() {
+                        crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::SrcName(l, 0), &d);
+                    }
                     let alias = sqlite3_dequote(p.tok_str(&a));
                     p.srcm(l).a[0].z_alias = Some(alias);
                 }
@@ -774,6 +792,9 @@ impl YyParser {
                 let temp2 = token_expr(p, TK_ID, t2);
                 let temp3 = token_expr(p, TK_ID, t3);
                 let temp4 = sqlite3_p_expr(p, TK_DOT, temp2, temp3);
+                if p.in_rename_object() {
+                    crate::rename::sqlite3_rename_token_remap(p, None, crate::rename::RenameKey::Expr(temp1));
+                }
                 m!(-4).id = sqlite3_p_expr(p, TK_DOT, temp1, temp4).0;
             }
             183 | 184 => {
@@ -1065,6 +1086,10 @@ impl YyParser {
                     0,
                     ExprId::NULL,
                 );
+                if p_select.nn() && p.in_rename_object() {
+                    let key_tok = if d.z != Token::NO_Z { d } else { t };
+                    crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::SrcName(p_src, 0), &key_tok);
+                }
                 let args = el!(0);
                 if args.nn() {
                     sqlite3_src_list_func_args(p, if p_select.nn() { p_src } else { SrcListId::NULL }, args);
@@ -1504,6 +1529,10 @@ impl YyParser {
                 if ddl_supported(p) {
                     let src = sqlite3_src_list_append(p, SrcListId::NULL, Some(&tbl), None);
                     crate::build_tab::sqlite3_create_index(p, Some(&n1), Some(&n2), src, list, oe, Some(&start), wh, SQLITE_SO_ASC, noerr != 0, SQLITE_IDXTYPE_APPDEF as u8);
+                    if p.in_rename_object() && p.p_new_index.nn() {
+                        let ix = p.p_new_index;
+                        crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::IndexName(ix), &tbl);
+                    }
                 }
             }
             241 => m!(1).i = OE_None, // uniqueflag ::=
