@@ -54,7 +54,7 @@ mkdir -p sqlite/bld-test && cd sqlite/bld-test && ../configure --all --debug --m
 # 4) Referans ikilileri
 B=sqlite/bld; R=target/sqlite-ref; mkdir -p $R/cbin
 gcc -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_MATH_FUNCTIONS \
-    -I$B $B/shell.c $B/sqlite3.c -lm -o $R/sqlite3_ext
+    -DSQLITE_ENABLE_DBPAGE_VTAB -I$B $B/shell.c $B/sqlite3.c -lm -o $R/sqlite3_ext
 gcc -O2 -I$B $B/shell.c $B/sqlite3.c -lm -o $R/sqlite3
 cp sqlite/bld-test/testfixture $R/testfixture
 cp $B/sqlite3_analyzer $R/sqlite3_analyzer
@@ -70,6 +70,7 @@ printf 'sqlite3 db :memory:\nputs [db eval {PRAGMA compile_options}]\n' > /tmp/c
 
 - testfixture'ın `PRAGMA compile_options` çıktısı 3.54.1 referansıyla aynı. Tek fark `MAX_MMAP_SIZE`'tır: trunk'ta 64 bit varsayılanı `0x1000000000` (64 GiB) oldu.
 - `sqlite3_ext`'in seçenekleri Rust CLI'nın bugünkü seçenekleriyle aynıdır. Fark yine yalnız `MAX_MMAP_SIZE`'tır.
+- 2026-12-03: `sqlite3_ext`'e `-DSQLITE_ENABLE_DBPAGE_VTAB` eklendi (Rust CLI `dbpage-vtab` feature'ıyla derleniyor; `.recover` bunu ister, SQLITE_SHELL_HAVE_RECOVER). Önceki ikili `target/sqlite-ref/sqlite3_ext.nodbpage-5af112c8` adıyla duruyor.
 
 ## Test ortamı (C ve Rust için aynı)
 

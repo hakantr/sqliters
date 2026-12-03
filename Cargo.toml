@@ -39,6 +39,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# SQLITE_ENABLE_DBPAGE_VTAB (docs/OZELLIKLER.md)
+dbpage-vtab = ["sqliters-core/dbpage-vtab"]
+
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types" }
 sqliters-vfs = { path = "crates/sqliters-vfs" }

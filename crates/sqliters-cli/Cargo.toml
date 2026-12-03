@@ -14,4 +14,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-sqliters = { path = "../.." }
+# The shell's build options: SQLITE_ENABLE_DBPAGE_VTAB, which also gives .recover
+# (SQLITE_SHELL_HAVE_RECOVER); the reference shell target/sqlite-ref/sqlite3_ext has the same
+sqliters = { path = "../..", features = ["dbpage-vtab"] }

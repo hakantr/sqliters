@@ -12,9 +12,10 @@ use sqliters_types::{
 
 const DBPAGE_COLUMN_SCHEMA: i32 = 2;
 
-/// `SQLITE_ENABLE_DBPAGE_VTAB`: a compile-time option of C, so one setting for the process.
-/// The reference build of the CLI leaves it out; testfixture has it.
-static DBPAGE_VTAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `SQLITE_ENABLE_DBPAGE_VTAB`: a compile-time option of C (the `dbpage-vtab` feature), so one
+/// setting for the process. The Tcl runner turns it on at run time, as testfixture has it.
+static DBPAGE_VTAB: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(feature = "dbpage-vtab"));
 
 /// Builds `sqlite_dbpage` into the connections opened from now on (`SQLITE_ENABLE_DBPAGE_VTAB`).
 pub fn set_dbpage_vtab_enabled(on: bool) {

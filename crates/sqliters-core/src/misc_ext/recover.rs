@@ -1226,7 +1226,6 @@ impl Recover {
     /// `read_i32` and `escape_crlf`, each with `SQLITE_UTF8`, a function that reads the handle
     /// `p` through the shared parts of it.
     fn register_functions(&self, db: &Connection) -> i32 {
-        let mut rc = SQLITE_OK;
         let reg = |name: &str,
                    n_arg: i32,
                    f: Box<dyn Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync>|
@@ -1237,18 +1236,18 @@ impl Recover {
             }
         };
         // getpage
-        {
+        let mut rc = {
             let err = Arc::clone(&self.err);
             let p1 = Arc::clone(&self.page1);
             let p_get_page = Arc::clone(&self.p_get_page);
             let db_in = self.db_in.share_handle();
             let z_db = self.z_db.clone();
-            rc = reg(
+            reg(
                 "getpage",
                 1,
                 Box::new(move |args| recover_get_page(&err, &p1, &p_get_page, &db_in, &z_db, args)),
-            );
-        }
+            )
+        };
         // page_is_used
         if rc == SQLITE_OK {
             let used = Arc::clone(&self.laf_used);

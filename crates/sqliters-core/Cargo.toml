@@ -11,6 +11,8 @@ workspace = true
 
 [features]
 test-diagnostics = ["sqliters-ext/test-diagnostics", "sqliters-codegen/test-diagnostics"]
+# SQLITE_ENABLE_DBPAGE_VTAB: sqlite_dbpage is built into every connection
+dbpage-vtab = ["sqliters-types/dbpage-vtab"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

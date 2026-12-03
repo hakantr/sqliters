@@ -196,6 +196,7 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - `.archive`/`.ar` (zipfile + sqlar + zlib'in saf Rust portu).
   - `.load`, `.recover`, `.expert`, `.selftest`, `.testctrl` (yalnız `optimizations` var), `.progress`, `.auth`, `.vfsname/.vfsinfo/.vfslist`.
   - `.filectrl` port edildi (a33cf26; misc004.sql 1800–1830).
+  - `.recover` port edildi: ext/recover (sqlite3recover.c, dbdata.c), kabuk komutu ve test_recover.c Tcl komutları (k01-recover dalı). recover*.test 15 dosyanın 11'i C'ye eşit; kalanlar recover1-12.2/14.2 ve recoverold-2.6 ("database disk image is malformed", yalnız tclsuite ortamında, büyük yükleri olan C veritabanı), recovercorrupt2-4.1 (C "unable to open database file") ve recoverfault* (koşucuda OOM enjeksiyonu yok). `.dbinfo` port edilmedi.
   - Trunk'ta yeni olanlar: `.safe`, `.check -v`.
 - [ ] **K-02** `.eqp full` için `sqlite3_stmt_explain`.
 - [ ] **K-03** `.stats` bellek satırları ayırıcıya bağlı. Model kararı Faz 3'te (lookaside/memsys).

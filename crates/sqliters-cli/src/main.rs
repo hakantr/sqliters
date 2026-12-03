@@ -2644,9 +2644,6 @@ pub(crate) fn atoi(z: &str) -> i32 {
 }
 
 fn main() -> ExitCode {
-    // SQLITE_ENABLE_DBPAGE_VTAB: `.recover` and `.dbtotxt` read the pages through sqlite_dbpage
-    // (SQLITE_SHELL_HAVE_RECOVER).
-    sqliters::core::set_dbpage_vtab_enabled(true);
     let argv: Vec<String> = env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();

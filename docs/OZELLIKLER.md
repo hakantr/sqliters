@@ -101,7 +101,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `RBU` (`ext/rbu`) | `rbu` | 3 | yok | |
 | `ICU`, `ICU_COLLATIONS` (`ext/icu`) | `icu` | 12 | karar | ICU bir C kütüphanesidir; harici bağımlılık politikası gereği saf Rust karşılığı ya da kapsam dışı kararı gerekir |
 | `DBSTAT_VTAB` | `dbstat-vtab` | 3 | var | statNext/statDecodePage portu |
-| `DBPAGE_VTAB` | `dbpage-vtab` | 3 | var | |
+| `DBPAGE_VTAB` | `dbpage-vtab` | 3 | var (Cargo feature; CLI açık) | `sqlite_dbpage`; `.recover` (ext/recover, `misc_ext/recover.rs`) bunu ister |
 | `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | doğrulanacak | |
 | `BYTECODE_VTAB` (`bytecode`, `tables_used`) | `bytecode-vtab` | 7 | yok | |
 | `CARRAY` | `carray` | 5 | yok | `sqlite3_carray_bind`, işaretçi bağlama |
