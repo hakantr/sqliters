@@ -115,7 +115,7 @@ pub trait IndexInfoHidden {
     fn collation(&mut self, i_cons: i32) -> Option<String>;
 }
 
-/// `sqlite3ErrStr(rc)` for the codes a virtual-table method returns.
+/// `sqlite3ErrStr(rc)` (main.c)
 pub fn sqlite3_err_str(rc: i32) -> &'static str {
     const A_MSG: [&str; 29] = [
         "not an error",

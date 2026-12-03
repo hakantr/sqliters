@@ -211,7 +211,6 @@ fn auto_inc_begin(p: &mut Parse, i_db: i32, tab: TableId) -> i32 {
         if seq.is_null() || !p.tab(seq).has_rowid() || p.tab(seq).is_virtual() || p.tab(seq).n_col() != 2 {
             p.n_err += 1;
             p.rc = SQLITE_CORRUPT_SEQUENCE;
-            p.not_supported("corrupt sqlite_sequence table");
             return 0;
         }
         // (sqlite3ParseToplevel(pParse): AUTOINCREMENT inside a trigger program uses the

@@ -515,16 +515,8 @@ pub fn sqlite3_run_parser(p: &mut Parse) -> i32 {
     let mut n_err = 0;
     if p.z_err_msg.is_some() || (p.rc != SQLITE_OK && p.rc != SQLITE_DONE) {
         if p.z_err_msg.is_none() {
-            // sqlite3ErrStr(pParse->rc)
-            p.z_err_msg = Some(
-                match p.rc {
-                    SQLITE_TOOBIG => "string or blob too big",
-                    SQLITE_NOMEM => "out of memory",
-                    SQLITE_INTERRUPT => "interrupted",
-                    _ => "SQL logic error",
-                }
-                .to_owned(),
-            );
+            // "pParse->zErrMsg = sqlite3MPrintf(db, "%s", sqlite3ErrStr(pParse->rc))"
+            p.z_err_msg = Some(crate::vtab::sqlite3_err_str(p.rc).to_owned());
         }
         n_err += 1;
     }
