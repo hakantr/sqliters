@@ -628,6 +628,11 @@ fn display_width(z: &[u8]) -> (i32, i32) {
                         mx = n;
                     }
                     n = 0;
+                } else {
+                    // Any other control character is shown by qrfAppendWithTabs() as a
+                    // one-column-wide Control Picture symbol, and is counted as one column
+                    // by qrfWrapLine().  Count it as one column here too (qrf.c:744).
+                    n += 1;
                 }
                 i += 1;
             }
@@ -644,6 +649,24 @@ fn display_width(z: &[u8]) -> (i32, i32) {
         n = mx;
     }
     (n, n_nl)
+}
+
+/// `qrfHasWideChar()` (qrf.c:772): true if `z` contains a character more than one column wide.
+fn has_wide_char(z: &[u8]) -> bool {
+    let z = cstr(z);
+    let mut i = 0usize;
+    while i < z.len() {
+        if z[i] >= 0xc0 {
+            let (len, u) = decode_utf8(z, i);
+            i += len;
+            if qrf_wcwidth(u) > 1 {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// `qrfEscape()`: escape the control characters of `out[start..]` in place.
@@ -810,24 +833,30 @@ impl Qrf<'_, '_> {
         if &z[i..] == b"Inf" {
             return false;
         }
-        if !qrf_digit(at(z, i)) {
-            return true;
+        if at(z, i) == b'0' && (at(z, i + 1) == b'x' || at(z, i + 1) == b'X') {
+            // Hexadecimal integer literal: 0x1f
+            i += 2;
+            let n = z[i.min(z.len())..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+            return n == 0 || at(z, i + n) != 0;
         }
-        i += 1;
+        if at(z, i) == b'.' && qrf_digit(at(z, i + 1)) {
+            // Real literal with no digits before the ".", such as ".5"
+            i += 1;
+        } else if !qrf_digit(at(z, i)) {
+            return true;
+        } else {
+            while qrf_digit(at(z, i)) {
+                i += 1;
+            }
+            if at(z, i) == b'.' {
+                i += 1;
+            }
+        }
         while qrf_digit(at(z, i)) {
             i += 1;
         }
         if at(z, i) == 0 {
             return false;
-        }
-        if at(z, i) == b'.' {
-            i += 1;
-            while qrf_digit(at(z, i)) {
-                i += 1;
-            }
-            if at(z, i) == 0 {
-                return false;
-            }
         }
         if at(z, i) == b'e' || at(z, i) == b'E' {
             i += 1;
@@ -987,7 +1016,12 @@ impl Qrf<'_, '_> {
                 },
                 Value::Null => {
                     let n = self.null.clone();
-                    out.extend_from_slice(&n);
+                    if self.spec.e_text == QRF_TEXT_HTML {
+                        // The NULL text is user-supplied (--null) and must be escaped
+                        self.encode_text(out, &n);
+                    } else {
+                        out.extend_from_slice(&n);
+                    }
                 }
                 Value::Text(t) => {
                     let z = cstr(t.as_bytes());
@@ -1042,6 +1076,11 @@ impl Qrf<'_, '_> {
                                 out.extend_from_slice(
                                     format!("({}-byte blob)", b.len()).as_bytes(),
                                 );
+                            }
+                            QRF_AUTO if self.spec.e_style == QRF_STYLE_HTML => {
+                                // BLOB output under "html" is interpreted as text
+                                // (sqlite3_column_text()) in the html encoding.
+                                self.encode_text(out, cstr(b));
                             }
                             _ => {
                                 // qrfWrite(p); then the blob either goes straight to the
@@ -1306,7 +1345,13 @@ impl Qrf<'_, '_> {
                     self.out.push(b'\n');
                 }
                 let n_sep = self.col_sep.len() as i32;
-                let mx_w = self.mx_width.saturating_sub(n_sep + mx_col_wth);
+                let mut mx_w = self.mx_width.saturating_sub(n_sep + mx_col_wth);
+                if mx_w < 2 {
+                    // The column names leave little or no room for the value. Use a width of
+                    // at least 2, enough for any one character, so that qrfWrapLine() always
+                    // makes progress.
+                    mx_w = 2;
+                }
                 let b_ww = self.spec.b_word_wrap == QRF_YES;
                 for (i, v) in vals.iter().enumerate() {
                     width_print(&mut self.out, -mx_col_wth, &cols[i]);
@@ -1651,6 +1696,18 @@ impl Qrf<'_, '_> {
                 if self.spec.n_wrap > 0 && w > i32::from(self.spec.n_wrap) {
                     w = i32::from(self.spec.n_wrap);
                     data.b_multi_row = true;
+                    if w == 1 {
+                        // A double-wide character needs a column at least 2 wide, so that
+                        // qrfWrapLine() always makes progress.
+                        let mut jj = i;
+                        while jj < data.az.len() {
+                            if has_wide_char(&data.az[jj]) {
+                                w = 2;
+                                break;
+                            }
+                            jj += n_column;
+                        }
+                    }
                 }
             } else if (!data.b_multi_row || w == 1) && data.a[i].mx_w > w {
                 data.b_multi_row = true;
@@ -2063,6 +2120,7 @@ fn title_limit(z: &mut Vec<u8>, n_lim: i32) -> i32 {
     let mut i = 0usize;
     let mut n = 0i32;
     let mut ellipsis: Option<usize> = None;
+    let mut n_ellipsis = 0i32; // display width of the text before the ellipsis
     let mut cut: Option<usize> = None;
     loop {
         let c = at(z, i);
@@ -2082,6 +2140,7 @@ fn title_limit(z: &mut Vec<u8>, n_lim: i32) -> i32 {
         } else if c & 0x80 == 0 {
             if n >= n_lim - 3 && ellipsis.is_none() {
                 ellipsis = Some(i);
+                n_ellipsis = n;
             }
             if n == n_lim {
                 cut = Some(i);
@@ -2091,15 +2150,17 @@ fn title_limit(z: &mut Vec<u8>, n_lim: i32) -> i32 {
             i += 1;
         } else {
             let (len, u) = decode_utf8(z, i);
-            if n + len as i32 > n_lim - 3 && ellipsis.is_none() {
+            let w = qrf_wcwidth(u); // display width, not byte count
+            if n + w > n_lim - 3 && ellipsis.is_none() {
                 ellipsis = Some(i);
+                n_ellipsis = n;
             }
-            if n + len as i32 > n_lim {
+            if n + w > n_lim {
                 cut = Some(i);
                 break;
             }
             i += len;
-            n += qrf_wcwidth(u);
+            n += w;
         }
     }
     if let Some(c) = cut {
@@ -2110,6 +2171,7 @@ fn title_limit(z: &mut Vec<u8>, n_lim: i32) -> i32 {
     {
         z.truncate(e);
         z.extend_from_slice(b"...");
+        n = n_ellipsis + 3; // width of the text kept plus the "..."
     }
     n
 }
@@ -2138,6 +2200,9 @@ pub fn width_print(out: &mut Vec<u8>, w: i32, z: &[u8]) {
             n += x;
         } else if c == 0x1b && is_vt100(a, i) > 0 {
             i += is_vt100(a, i);
+        } else if c < 0x20 {
+            // Other control characters are zero-width, as in sqlite3_qrf_wcswidth()
+            i += 1;
         } else if n >= aw {
             break;
         } else {
@@ -2434,12 +2499,14 @@ pub fn format_query_result(
             spec.e_text = QRF_TEXT_JSON;
             null = b"null".to_vec();
             if spec.z_fpfmt.is_none() {
-                spec.z_fpfmt = Some("%0.16g".to_owned());
+                spec.z_fpfmt = Some("%!0.17g".to_owned());
             }
         }
         QRF_STYLE_HTML => {
             spec.e_text = QRF_TEXT_HTML;
-            null = b"null".to_vec();
+            if spec_in.z_null.is_none() {
+                null = b"null".to_vec();
+            }
         }
         QRF_STYLE_INSERT => {
             spec.e_text = QRF_TEXT_SQL;
@@ -2448,7 +2515,7 @@ pub fn format_query_result(
                 spec.z_table_name = Some("tab".to_owned());
             }
             if spec.z_fpfmt.is_none() {
-                spec.z_fpfmt = Some("%0.16g".to_owned());
+                spec.z_fpfmt = Some("%!0.17g".to_owned());
             }
         }
         QRF_STYLE_LINE => {
@@ -2472,8 +2539,13 @@ pub fn format_query_result(
         }
         _ => {}
     }
+    if spec.z_fpfmt.is_none() && (spec.e_text == QRF_TEXT_SQL || spec.e_text == QRF_TEXT_JSON) {
+        // If the output mode is quoted SQL or Json, add the zero-pad flag so that infinity
+        // is rendered as "9.0e+999" and NaN as "null"
+        spec.z_fpfmt = Some("%!0.17g".to_owned());
+    }
     if spec.e_esc == QRF_AUTO {
-        spec.e_esc = QRF_ESC_ASCII;
+        spec.e_esc = if spec.e_text == QRF_TEXT_CSV { QRF_ESC_OFF } else { QRF_ESC_ASCII };
     }
     if spec.e_text == QRF_AUTO {
         spec.e_text = QRF_TEXT_PLAIN;
@@ -2489,6 +2561,7 @@ pub fn format_query_result(
             QRF_TEXT_SQL => QRF_BLOB_SQL,
             QRF_TEXT_CSV | QRF_TEXT_TCL => QRF_BLOB_TCL,
             QRF_TEXT_JSON => QRF_BLOB_JSON,
+            QRF_TEXT_HTML => QRF_AUTO,
             _ => QRF_BLOB_TEXT,
         };
     }
@@ -2568,8 +2641,11 @@ pub fn format_query_result(
                         .out
                         .extend_from_slice(format!("<!-- {n} row{pl} -->\n").as_bytes()),
                     QRF_STYLE_INSERT => {
+                        // Terminate any pending multi-row INSERT first
+                        let term = if qrf.n_ins != 0 { ";\n" } else { "" };
                         qrf.out
-                            .extend_from_slice(format!("/* {n} row{pl} inserted */\n").as_bytes());
+                            .extend_from_slice(format!("{term}/* {n} row{pl} inserted */\n").as_bytes());
+                        qrf.n_ins = 0;
                     }
                     _ => {}
                 }
