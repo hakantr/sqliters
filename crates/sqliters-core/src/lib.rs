@@ -11696,7 +11696,8 @@ impl Statement {
                 Self::prepare_program_in_session(shared, inner, sql, mode)
             };
             let misses = cgen::end_vtab_miss_log(outer);
-            if !connect_vtab_misses(shared, inner, misses, &mut tried) {
+            // (a prepare that failed reported its error: C ran the constructor once)
+            if result.is_err() || !connect_vtab_misses(shared, inner, misses, &mut tried) {
                 break result;
             }
             // (prepared again with the tables connected)
@@ -13544,7 +13545,7 @@ impl Statement {
             let outer = cgen::begin_vtab_miss_log();
             let result = self.recompile_in_open_tx(inner);
             let misses = cgen::end_vtab_miss_log(outer);
-            if !connect_vtab_misses(&shared, inner, misses, &mut tried) {
+            if result.is_err() || !connect_vtab_misses(&shared, inner, misses, &mut tried) {
                 break result;
             }
         };
