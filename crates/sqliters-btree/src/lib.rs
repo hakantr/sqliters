@@ -1398,6 +1398,12 @@ impl Btree {
                 self.unpin(allocated);
                 continue;
             }
+            // "else if( pBt->btsFlags & BTS_FAST_SECURE ){ memset((*ppPage)->aData, 0,
+            // pBt->pageSize); }" (trunk bbe31d3: the page may hold content an incremental
+            // vacuum step vacated earlier in this transaction)
+            if self.zero_freed_cells() {
+                self.pager.write_page(allocated)?.fill(0);
+            }
             if self.dtrace_persistent() {
                 sqliters_types::dtrace!("TR|alloc|page|pg={} o=extend", allocated);
             }

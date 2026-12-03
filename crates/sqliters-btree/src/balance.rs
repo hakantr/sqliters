@@ -1022,11 +1022,14 @@ impl NonRoot {
                 if n_shift > n_cell {
                     return Err(corrupt("editPage removed more cells than the page holds"));
                 }
+                // "nCell -= nShift; memmove(pPg->aCellIdx, &pPg->aCellIdx[nShift*2], nCell*2);"
+                // (trunk bbe31d3: only the pointers that remain move; the tail of the old
+                // array stays as it was)
+                n_cell -= n_shift;
                 let d = &mut self.bufs[pg];
                 let src = base + n_shift * 2;
                 let end = (src + n_cell * 2).min(d.len());
                 d.copy_within(src..end, base);
-                n_cell -= n_shift;
             }
             if i_new_end < i_old_end {
                 let n_tail = self.page_free_array(pg, i_new_end, i_old_end - i_new_end);
