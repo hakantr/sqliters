@@ -32,37 +32,31 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-0. **d10 tam denetimi** (d9'dan sonra 7 açık kapandı).
-1. **F1.6'nın kalanı:** yetkilendiricili PRAGMA ve ATTACH/DETACH C yolunda. Ardından ALTER'ın 5. adımı (motorun ALTER'ının silinmesi) mümkün.
-2. **C-01: aynı bağlantıda iç içe yürütme (`docs/ACIK_MADDELER.md` C-01).** Makineden bağlantıya yeniden girerek bir deyim hazırlayıp adımlamak. Şunları açar:
-   - `OP_SqlExec` (üretilmiş sütunlu CREATE TABLE, `PRAGMA optimize`);
-   - `OP_VRename` (sanal tablo `xRename`'i iç SQL çalıştırıyor);
-   - `sqlite_check_type()` (ADD COLUMN, STRICT);
-   - VACUUM'un `execSql`'i;
-   - ALTER'ın 5. adımı: motorun ALTER'ının silinmesi; ayrıca F1.6 yetkilendirici de gerekiyor.
-   - Sayaç (wt-alter1 rotaları): "fallback: opcode SqlExec" 9 dosya, "opcode VRename" 8 dosya, "sqlite_check_type" 2 dosya.
-   - Yapılanlar:
-     - `OP_SqlExec` P1&1 (6db3cb4) ve P1 0/2, yani `PRAGMA optimize` (964a419);
-     - pragma sanal tablolarının PRAGMA'sı C yolunda (0d95489, 07c0e07);
-     - `sqlite_check_type` (4cbb779);
-     - `OP_VRename` (40f62fa).
+1. **d10 kaydı.** d10, `caa6273` üzerinde koşuyor. Sonuç `benchmarks/tek-c-yolu/denetim.md`'ye yazılacak.
+2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
+   - C-01 ve F1.6 tarafı tamam: VRename 40f62fa, check_type 4cbb779, yetkilendirici 902ff46 / 48cbbb8 / cdf125e.
+   - Ama yazma deyimleri iki düşüşte hâlâ motora gidiyor, ALTER da dahil: "UTF-16 veritabanında uygulama collation'ı" (Y-01/F1.8) ve mutasyon izi (`set_mutation_trace_enabled`, C'de yok).
+   - Silmeden önce bunlar kapanmalı. Yol sayacında "AlterTable" kalmamalı.
+3. **C-01'in kalanı (`docs/ACIK_MADDELER.md` C-01).**
+   - Tamamlananlar:
+     - `OP_SqlExec` bütün P1 değerleriyle (6db3cb4, 964a419);
+     - pragma tabloları (0d95489, 07c0e07; deyim metni C'nin `=%Q` biçiminde, 89f2991);
+     - check_type ve VRename;
+     - iç içe trace/profile (89f2991);
+     - `sqlite3AnalysisLoad`'ın stat1 SELECT'i (492b6a2).
    - Kalanlar:
-     - VACUUM'un `execSql`'i (büyük iş: `sqlite3BtreeCopyFile` ve backup çekirdeğinin iki btree üzerinde çalışması gerekiyor);
-     - iç içe deyimlerin trace/profile olayları;
-     - pragma tablosunda SQLITE_SCHEMA sonrası yeniden hazırlama.
-2. **Diğer kalanlar (sayaç: `target/c-ref-runs/d6-routes.md`, deyim örnekleri `SQLITERS_ROUTE_SQL=1` ile):**
-   - "generator: sqlite_stat1 was written and not re-read by ANALYZE" (100 deyim);
-   - ~~`rtreecheck()`~~: 2026-12-03'te makineye alındı (ikinci deneme). Fonksiyon `call_function` yolundan çağrılıyordu.
-   - `lock_status` ve hata ayıklama pragmaları (Faz 3, `SQLITE_DEBUG`);
-   - yetkilendirici (F1.6, C-03);
-   - REINDEX;
-   - "open blob handle".
-   - Hata senaryolarında (BUSY, IOERR) motorda sayılan deyimler var. Nedeni: okuma işlemi VM'den önce çekirdekte açılıyor; C'de `OP_Transaction`'da. Bu, motorun kaldırılması (F1.12) ile birlikte VM'e taşınacak.
-3. **Ölçüm.**
-   - Son tam denetim: d7. Sonraki tam denetim 5–9 adım sonra. Denetim sırasında makinede başka ağır iş koşulmaz; süre karşılaştırması bozuluyor.
+     - VACUUM'un `execSql`'i. Büyük iş: `sqlite3BtreeCopyFile` için backup çekirdeğinin iki btree üzerinde çalışabilmesi gerekiyor.
+     - Modüllerin gölge tablo deyimleri. Hâlâ motorun iç SQL yolundan koşuyorlar.
+     - Pragma tablosunda SQLITE_SCHEMA sonrası yeniden hazırlama.
+4. **F1.6'nın kalanı.** Codegen'in desteklemediği deyimlerde motorun yürüyüşü (`driver.rs`) ve `FunctionListAuthorization` taklidi yalnız o durumlarda çalışıyor. Motor kalkınca bunlar da kalkar.
+5. **Diğer kalanlar** (sayaç `target/c-ref-runs/d9-routes.md`; deyim örnekleri `SQLITERS_ROUTE_SQL=1` ile):
+   - Hata senaryolarındaki "not routed" SELECT/INSERT/UPDATE/DELETE: corrupt*, ioerr*, intckbusy. Nedeni: okuma işlemi VM'den önce çekirdekte açılıyor (F1.12).
+   - `lock_status` ve hata ayıklama pragmaları. `SQLITE_DEBUG`/`SQLITE_TEST` için bir Cargo feature gerekiyor (Faz 3).
+   - Imposter tabloları (C-30), "virtual table the engine cannot connect", "removed sqlite_stat1 rows".
+6. **Ölçüm.**
+   - Tam denetim 5–9 adımda bir. Denetim sırasında makinede başka ağır iş koşulmaz; o sırada geliştirme ayrı worktree'de `nice -n 19`, `-j 4` ve `JOBS=3` ile yapılır.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
-   - Paralel geliştirme gerekirse ayrı worktree (`sqlite` için sembolik bağ; test ikilileri `target/c-ref-runs/bin/<etiket>/` altında birlikte).
-4. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d9-cargo-fails.txt` (80).
+7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/f16b-cargo-fails.txt` (57; d9'da 80).
 
 ## Yarım iş
 
