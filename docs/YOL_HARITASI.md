@@ -80,6 +80,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] REINDEX makinede (`sqlite3Reindex` → `sqlite3RefillIndex`). 24 dosya d6 ile aynı.
   - [ ] **ALTER TABLE C yolunda.** Adımlar:
     1. `Parse`'a yeniden adlandırma token listesi (`pRename`) ve anahtar türü (C'nin işaretçileri yerine `ExprId`, sütun, tablo, SrcList öğesi…). `sqlite3RenameTokenMap` / `Remap` / `ExprUnmap` / `ExprlistUnmap`, `renameTokenFind`.
+       - C'nin eşlediği işaretçiler: `Expr*` (`tokenExpr`), `ExprList` öğesinin `zEName`'i (`sqlite3ExprListSetName`), sütun adı (`sqlite3AddColumn`), CREATE TABLE/INDEX adı, yabancı anahtar hedefi (`sqlite3CreateForeignKey`), `IdList` öğesi (`sqlite3IdListAppend`), `SrcList` öğesi (`sqlite3SrcListAppend`, parse.y FROM), tetikleyici tablosu. Rust anahtarı bunların her biri için bir varyant.
     2. Ayrıştırıcı ve üreticideki `IN_RENAME_OBJECT` kancaları: build.c 31, resolve.c 22, parse.y 16, trigger.c 13, expr.c 8, select.c 7, window.c 2. Port'ta şimdilik yalnız `in_rename_object()` sorgusu var.
     3. alter.c fonksiyonları: `renameParseSql`, `renameEditSql`, `renameColumnFunc`, `renameTableFunc`, `renameTableTest`, `renameQuotefixFunc`, `dropColumnFunc`; trunk'ın kısıt fonksiyonları (`dropConstraintFunc`, `addConstraintFunc`, `failConstraintFunc`, `findConstraintFunc`, `checkTypeFunc`).
     4. Makine: bu fonksiyonlar işaretli FuncDef'lerle (analyze_c/attach_c gibi); tam `OP_ParseSchema` (P4 boş, p5); `OP_VRename`; `OP_SqlExec` (C-01).
