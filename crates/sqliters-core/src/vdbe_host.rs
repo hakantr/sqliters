@@ -3822,7 +3822,10 @@ impl VdbeHost for WriteHost<'_, '_> {
                 return r;
             }
             for (i_db, table) in misses {
-                crate::vtab::ensure_vtab_connected(self.ctx, DatabaseId(i_db), &table, false)?;
+                // (the generator asked for this virtual table, so an eponymous module of that
+                // name is connected too, as resolving the name does in C:
+                // sqlite3LocateTable() -> sqlite3VtabEponymousTableInit())
+                crate::vtab::ensure_vtab_connected(self.ctx, DatabaseId(i_db), &table, true)?;
                 connected.push((i_db, table));
             }
         }
