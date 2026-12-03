@@ -2388,8 +2388,10 @@ fn analyze_aggregate(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                 if i_data_cur < 0 {
                     continue;
                 }
-                if sqlite3_expr_compare(p, false, e, p.p_idx_epr[k].p_expr, i_data_cur) == 0 {
-                    found = Some(p.p_idx_epr[k].clone());
+                // (trunk cd9c337) "if( indexedExprCompare(pIEpr, pExpr, iDataCur)==0 ) break;"
+                let ie = p.p_idx_epr[k].clone();
+                if !crate::exprcode::indexed_expr_compare(p, &ie, e, i_data_cur) {
+                    found = Some(ie);
                     break;
                 }
             }

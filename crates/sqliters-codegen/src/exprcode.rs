@@ -1461,6 +1461,20 @@ fn expr_code_target_and_or(p: &mut Parse, e: ExprId, target: i32, p_tmp_reg: &mu
     target
 }
 
+/// `indexedExprCompare(p, pExpr, iDataCur)` (trunk cd9c337): false iff the expression in
+/// IndexedExpr object `ie` is identical to expression `e`, and the affinity is such that an
+/// entry read from the index may be substituted for `e` in any context.
+pub(crate) fn indexed_expr_compare(p: &mut Parse, ie: &IndexedExpr, e: ExprId, i_data_cur: i32) -> bool {
+    if sqlite3_expr_compare(p, false, e, ie.p_expr, i_data_cur) != 0 {
+        return true;
+    }
+    let expr_aff = sqlite3_expr_affinity(p, e);
+    // Affinity mismatch on a generated column
+    (expr_aff <= SQLITE_AFF_BLOB && ie.aff != SQLITE_AFF_BLOB)
+        || (expr_aff == SQLITE_AFF_TEXT && ie.aff != SQLITE_AFF_TEXT)
+        || (expr_aff >= SQLITE_AFF_NUMERIC && ie.aff != SQLITE_AFF_NUMERIC)
+}
+
 /// `sqlite3IndexedExprLookup(pParse, pExpr, target)`: check to see if pExpr is one of the
 /// indexed expressions on pParse->pIdxEpr. If it is, then resolve the expression by reading
 /// from the index, and return the register into which the value has been read. If pExpr is
@@ -1479,15 +1493,7 @@ fn sqlite3_indexed_expr_lookup(p: &mut Parse, e: ExprId, target: i32) -> i32 {
             }
             i_data_cur = -1;
         }
-        if sqlite3_expr_compare(p, false, e, ie.p_expr, i_data_cur) != 0 {
-            continue;
-        }
-        let expr_aff = sqlite3_expr_affinity(p, e);
-        if (expr_aff <= SQLITE_AFF_BLOB && ie.aff != SQLITE_AFF_BLOB)
-            || (expr_aff == SQLITE_AFF_TEXT && ie.aff != SQLITE_AFF_TEXT)
-            || (expr_aff >= SQLITE_AFF_NUMERIC && ie.aff != SQLITE_AFF_NUMERIC)
-        {
-            // Affinity mismatch on a generated column
+        if indexed_expr_compare(p, &ie, e, i_data_cur) {
             continue;
         }
         // Functions that might set a subtype should not be replaced by the value taken from

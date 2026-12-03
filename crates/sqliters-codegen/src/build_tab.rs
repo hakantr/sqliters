@@ -319,21 +319,31 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
     }
 
     // Because keywords GENERATE ALWAYS can be converted into identifiers by the parser, we
-    // need to check to see if the datatype ends with "GENERATED ALWAYS".
+    // can sometimes end up with a typename that ends with "generated always". Check for this
+    // case and omit the surplus text. Tokenize the typename so that comments between the
+    // keywords are handled correctly. (trunk 2c15ec6, bffa8e0)
     if s_type.n >= 16 {
         let t = p.tok_str(&s_type).as_bytes().to_vec();
         if t[t.len() - 6..].eq_ignore_ascii_case(b"always") {
-            let mut n = t.len() - 6;
-            while n > 0 && is_space(t[n - 1]) {
-                n -= 1;
-            }
-            if n >= 9 && t[n - 9..n].eq_ignore_ascii_case(b"generated") {
-                n -= 9;
-                while n > 0 && is_space(t[n - 1]) {
-                    n -= 1;
+            let (mut tk1, mut tk2) = (0u8, 0u8); // Types of the last two tokens
+            let (mut e1, mut e2, mut e3) = (0usize, 0usize, 0usize); // Ends of the last three tokens
+            let mut i_tok = 0usize;
+            while i_tok < t.len() {
+                let (n, tk) = crate::tokenize::sqlite3_get_token(&t[i_tok..]);
+                i_tok += n;
+                if tk == TK_SPACE || tk == TK_COMMENT {
+                    continue;
                 }
+                tk2 = tk1;
+                tk1 = tk;
+                e3 = e2;
+                e2 = e1;
+                e1 = i_tok;
             }
-            s_type.n = n as u32;
+            let _ = e2;
+            if tk1 == TK_ALWAYS && tk2 == TK_GENERATED {
+                s_type.n = e3 as u32;
+            }
         }
     }
 
