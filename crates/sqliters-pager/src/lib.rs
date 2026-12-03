@@ -8072,6 +8072,10 @@ impl Pager {
                     jfile.as_ref(), jsize, synced_through, &mut need_cache_reset,
                 )?
             } else {
+                // (trunk d8ab154) pager_playback(): "If the super-journal is gone, the journal
+                // is stale. Make pager_end_transaction() truncate or zero it, which it only
+                // does when journalOff is non-zero." pPager->journalOff = szJ;
+                self.journal_off = jsize;
                 false
             };
             self.sync_db_after_playback(None)?;
