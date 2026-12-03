@@ -1973,6 +1973,28 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     0
 }
 
+/// `shellFilenameFromUri()` (shell.c.in:6717): the file name part of a `file:` URI (`z` is
+/// the text after "file:") with its %-escapes decoded like the SQLite core does; an escape
+/// that is not two hex digits stays as it is.
+fn shell_filename_from_uri(z: &str) -> String {
+    let b = z.as_bytes();
+    let hex = |c: Option<&u8>| c.and_then(|&c| (c as char).to_digit(16));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() && b[i] != b'?' {
+        if b[i] == b'%'
+            && let (Some(d1), Some(d2)) = (hex(b.get(i + 1)), hex(b.get(i + 2)))
+        {
+            out.push((d1 * 16 + d2) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `dotCmdTestcase()`: `.testcase [--error-prefix TEXT] NAME` starts capturing the output.
 fn dot_cmd_testcase(p: &mut ShellState) -> i32 {
     let n_arg = p.dot.n_arg;
@@ -4361,9 +4383,13 @@ fn meta_command_body(
         }
         if let Some(f) = z_fn {
             if new_flag && !p.b_safe_mode {
-                let del = f
-                    .strip_prefix("file:")
-                    .map_or(f, |r| r.split('?').next().unwrap_or(r));
+                let del_owned;
+                let del = if let Some(r) = f.strip_prefix("file:") {
+                    del_owned = shell_filename_from_uri(r);
+                    del_owned.as_str()
+                } else {
+                    f
+                };
                 let _ = std::fs::remove_file(del);
                 let _ = std::fs::remove_file(format!("{del}-journal"));
                 let _ = std::fs::remove_file(format!("{del}-wal"));

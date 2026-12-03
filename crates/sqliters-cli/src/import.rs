@@ -63,10 +63,13 @@ impl ImportCtx {
                 }
                 if c == c_esc && c_esc != 0 {
                     c = self.getc();
-                    self.z.push(c as u8);
                     ppc = 0;
                     pc = 0;
-                    continue;
+                    if c != EOF {
+                        self.z.push(c as u8);
+                        continue;
+                    }
+                    // An escape at EOF falls through to the unterminated-field error
                 }
                 if c == c_quote && pc == c_quote {
                     pc = 0;
@@ -122,6 +125,9 @@ impl ImportCtx {
             while c != EOF && c != c_sep && c != r_sep {
                 if c == c_esc && c_esc != 0 {
                     c = self.getc();
+                    if c == EOF {
+                        continue; // Drop an escape that ends the input
+                    }
                 }
                 self.z.push(c as u8);
                 c = self.getc();
