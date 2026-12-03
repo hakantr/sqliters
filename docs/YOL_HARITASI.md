@@ -78,6 +78,12 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] Sanal tablo DROP'u makinede: `OP_VDestroy` (`sqlite3VtabCallDestroy`; tabloda başka deyimin açık imleci varken SQLITE_LOCKED).
   - [x] ANALYZE makinede: analyze.c'nin `stat_init`/`stat_push`/`stat_get` fonksiyonları (STAT4'süz, `sqliters-vdbe/src/analyze_c.rs`) ve `OP_LoadAnalysis` (`sqlite3AnalysisLoad`). Motorun kendi istatistik hesabı artık kullanılmıyor.
   - [x] REINDEX makinede (`sqlite3Reindex` → `sqlite3RefillIndex`). 24 dosya d6 ile aynı.
+  - [ ] **ALTER TABLE C yolunda.** Adımlar:
+    1. `Parse`'a yeniden adlandırma token listesi (`pRename`) ve anahtar türü (C'nin işaretçileri yerine `ExprId`, sütun, tablo, SrcList öğesi…). `sqlite3RenameTokenMap` / `Remap` / `ExprUnmap` / `ExprlistUnmap`, `renameTokenFind`.
+    2. Ayrıştırıcı ve üreticideki `IN_RENAME_OBJECT` kancaları: build.c 31, resolve.c 22, parse.y 16, trigger.c 13, expr.c 8, select.c 7, window.c 2. Port'ta şimdilik yalnız `in_rename_object()` sorgusu var.
+    3. alter.c fonksiyonları: `renameParseSql`, `renameEditSql`, `renameColumnFunc`, `renameTableFunc`, `renameTableTest`, `renameQuotefixFunc`, `dropColumnFunc`; trunk'ın kısıt fonksiyonları (`dropConstraintFunc`, `addConstraintFunc`, `failConstraintFunc`, `findConstraintFunc`, `checkTypeFunc`).
+    4. Makine: bu fonksiyonlar işaretli FuncDef'lerle (analyze_c/attach_c gibi); tam `OP_ParseSchema` (P4 boş, p5); `OP_VRename`; `OP_SqlExec` (C-01).
+    5. Motorun ALTER'ı (`exec_alter_*`, `rename_*_internal_function`) kalkar.
   - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.
