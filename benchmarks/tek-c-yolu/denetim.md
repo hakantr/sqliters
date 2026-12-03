@@ -63,3 +63,14 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
 
 - **Tcl:** C ile tam eşit dosya 819 (d6 ile aynı). Toplam süre 22514 → 20814 sn (`lappend`). Dört dosya yavaş göründü (avtrans, backup, corrupt, e_walauto). Yan yana ölçümde d6 ve d7 ikilileri aynı sürede (107/108, 47/47, 54/55, 72/73 sn); fark koşu sırasındaki yükten.
 - **`cargo test`:** 87 başarısızlık. 5 yeni `group64_registered_binary_*reindex*`: REINDEX makineye geçince uygulamanın değiştirdiği yerleşik collation'la sıralama farkı (Y-01). Denetimden sonra REINDEX bu durumda motorda bırakıldı; 5'i de geçiyor. Kalan 4 group64 başarısızlığı d6'dan beri var.
+
+## d8 (2026-12-03; ALTER portunun 1–3. adımları, opcode ve fonksiyon tabloları trunk'tan, 5b4d5ed / d85e405 / c1bf336 / 40fed3d)
+
+- **Tcl:** C ile tam eşit dosya 819 (d7 ile aynı). fuzz4 artık koşuyor (9/9; C'de bu dosya boş).
+  - Toplam süre 20819 → 19721 sn. Yavaşlayan dosya yok.
+  - Denetim sırasında ayrı worktree'de `nice -n 19`, `-j 4` derleme ve 3 paralel koşu yapıldı; zaman aşımı olmadı.
+  - Bu denetimde ALTER hâlâ motordaydı ("not routed: AlterTable", 68 dosya).
+- **`cargo test`:** 84 başarısızlık (d7: 87).
+  - Kapananlar: 5 `group64_registered_binary_*reindex*` (d7'den sonraki düzeltme).
+  - Yeni 1: `src/lib.rs - libversion` doctest'i hâlâ "3.54.1" bekliyordu; sürüm 3.55.0. Beklenti güncellendi.
+  - Yeni 2: `group65_rename_column_reparses_partial_indexes_with_temp_binding`. Beklentileri 3.54.1'e aitti: trunk C, beş durumun hepsinde ALTER'ı hatasız yapıyor. ALTER makineye geçince Rust da aynı sonucu veriyor; beklentiler C trunk'a göre güncellendi (`alter-trunk` dalı).
