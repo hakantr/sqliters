@@ -51,21 +51,19 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Yarım iş
 
-**ALTER portu, adım 3 (alter.c'nin yeniden adlandırma fonksiyonları).**
+**ALTER portu, adım 4: ALTER deyimlerini makineye almak.**
 
-Adım 2 tamam: parse.y, build.c, resolve.c, trigger.c, expr.c, select.c ve window.c'nin `IN_RENAME_OBJECT` kancaları port edildi (90ea9a0 … son kanca commit'i).
+Adım 3 tamam:
+- `sqliters_codegen::rename`'de alter.c'nin beş fonksiyonu var (b30effa).
+- Makine bunları host üzerinden çalıştırıyor (3481e55): `VdbeHost::alter_function` → `cgen::run_alter_function`. `DbState` ile bağlantıdan ya da `ExecContext`'ten aynı bayraklı `Db` kuruluyor.
+- alterqf'in `sqlite_rename_quotefix` çağrıları makinede (14/14).
 
-C, yeniden adlandırma belirtecini işaretçiye bağlar. Bir ad işaretçisi başka bir yapıya taşınınca belirteç de onunla gider. Rust'ta anahtar (liste, sıra) olduğundan bu taşımalarda açık `sqlite3_rename_token_remap` gerekir. Yapılanlar:
-- `sqlite3ExprListAppendVector`;
-- `sqlite3SrcListAppendList`;
-- parse.y'nin parantezli seltablist kuralı;
-- selectExpander'ın açılmayan öğeleri.
+ALTER deyimleri hâlâ motorda ("not routed: AlterTable"). Sıradakiler:
+- `Stmt::AlterTable`'ı yazma yoluna eklemek (`lib.rs` `c_write_of`, `vdbe_host.rs` `machine_write_program`);
+- üretilen programdaki opcode'ları portlamak: `OP_ParseSchema` (P4 boş, p5 = INITFLAG_Alter*: hata metni "after rename" vb.), `OP_VRename`, `OP_SqlExec` (C-01; ADD COLUMN'un CHECK/NOT NULL denetimi);
+- trunk'ın kısıt fonksiyonları (`sqlite_add_constraint`, `sqlite_find_constraint`, `sqlite_drop_constraint`, `failConstraintFunc`, `checkTypeFunc`).
 
-Adım 3'te yeni bir taşıma görülürse aynı yol izlenir.
-
-Adım 3'te açık kalan konular:
-- Rust DDL kod üretimi (`start_table_code`, `end_table_code`, `create_index_code`) yalnız `in_declare_vtab()` ile kapılı. C rename kipinde kodu üretip programı atar; Rust'ta bu kapıların rename kipini de kapsaması gerekebilir.
-- `sqlite3TwoPartName` rename kipinde `db->init.iDb`'yi kullanır (renameParseSql onu ayarlar).
+C, yeniden adlandırma belirtecini işaretçiye bağlar. Bir ad başka bir yapıya taşınırken Rust'ta açık remap gerekir (expr.c 2158, build.c `sqlite3SrcListAppendList`, parse.y seltablist, selectExpander). Yeni bir taşıma görülürse aynı yol izlenir.
 
 ## Karar bekleyen konular
 
