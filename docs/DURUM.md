@@ -64,14 +64,16 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Yarım iş
 
-F1.6 (yetkilendirici) başladı; `c01-ic-ice` worktree'sinde (`../sqliters-wt`), commit'lenmemiş.
-- `crates/sqliters-codegen/src/auth.rs` (auth.c portu), `Parse.z_auth_context` ve `Host::authorize` eklendi; henüz derlenmiyor.
-- Sonraki adımlar:
-  - çağrı noktaları (C'de yaklaşık 50: build.c 14, alter.c 6, select.c 4, trigger.c 4, resolve.c 3, insert.c 3, …);
-  - `xAuth`'un geçici kapatıldığı yerler (build.c 3289, prepare.c 399, alter.c);
-  - `zAuthContext` atamaları (select.c 4719 ve 8505, resolve.c 2021, trigger.c 1345);
-  - çekirdekte `EngineHost::authorize` (`AuthorizerSlot`'un `&self` ile çağrılabilmesi);
-  - sonra yönlendirmedeki "fallback: authorizer" ve `authorizer.is_some()` retlerinin kaldırılması.
+F1.6 (yetkilendirici) sürüyor.
+- **Tamam (16840df):** auth.c codegen'e port edildi; bütün C çağrı noktaları, `zAuthContext` ve DEFAULT fonksiyon denetimi. Henüz etkisiz:
+  - `Host::authorize` varsayılan olarak SQLITE_OK dönüyor;
+  - codegen'in "authorizer" retleri (parse.rs `dml_supported` / `ddl_supported`, pragma.rs) yerinde duruyor.
+- **Sonraki adım: yönlendirme.**
+  - `EngineHost::authorize` bağlantının `AuthorizerSlot`'unu çağıracak. Yuva `&self` ile çağrılabilir olmalı (Mutex).
+  - Bir deyim hazırlanırken codegen birden fazla kez çalışabiliyor. Geri çağrının her C çağrısında bir kez yapılması için, `prepare_in_session` başında sıfırlanan bir not defteri gerekiyor: k. çağrı kayıtlıysa kayıtlı cevap verilir, değilse geri çağrı yapılıp kaydedilir.
+  - Deyim C yolunda hazırlanacaksa motorun AST yürüyüşü (`driver::authorize_stmt_with_slot_and_fks`, lib.rs `compile_stmt`) atlanmalı. Motor yürüyüşü yalnız motora düşen deyimde çalışmalı.
+  - Sonra codegen retleri ve çekirdekteki yaklaşık 60 `authorizer.is_some()` yönlendirme koşulu (lib.rs 38, vdbe_host.rs 16, engine.rs 5, cgen.rs 4) kaldırılır. `FunctionListAuthorization` taklidi de gider.
+  - Ölçüt: auth, auth2, auth3, alterauth, alterauth2 ve C-03'teki testler.
 
 ## Karar bekleyen konular
 
