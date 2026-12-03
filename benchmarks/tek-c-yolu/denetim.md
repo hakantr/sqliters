@@ -139,3 +139,25 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
   - Biri, bileşik PK'lı WITHOUT ROWID sanal tablo testi, eski motorun uydurduğu bir davranıştı; sqlite3_declare_vtab denetimi port edildi (8ac29d4).
   - date2/index6/with1, `tests/sqlite_test/*.rs` içindeki 3.54.1 kopyalarından (Y-07).
 - **Ham sonuçlar:** `target/c-ref-runs/d13/`, `d13.tsv`, `d13-routes.md`, `d13-cargo-test.log`; ikililer `target/c-ref-runs/bin/d13/`.
+
+## d14 (2026-12-03, `f34906a`; json.c portu C-45, RETURNING, push-down kısıtı 13, pager d8ab154/63f025a/f282fbf, fts5vocab, upsert, IgnorableOrderby, declare_vtab, TOOBIG öncesi)
+
+- **Tcl:** C ile tam eşit dosya 864 (d13: 861). Yeni eşitlenenler: fts5vocab3, json502, mjournal. Kötüleşen yok.
+- **Motora düşen deyim:** 653 → 670. Artışın tamamı "not routed: Select"te (274 → 291).
+- **Süre:** dosya sürelerinin toplamı 21271 sn, duvar saati 4546 sn. d13'ten yüksek, çünkü aynı anda ne1 koştu.
+- **CLI betikleri:** misc001 6, misc003 1, misc004 20 hata; misc002/misc005 hatasız.
+- **`cargo test`:** 59 başarısızlık (d13: 72). 3 yeni: fts5vocab plan testi, fts5 tombstone testi (ikisi trunk e7dfb3c) ve süper-günlük çökme matrisi (trunk d8ab154). Üçünün beklentisi trunk C'ye göre güncellendi (1d7ea86).
+
+## ne1 — motor kapalı ölçüm (2026-12-03, `c3a0db0`, `SQLITERS_NO_ENGINE=1`)
+
+Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede hata verir. Bu koşuda motorda çalışan her adım "engine fallback: <neden>" hatasıyla bitti.
+
+- **Bağımlılık:** C ile tam eşit dosya 864 → 802. 62 dosya bugün motora bağımlı; 81 dosyada en az bir düşüş var.
+- **Nedenler** (deyim / dosya):
+  - lock_status 91/15 (port edildi, 51e018e);
+  - not routed: Select 47/19, Insert 36/21, Update 15/5, Delete 3/1, CreateTable 4/4. Kilit, attach, wal ve bozuk veritabanı testlerinde toplanıyor;
+  - Pragma data_version 20/2, table_info 18/4, index_xinfo 6/2, quick_check 4/1, auto_vacuum 3/2, integrity_check 2/2 ve tekil pragmalar;
+  - UTF-16 + uygulama collation'ı 17/4 (Y-01);
+  - bağlanamayan sanal tablo 10/6, imposter 9/5 (C-30), silinmiş sqlite_stat1 satırları 7/4, bozuk sqlite_sequence 5/2, Explain 4/1, şema metni yüklenemeyen nesne 2/2, DETACH 1.
+- **Sayılmayanlar:** iç kullanımlar bu sayaçta yok: modüllerin gölge tablo G/Ç'si (`shadow_*_direct`), CREATE VIRTUAL TABLE'ın xCreate yolu, VACUUM'un yeniden kurulumu, adım yolundaki `try_fast_*` kısayolları.
+- **Ham sonuçlar:** `target/c-ref-runs/ne1/`, `ne1.tsv`, `ne1-routes.md`.
