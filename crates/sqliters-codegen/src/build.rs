@@ -142,6 +142,7 @@ pub fn sqlite3_vdbe_make_ready(p: &mut Parse) -> Program {
         n_max_arg: p.n_max_arg,
         is_multi_write: p.is_multi_write,
         may_abort: p.may_abort,
+        omit_stmt_jrnl_disabled: p.db.optimization_disabled(SQLITE_OmitStmtJrnl),
         explain: p.explain,
         p_vlist: std::mem::take(&mut p.p_v_list),
     })

@@ -6600,17 +6600,56 @@ fn cmd_btree_ismemdb(host: &SharedHost, args: &[String]) -> TclResult<String> {
 }
 
 fn cmd_optimization_control(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    // test1.c optimization_control(): names separated by spaces or commas, '-' dropped, looked
+    // up with sqlite3_optimization_mask() (ext/misc/optname.c); the mask is inverted for "on"
+    use sqliters_core::misc_ext::optname::{optimization_mask, optimization_name};
     let [database, name, onoff] = args else {
         return Err(TclControl::Error(
             "wrong # args: should be \"optimization_control DB OPT BOOLEAN\"".to_owned(),
         ));
     };
     let (_, connection, _) = resolve_db_conn_and_cmd_name(host, database)?;
-    let enabled = parse_tcl_bool(onoff).map_err(TclControl::Error)?;
+    let onoff = parse_tcl_bool(onoff).map_err(TclControl::Error)?;
+    let z_opt = name.as_bytes();
+    let mut mask: u64 = 0;
+    let mut k = 0usize;
+    while k < z_opt.len() {
+        while k < z_opt.len() && (z_opt[k] == b' ' || z_opt[k] == b',') {
+            k += 1;
+        }
+        let mut i = 0usize;
+        while k + i < z_opt.len() && z_opt[k + i] != b',' && z_opt[k + i] != b' ' {
+            i += 1;
+        }
+        if i == 0 {
+            break;
+        }
+        if i < 50 - 1 {
+            let z_buf: String = z_opt[k..k + i].iter().filter(|&&c| c != b'-').map(|&c| c as char).collect();
+            match optimization_mask(&z_buf) {
+                Some(m) => mask |= m,
+                None => {
+                    let mut msg = format!("unknown optimization \"{z_buf}\" - should be one of:");
+                    for bit in 0..64 {
+                        if let Some(z_name) = optimization_name(1u64 << bit) {
+                            msg.push(' ');
+                            msg.push_str(z_name);
+                        }
+                    }
+                    return Err(TclControl::Error(msg));
+                }
+            }
+        }
+        k += i;
+    }
+    if onoff {
+        mask = !mask;
+    }
     connection
-        .set_test_optimization_control(name, enabled)
-        .map(|mask| mask.to_string())
-        .map_err(|err| TclControl::Error(sqlite_err_text(&err)))
+        .set_test_optimization_mask(mask)
+        .map_err(|err| TclControl::Error(sqlite_err_text(&err)))?;
+    // Tcl_NewWideIntObj(mask)
+    Ok((mask as i64).to_string())
 }
 
 fn cmd_sqlite3_limit(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {

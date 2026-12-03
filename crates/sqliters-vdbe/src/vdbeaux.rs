@@ -829,7 +829,9 @@ impl Vdbe {
             n_mem += 1; // Space for aMem[0] even if not used
         }
         let (read_only, b_is_reader) = self.resolve_p2_values(&mut n_arg);
-        let uses_stmt_journal = sizing.is_multi_write && sizing.may_abort;
+        // "p->usesStmtJournal = (u8)(pParse->isMultiWrite &&
+        //    (pParse->mayAbort || OptimizationDisabled(db,SQLITE_OmitStmtJrnl)));"
+        let uses_stmt_journal = sizing.is_multi_write && (sizing.may_abort || sizing.omit_stmt_jrnl_disabled);
         let mut n_res_column = self.n_res_column;
         if sizing.explain != 0 {
             if n_mem < 10 {
@@ -888,6 +890,8 @@ pub struct MakeReady {
     pub is_multi_write: bool,
     /// `pParse->mayAbort`
     pub may_abort: bool,
+    /// `OptimizationDisabled(db, SQLITE_OmitStmtJrnl)` (trunk ad110ce)
+    pub omit_stmt_jrnl_disabled: bool,
     /// `pParse->explain`: 0 normal, 1 EXPLAIN, 2 EXPLAIN QUERY PLAN
     pub explain: u8,
     /// `pParse->pVList`: names of the parameters

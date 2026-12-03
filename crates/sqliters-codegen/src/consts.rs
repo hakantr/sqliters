@@ -114,6 +114,10 @@ pub const SQLITE_OrderBySubq: u64 = 0x10000000;
 pub const SQLITE_StarQuery: u64 = 0x20000000;
 pub const SQLITE_ExistsToJoin: u64 = 0x40000000;
 pub const SQLITE_UnionLimit: u64 = 0x80000000;
+/// (trunk e275b41: the mask has 64 bits) HAVING-to-WHERE optimization
+pub const SQLITE_HavingToWhere: u64 = 0x1_0000_0000;
+/// (trunk ad110ce) try to avoid statement journals
+pub const SQLITE_OmitStmtJrnl: u64 = 0x2_0000_0000;
 pub const SQLITE_AllOpts: u64 = 0xffffffff;
 pub const SQLITE_FUNC_ENCMASK: u32 = 3;
 pub const SQLITE_FUNC_LIKE: u32 = 4;

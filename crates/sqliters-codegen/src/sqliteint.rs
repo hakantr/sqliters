@@ -1389,7 +1389,7 @@ pub struct Db<'a> {
     /// `mDbFlags`: `DBFLAG_*`
     pub m_db_flags: u32,
     /// `dbOptFlags`: disabled optimizations
-    pub db_opt_flags: u32,
+    pub db_opt_flags: u64,
     /// `enc`: text encoding
     pub enc: u8,
     /// `aLimit[]`
@@ -1471,12 +1471,12 @@ impl<'a> Db<'a> {
     /// `OptimizationDisabled(db, mask)`
     #[inline]
     pub fn optimization_disabled(&self, mask: u64) -> bool {
-        self.db_opt_flags as u64 & mask != 0
+        self.db_opt_flags & mask != 0
     }
     /// `OptimizationEnabled(db, mask)`
     #[inline]
     pub fn optimization_enabled(&self, mask: u64) -> bool {
-        self.db_opt_flags as u64 & mask == 0
+        self.db_opt_flags & mask == 0
     }
 }
 

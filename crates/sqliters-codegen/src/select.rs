@@ -4484,7 +4484,8 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
         sqlite3_expr_analyze_agg_list(p, nc, e_list);
         sqlite3_expr_analyze_agg_list(p, nc, s_sort.p_order_by);
         if having.nn() {
-            if group_by.nn() {
+            // (trunk e275b41) "if( pGroupBy && OptimizationEnabled(db, SQLITE_HavingToWhere) )"
+            if group_by.nn() && p.db.optimization_enabled(SQLITE_HavingToWhere) {
                 having_to_where(p, sel);
                 p_where = p.s(sel).p_where;
             }

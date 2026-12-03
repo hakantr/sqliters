@@ -1382,7 +1382,7 @@ pub(crate) struct ConnectionInner {
     pub(crate) wal_autocheckpoint_threshold: i32,
     pub(crate) c_error_byte_offset: i32,
     /// `db->dbOptFlags`: the optimizations SQLITE_TESTCTRL_OPTIMIZATIONS disabled.
-    c_test_optimization_disable_mask: u32,
+    c_test_optimization_disable_mask: u64,
     // An ordinary prepare or read error may outlive a later successful API call.
     c_retained_error_message: Option<String>,
     c_connection_diagnostic_code: ErrorCode,
@@ -5210,7 +5210,7 @@ impl Connection {
 
     /// `sqlite3_test_control(SQLITE_TESTCTRL_GETOPT)`: the mask of the optimizations that
     /// `SQLITE_TESTCTRL_OPTIMIZATIONS` disabled (`db->dbOptFlags`).
-    pub fn test_optimization_mask(&self) -> Result<u32> {
+    pub fn test_optimization_mask(&self) -> Result<u64> {
         let session = self.shared.enter()?;
         let inner = session.inner();
         inner.ensure_usable()?;
@@ -5219,54 +5219,12 @@ impl Connection {
 
     /// `sqlite3_test_control(SQLITE_TESTCTRL_OPTIMIZATIONS, db, mask)`: disable the
     /// optimizations in `mask` for the statements prepared from now on.
-    pub fn set_test_optimization_mask(&self, mask: u32) -> Result<()> {
+    pub fn set_test_optimization_mask(&self, mask: u64) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.c_test_optimization_disable_mask = mask;
         Ok(())
-    }
-
-    /// Replace the optimization test flags for subsequently prepared statements.
-    #[doc(hidden)]
-    #[cfg(feature = "test-diagnostics")]
-    pub fn set_test_optimization_control(&self, names: &str, enabled: bool) -> Result<i32> {
-        use sqliters_codegen::consts::*;
-
-        const OPTIONS: &[(&str, u64)] = &[
-            ("all", SQLITE_AllOpts),
-            ("none", 0),
-            ("query-flattener", SQLITE_QueryFlattener),
-            ("groupby-order", SQLITE_GroupByOrder),
-            ("distinct-opt", SQLITE_DistinctOpt),
-            ("cover-idx-scan", SQLITE_CoverIdxScan),
-            ("order-by-idx-join", SQLITE_OrderByIdxJoin),
-            ("order-by-subquery", SQLITE_OrderBySubq),
-            ("transitive", SQLITE_Transitive),
-            ("omit-noop-join", SQLITE_OmitNoopJoin),
-            ("stat4", SQLITE_Stat4),
-            ("skip-scan", SQLITE_SkipScan),
-            ("push-down", SQLITE_PushDown),
-            ("balanced-merge", SQLITE_BalancedMerge),
-            ("propagate-const", SQLITE_PropagateConst),
-            ("one-pass", SQLITE_OnePass),
-            ("exists-to-join", SQLITE_ExistsToJoin),
-            ("count-of-view", SQLITE_CountOfView),
-        ];
-        let mask = OPTIONS.iter()
-            .filter(|(name, _)| names.contains(name))
-            .map(|(_, flag)| *flag as u32)
-            .reduce(|mask, flag| mask | flag)
-            .ok_or_else(|| {
-                let names = OPTIONS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(" ");
-                SqliteError::new(ErrorCode::Error, format!("unknown optimization - should be one of: {names}"))
-            })?;
-        let mask = if enabled { !mask } else { mask };
-        let mut session = self.shared.enter()?;
-        let inner = session.inner_mut();
-        inner.ensure_usable()?;
-        inner.c_test_optimization_disable_mask = mask;
-        Ok(mask as i32)
     }
 
     /// Sets the maximum byte length passed to the sorter VFS's optional

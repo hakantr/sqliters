@@ -1661,7 +1661,7 @@ impl AuthMemo {
 /// connection, or from the execution context of a running statement.
 pub(crate) struct DbState<'s> {
     pub db_set: &'s crate::db_set::DatabaseSet,
-    pub opt_mask: u32,
+    pub opt_mask: u64,
     pub err_byte_offset: i32,
     pub auto_commit: bool,
     pub encoding: TextEncoding,

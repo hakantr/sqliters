@@ -43,14 +43,14 @@ pub struct RangeBound {
 thread_local! {
     /// `db->dbOptFlags` of the connection preparing or running a statement on this thread
     /// (`sqlite3_test_control(SQLITE_TESTCTRL_OPTIMIZATIONS)`): the optimizations turned off.
-    static OPT_DISABLED_MASK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static OPT_DISABLED_MASK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Makes `mask` the disabled-optimization mask while it lives (restoring the previous one).
-pub(crate) struct OptMaskGuard(u32);
+pub(crate) struct OptMaskGuard(u64);
 
 impl OptMaskGuard {
-    pub(crate) fn set(mask: u32) -> Self {
+    pub(crate) fn set(mask: u64) -> Self {
         Self(OPT_DISABLED_MASK.with(|m| m.replace(mask)))
     }
 }
@@ -63,7 +63,7 @@ impl Drop for OptMaskGuard {
 
 /// `OptimizationEnabled(db, mask)`
 pub(crate) fn optimization_enabled(flag: u64) -> bool {
-    OPT_DISABLED_MASK.with(|m| u64::from(m.get()) & flag == 0)
+    OPT_DISABLED_MASK.with(|m| m.get() & flag == 0)
 }
 
 #[derive(Debug, Clone, Copy, Default)]

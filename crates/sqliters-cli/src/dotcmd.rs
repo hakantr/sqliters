@@ -1763,58 +1763,7 @@ fn dot_cmd_safe(p: &mut ShellState) -> i32 {
     0
 }
 
-/// `aOpt[]` of ext/misc/optname.c: the names of the optimization bits (the preferred name of a
-/// bit comes first), then the special names.
-const OPT_NAMES: [(u64, &str); 38] = [
-    (1 << 0, "QueryFlattener"),
-    (1 << 0, "Flatten"),
-    (1 << 1, "WindowFunc"),
-    (1 << 2, "GroupByOrder"),
-    (1 << 3, "JoinMiss"),
-    (1 << 4, "DistinctOpt"),
-    (1 << 5, "CoverIdxScan"),
-    (1 << 6, "OrderByIdxJoin"),
-    (1 << 7, "Transitive"),
-    (1 << 8, "OmitNoopJoin"),
-    (1 << 9, "CountOfView"),
-    (1 << 10, "CursorHints"),
-    (1 << 11, "Stat4"),
-    (1 << 12, "PushDown"),
-    (1 << 13, "SimplifyJoin"),
-    (1 << 14, "SkipScan"),
-    (1 << 15, "PropagateConst"),
-    (1 << 16, "MinMaxOpt"),
-    (1 << 17, "SeekScan"),
-    (1 << 18, "OmitOrderBy"),
-    (1 << 19, "BloomFilter"),
-    (1 << 20, "DevTest"),
-    (1 << 21, "BalancedMerge"),
-    (1 << 22, "ReleaseReg"),
-    (1 << 23, "FlttnUnionAll"),
-    (1 << 24, "IndexedExpr"),
-    (1 << 25, "Coroutines"),
-    (1 << 26, "NullUnusedCols"),
-    (1 << 27, "OnePass"),
-    (1 << 28, "OrderBySubq"),
-    (1 << 28, "OrderBySubquery"),
-    (1 << 29, "StarQuery"),
-    (1 << 30, "ExistsToJoin"),
-    (1 << 31, "UnionLimit"),
-    (1 << 32, "HavingToWhere"),
-    (1 << 33, "OmitStmtJrnl"),
-    (u64::MAX, "All"),
-    (0, "None"),
-];
-
-/// `sqlite3_optimization_mask()` (ext/misc/optname.c).
-fn optimization_mask(name: &str) -> Option<u64> {
-    OPT_NAMES.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(m, _)| *m)
-}
-
-/// `sqlite3_optimization_name()` (ext/misc/optname.c).
-fn optimization_name(mask: u64) -> Option<&'static str> {
-    OPT_NAMES.iter().find(|(m, _)| *m == mask).map(|(_, n)| *n)
-}
+use sqliters::core::misc_ext::optname::{OPT_NAMES, optimization_mask, optimization_name};
 
 /// `.testctrl` (shell.c.in:13345): `sqlite3_test_control()` operations. The engine behind this
 /// shell has the optimizations control; the others are reported as not supported.
@@ -1896,7 +1845,7 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     // Special processing for .testctrl opt MASK ...
     // Each MASK argument can be one of: +LABEL (enable the named optimization), -LABEL
     // (disable it), or an INTEGER mask of optimizations to disable.
-    let cur_opt = u64::from(p.db().test_optimization_mask().unwrap_or(0));
+    let cur_opt = p.db().test_optimization_mask().unwrap_or(0);
     let mut new_opt = cur_opt;
     let mut b_quiet = false;
     for z in az.iter().take(n_arg).skip(2) {
@@ -1939,9 +1888,9 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     }
     // (the engine keeps the optimizations 1..32 only)
     if cur_opt != new_opt {
-        let _ = p.db().set_test_optimization_mask(new_opt as u32);
+        let _ = p.db().set_test_optimization_mask(new_opt);
     }
-    let new_opt = u64::from(p.db().test_optimization_mask().unwrap_or(0));
+    let new_opt = p.db().test_optimization_mask().unwrap_or(0);
     if !b_quiet {
         let n_off = new_opt.count_ones();
         let mut s = String::new();
