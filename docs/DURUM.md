@@ -51,15 +51,21 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Yarım iş
 
-**ALTER portu, adım 2 (kancalar).** Tamam olanlar:
-- adım 1: `crates/sqliters-codegen/src/rename.rs`, 43616d5;
-- parse.y'nin kancaları, 90ea9a0;
-- build.c'nin bütün kancaları: ce84599 ve 7071a62;
-- resolve.c'nin bütün kancaları (`resolveRenameStarTerm` ve `ExprListItem.b_star_name` dahil).
+**ALTER portu, adım 3 (alter.c'nin yeniden adlandırma fonksiyonları).**
 
-Sırada:
-- trigger.c 13, expr.c 8, select.c 7 (6693'te `bStarName` atanır), window.c 2 kanca (`grep -n IN_RENAME_OBJECT sqlite/src/<dosya>.c`);
-- ardından adım 3 (alter.c fonksiyonları).
+Adım 2 tamam: parse.y, build.c, resolve.c, trigger.c, expr.c, select.c ve window.c'nin `IN_RENAME_OBJECT` kancaları port edildi (90ea9a0 … son kanca commit'i).
+
+C, yeniden adlandırma belirtecini işaretçiye bağlar. Bir ad işaretçisi başka bir yapıya taşınınca belirteç de onunla gider. Rust'ta anahtar (liste, sıra) olduğundan bu taşımalarda açık `sqlite3_rename_token_remap` gerekir. Yapılanlar:
+- `sqlite3ExprListAppendVector`;
+- `sqlite3SrcListAppendList`;
+- parse.y'nin parantezli seltablist kuralı;
+- selectExpander'ın açılmayan öğeleri.
+
+Adım 3'te yeni bir taşıma görülürse aynı yol izlenir.
+
+Adım 3'te açık kalan konular:
+- Rust DDL kod üretimi (`start_table_code`, `end_table_code`, `create_index_code`) yalnız `in_declare_vtab()` ile kapılı. C rename kipinde kodu üretip programı atar; Rust'ta bu kapıların rename kipini de kapsaması gerekebilir.
+- `sqlite3TwoPartName` rename kipinde `db->init.iDb`'yi kullanır (renameParseSql onu ayarlar).
 
 ## Karar bekleyen konular
 

@@ -608,6 +608,15 @@ impl YyParser {
                     let l = sqlite3_src_list_append_from_term(p, l, None, None, &a, SelectId::NULL, Some(&ou));
                     m!(-5).id = l.0;
                     if l.nn() {
+                        if p.in_rename_object() {
+                            // "pNew->zName = pOld->zName;": the rename token goes along
+                            let last = p.src(l).a.len() as u32 - 1;
+                            crate::rename::sqlite3_rename_token_remap(
+                                p,
+                                Some(crate::rename::RenameKey::SrcName(l, last)),
+                                crate::rename::RenameKey::SrcName(inner, 0),
+                            );
+                        }
                         let old = std::mem::take(&mut p.srcm(inner).a[0]);
                         let new = p.srcm(l).a.last_mut().expect("item");
                         new.z_name = old.z_name;
@@ -1014,6 +1023,10 @@ impl YyParser {
                     let p_b = sqlite3_expr(p, TK_STRING, Some(if b_not { "true" } else { "false" }));
                     sqlite3_expr_id_to_true_false(p, p_b);
                     if !p.e(lhs).has(EP_HasFunc) {
+                        // sqlite3ExprUnmapAndDelete(pParse, A)
+                        if p.in_rename_object() {
+                            crate::rename::sqlite3_rename_expr_unmap(p, lhs);
+                        }
                         m!(-4).id = p_b.0;
                     } else {
                         m!(-4).id = sqlite3_p_expr(p, if b_not { TK_OR } else { TK_AND }, p_b, lhs).0;

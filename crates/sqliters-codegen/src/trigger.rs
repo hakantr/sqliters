@@ -676,10 +676,13 @@ pub fn sqlite3_begin_trigger(
     }
 
     // If the trigger name was unqualified, and the table is a temp table, then set iDb to 1
-    // to create the trigger in the temporary database.
-    let tab = crate::delete::sqlite3_src_list_lookup(p, table_name);
-    if !p.db.init_busy && name2.n == 0 && tab.nn() && p.tab(tab).i_db == 1 {
-        i_db = 1;
+    // to create the trigger in the temporary database. Do not do this if ALTER TABLE is
+    // reparsing an existing trigger: then iDb is already set correctly.
+    if !p.in_rename_object() {
+        let tab = crate::delete::sqlite3_src_list_lookup(p, table_name);
+        if !p.db.init_busy && name2.n == 0 && tab.nn() && p.tab(tab).i_db == 1 {
+            i_db = 1;
+        }
     }
 
     // Ensure the table name matches database name and that the table exists
@@ -745,7 +748,7 @@ pub fn sqlite3_begin_trigger(
     while p.a_schema.len() <= i_db as usize {
         p.a_schema.push(SchemaState::default());
     }
-    if p.a_schema[i_db as usize].trig_hash.find(&z_name).is_some() {
+    if !p.in_rename_object() && p.a_schema[i_db as usize].trig_hash.find(&z_name).is_some() {
         if !no_err {
             p.error_msg_tok(
                 format!("trigger {} already exists", p.tok_str(&name)),
@@ -787,7 +790,18 @@ pub fn sqlite3_begin_trigger(
     }
 
     // Build the Trigger object
-    let when = sqlite3_expr_dup(p, when, EXPRDUP_REDUCE);
+    let when = if p.in_rename_object() {
+        // "sqlite3RenameTokenRemap(pParse, pTrigger->table, pTableName->a[0].zName);
+        // pTrigger->pWhen = pWhen;"
+        crate::rename::sqlite3_rename_token_remap(
+            p,
+            Some(crate::rename::RenameKey::TriggerTable),
+            crate::rename::RenameKey::SrcName(table_name, 0),
+        );
+        when
+    } else {
+        sqlite3_expr_dup(p, when, EXPRDUP_REDUCE)
+    };
     let table = p.src(table_name).a[0].z_name.clone().unwrap_or_default();
     // (the connection's copy of a TEMP trigger that detachTempTriggers() left on the TEMP
     // schema, which this rebuild of the schema reproduces)
@@ -901,6 +915,12 @@ pub fn sqlite3_finish_trigger(p: &mut Parse, step_list: Vec<TriggerStep>, all: &
     if sqlite3_walk_expr(p, &mut w, trig.p_when) != 0 {
         return;
     }
+    if p.in_rename_object() {
+        // "pParse->pNewTrigger = pTrig;": the rename functions walk the trigger
+        p.new_trigger = Some(trig);
+        p.p_new_trigger = true;
+        return;
+    }
     if !p.db.init_busy {
         // Make sure that triggers do not write into shadow tables of virtual tables when
         // shadow tables are read-only.
@@ -979,6 +999,13 @@ fn trigger_step_allocate(p: &mut Parse, op: u8, tab_list: SrcListId, z_start: us
         }
     }
     let src = sqlite3_src_list_dup(p, tab_list, EXPRDUP_REDUCE);
+    if src.nn() && p.in_rename_object() {
+        crate::rename::sqlite3_rename_token_remap(
+            p,
+            Some(crate::rename::RenameKey::SrcName(src, 0)),
+            crate::rename::RenameKey::SrcName(tab_list, 0),
+        );
+    }
     Some(TriggerStep { p_src: src, op, z_span: Some(trigger_span_dup(p, z_start, z_end)), ..TriggerStep::default() })
 }
 
@@ -996,7 +1023,7 @@ pub fn sqlite3_trigger_insert_step(
     z_end: usize,
 ) -> Option<TriggerStep> {
     let mut st = trigger_step_allocate(p, TK_INSERT, tab_list, z_start, z_end)?;
-    st.p_select = sqlite3_select_dup(p, select, EXPRDUP_REDUCE);
+    st.p_select = if p.in_rename_object() { select } else { sqlite3_select_dup(p, select, EXPRDUP_REDUCE) };
     st.p_id_list = column;
     st.p_upsert = upsert;
     st.orconf = orconf;
@@ -1021,11 +1048,18 @@ pub fn sqlite3_trigger_update_step(
     z_end: usize,
 ) -> Option<TriggerStep> {
     let mut st = trigger_step_allocate(p, TK_UPDATE, tab_list, z_start, z_end)?;
-    st.p_expr_list = sqlite3_expr_list_dup(p, e_list, EXPRDUP_REDUCE);
-    st.p_where = sqlite3_expr_dup(p, where_, EXPRDUP_REDUCE);
-    let mut from_dup = sqlite3_src_list_dup(p, from, EXPRDUP_REDUCE);
+    let mut from_dup;
+    if p.in_rename_object() {
+        st.p_expr_list = e_list;
+        st.p_where = where_;
+        from_dup = from;
+    } else {
+        st.p_expr_list = sqlite3_expr_list_dup(p, e_list, EXPRDUP_REDUCE);
+        st.p_where = sqlite3_expr_dup(p, where_, EXPRDUP_REDUCE);
+        from_dup = sqlite3_src_list_dup(p, from, EXPRDUP_REDUCE);
+    }
     st.orconf = orconf;
-    if from_dup.nn() {
+    if from_dup.nn() && !p.in_rename_object() {
         let sub = crate::select::sqlite3_select_new(
             p,
             ExprListId::NULL,
@@ -1050,7 +1084,7 @@ pub fn sqlite3_trigger_update_step(
 /// step that implements a DELETE statement.
 pub fn sqlite3_trigger_delete_step(p: &mut Parse, tab_list: SrcListId, where_: ExprId, z_start: usize, z_end: usize) -> Option<TriggerStep> {
     let mut st = trigger_step_allocate(p, TK_DELETE, tab_list, z_start, z_end)?;
-    st.p_where = sqlite3_expr_dup(p, where_, EXPRDUP_REDUCE);
+    st.p_where = if p.in_rename_object() { where_ } else { sqlite3_expr_dup(p, where_, EXPRDUP_REDUCE) };
     st.orconf = OE_Default as u8;
     Some(st)
 }

@@ -1187,7 +1187,7 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
         let mut new_list = ExprListId::NULL;
         let flags = p.db.flags;
         let long_names = (flags & SQLITE_FullColNames) != 0 && (flags & SQLITE_ShortColNames) == 0;
-        for a in &old {
+        for (k, a) in old.iter().enumerate() {
             let pe = a.p_expr;
             elist_flags |= p.e(pe).flags;
             let right = p.e(pe).p_right;
@@ -1197,6 +1197,15 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                 let it = p.lm(new_list).a.last_mut().expect("item");
                 it.z_e_name = a.z_e_name.clone();
                 it.e_e_name = a.e_e_name;
+                if p.in_rename_object() {
+                    // C moves zEName to the new list; its rename token goes along
+                    let last = p.l(new_list).a.len() as u32 - 1;
+                    crate::rename::sqlite3_rename_token_remap(
+                        p,
+                        Some(crate::rename::RenameKey::EName(new_list, last)),
+                        crate::rename::RenameKey::EName(e_list, k as u32),
+                    );
+                }
             } else {
                 // This expression is a "*" or a "TABLE.*" and needs to be expanded.
                 let mut table_seen = false; // Set to 1 when TABLE matches
@@ -1300,14 +1309,24 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                         }
                         let r = sqlite3_expr(p, TK_ID, Some(&z_name));
                         let px;
-                        if n_src > 1
+                        if (n_src > 1
                             && ((jointype & JT_LTORJ) == 0
                                 || z_t_name.is_some()
                                 || (sel_flags & SF_NestedFrom) != 0
-                                || !in_any_using_clause(p, &z_name, tab_list, i, (n_src - i - 1) as i32))
+                                || !in_any_using_clause(p, &z_name, tab_list, i, (n_src - i - 1) as i32)))
+                            || p.in_rename_object()
                         {
                             let l = sqlite3_expr(p, TK_ID, Some(&z_tab_name));
                             let mut e = sqlite3_p_expr(p, TK_DOT, l, r);
+                            if p.in_rename_object() && p.e(pe).p_left.nn() {
+                                // "sqlite3RenameTokenRemap(pParse, pLeft, pE->pLeft)"
+                                let pe_left = p.e(pe).p_left;
+                                crate::rename::sqlite3_rename_token_remap(
+                                    p,
+                                    Some(crate::rename::RenameKey::Expr(l)),
+                                    crate::rename::RenameKey::Expr(pe_left),
+                                );
+                            }
                             if let Some(zs) = z_schema_name.as_deref() {
                                 let l2 = sqlite3_expr(p, TK_ID, Some(zs));
                                 e = sqlite3_p_expr(p, TK_DOT, l2, e);
@@ -1326,8 +1345,9 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                         let b_no_expand = (is_using && crate::build::sqlite3_id_list_index(p, p_using, &z_name) >= 0)
                             || (using.nn() && crate::build::sqlite3_id_list_index(p, using, &z_name) >= 0)
                             || (j < n_col && (p.tab(tab).a_col[j].col_flags & COLFLAG_NOEXPAND as u16) != 0);
+                        let in_rename = p.in_rename_object();
                         let x = p.lm(new_list).a.last_mut().expect("item");
-                        if (sel_flags & SF_NestedFrom) != 0 {
+                        if (sel_flags & SF_NestedFrom) != 0 && !in_rename {
                             if nested_from.nn() {
                                 x.z_e_name = nested_name;
                             } else {
@@ -1344,6 +1364,9 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                         } else {
                             x.z_e_name = Some(z_name);
                             x.e_e_name = ENAME_NAME as u8;
+                            if in_rename {
+                                x.b_star_name = true;
+                            }
                         }
                     }
                 }

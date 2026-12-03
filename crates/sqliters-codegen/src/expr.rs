@@ -359,7 +359,13 @@ pub fn sqlite3_expr_for_vector_field(p: &mut Parse, mut vector: ExprId, i_field:
         ret
     } else {
         if p.e(vector).op == TK_VECTOR {
-            vector = p.l(p.e(vector).x_list()).a[i_field as usize].p_expr;
+            let list = p.e(vector).x_list();
+            vector = p.l(list).a[i_field as usize].p_expr;
+            if p.in_rename_object() {
+                // This must be a vector UPDATE inside a trigger: "*ppVector = 0; return pVector;"
+                p.lm(list).a[i_field as usize].p_expr = ExprId::NULL;
+                return vector;
+            }
         }
         sqlite3_expr_dup(p, vector, 0)
     }
@@ -1024,6 +1030,10 @@ pub fn sqlite3_expr_list_set_name(p: &mut Parse, list: ExprListId, name: &Token,
         }
         let item = p.lm(list).a.last_mut().expect("non-empty list");
         item.z_e_name = Some(z);
+        if dequote != 0 && p.in_rename_object() {
+            let i = p.l(list).a.len() as u32 - 1;
+            crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::EName(list, i), name);
+        }
     }
 }
 
@@ -2523,6 +2533,10 @@ pub fn sqlite3_expr_list_append_vector(p: &mut Parse, list: ExprListId, columns:
         let n = sqlite3_expr_vector_size(p, e);
         if n_id != n {
             p.error_msg(format!("{n_id} columns assigned {n} values"));
+            // vector_append_error: sqlite3ExprUnmapAndDelete(pParse, pExpr)
+            if p.in_rename_object() {
+                crate::rename::sqlite3_rename_expr_unmap(p, e);
+            }
             return list;
         }
     }
@@ -2535,6 +2549,16 @@ pub fn sqlite3_expr_list_append_vector(p: &mut Parse, list: ExprListId, columns:
         if list.nn() {
             let name = p.a_idlist[columns.ix()].a[i as usize].clone();
             p.lm(list).a.last_mut().expect("item").z_e_name = Some(name);
+            if p.in_rename_object() {
+                // "pList->a[pList->nExpr-1].zEName = pColumns->a[i].zName;": C moves the name,
+                // and the rename token that belongs to it goes along
+                let last = p.l(list).a.len() as u32 - 1;
+                crate::rename::sqlite3_rename_token_remap(
+                    p,
+                    Some(crate::rename::RenameKey::EName(list, last)),
+                    crate::rename::RenameKey::IdName(columns, i as u32),
+                );
+            }
         }
     }
     if p.e(e).op == TK_SELECT && list.nn() {
@@ -2545,6 +2569,9 @@ pub fn sqlite3_expr_list_append_vector(p: &mut Parse, list: ExprListId, columns:
         // Remember the size of the LHS in iTable so that we can check that the RHS and LHS
         // sizes match during code generation.
         p.em(first).i_table = n_id;
+    } else if p.in_rename_object() {
+        // vector_append_error: sqlite3ExprUnmapAndDelete(pParse, pExpr)
+        crate::rename::sqlite3_rename_expr_unmap(p, e);
     }
     list
 }

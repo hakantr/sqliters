@@ -38,8 +38,9 @@ pub enum RenameKey {
     FkToCol(TableId, u32, u32),
     /// `pIndex->zName` of the index being created (CREATE INDEX)
     IndexName(IndexId),
-    /// `pTrigger->table` (sqlite3BeginTrigger)
-    TriggerTable(TriggerId),
+    /// `pTrigger->table` of the trigger being parsed (sqlite3BeginTrigger; the port keeps
+    /// that trigger in `Parse::new_trigger`, outside the arenas)
+    TriggerTable,
 }
 
 /// `struct RenameToken`: the token `t` of the SQL text that the element `key` came from.

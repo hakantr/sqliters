@@ -539,7 +539,9 @@ pub fn sqlite3_window_unlink_from_select(p: &mut Parse, win: WindowId) {
 /// FOLLOWING offset. If the value is not a constant, change it to NULL.
 fn sqlite3_window_offset_expr(p: &mut Parse, e: ExprId) -> ExprId {
     if sqlite3_expr_is_constant_no_parse(p, e) == 0 {
-        // (IN_RENAME_OBJECT: sqlite3RenameExprUnmap() - rename is not ported)
+        if p.in_rename_object() {
+            crate::rename::sqlite3_rename_expr_unmap(p, e);
+        }
         return sqlite3_expr_alloc(p, TK_NULL, None, 0);
     }
     e

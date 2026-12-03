@@ -478,9 +478,21 @@ pub fn sqlite3_src_list_append_list(p: &mut Parse, p1: SrcListId, p2: SrcListId)
     if p2.nn() {
         let items = std::mem::take(&mut p.srcm(p2).a);
         let jt = items.first().map_or(0, |i| i.jointype) & JT_LTORJ as u8;
+        let n_old = p.src(p1).a.len();
+        let n2 = items.len();
         let l = &mut p.srcm(p1).a;
         l.extend(items);
         l[0].jointype |= jt;
+        if p.in_rename_object() {
+            // C moves the items with memcpy: the rename tokens of their zName go along
+            for i in 0..n2 {
+                crate::rename::sqlite3_rename_token_remap(
+                    p,
+                    Some(crate::rename::RenameKey::SrcName(p1, (n_old + i) as u32)),
+                    crate::rename::RenameKey::SrcName(p2, i as u32),
+                );
+            }
+        }
     }
     p1
 }
