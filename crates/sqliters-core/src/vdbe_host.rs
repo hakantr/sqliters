@@ -2273,17 +2273,6 @@ fn read_machine_program(
     } else {
         precompiled.map(PrepareResult::Program)
     };
-    if inner.effective_encoding() != TextEncoding::Utf8
-        && inner.collations.has_application_collation()
-        && !matches!(scope, ReadMachineScope::Like
-                | ReadMachineScope::RowCase
-                | ReadMachineScope::LiveTableJoin | ReadMachineScope::TextRegister)
-    {
-        // (C calls a deleted collation's destructor at once; the machine's cached program keeps
-        // the comparator alive on UTF-16 databases - F1.8, docs/ACIK_MADDELER.md Y-01)
-        trace("fallback: UTF-16 database with an application collation", raw_sql);
-        return Ok(None);
-    }
     match prepared.unwrap_or_else(|| match bound_values {
         Some(values) => crate::cgen::c_prepare_bound(inner, raw_sql, values).0,
         None => crate::cgen::c_prepare(inner, raw_sql).0,
@@ -2694,8 +2683,7 @@ pub(crate) fn machine_write_program(
     bound_partial: Option<(u32, PartialIndexBinding<'_>)>,
 ) -> (WriteRoute, bool) {
     let use_codegen_switch = exec_switch_on();
-    let standard_write = use_codegen_switch
-        && (inner.effective_encoding() == TextEncoding::Utf8 || !inner.collations.has_application_collation());
+    let standard_write = use_codegen_switch;
     let returning_scope = is_returning_dml(stmt);
     let recursive_scope = !use_codegen_switch
         && inner.effective_encoding() == TextEncoding::Utf8
@@ -2773,12 +2761,6 @@ pub(crate) fn machine_write_program(
         // (sqlite3RefillIndex sorts the keys with the application's replacement of a built-in
         // collating sequence; the machine binds the three built-ins itself - Y-01, F1.8)
         trace("fallback: application-defined built-in collation", raw_sql);
-        return (WriteRoute::Engine, false);
-    }
-    if !standard_write && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope
-        && !collation_scope
-    {
-        trace("fallback: UTF-16 database with an application collation", raw_sql);
         return (WriteRoute::Engine, false);
     }
     if let Some(Stmt::Update(update)) = stmt

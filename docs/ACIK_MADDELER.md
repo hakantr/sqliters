@@ -152,6 +152,7 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
     - tutulan geri çağrı sırası farklı;
     - `group64_registered_binary_rowid_update_seeks_old_key_once`'ta SQLITE_CORRUPT var.
   - Okuyan pragmalar (integrity_check …) yerleşik bir collation (BINARY/NOCASE/RTRIM) uygulamaca değiştirilmişse geçici olarak motorda koşuyor ("fallback: application-defined built-in collation"). Makine bu üçünü kendisi bağlıyor; C ise değiştirilmiş olanı kullanır.
+  - "UTF-16 database with an application collation" düşüşü kalktı (COMMIT_COLL): `xDel` artık C'nin createCollation'ındaki gibi eski fonksiyon değiştirilince ya da silinince çalışıyor (`CollationDestroy`), önbellekteki program onu yaşatmıyor.
   - F1.8 ve C-23 ile kapanır.
 - [ ] **Y-02 `integrity_check` prepare yaşam döngüsü (4 test).** `sqliters-core` `tests::main_check_pragma_*` ×3 ve `main_integrity_check_has_c_one_shot_prepare_lifecycle`. F1.5 ile kapanır.
 - [ ] **Y-03 Tcl sarmalayıcıları.** `window1` (T-03), `with2`, `json502`, `altertrig` (T-02), `tempdb2` (T-05), `fts5limits`, `fts5secure`, `collate7` (`test_collation_v2_comparator_and_destructor_order`).

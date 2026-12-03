@@ -886,6 +886,40 @@ struct CollationRegistration {
 /// A collating function as `sqlite3_create_collation_v2()` registers it for one encoding.
 pub type CollationFn = Arc<dyn Fn(&str, &str) -> Result<Ordering> + Send + Sync>;
 
+/// The `xDel` of `sqlite3_create_collation_v2()`: called once, when the collating function is
+/// replaced or deleted (createCollation: "if( p->xDel ){ p->xDel(p->pUser); }"), or when the
+/// connection closes (sqlite3LeaveMutexAndCloseZombie), whichever comes first. Programs that
+/// still hold the comparator do not keep it alive: C expires them.
+pub struct CollationDestroy(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl CollationDestroy {
+    pub fn new(f: impl FnOnce() + Send + 'static) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(Some(Box::new(f)))))
+    }
+
+    /// Runs `xDel` unless it has run already.
+    pub fn fire(&self) {
+        let f = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
+impl Drop for CollationDestroy {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            f();
+        }
+    }
+}
+
+impl std::fmt::Debug for CollationDestroy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CollationDestroy")
+    }
+}
+
 thread_local! {
     /// The text encoding of the database of the connection running on this thread (set when it
     /// is entered): the encoding whose collating functions C selects (`sqlite3FindCollSeq`).
@@ -953,6 +987,11 @@ pub struct CollationRegistry {
     c_entries: Vec<String>,
     /// UTF-8 builtin xCmp slots cleared through this registry's remove API.
     removed_builtin_comparators: BTreeSet<String>,
+    /// The `xDel` of each name's collating function by encoding (UTF-8, UTF-16LE, UTF-16BE).
+    destroy: BTreeMap<String, [Option<Arc<CollationDestroy>>; 3]>,
+    /// The `xDel`s of replaced or deleted functions, run by the connection once it is left
+    /// (an `xDel` may call into the connection).
+    pending_destroy: Vec<Arc<CollationDestroy>>,
 }
 
 impl Default for CollationRegistry {
@@ -962,6 +1001,8 @@ impl Default for CollationRegistry {
             enc_slots: BTreeMap::new(),
             c_entries: vec!["BINARY".to_owned(), "NOCASE".to_owned(), "RTRIM".to_owned()],
             removed_builtin_comparators: BTreeSet::new(),
+            destroy: BTreeMap::new(),
+            pending_destroy: Vec::new(),
         }
     }
 }
@@ -1010,6 +1051,39 @@ impl CollationRegistry {
         self.register_comparator(name.into(), false, callback);
     }
 
+    /// [`Self::register_fallible_collation`] with the `xDel` of `sqlite3_create_collation_v2()`.
+    pub fn register_fallible_collation_v2<F>(&mut self, name: impl Into<String>, callback: F, destroy: Option<Arc<CollationDestroy>>)
+    where
+        F: Fn(&str, &str) -> Result<Ordering> + Send + Sync + 'static,
+    {
+        let name = name.into();
+        self.register_comparator(name.clone(), false, callback);
+        self.set_destroy(&name, 0, destroy);
+    }
+
+    /// createCollation(): replacing or deleting the function of `name` for one encoding runs
+    /// the `xDel` of the old one (queued until the connection is left); `destroy` is the new
+    /// function's.
+    fn replace_destroy(&mut self, name: &str, slot: usize) {
+        let key = name.to_ascii_uppercase();
+        if let Some(slots) = self.destroy.get_mut(&key)
+            && let Some(old) = slots[slot].take()
+        {
+            self.pending_destroy.push(old);
+        }
+    }
+
+    fn set_destroy(&mut self, name: &str, slot: usize, destroy: Option<Arc<CollationDestroy>>) {
+        if let Some(d) = destroy {
+            self.destroy.entry(name.to_ascii_uppercase()).or_default()[slot] = Some(d);
+        }
+    }
+
+    /// The `xDel`s of the functions replaced or deleted since the last call.
+    pub(crate) fn take_pending_destroy(&mut self) -> Vec<Arc<CollationDestroy>> {
+        std::mem::take(&mut self.pending_destroy)
+    }
+
     /// `sqlite3_create_collation_v2(db, name, enc, ..)`: sets (or with `None` clears) the
     /// collating function of `name` for one encoding. The others are kept: a comparison uses
     /// the function of the database encoding, else (`synthCollSeq`) the first of UTF-16BE,
@@ -1021,6 +1095,7 @@ impl CollationRegistry {
         callback: Option<CollationFn>,
     ) {
         let key = name.to_ascii_uppercase();
+        self.replace_destroy(name, coll_slot(enc));
         let mut slots = self.enc_slots.remove(&key).unwrap_or_default();
         slots[coll_slot(enc)] = callback;
         if slots.iter().all(Option::is_none) {
@@ -1056,6 +1131,7 @@ impl CollationRegistry {
             self.register_collation_for_encoding(&name, sqliters_types::TextEncoding::Utf8, Some(Arc::new(callback)));
             return;
         }
+        self.replace_destroy(&name, 0);
         self.enc_slots.remove(&key_u);
         let name_str = self.note_entry(&name);
         let key = name_str.to_ascii_uppercase();
@@ -1075,6 +1151,9 @@ impl CollationRegistry {
 
     pub fn unregister_collation(&mut self, name: &str) -> bool {
         self.note_entry(name);
+        if self.enc_slots.get(&name.to_ascii_uppercase()).is_none_or(|s| !(s[1].is_some() || s[2].is_some())) {
+            self.replace_destroy(name, 0);
+        }
         if Collation::from_name(name).is_some() {
             self.removed_builtin_comparators.insert(name.to_ascii_uppercase());
         }

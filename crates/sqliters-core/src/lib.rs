@@ -6475,6 +6475,9 @@ impl Connection {
         inner.db_set.rebind_all_collations(&inner.collations);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;
+        let destroys = inner.collations.take_pending_destroy();
+        drop(session);
+        destroys.iter().for_each(|d| d.fire());
         Ok(())
     }
 
@@ -6501,6 +6504,9 @@ impl Connection {
         inner.db_set.rebind_all_collations(&inner.collations);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;
+        let destroys = inner.collations.take_pending_destroy();
+        drop(session);
+        destroys.iter().for_each(|d| d.fire());
         Ok(())
     }
 
@@ -6520,6 +6526,32 @@ impl Connection {
         inner.db_set.rebind_all_collations(&inner.collations);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;
+        let destroys = inner.collations.take_pending_destroy();
+        drop(session);
+        destroys.iter().for_each(|d| d.fire());
+        Ok(())
+    }
+
+    /// `sqlite3_create_collation_v2(db, name, SQLITE_UTF8, .., xCompare, xDel)`: a fallible
+    /// collating function with the `xDel` C calls when it is replaced or deleted, or when the
+    /// connection closes.
+    pub fn register_fallible_collation_v2(
+        &self,
+        name: &str,
+        cmp: impl Fn(&str, &str) -> Result<std::cmp::Ordering> + Send + Sync + 'static,
+        destroy: Option<Arc<execution_context::CollationDestroy>>,
+    ) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.prepare_collation_change(name)?;
+        inner.collations.register_fallible_collation_v2(name, cmp, destroy);
+        inner.db_set.rebind_all_collations(&inner.collations);
+        inner.schema_generation += 1;
+        inner.v1_expire_generation += 1;
+        let destroys = inner.collations.take_pending_destroy();
+        drop(session);
+        destroys.iter().for_each(|d| d.fire());
         Ok(())
     }
 
@@ -6544,6 +6576,9 @@ impl Connection {
             inner.schema_generation += 1;
             inner.v1_expire_generation += 1;
         }
+        let destroys = inner.collations.take_pending_destroy();
+        drop(session);
+        destroys.iter().for_each(|d| d.fire());
         Ok(removed)
     }
 

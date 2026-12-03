@@ -8724,19 +8724,6 @@ fn db_collate_cmd(
     register_tcl_collation(&conn, col_name, &proc_name, None)
 }
 
-struct TclCollationDestructor {
-    script: String,
-    installed: AtomicBool,
-}
-
-impl Drop for TclCollationDestructor {
-    fn drop(&mut self) {
-        if self.installed.load(Ordering::Acquire) {
-            let _ = eval_global_in_active_interp(&self.script);
-        }
-    }
-}
-
 fn register_tcl_collation(
     conn: &Connection,
     col_name: &str,
@@ -8744,16 +8731,16 @@ fn register_tcl_collation(
     destructor: Option<&str>,
 ) -> TclResult<String> {
     let cmd_words = parse_list(proc_name).unwrap_or_else(|_| vec![proc_name.to_owned()]);
+    // test1.c sqlite3_create_collation_v2: xDel evaluates the DEL-PROC script; the connection
+    // runs it when the function is replaced or deleted, or when it closes (it stays with the
+    // caller if the registration fails)
     let destructor = destructor.filter(|script| !script.is_empty()).map(|script| {
-        Arc::new(TclCollationDestructor {
-            script: script.to_owned(),
-            installed: AtomicBool::new(false),
+        let script = script.to_owned();
+        sqliters_core::execution_context::CollationDestroy::new(move || {
+            let _ = eval_global_in_active_interp(&script);
         })
     });
-    let callback_destructor = destructor.clone();
-    conn.create_fallible_collation(col_name, move |lhs, rhs| {
-        // The registered comparator owns the Tcl destructor.
-        let _destructor = &callback_destructor;
+    conn.register_fallible_collation_v2(col_name, move |lhs, rhs| {
         let mut call_words = cmd_words.clone();
         call_words.push(lhs.to_string());
         call_words.push(rhs.to_string());
@@ -8779,12 +8766,8 @@ fn register_tcl_collation(
             }
             Err(ctrl) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
         }
-    })
+    }, destructor)
     .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
-    if let Some(destructor) = destructor {
-        // sqlite3_create_collation_v2 leaves ownership with the caller on failure.
-        destructor.installed.store(true, Ordering::Release);
-    }
     Ok(String::new())
 }
 
