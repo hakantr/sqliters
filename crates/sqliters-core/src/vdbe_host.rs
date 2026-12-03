@@ -3080,7 +3080,7 @@ macro_rules! host_common {
             // json.c: jsonCacheInsert()/jsonCacheSearch() keep the parse cache in the
             // statement's auxdata under JSON_CACHE_ID.
             let json_cache = if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
-                && sqliters_types::json::json_function_flags(&func.name.to_ascii_uppercase()).is_some()
+                && sqliters_types::json::is_json_function_name(&func.name)
             {
                 let (handle, stored) = match auxiliary_data.get_keyed::<sqliters_types::json::JsonCacheHandle>(
                     sqliters_types::json::JSON_CACHE_ID,

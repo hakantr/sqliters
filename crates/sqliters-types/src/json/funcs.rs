@@ -1028,6 +1028,24 @@ fn json_function_def(upper: &str) -> Option<(JsonFn, i32)> {
     })
 }
 
+/// The names [`json_function_def`] knows, for a lookup that does not allocate.
+const JSON_FUNCTION_NAMES: [&str; 28] = [
+    "JSON", "JSONB", "JSON_ARRAY", "JSONB_ARRAY", "JSON_ARRAY_INSERT", "JSONB_ARRAY_INSERT",
+    "JSON_ARRAY_LENGTH", "JSON_ERROR_POSITION", "JSON_EXTRACT", "JSONB_EXTRACT", "->", "->>",
+    "JSON_INSERT", "JSONB_INSERT", "JSON_OBJECT", "JSONB_OBJECT", "JSON_PATCH", "JSONB_PATCH",
+    "JSON_PRETTY", "JSON_QUOTE", "JSON_REMOVE", "JSONB_REMOVE", "JSON_REPLACE", "JSONB_REPLACE",
+    "JSON_SET", "JSONB_SET", "JSON_TYPE", "JSON_VALID",
+];
+
+/// True if `name` (any case) is a built-in JSON scalar function; no allocation, so the statement
+/// host can test every built-in call cheaply.
+pub fn is_json_function_name(name: &str) -> bool {
+    match name.as_bytes().first() {
+        Some(b'j' | b'J' | b'-') => JSON_FUNCTION_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name)),
+        _ => false,
+    }
+}
+
 /// `JFUNCTION()`'s `bWS` and `bRS` of the built-in JSON scalar function `upper`: whether it calls
 /// `sqlite3_result_subtype()` (`SQLITE_RESULT_SUBTYPE`) and whether it reads argument subtypes
 /// (`SQLITE_SUBTYPE`).
