@@ -145,14 +145,15 @@ fn fp2_convert10(m: u64, e: i32, n: i32) -> (u64, i32) {
     (d, -p)
 }
 
-/// `sqlite3Fp10Convert2`: the double closest to `d * 10^p`.
-fn fp10_convert2(d: u64, p: i32) -> f64 {
-    if p < POWERSOF10_FIRST {
+/// `sqlite3Fp10Convert2`: the double closest to `d * 10^p`. (trunk e0a6d50: p is an i64)
+fn fp10_convert2(d: u64, p: i64) -> f64 {
+    if p < i64::from(POWERSOF10_FIRST) {
         return 0.0;
     }
-    if p > POWERSOF10_LAST {
+    if p > i64::from(POWERSOF10_LAST) {
         return f64::INFINITY;
     }
+    let p = p as i32;
     let b = 64 - d.leading_zeros() as i32;
     let lp = pwr10to2(p);
     let mut e = 53 - b - lp;
@@ -256,10 +257,12 @@ pub fn fp_decode(mut r: f64, mut i_round: i32, mx_round: i32) -> FpDecode {
         v = (v << 11) | (1u64 << 63);
         e -= 1086;
     }
-    let want = if i_round <= 0 || i_round >= 18 {
+    // (trunk bcbbcee) with a low rounding precision, a couple of extra digits are converted
+    // before the rounding: "(iRound<=0||iRound>=16)?18:iRound+3"
+    let want = if i_round <= 0 || i_round >= 16 {
         18
     } else {
-        i_round + 1
+        i_round + 3
     };
     let (mut v10, exp) = fp2_convert10(v, e, want);
 
@@ -308,7 +311,7 @@ pub fn fp_decode(mut r: f64, mut i_round: i32, mx_round: i32) -> FpDecode {
                     }
                     x + 1
                 };
-                if r == fp10_convert2(v2, exp + n - jj as i32) {
+                if r == fp10_convert2(v2, i64::from(exp + n - jj as i32)) {
                     i_round = jj as i32 + 1;
                 }
             } else if out.dp >= n
@@ -322,7 +325,7 @@ pub fn fp_decode(mut r: f64, mut i_round: i32, mx_round: i32) -> FpDecode {
                 for kk in 1..jj {
                     v2 = v2 * 10 + u64::from(buf[z + kk] - b'0');
                 }
-                if r == fp10_convert2(v2, exp + n - jj as i32) {
+                if r == fp10_convert2(v2, i64::from(exp + n - jj as i32)) {
                     i_round = jj as i32 + 1;
                 }
             }
@@ -474,7 +477,7 @@ pub fn sqlite_atof(z: &[u8]) -> (f64, i32) {
     let mut i = 0usize;
     let mut neg = false;
     let mut s: u64 = 0;
-    let mut d: i32 = 0;
+    let mut d: i64 = 0; // (trunk e0a6d50: i64)
     let mut m_state: i32 = 0;
     const LIMIT: u64 = (u64::MAX - 9) / 10;
 
@@ -557,18 +560,16 @@ pub fn sqlite_atof(z: &[u8]) -> (f64, i32) {
             }
         }
         if at(i).is_ascii_digit() {
-            let mut exp = i32::from(at(i) - b'0');
+            // (trunk e0a6d50) "u64 exp; exp = exp*10 + v + (exp & (0xffULL<<32));
+            // d += esign*(exp & ((1ULL<<48)-1));"
+            let mut exp = u64::from(at(i) - b'0');
             i += 1;
             m_state |= 2;
             while at(i).is_ascii_digit() {
-                exp = if exp < 10000 {
-                    exp * 10 + i32::from(at(i) - b'0')
-                } else {
-                    10000
-                };
+                exp = exp.wrapping_mul(10).wrapping_add(u64::from(at(i) - b'0')).wrapping_add(exp & (0xff_u64 << 32));
                 i += 1;
             }
-            d += esign * exp;
+            d = d.wrapping_add(i64::from(esign).wrapping_mul((exp & ((1u64 << 48) - 1)) as i64));
         } else {
             // Leave z[i] at 'e', '+' or '-' so that the return code is negative.
             i -= 1;

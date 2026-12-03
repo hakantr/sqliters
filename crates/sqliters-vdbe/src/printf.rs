@@ -376,8 +376,15 @@ pub fn sqlite_printf(fmt: &[u8], args: &[Value]) -> Result<Vec<u8>, PrintfTooBig
                     alternate = false;
                 }
                 let has_prefix = i64::from(prefix != 0);
-                if zeropad && precision < width - has_prefix {
-                    precision = width - has_prefix;
+                if zeropad {
+                    // (trunk b7abc21) the alternate-form prefix ("0", "0x", "0X") is part of
+                    // the width: "width -= (infop->flags>>PREFIXOFST)&3;"
+                    if alternate {
+                        width -= alt_prefix.len() as i64;
+                    }
+                    if precision < width - has_prefix {
+                        precision = width - has_prefix;
+                    }
                 }
                 if precision >= 37 {
                     // printfTempBuf(): a temporary buffer larger than the limit is refused.
