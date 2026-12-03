@@ -177,3 +177,12 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **Nedenler** (deyim): UTF-16 + uygulama collation'ı 17, bağlanamayan sanal tablo 10, imposter 9, silinmiş sqlite_stat1 satırları 7, bozuk sqlite_sequence 5, Explain 4, şema metni yüklenemeyen nesne 2, temp_store/table_list/DETACH birer.
 - **Sonra kapananlar** (419f5c1 sonrası, dosya dosya C ve motor kapalı koşularla doğrulandı): UTF-16 collation (fb0a577), sanal tablo bağlama (8d75c74), imposter C-30 (4c7dbd5), sqlite_sequence (df4af25), yeniden hazırlama ve V1 SQLITE_SCHEMA sayımı (696b734, e4dbd85). auth ve pragma da motor kapalıyken tam. Motora bağlı kalan 4 dosya (analyze, analyzeC, existsexpr2, pragma4) ile şema metni düşüşü P-01'e (kalıcı şema) bağlı.
 - **Ham sonuçlar:** `target/c-ref-runs/ne2/`, `ne2.tsv`.
+
+## d16 (2026-12-04, `fdca98e`; UTF-16 collation, sanal tablo bağlama, C-30, sqlite_sequence, modül SQL'inin ilk adımı)
+
+- **Tcl:** C ile tam eşit dosya 876 (d15: 875). Yeni eşitlenen: fts5vocab. Kötüleşen yok.
+- **Motora düşen deyim:** sayılan deyim düşüşleri 94 → 13 (silinmiş sqlite_stat1 satırları 5, yüklenemeyen şema metni 6, Explain 1, table_list 1; hepsi P-01'e bağlı). Bu denetimden itibaren modüllerin motorda kalan SQL'i de sayılıyor ("module sql: <tür>", 9187 deyim): CREATE TABLE 7633, PRAGMA 925, DROP TABLE 522, ALTER TABLE 74, SELECT 33. CREATE/DROP/ALTER ve şema okuyan pragmalar ee281b5'te makineye geçti (bu denetimden sonra).
+- **Süre:** dosya sürelerinin toplamı 19285 sn (d15: 19674), duvar saati 4072 sn.
+- **CLI betikleri:** d15 ile aynı (misc001 3, misc003 1, misc004 12, if.sql 3 hata).
+- **`cargo test`:** 52 başarısızlık (d15: 56). Yeni yok; düzelenler: collation v2 yıkıcı sırası (fb0a577) ve feature birleşmesine bağlanan üç test (05b5f92).
+- **Ham sonuçlar:** `target/c-ref-runs/d16/`, `d16.tsv`, `d16-routes.md`, `d16-cargo-test.log`; ikililer `target/c-ref-runs/bin/d16/`.

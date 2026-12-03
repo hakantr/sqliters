@@ -14,7 +14,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d15 (`419f5c1`): 875 dosya C ile tam eşit; `cargo test` 56 başarısızlık; motora düşen deyim 94. Motor kapalı ölçüm ne2: 855 dosya (20 dosya motora bağımlı; 16'sı sonradan kapandı). Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
+- **Son tek yol denetimi:** d16 (`fdca98e`): 876 dosya C ile tam eşit; `cargo test` 52 başarısızlık; sayılan deyim düşüşü 13 (hepsi P-01'e bağlı), modül SQL'inin motorda kalanı ayrıca sayılıyor. Motor kapalı ölçüm ne2 (`419f5c1`): 855 dosya. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
