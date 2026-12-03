@@ -36,11 +36,15 @@ impl Drop for TestFunctionsScope {
     }
 }
 
-use sqliters_types::json::{
-    EditMode, JsonGroupAccum, eval_json, eval_json_array, eval_json_array_length, eval_json_arrow,
-    eval_json_edit, eval_json_error_position, eval_json_extract, eval_json_object, eval_json_patch,
-    eval_json_pretty, eval_json_quote, eval_json_remove, eval_json_type, eval_json_valid,
-};
+use sqliters_types::json::{JsonGroupAccum, call_json_function};
+
+/// Calls the built-in JSON function `upper` (json.c) without a parse cache.
+fn call_json(upper: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
+    match call_json_function(upper, args, None) {
+        Some(r) => r,
+        None => Err(SqliteError::new(ErrorCode::Error, format!("no such function: {upper}"))),
+    }
+}
 use sqliters_types::{
     AggregateStepId, Collation, ErrorCode, FunctionFlags, Result, RuntimeValue, SQLITE_SOURCE_ID,
     SQLITE_VERSION, SqliteError, TextEncoding, Value, enforce_result_subtype_contract, extended,
@@ -464,72 +468,26 @@ fn eval_scalar_function_rt_upper(
                 best.clone()
             }
         }
-        "->" | "->>" => {
+        // json.c: the JSON functions (sqlite3RegisterJsonFunctions); the arity is checked by
+        // the registration table of JFUNCTION().
+        "->" | "->>" | "JSON_PATCH" | "JSONB_PATCH" => {
             check_arity_rt(name, filtered, 2, 2)?;
-            eval_json_arrow(&filtered[0].value, &filtered[1].value, upper == "->>")?
+            call_json(upper, filtered)?
         }
-        "JSON" | "JSONB" => {
+        "JSON" | "JSONB" | "JSON_QUOTE" | "JSON_ERROR_POSITION" => {
             check_arity_rt(name, filtered, 1, 1)?;
-            eval_json(&filtered[0], upper == "JSONB")?
+            call_json(upper, filtered)?
         }
-        "JSON_ARRAY" | "JSONB_ARRAY" => eval_json_array(filtered, upper == "JSONB_ARRAY")?,
-        "JSON_OBJECT" | "JSONB_OBJECT" => eval_json_object(filtered, upper == "JSONB_OBJECT")?,
-        "JSON_QUOTE" => {
-            check_arity_rt(name, filtered, 1, 1)?;
-            eval_json_quote(&filtered[0])?
-        }
-        "JSON_ARRAY_LENGTH" => {
+        "JSON_ARRAY_LENGTH" | "JSON_TYPE" | "JSON_VALID" | "JSON_PRETTY" => {
             check_arity_rt(name, filtered, 1, 2)?;
-            eval_json_array_length(filtered)?
+            call_json(upper, filtered)?
         }
-        "JSON_TYPE" => {
-            check_arity_rt(name, filtered, 1, 2)?;
-            eval_json_type(filtered)?
-        }
-        "JSON_VALID" => {
-            check_arity_rt(name, filtered, 1, 2)?;
-            eval_json_valid(filtered)?
-        }
-        "JSON_ERROR_POSITION" => {
-            check_arity_rt(name, filtered, 1, 1)?;
-            eval_json_error_position(&filtered[0])?
-        }
-        "JSON_EXTRACT" | "JSONB_EXTRACT" => {
+        "JSON_ARRAY" | "JSONB_ARRAY" | "JSON_OBJECT" | "JSONB_OBJECT" | "JSON_EXTRACT"
+        | "JSONB_EXTRACT" | "JSON_INSERT" | "JSONB_INSERT" | "JSON_REPLACE" | "JSONB_REPLACE"
+        | "JSON_SET" | "JSONB_SET" | "JSON_ARRAY_INSERT" | "JSONB_ARRAY_INSERT" | "JSON_REMOVE"
+        | "JSONB_REMOVE" => {
             check_arity_rt(name, filtered, 0, usize::MAX)?;
-            eval_json_extract(filtered, upper == "JSONB_EXTRACT")?
-        }
-        "JSON_INSERT" | "JSONB_INSERT" => {
-            check_arity_rt(name, filtered, 0, usize::MAX)?;
-            eval_json_edit(name, filtered, EditMode::Insert, upper == "JSONB_INSERT")?
-        }
-        "JSON_REPLACE" | "JSONB_REPLACE" => {
-            check_arity_rt(name, filtered, 0, usize::MAX)?;
-            eval_json_edit(name, filtered, EditMode::Replace, upper == "JSONB_REPLACE")?
-        }
-        "JSON_SET" | "JSONB_SET" => {
-            check_arity_rt(name, filtered, 0, usize::MAX)?;
-            eval_json_edit(name, filtered, EditMode::Set, upper == "JSONB_SET")?
-        }
-        "JSON_ARRAY_INSERT" | "JSONB_ARRAY_INSERT" => {
-            check_arity_rt(name, filtered, 0, usize::MAX)?;
-            eval_json_edit(
-                name,
-                filtered,
-                EditMode::ArrayInsert,
-                upper == "JSONB_ARRAY_INSERT",
-            )?
-        }
-        "JSON_REMOVE" | "JSONB_REMOVE" => {
-            check_arity_rt(name, filtered, 0, usize::MAX)?;
-            eval_json_remove(filtered, upper == "JSONB_REMOVE")?
-        }
-        "JSON_PATCH" | "JSONB_PATCH" => {
-            check_arity_rt(name, filtered, 2, 2)?;
-            eval_json_patch(&filtered[0], &filtered[1], upper == "JSONB_PATCH")?
-        }
-        "JSON_PRETTY" => {
-            check_arity_rt(name, filtered, 1, 2)?;
-            eval_json_pretty(filtered)?
+            call_json(upper, filtered)?
         }
         "HEX" if ctx.text_encoding == sqliters_types::TextEncoding::Utf8
             && let [arg] = filtered && let Some(bytes) = arg.raw_utf8_text() =>

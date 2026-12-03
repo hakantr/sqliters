@@ -1,7 +1,7 @@
 //! `json_each`, `json_tree`, `jsonb_each`, and `jsonb_tree` eponymous virtual table modules (`sqlite/src/json.c`).
 #![forbid(unsafe_code)]
 
-use sqliters_types::json::{JsonWalkRow, build_json_walk_rows};
+use sqliters_types::json::JsonEachCursor;
 use sqliters_types::{
     ErrorCode, Result, SqliteError, VTabConfigOption, VTabConstraintOp, VTabHostContext,
     VTabIndexInfo, VTabRiskFlags, Value, VirtualCursor, VirtualTable, VirtualTableModule,
@@ -216,28 +216,21 @@ impl VirtualTable for JsonWalkTable {
     }
 
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+        // jsonEachOpen()
         Ok(Box::new(JsonWalkCursor {
-            is_tree: self.is_tree,
-            as_blob_containers: self.as_blob_containers,
-            rows: Vec::new(),
-            pos: 0,
-            raw_json: Value::Null,
-            raw_root: Value::Null,
+            cursor: JsonEachCursor::new(if self.as_blob_containers { 2 } else { 1 }, self.is_tree),
         }))
     }
 }
 
+/// The cursor of the json_each virtual table: `JsonEachCursor` of json.c.
 #[derive(Debug)]
 struct JsonWalkCursor {
-    is_tree: bool,
-    as_blob_containers: bool,
-    rows: Vec<JsonWalkRow>,
-    pos: usize,
-    raw_json: Value,
-    raw_root: Value,
+    cursor: JsonEachCursor,
 }
 
 impl VirtualCursor for JsonWalkCursor {
+    /// `jsonEachFilter()`
     fn filter(
         &mut self,
         _ctx: &mut dyn VTabHostContext,
@@ -245,77 +238,49 @@ impl VirtualCursor for JsonWalkCursor {
         _idx_str: Option<&str>,
         args: &[Value],
     ) -> Result<()> {
-        self.rows.clear();
-        self.pos = 0;
-        self.raw_json = Value::Null;
-        self.raw_root = Value::Null;
-
-        if (idx_num & IDX_HAS_JSON) == 0 {
-            return Ok(());
-        }
-
-        let json_val = args.first().cloned().unwrap_or(Value::Null);
-        let root_opt = if (idx_num & IDX_HAS_ROOT) != 0 {
-            args.get(1).cloned()
-        } else {
-            None
+        // The executor's plan (`best_index`) numbers the plans 1 (JSON) and 2 (ROOT) as bits;
+        // jsonEachFilter() uses 1 (JSON) and 3 (JSON and ROOT).
+        let idx_num = match idx_num {
+            n if n & IDX_HAS_JSON == 0 => 0,
+            n if n & IDX_HAS_ROOT != 0 => 3,
+            _ => 1,
         };
-        self.raw_json = json_val.clone();
-        self.raw_root = match &root_opt {
-            Some(v) => v.clone(),
-            None => Value::Text("$".to_owned()),
-        };
-
-        self.rows = build_json_walk_rows(
-            &json_val,
-            root_opt.as_ref(),
-            self.is_tree,
-            self.as_blob_containers,
-        )?;
-        Ok(())
+        self.cursor.filter(idx_num, args)
     }
 
+    fn filter_c(
+        &mut self,
+        _ctx: &mut dyn VTabHostContext,
+        idx_num: i32,
+        _idx_str: Option<&str>,
+        args: &[Value],
+        _in_lists: &[Option<Vec<Value>>],
+    ) -> Result<()> {
+        // the plan of best_index_calls() (jsonEachBestIndex): idxNum 0, 1 or 3
+        self.cursor.filter(idx_num, args)
+    }
+
+    /// `jsonEachNext()`
     fn next(&mut self) -> Result<()> {
-        if self.pos < self.rows.len() {
-            self.pos += 1;
-        }
-        Ok(())
+        self.cursor.next()
     }
 
+    /// `jsonEachEof()`
     fn eof(&self) -> bool {
-        self.pos >= self.rows.len()
+        self.cursor.eof()
     }
 
+    /// `jsonEachColumn()`
     fn column(&self, col_idx: usize) -> Result<Value> {
-        let Some(row) = self.rows.get(self.pos) else {
-            return Ok(Value::Null);
-        };
-        let val = match col_idx {
-            0 => row.key.clone(),
-            1 => row.value.value.clone(),
-            2 => Value::Text(row.type_name.to_owned()),
-            3 => row.atom.clone(),
-            4 => Value::Integer(row.id),
-            5 => row.parent.clone(),
-            6 => Value::Text(row.fullkey.clone()),
-            7 => Value::Text(row.path.clone()),
-            8 => self.raw_json.clone(),
-            9 => self.raw_root.clone(),
-            _ => Value::Null,
-        };
-        Ok(val)
+        Ok(self.cursor.column(col_idx as i32)?.0)
     }
 
     fn column_subtype(&self, col_idx: usize) -> u8 {
-        if col_idx == 1
-            && let Some(row) = self.rows.get(self.pos)
-        {
-            return row.value.subtype;
-        }
-        0
+        self.cursor.column_subtype(col_idx as i32)
     }
 
+    /// `jsonEachRowid()`
     fn rowid(&self) -> Result<i64> {
-        Ok(self.pos as i64)
+        Ok(self.cursor.rowid())
     }
 }
