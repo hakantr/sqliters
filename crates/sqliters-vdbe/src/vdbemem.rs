@@ -451,7 +451,12 @@ impl Mem {
             // Only mark the value as an integer if (1) the round-trip conversion real->int->real
             // is a no-op, and (2) the integer is not the largest (nor, for text, the smallest)
             // possible.
-            if self.r == ix as f64 && ix < LARGEST_INT64 && (!from_text || ix > SMALLEST_INT64) {
+            // (3) "(ix || !signbit(pMem->u.r))": -0.0 stays a REAL
+            if self.r == ix as f64
+                && ix < LARGEST_INT64
+                && (!from_text || ix > SMALLEST_INT64)
+                && (ix != 0 || !self.r.is_sign_negative())
+            {
                 self.i = ix;
                 self.set_type_flag(MEM_INT);
             }
