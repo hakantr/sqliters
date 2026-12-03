@@ -163,6 +163,69 @@ pub(crate) fn without_best_index_calls<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+thread_local! {
+    /// While a statement is prepared ([`begin_vtab_miss_log`]): the virtual tables the
+    /// generator asked for that are not connected, in the order it asked.
+    static VTAB_MISSES: std::cell::RefCell<Option<Vec<(usize, String)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The constructor errors of the virtual tables the statement being prepared asked for
+    /// and the connection could not connect (`(iDb, table, rc, zErr)`).
+    static VTAB_CONNECT_ERRORS: std::cell::RefCell<Vec<(usize, String, i32, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_vtab_miss(i_db: usize, table: &str) {
+    VTAB_MISSES.with(|m| {
+        if let Some(misses) = m.borrow_mut().as_mut()
+            && !misses.iter().any(|(d, t)| *d == i_db && t.eq_ignore_ascii_case(table))
+        {
+            misses.push((i_db, table.to_owned()));
+        }
+    });
+}
+
+fn vtab_connect_error(i_db: usize, table: &str) -> Option<(i32, String)> {
+    VTAB_CONNECT_ERRORS.with(|e| {
+        e.borrow().iter().find(|(d, t, _, _)| *d == i_db && t.eq_ignore_ascii_case(table)).map(|(_, _, rc, z)| (*rc, z.clone()))
+    })
+}
+
+/// Starts noting the virtual tables the generator asks to connect that are not connected
+/// (C connects them as it codes the statement: sqlite3ViewGetColumnNames() /
+/// sqlite3VtabCallConnect() -> vtabCallConstructor()). Returns the log of an enclosing
+/// prepare, for [`end_vtab_miss_log`].
+pub(crate) fn begin_vtab_miss_log() -> Option<Vec<(usize, String)>> {
+    VTAB_MISSES.with(|m| m.borrow_mut().replace(Vec::new()))
+}
+
+/// The tables noted since [`begin_vtab_miss_log`] returned `outer`.
+pub(crate) fn end_vtab_miss_log(outer: Option<Vec<(usize, String)>>) -> Vec<(usize, String)> {
+    VTAB_MISSES.with(|m| std::mem::replace(&mut *m.borrow_mut(), outer)).unwrap_or_default()
+}
+
+/// The constructor of virtual table `table` of database `i_db` failed with `rc` and `z_err`
+/// while the statement was prepared: the generator's `vtabCallConstructor()` reports it.
+pub(crate) fn note_vtab_connect_error(i_db: usize, table: &str, rc: i32, z_err: String) {
+    VTAB_CONNECT_ERRORS.with(|e| e.borrow_mut().push((i_db, table.to_owned(), rc, z_err)));
+}
+
+/// The constructor errors of [`note_vtab_connect_error`] belong to one prepare: entering
+/// sets those of an enclosing prepare aside, dropping restores them.
+pub(crate) struct VtabConnectErrorsScope(Vec<(usize, String, i32, String)>);
+
+impl VtabConnectErrorsScope {
+    pub(crate) fn enter() -> Self {
+        Self(VTAB_CONNECT_ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut())))
+    }
+}
+
+impl Drop for VtabConnectErrorsScope {
+    fn drop(&mut self) {
+        let outer = std::mem::take(&mut self.0);
+        VTAB_CONNECT_ERRORS.with(|e| *e.borrow_mut() = outer);
+    }
+}
+
 /// Opens the xBestIndex memo of one statement; `false` when one is open already.
 #[doc(hidden)]
 pub fn begin_best_index_memo() -> bool {
@@ -603,6 +666,11 @@ impl Host for EngineHost<'_> {
         let Some(entry) = entry else {
             if let Some(misses) = self.vtab_misses {
                 misses.borrow_mut().push((i_db, table.to_owned()));
+            } else if let Some((rc, z_err)) = vtab_connect_error(i_db, table) {
+                // (the connection ran the constructor for this prepare and it failed)
+                return VtabConnect::Err(rc, z_err);
+            } else {
+                note_vtab_miss(i_db, table);
             }
             return VtabConnect::Unsupported;
         };
@@ -611,7 +679,7 @@ impl Host for EngineHost<'_> {
             Ok(vt.has_scalar_overloads())
         }) {
             Ok(supported) => supported,
-            Err(error) => return VtabConnect::Err(error.message),
+            Err(error) => return VtabConnect::Err(error.extended_code, error.message),
         };
         // pModule->xRename!=0
         let has_rename = vt.has_rename();

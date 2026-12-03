@@ -145,6 +145,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - Kapsam: `sqlite3VdbeHalt`, `vdbeCommit`, statement journal, `OP_Savepoint`.
   - `poison_with` kalkar (C-14). Okuma programında alt program (tetikleyici) çalışır.
 - [ ] **F1.10 Sanal tablolar ve yeniden giriş.**
+  - [x] Üretecin bağlı bulamadığı sanal tabloyu bağlantı bağlıyor ve deyim yeniden hazırlanıyor (C: `vtabCallConstructor()` kod üretimi sırasında); yapıcı hatası kodu ve mesajıyla üretecin hatası oluyor. `PRAGMA integrity_check`'in sanal tablo geçişi (pragma.c:2230) böylece makinede: COMMIT_VT.
   - `vtab.rs` `ExecContext`'ten ayrılır.
   - Modüllerin kendi SQL'i ve gölge tablo G/Ç'si, C'deki gibi aynı bağlantıda normal `prepare`/`step` ile çalışır. `shadow_*_direct` ve `EngineScopedSql` kalkar.
   - Bu, bağlantıya yeniden girişi gerektirir (C-01): fonksiyonlar, vtab'lar, hook'lar, `eval`.

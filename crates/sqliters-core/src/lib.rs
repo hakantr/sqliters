@@ -7816,6 +7816,36 @@ struct VtabReadPrepare {
 
 /// Preserve C's missing-collation and function diagnostics that legacy validation
 /// can defer or lose, including the original operator spelling and byte offset.
+/// C connects a virtual table while it codes a statement (vtabCallConstructor() from
+/// sqlite3ViewGetColumnNames() and sqlite3VtabCallConnect()), the ones the SQL text does not
+/// name too: pragma.c's integrity_check connects every virtual table it checks
+/// (pragma.c:2230). The port's generator reaches a virtual table through its connected
+/// instance: the tables it asked for and did not find (`misses`, not in `tried`) are
+/// connected here and the statement is prepared again; a constructor error is the
+/// generator's to report then. Returns whether there was one to connect.
+fn connect_vtab_misses(
+    shared: &Arc<ConnectionShared>,
+    inner: &mut ConnectionInner,
+    misses: Vec<(usize, String)>,
+    tried: &mut Vec<(usize, String)>,
+) -> bool {
+    let mut any = false;
+    for (i_db, table) in misses {
+        if tried.contains(&(i_db, table.clone())) {
+            continue;
+        }
+        let res = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+            crate::vtab::ensure_vtab_connected(ctx, DatabaseId(i_db), &table, true).map(|_| ())
+        });
+        if let Err(e) = res {
+            cgen::note_vtab_connect_error(i_db, &table, e.extended_code, e.message);
+        }
+        tried.push((i_db, table));
+        any = true;
+    }
+    any
+}
+
 fn check_c_prepare_error(
     inner: &mut ConnectionInner,
     stmt: Option<&Stmt>,
@@ -11657,9 +11687,23 @@ impl Statement {
         if stats {
             vdbe_host::take_fallback_reason();
         }
-        let mut result = {
-            let _opt_mask = compiler::OptMaskGuard::set(inner.c_test_optimization_disable_mask);
-            Self::prepare_program_in_session(shared, inner, sql, mode)
+        let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
+        let mut tried = Vec::new();
+        let mut result = loop {
+            let outer = cgen::begin_vtab_miss_log();
+            let result = {
+                let _opt_mask = compiler::OptMaskGuard::set(inner.c_test_optimization_disable_mask);
+                Self::prepare_program_in_session(shared, inner, sql, mode)
+            };
+            let misses = cgen::end_vtab_miss_log(outer);
+            if !connect_vtab_misses(shared, inner, misses, &mut tried) {
+                break result;
+            }
+            // (prepared again with the tables connected)
+            drop(result);
+            if stats {
+                vdbe_host::take_fallback_reason();
+            }
         };
         if stats && let Ok(stmt) = result.as_mut() {
             stmt.engine_route_reason = Some(vdbe_host::take_fallback_reason().unwrap_or_else(|| {
@@ -13468,7 +13512,17 @@ impl Statement {
         }
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
-        let result = self.recompile_in_open_tx(inner);
+        let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
+        let mut tried = Vec::new();
+        let shared = Arc::clone(&self.shared);
+        let result = loop {
+            let outer = cgen::begin_vtab_miss_log();
+            let result = self.recompile_in_open_tx(inner);
+            let misses = cgen::end_vtab_miss_log(outer);
+            if !connect_vtab_misses(&shared, inner, misses, &mut tried) {
+                break result;
+            }
+        };
         let registry = inner.db_set.vtab_registry_mut();
         registry.enter_stmt(prev_stmt);
         match (result.is_ok(), self.handle_id) {

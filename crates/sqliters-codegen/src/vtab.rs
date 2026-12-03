@@ -362,11 +362,11 @@ fn vtab_call_constructor(p: &mut Parse, tab: TableId, module: &VtabModule) -> (i
             p.not_supported("virtual table the engine cannot connect");
             (SQLITE_ERROR, None)
         }
-        VtabConnect::Err(z_err) => {
+        VtabConnect::Err(rc, z_err) => {
             if z_err.is_empty() {
-                (SQLITE_ERROR, Some(format!("vtable constructor failed: {z_module_name}")))
+                (rc, Some(format!("vtable constructor failed: {z_module_name}")))
             } else {
-                (SQLITE_ERROR, Some(z_err))
+                (rc, Some(z_err))
             }
         }
         VtabConnect::Ok { vtab, declare } => {

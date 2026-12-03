@@ -919,8 +919,8 @@ pub enum VtabConnect {
     /// The constructor succeeded: the instance and the text it passed to
     /// `sqlite3_declare_vtab()` (`None`: it declared no schema)
     Ok { vtab: VTable, declare: Option<String> },
-    /// The constructor failed with this message (C's `*pzErr`)
-    Err(String),
+    /// The constructor failed with this result code and message (C's `rc` and `*pzErr`)
+    Err(i32, String),
     /// The engine cannot connect the table for the generator
     Unsupported,
 }
