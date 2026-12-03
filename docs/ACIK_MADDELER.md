@@ -93,6 +93,18 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - VACUUM'un C yolu portunda (C-01) bayraklarla birlikte gelir.
 
 - [x] **C-35 İndeks yaprak sayfalarının boş alanındaki artık baytlar C'den farklı.** Kapandı: neden henüz port edilmemiş trunk check-in'i bbe31d3 idi (`editPage`'de önce `nCell -= nShift`, sonra kaydırma).
+- [ ] **C-36** `VALUES('a'),('A') EXCEPT SELECT 'A' COLLATE NOCASE` C'de boş, Rust'ta `a` (misc002.sql 120–230). Bileşik SELECT'te sütun harmanı.
+- [ ] **C-37** `CREATE TABLE t8(a integer generated always, b)` C'de kabul edilir, Rust'ta sözdizimi hatası (misc002.sql 700–720). Lemon'da bir durumda açık eylemi olmayan anahtar sözcük ID'ye geri düşer (`yy_find_shift_action`); portun ayrıştırıcı tablosu ya da arama mantığı bu noktada C'den ayrılıyor.
+- [ ] **C-38** `printf('%.0e %.0e', 8.5e2, 9.5e3)`: C `9e+02 1e+04`, Rust `8e+02 9e+03` (fptest01.sql).
+- [ ] **C-39** `sha3_query()` içteki deyimin hatasını iletmiyor: `sha3_query('SELECT abs(-9223372036854775808)')` C'de "integer overflow" (sha1.sql).
+- [ ] **C-40** `SQLITE_LIMIT_CTES` yok (trunk dac1b8d): `.limit` listesinde `ctes 50000` satırı eksik (`cli_c_parity_5j` `dot_limit`).
+- [ ] **C-41** Ayrılmış şemada dbstat: C "no such database: aux2", Rust "no such table: aux2.sqlite_schema" (misc005.sql 1110).
+- [ ] **C-42 Panikler** (öncelikli):
+  - `crates/sqliters-codegen/src/select.rs:2330` dizin taşması (misc003.sql; pencere fonksiyonlu UNION ALL + ORDER BY);
+  - `crates/sqliters-ext/src/fts5_index.rs:5301` toplama taşması (misc003.sql, FTS5 bütünlük denetimi);
+  - `crates/sqliters-ext/src/rtree.rs:1381` `n_ref` doğrulaması (misc005.sql).
+- [ ] **C-43** HAVING→WHERE eniyilemesi ve 64 bitlik eniyileme maskesi (trunk e275b41) yok; `.testctrl opt -HavingToWhere` etkisiz (havingtowhere.sql 21 hata).
+- [ ] **C-44** negzero.sql'de `atan2` karşılaştıran 3 test farklı; tek başına denemede C ile aynı. Nedeni bulunmadı.
   - Hücre işaretçi dizisinin sonu ile hücre içeriğinin başı arasındaki baytlar farklı. C'de orada eski işaretçi baytları kalıyor; Rust'ta eski hücre içeriği kalıyor. Sayfa başlıkları ve hücreler aynı.
   - En küçük örnek: `CREATE TABLE t(v); CREATE INDEX tv ON t(v);`, ardından 2000 satır `INSERT INTO t SELECT x%7 FROM ...`. 5. sayfada 3 bayt fark var. 1000 satırda fark yok.
   - Muhtemel yer: btree.c'de ortadan bölünen eklemeler (`balance_nonroot` → `editPage` / `pageFreeArray` / `dropCell`'in işaretçi kaydırması). d9 öncesinden beri var (2026-12-03'te bulundu).
@@ -181,11 +193,12 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 - [ ] **K-03** `.stats` bellek satırları ayırıcıya bağlı. Model kararı Faz 3'te (lookaside/memsys).
 - [ ] **K-04** `test-diagnostics` olmadan yapılan derlemede 38 uyarı var.
 - [ ] **K-05** Trunk'ta yeni CLI fonksiyonları: `dualrep()`, `capable()`, tryeval.
-- [ ] **K-06 CLI betik testleri (`sqlite/test/*.sql`) denetime girmemişti.**
+- [ ] **K-06 CLI betik testleri (`sqlite/test/*.sql`).**
   - testrunner.tcl bunları `sqlite3 --noinit FILE .q` ile koşuyor (`add_sql_jobs`). Koşucu: `tools/c-ref/run-sql.sh <c|rs> <etiket>`. C tarafı testrunner'ın kullandığı `sqlite/bld/sqlite3`'tür (varsayılan configure: math, dbstat, recover, percentile …).
-  - İlk ölçüm (2026-12-03, `0207ac0`): C 25 betiğin 24'ünü geçiyor (misc004'ün tek hatası: o derlemede FTS5 yok). Rust'ta 10 betik C ile aynı, 15'i farklı:
-    - `.if` komutu yok (trunk): dotcmd01, fkey08, fkey09, misc002, zipfile3 hiç koşmuyor; if.sql 73'te 8 koşup 7 hata.
-    - misc003 panikliyor; modeA çıktı vermeden duruyor.
-    - Hatalı: complete_sql 4, havingtowhere 19, misc001 22, misc004 85, misc005 12, negzero 3, overflow1 1, sha1 5.
-    - Eksik koşan: fptest01 17'de 13, import01 16'da 1.
-  - Rust CLI'nin derleme seçenekleri `sqlite3_ext`'e göre (FTS5, RTREE, DBSTAT, MATH); testrunner'ın CLI'si percentile, recover, bytecode/stmt vtab da içeriyor. Karşılaştırmada bu fark ayrıca ele alınacak.
+  - C 25 betiğin 24'ünü geçiyor (misc004'ün tek hatası: o derlemede FTS5 yok).
+  - F2.5 kabuk portundan (c01-ic-ice, 3374f95) sonra Rust'ta 12 betik C ile aynı: clierrors, complete_sql, dblwidth-a, dotcmd01, dump, import01, imposter1, intck01, modeA, overflow1, regexp1, vt100-a. fkey08 hatasız ama 37 yerine 33 test koşuyor; fkey09 erken çıkıyor (bytecode vtab yok).
+  - Kalanların nedenleri:
+    - çekirdek: C-36…C-44, C-01 yeniden giriş (`capable()`/`tryeval()` sanal tablo okuyan deyimin içinde; if.sql 810–830);
+    - derleme seçeneği farkı: Rust CLI'si `sqlite3_ext` seçenekleriyle derleniyor, testrunner'ın CLI'sinde bytecode/stmt vtab, percentile, recover da var;
+    - CLI: K-01 (`.recover`, `.filectrl`, zipfile/sqlar).
+  - `cli_c_parity_5j`/`5h` beklentileri trunk C'den yeniden alındı (`tools/c-ref/regen_cli_expect.py`). Kalan 2 fark çekirdekte: `dot_limit` (C-40) ve `defensive_default` (`schema_version` C'de 12, Rust'ta 13; nedeni incelenecek).

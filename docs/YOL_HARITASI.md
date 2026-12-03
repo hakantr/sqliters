@@ -201,6 +201,8 @@ Değişen satır sayısıyla `src/` dosyaları:
 - [ ] F2.3 Depolama: `btree.c` 116, `wal.c` 88, `pager.c`, `pcache1.c`, `memdb.c`, `os_unix.c`, `backup.c`, `btmutex.c`, `vacuum.c`
 - [ ] F2.4 Fonksiyonlar ve çekirdek: `json.c` 289, `func.c` 121, `main.c` 117, `date.c`, `printf.c`, `util.c`, `hash.c`, `global.c`, `mutex.c`, `loadext.c`, `carray.c`, `dbpage.c`, `dbstat.c`, `vtab.c`
 - [ ] F2.5 Kabuk: `shell.c.in` 2140 (`.safe`, `.check -v`, `.if`, `dualrep()`, `capable()`, tryeval, QRF düzeltmeleri). Ölçüt: `tools/c-ref/run-sql.sh` ile `sqlite/test/*.sql` (K-06).
+  - [x] Büyük kısmı port edildi (f25-kabuk → c01-ic-ice: 1cd2dad…3374f95): `.if` ailesi, `capable()`, heredoc `.read`, yeni `.check`, `.safe`, tryeval, `-v`, QRF düzeltmeleri, `.dump`/`.fullschema` sertleştirmesi, `.mode` sınırları, `--runtests`, `.clone`, `.lint`, `.dbtotxt`, `.parameter`, `.testctrl optimizations`. shell2, shell5, shellA C ile aynı.
+  - [ ] Kalan: `.recover`, `.filectrl`, `.selftest`, `.archive`/zipfile, `.testctrl`'ün diğer kipleri, `.limit ctes` (C-40), `.open --deserialize -readonly`, `dualrep()` (çekirdekte çift gösterimli değer yok).
 - [ ] F2.6 Tanı: `treeview.c` 914 (yalnız `debug` feature'ında; `sqlite3ShowSelectAsSql`)
 - [ ] F2.7 Test kodu: `test1.c`, `test_config.c`, `test_delete.c`, `test_vfs.c`. Bunlar koşucu komutlarıdır (`sqliters-tcltest`).
 - [ ] F2.8 `ext/` (165 dosya): FTS5, R-Tree, JSON vtab, misc. FTS3, session, rbu ve vec1 Faz 4'te doğrudan trunk'tan port edilir.

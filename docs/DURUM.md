@@ -58,7 +58,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
 7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d10-cargo-fails.txt` (57).
 8. **Port edilmemiş trunk farkları** (`docs/YOL_HARITASI.md` F2 listesi). Kalan: date.c (date 1766/1796; Rust tarafı date.c'nin satır satır portu değil), shell.c.in (F2.5, alt ajan `f25-kabuk` worktree'sinde). Tamamlanan bu oturumda: LIKE (8693e4b), AtoF "Inf" (0207ac0), fkey.c (d363875), insert/update/delete (98a5ccf), 83a2765 (85fbec4), dbad999 (9189dac), gencol (4fb6b95), regexp (33b5c73), decimal (f5263c1).
-9. **CLI betik testleri (K-06):** `tools/c-ref/run-sql.sh`; 25 betiğin 15'i C'den farklı. Önce `.if` komutu (5 betiği açar), sonra misc003 paniği.
+9. **CLI betik testleri (K-06):** `tools/c-ref/run-sql.sh`. F2.5'in büyük kısmı port edildi (3374f95); 12 betik C ile aynı. Kalanlar çoğunlukla çekirdekte (C-36…C-44). Önce C-42'deki panikler.
 
 ## Yarım iş
 
