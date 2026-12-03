@@ -224,6 +224,10 @@ fn fk_lookup_parent(p: &mut Parse, i_db: i32, tab: TableId, idx: IndexId, f: FkR
                 let src = sqlite3_table_column_to_storage(p.tab(from), ai_col[i as usize]) + 1 + reg_data;
                 p.v.add_op2(OP_Copy, src, reg_temp + i);
             }
+            // (trunk 0290d4b) the affinity is applied before the self-reference check, which
+            // compares the converted values
+            let aff = sqlite3_index_affinity_str(p, idx);
+            p.v.add_op4(OP_Affinity, reg_temp, n_col, 0, P4::Dynamic(aff[..n_col as usize].to_vec()));
 
             // If the parent table is the same as the child table, and we are about to
             // increment the constraint-counter (i.e. this is an INSERT operation), then check
@@ -236,7 +240,11 @@ fn fk_lookup_parent(p: &mut Parse, i_db: i32, tab: TableId, idx: IndexId, f: FkR
             if tab == from && n_incr == 1 {
                 let i_jump = p.v.current_addr() + n_col + 1;
                 for i in 0..n_col {
-                    let i_child = sqlite3_table_column_to_storage(p.tab(from), ai_col[i as usize]) + 1 + reg_data;
+                    // "CollSeq *pColl = sqlite3LocateCollSeq(pParse, pIdx->azColl[i]);
+                    //  int iChild = regTemp+i;"
+                    let z_coll = p.idx(idx).az_coll[i as usize].clone();
+                    let coll = crate::callback::sqlite3_locate_coll_seq(p, &z_coll);
+                    let i_child = reg_temp + i;
                     let ic = p.idx(idx).ai_column[i as usize];
                     let itab = p.idx(idx).p_table;
                     let mut i_parent = 1 + reg_data + sqlite3_table_column_to_storage(p.tab(itab), ic as i32);
@@ -244,14 +252,16 @@ fn fk_lookup_parent(p: &mut Parse, i_db: i32, tab: TableId, idx: IndexId, f: FkR
                         // The parent key is a composite key that includes the IPK column
                         i_parent = reg_data;
                     }
-                    p.v.add_op3(OP_Ne, i_child, i_jump, i_parent);
+                    let p4 = match coll {
+                        Some(c) => P4::CollSeq(c),
+                        None => P4::NotUsed,
+                    };
+                    p.v.add_op4(OP_Ne, i_child, i_jump, i_parent, p4);
                     p.v.change_p5(SQLITE_JUMPIFNULL as u16);
                 }
                 p.v.goto(i_ok);
             }
 
-            let aff = sqlite3_index_affinity_str(p, idx);
-            p.v.add_op4(OP_Affinity, reg_temp, n_col, 0, P4::Dynamic(aff[..n_col as usize].to_vec()));
             p.v.add_op4_int(OP_Found, i_cur, i_ok, reg_temp, n_col);
             sqlite3_release_temp_range(p, reg_temp, n_col);
         }
@@ -311,6 +321,95 @@ fn expr_table_column(p: &mut Parse, tab: TableId, i_cursor: i32, i_col: i16) -> 
     e
 }
 
+/// `fkUsesLhsAffinity(p1, iCol1, p2, iCol2)` (trunk e8eff0e): column iCol1 of table p1 is to
+/// be compared to column iCol2 of table p2. Return true if the comparison will use an
+/// affinity compatible with the affinity of column iCol1 of table p1.
+fn fk_uses_lhs_affinity(p: &Parse, p1: TableId, i_col1: i32, p2: TableId, i_col2: i32) -> bool {
+    let aff1 = if i_col1 >= 0 { p.tab(p1).a_col[i_col1 as usize].affinity } else { SQLITE_AFF_NUMERIC };
+    let aff2 = p.tab(p2).a_col[i_col2 as usize].affinity;
+
+    // If either side has a numeric affinity, then the comparison uses numeric affinity. So
+    // the affinity matches if aff1 is numeric, but not if aff1 is not numeric but aff2 is.
+    if crate::util::is_numeric_affinity(aff1) {
+        return true;
+    }
+    if crate::util::is_numeric_affinity(aff2) {
+        return false;
+    }
+
+    // At this point, either the affinities are the same or one is TEXT and the other BLOB.
+    // In the second case the comparison will be done with BLOB affinity, which does not
+    // match if aff1 is TEXT.
+    aff1 == aff2 || aff1 == SQLITE_AFF_BLOB
+}
+
+/// `fkChildKeyIsIndexed(pTab, iCol)` (trunk 61a8c15): true if a lookup on column iCol of table
+/// pTab, using collation sequence BINARY, can be done using either the rowid or an index.
+fn fk_child_key_is_indexed(p: &Parse, tab: TableId, i_col: i32) -> bool {
+    if i_col == p.tab(tab).i_p_key as i32 {
+        return true;
+    }
+    p.tab(tab).p_index.iter().any(|&ix| {
+        let x = p.idx(ix);
+        x.ai_column[0] as i32 == i_col && x.p_part_idx_where.is_null() && x.az_coll[0].eq_ignore_ascii_case("BINARY")
+    })
+}
+
+/// `fkParentChildEq(pParse, pLeft, pRight, pTab, iCol, pChild, iChildCol, bComposite)` (trunk
+/// e8eff0e, 61a8c15, 0fa90d6, 9dcd8b5): return an expression equivalent to (pLeft = pRight),
+/// where pLeft is a parent key value and pRight is an unresolved reference to column
+/// iChildCol of child table pChild. The comparison uses the affinity and collation sequence
+/// of column iCol of parent table pTab.
+///
+/// If the simple (pLeft = pRight) does not naturally use the affinity of the parent column,
+/// the comparison is coded as (pLeft = +pRight). But the unary + prevents any index on the
+/// child column from being used. So in that case, if the child column is indexed (or the FK
+/// is composite) and the parent key collation sequence is BINARY, an extra term is added:
+///
+///     (pLeft = +pRight) AND
+///     (pRight COLLATE BINARY IN (+pLeft, +CAST(pLeft AS NUMERIC)))
+#[allow(clippy::too_many_arguments)]
+fn fk_parent_child_eq(
+    p: &mut Parse, left: ExprId, right: ExprId, tab: TableId, i_col: i32, child: TableId, i_child_col: i32,
+    b_composite: bool,
+) -> ExprId {
+    if fk_uses_lhs_affinity(p, tab, i_col, child, i_child_col) {
+        return sqlite3_p_expr(p, TK_EQ, left, right);
+    }
+
+    let mut p_in = ExprId::NULL;
+    {
+        let z_coll = sqlite3_column_coll(&p.tab(tab).a_col[i_col as usize]).map(str::to_owned);
+
+        // The IN term is only useful if it can drive a lookup on the child table. Omit it
+        // otherwise, so that a full scan of the child table does not have to evaluate it for
+        // every row.
+        if z_coll.as_deref().is_none_or(|z| z.eq_ignore_ascii_case("BINARY"))
+            && (b_composite || fk_child_key_is_indexed(p, child, i_child_col))
+        {
+            let cast = sqlite3_expr_alloc_str(p, TK_CAST, Some("NUMERIC"), 0);
+            let dup = sqlite3_expr_dup(p, left, 0);
+            sqlite3_expr_attach_subtrees(p, cast, dup, ExprId::NULL);
+            let dup = sqlite3_expr_dup(p, left, 0);
+            let plus = sqlite3_p_expr(p, TK_UPLUS, dup, ExprId::NULL);
+            let mut list = sqlite3_expr_list_append(p, ExprListId::NULL, plus);
+            let plus = sqlite3_p_expr(p, TK_UPLUS, cast, ExprId::NULL);
+            list = sqlite3_expr_list_append(p, list, plus);
+            let dup = sqlite3_expr_dup(p, right, 0);
+            let coll = sqlite3_expr_add_collate_string(p, dup, "BINARY");
+            p_in = sqlite3_p_expr(p, TK_IN, coll, ExprId::NULL);
+            if p_in.nn() {
+                p.em(p_in).x = list.0;
+                sqlite3_expr_set_height_and_flags(p, p_in);
+            }
+        }
+    }
+
+    let right = sqlite3_p_expr(p, TK_UPLUS, right, ExprId::NULL);
+    let eq = sqlite3_p_expr(p, TK_EQ, left, right);
+    sqlite3_expr_and(p, eq, p_in)
+}
+
 /// `fkScanChildren(pParse, pSrc, pTab, pIdx, pFKey, aiCol, regData, nIncr)`: this function is
 /// called to generate code executed when a row is deleted from the parent table of foreign
 /// key constraint pFKey and, if pFKey is deferred, when a row is inserted into the same
@@ -336,15 +435,16 @@ fn fk_scan_children(p: &mut Parse, src: SrcListId, tab: TableId, idx: IndexId, f
     // columns. The affinity of the parent key column should be applied to each child key
     // value before the comparison takes place.
     for i in 0..fkey.a_col.len() {
+        // iCol: index of column in parent table; iCol2: index of column in child table
         let i_col = if idx.nn() { p.idx(idx).ai_column[i] } else { -1 };
         let left = expr_table_register(p, tab, reg_data, i_col);
-        let i_col = match ai_col {
+        let i_col2 = match ai_col {
             Some(a) => a[i],
             None => fkey.a_col[0].0,
         };
-        let z_col = p.tab(from).a_col[i_col as usize].z_cn_name.clone();
+        let z_col = p.tab(from).a_col[i_col2 as usize].z_cn_name.clone();
         let right = sqlite3_expr(p, TK_ID, Some(&z_col));
-        let eq = sqlite3_p_expr(p, TK_EQ, left, right);
+        let eq = fk_parent_child_eq(p, left, right, tab, i_col as i32, from, i_col2, fkey.a_col.len() > 1);
         where_ = sqlite3_expr_and(p, where_, eq);
     }
 
@@ -451,6 +551,15 @@ fn is_set_null_action(p: &Parse, f: FkRef) -> bool {
     false
 }
 
+/// `fkTriggersExist(pParse, pFKey, bUpdate)` (trunk 6a1f950, 7177fbb): return true if the
+/// child table of FK constraint pFKey has one or more triggers that could interfere with the
+/// action (either a CASCADE or SET NULL) caused by either a DELETE (if bUpdate==0) or UPDATE
+/// (if bUpdate==1) of the parent table.
+fn fk_triggers_exist(p: &mut Parse, f: FkRef, b_update: bool) -> bool {
+    let op = if !b_update && fk(p, f).a_action[0] as i32 == OE_Cascade { TK_DELETE } else { TK_UPDATE };
+    !crate::trigger::sqlite3_triggers_exist(p, f.0, op, ExprListId::NULL, None).is_empty()
+}
+
 /// `sqlite3FkCheck(pParse, pTab, regOld, regNew, aChange, bChngRowid)`: this function is
 /// called when inserting, deleting or updating a row of table pTab to generate VDBE code to
 /// perform foreign key constraint processing for the operation.
@@ -470,11 +579,22 @@ pub fn sqlite3_fk_check(p: &mut Parse, tab: TableId, reg_old: i32, reg_new: i32,
     let i_db = p.tab(tab).i_db;
     let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
 
-    // Loop through all the foreign key constraints for which pTab is the child table.
+    // Loop through all the foreign key constraints for which pTab is the child table (the
+    // table that the foreign key definition is part of).
+    //
+    // (trunk 8339fbc) Immediate constraints are processed first, then deferred constraints
+    // in a second pass. This is because immediate FK processing may halt the VM, and in
+    // cases where there is no statement journal this needs to happen before any deferred
+    // FKs are processed.
+    for i_pass in 0..2 {
     for k in 0..p.tab(tab).p_fkey.len() {
         let f: FkRef = (tab, k);
         let fkey = fk(p, f).clone();
         let mut b_ignore = false;
+
+        if fkey.is_deferred as i32 != i_pass {
+            continue;
+        }
 
         if let Some(ac) = a_change {
             if !p.tab(tab).z_name.eq_ignore_ascii_case(&fkey.z_to) && !fk_child_is_modified(p, tab, &fkey, ac, b_chng_rowid) {
@@ -554,6 +674,7 @@ pub fn sqlite3_fk_check(p: &mut Parse, tab: TableId, reg_old: i32, reg_new: i32,
             fk_lookup_parent(p, i_db, to, idx, f, &ai_col, reg_new, 1, b_ignore);
         }
     }
+    }
 
     // Loop through all the foreign key constraints that refer to this table. (the "child"
     // constraints)
@@ -603,10 +724,20 @@ pub fn sqlite3_fk_check(p: &mut Parse, tab: TableId, reg_old: i32, reg_new: i32,
                     e_action = OE_None;
                 }
                 fk_scan_children(p, src, tab, idx, f, ai_col.as_deref(), reg_old, 1);
-                // If this is a deferred FK constraint, or a CASCADE or SET NULL action
-                // applies, then any foreign key violations caused by removing the parent key
-                // will be rectified by the action trigger. So do not set the "may-abort"
-                // flag in this case.
+                // If this is an immediate FK constraint, then foreign key violations caused
+                // by removing the parent key may cause an abort.
+                //
+                // Except - if a CASCADE or SET NULL action applies, then any such foreign key
+                // violations will be rectified by the action trigger. So do not set the
+                // "may-abort" flag in this case.
+                //
+                // Except - (trunk 6a1f950, 7177fbb) if there are any triggers on the child
+                // table, then a BEFORE trigger may use RAISE(IGNORE) to prevent the SET NULL
+                // or CASCADE action from taking place. Or, if more than one row in the child
+                // table is mapped to the deleted or updated parent row, a RAISE(FAIL) (or
+                // other) may halt the VM before the change is cascaded to the second or
+                // subsequent child rows. So do set the "may-abort" flag in these cases as
+                // well.
                 //
                 // Note 1: If the FK is declared "ON UPDATE CASCADE", then the may-abort flag
                 // will only be set if the update modifies a child key column.
@@ -617,7 +748,10 @@ pub fn sqlite3_fk_check(p: &mut Parse, tab: TableId, reg_old: i32, reg_new: i32,
                 // triggers or action rules attached to the child table to fire. In these
                 // cases the fk constraint counters might be set incorrectly if any OP_FkCounter
                 // related scans are omitted.
-                if !fkey.is_deferred && e_action != OE_Cascade && e_action != OE_SetNull {
+                if !fkey.is_deferred
+                    && ((e_action != OE_Cascade && e_action != OE_SetNull)
+                        || fk_triggers_exist(p, f, a_change.is_some()))
+                {
                     sqlite3_may_abort(p);
                 }
             }
@@ -692,6 +826,12 @@ pub fn sqlite3_fk_required(p: &Parse, tab: TableId, a_change: Option<&[i32]>, ch
                         if (p.db.flags & SQLITE_FkNoAction) == 0 && fkey.a_action[1] as i32 != OE_None {
                             return 2;
                         }
+                        // (trunk 3fe3f1b) "if( p->pFrom==pTab ) eRet = 2;": the old version of
+                        // the row must be removed before the FK checks run, as otherwise the
+                        // scan for rows that refer to the new parent key may find it
+                        if f.0 == tab {
+                            e_ret = 2;
+                        }
                         b_have_fk = true;
                     }
                 }
@@ -731,20 +871,26 @@ fn fk_action_trigger(p: &mut Parse, tab: TableId, f: FkRef, changes: ExprListId)
             Some(a) => a[i],
             None => fkey.a_col[0].0,
         };
-        let to_col = {
-            let pc = if idx.nn() { p.idx(idx).ai_column[i] } else { p.tab(tab).i_p_key };
-            p.tab(tab).a_col[pc as usize].z_cn_name.clone()
-        };
+        let i_to_col = if idx.nn() { p.idx(idx).ai_column[i] } else { p.tab(tab).i_p_key } as i32;
+        let to_col = p.tab(tab).a_col[i_to_col as usize].z_cn_name.clone();
         let from_col = p.tab(from).a_col[i_from_col as usize].z_cn_name.clone();
 
-        // Create the expression "OLD.zToCol = zFromCol". It is important that the "OLD.zToCol"
-        // term is on the LHS of the = operator, so that the affinity and collation sequence
-        // associated with the parent table are used for the comparison.
         let a = sqlite3_expr_alloc_str(p, TK_ID, Some("old"), 0);
         let b = sqlite3_expr_alloc_str(p, TK_ID, Some(&to_col), 0);
-        let dot = sqlite3_p_expr(p, TK_DOT, a, b);
-        let c = sqlite3_expr_alloc_str(p, TK_ID, Some(&from_col), 0);
-        let eq = sqlite3_p_expr(p, TK_EQ, dot, c);
+        let left = sqlite3_p_expr(p, TK_DOT, a, b);
+        let right = sqlite3_expr_alloc_str(p, TK_ID, Some(&from_col), 0);
+
+        // (trunk e8eff0e) OLD.* columns do not normally have an affinity. So set the
+        // affinity of OLD.tToCol (the parent key) explicitly here.
+        if left.nn() {
+            let aff = p.tab(tab).a_col[i_to_col as usize].affinity;
+            p.em(left).aff_expr = aff;
+        }
+
+        // Create the expression "OLD.tToCol = tFromCol". It is important that the
+        // "OLD.tToCol" term is on the LHS of the = operator, so that the collation sequence
+        // associated with the parent table is used for the comparison.
+        let eq = fk_parent_child_eq(p, left, right, tab, i_to_col, from, i_from_col, fkey.a_col.len() > 1);
         where_ = sqlite3_expr_and(p, where_, eq);
 
         // For ON UPDATE, construct the next term of the WHEN clause. The final WHEN clause
