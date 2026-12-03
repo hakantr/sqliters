@@ -112,6 +112,8 @@ pub fn sqlite3_upsert_analyze_target(p: &mut Parse, tab_list: SrcListId, upsert:
                 }
             }
             let nn = p.idx(ix).n_key_col as usize;
+            // (trunk c30e731) mTarget: target terms matched by some index column
+            let mut m_target: Bitmask = 0;
             let mut ii = 0;
             while ii < nn {
                 let coll = p.idx(ix).az_coll[ii].clone();
@@ -130,23 +132,36 @@ pub fn sqlite3_upsert_analyze_target(p: &mut Parse, tab_list: SrcListId, upsert:
                     p.em(col1).i_column = p.idx(ix).ai_column[ii];
                     e = col0;
                 }
-                let mut jj = 0;
-                while jj < nn {
+                let mut m_col: Bitmask = 0; // Target terms matched by index column ii
+                let mut b_hit = false; // Index column matches some target term
+                for jj in 0..nn {
                     let tj = p.l(target).a[jj].p_expr;
                     if sqlite3_expr_compare(p, false, tj, e, i_cursor) < 2 {
-                        break; // Column ii of the index matches column jj of target
+                        // Column ii of the index matches column jj of target
+                        b_hit = true;
+                        if (jj as i32) < BMS {
+                            m_col |= 1u64 << jj;
+                        }
                     }
-                    jj += 1;
                 }
-                if jj >= nn {
-                    // The target contains no match for column jj of the index
+                if !b_hit {
+                    // The target contains no match for column ii of the index
                     break;
                 }
+                m_target |= m_col;
                 ii += 1;
             }
             if ii < nn {
                 // Column ii of the index did not match any term of the conflict target.
                 // Continue the search with the next index.
+                continue;
+            }
+            if (nn as i32) < BMS && m_target != (1u64 << nn) - 1 {
+                // Every column of the index matches a term of the conflict target, but some
+                // term of the target matches no column of the index. This can happen if the
+                // index contains the same column twice, as in UNIQUE(b,b) versus a conflict
+                // target of (b,c). Not a match. Targets with BMS or more terms are not
+                // checked this way.
                 continue;
             }
             p.upm(up).p_upsert_idx = ix;
