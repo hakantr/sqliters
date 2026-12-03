@@ -13,7 +13,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d12 (`722c899`): 846 dosya C ile tam eşit; `cargo test` 79 başarısızlık (20'si sonradan commit edilen trunk beklentileriyle kapandı); motora düşen deyim 640. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
+- **Son tek yol denetimi:** d13 (`8e0bd1f`): 861 dosya C ile tam eşit; `cargo test` 72 başarısızlık; motora düşen deyim 653. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -32,7 +32,8 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **Son tam denetim: d12** (`722c899`): 846 dosya C ile tam eşit, motora düşen deyim 640. d12'den sonra c01-ic-ice'ta 20'den fazla adım birikti (where planlayıcı farkı, dbstat, base64, `.filectrl`, upsert, window, sum …); d13 bunlar tek-c-yolu'na alınınca koşulacak.
+1. **Son tam denetim: d13** (`8e0bd1f`): 861 dosya C ile tam eşit, motora düşen deyim 653. d13'ten sonra f25-kabuk'ta 30'a yakın adım birikti (RETURNING, push-down kısıtı 13, pager, fts5vocab, json.c portu c45-json dalında …).
+   - **Kullanıcı önerisi (2026-12-03):** eski motor tamamen kaldırılırsa C portundaki her eksik ilk denemede hata verir. Plan: ayrı worktree'de motora düşüşü sert hataya çeviren bir derlemeyle tam denetim; çıkan listeyi nedene göre gruplayıp her grubu C'den port etmek ve o grubun motor kodunu silmek; sonunda engine.rs/compiler.rs/fast_read.rs'i kaldırmak.
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
    - C-01 ve F1.6 tarafı tamam: VRename 40f62fa, check_type 4cbb779, yetkilendirici 902ff46 / 48cbbb8 / cdf125e.
    - Ama yazma deyimleri iki düşüşte hâlâ motora gidiyor, ALTER da dahil: "UTF-16 veritabanında uygulama collation'ı" (Y-01/F1.8) ve mutasyon izi (`set_mutation_trace_enabled`, C'de yok).

@@ -127,3 +127,15 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
 - **`cargo test`:** 79 başarısızlık (d11: 58). 23 yeninin 20'si d12'den sonra commit edilen trunk beklentileriyle kapandı (e4c5d82, a4208ba, 4781475, Y-06). Kalan üçü HEAD'de: `dot_limit` geçiyor; `abort_without_statement_journal…` (trunk 52acf77) ve `m3_xfer_insert_select_on_the_machine` (trunk fkey.c) beklentileri C trunk çıktısına göre güncellendi (8902440).
 - **Ham sonuçlar:** `target/c-ref-runs/d12/`, `d12.tsv`, `d12-routes.md`, `d12-cargo-test.log`; ikililer `target/c-ref-runs/bin/d12/`.
 - **d12'den sonra (c01-ic-ice):** where.c/wherecode.c planlayıcı farkı (52 check-in; 8c427bf, 3af34a3, 2a5e2a7), C-36/37/39/41 kapanışları, pragma integrity_check, dbstat, base64, R-Tree, `.filectrl`, e034ece, c30e731, 705b52b, a1d660d ve diğerleri (`git log 722c899..8902440`).
+
+## d13 (2026-12-03, `8e0bd1f`; where.c/wherecode.c planlayıcı farkı 52 check-in, pragma integrity_check, dbstat, base64, R-Tree, `.filectrl`, upsert, window, sum ve diğer trunk farkları)
+
+- **Tcl:** C ile tam eşit dosya 861 (d12: 846). Yeni eşitlenenler: autoindex1, basexx1, collate4, date2, fts5plan, in, index6, indexedby, nulls1, orderbyB, rowvalue9, stat, where9, with1, with2. Kötüleşen yok.
+- **Motora düşen deyim:** 640 → 653.
+- **Süre:** dosya sürelerinin toplamı 18948 → 18943 sn, duvar saati 4144 sn.
+- **CLI betikleri:** `d13-sql.tsv`. misc002 ve misc005 hatasız; misc001 7, misc003 15, misc004 51 hata. d13'ten sonra f25'te misc003 3, misc004 29 hataya indi.
+- **`cargo test`:** 72 başarısızlık (d12: 79). 24'ü d12'ye göre düzeldi, 17'si yeni:
+  - 13'ü 3.54.1 beklentisi taşıyordu; trunk kabuğuyla karşılaştırılıp güncellendi (b402388).
+  - Biri, bileşik PK'lı WITHOUT ROWID sanal tablo testi, eski motorun uydurduğu bir davranıştı; sqlite3_declare_vtab denetimi port edildi (8ac29d4).
+  - date2/index6/with1, `tests/sqlite_test/*.rs` içindeki 3.54.1 kopyalarından (Y-07).
+- **Ham sonuçlar:** `target/c-ref-runs/d13/`, `d13.tsv`, `d13-routes.md`, `d13-cargo-test.log`; ikililer `target/c-ref-runs/bin/d13/`.
