@@ -2063,6 +2063,50 @@ impl Schema {
             }
         };
 
+        let mut rows = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let Ok(cols) = decode_record_with_encoding(&payload, enc) else {
+                continue;
+            };
+            let col = |slot: usize| cols.get(slot).cloned().unwrap_or(Value::Null);
+            rows.push([col(tbl_slot), col(idx_slot), col(stat_slot)]);
+        }
+        self.apply_stat1_rows(rows);
+        Ok(())
+    }
+
+    /// `sqlite3AnalysisLoad` reading "SELECT tbl,idx,stat FROM %Q.sqlite_stat1" itself (a
+    /// statement C's generator prepares and the machine runs): `rows` are its rows.
+    /// `Ok(false)`: there is no sqlite_stat1 table to read ("if( (pStat1 =
+    /// sqlite3FindTable(db, "sqlite_stat1", sInfo.zDatabase)) && IsOrdinaryTable(pStat1) )"),
+    /// only the earlier statistics are cleared.
+    pub(crate) fn clear_stat1_for_load(&mut self) -> bool {
+        let has_stat_tbl = self
+            .tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case("sqlite_stat1") && t.root_pgno > 1);
+        let any_had_stat1 = self
+            .tables
+            .iter()
+            .any(|t| t.stat1.has_stat1 || t.without_rowid_pk_stat1.is_some())
+            || self.indexes.iter().any(|i| i.stat1.is_some());
+        if !has_stat_tbl && !any_had_stat1 {
+            return false;
+        }
+        let data = Arc::make_mut(&mut self.0);
+        data.stat1_rows.clear();
+        for tbl in &mut data.tables {
+            tbl.stat1 = TableStat1::default();
+            tbl.without_rowid_pk_stat1 = None;
+        }
+        for idx in &mut data.indexes {
+            idx.stat1 = None;
+        }
+        has_stat_tbl
+    }
+
+    /// `analysisLoader()` for each row (tbl, idx, stat) of sqlite_stat1.
+    pub(crate) fn apply_stat1_rows(&mut self, rows: Vec<[Value; 3]>) {
         let val_to_stat_text = |v: &Value| -> Option<String> {
             match v {
                 Value::Null => None,
@@ -2072,14 +2116,8 @@ impl Schema {
                 Value::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
             }
         };
-
-        for payload in payloads {
-            let Ok(cols) = decode_record_with_encoding(&payload, enc) else {
-                continue;
-            };
-            let tbl_val = cols.get(tbl_slot).unwrap_or(&Value::Null);
-            let idx_val = cols.get(idx_slot).unwrap_or(&Value::Null);
-            let stat_val = cols.get(stat_slot).unwrap_or(&Value::Null);
+        for [tbl_val, idx_val, stat_val] in rows {
+            let (tbl_val, idx_val, stat_val) = (&tbl_val, &idx_val, &stat_val);
 
             let (Some(tbl_str), Some(stat_str)) =
                 (val_to_stat_text(tbl_val), val_to_stat_text(stat_val))
@@ -2162,8 +2200,6 @@ impl Schema {
                 }
             }
         }
-
-        Ok(())
     }
 }
 

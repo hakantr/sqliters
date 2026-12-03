@@ -3384,6 +3384,48 @@ pub(crate) struct WriteHost<'a, 'c> {
 }
 
 impl WriteHost<'_, '_> {
+    /// `sqlite3_exec()` of a SELECT on the connection by the running statement: its rows, traced
+    /// as a nested statement. `None` when the machine cannot run C's program of it.
+    fn nested_select(&mut self, sql: &str) -> Result<Option<Vec<Vec<Value>>>> {
+        let (res, _) = {
+            let ctx = &*self.ctx;
+            crate::cgen::prepare_nested(
+                &crate::cgen::DbState::of_ctx(ctx),
+                ctx.functions,
+                ctx.collations,
+                sql,
+                false,
+                None,
+            )
+        };
+        let prog = match res {
+            PrepareResult::Program(p) => p,
+            PrepareResult::Error { code, message, .. } => return Err(SqliteError::with_extended(code, message)),
+            PrepareResult::Unsupported(_) => return Ok(None),
+        };
+        if sqliters_vdbe::vdbe::unsupported_reason(&prog).is_some() {
+            return Ok(None);
+        }
+        let mut vm = Vdbe::new(Arc::new(*prog));
+        vm.rewind();
+        let trace = nested_trace_start(self.ctx, sql)?;
+        let mut rows = Vec::new();
+        let r = (|| -> Result<()> {
+            while vm.exec(self)? {
+                rows.push(vm.result_row().iter().map(Mem::to_value).collect());
+                nested_trace_row(self.ctx, &trace, sql)?;
+            }
+            Ok(())
+        })();
+        if vm.not_halted {
+            vm.halt(self);
+        }
+        self.ctx.progress.add_ops(vm.n_vm_step);
+        nested_trace_end(self.ctx, trace, sql)?;
+        r?;
+        Ok(Some(rows))
+    }
+
     /// `OP_ParseSchema` with P4 NULL (ALTER TABLE, alter.c `renameReloadSchema()`):
     /// "sqlite3ExpireStmtsUsingSchema(db, iDb, p); sqlite3SchemaClear(db->aDb[iDb].pSchema);
     /// rc = sqlite3InitOne(db, iDb, &p->zErrMsg, pOp->p5); db->mDbFlags |=
@@ -4542,10 +4584,46 @@ impl VdbeHost for WriteHost<'_, '_> {
         // sqlite3AnalysisLoad(): the statistics of sqlite_stat1 replace those of the schema
         // objects, and the record of C's statistics state follows (c_note_stats)
         self.ctx.db_set.c_note_analyzed(i_db);
-        if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i_db))
-            && let Some(ref mut bt) = slot.btree
-        {
-            slot.schema.reload_stat1(bt)?;
+        // "Clear any prior statistics", then "if( (pStat1 = sqlite3FindTable(db,
+        // "sqlite_stat1", sInfo.zDatabase)) && IsOrdinaryTable(pStat1) ){ zSql =
+        // sqlite3MPrintf(db, "SELECT tbl,idx,stat FROM %Q.sqlite_stat1", sInfo.zDatabase); rc =
+        // sqlite3_exec(db, zSql, analysisLoader, &sInfo, 0); }"
+        let read = match self.ctx.db_set.slot_mut(DatabaseId(i_db)) {
+            Some(slot) if slot.btree.is_some() => {
+                slot.schema.clear_stat1_for_load().then(|| slot.name.replace('\'', "''"))
+            }
+            _ => None,
+        };
+        if let Some(z_db) = read {
+            let sql = format!("SELECT tbl,idx,stat FROM '{z_db}'.sqlite_stat1");
+            match self.nested_select(&sql)? {
+                Some(mut rows) => {
+                    // (under PRAGMA reverse_unordered_selects the scan returned the rows last
+                    // first; the schema keeps them in table order and gives them to the
+                    // generator reversed, DbSlot::c_stat_reverse)
+                    if self.ctx.db_set.c_flags_toggled() & 0x1000 != 0 {
+                        rows.reverse();
+                    }
+                    let rows: Vec<[Value; 3]> = rows
+                        .into_iter()
+                        .map(|r| {
+                            let mut it = r.into_iter();
+                            [it.next().unwrap_or(Value::Null), it.next().unwrap_or(Value::Null), it.next().unwrap_or(Value::Null)]
+                        })
+                        .collect();
+                    if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i_db)) {
+                        slot.schema.apply_stat1_rows(rows);
+                    }
+                }
+                // (a statement the machine cannot run yet: the schema reads the table)
+                None => {
+                    if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i_db))
+                        && let Some(ref mut bt) = slot.btree
+                    {
+                        slot.schema.reload_stat1(bt)?;
+                    }
+                }
+            }
         }
         self.ctx.db_set.c_note_stats(true);
         *self.ctx.schema_generation = self.ctx.schema_generation.wrapping_add(1);
