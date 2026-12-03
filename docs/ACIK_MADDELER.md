@@ -97,7 +97,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [ ] **C-37** `CREATE TABLE t8(a integer generated always, b)` C'de kabul edilir, Rust'ta sözdizimi hatası (misc002.sql 700–720). Lemon'da bir durumda açık eylemi olmayan anahtar sözcük ID'ye geri düşer (`yy_find_shift_action`); portun ayrıştırıcı tablosu ya da arama mantığı bu noktada C'den ayrılıyor.
 - [x] **C-38** `printf('%.0e %.0e', 8.5e2, 9.5e3)`: C `9e+02 1e+04`, Rust `8e+02 9e+03` (fptest01.sql). Kapandı: trunk bcbbcee (`sqlite3FpDecode` yuvarlamadan önce iki basamak fazla çeviriyor), port a77195c.
 - [ ] **C-39** `sha3_query()` içteki deyimin hatasını iletmiyor: `sha3_query('SELECT abs(-9223372036854775808)')` C'de "integer overflow" (sha1.sql).
-- [ ] **C-40** `SQLITE_LIMIT_CTES` yok (trunk dac1b8d): `.limit` listesinde `ctes 50000` satırı eksik (`cli_c_parity_5j` `dot_limit`).
+- [x] **C-40** `SQLITE_LIMIT_CTES` yok (trunk dac1b8d): `.limit` listesinde `ctes 50000` satırı eksik (`cli_c_parity_5j` `dot_limit`). Kapandı: bb85c91 (with1, with2 de C ile aynı).
 - [ ] **C-41** Ayrılmış şemada dbstat: C "no such database: aux2", Rust "no such table: aux2.sqlite_schema" (misc005.sql 1110).
 - [x] **C-42 Panikler.** Kapandı (alt ajan, doğrulandı):
   - `select.rs:2330`: `countOfViewOptimization`'da C'nin pencere fonksiyonu denetimi (select.c:7558) eksikti (952c55a);
@@ -152,12 +152,7 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 - [ ] **Y-03 Tcl sarmalayıcıları.** `window1` (T-03), `with2`, `json502`, `altertrig` (T-02), `tempdb2` (T-05), `fts5limits`, `fts5secure`, `collate7` (`test_collation_v2_comparator_and_destructor_order`).
 - [ ] **Y-04** `step4b_before_after_firing_order_old_new_rowid_affinities_generated_and_counters` (tetikleyici sayaçları).
 - [ ] **Y-05** `test_without_rowid_virtual_table_single_and_composite_pk` (sanal tablo hatası beklenirken `Ok`).
-- [ ] **Y-02 3.54.1 beklentisi taşıyan `cargo test` testleri.** Başvuru trunk olunca kırıldılar; Rust trunk C ile aynı davranıyor.
-  - `tests/phase2_ast_runtime_subtype.rs`: 16 `group65_fk_*`/`group65_foreign_key_*` testi. Sayısal çocuk anahtarı ile metin ebeveyn anahtarının karşılaştırması trunk `fkParentChildEq` ile değişti. Örnek senaryo (`ON UPDATE CASCADE`, ebeveyn '007'/'7', çocuk 7) C ve Rust'ta aynı sonucu veriyor.
-  - `group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity` (upsert adım sayısı 79 → 81; trunk 90ab1c8'in eklediği `OP_Affinity`).
-  - `test_p1a_c_sqlite_3541_equivalence_edge_cases` ("Inf", trunk 732a2f0).
-  - Yapılacak: her senaryo C'ye karşı doğrulanıp beklentisi C'den alınacak. Tarih testleri bu yolla `assert_rows_match_c` ile C'ye bağlandı (b6972d1).
-
+- [x] **Y-02 3.54.1 beklentisi taşıyan `cargo test` testleri.** Kapandı: her senaryo trunk C kütüphanesiyle (UTF-8, UTF-16le, UTF-16be) koşulup beklentiler C'den alındı. 15 FK testi (e4c5d82), bea52d9 adım sayıları (a4208ba), "Inf" (c7f7267), REAL -0.0 (4781475). Tarih testleri `assert_rows_match_c` ile C'ye bağlandı (b6972d1).
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
 - [ ] **M-01** VM sayaçları: `stmt_status` VM_STEP/SORT/AUTOINDEX, `sqlite_search_count`, `sqlite_found_count`, FULLSCAN_STEP. Testler: where, where9, autoindex1, fkey2-15, interrupt, notnull2, nulls1, pushdown, incrblob-2.x.9, rowid-4.5, like-9.2/10.x.
