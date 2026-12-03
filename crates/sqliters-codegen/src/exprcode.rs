@@ -861,7 +861,10 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: ExprId) -> i32 {
     }
     if dest.e_dest == SRT_Mem as u8 {
         let first = p.l(p.s(sel).p_e_list).a[0].p_expr;
-        if sqlite3_expr_can_return_subtype(p, first) {
+        // (trunk 02f0219) 1. Always run OP_ClrSubtype on a compound. 2. We only check the
+        // first column, because functions cannot take row-values as an argument and hence
+        // other subtypes don't matter.
+        if p.s(sel).p_prior.nn() || sqlite3_expr_can_return_subtype(p, first) {
             p.v.add_op1(OP_ClrSubtype, r_reg);
         }
     }
