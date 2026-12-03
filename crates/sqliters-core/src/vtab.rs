@@ -1267,6 +1267,22 @@ impl CoreVTabHostContext<'_, '_, '_> {
         close.and(res.map(|_| ()))
     }
 
+    /// The nested prepare of `PRAGMA 'x'.locking_mode` failed in sqlite3TwoPartName with
+    /// "unknown database x": C records the qualifier's location within the nested SQL
+    /// (`offset`).
+    fn note_pragma_schema_error(&mut self, sql: &str, error: &SqliteError, offset: usize) {
+        if error.extended_code == ErrorCode::Error as i32
+            && self.table_name.eq_ignore_ascii_case("pragma_locking_mode")
+            && self.ctx.db_set.vtab_registry().has_automatic_pragma_module(self.table_name)
+            && let Some(schema) = error.message.strip_prefix("unknown database ")
+            // (C's message carries the qualifier token as written; the engine's the name)
+            && (sql == format!("{PRAGMA_SQL_PREFIX}{schema}.locking_mode")
+                || sql == format!("{PRAGMA_SQL_PREFIX}{}.locking_mode", quote_string_literal(schema)))
+        {
+            self.ctx.stmt_tx.pragma_schema_error_offset = Some(offset);
+        }
+    }
+
     /// vdbe.c `OP_Transaction`: a statement that writes (the ones a module steps on its shadow
     /// tables, an incremental-blob handle opened for writing) is refused with SQLITE_CORRUPT
     /// while `SQLITE_CorruptRdOnly` is set.
@@ -1482,15 +1498,8 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
 
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let result = crate::engine::query_internal_vtab_sql(self.ctx, sql, params);
-        if let Err(error) = &result
-            && error.extended_code == ErrorCode::Error as i32
-            && self.table_name.eq_ignore_ascii_case("pragma_locking_mode")
-            && self.ctx.db_set.vtab_registry().has_automatic_pragma_module(self.table_name)
-            && let Some(schema) = error.message.strip_prefix("unknown database ")
-            && sql == format!("{PRAGMA_SQL_PREFIX}{}.locking_mode", quote_string_literal(schema))
-        {
-            // sqlite3TwoPartName records the qualifier's location within the nested SQL.
-            self.ctx.stmt_tx.pragma_schema_error_offset = Some(PRAGMA_SQL_PREFIX.len());
+        if let Err(error) = &result {
+            self.note_pragma_schema_error(sql, error, PRAGMA_SQL_PREFIX.len());
         }
         self.nested(result)
     }
@@ -1516,8 +1525,12 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         };
         let prog = match res {
             sqliters_codegen::PrepareResult::Program(p) => p,
-            sqliters_codegen::PrepareResult::Error { code, message, .. } => {
-                return Err(SqliteError::with_extended(code, message));
+            sqliters_codegen::PrepareResult::Error { code, message, offset } => {
+                let error = SqliteError::with_extended(code, message);
+                if let Ok(offset) = usize::try_from(offset) {
+                    self.note_pragma_schema_error(sql, &error, offset);
+                }
+                return self.nested(Err(error));
             }
             sqliters_codegen::PrepareResult::Unsupported(_) => return self.query_sql(sql, &[]),
         };
