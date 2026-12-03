@@ -1059,6 +1059,18 @@ pub fn call_json_function(upper: &str, args: &[RuntimeValue], cache: Option<&mut
     Some(f(&mut cx, args))
 }
 
+/// [`call_json_function`] with the parse cache of the statement running the call
+/// ([`JsonCacheScope`]).
+pub fn call_json_function_cached(upper: &str, args: &[RuntimeValue]) -> Option<Result<RuntimeValue>> {
+    match current_cache() {
+        Some(h) => {
+            let mut guard = h.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            call_json_function(upper, args, Some(&mut guard))
+        }
+        None => call_json_function(upper, args, None),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Adapters for the legacy engine (not part of json.c)
 // ---------------------------------------------------------------------------------------------

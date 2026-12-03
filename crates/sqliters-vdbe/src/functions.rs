@@ -36,11 +36,11 @@ impl Drop for TestFunctionsScope {
     }
 }
 
-use sqliters_types::json::{JsonGroupAccum, call_json_function};
+use sqliters_types::json::{JsonGroupAccum, call_json_function_cached};
 
-/// Calls the built-in JSON function `upper` (json.c) without a parse cache.
+/// Calls the built-in JSON function `upper` (json.c), with the parse cache of the statement.
 fn call_json(upper: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
-    match call_json_function(upper, args, None) {
+    match call_json_function_cached(upper, args) {
         Some(r) => r,
         None => Err(SqliteError::new(ErrorCode::Error, format!("no such function: {upper}"))),
     }

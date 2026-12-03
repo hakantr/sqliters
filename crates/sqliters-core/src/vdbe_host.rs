@@ -3077,6 +3077,21 @@ macro_rules! host_common {
             pure_context: Option<u16>,
             auxiliary_data: &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>,
         ) -> Result<RuntimeValue> {
+            // json.c: jsonCacheInsert()/jsonCacheSearch() keep the parse cache in the
+            // statement's auxdata under JSON_CACHE_ID.
+            let json_cache = if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
+                && sqliters_types::json::json_function_flags(&func.name.to_ascii_uppercase()).is_some()
+            {
+                let (handle, stored) = match auxiliary_data.get_keyed::<sqliters_types::json::JsonCacheHandle>(
+                    sqliters_types::json::JSON_CACHE_ID,
+                ) {
+                    Some(h) => (std::sync::Arc::clone(h), true),
+                    None => (sqliters_types::json::JsonCacheHandle::default(), false),
+                };
+                Some((handle.clone(), stored, sqliters_types::json::JsonCacheScope::enter(handle)))
+            } else {
+                None
+            };
             let svc = self.svc();
             if let Some(result) = svc.functions.call_scalar_with_auxiliary_data(
                 &func.name, args, svc.strict_subtype, auxiliary_data,
@@ -3089,10 +3104,18 @@ macro_rules! host_common {
                     r => r,
                 };
             }
-            match pure_context {
+            let r = match pure_context {
                 Some(context) => self.call_pure_function(func, args, context),
                 None => self.call_function(func, args),
+            };
+            if let Some((handle, stored, scope)) = json_cache {
+                drop(scope);
+                let used = !handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty();
+                if !stored && used {
+                    auxiliary_data.set_keyed(sqliters_types::json::JSON_CACHE_ID, handle);
+                }
             }
+            r
         }
 
         fn agg_open(&mut self, func: &FuncDef, n_arg: usize) -> Result<usize> {

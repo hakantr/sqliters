@@ -19,7 +19,7 @@ use crate::{ErrorCode, Result, RuntimeValue, SqliteError, Value};
 
 pub use each::*;
 pub use funcs::{
-    JsonGroupAccum, call_json_function, eval_json_arrow, eval_json_arrow_path_str,
+    JsonGroupAccum, call_json_function, call_json_function_cached, eval_json_arrow, eval_json_arrow_path_str,
     eval_jsonb_value_into, json_function_flags, json_subtype_flags, CompiledJsonArrowPath,
 };
 
@@ -3065,6 +3065,11 @@ pub struct JsonCache {
 }
 
 impl JsonCache {
+    /// True when no parse is cached.
+    pub fn is_empty(&self) -> bool {
+        self.a.is_empty()
+    }
+
     /// `jsonCacheInsert()`: insert a new entry into the cache. If the cache is full, expel the
     /// least recently used entry. Cache entries are stored in age order, oldest first.
     pub fn insert(&mut self, mut p_parse: JsonParse<'static>) {
@@ -3093,6 +3098,40 @@ impl JsonCache {
         debug_assert!(self.a[last].delta == 0);
         Some(self.a[last].clone())
     }
+}
+
+/// The parse cache as the statement's auxdata (`sqlite3_set_auxdata(ctx, JSON_CACHE_ID, ..)`)
+/// keeps it.
+pub type JsonCacheHandle = Arc<std::sync::Mutex<JsonCache>>;
+
+thread_local! {
+    /// The cache of the JSON function call in progress (`sqlite3_get_auxdata(ctx,
+    /// JSON_CACHE_ID)`): the built-in function entry points take no auxdata argument.
+    static CURRENT_CACHE: std::cell::RefCell<Option<JsonCacheHandle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `cache` the cache of the JSON calls made while the guard lives.
+pub struct JsonCacheScope {
+    prev: Option<JsonCacheHandle>,
+}
+
+impl JsonCacheScope {
+    pub fn enter(cache: JsonCacheHandle) -> Self {
+        let prev = CURRENT_CACHE.with(|c| c.borrow_mut().replace(cache));
+        JsonCacheScope { prev }
+    }
+}
+
+impl Drop for JsonCacheScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CURRENT_CACHE.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// The cache of the JSON call in progress, if a statement installed one.
+pub(crate) fn current_cache() -> Option<JsonCacheHandle> {
+    CURRENT_CACHE.with(|c| c.borrow().clone())
 }
 
 /// What the SQL functions need of `sqlite3_context`: `sqlite3_user_data()` flags and the
