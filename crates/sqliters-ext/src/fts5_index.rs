@@ -4283,11 +4283,17 @@ impl Fts5Index {
                                         continue;
                                     }
                                 }
-                            } else if (byte_at(doclist, i_off) & 0x01) != 0 {
-                                self.flush_secure_delete(ctx, &st, z_term, i_rowid)?;
-                                if byte_at(doclist, i_off) == 0x01 {
-                                    i_off += 1;
-                                    continue;
+                            } else {
+                                // (trunk fe3fb0a) The delete flag is the low bit of the size
+                                // varint, which is not in the first byte if the size field is
+                                // multi-byte.
+                                let (_, _, b_del) = read::get_poslist_size(doclist, i_off);
+                                if b_del {
+                                    self.flush_secure_delete(ctx, &st, z_term, i_rowid)?;
+                                    if byte_at(doclist, i_off) == 0x01 {
+                                        i_off += 1;
+                                        continue;
+                                    }
                                 }
                             }
                         }

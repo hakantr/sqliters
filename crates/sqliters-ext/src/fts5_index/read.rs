@@ -135,7 +135,7 @@ pub(crate) fn poslist_safe_append(buf: &mut Vec<u8>, pi_prev: &mut i64, i_pos: i
 
 /// `fts5GetPoslistSize`: (bytes consumed, nSz/2, delete flag).
 #[inline]
-fn get_poslist_size(a: &[u8], off: usize) -> (usize, i32, bool) {
+pub(super) fn get_poslist_size(a: &[u8], off: usize) -> (usize, i32, bool) {
     let (n_sz, n) = get_varint32(a, off);
     (n, n_sz / 2, (n_sz & 1) != 0)
 }
