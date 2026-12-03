@@ -93,7 +93,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - VACUUM'un C yolu portunda (C-01) bayraklarla birlikte gelir.
 
 - [x] **C-35 İndeks yaprak sayfalarının boş alanındaki artık baytlar C'den farklı.** Kapandı: neden henüz port edilmemiş trunk check-in'i bbe31d3 idi (`editPage`'de önce `nCell -= nShift`, sonra kaydırma).
-- [ ] **C-36** `VALUES('a'),('A') EXCEPT SELECT 'A' COLLATE NOCASE` C'de boş, Rust'ta `a` (misc002.sql 120–230). Bileşik SELECT'te sütun harmanı.
+- [x] **C-36** `VALUES('a'),('A') EXCEPT SELECT 'A' COLLATE NOCASE` C'de boş, Rust'ta `a` (misc002.sql 120–230). Bileşik SELECT'te sütun harmanı. Kapandı: a8bdc0b'nin select.c kısmı (`multiSelectCollSeq`) eksik port edilmişti.
 - [ ] **C-37** `CREATE TABLE t8(a integer generated always, b)` C'de kabul edilir, Rust'ta sözdizimi hatası (misc002.sql 700–720). Lemon'da bir durumda açık eylemi olmayan anahtar sözcük ID'ye geri düşer (`yy_find_shift_action`); portun ayrıştırıcı tablosu ya da arama mantığı bu noktada C'den ayrılıyor.
 - [x] **C-38** `printf('%.0e %.0e', 8.5e2, 9.5e3)`: C `9e+02 1e+04`, Rust `8e+02 9e+03` (fptest01.sql). Kapandı: trunk bcbbcee (`sqlite3FpDecode` yuvarlamadan önce iki basamak fazla çeviriyor), port a77195c.
 - [x] **C-39** `sha3_query()` içteki deyimin hatasını iletmiyor: `sha3_query('SELECT abs(-9223372036854775808)')` C'de "integer overflow" (sha1.sql). Kapandı: trunk eb14d27'nin portu (sha1.sql 16/0).
