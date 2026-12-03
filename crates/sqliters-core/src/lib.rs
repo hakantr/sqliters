@@ -1357,6 +1357,9 @@ pub(crate) struct ConnectionInner {
     pub(crate) commit_hooks: CommitCoordinatorHooks,
     pub(crate) mutation_pipeline: MutationPipeline,
     pub(crate) authorizer: AuthorizerSlot,
+    /// The authorizer calls of the generator for the statement prepared last (see
+    /// `cgen::AuthMemo`)
+    pub(crate) c_auth_memo: Arc<cgen::AuthMemo>,
     pub(crate) trace_hook: Option<TraceHookCallback>,
     /// The trace hook is the legacy `sqlite3_trace` one (expanded SQL text).
     pub(crate) trace_legacy: bool,
@@ -4227,6 +4230,7 @@ impl Connection {
             commit_hooks: CommitCoordinatorHooks::default(),
             mutation_pipeline: MutationPipeline::default(),
             authorizer: AuthorizerSlot::default(),
+            c_auth_memo: Arc::default(),
             trace_hook: None,
             trace_legacy: false,
             trace_v2: None,
@@ -5952,7 +5956,9 @@ impl Connection {
     pub fn select_temp_sort_count(&self, sql: &str) -> u32 {
         if let Ok(session) = self.shared.enter()
             && let Ok((Some(Stmt::Select(_)), _)) = sqliters_syntax::parse_one(sql)
-            && let cgen::CExplain::Program(program) = cgen::c_explain(session.inner(), sql)
+            // (a measurement of the test harness: the application's authorizer is not asked)
+            && let cgen::CExplain::Program(program) =
+                cgen::without_authorizer(|| cgen::c_explain(session.inner(), sql))
         {
             use sqliters_vdbe::opcodes::{OP_Sort, OP_SorterSort};
             return program.a_op.iter().filter(|op| op.opcode == OP_Sort || op.opcode == OP_SorterSort).count() as u32;
@@ -7461,6 +7467,9 @@ pub struct Statement {
     c_v1_write_exec_diagnostic: bool,
     c_nested_write_diagnostic: bool,
     c_nested_extended_codes: bool,
+    /// The authorizer calls of the generator for this statement (see `cgen::AuthMemo`): the
+    /// generator runs of its first step and of its recompiles give the same answers.
+    c_auth_memo: Arc<cgen::AuthMemo>,
     // A bind-triggered generated reprepare may consider a scoped partial-index value.
     c_write_expired_by_binding: bool,
     c_reprepare_count: u32,
@@ -9533,7 +9542,10 @@ fn prepare_authorized_function_list(
         None => FunctionListAuthorization::Ignore,
         Some(_) => return Ok(None),
     };
-    let result = cgen::c_prepare_authorized_function_list(inner, sql, decision);
+    // (the engine's walk already asked the authorizer for this PRAGMA: the generator's own
+    // sqlite3AuthCheck does not ask it again - until PRAGMA statements of a connection with an
+    // authorizer take C's path, F1.6)
+    let result = cgen::without_authorizer(|| cgen::c_prepare_authorized_function_list(inner, sql, decision));
     let expected_columns = match decision {
         FunctionListAuthorization::Allow => 6,
         FunctionListAuthorization::Ignore => 0,
@@ -11501,6 +11513,9 @@ impl Statement {
     ) -> Result<Self> {
         // tokenize.c:616–617 clears interruptions only when no VM is active.
         inner.clear_idle_interrupt(shared);
+        // (a new prepare: C calls the authorizer for it afresh)
+        inner.c_auth_memo = Arc::default();
+        inner.authorizer.clear_panic();
         // (sqlite3Prepare: sqlite3VtabUnlockList) The virtual tables the new program uses
         // (its `P4_VTAB` operands) are noted for it.
         inner.db_set.vtab_registry_mut().unlock_pending();
@@ -12039,6 +12054,14 @@ impl Statement {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                     })?;
                 }
+                // (the generator asked the authorizer as C does: the engine's walk of the
+                // statement does not ask it again)
+                let mut no_authorizer = AuthorizerSlot::default();
+                let authorizer = if inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed) {
+                    &mut no_authorizer
+                } else {
+                    &mut inner.authorizer
+                };
                 compile_parsed_stmt(
                     stmt_opt,
                     &inner.db_set,
@@ -12049,7 +12072,7 @@ impl Statement {
                     inner.runtime.enable_test_functions,
                     &inner.functions,
                     &inner.collations,
-                    &mut inner.authorizer,
+                    authorizer,
                 )
             };
 
@@ -12382,6 +12405,7 @@ impl Statement {
             c_v1_write_exec_diagnostic: false,
             c_nested_write_diagnostic: false,
             c_nested_extended_codes: true,
+            c_auth_memo: Arc::clone(&inner.c_auth_memo),
             c_write_expired_by_binding: false,
             c_reprepare_count: 0,
             profile_start: None,
@@ -13297,6 +13321,16 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
+        // sqlite3Reprepare of an expired statement (sqlite3ExpirePreparedStatements, a new
+        // authorizer) prepares it afresh: C asks the authorizer again. (The port also prepares
+        // again for changes of its own schema state, where C does not.)
+        if self.expired
+            || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
+            || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+        {
+            self.c_auth_memo = Arc::default();
+            inner.c_auth_memo = Arc::clone(&self.c_auth_memo);
+        }
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let result = self.recompile_in_open_tx(inner);
@@ -13406,6 +13440,13 @@ impl Statement {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                     })?;
                 }
+                // (as at prepare: the generator asked the authorizer)
+                let mut no_authorizer = AuthorizerSlot::default();
+                let authorizer = if inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed) {
+                    &mut no_authorizer
+                } else {
+                    &mut inner.authorizer
+                };
                 compile_first_sql(
                     &self.raw_sql,
                     &inner.db_set,
@@ -13416,7 +13457,7 @@ impl Statement {
                     inner.runtime.enable_test_functions,
                     &inner.functions,
                     &inner.collations,
-                    &mut inner.authorizer,
+                    authorizer,
                 )
             };
             let c_write = if self.c_machine_fixed {
@@ -14294,6 +14335,8 @@ impl Statement {
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
         inner.ensure_usable()?;
+        // (the generator runs this step makes answer the authorizer as its prepare did)
+        inner.c_auth_memo = Arc::clone(&self.c_auth_memo);
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };
@@ -16286,10 +16329,10 @@ impl Statement {
                 }
 
                 let machine_write_ref = self.c_machine_write.as_ref().filter(|_| {
-                    // These can change without expiring a prepared statement.
-                    self.c_machine_fixed
-                        || (!inner.authorizer.is_some()
-                            && !inner.mutation_pipeline.is_trace_enabled())
+                    // This can change without expiring a prepared statement. (A new authorizer
+                    // expires every statement, sqlite3_set_authorizer: the program was
+                    // generated with the current one.)
+                    self.c_machine_fixed || !inner.mutation_pipeline.is_trace_enabled()
                 });
                 let machine_write_used = machine_write_ref.is_some();
                 if machine_write_used {
@@ -19532,7 +19575,8 @@ mod tests {
                             mode,
                         )
                         .unwrap();
-                    assert_eq!(stmt.c_program_for_testing().is_some(), !force_engine);
+                    // (an authorizer no longer sends the statement to the engine: C's generator asks it, F1.6)
+                    assert!(stmt.c_program_for_testing().is_some());
                     db.progress_handler(1, Some(Box::new(|| true))).unwrap();
                     let error = stmt.step().unwrap_err();
                     let legacy = mode == PrepareMode::V1 && !custom_interrupt;
@@ -19560,7 +19604,7 @@ mod tests {
                     assert_eq!(stmt.step().unwrap(), StepResult::Done);
                     assert_eq!(
                         stmt.last_execution_path(),
-                        if force_engine { "engine" } else { "vdbe" }
+                        "vdbe"
                     );
                     assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
                 }
@@ -19607,7 +19651,7 @@ mod tests {
                     assert!(matches!(stmt.step().unwrap(), StepResult::Row(row) if row.get_i64(0) == Some(id)));
                     assert_eq!(
                         stmt.last_execution_path(),
-                        if force_engine { "engine" } else { "vdbe" }
+                        "vdbe"
                     );
                     assert!(stmt.is_busy());
                     assert_eq!(stmt.machine_stmt_status(VM_STEP, false), steps);
@@ -19657,14 +19701,15 @@ mod tests {
                      RETURNING id AS written,owner;",
                 )
                 .unwrap();
-            assert_eq!(stmt.c_program_for_testing().is_some(), !force_engine);
+            // (an authorizer no longer sends the statement to the engine: C's generator asks it, F1.6)
+                    assert!(stmt.c_program_for_testing().is_some());
 
             stmt.bind(1, Value::Integer(10)).unwrap();
             stmt.bind(2, Value::Integer(11)).unwrap();
             assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
             assert_eq!(
                 stmt.last_execution_path(),
-                if force_engine { "engine" } else { "vdbe" }
+                "vdbe"
             );
             assert_eq!(stmt.machine_stmt_status(VM_STEP, true), 78);
             assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);

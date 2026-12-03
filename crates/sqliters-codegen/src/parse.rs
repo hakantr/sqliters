@@ -1329,7 +1329,7 @@ impl YyParser {
             13 => {
                 // create_table ::= createkw temp TABLE ifnotexists nm dbnm
                 let (n1, n2, temp, noerr) = (m!(-1).tok, m!(0).tok, m!(-4).i, m!(-2).i);
-                if ddl_supported(p) {
+                {
                     crate::build_tab::sqlite3_start_table(p, &n1, &n2, temp != 0, false, false, noerr != 0);
                 }
             }
@@ -1344,7 +1344,7 @@ impl YyParser {
             20 => {
                 // create_table_args ::= AS select
                 let s = sl!(0);
-                if ddl_supported(p) {
+                {
                     crate::build_tab::sqlite3_end_table(p, None, None, 0, s);
                 }
             }
@@ -1532,14 +1532,14 @@ impl YyParser {
             82 => {
                 // cmd ::= createkw temp VIEW ifnotexists nm dbnm eidlist_opt AS select
                 let (begin, n1, n2, cols, s, temp, noerr) = (m!(-8).tok, m!(-4).tok, m!(-3).tok, el!(-2), sl!(0), m!(-7).i, m!(-5).i);
-                if ddl_supported(p) {
+                {
                     crate::build_tab::sqlite3_create_view(p, Some(&begin), &n1, &n2, cols, s, temp != 0, noerr != 0);
                 }
             }
             239 => {
                 // cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt
                 let (n1, n2, tbl, list, oe, start, wh, noerr) = (m!(-7).tok, m!(-6).tok, m!(-4).tok, el!(-2), m!(-10).i, m!(-11).tok, ex!(0), m!(-8).i);
-                if ddl_supported(p) {
+                {
                     let src = sqlite3_src_list_append(p, SrcListId::NULL, Some(&tbl), None);
                     crate::build_tab::sqlite3_create_index(p, Some(&n1), Some(&n2), src, list, oe, Some(&start), wh, SQLITE_SO_ASC, noerr != 0, SQLITE_IDXTYPE_APPDEF as u8);
                     if p.in_rename_object()
@@ -1559,7 +1559,7 @@ impl YyParser {
             304 => {
                 // create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm
                 let (x, y, z, e) = (m!(-3).tok, m!(-2).tok, m!(0).tok, m!(-4).i);
-                if ddl_supported(p) {
+                {
                     crate::vtab::sqlite3_vtab_begin_parse(p, &x, &y, &z, e != 0);
                 }
             }
@@ -1578,7 +1578,7 @@ impl YyParser {
             152 => {
                 // cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret
                 let (x, i, w) = (SrcListId(m!(-2).id), m!(-1).tok, ex!(0));
-                if dml_supported(p) {
+                {
                     sqlite3_src_list_indexed_by(p, x, &i);
                     crate::delete::sqlite3_delete_from(p, x, w, ExprListId::NULL, ExprId::NULL);
                 }
@@ -1598,7 +1598,7 @@ impl YyParser {
             159 => {
                 // cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret
                 let (r, mut x, i, y, f, w) = (m!(-6).i, SrcListId(m!(-5).id), m!(-4).tok, el!(-2), SrcListId(m!(-1).id), ex!(0));
-                if dml_supported(p) {
+                {
                     sqlite3_src_list_indexed_by(p, x, &i);
                     crate::expr::sqlite3_expr_list_check_length(p, y, "set list");
                     if f.nn() {
@@ -1650,14 +1650,14 @@ impl YyParser {
             164 => {
                 // cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert
                 let (r, x, f, s, u) = (m!(-5).i, SrcListId(m!(-3).id), IdListId(m!(-2).id), sl!(-1), UpsertId(m!(0).id));
-                if dml_supported(p) {
+                {
                     crate::insert::sqlite3_insert(p, x, s, f, r, u);
                 }
             }
             165 => {
                 // cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning
                 let (r, x, f) = (m!(-6).i, SrcListId(m!(-4).id), IdListId(m!(-3).id));
-                if dml_supported(p) {
+                {
                     crate::insert::sqlite3_insert(p, x, SelectId::NULL, f, r, UpsertId::NULL);
                 }
             }
@@ -1715,7 +1715,7 @@ impl YyParser {
                 // trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause
                 let (b, z, c, da, db, e, g, t, noerr) =
                     (m!(-7).tok, m!(-6).tok, m!(-5).i, m!(-4).i, IdListId(m!(-4).id), SrcListId(m!(-2).id), ex!(0), m!(-10).i, m!(-8).i);
-                if ddl_supported(p) {
+                {
                     crate::trigger::sqlite3_begin_trigger(p, &b, &z, c, da, db, e, g, t != 0, noerr != 0);
                 }
                 m!(-10).tok = if z.n == 0 { b } else { z };
@@ -1790,49 +1790,49 @@ impl YyParser {
             79 | 83 => {
                 // cmd ::= DROP TABLE ifexists fullname ; cmd ::= DROP VIEW ifexists fullname
                 let (e, x) = (m!(-1).i, SrcListId(m!(0).id));
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_drop_table(p, x, yyruleno == 83, e != 0);
                 }
             }
             248 => {
                 // cmd ::= DROP INDEX ifexists fullname
                 let (e, x) = (m!(-1).i, SrcListId(m!(0).id));
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_drop_index(p, x, e != 0);
                 }
             }
             249 => {
                 // cmd ::= VACUUM vinto
                 let y = ex!(0);
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_vacuum(p, None, y);
                 }
             }
             250 => {
                 // cmd ::= VACUUM nm vinto
                 let (x, y) = (m!(-1).tok, ex!(0));
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_vacuum(p, Some(&x), y);
                 }
             }
             283 => {
                 // cmd ::= DROP TRIGGER ifexists fullname
                 let (e, x) = (m!(-1).i, SrcListId(m!(0).id));
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_drop_trigger(p, x, e != 0);
                 }
             }
             284 => {
                 // cmd ::= ATTACH database_kw_opt expr AS expr key_opt
                 let (f, d, k) = (ex!(-3), ex!(-1), ex!(0));
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_attach(p, f, d, k);
                 }
             }
             285 => {
                 // cmd ::= DETACH database_kw_opt expr
                 let d = ex!(0);
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_detach(p, d);
                 }
             }
@@ -1844,34 +1844,34 @@ impl YyParser {
             }
             288 => {
                 // cmd ::= REINDEX
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_reindex(p, None, None);
                 }
             }
             289 => {
                 // cmd ::= REINDEX nm dbnm
                 let (x, y) = (m!(-1).tok, m!(0).tok);
-                if ddl_supported(p) {
+                {
                     crate::ddl::sqlite3_reindex(p, Some(&x), Some(&y));
                 }
             }
             290 => {
                 // cmd ::= ANALYZE
-                if ddl_supported(p) {
+                {
                     crate::analyze::sqlite3_analyze(p, None, None);
                 }
             }
             291 => {
                 // cmd ::= ANALYZE nm dbnm
                 let (x, y) = (m!(-1).tok, m!(0).tok);
-                if ddl_supported(p) {
+                {
                     crate::analyze::sqlite3_analyze(p, Some(&x), Some(&y));
                 }
             }
             292 => {
                 // cmd ::= ALTER TABLE fullname RENAME TO nm
                 let (x, z) = (SrcListId(m!(-3).id), m!(0).tok);
-                if ddl_supported(p) {
+                {
                     crate::alter::sqlite3_alter_rename_table(p, x, &z);
                 }
             }
@@ -1885,7 +1885,7 @@ impl YyParser {
             294 => {
                 // alter_add ::= ALTER TABLE fullname ADD kwcolumn_opt nm typetoken
                 let (x, y, z) = (SrcListId(m!(-4).id), m!(-1).tok, m!(0).tok);
-                if ddl_supported(p) {
+                {
                     crate::alter::sqlite3_alter_begin_add_column(p, x);
                     crate::build_tab::sqlite3_add_column(p, y, z);
                 }
@@ -1894,42 +1894,42 @@ impl YyParser {
             295 => {
                 // cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm
                 let (x, y) = (SrcListId(m!(-3).id), m!(0).tok);
-                if ddl_supported(p) {
+                {
                     crate::alter::sqlite3_alter_drop_column(p, x, &y);
                 }
             }
             296 => {
                 // cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm
                 let (x, y, z) = (SrcListId(m!(-5).id), m!(-2).tok, m!(0).tok);
-                if ddl_supported(p) {
+                {
                     crate::alter::sqlite3_alter_rename_column(p, x, &y, &z);
                 }
             }
             297 => {
                 // cmd ::= ALTER TABLE fullname DROP CONSTRAINT nm
                 let (x, y) = (SrcListId(m!(-3).id), m!(0).tok);
-                if ddl_supported(p) {
+                {
                     crate::alter::sqlite3_alter_drop_constraint(p, x, Some(&y), None);
                 }
             }
             298 => {
                 // cmd ::= ALTER TABLE fullname ALTER kwcolumn_opt nm DROP NOT NULL
                 let (x, y) = (SrcListId(m!(-6).id), m!(-3).tok);
-                if ddl_supported(p) {
+                {
                     crate::alter::sqlite3_alter_drop_constraint(p, x, None, Some(&y));
                 }
             }
             299 => {
                 // cmd ::= ALTER TABLE fullname ALTER kwcolumn_opt nm SET NOT NULL onconf
                 let (x, y, z) = (SrcListId(m!(-7).id), m!(-4).tok, m!(-2).tok);
-                if ddl_supported(p) {
+                {
                     crate::alter::sqlite3_alter_set_not_null(p, x, &y, &z);
                 }
             }
             300 => {
                 // cmd ::= ALTER TABLE fullname ADD CONSTRAINT nm CHECK LP expr RP onconf
                 let (x, y, z, a, e, b) = (SrcListId(m!(-8).id), m!(-6).tok, m!(-5).tok, m!(-3).tok, ex!(-2), m!(-1).tok);
-                if ddl_supported(p) {
+                {
                     let ze = (a.z as usize + 1, (b.z - a.z - 1) as usize);
                     crate::alter::sqlite3_alter_add_constraint(p, x, &y, Some(&z), ze, e);
                 }
@@ -1937,7 +1937,7 @@ impl YyParser {
             301 => {
                 // cmd ::= ALTER TABLE fullname ADD CHECK LP expr RP onconf
                 let (x, y, a, e, b) = (SrcListId(m!(-6).id), m!(-4).tok, m!(-3).tok, ex!(-2), m!(-1).tok);
-                if ddl_supported(p) {
+                {
                     let ze = (a.z as usize + 1, (b.z - a.z - 1) as usize);
                     crate::alter::sqlite3_alter_add_constraint(p, x, &y, None, ze, e);
                 }
@@ -1976,25 +1976,6 @@ impl YyParser {
     }
 }
 
-/// The DML statement kinds are given to the ported code generator unless the connection
-/// state they depend on is not represented (an authorizer callback: sqlite3AuthCheck()).
-fn dml_supported(p: &mut Parse) -> bool {
-    if p.db.x_auth {
-        p.not_supported("DML statement of a connection with an authorizer");
-        return false;
-    }
-    true
-}
-
-/// The schema statement kinds (step V6) are given to the ported code generator unless the
-/// connection state they depend on is not represented (an authorizer callback).
-fn ddl_supported(p: &mut Parse) -> bool {
-    if p.db.x_auth && !p.db.init_busy && !p.in_declare_vtab() {
-        p.not_supported("DDL statement of a connection with an authorizer");
-        return false;
-    }
-    true
-}
 
 /// Keep a trigger step built by an action of the trigger grammar; its id (index+1, 0 for
 /// NULL) is the semantic value of `trigger_cmd`.

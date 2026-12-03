@@ -37,6 +37,11 @@ enum PrepareBindings<'a> {
 struct EngineHost<'a> {
     bindings: PrepareBindings<'a>,
     function_list_authorization: Option<FunctionListAuthorization>,
+    /// `db->xAuth`: the connection's authorizer, through the memo of the statement being
+    /// prepared (see [`AuthMemo`]) or, for a statement a running one prepares, directly
+    authorizer: Option<(&'a crate::driver::AuthorizerSlot, Option<Arc<AuthMemo>>)>,
+    /// the number of authorizer calls of this run of the generator
+    auth_seq: std::cell::Cell<usize>,
     functions: &'a FunctionRegistry,
     collations: &'a CollationRegistry,
     db_set: &'a crate::db_set::DatabaseSet,
@@ -312,6 +317,25 @@ impl Host for EngineHost<'_> {
     fn pragma_module_names(&self) -> Option<Vec<String>> {
         Some(self.db_set.vtab_registry().module_names_in_hash_order())
     }
+    fn authorize(
+        &self,
+        code: i32,
+        z_arg1: Option<&str>,
+        z_arg2: Option<&str>,
+        z_arg3: Option<&str>,
+        z_auth_context: Option<&str>,
+    ) -> i32 {
+        let Some((slot, memo)) = &self.authorizer else {
+            return 0;
+        };
+        let k = self.auth_seq.get();
+        self.auth_seq.set(k + 1);
+        match memo {
+            Some(memo) => memo.call(slot, k, code, [z_arg1, z_arg2, z_arg3, z_auth_context]),
+            None => slot.call(code, z_arg1, z_arg2, z_arg3, z_auth_context),
+        }
+    }
+
     fn pragma_function_list_authorization(&self) -> Option<FunctionListAuthorization> {
         self.function_list_authorization
     }
@@ -782,6 +806,20 @@ pub(crate) fn take_c_temp_opened() -> bool {
 }
 
 thread_local! {
+    /// [`without_authorizer`] is running
+    static C_NO_AUTHORIZER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with generator runs that do not call the connection's authorizer (a measurement
+/// that is not a statement of the application).
+pub(crate) fn without_authorizer<T>(f: impl FnOnce() -> T) -> T {
+    let prev = C_NO_AUTHORIZER.with(|c| c.replace(true));
+    let r = f();
+    C_NO_AUTHORIZER.with(|c| c.set(prev));
+    r
+}
+
+thread_local! {
     /// Tables whose row estimate a generator prepare found C's CREATE INDEX raising (see
     /// [`take_c_rowest_clamped`]).
     static C_ROWEST: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1054,6 +1092,8 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
+        authorizer: None,
+        auth_seq: std::cell::Cell::new(0),
         functions: &inner.functions,
         collations: &inner.collations,
         db_set: &inner.db_set,
@@ -1103,6 +1143,8 @@ pub(crate) fn prepare_nested(
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
+        authorizer: st.authorizer.map(|a| (a, None)),
+        auth_seq: std::cell::Cell::new(0),
         functions,
         collations,
         db_set: st.db_set,
@@ -1153,6 +1195,8 @@ pub(crate) fn run_alter_function(
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
+        authorizer: st.authorizer.map(|a| (a, None)),
+        auth_seq: std::cell::Cell::new(0),
         functions,
         collations,
         db_set: st.db_set,
@@ -1262,6 +1306,8 @@ pub(crate) fn run_init_check(
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
+        authorizer: st.authorizer.map(|a| (a, None)),
+        auth_seq: std::cell::Cell::new(0),
         functions,
         collations,
         db_set: st.db_set,
@@ -1294,6 +1340,8 @@ pub(crate) fn reparse_rename_index(
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
+        authorizer: None,
+        auth_seq: std::cell::Cell::new(0),
         functions: ctx.functions,
         collations: ctx.collations,
         db_set: ctx.db_set,
@@ -1378,6 +1426,9 @@ fn c_prepare_impl(
     let host = EngineHost {
         bindings,
         function_list_authorization,
+        authorizer: (!C_NO_AUTHORIZER.with(std::cell::Cell::get))
+            .then(|| (&inner.authorizer, Some(Arc::clone(&inner.c_auth_memo)))),
+        auth_seq: std::cell::Cell::new(0),
         functions,
         collations: &inner.collations,
         db_set: &inner.db_set,
@@ -1423,7 +1474,20 @@ fn c_prepare_impl(
         }
         return (r, tail, host.schema_loaded.get());
     }
-    let (r, tail) = sqliters_codegen::prepare_tail(db, sql);
+    let (mut r, tail) = sqliters_codegen::prepare_tail(db, sql);
+    // (a panicking authorizer: the prepare fails with the panic, not "authorizer malfunction")
+    if let Some((slot, _)) = &host.authorizer
+        && let Some(e) = slot.panic_error()
+    {
+        r = PrepareResult::Error { code: e.extended_code, message: e.message, offset: -1 };
+    }
+    // (the generator decided the statement with the authorizer's answers: the engine does not
+    // ask the authorizer again)
+    if let Some((_, Some(memo))) = &host.authorizer
+        && matches!(r, PrepareResult::Program(_) | PrepareResult::Error { .. })
+    {
+        memo.decided.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     (r, tail, host.schema_loaded.get())
 }
 
@@ -1433,6 +1497,8 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::engine::ExecContext<'_>, sql: 
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
+        authorizer: None,
+        auth_seq: std::cell::Cell::new(0),
         functions: ctx.current_functions,
         collations: ctx.collations,
         db_set: ctx.db_set,
@@ -1475,6 +1541,8 @@ pub(crate) fn prepare_nested_pragma_program_with(
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
+        authorizer: None,
+        auth_seq: std::cell::Cell::new(0),
         functions: ctx.current_functions,
         collations: ctx.collations,
         db_set: ctx.db_set,
@@ -1549,6 +1617,44 @@ pub(crate) fn prepare_nested_pragma_program_with(
     }
 }
 
+/// The authorizer calls (`db->xAuth`) the generator made while one statement was prepared.
+/// C prepares a statement once; the port runs the generator for it more than once (error
+/// probes, pragma helpers, the program the machine runs - also at the first step). Each run
+/// counts its calls; a call that repeats the call made at the same position before gets the
+/// recorded answer, so the application sees each of C's calls once.
+#[derive(Default)]
+pub(crate) struct AuthMemo {
+    #[allow(clippy::type_complexity)]
+    calls: std::sync::Mutex<Vec<(i32, [Option<String>; 4], i32)>>,
+    /// A run of the generator for this statement ended with a program or a C error: the
+    /// engine's own authorizer walk does not run.
+    pub(crate) decided: std::sync::atomic::AtomicBool,
+}
+
+impl AuthMemo {
+    /// `db->xAuth(...)` through the memo: call number `k` of the current generator run.
+    fn call(
+        &self,
+        slot: &crate::driver::AuthorizerSlot,
+        k: usize,
+        code: i32,
+        args: [Option<&str>; 4],
+    ) -> i32 {
+        let key: [Option<String>; 4] = args.map(|a| a.map(str::to_owned));
+        let mut calls = self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((c, a, rc)) = calls.get(k)
+            && *c == code
+            && *a == key
+        {
+            return *rc;
+        }
+        let rc = slot.call(code, args[0], args[1], args[2], args[3]);
+        calls.truncate(k);
+        calls.push((code, key, rc));
+        rc
+    }
+}
+
 /// The connection state the generator reads (`sqlite3 *db`).
 /// The connection state a code generator `Db` is built from (`make_db`): read from the
 /// connection, or from the execution context of a running statement.
@@ -1563,6 +1669,8 @@ pub(crate) struct DbState<'s> {
     pub count_changes: bool,
     pub legacy_alter_table: bool,
     pub has_authorizer: bool,
+    /// `db->xAuth` itself
+    pub authorizer: Option<&'s crate::driver::AuthorizerSlot>,
     pub length_limit: i32,
     /// `db->nSqlExec`
     pub n_sql_exec: u8,
@@ -1581,6 +1689,7 @@ impl<'s> DbState<'s> {
             count_changes: inner.count_changes,
             legacy_alter_table: inner.legacy_alter_table,
             has_authorizer: inner.authorizer.is_some(),
+            authorizer: Some(&inner.authorizer),
             length_limit: inner.runtime.effective_length_limit(),
             n_sql_exec: 0,
         }
@@ -1598,6 +1707,7 @@ impl<'s> DbState<'s> {
             count_changes: *ctx.count_changes,
             legacy_alter_table: *ctx.legacy_alter_table,
             has_authorizer: ctx.authorizer.is_some(),
+            authorizer: Some(&*ctx.authorizer),
             length_limit: ctx.runtime.effective_length_limit(),
             n_sql_exec: ctx.stmt_tx.n_sql_exec,
         }

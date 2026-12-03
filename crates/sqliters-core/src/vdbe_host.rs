@@ -2217,12 +2217,7 @@ pub(crate) fn live_table_join_read_program(
     }).then_some(program)
 }
 
-fn read_codegen_blocker(inner: &ConnectionInner) -> Option<&'static str> {
-    if inner.authorizer.is_some() {
-        // C's generator asks the authorizer while it resolves names (sqlite3AuthRead); the port
-        // of the generator has no authorizer hook yet.
-        return Some("fallback: authorizer");
-    }
+fn read_codegen_blocker(_inner: &ConnectionInner) -> Option<&'static str> {
     None
 }
 
@@ -2737,10 +2732,6 @@ pub(crate) fn machine_write_program(
         )
     ) && !is_optimize_pragma(stmt)
     {
-        return (WriteRoute::Engine, false);
-    }
-    if inner.authorizer.is_some() {
-        trace("fallback: authorizer", raw_sql);
         return (WriteRoute::Engine, false);
     }
     if matches!(stmt, Some(Stmt::CreateTable(_))) && inner.db_set.imposter.is_some() {

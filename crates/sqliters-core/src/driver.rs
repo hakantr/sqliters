@@ -179,16 +179,21 @@ pub type AuthorizerCallback = Box<
         + Send,
 >;
 
-/// Connection-owned slot holding an optional [`AuthorizerCallback`].
+/// Connection-owned slot holding an optional [`AuthorizerCallback`]. The callback sits behind
+/// a lock so that the code generator, which sees the connection read-only, can call it
+/// (`db->xAuth`).
 #[derive(Default)]
 pub struct AuthorizerSlot {
-    callback: Option<AuthorizerCallback>,
+    callback: std::sync::Mutex<Option<AuthorizerCallback>>,
+    /// The error of a callback that panicked during [`Self::call`] (other than with "authorizer
+    /// malfunction"): the prepare fails with it.
+    panicked: std::sync::Mutex<Option<SqliteError>>,
 }
 
 impl std::fmt::Debug for AuthorizerSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthorizerSlot")
-            .field("has_callback", &self.callback.is_some())
+            .field("has_callback", &self.is_some())
             .finish()
     }
 }
@@ -197,13 +202,55 @@ impl AuthorizerSlot {
     /// Returns `true` if an authorizer callback is currently registered.
     #[inline]
     pub fn is_some(&self) -> bool {
-        self.callback.is_some()
+        self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
     }
 
     /// Installs or clears the authorizer callback.
     #[inline]
     pub fn set(&mut self, callback: Option<AuthorizerCallback>) {
-        self.callback = callback;
+        *self.callback.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = callback;
+    }
+
+    /// `db->xAuth(db->pAuthArg, code, zArg1, zArg2, zArg3, zAuthContext)` as the code generator
+    /// calls it (auth.c): the callback's answer as a C return code - SQLITE_OK (0), SQLITE_DENY
+    /// (1), SQLITE_IGNORE (2) - or, for an answer C would not accept (the callback reports
+    /// "authorizer malfunction" by panicking with that message, or panics otherwise), a value
+    /// that is none of them.
+    pub fn call(
+        &self,
+        code: i32,
+        arg1: Option<&str>,
+        arg2: Option<&str>,
+        arg3: Option<&str>,
+        auth_context: Option<&str>,
+    ) -> i32 {
+        const BAD_RETURN_CODE: i32 = -1;
+        let Some(action) = AuthorizerAction::from_code(code) else {
+            return BAD_RETURN_CODE;
+        };
+        let mut guard = self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cb) = guard.as_mut() else {
+            return 0;
+        };
+        match catch_infallible_callback_panic("authorizer", || cb(action, arg1, arg2, arg3, auth_context)) {
+            Ok(r) => r as i32,
+            Err(e) => {
+                if e.message != "authorizer malfunction" {
+                    *self.panicked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                }
+                BAD_RETURN_CODE
+            }
+        }
+    }
+
+    /// The error of a callback that panicked in [`Self::call`] since [`Self::clear_panic`].
+    pub(crate) fn panic_error(&self) -> Option<SqliteError> {
+        self.panicked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Forget the panic of an earlier prepare.
+    pub(crate) fn clear_panic(&self) {
+        *self.panicked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Invokes the authorizer callback with panic isolation (`sqlite3AuthCheck` in `auth.c:199-250`).
@@ -215,7 +262,8 @@ impl AuthorizerSlot {
         db_name: Option<&str>,
         auth_context: Option<&str>,
     ) -> Result<AuthorizerResult> {
-        let Some(ref mut cb) = self.callback else {
+        let mut guard = self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cb) = guard.as_mut() else {
             return Ok(AuthorizerResult::Ok);
         };
         let res = catch_infallible_callback_panic("authorizer", || {
@@ -236,7 +284,8 @@ impl AuthorizerSlot {
         has_attached_or_non_main: bool,
         auth_context: Option<&str>,
     ) -> Result<AuthorizerResult> {
-        let Some(ref mut cb) = self.callback else {
+        let mut guard = self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cb) = guard.as_mut() else {
             return Ok(AuthorizerResult::Ok);
         };
         let res = catch_infallible_callback_panic("authorizer", || {
