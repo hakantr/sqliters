@@ -169,6 +169,7 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [x] ac429ff `sqlite3VdbeIntegerAffinity(bFromText)`: REAL -9223372036854775808.0 becomes an integer (tkt3922 7 → 8/8, indexA 152 → 153)
   - [x] 0ccc01d OP_NullRow before a seek-scan loop also in an OR sub-clause (seekscan1 34 → 35/35)
   - [x] 5b4d5ed `excluded.*` keeps the column identity: affinity and collation of the column (misc03.sql 600–660; port 1d3d747)
+  - [x] d85e405 `sqlite3ConvertedOrderByColl`: converted compound ORDER BY terms keep the column collation (misc002.sql 2800–2810; port ace35cc). 2806–2807 (multi-row VALUES first) still differ: F5.6
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
@@ -219,6 +220,10 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [ ] F5.3 `.recover` (`ext/recover`, `dbdata`), `.expert` (`ext/expert`).
 - [ ] F5.4 `sqlite3_analyzer` (`tool/spaceanal.tcl` mantığı), `sqldiff`, `dbhash`, `sqlite3_rsync`.
 - [ ] F5.5 CLI eşlik testleri: `./sqltest` (168 doğruluk işi) ve `shell*.test`.
+- [ ] F5.6 `sqlite/test/*.sql` CLI test betikleri (25 dosya, testrunner `add_sql_jobs`: `sqlite3 DOSYA`). İlk ölçüm `benchmarks/tek-c-yolu/sql-testleri.md`'de: Rust 13 dosyada C'den farklı.
+  - Denetim düzeneğine (`tools/c-ref/run-all.sh`) eklenir; d8'den itibaren her tam denetimde koşulur.
+  - Önce C referans CLI'ının testrunner'ın derlediği CLI ile aynı seçeneklere sahip olduğu doğrulanır (C'nin kendi hataları: misc001/002/004/005, modeA; özetsiz: negzero, zipfile3).
+  - Bilinen bir veri farkı: misc002.sql 2806–2807, çok satırlı VALUES ile başlayan bileşik SELECT'in ORDER BY collation'ı (Rust BINARY, C NOCASE).
 
 ## Faz 6 — Test paketinin tamamı
 
