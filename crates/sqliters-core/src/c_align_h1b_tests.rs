@@ -167,6 +167,8 @@ fn last_insert_rowid_and_total_changes_survive_a_failed_statement() {
 
 /// Differs from C without the step H1b changes.
 #[test]
+/// Trunk 52acf77: the STRICT type check may abort, so the statement has a statement journal and
+/// its rows are rolled back (3.54.1 kept the rows written before the failing one).
 fn abort_without_statement_journal_keeps_the_rows_written_so_far() {
     check(
         &[
@@ -186,13 +188,11 @@ fn abort_without_statement_journal_keeps_the_rows_written_so_far() {
             "3 = 0 0 ok | 4 4 4 1",
             "4 = 0 0 ok | 4 4 4 0",
             "5 = 19 3091 cannot store TEXT value in INT column s.a | 0 4 2 0",
-            "6|1|'a'",
-            "6|2|'b'",
             "6 = 0 0 ok | 0 4 2 0",
             "7|0|4",
             "7 = 0 0 ok | 0 4 2 0",
             "8 = 0 0 ok | 0 4 2 1",
-            "9|2",
+            "9|0",
             "9 = 0 0 ok | 0 4 2 1",
         ],
     );

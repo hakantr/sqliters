@@ -115,8 +115,9 @@ fn m3_unique_before_primary_key_desc_keeps_the_unique_index_order() {
     assert_eq!(run(&conn, &sql), expected);
 }
 
-/// xferOptimization (OP_RowCell, OPFLAG_PREFORMAT): the copy into a table that is the parent of a foreign key is
-/// not checked (C's xfer program has no FK code); overflow rows are transferred.
+/// xferOptimization (OP_RowCell, OPFLAG_PREFORMAT): the copy into a table that is the parent of a foreign key.
+/// Since trunk 5af112c8 (fkey.c) the parent key t(b), which is not UNIQUE, is reported as a foreign key
+/// mismatch when the INSERT is prepared, as C does (3.54.1 copied the rows unchecked).
 #[test]
 fn m3_xfer_insert_select_on_the_machine() {
     let big = "x".repeat(3000);
@@ -132,7 +133,14 @@ fn m3_xfer_insert_select_on_the_machine() {
         "INSERT INTO t SELECT * FROM s",
         "SELECT count(*) FROM t",
     ]);
-    assert_eq!(out, ["1.0|3000|1", "2.0|1|2", "4"]);
+    assert_eq!(
+        out,
+        [
+            "err: foreign key mismatch - \"ch\" referencing \"t\"",
+            "err: foreign key mismatch - \"ch\" referencing \"t\"",
+            "0"
+        ]
+    );
 }
 
 /// E16: OP_IdxDelete of an entry whose stored key differs from the recomputed one in an expression / virtual
