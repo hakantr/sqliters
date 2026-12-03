@@ -43,8 +43,15 @@ pub fn sqlite3_expr_affinity(p: &Parse, mut e: ExprId) -> u8 {
             let el = p.s(p.e(x.p_left).x_select()).p_e_list;
             return sqlite3_expr_affinity(p, p.l(el).a[x.i_column as usize].p_expr);
         }
-        if op == TK_VECTOR || (op == TK_FUNCTION && x.aff_expr == SQLITE_AFF_DEFER) {
+        if op == TK_VECTOR {
             return sqlite3_expr_affinity(p, p.l(x.x_list()).a[0].p_expr);
+        }
+        if op == TK_FUNCTION && x.aff_expr == SQLITE_AFF_DEFER {
+            // (trunk 6590ca8) The USING column of a FULL JOIN: coalesce(L.x, R.x). Use the
+            // affinity of L.x, except that REAL becomes NUMERIC, since the value may come from
+            // R.x and so need not be REAL.
+            let aff = sqlite3_expr_affinity(p, p.l(x.x_list()).a[0].p_expr);
+            return if aff == SQLITE_AFF_REAL { SQLITE_AFF_NUMERIC } else { aff };
         }
         if x.has(EP_Skip | EP_IfNullRow) {
             e = x.p_left;
@@ -1203,6 +1210,22 @@ fn expr_node_is_constant(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
             if w.e_code == 6 {
                 w.e_code = 0;
                 return WRC_Abort;
+            }
+            if w.e_code == 4 || w.e_code == 5 {
+                // (trunk 7de9218) This is a DEFAULT expression. As it will never be name
+                // resolved, attempt the TK_IS -> TK_TRUTH transform here.
+                let right = sqlite3_expr_skip_collate_and_likely(p, p.e(e).p_right);
+                if right.nn() {
+                    if p.e(right).op == TK_ID {
+                        sqlite3_expr_id_to_true_false(p, right);
+                    }
+                    if p.e(right).op == TK_TRUEFALSE {
+                        let op = p.e(e).op;
+                        let x = p.em(e);
+                        x.op2 = op;
+                        x.op = TK_TRUTH;
+                    }
+                }
             }
             return WRC_Continue;
         }
