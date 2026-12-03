@@ -7077,6 +7077,66 @@ impl Connection {
         Ok(prev)
     }
 
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_RESET_CACHE, 0)` (main.c: `sqlite3BtreeClearCache`,
+    /// which empties the page cache of a database that has no transaction open).
+    pub fn file_control_reset_cache(&self, db_name: Option<&str>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(bt) = id.and_then(|id| inner.db_set.slot_mut(id)).and_then(|s| s.btree.as_mut()) else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        if bt.pager().transaction_state() == TransactionState::Open {
+            bt.pager_mut().clear_cache();
+        }
+        Ok(())
+    }
+
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_FILE_POINTER, &pFd)` followed by a change of
+    /// `pFd->pMethods` (ext/recover/sqlite3recover.c `recoverInstallWrapper`): the database file
+    /// handle is replaced by the one `wrap` builds around it. `false` when there is no such
+    /// file.
+    pub fn file_control_wrap_file(
+        &self,
+        db_name: Option<&str>,
+        wrap: impl FnOnce(Box<dyn sqliters_vfs::VfsFile>) -> Box<dyn sqliters_vfs::VfsFile>,
+    ) -> Result<bool> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let bt = id.and_then(|id| inner.db_set.slot_mut(id)).and_then(|s| s.btree.as_mut());
+        Ok(bt.is_some_and(|bt| bt.pager_mut().wrap_db_file(wrap)))
+    }
+
+    /// `recoverUninstallWrapper`: the file wrapped by [`Self::file_control_wrap_file`] is put back.
+    pub fn file_control_unwrap_file(&self, db_name: Option<&str>) -> Result<bool> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let bt = id.and_then(|id| inner.db_set.slot_mut(id)).and_then(|s| s.btree.as_mut());
+        Ok(bt.is_some_and(|bt| bt.pager_mut().unwrap_db_file()))
+    }
+
+    /// Another handle to this very connection (a copy of the `sqlite3*` pointer): what an
+    /// extension keeps when it calls back into the connection later (the user functions of
+    /// ext/recover registered on a second connection read the pages of this one).
+    #[must_use]
+    pub fn share_handle(&self) -> Connection {
+        Connection { shared: Arc::clone(&self.shared) }
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_HAS_MOVED, &x)` (`None`: main): the
     /// `fileHasMoved()` answer of the database file, or `None` (SQLITE_NOTFOUND / no b-tree)
     pub fn file_control_has_moved(&self, db_name: Option<&str>) -> Result<Option<bool>> {

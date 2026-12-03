@@ -1767,6 +1767,41 @@ impl Pager {
         self.file.as_deref()
     }
 
+    /// `sqlite3_file_control(db, zDb, SQLITE_FCNTL_FILE_POINTER, &pFd)` followed by
+    /// `pFd->pMethods = &wrapper_methods` (`recoverInstallWrapper`): the database file handle
+    /// is replaced by the one `wrap` builds around it. `false` when the pager has no file.
+    pub fn wrap_db_file(&mut self, wrap: impl FnOnce(Box<dyn VfsFile>) -> Box<dyn VfsFile>) -> bool {
+        match self.file.take() {
+            Some(file) => {
+                self.file = Some(wrap(file));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `recoverUninstallWrapper`: puts back the file the wrapper of [`Self::wrap_db_file`]
+    /// wraps. `false` when the file is not a wrapper.
+    pub fn unwrap_db_file(&mut self) -> bool {
+        if let Some(inner) = self.file.as_mut().and_then(|f| f.take_wrapped()) {
+            self.file = Some(inner);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `sqlite3PagerClearCache`: `if( pPager->tempFile==0 ) pager_reset(pPager)`. Page 1
+    /// is also read again with the next transaction (the header is no longer loaded), as lockBtree
+    /// reads it after the cache was cleared.
+    pub fn clear_cache(&mut self) {
+        if self.db_kind == DatabaseKind::NamedDisk && !self.is_memdb_backing {
+            self.pcache_reset();
+            self.header_loaded = false;
+            self.invalidate_mapping();
+        }
+    }
+
     /// Number of pages in the cache (`sqlite3PcachePagecount`).
     #[inline]
     pub fn cache_page_count(&self) -> u32 {

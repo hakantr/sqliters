@@ -519,6 +519,14 @@ pub trait VfsFile: Send + Sync {
 
     /// Whether this handle was opened read-only.
     fn is_readonly(&self) -> bool;
+
+    /// A file that wraps another one (the `sqlite3_io_methods` interposer of
+    /// `ext/recover/sqlite3recover.c`, which swaps `pFd->pMethods`) gives the wrapped file
+    /// back here, removing the wrapper (`recoverUninstallWrapper`). A file that wraps nothing
+    /// returns `None`.
+    fn take_wrapped(&mut self) -> Option<Box<dyn VfsFile>> {
+        None
+    }
 }
 
 /// Operating system VFS interface corresponding to `sqlite3_vfs`.
