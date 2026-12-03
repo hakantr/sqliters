@@ -77,9 +77,8 @@ fn tab_is_read_only(p: &mut Parse, tab: TableId) -> bool {
     if (flags & TF_Readonly) != 0 {
         return !sqlite3_writable_schema(p) && p.nested == 0;
     }
-    // sqlite3ReadOnlyShadowTables(db): SQLITE_Defensive, no xConnect running, no VDBE
-    // running (prepare time), not in an xSync
-    (p.db.flags & SQLITE_Defensive) != 0 && p.vtab_ctx.is_empty()
+    // "assert( pTab->tabFlags & TF_Shadow ); return sqlite3ReadOnlyShadowTables(db);"
+    crate::ddl::sqlite3_read_only_shadow_tables(p)
 }
 
 /// `sqlite3IsReadOnly(pParse, pTab, pTrigger)`: check to make sure the given table is
