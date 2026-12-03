@@ -936,6 +936,15 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                 WindowId::NULL
             };
             let z_id = p.e(e).tok().to_owned();
+
+            // Mark every function call that comes from the schema, whether or not the function
+            // exists at this point. The function may be registered later, or (for internal-only
+            // functions) be invisible here but visible when code is generated within a nested
+            // parse (trunk 40fed3d).
+            if p.nc(nc).nc_flags & NC_FromDDL != 0 {
+                p.em(e).flags |= EP_FromDDL;
+            }
+
             let mut def = sqlite3_find_function(p, &z_id, n, 0);
             match def.clone() {
                 None => {
@@ -1020,9 +1029,6 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                         no_such_func = 2;
                         def = None;
                     } else if (d.func_flags & (SQLITE_FUNC_DIRECT | SQLITE_FUNC_UNSAFE)) != 0 && !p.in_rename_object() {
-                        if p.nc(nc).nc_flags & NC_FromDDL != 0 {
-                            p.em(e).flags |= EP_FromDDL;
-                        }
                         sqlite3_expr_function_usable(p, e, &d);
                     }
                 }
