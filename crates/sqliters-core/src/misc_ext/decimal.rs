@@ -203,7 +203,9 @@ fn decimal_result(p: Option<&mut Decimal>) -> Result<RuntimeValue> {
         return Ok(RuntimeValue::null());
     }
     let mut z = String::with_capacity(p.a.len() + 8);
-    if p.n_digit() == 0 || (p.n_digit() == 1 && p.a[0] == 0) {
+    // (trunk a315fb4) "if( p->sign ){ for(i=0; i<p->nDigit && p->a[i]==0; i++){}
+    // if( i==p->nDigit ) p->sign = 0; }": no "-0"
+    if p.sign && p.a.iter().all(|&d| d == 0) {
         p.sign = false;
     }
     if p.sign {
@@ -329,16 +331,27 @@ fn decimal_cmp(pa: &mut Decimal, pb: &mut Decimal) -> i32 {
         return if pa.sign { -1 } else { 1 };
     }
     let (pa, pb) = if pa.sign { (&*pb, &*pa) } else { (&*pa, &*pb) };
-    let n_a_sig = pa.n_digit() - pa.n_frac;
-    let n_b_sig = pb.n_digit() - pb.n_frac;
+    // (trunk a315fb4) leading zeros of the integer part are not significant
+    let mut i_a = 0;
+    while i_a < pa.n_digit() - pa.n_frac && pa.a[i_a as usize] == 0 {
+        i_a += 1;
+    }
+    let mut i_b = 0;
+    while i_b < pb.n_digit() - pb.n_frac && pb.a[i_b as usize] == 0 {
+        i_b += 1;
+    }
+    let n_a_sig = pa.n_digit() - pa.n_frac - i_a;
+    let n_b_sig = pb.n_digit() - pb.n_frac - i_b;
     if n_a_sig != n_b_sig {
         return n_a_sig - n_b_sig;
     }
-    let n = pa.a.len().min(pb.a.len());
-    match pa.a[..n].cmp(&pb.a[..n]) {
+    let a = &pa.a[i_a as usize..];
+    let b = &pb.a[i_b as usize..];
+    let n = a.len().min(b.len());
+    match a[..n].cmp(&b[..n]) {
         Ordering::Less => -1,
         Ordering::Greater => 1,
-        Ordering::Equal => pa.n_digit() - pb.n_digit(),
+        Ordering::Equal => a.len() as i32 - b.len() as i32,
     }
 }
 
@@ -598,6 +611,19 @@ impl WindowAggregateInstance for DecimalSum {
     }
 }
 
+/// `decimalSafeInt(context, pVal, pResult)` (trunk 848cad0): the value as a 32-bit signed
+/// integer, or the error C's function returns when it is out of range.
+fn decimal_safe_int(v: &RuntimeValue) -> Result<i32> {
+    let ii = v.value.to_integer_lossy();
+    if !(-2_147_483_648..=2_147_483_647).contains(&ii) {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("value {ii} is too large: range limit -2147483648..+2147483647"),
+        ));
+    }
+    Ok(ii as i32)
+}
+
 /// `sqlite3_decimal_init()`
 pub fn register_decimal(conn: &Connection) -> Result<()> {
     let flags = FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC;
@@ -606,7 +632,7 @@ pub fn register_decimal(conn: &Connection) -> Result<()> {
             // decimalFunc()
             let mut p = decimal_new(&args[0], false)?;
             let n = if args.len() == 2 {
-                let n = args[1].value.to_integer_lossy() as i32;
+                let n = decimal_safe_int(&args[1])?;
                 if n > 0
                     && let Some(p) = some(&mut p)
                 {
@@ -634,12 +660,20 @@ pub fn register_decimal(conn: &Connection) -> Result<()> {
     conn.create_scalar_function("decimal_add", 2, flags, |args| {
         let mut pa = decimal_new(&args[0], true)?;
         let mut pb = decimal_new(&args[1], true)?;
+        // (trunk 4e512bf) "if( pA && pB ){ ... }": a NULL argument gives NULL
+        if some(&mut pa).is_none() || some(&mut pb).is_none() {
+            return Ok(RuntimeValue::null());
+        }
         decimal_add(some(&mut pa), some(&mut pb));
         decimal_result(some(&mut pa))
     })?;
     conn.create_scalar_function("decimal_sub", 2, flags, |args| {
         let mut pa = decimal_new(&args[0], true)?;
         let mut pb = decimal_new(&args[1], true)?;
+        // (trunk 4e512bf) "if( pA && pB ){ ... }"
+        if some(&mut pa).is_none() {
+            return Ok(RuntimeValue::null());
+        }
         match some(&mut pb) {
             Some(b) => {
                 b.sign = !b.sign;
@@ -663,9 +697,13 @@ pub fn register_decimal(conn: &Connection) -> Result<()> {
         decimal_result(Some(a))
     })?;
     conn.create_scalar_function("decimal_pow2", 1, flags, |args| {
-        if let Value::Integer(i) = args[0].value {
-            let pa = decimal_pow2(i as i32);
-            return decimal_result_sci(pa.as_ref(), 0);
+        if let Value::Integer(_) = args[0].value {
+            // (trunk 848cad0) decimalSafeInt(); "if( pA ){ decimal_result_sci(...) }"
+            let n = decimal_safe_int(&args[0])?;
+            return match decimal_pow2(n) {
+                Some(pa) => decimal_result_sci(Some(&pa), 0),
+                None => Ok(RuntimeValue::null()),
+            };
         }
         Ok(RuntimeValue::null())
     })?;
