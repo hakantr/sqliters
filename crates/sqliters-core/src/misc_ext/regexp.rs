@@ -29,6 +29,8 @@ const RE_OP_SPACE: u8 = 15;
 const RE_OP_NOTSPACE: u8 = 16;
 const RE_OP_BOUNDARY: u8 = 17;
 const RE_OP_ATSTART: u8 = 18;
+/// Currently at the end of the string (trunk 3e5b45b)
+const RE_OP_ATEND: u8 = 19;
 
 /// `ReInput`
 struct ReInput<'a> {
@@ -158,6 +160,11 @@ fn re_match(re: &ReCompiled, z_in: &[u8]) -> bool {
                 }
                 RE_OP_ATSTART => {
                     if c_prev == RE_START {
+                        add_state(&mut p_this, x + 1);
+                    }
+                }
+                RE_OP_ATEND => {
+                    if c == i64::from(RE_EOF) {
                         add_state(&mut p_this, x + 1);
                     }
                 }
@@ -330,6 +337,8 @@ impl Compiler<'_> {
         const Z_ESC: &[u8] = b"afnrtv\\()*.+?[$^{|}]-";
         const Z_TRANS: &[u8] = b"\x07\x0c\n\r\t\x0b";
         if self.s_in.i >= self.s_in.mx() {
+            // (trunk e3a9db8) a pattern that ends with "\" is an error
+            self.re.err = Some("unknown \\ escape");
             return 0;
         }
         let z = self.s_in.z;
@@ -445,7 +454,8 @@ impl Compiler<'_> {
                     self.re.insert(ip, RE_OP_FORK, (n - ip + 1) as i32);
                 }
                 0x24 => {
-                    self.re.append(RE_OP_MATCH, RE_EOF as i32);
+                    // '$' (trunk 3e5b45b)
+                    self.re.append(RE_OP_ATEND, 0);
                 }
                 0x5e => {
                     self.re.append(RE_OP_ATSTART, 0);
@@ -456,6 +466,7 @@ impl Compiler<'_> {
                         return Some("'{m,n}' without operand");
                     }
                     let (mut m, mut n): (usize, usize) = (0, 0);
+                    let mut b_open = false; // True for the open-ended form X{m,} (trunk 3e5b45b)
                     let mut c = self.peek();
                     while c.is_ascii_digit() {
                         m = m * 10 + usize::from(c - b'0');
@@ -469,6 +480,9 @@ impl Compiler<'_> {
                     if c == b',' {
                         self.s_in.i += 1;
                         n = 0;
+                        if self.peek() == b'}' {
+                            b_open = true;
+                        }
                         c = self.peek();
                         while c.is_ascii_digit() {
                             n = n * 10 + usize::from(c - b'0');
@@ -482,30 +496,36 @@ impl Compiler<'_> {
                     if c != b'}' {
                         return Some("unmatched '{'");
                     }
-                    if n < m {
+                    if !b_open && n < m {
                         return Some("n less than m in '{m,n}'");
                     }
                     self.s_in.i += 1;
                     let mut ip = i_prev as usize;
                     let sz = self.re.n_state() - ip;
-                    if m == 0 {
-                        if n == 0 {
-                            return Some("both m and n are zero in '{m,n}'");
-                        }
-                        self.re.insert(ip, RE_OP_FORK, (sz + 1) as i32);
-                        ip += 1;
-                        n -= 1;
+                    if m == 0 && b_open {
+                        // X{0,} is the same as X*
+                        self.re.insert(ip, RE_OP_GOTO, (sz + 1) as i32);
+                        self.re.append(RE_OP_FORK, -(sz as i32));
                     } else {
-                        for _ in 1..m {
+                        if m == 0 {
+                            if n == 0 {
+                                return Some("both m and n are zero in '{m,n}'");
+                            }
+                            self.re.insert(ip, RE_OP_FORK, (sz + 1) as i32);
+                            ip += 1;
+                            n -= 1;
+                        } else {
+                            for _ in 1..m {
+                                self.re.copy(ip, sz);
+                            }
+                        }
+                        for _ in m..n {
+                            self.re.append(RE_OP_FORK, (sz + 1) as i32);
                             self.re.copy(ip, sz);
                         }
-                    }
-                    for _ in m..n {
-                        self.re.append(RE_OP_FORK, (sz + 1) as i32);
-                        self.re.copy(ip, sz);
-                    }
-                    if n == 0 && m > 0 {
-                        self.re.append(RE_OP_FORK, -(sz as i32));
+                        if b_open {
+                            self.re.append(RE_OP_FORK, -(sz as i32));
+                        }
                     }
                 }
                 0x5b => {
@@ -597,12 +617,8 @@ fn re_compile(z_in: &[u8], mx_re: usize, no_case: bool) -> std::result::Result<R
     if !re.resize(30) {
         return Err(re.err.unwrap_or("out of memory"));
     }
-    let z_in = if z_in.first() == Some(&b'^') {
-        &z_in[1..]
-    } else {
-        re.append(RE_OP_ANYSTAR, 0);
-        z_in
-    };
+    // (trunk 3e5b45b) the initial ".*" is always appended; see below for "^"
+    re.append(RE_OP_ANYSTAR, 0);
     let mut comp = Compiler { re, s_in: ReInput { z: z_in, i: 0 } };
     if let Some(e) = comp.subcompile_re() {
         return Err(e);
@@ -612,6 +628,17 @@ fn re_compile(z_in: &[u8], mx_re: usize, no_case: bool) -> std::result::Result<R
     }
     let mut re = comp.re;
     re.append(RE_OP_ACCEPT, 0);
+
+    // If the regex begins with "^" and has no "|" at the top level, then the whole regex is
+    // anchored at the start of the input and the initial ".*" is not needed. Convert it into
+    // a no-op so that re_match() can stop as soon as the start of the input fails to match.
+    // A "|" at the top level would have caused a FORK to be inserted at aOp[1], so
+    // aOp[1]==RE_OP_ATSTART is sufficient. Do not remove the initial "^" itself, as there
+    // might be jumps back to it, as in "^+". (trunk 3e5b45b)
+    if re.a_op.get(1) == Some(&RE_OP_ATSTART) {
+        re.a_op[0] = RE_OP_GOTO;
+        re.a_arg[0] = 1;
+    }
     if re.a_op[0] == RE_OP_ANYSTAR && !no_case {
         let mut i = 1;
         while re.z_init.len() < 12 - 2 && re.a_op.get(i) == Some(&RE_OP_MATCH) {
