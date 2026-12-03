@@ -15,7 +15,7 @@ use crate::qrf::{
     QRF_TEXT_PLAIN, QRF_TEXT_RELAXED, QRF_TEXT_SQL, QRF_TEXT_TCL, QRF_YES,
 };
 use crate::{
-    A_MODE_INFO, A_MODE_STR, CLISTAT_ALL, CLISTAT_IO, CLISTAT_MEM, CLISTAT_ON, CLISTAT_RESET,
+    A_MODE_INFO, A_MODE_STR, mode_info, CLISTAT_ALL, CLISTAT_IO, CLISTAT_MEM, CLISTAT_ON, CLISTAT_RESET,
     CLISTAT_STMT, CLISTAT_VMSTEP, CLISTAT_XMEM, CLISTAT_XSTMT, CLISTAT_ZIPVFS, DFLT_CHAR_LIMIT,
     DFLT_LINE_LIMIT, DFLT_TITLE_LIMIT, MFLG_CRLF, MFLG_ECHO, MFLG_HDR, MODE_INSERT, MODE_N_USER,
     MODE_SPLIT, MODE_WWW, Redirect, SHFLG_COUNT_CHANGES, SHFLG_DUMP_DATA_ONLY, SHFLG_DUMP_NO_SYS,
@@ -2161,7 +2161,7 @@ pub fn display_stats(p: &mut ShellState, mut stmt: Option<&mut sqliters::Stateme
 
 /// `modeTitleDsply()`.
 fn mode_title_dsply(p: &ShellState, b_all: bool) -> u64 {
-    let pi = &A_MODE_INFO[usize::from(p.mode.e_mode)];
+    let pi = mode_info(p.mode.e_mode);
     let mut b_t = p.mode.spec.b_titles;
     let mut e_t = p.mode.spec.e_title;
     let b_h = pi.b_hdr;
@@ -2518,8 +2518,8 @@ fn dot_cmd_mode(p: &mut ShellState) -> i32 {
             if k <= 2 {
                 p.mode.spec.b_titles = QRF_NO + k as u8;
             } else if k == 3 {
-                p.mode.spec.e_title = A_MODE_INFO[usize::from(p.mode.e_mode)].e_hdr;
-                p.mode.spec.b_titles = A_MODE_INFO[usize::from(p.mode.e_mode)].b_hdr;
+                p.mode.spec.e_title = mode_info(p.mode.e_mode).e_hdr;
+                p.mode.spec.b_titles = mode_info(p.mode.e_mode).b_hdr;
             } else {
                 p.mode.spec.e_title = (k - 4) as u8 + QRF_TEXT_PLAIN;
                 if p.mode.spec.b_titles == QRF_NO {
@@ -2619,7 +2619,7 @@ fn dot_cmd_mode(p: &mut ShellState) -> i32 {
         i += 1;
     }
     if !chng || b_all {
-        let pi = &A_MODE_INFO[usize::from(p.mode.e_mode)];
+        let pi = mode_info(p.mode.e_mode);
         let sp = &p.mode.spec;
         let mut d = String::new();
         if p.n_pop_mode != 0 {
@@ -4117,7 +4117,7 @@ fn meta_command_body(
                 };
             }
             p.mode.m_flags |= MFLG_HDR;
-            p.mode.spec.e_title = A_MODE_INFO[usize::from(p.mode.e_mode)].e_hdr;
+            p.mode.spec.e_title = mode_info(p.mode.e_mode).e_hdr;
         } else {
             ceprintln!("Usage: .headers off|on|always");
             rc = 1;
@@ -4749,7 +4749,7 @@ fn meta_command_body(
                 BOOL[usize::from(m.spec.b_titles == QRF_YES)]
             }
         ));
-        let name = A_MODE_INFO[usize::from(m.e_mode)].name;
+        let name = mode_info(m.e_mode).name;
         if matches!(
             m.spec.e_style,
             QRF_STYLE_COLUMN | QRF_STYLE_BOX | QRF_STYLE_TABLE | QRF_STYLE_MARKDOWN

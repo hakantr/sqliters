@@ -131,7 +131,12 @@ pub const MODE_INSERT: u8 = 7;
 pub const MODE_LIST: u8 = 12;
 pub const MODE_QBOX: u8 = 16;
 pub const MODE_SPLIT: u8 = 18;
-pub const MODE_WWW: u8 = 22;
+/// `MODE_Test` (22): trunk fc3d4dc took the "test" row out of `aModeInfo[]` but kept the
+/// numbers, so index 22 of the table is now the "www" row.
+pub const MODE_TEST: u8 = 22;
+/// `MODE_Www` (23): one past the end of `aModeInfo[]` in trunk C. `.mode --list` therefore
+/// lists "www", `.mode www` selects row 22, and only `.www` sets this value.
+pub const MODE_WWW: u8 = 23;
 pub const MODE_BATCH: u8 = 50;
 pub const MODE_TTY: u8 = 51;
 pub const MODE_USER: u8 = 75;
@@ -196,7 +201,7 @@ macro_rules! mi {
 }
 
 /// `aModeInfo[]`.
-pub const A_MODE_INFO: [ModeInfo; 23] = [
+pub static A_MODE_INFO: [ModeInfo; 23] = [
     mi!("ascii", 7, 6, 9, 1, 1, 0, 1, 12, 0, 0),
     mi!("box", 0, 0, 9, 1, 1, 0, 3, 1, 2, 0),
     mi!("c", 4, 1, 10, 5, 5, 4, 1, 12, 0, 0),
@@ -221,6 +226,12 @@ pub const A_MODE_INFO: [ModeInfo; 23] = [
     mi!("tcl", 3, 1, 12, 5, 5, 4, 1, 12, 0, 0),
     mi!("www", 0, 0, 11, 4, 4, 0, 3, 7, 0, 0),
 ];
+
+/// `aModeInfo[eMode]`. C indexes the table with `MODE_Www` (23, set only by `.www`) and reads
+/// past its end; the port takes the last row ("www") for that value.
+pub fn mode_info(e_mode: u8) -> &'static ModeInfo {
+    A_MODE_INFO.get(usize::from(e_mode)).unwrap_or(&A_MODE_INFO[A_MODE_INFO.len() - 1])
+}
 
 /// `Mode`: everything that determines how query results are rendered.
 #[derive(Clone, Default)]
@@ -846,7 +857,7 @@ impl ShellState {
     /// `modeChange()`.
     pub fn mode_change(&mut self, e_mode: u8) {
         if usize::from(e_mode) < A_MODE_INFO.len() {
-            let pi = &A_MODE_INFO[usize::from(e_mode)];
+            let pi = mode_info(e_mode);
             let pm = &mut self.mode;
             pm.e_mode = e_mode;
             if pi.e_csep != 0 {
@@ -1842,7 +1853,7 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
     let plain = p.mode.auto_eqp == 0
         && p.m_stats == 0
         && p.mode.scanstats_on == 0
-        && A_MODE_INFO[usize::from(p.mode.e_mode)].e_style != qrf::QRF_STYLE_COUNT;
+        && mode_info(p.mode.e_mode).e_style != qrf::QRF_STYLE_COUNT;
     // Statements that produce no rows and take no parameters go through the engine's batch
     // executor: the observable behaviour is the same, error classification included.
     // (with `PRAGMA count_changes` on, INSERT / UPDATE / DELETE return a row: not a batch)
@@ -1896,7 +1907,7 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
     if p.mode.e_mode == MODE_INSERT && p.has_flag(SHFLG_PRESERVE_ROWID) {
         spec.b_titles = QRF_YES;
     }
-    let e_style = A_MODE_INFO[usize::from(p.mode.e_mode)].e_style;
+    let e_style = mode_info(p.mode.e_mode).e_style;
     if p.mode.b_auto_screen_width {
         spec.n_screen_width = p.screen_width().min(i32::from(i16::MAX)) as i16;
     }
