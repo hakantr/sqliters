@@ -3960,6 +3960,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                     if p.src(tab_list).a[j].jointype as i32 & (JT_LEFT | JT_RIGHT) == 0 {
                         let (wh, cur) = (p.s(sel).p_where, p.src(tab_list).a[j].i_cursor);
                         clear_outer_on_expr(p, wh, cur);
+                        crate::flatten::unwrap_if_null_row(p, sel, cur); // (trunk d758154)
                     }
                     if p.src(tab_list).a[j].jointype as i32 & JT_RIGHT != 0 {
                         break;

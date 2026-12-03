@@ -382,7 +382,8 @@ fn subst_expr(p: &mut Parse, x: &mut SubstContext, e: ExprId) -> ExprId {
     if p.e(e).has(EP_OuterON | EP_InnerON) && p.e(e).w == x.i_table {
         p.em(e).w = x.i_new_table;
     }
-    if p.e(e).op == TK_COLUMN && p.e(e).i_table == x.i_table && !p.e(e).has(EP_FixedCol) {
+    // (trunk d758154) "&& pSubst->pEList!=0": no substitution in unwrap mode
+    if p.e(e).op == TK_COLUMN && p.e(e).i_table == x.i_table && x.p_e_list.nn() && !p.e(e).has(EP_FixedCol) {
         let i_column = p.e(e).i_column as usize;
         let mut copy = p.l(x.p_e_list).a[i_column].p_expr;
         if sqlite3_expr_is_vector(p, copy) {
@@ -431,9 +432,15 @@ fn subst_expr(p: &mut Parse, x: &mut SubstContext, e: ExprId) -> ExprId {
         return new;
     }
     if p.e(e).op == TK_IF_NULL_ROW && p.e(e).i_table == x.i_table {
+        if x.p_e_list.is_null() {
+            // Unwrap mode. See unwrapIfNullRow(). (trunk d758154)
+            let inner = p.e(e).p_left;
+            p.em(e).p_left = ExprId::NULL;
+            return subst_expr(p, x, inner);
+        }
         p.em(e).i_table = x.i_new_table;
     }
-    if p.e(e).op == TK_AGG_FUNCTION && p.e(e).op2 as i32 >= x.n_sel_depth {
+    if p.e(e).op == TK_AGG_FUNCTION && x.p_e_list.nn() && p.e(e).op2 as i32 >= x.n_sel_depth {
         p.em(e).op2 -= 1;
     }
     let l = p.e(e).p_left;
@@ -461,6 +468,23 @@ fn subst_expr(p: &mut Parse, x: &mut SubstContext, e: ExprId) -> ExprId {
         subst_expr_list(p, x, ob);
     }
     e
+}
+
+/// `unwrapIfNullRow(pParse, p, iCur)` (trunk d758154): the flattener wraps each substituted
+/// expression in a TK_IF_NULL_ROW operator when the subquery being flattened is on the
+/// NULL-able side of an outer join. When OUTER JOIN strength reduction removes the NULL-able
+/// status from the table at iCur, remove all of the TK_IF_NULL_ROW wrappers for iCur from the
+/// entire SELECT statement p (substExpr's unwrap mode: a SubstContext without pEList).
+pub(crate) fn unwrap_if_null_row(p: &mut Parse, sel: SelectId, i_cur: i32) {
+    let mut x = SubstContext {
+        i_table: i_cur,
+        i_new_table: i_cur,
+        is_outer_join: false,
+        n_sel_depth: 0,
+        p_e_list: ExprListId::NULL,
+        p_c_list: ExprListId::NULL,
+    };
+    subst_select(p, &mut x, sel, false);
 }
 
 /// `substExprList(pSubst, pList)`
