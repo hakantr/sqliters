@@ -74,3 +74,21 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
   - Kapananlar: 5 `group64_registered_binary_*reindex*` (d7'den sonraki düzeltme).
   - Yeni 1: `src/lib.rs - libversion` doctest'i hâlâ "3.54.1" bekliyordu; sürüm 3.55.0. Beklenti güncellendi.
   - Yeni 2: `group65_rename_column_reparses_partial_indexes_with_temp_binding`. Beklentileri 3.54.1'e aitti: trunk C, beş durumun hepsinde ALTER'ı hatasız yapıyor. ALTER makineye geçince Rust da aynı sonucu veriyor; beklentiler C trunk'a göre güncellendi (`alter-trunk` dalı).
+
+## d9 (2026-12-03, `dc9f7f4`; ALTER makinede, pragma tabloları C yolunda, OP_SqlExec P1&1, 4acc047, şema önde kalması, minWriteFileFormat)
+
+- **Tcl:** C ile tam eşit dosya 827 (d8: 819).
+  - Yeni eşitlenenler: alter3, altercol, altercons, altercons3, alterdropcol3, altertab3, altertrig, corruptE.
+  - İlerleyenler: intreal 55 → 56/62, strict1 71 → 73/74.
+  - Kötüleşen yok. corruptC'nin alt test sayısı rastgele kısmından dolayı her koşuda değişiyor; başarısız alt test 2'den 1'e indi.
+- **Motora düşen deyim:** 2101 → 925.
+  - Kalkanlar: "not routed: AlterTable" (1069 deyim, 68 dosya) ve "fallback: opcode SqlExec" (130 deyim, 26 dosya).
+  - En büyük kalanlar: yetkilendirici (259 deyim, 14 dosya) ve hata senaryolarındaki "not routed" SELECT/INSERT/UPDATE/DELETE.
+  - Ayrıntı: `target/c-ref-runs/d9-routes.md`.
+- **Süre:** dosya sürelerinin toplamı 19721 → 21304 sn, duvar saati 4576 sn. Karşılaştırılamaz: denetimin büyük kısmında makinede başka bir projenin yaklaşık 49 çekirdeklik işi koştu (yük ortalaması 65). Zaman aşımı olmadı.
+- **`cargo test`:** 80 başarısızlık (d8: 84); yeni yok.
+  - Kapananlar: altertrig, `c_align_h3_tests::alter_rename_table_and_column_1024`, `group65_rename_column_reparses_partial_indexes_with_temp_binding`, `step4a_reference_tcl_suites_altertrig_alterdropcol_and_attach4`.
+- **Ham sonuçlar:** `target/c-ref-runs/d9/`, `d9.tsv`, `d9-routes.md`, `d9-cargo-test.log`; ikililer `target/c-ref-runs/bin/d9/`.
+- **d9'dan sonra** (`c01-ic-ice` dalında yapıldı, sonra `tek-c-yolu`'ya alındı):
+  - check_type (4cbb779), VRename (40f62fa), fts5 4259cf5 (c624cc8), mTrace (514dfd5), PRAGMA optimize (964a419), bbe31d3 (7eacecc).
+  - Bu adımlarda ayrıca: fts5alter, busy ve securedel2 C ile tam eşit oldu; strict1 74/74.

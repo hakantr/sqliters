@@ -13,7 +13,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d8 (819 dosya C ile tam eşit; `cargo test` 84 başarısızlık), `benchmarks/tek-c-yolu/denetim.md`. d8'den sonra 8 açık kapandı; d9 sırada.
+- **Son tek yol denetimi:** d9 (`dc9f7f4`): 827 dosya C ile tam eşit; `cargo test` 80 başarısızlık; motora düşen deyim 925. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de. d9'dan sonra 6 açık kapandı (4cbb779 … 7eacecc).
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -39,7 +39,15 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - VACUUM'un `execSql`'i;
    - ALTER'ın 5. adımı: motorun ALTER'ının silinmesi; ayrıca F1.6 yetkilendirici de gerekiyor.
    - Sayaç (wt-alter1 rotaları): "fallback: opcode SqlExec" 9 dosya, "opcode VRename" 8 dosya, "sqlite_check_type" 2 dosya.
-   - Yapılanlar: `OP_SqlExec` P1&1 (6db3cb4); pragma sanal tablolarının PRAGMA'sı C yolunda (0d95489, 07c0e07). Pragma tablosunda kalan: makinenin koşamadığı program ve SQLITE_SCHEMA sonrası yeniden hazırlama motora gidiyor.
+   - Yapılanlar:
+     - `OP_SqlExec` P1&1 (6db3cb4) ve P1 0/2, yani `PRAGMA optimize` (964a419);
+     - pragma sanal tablolarının PRAGMA'sı C yolunda (0d95489, 07c0e07);
+     - `sqlite_check_type` (4cbb779);
+     - `OP_VRename` (40f62fa).
+   - Kalanlar:
+     - VACUUM'un `execSql`'i (büyük iş: `sqlite3BtreeCopyFile` ve backup çekirdeğinin iki btree üzerinde çalışması gerekiyor);
+     - iç içe deyimlerin trace/profile olayları;
+     - pragma tablosunda SQLITE_SCHEMA sonrası yeniden hazırlama.
 2. **Diğer kalanlar (sayaç: `target/c-ref-runs/d6-routes.md`, deyim örnekleri `SQLITERS_ROUTE_SQL=1` ile):**
    - "generator: sqlite_stat1 was written and not re-read by ANALYZE" (100 deyim);
    - ~~`rtreecheck()`~~: 2026-12-03'te makineye alındı (ikinci deneme). Fonksiyon `call_function` yolundan çağrılıyordu.
@@ -52,11 +60,18 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - Son tam denetim: d7. Sonraki tam denetim 5–9 adım sonra. Denetim sırasında makinede başka ağır iş koşulmaz; süre karşılaştırması bozuluyor.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
    - Paralel geliştirme gerekirse ayrı worktree (`sqlite` için sembolik bağ; test ikilileri `target/c-ref-runs/bin/<etiket>/` altında birlikte).
-4. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d8-cargo-fails.txt` (84). ALTER makineye geçince çıkan yeni başarısızlıklar düzeltildi (ce52ad2, 0d95489, 1e668a7, b5f65c3, 07c0e07); 2026-12-03 koşusunda 80.
+4. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d9-cargo-fails.txt` (80).
 
 ## Yarım iş
 
-Yok. ALTER portunun 1–4. adımları tamam (3ace9e1 … 695cf7a); C-01'in ilk parçaları `OP_SqlExec` (P1&1, 6db3cb4) ve pragma tabloları (0d95489) makinede.
+F1.6 (yetkilendirici) başladı; `c01-ic-ice` worktree'sinde (`../sqliters-wt`), commit'lenmemiş.
+- `crates/sqliters-codegen/src/auth.rs` (auth.c portu), `Parse.z_auth_context` ve `Host::authorize` eklendi; henüz derlenmiyor.
+- Sonraki adımlar:
+  - çağrı noktaları (C'de yaklaşık 50: build.c 14, alter.c 6, select.c 4, trigger.c 4, resolve.c 3, insert.c 3, …);
+  - `xAuth`'un geçici kapatıldığı yerler (build.c 3289, prepare.c 399, alter.c);
+  - `zAuthContext` atamaları (select.c 4719 ve 8505, resolve.c 2021, trigger.c 1345);
+  - çekirdekte `EngineHost::authorize` (`AuthorizerSlot`'un `&self` ile çağrılabilmesi);
+  - sonra yönlendirmedeki "fallback: authorizer" ve `authorizer.is_some()` retlerinin kaldırılması.
 
 ## Karar bekleyen konular
 
