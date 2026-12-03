@@ -5024,6 +5024,19 @@ fn expr_list_is_no_affinity(p: &mut Parse, row: ExprListId) -> bool {
 ///       uses (see function sqlite3SubqueryColumnTypes() in select.c) to determine the
 ///       effective affinity of result columns for sub-queries within FROM clauses and for
 ///       CTEs.
+///
+///    e) (trunk a8bdc0b) The new row, or the row that would become the first row of the
+///       co-routine, contains a COLLATE operator. This ensures that the columns of a
+///       co-routine never have a collation sequence (see multiSelectCollSeq() in select.c).
+///       Each explicit COLLATE in a VALUES clause is instead part of an ordinary SELECT in a
+///       UNION ALL compound, where it is available when the collation sequence for a
+///       compound SELECT column is determined.
+/// `exprListHasCollate(pRow)` (trunk a8bdc0b): true if any expression in the list contains
+/// a COLLATE operator.
+fn expr_list_has_collate(p: &Parse, row: ExprListId) -> bool {
+    p.l(row).a.iter().any(|it| p.e(it.p_expr).flags & EP_Collate != 0)
+}
+
 pub fn sqlite3_multi_values(p: &mut Parse, left: SelectId, row: ExprListId) -> SelectId {
     let mut left = left;
     if left.is_null() {
@@ -5037,6 +5050,8 @@ pub fn sqlite3_multi_values(p: &mut Parse, left: SelectId, row: ExprListId) -> S
             let el = p.s(left).p_e_list;
             expr_list_is_no_affinity(p, el)
         })
+        || expr_list_has_collate(p, row) // condition (e) above
+        || (left_n_src == 0 && expr_list_has_collate(p, p.s(left).p_e_list))
         || p.e_parse_mode != PARSE_MODE_NORMAL as u8
     {
         // The co-routine method cannot be used. Fall back to UNION ALL.
@@ -5089,9 +5104,8 @@ pub fn sqlite3_multi_values(p: &mut Parse, left: SelectId, row: ExprListId) -> S
                 let r = p.sm(ret);
                 r.p_prior = prior;
                 r.op = op;
-                if prior.nn() {
-                    r.sel_flags |= SF_Values;
-                }
+                // (trunk a8bdc0b) "pRet->selFlags |= SF_Values;" whether or not there is a prior
+                r.sel_flags |= SF_Values;
             }
             p.sm(left).p_prior = SelectId::NULL;
             p.sm(left).op = TK_SELECT;

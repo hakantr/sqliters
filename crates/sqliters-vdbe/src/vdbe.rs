@@ -4894,11 +4894,17 @@ impl Vdbe {
                         let m = &mut self.a_mem[i];
                         m.apply_affinity(aff);
                         if aff == SQLITE_AFF_REAL && m.flags & MEM_INT != 0 {
-                            // (3.54.1: OP_Affinity makes the integer a MEM_Real; MEM_IntReal
-                            // is set by OP_MakeRecord's affinity string and by OP_TypeCheck)
-                            m.r = m.i as f64;
-                            m.flags |= MEM_REAL;
-                            m.flags &= !(MEM_INT | MEM_STR);
+                            // (trunk 581417a) "For REAL affinity, if P5 is non-zero and the
+                            // value is an integer that fits in 6 bytes ..., mark the value as
+                            // MEM_IntReal. Otherwise ... convert the value to a Mem_Real value."
+                            if op.p5 != 0 && m.i <= 140_737_488_355_327 && m.i >= -140_737_488_355_328 {
+                                m.flags |= MEM_INT_REAL;
+                                m.flags &= !MEM_INT;
+                            } else {
+                                m.r = m.i as f64;
+                                m.flags |= MEM_REAL;
+                                m.flags &= !(MEM_INT | MEM_STR);
+                            }
                         }
                         i += 1;
                     }

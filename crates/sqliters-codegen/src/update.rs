@@ -618,7 +618,9 @@ pub fn sqlite3_update(
         if n_change_from == 0 {
             sqlite3_expr_code(p, row_id_expr, reg_new_rowid);
         } else {
-            p.v.add_op3(OP_Column, i_eph, i_rowid_expr, reg_new_rowid);
+            // (trunk 2a63967) "int nOff = (isView ? pTab->nCol : 0);"
+            let n_off = if is_view { p.tab(tab).a_col.len() as i32 } else { 0 };
+            p.v.add_op3(OP_Column, i_eph, n_off + i_rowid_expr, reg_new_rowid);
         }
         p.v.add_op1(OP_MustBeInt, reg_new_rowid);
         sqlite3_may_abort(p);
@@ -651,7 +653,19 @@ pub fn sqlite3_update(
     // associated with columns that are (a) not modified by this UPDATE statement and (b)
     // not accessed by new.* references. The values for those columns are loaded after the
     // BEFORE triggers are run.
-    let newmask = crate::trigger::sqlite3_trigger_colmask(p, &trigger, changes, 1, TRIGGER_BEFORE, tab, on_error);
+    let mut newmask = crate::trigger::sqlite3_trigger_colmask(p, &trigger, changes, 1, TRIGGER_BEFORE, tab, on_error);
+    // (trunk 13aaeee) "If a BEFORE trigger reads a generated column via new.*, then we do not
+    // know exactly which columns are needed, so load them all"
+    if newmask != 0 && (p.tab(tab).tab_flags & TF_HasGenerated) != 0 {
+        for i in 0..p.tab(tab).a_col.len() {
+            if (p.tab(tab).a_col[i].col_flags & COLFLAG_GENERATED as u16) != 0
+                && (newmask & (1u32 << i.min(31))) != 0
+            {
+                newmask = 0xffff_ffff;
+                break;
+            }
+        }
+    }
     let mut k = reg_new;
     for i in 0..n_col as i32 {
         if i == p.tab(tab).i_p_key as i32 {

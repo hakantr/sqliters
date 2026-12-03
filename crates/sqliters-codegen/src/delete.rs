@@ -631,7 +631,12 @@ pub fn sqlite3_generate_index_key_full(
             }
         }
         sqlite3_expr_code_load_index_column(p, idx, i_data_cur, j, reg_base + j);
-        if p.idx(idx).ai_column[j as usize] >= 0 {
+        // (trunk fb0878a) not for a VIRTUAL generated column, whose value is computed
+        let i_tab_col = p.idx(idx).ai_column[j as usize];
+        if i_tab_col >= 0 && {
+            let t = p.idx(idx).p_table;
+            (p.tab(t).a_col[i_tab_col as usize].col_flags & COLFLAG_VIRTUAL as u16) == 0
+        } {
             // If the column affinity is REAL but the number is an integer, then it might be
             // stored in the table as an integer (using a compact representation) then
             // converted to REAL by an OP_RealAffinity opcode. But we are getting ready to

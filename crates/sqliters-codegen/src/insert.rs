@@ -37,6 +37,9 @@ pub fn sqlite3_table_affinity_str(p: &Parse, tab: TableId) -> Vec<u8> {
 /// coded). STRICT tables get an OP_TypeCheck instead.
 pub fn sqlite3_table_affinity(p: &mut Parse, tab: TableId, i_reg: i32) {
     if p.tab(tab).tab_flags & TF_Strict != 0 {
+        // (trunk 52acf77) "OP_TypeCheck can raise an SQLITE_CONSTRAINT_DATATYPE error after
+        // some rows have already been changed."
+        crate::build::sqlite3_may_abort(p);
         if i_reg == 0 {
             // Move the previous opcode (which should be OP_MakeRecord) forward by one slot
             // and insert a new OP_TypeCheck where the current OP_MakeRecord is.
@@ -64,6 +67,8 @@ pub fn sqlite3_table_affinity(p: &mut Parse, tab: TableId, i_reg: i32) {
     if i != 0 {
         if i_reg != 0 {
             p.v.add_op4(OP_Affinity, i_reg, i, 0, P4::Dynamic(z));
+            // (trunk 581417a) REAL values that fit in 6 bytes stay MEM_IntReal
+            p.v.change_p5(1);
         } else {
             p.v.change_p4(-1, P4::Dynamic(z));
         }
@@ -351,7 +356,11 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
     // If the Select object is really just a simple VALUES() list with a single row (the
     // common case) then keep that one row of values and discard the other (unused) parts of
     // the pSelect object
-    if select.nn() && (p.s(select).sel_flags & SF_Values) != 0 && p.s(select).p_prior.is_null() {
+    if select.nn()
+        && (p.s(select).sel_flags & SF_Values) != 0
+        && p.s(select).p_prior.is_null()
+        && p.src(p.s(select).p_src).a.is_empty() // (trunk a8bdc0b) "pSelect->pSrc->nSrc==0"
+    {
         list = p.s(select).p_e_list;
         p.sm(select).p_e_list = ExprListId::NULL;
         select = SelectId::NULL;
@@ -1254,7 +1263,17 @@ pub fn sqlite3_generate_constraint_checks(
         if upsert.nn() {
             upsert_clause = sqlite3_upsert_of_index(p, upsert, IndexId::NULL);
             if upsert_clause.nn() {
-                on_error = if !p.up(upsert_clause).is_do_update { OE_Ignore } else { OE_Update };
+                if !p.up(upsert_clause).is_do_update {
+                    on_error = OE_Ignore; // DO NOTHING is the same as INSERT OR IGNORE
+                } else {
+                    on_error = OE_Update; // DO UPDATE
+                    // (trunk 90ab1c8) "The excluded.* values used by the DO UPDATE must have
+                    // column affinity applied before the rowid conflict check."
+                    if !b_affinity_done {
+                        sqlite3_table_affinity(p, tab, reg_new_data + 1);
+                        b_affinity_done = true;
+                    }
+                }
             }
             if upsert_clause != upsert {
                 // The first ON CONFLICT clause has a conflict target other than the IPK. We
@@ -1348,6 +1367,14 @@ pub fn sqlite3_generate_constraint_checks(
             b_affinity_done = true;
         }
         let i_this_cur = i_idx_cur + ix as i32;
+
+        // (trunk d785a12) If an OE_Replace resolution earlier in the constraint checks may
+        // have already deleted a conflicting row, and evaluating the partial index WHERE
+        // clause or an indexed expression for this index might raise an error, then a
+        // statement journal may be required to undo the deletion.
+        if seen_replace && (p.idx(idx).p_part_idx_where.nn() || p.idx(idx).a_col_expr.nn()) {
+            crate::build::sqlite3_multi_write(p);
+        }
 
         // Skip partial indices for which the WHERE clause is not true
         let part = p.idx(idx).p_part_idx_where;
@@ -1751,6 +1778,9 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
     if p.src(s.p_src).a[0].is_subquery {
         return false; // FROM clause cannot contain a subquery
     }
+    if p.src(s.p_src).a[0].is_indexed_by {
+        return false; // (trunk f157fe7) FROM clause cannot have an INDEXED BY clause
+    }
     if s.p_where.nn() {
         return false; // SELECT may not have a WHERE clause
     }
@@ -1886,9 +1916,10 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
     if p.tab(dest).p_check.nn() && (p.db.m_db_flags & DBFLAG_Vacuum as u32) == 0 && !xfer_compatible_check(p, dest, src) {
         return false; // Tables have different CHECK constraints. Ticket #2252
     }
-    // Disallow the transfer optimization if the destination table constrains any foreign
-    // key constraints. This is so the required FK checks are performed.
-    if (p.db.flags & SQLITE_ForeignKeys) != 0 && !p.tab(dest).p_fkey.is_empty() {
+    // Disallow the transfer optimization if foreign key processing is enabled and the
+    // destination table is either the child or the parent of any foreign key constraint.
+    // (trunk 937a885)
+    if crate::fkey::sqlite3_fk_required(p, dest, None, false) != 0 {
         return false;
     }
     if (p.db.flags & SQLITE_CountRows) != 0 {
