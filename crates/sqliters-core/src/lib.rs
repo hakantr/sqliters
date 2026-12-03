@@ -14982,6 +14982,9 @@ impl Statement {
                 || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
                 || !self.slot_cookies_changed(inner) && !late_drop_op_tx;
             if self.mode == PrepareMode::V1 {
+                // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
+                // SQLITE_SCHEMA, no statement runs)
+                self.last_execution_path = "pre-vm";
                 self.c_v1_expired_before_run = expired_before_run;
                 // A slot-cookie mismatch reaches OP_Transaction, which sets expired
                 // for subsequent steps. The first step transfers an execution error.
