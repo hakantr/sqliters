@@ -76,3 +76,45 @@ fn upsert_excluded_columns_have_their_column_affinity_and_collation() {
     assert_eq!(text_of(&conn, "SELECT n FROM t8"), "updated");
     assert_eq!(text_of(&conn, "SELECT x FROM t9"), "integer11");
 }
+
+fn rows_of(conn: &Connection, sql: &str) -> String {
+    let r = conn.query(sql, &[]).unwrap();
+    r.rows
+        .iter()
+        .map(|row| {
+            row.values()
+                .iter()
+                .map(|v| match v {
+                    Value::Text(s) => s.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Trunk d85e405 (select.c sqlite3ConvertedOrderByColl): when a COLLATE term in the ORDER BY of
+/// a compound turns it into a subquery, the other ORDER BY terms keep the collation of their
+/// result column (misc002.sql 2800-2805). The values below are what C gives.
+#[test]
+fn converted_compound_order_by_keeps_column_collations() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute("CREATE TABLE t1(c0 TEXT COLLATE NOCASE, c1 TEXT)").unwrap();
+    conn.execute("INSERT INTO t1 VALUES('a','1'),('B','2'),('c','3')").unwrap();
+    for (sql, want) in [
+        ("SELECT 'D','x' UNION SELECT c0,c1 FROM t1 ORDER BY 1 DESC, 2 COLLATE BINARY", "D|x c|3 B|2 a|1"),
+        (
+            "SELECT 'D','x' UNION SELECT 'e','y' UNION SELECT c0,c1 FROM t1 ORDER BY 1 DESC, 2 COLLATE BINARY",
+            "e|y D|x c|3 B|2 a|1",
+        ),
+        (
+            "SELECT 'D','x' UNION SELECT c0,c1 FROM t1 EXCEPT SELECT 'q','q' ORDER BY 1, 2 COLLATE BINARY",
+            "a|1 B|2 c|3 D|x",
+        ),
+        ("SELECT 'D','x' UNION SELECT c0,c1 FROM t1 ORDER BY 1 COLLATE BINARY DESC", "c|3 a|1 D|x B|2"),
+    ] {
+        assert_eq!(rows_of(&conn, sql), want, "{sql}");
+    }
+}

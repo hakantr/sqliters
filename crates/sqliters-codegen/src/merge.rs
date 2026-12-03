@@ -35,6 +35,30 @@ pub(crate) fn multi_select_coll_seq(p: &mut Parse, sel: SelectId, i_col: i32) ->
     ret
 }
 
+/// `sqlite3ConvertedOrderByColl(pParse, pSub, pOrderBy)` (select.c 2703, trunk d85e405): called
+/// by the name resolver for a SELECT statement created by convertCompoundSelectToSubquery() -
+/// one with the SF_Converted flag set. `sub` is the compound sub-query and `order_by` the
+/// ORDER BY clause of the outer query, which has already been resolved against `sub`. This
+/// function adds TK_COLLATE wrappers around any ORDER BY terms that require them.
+pub(crate) fn sqlite3_converted_order_by_coll(p: &mut Parse, sub: SelectId, order_by: ExprListId) {
+    if p.in_rename_object() {
+        return;
+    }
+    for i in 0..p.l(order_by).a.len() {
+        let (e, i_col) = {
+            let it = &p.l(order_by).a[i];
+            (it.p_expr, it.i_order_by_col as i32 - 1)
+        };
+        if p.e(e).has(EP_Collate) {
+            continue;
+        }
+        if let Some(coll) = multi_select_coll_seq(p, sub, i_col) {
+            let ne = crate::expr::sqlite3_expr_add_collate_string(p, e, &coll.name);
+            p.lm(order_by).a[i].p_expr = ne;
+        }
+    }
+}
+
 /// `multiSelectByMergeKeyInfo(pParse, p, nExtra)`: the ORDER BY clause of the select statement
 /// `sel` (which is a compound) is used to build a KeyInfo for the merge: each term gets the
 /// collating sequence of the corresponding result column (an explicit COLLATE operator is

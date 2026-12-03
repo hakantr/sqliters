@@ -1644,6 +1644,10 @@ fn resolve_select_step(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
             // SELECT now sorts the compound's result using the specified collation.
             p.sm(s).p_order_by = p.s(sub).p_order_by;
             p.sm(sub).p_order_by = ExprListId::NULL;
+            let ob = p.s(s).p_order_by;
+            if ob.nn() {
+                crate::merge::sqlite3_converted_order_by_coll(p, sub, ob);
+            }
         }
 
         // Process the ORDER BY clause for singleton SELECT statements. The ORDER BY clause
