@@ -152,7 +152,7 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 - [ ] **Y-03 Tcl sarmalayıcıları.** `window1` (T-03), `with2`, `json502`, `altertrig` (T-02), `tempdb2` (T-05), `fts5limits`, `fts5secure`, `collate7` (`test_collation_v2_comparator_and_destructor_order`).
 - [ ] **Y-04** `step4b_before_after_firing_order_old_new_rowid_affinities_generated_and_counters` (tetikleyici sayaçları).
 - [ ] **Y-05** `test_without_rowid_virtual_table_single_and_composite_pk` (sanal tablo hatası beklenirken `Ok`).
-- [x] **Y-02 3.54.1 beklentisi taşıyan `cargo test` testleri.** Kapandı: her senaryo trunk C kütüphanesiyle (UTF-8, UTF-16le, UTF-16be) koşulup beklentiler C'den alındı. 15 FK testi (e4c5d82), bea52d9 adım sayıları (a4208ba), "Inf" (c7f7267), REAL -0.0 (4781475). Tarih testleri `assert_rows_match_c` ile C'ye bağlandı (b6972d1).
+- [x] **Y-06 3.54.1 beklentisi taşıyan `cargo test` testleri.** Kapandı: her senaryo trunk C kütüphanesiyle (UTF-8, UTF-16le, UTF-16be) koşulup beklentiler C'den alındı. 15 FK testi (e4c5d82), bea52d9 adım sayıları (a4208ba), "Inf" (c7f7267), REAL -0.0 (4781475). Tarih testleri `assert_rows_match_c` ile C'ye bağlandı (b6972d1). (Bu commit'lerin iletileri maddeye yanlışlıkla "Y-02" diyor.)
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
 - [ ] **M-01** VM sayaçları: `stmt_status` VM_STEP/SORT/AUTOINDEX, `sqlite_search_count`, `sqlite_found_count`, FULLSCAN_STEP. Testler: where, where9, autoindex1, fkey2-15, interrupt, notnull2, nulls1, pushdown, incrblob-2.x.9, rowid-4.5, like-9.2/10.x.

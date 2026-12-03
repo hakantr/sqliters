@@ -56,7 +56,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 6. **Ölçüm.**
    - Tam denetim 5–9 adımda bir. Denetim sırasında makinede başka ağır iş koşulmaz; o sırada geliştirme ayrı worktree'de `nice -n 19`, `-j 4` ve `JOBS=3` ile yapılır.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
-7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d11-cargo-fails.txt` (58). 3.54.1 beklentisi taşıyan testler (Y-02) güncellendi.
+7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d11-cargo-fails.txt` (58). 3.54.1 beklentisi taşıyan testler (Y-06) güncellendi.
 8. **Port edilmemiş trunk farkları** (`docs/YOL_HARITASI.md` F2 listesi). Kalan: shell.c.in'in küçük kalanı (F2.5) ve listede işaretsiz dosyalar. Tamamlanan bu oturumda: LIKE (8693e4b), AtoF "Inf" (0207ac0), fkey.c (d363875), insert/update/delete (98a5ccf), 83a2765 (85fbec4), dbad999 (9189dac), gencol (4fb6b95), regexp (33b5c73), decimal (f5263c1), date.c (34e6193), F2.5 kabuk (3374f95).
 9. **CLI betik testleri (K-06):** `tools/c-ref/run-sql.sh`. F2.5'in büyük kısmı port edildi (3374f95). Kalanlar çoğunlukla çekirdekte: C-36, C-37, C-39, C-41 (C-38, C-40, C-42, C-43, C-44 kapandı).
 
