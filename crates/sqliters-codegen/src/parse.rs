@@ -1020,9 +1020,11 @@ impl YyParser {
                     // constants 0 (false) and 1 (true), respectively. Except, do not apply
                     // this optimization if expr1 contains a function because that function
                     // might be an aggregate.
-                    let p_b = sqlite3_expr(p, TK_STRING, Some(if b_not { "true" } else { "false" }));
-                    sqlite3_expr_id_to_true_false(p, p_b);
+                    let p_b = sqlite3_expr_int32(p, b_not as i32);
                     if !p.e(lhs).has(EP_HasFunc) {
+                        if p_b.nn() {
+                            p.em(p_b).op2 = 1;
+                        }
                         // sqlite3ExprUnmapAndDelete(pParse, A)
                         if p.in_rename_object() {
                             crate::rename::sqlite3_rename_expr_unmap(p, lhs);
@@ -1037,7 +1039,7 @@ impl YyParser {
                     let mut e;
                     if n_rhs == 1
                         && sqlite3_expr_is_constant(p, p_rhs) != 0
-                        && p.e(p_rhs).op != TK_COLLATE
+                        && !p.e(p_rhs).has(EP_Collate)
                         && p.e(lhs).op != TK_VECTOR
                     {
                         let r = sqlite3_p_expr(p, TK_UPLUS, p_rhs, ExprId::NULL);
