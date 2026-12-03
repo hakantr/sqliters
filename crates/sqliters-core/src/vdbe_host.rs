@@ -5203,7 +5203,7 @@ fn finish_write_vm(
         Err(e)
             if vm.n_fk_constraint != 0
                 && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
-                && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full) =>
+                && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full | ErrorCode::TooBig) =>
         {
             Err(sqliters_vdbe::vdbe::fk_error())
         }
@@ -5239,7 +5239,7 @@ fn finish_write_vm(
         if vm.prog.change_cnt_on
             && let Err(e) = &r
             && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
-            && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full)
+            && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full | ErrorCode::TooBig)
         {
             let n = vm.n_change;
             host.set_changes(n);

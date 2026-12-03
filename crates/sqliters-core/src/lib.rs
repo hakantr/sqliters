@@ -3152,15 +3152,15 @@ impl ConnectionInner {
         }
 
         // vdbeaux.c `sqlite3VdbeHalt`, "special errors": SQLITE_IOERR and SQLITE_INTERRUPT of a
-        // write statement roll the whole transaction back; SQLITE_NOMEM and SQLITE_FULL roll
-        // back the statement when it has a statement journal (`p->usesStmtJournal`), else the
-        // whole transaction. Every other error keeps its action (ABORT unless a constraint or
+        // write statement roll the whole transaction back; SQLITE_NOMEM, SQLITE_FULL and (trunk
+        // 6eaef90) SQLITE_TOOBIG roll back the statement when it has a statement journal
+        // (`p->usesStmtJournal`), else the whole transaction. Every other error keeps its action (ABORT unless a constraint or
         // RAISE said FAIL / ROLLBACK); an ABORT without a statement journal rolls nothing back.
         let has_stmt_journal = snap.stmt_sp_slot.is_some_and(|sp| sp != ELIDED_STMT_SP)
             && (!self.is_autocommit() || summary.other_writers > 0);
         let effective_effect = match err.code {
             ErrorCode::IoErr | ErrorCode::Interrupt => ConflictResolutionEffect::Rollback,
-            ErrorCode::NoMem | ErrorCode::Full => {
+            ErrorCode::NoMem | ErrorCode::Full | ErrorCode::TooBig => {
                 if has_stmt_journal {
                     ConflictResolutionEffect::Abort
                 } else {
@@ -3198,7 +3198,7 @@ impl ConnectionInner {
                 // sqlite3RollbackAll(db, SQLITE_OK).
                 let special = matches!(
                     err.code,
-                    ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::NoMem | ErrorCode::Full
+                    ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::NoMem | ErrorCode::Full | ErrorCode::TooBig
                 );
                 let trip_code = if !special && was_autocommit && summary.other_writers == 0 {
                     0
