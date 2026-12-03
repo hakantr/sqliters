@@ -1228,7 +1228,10 @@ impl<'a> Parser<'a> {
         // Read zero or more type words plus optional `(N)` or `(N, M)` precision
         while !self.at(TokenKind::Comma)
             && !self.at(TokenKind::Rp)
-            && !self.is_column_constraint_start()
+            // GENERATED has no action of its own in the typename states, so lempar.c's
+            // yy_find_shift_action falls back to ID (%fallback) and it is a type word there:
+            // `a integer generated always, b`. Only after a constraint does it start `ccons`.
+            && (!self.is_column_constraint_start() || self.at(TokenKind::Generated))
             && !self.at(TokenKind::Eof)
             && !self.at(TokenKind::Semi)
         {
