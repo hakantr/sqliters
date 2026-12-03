@@ -908,6 +908,10 @@ pub(crate) struct ActiveLease {
     /// positioned on a row of: it is a SELECT that streams its rows from them and has
     /// returned a row without having finished.
     pub(crate) vtab_cursors: Vec<u64>,
+    /// The tables (database, root page) the statement's program, or one of its trigger
+    /// sub-programs, opens a write cursor on (`vdbeProgramOpensWriter`): set for a statement
+    /// that runs C's program
+    pub(crate) write_roots: Vec<(usize, u32)>,
 }
 
 #[inline]
@@ -966,6 +970,7 @@ impl ActivityTracker {
             read_instances: SmallInstVec::new(),
             write_instances: SmallInstVec::new(),
             vtab_cursors: Vec::new(),
+            write_roots: Vec::new(),
         };
         if let Some(slot) = self.leases.iter_mut().find(|(hid, _)| *hid == id) {
             slot.1 = lease;
@@ -993,6 +998,7 @@ impl ActivityTracker {
             read_instances,
             write_instances,
             vtab_cursors: Vec::new(),
+            write_roots: Vec::new(),
         };
         if let Some(slot) = self.leases.iter_mut().find(|(hid, _)| *hid == id) {
             slot.1 = lease;
@@ -1018,6 +1024,25 @@ impl ActivityTracker {
                 lease.is_reader = true;
             }
         }
+    }
+
+    /// Records the tables statement `id` opens write cursors on (its C program).
+    #[inline]
+    pub(crate) fn set_write_roots(&mut self, id: HandleId, roots: Vec<(usize, u32)>) {
+        if let Some((_, lease)) = self.leases.iter_mut().find(|(hid, _)| *hid == id) {
+            lease.write_roots = roots;
+        }
+    }
+
+    /// The tables the other running statements open write cursors on.
+    pub(crate) fn other_write_roots(&self, exclude: HandleId) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        for (hid, lease) in &self.leases {
+            if *hid != exclude {
+                out.extend_from_slice(&lease.write_roots);
+            }
+        }
+        out
     }
 
     /// Records the virtual tables statement `id` now has a positioned cursor on.
@@ -16324,6 +16349,10 @@ impl Statement {
                     initial_insts.clone(),
                     initial_insts.clone(),
                 );
+                if let Some(p) = machine_write_ref {
+                    inner.activity.set_write_roots(hid, p.open_write_roots());
+                }
+                stmt_tx.other_write_roots = inner.activity.other_write_roots(hid);
                 let summary = inner.activity.summary_excluding(hid, &inner.db_set);
 
                 if let Err(e) = inner.check_any_interrupted() {

@@ -3476,6 +3476,16 @@ impl WriteHost<'_, '_> {
 }
 
 impl VdbeHost for WriteHost<'_, '_> {
+    /// `db->nVdbeRead>1`
+    fn other_statement_reading(&self) -> bool {
+        self.ctx.activity.other_readers > 0
+    }
+
+    /// `sqlite3VdbeOtherWriter(db, p, iRoot, iDb)`
+    fn other_writer(&self, i_root: u32, i_db: usize) -> bool {
+        self.ctx.stmt_tx.other_write_roots.contains(&(i_db, i_root))
+    }
+
     /// alter.c's SQL functions on the connection's schema
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
         let ctx = &*self.ctx;

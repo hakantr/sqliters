@@ -115,6 +115,17 @@ pub trait VdbeHost {
     fn detach(&mut self, _z_name: &str) -> Result<()> {
         Err(internal("vdbe: sqlite_detach needs the connection"))
     }
+    /// `db->nVdbeRead>1` (OP_DbLock): another statement of the connection is reading.
+    fn other_statement_reading(&self) -> bool {
+        false
+    }
+    /// `sqlite3VdbeOtherWriter(db, p, iRoot, iDb)` (OP_NoWriter): another running statement
+    /// of the connection that is not read-only opens, or can open, a write cursor on the table
+    /// at root page `i_root` of database `i_db` (its program or a trigger sub-program has an
+    /// `OP_OpenWrite` on it).
+    fn other_writer(&self, _i_root: u32, _i_db: usize) -> bool {
+        false
+    }
     /// The SQL functions of alter.c ([`crate::alter_c`]): `name` is the function, `args` its
     /// arguments. They read the connection's schema (`sqlite3_context_db_handle()`).
     fn alter_function(&mut self, _name: &str, _args: &[Mem]) -> Result<Mem> {
@@ -1103,6 +1114,15 @@ fn sqliters_vdbe_record_first(ki: &KeyInfoRt, key: &[u8]) -> Value {
 #[cold]
 fn internal(msg: &str) -> SqliteError {
     SqliteError::new(ErrorCode::Internal, format!("vdbe: {msg}"))
+}
+
+/// `rc = SQLITE_LOCKED; p->errorAction = OE_Abort; goto abort_due_to_error;`: the message is
+/// sqlite3ErrStr(SQLITE_LOCKED).
+#[cold]
+fn locked_abort() -> SqliteError {
+    let mut e = SqliteError::new(ErrorCode::Locked, ErrorCode::Locked.as_str());
+    e.conflict_effect = ConflictResolutionEffect::Abort;
+    e
 }
 
 /// `vdbeFkError(p)` (prepared with `SQLITE_PREPARE_SAVESQL`): `SQLITE_CONSTRAINT_FOREIGNKEY`,
@@ -2523,6 +2543,7 @@ fn unsupported(
                 | OP_RowData
                 | OP_Rowid
                 | OP_NullRow
+                | OP_Stale
                 | OP_SeekEnd
                 | OP_Last
                 | OP_IfSizeBetween
@@ -2611,6 +2632,8 @@ fn unsupported(
                     | OP_DropIndex
                     | OP_DropTrigger
                     | OP_JournalMode
+                    | OP_DbLock
+                    | OP_NoWriter
             ));
         if !ok {
             return Some(format!("opcode {}", sqlite3_opcode_name(op.opcode)));
@@ -5352,6 +5375,22 @@ impl Vdbe {
                     }
                 }
 
+                OP_DbLock => {
+                    // "if( db->nVdbeRead>1 ){ rc = SQLITE_LOCKED; p->errorAction = OE_Abort;
+                    // goto abort_due_to_error; }"
+                    if host.other_statement_reading() {
+                        return Err(locked_abort());
+                    }
+                }
+
+                OP_NoWriter => {
+                    // "if( sqlite3VdbeOtherWriter(db, p, (Pgno)pOp->p1, pOp->p2) ){ rc =
+                    // SQLITE_LOCKED; p->errorAction = OE_Abort; goto abort_due_to_error; }"
+                    if host.other_writer(op.p1 as u32, op.p2 as usize) {
+                        return Err(locked_abort());
+                    }
+                }
+
                 OP_Destroy => {
                     // (out2Prerelease: pOut->flags = MEM_Null)
                     self.a_mem[op.p2 as usize].set_null();
@@ -6368,6 +6407,11 @@ impl Vdbe {
                         out.set_flags(MEM_INT);
                         out.i = v;
                     }
+                }
+
+                OP_Stale => {
+                    // The pseudo-cursor P1 has new content: "pC->cacheStatus = CACHE_STALE;"
+                    csr!(op.p1 as usize).cache_status = CACHE_STALE;
                 }
 
                 OP_NullRow => {

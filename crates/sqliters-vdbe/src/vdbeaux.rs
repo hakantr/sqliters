@@ -973,6 +973,31 @@ pub const EXPLAIN_COLUMN_NAMES: [&str; 12] = [
 ];
 
 impl Program {
+    /// The tables (database, root page) this program or one of its sub-programs opens a write
+    /// cursor on: each `OP_OpenWrite` whose root is not a register (`vdbeProgramOpensWriter`).
+    /// Empty for a read-only program (`p->readOnly`).
+    pub fn open_write_roots(&self) -> Vec<(usize, u32)> {
+        if self.read_only {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut scan = |ops: &[VdbeOp]| {
+            for op in ops {
+                if op.opcode == crate::opcodes::OP_OpenWrite && op.p5 & 0x10 == 0 {
+                    let r = (op.p3 as usize, op.p2 as u32);
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                }
+            }
+        };
+        scan(&self.a_op);
+        for sub in &self.p_program {
+            scan(&sub.a_op);
+        }
+        out
+    }
+
     #[doc(hidden)]
     pub fn fallible_sort_open(&self) -> Option<usize> {
         self.fallible_limit_sort_open.or(self.fallible_file_sort_open)

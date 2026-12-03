@@ -182,6 +182,9 @@ impl std::fmt::Debug for StmtFunctionAux {
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct StmtTxTracker {
+    /// The tables (database, root page) the other running statements' C programs open write
+    /// cursors on (`sqlite3VdbeOtherWriter`, OP_NoWriter)
+    pub(crate) other_write_roots: Vec<(usize, u32)>,
     /// Runtime parser offset retained by an executed V1 schema reparse.
     pub(crate) legacy_schema_reparse_offset: Option<usize>,
     /// The inner quick_check error from evaluating a STRICT virtual column.
