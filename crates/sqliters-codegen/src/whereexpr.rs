@@ -212,7 +212,8 @@ fn utf8_read(z: &[u8], mut i: usize) -> (u32, usize) {
             c = (c << 6) + (0x3f & at(i)) as u32;
             i += 1;
         }
-        if c < 0x80 || (c & 0xFFFF_F800) == 0xD800 || (c & 0xFFFF_FFFE) == 0xFFFE {
+        // (trunk e034ece, Unicode Corrigendum #9: U+FFFE and U+FFFF pass through unchanged)
+        if c < 0x80 || (c & 0xFFFF_F800) == 0xD800 {
             c = 0xFFFD;
         }
     }

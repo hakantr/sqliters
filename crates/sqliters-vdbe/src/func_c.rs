@@ -70,7 +70,8 @@ fn utf8_read(z: &[u8]) -> (u32, usize) {
             c = (c << 6).wrapping_add(u32::from(0x3f & z[n]));
             n += 1;
         }
-        if c < 0x80 || (c & 0xffff_f800) == 0xd800 || (c & 0xffff_fffe) == 0xfffe {
+        // (trunk e034ece, Unicode Corrigendum #9: U+FFFE and U+FFFF pass through unchanged)
+        if c < 0x80 || (c & 0xffff_f800) == 0xd800 {
             c = 0xfffd;
         }
     }
