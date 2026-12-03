@@ -675,8 +675,8 @@ fn dot_unknown() {
         &[":memory:"],
         b".nosuch\n.nosuch a b\n.\n. tables\n.t\n.s\n.sc\n.d\n.da\n.du\n.i\n.im\n.in\n.h\n.he\n.m\n.o\n.p\n.r\n.e\n.ex\n.c\n.b\n.ba\n.se\n.sh\n.l\n.li\n.n\n.w\n.v\n.ti\n.x\n",
         &[],
-        b"PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCOMMIT;\nmain: \"\" r/w\nPRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCOMMIT;\n.mode list\n",
-        b"Error: unknown command or invalid arguments:  \"nosuch\". Enter \".help\" for help\nError: unknown command or invalid arguments:  \"nosuch\". Enter \".help\" for help\nUsage: .scanstats on|off|est\nUsage: .scanstats on|off|est\nline 11: Missing FILE argument\n\nline 12: Missing FILE argument\n\nUsage: .headers off|on|always\nUsage: .headers off|on|always\nError: unknown command or invalid arguments:  \"r\". Enter \".help\" for help\nUsage: .echo on|off\n",
+        b"PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCOMMIT;\nmain: \"\" r/w\nPRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCOMMIT;\n.mode list\n.dbconfig defensive off\n.safe\nBEGIN;\nPRAGMA writable_schema = on;\nPRAGMA foreign_keys = off;\nPRAGMA encoding = 'UTF-8';\nPRAGMA page_size = '4096';\nPRAGMA auto_vacuum = '0';\nPRAGMA user_version = '0';\nPRAGMA application_id = '0';\nPRAGMA writable_schema = off;\nCOMMIT;\n",
+        b"Error: unknown command or invalid arguments:  \"nosuch\". Enter \".help\" for help\nError: unknown command or invalid arguments:  \"nosuch\". Enter \".help\" for help\nUsage: .scanstats on|off|est\nUsage: .scanstats on|off|est\nline 11: Missing FILE argument\n\nline 12: Missing FILE argument\n\nUsage: .headers off|on|always\nUsage: .headers off|on|always\nUsage: .echo on|off\n",
         1,
     );
 }
