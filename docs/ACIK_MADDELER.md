@@ -92,6 +92,11 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - Rust'ta ATTACH her zaman oluşturur ve yazar. Varsayılanlarla fark yok; kullanıcı bunları kapatınca fark çıkar.
   - VACUUM'un C yolu portunda (C-01) bayraklarla birlikte gelir.
 
+- [ ] **C-35 İndeks yaprak sayfalarının boş alanındaki artık baytlar C'den farklı.**
+  - Hücre işaretçi dizisinin sonu ile hücre içeriğinin başı arasındaki baytlar farklı. C'de orada eski işaretçi baytları kalıyor; Rust'ta eski hücre içeriği kalıyor. Sayfa başlıkları ve hücreler aynı.
+  - En küçük örnek: `CREATE TABLE t(v); CREATE INDEX tv ON t(v);`, ardından 2000 satır `INSERT INTO t SELECT x%7 FROM ...`. 5. sayfada 3 bayt fark var. 1000 satırda fark yok.
+  - Muhtemel yer: btree.c'de ortadan bölünen eklemeler (`balance_nonroot` → `editPage` / `pageFreeArray` / `dropCell`'in işaretçi kaydırması). d9 öncesinden beri var (2026-12-03'te bulundu).
+
 - [ ] **P-01 Kod üretecinin şeması deyimler arasında kalıcı değil.** C şemayı bağlantı boyunca bir kez ayrıştırır (`DB_SchemaLoaded`). Rust kod üreteci ise her hazırlamada bütün `sqlite_schema` satırlarını yeniden ayrıştırıyor (`build_tab::init_parse`). Çok tablolu şemalarda her deyim O(n) oluyor; table.test (2000 tablo) d1'de 59 s, d2'de 110 s. Faz 7'de kalıcı şema (C'nin `Schema` nesnesi) port edilecek.
 - [ ] **P-02 rtree4.test C'de 75 sn, Rust'ta ~1000 sn.** (`aggorderby` ve `sqllimits1`'in yavaşlığı koşucunun karesel `lappend`'inden geliyordu; 2026-12-03'te düzeldi: 973 → 8 sn, 565 → 98 sn.) rtree4 her sorguyu farklı sabitlerle yazıyor, yani yüz binden fazla ayrı deyim hazırlanıyor. Maliyet büyük olasılıkla hazırlamadan geliyor (P-01; ayrıca motor ve C derlemesi iki kez yapılıyor). Faz 7'de ölçülecek.
 
