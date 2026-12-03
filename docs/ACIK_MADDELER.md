@@ -104,7 +104,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - `fts5_index.rs`: bütünlük denetiminde sayfa numarası sınırı (fts5_index.c:8842) eksikti (70b2f36);
   - `rtree.rs`: `rtreeUpdate`'te REPLACE silmesi başarısızsa eski satır silinmemeli (rtree.c:3292) (228125b).
   - misc003.sql ve misc005.sql artık sonuna kadar koşuyor; select/window/rtree Tcl dosyaları d11 ile aynı.
-- [ ] **C-43** HAVING→WHERE eniyilemesi ve 64 bitlik eniyileme maskesi (trunk e275b41) yok; `.testctrl opt -HavingToWhere` etkisiz (havingtowhere.sql 21 hata).
+- [x] **C-43** HAVING→WHERE eniyilemesi ve 64 bitlik eniyileme maskesi (trunk e275b41) yok; `.testctrl opt -HavingToWhere` etkisiz (havingtowhere.sql 21 hata). Kapandı: e275b41 + ad110ce (5b210a6), 7c8a0d3 (295a14f); havingtowhere.sql 50/0.
 - [x] **C-44** negzero.sql'de 3 test farklıydı. Kapandı: trunk 7c7c4ef (REAL sütunda -0.0 işaretini korur; `sqlite3VdbeIntegerAffinity`), port dbad30d. nan.test de 47/47.
   - Hücre işaretçi dizisinin sonu ile hücre içeriğinin başı arasındaki baytlar farklı. C'de orada eski işaretçi baytları kalıyor; Rust'ta eski hücre içeriği kalıyor. Sayfa başlıkları ve hücreler aynı.
   - En küçük örnek: `CREATE TABLE t(v); CREATE INDEX tv ON t(v);`, ardından 2000 satır `INSERT INTO t SELECT x%7 FROM ...`. 5. sayfada 3 bayt fark var. 1000 satırda fark yok.
