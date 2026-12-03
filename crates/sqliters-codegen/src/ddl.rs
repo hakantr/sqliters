@@ -562,6 +562,15 @@ pub fn sqlite3_refill_index(p: &mut Parse, ix: IndexId, mem_root_page: i32) {
 /// The part of `sqlite3CreateIndex()` that is "else if( HasRowid(pTab) || pTblName!=0 )":
 /// create an rootpage for the index on disk, write the schema record, and fill the index.
 /// `start` is pStart (the CREATE token; None for an index of a CREATE TABLE constraint).
+/// `sqlite3FailIfConcurrentWriter(pParse, pTab)` (build.c, trunk b0d4fd0): use the OP_NoWriter
+/// opcode to cause the current program to abort if there are concurrent writers on the table
+/// `tab`.
+pub fn sqlite3_fail_if_concurrent_writer(p: &mut Parse, tab: TableId) {
+    crate::select::sqlite3_get_vdbe(p);
+    let (tnum, i_db) = (p.tab(tab).tnum as i32, p.tab(tab).i_db);
+    p.v.add_op2(OP_NoWriter, tnum, i_db);
+}
+
 pub fn create_index_code(
     p: &mut Parse,
     ix: IndexId,
@@ -575,6 +584,8 @@ pub fn create_index_code(
     let i_mem = p.n_mem;
     crate::select::sqlite3_get_vdbe(p);
     sqlite3_begin_write_operation(p, true, i_db);
+    let tab = p.idx(ix).p_table;
+    sqlite3_fail_if_concurrent_writer(p, tab);
 
     // Create the rootpage for the index using CreateIndex. But before doing so, code a Noop
     // instruction and store its address in pIndex->tnum. This is used by the code generated

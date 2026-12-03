@@ -12,6 +12,7 @@ use crate::consts::*;
 use crate::ddl::{LEGACY_SCHEMA_TABLE, pf_big_q, pf_q, pf_w, sqlite3_nested_parse};
 use crate::sqliteint::*;
 use crate::tk::*;
+use sqliters_types::Value;
 
 /// `INITFLAG_Alter*`: the P5 of OP_ParseSchema after an ALTER TABLE
 const INITFLAG_ALTER_RENAME: u16 = 0x0001;
@@ -174,31 +175,14 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
     let n_tab_name = utf8_char_len(&z_tab_name);
 
     // Rewrite all CREATE TABLE, INDEX, TRIGGER or VIEW statements in the schema to use the
-    // new table name.
+    // new table name, and update the tbl_name and name columns as required.
+    let (q_db, q_tab, q_name) = (pf_big_q(Some(&z_db)), pf_big_q(Some(&z_tab_name)), pf_big_q(Some(&z_name)));
+    let is_temp = (i_db == 1) as i32;
     sqlite3_nested_parse(
         p,
         format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = sqlite_rename_table({}, type, name, sql, {}, {}, {}) WHERE (type!='index' OR tbl_name={} COLLATE nocase)AND   name NOT LIKE 'sqliteX_%' ESCAPE 'X'",
+            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = CASE WHEN type='index' AND name LIKE 'sqliteX_autoindex%' ESCAPE 'X' THEN sql ELSE sqlite_rename_table({q_db}, type, name, sql, {q_tab}, {q_name}, {is_temp}) END, tbl_name = CASE WHEN tbl_name={q_tab} COLLATE nocase AND (type!='trigger' OR {is_temp}=0 OR   sqlite_rename_test({q_db}, sql, type, name, 1, 'after rename', 0)) THEN {q_name} ELSE tbl_name END, name = CASE WHEN type='table' AND tbl_name={q_tab} COLLATE nocase THEN {q_name} WHEN type='index' AND name LIKE 'sqliteX_autoindex%' ESCAPE 'X' THEN 'sqlite_autoindex_' || {q_name} || substr(name,{n_tab_name}+18) ELSE name END WHERE (type!='index' OR tbl_name={q_tab} COLLATE nocase) AND (name NOT LIKE 'sqliteX_%' ESCAPE 'X' OR (type='index' AND name LIKE 'sqliteX_autoindex%' ESCAPE 'X'))",
             pf_w(&z_db),
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_tab_name)),
-            pf_big_q(Some(&z_name)),
-            (i_db == 1) as i32,
-            pf_big_q(Some(&z_tab_name)),
-        ),
-    );
-
-    // Update the tbl_name and name columns of the sqlite_schema table as required.
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE {}.{LEGACY_SCHEMA_TABLE} SET tbl_name = {}, name = CASE WHEN type='table' THEN {} WHEN name LIKE 'sqliteX_autoindex%' ESCAPE 'X'      AND type='index' THEN 'sqlite_autoindex_' || {} || substr(name,{}+18) ELSE name END WHERE tbl_name={} COLLATE nocase AND (type='table' OR type='index' OR type='trigger');",
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_name)),
-            pf_big_q(Some(&z_name)),
-            pf_big_q(Some(&z_name)),
-            n_tab_name,
-            pf_big_q(Some(&z_tab_name)),
         ),
     );
 
@@ -262,7 +246,7 @@ fn sqlite3_error_if_not_empty(p: &mut Parse, z_db: &str, z_tab: &str, z_err: &st
     sqlite3_nested_parse(
         p,
         format!(
-            "SELECT raise(ABORT,{}) FROM \"{}\".\"{}\"",
+            "SELECT sqlite_fail({}, 1) FROM \"{}\".\"{}\"",
             pf_big_q(Some(z_err)),
             pf_w(z_db),
             pf_w(z_tab)
@@ -317,11 +301,22 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
         return;
     }
     if (col.col_flags & COLFLAG_GENERATED as u16) == 0 {
-        // If the default value for the new column was specified with a literal NULL, then
-        // set pDflt to 0. This simplifies checking for an SQL NULL default below.
-        if dflt.nn() && p.e(p.e(dflt).p_left).op == TK_NULL {
-            dflt = ExprId::NULL;
+        // Ensure the default expression, if any, is something that sqlite3ValueFromExpr() can
+        // handle (i.e. not CURRENT_TIME etc.). If the default expression evaluates to NULL,
+        // then set pDflt to 0. This simplifies the checks below.
+        if dflt.nn() {
+            match crate::build_tab::sqlite3_value_from_expr(p, dflt, SQLITE_AFF_BLOB) {
+                None => sqlite3_error_if_not_empty(
+                    p,
+                    &z_db,
+                    &z_tab,
+                    "Cannot add a column with non-constant default",
+                ),
+                Some(Value::Null) => dflt = ExprId::NULL,
+                Some(_) => {}
+            }
         }
+
         if (p.db.flags & SQLITE_ForeignKeys) != 0 && !p.tab(new).p_fkey.is_empty() && dflt.nn() {
             sqlite3_error_if_not_empty(
                 p,
@@ -338,19 +333,6 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
                 "Cannot add a NOT NULL column with default value NULL",
             );
         }
-
-        // Ensure the default expression is something that sqlite3ValueFromExpr() can handle
-        // (i.e. not CURRENT_TIME etc.)
-        if dflt.nn()
-            && crate::build_tab::sqlite3_value_from_expr(p, dflt, SQLITE_AFF_BLOB).is_none()
-        {
-            sqlite3_error_if_not_empty(
-                p,
-                &z_db,
-                &z_tab,
-                "Cannot add a column with non-constant default",
-            );
-        }
     } else if (col.col_flags & COLFLAG_STORED as u16) != 0 {
         sqlite3_error_if_not_empty(p, &z_db, &z_tab, "cannot add a STORED column");
     }
@@ -358,13 +340,9 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
     // Modify the CREATE TABLE statement.
     let b = p.z_sql.as_bytes();
     let (a, n) = (col_def.z as usize, col_def.n as usize);
-    let mut z_col: &[u8] = &b[a..(a + n).min(b.len())];
-    while z_col.len() > 1
-        && (z_col[z_col.len() - 1] == b';' || crate::util::is_space(z_col[z_col.len() - 1]))
-    {
-        z_col = &z_col[..z_col.len() - 1];
-    }
-    let z_col = String::from_utf8_lossy(z_col).into_owned();
+    let frag: &[u8] = &b[a..(a + n).min(b.len())];
+    let n_col_txt = alter_rtrim_fragment(frag);
+    let z_col = String::from_utf8_lossy(&frag[..n_col_txt]).into_owned();
     // substr() operations on characters, but addColOffset is in bytes. So we have to use
     // printf() to do the substr() operations.
     let off = p.tab(new).add_col_offset;
@@ -381,6 +359,12 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
     // Make sure the schema version is at least 3. But do not upgrade from less than 3 to 4,
     // as that will corrupt any preexisting DESC index entries.
     if p.has_vdbe {
+        let is_strict = p.tab(tab).tab_flags & TF_Strict != 0;
+        let is_gen = col.col_flags & COLFLAG_GENERATED as u16 != 0;
+
+        // No concurrent writers of the table being changed
+        crate::ddl::sqlite3_fail_if_concurrent_writer(p, tab);
+
         let r1 = crate::expr::sqlite3_get_temp_reg(p);
         p.v.add_op3(OP_ReadCookie, i_db, r1, crate::ddl::BTREE_FILE_FORMAT);
         let sharable = p.db.a_db[i_db as usize].sharable;
@@ -394,18 +378,37 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
         // Reload the table definition
         rename_reload_schema(p, i_db, INITFLAG_ALTER_ADD);
 
-        // Verify that constraints are still satisfied
+        // Verify that constraints are still satisfied. This requires a scan of the entire
+        // table if:
+        //
+        //   1) the new column has a CHECK constraint, or
+        //   2) the new column is a NOT NULL generated column, or
+        //   3) the table is STRICT and the new column is a generated column with a type
+        //      other than ANY.
         if p.tab(new).p_check.nn()
-            || (col.not_null != 0 && (col.col_flags & COLFLAG_GENERATED as u16) != 0)
-            || (p.tab(tab).tab_flags & TF_Strict) != 0
+            || (col.not_null != 0 && is_gen)
+            || (is_strict && is_gen && col.e_c_type != COLTYPE_ANY as u8)
         {
             p.col_names_set = true;
             sqlite3_nested_parse(
                 p,
                 format!(
-                    "SELECT CASE WHEN quick_check GLOB 'CHECK*' THEN raise(ABORT,'CHECK constraint failed') WHEN quick_check GLOB 'non-* value in*' THEN raise(ABORT,'type mismatch on DEFAULT') ELSE raise(ABORT,'NOT NULL constraint failed') END  FROM pragma_quick_check({},{}) WHERE quick_check GLOB 'CHECK*' OR quick_check GLOB 'NULL*' OR quick_check GLOB 'non-* value in*'",
+                    "SELECT CASE WHEN quick_check GLOB 'CHECK*' THEN sqlite_fail('CHECK constraint failed', 1) WHEN quick_check GLOB 'non-* value in*' THEN sqlite_fail('type mismatch on DEFAULT', 1) ELSE sqlite_fail('NOT NULL constraint failed', 1) END  FROM pragma_quick_check({},{}) WHERE quick_check GLOB 'CHECK*' OR quick_check GLOB 'NULL*' OR quick_check GLOB 'non-* value in*'",
                     pf_big_q(Some(&z_tab)),
                     pf_big_q(Some(&z_db)),
+                ),
+            );
+        } else if dflt.nn() && is_strict && col.e_c_type > COLTYPE_ANY as u8 {
+            const AZ_TYPEOF: [&str; 6] = ["any", "blob", "integer", "integer", "real", "text"];
+            p.col_names_set = true;
+            sqlite3_nested_parse(
+                p,
+                format!(
+                    "SELECT sqlite_fail('type mismatch on DEFAULT', 1) WHERE sqlite_check_type({}, {}, {}, {})",
+                    pf_big_q(Some(&z_db)),
+                    pf_big_q(Some(&z_tab)),
+                    pf_big_q(Some(&col.z_cn_name)),
+                    pf_big_q(Some(AZ_TYPEOF[col.e_c_type as usize - 1])),
                 ),
             );
         }
@@ -562,15 +565,18 @@ pub fn sqlite3_alter_rename_column(p: &mut Parse, src: SrcListId, old: &Token, n
         ),
     );
 
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE temp.{LEGACY_SCHEMA_TABLE} SET sql = sqlite_rename_column(sql, type, name, {}, {}, {i_col}, {}, {b_quote}, 1) WHERE type IN ('trigger', 'view')",
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_tab)),
-            pf_big_q(Some(&z_new)),
-        ),
-    );
+    // (trunk 5484850: not when the table itself is in the temp schema)
+    if i_schema != 1 {
+        sqlite3_nested_parse(
+            p,
+            format!(
+                "UPDATE temp.{LEGACY_SCHEMA_TABLE} SET sql = sqlite_rename_column(sql, type, name, {}, {}, {i_col}, {}, {b_quote}, 1) WHERE type IN ('trigger', 'view')",
+                pf_big_q(Some(&z_db)),
+                pf_big_q(Some(&z_tab)),
+                pf_big_q(Some(&z_new)),
+            ),
+        );
+    }
 
     // Drop and reload the database schema.
     rename_reload_schema(p, i_schema, INITFLAG_ALTER_RENAME);
@@ -655,8 +661,13 @@ pub fn sqlite3_alter_drop_column(p: &mut Parse, src: SrcListId, name: &Token) {
     rename_test_schema(p, &z_db, i_db == 1, "after drop column", 1);
 
     // Edit rows of table on disk
-    if p.n_err == 0 && (cf & COLFLAG_VIRTUAL as u16) == 0 {
-        crate::select::sqlite3_get_vdbe(p);
+    if p.n_err != 0 {
+        return;
+    }
+    crate::select::sqlite3_get_vdbe(p);
+    // (trunk 578f753: SQLITE_LOCKED while another statement of the connection reads)
+    p.v.add_op0(OP_DbLock);
+    if (cf & COLFLAG_VIRTUAL as u16) == 0 {
         let i_cur = p.n_tab;
         p.n_tab += 1;
         crate::schema::sqlite3_open_table(p, i_cur, i_db, tab, OP_OpenWrite);
@@ -695,14 +706,11 @@ pub fn sqlite3_alter_drop_column(p: &mut Parse, src: SrcListId, name: &Token) {
                 if i == p.tab(tab).i_p_key as i32 {
                     p.v.add_op2(OP_Null, 0, reg_out);
                 } else {
-                    let aff = p.tab(tab).a_col[i as usize].affinity;
-                    if aff == SQLITE_AFF_REAL {
-                        p.tabm(tab).a_col[i as usize].affinity = SQLITE_AFF_NUMERIC;
-                    }
                     crate::exprcode::sqlite3_expr_code_get_column_of_table(
                         p, tab, i_cur, i, reg_out,
                     );
-                    p.tabm(tab).a_col[i as usize].affinity = aff;
+                    // (trunk cc04298: the stored value is copied as it is)
+                    p.v.delete_prior_opcode(OP_RealAffinity);
                 }
                 n_field += 1;
             }
@@ -791,9 +799,14 @@ pub fn sqlite3_alter_drop_constraint(
     rename_reload_schema(p, i_db, INITFLAG_ALTER_DROP_CONS);
 }
 
-/// `alterRtrimConstraint(db, pCons, nCons)`: the number of bytes of the constraint text
-/// without trailing white space and trailing "--" comments.
-fn alter_rtrim_constraint(z: &[u8]) -> usize {
+/// `alterRtrimFragment(db, pFrag, nFrag)` (trunk a643946, 6e253fb): `z` contains a fragment of
+/// SQL that will be inserted into a CREATE TABLE statement. Returns the size of the buffer in
+/// bytes not including any trailing whitespace, semicolons, "--" style comments or
+/// unterminated C-style comments. Terminated C-style comments at the end are preserved. "--"
+/// style comments and unterminated C-style comments are removed because otherwise inserting
+/// the fragment into the middle of a larger SQL statement without a comment terminator will
+/// mess up its syntax.
+fn alter_rtrim_fragment(z: &[u8]) -> usize {
     let mut i_off = 0;
     let mut i_end = 0;
     loop {
@@ -801,7 +814,12 @@ fn alter_rtrim_constraint(z: &[u8]) -> usize {
         if t == TK_ILLEGAL || n_token == 0 {
             break;
         }
-        if t != TK_SPACE && (t != TK_COMMENT || z[i_off] != b'-') {
+        if t == TK_COMMENT {
+            // Ignore all but properly terminated C-style comments
+            if z[i_off] == b'/' && n_token >= 4 && z[i_off + n_token - 2] == b'*' && z[i_off + n_token - 1] == b'/' {
+                i_end = i_off + n_token;
+            }
+        } else if t != TK_SPACE && t != TK_SEMI {
             i_end = i_off + n_token;
         }
         i_off += n_token;
@@ -823,9 +841,12 @@ pub fn sqlite3_alter_set_not_null(p: &mut Parse, src: SrcListId, col: &Token, fi
     let b = p.z_sql.as_bytes();
     let cons_end = (p.s_last_token.z as usize).min(b.len());
     let cons = &b[first.z as usize..cons_end];
-    let n_cons = alter_rtrim_constraint(cons);
+    let n_cons = alter_rtrim_fragment(cons);
     let z_cons = String::from_utf8_lossy(&cons[..n_cons]).into_owned();
     let z_colname = p.tok_str(col).to_owned();
+
+    // No concurrent writers of table being changed
+    crate::ddl::sqlite3_fail_if_concurrent_writer(p, tab);
 
     // Search for a NULL value in the column; if one exists, fail the statement
     let z_tab = p.tab(tab).z_name.clone();
@@ -890,6 +911,9 @@ pub fn sqlite3_alter_add_constraint(
         );
     }
 
+    // No concurrent writers of the table being changed
+    crate::ddl::sqlite3_fail_if_concurrent_writer(p, tab);
+
     // Search for a row that does not satisfy the new constraint; if one exists, fail
     let b = p.z_sql.as_bytes();
     let expr_txt =
@@ -908,7 +932,7 @@ pub fn sqlite3_alter_add_constraint(
     let b = p.z_sql.as_bytes();
     let cons_end = (p.s_last_token.z as usize).min(b.len());
     let cons = &b[first.z as usize..cons_end];
-    let n_cons = alter_rtrim_constraint(cons);
+    let n_cons = alter_rtrim_fragment(cons);
     let z_cons = String::from_utf8_lossy(&cons[..n_cons]).into_owned();
     sqlite3_nested_parse(
         p,
