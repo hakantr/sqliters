@@ -15281,6 +15281,9 @@ impl Statement {
             }
 
             StmtCategory::Read => {
+                // (see the Write branch: the read transaction work before a program runs is not
+                // the engine's execution)
+                self.last_execution_path = "pre-vm";
                 let mut started_here = SmallInstVec::new();
                 let mut read_instances = SmallInstVec::new();
 
@@ -15797,6 +15800,7 @@ impl Statement {
                     ..StmtTxTracker::default()
                 };
                 let stmt_timestamp_ms = inner.runtime.stmt_timestamp_ms;
+                self.last_execution_path = "engine";
                 let exec_res = inner.with_exec_ctx_and_bindings(
                     shared,
                     summary,
@@ -16178,6 +16182,9 @@ impl Statement {
             }
 
             StmtCategory::Write => {
+                // (the transaction and lock work before the program runs is not the engine's
+                // execution: an error there is not counted as a statement that ran on it)
+                self.last_execution_path = "pre-vm";
                 let pre_summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let base_sp_depth = inner.savepoints.len();
                 let (target_db, skip_prelock) = if let Some(ref prog) = self.compiled_vdbe {
@@ -16421,9 +16428,7 @@ impl Statement {
                     self.c_machine_fixed || !inner.mutation_pipeline.is_trace_enabled()
                 });
                 let machine_write_used = machine_write_ref.is_some();
-                if machine_write_used {
-                    self.last_execution_path = "vdbe";
-                }
+                self.last_execution_path = if machine_write_used { "vdbe" } else { "engine" };
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
                 let stmt_sp_slot = (!inner.is_autocommit() || pre_summary.other_writers > 0)
                     .then_some(inner.savepoints.len());
