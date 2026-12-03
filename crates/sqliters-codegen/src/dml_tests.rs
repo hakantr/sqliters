@@ -80,7 +80,7 @@ fn upsert_returning() {
             "11|NotExists|0|13|1||0|",
             "12|Halt|1555|2|0|t.a|2|",
             "13|Goto|0|39|0||0|",
-            "14|Affinity|2|2|0|DB|0|",
+            "14|Affinity|2|2|0|DB|1|",
             "15|SCopy|3|6|0||0|",
             "16|IntCopy|1|7|0||0|",
             "17|MakeRecord|6|2|5||0|",

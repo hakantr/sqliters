@@ -2434,20 +2434,20 @@ ERR 74 no such column: unknown
 === EXPLAIN SELECT (((CAST($v AS REAL), (1.5 OR ''), ((x'00', '1') = ('éa', 10))) NOT IN (SELECT :b, '1.5', @x UNION ALL SELECT ?10, -2147483648, 9223372036854775807)) COLLATE binary)
 0|Init|0|58|0||0|
 1|Null|0|2|0||0|
-2|BeginSubrtn|0|4|0|subrtnsig:2,E@@|0|
+2|BeginSubrtn|0|4|0|subrtnsig:2,C@@|0|
 3|Once|0|19|5||0|
 4|OpenEphemeral|0|3|0|k(3,,,)|0|
 5|Blob|10000|5|0||0|
 6|Variable|2|6|0||0|
 7|String8|0|7|0|1.5|0|
 8|Variable|3|8|0||0|
-9|MakeRecord|6|3|9|E@@|0|
+9|MakeRecord|6|3|9|C@@|0|
 10|IdxInsert|0|9|6|3|0|
 11|FilterAdd|5|0|6|3|0|
 12|Variable|10|6|0||0|
 13|Int64|-2147483648|7|-1||0|
 14|Int64|-1|8|2147483647||0|
-15|MakeRecord|6|3|9|E@@|0|
+15|MakeRecord|6|3|9|C@@|0|
 16|IdxInsert|0|9|6|3|0|
 17|FilterAdd|5|0|6|3|0|
 18|NullRow|0|0|0||0|
@@ -2470,7 +2470,7 @@ ERR 74 no such column: unknown
 35|Integer|10|13|0||0|
 36|Eq|13|38|14||64|
 37|ZeroOrNull|14|12|13||0|
-38|Affinity|10|3|0|E@@|0|
+38|Affinity|10|3|0|C@@|0|
 39|IsNull|10|43|0||0|
 40|IsNull|11|43|0||0|
 41|IsNull|12|43|0||0|
