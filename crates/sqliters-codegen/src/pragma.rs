@@ -309,24 +309,6 @@ pub fn sqlite3_pragma(
         sqlite3_name_from_token(p, value)
     };
     let right = right.as_deref();
-    // (F1.6: until the connection routes statements with an authorizer to C's path, a pragma
-    // of such a connection is prepared here only for function_list, as decided by the engine)
-    if p.db.x_auth {
-        let authorization = if name.eq_ignore_ascii_case("function_list") {
-            p.db.host.pragma_function_list_authorization()
-        } else {
-            None
-        };
-        match authorization {
-            Some(FunctionListAuthorization::Allow) => {}
-            // SQLITE_IGNORE returns before file control, result columns or rows.
-            Some(FunctionListAuthorization::Ignore) => return,
-            None => {
-                p.not_supported("PRAGMA with an authorizer (V6b)");
-                return;
-            }
-        }
-    }
     // "zDb = pId2->n>0 ? pDb->zDbSName : 0; if( sqlite3AuthCheck(pParse, SQLITE_PRAGMA, zLeft,
     // zRight, zDb) ) goto pragma_out;"
     let z_db = (second.n > 0).then(|| p.db.a_db[i_db as usize].z_db_s_name.clone());

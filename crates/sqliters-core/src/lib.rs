@@ -9285,9 +9285,6 @@ fn prepare_machine_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Res
 fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
-    if inner.authorizer.is_some() {
-        return Ok(None);
-    }
     let Some(Stmt::Pragma { name, value, .. }) = stmt else { return Ok(None); };
     // (incremental_vacuum: a write transaction and one OP_IncrVacuum step per result row)
     if !(name.eq_ignore_ascii_case("incremental_vacuum")
@@ -9306,8 +9303,7 @@ fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>,
 fn prepare_nolock_pragma_program(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
-    if inner.authorizer.is_some()
-        || !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("journal_mode"))
+    if !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("journal_mode"))
     {
         return Ok(None);
     }
@@ -9322,7 +9318,7 @@ fn prepare_nolock_pragma_program(inner: &mut ConnectionInner, stmt: Option<&Stmt
 fn prepare_vacuum_program(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
-    if inner.authorizer.is_some() || !matches!(stmt, Some(Stmt::Vacuum { .. })) {
+    if !matches!(stmt, Some(Stmt::Vacuum { .. })) {
         return Ok(None);
     }
     let Some(program) = prepare_pragma_program(inner, sql)? else { return Ok(None); };
@@ -9366,16 +9362,14 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
 {
     let defer_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
         if name.eq_ignore_ascii_case("defer_foreign_keys"));
-    let function_list_query = !inner.authorizer.is_some() && is_function_list_pragma(stmt);
+    let function_list_query = is_function_list_pragma(stmt);
     // The pragmas whose whole program is a frozen row or nothing (pragma.c computes the value
     // while it prepares the statement): the machine runs that program, OP_Expire included.
-    let constant_query = !inner.authorizer.is_some()
-        && matches!(stmt, Some(Stmt::Pragma { name, value, .. })
+    let constant_query = matches!(stmt, Some(Stmt::Pragma { name, value, .. })
             if sqliters_codegen::pragma::prepare_constant(name)
                 && !(value.is_some() && name.eq_ignore_ascii_case("auto_vacuum")));
     // wal_checkpoint: OP_Checkpoint opens no transaction of its own (sqlite3Checkpoint)
-    let checkpoint = !inner.authorizer.is_some()
-        && matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("wal_checkpoint"));
+    let checkpoint = matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("wal_checkpoint"));
     // ATTACH / DETACH (codeAttach): a call of attach.c's sqlite_attach / sqlite_detach and
     // OP_Expire
     // (codeAttach asks the authorizer itself: sqlite3AuthCheck(SQLITE_ATTACH / SQLITE_DETACH))
@@ -9384,11 +9378,9 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
     // is issued" (pragmaLocate() finds nothing; the program does nothing). The engine still
     // answers lock_status (SQLITE_DEBUG/SQLITE_TEST in C) and its own internal pragma.
     // PRAGMA table_info / table_xinfo without a table: the program only expires itself
-    let table_info_query = !inner.authorizer.is_some()
-        && matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
+    let table_info_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
             if name.eq_ignore_ascii_case("table_info") || name.eq_ignore_ascii_case("table_xinfo"));
-    let unknown = !inner.authorizer.is_some()
-        && matches!(stmt, Some(Stmt::Pragma { name, .. })
+    let unknown = matches!(stmt, Some(Stmt::Pragma { name, .. })
             if !sqliters_codegen::pragma::pragma_names().any(|known| known.eq_ignore_ascii_case(name))
                 && !name.eq_ignore_ascii_case("lock_status")
                 && !name.to_ascii_lowercase().starts_with("__sqliters"));
@@ -9417,7 +9409,7 @@ fn apply_data_free_program(artifacts: &mut CompiledArtifacts, program: &sqliters
 fn prepare_integer_collation_select(
     inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
 ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
-    if inner.authorizer.is_some() || !matches!(stmt, Some(Stmt::Select(_)))
+    if !matches!(stmt, Some(Stmt::Select(_)))
         || !usage.is_some_and(|u| u.btree_mask == Some(0)) { return Ok(None); }
     let bytes = sql.as_bytes();
     let mut pos = 0;
@@ -9490,9 +9482,6 @@ fn prepare_constant_pragma(
             // Resolve the qualifier before authorization and preserve its SQL error offset.
             let _ = prepare_pragma_program(inner, sql)?;
         }
-        if inner.authorizer.is_some() {
-            return Ok(None);
-        }
         // pragmaFunclistLine emits literal rows as the direct statement is prepared.
         return Ok(Some(Box::new(engine::pragma_function_list(&inner.functions))));
     }
@@ -9534,7 +9523,11 @@ fn prepare_authorized_function_list(
     prepared: &mut Option<Box<QueryOutput>>,
 ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
     use sqliters_codegen::pragma::FunctionListAuthorization;
-    if !inner.authorizer.is_some() || !is_function_list_pragma(original) {
+    // (only when the engine's walk decided the PRAGMA: C's generator did not)
+    if !inner.authorizer.is_some()
+        || !is_function_list_pragma(original)
+        || inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed)
+    {
         return Ok(None);
     }
     let decision = match artifacts.stmt.as_ref() {
@@ -11973,7 +11966,9 @@ impl Statement {
         let mut c_prepared_pragma = prepare_constant_pragma(
             inner, stmt_opt.as_ref(), &raw_sql, c_row_pragma.is_some(),
         )?;
+        // (the engine's walk decided an authorized PRAGMA only when C's generator did not)
         let authorized_pragma = if inner.authorizer.is_some()
+            && !inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed)
             && (c_prepared_pragma.is_some() || is_function_list_pragma(stmt_opt.as_ref()))
         {
             stmt_opt.clone()

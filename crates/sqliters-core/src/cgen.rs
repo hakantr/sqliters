@@ -1648,6 +1648,7 @@ impl AuthMemo {
         {
             return *rc;
         }
+
         let rc = slot.call(code, args[0], args[1], args[2], args[3]);
         calls.truncate(k);
         calls.push((code, key, rc));
