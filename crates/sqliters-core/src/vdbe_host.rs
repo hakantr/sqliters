@@ -3260,10 +3260,12 @@ impl VdbeHost for MachineHost<'_> {
     /// alter.c's SQL functions on the connection's schema
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
         let inner = &*self.inner;
+        let fk = &inner.deferred_fk_suspects;
         crate::cgen::run_alter_function(
             &crate::cgen::DbState::of_inner(inner),
             &inner.functions,
             &inner.collations,
+            fk.n_deferred_cons > 0 || fk.n_deferred_imm_cons > 0,
             name,
             args,
         )
@@ -3489,7 +3491,9 @@ impl VdbeHost for WriteHost<'_, '_> {
     /// alter.c's SQL functions on the connection's schema
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
         let ctx = &*self.ctx;
-        crate::cgen::run_alter_function(&crate::cgen::DbState::of_ctx(ctx), ctx.functions, ctx.collations, name, args)
+        let fk = &ctx.deferred_fk_suspects;
+        let pending = fk.n_deferred_cons > 0 || fk.n_deferred_imm_cons > 0;
+        crate::cgen::run_alter_function(&crate::cgen::DbState::of_ctx(ctx), ctx.functions, ctx.collations, pending, name, args)
     }
 
     fn limit_length(&self) -> i32 {

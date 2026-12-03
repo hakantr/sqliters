@@ -1069,6 +1069,7 @@ pub(crate) fn run_alter_function(
     st: &DbState<'_>,
     functions: &FunctionRegistry,
     collations: &CollationRegistry,
+    deferred_fk_pending: bool,
     name: &str,
     args: &[sqliters_vdbe::vdbemem::Mem],
 ) -> sqliters_types::Result<sqliters_vdbe::vdbemem::Mem> {
@@ -1095,9 +1096,32 @@ pub(crate) fn run_alter_function(
     // sqlite3_value_text(argv[i]) and sqlite3_value_int(argv[i])
     let argv: Vec<FuncArg> = args
         .iter()
-        .map(|m| FuncArg { text: sqliters_vdbe::attach_c::value_text(m), int: i64::from(m.int_value() as i32) })
+        .map(|m| FuncArg {
+            text: sqliters_vdbe::attach_c::value_text(m),
+            int: i64::from(m.int_value() as i32),
+            value_type: match m.to_value() {
+                Value::Null => 5,
+                Value::Integer(_) => 1,
+                Value::Real(_) => 2,
+                Value::Text(_) => 3,
+                Value::Blob(_) => 4,
+            },
+        })
         .collect();
-    let outcome = if name.eq_ignore_ascii_case("sqlite_rename_column") {
+    use sqliters_codegen::alter_cons;
+    let outcome = if name.eq_ignore_ascii_case("sqlite_fail") {
+        alter_cons::sqlite_fail(&argv)
+    } else if name.eq_ignore_ascii_case("sqlite_drop_constraint") {
+        alter_cons::sqlite_drop_constraint(&argv, deferred_fk_pending)
+    } else if name.eq_ignore_ascii_case("sqlite_add_constraint") {
+        alter_cons::sqlite_add_constraint(&argv)
+    } else if name.eq_ignore_ascii_case("sqlite_find_constraint") {
+        alter_cons::sqlite_find_constraint(&argv)
+    } else if name.eq_ignore_ascii_case("sqlite_check_type") {
+        // checkTypeFunc prepares and steps "SELECT typeof(..) FROM .. LIMIT 1" on the same
+        // connection (C-01)
+        FuncOutcome::Unsupported("sqlite_check_type() runs a statement of its own (C-01)")
+    } else if name.eq_ignore_ascii_case("sqlite_rename_column") {
         sqliters_codegen::rename::sqlite_rename_column(db, &argv)
     } else if name.eq_ignore_ascii_case("sqlite_rename_table") {
         sqliters_codegen::rename::sqlite_rename_table(db, &argv)
@@ -1119,6 +1143,7 @@ pub(crate) fn run_alter_function(
         FuncOutcome::ErrorCode(rc) => {
             Err(SqliteError::with_extended(rc, ErrorCode::from_raw_primary(rc).as_str()))
         }
+        FuncOutcome::ErrorWith(rc, message) => Err(SqliteError::with_extended(rc, message)),
         FuncOutcome::Unsupported(why) => Err(SqliteError::new(
             ErrorCode::Internal,
             format!("{name}(): the port does not do this yet ({why})"),

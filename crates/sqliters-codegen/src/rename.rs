@@ -232,6 +232,9 @@ pub struct FuncArg {
     pub text: Option<String>,
     /// `sqlite3_value_int(argv[i])`
     pub int: i64,
+    /// `sqlite3_value_type(argv[i])` (SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_BLOB or
+    /// SQLITE_NULL)
+    pub value_type: i32,
 }
 
 /// What an alter.c SQL function leaves in its `sqlite3_context`.
@@ -249,6 +252,9 @@ pub enum FuncOutcome {
     Error(String),
     /// `sqlite3_result_error_code(context, rc)`
     ErrorCode(i32),
+    /// `sqlite3_result_error(context, zErr, -1)` and then `sqlite3_result_error_code(context,
+    /// rc)`: code `rc` with the message
+    ErrorWith(i32, String),
     /// The port does not do all of C's work for this input yet (`Parse::unsupported`): the
     /// statement must not run on the C path.
     Unsupported(&'static str),
