@@ -158,7 +158,14 @@ fn module_list_reflects_the_registration_of_used_sources() {
             .collect::<Vec<_>>()
     };
     let initial = names();
-    assert_eq!(initial, ["dbstat", "fts5", "fts5vocab", "rtree", "rtree_i32"]);
+    // (sqlite_dbpage is registered by sqlite3_open() in C built with
+    // SQLITE_ENABLE_DBPAGE_VTAB; a workspace build enables the feature for the shell)
+    let expected: &[&str] = if cfg!(feature = "dbpage-vtab") {
+        &["dbstat", "sqlite_dbpage", "fts5", "fts5vocab", "rtree", "rtree_i32"]
+    } else {
+        &["dbstat", "fts5", "fts5vocab", "rtree", "rtree_i32"]
+    };
+    assert_eq!(initial, expected);
     assert!(db.prepare("SELECT * FROM generate_series(1, 2)").is_err());
     db.prepare("WITH unused AS (SELECT * FROM json_each('[1]')) SELECT 1")
         .unwrap();

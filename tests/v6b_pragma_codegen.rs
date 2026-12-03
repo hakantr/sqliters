@@ -284,7 +284,15 @@ fn pragma_programs_match_c_for_schema_headers_and_flags() {
             conn.set_defensive(true).unwrap(); // the C shell enables defensive mode
             conn.execute_batch(setup).unwrap();
             let sql = format!("EXPLAIN PRAGMA {name}{value};");
-            let c = Command::new("sqlite3")
+            // The tests build the library with test-diagnostics (C's SQLITE_TEST): its pragma
+            // list is that of the C shell built with SQLITE_TEST, which has PRAGMA lock_status
+            // (pragma.h: "#if defined(SQLITE_DEBUG) || defined(SQLITE_TEST)").
+            let shell = if name == "pragma_list" {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sqlite-ref/sqlite3_test")
+            } else {
+                std::path::PathBuf::from("sqlite3")
+            };
+            let c = Command::new(shell)
                 .args([
                     "-batch",
                     "-list",

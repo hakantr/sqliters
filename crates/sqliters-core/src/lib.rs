@@ -20940,7 +20940,8 @@ mod tests {
         let db_list = conn.query("PRAGMA database_list;", &[]).unwrap();
         assert_eq!(db_list.rows.len(), 3); // main (0), temp (1), aux1 (2)
         let lock_st = conn.query("PRAGMA lock_status;", &[]).unwrap();
-        assert_eq!(lock_st.rows.len(), 3);
+        // (SQLITE_TEST only: C without it ignores the unknown pragma)
+        assert_eq!(lock_st.rows.len(), if cfg!(feature = "test-diagnostics") { 3 } else { 0 });
         let ic = conn.query("PRAGMA integrity_check;", &[]).unwrap();
         assert_eq!(ic.rows[0].get_str(0), Some("ok"));
         conn.execute("VACUUM aux1;").unwrap();

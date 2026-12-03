@@ -25,6 +25,7 @@ target/sqlite-ref/testfixture   C Tcl test koşucusu (sqlite/test/*.test için r
 target/sqlite-ref/sqlite3_ext   CLI eşliği referansı (Rust CLI ile aynı derleme seçenekleri)
 target/sqlite-ref/sqlite3       düz CLI (ek -D seçeneği yok)
 target/sqlite-ref/sqlite3_analyzer
+target/sqlite-ref/sqlite3_test  SQLITE_TEST ile derlenmiş düz CLI
 target/sqlite-ref/cbin/sqlite3  PATH'e konacak düz CLI bağlantısı
 target/sqlite-ref/amalg/        Rust testlerinin kendi kurduğu amalgamation (yoksa testler oluşturur)
 ```
@@ -56,6 +57,9 @@ B=sqlite/bld; R=target/sqlite-ref; mkdir -p $R/cbin
 gcc -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_MATH_FUNCTIONS \
     -DSQLITE_ENABLE_DBPAGE_VTAB -I$B $B/shell.c $B/sqlite3.c -lm -o $R/sqlite3_ext
 gcc -O2 -I$B $B/shell.c $B/sqlite3.c -lm -o $R/sqlite3
+# SQLITE_TEST'li düz CLI: Rust testlerinin derlemesi test-diagnostics'li (C'nin SQLITE_TEST'i);
+# onun pragma listesi (lock_status) bununla karşılaştırılır (tests/v6b_pragma_codegen.rs)
+gcc -O2 -DSQLITE_TEST -I$B $B/shell.c $B/sqlite3.c -lm -o $R/sqlite3_test
 cp sqlite/bld-test/testfixture $R/testfixture
 cp $B/sqlite3_analyzer $R/sqlite3_analyzer
 ln -sf ../sqlite3 $R/cbin/sqlite3
