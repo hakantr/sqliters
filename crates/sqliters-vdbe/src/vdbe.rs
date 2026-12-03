@@ -121,6 +121,11 @@ pub trait VdbeHost {
     fn sql_exec(&mut self, _flags: i32, _limit: i32, _sql: &str) -> Result<()> {
         Err(internal("vdbe: OP_SqlExec needs the connection"))
     }
+    /// `db->aDb[iDb].pSchema->file_format` (OP_OpenWrite lowers `Vdbe.minWriteFileFormat` to
+    /// it)
+    fn schema_file_format(&self, _i_db: usize) -> u8 {
+        4
+    }
     /// `db->nVdbeRead>1` (OP_DbLock): another statement of the connection is reading.
     fn other_statement_reading(&self) -> bool {
         false
@@ -5498,6 +5503,14 @@ impl Vdbe {
                         }
                         let i_db = op.p3;
                         let mut p2 = op.p2 as Pgno;
+                        if op.opcode == OP_OpenWrite {
+                            // "if( pDb->pSchema->file_format < p->minWriteFileFormat ){
+                            // p->minWriteFileFormat = pDb->pSchema->file_format; }"
+                            let ff = host.schema_file_format(i_db as usize);
+                            if ff < self.min_write_file_format {
+                                self.min_write_file_format = ff;
+                            }
+                        }
                         if op.opcode == OP_OpenWrite && op.p5 & OPFLAG_P2ISREG != 0 {
                             let m = &mut self.a_mem[op.p2 as usize];
                             m.integerify();

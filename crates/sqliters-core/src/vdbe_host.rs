@@ -3612,6 +3612,16 @@ impl WriteHost<'_, '_> {
 }
 
 impl VdbeHost for WriteHost<'_, '_> {
+    /// `pSchema->file_format`: the schema format number of the file (offset 44), as
+    /// sqlite3InitOne() read it and OP_SetCookie changed it
+    fn schema_file_format(&self, i_db: usize) -> u8 {
+        self.ctx
+            .db_set
+            .slot(DatabaseId(i_db))
+            .and_then(|s| s.btree.as_ref())
+            .map_or(0, |bt| bt.pager().header().schema_format as u8)
+    }
+
     /// `OP_SqlExec`: `sqlite3_exec()` on the connection - each statement of `sql` is prepared
     /// and run to its end by a VM of its own on this host; its rows are discarded.
     fn sql_exec(&mut self, flags: i32, limit: i32, sql: &str) -> Result<()> {
