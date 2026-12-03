@@ -59,11 +59,11 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
 7. **Workspace testleri:** d12 listesi `target/c-ref-runs/d12-cargo-fails.txt` (79; 20'si sonradan kapandı, iki beklenti 8902440'ta güncellendi). Bilinen kalıcılar: `defensive_default`, `dml_tests::upsert_returning`, `explain_tests::explain_equals_c`.
 8. **Port edilmemiş trunk farkları** (`docs/YOL_HARITASI.md` F2 listesi). Kalan: shell.c.in'in küçük kalanı (F2.5) ve listede işaretsiz dosyalar. Tamamlanan bu oturumda: LIKE (8693e4b), AtoF "Inf" (0207ac0), fkey.c (d363875), insert/update/delete (98a5ccf), 83a2765 (85fbec4), dbad999 (9189dac), gencol (4fb6b95), regexp (33b5c73), decimal (f5263c1), date.c (34e6193), F2.5 kabuk (3374f95).
-9. **CLI betik testleri (K-06):** `tools/c-ref/run-sql.sh`. misc002 ve misc005 hatasız; misc001 6, misc003 15, misc004 51 hata. Kalanların eşlemesi (trunk check-in'i):
-   - json.c → C-45 (json.c'nin tam portu; alt ajana uygun büyük iş);
-   - `.testctrl fp_digits` → C-46;
-   - OP_NoWriter 95635a2 (misc003 1990, misc004 211/230), ALTER RENAME bdb4429 (misc004 800–830), 02f0219 (3100/3110), 2b69ca7 (3200–3220), 5ec1156 (3501–3520), FTS5 fe3fb0a/7581db8 (misc003 1940–1942, misc004 3910–3912), median 27eb88c (kabukta percentile yok), `.recover`/`.safe` f78c5af (misc001 400–420);
-   - eşlenmemiş gruplar: misc003 1000–1090, 1930; misc004 1211–1396, 2100/2110, 2220, 2300–2340, 3300.
+9. **CLI betik testleri (K-06):** `tools/c-ref/run-sql.sh`. f34906a'da misc002 ve misc005 hatasız; misc001 6, misc003 1, misc004 20 hata. Kalanlar:
+   - misc001 110/120 `.testctrl fp_digits` → C-46; 400–420 `.recover`/`.safe` (K-01, f78c5af);
+   - misc003 1990, misc004 211/230: `tryeval()` deyimin içinden SQL çalıştırıyor → C-01;
+   - misc004 1210–1223: TEXT'te ham bayt (C-47); 1300–1396: aynı blok + SQLITE_TOOBIG (8abc8ee9f75e296a) incelenmedi;
+   - misc004 2000–2004: kabukta percentile/median yok (`configure-cli` profili); 2100/2110: paylaşımlı önbellek kilitleri (C-49).
    - C kabuğuyla koşulan test sayısı farkı `configure-cli` profilinin eksik özelliklerinden (OZELLIKLER.md).
 
 ## Yarım iş
