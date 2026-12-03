@@ -51,19 +51,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Yarım iş
 
-**ALTER portu, adım 4: ALTER deyimlerini makineye almak.**
-
-Adım 3 tamam:
-- `sqliters_codegen::rename`'de alter.c'nin beş fonksiyonu var (b30effa).
-- Makine bunları host üzerinden çalıştırıyor (3481e55): `VdbeHost::alter_function` → `cgen::run_alter_function`. `DbState` ile bağlantıdan ya da `ExecContext`'ten aynı bayraklı `Db` kuruluyor.
-- alterqf'in `sqlite_rename_quotefix` çağrıları makinede (14/14).
-
-ALTER deyimleri hâlâ motorda ("not routed: AlterTable"). Sıradakiler:
-- `Stmt::AlterTable`'ı yazma yoluna eklemek (`lib.rs` `c_write_of`, `vdbe_host.rs` `machine_write_program`);
-- üretilen programdaki opcode'ları portlamak: `OP_ParseSchema` (P4 boş, p5 = INITFLAG_Alter*: hata metni "after rename" vb.), `OP_VRename`, `OP_SqlExec` (C-01; ADD COLUMN'un CHECK/NOT NULL denetimi);
-- trunk'ın kısıt fonksiyonları (`sqlite_add_constraint`, `sqlite_find_constraint`, `sqlite_drop_constraint`, `failConstraintFunc`, `checkTypeFunc`).
-
-C, yeniden adlandırma belirtecini işaretçiye bağlar. Bir ad başka bir yapıya taşınırken Rust'ta açık remap gerekir (expr.c 2158, build.c `sqlite3SrcListAppendList`, parse.y seltablist, selectExpander). Yeni bir taşıma görülürse aynı yol izlenir.
+Yok. ALTER portunun 1–4. adımları tamam (`alter-trunk` dalı, 6d7f53b … 94fb728). d8 denetimi bittikten sonra `tek-c-yolu` dalına alınacak.
 
 ## Karar bekleyen konular
 

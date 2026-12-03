@@ -84,8 +84,13 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
     2. [x] (90ea9a0 … 2026-12-03) Ayrıştırıcı ve üreticideki `IN_RENAME_OBJECT` kancaları: build.c 31, resolve.c 22, parse.y 16, trigger.c 13, expr.c 8, select.c 7, window.c 2. Port'ta şimdilik yalnız `in_rename_object()` sorgusu var.
     3. [x] (b30effa, 3481e55) alter.c fonksiyonları: `renameParseSql`, `renameEditSql`, `renameColumnFunc`, `renameTableFunc`, `renameTableTest`, `renameQuotefixFunc`, `dropColumnFunc` (`sqliters_codegen::rename`). Makine bunları SQLITE_FUNC_INTERNAL bayraklı FuncDef'ler için `VdbeHost::alter_function` ile çağırıyor (`sqliters_vdbe::alter_c`, `cgen::run_alter_function`).
        - Kalan: trunk'ın kısıt fonksiyonları (`dropConstraintFunc`, `addConstraintFunc`, `failConstraintFunc`, `findConstraintFunc`, `checkTypeFunc`).
-    4. Makine: ALTER deyimleri yazma yoluna (`c_write_of`, `machine_write_program`); tam `OP_ParseSchema` (P4 boş, p5); `OP_VRename`; `OP_SqlExec` (C-01).
-    5. Motorun ALTER'ı (`exec_alter_*`, `rename_*_internal_function`) kalkar.
+    4. [x] (6d7f53b, e794d2a, 94fb728) Makine: ALTER deyimleri yazma yolunda. Ayrıntılar:
+       - tam `OP_ParseSchema` (P4 boş, p5): `sqlite3_init_check` C'nin `sqlite3InitOne`/`corruptSchema`'sı gibi çalışıyor;
+       - üreticiler trunk alter.c ile aynı programı üretiyor;
+       - kısıt fonksiyonları ve `sqlite_fail` port edildi;
+       - ALTER kullanan 93 dosyada 8 dosya iyileşti, kötüleşen yok.
+       - Motorda kalanlar: `OP_VRename` ve `sqlite_check_type()` (C-01), yetkilendirici (F1.6).
+    5. Motorun ALTER'ı (`exec_alter_*`, `rename_*_internal_function`) kalkar. C-01 (`OP_VRename`, `sqlite_check_type`) ve F1.6 (yetkilendirici) kapanınca.
   - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.
