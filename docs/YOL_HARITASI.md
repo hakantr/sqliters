@@ -84,7 +84,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
     2. [x] (90ea9a0 … 2026-12-03) Ayrıştırıcı ve üreticideki `IN_RENAME_OBJECT` kancaları: build.c 31, resolve.c 22, parse.y 16, trigger.c 13, expr.c 8, select.c 7, window.c 2. Port'ta şimdilik yalnız `in_rename_object()` sorgusu var.
     3. [x] (b30effa, 3481e55) alter.c fonksiyonları: `renameParseSql`, `renameEditSql`, `renameColumnFunc`, `renameTableFunc`, `renameTableTest`, `renameQuotefixFunc`, `dropColumnFunc` (`sqliters_codegen::rename`). Makine bunları SQLITE_FUNC_INTERNAL bayraklı FuncDef'ler için `VdbeHost::alter_function` ile çağırıyor (`sqliters_vdbe::alter_c`, `cgen::run_alter_function`).
        - Kalan: trunk'ın kısıt fonksiyonları (`dropConstraintFunc`, `addConstraintFunc`, `failConstraintFunc`, `findConstraintFunc`, `checkTypeFunc`).
-    4. [x] (6d7f53b, e794d2a, 94fb728) Makine: ALTER deyimleri yazma yolunda. Ayrıntılar:
+    4. [x] (3ace9e1, 12e425c, 695cf7a) Makine: ALTER deyimleri yazma yolunda. Ayrıntılar:
        - tam `OP_ParseSchema` (P4 boş, p5): `sqlite3_init_check` C'nin `sqlite3InitOne`/`corruptSchema`'sı gibi çalışıyor;
        - üreticiler trunk alter.c ile aynı programı üretiyor;
        - kısıt fonksiyonları ve `sqlite_fail` port edildi;
@@ -179,7 +179,7 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [x] c1bf336 `sqlite3ShadowTableName` checks each schema; `sqlite3CheckObjectName` takes the schema; StartTable reads the schema first (port 67a19d9)
   - [x] b0d4fd0 / 578f753 / 802f993 opcodes: trunk `opcodes.h` (`tools/gen_opcodes.py`), `OP_NoWriter`, `OP_DbLock`, `OP_Stale` on the machine (b4addb0). Emitters: ALTER/CREATE INDEX (`sqlite3FailIfConcurrentWriter`), DROP COLUMN, select.c 802f993: open
   - [x] 40fed3d EP_FromDDL on every schema function call; trunk built-in function table (`tools/funcdump.c`, `tools/gen_funcs.py`: `sqlite_check_type`, DIRECT internal functions) (48c761b). trustschema1-5.1: C-33
-  - [x] alter.c (24 commits: 7a10892, 745c13b, 5484850, a595e9d, a643946, 6e253fb, baa479b, cc04298, 578f753, b0d4fd0, 6e5c04c, 7c2cb02, f852f38, 18f72a6, bafd4ee, bdb4429, dba919e, 9306117, b281238 …) and 4acc047: the ALTER generators, rename and constraint functions follow trunk (alter-trunk branch, 6d7f53b … ).
+  - [x] alter.c (24 commits: 7a10892, 745c13b, 5484850, a595e9d, a643946, 6e253fb, baa479b, cc04298, 578f753, b0d4fd0, 6e5c04c, 7c2cb02, f852f38, 18f72a6, bafd4ee, bdb4429, dba919e, 9306117, b281238 …) and 4acc047: the ALTER generators, rename and constraint functions follow trunk (3ace9e1 … 695cf7a; RAISE 5606e5c).
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`

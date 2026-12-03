@@ -55,7 +55,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Yarım iş
 
-Yok. ALTER portunun 1–4. adımları tamam (`alter-trunk` dalı, 6d7f53b … 94fb728). d8 denetimi bittikten sonra `tek-c-yolu` dalına alınacak.
+Yok. ALTER portunun 1–4. adımları tamam (3ace9e1 … 695cf7a); C-01'in ilk parçası `OP_SqlExec` (P1&1) makinede (6db3cb4).
 
 ## Karar bekleyen konular
 
