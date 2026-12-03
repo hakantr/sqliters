@@ -2327,9 +2327,9 @@ fn select_inner_loop(
         for i in 0..n_result_col {
             p.v.add_op3(OP_Column, src_tab, i, reg_result + i);
         }
-    } else if e_dest != SRT_Exists {
+    } else if e_dest != SRT_Exists || has_distinct != 0 {
         // If the destination is an EXISTS(...) expression, the actual values returned by the
-        // SELECT are not required.
+        // SELECT are only required if the query is DISTINCT. (trunk 0665865)
         let mut ecel_flags: u8 = if e_dest == SRT_Mem || e_dest == SRT_Output || e_dest == SRT_Coroutine {
             SQLITE_ECEL_DUP as u8
         } else {
@@ -3848,7 +3848,13 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
         if p.s(sel).p_order_by.nn() {
             p.sm(sel).p_order_by = ExprListId::NULL;
         }
-        p.sm(sel).sel_flags &= !SF_Distinct;
+        // (trunk 0665865, 955a4fa) Do not ignore DISTINCT for an EXISTS subquery with an
+        // OFFSET clause. In this case the OFFSET must be applied after duplicates are
+        // discarded, so the DISTINCT is required.
+        let limit = p.s(sel).p_limit;
+        if dest.e_dest as i32 != SRT_Exists || (limit.nn() && p.e(limit).p_right.is_null()) {
+            p.sm(sel).sel_flags &= !SF_Distinct;
+        }
     }
     sqlite3_select_prep(p, sel, NcId::NULL);
     if p.n_err != 0 {
