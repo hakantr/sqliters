@@ -1431,7 +1431,11 @@ pub fn sqlite3_create_index(
         }
     } else {
         let n = p.tab(tab).p_index.len() + 1;
-        z_name = format!("sqlite_autoindex_{}_{}", p.tab(tab).z_name, n);
+        // Automatic index names generated from within sqlite3_declare_vtab() or a rename must
+        // be distinct from normal automatic index names: "if( IN_SPECIAL_PARSE ) zName[7]++;"
+        // turns "sqlite_autoindex..." into "sqlite_butoindex...".
+        let prefix = if p.e_parse_mode != PARSE_MODE_NORMAL as u8 { "sqlite_butoindex" } else { "sqlite_autoindex" };
+        z_name = format!("{prefix}_{}_{}", p.tab(tab).z_name, n);
     }
 
     // If pList==0, it means this routine was called to make a primary key out of the last
