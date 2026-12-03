@@ -273,6 +273,10 @@ fn convert_compound_select_to_subquery(p: &mut Parse, _w: &mut Walker, sel: Sele
     if p.s(sel).p_order_by.is_null() {
         return WRC_Continue;
     }
+    // (trunk 2b69ca7) not the recursive compound itself
+    if p.s(sel).sel_flags & SF_Recursive != 0 {
+        return WRC_Continue;
+    }
     let mut x = sel;
     while x.nn() && (p.s(x).op == TK_ALL || p.s(x).op == TK_SELECT) {
         x = p.s(x).p_prior;
@@ -934,6 +938,17 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
     let saved_with = p.p_with; // Initial value of pParse->pWith
     p.p_with = with;
     if p.s(sel).sel_flags & SF_Recursive != 0 {
+        if p.has_compound {
+            // (trunk 2b69ca7) Convert compounds with COLLATE on ORDER BY into subqueries. This
+            // skips the recursive compound itself. See bug 2026-11-29T00:09:37Z
+            let x_sel = w.x_select_callback;
+            let x_sel2 = w.x_select_callback2;
+            w.x_select_callback = Some(convert_compound_select_to_subquery);
+            w.x_select_callback2 = None;
+            sqlite3_walk_select(p, w, sel);
+            w.x_select_callback = x_sel;
+            w.x_select_callback2 = x_sel2;
+        }
         let sw = p.s(sel).p_with;
         p.sm(rec_term).p_with = sw;
         let rc = sqlite3_walk_select(p, w, rec_term);
