@@ -57360,12 +57360,27 @@ fn collect_table_root_spec(
         }
         return;
     }
-    if let Some((db_id, ..)) = db_set.find_connected_vtab_in_set(name, true)
-        && (db_id != DatabaseId::TEMP || db_set.is_temp_open())
-        && db_set.slot(db_id).is_some_and(|sl| sl.btree.is_some())
-        && seen.insert((db_id, 0))
-    {
-        out.push(LeaseCursorSpec::ReadTransaction(db_id));
+    if let Some((db_id, _, _, declared)) = db_set.find_connected_vtab_in_set(name, true) {
+        if (db_id != DatabaseId::TEMP || db_set.is_temp_open())
+            && db_set.slot(db_id).is_some_and(|sl| sl.btree.is_some())
+            && seen.insert((db_id, 0))
+        {
+            out.push(LeaseCursorSpec::ReadTransaction(db_id));
+        }
+        // SQLITE_VTAB_USES_ALL_SCHEMAS (`sqlite3VtabUsesAllSchemas`): the statement's program
+        // opens a read transaction on every database, so each one is in one when the
+        // machine's OP_Transaction looks at it.
+        if declared.uses_all_schemas {
+            for (i, slot) in db_set.slots().iter().enumerate() {
+                let all_id = DatabaseId(i);
+                if slot.btree.is_some()
+                    && (all_id != DatabaseId::TEMP || db_set.is_temp_open())
+                    && seen.insert((all_id, 0))
+                {
+                    out.push(LeaseCursorSpec::ReadTransaction(all_id));
+                }
+            }
+        }
     }
 }
 
