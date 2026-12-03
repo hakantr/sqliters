@@ -5282,8 +5282,17 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
             }
         }
         let l_ws_flags = w.loops[k].ws_flags;
-        if (l_ws_flags & WHERE_IN_ABLE as u32) != 0 && !level.a_in_loop.is_empty() {
+        // (trunk e4facb4) "if( pLevel->addrNxt!=pLevel->addrBrk )": a LIKE/GLOB scan that
+        // visits the text and the blob ranges separately, or an IN(...) constraint
+        if level.addr_nxt != level.addr_brk {
             p.v.resolve_label(level.addr_nxt);
+        }
+        // "The LIKE optimization loop is nested inside any IN(...) and skip-scan loops, so it
+        // is closed here, before either of those."
+        if level.addr_like_rep != 0 {
+            p.v.add_op2(OP_DecrJumpZero, (level.i_like_rep_cntr >> 1) as i32, level.addr_like_rep);
+        }
+        if (l_ws_flags & WHERE_IN_ABLE as u32) != 0 && !level.a_in_loop.is_empty() {
             for j in (0..level.a_in_loop.len()).rev() {
                 let p_in = level.a_in_loop[j];
                 p.v.jump_here(p_in.addr_in_top + 1);
@@ -5324,9 +5333,6 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
             p.v.jump_here(level.addr_skip);
             p.v.jump_here(level.addr_skip - 2);
         }
-        if level.addr_like_rep != 0 {
-            p.v.add_op2(OP_DecrJumpZero, (level.i_like_rep_cntr >> 1) as i32, level.addr_like_rep);
-        }
         if level.i_left_join != 0 {
             let ws = l_ws_flags;
             let addr = p.v.add_op1(OP_IfPos, level.i_left_join);
@@ -5356,6 +5362,13 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
                         p.v.add_op1(OP_NullRow, p_in.i_cur);
                     }
                 }
+            }
+            // (trunk 7721051) "The LIKE loop counter is initialized after the == and IN terms
+            // are coded, so a NULL == term or an empty IN list can reach this point without
+            // ever setting it. Set it to 0 so that the OP_DecrJumpZero at the bottom of the
+            // loop falls through after the NULL row instead of reading an undefined register."
+            if level.addr_like_rep != 0 {
+                p.v.add_op2(OP_Integer, 0, (level.i_like_rep_cntr >> 1) as i32);
             }
             if level.op == OP_Return {
                 p.v.add_op2(OP_Gosub, level.p1, level.addr_first);

@@ -1223,8 +1223,7 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
             if (w.term(p_range_end.expect("term")).wt_flags & TERM_LIKEOPT) != 0 {
                 p.n_mem += 1;
                 w.a[i_level].i_like_rep_cntr = p.n_mem as u32;
-                p.v.add_op2(OP_Integer, 1, w.a[i_level].i_like_rep_cntr as i32);
-                w.a[i_level].addr_like_rep = p.v.current_addr();
+                // (trunk e4facb4: the counter is set after the == and IN terms are coded)
                 // iLikeRepCntr actually stores 2x the counter register number. The bottom
                 // bit is the DESC flag (1 if the scan is DESC).
                 w.a[i_level].i_like_rep_cntr <<= 1;
@@ -1275,6 +1274,16 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
         // Generate code to evaluate all constraint terms using == or IN and store the values
         // of those terms in an array of registers starting at regBase.
         let (reg_base, mut z_start_aff) = code_all_equality_terms(p, w, i_level, b_rev, n_extra_reg);
+        // (trunk e4facb4) "The LIKE optimization loop must be the innermost of any IN(...) or
+        // skip-scan loops. Otherwise rows may not be visited in index order. This means it
+        // needs an addrNxt label for the same reason IN(...) scans do."
+        if w.a[i_level].i_like_rep_cntr != 0 {
+            if w.a[i_level].addr_nxt == w.a[i_level].addr_brk {
+                w.a[i_level].addr_nxt = p.v.make_label();
+            }
+            p.v.add_op2(OP_Integer, 1, (w.a[i_level].i_like_rep_cntr >> 1) as i32);
+            w.a[i_level].addr_like_rep = p.v.current_addr();
+        }
         let mut z_end_aff: Option<Vec<u8>> = None;
         if n_top != 0 {
             z_end_aff = Some(z_start_aff[n_eq as usize..].to_vec());

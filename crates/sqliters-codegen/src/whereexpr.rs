@@ -113,6 +113,29 @@ fn operator_mask(op: u8) -> u16 {
 /// The validity result of `sqlite3AtoF(z, &r)`: true if the text is a number with nothing
 /// but white space after it (the function returns a positive value).
 #[allow(unused_assignments)] // (mState is tracked as in C)
+/// `isNumericPrefix(z, N, bHasSpace)` (trunk 1e4e45d): could the N-byte pattern prefix `z`
+/// (no wildcards) start a number SQLite renders from a MEM_Int or MEM_Real, "Inf" and "-Inf"
+/// included?
+fn is_numeric_prefix(z: &[u8], b_has_space: bool) -> bool {
+    // "if( sqlite3AtoF(z, &rDummy)>0 ) return 1;" (the boundary is itself a number)
+    if atof_is_num(z) {
+        return true;
+    }
+    // "if( bHasSpace ){ z[N] = '0'; z[N+1] = 0; x = sqlite3AtoF(z, &rDummy); ... }" (a prefix
+    // like "1.0e" or "-")
+    if b_has_space {
+        let mut t = z.to_vec();
+        t.push(b'0');
+        if atof_is_num(&t) {
+            return true;
+        }
+    }
+    // "if( z[0]=='-' ){ z++; N--; } if( N>0 && N<=3 && sqlite3StrNICmp(z,"inf",N)==0 ) return 1;"
+    let z = z.strip_prefix(b"-").unwrap_or(z);
+    let n = z.len();
+    n > 0 && n <= 3 && z.eq_ignore_ascii_case(&b"inf"[..n])
+}
+
 fn atof_is_num(z: &[u8]) -> bool {
     let at = |i: usize| -> u8 { if i < z.len() { z[i] } else { 0 } };
     let is_space = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
@@ -354,19 +377,21 @@ fn is_like_or_glob(p: &mut Parse, e: ExprId, pp_prefix: &mut ExprId, pis_complet
         // boundaries (both the start and end boundaries) must not look like a number.
         // Otherwise the range constraints we generate might match numbers and BLOBs that the
         // LIKE or GLOB would not match.
+        // (trunk 1e4e45d: the boundaries must not look like a number or the prefix of a number
+        // either - "If either the start or end boundary strings has any possibility of
+        // matching against a text rendering of a MEM_Int or MEM_Real, then we must return 0.")
         let l = p.e(p_left);
         if l.op != TK_COLUMN || sqlite3_expr_affinity(p, p_left) != SQLITE_AFF_TEXT || (l.y_tab.nn() && p.tab(l.y_tab).is_virtual()) {
-            let mut is_num = atof_is_num(&z_new);
-            if !is_num {
-                if i_to == 1 && z_new[0] == b'-' {
-                    is_num = true;
-                } else if i_to > 0 {
-                    z_new[i_to - 1] = z_new[i_to - 1].wrapping_add(1);
-                    is_num = atof_is_num(&z_new);
-                    z_new[i_to - 1] = z_new[i_to - 1].wrapping_sub(1);
-                }
+            // "int bHasSpace = iTo < (int)strlen((const char*)z);"
+            let z_len = zb.iter().position(|&b| b == 0).unwrap_or(zb.len());
+            let b_has_space = i_to < z_len;
+            let mut x = is_numeric_prefix(&z_new, b_has_space); // start boundary
+            if !x && i_to > 0 {
+                z_new[i_to - 1] = z_new[i_to - 1].wrapping_add(1);
+                x = is_numeric_prefix(&z_new, b_has_space); // end boundary
+                z_new[i_to - 1] = z_new[i_to - 1].wrapping_sub(1);
             }
-            if is_num {
+            if x {
                 return false;
             }
         }
