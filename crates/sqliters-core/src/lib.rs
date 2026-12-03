@@ -13726,6 +13726,10 @@ impl Statement {
             && !(res.is_err() && vdbe_host::take_c_compile_error())
         {
             self.ran_on_engine = true;
+            if vdbe_host::no_engine() {
+                let reason = self.engine_route_reason.clone().unwrap_or_default();
+                return Err(SqliteError::new(ErrorCode::Error, format!("engine fallback: {reason}")));
+            }
         }
         self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
         res.map_err(|e| self.shared.c_errmsg(e))

@@ -8,6 +8,9 @@
 //!   stderr for every prepared statement.
 //! - `SQLITERS_ROUTE_STATS` counts the statements that ran on the engine, by fallback reason
 //!   ([`route_stats`]); the Tcl test runner prints the counts at the end of a run.
+//! - `SQLITERS_NO_ENGINE` (a measurement switch for removing the engine, phase 1): a step that
+//!   ran on the engine fails with "engine fallback: <reason>", so every test that still needs
+//!   the engine shows up as a failure. Implies `SQLITERS_ROUTE_STATS`.
 
 use std::sync::{Arc, atomic::AtomicI32};
 
@@ -99,7 +102,13 @@ fn trace_on() -> bool {
 
 fn route_stats_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SQLITERS_ROUTE_STATS").is_some())
+    *ON.get_or_init(|| std::env::var_os("SQLITERS_ROUTE_STATS").is_some() || no_engine())
+}
+
+/// `SQLITERS_NO_ENGINE`: a step that ran on the engine fails (see the module documentation).
+pub(crate) fn no_engine() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SQLITERS_NO_ENGINE").is_some())
 }
 
 thread_local! {
