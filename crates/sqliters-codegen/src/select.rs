@@ -528,6 +528,31 @@ pub fn sqlite3_set_join_expr(p: &mut Parse, mut e: ExprId, i_table: i32, join_fl
 ///
 /// If the nullable flag is true, that means that the table is still the RHS of a RIGHT JOIN
 /// (or FULL JOIN) and so its columns can still be NULL: the EP_CanBeNull flag stays.
+/// `clearOuterOnExprCb(pWalker, p)` (trunk 2072693): if the Expr node is marked as coming from
+/// an outer join for table pWalker->u.iCur, then clear its join markers completely.
+fn clear_outer_on_expr_cb(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
+    let x = p.em(e);
+    if x.has(EP_OuterON) && x.w == w.n {
+        x.flags &= !(EP_OuterON | EP_InnerON);
+    }
+    WRC_Continue
+}
+
+/// `clearOuterOnExpr(p, iTable)` (trunk 2072693): remove the EP_OuterON mark, without
+/// substituting EP_InnerON, from every term of the expression tree p that is marked EP_OuterON
+/// with w.iJoin==iTable. Used when table iTable was marked as an outer-join table only because
+/// it was the left operand of a RIGHT JOIN (JT_LTORJ) and that status has been removed by
+/// OUTER JOIN strength reduction.
+fn clear_outer_on_expr(p: &mut Parse, e: ExprId, i_table: i32) {
+    let mut w = Walker {
+        n: i_table, // (w.u.iCur)
+        x_expr_callback: Some(clear_outer_on_expr_cb),
+        x_select_callback: Some(crate::walker::sqlite3_select_walk_noop),
+        ..Walker::default()
+    };
+    crate::walker::sqlite3_walk_expr(p, &mut w, e);
+}
+
 pub(crate) fn unset_join_expr(p: &mut Parse, mut e: ExprId, i_table: i32, nullable: bool) {
     while e.nn() {
         {
@@ -3930,6 +3955,12 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 }
                 for j in (0..p.src(tab_list).a.len()).rev() {
                     p.srcm(tab_list).a[j].jointype &= !(JT_LTORJ as u8);
+                    // (trunk 2072693) a term that was an outer-join table only as the left
+                    // operand of the RIGHT JOIN keeps no EP_OuterON marks in the WHERE clause
+                    if p.src(tab_list).a[j].jointype as i32 & (JT_LEFT | JT_RIGHT) == 0 {
+                        let (wh, cur) = (p.s(sel).p_where, p.src(tab_list).a[j].i_cursor);
+                        clear_outer_on_expr(p, wh, cur);
+                    }
                     if p.src(tab_list).a[j].jointype as i32 & JT_RIGHT != 0 {
                         break;
                     }
