@@ -32,9 +32,13 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **ALTER TABLE'ı C yoluna almak (F1.3'ün kalanı, sayaçta 68 dosya). Adımlar `docs/YOL_HARITASI.md`'de (F1.3, "ALTER TABLE C yolunda").** Kod üreteci `alter.rs`'te ALTER'ın kendi kodunu üretiyor. Eksikler:
-   - **alter.c'nin SQL fonksiyonları:** `renameTableFunc`, `renameColumnFunc`, `renameTestFunc`, `dropColumnFunc`, `renameQuotefixFunc`. Bunlar ayrıştırıcının `PARSE_MODE_RENAME` kipinde token eşlemesine (`sqlite3RenameTokenMap`/`sqlite3RenameExprUnmap`/`renameTokenFind`), `renameEditSql`'e ve deyim yürüyücülerine (`renameWalkTrigger`, `renameColumnExprCb`, …) dayanıyor. Bu düzenek kod üretecinde yok; motorun kendi ALTER'ı ayrı bir uygulama. Önce ayrıştırıcıda token eşleme port edilecek, sonra fonksiyonlar. Makine bunları analyze_c/attach_c'deki gibi işaretli FuncDef'lerle çağıracak.
-   - **Makinede:** tam `OP_ParseSchema` (P4 boş, p5 – `renameReloadSchema`), `OP_VRename` (sanal tablo `xRename`), `OP_SqlExec` (ADD COLUMN'un CHECK doğrulaması; iç içe yürütme, C-01).
+1. **C-01: aynı bağlantıda iç içe yürütme (`docs/ACIK_MADDELER.md` C-01).** Makineden bağlantıya yeniden girerek bir deyim hazırlayıp adımlamak. Şunları açar:
+   - `OP_SqlExec` (üretilmiş sütunlu CREATE TABLE, `PRAGMA optimize`);
+   - `OP_VRename` (sanal tablo `xRename`'i iç SQL çalıştırıyor);
+   - `sqlite_check_type()` (ADD COLUMN, STRICT);
+   - VACUUM'un `execSql`'i;
+   - ALTER'ın 5. adımı: motorun ALTER'ının silinmesi; ayrıca F1.6 yetkilendirici de gerekiyor.
+   - Sayaç (wt-alter1 rotaları): "fallback: opcode SqlExec" 9 dosya, "opcode VRename" 8 dosya, "sqlite_check_type" 2 dosya.
 2. **Diğer kalanlar (sayaç: `target/c-ref-runs/d6-routes.md`, deyim örnekleri `SQLITERS_ROUTE_SQL=1` ile):**
    - "generator: sqlite_stat1 was written and not re-read by ANALYZE" (100 deyim);
    - ~~`rtreecheck()`~~: 2026-12-03'te makineye alındı (ikinci deneme). Fonksiyon `call_function` yolundan çağrılıyordu.
