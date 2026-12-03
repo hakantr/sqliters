@@ -171,6 +171,9 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [x] 0ccc01d OP_NullRow before a seek-scan loop also in an OR sub-clause (seekscan1 34 → 35/35)
   - [x] 5b4d5ed `excluded.*` keeps the column identity: affinity and collation of the column (misc03.sql 600–660; port 1d3d747)
   - [x] d85e405 `sqlite3ConvertedOrderByColl`: converted compound ORDER BY terms keep the column collation (misc002.sql 2800–2810; port ace35cc). 2806–2807 (multi-row VALUES first) still differ: F5.6
+  - [x] c1bf336 `sqlite3ShadowTableName` checks each schema; `sqlite3CheckObjectName` takes the schema; StartTable reads the schema first (port 67a19d9)
+  - [x] b0d4fd0 / 578f753 / 802f993 opcodes: trunk `opcodes.h` (`tools/gen_opcodes.py`), `OP_NoWriter`, `OP_DbLock`, `OP_Stale` on the machine (b4addb0). Emitters: ALTER/CREATE INDEX (`sqlite3FailIfConcurrentWriter`), DROP COLUMN, select.c 802f993: open
+  - [x] 40fed3d EP_FromDDL on every schema function call; trunk built-in function table (`tools/funcdump.c`, `tools/gen_funcs.py`: `sqlite_check_type`, DIRECT internal functions) (48c761b). trustschema1-5.1: C-33
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
