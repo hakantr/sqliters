@@ -162,7 +162,13 @@ pub fn read_super_journal(jfile: &dyn VfsFile, max_super_bytes: u64) -> Result<O
     let mut buf = vec![0u8; len as usize];
     read_exact_from_vfs(jfile, &mut buf, sz_j - 16 - len_u64)?;
 
-    if magic != JOURNAL_MAGIC || buf.contains(&0) || super_journal_checksum(&buf) != cksum {
+    // (trunk f282fbf) See if the checksum matches the super-journal name. Older versions summed
+    // the bytes as the native "char" type, which is signed on some platforms and unsigned on
+    // others. Accept either interpretation so that a journal written on one kind of platform can
+    // be recovered on the other.
+    let unsigned_sum = buf.iter().fold(0u32, |c, &b| c.wrapping_add(u32::from(b)));
+    let cksum_ok = unsigned_sum == cksum || super_journal_checksum(&buf) == cksum;
+    if magic != JOURNAL_MAGIC || buf.contains(&0) || !cksum_ok {
         return Ok(None);
     }
     let Ok(name_str) = std::str::from_utf8(&buf) else {
