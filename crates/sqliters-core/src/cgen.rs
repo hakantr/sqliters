@@ -1211,6 +1211,50 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
 /// `sqlite3_prepare()` of a statement that a running statement runs on the same connection
 /// (`OP_SqlExec` -> `sqlite3_exec()`): the statement at the start of `sql`, and the offset of
 /// the rest. `no_auth`: P1 & 0x0001 (no authorizer); `analysis_limit`: P1 & 0x0002.
+/// The connection state C's generator reads when [`prepare_nested`] codes a module statement,
+/// as one number: a program kept for the same SQL text (C: a statement the module prepared
+/// once and keeps) is the one the generator would code again while the number is unchanged.
+/// C prepares such a statement again when it expires (sqlite3ExpirePreparedStatements: flag
+/// pragmas, function and collation changes) or the schema changes (SQLITE_SCHEMA).
+pub(crate) fn nested_prepare_key(
+    st: &DbState<'_>,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+    schema_generation: u64,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let host = EngineHost {
+        bindings: PrepareBindings::Unbound,
+        function_list_authorization: None,
+        authorizer: None,
+        auth_seq: std::cell::Cell::new(0),
+        functions,
+        collations,
+        db_set: st.db_set,
+        busy_timeout: None,
+        wal_autocheckpoint: 0,
+        default_locking_mode: 0,
+        explain_file_control: false,
+        schema_loaded: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: false,
+        deferred_vtab_connect: None,
+        vtab_misses: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture: None,
+        imposters: std::cell::OnceCell::new(),
+    };
+    let db = make_db_from(st, &host);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    schema_generation.hash(&mut h);
+    st.db_set.c_expire_seq().hash(&mut h);
+    functions.function_generation().hash(&mut h);
+    (db.flags, db.m_db_flags, db.db_opt_flags, db.enc, db.a_limit, db.auto_commit, db.n_sql_exec).hash(&mut h);
+    for d in &db.a_db {
+        (&d.z_db_s_name, d.has_bt, d.read_only, d.schema_cookie, d.i_generation).hash(&mut h);
+    }
+    h.finish()
+}
+
 pub(crate) fn prepare_nested(
     st: &DbState<'_>,
     functions: &FunctionRegistry,

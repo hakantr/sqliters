@@ -5138,6 +5138,101 @@ pub(crate) fn run_shadow_row_lookup(
     run_shadow_query(ctx, prog, params, true).map(|mut rows| rows.pop())
 }
 
+/// A virtual-table module runs one statement of its own on the connection (C: the module's
+/// sqlite3_prepare_v3() + sqlite3_step(), e.g. the shadow table statements of fts5 and rtree):
+/// C's generator prepares it and the machine runs it to its end. Returns its result rows and
+/// the rows it changed (`p->nChange`); `None` when the statement is not one statement or the
+/// generator or the machine cannot run it (the caller runs it another way).
+pub(crate) fn run_module_statement(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
+    let key = {
+        let ctx = &*ctx;
+        crate::cgen::nested_prepare_key(
+            &crate::cgen::DbState::of_ctx(ctx), ctx.current_functions, ctx.collations, *ctx.schema_generation,
+        )
+    };
+    let prog = match ctx.db_set.vtab_registry().module_program(sql, key) {
+        Some(prog) => prog,
+        None => {
+            let (res, tail) = {
+                let ctx = &*ctx;
+                crate::cgen::prepare_nested(
+                    &crate::cgen::DbState::of_ctx(ctx),
+                    ctx.current_functions,
+                    ctx.collations,
+                    sql,
+                    // (the module's statements are not shown to the authorizer: C shows them
+                    // once, when the module prepares the statement it keeps - F1.10)
+                    true,
+                    None,
+                )
+            };
+            if tail < sql.len()
+                && !sql[tail..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';').is_empty()
+            {
+                return None;
+            }
+            let prog = match res {
+                PrepareResult::Program(p) => p,
+                PrepareResult::Error { code, message, .. } => {
+                    return Some(Err(SqliteError::with_extended(code, message)));
+                }
+                PrepareResult::Unsupported(_) => return None,
+            };
+            let unsupported = if prog.read_only {
+                sqliters_vdbe::vdbe::unsupported_reason(&prog)
+            } else {
+                sqliters_vdbe::vdbe::unsupported_reason_write(&prog)
+            };
+            if unsupported.is_some() {
+                return None;
+            }
+            let prog = Arc::new(*prog);
+            ctx.db_set.vtab_registry_mut().keep_module_program(sql, key, Arc::clone(&prog));
+            prog
+        }
+    };
+    let encoding = ctx.encoding();
+    // sqlite3CodeVerifySchema(pParse, 1): a statement that reads the TEMP database opens it
+    // while it is prepared (sqlite3OpenTempDatabase)
+    if prog.btree_mask & (1 << 1) != 0 && !ctx.db_set.is_temp_open() {
+        let writable_schema = *ctx.writable_schema;
+        if let Err(e) = ctx.db_set.ensure_temp_open(encoding, writable_schema) {
+            return Some(Err(e));
+        }
+    }
+    let mut vm = Vdbe::new(prog);
+    vm.rewind();
+    for (index, value) in params.iter().enumerate() {
+        vm.bind(index + 1, value);
+    }
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
+    let result = (|| -> Result<Vec<Vec<Value>>> {
+        let mut rows = Vec::new();
+        while vm.exec(&mut host)? {
+            rows.push(vm.result_row().iter().map(Mem::to_value).collect());
+        }
+        Ok(rows)
+    })();
+    if vm.not_halted {
+        vm.halt(&mut host);
+    }
+    host.ctx.progress.add_ops(vm.n_vm_step);
+    match result {
+        // (OP_Transaction found the schema changed by another connection: C's sqlite3_step()
+        // prepares the module's statement again on the reloaded schema. Reloading it from
+        // here is not ported (C-01): the statement runs the other way, as before.)
+        Err(e) if e.code == ErrorCode::Schema => {
+            host.ctx.db_set.vtab_registry_mut().forget_module_program(sql);
+            None
+        }
+        result => Some(result.map(|rows| (rows, vm.n_change as u64))),
+    }
+}
+
 pub(crate) fn run_shadow_query(
     ctx: &mut ExecContext<'_>,
     prog: Arc<Program>,

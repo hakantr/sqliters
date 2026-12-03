@@ -35,7 +35,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 1. **Motoru kaldırma (Faz 1, kullanıcı önerisi 2026-12-03).** `SQLITERS_NO_ENGINE=1` motorda çalışan her adımı hataya çeviriyor (c3a0db0). Durum (ne2 ve sonrası):
    - Sayılan düşüşlerden kalanlar yalnız P-01'e (üretecin kalıcı şeması) bağlı: silinmiş sqlite_stat1 satırları (analyze, analyzeC, existsexpr2; Explain dahil), `table_list`'in gizli görünüm geçmişi (pragma4) ve yüklenemeyen şema metni (C-33: trustschema1, gencol1, corruptC). P-01 Faz 7'den öne alınmalı: C'nin `Schema` nesnesi bağlantıda kalıcı tutulur, `sqlite3ResetOneSchema`/`ResetAllSchemasOfConnection` noktalarında sıfırlanır.
-   - Sayılmayan iç kullanımlar (F1.10): modüllerin kendi SQL'i (`execute_internal_vtab_sql`/`query_internal_vtab_sql`), `shadow_*_direct` doğrudan btree erişimleri, CREATE VIRTUAL TABLE'ın xCreate yolu, VACUUM'un yeniden kurulumu. Yarım iş: modüllerin tek deyimlik SELECT/INSERT/UPDATE/DELETE'ini makinede koşturma (aşağıda "Yarım iş").
+   - Sayılmayan iç kullanımlar (F1.10): modüllerin kendi SQL'i (`execute_internal_vtab_sql`/`query_internal_vtab_sql`), `shadow_*_direct` doğrudan btree erişimleri, CREATE VIRTUAL TABLE'ın xCreate yolu, VACUUM'un yeniden kurulumu. Modüllerin tek deyimlik SELECT/INSERT/UPDATE/DELETE'i ve `PRAGMA data_version` makinede (COMMIT_MOD); motorda kalanlar yol sayacında "module sql: <tür>" (şema deyimleri, diğer pragmalar, SQLITE_SCHEMA sonrası yeniden hazırlama).
    - Adım yolundaki `try_fast_*` kısayolları yalnız motor programı olan deyimlerde çalışıyor; düşüşler bitince silinir.
    - Her grup kapanınca motor kodu aynı commit'te silinir; sonunda engine.rs/compiler.rs/fast_read.rs (84 bin satır) kalkar. Her adımdan sonra `SQLITERS_NO_ENGINE=1` ile ilgili dosyalar, 5–9 adımda bir tam ne koşusu.
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
@@ -72,7 +72,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Yarım iş
 
-- **F1.10 ilk adım (commit edilmedi, f25 çalışma ağacında):** modülün tek deyimlik SELECT/INSERT/UPDATE/DELETE'i `vdbe_host::run_module_statement` ile C'nin üreteci + makinede koşuyor; olmazsa motor. Dosyalar: `crates/sqliters-core/src/engine.rs` (`execute_internal_vtab_sql_impl`, `query_internal_vtab_sql`, `is_module_dml_or_query`), `crates/sqliters-core/src/vdbe_host.rs`. Sıradaki adım: FTS5/R-Tree dosyalarını normal ve motor kapalı kipte d15 ile karşılaştırmak (`m1` koşusu), farkları gidermek, commit.
+Yok.
 
 ## Karar bekleyen konular
 

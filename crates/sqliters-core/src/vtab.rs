@@ -236,6 +236,10 @@ pub struct VTabRegistry {
     module_order: sqliters_codegen::trigger::CHash<()>,
     connected: HashMap<String, Vec<ConnectedVTabEntry>>,
     sub_sql_cache: HashMap<String, Arc<Stmt>>,
+    /// The programs of the modules' own statements (C: the statements a module prepares once
+    /// and keeps, e.g. fts5's and rtree's), with the key of the connection state they were
+    /// coded in ([`crate::cgen::nested_prepare_key`]).
+    module_programs: HashMap<String, (u64, Arc<sqliters_vdbe::vdbeaux::Program>)>,
     fts5_aux: Arc<Fts5AuxRegistry>,
     /// Recycled name buffer for [`Self::take_active_tx_vtabs`] (carries no state).
     tx_names_scratch: Vec<(u64, u64, String, String)>,
@@ -277,6 +281,26 @@ impl std::fmt::Debug for VTabRegistry {
     }
 }
 
+impl VTabRegistry {
+    /// The kept program of module statement `sql` coded in the connection state `key`.
+    pub(crate) fn module_program(&self, sql: &str, key: u64) -> Option<Arc<sqliters_vdbe::vdbeaux::Program>> {
+        self.module_programs.get(sql).filter(|(k, _)| *k == key).map(|(_, p)| Arc::clone(p))
+    }
+
+    /// Forgets the kept program of module statement `sql`.
+    pub(crate) fn forget_module_program(&mut self, sql: &str) {
+        self.module_programs.remove(sql);
+    }
+
+    /// Keeps the program of module statement `sql`.
+    pub(crate) fn keep_module_program(&mut self, sql: &str, key: u64, program: Arc<sqliters_vdbe::vdbeaux::Program>) {
+        if self.module_programs.len() >= 256 && !self.module_programs.contains_key(sql) {
+            self.module_programs.clear();
+        }
+        self.module_programs.insert(sql.to_owned(), (key, program));
+    }
+}
+
 impl Default for VTabRegistry {
     fn default() -> Self {
         Self::new()
@@ -292,6 +316,7 @@ impl VTabRegistry {
             module_order: Default::default(),
             connected: HashMap::new(),
             sub_sql_cache: HashMap::new(),
+            module_programs: HashMap::new(),
             fts5_aux: Arc::clone(&fts5_aux),
             tx_names_scratch: Vec::new(),
             next_tx_seq: 0,

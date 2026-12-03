@@ -5493,6 +5493,25 @@ fn nested_stmt_journal_end(ctx: &mut ExecContext<'_>, slot: Option<(DatabaseId, 
     }
 }
 
+/// A module statement the machine runs (F1.10, first step): one query or row change, or
+/// `PRAGMA data_version` (fts5's pDataVersion statement: OP_ReadCookie at run time). Schema
+/// statements (the shadow tables of xCreate / xDestroy) stay on the engine's path with its
+/// statement journal for now, as do the other pragmas: a nested prepare does not apply the
+/// effects their prepare has (cache_size, ...) yet.
+fn is_module_dml_or_query(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
+        || matches!(stmt, Stmt::Pragma { name, value: None, .. } if name.eq_ignore_ascii_case("data_version"))
+}
+
+/// SQLITERS_ROUTE_STATS: a module statement the engine runs ("module sql: <kind>").
+fn note_module_sql_on_engine(stmt: &Stmt, sql: &str) {
+    if crate::vdbe_host::route_stats_enabled() {
+        let kind = format!("{stmt:?}");
+        let kind = kind.split(['(', ' ', '{']).next().unwrap_or("");
+        crate::vdbe_host::note_engine_statement(&format!("module sql: {kind}"), sql);
+    }
+}
+
 fn execute_internal_vtab_sql_impl(
     ctx: &mut ExecContext<'_>,
     sql: &str,
@@ -5529,17 +5548,33 @@ fn execute_internal_vtab_sql_impl(
             let prev_total_changes = ctx.runtime.total_changes;
             let prev_last_rowid = ctx.runtime.last_insert_rowid;
             ctx.runtime.last_changes = 0;
-            let nested_journal = nested_stmt_journal_begin(ctx, &stmt_arc)?;
-            let run_res = match classify_stmt_category(&stmt_arc) {
-                StmtCategory::Read => execute_read_body(ctx, &stmt_arc, params),
-                StmtCategory::Write => execute_write_body(ctx, &stmt_arc, params),
-                StmtCategory::NoLockPragma => execute_nolock_stmt(ctx, &stmt_arc, params),
-                _ => Err(SqliteError::new(
-                    ErrorCode::Error,
-                    "unsupported statement in virtual table sub-SQL",
-                )),
+            // (a query or a row change of the module: C's program on the machine)
+            let machine = if is_module_dml_or_query(&stmt_arc) {
+                crate::vdbe_host::run_module_statement(ctx, sql, params)
+            } else {
+                None
             };
-            nested_stmt_journal_end(ctx, nested_journal, run_res.is_ok());
+            let run_res = match machine {
+                Some(r) => r.map(|(_, n)| {
+                    ctx.runtime.last_changes = n;
+                    QueryOutput::default()
+                }),
+                None => {
+                    note_module_sql_on_engine(&stmt_arc, sql);
+                    let nested_journal = nested_stmt_journal_begin(ctx, &stmt_arc)?;
+                    let run_res = match classify_stmt_category(&stmt_arc) {
+                        StmtCategory::Read => execute_read_body(ctx, &stmt_arc, params),
+                        StmtCategory::Write => execute_write_body(ctx, &stmt_arc, params),
+                        StmtCategory::NoLockPragma => execute_nolock_stmt(ctx, &stmt_arc, params),
+                        _ => Err(SqliteError::new(
+                            ErrorCode::Error,
+                            "unsupported statement in virtual table sub-SQL",
+                        )),
+                    };
+                    nested_stmt_journal_end(ctx, nested_journal, run_res.is_ok());
+                    run_res
+                }
+            };
             let sub_changes = ctx.runtime.last_changes as usize;
             ctx.runtime.total_changes = prev_total_changes;
             if counted {
@@ -5655,14 +5690,26 @@ pub fn query_internal_vtab_sql(
         let prev_last_changes = ctx.runtime.last_changes;
         let prev_total_changes = ctx.runtime.total_changes;
         let prev_last_rowid = ctx.runtime.last_insert_rowid;
-        let run_res = match classify_stmt_category(&stmt_arc) {
-            StmtCategory::Read => execute_read_body(ctx, &stmt_arc, params),
-            StmtCategory::NoLockPragma => execute_nolock_stmt(ctx, &stmt_arc, params),
-            StmtCategory::Write => execute_write_body(ctx, &stmt_arc, params),
-            _ => Err(SqliteError::new(
-                ErrorCode::Error,
-                "unsupported statement in virtual table sub-query",
-            )),
+        // (a query or a row change of the module: C's program on the machine)
+        let machine = if is_module_dml_or_query(&stmt_arc) {
+            crate::vdbe_host::run_module_statement(ctx, sql, params)
+        } else {
+            None
+        };
+        if machine.is_none() {
+            note_module_sql_on_engine(&stmt_arc, sql);
+        }
+        let run_res = match machine {
+            Some(r) => r.map(|(rows, _)| QueryOutput { column_names: Vec::new(), rows }),
+            None => match classify_stmt_category(&stmt_arc) {
+                StmtCategory::Read => execute_read_body(ctx, &stmt_arc, params),
+                StmtCategory::NoLockPragma => execute_nolock_stmt(ctx, &stmt_arc, params),
+                StmtCategory::Write => execute_write_body(ctx, &stmt_arc, params),
+                _ => Err(SqliteError::new(
+                    ErrorCode::Error,
+                    "unsupported statement in virtual table sub-query",
+                )),
+            },
         };
         ctx.runtime.last_changes = prev_last_changes;
         ctx.runtime.total_changes = prev_total_changes;
