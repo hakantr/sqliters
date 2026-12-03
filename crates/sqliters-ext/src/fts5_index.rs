@@ -5251,6 +5251,10 @@ impl Fts5Index {
             if i_idx_leaf < seg.pgno_first {
                 continue;
             }
+            // fts5_index.c:8842: a page number beyond the last leaf of the segment is corrupt
+            if i_idx_leaf > seg.pgno_last {
+                return Err(self.corrupt_rowid(segment_rowid(seg.i_segid, i_idx_leaf)));
+            }
             let i_row = segment_rowid(seg.i_segid, i_idx_leaf);
             let leaf = self.leaf_read(ctx, i_row)?;
 
