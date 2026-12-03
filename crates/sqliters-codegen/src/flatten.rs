@@ -1133,8 +1133,38 @@ pub fn flatten_subquery(p: &mut Parse, sel: SelectId, i_from: usize, is_agg: boo
 /// The restrictions (1) to (12) of `select.c` apply (the numbers are quoted next to the
 /// tests). Return 0 if no changes are made and non-zero if one or more WHERE clause terms
 /// were pushed down.
+/// `pushDownIsEqualityInvariant(pParse, pWhere, pSrc)` (trunk 0361a3b): pSrc is a subquery in
+/// the FROM clause that uses DISTINCT or a compound operator other than UNION ALL. Those
+/// operations discard rows that are equal to another row, even though the rows may be
+/// distinguishable. For example, 1 and 1.0 are equal but typeof() tells them apart. Return true
+/// if the WHERE clause term pWhere gives the same answer for every member of a set of equal
+/// rows, and is therefore safe to push down into the subquery. Return false if it might not be.
+///
+/// This is the same test as for moving a HAVING term to the WHERE clause, with every column of
+/// the subquery playing the role of a GROUP BY term. See sqlite3ExprIsConstantOrGroupBy().
+fn push_down_is_equality_invariant(p: &mut Parse, wh: ExprId, src_list: SrcListId, i_src: usize) -> bool {
+    let (tab, i_cursor) = {
+        let it = &p.src(src_list).a[i_src];
+        (it.p_s_tab, it.i_cursor)
+    };
+    let n_col = p.tab(tab).a_col.len();
+    let mut list = ExprListId::NULL;
+    for i in 0..n_col {
+        let col = sqlite3_expr_alloc(p, TK_COLUMN, None, 0);
+        {
+            let x = p.em(col);
+            x.i_table = i_cursor;
+            x.i_column = i as i16;
+            x.y_tab = tab;
+        }
+        list = sqlite3_expr_list_append(p, list, col);
+    }
+    sqlite3_expr_is_constant_or_group_by(p, wh, list) != 0
+}
+
 pub fn push_down_where_terms(p: &mut Parse, mut subq: SelectId, mut wh: ExprId, src_list: SrcListId, i_src: usize) -> i32 {
     let mut n_chng = 0;
+    let mut b_collapse = false; // Subquery discards rows that are equal (trunk 0361a3b)
     if wh.is_null() {
         return 0;
     }
@@ -1150,8 +1180,12 @@ pub fn push_down_where_terms(p: &mut Parse, mut subq: SelectId, mut wh: ExprId, 
         let mut s = subq;
         while s.nn() {
             let op = p.s(s).op;
+            if p.s(s).sel_flags & SF_Distinct != 0 {
+                b_collapse = true;
+            }
             if op != TK_ALL && op != TK_SELECT {
                 not_union_all = true;
+                b_collapse = true;
             }
             if p.s(s).p_win.nn() {
                 return 0; // restriction (6b)
@@ -1175,8 +1209,13 @@ pub fn push_down_where_terms(p: &mut Parse, mut subq: SelectId, mut wh: ExprId, 
                 s = p.s(s).p_prior;
             }
         }
-    } else if p.s(subq).p_win.nn() && p.w(p.s(subq).p_win).p_partition.is_null() {
-        return 0;
+    } else {
+        if p.s(subq).p_win.nn() && p.w(p.s(subq).p_win).p_partition.is_null() {
+            return 0;
+        }
+        if p.s(subq).sel_flags & SF_Distinct != 0 {
+            b_collapse = true;
+        }
     }
 
     if p.s(subq).p_limit.nn() {
@@ -1189,6 +1228,9 @@ pub fn push_down_where_terms(p: &mut Parse, mut subq: SelectId, mut wh: ExprId, 
     }
 
     if sqlite3_expr_is_single_table_constraint(p, wh, src_list, i_src, true) {
+        if b_collapse && !push_down_is_equality_invariant(p, wh, src_list, i_src) {
+            return n_chng; // restriction (13)
+        }
         n_chng += 1;
         p.sm(subq).sel_flags |= SF_PushDown;
         let i_cursor = p.src(src_list).a[i_src].i_cursor;
