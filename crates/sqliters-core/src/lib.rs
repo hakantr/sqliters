@@ -5208,6 +5208,25 @@ impl Connection {
             .map(|btree| !btree.pager().backing_file_is_open()))
     }
 
+    /// `sqlite3_test_control(SQLITE_TESTCTRL_GETOPT)`: the mask of the optimizations that
+    /// `SQLITE_TESTCTRL_OPTIMIZATIONS` disabled (`db->dbOptFlags`).
+    pub fn test_optimization_mask(&self) -> Result<u32> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        Ok(inner.c_test_optimization_disable_mask)
+    }
+
+    /// `sqlite3_test_control(SQLITE_TESTCTRL_OPTIMIZATIONS, db, mask)`: disable the
+    /// optimizations in `mask` for the statements prepared from now on.
+    pub fn set_test_optimization_mask(&self, mask: u32) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.c_test_optimization_disable_mask = mask;
+        Ok(())
+    }
+
     /// Replace the optimization test flags for subsequently prepared statements.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

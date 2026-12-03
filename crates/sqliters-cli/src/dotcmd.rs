@@ -1763,6 +1763,216 @@ fn dot_cmd_safe(p: &mut ShellState) -> i32 {
     0
 }
 
+/// `aOpt[]` of ext/misc/optname.c: the names of the optimization bits (the preferred name of a
+/// bit comes first), then the special names.
+const OPT_NAMES: [(u64, &str); 38] = [
+    (1 << 0, "QueryFlattener"),
+    (1 << 0, "Flatten"),
+    (1 << 1, "WindowFunc"),
+    (1 << 2, "GroupByOrder"),
+    (1 << 3, "JoinMiss"),
+    (1 << 4, "DistinctOpt"),
+    (1 << 5, "CoverIdxScan"),
+    (1 << 6, "OrderByIdxJoin"),
+    (1 << 7, "Transitive"),
+    (1 << 8, "OmitNoopJoin"),
+    (1 << 9, "CountOfView"),
+    (1 << 10, "CursorHints"),
+    (1 << 11, "Stat4"),
+    (1 << 12, "PushDown"),
+    (1 << 13, "SimplifyJoin"),
+    (1 << 14, "SkipScan"),
+    (1 << 15, "PropagateConst"),
+    (1 << 16, "MinMaxOpt"),
+    (1 << 17, "SeekScan"),
+    (1 << 18, "OmitOrderBy"),
+    (1 << 19, "BloomFilter"),
+    (1 << 20, "DevTest"),
+    (1 << 21, "BalancedMerge"),
+    (1 << 22, "ReleaseReg"),
+    (1 << 23, "FlttnUnionAll"),
+    (1 << 24, "IndexedExpr"),
+    (1 << 25, "Coroutines"),
+    (1 << 26, "NullUnusedCols"),
+    (1 << 27, "OnePass"),
+    (1 << 28, "OrderBySubq"),
+    (1 << 28, "OrderBySubquery"),
+    (1 << 29, "StarQuery"),
+    (1 << 30, "ExistsToJoin"),
+    (1 << 31, "UnionLimit"),
+    (1 << 32, "HavingToWhere"),
+    (1 << 33, "OmitStmtJrnl"),
+    (u64::MAX, "All"),
+    (0, "None"),
+];
+
+/// `sqlite3_optimization_mask()` (ext/misc/optname.c).
+fn optimization_mask(name: &str) -> Option<u64> {
+    OPT_NAMES.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(m, _)| *m)
+}
+
+/// `sqlite3_optimization_name()` (ext/misc/optname.c).
+fn optimization_name(mask: u64) -> Option<&'static str> {
+    OPT_NAMES.iter().find(|(m, _)| *m == mask).map(|(_, n)| *n)
+}
+
+/// `.testctrl` (shell.c.in:13345): `sqlite3_test_control()` operations. The engine behind this
+/// shell has the optimizations control; the others are reported as not supported.
+fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
+    // (name, unSafe, usage); the control codes of C are not needed here
+    const A_CTRL: [(&str, bool, &str); 20] = [
+        ("always", true, "BOOLEAN"),
+        ("assert", true, "BOOLEAN"),
+        ("bitvec_test", true, "SIZE INT-ARRAY"),
+        ("byteorder", false, ""),
+        ("extra_schema_checks", false, "BOOLEAN"),
+        ("fault_install", true, "args..."),
+        ("fk_no_action", false, "BOOLEAN"),
+        ("fp_digits", false, "?NDIGIT?"),
+        ("imposter", true, "SCHEMA ON/OFF ROOTPAGE"),
+        ("internal_functions", false, ""),
+        ("json_selfcheck", false, "BOOLEAN"),
+        ("localtime_fault", false, "BOOLEAN"),
+        ("never_corrupt", true, "BOOLEAN"),
+        ("optimizations", false, "DISABLE-MASK ..."),
+        ("pending_byte", true, "OFFSET  "),
+        ("prng_restore", false, ""),
+        ("prng_save", false, ""),
+        ("prng_seed", false, "SEED ?db?"),
+        ("seek_count", false, ""),
+        ("sorter_mmap", false, "NMAX"),
+    ];
+    const A_CTRL_TUNE: (&str, bool, &str) = ("tune", true, "ID [VALUE]");
+    let n_arg = p.dot.n_arg;
+    let az = p.dot.az_arg.clone();
+    if !p.open_db(false) {
+        return 1;
+    }
+    let testing = p.has_flag(crate::SHFLG_TESTING_MODE);
+    let ctrls: Vec<(&str, bool, &str)> = A_CTRL.iter().copied().chain([A_CTRL_TUNE]).collect();
+    let mut z_cmd = if n_arg >= 2 { az[1].as_str() } else { "help" };
+    // The argument can optionally begin with "-" or "--"
+    if z_cmd.starts_with('-') && z_cmd.len() > 1 {
+        z_cmd = &z_cmd[1..];
+        if z_cmd.starts_with('-') && z_cmd.len() > 1 {
+            z_cmd = &z_cmd[1..];
+        }
+    }
+    // --help lists all test-controls
+    if z_cmd == "help" {
+        p.outs("Available test-controls:\n");
+        for (name, unsafe_, usage) in &ctrls {
+            if *unsafe_ && !testing {
+                continue;
+            }
+            p.outs(&format!("  .testctrl {name} {usage}\n"));
+        }
+        return 1;
+    }
+    // convert testctrl text option to value. allow any unique prefix of the option name
+    let mut i_ctrl: Option<usize> = None;
+    for (i, (name, unsafe_, _)) in ctrls.iter().enumerate() {
+        if *unsafe_ && !testing {
+            continue;
+        }
+        if name.starts_with(z_cmd) {
+            if i_ctrl.is_none() {
+                i_ctrl = Some(i);
+            } else {
+                ceprintln!("Error: ambiguous test-control: \"{z_cmd}\"\nUse \".testctrl --help\" for help");
+                return 1;
+            }
+        }
+    }
+    let Some(i_ctrl) = i_ctrl else {
+        ceprintln!("Error: unknown test-control: {z_cmd}\nUse \".testctrl --help\" for help");
+        return 0;
+    };
+    let (name, _, usage) = ctrls[i_ctrl];
+    if name != "optimizations" {
+        ceprintln!("Error: the \".testctrl {name}\" test-control is not supported by this shell");
+        return 1;
+    }
+    // Special processing for .testctrl opt MASK ...
+    // Each MASK argument can be one of: +LABEL (enable the named optimization), -LABEL
+    // (disable it), or an INTEGER mask of optimizations to disable.
+    let cur_opt = u64::from(p.db().test_optimization_mask().unwrap_or(0));
+    let mut new_opt = cur_opt;
+    let mut b_quiet = false;
+    for z in az.iter().take(n_arg).skip(2) {
+        let zb = z.as_bytes();
+        let at = |k: usize| zb.get(k).copied().unwrap_or(0);
+        let mut use_label = 0u8;
+        let mut z_label = "";
+        if (at(0) == b'+' || at(0) == b'-') && !at(1).is_ascii_digit() {
+            use_label = at(0);
+            z_label = &z[1..];
+        } else if !at(0).is_ascii_digit() && at(0) != 0 && !at(1).is_ascii_digit() {
+            use_label = b'+';
+            z_label = z;
+        } else {
+            new_opt = u64::from(crate::integer_value(z) as u32);
+        }
+        if use_label != 0 {
+            let Some(m) = optimization_mask(z_label) else {
+                if z_label == "q" {
+                    // Special -q option suppresses output
+                    b_quiet = true;
+                    continue;
+                }
+                let mut e = format!("Error: no such optimization: \"{z_label}\"\nShould be one of: All");
+                for jj in 0..32 {
+                    if let Some(n) = optimization_name(1u64 << jj) {
+                        e.push(' ');
+                        e.push_str(n);
+                    }
+                }
+                ceprintln!("{e}");
+                return 1;
+            };
+            if use_label == b'+' {
+                new_opt &= !m;
+            } else {
+                new_opt |= m;
+            }
+        }
+    }
+    // (the engine keeps the optimizations 1..32 only)
+    if cur_opt != new_opt {
+        let _ = p.db().set_test_optimization_mask(new_opt as u32);
+    }
+    let new_opt = u64::from(p.db().test_optimization_mask().unwrap_or(0));
+    if !b_quiet {
+        let n_off = new_opt.count_ones();
+        let mut s = String::new();
+        if n_off < 12 {
+            s.push_str("+All");
+            for ii in 0..64 {
+                let m = 1u64 << ii;
+                if new_opt & m != 0
+                    && let Some(n) = optimization_name(m)
+                {
+                    s.push_str(&format!(" -{n}"));
+                }
+            }
+        } else {
+            s.push_str("-All");
+            for ii in 0..64 {
+                let m = 1u64 << ii;
+                if new_opt & m == 0
+                    && let Some(n) = optimization_name(m)
+                {
+                    s.push_str(&format!(" +{n}"));
+                }
+            }
+        }
+        s.push('\n');
+        p.outs(&s);
+    }
+    let _ = usage;
+    0
+}
+
 /// `dotCmdTestcase()`: `.testcase [--error-prefix TEXT] NAME` starts capturing the output.
 fn dot_cmd_testcase(p: &mut ShellState) -> i32 {
     let n_arg = p.dot.n_arg;
@@ -4698,7 +4908,7 @@ fn meta_command_body(
     } else if c == b't' && a0 == "testcase" {
         rc = dot_cmd_testcase(p);
     } else if c == b't' && n >= 8 && pfx(a0, "testctrl") {
-        return unsupported(p, "testctrl");
+        rc = dot_cmd_testctrl(p);
     } else if c == b't' && n > 4 && pfx(a0, "timeout") {
         if !p.open_db(false) {
             return 1;
