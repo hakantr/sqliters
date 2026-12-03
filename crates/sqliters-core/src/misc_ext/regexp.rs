@@ -681,6 +681,13 @@ fn value_cstr(v: &RuntimeValue) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// `re_compile(&pRe, zPattern, mxRe, 0)` followed by `re_match(pRe, zText, -1)`, as the
+/// CLI's `.check --regexp` runs them: the match result, or C's compile error message.
+pub fn re_compile_and_match(pattern: &[u8], text: &[u8], mx_re: usize) -> std::result::Result<bool, &'static str> {
+    let re = re_compile(pattern, mx_re, false)?;
+    Ok(re_match(&re, text))
+}
+
 /// `re_sql_func()`
 fn re_sql_func(args: &[RuntimeValue], no_case: bool) -> Result<RuntimeValue> {
     let mx_len = crate::execution_context::current_like_pattern_limit();

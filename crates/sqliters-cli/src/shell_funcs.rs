@@ -227,8 +227,9 @@ pub(crate) fn register_shell_funcs(db: &Connection) -> Result<()> {
     for n_arg in [1, 2] {
         db.create_scalar_function("dtostr", n_arg, FunctionFlags::NONE, |args| {
             let r = args[0].value.to_real_lossy();
-            let n = if args.len() >= 2 { args[1].value.to_integer_lossy() as i32 } else { 26 };
-            Ok(RuntimeValue::plain(Value::Text(c_dtostr(r, n.clamp(1, 350) as usize))))
+            // (shell.c.in:2074: the second argument is read as 64 bits before it is clamped)
+            let nn = if args.len() >= 2 { args[1].value.to_integer_lossy() } else { 26 };
+            Ok(RuntimeValue::plain(Value::Text(c_dtostr(r, nn.clamp(1, 350) as usize))))
         })?;
     }
     db.create_scalar_function("usleep", 1, FunctionFlags::NONE, |args| {
@@ -251,5 +252,109 @@ pub(crate) fn register_shell_funcs(db: &Connection) -> Result<()> {
             }
         })
     })?;
+    Ok(())
+}
+
+/// `capable(X)` (shell.c.in:1913 `shellCapable()`): true if the build has capability X: a
+/// VFS, a function, a module or a compile-time option of that name, or one of the special
+/// names "vtab", "fkey", "load_ext", "unsafe" and "unsafe-testing".
+/// `state` is bit 0: `p->bSafeMode`, bit 1: `SHFLG_TestingMode`.
+pub(crate) fn register_capable(db: &Connection, state: std::sync::Arc<std::sync::atomic::AtomicU8>) -> Result<()> {
+    db.register_scoped_scalar_function("capable", 1, FunctionFlags::NONE, move |args, mut sql| {
+        if matches!(args[0].value, Value::Null) {
+            return Ok(RuntimeValue::null());
+        }
+        let z = args[0].value.to_text_lossy();
+        let st = state.load(std::sync::atomic::Ordering::Relaxed);
+        let ci = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let mut res = false;
+        let mut invert = false;
+        let mut z_name = z.as_str();
+        'finished: {
+            // Check available VFS names (the unix VFSes and the memdb VFS)
+            if ["unix", "unix-dotfile", "unix-excl", "unix-none", "memdb"].iter().any(|v| ci(z_name, v)) {
+                res = true;
+                break 'finished;
+            }
+            // Special case:  capable('unsafe') is true if not in safe mode
+            if ci(z_name, "unsafe") && st & 1 == 0 {
+                res = true;
+                break 'finished;
+            }
+            // Special case:  capable('unsafe-testing') is true if the CLI was launched
+            // with the --unsafe-testing flag
+            if ci(z_name, "unsafe-testing") {
+                res = st & 2 != 0;
+                break 'finished;
+            }
+            // Check special cases like "vtab" and "fkey"
+            for (from, to) in [("vtab", "OMIT_VIRTUALTABLE"), ("fkey", "OMIT_FOREIGN_KEY"), ("load_ext", "OMIT_LOAD_EXTENSION")] {
+                if ci(z_name, from) {
+                    z_name = to;
+                    invert = true;
+                    break;
+                }
+            }
+            // Run pragmas listing compile-time options, virtual tables, and functions
+            let Some(sql) = sql.as_mut() else { break 'finished };
+            for q in ["PRAGMA compile_options", "PRAGMA module_list", "PRAGMA function_list"] {
+                if let Ok(r) = sql.run_one(q)
+                    && r.rows.iter().any(|row| row.get(0).is_some_and(|v| ci(z_name, &v.to_text_lossy())))
+                {
+                    res = true;
+                    break;
+                }
+            }
+        }
+        if invert {
+            res = !res;
+        }
+        Ok(RuntimeValue::plain(Value::Integer(i64::from(res))))
+    })
+}
+
+/// `dualrep(X)` (shell.c.in:5426): returns X.  C returns a value that is both numeric and
+/// text at the same time; the engine's value type cannot hold both, so X is returned as is.
+pub(crate) fn register_dualrep(db: &Connection) -> Result<()> {
+    db.create_scalar_function("dualrep", 1, FunctionFlags::NONE, |args| Ok(args[0].clone()))
+}
+
+/// ext/misc/tryeval.c: `tryeval(SQL...)` and `expire(V[,N])`.
+pub(crate) fn register_tryeval(db: &Connection) -> Result<()> {
+    db.register_scoped_scalar_function("tryeval", -1, FunctionFlags::NONE, |args, mut sql| {
+        let mut b_fail = false;
+        let Some(sql) = sql.as_mut() else { return Ok(RuntimeValue::null()) };
+        for a in args {
+            if matches!(a.value, Value::Null) {
+                continue;
+            }
+            let z_sql = a.value.to_text_lossy();
+            if z_sql == "FAIL" {
+                b_fail = true;
+                continue;
+            }
+            match sql.run_one(&z_sql) {
+                Ok(q) => {
+                    let first = q.rows.iter().find_map(|row| row.get(0).filter(|v| !matches!(v, Value::Null)));
+                    if let Some(v) = first {
+                        return Ok(RuntimeValue::plain(v.clone()));
+                    }
+                    if b_fail && let Some(e) = q.step_error {
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    if b_fail {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(RuntimeValue::null())
+    })?;
+    // (SQLITE_TESTCTRL_EXPIRE_STMTS is not available: the argument is returned as is.)
+    for n_arg in [1, 2] {
+        db.create_scalar_function("expire", n_arg, FunctionFlags::DETERMINISTIC, |args| Ok(args[0].clone()))?;
+    }
     Ok(())
 }

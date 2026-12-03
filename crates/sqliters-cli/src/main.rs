@@ -122,6 +122,7 @@ pub const SHFLG_COUNT_CHANGES: u32 = 0x0000_0020;
 pub const SHFLG_DUMP_DATA_ONLY: u32 = 0x0000_0100;
 pub const SHFLG_DUMP_NO_SYS: u32 = 0x0000_0200;
 pub const SHFLG_TESTING_MODE: u32 = 0x0000_0400;
+pub const SHFLG_VERBOSE: u32 = 0x0000_0800;
 
 pub const MODE_ASCII: u8 = 0;
 pub const MODE_COLUMN: u8 = 3;
@@ -507,7 +508,26 @@ pub struct ShellState {
     pub z_testcase: String,
     /// The sink `p->out` is while a capture is active.
     pub capture_writer: CaptureWriter,
+    /// `mIf`: mask of the `.if` levels whose condition is false.
+    pub m_if: u32,
+    /// `mElse`: an `.else` was seen at this level.
+    pub m_else: u32,
+    /// `mIfHasBeenTrue`: a true branch was seen in this if-elseif-else chain.
+    pub m_if_has_been_true: u32,
+    /// `nIfLevel`: the current number of `.if` levels.
+    pub n_if_level: usize,
+    /// `nIfAtStart`: the `.if` level at the start of the current script.
+    pub n_if_at_start: usize,
+    /// `lnIf[]` / `lnElse[]`: the line numbers starting an `.if` / its `.else`.
+    pub ln_if: [i64; MX_IF],
+    pub ln_else: [i64; MX_IF],
+    /// What `capable('unsafe')` and `capable('unsafe-testing')` read: bit 0 is
+    /// `p->bSafeMode`, bit 1 is `SHFLG_TestingMode`.
+    pub capable_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
+
+/// `MX_IF`: maximum nested depth for `.if` statements.
+pub const MX_IF: usize = 10;
 
 /// Writes into `cli_output_capture`.
 #[derive(Default)]
@@ -524,6 +544,19 @@ impl Write for CaptureWriter {
 }
 
 impl ShellState {
+    /// What `dotCmdSafe()` removes from every open connection: the fsdir module and the
+    /// writefile(), zipfile(), tryeval() and expire() functions.
+    pub fn disable_unsafe_features(&mut self) {
+        let dbs = self.db.iter().chain(self.aux.iter().filter_map(|a| a.db.as_ref()));
+        for db in dbs {
+            let _ = db.unregister_module("fsdir");
+            let _ = db.unregister_module("zipfile");
+            for (name, n) in [("writefile", -1), ("zipfile", -1), ("tryeval", -1), ("expire", 1), ("expire", 2)] {
+                let _ = db.unregister_scalar_function(name, n);
+            }
+        }
+    }
+
     /// `p->out`.
     pub fn out(&mut self) -> &mut dyn Write {
         match &mut self.redirect {
@@ -1098,7 +1131,13 @@ impl ShellState {
                 let _ = sqliters::core::misc_ext::sha::register_sha_query(db);
                 let _ = sqliters::core::misc_ext::diskused::register_diskused(db);
                 let _ = sqliters::core::misc_ext::stmtrand::register_stmtrand(db);
+                self.capable_state.store(
+                    u8::from(self.b_safe_mode) | (u8::from(testmode_on) << 1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let _ = shell_funcs::register_capable(db, std::sync::Arc::clone(&self.capable_state));
                 let _ = shell_funcs::register_shell_funcs(db);
+                let _ = shell_funcs::register_dualrep(db);
                 let _ = shell_funcs::register_prompt_test(db, std::sync::Arc::clone(&self.prompt_env));
                 let _ = dotcmd::register_schema_helpers(db, std::sync::Arc::clone(&self.out_sink));
                 #[cfg(unix)]
@@ -1108,6 +1147,9 @@ impl ShellState {
                 let _ = sqliters::core::misc_ext::regexp::register_regexp(db);
                 let _ = sqliters::core::misc_ext::ieee754::register_ieee754(db);
                 let _ = db.register_module(std::sync::Arc::new(sqliters::ext::GenerateSeriesModule));
+                if !self.b_safe_mode {
+                    let _ = shell_funcs::register_tryeval(db);
+                }
                 #[cfg(unix)]
                 if !self.b_safe_mode {
                     let _ = fileio_funcs::register_fileio(db);
@@ -2152,6 +2194,16 @@ fn echo_group_input(p: &mut ShellState, z: &[u8]) {
     }
 }
 
+/// `alwaysRun()`: true if `z_line` is a dot-command that is run even inside the false leg
+/// of an `.if` (shell.c.in:14356).
+fn always_run(z_line: &[u8]) -> bool {
+    const AZ: [&[u8]; 6] = [b"if", b"elseif", b"else", b"endif", b"check", b"read"];
+    AZ.iter().any(|w| {
+        z_line.get(1..=w.len()) == Some(*w)
+            && z_line.get(1 + w.len()).is_none_or(|&c| is_space(c) || c == 0)
+    })
+}
+
 /// `process_input()`: reads `p.input` to its end. Returns true when there was an error.
 pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
     if p.input_nesting == MAX_INPUT_NESTING {
@@ -2165,6 +2217,8 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
     let saved_in_file = p.z_in_file.replace(z_src.to_owned());
     let saved_lineno = p.lineno;
     p.lineno = 0;
+    let saved_n_if_at_start = p.n_if_at_start;
+    p.n_if_at_start = p.n_if_level;
     let mut z_sql: Vec<u8> = Vec::new();
     let mut have_sql = false;
     let mut err_cnt = 0i32;
@@ -2205,9 +2259,10 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
         }
         if !have_sql && matches!(z_line.first(), Some(b'.' | b'#')) {
             echo_group_input(p, &z_line);
-            if z_line[0] == b'.' {
+            if z_line[0] == b'.' && (p.m_if == 0 || always_run(&z_line)) {
                 let rc = dotcmd::do_meta_command(&z_line, p);
                 if rc == 2 || p.exit_code.is_some() {
+                    p.n_if_level = p.n_if_at_start;
                     break;
                 } else if rc != 0 {
                     err_cnt += 1;
@@ -2234,9 +2289,11 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
         }
         if have_sql && has_semi && line_is_complete(&z_sql) {
             echo_group_input(p, &z_sql);
-            let src = p.z_in_file.take();
-            err_cnt += run_one_sql_line(p, &z_sql, src.as_deref(), startline);
-            p.z_in_file = src;
+            if p.m_if == 0 {
+                let src = p.z_in_file.take();
+                err_cnt += run_one_sql_line(p, &z_sql, src.as_deref(), startline);
+                p.z_in_file = src;
+            }
             have_sql = false;
             z_sql.clear();
             if p.n_pop_output != 0 {
@@ -2259,12 +2316,28 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
     }
     if have_sql {
         echo_group_input(p, &z_sql);
-        let src = p.z_in_file.clone();
-        err_cnt += run_one_sql_line(p, &z_sql, src.as_deref(), startline);
+        if p.m_if == 0 {
+            let src = p.z_in_file.clone();
+            err_cnt += run_one_sql_line(p, &z_sql, src.as_deref(), startline);
+        }
+        if p.n_pop_mode != 0 {
+            p.mode_pop();
+            p.n_pop_mode = 0;
+        }
     }
     p.input_nesting -= 1;
+    while p.n_if_level > p.n_if_at_start {
+        p.n_if_level -= 1;
+        let ii = p.n_if_level;
+        ceprintln!("{z_src}:{}: unterminated .if", p.ln_if[ii]);
+        p.m_if &= !(1 << ii);
+        p.m_else &= !(1 << ii);
+        p.m_if_has_been_true &= !(1 << ii);
+        err_cnt += 1;
+    }
     p.z_in_file = saved_in_file;
     p.lineno = saved_lineno;
+    p.n_if_at_start = saved_n_if_at_start;
     err_cnt > 0
 }
 
@@ -2547,6 +2620,14 @@ fn shell_main(argv: &[String]) -> i32 {
         n_test_err: 0,
         z_testcase: String::new(),
         capture_writer: CaptureWriter,
+        m_if: 0,
+        m_else: 0,
+        m_if_has_been_true: 0,
+        n_if_level: 0,
+        n_if_at_start: 0,
+        ln_if: [0; MX_IF],
+        ln_else: [0; MX_IF],
+        capable_state: std::sync::Arc::default(),
     };
     p.sync_out_sink();
     // main_init(): sqlite3_config(SQLITE_CONFIG_LOG, shellLog, p); shellLog() writes
@@ -2668,7 +2749,9 @@ fn shell_main(argv: &[String]) -> i32 {
                 p.open_flags_set = true;
             }
             "-bail" => p.bail_on_error = true,
-            "-unsafe-testing" => p.shell_flgs |= SHFLG_TESTING_MODE,
+            "-unsafe-testing" | "-unsafe" => p.shell_flgs |= SHFLG_TESTING_MODE,
+            "-safe" => no_init = true, // --safe implies --noinit
+            "-v" => p.shell_flgs |= SHFLG_VERBOSE,
             "-escape" if i + 1 < argc => i += 1,
             "-test-argv" => {
                 for (kk, a) in argv.iter().enumerate() {
@@ -2749,7 +2832,8 @@ fn shell_main(argv: &[String]) -> i32 {
                 }
             }
             "-append" | "-deserialize" | "-nofollow" | "-noinit" | "-exclusive" | "-bail"
-            | "-batch" | "-utf8" | "-no-utf8" | "-no-rowid-in-view" | "-unsafe-testing" => {}
+            | "-batch" | "-utf8" | "-no-utf8" | "-no-rowid-in-view" | "-unsafe-testing"
+            | "-unsafe" | "-v" => {}
             "-maxsize" if i + 1 < argc => {
                 i += 1;
                 p.sz_max = integer_value(option_value!(i));

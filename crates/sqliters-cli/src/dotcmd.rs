@@ -1430,8 +1430,10 @@ fn testcase_glob(z_glob: &[u8], z: &[u8]) -> bool {
             }
             if c == 0 {
                 return true;
-            } else if c == b'[' {
-                while at(z, i) != 0 && !testcase_glob(&z_glob[g - 1..], &z[i..]) {
+            } else if c == b'[' || c == b'#' || is_space(c) {
+                // The next pattern element is not a literal character.  Try to match it
+                // at each position in the remaining text.
+                while at(z, i) != 0 && !testcase_glob(&z_glob[g - 1..], &z[i.min(z.len())..]) {
                     i += 1;
                 }
                 return at(z, i) != 0;
@@ -1527,88 +1529,157 @@ fn testcase_glob(z_glob: &[u8], z: &[u8]) -> bool {
     at(z, i) == 0
 }
 
+/// `isHereDoc()`: true if the argument is `<<MARK` for some arbitrary mark.
+fn is_here_doc(z: &str) -> bool {
+    z.len() > 2 && z.starts_with("<<")
+}
+
+/// `captureHereDoc()`: the lines of input up to one that begins with `terminator` (the
+/// terminator line is discarded).
+fn capture_here_doc(p: &mut ShellState, terminator: &str) -> Vec<u8> {
+    let mut doc = Vec::new();
+    while let Some(line) = p.read_raw_input_line() {
+        if line.contains(&b'\n') {
+            p.lineno += 1;
+        }
+        if line.starts_with(terminator.as_bytes()) {
+            break;
+        }
+        doc.extend_from_slice(&line);
+    }
+    doc
+}
+
+/// `trimSpace()`: the offset of the first non-whitespace byte and the number of bytes
+/// that follow it, excluding trailing whitespace.
+fn trim_space(z: &[u8]) -> (usize, usize) {
+    let start = z.iter().take_while(|&&c| is_space(c)).count();
+    let mut n = z.len() - start;
+    while n > 0 && is_space(z[start + n - 1]) {
+        n -= 1;
+    }
+    (start, n)
+}
+
 /// `dotCmdCheck()`: `.check [OPTIONS] PATTERN` verifies the output captured since `.testcase`.
 fn dot_cmd_check(p: &mut ShellState) -> i32 {
     let n_arg = p.dot.n_arg;
     let az = p.dot.az_arg.clone();
     let i_start = p.lineno;
+    if p.m_if != 0 {
+        // Unlike most other dot-commands, the .check command runs even if inside the
+        // false branch of a .if.  It needs to do this so that it can capture any
+        // "<<MARKER" heredoc text specified.
+        if n_arg > 0 && is_here_doc(&az[n_arg - 1]) {
+            capture_here_doc(p, &az[n_arg - 1][2..]);
+        }
+        return 0;
+    }
     if p.z_testcase.is_empty() {
         p.dot_cmd_error(0, Some("no .testcase is active"), None);
         return 1;
     }
     let mut b_keep = false;
-    let mut z_check: Option<String> = None;
-    let mut e_check = 0;
+    let mut pattern_text: Vec<u8> = Vec::new();
+    let mut e_check = 0usize; // 0: default.  Else 1+index of option
+    let mut b_not = false;
+    let mut i_pat = usize::MAX;
     for i in 1..n_arg {
         let z_full = az[i].as_str();
         let z = if z_full.starts_with("--") && z_full.len() > 2 { &z_full[1..] } else { z_full };
+        const CHECK_OPTS: [&str; 8] = ["glob", "exact", "regexp", "any", "nowhere", "allglob", "notglob", "not"];
         if z == "-keep" {
             b_keep = true;
         } else if z == "-show" {
-            if let Some(b) = crate::capture_value() {
+            if let Some(b) = crate::capture_value()
+                && !b.is_empty()
+            {
                 let _ = p.stdout.write_all(&b);
             }
             b_keep = true;
-        } else if let Some(k) = z.strip_prefix('-').and_then(|o| ["glob", "notglob", "exact"].iter().position(|x| *x == o)) {
-            if e_check != 0 && e_check != k + 1 {
+        } else if let Some(k) = z.strip_prefix('-').and_then(|o| CHECK_OPTS.iter().position(|x| *x == o)) {
+            if k == 7 {
+                b_not = !b_not;
+            } else if e_check == 0 || e_check == k + 1 {
+                e_check = k + 1;
+            } else {
+                p.output_reset();
                 p.dot_cmd_error(i, Some("incompatible with prior options"), None);
                 return 1;
             }
-            e_check = k + 1;
-        } else if z_check.is_some() {
-            p.dot_cmd_error(i, Some("unknown option"), None);
-            return 1;
         } else {
-            z_check = Some(az[i].clone());
+            if !pattern_text.is_empty() {
+                pattern_text.push(b' ');
+            } else {
+                i_pat = i;
+            }
+            pattern_text.extend_from_slice(az[i].as_bytes());
         }
     }
-    let Some(z_check) = z_check else {
-        p.dot_cmd_error(0, Some("no PATTERN specified"), None);
-        return 1;
-    };
-    let z_test = crate::capture_value().unwrap_or_default();
+    let z_test_full = crate::capture_value().unwrap_or_default();
     p.n_test_run += 1;
-    let z_pattern: Vec<u8> = if let Some(end_mark) = z_check.strip_prefix("<<").filter(|m| !m.is_empty()) {
-        // (the pattern is the lines that follow, up to one beginning with ENDMARK)
-        let mut pattern = Vec::new();
-        while let Some(line) = p.read_raw_input_line() {
-            if line.contains(&b'\n') {
-                p.lineno += 1;
-            }
-            if line.starts_with(end_mark.as_bytes()) {
-                break;
-            }
-            pattern.extend_from_slice(&line);
-        }
-        pattern
-    } else {
-        z_check.clone().into_bytes()
-    };
+    let mut z_pattern_full = pattern_text;
+    if z_pattern_full.len() > 2 && z_pattern_full.starts_with(b"<<") {
+        let mark = String::from_utf8_lossy(&z_pattern_full[2..]).into_owned();
+        z_pattern_full = capture_here_doc(p, &mark);
+    }
+    // (zPattern and zTest are pointers into these buffers; the whitespace trimming of the
+    // glob and default comparisons moves their start, which the failure report shows.)
+    let mut pat_off = 0usize;
+    let mut test_off = 0usize;
     let is_ok = match e_check {
-        1 | 2 => {
-            let mut glob = b"*".to_vec();
-            glob.extend_from_slice(&z_pattern);
-            glob.push(b'*');
-            testcase_glob(&glob, &z_test) == (e_check == 1)
+        1 | 6 | 7 => {
+            let (po, n_pat) = trim_space(&z_pattern_full);
+            pat_off = po;
+            test_off = trim_space(&z_test_full).0;
+            let z_pattern = &z_pattern_full[po..];
+            let mut glob = Vec::new();
+            if e_check != 6 {
+                glob.push(b'*');
+            }
+            glob.extend_from_slice(&z_pattern[..n_pat]);
+            if e_check != 6 {
+                glob.push(b'*');
+            }
+            let ok = testcase_glob(&glob, &z_test_full[test_off..]);
+            if e_check == 7 { !ok } else { ok }
         }
-        3 => z_test == z_pattern,
+        2 => z_test_full == z_pattern_full,
+        3 => match sqliters::core::misc_ext::regexp::re_compile_and_match(&z_pattern_full, &z_test_full, 1000) {
+            Ok(m) => m,
+            Err(z_err) => {
+                p.output_reset();
+                p.n_test_err += 1;
+                let detail = format!("bad regular expression: {z_err}");
+                p.dot_cmd_error(i_pat, Some("bad regexp"), Some(&detail));
+                return 1;
+            }
+        },
+        4 => contains_bytes(&z_test_full, &z_pattern_full),
+        5 => !contains_bytes(&z_test_full, &z_pattern_full),
         _ => {
-            // leading and trailing \n and \r are skipped on both sides
-            let trim = |s: &[u8]| -> Vec<u8> {
-                let mut a = 0;
-                while a < s.len() && matches!(s[a], b'\n' | b'\r') {
-                    a += 1;
-                }
-                let mut b = s.len();
-                while b > a && matches!(s[b - 1], b'\n' | b'\r') {
-                    b -= 1;
-                }
-                s[a..b].to_vec()
-            };
-            trim(&z_pattern) == trim(&z_test)
+            // Ignore leading and trailing whitespace on both the pattern and the test
+            // output.  Each interior whitespace character will compare equal to exactly
+            // one other whitespace character.
+            let (po, n_pat) = trim_space(&z_pattern_full);
+            let (to, n_test) = trim_space(&z_test_full);
+            pat_off = po;
+            test_off = to;
+            let zp = &z_pattern_full[po..po + n_pat];
+            let zt = &z_test_full[to..to + n_test];
+            n_pat == n_test && zp.iter().zip(zt).all(|(&a, &b)| a == b || (is_space(a) && is_space(b)))
         }
     };
+    let is_ok = if b_not { !is_ok } else { is_ok };
+    let z_pattern = &z_pattern_full[pat_off..];
+    let z_test = &z_test_full[test_off..];
     if !is_ok {
+        const DL: &str = "\u{256d}\u{2500}";
+        const DR: &str = "\u{2500}\u{256e}";
+        const UL: &str = "\u{2570}\u{2500}";
+        const UR: &str = "\u{2500}\u{256f}";
+        const LINE: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}";
+        let skip = |n: usize| &LINE[3 * n..];
         // (sqlite3_fprintf(stderr): not captured)
         eprintln!(
             "{}:{}: .check failed for testcase {}",
@@ -1617,13 +1688,139 @@ fn dot_cmd_check(p: &mut ShellState) -> i32 {
             p.z_testcase
         );
         p.n_test_err += 1;
-        eprintln!("Expected: [{}]", String::from_utf8_lossy(&z_pattern));
-        eprintln!("Got:      [{}]", String::from_utf8_lossy(&z_test));
+        let pat = String::from_utf8_lossy(z_pattern);
+        if z_pattern.ends_with(b"\n") {
+            eprintln!("{DL}{} Expected {}{DR}\n{pat}{UL}{} Expected {}{UR}", skip(3), skip(3), skip(3), skip(3));
+        } else {
+            eprintln!("Expected: [{pat}]");
+        }
+        let got = String::from_utf8_lossy(z_test);
+        if z_test.ends_with(b"\n") {
+            eprintln!("{DL}{} Got {LINE}{DR}\n{got}{UL}{} Got {LINE}{UR}", skip(1), skip(1));
+        } else {
+            eprintln!("Got:      [{got}]");
+        }
+    } else if p.has_flag(crate::SHFLG_VERBOSE) {
+        // Report each passing .check when the -v option is used.
+        p.stdouts(&format!(
+            "{}:{}: testcase {} ok\n",
+            p.z_in_file.as_deref().unwrap_or("(null)"),
+            i_start,
+            p.z_testcase
+        ));
     }
     if !b_keep {
         p.output_reset();
         p.z_testcase.clear();
     }
+    0
+}
+
+/// `strstr(z, pat)!=0`.
+fn contains_bytes(z: &[u8], pat: &[u8]) -> bool {
+    pat.is_empty() || z.windows(pat.len()).any(|w| w == pat)
+}
+
+/// `sqlExprIsTrue()`: true if `SELECT expr` yields a row whose first column is non-zero.
+fn sql_expr_is_true(p: &mut ShellState, z_expr: &str) -> bool {
+    let sql = format!("SELECT {z_expr}");
+    let Ok(mut stmt) = p.db().prepare(&sql) else { return false };
+    crate::bind_prepared_stmt(p, &mut stmt);
+    let r = matches!(stmt.step(), Ok(sqliters::StepResult::Row(row))
+        if row.get(0).is_some_and(|v| v.to_real_lossy() != 0.0));
+    let _ = stmt.finalize();
+    r
+}
+
+/// `dotCmdIf()`: `.if SQL-EXPRESSION`.
+fn dot_cmd_if(p: &mut ShellState) -> i32 {
+    if p.n_if_level == crate::MX_IF {
+        p.dot_cmd_error(0, None, Some(".if nested too deep"));
+        return 1;
+    }
+    let jj = p.n_if_level;
+    p.n_if_level += 1;
+    p.open_db(false);
+    let expr = p.dot.z_orig.get(3..).unwrap_or("").to_owned();
+    if sql_expr_is_true(p, &expr) {
+        p.m_if_has_been_true |= 1 << jj;
+    } else {
+        p.m_if |= 1 << jj;
+    }
+    p.ln_if[jj] = p.lineno;
+    0
+}
+
+/// `dotCmdElseif()`: `.elseif SQL-EXPRESSION`.
+fn dot_cmd_elseif(p: &mut ShellState) -> i32 {
+    if p.n_if_level == 0 || p.n_if_level - 1 < p.n_if_at_start {
+        p.dot_cmd_error(0, None, Some(".elseif with no .if"));
+        return 1;
+    }
+    let jj = p.n_if_level - 1;
+    if p.m_else & (1 << jj) != 0 {
+        let d = format!(".elseif follows a .else on line {}", p.ln_else[jj]);
+        p.dot_cmd_error(0, None, Some(&d));
+        p.m_if |= 1 << jj;
+        return 1;
+    }
+    if p.m_if_has_been_true & (1 << jj) != 0 {
+        p.m_if |= 1 << jj;
+    } else {
+        let expr = p.dot.z_orig.get(7..).unwrap_or("").to_owned();
+        if sql_expr_is_true(p, &expr) {
+            p.m_if &= !(1 << jj);
+            p.m_if_has_been_true |= 1 << jj;
+        } else {
+            p.m_if |= 1 << jj;
+        }
+    }
+    0
+}
+
+/// `dotCmdElse()`: `.else`.
+fn dot_cmd_else(p: &mut ShellState) -> i32 {
+    if p.n_if_level <= p.n_if_at_start {
+        p.dot_cmd_error(0, None, Some(".else without a .if"));
+        return 1;
+    }
+    let ii = p.n_if_level - 1;
+    if p.m_else & (1 << ii) != 0 {
+        let d = format!("already saw a .else at line {}", p.ln_else[ii]);
+        p.dot_cmd_error(0, None, Some(&d));
+        return 1;
+    }
+    if p.m_if_has_been_true & (1 << ii) != 0 {
+        p.m_if |= 1 << ii;
+    } else {
+        p.m_if &= !(1 << ii);
+    }
+    p.m_else |= 1 << ii;
+    p.ln_else[ii] = p.lineno;
+    0
+}
+
+/// `dotCmdEndif()`: `.endif`.
+fn dot_cmd_endif(p: &mut ShellState) -> i32 {
+    if p.n_if_level <= p.n_if_at_start {
+        p.dot_cmd_error(0, None, Some(".endif without a .if"));
+        return 1;
+    }
+    p.n_if_level -= 1;
+    p.m_if &= !(1 << p.n_if_level);
+    p.m_else &= !(1 << p.n_if_level);
+    p.m_if_has_been_true &= !(1 << p.n_if_level);
+    0
+}
+
+/// `dotCmdSafe()`: `.safe` puts the CLI into safe mode, for good.
+fn dot_cmd_safe(p: &mut ShellState) -> i32 {
+    p.b_safe_mode = true;
+    p.b_safe_mode_persist = true;
+    p.capable_state.fetch_or(1, std::sync::atomic::Ordering::Relaxed);
+    // (sqlite3_enable_load_extension(p->db, 0), and the fsdir/zipfile modules and the
+    // writefile/zipfile/tryeval/expire functions removed from every open connection)
+    p.disable_unsafe_features();
     0
 }
 
@@ -3281,7 +3478,17 @@ fn meta_command_body(
     n_arg: usize,
 ) -> i32 {
     let mut rc = 0;
-    if c == b'a' && pfx(a0, "auth") {
+    if c == b'e' && n == 6 && a0 == "elseif" {
+        return dot_cmd_elseif(p);
+    } else if c == b'e' && n == 4 && a0 == "else" {
+        return dot_cmd_else(p);
+    } else if c == b'e' && n == 5 && a0 == "endif" {
+        return dot_cmd_endif(p);
+    } else if c == b'i' && n == 2 && a0 == "if" {
+        return dot_cmd_if(p);
+    } else if c == b's' && a0 == "safe" {
+        return dot_cmd_safe(p);
+    } else if c == b'a' && pfx(a0, "auth") {
         return unsupported(p, "auth");
     } else if (c == b'b' && n >= 3 && pfx(a0, "backup")) || (c == b's' && n >= 3 && pfx(a0, "save"))
     {
@@ -4110,17 +4317,33 @@ fn meta_command_body(
         }
     } else if c == b'q' && pfx(a0, "quit") {
         rc = 2;
-    } else if c == b'r' && n >= 3 && pfx(a0, "read") {
-        if p.fail_if_safe_mode("cannot run .read in safe mode") {
-            return 1;
+    } else if c == b'r' && n == 4 && a0 == "read" {
+        if p.m_if != 0 {
+            // (the heredoc of a skipped .read is read and discarded)
+            if n_arg == 2 && is_here_doc(&az[1]) {
+                capture_here_doc(p, &az[1][2..]);
+            }
+            return 0;
         }
         if n_arg != 2 {
             ceprintln!("Usage: .read FILE");
             return 1;
         }
+        if !is_here_doc(&az[1]) && p.fail_if_safe_mode("cannot run .read in safe mode") {
+            return 1;
+        }
+        let heredoc = if is_here_doc(&az[1]) && !az[1].starts_with('|') {
+            Some(capture_here_doc(p, &az[1][2..]))
+        } else {
+            None
+        };
         let saved_in = p.input.take();
+        // (savedLineno is read after the heredoc was captured)
         let saved_lineno = p.lineno;
-        if let Some(cmd) = az[1].strip_prefix('|') {
+        if let Some(script) = heredoc {
+            p.input = Some(Box::new(std::io::Cursor::new(script)));
+            rc = i32::from(process_input(p, "<heredoc>"));
+        } else if let Some(cmd) = az[1].strip_prefix('|') {
             match Command::new("/bin/sh")
                 .arg("-c")
                 .arg(cmd)
