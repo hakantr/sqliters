@@ -475,11 +475,24 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
                     cnt += 1;
                     p_match = None;
                     if p.e(e).i_table == EXCLUDED_TABLE_NUMBER {
-                        // (IN_RENAME_OBJECT is not ported)
-                        let up = p.nc(nc).p_upsert;
-                        let st = crate::schema::sqlite3_table_column_to_storage(p.tab(tab), i_col);
-                        p.em(e).i_table = p.up(up).reg_data + st;
-                        e_new_expr_op = TK_REGISTER;
+                        // resolve.c 584-598 (trunk 5b4d5ed: the excluded.* register keeps the
+                        // column identity, so it has the column's affinity and collation)
+                        {
+                            let x = p.em(e);
+                            x.i_column = i_col as i16;
+                            x.y_tab = tab;
+                        }
+                        if p.in_rename_object() {
+                            e_new_expr_op = TK_COLUMN;
+                        } else {
+                            let up = p.nc(nc).p_upsert;
+                            let st = crate::schema::sqlite3_table_column_to_storage(p.tab(tab), i_col);
+                            let reg = p.up(up).reg_data + st;
+                            let x = p.em(e);
+                            x.i_table = reg;
+                            x.op2 = TK_COLUMN;
+                            e_new_expr_op = TK_REGISTER;
+                        }
                     } else {
                         p.em(e).y_tab = tab;
                         if p.b_returning {

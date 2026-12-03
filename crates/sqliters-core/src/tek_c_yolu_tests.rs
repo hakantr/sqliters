@@ -42,3 +42,37 @@ fn write_without_statement_journal_leaves_no_savepoint_behind() {
         assert_eq!(count(&conn), 1, "after {first}, committed");
     }
 }
+
+fn text_of(conn: &Connection, sql: &str) -> String {
+    match &conn.query(sql, &[]).unwrap().rows[0].values()[0] {
+        Value::Text(s) => s.to_string(),
+        other => panic!("{sql} gave {other:?}"),
+    }
+}
+
+/// Trunk 5b4d5ed (resolve.c lookupName): an `excluded.*` value of an UPSERT has the affinity
+/// and collation of its column, as the same value read from the table does (misc03.sql
+/// 600-660). The values below are what C gives.
+#[test]
+fn upsert_excluded_columns_have_their_column_affinity_and_collation() {
+    let conn = Connection::open_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE t7(a TEXT, n TEXT COLLATE NOCASE, u INT UNIQUE)",
+        "INSERT INTO t7 VALUES('2','ABC',1)",
+        "INSERT INTO t7 VALUES(2,'ABC',1) ON CONFLICT(u) DO UPDATE \
+         SET a = (excluded.a=2) || (excluded.n='abc') || (excluded.n IN ('abc')) \
+         || (excluded.a BETWEEN 2 AND 2)",
+        "CREATE TABLE t8(n TEXT COLLATE NOCASE, u INT UNIQUE)",
+        "INSERT INTO t8 VALUES('ABC',1)",
+        "INSERT INTO t8 VALUES('ABC',1) ON CONFLICT(u) DO UPDATE SET n='updated' WHERE excluded.n='abc'",
+        "CREATE TABLE t9(x INT, u INT UNIQUE)",
+        "INSERT INTO t9 VALUES(5,1)",
+        "INSERT INTO t9 VALUES('5',1) ON CONFLICT(u) DO UPDATE \
+         SET x = typeof(excluded.x) || (excluded.x=5) || (excluded.x='5')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    assert_eq!(text_of(&conn, "SELECT a FROM t7"), "1111");
+    assert_eq!(text_of(&conn, "SELECT n FROM t8"), "updated");
+    assert_eq!(text_of(&conn, "SELECT x FROM t9"), "integer11");
+}
