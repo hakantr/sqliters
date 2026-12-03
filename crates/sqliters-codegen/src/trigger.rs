@@ -24,26 +24,39 @@ use crate::walker::*;
 /// schema. Those triggers are appended (at the front) here. RETURNING triggers are appended
 /// as well.
 pub fn sqlite3_trigger_list(p: &mut Parse, tab: TableId) -> Vec<TriggerId> {
+    // (trunk 0b3b828, 4952931) "pTop = sqlite3ParseToplevel(pParse); if( pTop->bReturning
+    // && ALWAYS(pTop->u1.d.pReturning) ) pRetTrig = &pTop->u1.d.pReturning->retTrig;"
+    let top_returning = if p.sub_parse_stack.is_empty() { p.b_returning } else { p.sub_parse_stack[0].b_returning };
+    let ret_trig = if top_returning { p.p_returning.as_ref().map(|r| r.ret_trig) } else { None };
     let mut list: Vec<TriggerId> = p.tab(tab).p_trigger.clone();
     let tab_schema = p.tab(tab).i_db;
     let tmp: Vec<TriggerId> = p.a_schema.get(1).map(|s| s.trig_hash.ids()).unwrap_or_default();
     for trig in tmp {
-        let (t_schema, table, b_ret, op) = {
+        let (t_schema, b_ret) = {
             let t = p.trig(trig);
-            (t.i_tab_schema, t.table.clone(), t.b_returning, t.op)
+            (t.i_tab_schema, t.b_returning)
         };
-        if t_schema == tab_schema
-            && !table.is_empty()
-            && table.eq_ignore_ascii_case(&p.tab(tab).z_name)
-            && (t_schema != 1 || b_ret)
-        {
+        if b_ret {
+            // RETURNING triggers are added below
+        } else if t_schema == tab_schema && p.trig(trig).table.eq_ignore_ascii_case(&p.tab(tab).z_name) && t_schema != 1 {
             list.insert(0, trig);
-        } else if op == TK_RETURNING {
+        }
+    }
+
+    // Put the RETURNING trigger for this statement, if any, at the head of the list. TEMP
+    // triggers are shared by all statements on the connection, so a TEMP trigger must never
+    // point to a RETURNING trigger, which is private to one statement. Otherwise a nested
+    // prepare on the same table, such as from a virtual table xBestIndex method, could relink
+    // the TEMP triggers and corrupt the list of this statement.
+    if let Some(rt) = ret_trig {
+        if p.trig(rt).op == TK_RETURNING {
             let name = p.tab(tab).z_name.clone();
-            let t = p.trigm(trig);
+            let t = p.trigm(rt);
             t.table = name;
             t.i_tab_schema = tab_schema;
-            list.insert(0, trig);
+        }
+        if p.trig(rt).i_tab_schema == tab_schema && p.trig(rt).table.eq_ignore_ascii_case(&p.tab(tab).z_name) {
+            list.insert(0, rt);
         }
     }
     list
@@ -242,10 +255,10 @@ fn returning_subquery_var_select(p: &mut Parse, _w: &mut Walker, e: ExprId) -> i
     WRC_Continue
 }
 
-/// `sqlite3ReturningSubqueryCorrelated(pWalker, pSelect)`: if the SELECT references the
+/// `sqlite3ReturningSubqueryCorrelated1(pWalker, pSelect)`: if the SELECT directly references the
 /// table pWalker->u.pTab, then do the following: (1) mark the SELECT as correlated,
 /// (2) set pWalker->eCode to non-zero so that the caller will know that (1) happened.
-fn returning_subquery_correlated(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
+fn returning_subquery_correlated1(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
     let src = p.s(sel).p_src;
     if src.nn() {
         for i in 0..p.src(src).a.len() {
@@ -255,6 +268,22 @@ fn returning_subquery_correlated(p: &mut Parse, w: &mut Walker, sel: SelectId) -
                 break;
             }
         }
+    }
+    WRC_Continue
+}
+
+/// `sqlite3ReturningSubqueryCorrelated(pWalker, pSelect)` (trunk 54df57f): mark the SELECT as
+/// SF_Correlated if it, or any subquery nested inside it, references the table
+/// pWalker->u.pTab. This way, an outer subquery that merely contains a correlated subquery is
+/// not treated as constant.
+fn returning_subquery_correlated(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
+    let mut w2 = w.clone();
+    w2.e_code = 0;
+    w2.x_select_callback = Some(returning_subquery_correlated1);
+    sqlite3_walk_select(p, &mut w2, sel);
+    if w2.e_code != 0 {
+        p.sm(sel).sel_flags |= SF_Correlated;
+        w.e_code = 1;
     }
     WRC_Continue
 }
