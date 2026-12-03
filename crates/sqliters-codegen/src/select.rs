@@ -4083,8 +4083,9 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
             return rc;
         }
         tab_list = p.s(sel).p_src;
-        // if( !IgnorableOrderby(pDest) )
-        if dest.e_dest as i32 > SRT_DistQueue {
+        // if( !IgnorableOrderby(pDest) ): "#define IgnorableOrderby(X) ((X->eDest)<=SRT_Fifo)"
+        // (sqliteInt.h); SRT_Queue and SRT_Fifo ignore the ORDER BY too
+        if dest.e_dest as i32 > SRT_Fifo {
             s_sort.p_order_by = p.s(sel).p_order_by;
         }
         i += 1;
