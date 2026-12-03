@@ -196,6 +196,8 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [x] util.c/printf.c bcbbcee, e0a6d50, b7abc21 (fptest01.sql 17/17; port a77195c); vdbemem.c 7c7c4ef -0.0 in a REAL column (nan 47/47, negzero.sql; port dbad30d)
   - [x] ext/misc/totype.c (func4 219/219; port 1a0b5ae)
   - [x] bbe31d3 `editPage` moves only the remaining cell pointers; with `BTS_FAST_SECURE` a page allocated at the end of the file is zeroed (securedel2 19 → 23/23; index leaf page free-gap bytes, C-35)
+  - [x] where.c/wherecode.c/whereInt.h planlayıcı farkı, 5752022..5af112c8 arasındaki 52 check-in (tree-tracker/JoinMiss, auto-index pkCols/bHighCols, kısmi indeksin kapsadığı terimler, vektör eşitsizliği collation'ı, IN erken çıkış lblNull, Bloom filtresi ve `sqlite3WhereMightRerunAfterWrite`…; port 8c427bf, 3af34a3, select.c kısmı e0b8a4a 2a5e2a7). misc002.sql 0 hata.
+  - [x] pragma.c integrity_check (1416de3), pragma vtab `schema` sütunu 2439a84 (bc1cdb7), expr.c 7de9218 + 6590ca8 (04cf2d2), select.c de3362c (97ae2ea), dbstat.c 5af112c/fbc8069/9b0f74e (7fb014e, C-41), base64 7ccd590 (47d369e), vdbe.c ee31b82 (7ba6c97), R-Tree 0a56f64 (a422e82), utf.c e034ece'nin kalan kopyaları (c29118d), upsert.c c30e731 (fdaed68), window.c 705b52b (9b11a51), func.c a1d660d (77fea59)
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
@@ -204,7 +206,8 @@ Değişen satır sayısıyla `src/` dosyaları:
 - [ ] F2.4 Fonksiyonlar ve çekirdek: `json.c` 289, `func.c` 121, `main.c` 117, `date.c`, `printf.c`, `util.c`, `hash.c`, `global.c`, `mutex.c`, `loadext.c`, `carray.c`, `dbpage.c`, `dbstat.c`, `vtab.c`
 - [ ] F2.5 Kabuk: `shell.c.in` 2140 (`.safe`, `.check -v`, `.if`, `dualrep()`, `capable()`, tryeval, QRF düzeltmeleri). Ölçüt: `tools/c-ref/run-sql.sh` ile `sqlite/test/*.sql` (K-06).
   - [x] Büyük kısmı port edildi (f25-kabuk → c01-ic-ice: 1cd2dad…3374f95): `.if` ailesi, `capable()`, heredoc `.read`, yeni `.check`, `.safe`, tryeval, `-v`, QRF düzeltmeleri, `.dump`/`.fullschema` sertleştirmesi, `.mode` sınırları, `--runtests`, `.clone`, `.lint`, `.dbtotxt`, `.parameter`, `.testctrl optimizations`. shell2, shell5, shellA C ile aynı.
-  - [ ] Kalan: `.recover`, `.filectrl`, `.selftest`, `.archive`/zipfile, `.testctrl`'ün diğer kipleri, `.limit ctes` (C-40), `.open --deserialize -readonly`, `dualrep()` (çekirdekte çift gösterimli değer yok).
+  - [x] `.filectrl` (a33cf26).
+  - [ ] Kalan: `.recover`, `.selftest`, `.archive`/zipfile, `.testctrl`'ün diğer kipleri, `.limit ctes` (C-40), `.open --deserialize -readonly`, `dualrep()` (çekirdekte çift gösterimli değer yok).
 - [ ] F2.6 Tanı: `treeview.c` 914 (yalnız `debug` feature'ında; `sqlite3ShowSelectAsSql`)
 - [ ] F2.7 Test kodu: `test1.c`, `test_config.c`, `test_delete.c`, `test_vfs.c`. Bunlar koşucu komutlarıdır (`sqliters-tcltest`).
 - [ ] F2.8 `ext/` (165 dosya): FTS5, R-Tree, JSON vtab, misc. FTS3, session, rbu ve vec1 Faz 4'te doğrudan trunk'tan port edilir.

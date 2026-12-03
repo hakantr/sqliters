@@ -117,3 +117,13 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
 - **`cargo test`:** 58 başarısızlık (d10: 57). Yeni: `test_p1a_c_sqlite_3541_equivalence_edge_cases` (3.54.1 beklentisi; AtoF'un "Inf" okuması, Y-06).
 - **Ham sonuçlar:** `target/c-ref-runs/d11/`, `d11.tsv`, `d11-routes.md`, `d11-cargo-test.log`; ikililer `target/c-ref-runs/bin/d11/`.
 - **d11'den sonra (c01-ic-ice):** fkey.c (d363875), insert/update/delete (98a5ccf), 83a2765 (85fbec4), dbad999 (9189dac), gencol (4fb6b95), regexp (33b5c73), decimal (f5263c1), F2.5 kabuk (1cd2dad…3374f95), date.c portu (34e6193), C-42 panikleri.
+
+## d12 (2026-12-03, `722c899`; fkey.c, DML, date.c, F2.5 kabuk, C-42 panikleri, regexp/decimal/totype, 64 bit optimizasyon maskesi, SQLITE_LIMIT_CTES)
+
+- **Tcl:** C ile tam eşit dosya 846 (d11: 834). Yeni eşitlenenler: date, decimal, fkey8, func4, intreal, nan, qrf01, regexp1, regexp2, shell2, shell5, shellA. Kötüleşen yok.
+- **Motora düşen deyim:** 632 → 640. Artışın tamamı thread3.test'te ("not routed: Select" 143 → 151); çok iş parçacıklı test olduğu için sayı koşudan koşuya değişiyor.
+- **Süre:** dosya sürelerinin toplamı 19992 → 18948 sn, duvar saati 4137 sn.
+- **CLI betikleri:** `target/c-ref-runs/d12-sql.tsv`. Sonradan (c01-ic-ice `8902440`): misc002 0, misc005 0, misc001 6, misc003 15, misc004 51 hata; C ile koşulan test sayısı farkı eksik özelliklerden (bytecode vtab, FTS3/4, zipfile, percentile; `configure-cli` profili).
+- **`cargo test`:** 79 başarısızlık (d11: 58). 23 yeninin 20'si d12'den sonra commit edilen trunk beklentileriyle kapandı (e4c5d82, a4208ba, 4781475, Y-06). Kalan üçü HEAD'de: `dot_limit` geçiyor; `abort_without_statement_journal…` (trunk 52acf77) ve `m3_xfer_insert_select_on_the_machine` (trunk fkey.c) beklentileri C trunk çıktısına göre güncellendi (8902440).
+- **Ham sonuçlar:** `target/c-ref-runs/d12/`, `d12.tsv`, `d12-routes.md`, `d12-cargo-test.log`; ikililer `target/c-ref-runs/bin/d12/`.
+- **d12'den sonra (c01-ic-ice):** where.c/wherecode.c planlayıcı farkı (52 check-in; 8c427bf, 3af34a3, 2a5e2a7), C-36/37/39/41 kapanışları, pragma integrity_check, dbstat, base64, R-Tree, `.filectrl`, e034ece, c30e731, 705b52b, a1d660d ve diğerleri (`git log 722c899..8902440`).

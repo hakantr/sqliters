@@ -106,6 +106,8 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - misc003.sql ve misc005.sql artık sonuna kadar koşuyor; select/window/rtree Tcl dosyaları d11 ile aynı.
 - [x] **C-43** HAVING→WHERE eniyilemesi ve 64 bitlik eniyileme maskesi (trunk e275b41) yok; `.testctrl opt -HavingToWhere` etkisiz (havingtowhere.sql 21 hata). Kapandı: e275b41 + ad110ce (5b210a6), 7c8a0d3 (295a14f); havingtowhere.sql 50/0.
 - [x] **C-44** negzero.sql'de 3 test farklıydı. Kapandı: trunk 7c7c4ef (REAL sütunda -0.0 işaretini korur; `sqlite3VdbeIntegerAffinity`), port dbad30d. nan.test de 47/47.
+- [ ] **C-45** `json.c` ve `json_each`/`json_tree` satır satır port değil. `sqliters-types/src/json.rs` düzenlemeleri bir ağaçla (EditNode) yapıyor; `sqliters-ext/src/json_vtab.rs` satırları önceden üretiyor (`build_json_walk_rows`), C'nin `JsonEachCursor` adımları yok. Trunk farkları (573013f PATH tırnaklama, 7c4aa13 ROOT dizi elemanının anahtarı, 6db2ad8/a41dafb JSONB sayı denetimleri) bu yapıya yamanamıyor. Yapılacak: date.c gibi json.c'nin tamamı port edilir. misc003.sql 560/565, misc004.sql 2700–2760, 3400–3430 ve misc001.sql 810 bunu bekliyor.
+- [ ] **C-46** `db->nFpDigit` (SQLITE_TESTCTRL_FP_DIGITS) yok. C'de `vdbeMemRenderNum` "%!.*g" ile `p->db->nFpDigit` basamak kullanır; Rust'ta `Mem`'in bağlantıya erişimi yok, 17 sabit. Sonuç: fpconv1.test C'de 10, Rust'ta 6 test koşuyor; kabukta `.testctrl fp_digits` yok (misc001.sql 110/120). Yapılacak: bağlantı ayarı `Mem` dönüşümüne kadar taşınır (`sqlite3VdbeMemValidStrRep` dahil), sonra test1.c komutu ve kabuk kipi.
   - Hücre işaretçi dizisinin sonu ile hücre içeriğinin başı arasındaki baytlar farklı. C'de orada eski işaretçi baytları kalıyor; Rust'ta eski hücre içeriği kalıyor. Sayfa başlıkları ve hücreler aynı.
   - En küçük örnek: `CREATE TABLE t(v); CREATE INDEX tv ON t(v);`, ardından 2000 satır `INSERT INTO t SELECT x%7 FROM ...`. 5. sayfada 3 bayt fark var. 1000 satırda fark yok.
   - Muhtemel yer: btree.c'de ortadan bölünen eklemeler (`balance_nonroot` → `editPage` / `pageFreeArray` / `dropCell`'in işaretçi kaydırması). d9 öncesinden beri var (2026-12-03'te bulundu).
@@ -152,7 +154,7 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 - [ ] **Y-03 Tcl sarmalayıcıları.** `window1` (T-03), `with2`, `json502`, `altertrig` (T-02), `tempdb2` (T-05), `fts5limits`, `fts5secure`, `collate7` (`test_collation_v2_comparator_and_destructor_order`).
 - [ ] **Y-04** `step4b_before_after_firing_order_old_new_rowid_affinities_generated_and_counters` (tetikleyici sayaçları).
 - [ ] **Y-05** `test_without_rowid_virtual_table_single_and_composite_pk` (sanal tablo hatası beklenirken `Ok`).
-- [x] **Y-06 3.54.1 beklentisi taşıyan `cargo test` testleri.** Kapandı: her senaryo trunk C kütüphanesiyle (UTF-8, UTF-16le, UTF-16be) koşulup beklentiler C'den alındı. 15 FK testi (e4c5d82), bea52d9 adım sayıları (a4208ba), "Inf" (c7f7267), REAL -0.0 (4781475). Tarih testleri `assert_rows_match_c` ile C'ye bağlandı (b6972d1). (Bu commit'lerin iletileri maddeye yanlışlıkla "Y-02" diyor.)
+- [x] **Y-06 3.54.1 beklentisi taşıyan `cargo test` testleri.** Kapandı: her senaryo trunk C kütüphanesiyle (UTF-8, UTF-16le, UTF-16be) koşulup beklentiler C'den alındı. 15 FK testi (e4c5d82), bea52d9 adım sayıları (a4208ba), "Inf" (c7f7267), REAL -0.0 (4781475). Tarih testleri `assert_rows_match_c` ile C'ye bağlandı (b6972d1). d12'den sonra iki test daha: `abort_without_statement_journal…` (trunk 52acf77) ve `m3_xfer_insert_select_on_the_machine` (trunk fkey.c), 8902440. (Bu commit'lerin iletileri maddeye yanlışlıkla "Y-02" diyor.)
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
 - [ ] **M-01** VM sayaçları: `stmt_status` VM_STEP/SORT/AUTOINDEX, `sqlite_search_count`, `sqlite_found_count`, FULLSCAN_STEP. Testler: where, where9, autoindex1, fkey2-15, interrupt, notnull2, nulls1, pushdown, incrblob-2.x.9, rowid-4.5, like-9.2/10.x.
@@ -188,7 +190,8 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 
 - [ ] **K-01 Eksik nokta komutları.**
   - `.archive`/`.ar` (zipfile + sqlar + zlib'in saf Rust portu).
-  - `.load`, `.recover`, `.expert`, `.selftest`, `.testctrl`, `.filectrl`, `.progress`, `.auth`, `.vfsname/.vfsinfo/.vfslist`.
+  - `.load`, `.recover`, `.expert`, `.selftest`, `.testctrl` (yalnız `optimizations` var), `.progress`, `.auth`, `.vfsname/.vfsinfo/.vfslist`.
+  - `.filectrl` port edildi (a33cf26; misc004.sql 1800–1830).
   - Trunk'ta yeni olanlar: `.safe`, `.check -v`.
 - [ ] **K-02** `.eqp full` için `sqlite3_stmt_explain`.
 - [ ] **K-03** `.stats` bellek satırları ayırıcıya bağlı. Model kararı Faz 3'te (lookaside/memsys).
