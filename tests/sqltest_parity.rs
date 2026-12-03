@@ -1447,8 +1447,10 @@ fn test_p1a_c_sqlite_3541_equivalence_edge_cases() {
         &[Value::text("integer"), Value::Integer(12)]
     );
 
-    // F-06: Overflowing float exponent in `parse_numeric_text` yields `±Inf`, whereas literal
-    // words `'inf'`, `'-inf'`, `'infinity'`, `'nan'` stay non-numeric (`TEXT` / `0` in `+ 0`).
+    // F-06: Overflowing float exponent in `parse_numeric_text` yields `±Inf`. Trunk
+    // 732a2f0/689ad79 (util.c, "Inf" parsing) makes `'inf' + 0` and `'-inf' + 0` evaluate to
+    // `±Inf` in arithmetic; `'infinity'` and `'nan'` stay `0`, and all four words stay `TEXT`
+    // when stored in a NUMERIC or REAL column (checked against the trunk C library).
     let f06_arith = conn
         .query(
             "SELECT '1e309' + 0, '-1e309' + 0, 'inf' + 0, '-inf' + 0, 'infinity' + 0, 'nan' + 0",
@@ -1461,8 +1463,8 @@ fn test_p1a_c_sqlite_3541_equivalence_edge_cases() {
         &[
             Value::Real(f64::INFINITY),
             Value::Real(f64::NEG_INFINITY),
-            Value::Integer(0),
-            Value::Integer(0),
+            Value::Real(f64::INFINITY),
+            Value::Real(f64::NEG_INFINITY),
             Value::Integer(0),
             Value::Integer(0),
         ]
