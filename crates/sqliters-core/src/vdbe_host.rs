@@ -5204,6 +5204,34 @@ pub(crate) fn run_module_statement(
             return Some(Err(e));
         }
     }
+    // OP_Transaction: "if( p->usesStmtJournal && pOp->p2 && (db->autoCommit==0 ||
+    // db->nVdbeRead>1) ){ ... sqlite3BtreeBeginStmt(pBt, p->iStatement) }": the calling
+    // statement is reading (nVdbeRead>1), so a statement that may abort opens a statement
+    // transaction on each database it writes, unless the calling statement holds one.
+    let mut stmt_journals: Vec<(DatabaseId, usize)> = Vec::new();
+    if prog.uses_stmt_journal && ctx.stmt_tx.stmt_sp_slot.is_none() {
+        let mut dbs: Vec<usize> = prog.a_op.iter()
+            .filter(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p2 != 0)
+            .map(|op| op.p1 as usize)
+            .collect();
+        dbs.dedup();
+        for i_db in dbs {
+            let db_id = DatabaseId(i_db);
+            if let Err(e) = ctx.ensure_write_db(db_id, false) {
+                close_module_stmt_journals(ctx, &stmt_journals, false);
+                return Some(Err(e));
+            }
+            let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else { continue };
+            let depth = bt.pager().subsavepoint_depth();
+            if let Err(e) = bt.pager_mut().ensure_subsavepoints(depth + 1) {
+                close_module_stmt_journals(ctx, &stmt_journals, false);
+                return Some(Err(e));
+            }
+            if bt.pager().subsavepoint_depth() == depth + 1 {
+                stmt_journals.push((db_id, depth));
+            }
+        }
+    }
     let mut vm = Vdbe::new(prog);
     vm.rewind();
     for (index, value) in params.iter().enumerate() {
@@ -5221,6 +5249,8 @@ pub(crate) fn run_module_statement(
         vm.halt(&mut host);
     }
     host.ctx.progress.add_ops(vm.n_vm_step);
+    // (sqlite3VdbeCloseStatement: SAVEPOINT_RELEASE, or SAVEPOINT_ROLLBACK then RELEASE)
+    close_module_stmt_journals(host.ctx, &stmt_journals, result.is_ok());
     match result {
         // (OP_Transaction found the schema changed by another connection: C's sqlite3_step()
         // prepares the module's statement again on the reloaded schema. Reloading it from
@@ -5230,6 +5260,18 @@ pub(crate) fn run_module_statement(
             None
         }
         result => Some(result.map(|rows| (rows, vm.n_change as u64))),
+    }
+}
+
+/// Ends the statement transactions [`run_module_statement`] opened.
+fn close_module_stmt_journals(ctx: &mut ExecContext<'_>, journals: &[(DatabaseId, usize)], ok: bool) {
+    for &(db_id, depth) in journals.iter().rev() {
+        if let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) {
+            if !ok {
+                let _ = bt.rollback_to_subsavepoint(depth);
+            }
+            let _ = bt.pager_mut().release_subsavepoint(depth);
+        }
     }
 }
 

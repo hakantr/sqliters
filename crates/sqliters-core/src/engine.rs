@@ -5493,14 +5493,19 @@ fn nested_stmt_journal_end(ctx: &mut ExecContext<'_>, slot: Option<(DatabaseId, 
     }
 }
 
-/// A module statement the machine runs (F1.10, first step): one query or row change, or
-/// `PRAGMA data_version` (fts5's pDataVersion statement: OP_ReadCookie at run time). Schema
-/// statements (the shadow tables of xCreate / xDestroy) stay on the engine's path with its
-/// statement journal for now, as do the other pragmas: a nested prepare does not apply the
-/// effects their prepare has (cache_size, ...) yet.
+/// A module statement the machine runs (F1.10): a query, a row change, the schema statements
+/// of xCreate / xDestroy / xRename (CREATE TABLE, DROP TABLE, ALTER TABLE), `PRAGMA
+/// data_version` (fts5's pDataVersion statement: OP_ReadCookie at run time) and the pragmas
+/// that read the schema (pragma.c codes their rows from it while it prepares them). The
+/// other pragmas stay on the engine's path: a nested prepare does not apply the effects
+/// their prepare has (cache_size, ...) yet.
 fn is_module_dml_or_query(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
-        || matches!(stmt, Stmt::Pragma { name, value: None, .. } if name.eq_ignore_ascii_case("data_version"))
+    matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+        | Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable { .. })
+        || matches!(stmt, Stmt::Pragma { name, .. } if [
+            "data_version", "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",
+            "foreign_key_list",
+        ].iter().any(|n| name.eq_ignore_ascii_case(n)))
 }
 
 /// SQLITERS_ROUTE_STATS: a module statement the engine runs ("module sql: <kind>").
