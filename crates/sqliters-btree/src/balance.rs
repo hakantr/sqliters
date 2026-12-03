@@ -52,6 +52,13 @@ pub(crate) fn get2(d: &[u8], i: usize) -> usize {
     (usize::from(at(d, i)) << 8) | usize::from(at(d, i + 1))
 }
 
+/// `get2byteNotZero(X)`: a 2-byte value where 0 means 65536 (the cell content offset of an
+/// empty 65536-byte page).
+#[inline(always)]
+pub(crate) fn get2_not_zero(d: &[u8], i: usize) -> usize {
+    ((get2(d, i).wrapping_sub(1)) & 0xffff) + 1
+}
+
 #[inline(always)]
 pub(crate) fn put2(d: &mut [u8], i: usize, v: usize) {
     d[i] = (v >> 8) as u8;
@@ -1038,7 +1045,8 @@ impl NonRoot {
                 }
                 n_cell -= n_tail;
             }
-            let mut p_data = get2(&self.bufs[pg], 5);
+            // (trunk fbb1eee) "pData = &aData[get2byteNotZero(&aData[hdr+5])];"
+            let mut p_data = get2_not_zero(&self.bufs[pg], 5);
             if p_data < p_begin || p_data > self.bufs[pg].len() {
                 break 'edit false;
             }
@@ -1286,7 +1294,8 @@ impl Btree {
             let (kind, n_cell, _n_free) = {
                 let from = self.pager.read_page(root)?;
                 let st = page_state(from, root, usable)?;
-                let i_data = get2(from, hdr + 5);
+                // (trunk fbb1eee) "iData = get2byteNotZero(&aFrom[iFromHdr+5]);"
+                let i_data = get2_not_zero(from, hdr + 5);
                 if i_data > usable {
                     return Err(corrupt("cell content offset past page end"));
                 }
@@ -2240,7 +2249,8 @@ impl Btree {
             // copyNodeContent(apNew[0], pParent)
             {
                 let from = &st.bufs[0];
-                let i_data = get2(from, 5);
+                // (trunk fbb1eee) "iData = get2byteNotZero(&aFrom[iFromHdr+5]);"
+                let i_data = get2_not_zero(from, 5);
                 if i_data > usable {
                     return Err(corrupt("cell content offset past page end"));
                 }
