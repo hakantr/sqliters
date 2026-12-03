@@ -1364,6 +1364,9 @@ pub(crate) struct ConnectionInner {
     pub(crate) trace_v2: Option<(u32, TraceV2Callback)>,
     /// `sqlite3_profile`: the statement text and the nanoseconds it ran (db->xProfile).
     pub(crate) profile_hook: Option<Box<dyn FnMut(&str, i64) + Send>>,
+    /// `db->mTrace & SQLITE_TRACE_XPROFILE`: sqlite3_profile() set it; sqlite3_trace() and
+    /// sqlite3_trace_v2() replace the whole mask and clear it (db->xProfile stays).
+    pub(crate) trace_xprofile: bool,
     pub(crate) strict_subtype: bool,
     pub(crate) explicit_tx: bool,
     pub(crate) implicit_savepoint_tx: bool,
@@ -4228,6 +4231,7 @@ impl Connection {
             trace_legacy: false,
             trace_v2: None,
             profile_hook: None,
+            trace_xprofile: false,
             strict_subtype: true,
             explicit_tx: false,
             implicit_savepoint_tx: false,
@@ -6046,6 +6050,8 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        // ("db->mTrace = mTrace")
+        inner.trace_xprofile = false;
         inner.trace_legacy = false;
         inner.trace_v2 = None;
         inner.trace_hook = hook;
@@ -6059,6 +6065,9 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        // main.c sqlite3_trace_v2: "if( mTrace==0 ) xTrace = 0; if( xTrace==0 ) mTrace = 0;
+        // db->mTrace = mTrace;"
+        inner.trace_xprofile = false;
         inner.trace_hook = None;
         inner.trace_legacy = false;
         inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| (mask, h));
@@ -6071,6 +6080,14 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        // main.c sqlite3_profile: "db->xProfile = xProfile; db->mTrace &=
+        // SQLITE_TRACE_NONLEGACY_MASK; if( db->xProfile ) db->mTrace |= SQLITE_TRACE_XPROFILE;"
+        // - a legacy sqlite3_trace() callback is no longer called.
+        if inner.trace_legacy {
+            inner.trace_legacy = false;
+            inner.trace_hook = None;
+        }
+        inner.trace_xprofile = hook.is_some();
         inner.profile_hook = hook;
         Ok(())
     }
@@ -6081,6 +6098,8 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        // main.c sqlite3_trace: "db->mTrace = xTrace ? SQLITE_TRACE_LEGACY : 0;"
+        inner.trace_xprofile = false;
         inner.trace_legacy = hook.is_some();
         inner.trace_v2 = None;
         inner.trace_hook = hook;
@@ -14323,7 +14342,8 @@ impl Statement {
                 }
             }
             // sqlite3Step: startTime for SQLITE_TRACE_PROFILE / SQLITE_TRACE_XPROFILE
-            if inner.profile_hook.is_some()
+            // ("if( (db->mTrace & (SQLITE_TRACE_PROFILE|SQLITE_TRACE_XPROFILE))!=0 ...")
+            if inner.trace_xprofile
                 || inner.trace_v2.as_ref().is_some_and(|(m, _)| m & TRACE_PROFILE != 0)
             {
                 self.profile_start = Some(std::time::Instant::now());
