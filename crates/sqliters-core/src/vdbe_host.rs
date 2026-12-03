@@ -3611,6 +3611,62 @@ impl WriteHost<'_, '_> {
     }
 }
 
+impl WriteHost<'_, '_> {
+    /// alter.c `checkTypeFunc()` (3313), `sqlite_check_type(DB, TAB, COL, TYPE)`: 1 when
+    /// the first row of DB.TAB holds a value of column COL whose typeof() is not TYPE, else
+    /// NULL. The SELECT is prepared and stepped on the connection with the authorizer off
+    /// (`db->xAuth = 0`); a prepare or finalize error is the function's error
+    /// (`sqlite3_result_error(ctx, sqlite3_errmsg(db), -1); sqlite3_result_error_code(ctx, rc)`).
+    fn check_type(&mut self, argv: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
+        use sqliters_vdbe::attach_c::value_text;
+        use sqliters_vdbe::vdbemem::Mem;
+        let arg = |i: usize| argv.get(i).and_then(value_text);
+        // "if( zDb==0 || zTab==0 || zCol==0 || zType==0 ) return;"
+        let (Some(z_db), Some(z_tab), Some(z_col), Some(z_type)) = (arg(0), arg(1), arg(2), arg(3)) else {
+            return Ok(Mem::null());
+        };
+        let w = |s: &str| s.replace('"', "\"\"");
+        let sql = format!("SELECT typeof(\"{}\") FROM \"{}\".\"{}\" LIMIT 1", w(&z_col), w(&z_db), w(&z_tab));
+        let (res, _) = {
+            let ctx = &*self.ctx;
+            crate::cgen::prepare_nested(
+                &crate::cgen::DbState::of_ctx(ctx),
+                ctx.functions,
+                ctx.collations,
+                &sql,
+                true,
+                None,
+            )
+        };
+        let prog = match res {
+            PrepareResult::Program(p) => p,
+            PrepareResult::Error { code, message, .. } => return Err(SqliteError::with_extended(code, message)),
+            PrepareResult::Unsupported(why) => {
+                return Err(SqliteError::new(ErrorCode::Internal, format!("sqlite_check_type: {why}")));
+            }
+        };
+        let mut vm = Vdbe::new(Arc::new(*prog));
+        vm.rewind();
+        let mut out = Mem::null();
+        // "if( sqlite3_step(pStmt)==SQLITE_ROW ){ ... if( sqlite3_stricmp(zVal, zType)!=0 )
+        // sqlite3_result_int(ctx, 1); }"
+        let step = vm.exec(self);
+        if let Ok(true) = step {
+            let z_val = vm.result_row().first().and_then(value_text).unwrap_or_default();
+            if !z_val.eq_ignore_ascii_case(&z_type) {
+                out = Mem::from_value(&Value::Integer(1));
+            }
+        }
+        // sqlite3_finalize(pStmt)
+        if vm.not_halted {
+            vm.halt(self);
+        }
+        self.ctx.progress.add_ops(vm.n_vm_step);
+        step?;
+        Ok(out)
+    }
+}
+
 impl VdbeHost for WriteHost<'_, '_> {
     /// `pSchema->file_format`: the schema format number of the file (offset 44), as
     /// sqlite3InitOne() read it and OP_SetCookie changed it
@@ -3675,6 +3731,9 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     /// alter.c's SQL functions on the connection's schema
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
+        if name.eq_ignore_ascii_case("sqlite_check_type") {
+            return self.check_type(args);
+        }
         // (a virtual table the function needs that is not connected - OP_ParseSchema cleared
         // the schema - is connected as C's sqlite3VtabCallConnect() does, and the function
         // runs again)
