@@ -54,7 +54,10 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - `sqlite_rename_quotefix` (alterqf).
   - altercol-13.1.5/13.1.7/23.0/23.20.
   - fkey1-8.3.
-- [ ] **C-19** Şema yüklenirken üretilmiş sütunlar çözümlenir; hatalı olan NULL ile değiştirilir (gencol1-15.20). `trusted_schema=OFF` iken güvensiz fonksiyonlu şemanın yeniden yüklenmesi "malformed database schema … unsafe use of f()" vermeli.
+- [ ] **C-19** Şema yüklenirken üretilmiş sütunlar çözümlenir; hatalı olan NULL ile değiştirilir (gencol1-15.20).
+  - Neden (2026-12-03): codegen'in normal şema yüklemesi (`sqlite3_init_callback`, `init_check` yokken) başarısız satırı `bad` diye işaretliyor; deyim motora düşüyor ve motor "no such column" veriyor.
+  - C ise `corruptSchema` ile şunu yapar: writable_schema açıksa tabloyu NULL ifadeyle yükler (`SQLITE_NoSchemaError`); kapalıysa her prepare "malformed database schema (t1) - no such column: unknown" verir.
+  - Şema hatası kararının codegen'e geçmesi F1.2'nin parçası. `trusted_schema=OFF` iken güvensiz fonksiyonlu şemanın yeniden yüklenmesi "malformed database schema … unsafe use of f()" vermeli.
 - [ ] **C-20** WAL başlıklı deserialize imajı EXCLUSIVE kipte WAL açmalı (memdb1-830).
 - [ ] **C-21** `VfsFile` `io_methods_version` eksik; `pagerFixMaplimit` buna bakıyor (sort5-1.0, testvfs `-iversion`).
 - [ ] **C-22** Collation'a verilen metnin C işaretçi hizası (utf16align-1.2). Mem tampon kimliği sınıfı.
