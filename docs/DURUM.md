@@ -41,7 +41,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - Her adımdan sonra `SQLITERS_NO_ENGINE=1` ile ilgili dosyalar, 5–9 adımda bir tam ne koşusu.
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
    - C-01 ve F1.6 tarafı tamam: VRename 40f62fa, check_type 4cbb779, yetkilendirici 902ff46 / 48cbbb8 / cdf125e.
-   - Ama yazma deyimleri iki düşüşte hâlâ motora gidiyor, ALTER da dahil: "UTF-16 veritabanında uygulama collation'ı" (Y-01/F1.8) ve mutasyon izi (`set_mutation_trace_enabled`, C'de yok).
+   - Ama yazma deyimleri bir düşüşte hâlâ motora gidiyor, ALTER da dahil: mutasyon izi (`set_mutation_trace_enabled`, C'de yok). "UTF-16 veritabanında uygulama collation'ı" düşüşü fb0a5775 ile kalktı.
    - Silmeden önce bunlar kapanmalı. Yol sayacında "AlterTable" kalmamalı.
 3. **C-01'in kalanı (`docs/ACIK_MADDELER.md` C-01).**
    - Tamamlananlar:

@@ -132,7 +132,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] UTF-16 veritabanlarının genel kısıtı kalktı: okuma ve yazma programları makinede.
     - BLOB'lar C'deki gibi veritabanı kodlamasını alıyor (`OP_Blob`, fonksiyon sonuçları, `sqlite3VdbeChangeEncoding`).
     - VDBE'nin "UTF-16 key" kısıtı da kalktı (14 dosya C ile aynı).
-  - [x] Uygulama collation'ı kayıtlı UTF-16 veritabanlarında okuma ve yazma da makinede: COMMIT_COLL. Engel, collation'ın `xDel`'inin önbellekteki programla yaşamasıydı; artık createCollation'daki gibi değiştirme/silme anında ya da bağlantı kapanınca çalışıyor.
+  - [x] Uygulama collation'ı kayıtlı UTF-16 veritabanlarında okuma ve yazma da makinede: fb0a5775. Engel, collation'ın `xDel`'inin önbellekteki programla yaşamasıydı; artık createCollation'daki gibi değiştirme/silme anında ya da bağlantı kapanınca çalışıyor.
 - [ ] **F1.8 Uygulama fonksiyonları ve collation'lar.**
   - [x] `randstr` C'deki gibi koşucunun uygulama fonksiyonu (test_func.c `randStr`); 19 dosyada 44 bin deyim artık C yolunda (sonuçlar değişmedi. Commit mesajındaki savepoint/pragma3 ilerlemesi yanlış atıftı: o fark, dondurulmuş dizinde eksik olan `testfixture`'dan geliyordu).
   - "needs a collation" retleri kalkar; collation geri çağrı hatası C'deki gibi döner (C-23).

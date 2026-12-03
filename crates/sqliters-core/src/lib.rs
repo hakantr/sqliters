@@ -13477,6 +13477,11 @@ impl Statement {
             _ => registry.release_stmt(program),
         }
         inner.record_c_prepare_error(result.as_ref().err());
+        if result.is_err() {
+            // (sqlite3_step: sqlite3Reprepare failed, the step returns its error without
+            // running a program)
+            self.last_execution_path = "pre-vm";
+        }
         result
     }
 
