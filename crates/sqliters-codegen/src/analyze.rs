@@ -495,7 +495,9 @@ pub fn sqlite3_analyze(p: &mut Parse, name1: Option<&Token>, name2: Option<&Toke
         }
         (Some(_), None) => {}
     }
-    if p.unsupported.is_none() {
+    // "if( db->nSqlExec==0 && (v = sqlite3GetVdbe(pParse))!=0 ){ sqlite3VdbeAddOp0(v,
+    // OP_Expire); }"
+    if p.unsupported.is_none() && p.db.n_sql_exec == 0 {
         crate::select::sqlite3_get_vdbe(p);
         p.v.add_op0(OP_Expire);
     }

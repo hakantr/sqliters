@@ -2210,6 +2210,13 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
     // `renameTestSchema()` of an ALTER TABLE after C's last statistics load: the parse of each
     // CREATE INDEX (`sqlite3CreateIndex()` in PARSE_MODE_RENAME -> `sqlite3DefaultRowEst()`)
     // raised the row estimate of its table to at least 99
+    // TF_MaybeReanalyze of C's live tables (where.c sets it while planning; it lasts until C
+    // loads the schema again)
+    for t in host.maybe_reanalyze_tables(i_db) {
+        if let Some(&tab) = p.a_schema[i_db].tbl_hash.get(&t.to_ascii_lowercase()) {
+            p.tabm(tab).tab_flags |= TF_MaybeReanalyze;
+        }
+    }
     for t in host.rowest_clamped_tables(i_db) {
         if let Some(&tab) = p.a_schema[i_db].tbl_hash.get(&t.to_ascii_lowercase())
             && p.tab(tab).n_row_log_est < 99

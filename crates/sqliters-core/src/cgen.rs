@@ -490,6 +490,26 @@ impl Host for EngineHost<'_> {
         C_ROWEST.with(|c| c.borrow_mut().push((i_db, table.to_ascii_lowercase())));
     }
 
+    fn maybe_reanalyze_tables(&self, i_db: usize) -> Vec<String> {
+        self.db_set.slots().get(i_db).map_or_else(Vec::new, |s| {
+            s.c_maybe_reanalyze
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn note_maybe_reanalyze(&self, i_db: usize, table: &str) {
+        if let Some(s) = self.db_set.slots().get(i_db) {
+            s.c_maybe_reanalyze
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(table.to_ascii_lowercase());
+        }
+    }
+
     fn rowest_clamped(&self, i_db: usize) -> bool {
         self.db_set
             .slots()
@@ -1544,6 +1564,8 @@ pub(crate) struct DbState<'s> {
     pub legacy_alter_table: bool,
     pub has_authorizer: bool,
     pub length_limit: i32,
+    /// `db->nSqlExec`
+    pub n_sql_exec: u8,
 }
 
 impl<'s> DbState<'s> {
@@ -1560,6 +1582,7 @@ impl<'s> DbState<'s> {
             legacy_alter_table: inner.legacy_alter_table,
             has_authorizer: inner.authorizer.is_some(),
             length_limit: inner.runtime.effective_length_limit(),
+            n_sql_exec: 0,
         }
     }
 
@@ -1576,6 +1599,7 @@ impl<'s> DbState<'s> {
             legacy_alter_table: *ctx.legacy_alter_table,
             has_authorizer: ctx.authorizer.is_some(),
             length_limit: ctx.runtime.effective_length_limit(),
+            n_sql_exec: ctx.stmt_tx.n_sql_exec,
         }
     }
 }
@@ -1592,6 +1616,7 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a EngineHost<'a>) -> Db<'a> {
     db.db_opt_flags = st.opt_mask;
     db.err_byte_offset = st.err_byte_offset;
     db.auto_commit = st.auto_commit;
+    db.n_sql_exec = st.n_sql_exec;
     db.enc = match st.encoding {
         TextEncoding::Utf8 => 1,
         TextEncoding::Utf16Le => 2,

@@ -188,6 +188,8 @@ pub struct StmtTxTracker {
     /// The databases whose schema an `OP_ParseSchema` of this statement's C program loaded
     /// again (C's in-memory schema, which a statement rollback does not restore)
     pub(crate) c_parsed_schema_dbs: Vec<usize>,
+    /// `db->nSqlExec`: the OP_SqlExec of this statement whose sqlite3_exec() is running
+    pub(crate) n_sql_exec: u8,
     /// The (database, name, sql) rows a full `OP_ParseSchema` reload of this statement read
     pub(crate) c_reloaded_rows: Vec<(usize, String, Option<String>)>,
     /// Runtime parser offset retained by an executed V1 schema reparse.

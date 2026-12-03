@@ -1487,11 +1487,6 @@ fn optimize(p: &mut Parse, first_db: i32, right: Option<&str>, z_db: Option<&str
         if i_db == 1 {
             continue;
         }
-        if mask & 0x10000 == 0 && !p.db.host.stat1_rows(i_db).is_empty() {
-            // TF_MaybeReanalyze is connection history, not derivable from sqlite_stat1.
-            p.not_supported("PRAGMA optimize statistics usage history (V6b)");
-            return;
-        }
         sqlite3_code_verify_schema(p, i_db as i32);
         for tab in schema_tables(p, i_db) {
             let table = p.tab(tab).clone();

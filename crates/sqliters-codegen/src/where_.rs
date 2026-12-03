@@ -2410,8 +2410,11 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
 
         b.bld_flags1 = 0;
         rc = where_loop_add_btree_index(p, w, b, i_src, probe, 0);
-        // (SQLITE_BLDF1_INDEXED: pTab->tabFlags |= TF_MaybeReanalyze — only read by
-        // "PRAGMA optimize")
+        // "if( pBuilder->bldFlags1==SQLITE_BLDF1_INDEXED ){ pTab->tabFlags |=
+        // TF_MaybeReanalyze; }" (C's live table: the connection keeps it)
+        if b.bld_flags1 == SQLITE_BLDF1_INDEXED {
+            note_maybe_reanalyze(p, src.p_s_tab);
+        }
         if src.is_indexed_by {
             break;
         }
@@ -4567,6 +4570,15 @@ fn where_omit_noop_join(p: &Parse, w: &mut WhereInfo, mut not_ready: Bitmask) ->
 /// sets the WHERE_BLOOMFILTER flag on the WhereLoop. The WhereLoop.prereq field is cleared
 /// (to 0) on any loop for which a Bloom filter is to be attached... no: it is the code
 /// generator that builds the filter at the right moment.
+/// `pTab->tabFlags |= TF_MaybeReanalyze` on C's live table (which only "PRAGMA optimize"
+/// reads): the connection records it, since the generator's tables last one prepare.
+fn note_maybe_reanalyze(p: &Parse, tab: TableId) {
+    let t = p.tab(tab);
+    if t.i_db >= 0 {
+        p.db.host.note_maybe_reanalyze(t.i_db as usize, &t.z_name);
+    }
+}
+
 fn where_check_if_bloom_filter_is_useful(p: &Parse, w: &mut WhereInfo) {
     let mut n_search: LogEst = 0;
     for i in 0..w.n_level as usize {
@@ -4577,6 +4589,7 @@ fn where_check_if_bloom_filter_is_useful(p: &Parse, w: &mut WhereInfo) {
             break;
         }
         // pTab->tabFlags |= TF_MaybeReanalyze;
+        note_maybe_reanalyze(p, tab);
         if i >= 1
             && (w.loops[k].ws_flags & req_flags) == req_flags
             && sqlite3_where_loop_bloomable(p, &w.loops[k])

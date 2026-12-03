@@ -2677,6 +2677,12 @@ pub(crate) fn names_unknown_collation(inner: &ConnectionInner, raw_sql: &str) ->
 /// the program or C's error — decides before the engine's own prepare (diagnostic switch
 /// `SQLITERS_VDBE_EXEC`). The second value: C's `sqlite3Init()` loaded the schemas during the
 /// compilation.
+/// `PRAGMA optimize`: pragma.c codes an OP_SqlExec of "ANALYZE ..." for each table that needs
+/// it (after sqlite3BeginWriteOperation), so it runs as a write program
+pub(crate) fn is_optimize_pragma(stmt: Option<&Stmt>) -> bool {
+    matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("optimize"))
+}
+
 pub(crate) fn machine_write_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
@@ -2729,7 +2735,8 @@ pub(crate) fn machine_write_program(
                 | Stmt::Savepoint(_)
                 | Stmt::Release(_)
         )
-    ) {
+    ) && !is_optimize_pragma(stmt)
+    {
         return (WriteRoute::Engine, false);
     }
     if inner.authorizer.is_some() {
@@ -3612,6 +3619,47 @@ impl WriteHost<'_, '_> {
 }
 
 impl WriteHost<'_, '_> {
+    /// The statements of an OP_SqlExec (`sqlite3_exec()`): each one is prepared and run to
+    /// its end by a VM of its own on this host; its rows are discarded.
+    fn sql_exec_statements(&mut self, flags: i32, limit: i32, sql: &str) -> Result<()> {
+        let mut rest = sql.to_owned();
+        loop {
+            if rest.trim().is_empty() {
+                return Ok(());
+            }
+            let (res, tail) = {
+                let ctx = &*self.ctx;
+                crate::cgen::prepare_nested(
+                    &crate::cgen::DbState::of_ctx(ctx),
+                    ctx.functions,
+                    ctx.collations,
+                    &rest,
+                    flags & 0x0001 != 0,
+                    (flags & 0x0002 != 0).then_some(limit),
+                )
+            };
+            let prog = match res {
+                PrepareResult::Program(p) => p,
+                PrepareResult::Error { code, message, .. } => return Err(SqliteError::with_extended(code, message)),
+                PrepareResult::Unsupported(why) => {
+                    return Err(SqliteError::new(ErrorCode::Internal, format!("OP_SqlExec: {why}")));
+                }
+            };
+            let mut vm = Vdbe::new(Arc::new(*prog));
+            vm.rewind();
+            let r = (|| -> Result<()> {
+                while vm.exec(self)? {}
+                Ok(())
+            })();
+            self.ctx.progress.add_ops(vm.n_vm_step);
+            r?;
+            if tail == 0 || tail >= rest.len() {
+                return Ok(());
+            }
+            rest = rest[tail..].to_owned();
+        }
+    }
+
     /// alter.c `checkTypeFunc()` (3313), `sqlite_check_type(DB, TAB, COL, TYPE)`: 1 when
     /// the first row of DB.TAB holds a value of column COL whose typeof() is not TYPE, else
     /// NULL. The SELECT is prepared and stepped on the connection with the authorizer off
@@ -3681,42 +3729,11 @@ impl VdbeHost for WriteHost<'_, '_> {
     /// `OP_SqlExec`: `sqlite3_exec()` on the connection - each statement of `sql` is prepared
     /// and run to its end by a VM of its own on this host; its rows are discarded.
     fn sql_exec(&mut self, flags: i32, limit: i32, sql: &str) -> Result<()> {
-        let mut rest = sql.to_owned();
-        loop {
-            if rest.trim().is_empty() {
-                return Ok(());
-            }
-            let (res, tail) = {
-                let ctx = &*self.ctx;
-                crate::cgen::prepare_nested(
-                    &crate::cgen::DbState::of_ctx(ctx),
-                    ctx.functions,
-                    ctx.collations,
-                    &rest,
-                    flags & 0x0001 != 0,
-                    (flags & 0x0002 != 0).then_some(limit),
-                )
-            };
-            let prog = match res {
-                PrepareResult::Program(p) => p,
-                PrepareResult::Error { code, message, .. } => return Err(SqliteError::with_extended(code, message)),
-                PrepareResult::Unsupported(why) => {
-                    return Err(SqliteError::new(ErrorCode::Internal, format!("OP_SqlExec: {why}")));
-                }
-            };
-            let mut vm = Vdbe::new(Arc::new(*prog));
-            vm.rewind();
-            let r = (|| -> Result<()> {
-                while vm.exec(self)? {}
-                Ok(())
-            })();
-            self.ctx.progress.add_ops(vm.n_vm_step);
-            r?;
-            if tail == 0 || tail >= rest.len() {
-                return Ok(());
-            }
-            rest = rest[tail..].to_owned();
-        }
+        // "db->nSqlExec++; ... rc = sqlite3_exec(db, pOp->p4.z, 0, 0, &zErr); db->nSqlExec--;"
+        self.ctx.stmt_tx.n_sql_exec += 1;
+        let r = self.sql_exec_statements(flags, limit, sql);
+        self.ctx.stmt_tx.n_sql_exec -= 1;
+        r
     }
 
     /// `db->nVdbeRead>1`

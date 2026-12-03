@@ -2659,8 +2659,6 @@ fn unsupported(
         }
         match op.opcode {
             OP_CreateBtree if !matches!(op.p3, 1 | 2) => return Some("CreateBtree flags".to_owned()),
-            // (the nested ANALYZE of PRAGMA optimize writes: not yet)
-            OP_SqlExec if op.p1 & 0x0001 == 0 => return Some("opcode SqlExec".to_owned()),
             OP_Transaction if op.p2 != 0 && !write => return Some("write transaction".to_owned()),
             OP_IdxInsert if op.p5 & OPFLAG_PREFORMAT != 0 => return Some("OPFLAG_PREFORMAT (index)".to_owned()),
             OP_Function | OP_PureFunc => {

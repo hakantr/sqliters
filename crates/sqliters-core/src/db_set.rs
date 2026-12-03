@@ -178,6 +178,10 @@ pub struct DbSlot {
     /// 99 in C (`sqlite3CreateIndex()` -> `sqlite3DefaultRowEst()` on the live table) since C
     /// last read the statistics or loaded this schema.
     pub c_rowest_tables: std::collections::HashSet<String>,
+    /// Tables (lower case) with `TF_MaybeReanalyze` on C's live table: the planner used their
+    /// statistics since C loaded this schema (where.c). Written while a statement is prepared
+    /// (the generator sees the connection read-only), read by "PRAGMA optimize".
+    pub c_maybe_reanalyze: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Per-database `PRAGMA [schema.]max_page_count` limit.
     pub max_page_count: u32,
     /// Whether URI `8_3_names=1` short super-journal/sidecar naming is enabled on this slot.
@@ -204,6 +208,7 @@ impl DbSlot {
         self.c_tbl_hash = None;
         self.c_rowest_clamped = false;
         self.c_rowest_tables.clear();
+        self.c_maybe_reanalyze.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     /// Reloads `self.schema` from `self.btree` using `self.name` for `SchemaFixer` permanent-view
@@ -438,6 +443,7 @@ impl DatabaseSet {
                 c_tbl_hash: None,
                 c_rowest_clamped: false,
                 c_rowest_tables: Default::default(),
+                c_maybe_reanalyze: Default::default(),
                 max_page_count: SQLITE_MAX_PAGE_COUNT,
                 enable_8_3_names: main_enable_8_3_names,
                 active_backups: 0,
@@ -460,6 +466,7 @@ impl DatabaseSet {
                 c_tbl_hash: None,
                 c_rowest_clamped: false,
                 c_rowest_tables: Default::default(),
+                c_maybe_reanalyze: Default::default(),
                 max_page_count: SQLITE_MAX_PAGE_COUNT,
                 enable_8_3_names: false,
                 active_backups: 0,
@@ -2379,6 +2386,7 @@ impl DatabaseSet {
             c_tbl_hash: None,
             c_rowest_clamped: false,
             c_rowest_tables: Default::default(),
+            c_maybe_reanalyze: Default::default(),
             max_page_count: SQLITE_MAX_PAGE_COUNT,
             enable_8_3_names,
             active_backups: 0,

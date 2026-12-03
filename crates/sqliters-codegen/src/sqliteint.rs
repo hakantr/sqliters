@@ -1262,6 +1262,14 @@ pub trait Host {
     /// The prepare of a CREATE INDEX statement raised the `nRowLogEst` of C's live table
     /// `table` of database `i_db` to 99 (see [`Host::rowest_clamped_tables`]).
     fn note_rowest_clamped(&self, _i_db: usize, _table: &str) {}
+    /// The tables of database `i_db` with `TF_MaybeReanalyze` on C's live table: a query
+    /// planned since C loaded this schema used their statistics (where.c).
+    fn maybe_reanalyze_tables(&self, _i_db: usize) -> Vec<String> {
+        Vec::new()
+    }
+    /// The planner set `TF_MaybeReanalyze` on C's live table `table` of database `i_db`
+    /// (see [`Host::maybe_reanalyze_tables`]).
+    fn note_maybe_reanalyze(&self, _i_db: usize, _table: &str) {}
     fn tbl_hash_log(&self, _i_db: usize) -> Option<(Vec<String>, Vec<(bool, String)>)> {
         None
     }
@@ -1360,6 +1368,9 @@ pub struct Db<'a> {
     /// statement prepared while one runs (an SQL function of alter.c, `OP_SqlExec`, the
     /// statements of a virtual table module) sees 1 or more.
     pub n_vdbe_exec: i32,
+    /// `nSqlExec`: the number of pending OP_SqlExec opcodes (a statement prepared by one of
+    /// them sees 1 or more)
+    pub n_sql_exec: u8,
     /// `flags`: flags settable by pragmas (`SQLITE_ShortColNames`, `SQLITE_DqsDML`, …)
     pub flags: u64,
     /// `mDbFlags`: `DBFLAG_*`
@@ -1421,6 +1432,7 @@ impl<'a> Db<'a> {
         Db {
             err_byte_offset: -1,
             n_vdbe_exec: 0,
+            n_sql_exec: 0,
             flags: SQLITE_ShortColNames | SQLITE_EnableTrigger | SQLITE_EnableView | SQLITE_CacheSpill
                 | SQLITE_TrustedSchema | SQLITE_DqsDML | SQLITE_DqsDDL | SQLITE_AutoIndex | SQLITE_Comments,
             m_db_flags: 0,

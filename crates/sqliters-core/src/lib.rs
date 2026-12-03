@@ -11405,7 +11405,7 @@ impl Statement {
                         | Stmt::Savepoint(_)
                         | Stmt::Release(_)
                 )
-            )
+            ) && !vdbe_host::is_optimize_pragma(stmt)
         {
             return Ok(None);
         }
@@ -16055,9 +16055,15 @@ impl Statement {
                     (Some(prog.primary_write_db()), false)
                 } else {
                     let stmt_ref = self.stmt.as_ref().expect("non-empty statement");
+                    // (a C program that opens no write transaction - OP_Transaction with
+                    // P2 0 only, `readOnly`, as PRAGMA optimize with at most one table to
+                    // analyze - takes no write lock first: what its statements write, they
+                    // write in transactions of their own)
+                    let c_reader = vdbe_host::is_optimize_pragma(Some(stmt_ref))
+                        && self.c_machine_write.as_ref().is_some_and(|p| p.read_only);
                     (
                         target_write_db_for_stmt(stmt_ref, &inner.db_set),
-                        is_noop_if_exists_ddl(stmt_ref, &inner.db_set),
+                        is_noop_if_exists_ddl(stmt_ref, &inner.db_set) || c_reader,
                     )
                 };
 
