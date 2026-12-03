@@ -504,12 +504,20 @@ fn expr_in_affinity(p: &Parse, e: ExprId) -> Vec<u8> {
     for i in 0..n_val {
         let p_a = sqlite3_vector_field_subexpr(p, left, i);
         let a = sqlite3_expr_affinity(p, p_a);
-        if select.nn() {
+        let mut z = if select.nn() {
             let r = p.l(p.s(select).p_e_list).a[i as usize].p_expr;
-            z_ret.push(sqlite3_compare_affinity(p, r, a));
+            sqlite3_compare_affinity(p, r, a)
         } else {
-            z_ret.push(a);
+            a
+        };
+        // (trunk dbad999) "NUMERIC affinity is used in place of REAL. Within a comparison the
+        // two are the same, except that REAL affinity (as applied by OP_Affinity and
+        // OP_MakeRecord) converts integers into floating point, and that might change the
+        // value of a large integer."
+        if z == SQLITE_AFF_REAL {
+            z = SQLITE_AFF_NUMERIC;
         }
+        z_ret.push(z);
     }
     z_ret
 }
