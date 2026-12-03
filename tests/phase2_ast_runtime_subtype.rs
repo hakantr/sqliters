@@ -15282,19 +15282,14 @@ fn group65_rename_column_reparses_unqualified_trigger_with_temp_binding() {
             .unwrap();
             let sql = db.query("SELECT sql FROM main.sqlite_schema WHERE name='audit'", &[]).unwrap();
             let [Value::Text(trigger)] = sql.rows[0].values() else { panic!("trigger SQL") };
-            let expected = if qualified { "NEW.key_id" } else { "NEW.parent" };
-            assert!(trigger.contains(expected));
-            let dml = "INSERT INTO main.parent VALUES(1,'memo')";
-            if qualified {
-                db.execute_batch(dml).unwrap();
-                db.execute_batch("INSERT INTO main.child VALUES(1)").unwrap();
-                let row = db.query("SELECT pid,memo FROM main.events", &[]).unwrap();
-                assert_eq!(row.rows[0].values(), &[Value::Integer(1), Value::Text("memo".into())]);
-            } else {
-                let error = db.prepare(dml).err().expect("missing OLD trigger field");
-                assert_eq!(error.message, "no such column: NEW.parent");
-                assert_eq!(error.c_offset(), -1);
-            }
+            // (trunk C renames NEW.parent in both forms: the rename parse binds the trigger's
+            // table to main.parent)
+            assert!(trigger.contains("NEW.key_id"));
+            let _ = qualified;
+            db.execute_batch("INSERT INTO main.parent VALUES(1,'memo')").unwrap();
+            db.execute_batch("INSERT INTO main.child VALUES(1)").unwrap();
+            let row = db.query("SELECT pid,memo FROM main.events", &[]).unwrap();
+            assert_eq!(row.rows[0].values(), &[Value::Integer(1), Value::Text("memo".into())]);
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
         }
         let db = Connection::open_in_memory().unwrap();
@@ -15306,14 +15301,15 @@ fn group65_rename_column_reparses_unqualified_trigger_with_temp_binding() {
              CREATE TABLE temp.parent(id INTEGER PRIMARY KEY,memo TEXT);"
         ))
         .unwrap();
+        // (trunk C, testfixture with sqlite3_prepare v1: the rename succeeds and edits the
+        // trigger, in both legacy modes)
         let mut rename = db.prepare_v1("ALTER TABLE main.parent RENAME COLUMN parent TO key_id").unwrap();
-        assert_eq!(rename.step().unwrap_err().c_offset(), 76);
-        let reset = rename.reset().unwrap_err();
-        assert_eq!(reset.c_offset(), -1);
-        assert_eq!(reset.message, if legacy == 1 { "SQL logic error" } else {
-            "error in trigger audit: no such column: NEW.parent"
-        });
+        assert_eq!(rename.step().unwrap(), StepResult::Done);
+        rename.reset().unwrap();
         rename.finalize().unwrap();
+        let sql = db.query("SELECT sql FROM main.sqlite_schema WHERE name='audit'", &[]).unwrap();
+        let [Value::Text(trigger)] = sql.rows[0].values() else { panic!("trigger SQL") };
+        assert!(trigger.contains("NEW.key_id"));
     }
 }
 
@@ -15378,14 +15374,18 @@ fn group65_end_of_month_computes_the_next_civil_month_before_localtime() {
 
 #[test]
 fn group65_drop_column_checks_trigger_against_the_rename_parse_binding() {
+    // (trunk C, testfixture with sqlite3_prepare v1: every case fails in renameTestSchema after
+    // the reload - the rename parse binds an unqualified trigger table to main.parent whatever
+    // temp.parent is - and sqlite3_error_offset() is -1)
     let cases = [
-        ("parent", "id INTEGER PRIMARY KEY,note TEXT,memo TEXT", "INSERT INTO events VALUES(NEW.id,NEW.memo)", None, -1),
+        ("parent", "id INTEGER PRIMARY KEY,note TEXT,memo TEXT", "INSERT INTO events VALUES(NEW.id,NEW.memo)",
+         Some("error in trigger audit after drop column: no such column: NEW.memo"), -1),
         ("main.parent", "id INTEGER PRIMARY KEY,note TEXT,memo TEXT", "INSERT INTO events VALUES(NEW.id,NEW.memo)",
          Some("error in trigger audit after drop column: no such column: NEW.memo"), -1),
         ("parent", "id INTEGER PRIMARY KEY,note TEXT", "INSERT INTO events VALUES(NEW.id,NEW.memo)",
-         Some("error in trigger audit: no such column: NEW.memo"), 83),
+         Some("error in trigger audit after drop column: no such column: NEW.memo"), -1),
         ("parent", "id INTEGER PRIMARY KEY,note TEXT,memo TEXT", "INSERT INTO events SELECT main.parent.id,main.parent.memo FROM main.parent",
-         Some("error in trigger audit after drop column: no such column: main.parent.memo"), 91),
+         Some("error in trigger audit after drop column: no such column: main.parent.memo"), -1),
     ];
     for (on, temp, body, message, offset) in cases {
         let db = Connection::open_in_memory().unwrap();
