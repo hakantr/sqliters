@@ -894,16 +894,26 @@ fn dot_cmd_sha3sum(p: &mut ShellState, az: &[String]) -> i32 {
         z_sep = "),(";
         rows.push((s_query.clone(), z_tab));
     }
-    let z_sql = if b_separate {
-        format!("{s_sql})) SELECT lower(hex(sha3_query(a,{i_size}))) AS hash, b AS label   FROM [sha3sum$query]")
+    // No tables matched: an empty VALUES clause is a syntax error, so compute the hash of
+    // empty content directly, or show nothing at all if each matching table would have been
+    // hashed separately.
+    let z_sql: Option<String> = if rows.is_empty() {
+        if b_separate {
+            None
+        } else {
+            Some(format!("SELECT lower(hex(sha3('',{i_size}))) AS hash"))
+        }
+    } else if b_separate {
+        Some(format!("{s_sql})) SELECT lower(hex(sha3_query(a,{i_size}))) AS hash, b AS label   FROM [sha3sum$query]"))
     } else {
-        format!("{s_sql})) SELECT lower(hex(sha3_query(group_concat(a,''),{i_size}))) AS hash   FROM [sha3sum$query]")
+        Some(format!("{s_sql})) SELECT lower(hex(sha3_query(group_concat(a,''),{i_size}))) AS hash   FROM [sha3sum$query]"))
     };
-    if b_debug {
-        p.outs(&format!("{z_sql}\n"));
+    if z_sql.is_none() {
+        // Nothing to hash
+    } else if b_debug {
+        p.outs(&format!("{}\n", z_sql.as_deref().unwrap_or("")));
     } else if rows.is_empty() {
-        // (the statement C runs is then a syntax error, reported nowhere)
-        let _ = crate::shell_exec(p, &z_sql);
+        let _ = crate::shell_exec(p, z_sql.as_deref().unwrap_or(""));
     } else {
         let hex = |d: Vec<u8>| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let mut selects: Vec<String> = Vec::new();
@@ -942,7 +952,8 @@ fn dot_cmd_sha3sum(p: &mut ShellState, az: &[String]) -> i32 {
             "FROM '||tname||' WHERE '\n",
             "||group_concat('CAST(CAST('||cname||' AS BLOB) AS TEXT)<>'||cname\n",
             "|| ' AND typeof('||cname||')=''text'' ',\n",
-            "' OR ') as query, tname from tabcols group by tname)"
+            "' OR ') as query, tname from tabcols group by tname)\n",
+            "having count(*)>0"
         ),
         z_rev
     );
@@ -1259,12 +1270,28 @@ fn lint_fkey_indexes(p: &mut ShellState, az: &[String]) -> i32 {
             (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
         };
         if b_group_by_parent && (b_verbose || res == 0) && differs {
-            p.outs(&format!("-- Parent table {}\n", z_parent.as_deref().unwrap_or("(null)")));
+            // (hostile names are redacted from the comments of the output)
+            let shown_parent = match z_parent.as_deref() {
+                Some(zp) if zp.contains('\n') => "(REDACTED)",
+                Some(zp) => zp,
+                None => "(null)",
+            };
+            p.outs(&format!("-- Parent table {shown_parent}\n"));
             z_prev = Some(z_parent.clone().unwrap_or_default());
         }
+        let (mut z_from, mut z_target) = (z_from, z_target);
         if res == 0 {
+            if z_target.contains('\n') {
+                z_target = "(REDACTED)".to_owned();
+            }
             p.outs(&format!("{z_indent}{z_ci} --> {z_target}\n"));
         } else if b_verbose {
+            if z_from.contains("*/") {
+                z_from = "(REDACTED)".to_owned();
+            }
+            if z_target.contains("*/") {
+                z_target = "(REDACTED)".to_owned();
+            }
             p.outs(&format!("{z_indent}/* no extra indexes required for {z_from} -> {z_target} */\n"));
         }
     }
@@ -1281,153 +1308,26 @@ fn lint_fkey_indexes(p: &mut ShellState, az: &[String]) -> i32 {
     i32::from(err.is_some())
 }
 
-/// `tryToCloneData()`: copies the rows of `z_table` into `new_db`, going backwards (by rowid)
-/// when stepping forward fails.
-fn try_to_clone_data(p: &mut ShellState, new_db: &Connection, z_table: &str) {
-    let mut z_query = format!("SELECT * FROM \"{}\"", z_table.replace('"', "\"\""));
-    let mut p_query = match p.db().prepare(&z_query) {
-        Ok(s) => s,
-        Err(e) => {
-            ceprintln!("Error {}: {} on [{z_query}]", e.extended_code, e.message);
-            return;
-        }
-    };
-    let n = p_query.column_count().max(1);
-    let mut z_insert = format!("INSERT OR IGNORE INTO \"{z_table}\" VALUES(?");
-    for _ in 1..n {
-        z_insert.push_str(",?");
+/// `dotCmdClone()` (shell.c.in:6240): `.clone FILE` makes a copy of the main database.
+fn dot_cmd_clone(p: &mut ShellState) -> i32 {
+    if p.fail_if_safe_mode("cannot run .clone in safe mode") {
+        return 1;
     }
-    z_insert.push_str(");");
-    let mut p_insert = match new_db.prepare(&z_insert) {
-        Ok(s) => s,
-        Err(e) => {
-            ceprintln!("Error {}: {} on [{z_insert}]", e.extended_code, e.message);
-            return;
-        }
-    };
-    let spin_rate = 10000;
-    let mut cnt = 0u64;
-    for _k in 0..2 {
-        let done = loop {
-            match p_query.step() {
-                Ok(sqliters::StepResult::Row(row)) => {
-                    for (i, v) in row.into_values().into_iter().enumerate() {
-                        let _ = p_insert.bind(i + 1, v);
-                    }
-                    if let Err(e) = p_insert.step() {
-                        ceprintln!("Error {}: {}", e.extended_code, e.message);
-                    }
-                    let _ = p_insert.reset();
-                    cnt += 1;
-                    if cnt % spin_rate == 0 {
-                        // (printf(): not captured)
-                        let spin = b"|/-\\"[((cnt / spin_rate) % 4) as usize];
-                        let _ = p.stdout.write_all(&[spin, 8]);
-                        let _ = p.stdout.flush();
-                    }
-                }
-                Ok(sqliters::StepResult::Done) => break true,
-                Err(_) => break false,
-            }
-        };
-        if done {
-            break;
-        }
-        z_query = format!("SELECT * FROM \"{}\" ORDER BY rowid DESC;", z_table.replace('"', "\"\""));
-        match p.db().prepare(&z_query) {
-            Ok(s) => p_query = s,
-            Err(_) => {
-                ceprint!("Warning: cannot step \"{z_table}\" backwards");
-                break;
-            }
-        }
+    if p.dot.n_arg != 2 {
+        let n = p.dot.n_arg;
+        p.dot_cmd_error(n, None, Some("missing FILE argument"));
+        return 1;
     }
-}
-
-/// `tryToCloneSchema()`: creates in `new_db` the objects of sqlite_schema that match
-/// `z_where` (sqlite_sequence is not created; it appears with the tables that need it),
-/// copying the rows of each when `with_data`.
-fn try_to_clone_schema(p: &mut ShellState, new_db: &Connection, z_where: &str, with_data: bool) {
-    let clone_one = |p: &mut ShellState, z_name: &str, z_sql: &str, create: bool| {
-        if create {
-            p.stdouts(&format!("{z_name}... "));
-            let _ = p.stdout.flush();
-            if let Err(e) = new_db.execute(z_sql) {
-                ceprintln!("Error: {}\nSQL: [{z_sql}]", e.message);
-            }
-        }
-        if with_data {
-            try_to_clone_data(p, new_db, z_name);
-        }
-        p.stdouts("done\n");
-    };
-    // Forward scan.
-    let z_query = format!("SELECT name, sql FROM sqlite_schema WHERE {z_where} ORDER BY rowid ASC");
-    let mut p_query = match p.db().prepare(&z_query) {
-        Ok(s) => s,
-        Err(e) => {
-            ceprintln!("Error: ({}) {} on [{z_query}]", e.extended_code, e.message);
-            return;
-        }
-    };
-    let text = |x: Option<&Value>| match x {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(text_of(v)),
-    };
-    let forward_done = loop {
-        match p_query.step() {
-            Ok(sqliters::StepResult::Row(row)) => {
-                let v = row.into_values();
-                let (Some(z_name), Some(z_sql)) = (text(v.first()), text(v.get(1))) else { continue };
-                let create = !z_name.eq_ignore_ascii_case("sqlite_sequence");
-                clone_one(p, &z_name, &z_sql, create);
-            }
-            Ok(sqliters::StepResult::Done) => break true,
-            Err(_) => break false,
-        }
-    };
-    drop(p_query);
-    if forward_done {
-        return;
+    let file = p.dot.az_arg[1].clone();
+    if !p.open_db(false) {
+        return 1;
     }
-    let z_query = format!("SELECT name, sql FROM sqlite_schema WHERE {z_where} ORDER BY rowid DESC");
-    let mut p_query = match p.db().prepare(&z_query) {
-        Ok(s) => s,
-        Err(e) => {
-            ceprintln!("Error: ({}) {} on [{z_query}]", e.extended_code, e.message);
-            return;
-        }
-    };
-    while let Ok(sqliters::StepResult::Row(row)) = p_query.step() {
-        let v = row.into_values();
-        let (Some(z_name), Some(z_sql)) = (text(v.first()), text(v.get(1))) else { continue };
-        if z_name.eq_ignore_ascii_case("sqlite_sequence") {
-            continue;
-        }
-        clone_one(p, &z_name, &z_sql, true);
+    let sql = format!("VACUUM INTO {}", sql_q(&file));
+    if p.db().execute_batch(&sql).is_err() {
+        ceprintln!("Error: cannot clone into \"{file}\"");
+        return 1;
     }
-}
-
-/// `tryToClone()`: recovers what it can of the main database into the new file `z_new_db`.
-fn try_to_clone(p: &mut ShellState, z_new_db: &str) {
-    if std::path::Path::new(z_new_db).exists() {
-        ceprintln!("File \"{z_new_db}\" already exists.");
-        return;
-    }
-    let new_db = match Connection::open(z_new_db) {
-        Ok(db) => db,
-        Err(e) => {
-            ceprintln!("Cannot create output database: {}", e.message);
-            return;
-        }
-    };
-    let _ = p.db().execute("PRAGMA writable_schema=ON;");
-    let _ = new_db.execute("BEGIN EXCLUSIVE;");
-    try_to_clone_schema(p, &new_db, "type='table'", true);
-    try_to_clone_schema(p, &new_db, "type!='table'", false);
-    let _ = new_db.execute("COMMIT;");
-    let _ = p.db().execute("PRAGMA writable_schema=OFF;");
-    drop(new_db);
+    0
 }
 
 /// `testcase_glob()`: GLOB for `.check --glob`; a run of whitespace in the pattern matches
@@ -3355,6 +3255,8 @@ fn dot_cmd_dbtotxt(p: &mut ShellState) -> i32 {
     if !p.open_db(false) {
         return 1;
     }
+    // Ensure that the database schema has been read before the hex dump
+    let _ = p.db().execute_batch("PRAGMA page_count");
     let mut b_show = [b'.'; 256];
     for c in b' '..=b'~' {
         if !matches!(c, b'{' | b'}' | b'"' | b'\\') {
@@ -3683,15 +3585,7 @@ fn meta_command_body(
     } else if c == b'c' && n >= 3 && pfx(a0, "check") {
         rc = dot_cmd_check(p);
     } else if c == b'c' && pfx(a0, "clone") {
-        if p.fail_if_safe_mode("cannot run .clone in safe mode") {
-            return 1;
-        }
-        if n_arg == 2 {
-            try_to_clone(p, &az[1]);
-        } else {
-            ceprintln!("Usage: .clone FILENAME");
-            rc = 1;
-        }
+        rc = dot_cmd_clone(p);
     } else if c == b'c' && pfx(a0, "connection") {
         if n_arg == 1 {
             for i in 0..p.aux.len() {
@@ -4367,6 +4261,7 @@ fn meta_command_body(
             let _ = p.db().execute_batch(&sql);
         } else {
             show_help(p, Some("parameter"));
+            rc = 1;
         }
     } else if c == b'p' && n >= 3 && pfx(a0, "print") {
         let mut s = String::new();
