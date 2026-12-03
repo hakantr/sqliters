@@ -225,8 +225,9 @@ fn char_bytes(chars: impl ExactSizeIterator<Item = i64>, preserve_non_scalars: b
     out
 }
 
-/// The start and length rules from substrFunc, before making the result value.
-fn substr_range(bytes: &[u8], blob: bool, mut start: i64, mut count: i64) -> std::ops::Range<usize> {
+/// The start and length rules from substrFunc, before making the result value. `has_count`:
+/// argc==3 (without it `count` is LARGEST_INT64).
+fn substr_range(bytes: &[u8], blob: bool, mut start: i64, mut count: i64, has_count: bool) -> std::ops::Range<usize> {
     let length = if blob {
         bytes.len() as i64
     } else if start < 0 {
@@ -243,7 +244,12 @@ fn substr_range(bytes: &[u8], blob: bool, mut start: i64, mut count: i64) -> std
     if start < 0 {
         start += length;
         if start < 0 {
-            count = if count < 0 { 0 } else { count + start };
+            // (trunk f0b267e) "if( p2<0 ){ p2 = 0; }else if( argc==3 ){ p2 += p1; }"
+            if count < 0 {
+                count = 0;
+            } else if has_count {
+                count += start;
+            }
             start = 0;
         }
     } else if start > 0 {
@@ -397,7 +403,7 @@ pub(crate) fn eval_text_register(
         }
         let Some(bytes) = value_text_register(input) else { return Some(Ok(out)); };
         let bytes = cstr(&bytes);
-        let range = substr_range(bytes, false, start.int_value(), bound.map_or(i64::MAX, Mem::int_value));
+        let range = substr_range(bytes, false, start.int_value(), bound.map_or(i64::MAX, Mem::int_value), bound.is_some());
         out.set_str(&bytes[range]);
         out.change_encoding(encoding as u8);
         return Some(Ok(out));
@@ -950,12 +956,12 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                 if bytes.is_empty() {
                     return Some(Ok(Value::Null));
                 }
-                let range = substr_range(bytes, true, start, count);
+                let range = substr_range(bytes, true, start, count, args.len() == 3);
                 Ok(Value::Blob(bytes[range].to_vec()))
             } else {
                 let Some(bytes) = value_text(&args[0], enc) else { return Some(Ok(Value::Null)); };
                 let bytes = cstr(&bytes);
-                let range = substr_range(bytes, false, start, count);
+                let range = substr_range(bytes, false, start, count, args.len() == 3);
                 Ok(text_value(bytes[range].to_vec()))
             }
         }
