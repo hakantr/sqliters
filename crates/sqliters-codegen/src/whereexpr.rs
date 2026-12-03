@@ -1190,6 +1190,7 @@ pub fn expr_analyze(p: &mut Parse, w: &mut WhereInfo, wc: WcId, idx_term: usize)
             (p.s(s).p_prior.is_null() || (p.s(s).sel_flags & SF_Values) != 0)
                 && p.s(s).p_win.is_null()
                 && (p.s(s).sel_flags & SF_MinMaxAgg) == 0
+                && p.s(s).p_limit.is_null() // (trunk a3efe34) See bug 2026-11-04T00:59:22Z
                 && p.l(p.s(s).p_e_list).n_expr() <= 255 // UMXV(pTerm->nChild)
         }
         && w.a_wc[wc].op == TK_AND
