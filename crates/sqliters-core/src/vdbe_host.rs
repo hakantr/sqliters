@@ -3421,6 +3421,7 @@ impl WriteHost<'_, '_> {
                 return Err(e);
             }
         };
+        self.ctx.stmt_tx.c_reloaded_rows.extend(rows.iter().map(|r| (i_db, r.name.clone(), r.sql.clone())));
         let check = {
             let ctx = &*self.ctx;
             crate::cgen::run_init_check(
@@ -4451,6 +4452,9 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn parse_schema(&mut self, i_db: usize, z_where: Option<&str>, p5: u16) -> Result<()> {
+        if !self.ctx.stmt_tx.c_parsed_schema_dbs.contains(&i_db) {
+            self.ctx.stmt_tx.c_parsed_schema_dbs.push(i_db);
+        }
         let Some(where_sql) = z_where else {
             return self.parse_schema_reload(i_db, p5);
         };

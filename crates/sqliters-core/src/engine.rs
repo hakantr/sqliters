@@ -185,6 +185,11 @@ pub struct StmtTxTracker {
     /// The tables (database, root page) the other running statements' C programs open write
     /// cursors on (`sqlite3VdbeOtherWriter`, OP_NoWriter)
     pub(crate) other_write_roots: Vec<(usize, u32)>,
+    /// The databases whose schema an `OP_ParseSchema` of this statement's C program loaded
+    /// again (C's in-memory schema, which a statement rollback does not restore)
+    pub(crate) c_parsed_schema_dbs: Vec<usize>,
+    /// The (database, name, sql) rows a full `OP_ParseSchema` reload of this statement read
+    pub(crate) c_reloaded_rows: Vec<(usize, String, Option<String>)>,
     /// Runtime parser offset retained by an executed V1 schema reparse.
     pub(crate) legacy_schema_reparse_offset: Option<usize>,
     /// The inner quick_check error from evaluating a STRICT virtual column.

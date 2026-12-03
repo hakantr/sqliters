@@ -16782,9 +16782,45 @@ impl Statement {
                             let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                             *step_cnt = step_cnt.wrapping_add(executed);
                         }
+                        // C's DROP COLUMN program failed after OP_ParseSchema loaded the table
+                        // without the column: the late DROP COLUMN state of the engine's
+                        // ALTER (see `DatabaseSet::set_late_drop_cookie_ahead`)
+                        if machine_write_used
+                            && stmt_tx.late_drop_failed.is_none()
+                            && let Some(Stmt::AlterTable {
+                                table,
+                                action: sqliters_syntax::AlterTableAction::DropColumn(col),
+                            }) = self.stmt.as_ref()
+                            && let Some(&i_db) = stmt_tx.c_parsed_schema_dbs.iter().find(|&&i| i != 1)
+                                .or(stmt_tx.c_parsed_schema_dbs.first())
+                            && let Some(post_sql) = stmt_tx
+                                .c_reloaded_rows
+                                .iter()
+                                .find(|(d, n, _)| *d == i_db && n.eq_ignore_ascii_case(&table.name))
+                                .and_then(|(_, _, sql)| sql.clone())
+                            && let Some(inst_id) = inner.db_set.slot(DatabaseId(i_db)).map(|s| s.schema_instance_id)
+                        {
+                            stmt_tx.late_drop_failed =
+                                Some((inst_id, i_db, table.name.clone(), col.clone(), post_sql));
+                        }
+                        let late_drop = stmt_tx.late_drop_failed.is_some();
                         let had_stmt_sp = abort_snapshot.stmt_sp_slot.is_some();
                         let mut final_err =
                             inner.abort_write_statement(hid, &err, abort_snapshot, shared);
+                        // C's program changed its in-memory schema (OP_ParseSchema) and only
+                        // the statement was rolled back: the in-memory cookie stays ahead of
+                        // the file until the next cookie check (vdbeCloseStatement restores
+                        // no schema)
+                        if machine_write_used
+                            && !late_drop
+                            && had_stmt_sp
+                            && !inner.is_autocommit()
+                            && final_err.conflict_effect == ConflictResolutionEffect::Abort
+                            && let Some(&i_db) = stmt_tx.c_parsed_schema_dbs.iter().find(|&&i| i != 1)
+                                .or(stmt_tx.c_parsed_schema_dbs.first())
+                        {
+                            inner.db_set.c_note_cookie_ahead(i_db);
+                        }
                         if let Some((inst_id, db_idx, table_name, col_name, post_drop_sql)) =
                             stmt_tx.late_drop_failed.take()
                             && had_stmt_sp
