@@ -16684,8 +16684,10 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
          "P1,P2,P3,P4,P5,P6,P7,P8,D:item:5,P9,P10,P11,D:item:6,P12,P13,P14,P15,P16,S1:100,P17,S2:100,P18,S3:101"),
         ("ins_sel", "INSERT INTO item(id,owner,value) SELECT 30, 1, 'sel1' UNION ALL SELECT 31, 1, 'sel2' RETURNING id", [75, 78, 80], [18, 19, 20],
          "P1,P2,P3,P4,P5,P6,P7,P8,P9,P10,I:item:30,P11,P12,P13,P14,P15,I:item:31,P16,P17,P18,S1:100,P19,S2:100,P20,S3:101"),
-        ("upsert", "INSERT INTO item(id,owner,value) VALUES(30,1,'up1'),(32,1,'up2') ON CONFLICT(id) DO UPDATE SET value=excluded.value RETURNING id", [79, 82, 84], [19, 20, 21],
-         "P1,P2,P3,P4,P5,P6,U:item:30,P7,P8,P9,P10,P11,P12,P13,P14,P15,P16,I:item:32,P17,P18,P19,S1:100,P20,S2:100,P21,S3:101"),
+        ("upsert", "INSERT INTO item(id,owner,value) VALUES(30,1,'up1'),(32,1,'up2') ON CONFLICT(id) DO UPDATE SET value=excluded.value RETURNING id", [81, 84, 86], [20, 21, 21],
+         // Trunk 90ab1c8 (insert.c) adds an OP_Affinity before the IPK conflict
+         // check (NotExists) of DO UPDATE: one more opcode per VALUES row (79 -> 81).
+         "P1,P2,P3,P4,P5,P6,U:item:30,P7,P8,P9,P10,P11,P12,P13,P14,P15,P16,P17,I:item:32,P18,P19,P20,S1:100,P21,S2:100,S3:101"),
         ("replace", "REPLACE INTO item(id,owner,value) VALUES(31,1,'rep1'),(33,1,'rep2') RETURNING id", [86, 89, 91], [21, 22, 22],
          "P1,P2,P3,P4,P5,P6,P7,P8,P9,P10,P11,P12,I:item:31,P13,P14,P15,P16,P17,P18,I:item:33,P19,P20,P21,S1:100,P22,S2:100,S3:101"),
         ("view_trig", "INSERT INTO item_v(id,owner,value) VALUES(40,1,'v1'),(41,1,'v2') RETURNING id", [72, 75, 77], [18, 18, 19],
