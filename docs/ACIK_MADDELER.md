@@ -132,7 +132,7 @@ Kaynak 3.54.1'den trunk'a geçince Rust testlerinde ortaya çıkan farklar (F0.6
 - [ ] **T-03** `window1-59.x`: hiçbir çerçeveye girmeyen satırların toplamlara verilmemesi; kayan `sum()` taşma direnci (window.c).
 - [ ] **T-04** `index6-10/11`: EQP'de C "USING COVERING INDEX", Rust "USING INDEX" diyor (where.c, kısmi indeks kapsaması).
 - [ ] **T-05** `tempdb2-3`: koşucuda `vfs_open_tempfile` ve `sqlite3_vfs_list` yok (trunk test1.c).
-- [ ] **T-07** `PRAGMA integrity_check` programı trunk pragma.c'den geride: 1 tablo + 1 ifade indeksi için C 158, port 149 işlem üretiyor. Fark, satır sayısı yazmacının (`Integer 0 8`, `AddImm 8 1`) kalkması ve `Column … 128` tür denetimleri. Sonuçlar bugünkü testlerde aynı; EXPLAIN listesi farklı.
+- [x] **T-07** `PRAGMA integrity_check` programı trunk pragma.c'den geride: 1 tablo + 1 ifade indeksi için C 158, port 149 işlem üretiyor. Fark, satır sayısı yazmacının (`Integer 0 8`, `AddImm 8 1`) kalkması ve `Column … 128` tür denetimleri. Sonuçlar bugünkü testlerde aynı; EXPLAIN listesi farklı. Kapandı: pragma.c bütünlük denetimi trunk farkı port edildi; EXPLAIN C ile aynı.
 - [ ] **T-06** `ALTER TABLE ADD COLUMN … CHECK(...)` trunk'ta var olan satırları tarayıp CHECK'i doğruluyor (2026-11-13). Rust'ta da port edilecek.
   - `tests/phase2_ast_runtime_subtype.rs` `integrity_check_distinguishes_blob_defaults_from_stored_values` bu yolla tohum dosya kuruyordu. Trunk C artık "CHECK constraint failed" veriyor; testin tohumu başka bir yolla kurulmalı.
 
