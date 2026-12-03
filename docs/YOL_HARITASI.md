@@ -168,6 +168,7 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [x] e55553e + c143087 DESC-index vector IN uses OP_Rewind; trigger programs start at the parse-time `nSelect` (in7 66 → 71/71)
   - [x] ac429ff `sqlite3VdbeIntegerAffinity(bFromText)`: REAL -9223372036854775808.0 becomes an integer (tkt3922 7 → 8/8, indexA 152 → 153)
   - [x] 0ccc01d OP_NullRow before a seek-scan loop also in an OR sub-clause (seekscan1 34 → 35/35)
+  - [x] 5b4d5ed `excluded.*` keeps the column identity: affinity and collation of the column (misc03.sql 600–660; port 1d3d747)
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
