@@ -9,3 +9,4 @@ pub mod sha;
 pub mod stmtrand;
 pub mod intck;
 pub mod diskused;
+pub mod totype;

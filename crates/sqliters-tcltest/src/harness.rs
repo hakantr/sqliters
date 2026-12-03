@@ -10305,6 +10305,7 @@ fn cmd_load_static_extension(
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
             "stmtrand" => sqliters_core::misc_ext::stmtrand::register_stmtrand(&conn),
             "regexp" => sqliters_core::misc_ext::regexp::register_regexp(&conn),
+            "totype" => sqliters_core::misc_ext::totype::register_totype(&conn),
             "basexx" | "base64" | "base85" => sqliters_core::misc_ext::basexx::register_basexx(&conn),
             other => {
                 return Err(TclControl::Error(format!(
