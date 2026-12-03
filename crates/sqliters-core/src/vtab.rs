@@ -1495,6 +1495,48 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.nested(result)
     }
 
+    /// pragma.c `pragmaVtabFilter()` / `pragmaVtabNext()`: the PRAGMA is prepared by C's
+    /// generator and run on the machine. "if( rc!=SQLITE_OK ){ pTab->base.zErrMsg =
+    /// sqlite3_mprintf("%s", sqlite3_errmsg(pTab->db)); return rc; }" - a prepare error keeps
+    /// the nested message; a step error is the code sqlite3_finalize() returns, and the
+    /// statement's message is sqlite3ErrStr() of it (the nested error stays the connection's,
+    /// `StmtTxTracker::add_column_virtual_type_error`). A program the machine cannot run
+    /// yet goes to the engine.
+    fn query_pragma(&mut self, sql: &str) -> Result<Vec<Vec<Value>>> {
+        let (res, _) = {
+            let ctx = &*self.ctx;
+            crate::cgen::prepare_nested(
+                &crate::cgen::DbState::of_ctx(ctx),
+                ctx.current_functions,
+                ctx.collations,
+                sql,
+                false,
+                None,
+            )
+        };
+        let prog = match res {
+            sqliters_codegen::PrepareResult::Program(p) => p,
+            sqliters_codegen::PrepareResult::Error { code, message, .. } => {
+                return Err(SqliteError::with_extended(code, message));
+            }
+            sqliters_codegen::PrepareResult::Unsupported(_) => return self.query_sql(sql, &[]),
+        };
+        if !prog.read_only || sqliters_vdbe::vdbe::unsupported_reason(&prog).is_some() {
+            return self.query_sql(sql, &[]);
+        }
+        match crate::vdbe_host::run_shadow_query(self.ctx, std::sync::Arc::new(*prog), &[], false) {
+            Ok(rows) => Ok(rows),
+            // (OP_Transaction found the schema changed by another connection: C's
+            // sqlite3_step() prepares the PRAGMA again on the reloaded schema. Reloading it
+            // from here is not ported (C-01): the engine runs the PRAGMA, as before.)
+            Err(e) if e.code == ErrorCode::Schema => self.query_sql(sql, &[]),
+            Err(e) => {
+                self.ctx.stmt_tx.add_column_virtual_type_error = Some(e.clone());
+                Err(SqliteError::with_extended(e.extended_code, e.code.as_str()))
+            }
+        }
+    }
+
     fn observes_progress(&self) -> bool {
         self.ctx.progress.is_enabled() && !self.ctx.authorizer.is_some()
     }
@@ -4867,7 +4909,7 @@ impl VirtualCursor for PragmaVTabCursor {
             format!("{PRAGMA_SQL_PREFIX}{schema_prefix}{}", self.spec.pragma_name)
         };
 
-        self.rows = ctx.query_sql(&pragma_sql, &[]).map_err(|mut error| {
+        self.rows = ctx.query_pragma(&pragma_sql).map_err(|mut error| {
             // pragmaVtabFilter constructs the qualifier with %Q. Preserve that token
             // in the sqlite3TwoPartName diagnostic from the nested PRAGMA.
             if let Some(name) = schema.as_deref()

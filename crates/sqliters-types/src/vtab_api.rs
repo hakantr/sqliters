@@ -242,6 +242,12 @@ pub trait VTabHostContext {
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize>;
     /// Executes an internal SQL query within the active connection/transaction context and returns all rows.
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>>;
+    /// The statement of an eponymous pragma table (pragma.c `pragmaVtabFilter`:
+    /// `sqlite3_prepare_v2()` and `sqlite3_step()` on the connection): its rows. A prepare error
+    /// carries the nested message; a step error only its code.
+    fn query_pragma(&mut self, sql: &str) -> Result<Vec<Vec<Value>>> {
+        self.query_sql(sql, &[])
+    }
 
     fn observes_progress(&self) -> bool {
         false
