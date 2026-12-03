@@ -358,6 +358,20 @@ impl Host for EngineHost<'_> {
         Some(slot.btree.as_ref()?.pager().predict_mmap_size(request))
     }
     fn pragma_text(&self, i_db: usize, name: &str) -> Option<String> {
+        if name == "lock_status" {
+            // PRAGMA lock_status: sqlite3_file_control(SQLITE_FCNTL_LOCKSTATE) of the database
+            // file; "closed" without a pager, None ("unknown") when no file answers (a TEMP
+            // database still in the page cache has no file yet)
+            let slot = self.db_set.slots().get(i_db)?;
+            let Some(bt) = slot.btree.as_ref() else { return Some("closed".to_owned()) };
+            if i_db == 1
+                && self.db_set.temp_store() == crate::db_set::TempStoreMode::Default
+                && bt.pager().page_count() <= bt.pager().cache_size().unsigned_abs()
+            {
+                return None;
+            }
+            return bt.pager().lock_state_for_diagnostics().ok().flatten().map(|l| l.as_diagnostic_str().to_owned());
+        }
         if name != "filename" { return None; }
         let slot = self.db_set.slots().get(i_db)?;
         // The generator can predict opening an unnamed TEMP Btree before the

@@ -9398,18 +9398,18 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
     // (codeAttach asks the authorizer itself: sqlite3AuthCheck(SQLITE_ATTACH / SQLITE_DETACH))
     let attach = matches!(stmt, Some(Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }));
     // A pragma the build does not know: "No error messages are generated if an unknown pragma
-    // is issued" (pragmaLocate() finds nothing; the program does nothing). The engine still
-    // answers lock_status (SQLITE_DEBUG/SQLITE_TEST in C) and its own internal pragma.
+    // is issued" (pragmaLocate() finds nothing; the program does nothing). lock_status is a
+    // known pragma only in a SQLITE_TEST build (the `test-diagnostics` feature); the engine
+    // still answers its own internal pragma.
     // PRAGMA table_info / table_xinfo without a table: the program only expires itself
     let table_info_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
             if name.eq_ignore_ascii_case("table_info") || name.eq_ignore_ascii_case("table_xinfo"));
     let unknown = matches!(stmt, Some(Stmt::Pragma { name, .. })
             if !sqliters_codegen::pragma::pragma_names().any(|known| known.eq_ignore_ascii_case(name))
-                && !name.eq_ignore_ascii_case("lock_status")
                 && !name.to_ascii_lowercase().starts_with("__sqliters"));
     if !defer_query && !function_list_query && !constant_query && !checkpoint && !attach && !unknown
         && !table_info_query
-        && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
+        && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("lock_status") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
         return Ok(None);
     }
     let Some(program) = prepare_machine_pragma_program(inner, sql)? else { return Ok(None); };

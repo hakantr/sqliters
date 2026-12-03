@@ -620,6 +620,22 @@ pub fn sqlite3_pragma(
                 row(p, vec![PragmaCell::Int(i as i32), name.into(), filename.into()]);
             }
         }
+        // PragTyp_LOCK_STATUS, pragma.c (SQLITE_DEBUG || SQLITE_TEST): the lock state of each
+        // database file at prepare time ("closed" without a b-tree, "unknown" when the file
+        // control SQLITE_FCNTL_LOCKSTATE is not answered)
+        #[cfg(feature = "test-diagnostics")]
+        44 => {
+            p.n_mem = 2;
+            for i in 0..p.db.a_db.len() {
+                let name = p.db.a_db[i].z_db_s_name.clone();
+                let z_state = if !p.db.a_db[i].has_bt {
+                    "closed".to_owned()
+                } else {
+                    p.db.host.pragma_text(i, "lock_status").unwrap_or_else(|| "unknown".to_owned())
+                };
+                row(p, vec![name.into(), z_state.into()]);
+            }
+        }
         15 => foreign_key_check(p, i_db, right, z_db.as_deref()),
         16 => foreign_key_list(p, right, z_db.as_deref()),
         19 => {
