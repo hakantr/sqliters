@@ -2144,12 +2144,20 @@ impl SumCtx {
                         self.kbn_init(self.i_sum);
                         self.approx = true;
                         self.kbn_step_i64(i);
+                        // (trunk a1d660d) "p->iSum = (i64)((u64)p->iSum + (u64)iVal);"
+                        self.i_sum = self.i_sum.wrapping_add(i);
                     }
                 }
             }
         } else {
             match num {
-                SumNumeric::Int(i) => self.kbn_step_i64(i),
+                SumNumeric::Int(i) => {
+                    self.kbn_step_i64(i);
+                    // (trunk a1d660d)
+                    if self.ovrfl {
+                        self.i_sum = self.i_sum.wrapping_add(i);
+                    }
+                }
                 SumNumeric::Float(f) => {
                     self.ovrfl = false;
                     self.kbn_step(f);
@@ -2181,10 +2189,31 @@ impl SumCtx {
                     self.kbn_step_i64(i64::MAX);
                     self.kbn_step_i64(1);
                 }
+                // (trunk a1d660d)
+                if self.ovrfl {
+                    self.i_sum = self.i_sum.wrapping_sub(i);
+                    self.recover_from_overflow();
+                }
             }
             SumNumeric::Float(f) => {
                 self.kbn_step(-f);
             }
+        }
+    }
+
+    /// `sumRecoverFromOverflow(p)` (trunk a1d660d): if p->ovrfl is set, then the sum so far
+    /// consisted of integers only and overflowed an i64 at some point. In that case p->iSum
+    /// holds the exact value of the sum modulo 2^64, and the Kahan-Babuska-Neumaier
+    /// accumulator holds an approximation of the true sum that is accurate to far less than
+    /// 2^63. If the approximation shows that the true sum is once again within the range of an
+    /// i64, then it is equal to p->iSum, so return to exact integer arithmetic. This happens in
+    /// window frames when an xInverse call removes a row after the xStep call for a new row
+    /// caused a transient overflow.
+    fn recover_from_overflow(&mut self) {
+        let d = (self.r_sum + self.r_err - self.i_sum as f64) / 18446744073709551616.0;
+        if d > -0.5 && d < 0.5 {
+            self.approx = false;
+            self.ovrfl = false;
         }
     }
 
@@ -2251,6 +2280,10 @@ impl FastSumAccum {
             self.ctx.approx = true;
         }
         self.ctx.kbn_step_i64(i);
+        // (trunk a1d660d) "p->iSum = (i64)((u64)p->iSum + (u64)iVal);" once overflowed
+        if self.ctx.ovrfl {
+            self.ctx.i_sum = self.ctx.i_sum.wrapping_add(i);
+        }
     }
 
     #[inline]
