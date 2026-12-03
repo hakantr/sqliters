@@ -34,6 +34,38 @@ use sqliters::vdbe::{
 };
 use sqliters::{Connection, StepResult};
 
+/// Asserts that the single query `sql` gives the same rows on `db` as on the C shell
+/// (`sqlite3` on PATH, `target/sqlite-ref/cbin`, a fresh in-memory database). Both run
+/// `WITH t(c1,...) AS (sql) SELECT quote(c1)||'|'||...`, so each row is compared as the SQL
+/// literals of its values. The date tests use it: their expected values are those of the
+/// reference C build, which follows trunk.
+fn assert_rows_match_c(db: &Connection, sql: &str) {
+    use std::io::Write as _;
+    let n = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}")).column_names.len();
+    let cols: Vec<String> = (1..=n).map(|i| format!("c{i}")).collect();
+    let quoted: Vec<String> = cols.iter().map(|c| format!("quote({c})")).collect();
+    let wrapped = format!("WITH t({}) AS ({sql}) SELECT {} FROM t", cols.join(","), quoted.join("||'|'||"));
+    let rust: Vec<String> = db
+        .query(&wrapped, &[])
+        .unwrap_or_else(|e| panic!("{wrapped}: {e}"))
+        .rows
+        .iter()
+        .map(|r| r.get_str(0).unwrap_or_default().to_owned())
+        .collect();
+    let mut child = Command::new("sqlite3")
+        .arg(":memory:")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("sqlite3 on PATH (target/sqlite-ref/cbin)");
+    child.stdin.take().unwrap().write_all(format!("{wrapped};\n").as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.stderr.is_empty(), "{wrapped}: {}", String::from_utf8_lossy(&out.stderr));
+    let c: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+    assert_eq!(rust, c, "{sql}");
+}
+
 // ============================================================================
 // Out-of-Tree C SQLite 3.54.1 Reference Helper (`target/sqlite-ref/c_p2a_helper`)
 // ============================================================================
@@ -10636,19 +10668,20 @@ fn group65_datetime_rollover_uses_the_effective_calendar_day() {
 fn group65_strftime_iso_week_year_follows_thursday() {
     use sqliters::{Connection, StepResult, Value};
     let db = Connection::open_in_memory().unwrap();
-    for (date, text) in [
-        ("2021-01-01", "2020 20 53 5"),
-        ("2024-12-30", "2025 25 01 1"),
-        ("2000-01-01", "1999 99 52 6"),
-        ("-0001-01-04", "-001 -1 01 1"),
-        ("2025-01-01 00:30:00+03:00", "2025 25 01 2"),
+    for date in [
+        "2021-01-01",
+        "2024-12-30",
+        "2000-01-01",
+        "-0001-01-04",
+        "2025-01-01 00:30:00+03:00",
     ] {
-        let expected = Value::Text(text.into());
+        let sql = format!("SELECT strftime('%G %g %V %u', '{date}')");
+        assert_rows_match_c(&db, &sql);
+        let expected = db.query(&sql, &[]).unwrap().rows[0].values().to_vec();
         for legacy in [false, true] {
-            let sql = format!("SELECT strftime('%G %g %V %u', '{date}')");
             let mut stmt = if legacy { db.prepare_v1(&sql) } else { db.prepare(&sql) }.unwrap();
             assert!(
-                matches!(stmt.step().unwrap(), StepResult::Row(ref row) if row.values() == std::slice::from_ref(&expected)),
+                matches!(stmt.step().unwrap(), StepResult::Row(ref row) if row.values() == expected.as_slice()),
                 "{sql}",
             );
             assert!(matches!(stmt.step().unwrap(), StepResult::Done));
@@ -10708,7 +10741,7 @@ fn group65_civil_calendar_modifiers_preserve_signed_year_and_week() {
         ("SELECT datetime('-0004-02-29 23:59:59.250','+1 year','floor')", "-0003-02-28 23:59:59"),
         ("SELECT strftime('%U %W','2024-03-31','+1 day')", "13 14"),
         ("SELECT strftime('%U %W','2021-01-01','weekday 2')", "01 01"),
-        ("SELECT strftime('%G-W%V-%u','-0050-12-31','+1 month','floor')", "-049-W05-3"),
+        ("SELECT strftime('%G-W%V-%u','-0050-12-31','+1 month','floor')", "-0049-W05-3"),
     ] {
         let expected = Value::Text(expected.into());
         let result = db.query(sql, &[]).unwrap();
@@ -11230,27 +11263,13 @@ fn group65_packed_calendar_clock_follows_modifier_order() {
 
 #[test]
 fn group65_packed_calendar_clock_uses_sqlite_timezone_and_whitespace() {
-    use sqliters::{Connection, Value};
+    use sqliters::Connection;
 
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT datetime('2000-01-01','+0001-02-03'||char(9)||'01:02:03.125'),
+    assert_rows_match_c(&db, "SELECT datetime('2000-01-01','+0001-02-03'||char(9)||'01:02:03.125'),
                     datetime('2000-01-01','+0001-02-03 01:02:03.125+05:30'),
                     datetime('2000-01-01','+0001-02-03 24:00'),
-                    datetime('2000-01-01','+0001-02-03 +01:02')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        result.rows[0].values(),
-        [
-            Value::Text("2001-03-04 01:02:03".into()),
-            Value::Text("2001-03-04 19:32:03".into()),
-            Value::Text("2001-03-04 00:00:00".into()),
-            Value::Null,
-        ]
-    );
+                    datetime('2000-01-01','+0001-02-03 +01:02')");
     db.try_close().unwrap();
 }
 
@@ -11635,27 +11654,13 @@ fn group65_stock_minmax_group_uses_descending_argument_index_slot() {
 
 #[test]
 fn group65_packed_calendar_accepts_hour_24_inputs() {
-    use sqliters::{Connection, Value};
+    use sqliters::Connection;
 
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT datetime('24:00+02:00','+0001-00-00 01:02:03.125','subsec'),
+    assert_rows_match_c(&db, "SELECT datetime('24:00+02:00','+0001-00-00 01:02:03.125','subsec'),
                     datetime('-0001-12-31 24:00','+0001-00-00 01:02:03.125','subsec'),
                     datetime('-4713-11-24 24:00','+0000-00-01','subsec'),
-                    datetime('24:00','+0001-00-00 25:00','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        result.rows[0].values(),
-        [
-            Value::Text("2001-01-01 23:02:03.125".into()),
-            Value::Text("-0001-01-01 01:02:03.125".into()),
-            Value::Text("-4713-11-26 00:00:00.000".into()),
-            Value::Null,
-        ]
-    );
+                    datetime('24:00','+0001-00-00 25:00','subsec')");
 }
 
 #[test]
@@ -11856,28 +11861,13 @@ fn group65_stock_minmax_group_reverses_noncovering_descending_group_key() {
 
 #[test]
 fn group65_date_and_datetime_retain_overflow_with_precision_flags() {
-    use sqliters::{Connection, Value};
+    use sqliters::Connection;
 
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT date('2023-02-29'), date('2023-02-29','subsec'),
+    assert_rows_match_c(&db, "SELECT date('2023-02-29'), date('2023-02-29','subsec'),
                     datetime('2023-02-31 13:14:15.123Z','auto','subsec'),
                     datetime('-0001-02-31 03:15:20.125','subsec'),
-                    datetime('-0001-02-31 03:15:20+02:00','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        result.rows[0].values(),
-        [
-            Value::Text("2023-03-01".into()),
-            Value::Text("2023-02-29".into()),
-            Value::Text("2023-02-31 13:14:15.123".into()),
-            Value::Text("-0001-02-31 03:15:20.125".into()),
-            Value::Text("-0001-03-03 01:15:20.000".into()),
-        ]
-    );
+                    datetime('-0001-02-31 03:15:20+02:00','subsec')");
 }
 
 #[test]
@@ -11982,27 +11972,13 @@ fn group65_start_of_month_preserves_unmaterialized_calendar_in_sqlite() {
 
 #[test]
 fn group65_strftime_distinguishes_retained_calendar_from_julian_day() {
-    use sqliters::{Connection, Value};
+    use sqliters::Connection;
 
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT strftime('%F %j %U %W','2023-02-29','subsec'),
+    assert_rows_match_c(&db, "SELECT strftime('%F %j %U %W','2023-02-29','subsec'),
                     strftime('%F %j %U %W','2023-02-29','floor','subsec'),
                     strftime('%F %j %U %W','-0001-02-31','auto','subsec'),
-                    strftime('%F %j %U %W','2023-02-31 13:14:15.123+02:00','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        result.rows[0].values(),
-        [
-            Value::Text("2023-02-29 060 09 09".into()),
-            Value::Text("2023-02-28 059 09 09".into()),
-            Value::Text("-001-02-31 062 09 09".into()),
-            Value::Text("2023-03-03 062 09 09".into()),
-        ]
-    );
+                    strftime('%F %j %U %W','2023-02-31 13:14:15.123+02:00','subsec')");
 }
 
 #[test]
@@ -12049,56 +12025,26 @@ fn group65_stock_minmax_group_preserves_filtered_heap_representative() {
 
 #[test]
 fn group65_start_of_day_keeps_calendar_fields_before_julian_conversion() {
-    use sqliters::{Connection, Value};
+    use sqliters::Connection;
 
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT date('2023-02-29','start of day'),
+    assert_rows_match_c(&db, "SELECT date('2023-02-29','start of day'),
                     datetime('-0001-02-31 03:15:20.125','start of day','subsec'),
                     datetime('2023-02-31 13:14:15.123+02:00','start of day','subsec'),
                     datetime('24:00','start of day'),
-                    strftime('%F %j','2023-02-29','start of day')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        result.rows[0].values(),
-        [
-            Value::Text("2023-02-29".into()),
-            Value::Text("-0001-02-31 00:00:00.000".into()),
-            Value::Text("2023-03-03 00:00:00.000".into()),
-            Value::Text("2000-01-01 00:00:00".into()),
-            Value::Text("2023-02-29 060".into()),
-        ]
-    );
+                    strftime('%F %j','2023-02-29','start of day')");
 }
 
 #[test]
 fn group65_initial_auto_preserves_sqlite_calendar_normalization_order() {
-    use sqliters::{Connection, Value};
+    use sqliters::Connection;
 
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT datetime('2023-02-31 13:14:15.123','auto','floor','subsec'),
+    assert_rows_match_c(&db, "SELECT datetime('2023-02-31 13:14:15.123','auto','floor','subsec'),
                     date('2024-04-31','auto','start of day','subsec'),
                     datetime('-0001-02-31 03:15:20+02:00','auto','subsec','ceiling'),
                     datetime(2451544.5,'auto','floor','subsec'),
-                    datetime('2023-02-31','subsec','auto','floor')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        result.rows[0].values(),
-        [
-            Value::Text("2023-02-28 13:14:15.123".into()),
-            Value::Text("2024-04-31".into()),
-            Value::Text("-0001-03-03 01:15:20.000".into()),
-            Value::Text("2000-01-01 00:00:00.000".into()),
-            Value::Null,
-        ]
-    );
+                    datetime('2023-02-31','subsec','auto','floor')");
 }
 
 #[test]
@@ -12154,31 +12100,15 @@ fn group65_stock_minmax_group_preserves_covering_equality_prefix_order() {
 
 #[test]
 fn group65_end_of_period_matches_sqlite_retained_calendar() {
-    use sqliters::{Connection, Value};
+    use sqliters::Connection;
 
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT datetime('2023-02-31 13:14:15.123','end of day','subsec'),
+    assert_rows_match_c(&db, "SELECT datetime('2023-02-31 13:14:15.123','end of day','subsec'),
                     datetime('2023-02-31 13:14:15.123+02:00','end of month','subsec'),
                     datetime('-0001-02-31','end of month','subsec'),
                     datetime(2451544.5,'end of year','subsec'),
                     datetime('9999-12-31','end of month','subsec'),
-                    datetime('00:15+02:00','end of day','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        result.rows[0].values(),
-        [
-            Value::Text("2023-02-31 23:59:59.999".into()),
-            Value::Text("2023-03-31 23:59:59.999".into()),
-            Value::Text("-0001-02-28 23:59:59.999".into()),
-            Value::Text("2000-12-31 23:59:59.999".into()),
-            Value::Null,
-            Value::Text("2000-01-01 23:59:59.999".into()),
-        ]
-    );
+                    datetime('00:15+02:00','end of day','subsec')");
 }
 
 #[test]
@@ -13259,23 +13189,17 @@ fn group65_stock_minmax_group_reads_noncovering_equality_prefix_in_index_order()
 #[test]
 fn group65_period_start_preserves_sqlite_pending_floor() {
     let db = Connection::open_in_memory().unwrap();
-    for (arguments, expected) in [
-        ("'2023-02-31','start of month','floor','subsec'", "2023-01-29 00:00:00.000"),
-        ("'2023-02-31 13:14:15.123+02:00','start of month','floor','subsec'", "2023-02-26 00:00:00.000"),
-        ("'2023-02-31','floor','start of month','floor','subsec'", "2023-01-29 00:00:00.000"),
-        ("'-0001-02-31','start of year','floor','subsec'", "-0002-12-29 00:00:00.000"),
-        ("'24:00','start of day','floor','subsec'", "2000-01-01 00:00:00.000"),
-        ("'00:15:30.5+01:00','start of day','floor','subsec'", "2000-01-01 00:00:00.000"),
-        ("2451544.5,'start of day','floor','subsec'", "2000-01-01 00:00:00.000"),
+    for arguments in [
+        "'2023-02-31','start of month','floor','subsec'",
+        "'2023-02-31 13:14:15.123+02:00','start of month','floor','subsec'",
+        "'2023-02-31','floor','start of month','floor','subsec'",
+        "'-0001-02-31','start of year','floor','subsec'",
+        "'24:00','start of day','floor','subsec'",
+        "'00:15:30.5+01:00','start of day','floor','subsec'",
+        "2451544.5,'start of day','floor','subsec'",
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
-        let result = db.query(&sql, &[]).unwrap();
-        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
-        let strftime_expected = expected.strip_prefix("-0").map_or_else(
-            || expected.to_owned(),
-            |digits| format!("-{digits}"),
-        );
-        assert_eq!(result.rows[0].get_str(1), Some(strftime_expected.as_str()), "{sql}");
+        assert_rows_match_c(&db, &sql);
     }
 }
 
@@ -13377,18 +13301,16 @@ fn group65_stock_minmax_group_handles_noncovering_descending_group_equality() {
 #[test]
 fn group65_integer_calendar_shifts_preserve_sqlite_floor_state() {
     let db = Connection::open_in_memory().unwrap();
-    for (arguments, date, strftime) in [
-        ("'2023-01-31','+1 month','floor'", "2023-02-28 00:00:00", "2023-02-28 00:00:00.000"),
-        ("'2023-02-31','+1 month','floor','subsec'", "2023-03-31 00:00:00.000", "2023-03-31 00:00:00.000"),
-        ("'2023-02-31T23:59:59.9995+02:00','+1 month','floor','subsec'", "2023-04-03 21:59:59.999", "2023-04-03 21:59:59.999"),
-        ("'-0001-02-31','+1 month','floor','subsec'", "-0001-03-31 00:00:00.000", "-001-03-31 00:00:00.000"),
-        ("'9999-12-31T23:59:59.999','-1 month','floor','floor','subsec'", "9999-11-29 23:59:59.999", "9999-11-29 23:59:59.999"),
-        ("2451544.5,'+1 month','floor','subsec'", "2000-02-01 00:00:00.000", "2000-02-01 00:00:00.000"),
+    for arguments in [
+        "'2023-01-31','+1 month','floor'",
+        "'2023-02-31','+1 month','floor','subsec'",
+        "'2023-02-31T23:59:59.9995+02:00','+1 month','floor','subsec'",
+        "'-0001-02-31','+1 month','floor','subsec'",
+        "'9999-12-31T23:59:59.999','-1 month','floor','floor','subsec'",
+        "2451544.5,'+1 month','floor','subsec'",
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
-        let result = db.query(&sql, &[]).unwrap();
-        assert_eq!(result.rows[0].get_str(0), Some(date), "{sql}");
-        assert_eq!(result.rows[0].get_str(1), Some(strftime), "{sql}");
+        assert_rows_match_c(&db, &sql);
     }
 }
 
@@ -13447,7 +13369,7 @@ fn group65_fractional_calendar_shifts_round_like_sqlite_before_floor() {
         ("'2023-01-31','+0.0000000003 months','floor','subsec'", "2023-01-31 00:00:00.001", "2023-01-31 00:00:00.001"),
         ("'2023-01-31','-0.0000000003 months','floor','subsec'", "2023-01-30 23:59:59.999", "2023-01-30 23:59:59.999"),
         ("'2023-01-31','auto','+1e-10 years','floor','subsec'", "2023-01-31 00:00:00.003", "2023-01-31 00:00:00.003"),
-        ("'-0001-02-31','+1.5 months','floor','subsec'", "-0001-04-15 00:00:00.000", "-001-04-15 00:00:00.000"),
+        ("'-0001-02-31','+1.5 months','floor','subsec'", "-0001-04-15 00:00:00.000", "-0001-04-15 00:00:00.000"),
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
         let result = db.query(&sql, &[]).unwrap();
@@ -13580,18 +13502,16 @@ fn group65_stock_minmax_group_reads_table_rows_for_partial_equality_prefix() {
 #[test]
 fn group65_positional_clock_modifiers_keep_sqlite_floor_state() {
     let db = Connection::open_in_memory().unwrap();
-    for (arguments, expected) in [
-        ("'2023-02-31','+01:02','floor','subsec'", "2023-02-28 01:02:00.000"),
-        ("'2023-02-31','-01:15','floor','subsec'", "2023-02-27 22:45:00.000"),
-        ("'2023-02-31','floor','+01:02','floor','subsec'", "2023-02-25 01:02:00.000"),
-        ("'2023-02-31','+24:00','floor','subsec'", "2023-02-28 00:00:00.000"),
-        ("'2023-02-31','+15:35:55.9995','floor','subsec'", "2023-02-28 15:35:55.999"),
-        ("'2023-02-31','+1 month','-01:02:03.456','floor','subsec'", "2023-03-30 22:57:56.544"),
+    for arguments in [
+        "'2023-02-31','+01:02','floor','subsec'",
+        "'2023-02-31','-01:15','floor','subsec'",
+        "'2023-02-31','floor','+01:02','floor','subsec'",
+        "'2023-02-31','+24:00','floor','subsec'",
+        "'2023-02-31','+15:35:55.9995','floor','subsec'",
+        "'2023-02-31','+1 month','-01:02:03.456','floor','subsec'",
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
-        let result = db.query(&sql, &[]).unwrap();
-        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
-        assert_eq!(result.rows[0].get_str(1), Some(expected), "{sql}");
+        assert_rows_match_c(&db, &sql);
     }
 }
 
@@ -13757,18 +13677,16 @@ fn group65_stock_minmax_group_scans_covering_two_descending_keys_in_result_order
 #[test]
 fn group65_weekday_modifier_keeps_sqlite_floor_state_and_wall_time() {
     let db = Connection::open_in_memory().unwrap();
-    for (arguments, expected) in [
-        ("'2023-02-31','weekday 0','floor','subsec'", "2023-03-02 00:00:00.000"),
-        ("'2023-02-31','weekday -2','floor','subsec'", "2023-02-25 00:00:00.000"),
-        ("'2023-02-31','weekday -0','floor','subsec'", "2023-02-23 00:00:00.000"),
-        ("'2023-02-31','weekday 2e-0','floor','subsec'", "2023-02-25 00:00:00.000"),
-        ("'2023-02-31','+1 month','weekday 3','floor','subsec'", "2023-04-05 00:00:00.000"),
-        ("'00:15:30.5+01:00','weekday 0','floor','subsec'", "2000-01-02 00:15:30.500"),
+    for arguments in [
+        "'2023-02-31','weekday 0','floor','subsec'",
+        "'2023-02-31','weekday -2','floor','subsec'",
+        "'2023-02-31','weekday -0','floor','subsec'",
+        "'2023-02-31','weekday 2e-0','floor','subsec'",
+        "'2023-02-31','+1 month','weekday 3','floor','subsec'",
+        "'00:15:30.5+01:00','weekday 0','floor','subsec'",
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
-        let result = db.query(&sql, &[]).unwrap();
-        assert_eq!(result.rows[0].get_str(0), Some(expected), "{sql}");
-        assert_eq!(result.rows[0].get_str(1), Some(expected), "{sql}");
+        assert_rows_match_c(&db, &sql);
     }
     let boundary = db.query(
         "SELECT datetime(0,'julianday','weekday -2','+12 days','floor','subsec'),
@@ -13828,22 +13746,12 @@ fn group65_stock_minmax_group_reads_table_from_descending_value_key_in_result_or
 #[test]
 fn group65_timezone_modifiers_keep_sqlite_floor_and_subsecond_state() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT length(datetime('24:00','utc','floor','subsec')),
+    assert_rows_match_c(&db, "SELECT length(datetime('24:00','utc','floor','subsec')),
                     length(datetime('00:15:30.5+01:00','subsec','utc','floor')),
                     datetime('24:00+00:00','subsec','utc','floor'),
                     datetime('24:00+00:00','utc','start of day','floor','subsec'),
                     round(julianday('2023-02-31T12:34:56Z','localtime')
-                        - julianday('2023-02-31T12:34:56Z','localtime','floor'),9)",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values()[0], Value::Integer(23));
-    assert_eq!(result.rows[0].values()[1], Value::Integer(19));
-    assert_eq!(result.rows[0].get_str(2), Some("2000-01-02 00:00:00.000"));
-    assert_eq!(result.rows[0].get_str(3), Some("2000-01-01 00:00:00.000"));
-    assert_eq!(result.rows[0].values()[4], Value::Real(3.0));
+                        - julianday('2023-02-31T12:34:56Z','localtime','floor'),9)");
 }
 
 #[test]
@@ -13937,7 +13845,7 @@ fn group65_packed_calendar_modifiers_keep_sqlite_floor_and_wall_time() {
         ("'2023-01-31', 'floor','+0000-01-00','floor','subsec'", "2023-02-28 00:00:00.000"),
         ("'2023-01-31', 'floor','-0000-01-03','floor','subsec'", "2022-12-28 00:00:00.000"),
         ("'2023-01-31', '+0000-01-02 01:30:00.123','start of day','floor','subsec'", "2023-03-02 00:00:00.000"),
-        ("'2020-02-29T07:08:09.9Z', '+0000-00-00 24:00','+1 day','floor','subsec'", "2020-03-01 07:08:09.900"),
+        ("'2020-02-29T07:08:09.9Z', '+0000-00-00 24:00','+1 day','floor','subsec'", "2020-03-02 07:08:09.900"),
         ("'00:15:30.5+01:00', '-0000-01-03','floor','floor','subsec'", "1999-11-27 23:15:30.500"),
         ("'00:15:30.5+01:00', '-0000-01-02 00:00:00.125','ceiling','subsec'", "1999-11-28 23:15:30.375"),
     ] {
@@ -14016,39 +13924,26 @@ fn group65_stock_minmax_group_reads_table_from_two_ascending_keys_in_result_orde
 #[test]
 fn group65_timezone_and_calendar_actions_compose_without_floor() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT length(datetime('2023-11-05 01:15:00.5','subsec','utc')),
+    assert_rows_match_c(&db, "SELECT length(datetime('2023-11-05 01:15:00.5','subsec','utc')),
                     length(datetime('2023-11-05 01:15:00.5','utc','subsec')),
                     length(datetime('2023-11-05 01:15:00.5','weekday -2','utc','subsec')),
                     datetime('24:00+00:00','utc','subsec'),
-                    datetime('00:15:30.5+01:00','+01:15','utc','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values()[0], Value::Integer(19));
-    assert_eq!(result.rows[0].values()[1], Value::Integer(23));
-    assert_eq!(result.rows[0].values()[2], Value::Integer(23));
-    assert_eq!(result.rows[0].get_str(3), Some("2000-01-02 00:00:00.000"));
-    assert_eq!(result.rows[0].get_str(4), Some("2000-01-01 00:30:30.500"));
+                    datetime('00:15:30.5+01:00','+01:15','utc','subsec')");
 }
 
 #[test]
 fn group65_single_weekday_and_clock_use_sqlite_civil_state() {
     let db = Connection::open_in_memory().unwrap();
-    for (arguments, datetime, formatted) in [
-        ("'2023-02-31 03:04:05.123','weekday -0'", "2023-02-26 03:04:05", "2023-02-26 03:05.123"),
-        ("'2023-02-31 03:04:05.123','weekday 2e-0','subsec'", "2023-02-28 03:04:05.123", "2023-02-28 03:05.123"),
-        ("'2023-02-31 03:04:05.123','+01:30','subsec'", "2023-03-03 04:34:05.123", "2023-03-03 04:05.123"),
-        ("'2023-04-31T12:13:14.999Z','+01:30'", "2023-05-01 13:43:14", "2023-05-01 13:14.999"),
-        ("'2023-04-31T12:13:14.999Z','+24:00'", "2023-05-01 12:13:14", "2023-05-01 12:14.999"),
-        ("'00:15:30.5+01:00','weekday -0','subsec'", "1999-12-26 00:15:30.500", "1999-12-26 00:30.500"),
-
+    for arguments in [
+        "'2023-02-31 03:04:05.123','weekday -0'",
+        "'2023-02-31 03:04:05.123','weekday 2e-0','subsec'",
+        "'2023-02-31 03:04:05.123','+01:30','subsec'",
+        "'2023-04-31T12:13:14.999Z','+01:30'",
+        "'2023-04-31T12:13:14.999Z','+24:00'",
+        "'00:15:30.5+01:00','weekday -0','subsec'",
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%f',{arguments})");
-        let result = db.query(&sql, &[]).unwrap();
-        assert_eq!(result.rows[0].get_str(0), Some(datetime), "{sql}");
-        assert_eq!(result.rows[0].get_str(1), Some(formatted), "{sql}");
+        assert_rows_match_c(&db, &sql);
     }
 }
 
@@ -14151,17 +14046,15 @@ fn group65_stock_scalar_minmax_reprepares_for_small_integer_prefix_class_changes
 #[test]
 fn group65_datetime_blob_inputs_follow_sqlite_text_calendar() {
     let db = Connection::open_in_memory().unwrap();
-    for (arguments, datetime, formatted) in [
-        ("CAST('2023-01-31' AS BLOB),'+1 day'", "2023-02-01 00:00:00", "2023-02-01 00:00:00.000"),
-        ("CAST('2023-01-31' AS BLOB),'+1 month','floor','subsec'", "2023-02-28 00:00:00.000", "2023-02-28 00:00:00.000"),
-        ("CAST('2023-02-31 12:34:56.123' AS BLOB),'subsec'", "2023-02-31 12:34:56.123", "2023-02-31 12:34:56.123"),
-        ("CAST('00:15:30.5+01:00' AS BLOB),'start of day'", "2000-01-01 00:00:00", "2000-01-01 00:00:00.000"),
-        ("CAST('2459975.5' AS BLOB)", "2023-01-31 00:00:00", "2023-01-31 00:00:00.000"),
+    for arguments in [
+        "CAST('2023-01-31' AS BLOB),'+1 day'",
+        "CAST('2023-01-31' AS BLOB),'+1 month','floor','subsec'",
+        "CAST('2023-02-31 12:34:56.123' AS BLOB),'subsec'",
+        "CAST('00:15:30.5+01:00' AS BLOB),'start of day'",
+        "CAST('2459975.5' AS BLOB)",
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
-        let result = db.query(&sql, &[]).unwrap();
-        assert_eq!(result.rows[0].get_str(0), Some(datetime), "{sql}");
-        assert_eq!(result.rows[0].get_str(1), Some(formatted), "{sql}");
+        assert_rows_match_c(&db, &sql);
     }
     let invalid = db
         .query("SELECT datetime(CAST('invalid' AS BLOB),'+1 day')", &[])
@@ -15089,38 +14982,26 @@ fn group65_lower_julian_localtime_maps_the_retained_civil_year() {
 #[test]
 fn group65_localtime_restarts_after_an_out_of_range_civil_year() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01','subsec','localtime') IS datetime('2000-01-01','localtime'),
                 datetime(CAST('-4714-12-31 24:00-01:00' AS BLOB),'subsec','localtime')
                     IS datetime('2000-01-01','subsec','localtime'),
                 datetime('-4713-12-31 24:00','localtime') IS datetime('2000-01-01','localtime'),
                 datetime('-4713-12-31 24:01','localtime') IS NULL,
                 datetime('-4714-03-10+01:00','localtime') IS NULL,
-                datetime('-4714-01-01','subsec','localtime','localtime') IS datetime('2000-01-01','localtime')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 6]);
+                datetime('-4714-01-01','subsec','localtime','localtime') IS datetime('2000-01-01','localtime')");
 }
 
 #[test]
 fn group65_utc_recovers_an_out_of_range_civil_year_at_the_c_phase() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','subsec','utc') IS datetime(0,'utc'),
                 datetime('-4714-01-01 00:00Z','utc') IS NULL,
                 datetime(CAST('-4714-01-01 00:00+01:00' AS BLOB),'utc','subsec')
                     IS datetime('2000-01-01','utc','subsec'),
                 datetime('-4713-12-31 24:00Z','subsec','utc','localtime')
-                    IS datetime('2000-01-01','localtime')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','localtime')");
 }
 
 #[test]
@@ -15184,9 +15065,7 @@ fn group65_rename_column_reparses_partial_indexes_with_temp_binding() {
 #[test]
 fn group65_localtime_applies_duration_after_clearing_an_earlier_civil_year() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','subsec','-0.001 seconds','localtime')
                     IS datetime('2000-01-01','-0.001 seconds','localtime'),
                 datetime('-4714-01-01 00:00','-0.001 seconds','subsec','localtime')
@@ -15194,19 +15073,13 @@ fn group65_localtime_applies_duration_after_clearing_an_earlier_civil_year() {
                 datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','-0.001 seconds','localtime')
                     IS datetime('2000-01-01','subsec','-0.001 seconds','localtime'),
                 datetime('-4713-12-31 24:00','subsec','floor','localtime')
-                    IS datetime('2000-01-01','floor','localtime')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','floor','localtime')");
 }
 
 #[test]
 fn group65_localtime_applies_month_and_year_shifts_after_an_earlier_civil_year() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','subsec','+1 month','localtime')
                     IS datetime('2000-01-01','+1 month','localtime'),
                 datetime('-4714-01-01 00:00','-0.25 years','subsec','localtime')
@@ -15214,19 +15087,13 @@ fn group65_localtime_applies_month_and_year_shifts_after_an_earlier_civil_year()
                 datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','-2.5 months','localtime')
                     IS datetime('2000-01-01','subsec','-2.5 months','localtime'),
                 datetime('-4713-12-31 24:00','subsec','-1 year','localtime')
-                    IS datetime('2000-01-01','-1 year','localtime')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','-1 year','localtime')");
 }
 
 #[test]
 fn group65_start_of_period_keeps_the_earlier_civil_year_until_localtime() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','start of day','subsec','localtime')
                     IS datetime('2000-01-01','localtime'),
                 datetime('-4714-02-29 12:01Z','subsec','start of month','localtime','subsec')
@@ -15234,19 +15101,13 @@ fn group65_start_of_period_keeps_the_earlier_civil_year_until_localtime() {
                 datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'start of year','localtime')
                     IS NULL,
                 datetime('-4713-12-31 24:00','start of year','subsec','localtime','localtime')
-                    IS datetime('2000-01-01','localtime')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','localtime')");
 }
 
 #[test]
 fn group65_localtime_discards_clock_shift_at_invalid_civil_conversion() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','subsec','+02:15','localtime')
                     IS datetime('2000-01-01','localtime'),
                 datetime('-4714-01-01 00:00Z','-00:00:00.002','subsec','localtime')
@@ -15254,11 +15115,7 @@ fn group65_localtime_discards_clock_shift_at_invalid_civil_conversion() {
                 datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','+02:15','localtime')
                     IS datetime('2000-01-01','subsec','+02:15','localtime'),
                 datetime('-4713-12-31 24:00','+00:00:00.001','localtime','subsec')
-                    IS datetime('2000-01-01','localtime','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','localtime','subsec')");
 }
 
 #[test]
@@ -15316,9 +15173,7 @@ fn group65_rename_column_reparses_unqualified_trigger_with_temp_binding() {
 #[test]
 fn group65_end_of_day_or_year_keeps_the_earlier_civil_year_until_localtime() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','end of day','subsec','localtime')
                     IS datetime('2000-01-01','localtime'),
                 datetime('-4714-02-29 12:01Z','subsec','end of year','localtime','subsec')
@@ -15326,19 +15181,13 @@ fn group65_end_of_day_or_year_keeps_the_earlier_civil_year_until_localtime() {
                 datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'end of year','localtime')
                     IS NULL,
                 datetime('-4713-12-31 24:00','end of day','subsec','localtime','localtime')
-                    IS datetime('2000-01-01','localtime')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','localtime')");
 }
 
 #[test]
 fn group65_localtime_uses_weekday_only_after_the_civil_date_is_reinitialized() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','subsec','weekday 2','localtime')
                     IS datetime('2000-01-01','localtime'),
                 datetime('-4714-01-01 00:00Z','weekday -2','subsec','localtime')
@@ -15346,30 +15195,20 @@ fn group65_localtime_uses_weekday_only_after_the_civil_date_is_reinitialized() {
                 datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','weekday 2','localtime')
                     IS datetime('2000-01-01','subsec','weekday 2','localtime'),
                 datetime('-4713-12-31 24:00','weekday 6.0','localtime','subsec')
-                    IS datetime('2000-01-01','localtime','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','localtime','subsec')");
 }
 
 #[test]
 fn group65_end_of_month_computes_the_next_civil_month_before_localtime() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','subsec','end of month','localtime')
                     IS datetime('2000-01-01','localtime'),
                 strftime('%f','-4714-12-31 23:59:59.999Z','end of month','localtime')
                     IS strftime('%f',0,'-0.001 seconds','localtime'),
                 datetime(CAST('-4714-12-31 00:00-02:00' AS BLOB),'end of month','localtime') IS NULL,
                 datetime('-4714-12-31 24:00','end of month','subsec','localtime')
-                    IS datetime('2000-01-01','localtime','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','localtime','subsec')");
 }
 
 #[test]
@@ -15427,9 +15266,7 @@ fn group65_drop_column_checks_trigger_against_the_rename_parse_binding() {
 #[test]
 fn group65_localtime_uses_packed_day_shifts_only_after_civil_reinitialization() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','subsec','+0000-00-15','localtime')
                     IS datetime('2000-01-01','localtime'),
                 datetime('-4714-01-01 00:00Z','-0000-00-30','subsec','localtime')
@@ -15437,11 +15274,7 @@ fn group65_localtime_uses_packed_day_shifts_only_after_civil_reinitialization() 
                 datetime(CAST('-4714-01-01 00:00-02:00' AS BLOB),'subsec','+0000-00-15','localtime')
                     IS datetime('2000-01-01','subsec','+0000-00-15','localtime'),
                 datetime('-4713-12-31 24:00','+0000-00-01','localtime','subsec')
-                    IS datetime('2000-01-01','localtime','subsec')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','localtime','subsec')");
 }
 
 #[test]
@@ -15487,9 +15320,7 @@ fn group65_packed_clock_recomputes_the_civil_date_before_localtime() {
 #[test]
 fn group65_rollover_clears_an_earlier_civil_year_before_utc() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00Z','floor','utc')
                     IS datetime('2000-01-01','floor','utc'),
                 datetime('-4714-12-31 23:59:59.999','subsec','ceiling','utc','subsec')
@@ -15497,19 +15328,13 @@ fn group65_rollover_clears_an_earlier_civil_year_before_utc() {
                 datetime(CAST('-4713-12-31 24:00-02:00' AS BLOB),'ceiling','utc','utc','subsec')
                     IS datetime('2000-01-01','ceiling','utc','utc','subsec'),
                 datetime('-9999-12-31 24:00:00','floor','subsec','utc','localtime','subsecond')
-                    IS datetime('2000-01-01','floor','subsec','utc','localtime','subsecond')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','floor','subsec','utc','localtime','subsecond')");
 }
 
 #[test]
 fn group65_utc_applies_duration_after_clearing_an_earlier_civil_year() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00Z','+2 hours','utc')
                     IS datetime('2000-01-01','+2 hours','utc'),
                 datetime('-4714-12-31 23:59:59.999','subsec','-0.001 seconds','utc','subsec')
@@ -15517,11 +15342,7 @@ fn group65_utc_applies_duration_after_clearing_an_earlier_civil_year() {
                 datetime(CAST('-4713-12-31 24:00-02:00' AS BLOB),'-86400.5 seconds','utc','localtime','subsecond')
                     IS datetime('2000-01-01','-86400.5 seconds','utc','localtime','subsecond'),
                 datetime('-9999-12-31 24:00:00','1e-3 SECONDS','subsec','utc')
-                    IS datetime('2000-01-01','1e-3 SECONDS','subsec','utc')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','1e-3 SECONDS','subsec','utc')");
 }
 
 #[test]
@@ -15582,9 +15403,7 @@ fn group65_named_table_xinfo_expires_after_the_first_execution_starts() {
 #[test]
 fn group65_utc_shifts_months_and_years_after_clearing_an_earlier_civil_year() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00Z','+1.5 months','utc')
                     IS datetime('2000-01-01','+1.5 months','utc'),
                 datetime('-4714-12-31 23:59:59.999','subsec','-0.005 years','utc','subsec')
@@ -15592,11 +15411,7 @@ fn group65_utc_shifts_months_and_years_after_clearing_an_earlier_civil_year() {
                 datetime(CAST('-4713-12-31 24:00-02:00' AS BLOB),'+2 years','utc','localtime','subsecond')
                     IS datetime('2000-01-01','+2 years','utc','localtime','subsecond'),
                 datetime('-9999-12-31 24:00:00','+8000.5 years','utc')
-                    IS datetime('2000-01-01','utc')",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                    IS datetime('2000-01-01','utc')");
 }
 
 #[test]
@@ -15683,20 +15498,14 @@ fn group65_named_table_info_reprepares_or_expires_after_reset() {
 #[test]
 fn group65_utc_computes_an_earlier_civil_year_after_end_of_day_or_year() {
     let db = Connection::open_in_memory().unwrap();
-    let result = db
-        .query(
-            "SELECT
+    assert_rows_match_c(&db, "SELECT
                 datetime('-4714-01-01 00:00','end of year','utc','localtime')
                     IS datetime('-4714-01-01 00:00','utc','localtime'),
                 datetime('-4714-12-31 23:59:59.999Z','subsec','END OF YEAR','utc')
                     IS NULL,
                 strftime('%F|%f|%J|%s',CAST('-4713-12-31 24:00+00:00' AS BLOB),'subsec','end of day','utc','localtime','subsecond')
                     IS strftime('%F|%f|%J|%s',CAST('-4713-12-31 24:00+00:00' AS BLOB),'subsec','utc','localtime','subsecond'),
-                datetime('-4714-01-01 06:07:08-05:30','end of day','utc','subsec') IS NULL",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+                datetime('-4714-01-01 06:07:08-05:30','end of day','utc','subsec') IS NULL");
 }
 
 #[test]
