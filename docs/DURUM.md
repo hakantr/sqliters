@@ -54,10 +54,11 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 **ALTER portu, adım 2 (kancalar).** Tamam olanlar:
 - adım 1: `crates/sqliters-codegen/src/rename.rs`, 43616d5;
 - parse.y'nin kancaları, 90ea9a0;
-- build.c'nin bütün kancaları: ce84599 ve CREATE INDEX commit'i.
+- build.c'nin bütün kancaları: ce84599 ve 7071a62;
+- resolve.c'nin bütün kancaları (`resolveRenameStarTerm` ve `ExprListItem.b_star_name` dahil).
 
 Sırada:
-- resolve.c 22, trigger.c 13, expr.c 8, select.c 7, window.c 2 kanca (`grep -n IN_RENAME_OBJECT sqlite/src/<dosya>.c`);
+- trigger.c 13, expr.c 8, select.c 7 (6693'te `bStarName` atanır), window.c 2 kanca (`grep -n IN_RENAME_OBJECT sqlite/src/<dosya>.c`);
 - ardından adım 3 (alter.c fonksiyonları).
 
 ## Karar bekleyen konular

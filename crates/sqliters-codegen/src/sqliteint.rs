@@ -227,6 +227,8 @@ pub struct ExprListItem {
     pub b_using_term: bool,
     /// `fg.bNoExpand`: term is an auxiliary in NestedFrom and should not be expanded by "*"
     pub b_no_expand: bool,
+    /// `fg.bStarName`: RENAME only: zEName from expanding a "*"
+    pub b_star_name: bool,
     /// `u.x.iOrderByCol`: for ORDER BY, column number in result set
     pub i_order_by_col: u16,
     /// `u.x.iAlias`: index into Parse.aAlias[] for zName
