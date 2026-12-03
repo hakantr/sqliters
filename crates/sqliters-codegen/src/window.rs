@@ -956,6 +956,10 @@ struct WindowCodeArg {
     /// See above
     e_delete: i32,
     reg_rowid: i32,
+    /// Leading rows for AGGSTEP to ignore, or zero (trunk 705b52b)
+    reg_skip_step: i32,
+    /// Leading rows for AGGINVERSE to ignore, or 0 (trunk 705b52b)
+    reg_skip_inv: i32,
     start: WindowCsrAndReg,
     current: WindowCsrAndReg,
     end: WindowCsrAndReg,
@@ -979,7 +983,7 @@ fn window_read_peer_values(p: &mut Parse, s: &WindowCodeArg, csr: i32, reg: i32)
 /// (if bInverse is 0) or xInverse (if bInverse is non-zero) for each window function in the
 /// linked list starting at pMWin. Or, for built-in window functions that do not use the
 /// standard function API, generate the required inline VM code.
-fn window_agg_step(p: &mut Parse, _s: &WindowCodeArg, m_win: WindowId, csr: i32, b_inverse: i32, reg: i32) {
+fn window_agg_step(p: &mut Parse, s: &WindowCodeArg, m_win: WindowId, csr: i32, b_inverse: i32, reg: i32) {
     let mut win = m_win;
     while win.nn() {
         let func = wfunc(p, win);
@@ -1053,9 +1057,18 @@ fn window_agg_step(p: &mut Parse, _s: &WindowCodeArg, m_win: WindowId, csr: i32,
             }
             let reg_accum = p.w(win).reg_accum;
             sqlite3_may_abort(p); // (trunk 83a2765)
+            // (trunk 705b52b) Rows that are in no frame must not reach xStep or xInverse.
+            let i_skip = if b_inverse != 0 { s.reg_skip_inv } else { s.reg_skip_step };
+            let mut addr_skip = 0;
+            if i_skip != 0 {
+                addr_skip = p.v.add_op3(OP_IfPos, i_skip, 0, 1);
+            }
             p.v.add_op3(if b_inverse != 0 { OP_AggInverse } else { OP_AggStep }, b_inverse, reg_arg, reg_accum);
             p.v.append_p4(P4::FuncDef(func.clone()));
             p.v.change_p5(n_arg as u16);
+            if addr_skip != 0 {
+                p.v.jump_here(addr_skip);
+            }
             if p.w(win).b_expr_args != 0 {
                 sqlite3_release_temp_range(p, reg_arg, n_arg);
             }
@@ -1670,6 +1683,13 @@ pub fn sqlite3_window_code_step(p: &mut Parse, sel: SelectId, w_info: WhereInfo,
     let reg_record = p.n_mem; // regNew array in record form
     p.n_mem += 1;
     s.reg_rowid = p.n_mem;
+    // (trunk 705b52b)
+    if e_start == TK_FOLLOWING && e_frm_type == TK_ROWS && p.w(m_win).reg_start_rowid == 0 {
+        p.n_mem += 1;
+        s.reg_skip_step = p.n_mem;
+        p.n_mem += 1;
+        s.reg_skip_inv = p.n_mem;
+    }
 
     // If the window frame contains an "<expr> PRECEDING" or "<expr> FOLLOWING" clause,
     // allocate registers to store the results of evaluating each <expr>.
@@ -1759,6 +1779,12 @@ pub fn sqlite3_window_code_step(p: &mut Parse, sel: SelectId, w_info: WhereInfo,
         p.v.add_op1(OP_ResetSorter, s.current.csr);
         p.v.add_op2(OP_Goto, 0, lbl_where_end);
         p.v.jump_here(addr_ge);
+    }
+    if s.reg_skip_step != 0 {
+        // (trunk 705b52b) The first <expr> rows of the partition are in no frame. Keep them
+        // out of the aggregate, so that xStep and xInverse never see them.
+        p.v.add_op2(OP_Copy, reg_start, s.reg_skip_step);
+        p.v.add_op2(OP_Copy, reg_start, s.reg_skip_inv);
     }
     if e_start == TK_FOLLOWING && e_frm_type != TK_RANGE && reg_end != 0 {
         debug_assert!(e_end == TK_FOLLOWING);
