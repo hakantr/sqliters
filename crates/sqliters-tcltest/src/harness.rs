@@ -100,6 +100,8 @@ enum HostCmdTarget {
     Superlock(u64),
     /// An object command of test_intck.c's sqlite3_intck.
     Intck(u64),
+    /// An object command (`sqlite_recoverN`) of test_recover.c's sqlite3_recover_init[_sql].
+    Recover(u64),
 }
 
 #[derive(Default, Clone)]
@@ -448,6 +450,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
     ("sqlite3_intck", "sqlite3_intck"),
+    ("sqlite3_recover_init", "sqlite3_recover_init"),
+    ("sqlite3_recover_init_sql", "sqlite3_recover_init_sql"),
+    ("sqlite3_dbdata_init", "sqlite3_dbdata_init"),
     ("sqlite3_auto_extension_sqr", "sqlite3_auto_extension_sqr"),
     ("sqlite3_auto_extension_cube", "sqlite3_auto_extension_cube"),
     ("sqlite3_auto_extension_broken", "sqlite3_auto_extension_broken"),
@@ -1367,6 +1372,8 @@ pub struct SqliteTestHost {
     /// sqlite3demo_superlock: the connection holding each superlock, and whether it is WAL.
     superlocks: HashMap<u64, (Connection, bool)>,
     intcks: HashMap<u64, (sqliters_core::misc_ext::intck::Intck, Rc<Connection>)>,
+    /// `TestRecover`: `None` while the handle runs (its SQL callback is being called).
+    recovers: HashMap<u64, Option<TestRecover>>,
     next_backup_id: u64,
     active_evals: usize,
     default_page_size: u32,
@@ -1642,6 +1649,7 @@ impl SqliteTestHost {
             backups: HashMap::new(),
             superlocks: HashMap::new(),
             intcks: HashMap::new(),
+            recovers: HashMap::new(),
             next_backup_id: 1,
             active_evals: 0,
             default_page_size: TESTFIXTURE_DEFAULT_PAGE_SIZE,
@@ -1891,6 +1899,8 @@ pub(crate) fn rename_or_delete_host_cmd(
                     ck.close(&conn);
                 }
             }
+            // (the command has no delete proc: the handle stays)
+            HostCmdTarget::Recover(_) => {}
             HostCmdTarget::Builtin(_) => {}
         }
     } else {
@@ -2507,6 +2517,7 @@ pub fn invoke_host_cmd(
             Some(dispatch_backup_method(host, interp, cmd, backup_id, args))
         }
         HostCmdTarget::Intck(id) => Some(dispatch_intck_method(host, cmd, id, args)),
+        HostCmdTarget::Recover(id) => Some(dispatch_recover_method(host, interp, cmd, id, args)),
         HostCmdTarget::Superlock(id) => {
             // superunlock_cmd: no arguments; the command deletes itself
             if !args.is_empty() {
@@ -2792,6 +2803,8 @@ fn dispatch_host_builtin(
         }
         "sorter_test_sort4_helper" => cmd_sorter_test_sort4_helper(host, args),
         "sqlite3_intck" => cmd_sqlite3_intck(host, args),
+        "sqlite3_recover_init" | "sqlite3_recover_init_sql" => cmd_sqlite3_recover_init(host, invoked_name, args),
+        "sqlite3_dbdata_init" => cmd_sqlite3_dbdata_init(host, invoked_name, args),
         "sqlite3_auto_extension_sqr" | "sqlite3_auto_extension_cube" | "sqlite3_auto_extension_broken" => {
             // test_autoext.c: sqlite3_auto_extension(sqr_init / cube_init / broken_init)
             let ext = test_auto_extension(invoked_name.rsplit('_').next().unwrap_or(""));
@@ -6309,6 +6322,183 @@ fn cmd_sqlite3_intck(host: &SharedHost, args: &[String]) -> TclResult<String> {
     h.intcks.insert(id, (ck, conn));
     h.cmd_table.insert(name.clone(), HostCmdTarget::Intck(id));
     Ok(name)
+}
+
+/// test_recover.c `TestRecover`
+struct TestRecover {
+    p: sqliters_core::misc_ext::recover::Recover,
+    /// The script of `sqlite3_recover_init_sql` (`pScript`); `None` for `sqlite3_recover_init`.
+    script: Option<String>,
+}
+
+/// test_recover.c `getDbPointer()`: the connection of a database command.
+fn recover_db_pointer(host: &SharedHost, name: &str) -> TclResult<Rc<Connection>> {
+    match resolve_db_conn_and_cmd_name(host, name) {
+        Ok((_, conn, _)) => Ok(conn),
+        Err(_) => Err(TclControl::Error(format!("no such handle: {name}"))),
+    }
+}
+
+/// test_recover.c `test_sqlite3_recover_init`: `sqlite3_recover_init DB DBNAME URI` and
+/// `sqlite3_recover_init_sql DB DBNAME SCRIPT`.
+fn cmd_sqlite3_recover_init(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    static I_TEST_RECOVER_CMD: AtomicU64 = AtomicU64::new(1);
+    let b_sql = invoked_name == "sqlite3_recover_init_sql";
+    let [db, z_db, arg3] = args else {
+        let z_err = if b_sql { "DB DBNAME SCRIPT" } else { "DB DBNAME URI" };
+        return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} {z_err}\"")));
+    };
+    let conn = recover_db_pointer(host, db)?;
+    let z_db = (!z_db.is_empty()).then_some(z_db.as_str());
+    let (p, script) = if b_sql {
+        (sqliters_core::misc_ext::recover::Recover::init_sql(&conn, z_db), Some(arg3.clone()))
+    } else {
+        (sqliters_core::misc_ext::recover::Recover::init(&conn, z_db, arg3), None)
+    };
+    let n = I_TEST_RECOVER_CMD.fetch_add(1, Ordering::Relaxed);
+    let name = format!("sqlite_recover{n}");
+    let mut h = host.borrow_mut();
+    let id = h.next_backup_id;
+    h.next_backup_id += 1;
+    h.recovers.insert(id, Some(TestRecover { p, script }));
+    h.cmd_table.insert(name.clone(), HostCmdTarget::Recover(id));
+    Ok(name)
+}
+
+/// test_recover.c `test_sqlite3_dbdata_init`: `sqlite3_dbdata_init DB`.
+fn cmd_sqlite3_dbdata_init(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    let [db] = args else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+    };
+    let conn = recover_db_pointer(host, db)?;
+    let _ = sqliters_core::misc_ext::dbdata::sqlite3_dbdata_init(&conn);
+    Ok(String::new())
+}
+
+/// The sub-commands of a `sqlite_recoverN` object command (`testRecoverCmd`).
+fn dispatch_recover_method(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    cmd: &str,
+    id: u64,
+    args: &[String],
+) -> TclResult<String> {
+    use sqliters_core::misc_ext::recover::RecoverConfig;
+    // (zSub, nArg, zMsg)
+    const SUBS: [(&str, usize, &str); 6] = [
+        ("config", 2, "ARG"),
+        ("run", 0, ""),
+        ("errmsg", 0, ""),
+        ("errcode", 0, ""),
+        ("finish", 0, ""),
+        ("step", 0, ""),
+    ];
+    let Some(sub) = args.first() else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{cmd} SUBCOMMAND ...\"")));
+    };
+    let matches: Vec<&(&str, usize, &str)> = SUBS.iter().filter(|(n, _, _)| n.starts_with(sub.as_str())).collect();
+    let (name, n_arg, z_msg) = match SUBS.iter().find(|(n, _, _)| n == sub) {
+        Some(x) => *x,
+        None if matches.len() == 1 && !sub.is_empty() => *matches[0],
+        _ => {
+            return Err(TclControl::Error(format!(
+                "bad sub-command \"{sub}\": must be config, run, errmsg, errcode, finish, or step"
+            )));
+        }
+    };
+    if args.len() - 1 != n_arg {
+        let sep = if z_msg.is_empty() { "" } else { " " };
+        return Err(TclControl::Error(format!("wrong # args: should be \"{cmd} {name}{sep}{z_msg}\"")));
+    }
+    // The handle is out of the table while its SQL callback runs (`p->bInSql`).
+    let taken = host.borrow_mut().recovers.get_mut(&id).and_then(Option::take);
+    let Some(mut t) = taken else {
+        // Called from within the xSql callback (the callback runs only while errCode is OK)
+        return match name {
+            "config" => Ok("0".to_owned()),
+            "run" | "step" => Ok("21".to_owned()),
+            "errmsg" => Ok(String::new()),
+            "errcode" => Ok("0".to_owned()),
+            // The handle is still valid.
+            _ => Ok("SQLITE_MISUSE".to_owned()),
+        };
+    };
+    // The callback of `sqlite3_recover_init_sql`: `xSqlCallback()`
+    let script = t.script.clone();
+    let mut run_cb = |sql: &str| -> i32 {
+        let Some(script) = &script else { return 0 };
+        let mut words = parse_list(script).unwrap_or_else(|_| vec![script.clone()]);
+        words.push(sql.to_owned());
+        let res = interp.eval(&format_list(&words));
+        match res {
+            Err(_) => {
+                let _ = interp.eval(&format_list(&["bgerror".to_owned(), "error".to_owned()]));
+                1
+            }
+            Ok(v) => {
+                if v.is_empty() {
+                    0
+                } else if let Some(n) = parse_tcl_int(v.trim()) {
+                    n as i32
+                } else {
+                    let _ = interp.eval(&format_list(&["bgerror".to_owned(), "error".to_owned()]));
+                    1
+                }
+            }
+        }
+    };
+    let result: TclResult<String> = match name {
+        "config" => {
+            const OPS: [&str; 6] = ["testdb", "lostandfound", "freelistcorrupt", "rowids", "slowindexes", "invalid"];
+            let i_op = match OPS.iter().position(|o| *o == args[1]) {
+                Some(i) => i,
+                None => {
+                    let hits: Vec<usize> = OPS.iter().enumerate().filter(|(_, o)| o.starts_with(args[1].as_str())).map(|(i, _)| i).collect();
+                    if hits.len() == 1 && !args[1].is_empty() {
+                        hits[0]
+                    } else {
+                        host.borrow_mut().recovers.insert(id, Some(t));
+                        return Err(TclControl::Error(format!(
+                            "bad option \"{}\": must be testdb, lostandfound, freelistcorrupt, rowids, slowindexes, or invalid",
+                            args[1]
+                        )));
+                    }
+                }
+            };
+            let z = args[2].as_str();
+            let op = match i_op {
+                0 => Some(RecoverConfig::StateDb(z.to_owned())),
+                1 => Some(RecoverConfig::LostAndFound((!z.is_empty()).then(|| z.to_owned()))),
+                2 | 3 | 4 => match parse_tcl_bool(z) {
+                    Ok(b) => Some(match i_op {
+                        2 => RecoverConfig::FreelistCorrupt(b),
+                        3 => RecoverConfig::Rowids(b),
+                        _ => RecoverConfig::SlowIndexes(b),
+                    }),
+                    Err(e) => {
+                        host.borrow_mut().recovers.insert(id, Some(t));
+                        return Err(TclControl::Error(e));
+                    }
+                },
+                _ => Some(RecoverConfig::Unknown(12345)),
+            };
+            Ok(t.p.config(&op.expect("op")).to_string())
+        }
+        "run" => Ok(t.p.run(&mut run_cb).to_string()),
+        "errmsg" => Ok(t.p.errmsg().unwrap_or_default()),
+        "errcode" => Ok(t.p.errcode().to_string()),
+        "step" => Ok(t.p.step(&mut run_cb).to_string()),
+        _ => {
+            // "finish"
+            let res = t.p.errcode();
+            let z_err = if res != 0 { t.p.errmsg() } else { None };
+            let _res2 = t.p.finish();
+            host.borrow_mut().recovers.remove(&id);
+            return if res != 0 { Err(TclControl::Error(z_err.unwrap_or_default())) } else { Ok(String::new()) };
+        }
+    };
+    host.borrow_mut().recovers.insert(id, Some(t));
+    result
 }
 
 /// The sub-commands of an intckN object command (testIntckCmd).
