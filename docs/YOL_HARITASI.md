@@ -260,6 +260,12 @@ Kullanıcı kararı (2026-12-02): tam C eşliği sağlanınca, yani Faz 1–6'n�
   - açık ve kapalı durumları.
 
   Liste `docs/upstream/hata-istek-listesi.md`'ye yazılır. Her kayıt için şu alanlar tutulur: kimlik, bağlantı, tarih, özet, C'deki durum (düzeltildiği check-in ya da açık), sqliters'taki durum.
+
+  Port sırasında bulunan adaylar (C'nin davranışı birebir alındı; listeye girecek):
+  - **fts5, `contentless_unindexed=1` ama UNINDEXED sütun yok** (trunk 4259cf5'ten sonra). Bu tabloda `%_content` yok (`eContent` NONE kalıyor). Ancak `sqlite3Fts5StorageRename` / `sqlite3Fts5DropAll` koşulu `bContentlessUnindexed` bayrağına bakıyor:
+    - `ALTER TABLE ... RENAME TO` "SQL logic error" ile düşüyor (olmayan `%_content` yeniden adlandırılmaya çalışılıyor);
+    - `DROP TABLE` kullanıcının `<ad>_content` adlı tablosunu siliyor.
+    - Deneme: `CREATE VIRTUAL TABLE ft USING fts5(a, content='', contentless_unindexed=1); ALTER TABLE ft RENAME TO ft2;`.
 - [ ] FU.2 Sınıflandırma:
   - (a) C'de düzeltilmiş hata: sqliters'a port edildi mi?
   - (b) C'de hâlâ açık hata: sqliters'ta da var mı? C'yle birebir kuralı gereği burada C'den ayrılmak bir karardır; seçenekler `x-` feature ya da upstream'i beklemek.

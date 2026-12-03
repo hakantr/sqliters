@@ -168,6 +168,9 @@ struct Fts5Config {
     /// Contentless table that still stores its UNINDEXED columns in `%_content`
     /// (`contentless_unindexed=1`, C `FTS5_CONTENT_UNINDEXED`).
     unindexed_content: bool,
+    /// `bContentlessUnindexed`: the `contentless_unindexed=1` option as given (a contentless
+    /// table without UNINDEXED columns has it but no `%_content`).
+    contentless_unindexed: bool,
     /// `locale=1`: `%_content` carries one `l<N>` column per indexed column.
     locale: bool,
     /// `tokendata=1` (`bTokendata`).
@@ -607,6 +610,7 @@ impl Fts5Config {
             detail: b.detail.unwrap_or(DetailMode::Full),
             contentless_delete: b.contentless_delete,
             unindexed_content,
+            contentless_unindexed: b.contentless_unindexed,
             locale: b.locale,
             tokendata: b.tokendata,
             locale_hdr: [0; 16],
@@ -3367,8 +3371,9 @@ impl VirtualTable for Fts5Table {
         if self.cfg.columnsize {
             suffixes.push("docsize");
         }
-        // Only FTS5_CONTENT_NORMAL: a contentless_unindexed table keeps its %_content name.
-        if matches!(self.cfg.content_mode, ContentMode::Normal) {
+        // "if( pConfig->eContent==FTS5_CONTENT_NORMAL || pConfig->bContentlessUnindexed )"
+        // (trunk 4259cf5)
+        if matches!(self.cfg.content_mode, ContentMode::Normal) || self.cfg.contentless_unindexed {
             suffixes.push("content");
         }
         for suf in suffixes {
@@ -3387,8 +3392,17 @@ impl VirtualTable for Fts5Table {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.storage_rollback();
         let db_q = quote_ident(ctx.db_name());
-        // `sqlite3Fts5DropAll`: data, idx, config, then docsize, then content.
-        for suf in ["data", "idx", "config", "docsize", "content"] {
+        // `sqlite3Fts5DropAll`: data, idx, config; docsize "if( pConfig->bColumnsize )";
+        // content "if( pConfig->eContent==FTS5_CONTENT_NORMAL ||
+        // pConfig->bContentlessUnindexed )" (trunk 4259cf5)
+        let mut suffixes = vec!["data", "idx", "config"];
+        if self.cfg.columnsize {
+            suffixes.push("docsize");
+        }
+        if matches!(self.cfg.content_mode, ContentMode::Normal) || self.cfg.contentless_unindexed {
+            suffixes.push("content");
+        }
+        for suf in suffixes {
             let sq = quote_ident(&format!("{}_{suf}", st.shadows.table_name));
             ctx.execute_sql(&format!("DROP TABLE IF EXISTS {db_q}.{sq}"), &[])?;
         }
