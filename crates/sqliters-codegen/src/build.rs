@@ -269,8 +269,15 @@ pub fn sqlite3_name_from_token(p: &Parse, name: Option<&Token>) -> Option<String
 /// `sqlite3IdListAppend(pParse, pList, pToken)`: append a new element to the given IdList.
 /// Create a new IdList if need be.
 pub fn sqlite3_id_list_append(p: &mut Parse, list: IdListId, token: &Token) -> IdListId {
-    let name = sqlite3_name_from_token(p, Some(token)).unwrap_or_default();
-    sqlite3_id_list_append_str(p, list, name)
+    let name = sqlite3_name_from_token(p, Some(token));
+    let has_name = name.is_some();
+    let list = sqlite3_id_list_append_str(p, list, name.unwrap_or_default());
+    if p.in_rename_object() && has_name && list.nn() {
+        // "sqlite3RenameTokenMap(pParse, (void*)pList->a[i].zName, pToken)"
+        let i = p.a_idlist[list.ix()].a.len() as u32 - 1;
+        crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::IdName(list, i), token);
+    }
+    list
 }
 
 /// [`sqlite3_id_list_append`] with the name given as a string (`sqlite3IdListAppend(pParse,
@@ -415,6 +422,16 @@ pub fn sqlite3_src_list_append_from_term(
         return SrcListId::NULL;
     }
     let i = p.src(list).a.len() - 1;
+    if p.in_rename_object() && p.src(list).a[i].z_name.is_some() {
+        // "Token *pToken = (ALWAYS(pDatabase) && pDatabase->z) ? pDatabase : pTable;"
+        let tok = match database {
+            Some(d) if d.z != Token::NO_Z => Some(*d),
+            _ => table.copied(),
+        };
+        if let Some(tok) = tok {
+            crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::SrcName(list, i as u32), &tok);
+        }
+    }
     if alias.n != 0 {
         let a = sqlite3_name_from_token(p, Some(alias));
         p.srcm(list).a[i].z_alias = a;

@@ -252,6 +252,11 @@ pub fn sqlite3_start_table(
         ..Table::default()
     });
     p.p_new_table = tab;
+    if p.in_rename_object() {
+        // "if( IN_RENAME_OBJECT ){ sqlite3RenameTokenMap(pParse, (void*)zName, pName); }"
+        let name = p.s_name_token;
+        crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::TableName(tab), &name);
+    }
 
     // Begin generating the code that will insert the table record into the schema table.
     // (The parse of sqlite3_declare_vtab() runs on a Parse object of its own in C whose
@@ -283,7 +288,9 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
         p.error_msg(msg);
         return;
     }
-    sqlite3_dequote_token(p, &mut s_name);
+    if !p.in_rename_object() {
+        sqlite3_dequote_token(p, &mut s_name);
+    }
 
     // Because keywords GENERATE ALWAYS can be converted into identifiers by the parser, we
     // need to check to see if the datatype ends with "GENERATED ALWAYS".
@@ -322,6 +329,11 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
         }
     }
 
+    if p.in_rename_object() {
+        // "if( IN_RENAME_OBJECT ) sqlite3RenameTokenMap(pParse, (void*)z, &sName);"
+        let i_col = p.tab(tab).a_col.len() as u32;
+        crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::ColumnName(tab, i_col), &s_name);
+    }
     let z = sqlite3_dequote(p.tok_str(&s_name));
     if !p.tab(tab).a_col.is_empty() && crate::resolve::sqlite3_column_index(p, tab, &z) >= 0 {
         p.error_msg(format!("duplicate column name: {z}"));
@@ -430,6 +442,9 @@ pub fn sqlite3_add_default_value(p: &mut Parse, e: ExprId, z_start: usize, z_end
         let dflt = sqlite3_expr_dup(p, x, EXPRDUP_REDUCE);
         sqlite3_column_set_expr(p, tab, i_col, dflt);
     }
+    if p.in_rename_object() {
+        crate::rename::sqlite3_rename_expr_unmap(p, e);
+    }
 }
 
 /// `makeColumnPartOfPrimaryKey(pParse, pCol)`: make sure the given column is flagged as a
@@ -524,6 +539,13 @@ pub fn sqlite3_add_primary_key(p: &mut Parse, list: ExprListId, on_error: i32, a
         && p.tab(tab).a_col[i_col as usize].e_c_type == COLTYPE_INTEGER as u8
         && sort_order != SQLITE_SO_DESC
     {
+        if p.in_rename_object() && list.nn() {
+            // "sqlite3RenameTokenRemap(pParse, &pTab->iPKey, pCExpr)"
+            let c_expr = crate::expr::sqlite3_expr_skip_collate(p, p.l(list).a[0].p_expr);
+            crate::rename::sqlite3_rename_token_remap(
+                p, Some(crate::rename::RenameKey::TablePk(tab)), crate::rename::RenameKey::Expr(c_expr),
+            );
+        }
         {
             let t = p.tabm(tab);
             t.i_p_key = i_col as i16;
@@ -575,7 +597,8 @@ pub fn sqlite3_add_check_constraint(p: &mut Parse, check: ExprId, z_start: usize
 /// parsed table column to the CollSeq given.
 pub fn sqlite3_add_collate_type(p: &mut Parse, tok: &Token) {
     let tab = p.p_new_table;
-    if tab.is_null() {
+    // "if( (p = pParse->pNewTable)==0 || IN_RENAME_OBJECT ) return;"
+    if tab.is_null() || p.in_rename_object() {
         return;
     }
     let i = p.tab(tab).a_col.len() - 1;
@@ -697,6 +720,13 @@ pub fn sqlite3_create_foreign_key(p: &mut Parse, from_col: ExprListId, to: &Toke
     } else {
         n_col = p.l(from_col).a.len();
     }
+    // (the foreign key's identity for rename tokens: how many the table had before it, as
+    // the list is extended at its head)
+    let fk_ord = p.tab(tab).p_fkey.len() as u32;
+    if p.in_rename_object() {
+        // "sqlite3RenameTokenMap(pParse, (void*)z, pTo)" for pFKey->zTo
+        crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::FkTo(tab, fk_ord), to);
+    }
     let mut fk = FKey {
         z_to: sqlite3_dequote(p.tok_str(to)),
         a_col: Vec::with_capacity(n_col),
@@ -710,7 +740,17 @@ pub fn sqlite3_create_foreign_key(p: &mut Parse, from_col: ExprListId, to: &Toke
             let name = p.l(from_col).a[i].z_e_name.clone().unwrap_or_default();
             let j = p.tab(tab).a_col.iter().position(|c| c.z_cn_name.eq_ignore_ascii_case(&name));
             match j {
-                Some(j) => fk.a_col.push((j as i32, None)),
+                Some(j) => {
+                    fk.a_col.push((j as i32, None));
+                    if p.in_rename_object() {
+                        // "sqlite3RenameTokenRemap(pParse, &pFKey->aCol[i], pFromCol->a[i].zEName)"
+                        crate::rename::sqlite3_rename_token_remap(
+                            p,
+                            Some(crate::rename::RenameKey::FkCol(tab, fk_ord, i as u32)),
+                            crate::rename::RenameKey::EName(from_col, i as u32),
+                        );
+                    }
+                }
                 None => {
                     p.error_msg(format!("unknown column \"{name}\" in foreign key definition"));
                     return;
@@ -721,6 +761,14 @@ pub fn sqlite3_create_foreign_key(p: &mut Parse, from_col: ExprListId, to: &Toke
     if to_col.nn() {
         for i in 0..n_col {
             fk.a_col[i].1 = p.l(to_col).a[i].z_e_name.clone();
+            if p.in_rename_object() {
+                // "sqlite3RenameTokenRemap(pParse, z, pToCol->a[i].zEName)"
+                crate::rename::sqlite3_rename_token_remap(
+                    p,
+                    Some(crate::rename::RenameKey::FkToCol(tab, fk_ord, i as u32)),
+                    crate::rename::RenameKey::EName(to_col, i as u32),
+                );
+            }
         }
     }
     // Link the foreign key to the table as the last step: pFKey->pNextFrom = p->u.tab.pFKey
@@ -858,6 +906,13 @@ fn convert_to_without_rowid_table(p: &mut Parse, tab: TableId) {
         let name = p.tab(tab).a_col[p.tab(tab).i_p_key as usize].z_cn_name.clone();
         let e = sqlite3_expr_alloc_str(p, TK_ID, Some(&name), 0);
         let list = sqlite3_expr_list_append(p, ExprListId::NULL, e);
+        if p.in_rename_object() {
+            // "sqlite3RenameTokenRemap(pParse, pList->a[0].pExpr, &pTab->iPKey)"
+            let e0 = p.l(list).a[0].p_expr;
+            crate::rename::sqlite3_rename_token_remap(
+                p, Some(crate::rename::RenameKey::Expr(e0)), crate::rename::RenameKey::TablePk(tab),
+            );
+        }
         p.lm(list).a[0].sort_flags = p.i_pk_sort_order;
         p.tabm(tab).i_p_key = -1;
         let key_conf = p.tab(tab).key_conf as i32;
@@ -1152,6 +1207,24 @@ pub fn sqlite3_create_view(
     is_temp: bool,
     no_err: bool,
 ) {
+    create_view_body(p, begin, name1, name2, c_names, select, is_temp, no_err);
+    // create_view_fail: "if( IN_RENAME_OBJECT ){ sqlite3RenameExprlistUnmap(pParse, pCNames); }"
+    if p.in_rename_object() {
+        crate::rename::sqlite3_rename_exprlist_unmap(p, c_names);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_view_body(
+    p: &mut Parse,
+    begin: Option<&Token>,
+    name1: &Token,
+    name2: &Token,
+    c_names: ExprListId,
+    select: SelectId,
+    is_temp: bool,
+    no_err: bool,
+) {
     if p.n_var > 0 {
         p.error_msg("parameters are not allowed in views");
         return;
@@ -1182,7 +1255,8 @@ pub fn sqlite3_create_view(
     // string - which means that they will persist after the current sqlite3_exec() call
     // returns.
     p.sm(select).sel_flags |= SF_View;
-    let dup = sqlite3_select_dup(p, select, EXPRDUP_REDUCE);
+    // "if( IN_RENAME_OBJECT ){ p->u.view.pSelect = pSelect; ... }else{ ...SelectDup... }"
+    let dup = if p.in_rename_object() { select } else { sqlite3_select_dup(p, select, EXPRDUP_REDUCE) };
     let check = sqlite3_expr_list_dup(p, c_names, EXPRDUP_REDUCE);
     {
         let t = p.tabm(tab);
