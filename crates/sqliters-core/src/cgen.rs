@@ -1947,7 +1947,7 @@ pub(crate) fn is_explain(sql: &str) -> bool {
 /// SQLITE_LIMIT_LENGTH.
 fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_limit: i32) {
     use sqliters_codegen::consts::{
-        SQLITE_LIMIT_COMPOUND_SELECT, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
+        SQLITE_LIMIT_COMPOUND_SELECT, SQLITE_LIMIT_CTES, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
         SQLITE_LIMIT_PARSER_DEPTH, SQLITE_LIMIT_SCHEMA, SQLITE_LIMIT_SQL_LENGTH,
         SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_VDBE_OP,
     };
@@ -1959,6 +1959,7 @@ fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_li
         SQLITE_LIMIT_VARIABLE_NUMBER,
         SQLITE_LIMIT_PARSER_DEPTH,
         SQLITE_LIMIT_SCHEMA,
+        SQLITE_LIMIT_CTES,
     ] {
         db.a_limit[id as usize] = db_set.c_limits[id as usize];
     }

@@ -502,7 +502,7 @@ pub struct ShellState {
     /// by `.dbconfig`; index = position in the `.dbconfig` list).
     pub dbcfg_shadow: [i32; 21],
     /// Shell-side copies of `sqlite3_limit` values the engine has no setting for.
-    pub limits: [i32; 15],
+    pub limits: [i32; 16],
     #[cfg(unix)]
     pub fsdir_max_length: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pub exit_code: Option<i32>,

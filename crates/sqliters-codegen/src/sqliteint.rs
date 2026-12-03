@@ -59,8 +59,8 @@ pub type Bitmask = u64;
 
 /// `BMS`: the number of bits in a Bitmask
 pub const BMS: i32 = 64;
-/// `SQLITE_N_LIMIT`: `SQLITE_LIMIT_TRIGGER_STEPS+1`
-pub const SQLITE_N_LIMIT: i32 = SQLITE_LIMIT_TRIGGER_STEPS + 1;
+/// `SQLITE_N_LIMIT`: `SQLITE_LIMIT_CTES+1`
+pub const SQLITE_N_LIMIT: i32 = SQLITE_LIMIT_CTES + 1;
 
 /// `EP_Propagate`: the properties that automatically propagate upward into parent nodes.
 pub const EP_Propagate: u32 = EP_Collate | EP_Subquery | EP_HasFunc;
@@ -1442,6 +1442,7 @@ impl<'a> Db<'a> {
         a_limit[SQLITE_LIMIT_PARSER_DEPTH as usize] = 2500;
         a_limit[SQLITE_LIMIT_SCHEMA as usize] = 10_000_000;
         a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = 65000;
+        a_limit[SQLITE_LIMIT_CTES as usize] = 50000; // SQLITE_MAX_CTES
         Db {
             err_byte_offset: -1,
             n_vdbe_exec: 0,

@@ -2933,15 +2933,15 @@ fn c_stat_names(slot: &DbSlot) -> std::collections::HashSet<String> {
 }
 
 /// `SQLITE_N_LIMIT`
-pub(crate) const SQLITE_N_LIMIT: usize = 15;
+pub(crate) const SQLITE_N_LIMIT: usize = 16;
 /// The default `db->aLimit[]` of the reference build (`aHardLimit[]` of main.c, with
 /// SQLITE_DEFAULT_WORKER_THREADS 0).
 pub(crate) const SQLITE_LIMIT_DEFAULTS: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 0,
-    2500, 10_000_000, 65_000,
+    2500, 10_000_000, 65_000, 50_000,
 ];
 /// `aHardLimit[]` of main.c.
 pub(crate) const SQLITE_LIMIT_HARD: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 8,
-    2500, 10_000_000, 65_000,
+    2500, 10_000_000, 65_000, 50_000,
 ];

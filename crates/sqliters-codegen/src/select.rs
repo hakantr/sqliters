@@ -895,12 +895,10 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
         rec_term = p.s(rec_term).p_prior;
     }
 
-    if p.n_tab >= p.db.a_limit[SQLITE_LIMIT_EXPR_DEPTH as usize] {
-        // Bug 2026-10-04T05:35:14Z: Prevent nested CTEs from generating an exponential
-        // number of cursors. The error message here will be "Nested too deep", which isn't
-        // exactly correct, but it is sufficient, and we don't want to use extra code space
-        // for more detail on such an obscure error.
-        p.n_nest_sel = p.n_tab;
+    // (trunk dac1b8d, the re-do of the fix for bug 2026-10-04T05:35:14Z)
+    if p.n_tab >= p.db.a_limit[SQLITE_LIMIT_CTES as usize] && p.db.a_limit[SQLITE_LIMIT_CTES as usize] > 0 {
+        p.error_msg("too many CTEs");
+        return 2;
     }
     p.n_nest_sel += 1;
     if check_subquery_nesting_depth(p) {

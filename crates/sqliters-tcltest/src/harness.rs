@@ -6689,7 +6689,8 @@ fn cmd_sqlite3_limit(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclR
         "SQLITE_LIMIT_SCHEMA" => 13,
         "SQLITE_LIMIT_TRIGGER_STEPS" => 14,
         "SQLITE_LIMIT_TOOSMALL" => -1,
-        "SQLITE_LIMIT_TOOBIG" => 15,
+        "SQLITE_LIMIT_CTES" => 15,
+        "SQLITE_LIMIT_TOOBIG" => 16,
         _ => {
             return Err(TclControl::Error(format!("unknown limit type: {limit_name}")));
         }

@@ -57,7 +57,7 @@ pub const DBCFG_DEFAULTS: [i32; 21] = [
     1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-const A_LIMIT: [&str; 15] = [
+const A_LIMIT: [&str; 16] = [
     "length",
     "sql_length",
     "column",
@@ -73,8 +73,9 @@ const A_LIMIT: [&str; 15] = [
     "worker_threads",
     "schema",
     "trigger_steps",
+    "ctes", // (trunk dac1b8d)
 ];
-pub const LIMIT_DEFAULTS: [i32; 15] = [
+pub const LIMIT_DEFAULTS: [i32; 16] = [
     1_000_000_000,
     1_000_000_000,
     2000,
@@ -90,6 +91,7 @@ pub const LIMIT_DEFAULTS: [i32; 15] = [
     0,
     10_000_000,
     65000,
+    50000,
 ];
 
 /// `optionMatch()`.
@@ -1763,7 +1765,7 @@ fn dot_cmd_safe(p: &mut ShellState) -> i32 {
     0
 }
 
-use sqliters::core::misc_ext::optname::{OPT_NAMES, optimization_mask, optimization_name};
+use sqliters::core::misc_ext::optname::{optimization_mask, optimization_name};
 
 /// `.testctrl` (shell.c.in:13345): `sqlite3_test_control()` operations. The engine behind this
 /// shell has the optimizations control; the others are reported as not supported.
@@ -3129,7 +3131,7 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
     );
     // run_schema_dump_query(): on SQLITE_CORRUPT the query is run again with "ORDER BY
     // rowid DESC" appended
-    let mut run = |p: &mut ShellState, q: &str| -> Result<(), sqliters::SqliteError> {
+    let run = |p: &mut ShellState, q: &str| -> Result<(), sqliters::SqliteError> {
         for r in query_text(p.db(), q)? {
             let (Some(name), Some(ty), Some(sq)) = (
                 r.first().cloned().flatten(),
@@ -5032,7 +5034,7 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
 fn limit_access(p: &mut ShellState, i: usize, set: Option<i32>) -> i32 {
     // shell.c's aLimit[]: display order, with each name's SQLITE_LIMIT_* code. `.limit` calls
     // sqlite3_limit() on the connection (which caps and clamps the value) and reads it back.
-    const LIMIT_CODE: [i32; 15] = [0, 1, 2, 3, 12, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14];
+    const LIMIT_CODE: [i32; 16] = [0, 1, 2, 3, 12, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15];
     let code = LIMIT_CODE[i];
     let db = p.db();
     if let Some(v) = set {
