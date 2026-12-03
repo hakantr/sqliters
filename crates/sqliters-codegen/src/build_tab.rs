@@ -2609,7 +2609,10 @@ fn value_from_expr(p: &Parse, mut e: ExprId, affinity: u8) -> Option<Value> {
     if op == TK_CAST {
         let z_type = p.e(e).tok().to_owned();
         let (aff, _) = sqlite3_affinity_type_sz(&z_type);
-        let v = value_from_expr(p, p.e(e).p_left, aff)?;
+        // (trunk 00658c7) "valueFromExpr(db, pExpr->pLeft, enc, SQLITE_AFF_BLOB, ...)": the
+        // cast to the type comes before the column affinity
+        let v = value_from_expr(p, p.e(e).p_left, SQLITE_AFF_BLOB)?;
+        let _ = aff;
         // sqlite3VdbeMemCast(*ppVal, aff, enc); sqlite3ValueApplyAffinity(*ppVal, affinity, enc)
         let v = sqliters_vdbe::eval_cast(v, &z_type);
         return Some(apply_affinity(v, affinity));
