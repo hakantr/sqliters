@@ -29,6 +29,7 @@ pub mod merge;
 pub mod parse;
 pub mod parse_tables;
 pub mod pragma;
+pub mod rename;
 pub mod resolve;
 pub mod schema;
 pub mod select;

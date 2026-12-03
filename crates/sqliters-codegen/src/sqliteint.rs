@@ -1521,6 +1521,8 @@ pub struct Parse<'a> {
     pub explain: u8,
     /// PARSE_MODE_XXX constant
     pub e_parse_mode: u8,
+    /// `pRename`: the RenameToken list of PARSE_MODE_RENAME (the head is the last element)
+    pub p_rename: Vec<crate::rename::RenameToken>,
     /// Expression tree height of current sub-select
     pub n_height: i32,
     /// Address of current OP_Explain opcode
@@ -1730,6 +1732,7 @@ impl<'a> Parse<'a> {
             a_vnbmc: [0; SQLITE_VNBMC as usize],
             explain: 0,
             e_parse_mode: PARSE_MODE_NORMAL as u8,
+            p_rename: Vec::new(),
             n_height: 0,
             addr_explain: 0,
             p_v_list: VList::default(),
