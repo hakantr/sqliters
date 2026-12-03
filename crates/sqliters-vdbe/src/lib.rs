@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analyze_c;
+pub mod alter_c;
 pub mod attach_c;
 mod func_c;
 pub mod functions;

@@ -115,6 +115,11 @@ pub trait VdbeHost {
     fn detach(&mut self, _z_name: &str) -> Result<()> {
         Err(internal("vdbe: sqlite_detach needs the connection"))
     }
+    /// The SQL functions of alter.c ([`crate::alter_c`]): `name` is the function, `args` its
+    /// arguments. They read the connection's schema (`sqlite3_context_db_handle()`).
+    fn alter_function(&mut self, _name: &str, _args: &[Mem]) -> Result<Mem> {
+        Err(internal("vdbe: the functions of alter.c need the connection"))
+    }
     /// OP_JournalMode with a new mode (`eNew` = P3, a PAGER_JOURNALMODE_* value): change the
     /// journal mode of database `i_db` and return the name of the mode it ends with.
     fn set_journal_mode(&mut self, _i_db: usize, _e_new: i32) -> Result<&'static str> {
@@ -6989,6 +6994,10 @@ impl Vdbe {
                         let z_name = crate::attach_c::value_text(&self.a_mem[p2]).unwrap_or_default();
                         host.detach(&z_name)?;
                         out = Mem::null();
+                    } else if crate::alter_c::is_alter_function(func) {
+                        // renameColumnFunc, renameTableFunc, renameTableTest, dropColumnFunc,
+                        // renameQuotefixFunc (alter.c)
+                        out = host.alter_function(&func.name, &self.a_mem[p2..p2 + argc])?;
                     } else if let Some(callback) = &func.vtab_scalar {
                         let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc]
                             .iter().map(Mem::to_runtime_value).collect();

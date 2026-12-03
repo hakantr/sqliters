@@ -10,7 +10,7 @@ pub const ATTACH_FUNC: i64 = i64::MIN + 0x4154_5441; // "ATTA"
 pub const DETACH_FUNC: i64 = i64::MIN + 0x4445_5441; // "DETA"
 
 /// `sqlite3_value_text(argv[i])`: `None` for NULL.
-pub(crate) fn value_text(m: &Mem) -> Option<String> {
+pub fn value_text(m: &Mem) -> Option<String> {
     if m.flags & MEM_NULL != 0 {
         return None;
     }

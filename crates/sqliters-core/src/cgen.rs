@@ -1062,6 +1062,70 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
     result
 }
 
+/// Run one of alter.c's SQL functions ([`sqliters_vdbe::alter_c`]) on the connection state `st`:
+/// the code generator's port (`sqliters_codegen::rename`) parses the schema SQL against the
+/// current schema (C: `sqlite3_context_db_handle(context)`).
+pub(crate) fn run_alter_function(
+    st: &DbState<'_>,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+    name: &str,
+    args: &[sqliters_vdbe::vdbemem::Mem],
+) -> sqliters_types::Result<sqliters_vdbe::vdbemem::Mem> {
+    use sqliters_codegen::rename::{FuncArg, FuncOutcome};
+    use sqliters_vdbe::vdbemem::Mem;
+    let host = EngineHost {
+        bindings: PrepareBindings::Unbound,
+        function_list_authorization: None,
+        functions,
+        collations,
+        db_set: st.db_set,
+        busy_timeout: None,
+        wal_autocheckpoint: 0,
+        default_locking_mode: 0,
+        explain_file_control: false,
+        schema_loaded: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: true,
+        deferred_vtab_connect: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture: None,
+        imposters: std::cell::OnceCell::new(),
+    };
+    let db = make_db_from(st, &host);
+    // sqlite3_value_text(argv[i]) and sqlite3_value_int(argv[i])
+    let argv: Vec<FuncArg> = args
+        .iter()
+        .map(|m| FuncArg { text: sqliters_vdbe::attach_c::value_text(m), int: i64::from(m.int_value() as i32) })
+        .collect();
+    let outcome = if name.eq_ignore_ascii_case("sqlite_rename_column") {
+        sqliters_codegen::rename::sqlite_rename_column(db, &argv)
+    } else if name.eq_ignore_ascii_case("sqlite_rename_table") {
+        sqliters_codegen::rename::sqlite_rename_table(db, &argv)
+    } else if name.eq_ignore_ascii_case("sqlite_rename_test") {
+        sqliters_codegen::rename::sqlite_rename_test(db, &argv)
+    } else if name.eq_ignore_ascii_case("sqlite_drop_column") {
+        sqliters_codegen::rename::sqlite_drop_column(db, &argv)
+    } else {
+        sqliters_codegen::rename::sqlite_rename_quotefix(db, &argv)
+    };
+    match outcome {
+        FuncOutcome::Null => Ok(Mem::null()),
+        FuncOutcome::Text(t) => Ok(Mem::from_value(&Value::Text(t))),
+        FuncOutcome::Int(i) => Ok(Mem::from_value(&Value::Integer(i))),
+        FuncOutcome::Arg(i) => Ok(args[i].clone()),
+        // sqlite3_result_error(context, zErr, -1)
+        FuncOutcome::Error(message) => Err(SqliteError::new(ErrorCode::Error, message)),
+        // sqlite3_result_error_code(context, rc): the message is sqlite3ErrStr(rc)
+        FuncOutcome::ErrorCode(rc) => {
+            Err(SqliteError::with_extended(rc, ErrorCode::from_raw_primary(rc).as_str()))
+        }
+        FuncOutcome::Unsupported(why) => Err(SqliteError::new(
+            ErrorCode::Internal,
+            format!("{name}(): the port does not do this yet ({why})"),
+        )),
+    }
+}
+
 /// Resolve the stored CREATE INDEX in C's rename parse mode using the current schema.
 pub(crate) fn reparse_rename_index(
     ctx: &crate::engine::ExecContext<'_>,
@@ -1323,30 +1387,84 @@ pub(crate) fn prepare_nested_pragma_program_with(
 }
 
 /// The connection state the generator reads (`sqlite3 *db`).
+/// The connection state a code generator `Db` is built from (`make_db`): read from the
+/// connection, or from the execution context of a running statement.
+pub(crate) struct DbState<'s> {
+    pub db_set: &'s crate::db_set::DatabaseSet,
+    pub opt_mask: u32,
+    pub err_byte_offset: i32,
+    pub auto_commit: bool,
+    pub encoding: TextEncoding,
+    pub foreign_keys: bool,
+    pub recursive_triggers: bool,
+    pub count_changes: bool,
+    pub legacy_alter_table: bool,
+    pub has_authorizer: bool,
+    pub length_limit: i32,
+}
+
+impl<'s> DbState<'s> {
+    pub(crate) fn of_inner(inner: &'s ConnectionInner) -> Self {
+        DbState {
+            db_set: &inner.db_set,
+            opt_mask: inner.c_test_optimization_disable_mask,
+            err_byte_offset: inner.c_error_byte_offset,
+            auto_commit: !(inner.explicit_tx || inner.implicit_savepoint_tx),
+            encoding: inner.effective_encoding(),
+            foreign_keys: inner.foreign_keys,
+            recursive_triggers: inner.recursive_triggers,
+            count_changes: inner.count_changes,
+            legacy_alter_table: inner.legacy_alter_table,
+            has_authorizer: inner.authorizer.is_some(),
+            length_limit: inner.runtime.effective_length_limit(),
+        }
+    }
+
+    pub(crate) fn of_ctx(ctx: &'s crate::engine::ExecContext<'_>) -> Self {
+        DbState {
+            db_set: ctx.db_set,
+            opt_mask: 0,
+            err_byte_offset: -1,
+            auto_commit: !(*ctx.explicit_tx || *ctx.implicit_savepoint_tx),
+            encoding: ctx.encoding(),
+            foreign_keys: *ctx.foreign_keys,
+            recursive_triggers: *ctx.recursive_triggers,
+            count_changes: *ctx.count_changes,
+            legacy_alter_table: *ctx.legacy_alter_table,
+            has_authorizer: ctx.authorizer.is_some(),
+            length_limit: ctx.runtime.effective_length_limit(),
+        }
+    }
+}
+
 fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
+    make_db_from(&DbState::of_inner(inner), host)
+}
+
+fn make_db_from<'a>(st: &DbState<'_>, host: &'a EngineHost<'a>) -> Db<'a> {
     let mut db = Db::new(host);
     if host.functions.test_internal_functions {
         db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;
     }
-    db.db_opt_flags = inner.c_test_optimization_disable_mask;
-    db.err_byte_offset = inner.c_error_byte_offset;
-    db.auto_commit = !(inner.explicit_tx || inner.implicit_savepoint_tx);
-    db.enc = match inner.effective_encoding() {
+    db.db_opt_flags = st.opt_mask;
+    db.err_byte_offset = st.err_byte_offset;
+    db.auto_commit = st.auto_commit;
+    db.enc = match st.encoding {
         TextEncoding::Utf8 => 1,
         TextEncoding::Utf16Le => 2,
         TextEncoding::Utf16Be => 3,
     };
-    if !inner.db_set.dqs_dml() {
+    if !st.db_set.dqs_dml() {
         db.flags &= !SQLITE_DqsDML;
     }
-    if !inner.db_set.dqs_ddl() {
+    if !st.db_set.dqs_ddl() {
         db.flags &= !sqliters_codegen::consts::SQLITE_DqsDDL;
     }
     // The flag pragmas (automatic_index, reverse_unordered_selects, short_column_names,
     // full_column_names): the bits that differ from C's default.
-    db.flags ^= inner.db_set.c_flags_toggled();
+    db.flags ^= st.db_set.c_flags_toggled();
     // This flag also has a db_config API: the engine holds its absolute value.
-    if inner.db_set.trusted_schema() {
+    if st.db_set.trusted_schema() {
         db.flags |= SQLITE_TrustedSchema;
     } else {
         db.flags &= !SQLITE_TrustedSchema;
@@ -1358,41 +1476,41 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
         // These bits also have connection APIs. Their absolute values override the
         // pragma mirror, including when db_config clears a previously enabled flag.
         db.flags &= !(SQLITE_CountRows | SQLITE_ForeignKeys | SQLITE_RecTriggers | SQLITE_WriteSchema | SQLITE_NoSchemaError | SQLITE_LegacyFileFmt);
-        if inner.foreign_keys {
+        if st.foreign_keys {
             db.flags |= SQLITE_ForeignKeys;
         }
-        if inner.db_set.legacy_file_format() {
+        if st.db_set.legacy_file_format() {
             db.flags |= SQLITE_LegacyFileFmt;
         }
-        if inner.recursive_triggers {
+        if st.recursive_triggers {
             db.flags |= SQLITE_RecTriggers;
         }
-        if inner.count_changes {
+        if st.count_changes {
             db.flags |= SQLITE_CountRows;
         }
-        if inner.db_set.writable_schema_flag() {
+        if st.db_set.writable_schema_flag() {
             // main.c:1014: DBCONFIG_WRITABLE_SCHEMA controls the same two bits as
             // PRAGMA writable_schema. They must also be cleared together.
             db.flags |= SQLITE_WriteSchema | SQLITE_NoSchemaError;
         }
     }
-    if inner.legacy_alter_table { db.flags |= sqliters_codegen::consts::SQLITE_LegacyAlter; }
-    if inner.db_set.cell_size_check() { db.flags |= sqliters_codegen::consts::SQLITE_CellSizeCk; }
-    if !inner.db_set.cache_spill { db.flags &= !sqliters_codegen::consts::SQLITE_CacheSpill; }
+    if st.legacy_alter_table { db.flags |= sqliters_codegen::consts::SQLITE_LegacyAlter; }
+    if st.db_set.cell_size_check() { db.flags |= sqliters_codegen::consts::SQLITE_CellSizeCk; }
+    if !st.db_set.cache_spill { db.flags &= !sqliters_codegen::consts::SQLITE_CacheSpill; }
     // sqlite3_db_config(SQLITE_DBCONFIG_ENABLE_VIEW / _ENABLE_TRIGGER / _DEFENSIVE)
     {
         use sqliters_codegen::consts::{SQLITE_Defensive, SQLITE_EnableTrigger, SQLITE_EnableView};
-        if inner.db_set.enable_view() {
+        if st.db_set.enable_view() {
             db.flags |= SQLITE_EnableView;
         } else {
             db.flags &= !SQLITE_EnableView;
         }
-        if inner.db_set.enable_trigger() {
+        if st.db_set.enable_trigger() {
             db.flags |= SQLITE_EnableTrigger;
         } else {
             db.flags &= !SQLITE_EnableTrigger;
         }
-        if inner.db_set.defensive() {
+        if st.db_set.defensive() {
             db.flags |= SQLITE_Defensive;
         } else {
             db.flags &= !SQLITE_Defensive;
@@ -1405,20 +1523,20 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
             SQLITE_LIMIT_TRIGGER_DEPTH, SQLITE_LIMIT_TRIGGER_STEPS,
         };
         let clamp = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
-        db.a_limit[SQLITE_LIMIT_COLUMN as usize] = clamp(inner.db_set.column_limit());
-        db.a_limit[SQLITE_LIMIT_EXPR_DEPTH as usize] = clamp(inner.db_set.expr_depth_limit());
-        db.a_limit[SQLITE_LIMIT_FUNCTION_ARG as usize] = clamp(inner.db_set.function_arg_limit());
-        db.a_limit[SQLITE_LIMIT_TRIGGER_DEPTH as usize] = clamp(inner.db_set.trigger_depth_limit());
-        db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = clamp(inner.db_set.trigger_steps_limit());
-        fill_c_limits(&mut db, &inner.db_set, inner.runtime.effective_length_limit());
+        db.a_limit[SQLITE_LIMIT_COLUMN as usize] = clamp(st.db_set.column_limit());
+        db.a_limit[SQLITE_LIMIT_EXPR_DEPTH as usize] = clamp(st.db_set.expr_depth_limit());
+        db.a_limit[SQLITE_LIMIT_FUNCTION_ARG as usize] = clamp(st.db_set.function_arg_limit());
+        db.a_limit[SQLITE_LIMIT_TRIGGER_DEPTH as usize] = clamp(st.db_set.trigger_depth_limit());
+        db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = clamp(st.db_set.trigger_steps_limit());
+        fill_c_limits(&mut db, st.db_set, st.length_limit);
     }
-    db.x_auth = inner.authorizer.is_some();
-    db.n_analysis_limit = inner.db_set.analysis_limit();
-    db.a_limit[sqliters_codegen::consts::SQLITE_LIMIT_WORKER_THREADS as usize] = inner.db_set.worker_threads_limit;
-    db.case_sensitive_like = inner.db_set.c_case_sensitive_like();
-    db.schema_not_loaded = inner.db_set.c_prepare_unloaded();
-    db.encoding_fixed = inner.db_set.c_encoding_fixed();
-    db.a_db = database_infos(&inner.db_set);
+    db.x_auth = st.has_authorizer;
+    db.n_analysis_limit = st.db_set.analysis_limit();
+    db.a_limit[sqliters_codegen::consts::SQLITE_LIMIT_WORKER_THREADS as usize] = st.db_set.worker_threads_limit;
+    db.case_sensitive_like = st.db_set.c_case_sensitive_like();
+    db.schema_not_loaded = st.db_set.c_prepare_unloaded();
+    db.encoding_fixed = st.db_set.c_encoding_fixed();
+    db.a_db = database_infos(st.db_set);
     db
 }
 

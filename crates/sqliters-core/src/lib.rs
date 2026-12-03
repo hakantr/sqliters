@@ -4849,44 +4849,9 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.functions.test_internal_functions = !inner.functions.test_internal_functions;
-        // (INTERNAL_FUNCTION sqlite_rename_table: alter.c renameTableFunc)
-        if inner.functions.test_internal_functions {
-            inner.functions.register_scalar(
-                "sqlite_rename_table",
-                Some(7),
-                FunctionFlags::DETERMINISTIC,
-                |args| {
-                    let vals: Vec<Value> = args.iter().map(|a| a.value.clone()).collect();
-                    engine::rename_table_internal_function(&vals).map(RuntimeValue::plain)
-                },
-            );
-            inner.functions.register_scalar(
-                "sqlite_rename_column",
-                Some(9),
-                FunctionFlags::DETERMINISTIC,
-                |_| {
-                    Err(SqliteError::new(
-                        ErrorCode::Internal,
-                        "__sqliters_builtin_rename_column__",
-                    ))
-                },
-            );
-            inner.functions.register_scalar(
-                "sqlite_rename_quotefix",
-                Some(2),
-                FunctionFlags::DETERMINISTIC,
-                |_| {
-                    Err(SqliteError::new(
-                        ErrorCode::Internal,
-                        "__sqliters_builtin_rename_quotefix__",
-                    ))
-                },
-            );
-        } else {
-            inner.functions.unregister_scalar("sqlite_rename_quotefix", Some(2));
-            inner.functions.unregister_scalar("sqlite_rename_table", Some(7));
-            inner.functions.unregister_scalar("sqlite_rename_column", Some(9));
-        }
+        // (C registers no application function: SQLITE_TESTCTRL_INTERNAL_FUNCTIONS only sets
+        // DBFLAG_InternalFunc, which lets ordinary SQL resolve the internal FuncDefs, alter.c's
+        // among them)
         Ok(())
     }
 

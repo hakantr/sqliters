@@ -2340,11 +2340,6 @@ fn read_machine_program(
                 trace(&format!("fallback: {why}"), raw_sql);
                 return Ok(None);
             }
-            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_quotefix"))) {
-                // (evaluated by the engine's executor, not by the function library)
-                trace("fallback: sqlite_rename_column() / sqlite_rename_quotefix()", raw_sql);
-                return Ok(None);
-            }
             if p.n_var as usize != n_param {
                 trace("fallback: parameter numbering", raw_sql);
                 return Ok(None);
@@ -2815,10 +2810,6 @@ pub(crate) fn machine_write_program(
                 trace(&format!("fallback: {why}"), raw_sql);
                 return (WriteRoute::Engine, loaded);
             }
-            if p.a_op.iter().any(|op| matches!(&op.p4, P4::FuncCtx(c) if c.p_func.name.eq_ignore_ascii_case("sqlite_rename_column") || c.p_func.name.eq_ignore_ascii_case("sqlite_rename_quotefix"))) {
-                trace("fallback: sqlite_rename_column() / sqlite_rename_quotefix()", raw_sql);
-                return (WriteRoute::Engine, loaded);
-            }
             // (a virtual table the program scans gets C's idxNum / idxStr / argv through
             // VirtualCursor::filter_c: every module of the engine takes C's plan there, D35)
             if p.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_RowCell) {
@@ -3266,6 +3257,18 @@ macro_rules! host_common {
 }
 
 impl VdbeHost for MachineHost<'_> {
+    /// alter.c's SQL functions on the connection's schema
+    fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
+        let inner = &*self.inner;
+        crate::cgen::run_alter_function(
+            &crate::cgen::DbState::of_inner(inner),
+            &inner.functions,
+            &inner.collations,
+            name,
+            args,
+        )
+    }
+
     /// `sqlite3ExpirePreparedStatements(db, iCode)` (OP_Expire with P1 0)
     fn expire_prepared_statements(&mut self, advisory: bool) {
         if advisory {
@@ -3473,6 +3476,12 @@ impl WriteHost<'_, '_> {
 }
 
 impl VdbeHost for WriteHost<'_, '_> {
+    /// alter.c's SQL functions on the connection's schema
+    fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
+        let ctx = &*self.ctx;
+        crate::cgen::run_alter_function(&crate::cgen::DbState::of_ctx(ctx), ctx.functions, ctx.collations, name, args)
+    }
+
     fn limit_length(&self) -> i32 {
         self.ctx.runtime.effective_length_limit()
     }
