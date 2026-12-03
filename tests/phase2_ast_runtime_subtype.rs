@@ -5008,21 +5008,23 @@ fn group65_foreign_key_actions_use_child_text_affinity_for_old_parent_parameters
             } else {
                 "UPDATE parent SET a='East',b=8 WHERE a='north' AND b=7"
             };
-            let error = db.execute(statement).expect_err(action);
-            assert_eq!(error.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
-            let rows = db.query("SELECT a,b FROM child ORDER BY id", &[]).unwrap();
-            assert_eq!(rows.rows[0].values(), &[Value::Text("north".into()), Value::Text("007".into())]);
-            assert_eq!(rows.rows[1].values(), &[Value::Text("NORTH".into()), Value::Text("7".into())]);
-            assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
-
-            db.execute("UPDATE child SET b='7' WHERE id=1").unwrap();
-            db.execute(statement).unwrap();
-            let rows = db.query("SELECT a,b FROM child WHERE id=1", &[]).unwrap();
+            // Trunk 5af112c8 (fkParentChildEq): the parent column b is INTEGER, so
+            // the child TEXT key '007' is compared by the parent affinity and equals
+            // the parent key 7. Children 1 ('007') and 2 ('7') both take the action;
+            // before, only child 2 matched and the statement failed on child 1.
+            db.execute(statement).expect(action);
+            let rows = db.query("SELECT id,a,b FROM child ORDER BY id", &[]).unwrap();
+            let untouched = [Value::Integer(3), Value::Text("south".into()), Value::Text("9".into())];
             if let Some((a, b)) = expected {
                 let value = |text: Option<&str>| text.map_or(Value::Null, |s| Value::Text(s.into()));
-                assert_eq!(rows.rows[0].values(), &[value(a), value(b)]);
+                assert_eq!(rows.rows.len(), 3, "{encoding} {event} {action}");
+                for (index, id) in [(0, 1), (1, 2)] {
+                    assert_eq!(rows.rows[index].values(), &[Value::Integer(id), value(a), value(b)]);
+                }
+                assert_eq!(rows.rows[2].values(), &untouched);
             } else {
-                assert!(rows.rows.is_empty());
+                assert_eq!(rows.rows.len(), 1, "{encoding} {event} {action}");
+                assert_eq!(rows.rows[0].values(), &untouched);
             }
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
         }
@@ -5130,8 +5132,6 @@ fn group64_registered_builtin_worker_sort_preserves_tied_key_groups() {
 
 #[test]
 fn group65_fk_action_numeric_child_preserves_sqlite_constraint_counter() {
-    use sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY;
-
     for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         for deferred in [false, true] {
             let db = Connection::open_in_memory().unwrap();
@@ -5149,24 +5149,24 @@ fn group65_fk_action_numeric_child_preserves_sqlite_constraint_counter() {
             .unwrap();
             let child_key = || db.query("SELECT b FROM child WHERE id=1", &[]).unwrap()
                 .rows[0].get_i64(0).unwrap();
+            // Trunk 5af112c8 (fkParentChildEq, fkey.c): a numeric child key compared
+            // with a TEXT parent key uses the parent affinity, so child 7 matches only
+            // parent '7'. Rewriting parent '007' is no FK violation and the child keeps 7.
             let update = "UPDATE parent SET b='8' WHERE a='north' AND b='007'";
-            let error = if deferred {
+            if deferred {
                 db.execute_batch("BEGIN").unwrap();
                 db.execute(update).unwrap();
-                assert_eq!(child_key(), 8);
+                assert_eq!(child_key(), 7);
                 assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
-                let error = db.execute("COMMIT").unwrap_err();
-                assert!(!db.is_autocommit());
-                db.execute_batch("ROLLBACK").unwrap();
-                error
+                db.execute("COMMIT").unwrap();
+                assert!(db.is_autocommit());
             } else {
-                db.execute(update).unwrap_err()
-            };
-            assert_eq!(error.extended_code, SQLITE_CONSTRAINT_FOREIGNKEY);
+                db.execute(update).unwrap();
+            }
             assert_eq!(child_key(), 7);
 
-            db.execute("UPDATE parent SET b='8' WHERE a='north' AND b='7'").unwrap();
-            assert_eq!(child_key(), 8);
+            db.execute("UPDATE parent SET b='9' WHERE a='north' AND b='7'").unwrap();
+            assert_eq!(child_key(), 9);
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
         }
     }
@@ -5279,9 +5279,7 @@ fn group65_qualified_temp_reads_keep_their_program_after_unrelated_main_ddl() {
 
 #[test]
 fn group65_fk_rowid_parent_action_preserves_sqlite_constraint_counter() {
-    use sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY;
-
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(&format!(
             "PRAGMA encoding='{encoding}';
@@ -5301,22 +5299,23 @@ fn group65_fk_rowid_parent_action_preserves_sqlite_constraint_counter() {
                 .get_i64(0)
                 .unwrap()
         };
+        // Trunk 5af112c8 (fkParentChildEq): the numeric child key 7 is compared
+        // with the TEXT parent key by the parent affinity, so it matches only '7'
+        // and rewriting parent '007' neither cascades nor fails at COMMIT.
         db.execute_batch("BEGIN").unwrap();
         db.execute("UPDATE parent SET k='8' WHERE k='007'").unwrap();
-        assert_eq!(child_key(), 8);
+        assert_eq!(child_key(), 7);
         assert!(
             db.query("PRAGMA foreign_key_check", &[])
                 .unwrap()
                 .rows
                 .is_empty()
         );
-        let error = db.execute("COMMIT").unwrap_err();
-        assert_eq!(error.extended_code, SQLITE_CONSTRAINT_FOREIGNKEY);
-        assert!(!db.is_autocommit());
-        db.execute_batch("ROLLBACK").unwrap();
+        db.execute("COMMIT").unwrap();
+        assert!(db.is_autocommit());
         assert_eq!(child_key(), 7);
-        db.execute("UPDATE parent SET k='8' WHERE k='7'").unwrap();
-        assert_eq!(child_key(), 8);
+        db.execute("UPDATE parent SET k='9' WHERE k='7'").unwrap();
+        assert_eq!(child_key(), 9);
     }
 }
 
@@ -5401,14 +5400,13 @@ fn group65_fk_numeric_child_counters_follow_prepared_parent_and_child_repairs() 
             let mut restore_parent = db.prepare("INSERT INTO parent VALUES('007')").unwrap();
             let mut update_child = db.prepare("UPDATE child SET k=9").unwrap();
 
+            // Trunk 5af112c8 (fkParentChildEq): the numeric child 7 matches only
+            // parent '7' (parent affinity), so deleting '007' is no violation.
             db.execute_batch("BEGIN; DELETE FROM parent WHERE k='007'").unwrap();
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
-            let error = db.execute("COMMIT").unwrap_err();
-            assert_eq!(error.extended_code, SQLITE_CONSTRAINT_FOREIGNKEY);
-            assert!(!db.is_autocommit());
-            assert!(matches!(restore_parent.step().unwrap(), StepResult::Done));
             db.execute_batch("COMMIT").unwrap();
             assert!(db.is_autocommit());
+            assert!(matches!(restore_parent.step().unwrap(), StepResult::Done));
 
             db.execute_batch("BEGIN; DELETE FROM parent WHERE k='7'").unwrap();
             let error = db.execute("COMMIT").unwrap_err();
@@ -5432,8 +5430,11 @@ fn group65_fk_numeric_child_counters_follow_prepared_parent_and_child_repairs() 
                  BEGIN;",
             ))
             .unwrap();
+            // Rewriting '007' no longer touches the child (trunk 5af112c8); only the
+            // parent '7' it matches is restricted.
+            db.execute("UPDATE restrictive_parent SET k='8' WHERE k='007'").unwrap();
             let mut operation = db
-                .prepare("UPDATE restrictive_parent SET k='8' WHERE k='007'")
+                .prepare("UPDATE restrictive_parent SET k='9' WHERE k='7'")
                 .unwrap();
             let step_error = operation.step().unwrap_err();
             assert_eq!(step_error.extended_code, SQLITE_CONSTRAINT_TRIGGER);
@@ -5450,9 +5451,7 @@ fn group65_fk_numeric_child_counters_follow_prepared_parent_and_child_repairs() 
 
 #[test]
 fn group65_fk_multiple_child_actions_preserve_sqlite_constraint_counter() {
-    use sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY;
-
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(&format!(
             "PRAGMA encoding='{encoding}';
@@ -5471,13 +5470,14 @@ fn group65_fk_multiple_child_actions_preserve_sqlite_constraint_counter() {
         let numeric = "SELECT k FROM numeric_child WHERE id=1";
         let text = "SELECT k FROM text_child WHERE id=1";
         db.execute_batch("BEGIN").unwrap();
+        // Trunk 5af112c8 (fkParentChildEq): the numeric child 7 does not match
+        // parent '007' (parent affinity), so its SET NULL does not fire here and
+        // the COMMIT succeeds.
         db.execute("DELETE FROM parent WHERE k='007'").unwrap();
-        assert_eq!(value(numeric), Value::Null);
+        assert_eq!(value(numeric), Value::Integer(7));
         assert_eq!(value(text), Value::Text("7".into()));
-        let error = db.execute("COMMIT").unwrap_err();
-        assert_eq!(error.extended_code, SQLITE_CONSTRAINT_FOREIGNKEY);
-        assert!(!db.is_autocommit());
-        db.execute_batch("ROLLBACK").unwrap();
+        db.execute("COMMIT").unwrap();
+        assert!(db.is_autocommit());
         assert_eq!(value(numeric), Value::Integer(7));
         db.execute("DELETE FROM parent WHERE k='7'").unwrap();
         assert_eq!(value(numeric), Value::Null);
@@ -5720,20 +5720,22 @@ fn group65_fk_numeric_child_action_preserves_two_hop_constraint_counter() {
         .unwrap();
         let count = |sql| db.query(sql, &[]).unwrap().rows[0].get_i64(0).unwrap();
 
+        // Trunk 5af112c8 (fkParentChildEq): the numeric child key 7 matches only
+        // parent '7' (parent affinity), so renaming '007' reaches neither child nor
+        // grandchild and the COMMIT succeeds.
         db.execute_batch("BEGIN; UPDATE parent SET k='6' WHERE k='007'").unwrap();
-        assert_eq!(count("SELECT count(*) FROM child WHERE k=6"), 1);
-        assert_eq!(count("SELECT count(*) FROM grandchild WHERE k=9"), 1);
+        assert_eq!(count("SELECT count(*) FROM child WHERE k=6"), 0);
+        assert_eq!(count("SELECT count(*) FROM grandchild WHERE k=9"), 0);
         assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
-        let error = db.execute("COMMIT").unwrap_err();
-        assert_eq!(error.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
-        assert!(!db.is_autocommit());
-        db.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(count("SELECT count(*) FROM parent WHERE k='007'"), 1);
+        db.execute("COMMIT").unwrap();
+        assert!(db.is_autocommit());
+        assert_eq!(count("SELECT count(*) FROM parent WHERE k='007'"), 0);
         assert_eq!(count("SELECT count(*) FROM child WHERE k=7"), 1);
         assert_eq!(count("SELECT count(*) FROM grandchild WHERE k=7"), 1);
 
-        db.execute("UPDATE parent SET k='6' WHERE k='7'").unwrap();
-        assert_eq!(count("SELECT count(*) FROM child WHERE k=6"), 1);
+        // '7' is the parent the child really references; '6' is taken now.
+        db.execute("UPDATE parent SET k='5' WHERE k='7'").unwrap();
+        assert_eq!(count("SELECT count(*) FROM child WHERE k=5"), 1);
         assert_eq!(count("SELECT count(*) FROM grandchild WHERE k=9"), 1);
         assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
         assert_eq!(
@@ -5817,8 +5819,6 @@ fn group64_named_worker_sort_uses_without_rowid_primary_key_and_preserves_ties()
 
 #[test]
 fn group65_fk_without_rowid_child_uses_its_physical_primary_key_set() {
-    use sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY;
-
     for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         for indexed in [false, true] {
             let db = Connection::open_in_memory().unwrap();
@@ -5840,13 +5840,14 @@ fn group65_fk_without_rowid_child_uses_its_physical_primary_key_set() {
                 db.query("SELECT count(*) FROM child", &[]).unwrap().rows[0].get_i64(0).unwrap()
             };
 
+            // Trunk 5af112c8 (fkParentChildEq): the numeric child key 7 matches only
+            // parent '7' (parent affinity), so deleting '007' cascades nothing and
+            // the COMMIT succeeds.
             db.execute_batch("BEGIN").unwrap();
             db.execute("DELETE FROM parent WHERE k='007'").unwrap();
-            assert_eq!(count_children(), 1);
-            let error = db.execute("COMMIT").unwrap_err();
-            assert_eq!(error.extended_code, SQLITE_CONSTRAINT_FOREIGNKEY);
-            assert!(!db.is_autocommit());
-            db.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(count_children(), 3);
+            db.execute("COMMIT").unwrap();
+            assert!(db.is_autocommit());
             assert_eq!(count_children(), 3);
             db.execute("DELETE FROM parent WHERE k='7'").unwrap();
             assert_eq!(count_children(), 1);
@@ -5884,17 +5885,18 @@ fn group65_fk_numeric_child_deep_action_chain_matches_sqlite_counter() {
                     .get_i64(0).unwrap()
             };
 
+            // Trunk 5af112c8 (fkParentChildEq): the numeric child key 7 matches only
+            // parent '7' (parent affinity), so renaming '007' does not cascade and
+            // the COMMIT succeeds; '6' is taken afterwards, hence '5' below.
             db.execute_batch("BEGIN; UPDATE parent SET k='6' WHERE k='007'").unwrap();
-            assert_eq!(last_key(), 6);
+            assert_eq!(last_key(), 7);
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
-            let error = db.execute("COMMIT").unwrap_err();
-            assert_eq!(error.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
-            assert!(!db.is_autocommit());
-            db.execute_batch("ROLLBACK").unwrap();
+            db.execute("COMMIT").unwrap();
+            assert!(db.is_autocommit());
             assert_eq!(last_key(), 7);
 
-            db.execute("UPDATE parent SET k='6' WHERE k='7'").unwrap();
-            assert_eq!(last_key(), 6);
+            db.execute("UPDATE parent SET k='5' WHERE k='7'").unwrap();
+            assert_eq!(last_key(), 5);
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
             assert_eq!(
                 db.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0),
@@ -5992,22 +5994,23 @@ fn group65_fk_two_direct_actions_and_one_nested_action_match_sqlite_counter() {
             .unwrap();
             let count = |sql: &str| db.query(sql, &[]).unwrap().rows[0].get_i64(0).unwrap();
 
+            // Trunk 5af112c8 (fkParentChildEq): the numeric child keys 7 match only
+            // parent '7' (parent affinity), so renaming '007' fires no action and
+            // the COMMIT succeeds; '6' is taken afterwards, hence '5' below.
             db.execute_batch("BEGIN; UPDATE parent SET k='6' WHERE k='007'").unwrap();
-            assert_eq!(count("SELECT count(*) FROM branch_a WHERE k=6"), 1);
-            assert_eq!(count("SELECT count(*) FROM branch_b WHERE k IS NULL"), 1);
-            assert_eq!(count("SELECT count(*) FROM grandchild WHERE k=9"), 1);
+            assert_eq!(count("SELECT count(*) FROM branch_a WHERE k=6"), 0);
+            assert_eq!(count("SELECT count(*) FROM branch_b WHERE k IS NULL"), 0);
+            assert_eq!(count("SELECT count(*) FROM grandchild WHERE k=9"), 0);
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
-            let error = db.execute("COMMIT").unwrap_err();
-            assert_eq!(error.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
-            assert!(!db.is_autocommit());
-            db.execute_batch("ROLLBACK").unwrap();
-            assert_eq!(count("SELECT count(*) FROM parent WHERE k='007'"), 1);
+            db.execute("COMMIT").unwrap();
+            assert!(db.is_autocommit());
+            assert_eq!(count("SELECT count(*) FROM parent WHERE k='007'"), 0);
             assert_eq!(count("SELECT count(*) FROM branch_a WHERE k=7"), 1);
             assert_eq!(count("SELECT count(*) FROM branch_b WHERE k=7"), 1);
             assert_eq!(count("SELECT count(*) FROM grandchild WHERE k=7"), 1);
 
-            db.execute("UPDATE parent SET k='6' WHERE k='7'").unwrap();
-            assert_eq!(count("SELECT count(*) FROM branch_a WHERE k=6"), 1);
+            db.execute("UPDATE parent SET k='5' WHERE k='7'").unwrap();
+            assert_eq!(count("SELECT count(*) FROM branch_a WHERE k=5"), 1);
             assert_eq!(count("SELECT count(*) FROM branch_b WHERE k IS NULL"), 1);
             assert_eq!(count("SELECT count(*) FROM grandchild WHERE k=9"), 1);
             assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
@@ -6021,8 +6024,6 @@ fn group65_fk_two_direct_actions_and_one_nested_action_match_sqlite_counter() {
 
 #[test]
 fn group65_fk_prepared_repair_keeps_counter_with_mixed_actions() {
-    use sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY;
-
     for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(&format!(
@@ -6037,17 +6038,15 @@ fn group65_fk_prepared_repair_keeps_counter_with_mixed_actions() {
         ))
         .unwrap();
 
+        // Trunk 5af112c8 (fkParentChildEq): the numeric child key 7 matches only
+        // parent '7' (parent affinity), so deleting '007' breaks nothing and the
+        // COMMIT succeeds.
         let mut restore = db.prepare("INSERT INTO parent VALUES('007')").unwrap();
         db.execute_batch("BEGIN; DELETE FROM parent WHERE k='007';")
             .unwrap();
-        assert_eq!(
-            db.execute("COMMIT").unwrap_err().extended_code,
-            SQLITE_CONSTRAINT_FOREIGNKEY
-        );
-        assert!(!db.is_autocommit());
-        assert!(matches!(restore.step().unwrap(), StepResult::Done));
         db.execute("COMMIT").unwrap();
         assert!(db.is_autocommit());
+        assert!(matches!(restore.step().unwrap(), StepResult::Done));
         assert!(
             db.query("PRAGMA foreign_key_check", &[])
                 .unwrap()
@@ -6186,8 +6185,6 @@ fn group65_unqualified_join_keeps_each_source_until_reprepare() {
 
 #[test]
 fn group65_fk_sibling_no_action_keeps_counter_during_cascade_and_repair() {
-    use sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY;
-
     for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(&format!(
@@ -6211,13 +6208,12 @@ fn group65_fk_sibling_no_action_keeps_counter_during_cascade_and_repair() {
             db.query("SELECT count(*) FROM text_child", &[]).unwrap().rows[0].get_i64(0),
             Some(0)
         );
-        assert_eq!(
-            db.execute("COMMIT").unwrap_err().extended_code,
-            SQLITE_CONSTRAINT_FOREIGNKEY
-        );
-        assert!(!db.is_autocommit());
-        assert!(matches!(restore.step().unwrap(), StepResult::Done));
+        // Trunk 5af112c8 (fkParentChildEq): the numeric child key 7 matches only
+        // parent '7' (parent affinity), so the NO ACTION sibling is not violated
+        // by deleting '007' and the COMMIT succeeds.
         db.execute("COMMIT").unwrap();
+        assert!(db.is_autocommit());
+        assert!(matches!(restore.step().unwrap(), StepResult::Done));
         assert!(
             db.query("PRAGMA foreign_key_check", &[])
                 .unwrap()
@@ -6420,8 +6416,6 @@ fn group65_right_full_join_keep_outer_sources_until_reprepare() {
 
 #[test]
 fn group65_fk_sibling_restrict_uses_defer_foreign_keys_at_prepare() {
-    use sqliters::types::extended::{SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_TRIGGER};
-
     for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         for defer in [false, true] {
             let db = Connection::open_in_memory().unwrap();
@@ -6440,27 +6434,22 @@ fn group65_fk_sibling_restrict_uses_defer_foreign_keys_at_prepare() {
             .unwrap();
             db.execute_batch("BEGIN").unwrap();
             let delete = "DELETE FROM parent WHERE k='007'";
+            // Trunk 5af112c8 (fkParentChildEq): the numeric child key 7 matches only
+            // parent '7' (parent affinity), so deleting '007' neither trips the
+            // RESTRICT sibling (with or without defer_foreign_keys) nor fails at
+            // COMMIT, and the TEXT sibling cascades.
             if defer {
                 db.execute_batch("PRAGMA defer_foreign_keys=ON").unwrap();
-                db.execute(delete).unwrap();
-                assert_eq!(
-                    db.execute("COMMIT").unwrap_err().extended_code,
-                    SQLITE_CONSTRAINT_FOREIGNKEY
-                );
-                db.execute("INSERT INTO parent VALUES('007')").unwrap();
-            } else {
-                assert_eq!(
-                    db.execute(delete).unwrap_err().extended_code,
-                    SQLITE_CONSTRAINT_TRIGGER
-                );
             }
+            db.execute(delete).unwrap();
             db.execute("COMMIT").unwrap();
+            assert!(db.is_autocommit());
             assert_eq!(
                 db.query("SELECT count(*) FROM text_child", &[])
                     .unwrap()
                     .rows[0]
                     .get_i64(0),
-                Some(i64::from(!defer))
+                Some(0)
             );
             assert!(
                 db.query("PRAGMA foreign_key_check", &[])
@@ -6616,8 +6605,6 @@ fn group65_three_table_inner_join_tracks_its_resolved_schemas() {
 
 #[test]
 fn group65_fk_action_keeps_a_childs_separate_immediate_reference() {
-    use sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY;
-
     for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(&format!(
@@ -6639,17 +6626,17 @@ fn group65_fk_action_keeps_a_childs_separate_immediate_reference() {
             (rows[0].get_i64(0), rows[0].get_i64(1))
         };
 
+        // Trunk 5af112c8 (fkParentChildEq): the numeric child key 7 matches only
+        // parent '7' (parent affinity), so renaming '007' does not cascade and
+        // the COMMIT succeeds; '8' is taken afterwards, hence '9' below.
         db.execute_batch("BEGIN").unwrap();
         db.execute("UPDATE parent SET k='8' WHERE k='007'").unwrap();
-        assert_eq!(keys(), (Some(8), Some(11)));
-        assert_eq!(
-            db.execute("COMMIT").unwrap_err().extended_code,
-            SQLITE_CONSTRAINT_FOREIGNKEY
-        );
-        db.execute_batch("ROLLBACK").unwrap();
         assert_eq!(keys(), (Some(7), Some(11)));
-        db.execute("UPDATE parent SET k='8' WHERE k='7'").unwrap();
-        assert_eq!(keys(), (Some(8), Some(11)));
+        db.execute("COMMIT").unwrap();
+        assert!(db.is_autocommit());
+        assert_eq!(keys(), (Some(7), Some(11)));
+        db.execute("UPDATE parent SET k='9' WHERE k='7'").unwrap();
+        assert_eq!(keys(), (Some(9), Some(11)));
         assert!(
             db.query("PRAGMA foreign_key_check", &[])
                 .unwrap()
@@ -6921,8 +6908,11 @@ fn group65_fk_action_preserves_a_separate_deferred_owner_repair() {
              UPDATE owner SET id=1 WHERE id=2;",
         )
         .unwrap();
-        assert_eq!(db.execute_batch("COMMIT").unwrap_err().extended_code, 787);
-        db.execute_batch("ROLLBACK").unwrap();
+        // Trunk 5af112c8 (fkParentChildEq): the numeric child keys 7 match only
+        // parent '7' (parent affinity), so deleting '007' cascades nothing and the
+        // COMMIT succeeds.
+        db.execute_batch("COMMIT").unwrap();
+        assert!(db.is_autocommit());
         let rows = db.query("SELECT k FROM child ORDER BY id", &[]).unwrap().rows;
         assert_eq!(
             rows.iter().map(|row| row.get_i64(0)).collect::<Vec<_>>(),
@@ -15865,26 +15855,28 @@ fn group65_fk_two_direct_actions_with_two_terminal_actions_match_sqlite_counter(
             ))
             .unwrap();
             let count = |sql: &str| db.query(sql, &[]).unwrap().rows[0].get_i64(0).unwrap();
-            let check_actions = || {
-                assert_eq!(count("SELECT count(*) FROM branch_a WHERE k=6"), 1);
-                assert_eq!(count("SELECT count(*) FROM branch_b WHERE k IS NULL"), 1);
-                assert_eq!(count("SELECT count(*) FROM tail_a WHERE k=10"), 1);
-                assert_eq!(count("SELECT count(*) FROM tail_b WHERE k IS NULL"), 1);
+            let check_actions = |parent_key: i64, fired: i64| {
+                assert_eq!(count(&format!("SELECT count(*) FROM branch_a WHERE k={parent_key}")), fired);
+                assert_eq!(count("SELECT count(*) FROM branch_b WHERE k IS NULL"), fired);
+                assert_eq!(count("SELECT count(*) FROM tail_a WHERE k=10"), fired);
+                assert_eq!(count("SELECT count(*) FROM tail_b WHERE k IS NULL"), fired);
                 assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
             };
 
+            // Trunk 5af112c8 (fkParentChildEq): the numeric child keys 7 match only
+            // parent '7' (parent affinity), so renaming '007' fires no action and
+            // the COMMIT succeeds; '6' is taken afterwards, hence '5' below.
             db.execute_batch("BEGIN; UPDATE parent SET k='6' WHERE k='007'").unwrap();
-            check_actions();
-            let error = db.execute("COMMIT").unwrap_err();
-            assert_eq!(error.extended_code, sqliters::types::extended::SQLITE_CONSTRAINT_FOREIGNKEY);
-            assert!(!db.is_autocommit());
-            db.execute_batch("ROLLBACK").unwrap();
-            for table in ["parent", "branch_a", "branch_b", "tail_a", "tail_b"] {
+            check_actions(6, 0);
+            db.execute("COMMIT").unwrap();
+            assert!(db.is_autocommit());
+            assert_eq!(count("SELECT count(*) FROM parent WHERE k='007'"), 0);
+            for table in ["branch_a", "branch_b", "tail_a", "tail_b"] {
                 assert_eq!(count(&format!("SELECT count(*) FROM {table} WHERE k=7")), 1);
             }
 
-            db.execute("UPDATE parent SET k='6' WHERE k='7'").unwrap();
-            check_actions();
+            db.execute("UPDATE parent SET k='5' WHERE k='7'").unwrap();
+            check_actions(5, 1);
             assert_eq!(
                 db.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0),
                 Some("ok"),
