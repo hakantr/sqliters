@@ -3621,7 +3621,8 @@ impl VirtualTableModule for DbStatModule {
                     }
                 }
             }
-            None => Some("main".to_owned()),
+            // "zDb" stays NULL: the main database (trunk 5af112c keeps the schema by name)
+            None => None,
         };
         ctx.declare_vtab(DBSTAT_SCHEMA)?;
         let _ = ctx.set_vtab_config(VTabConfigOption::DirectOnly);
@@ -3631,19 +3632,21 @@ impl VirtualTableModule for DbStatModule {
 
 #[derive(Debug)]
 struct DbStatTable {
+    /// `StatTable.zDb` (trunk 5af112c): the schema named when the table was created, by name
+    /// (DETACH can renumber schemas); None means "main"
     default_schema: Option<String>,
 }
 
 impl VirtualTable for DbStatTable {
     /// `statBestIndex()` of dbstat.c (3.54.1), used by the port of C's code generator; the
     /// engine's executor plans with [`Self::best_index`].
-    fn best_index_calls(&self, info: &mut VTabIndexInfo, _calls: &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()> {
-        stat_best_index(info)
+    fn best_index_calls(&self, info: &mut VTabIndexInfo, calls: &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()> {
+        stat_best_index(info, Some(calls))
     }
 
     /// The engine's executor plans with C's statBestIndex too.
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
-        stat_best_index(info)
+        stat_best_index(info, None)
     }
 
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
@@ -3658,7 +3661,7 @@ impl VirtualTable for DbStatTable {
 
 /// `statBestIndex()` of dbstat.c (3.54.1): idxNum 0x01 schema= (omitted), 0x02 name=,
 /// 0x04 aggregate=, 0x08 ORDER BY name[, path] consumed; the arguments in that order.
-fn stat_best_index(info: &mut VTabIndexInfo) -> Result<()> {
+fn stat_best_index(info: &mut VTabIndexInfo, mut calls: Option<&mut dyn sqliters_types::VTabIndexInfoCalls>) -> Result<()> {
         let mut i_schema = None;
         let mut i_name = None;
         let mut i_agg = None;
@@ -3675,7 +3678,14 @@ fn stat_best_index(info: &mut VTabIndexInfo) -> Result<()> {
                 return Err(SqliteError::new(ErrorCode::Constraint, "unusable dbstat constraint"));
             }
             match c.i_column {
-                0 => i_name = Some(i),    // name
+                // (trunk fbc8069) "const char *zColl = sqlite3_vtab_collation(pIdxInfo, i);
+                // if( zColl && sqlite3StrICmp(zColl, sqlite3StrBINARY)==0 ) iName = i;"
+                0 => {
+                    let z_coll = calls.as_mut().map_or_else(|| "BINARY".to_owned(), |c| c.collation(i));
+                    if z_coll.eq_ignore_ascii_case("BINARY") {
+                        i_name = Some(i);
+                    }
+                }
                 10 => i_schema = Some(i), // schema
                 11 => i_agg = Some(i),    // aggregate
                 _ => {}
@@ -3765,8 +3775,15 @@ impl VirtualCursor for DbStatCursor {
                 Some(n) => n,
                 None => return Ok(()),
             }
+        } else if let Some(z_db) = &self.default_schema {
+            // (trunk 5af112c) "pCsr->iDb = sqlite3FindDbName(pTab->db, pTab->zDb); if( iDb<0 )
+            // ... "no such database: %s" ... return SQLITE_ERROR"
+            match Self::find_db_name(ctx, z_db) {
+                Some(n) => n,
+                None => return Err(SqliteError::new(ErrorCode::Error, format!("no such database: {z_db}"))),
+            }
         } else {
-            self.default_schema.clone().unwrap_or_else(|| ctx.db_name().to_owned())
+            "main".to_owned()
         };
         let mut z_name: Option<String> = None;
         if idx_num & 0x02 != 0 {
@@ -4025,7 +4042,12 @@ impl StatWalk {
         }
         p.n_cell = get2byte(a_data, hdr + 3);
         p.n_mx_payload = 0;
-        let mut n_unused = get2byte(a_data, hdr + 5) as i64 - n_hdr as i64 - 2 * p.n_cell as i64;
+        // (trunk 9b0f74e) "nUnused = get2byte(&aHdr[5]); if( nUnused==0 ) nUnused = 65536;"
+        let mut n_unused = get2byte(a_data, hdr + 5) as i64;
+        if n_unused == 0 {
+            n_unused = 65536;
+        }
+        n_unused -= n_hdr as i64 + 2 * p.n_cell as i64;
         n_unused += i64::from(a_data[hdr + 7]);
         let mut i_off = get2byte(a_data, hdr + 1);
         while i_off != 0 {
