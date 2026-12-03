@@ -1291,6 +1291,7 @@ pub fn disable_unused_subquery_result_columns(p: &mut Parse, src: SrcListId, i: 
 ///   *  The outer query is a simple count(*) with no WHERE clause or other extraneous
 ///      syntax.
 ///   *  None of the subqueries are DISTINCT (forumpost/a860f5fb2e 2025-03-10)
+///   *  None of the subqueries use window functions
 ///
 /// Return TRUE if the optimization is undertaken.
 pub fn count_of_view_optimization(p: &mut Parse, sel: SelectId) -> bool {
@@ -1346,6 +1347,9 @@ pub fn count_of_view_optimization(p: &mut Parse, sel: SelectId) -> bool {
         }
         if s.p_limit.nn() {
             return false; // No LIMIT clause
+        }
+        if s.p_win.nn() {
+            return false; // No window functions
         }
         if s.sel_flags & (SF_Aggregate | SF_Distinct) != 0 {
             return false; // Not an aggregate nor DISTINCT
