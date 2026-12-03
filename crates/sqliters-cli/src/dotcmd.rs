@@ -3849,14 +3849,39 @@ fn meta_command_body(
             rc = 1;
         }
     } else if c == b'e' && pfx(a0, "eqp") {
-        if n_arg == 2 {
-            p.mode.auto_eqp = match az[1].as_str() {
-                "full" => 3,
-                "trigger" => 2,
-                other => boolean_value(other) as u8,
-            };
+        // dotCmdEqp() (shell.c.in:10443)
+        if n_arg == 2 || n_arg == 3 {
+            match az[1].as_str() {
+                "full" => p.mode.auto_eqp = 3,
+                "trigger" => p.mode.auto_eqp = 2,
+                "trace" => {
+                    // (only available in a debug build, as in the C shell)
+                    ceprintln!("\".eqp trace\" is only available in debug builds");
+                    return 1;
+                }
+                other => p.mode.auto_eqp = boolean_value(other) as u8,
+            }
+            p.z_eqp_file = None;
+            if n_arg == 3 {
+                let mut z_out = az[2].as_str();
+                let mut b_append = false;
+                if p.fail_if_safe_mode("cannot redirect .eqp output in safe mode") {
+                    return 1;
+                }
+                if let Some(r) = z_out.strip_prefix('>') {
+                    z_out = r;
+                }
+                if let Some(r) = z_out.strip_prefix('>') {
+                    b_append = true;
+                    z_out = r;
+                }
+                p.z_eqp_file = Some(z_out.to_owned());
+                if !b_append {
+                    let _ = std::fs::remove_file(z_out);
+                }
+            }
         } else {
-            ceprintln!("Usage: .eqp off|on|trace|trigger|full");
+            ceprintln!("Usage: .eqp off|on|trace|trigger|full [OUTPUTFILE]");
             rc = 1;
         }
     } else if c == b'e' && pfx(a0, "exit") {

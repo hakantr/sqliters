@@ -523,6 +523,10 @@ pub struct ShellState {
     pub ln_else: [i64; MX_IF],
     /// What `capable('unsafe')` and `capable('unsafe-testing')` read: bit 0 is
     /// `p->bSafeMode`, bit 1 is `SHFLG_TestingMode`.
+    /// `zEqpFile`: append the `.eqp` output to this file, if set.
+    pub z_eqp_file: Option<String>,
+    /// `bTestParse`: the undocumented --test-parse flag.
+    pub b_test_parse: bool,
     pub capable_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
@@ -1966,20 +1970,24 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
             p.enable_timer = 0;
             let mut s2 = spec.clone();
             s2.e_style = QRF_STYLE_AUTO;
+            // (the parameters are bound before the EXPLAIN QUERY PLAN is produced: binding
+            // can change the bytecode)
             let eqp_sql = format!("EXPLAIN QUERY PLAN {stmt_sql}");
             if let Ok(mut es) = p.db().prepare(&eqp_sql) {
+                bind_prepared_stmt(p, &mut es);
                 let mut buf = Vec::new();
                 let _ = qrf::format_query_result(&mut es, 2, &s2, &mut buf);
                 let _ = es.finalize();
-                p.out_bytes(&buf);
+                eqp_write(p, &buf);
             }
             if p.mode.auto_eqp >= 3 {
                 let ex_sql = format!("EXPLAIN {stmt_sql}");
                 if let Ok(mut es) = p.db().prepare(&ex_sql) {
+                    bind_prepared_stmt(p, &mut es);
                     let mut buf = Vec::new();
                     let _ = qrf::format_query_result(&mut es, 1, &s2, &mut buf);
                     let _ = es.finalize();
-                    p.out_bytes(&buf);
+                    eqp_write(p, &buf);
                 }
             }
             p.enable_timer = saved_timer;
@@ -2036,6 +2044,22 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
         z = z.trim_start_matches(|c: char| c.is_ascii() && is_space(c as u8));
     }
     Ok(())
+}
+
+/// The `.eqp` output goes to `p->zEqpFile` (appended) when there is one, else to `p->out`.
+fn eqp_write(p: &mut ShellState, buf: &[u8]) {
+    if let Some(f) = p.z_eqp_file.clone() {
+        match std::fs::OpenOptions::new().append(true).create(true).open(&f) {
+            Ok(mut file) => {
+                let _ = file.write_all(buf);
+                return;
+            }
+            Err(_) => {
+                p.stdouts(&format!("cannot open .eqp output file \"{f}\"\n"));
+            }
+        }
+    }
+    p.out_bytes(buf);
 }
 
 /// Runs the formatter with the shell's current output as the sink.
@@ -2126,13 +2150,18 @@ pub fn run_one_sql_line(
             &sql_cow
         }
     };
-    let timer = p.enable_timer != 0;
+    let timer = p.enable_timer != 0 && !p.b_test_parse;
     let (t0, cpu0) = if timer {
         (Some(std::time::Instant::now()), cpu_times())
     } else {
         (None, (0.0, 0.0))
     };
-    let res = shell_exec(p, sql);
+    let res = if p.b_test_parse {
+        run_test_parse(p, sql.as_bytes());
+        Ok(())
+    } else {
+        shell_exec(p, sql)
+    };
     if p.enable_timer != 0
         && let Some(t0) = t0
     {
@@ -2383,6 +2412,45 @@ fn is_database_file(z: &str) -> bool {
     }
 }
 
+/// `runTestParse()` (shell.c.in:14160): with --test-parse, a one-line summary of the SQL that
+/// would have run.
+fn run_test_parse(p: &mut ShellState, z_sql: &[u8]) {
+    let n_nl = z_sql.iter().filter(|&&c| c == b'\n').count();
+    let n = z_sql.len();
+    let mx_pre = if n < 40 { 40 } else { 20 };
+    let esc = |out: &mut Vec<u8>, c: u8| {
+        if c == b'\n' {
+            out.extend_from_slice(b"\\n");
+        } else if c > 0 && c < b' ' {
+            out.push(b'^');
+            out.push(c + 0x40);
+        } else {
+            out.push(c);
+        }
+    };
+    let mut pre = Vec::new();
+    let mut i = 0;
+    while pre.len() < mx_pre && i < n {
+        esc(&mut pre, z_sql[i]);
+        i += 1;
+    }
+    let mut suf = Vec::new();
+    let j = if n <= i + 20 {
+        i
+    } else {
+        suf.extend_from_slice(b" ... ");
+        n - 20
+    };
+    for &c in &z_sql[j..] {
+        esc(&mut suf, c);
+    }
+    pre.extend_from_slice(&suf);
+    let mut line = format!("{} line{}: ", n_nl + 1, if n_nl != 0 { "s" } else { "" }).into_bytes();
+    line.extend_from_slice(&pre);
+    line.push(b'\n');
+    p.out_bytes(&line);
+}
+
 /// `isScriptFile()`.
 fn is_script_file(z: &str) -> bool {
     let sz = file_size(z);
@@ -2393,7 +2461,7 @@ fn is_script_file(z: &str) -> bool {
         return false;
     }
     let l = z.to_ascii_lowercase();
-    l.ends_with(".sql") || l.ends_with(".txt")
+    l.ends_with(".sql") || l.ends_with(".txt") || l.ends_with(".clitest")
 }
 
 /// `openChrSource()`.
@@ -2520,6 +2588,7 @@ const Z_OPTIONS: &str = concat!(
     "   -pcachetrace         trace all page cache operations\n",
     "   -quote               set '.mode quote'\n",
     "   -readonly            open the database read-only\n",
+    "   -runtests SCRIPT...  Run multiple *.sql test script in subprocesses\n",
     "   -safe                enable safe-mode\n",
     "   -screenwidth N       use N as the default screenwidth \n",
     "   -separator SEP       set output column separator. Default: '|'\n",
@@ -2527,6 +2596,7 @@ const Z_OPTIONS: &str = concat!(
     "   -table               set '.mode table'\n",
     "   -tabs                set '.mode tabs'\n",
     "   -unsafe-testing      allow unsafe commands and modes for testing\n",
+    "   -v                   show each passing .check command\n",
     "   -version             show SQLite version\n",
     "   -vfs NAME            use NAME as the default VFS\n",
     "   -vfstrace            enable tracing of all VFS calls\n",
@@ -2650,6 +2720,8 @@ fn shell_main(argv: &[String]) -> i32 {
         ln_if: [0; MX_IF],
         ln_else: [0; MX_IF],
         capable_state: std::sync::Arc::default(),
+        z_eqp_file: None,
+        b_test_parse: false,
     };
     p.sync_out_sink();
     // main_init(): sqlite3_config(SQLITE_CONFIG_LOG, shellLog, p); shellLog() writes
@@ -2667,6 +2739,7 @@ fn shell_main(argv: &[String]) -> i32 {
     let mut warn_inmemory_db = false;
     let mut read_stdin = true;
     let mut no_init = false;
+    let mut b_test_mode = false; // --runtests option
     let mut az_cmd: Vec<(String, usize)> = Vec::new();
     let mut n_opts_end = argc;
     let mut rc = 0i32;
@@ -2686,7 +2759,11 @@ fn shell_main(argv: &[String]) -> i32 {
     while i < argc {
         let z_full = argv[i].as_str();
         if !z_full.starts_with('-') || i > n_opts_end {
-            if p.aux[0].z_db_filename.is_none() && !is_script_file(z_full) {
+            if p.aux[0].z_db_filename.is_none()
+                && !b_test_mode
+                && !(z_full.starts_with('.') && z_full.as_bytes().get(1).is_some_and(u8::is_ascii_lowercase))
+                && !is_script_file(z_full)
+            {
                 p.aux[0].z_db_filename = Some(z_full.to_owned());
             } else {
                 read_stdin = false;
@@ -2774,6 +2851,8 @@ fn shell_main(argv: &[String]) -> i32 {
             "-unsafe-testing" | "-unsafe" => p.shell_flgs |= SHFLG_TESTING_MODE,
             "-safe" => no_init = true, // --safe implies --noinit
             "-v" => p.shell_flgs |= SHFLG_VERBOSE,
+            "-runtests" => b_test_mode = true,
+            "-test-parse" => p.b_test_parse = true,
             "-escape" if i + 1 < argc => i += 1,
             "-test-argv" => {
                 for (kk, a) in argv.iter().enumerate() {
@@ -2784,6 +2863,19 @@ fn shell_main(argv: &[String]) -> i32 {
             _ => {}
         }
         i += 1;
+    }
+    if b_test_mode {
+        // --runtests: run each script in a subprocess and summarize
+        let (mut n_err, mut n_test, mut n_script) = (0i64, 0i64, 0i64);
+        for (script, _) in &az_cmd {
+            run_shell_subprocess(&argv0, script, &mut n_err, &mut n_test);
+            n_script += 1;
+        }
+        p.stdouts(&format!(
+            "{:<24} tests {n_test:>5}   errors {n_err:>5}   scripts {n_script:>5}\n",
+            "TOTAL"
+        ));
+        return finish(&mut p, i32::from(n_err > 0));
     }
     if p.aux[0].z_db_filename.is_none() {
         p.aux[0].z_db_filename = Some(":memory:".to_owned());
@@ -2855,7 +2947,7 @@ fn shell_main(argv: &[String]) -> i32 {
             }
             "-append" | "-deserialize" | "-nofollow" | "-noinit" | "-exclusive" | "-bail"
             | "-batch" | "-utf8" | "-no-utf8" | "-no-rowid-in-view" | "-unsafe-testing"
-            | "-unsafe" | "-v" => {}
+            | "-unsafe" | "-v" | "-runtests" | "-test-parse" => {}
             "-maxsize" if i + 1 < argc => {
                 i += 1;
                 p.sz_max = integer_value(option_value!(i));
@@ -2928,10 +3020,18 @@ fn shell_main(argv: &[String]) -> i32 {
                     }
                 } else {
                     rc = run_one_sql_line(&mut p, zc.as_bytes(), Some("cmdline"), i as i64);
+                    if p.n_pop_mode != 0 {
+                        p.mode_pop();
+                        p.n_pop_mode = 0;
+                    }
+                    if p.n_pop_output != 0 {
+                        p.output_reset();
+                        p.n_pop_output = 0;
+                    }
                     if let Some(c) = p.exit_code {
                         return finish(&mut p, c);
                     }
-                    if p.bail_on_error {
+                    if rc != 0 && p.bail_on_error {
                         return finish(&mut p, rc);
                     }
                 }
@@ -2968,7 +3068,7 @@ fn shell_main(argv: &[String]) -> i32 {
                 if let Some(c) = p.exit_code {
                     return finish(&mut p, c);
                 }
-                if res {
+                if res && p.bail_on_error {
                     k = n_cmd;
                 }
             } else if cmd.starts_with('.') {
@@ -3033,6 +3133,63 @@ fn shell_main(argv: &[String]) -> i32 {
         return finish(&mut p, c);
     }
     finish(&mut p, rc)
+}
+
+/// `runShellSubprocess()` (shell.c.in:14804): run a copy of this program on one script and
+/// report the "N tests run with M errors" line it writes.
+fn run_shell_subprocess(z_prog: &str, z_script: &str, n_err: &mut i64, n_test: &mut i64) {
+    let tail = z_script.rsplit('/').next().unwrap_or(z_script);
+    print!("{tail:<24} ");
+    let _ = io::stdout().flush();
+    if !is_script_file(z_script) {
+        println!("not an SQL script");
+        *n_err += 1;
+        return;
+    }
+    let cmd = format!("\"{z_prog}\" \"{z_script}\" 2>/dev/null");
+    let child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else {
+        println!("cannot start subprocess");
+        *n_err += 1;
+        return;
+    };
+    let mut found = None;
+    if let Some(out) = child.stdout.take() {
+        let mut r = BufReader::new(out);
+        loop {
+            let Some(line) = fgets(&mut r, 1000) else { break };
+            let z = String::from_utf8_lossy(&line).into_owned();
+            let Some(pos) = z.find(" run with ") else { continue };
+            if !z.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            if !z.as_bytes().get(pos + 10).is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            found = Some((i64::from(atoi(&z)), i64::from(atoi(&z[pos + 10..]))));
+            break;
+        }
+    }
+    let _ = child.wait();
+    match found {
+        Some((n, m)) => {
+            if m == 0 {
+                println!("tests {n:>5}");
+            } else {
+                println!("tests {n:>5}   errors {m:>5}");
+            }
+            *n_err += m;
+            *n_test += n;
+        }
+        None => {
+            println!("did not complete");
+            *n_err += 1;
+        }
+    }
 }
 
 /// `sqlite3_sourceid()` as the C shell prints it: the engine's identifier without the
