@@ -27,13 +27,9 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
     - İç deyim için bir `sqlite3_stmt` kimliği ve OP_Init'te TRACE_STMT, sonlanışta PROFILE gerekiyor. `OP_SqlExec` P1&1 ve VACUUM `mTrace`'i sıfırlar.
   - R-Tree `xIntegrity` (`rtreeCheckTable`): C, `bInt`'i tablonun kendisinden "SELECT * FROM %Q.%Q" ile okur. Port tabloya yeniden giremediği için bunu tablonun koordinat türünden alıyor. Fark yalnız ilk satırı okunamayan bozuk bir `rtree_i32` ağacında (C'de `bInt` 0).
 - [ ] **C-02** Eskimiş şemayla (SQLITE_SCHEMA) `OP_Transaction`'da düşen DDL programı yeniden hazırlanmıyor (schema3, exists-*-1.x.2). Bağa bağlı yeniden hazırlama kuralı (expmask; reprepare-1.2/1.3/1.4) da eksik.
-- [ ] **C-03 Yetkilendirici iki fazı.**
-  - Önce bütün ağacın çözümleme READ'leri gelir; ardından üretim fazında alt sorguların SQLITE_SELECT'i.
-  - Kullanılmayan tablo için `READ ""`.
-  - SQLITE_RECURSIVE yalnız kullanılan özyinelemeli CTE'de verilir.
-  - Ayrıca: ANALYZE loadAnalysis çalışma zamanı auth'u ve CREATE INDEX'in DEFAULT ifadeleri için FUNCTION auth'u.
-  - Testler: auth-1.313, 4.3, 4.5, 7.2, 8.x, 9.3, 3.2.
-  - Okuma yolu yetkilendirici varken motora düşüyor ("fallback: authorizer").
+- [x] **C-03 Yetkilendirici iki fazı.** F1.6 ile kapandı: yetkilendiriciyi artık C'nin üreticisi sorar (auth.c portu 16840df, yönlendirme bu adımda). auth.test 379/379, auth3 ve alterauth* C ile eşit.
+  - Kalan iki fark, auth2-2.4 ve auth2-3.2, P-01'e bağlı. Başka bir bağlantı şemayı değiştirince C hazırlamada önbellekteki eski şemayı kullanır, `OP_Transaction`'da SQLITE_SCHEMA alıp deyimi yeniden hazırlar ve yetkilendiriciyi ikinci kez çağırır. Rust şemayı hazırlamada taze okuduğu için yeniden hazırlamıyor.
+  - Henüz motorda: yetkilendiricili ATTACH/DETACH ve PRAGMA (pragma.rs'deki geçici ret, `FunctionListAuthorization` taklidi, lib.rs'deki pragma yardımcılarının `authorizer.is_some()` koşulları). Bunlarda motorun yürüyüşü yetkilendiriciyi soruyor.
 - [ ] **C-04** `SF_NestedFrom`: parantezli join listesi sağ terim ya da takma adlı/ON'lu terim olarak gelince. Testler: join2-1.7, joinB/C/H/7/9, selectD (~400 alt test). Parser ve üretici birlikte ele alınır.
 - [ ] **C-05** `OP_Column` TOOBIG kararı C'de yazmacın szMalloc/lookaside modeline bağlı (length-limit5 r4/r5/r7).
 - [ ] **C-06** `SQLITE_LIMIT_LENGTH`'i aşan fonksiyon hata metni `""` olur.
