@@ -813,8 +813,16 @@ fn resolve_set_expr_subtype_arg(p: &mut Parse, list: ExprListId) {
                 resolve_set_expr_subtype_arg(p, el);
                 break;
             }
-            if p.e(e).op == TK_UPLUS {
+            // (trunk 5ec1156) also through CAST and COLLATE
+            let op = p.e(e).op;
+            if op == TK_UPLUS || op == TK_CAST || op == TK_COLLATE {
                 e = p.e(e).p_left;
+                debug_assert!(e.nn());
+            } else if op == TK_CASE {
+                // (trunk 425bfb8) subtypes pass through a CASE expression
+                let l = p.e(e).x_list();
+                resolve_set_expr_subtype_arg(p, l);
+                break;
             } else {
                 break;
             }
