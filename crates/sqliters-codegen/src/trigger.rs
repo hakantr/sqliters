@@ -697,6 +697,10 @@ pub fn sqlite3_begin_trigger(
     }
     let tab = crate::delete::sqlite3_src_list_lookup(p, table_name);
     if tab.is_null() {
+        // trigger_orphan_error: "if( db->init.iDb==1 ){ db->init.orphanTrigger = 1; }"
+        if p.db.init_busy && p.init_i_db == 1 {
+            p.init_orphan_trigger = true;
+        }
         // The table does not exist. (detachTempTriggers(): a TEMP trigger on a table of a
         // database that was detached stays in the TEMP schema of C's connection, its
         // pTabSchema pointing at TEMP; this rebuild of the schema reproduces that trigger

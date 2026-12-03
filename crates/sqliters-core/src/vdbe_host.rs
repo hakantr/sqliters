@@ -2722,6 +2722,7 @@ pub(crate) fn machine_write_program(
                 | Stmt::CreateVirtualTable { .. }
                 | Stmt::Analyze(_)
                 | Stmt::Reindex(_)
+                | Stmt::AlterTable { .. }
                 | Stmt::Begin { .. }
                 | Stmt::Commit
                 | Stmt::Rollback { .. }
@@ -2871,6 +2872,16 @@ pub(crate) fn column_decltypes(prog: &Program) -> Vec<Option<String>> {
 }
 
 /// The connection as the machine sees it for one `sqlite3_step`.
+/// The tables whose row estimate C's live table objects raised while an alter.c function
+/// parsed a CREATE INDEX (`sqlite3DefaultRowEst()`): see `DbSlot::c_rowest_tables`.
+fn note_rowest_tables(db_set: &mut DatabaseSet, rowest: Vec<(usize, String)>) {
+    for (i_db, table) in rowest {
+        if let Some(slot) = db_set.slot_mut(DatabaseId(i_db)) {
+            slot.c_rowest_tables.insert(table);
+        }
+    }
+}
+
 pub(crate) struct MachineHost<'a> {
     inner: &'a mut ConnectionInner,
     prepared_functions: Option<&'a FunctionRegistry>,
@@ -3261,14 +3272,18 @@ impl VdbeHost for MachineHost<'_> {
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
         let inner = &*self.inner;
         let fk = &inner.deferred_fk_suspects;
-        crate::cgen::run_alter_function(
+        let misses = std::cell::RefCell::new(Vec::new());
+        let (r, rowest) = crate::cgen::run_alter_function(
             &crate::cgen::DbState::of_inner(inner),
             &inner.functions,
             &inner.collations,
             fk.n_deferred_cons > 0 || fk.n_deferred_imm_cons > 0,
             name,
             args,
-        )
+            &misses,
+        );
+        note_rowest_tables(&mut self.inner.db_set, rowest);
+        r
     }
 
     /// `sqlite3ExpirePreparedStatements(db, iCode)` (OP_Expire with P1 0)
@@ -3371,6 +3386,124 @@ pub(crate) struct WriteHost<'a, 'c> {
 }
 
 impl WriteHost<'_, '_> {
+    /// `OP_ParseSchema` with P4 NULL (ALTER TABLE, alter.c `renameReloadSchema()`):
+    /// "sqlite3ExpireStmtsUsingSchema(db, iDb, p); sqlite3SchemaClear(db->aDb[iDb].pSchema);
+    /// rc = sqlite3InitOne(db, iDb, &p->zErrMsg, pOp->p5); db->mDbFlags |=
+    /// DBFLAG_SchemaChange; p->expired = 0;". The rows of the schema table are read and checked
+    /// as C's load parses them (`p5`, INITFLAG_Alter*, words the error); then the
+    /// connection's catalogue is loaded again.
+    fn parse_schema_reload(&mut self, i_db: usize, p5: u16) -> Result<()> {
+        let (db_name, mx_page) = {
+            let slot = self
+                .ctx
+                .db_set
+                .slot(DatabaseId(i_db))
+                .ok_or_else(|| SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")))?;
+            let mx = slot.btree.as_ref().map_or(0, |bt| bt.pager().page_count());
+            (slot.name.clone(), mx)
+        };
+        // "if( pDb->pBt==0 ){ assert( iDb==1 ); DbSetProperty(db, 1, DB_SchemaLoaded); rc =
+        // SQLITE_OK; goto error_out; }": the temp database before it is opened
+        let has_bt = self.ctx.db_set.slot(DatabaseId(i_db)).is_some_and(|s| s.btree.is_some());
+        if !has_bt {
+            self.ctx.db_set.c_reparse_one_schema(i_db);
+            *self.ctx.schema_generation += 1;
+            *self.ctx.v1_expire_generation += 1;
+            *self.ctx.schema_changed_in_tx = true;
+            return Ok(());
+        }
+        let escaped = db_name.replace('"', "\"\"");
+        let z_sql = format!("SELECT*FROM\"{escaped}\".sqlite_master ORDER BY rowid");
+        let rows = match self.read_schema_table(&z_sql) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.ctx.db_set.c_reset_all_schemas();
+                return Err(e);
+            }
+        };
+        let check = {
+            let ctx = &*self.ctx;
+            crate::cgen::run_init_check(
+                &crate::cgen::DbState::of_ctx(ctx),
+                ctx.functions,
+                ctx.collations,
+                i_db,
+                rows,
+                p5,
+                mx_page,
+            )
+        };
+        if let Some((rc, msg)) = check {
+            // "if( rc ){ sqlite3ResetAllSchemasOfConnection(db); sqlite3ExpirePreparedStatements(db,
+            // 0); ... goto abort_due_to_error; }"
+            self.ctx.db_set.c_reset_all_schemas();
+            let msg = msg.unwrap_or_else(|| ErrorCode::from_raw_primary(rc).as_str().to_owned());
+            return Err(SqliteError::with_extended(rc, msg));
+        }
+        let reload_res = if i_db == 1 {
+            self.ctx.db_set.reload_temp_schema_preserving_bindings()
+        } else if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.reload_schema()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = reload_res {
+            self.ctx.db_set.c_reset_all_schemas();
+            return Err(e);
+        }
+        self.ctx.db_set.c_reparse_one_schema(i_db);
+        self.ctx.db_set.rebind_all_collations(self.ctx.collations);
+        *self.ctx.schema_generation += 1;
+        *self.ctx.v1_expire_generation += 1;
+        *self.ctx.schema_changed_in_tx = true;
+        Ok(())
+    }
+
+    /// The rows (type, name, tbl_name, rootpage, sql) the schema query `z_sql` returns, read
+    /// with a program of C's generator (as `sqlite3_exec()` runs the query of
+    /// `sqlite3InitOne()` / `OP_ParseSchema`).
+    fn read_schema_table(&mut self, z_sql: &str) -> Result<Vec<sqliters_codegen::build_tab::SchemaRow>> {
+        let no_host = sqliters_codegen::NoHost;
+        let mut db = sqliters_codegen::Db::new(&no_host);
+        db.enc = match self.encoding {
+            TextEncoding::Utf8 => 1,
+            TextEncoding::Utf16Le => 2,
+            TextEncoding::Utf16Be => 3,
+        };
+        db.flags ^= self.ctx.db_set.c_flags_toggled();
+        db.a_db = crate::cgen::database_infos(self.ctx.db_set);
+        let prog = match sqliters_codegen::prepare_parse_schema_select(db, z_sql) {
+            PrepareResult::Program(p) => p,
+            PrepareResult::Error { code, message, .. } => return Err(SqliteError::with_extended(code, message)),
+            PrepareResult::Unsupported(why) => {
+                return Err(SqliteError::new(ErrorCode::Internal, format!("OP_ParseSchema: {why}")));
+            }
+        };
+        let mut inner_vm = Vdbe::new(Arc::new(*prog));
+        inner_vm.rewind();
+        let mut rows = Vec::new();
+        let step_res = (|| -> Result<()> {
+            while inner_vm.exec(self)? {
+                let row = inner_vm.result_row();
+                let text = |i: usize| match row.get(i).map(Mem::to_value) {
+                    Some(Value::Null) | None => None,
+                    Some(Value::Text(t)) => Some(t),
+                    Some(v) => Some(v.to_text_lossy()),
+                };
+                rows.push(sqliters_codegen::build_tab::SchemaRow {
+                    ty: text(0).unwrap_or_default(),
+                    name: text(1).unwrap_or_default(),
+                    tbl_name: text(2).unwrap_or_default(),
+                    rootpage: row.get(3).map(Mem::int_value).unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32,
+                    sql: text(4),
+                });
+            }
+            Ok(())
+        })();
+        self.ctx.progress.add_ops(inner_vm.n_vm_step);
+        step_res.map(|()| rows)
+    }
+
     /// rtreecheck(): `rtreeCheckTable` on the connection (rtree.c).
     fn call_rtreecheck(&mut self, args: &[RuntimeValue], _marker: SqliteError) -> Result<RuntimeValue> {
         crate::engine::eval_rtreecheck_in_engine(self.ctx, args)
@@ -3490,10 +3623,35 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     /// alter.c's SQL functions on the connection's schema
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
-        let ctx = &*self.ctx;
-        let fk = &ctx.deferred_fk_suspects;
-        let pending = fk.n_deferred_cons > 0 || fk.n_deferred_imm_cons > 0;
-        crate::cgen::run_alter_function(&crate::cgen::DbState::of_ctx(ctx), ctx.functions, ctx.collations, pending, name, args)
+        // (a virtual table the function needs that is not connected - OP_ParseSchema cleared
+        // the schema - is connected as C's sqlite3VtabCallConnect() does, and the function
+        // runs again)
+        let mut connected: Vec<(usize, String)> = Vec::new();
+        loop {
+            let ctx = &*self.ctx;
+            let fk = &ctx.deferred_fk_suspects;
+            let pending = fk.n_deferred_cons > 0 || fk.n_deferred_imm_cons > 0;
+            let misses = std::cell::RefCell::new(Vec::new());
+            let (r, rowest) = crate::cgen::run_alter_function(
+                &crate::cgen::DbState::of_ctx(ctx),
+                ctx.functions,
+                ctx.collations,
+                pending,
+                name,
+                args,
+                &misses,
+            );
+            let misses: Vec<(usize, String)> =
+                misses.into_inner().into_iter().filter(|m| !connected.contains(m)).collect();
+            if misses.is_empty() || !matches!(&r, Err(e) if e.code == ErrorCode::Internal) {
+                note_rowest_tables(self.ctx.db_set, rowest);
+                return r;
+            }
+            for (i_db, table) in misses {
+                crate::vtab::ensure_vtab_connected(self.ctx, DatabaseId(i_db), &table, false)?;
+                connected.push((i_db, table));
+            }
+        }
     }
 
     fn limit_length(&self) -> i32 {
@@ -4252,18 +4410,15 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn parse_schema(&mut self, i_db: usize, z_where: Option<&str>, p5: u16) -> Result<()> {
+        let Some(where_sql) = z_where else {
+            return self.parse_schema_reload(i_db, p5);
+        };
         if p5 != 0 {
             return Err(SqliteError::new(
                 ErrorCode::Internal,
-                "vdbe: OP_ParseSchema with p5!=0 is not ported",
+                "vdbe: OP_ParseSchema with P4 and p5!=0",
             ));
         }
-        let Some(where_sql) = z_where else {
-            return Err(SqliteError::new(
-                ErrorCode::Internal,
-                "vdbe: full OP_ParseSchema without WHERE is not ported",
-            ));
-        };
         let (db_name, mx_page) = {
             let slot = self
                 .ctx

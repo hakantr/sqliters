@@ -2640,12 +2640,17 @@ fn unsupported(
         }
         match op.opcode {
             OP_CreateBtree if !matches!(op.p3, 1 | 2) => return Some("CreateBtree flags".to_owned()),
-            OP_ParseSchema if op.p5 != 0 || !matches!(op.p4, P4::Dynamic(_)) => {
-                return Some("ParseSchema full reload".to_owned());
-            }
             OP_Transaction if op.p2 != 0 && !write => return Some("write transaction".to_owned()),
             OP_IdxInsert if op.p5 & OPFLAG_PREFORMAT != 0 => return Some("OPFLAG_PREFORMAT (index)".to_owned()),
             OP_Function | OP_PureFunc => {
+                // checkTypeFunc prepares and steps a statement of its own on the connection
+                // (C-01)
+                if let P4::FuncCtx(c) = &op.p4
+                    && crate::alter_c::is_alter_function(&c.p_func)
+                    && c.p_func.name.eq_ignore_ascii_case("sqlite_check_type")
+                {
+                    return Some("function sqlite_check_type (C-01)".to_owned());
+                }
                 if let P4::FuncCtx(c) = &op.p4
                     && c.p_func.func_flags & SQLITE_FUNC_NEEDCOLL != 0
                     && !matches!(c.p_func.name.to_ascii_lowercase().as_str(), "min" | "max" | "nullif")

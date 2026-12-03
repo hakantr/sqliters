@@ -49,6 +49,10 @@ struct EngineHost<'a> {
     /// Inspect preparation without invoking application virtual-table callbacks.
     suppress_vtab_callbacks: bool,
     deferred_vtab_connect: Option<&'a std::cell::Cell<bool>>,
+    /// The virtual tables the generator needed but the registry has no connection for (an
+    /// alter.c function after OP_ParseSchema cleared the schema): the caller connects them
+    /// (C: `sqlite3VtabCallConnect()`) and runs the function again
+    vtab_misses: Option<&'a std::cell::RefCell<Vec<(usize, String)>>>,
     /// The virtual-table instances handed to the generator: id -> (database, table)
     vtabs: std::cell::RefCell<Vec<(u64, String, String)>>,
     vtab_index_capture: Option<&'a std::cell::RefCell<Vec<CapturedVtabIndex>>>,
@@ -538,7 +542,12 @@ impl Host for EngineHost<'_> {
         // see `prepare_in_session()`; a table it could not connect stays unsupported. An
         // eponymous table may be connected under the schema the statement named.)
         let entry = reg.get_connected(&slot.name, table).or_else(|| if eponymous { reg.get_connected_eponymous(table) } else { None });
-        let Some(entry) = entry else { return VtabConnect::Unsupported };
+        let Some(entry) = entry else {
+            if let Some(misses) = self.vtab_misses {
+                misses.borrow_mut().push((i_db, table.to_owned()));
+            }
+            return VtabConnect::Unsupported;
+        };
         let crate::vtab::VTabInstanceState::Available(vt) = &entry.state else { return VtabConnect::Unsupported };
         let has_scalar_overloads = match crate::vtab::catch_callback_panic("vtab xFindFunction capability", || {
             Ok(vt.has_scalar_overloads())
@@ -1047,6 +1056,7 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
+        vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
@@ -1072,7 +1082,8 @@ pub(crate) fn run_alter_function(
     deferred_fk_pending: bool,
     name: &str,
     args: &[sqliters_vdbe::vdbemem::Mem],
-) -> sqliters_types::Result<sqliters_vdbe::vdbemem::Mem> {
+    vtab_misses: &std::cell::RefCell<Vec<(usize, String)>>,
+) -> (sqliters_types::Result<sqliters_vdbe::vdbemem::Mem>, Vec<(usize, String)>) {
     use sqliters_codegen::rename::{FuncArg, FuncOutcome};
     use sqliters_vdbe::vdbemem::Mem;
     let host = EngineHost {
@@ -1086,13 +1097,17 @@ pub(crate) fn run_alter_function(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
-        suppress_vtab_callbacks: true,
+        suppress_vtab_callbacks: false,
         deferred_vtab_connect: None,
+        vtab_misses: Some(vtab_misses),
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
     let db = make_db_from(st, &host);
+    // (the rename parses of CREATE INDEX change C's live tables: sqlite3DefaultRowEst() in
+    // sqlite3CreateIndex(); the caller records them)
+    let saved_rowest = take_c_rowest_clamped();
     // sqlite3_value_text(argv[i]) and sqlite3_value_int(argv[i])
     let argv: Vec<FuncArg> = args
         .iter()
@@ -1108,31 +1123,10 @@ pub(crate) fn run_alter_function(
             },
         })
         .collect();
-    use sqliters_codegen::alter_cons;
-    let outcome = if name.eq_ignore_ascii_case("sqlite_fail") {
-        alter_cons::sqlite_fail(&argv)
-    } else if name.eq_ignore_ascii_case("sqlite_drop_constraint") {
-        alter_cons::sqlite_drop_constraint(&argv, deferred_fk_pending)
-    } else if name.eq_ignore_ascii_case("sqlite_add_constraint") {
-        alter_cons::sqlite_add_constraint(&argv)
-    } else if name.eq_ignore_ascii_case("sqlite_find_constraint") {
-        alter_cons::sqlite_find_constraint(&argv)
-    } else if name.eq_ignore_ascii_case("sqlite_check_type") {
-        // checkTypeFunc prepares and steps "SELECT typeof(..) FROM .. LIMIT 1" on the same
-        // connection (C-01)
-        FuncOutcome::Unsupported("sqlite_check_type() runs a statement of its own (C-01)")
-    } else if name.eq_ignore_ascii_case("sqlite_rename_column") {
-        sqliters_codegen::rename::sqlite_rename_column(db, &argv)
-    } else if name.eq_ignore_ascii_case("sqlite_rename_table") {
-        sqliters_codegen::rename::sqlite_rename_table(db, &argv)
-    } else if name.eq_ignore_ascii_case("sqlite_rename_test") {
-        sqliters_codegen::rename::sqlite_rename_test(db, &argv)
-    } else if name.eq_ignore_ascii_case("sqlite_drop_column") {
-        sqliters_codegen::rename::sqlite_drop_column(db, &argv)
-    } else {
-        sqliters_codegen::rename::sqlite_rename_quotefix(db, &argv)
-    };
-    match outcome {
+    let outcome = run_alter_function_on(db, deferred_fk_pending, name, &argv);
+    let rowest = take_c_rowest_clamped();
+    C_ROWEST.with(|c| *c.borrow_mut() = saved_rowest);
+    let mem = match outcome {
         FuncOutcome::Null => Ok(Mem::null()),
         FuncOutcome::Text(t) => Ok(Mem::from_value(&Value::Text(t))),
         FuncOutcome::Int(i) => Ok(Mem::from_value(&Value::Integer(i))),
@@ -1148,7 +1142,81 @@ pub(crate) fn run_alter_function(
             ErrorCode::Internal,
             format!("{name}(): the port does not do this yet ({why})"),
         )),
+    };
+    (mem, rowest)
+}
+
+/// The dispatch of [`run_alter_function`]: alter.c's function `name` on `argv`.
+fn run_alter_function_on(
+    db: Db<'_>,
+    deferred_fk_pending: bool,
+    name: &str,
+    argv: &[sqliters_codegen::rename::FuncArg],
+) -> sqliters_codegen::rename::FuncOutcome {
+    use sqliters_codegen::alter_cons;
+    use sqliters_codegen::rename::FuncOutcome;
+    if name.eq_ignore_ascii_case("sqlite_fail") {
+        alter_cons::sqlite_fail(argv)
+    } else if name.eq_ignore_ascii_case("sqlite_drop_constraint") {
+        alter_cons::sqlite_drop_constraint(argv, deferred_fk_pending)
+    } else if name.eq_ignore_ascii_case("sqlite_add_constraint") {
+        alter_cons::sqlite_add_constraint(argv)
+    } else if name.eq_ignore_ascii_case("sqlite_find_constraint") {
+        alter_cons::sqlite_find_constraint(argv)
+    } else if name.eq_ignore_ascii_case("sqlite_check_type") {
+        // checkTypeFunc prepares and steps "SELECT typeof(..) FROM .. LIMIT 1" on the same
+        // connection (C-01)
+        FuncOutcome::Unsupported("sqlite_check_type() runs a statement of its own (C-01)")
+    } else if name.eq_ignore_ascii_case("sqlite_rename_column") {
+        sqliters_codegen::rename::sqlite_rename_column(db, argv)
+    } else if name.eq_ignore_ascii_case("sqlite_rename_table") {
+        sqliters_codegen::rename::sqlite_rename_table(db, argv)
+    } else if name.eq_ignore_ascii_case("sqlite_rename_test") {
+        sqliters_codegen::rename::sqlite_rename_test(db, argv)
+    } else if name.eq_ignore_ascii_case("sqlite_drop_column") {
+        sqliters_codegen::rename::sqlite_drop_column(db, argv)
+    } else {
+        sqliters_codegen::rename::sqlite_rename_quotefix(db, argv)
     }
+}
+
+/// `sqlite3InitOne(db, iDb, &zErrMsg, mInitFlags)` of an `OP_ParseSchema` full reload: check
+/// `rows`, the new rows of the schema table of database `i_db`, as C's load parses them
+/// (`sqliters_codegen::build_tab::sqlite3_init_check`). Returns C's (rc, message) of a failed
+/// load.
+pub(crate) fn run_init_check(
+    st: &DbState<'_>,
+    functions: &FunctionRegistry,
+    collations: &CollationRegistry,
+    i_db: usize,
+    rows: Vec<SchemaRow>,
+    m_init_flags: u16,
+    mx_page: u32,
+) -> Option<(i32, Option<String>)> {
+    let host = EngineHost {
+        bindings: PrepareBindings::Unbound,
+        function_list_authorization: None,
+        functions,
+        collations,
+        db_set: st.db_set,
+        busy_timeout: None,
+        wal_autocheckpoint: 0,
+        default_locking_mode: 0,
+        explain_file_control: false,
+        schema_loaded: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: true,
+        deferred_vtab_connect: None,
+        vtab_misses: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+        vtab_index_capture: None,
+        imposters: std::cell::OnceCell::new(),
+    };
+    let mut db = make_db_from(st, &host);
+    db.x_auth = false;
+    let saved_rowest = take_c_rowest_clamped();
+    let r = sqliters_codegen::build_tab::sqlite3_init_check(db, i_db, rows, m_init_flags, mx_page);
+    C_ROWEST.with(|c| *c.borrow_mut() = saved_rowest);
+    r
 }
 
 /// Resolve the stored CREATE INDEX in C's rename parse mode using the current schema.
@@ -1170,6 +1238,7 @@ pub(crate) fn reparse_rename_index(
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
+        vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
@@ -1254,6 +1323,7 @@ fn c_prepare_impl(
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks,
         deferred_vtab_connect,
+        vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture,
         imposters: std::cell::OnceCell::new(),
@@ -1307,6 +1377,7 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::engine::ExecContext<'_>, sql: 
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
+        vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
@@ -1351,6 +1422,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks: !connect_vtabs,
         deferred_vtab_connect: None,
+        vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),

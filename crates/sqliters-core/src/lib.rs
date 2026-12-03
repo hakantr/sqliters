@@ -11379,6 +11379,7 @@ impl Statement {
                         | Stmt::CreateVirtualTable { .. }
                         | Stmt::Analyze(_)
                         | Stmt::Reindex(_)
+                        | Stmt::AlterTable { .. }
                         | Stmt::Begin { .. }
                         | Stmt::Commit
                         | Stmt::Rollback { .. }

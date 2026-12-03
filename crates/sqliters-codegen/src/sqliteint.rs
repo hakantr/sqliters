@@ -1035,6 +1035,19 @@ impl Index {
     }
 }
 
+/// C's `InitData` for a checking schema load (`sqlite3_init_check()`).
+#[derive(Debug, Clone, Default)]
+pub struct InitCheck {
+    /// `mInitFlags`: INITFLAG_Alter* of the ALTER TABLE that reloads the schema
+    pub m_init_flags: u16,
+    /// `mxPage`: the page count of the database (0: unknown)
+    pub mx_page: u32,
+    /// `rc`
+    pub rc: i32,
+    /// `*pzErrMsg`
+    pub err: Option<String>,
+}
+
 /// `struct Walker`: context of a tree walk. The union `u` of C is the set of optional fields
 /// below; each walker uses the ones its callbacks need.
 #[derive(Clone)]
@@ -1355,6 +1368,9 @@ pub struct Db<'a> {
     pub a_limit: [i32; SQLITE_N_LIMIT as usize],
     /// `init.busy`
     pub init_busy: bool,
+    /// `db->init.busy==2`: the schema is read again by an ALTER TABLE (`sqlite3InitOne()`:
+    /// "db->init.busy = 1 + ((mFlags & INITFLAG_AlterAdd)!=0)")
+    pub init_busy_alter: bool,
     /// `autoCommit`
     pub auto_commit: bool,
     /// `aDb[]` / `nDb`
@@ -1407,6 +1423,7 @@ impl<'a> Db<'a> {
             enc: sqliters_vdbe::vdbeaux::SQLITE_UTF8,
             a_limit,
             init_busy: false,
+            init_busy_alter: false,
             auto_commit: true,
             a_db: vec![
                 DbInfo { z_db_s_name: "main".into(), has_bt: true, file_format: 4, ..DbInfo::default() },
@@ -1612,6 +1629,18 @@ pub struct Parse<'a> {
     pub init_fail: Option<&'static str>,
     /// Diagnostics: the schema rows that failed to load, with the error or the missing piece
     pub init_errors: Vec<String>,
+    /// The checking load of `sqlite3_init_check()`: C's `InitData` of an `OP_ParseSchema` full
+    /// reload (`sqlite3InitOne(db, iDb, &zErrMsg, mInitFlags)`). With it, a schema row that
+    /// fails is reported as `corruptSchema()` does instead of being marked unsupported.
+    pub init_check: Option<InitCheck>,
+    /// The (rc, message) of the last schema row `init_parse` could not parse (C: `db->errCode`
+    /// and `sqlite3_errmsg(db)` after `sqlite3Prepare()`), and whether it was not ported
+    pub init_last_err: Option<(i32, String, bool)>,
+    /// `db->init.orphanTrigger`: the TEMP trigger row being parsed names a table that does not
+    /// exist
+    pub init_orphan_trigger: bool,
+    /// The schema rows a checking load parses (instead of the host's)
+    pub init_rows: Option<Vec<crate::build_tab::SchemaRow>>,
     /// `u1.d.pReturning` etc. are not ported; `nTableLock`/`aTableLock` only matter with a
     /// shared cache.
     /// Depth of nested `sqlite3Select()` calls for which `OP_Explain` nodes are open
@@ -1741,6 +1770,10 @@ impl<'a> Parse<'a> {
             explain: 0,
             e_parse_mode: PARSE_MODE_NORMAL as u8,
             p_rename: Vec::new(),
+            init_check: None,
+            init_last_err: None,
+            init_orphan_trigger: false,
+            init_rows: None,
             p_new_index: Vec::new(),
             rename_ctx: crate::rename::RenameCtx::default(),
             n_height: 0,

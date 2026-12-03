@@ -1267,6 +1267,30 @@ impl DatabaseSet {
 
     /// [`Self::c_reparse_schema`]; `clear_vtabs` is false when the ALTER TABLE that ends has
     /// cleared the virtual tables at its `OP_ParseSchema` already.
+    /// `OP_ParseSchema` with P4 NULL reloaded database `i_db` (ALTER TABLE): C cleared its
+    /// schema (`sqlite3SchemaClear()`, which also disconnects its virtual tables) and loaded it
+    /// again (`sqlite3InitOne()` -> `sqlite3AnalysisLoad()`).
+    pub fn c_reparse_one_schema(&mut self, i_db: usize) {
+        if let Some(name) = self.slots.get(i_db).map(|slot| slot.name.clone()) {
+            self.vtab_registry.retire_schemas(Some(&[name]));
+        }
+        let rev = self.c_flags_toggled & 0x1000 != 0;
+        if let Some(slot) = self.slots.get_mut(i_db)
+            && slot.c_loaded
+        {
+            slot.c_stat_reverse = rev;
+            slot.c_generation += 1;
+            slot.c_stat_dirty = false;
+            slot.c_stat_rows = None;
+            slot.c_stat_seen = c_stat_names(slot);
+            slot.c_stat_stale.clear();
+            slot.c_incremental.clear();
+            slot.c_tbl_hash = None;
+            slot.c_rowest_clamped = false;
+            slot.c_rowest_tables.clear();
+        }
+    }
+
     pub fn c_reparse_schema_with(&mut self, i_db: usize, clear_vtabs: bool) {
         if clear_vtabs {
             self.c_vtab_schema_clear(i_db);

@@ -1888,8 +1888,15 @@ fn init_parse(p: &mut Parse, text: &str) -> bool {
     p.p_new_table = TableId::NULL;
     p.cr_constraint_name = Token::EMPTY;
     p.i_pk_sort_order = 0;
+    p.init_orphan_trigger = false;
     crate::tokenize::sqlite3_run_parser(p);
     let failed = p.z_err_msg.is_some() || p.n_err != 0 || p.unsupported.is_some();
+    // db->errCode and sqlite3_errmsg(db) after the sqlite3Prepare() of the row
+    p.init_last_err = failed.then(|| {
+        let rc = if p.rc != SQLITE_OK { p.rc } else { SQLITE_ERROR };
+        let msg = p.z_err_msg.clone().unwrap_or_default();
+        (rc, msg, p.unsupported.is_some())
+    });
     if failed {
         // (diagnostics for the schema dump: what the row failed with)
         let msg = format!("{}: {}", p.init_az[1], p.unsupported.map(|u| u.to_owned()).or(p.z_err_msg.clone()).unwrap_or_default());
@@ -2039,8 +2046,37 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         p.init_new_tnum = row.rootpage;
         p.init_az = [row.ty.clone(), row.name.clone(), row.tbl_name.clone()];
         p.init_imposter = row.ty.eq_ignore_ascii_case("table") && p.db.host.table_is_imposter(i_db, &row.name);
+        if p.init_check.is_some() {
+            // "if( sqlite3GetUInt32(argv[3], &db->init.newTnum)==0 || (db->init.newTnum >
+            // pData->mxPage && pData->mxPage>0) ){ if( sqlite3Config.bExtraSchemaChecks ){
+            // corruptSchema(pData, argv, "invalid rootpage"); } }"
+            let mx = p.init_check.as_ref().map_or(0, |c| c.mx_page);
+            if mx > 0 && row.rootpage > mx {
+                corrupt_schema(p, row, Some("invalid rootpage"));
+            }
+        }
         let parsed = init_parse(p, &sql);
         p.init_imposter = false;
+        if p.init_check.is_some() {
+            if let Some((rc, msg, unsupported)) = p.init_last_err.take()
+                && !unsupported
+            {
+                // "if( db->init.orphanTrigger ){ assert( iDb==1 ); }else{ if( rc >
+                // pData->rc ) pData->rc = rc; ... corruptSchema(pData, argv,
+                // sqlite3_errmsg(db)); }"
+                if !p.init_orphan_trigger {
+                    let ck = p.init_check.as_mut().expect("checking load");
+                    if rc > ck.rc {
+                        ck.rc = rc;
+                    }
+                    if rc != SQLITE_INTERRUPT && (rc & 0xff) != 6 /* SQLITE_LOCKED */ {
+                        corrupt_schema(p, row, Some(&msg));
+                    }
+                }
+            }
+            p.init_i_db = 0;
+            return;
+        }
         if !parsed {
             // C loaded this row without error (the engine runs on the same file): what failed
             // is a construct that is not ported. Statements that use the object, or the
@@ -2057,6 +2093,10 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         p.init_i_db = 0;
     } else if row.sql.as_deref().is_some_and(|s| !s.is_empty()) {
         // corruptSchema(pData, argv, 0)
+        if p.init_check.is_some() {
+            corrupt_schema(p, row, None);
+            return;
+        }
         p.a_schema[i_db].bad.insert(row.name.to_ascii_lowercase(), "schema row that is not a CREATE statement");
     } else {
         // If the SQL column is blank it means this is an index that was created to be the
@@ -2065,6 +2105,17 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         // here is record the root page number for that index.
         let zdb = p.db.a_db[i_db].z_db_s_name.clone();
         let ix = sqlite3_find_index(p, &row.name, Some(&zdb));
+        if p.init_check.is_some() {
+            let mx = p.init_check.as_ref().map_or(0, |c| c.mx_page);
+            if ix.is_null() {
+                corrupt_schema(p, row, Some("orphan index"));
+            } else if row.rootpage < 2 || (mx > 0 && row.rootpage > mx) {
+                corrupt_schema(p, row, Some("invalid rootpage"));
+            } else {
+                p.idxm(ix).tnum = row.rootpage;
+            }
+            return;
+        }
         if ix.is_null() || row.rootpage < 2 {
             p.a_schema[i_db].bad.insert(row.tbl_name.to_ascii_lowercase(), "automatic index row without its index");
         } else {
@@ -2080,12 +2131,21 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
 /// `sqlite3InitCallback()`: more tables, indexes and triggers in the schema than
 /// SQLITE_LIMIT_SCHEMA stops the load with "too many schema objects".
 fn too_many_schema_objects(p: &mut Parse, i_db: usize, rc: i32) -> bool {
-    if p.db.a_db.get(i_db).is_some_and(|d| d.schema_loaded) {
+    if p.init_check.is_none() && p.db.a_db.get(i_db).is_some_and(|d| d.schema_loaded) {
         return false;
     }
     let st = &p.a_schema[i_db];
     let n = st.tbl_hash.len() + st.idx_hash.len() + st.n_trigger_rows as usize;
     if n as i64 > i64::from(p.db.a_limit[crate::consts::SQLITE_LIMIT_SCHEMA as usize]) {
+        if let Some(ck) = p.init_check.as_mut() {
+            // "if( pData->pzErrMsg[0]==0 ){ ... *pData->pzErrMsg = sqlite3MPrintf(db, "too
+            // many schema objects"); pData->rc = SQLITE_ERROR; return 1; }"
+            if ck.err.is_none() {
+                ck.err = Some("too many schema objects".to_owned());
+                ck.rc = crate::sqliteint::SQLITE_ERROR;
+            }
+            return true;
+        }
         if p.z_err_msg.is_none() {
             p.error_msg("too many schema objects");
             p.rc = rc;
@@ -2129,8 +2189,15 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
     // function: EP_FromDDL is still set, and sqlite3ExprFunctionUsable() checks the
     // statement's own setting when the expression is coded.
     let saved_flags = p.db.flags;
-    p.db.flags |= SQLITE_TrustedSchema;
-    for row in host.schema_rows(i_db) {
+    // (a checking load parses the rows as C does, with the connection's own setting)
+    let rows = match p.init_rows.take() {
+        Some(rows) => rows,
+        None => {
+            p.db.flags |= SQLITE_TrustedSchema;
+            host.schema_rows(i_db)
+        }
+    };
+    for row in rows {
         sqlite3_init_callback(p, i_db, &row);
         // (the callback asks sqlite3_exec() to stop: SQLITE_ABORT, 4)
         if too_many_schema_objects(p, i_db, 4) {
@@ -2197,6 +2264,67 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
         }
     }
     p.a_schema[i_db].loaded = true;
+}
+
+/// `corruptSchema(pData, azObj, zExtra)` of a checking load: the first error is kept.
+fn corrupt_schema(p: &mut Parse, row: &SchemaRow, z_extra: Option<&str>) {
+    let write_schema = p.db.flags & SQLITE_WriteSchema != 0;
+    let Some(ck) = p.init_check.as_mut() else { return };
+    if ck.err.is_some() {
+        // A error message has already been generated. Do not overwrite it
+        return;
+    }
+    if i32::from(ck.m_init_flags) & INITFLAG_AlterMask != 0 {
+        const AZ_ALTER_TYPE: [&str; 4] = ["rename", "drop column", "add column", "drop constraint"];
+        let k = (i32::from(ck.m_init_flags) & INITFLAG_AlterMask) as usize - 1;
+        ck.err = Some(format!("error in {} {} after {}: {}", row.ty, row.name, AZ_ALTER_TYPE[k], z_extra.unwrap_or("")));
+        ck.rc = crate::sqliteint::SQLITE_ERROR;
+    } else if write_schema {
+        ck.rc = SQLITE_CORRUPT;
+    } else {
+        let mut z = format!("malformed database schema ({})", row.name);
+        if let Some(x) = z_extra.filter(|x| !x.is_empty()) {
+            z = format!("{z} - {x}");
+        }
+        ck.err = Some(z);
+        ck.rc = SQLITE_CORRUPT;
+    }
+}
+
+/// `sqlite3InitOne(db, iDb, pzErrMsg, mInitFlags)` as `OP_ParseSchema` of an ALTER TABLE runs
+/// it to reload database `i_db` (P4 NULL): parse `rows`, the rows of its schema table, and
+/// return C's error (rc, message) if a row fails. The other schemas come from the connection.
+pub fn sqlite3_init_check(
+    db: Db<'_>,
+    i_db: usize,
+    rows: Vec<SchemaRow>,
+    m_init_flags: u16,
+    mx_page: u32,
+) -> Option<(i32, Option<String>)> {
+    let mut p = Parse::new(db, "");
+    let n_db = p.db.a_db.len();
+    while p.a_schema.len() < n_db {
+        p.a_schema.push(SchemaState::default());
+    }
+    // (the other schemas first: a TEMP trigger may name a table of the main schema)
+    p.a_schema[i_db].loaded = true;
+    sqlite3_init(&mut p);
+    p.a_schema[i_db] = SchemaState::default();
+    p.init_check = Some(InitCheck { m_init_flags, mx_page, rc: SQLITE_OK, err: None });
+    p.init_rows = Some(rows);
+    let saved_busy = (p.db.init_busy, p.db.init_busy_alter);
+    p.db.init_busy = true;
+    p.db.init_busy_alter = i32::from(m_init_flags) & INITFLAG_AlterAdd != 0;
+    sqlite3_init_one(&mut p, i_db);
+    (p.db.init_busy, p.db.init_busy_alter) = saved_busy;
+    let ck = p.init_check.take().expect("checking load");
+    let rc = ck.rc;
+    // "if( rc==SQLITE_OK || ((db->flags&SQLITE_NoSchemaError) && rc!=SQLITE_NOMEM) ){
+    // DbSetProperty(db, iDb, DB_SchemaLoaded); rc = SQLITE_OK; }"
+    if rc == SQLITE_OK || (p.db.flags & SQLITE_NoSchemaError != 0 && rc != SQLITE_NOMEM) {
+        return None;
+    }
+    Some((rc, ck.err))
 }
 
 /// `sqlite3Init(db, pzErrMsg)`: initialize all database files - the main database file, the
