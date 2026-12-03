@@ -3481,7 +3481,12 @@ impl Pager {
         if let Some(file) = self.file.as_ref()
             && file.io_methods_version() >= 3
         {
-            self.use_fetch = self.mmap_limit > 0 && file.supports_fetch();
+            // (trunk 63f025a) "if( sz>0 || pPager->nMmapOut==0 ){ pPager->bUseFetch = (sz>0);
+            // setGetterMethod(pPager); }": PRAGMA mmap_size=0 does not stop the fetch path while
+            // mapped pages are still out
+            if self.mmap_limit > 0 || self.mapped_pages.is_empty() {
+                self.use_fetch = self.mmap_limit > 0 && file.supports_fetch();
+            }
             let _ = file.mmap_size(self.mmap_limit);
         }
     }
