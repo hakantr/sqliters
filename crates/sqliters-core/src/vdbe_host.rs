@@ -2764,6 +2764,14 @@ pub(crate) fn machine_write_program(
         trace("fallback: application-defined BINARY collation", raw_sql);
         return (WriteRoute::Engine, false);
     }
+    if matches!(stmt, Some(Stmt::Reindex(_)))
+        && ["BINARY", "NOCASE", "RTRIM"].iter().any(|name| inner.collations.get_custom(name).is_some())
+    {
+        // (sqlite3RefillIndex sorts the keys with the application's replacement of a built-in
+        // collating sequence; the machine binds the three built-ins itself - Y-01, F1.8)
+        trace("fallback: application-defined built-in collation", raw_sql);
+        return (WriteRoute::Engine, false);
+    }
     if !standard_write && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope
         && !collation_scope
     {

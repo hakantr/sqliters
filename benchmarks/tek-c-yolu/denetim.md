@@ -58,3 +58,8 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
 
 - **Tcl:** C ile tam eşit dosya 819 (d5: 818; d5'in tek farkı yükten gelen `aggorderby` zaman aşımıydı). d4'e göre yavaşlayan dosya yok (bu denetim sırasında makinede başka iş koşmadı).
 - **`cargo test`:** 83 başarısızlık (d5: 83). `group51_vacuum_*` düzeldi. Yeni çıkan `group65_bea52d9_create_index_off_on_utf16_and_engine_parity`, UTF-16'nın motorda kalacağını varsayıyordu; beklenti güncellendi. VM adımı ve geri çağrı sayaçları C ile aynı.
+
+## d7 (2026-12-03; koşucunun lappend'i, sqlite_stat1 anlık görüntüsü, REINDEX, artımlı BLOB geçersiz kılma ve rtreecheck makinede)
+
+- **Tcl:** C ile tam eşit dosya 819 (d6 ile aynı). Toplam süre 22514 → 20814 sn (`lappend`). Dört dosya yavaş göründü (avtrans, backup, corrupt, e_walauto). Yan yana ölçümde d6 ve d7 ikilileri aynı sürede (107/108, 47/47, 54/55, 72/73 sn); fark koşu sırasındaki yükten.
+- **`cargo test`:** 87 başarısızlık. 5 yeni `group64_registered_binary_*reindex*`: REINDEX makineye geçince uygulamanın değiştirdiği yerleşik collation'la sıralama farkı (Y-01). Denetimden sonra REINDEX bu durumda motorda bırakıldı; 5'i de geçiyor. Kalan 4 group64 başarısızlığı d6'dan beri var.
