@@ -13,7 +13,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d9 (`dc9f7f4`): 827 dosya C ile tam eşit; `cargo test` 80 başarısızlık; motora düşen deyim 925. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de. d9'dan sonra 6 açık kapandı (4cbb779 … 7eacecc).
+- **Son tek yol denetimi:** d10 (`caa6273`): 833 dosya C ile tam eşit; `cargo test` 57 başarısızlık; motora düşen deyim 658. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -32,7 +32,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **d10 kaydı.** d10, `caa6273` üzerinde koşuyor. Sonuç `benchmarks/tek-c-yolu/denetim.md`'ye yazılacak.
+1. **Son tam denetim: d10** (`caa6273`): 833 dosya C ile tam eşit, `cargo test` 57 başarısızlık, motora düşen deyim 658. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de. Sonraki denetim (d11) 5–9 adım sonra; d10'dan bu yana 4 adım.
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
    - C-01 ve F1.6 tarafı tamam: VRename 40f62fa, check_type 4cbb779, yetkilendirici 902ff46 / 48cbbb8 / cdf125e.
    - Ama yazma deyimleri iki düşüşte hâlâ motora gidiyor, ALTER da dahil: "UTF-16 veritabanında uygulama collation'ı" (Y-01/F1.8) ve mutasyon izi (`set_mutation_trace_enabled`, C'de yok).
@@ -56,7 +56,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 6. **Ölçüm.**
    - Tam denetim 5–9 adımda bir. Denetim sırasında makinede başka ağır iş koşulmaz; o sırada geliştirme ayrı worktree'de `nice -n 19`, `-j 4` ve `JOBS=3` ile yapılır.
    - Uzun koşulardan önce `tools/c-ref/freeze.sh <etiket>`.
-7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/f16b-cargo-fails.txt` (57; d9'da 80).
+7. **Workspace testleri:** bilinen başarısızlıklar `target/c-ref-runs/d10-cargo-fails.txt` (57).
 
 ## Yarım iş
 

@@ -92,3 +92,18 @@ Her 5–9 kapanan açıkta bir tam denetim yapılır: 1543 Tcl dosyası C ve Rus
 - **d9'dan sonra** (`c01-ic-ice` dalında yapıldı, sonra `tek-c-yolu`'ya alındı):
   - check_type (4cbb779), VRename (40f62fa), fts5 4259cf5 (c624cc8), mTrace (514dfd5), PRAGMA optimize (964a419), bbe31d3 (7eacecc).
   - Bu adımlarda ayrıca: fts5alter, busy ve securedel2 C ile tam eşit oldu; strict1 74/74.
+
+## d10 (2026-12-03, `caa6273`; F1.6 yetkilendirici, VRename, check_type, PRAGMA optimize, mTrace, bbe31d3, fts5 4259cf5)
+
+- **Tcl:** C ile tam eşit dosya 833 (d9: 827).
+  - Yeni eşitlenenler: fts5alter, auth, auth3, busy, securedel2, strict1.
+  - İlerleyen: auth2 10 → 12/14. Kalan iki fark P-01'e bağlı.
+  - Kötüleşen yok.
+- **Motora düşen deyim:** 925 → 658.
+  - Kalkanlar: "fallback: authorizer" (259), "opcode VRename" (18), "sqlite_check_type" (8), "ALTER TABLE RENAME of a virtual table without a connection" (8).
+  - "not routed: Select" 237 → 263. Artışın hepsi thread3'ten geliyor; oradaki sayı iş parçacığı zamanlamasına bağlı.
+- **Süre:** dosya sürelerinin toplamı 21304 → 21052 sn, duvar saati 4526 sn.
+- **`cargo test`:** 57 başarısızlık (d9: 80); yeni yok.
+  - Kapanan 23 test, dosya baytlarını C ile karşılaştıran c_align testleri (bbe31d3'ün `editPage` düzeltmesi).
+- **Ham sonuçlar:** `target/c-ref-runs/d10/`, `d10.tsv`, `d10-routes.md`, `d10-cargo-test.log`; ikililer `target/c-ref-runs/bin/d10/`.
+- **d10'dan sonra:** 48cbbb8 (yetkilendiricili ATTACH/DETACH), cdf125e (yetkilendiricili PRAGMA), 89f2991 (iç içe trace/profile), 492b6a2 (AnalysisLoad'ın stat1 SELECT'i).
