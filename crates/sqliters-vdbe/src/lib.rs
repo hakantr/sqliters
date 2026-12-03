@@ -5,6 +5,7 @@
 pub mod analyze_c;
 pub mod alter_c;
 pub mod attach_c;
+pub mod date;
 mod func_c;
 pub mod functions;
 pub mod opcodes;
