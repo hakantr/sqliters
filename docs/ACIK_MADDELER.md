@@ -18,6 +18,13 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - Yapılanlar:
     - `OP_SqlExec` P1&1 (6db3cb4);
     - pragma sanal tablolarının PRAGMA'sı C'nin üreticisi ve makinesiyle (0d95489, 07c0e07). Kalan: makinenin koşamadığı program ve SQLITE_SCHEMA sonrası yeniden hazırlama motorun sorgusuna gidiyor.
+    - `sqlite_check_type()` (4cbb779), `OP_VRename` (40f62fa).
+  - Kalan ortak eksik: **iç içe deyimlerin trace/profile olayları.** C'de `sqlite3_exec`/`sqlite3_prepare` ile bağlantıda koşan her iç deyim bunları üretir; Rust iç deyimler için hiç olay üretmiyor. Bunlar:
+    - `sqlite3AnalysisLoad`'ın stat1 sorgusu;
+    - `OP_SqlExec` P1=0'ın ANALYZE'ı;
+    - modüllerin gölge tablo deyimleri.
+    - Örnek: `db profile` açıkken `ANALYZE`. C önce `SELECT tbl,idx,stat FROM 'main'.sqlite_stat1`, sonra `ANALYZE` bildiriyor; Rust yalnız `ANALYZE`'ı.
+    - İç deyim için bir `sqlite3_stmt` kimliği ve OP_Init'te TRACE_STMT, sonlanışta PROFILE gerekiyor. `OP_SqlExec` P1&1 ve VACUUM `mTrace`'i sıfırlar.
   - R-Tree `xIntegrity` (`rtreeCheckTable`): C, `bInt`'i tablonun kendisinden "SELECT * FROM %Q.%Q" ile okur. Port tabloya yeniden giremediği için bunu tablonun koordinat türünden alıyor. Fark yalnız ilk satırı okunamayan bozuk bir `rtree_i32` ağacında (C'de `bInt` 0).
 - [ ] **C-02** Eskimiş şemayla (SQLITE_SCHEMA) `OP_Transaction`'da düşen DDL programı yeniden hazırlanmıyor (schema3, exists-*-1.x.2). Bağa bağlı yeniden hazırlama kuralı (expmask; reprepare-1.2/1.3/1.4) da eksik.
 - [ ] **C-03 Yetkilendirici iki fazı.**
@@ -79,6 +86,11 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - C şemayı bir kez ayrıştırır. Yükleme anında kayıtlı olmayan bir fonksiyon (`no_such_func`, `init.busy`'de hata değil) sonradan kaydedilince ifade yalnız kod üretiminde denetlenir (`sqlite3ExprFunctionUsable`, EP_FromDDL; trunk 40fed3d).
   - Rust her hazırlamada şemayı yeniden ayrıştırdığı için fonksiyonu o anki haliyle görüyor. DIRECTONLY ise yeniden ayrıştırma hata veriyor ("schema object whose SQL text the generator could not load") ve deyim motora düşüyor.
   - Test: trustschema1-5.1 (C hata veriyor, Rust INSERT'i yapıyor). Kalıcı şema (P-01) ile kapanır.
+
+- [ ] **C-34 `SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE` / `_WRITE` (trunk) yok.**
+  - C: `db->flags`'ın `SQLITE_AttachCreate` ve `SQLITE_AttachWrite` bitleri. İkisi de varsayılan olarak açık (main.c 3502). `attachFunc` (attach.c 211) yazma kapalıysa dosyayı salt okunur, oluşturma kapalıysa `SQLITE_OPEN_CREATE`'siz açar. `sqlite3RunVacuum` ikisini de geçici olarak açar.
+  - Rust'ta ATTACH her zaman oluşturur ve yazar. Varsayılanlarla fark yok; kullanıcı bunları kapatınca fark çıkar.
+  - VACUUM'un C yolu portunda (C-01) bayraklarla birlikte gelir.
 
 - [ ] **P-01 Kod üretecinin şeması deyimler arasında kalıcı değil.** C şemayı bağlantı boyunca bir kez ayrıştırır (`DB_SchemaLoaded`). Rust kod üreteci ise her hazırlamada bütün `sqlite_schema` satırlarını yeniden ayrıştırıyor (`build_tab::init_parse`). Çok tablolu şemalarda her deyim O(n) oluyor; table.test (2000 tablo) d1'de 59 s, d2'de 110 s. Faz 7'de kalıcı şema (C'nin `Schema` nesnesi) port edilecek.
 - [ ] **P-02 rtree4.test C'de 75 sn, Rust'ta ~1000 sn.** (`aggorderby` ve `sqllimits1`'in yavaşlığı koşucunun karesel `lappend`'inden geliyordu; 2026-12-03'te düzeldi: 973 → 8 sn, 565 → 98 sn.) rtree4 her sorguyu farklı sabitlerle yazıyor, yani yüz binden fazla ayrı deyim hazırlanıyor. Maliyet büyük olasılıkla hazırlamadan geliyor (P-01; ayrıca motor ve C derlemesi iki kez yapılıyor). Faz 7'de ölçülecek.
