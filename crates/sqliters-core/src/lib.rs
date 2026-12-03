@@ -12030,8 +12030,33 @@ impl Statement {
             }
         };
         let consumed_len = sql.len().saturating_sub(tail.len());
-        let raw_sql = sql[..consumed_len].to_owned();
+        let mut raw_sql = sql[..consumed_len].to_owned();
         let unparsed_tail = tail.to_owned();
+        // SQLITE_TESTCTRL_IMPOSTER: C prepares a CREATE TABLE with db->init.busy set; the
+        // parser links the table into the schema (sqlite3EndTable) and codes nothing, so
+        // sqlite3_prepare() returns no statement.
+        let stmt_opt = match (stmt_opt, inner.db_set.imposter) {
+            (Some(Stmt::CreateTable(ct)), Some((db_id, on, tnum))) => {
+                match cgen::c_prepare(inner, &raw_sql).0 {
+                    sqliters_codegen::PrepareResult::Error { code, message, offset } => {
+                        let ce = SqliteError::with_extended(code, message);
+                        return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+                    }
+                    sqliters_codegen::PrepareResult::Unsupported(why) if why != "empty statement" => {
+                        return Err(SqliteError::new(ErrorCode::Internal, format!("imposter table: generator: {why}")));
+                    }
+                    _ => {
+                        let slot = inner.db_set.slot_mut(db_id)
+                            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+                        schema::link_imposter_table(&mut slot.schema, &ct, tnum, on as u8)?;
+                        inner.schema_generation += 1;
+                        raw_sql.clear();
+                        None
+                    }
+                }
+            }
+            (stmt_opt, _) => stmt_opt,
+        };
 
         let select_schema_use = stmt_opt.as_ref().and_then(|st| select_schema_use_of(inner, st, &raw_sql));
         // EXPLAIN does not open TEMP. Without its Btree the PRAGMA

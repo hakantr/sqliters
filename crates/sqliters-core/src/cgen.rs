@@ -61,9 +61,9 @@ struct EngineHost<'a> {
     /// The virtual-table instances handed to the generator: id -> (database, table)
     vtabs: std::cell::RefCell<Vec<(u64, String, String)>>,
     vtab_index_capture: Option<&'a std::cell::RefCell<Vec<CapturedVtabIndex>>>,
-    /// The imposter tables of every database (lower case), computed on first use: the
-    /// generator asks for each table of a schema it loads.
-    imposters: std::cell::OnceCell<Vec<(usize, String)>>,
+    /// The imposter tables of every database (lower case) and their `imposterTable`, computed
+    /// on first use: the generator asks for each table of a schema it loads.
+    imposters: std::cell::OnceCell<Vec<(usize, String, u8)>>,
 }
 
 #[derive(Debug)]
@@ -514,18 +514,19 @@ impl Host for EngineHost<'_> {
         self.collations.registered_name(name)
     }
 
-    fn table_is_imposter(&self, i_db: usize, name: &str) -> bool {
+    fn table_imposter(&self, i_db: usize, name: &str) -> u8 {
         let imposters = self.imposters.get_or_init(|| {
             self.db_set
                 .slots()
                 .iter()
                 .enumerate()
                 .flat_map(|(i, slot)| {
-                    slot.schema.tables.iter().filter(|t| t.imposter).map(move |t| (i, t.name.to_ascii_lowercase()))
+                    slot.schema.tables.iter().filter(|t| t.imposter != 0)
+                        .map(move |t| (i, t.name.to_ascii_lowercase(), t.imposter))
                 })
                 .collect()
         });
-        !imposters.is_empty() && imposters.iter().any(|(i, n)| *i == i_db && n.eq_ignore_ascii_case(name))
+        imposters.iter().find(|(i, n, _)| *i == i_db && n.eq_ignore_ascii_case(name)).map_or(0, |e| e.2)
     }
 
     fn temp_trigger_detached(&self, name: &str) -> bool {
@@ -1810,6 +1811,8 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a EngineHost<'a>) -> Db<'a> {
     db.err_byte_offset = st.err_byte_offset;
     db.auto_commit = st.auto_commit;
     db.n_sql_exec = st.n_sql_exec;
+    // SQLITE_TESTCTRL_IMPOSTER: "db->init.busy = db->init.imposterTable = onOff" (u8)
+    db.imposter = st.db_set.imposter.map(|(db_id, on, tnum)| (db_id.index(), tnum, on as u8));
     db.enc = match st.encoding {
         TextEncoding::Utf8 => 1,
         TextEncoding::Utf16Le => 2,

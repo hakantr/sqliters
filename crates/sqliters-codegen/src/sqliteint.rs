@@ -1180,9 +1180,10 @@ pub struct PartialIndexBinding<'a> {
 pub trait Host {
     /// A TEMP trigger whose table's schema was closed by DETACH or replaced by
     /// sqlite3_deserialize: detachTempTriggers() set its pTabSchema to the TEMP schema.
-    /// The table was built by a CREATE TABLE in SQLITE_TESTCTRL_IMPOSTER mode.
-    fn table_is_imposter(&self, _i_db: usize, _name: &str) -> bool {
-        false
+    /// The table was built by a CREATE TABLE in SQLITE_TESTCTRL_IMPOSTER mode: the
+    /// `db->init.imposterTable` it was built with (0: not an imposter table).
+    fn table_imposter(&self, _i_db: usize, _name: &str) -> u8 {
+        0
     }
     fn temp_trigger_detached(&self, _name: &str) -> bool {
         false
@@ -1399,6 +1400,10 @@ pub struct Db<'a> {
     /// `db->init.busy==2`: the schema is read again by an ALTER TABLE (`sqlite3InitOne()`:
     /// "db->init.busy = 1 + ((mFlags & INITFLAG_AlterAdd)!=0)")
     pub init_busy_alter: bool,
+    /// `sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER, db, zDb, onOff, tnum)` is on:
+    /// `(db->init.iDb, db->init.newTnum, db->init.imposterTable)`; `db->init.busy` is
+    /// `onOff` while it lasts
+    pub imposter: Option<(usize, u32, u8)>,
     /// `autoCommit`
     pub auto_commit: bool,
     /// `aDb[]` / `nDb`
@@ -1455,6 +1460,7 @@ impl<'a> Db<'a> {
             a_limit,
             init_busy: false,
             init_busy_alter: false,
+            imposter: None,
             auto_commit: true,
             a_db: vec![
                 DbInfo { z_db_s_name: "main".into(), has_bt: true, file_format: 4, ..DbInfo::default() },
@@ -1657,6 +1663,8 @@ pub struct Parse<'a> {
     pub init_new_tnum: u32,
     /// `db->init.imposterTable`: the schema object being loaded is an imposter table
     pub init_imposter: bool,
+    /// `db->init.imposterTable>=2`: the imposter table is read-only
+    pub init_imposter_readonly: bool,
     /// `db->init.azInit`: type, name and tbl_name of the sqlite_schema row being loaded
     pub init_az: [String; 3],
     /// Why the last schema row failed to load (see `build_tab::init_parse`)
@@ -1848,6 +1856,7 @@ impl<'a> Parse<'a> {
             init_i_db: 0,
             init_new_tnum: 0,
             init_imposter: false,
+            init_imposter_readonly: false,
             init_az: [String::new(), String::new(), String::new()],
             init_fail: None,
             init_errors: Vec::new(),

@@ -290,8 +290,12 @@ pub fn sqlite3_start_table(
     if !p.db.init_busy && !p.in_declare_vtab() {
         crate::ddl::start_table_code(p, i_db, is_view, is_virtual);
     } else if p.init_imposter {
-        // "}else if( db->init.imposterTable ){ pTable->tabFlags |= TF_Imposter; ..."
+        // "}else if( db->init.imposterTable ){ pTable->tabFlags |= TF_Imposter;
+        //   if( db->init.imposterTable>=2 ) pTable->tabFlags |= TF_Readonly; }"
         p.tabm(tab).tab_flags |= TF_Imposter;
+        if p.init_imposter_readonly {
+            p.tabm(tab).tab_flags |= TF_Readonly;
+        }
     }
 }
 
@@ -2093,7 +2097,9 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         p.init_i_db = i_db;
         p.init_new_tnum = row.rootpage;
         p.init_az = [row.ty.clone(), row.name.clone(), row.tbl_name.clone()];
-        p.init_imposter = row.ty.eq_ignore_ascii_case("table") && p.db.host.table_is_imposter(i_db, &row.name);
+        let imposter = if row.ty.eq_ignore_ascii_case("table") { p.db.host.table_imposter(i_db, &row.name) } else { 0 };
+        p.init_imposter = imposter != 0;
+        p.init_imposter_readonly = imposter >= 2;
         if p.init_check.is_some() {
             // "if( sqlite3GetUInt32(argv[3], &db->init.newTnum)==0 || (db->init.newTnum >
             // pData->mxPage && pData->mxPage>0) ){ if( sqlite3Config.bExtraSchemaChecks ){
@@ -2105,6 +2111,7 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         }
         let parsed = init_parse(p, &sql);
         p.init_imposter = false;
+        p.init_imposter_readonly = false;
         if p.init_check.is_some() {
             if let Some((rc, msg, unsupported)) = p.init_last_err.take()
                 && !unsupported

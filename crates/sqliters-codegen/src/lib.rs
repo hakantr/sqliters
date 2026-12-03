@@ -117,6 +117,7 @@ pub fn prepare_with_tree_dump(db: Db<'_>, z_sql: &str, want_dump: bool) -> (Prep
     if want_dump {
         p.tree_dump = Some(Vec::new());
     }
+    begin_imposter(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let tail = p.z_tail;
     let dump = p.tree_dump.take().unwrap_or_default();
@@ -128,6 +129,7 @@ pub fn prepare_with_tree_dump(db: Db<'_>, z_sql: &str, want_dump: bool) -> (Prep
 pub fn prepare_with_where_dump(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize, Vec<String>) {
     let mut p = Parse::new(db, z_sql);
     p.where_dump = Some(Vec::new());
+    begin_imposter(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let tail = p.z_tail;
     let dump = p.where_dump.take().unwrap_or_default();
@@ -144,9 +146,27 @@ pub fn schema_dump(db: Db<'_>) -> Vec<String> {
 #[allow(dead_code)]
 fn prepare_tail_plain(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize) {
     let mut p = Parse::new(db, z_sql);
+    begin_imposter(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let tail = p.z_tail;
     (prepare_result(p), tail)
+}
+
+/// `sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER)` is on: C prepares the statement with
+/// `db->init.busy`, `iDb`, `newTnum` and `imposterTable` as the test control set them, so a
+/// CREATE TABLE only links the table into the schema it holds (sqlite3StartTable(),
+/// sqlite3EndTable()). The port builds that schema from the connection's for each prepare:
+/// it is loaded first, as `db->init.busy` keeps sqlite3ReadSchema() from loading it.
+fn begin_imposter(p: &mut Parse) {
+    let Some((i_db, tnum, on)) = p.db.imposter else { return };
+    build_tab::sqlite3_init(p);
+    // "db->init.busy = db->init.imposterTable = va_arg(ap,int)"
+    p.db.init_busy = on != 0;
+    p.db.init_busy_alter = on == 2;
+    p.init_i_db = i_db;
+    p.init_new_tnum = tnum;
+    p.init_imposter = on != 0;
+    p.init_imposter_readonly = on >= 2;
 }
 
 fn prepare_result(mut p: Parse<'_>) -> PrepareResult {

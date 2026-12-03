@@ -546,9 +546,10 @@ pub struct TableSchema {
     pub raw_sql: String,
     pub stat1: TableStat1,
     pub without_rowid_pk_stat1: Option<IndexStat1>,
-    /// Built by a CREATE TABLE in SQLITE_TESTCTRL_IMPOSTER mode (`db->init.imposterTable`):
-    /// an object over an existing b-tree with no sqlite_schema row.
-    pub imposter: bool,
+    /// Built by a CREATE TABLE in SQLITE_TESTCTRL_IMPOSTER mode: the `db->init.imposterTable`
+    /// it was built with (2 and above: read-only), 0 for other tables. An object over an
+    /// existing b-tree with no sqlite_schema row.
+    pub imposter: u8,
 }
 
 impl TableSchema {
@@ -614,7 +615,7 @@ impl TableSchema {
             raw_sql: "CREATE TABLE sqlite_schema(type text,name text,tbl_name text,rootpage int,sql text)".to_owned(),
             stat1: TableStat1::default(),
             without_rowid_pk_stat1: None,
-            imposter: false,
+            imposter: 0,
         }
     }
 
@@ -2204,6 +2205,31 @@ impl Schema {
 }
 
 /// Builds a [`TableSchema`] and any inline [`PendingAutoIndex`] definitions from a parsed [`CreateTableStmt`],
+/// `sqlite3EndTable()` while SQLITE_TESTCTRL_IMPOSTER sets `db->init.busy`: the table, rooted
+/// at `db->init.newTnum`, joins the schema of `db->init.iDb` ("sqlite3HashInsert(
+/// &pSchema->tblHash, p->zName, p)"); no b-tree is created and no sqlite_schema row is
+/// written. It lasts until the schema is read again.
+pub(crate) fn link_imposter_table(schema: &mut Schema, ct: &CreateTableStmt, tnum: u32, imposter: u8) -> Result<()> {
+    let (mut tbl, _automatic_indexes) = build_table_schema_from_ast(ct, tnum)?;
+    tbl.name = ct.name.name.clone();
+    tbl.imposter = imposter;
+    // convertToWithoutRowidTable: "Mark every PRIMARY KEY column as NOT NULL (except for
+    // imposter tables)"
+    if tbl.without_rowid {
+        for (col, def) in tbl.columns.iter_mut().zip(&ct.columns) {
+            let declared = def
+                .constraints
+                .iter()
+                .any(|c| matches!(c, sqliters_syntax::ColumnConstraint::NotNull { .. }));
+            if col.is_primary_key && !declared {
+                col.not_null = None;
+            }
+        }
+    }
+    schema.tables.push(tbl);
+    Ok(())
+}
+
 /// matching C SQLite's exact `iPKey` rowid-alias and `sqlite_autoindex_<table>_<N>` rules (`sqlite/src/build.c`).
 pub fn build_table_schema_from_ast(
     ct: &CreateTableStmt,
@@ -2713,7 +2739,7 @@ pub fn build_table_schema_from_ast(
         raw_sql: ct.catalog_sql.clone(),
         stat1: TableStat1::default(),
         without_rowid_pk_stat1: None,
-        imposter: false,
+        imposter: 0,
     };
 
     Ok((tbl, inline_autos))

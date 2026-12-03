@@ -2731,14 +2731,6 @@ pub(crate) fn machine_write_program(
     {
         return (WriteRoute::Engine, false);
     }
-    if matches!(stmt, Some(Stmt::CreateTable(_))) && inner.db_set.imposter.is_some() {
-        // SQLITE_TESTCTRL_IMPOSTER: C prepares the statement with db->init.busy set, so
-        // sqlite3EndTable() only links the table (rooted at init.newTnum) into the schema and
-        // codes nothing. Linking a table from the generator into the connection's catalog is
-        // not ported yet (docs/ACIK_MADDELER.md C-30).
-        trace("fallback: imposter table (init.busy)", raw_sql);
-        return (WriteRoute::Engine, false);
-    }
     if stmt.and_then(|stmt| crate::engine::MixedIndexWrite::from_stmt(stmt, true)).is_some_and(|write| {
         crate::engine::mixed_index_write(write, &inner.db_set, &inner.collations)
     }) {
