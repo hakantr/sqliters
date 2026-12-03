@@ -1363,6 +1363,15 @@ fn get_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32)
     // It may be that this trigger has already been coded (or is in the process of being
     // coded). If this is the case, return a pointer to the existing TriggerPrg structure.
     if let Some(k) = p.p_trigger_prg.iter().rposition(|x| x.p_trigger == trigger && x.orconf == orconf) {
+        // (trunk 83a2765) "Check if this trigger is being called recursively. If it is, then
+        // the VM might hit the trigger nesting limit."
+        //   for(p=pParse; p; p=p->pOuterParse){
+        //     if( pTrigger==p->pTrigCoded ) sqlite3MayAbort(pParse);
+        //   }
+        // (the outer Parse objects are the states on sub_parse_stack)
+        if p.current_trigger == Some(trigger) || p.sub_parse_stack.iter().any(|s| s.current_trigger == Some(trigger)) {
+            crate::build::sqlite3_may_abort(p);
+        }
         return Some(k);
     }
     // If an existing TriggerPrg could not be located, create a new one.

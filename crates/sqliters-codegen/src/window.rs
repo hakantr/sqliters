@@ -1051,6 +1051,7 @@ fn window_agg_step(p: &mut Parse, _s: &WindowCodeArg, m_win: WindowId, csr: i32,
                 p.v.add_op4(OP_CollSeq, 0, 0, 0, P4::CollSeq(coll));
             }
             let reg_accum = p.w(win).reg_accum;
+            sqlite3_may_abort(p); // (trunk 83a2765)
             p.v.add_op3(if b_inverse != 0 { OP_AggInverse } else { OP_AggStep }, b_inverse, reg_arg, reg_accum);
             p.v.append_p4(P4::FuncDef(func.clone()));
             p.v.change_p5(n_arg as u16);
@@ -1092,6 +1093,7 @@ fn window_agg_final(p: &mut Parse, s: &WindowCodeArg, b_fin: bool) {
             debug_assert!(p.w(m_win).reg_start_rowid == 0);
         } else {
             let n_arg = window_arg_count(p, win);
+            sqlite3_may_abort(p); // (trunk 83a2765)
             if b_fin {
                 p.v.add_op2(OP_AggFinal, reg_accum, n_arg);
                 p.v.append_p4(P4::FuncDef(func.clone()));
