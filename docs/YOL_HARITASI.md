@@ -188,9 +188,10 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [x] alter.c (24 commits: 7a10892, 745c13b, 5484850, a595e9d, a643946, 6e253fb, baa479b, cc04298, 578f753, b0d4fd0, 6e5c04c, 7c2cb02, f852f38, 18f72a6, bafd4ee, bdb4429, dba919e, 9306117, b281238 …) and 4acc047: the ALTER generators, rename and constraint functions follow trunk (3ace9e1 … 695cf7a; RAISE 5606e5c).
   - [x] 4259cf5 fts5 renames and drops `%_content` of `contentless_unindexed=1` (fts5alter 15 → 18/18; port c624cc8)
   - [x] e4facb4 + 7721051 + 1e4e45d LIKE optimization loop nested inside IN/skip-scan; counter reset on the null row; `isNumericPrefix` (like4 20 → 55/55; port 8693e4b)
-  - [ ] fkey.c (10 check-ins: 7177fbb, 9dcd8b5, 6a1f950, 8339fbc, 3fe3f1b, 0290d4b, 0fa90d6, 61a8c15, e8eff0e + insert/update/delete parts): `fkParentChildEq`, the immediate-before-deferred pass, `pTrigCoded` in `isSetNullAction`, `fkTriggersExist`, collation-aware self-reference check. fkey8 125/166.
+  - [x] fkey.c (7177fbb, 9dcd8b5, 6a1f950, 8339fbc, 3fe3f1b, 0290d4b, 0fa90d6, 61a8c15, e8eff0e): `fkParentChildEq`, immediate-before-deferred pass, collation-aware self-reference check (fkey8 125 → 166/166; port d363875)
+  - [x] insert.c/update.c/delete.c (581417a, 52acf77, 90ab1c8, d785a12, f157fe7, 937a885, a8bdc0b, 2a63967, 13aaeee, fb0878a; port 98a5ccf), trigger.c/window.c 83a2765 (port 85fbec4), expr.c dbad999 (intreal 56 → 62/62; port 9189dac), cd9c337 + 2c15ec6 + bffa8e0 generated columns (gencol1 177 → 181/182; port 4fb6b95)
   - [ ] date.c (cc269bf, 97ce088, 99d1584, 285a0a6, 781d8c5, 3bce126): the port's date functions are not a line-by-line port of date.c (`sqliters-vdbe/src/functions.rs`); port date.c as such, then the delta. date.test 1766/1796.
-  - [ ] ext/misc regexp.c (3e5b45b, 47b4187, e3a9db8) and decimal.c (a315fb4, 4e512bf, 848cad0): regexp2 50/78, decimal 51/59.
+  - [x] ext/misc regexp.c (3e5b45b, 47b4187, e3a9db8; regexp2 50 → 78/78; port 33b5c73) and decimal.c (a315fb4, 4e512bf, 848cad0; decimal 51 → 59/59; port f5263c1)
   - [x] util.c 732a2f0 `sqlite3AtoF` understands "Inf"; vdbe.c 689ad79 affinity does not take it (port 0207ac0).
   - [x] bbe31d3 `editPage` moves only the remaining cell pointers; with `BTS_FAST_SECURE` a page allocated at the end of the file is zeroed (securedel2 19 → 23/23; index leaf page free-gap bytes, C-35)
 - [ ] F2.1 Kod üretici:
