@@ -32,7 +32,9 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Sıradaki iş
 
-1. **C-01: aynı bağlantıda iç içe yürütme (`docs/ACIK_MADDELER.md` C-01).** Makineden bağlantıya yeniden girerek bir deyim hazırlayıp adımlamak. Şunları açar:
+0. **d10 tam denetimi** (d9'dan sonra 7 açık kapandı).
+1. **F1.6'nın kalanı:** yetkilendiricili PRAGMA ve ATTACH/DETACH C yolunda. Ardından ALTER'ın 5. adımı (motorun ALTER'ının silinmesi) mümkün.
+2. **C-01: aynı bağlantıda iç içe yürütme (`docs/ACIK_MADDELER.md` C-01).** Makineden bağlantıya yeniden girerek bir deyim hazırlayıp adımlamak. Şunları açar:
    - `OP_SqlExec` (üretilmiş sütunlu CREATE TABLE, `PRAGMA optimize`);
    - `OP_VRename` (sanal tablo `xRename`'i iç SQL çalıştırıyor);
    - `sqlite_check_type()` (ADD COLUMN, STRICT);
@@ -64,16 +66,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Yarım iş
 
-F1.6 (yetkilendirici) sürüyor.
-- **Tamam (16840df):** auth.c codegen'e port edildi; bütün C çağrı noktaları, `zAuthContext` ve DEFAULT fonksiyon denetimi. Henüz etkisiz:
-  - `Host::authorize` varsayılan olarak SQLITE_OK dönüyor;
-  - codegen'in "authorizer" retleri (parse.rs `dml_supported` / `ddl_supported`, pragma.rs) yerinde duruyor.
-- **Sonraki adım: yönlendirme.**
-  - `EngineHost::authorize` bağlantının `AuthorizerSlot`'unu çağıracak. Yuva `&self` ile çağrılabilir olmalı (Mutex).
-  - Bir deyim hazırlanırken codegen birden fazla kez çalışabiliyor. Geri çağrının her C çağrısında bir kez yapılması için, `prepare_in_session` başında sıfırlanan bir not defteri gerekiyor: k. çağrı kayıtlıysa kayıtlı cevap verilir, değilse geri çağrı yapılıp kaydedilir.
-  - Deyim C yolunda hazırlanacaksa motorun AST yürüyüşü (`driver::authorize_stmt_with_slot_and_fks`, lib.rs `compile_stmt`) atlanmalı. Motor yürüyüşü yalnız motora düşen deyimde çalışmalı.
-  - Sonra codegen retleri ve çekirdekteki yaklaşık 60 `authorizer.is_some()` yönlendirme koşulu (lib.rs 38, vdbe_host.rs 16, engine.rs 5, cgen.rs 4) kaldırılır. `FunctionListAuthorization` taklidi de gider.
-  - Ölçüt: auth, auth2, auth3, alterauth, alterauth2 ve C-03'teki testler.
+Yok. F1.6'nın ana kısmı tamam: 16840df, 902ff46, d0a7a37. Kalanı "Sıradaki iş"te.
 
 ## Karar bekleyen konular
 

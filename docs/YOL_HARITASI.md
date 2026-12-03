@@ -89,7 +89,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
        - üreticiler trunk alter.c ile aynı programı üretiyor;
        - kısıt fonksiyonları ve `sqlite_fail` port edildi;
        - ALTER kullanan 93 dosyada 8 dosya iyileşti, kötüleşen yok.
-       - Motorda kalanlar: `OP_VRename` ve `sqlite_check_type()` (C-01), yetkilendirici (F1.6).
+       - Motorda kalanlar: `OP_VRename` (40f62fa) ve `sqlite_check_type()` (4cbb779) makineye alındı. Yetkilendiricili ALTER C yolunda (902ff46).
        - Makineye geçişten sonra düzeltilenler (2026-12-03):
          - başarısız şema değişikliğinden sonra C'nin bellekteki şeması önde kalıyor (ce52ad2);
          - `OP_OpenWrite` `minWriteFileFormat`'ı düşürüyor: DROP COLUMN'un yeniden yazdığı kayıtlar C'nin baytlarıyla (b5f65c3);
@@ -126,6 +126,8 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
 - [ ] **F1.6 Yetkilendirici C'deki gibi.**
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.
+  - [x] auth.c portu (16840df). DML, DDL ve okumalar C yolunda; tekrarlanan hazırlamalar için `cgen::AuthMemo` (902ff46). auth.test 379/379.
+  - [ ] Yetkilendiricili PRAGMA ve ATTACH/DETACH C yolunda; ardından `FunctionListAuthorization` taklidi ve `driver.rs`'in yürüyüşü kalkar.
 - [ ] **F1.7 UTF-16 veritabanları makinede.** "UTF-16 database/key" retleri kalkar.
   - [x] UTF-16 veritabanlarının genel kısıtı kalktı: okuma ve yazma programları makinede.
     - BLOB'lar C'deki gibi veritabanı kodlamasını alıyor (`OP_Blob`, fonksiyon sonuçları, `sqlite3VdbeChangeEncoding`).
