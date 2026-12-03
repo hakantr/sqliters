@@ -27,7 +27,7 @@ pub const QRF_ESC_NAMES: [&str; 4] = ["auto", "off", "ascii", "symbol"];
 const QRF_QUOTE_NAMES: [&str; 8] = ["off", "off", "sql", "csv", "html", "tcl", "json", "relaxed"];
 
 /// The `.dbconfig` options in the order of the C table.
-const A_DBCONFIG: [&str; 22] = [
+const A_DBCONFIG: [&str; 21] = [
     "attach_create",
     "attach_write",
     "comments",
@@ -39,7 +39,6 @@ const A_DBCONFIG: [&str; 22] = [
     "enable_trigger",
     "enable_view",
     "fts3_tokenizer",
-    "fp_digits",
     "legacy_alter_table",
     "legacy_file_format",
     "load_extension",
@@ -54,8 +53,8 @@ const A_DBCONFIG: [&str; 22] = [
 pub const DBCFG_DQS_DDL: usize = 4;
 /// Values of a freshly opened connection in the C shell (for the options that only exist as
 /// shell-side copies here).
-pub const DBCFG_DEFAULTS: [i32; 22] = [
-    1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 17, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+pub const DBCFG_DEFAULTS: [i32; 21] = [
+    1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 const A_LIMIT: [&str; 15] = [
@@ -302,9 +301,48 @@ pub(crate) fn append_completion(out: &mut String, z_base: &str, e_flags: i32) {
     }
 }
 
+/// `firstStatementLen()` (shell.c.in:1280): the length of the prefix of `z` that is its first
+/// complete SQL statement, with its ";"; and whether that prefix is complete.
+fn first_statement_len(z: &str) -> (usize, bool) {
+    let b = z.as_bytes();
+    let mut from = 0usize;
+    while let Some(off) = b[from..].iter().position(|&c| c == b';') {
+        let semi = from + off;
+        if crate::sqlite3_complete(&b[..=semi]) {
+            return (semi + 1, true);
+        }
+        from = semi + 1;
+    }
+    (z.len(), false)
+}
+
+/// `truncateToOneStatement()` (shell.c.in:1304): keep at most one SQL statement of `out`;
+/// a ";" that ended the statement is dropped unless `b_semi`.
+fn truncate_to_one_statement(out: &mut String, b_semi: bool) {
+    let (mut n, complete) = first_statement_len(out);
+    if complete && !b_semi {
+        n -= 1;
+    }
+    if n < out.len() {
+        out.truncate(n);
+    }
+}
+
 /// `shell_complete_sql(SQL, FLAGS)`.
 fn shell_complete_sql(sql: &str, flags: i32) -> String {
     let mut out = String::new();
+    if flags & 0x08 != 0 {
+        out.push_str(sql);
+        truncate_to_one_statement(&mut out, flags & 0x01 != 0);
+        if flags & 0x02 != 0 {
+            let z = std::mem::take(&mut out);
+            append_completion(&mut out, &z, flags & 0x05);
+        } else {
+            let z = out.clone();
+            append_completion(&mut out, &z, flags & 0x05);
+        }
+        return out;
+    }
     if flags & 0x02 == 0 {
         out.push_str(sql);
     }
@@ -367,7 +405,7 @@ pub(crate) fn register_schema_helpers(
     })?;
     for n_arg in [1, 2] {
         db.create_scalar_function("shell_complete_sql", n_arg, FunctionFlags::NONE, |args| {
-            let flags = if args.len() == 2 { (0x7 & args[1].value.to_integer_lossy()) as i32 } else { 0 };
+            let flags = if args.len() == 2 { (0xf & args[1].value.to_integer_lossy()) as i32 } else { 0 };
             Ok(match &args[0].value {
                 Value::Null => RuntimeValue::null(),
                 v => RuntimeValue::plain(Value::Text(shell_complete_sql(&v.to_text_lossy(), flags))),
@@ -519,6 +557,7 @@ fn add_schema_name(
                 } else {
                     out.push_str(z_in);
                 }
+                truncate_to_one_statement(&mut out, true);
                 let base = out.clone();
                 append_completion(&mut out, &base, 1);
                 if let Some(name) = z_name
@@ -2101,11 +2140,12 @@ fn dot_cmd_mode(p: &mut ShellState) -> i32 {
                 p.dot_cmd_error(i - 1, Some("missing argument"), None);
                 return 1;
             }
-            if let Ok(k) = pick_str(
+            match pick_str(
                 &az[i],
                 &["auto", "text", "sql", "hex", "tcl", "json", "size"],
             ) {
-                p.mode.spec.e_blob = k as u8;
+                Ok(k) => p.mode.spec.e_blob = k as u8,
+                Err(e) => p.dot_cmd_error(i, Some("unknown blob format"), Some(&e)),
             }
             chng = true;
         } else if option_match(z, "border") {
@@ -2114,8 +2154,9 @@ fn dot_cmd_mode(p: &mut ShellState) -> i32 {
                 p.dot_cmd_error(i - 1, Some("missing argument"), None);
                 return 1;
             }
-            if let Ok(k) = pick_str(&az[i], &["auto", "off", "on"]) {
-                p.mode.spec.b_border = k as u8 & 3;
+            match pick_str(&az[i], &["auto", "off", "on"]) {
+                Ok(k) => p.mode.spec.b_border = k as u8 & 3,
+                Err(e) => p.dot_cmd_error(i, Some("unknown border"), Some(&e)),
             }
             chng = true;
         } else if let Ok(k) = pick_str(
@@ -2124,12 +2165,12 @@ fn dot_cmd_mode(p: &mut ShellState) -> i32 {
         ) {
             need_arg!(i);
             i += 1;
-            let w = integer_value(&az[i]) as i32;
+            let w = integer_value(&az[i]);
             match k {
-                0 => p.mode.spec.n_char_limit = w,
-                1 => p.mode.spec.n_line_limit = w as i16,
-                2 => p.mode.spec.n_title_limit = w as i16,
-                _ => p.mode.spec.n_multi_insert = w as u32,
+                0 => p.mode.spec.n_char_limit = crate::mode_clamp32(w),
+                1 => p.mode.spec.n_line_limit = crate::mode_clamp16(w),
+                2 => p.mode.spec.n_title_limit = crate::mode_clamp16(w),
+                _ => p.mode.spec.n_multi_insert = crate::mode_clamp32(w) as u32,
             }
             chng = true;
         } else if let Ok(k) = pick_str(z, &["-tablename", "-rowsep", "-colsep", "-null"]) {
@@ -2189,35 +2230,40 @@ fn dot_cmd_mode(p: &mut ShellState) -> i32 {
             p.outs(&s);
             chng = true;
         } else if option_match(z, "once") {
-            p.mode_push();
-            p.n_pop_mode = 1;
+            if p.n_pop_mode == 0 {
+                p.mode_push();
+                p.n_pop_mode = 1;
+            }
         } else if option_match(z, "noquote") {
             p.mode.spec.e_text = QRF_TEXT_PLAIN;
             p.mode.spec.e_blob = QRF_BLOB_AUTO;
             chng = true;
         } else if option_match(z, "quote") {
-            let k: usize;
-            if i + 1 < n_arg
-                && !az[i + 1].starts_with('-')
-                && (i_mode > 0 || az[i + 1] == "off" || p.mode_find(&az[i + 1]) < 0)
-            {
+            // The argument to --quote is optional.  A quoting keyword always belongs to
+            // --quote, even when it is also the name of a mode.  Any other word is an error,
+            // unless it is an option or a mode name that can be processed on its own.
+            const QUOTE_WORDS: [&str; 12] =
+                ["off", "on", "sql", "csv", "html", "tcl", "json", "relaxed", "no", "yes", "0", "1"];
+            let z_q = if i + 1 < n_arg { Some(az[i + 1].clone()) } else { None };
+            let kw = z_q.as_deref().and_then(|q| QUOTE_WORDS.iter().position(|w| *w == q));
+            let mut k: usize;
+            if let Some(kk) = kw {
                 i += 1;
-                if let Ok(kk) = pick_str(&az[i], &["no", "yes", "0", "1"]) {
-                    k = kk & 1;
-                } else {
-                    match pick_str(
-                        &az[i],
-                        &["off", "on", "sql", "csv", "html", "tcl", "json", "relaxed"],
-                    ) {
-                        Ok(kk) => k = kk,
-                        Err(e) => {
-                            p.dot_cmd_error(i, Some("unknown"), Some(&e));
-                            return 1;
-                        }
-                    }
+                k = kk;
+                if k >= 8 {
+                    k &= 1; // "no","0" = off. "yes","1" = on
                 }
+            } else if let Some(q) = z_q.as_deref()
+                && !q.starts_with('-')
+                && (i_mode > 0 || p.mode_find(q) < 0)
+            {
+                let e = pick_str(q, &["off", "on", "sql", "csv", "html", "tcl", "json", "relaxed"])
+                    .err()
+                    .unwrap_or_default();
+                p.dot_cmd_error(i + 1, Some("unknown"), Some(&e));
+                return 1;
             } else {
-                k = 1;
+                k = 1; // (Legacy) A --quote with no argument turns quoting on
             }
             match k {
                 1 => {
@@ -2261,9 +2307,12 @@ fn dot_cmd_mode(p: &mut ShellState) -> i32 {
             }
             chng = true;
         } else if option_match(z, "reset") {
-            let saved = p.mode.e_mode;
-            p.mode_free();
+            let saved = p.mode.e_mode; // Don't change the mode
+            let saved_echo = p.mode.m_flags & MFLG_ECHO; // Don't reset --echo
+            p.mode_free(); // Reset everything else
             p.mode_change(saved);
+            p.mode.m_flags = saved_echo;
+            chng = true;
         } else if option_match(z, "rowcount") {
             need_arg!(i);
             i += 1;
@@ -2295,11 +2344,15 @@ fn dot_cmd_mode(p: &mut ShellState) -> i32 {
         } else if option_match(z, "tag") {
             need_arg!(i);
             i += 1;
+            if az[i].is_empty() || az[i].starts_with('-') {
+                p.dot_cmd_error(i, Some("invalid mode tag"), None);
+                return 1;
+            }
             if p.mode_find(&az[i]) >= 0 {
                 p.dot_cmd_error(i, Some("mode already exists"), None);
                 return 1;
             }
-            if p.saved_modes.len() > MODE_N_USER {
+            if p.saved_modes.len() >= MODE_N_USER {
                 p.dot_cmd_error(i - 1, Some("cannot add more modes"), None);
                 return 1;
             }
@@ -2820,6 +2873,28 @@ fn table_column_list(p: &ShellState, z_tab: &str) -> Option<(Option<&'static str
     Some((rowid, cols))
 }
 
+/// `shellSafeCommentText()` (shell.c.in:3499): the text with control characters changed to
+/// spaces and any end-of-comment sequence broken up, so that text taken from an untrusted
+/// database cannot terminate a comment and inject SQL or a dot-command into the output.
+fn shell_safe_comment_text(z: &str) -> String {
+    let mut out: Vec<u8> = z.as_bytes().to_vec();
+    for i in 0..out.len() {
+        let c = out[i];
+        if c < b' ' || c == 0x7f {
+            out[i] = b' ';
+        } else if c == b'/' && i > 0 && out[i - 1] == b'*' {
+            out[i] = b' ';
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `toggleSelectOrder()` (shell.c.in:4471).
+fn toggle_select_order(p: &mut ShellState) {
+    let setting = db_int(p.db(), "PRAGMA reverse_unordered_selects");
+    let _ = p.db().execute_batch(&format!("PRAGMA reverse_unordered_selects({})", i32::from(setting == 0)));
+}
+
 /// `dump_callback()`.
 fn dump_callback(p: &mut ShellState, z_table: &str, z_type: &str, z_sql: &str) {
     let data_only = p.has_flag(SHFLG_DUMP_DATA_ONLY);
@@ -2863,6 +2938,8 @@ fn dump_callback(p: &mut ShellState, z_table: &str, z_type: &str, z_sql: &str) {
         let mut s_select = String::from("SELECT ");
         if let Some(r) = rowid {
             s_select.push_str(r);
+            s_select.push_str(" AS ");
+            s_select.push_str(r);
             s_select.push(',');
         }
         for (i, c) in cols.iter().enumerate() {
@@ -2880,11 +2957,18 @@ fn dump_callback(p: &mut ShellState, z_table: &str, z_type: &str, z_sql: &str) {
         p.mode.spec.e_blob = QRF_BLOB_SQL;
         p.mode.spec.b_titles = QRF_NO;
         p.mode.spec.n_char_limit = 0;
+        // .dump is not affected by mode settings like --fpfmt, --ifmt, or --textjsonb
+        p.mode.spec.b_text_jsonb = QRF_NO;
+        p.mode.spec.z_ifmt = None;
+        p.mode.spec.z_fpfmt = None;
         let rc = shell_exec(p, &s_select);
         if let Err(e) = &rc
             && (e.err.code as i32 & 0xff) == 11
         {
             p.outs("/****** CORRUPTION ERROR *******/\n");
+            toggle_select_order(p);
+            let _ = shell_exec(p, &s_select);
+            toggle_select_order(p);
         }
         p.mode = saved;
         if rc.is_err() {
@@ -2963,25 +3047,29 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
     let sql = format!(
         "SELECT name, type, sql FROM sqlite_schema AS o WHERE ({z_like}) AND type=='table'  AND sql NOT NULL ORDER BY tbl_name='sqlite_sequence', rowid"
     );
-    match query_text(p.db(), &sql) {
-        Ok(rows) => {
-            for r in rows {
-                let (Some(name), Some(ty), Some(sq)) = (
-                    r.first().cloned().flatten(),
-                    r.get(1).cloned().flatten(),
-                    r.get(2).cloned().flatten(),
-                ) else {
-                    continue;
-                };
-                let sq = shell_complete_sql(&sq, 0);
-                dump_callback(p, &name, &ty, &sq);
-            }
+    // run_schema_dump_query(): on SQLITE_CORRUPT the query is run again with "ORDER BY
+    // rowid DESC" appended
+    let mut run = |p: &mut ShellState, q: &str| -> Result<(), sqliters::SqliteError> {
+        for r in query_text(p.db(), q)? {
+            let (Some(name), Some(ty), Some(sq)) = (
+                r.first().cloned().flatten(),
+                r.get(1).cloned().flatten(),
+                r.get(2).cloned().flatten(),
+            ) else {
+                continue;
+            };
+            let sq = shell_complete_sql(&sq, 8);
+            dump_callback(p, &name, &ty, &sq);
         }
-        Err(e) => {
-            if (e.code as i32 & 0xff) == 11 {
-                p.outs("/****** CORRUPTION ERROR *******/\n");
-                p.outs(&format!("/****** {} ******/\n", e.message));
-            }
+        Ok(())
+    };
+    if let Err(e) = run(p, &sql)
+        && e.code as i32 == 11
+    {
+        p.outs("/****** CORRUPTION ERROR *******/\n");
+        p.outs(&format!("/****** {} ******/\n", shell_safe_comment_text(&e.message)));
+        if let Err(e2) = run(p, &format!("{sql} ORDER BY rowid DESC")) {
+            p.outs(&format!("/****** ERROR: {} ******/\n", shell_safe_comment_text(&e2.message)));
         }
     }
     if !data_only {
@@ -2993,7 +3081,7 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
             Ok(rows) => {
                 for r in rows {
                     let z =
-                        shell_complete_sql(&r.first().cloned().flatten().unwrap_or_default(), 0);
+                        shell_complete_sql(&r.first().cloned().flatten().unwrap_or_default(), 8);
                     p.outs(&z);
                     if z.contains("--") {
                         p.outs("\n;\n");
@@ -3004,7 +3092,7 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
             }
             Err(e) => {
                 let rc = e.code as i32;
-                p.outs(&format!("/**** ERROR: ({rc}) {} *****/\n", e.message));
+                p.outs(&format!("/**** ERROR: ({rc}) {} *****/\n", shell_safe_comment_text(&e.message)));
                 if (rc & 0xff) != 11 {
                     p.n_err += 1;
                 }
@@ -3700,25 +3788,12 @@ fn meta_command_body(
                 continue;
             }
             found = true;
-            let is_fp = *name == "fp_digits";
-            let set: Option<i32> = if n_arg >= 3 {
-                Some(if is_fp {
-                    crate::atoi(&az[2])
-                } else {
-                    boolean_value(&az[2])
-                })
-            } else {
-                None
-            };
+            let set: Option<i32> = if n_arg >= 3 { Some(boolean_value(&az[2])) } else { None };
             let v = dbconfig_access(p, ii, set);
-            if is_fp {
-                p.outs(&format!("{name:>19} {v}\n"));
-            } else {
-                p.outs(&format!(
-                    "{name:>19} {}\n",
-                    if v != 0 { "on" } else { "off" }
-                ));
-            }
+            p.outs(&format!(
+                "{name:>19} {}\n",
+                if v != 0 { "on" } else { "off" }
+            ));
             if n_arg > 1 {
                 break;
             }
@@ -3729,6 +3804,7 @@ fn meta_command_body(
                 Some("unknown dbconfig"),
                 Some("Enter \".dbconfig\" with no arguments for a list"),
             );
+            rc = 1;
         }
     // (".dbinfo" needs SQLITE_SHELL_HAVE_RECOVER, i.e. SQLITE_ENABLE_DBPAGE_VTAB, which this
     // build does not have: like C's shell, it is an unknown command)
@@ -3811,8 +3887,10 @@ fn meta_command_body(
         return unsupported(p, "filectrl");
     } else if c == b'f' && pfx(a0, "fullschema") {
         let mut na = n_arg;
+        let mut b_indent = 0;
         if na == 2 && option_match(&az[1], "indent") {
             na = 1;
+            b_indent = 1;
         }
         if na != 1 {
             ceprintln!("Usage: .fullschema ?--indent?");
@@ -3826,7 +3904,8 @@ fn meta_command_body(
             Ok(rows) => {
                 for r in rows {
                     let s =
-                        shell_complete_sql(&r.first().cloned().flatten().unwrap_or_default(), 0);
+                        shell_complete_sql(&r.first().cloned().flatten().unwrap_or_default(), 8);
+                    let s = if b_indent != 0 && !s.is_empty() { shell_format_schema(&s, b_indent) } else { s };
                     p.outs(&s);
                     p.outs(";\n");
                 }
@@ -3861,7 +3940,7 @@ fn meta_command_body(
                 let saved = p.mode.clone();
                 p.mode.spec.b_titles = QRF_NO;
                 p.mode.e_mode = MODE_INSERT;
-                p.mode.spec.e_text = QRF_TEXT_PLAIN;
+                p.mode.spec.e_text = QRF_TEXT_SQL;
                 p.mode.spec.n_char_limit = 0;
                 p.mode.spec.z_row_sep = Some(";\n".to_owned());
                 if has[1] {
@@ -4838,11 +4917,7 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
         }
         _ => {
             if let Some(v) = set {
-                p.dbcfg_shadow[ii] = if A_DBCONFIG[ii] == "fp_digits" {
-                    v
-                } else {
-                    i32::from(v != 0)
-                };
+                p.dbcfg_shadow[ii] = i32::from(v != 0);
             }
             p.dbcfg_shadow[ii]
         }

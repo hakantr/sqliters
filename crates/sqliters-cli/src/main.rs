@@ -203,7 +203,7 @@ pub const A_MODE_INFO: [ModeInfo; 23] = [
     mi!("column", 0, 0, 9, 1, 1, 0, 3, 2, 2, 0),
     mi!("count", 0, 0, 0, 0, 0, 0, 0, 3, 0, 0),
     mi!("csv", 4, 5, 9, 3, 3, 0, 1, 12, 0, 0),
-    mi!("html", 0, 0, 9, 4, 4, 0, 3, 7, 0, 0),
+    mi!("html", 0, 0, 11, 4, 4, 0, 3, 7, 0, 0),
     mi!("insert", 0, 0, 10, 2, 2, 0, 1, 8, 0, 0),
     mi!("jatom", 4, 1, 11, 6, 6, 0, 1, 12, 0, 0),
     mi!("jobject", 0, 1, 11, 6, 6, 0, 0, 10, 0, 0),
@@ -219,7 +219,7 @@ pub const A_MODE_INFO: [ModeInfo; 23] = [
     mi!("table", 0, 0, 9, 1, 1, 0, 3, 19, 2, 0),
     mi!("tabs", 8, 1, 9, 3, 3, 0, 1, 12, 0, 0),
     mi!("tcl", 3, 1, 12, 5, 5, 4, 1, 12, 0, 0),
-    mi!("www", 0, 0, 9, 4, 4, 0, 3, 7, 0, 0),
+    mi!("www", 0, 0, 11, 4, 4, 0, 3, 7, 0, 0),
 ];
 
 /// `Mode`: everything that determines how query results are rendered.
@@ -489,7 +489,7 @@ pub struct ShellState {
     pub busy_timeout: i64,
     /// Shell-side copies of `sqlite3_db_config` booleans the engine has no switch for (shown
     /// by `.dbconfig`; index = position in the `.dbconfig` list).
-    pub dbcfg_shadow: [i32; 22],
+    pub dbcfg_shadow: [i32; 21],
     /// Shell-side copies of `sqlite3_limit` values the engine has no setting for.
     pub limits: [i32; 15],
     #[cfg(unix)]
@@ -524,6 +524,16 @@ pub struct ShellState {
     /// What `capable('unsafe')` and `capable('unsafe-testing')` read: bit 0 is
     /// `p->bSafeMode`, bit 1 is `SHFLG_TestingMode`.
     pub capable_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// `modeClamp16()`: clamp a user-supplied value into the range 0..32767.
+pub fn mode_clamp16(x: i64) -> i16 {
+    x.clamp(0, 0x7fff) as i16
+}
+
+/// `modeClamp32()`: clamp a user-supplied value into the range 0..2147483647.
+pub fn mode_clamp32(x: i64) -> i32 {
+    x.clamp(0, 0x7fff_ffff) as i32
 }
 
 /// `MX_IF`: maximum nested depth for `.if` statements.
@@ -813,10 +823,10 @@ impl ShellState {
             if nums.len() < 2 || nums.iter().any(|&x| x < 0) {
                 return true;
             }
-            self.mode.spec.n_line_limit = nums[0] as i16;
+            self.mode.spec.n_line_limit = mode_clamp16(nums[0]);
             self.mode.spec.n_char_limit = nums[1] as i32;
             if nums.len() == 3 {
-                self.mode.spec.n_title_limit = nums[2] as i16;
+                self.mode.spec.n_title_limit = mode_clamp16(nums[2]);
             }
         }
         false
@@ -1323,6 +1333,11 @@ fn line_is_all_whitespace(z: &[u8]) -> bool {
 /// C `isspace()` in the "C" locale.
 pub fn is_space(c: u8) -> bool {
     matches!(c, b' ' | 9..=13)
+}
+
+/// `sqlite3_complete()`: true if `z` ends in one or more complete statements.
+pub fn sqlite3_complete(z: &[u8]) -> bool {
+    sqlite3_incomplete(z) == 0
 }
 
 /// `sqlite3_incomplete()` (complete.c of 3.54.1): 0 when `z` is one or more complete
@@ -1881,7 +1896,14 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
     if p.mode.b_auto_screen_width {
         spec.n_screen_width = p.screen_width().min(i32::from(i16::MAX)) as i16;
     }
-    if spec.e_blob == QRF_BLOB_AUTO {
+    if spec.e_blob == QRF_BLOB_AUTO
+        && e_style != qrf::QRF_STYLE_JSON
+        && e_style != qrf::QRF_STYLE_JOBJECT
+        && e_style != qrf::QRF_STYLE_INSERT
+        && e_style != qrf::QRF_STYLE_HTML
+    {
+        // The JSON and INSERT styles override eText, so for them the blob format is chosen
+        // later, within QRF.
         spec.e_blob = match spec.e_text {
             QRF_TEXT_RELAXED | QRF_TEXT_SQL => QRF_BLOB_SQL,
             QRF_TEXT_JSON => QRF_BLOB_JSON,
