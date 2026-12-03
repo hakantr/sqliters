@@ -271,7 +271,13 @@ fn is_like_or_glob(p: &mut Parse, e: ExprId, pp_prefix: &mut ExprId, pis_complet
         } else if c >= 0x80 {
             let start = cnt - 1;
             let (cp, next) = utf8_read(&zb, start);
-            if c == 0xff || cp == 0xfffd || p.enc() == sqliters_vdbe::vdbeaux::SQLITE_UTF16LE {
+            // (trunk cb5e5b1, 4c8eb82) do not accept this character as part of the prefix
+            // because (1) 0xff is not part of any valid UTF-8 character; (2) 0xfffd and
+            // greater values start getting into the surrogate pairs in UTF16BE; (3) when
+            // incrementing U+07ff to the upper bound, that would require adding an extra byte
+            // to the UTF-8; (4) incrementing U+d7ff yields U+d800, a surrogate, which is not
+            // valid in UTF16BE; (5) UTF16LE does not compare in sorted order.
+            if c == 0xff || cp >= 0xfffd || cp == 0x7ff || cp == 0xd7ff || p.enc() == sqliters_vdbe::vdbeaux::SQLITE_UTF16LE {
                 cnt -= 1;
                 break;
             } else {
@@ -408,7 +414,8 @@ fn where_nth_subterm(w: &WhereInfo, t: TermRef, n: usize) -> Option<TermRef> {
 fn where_combine_disjuncts(p: &mut Parse, w: &mut WhereInfo, wc: WcId, one: TermRef, two: TermRef) {
     let (o, t) = (w.term(one).clone(), w.term(two).clone());
     let mut e_op = o.e_operator | t.e_operator;
-    if (o.wt_flags | t.wt_flags) & TERM_VNULL != 0 {
+    // (trunk b12a990) do not combine disjuncts if either side comes from the LIKE optimization
+    if (o.wt_flags | t.wt_flags) & (TERM_VNULL | TERM_LIKEOPT) != 0 {
         return;
     }
     if (o.e_operator & (WO_EQ | WO_LT | WO_LE | WO_GT | WO_GE)) == 0 {
