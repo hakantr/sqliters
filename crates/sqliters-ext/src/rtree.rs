@@ -2745,9 +2745,11 @@ impl VirtualTable for RTreeTable {
                 let (op, do_omit) = match p.op {
                     VTabConstraintOp::Eq => (RTREE_EQ, false),
                     VTabConstraintOp::Gt => (RTREE_GT, false),
-                    VTabConstraintOp::Le => (RTREE_LE, true),
+                    // (trunk 0a56f64) LE and GE are rechecked by the bytecode too: the
+                    // double-to-float conversion can lose precision
+                    VTabConstraintOp::Le => (RTREE_LE, false),
                     VTabConstraintOp::Lt => (RTREE_LT, false),
-                    VTabConstraintOp::Ge => (RTREE_GE, true),
+                    VTabConstraintOp::Ge => (RTREE_GE, false),
                     VTabConstraintOp::Match => (RTREE_MATCH, true),
                     _ => (0, true),
                 };
