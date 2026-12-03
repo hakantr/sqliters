@@ -11,3 +11,4 @@ pub mod intck;
 pub mod diskused;
 pub mod totype;
 pub mod optname;
+pub mod dbdata;
