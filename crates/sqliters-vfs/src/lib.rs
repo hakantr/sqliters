@@ -347,6 +347,12 @@ pub trait VfsFile: Send + Sync {
         Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
     }
 
+    /// SQLITE_FCNTL_TEMPFILENAME: the name of a new temporary file of this file's VFS, or
+    /// `None` (SQLITE_NOTFOUND) when the VFS does not answer the file control.
+    fn temp_filename(&self) -> Option<String> {
+        None
+    }
+
     /// Flushes OS buffers to persistent storage (`xSync`).
     fn sync(&self, flags: SyncFlags) -> Result<()>;
 
@@ -2697,6 +2703,13 @@ impl VfsFile for OsFile {
             self.psow.store(*mode != 0, AtomicOrdering::Relaxed);
         }
         Some(Ok(()))
+    }
+
+    /// unixFileControl(SQLITE_FCNTL_TEMPFILENAME): "unixGetTempname(pFile->pVfs->mxPathname,
+    /// zTFile); *(char**)pArg = zTFile; return SQLITE_OK;" (an empty name when it fails)
+    #[cfg(unix)]
+    fn temp_filename(&self) -> Option<String> {
+        Some(sys::unix::unix_get_tempname().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
     }
 
     #[cfg(unix)]

@@ -2627,7 +2627,7 @@ fn usage(argv0: &str, show_detail: bool) {
     }
 }
 
-fn atoi(z: &str) -> i32 {
+pub(crate) fn atoi(z: &str) -> i32 {
     let t = z.trim_start();
     let b = t.as_bytes();
     let mut i = usize::from(!b.is_empty() && (b[0] == b'-' || b[0] == b'+'));

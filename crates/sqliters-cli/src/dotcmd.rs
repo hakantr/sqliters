@@ -1765,6 +1765,151 @@ fn dot_cmd_safe(p: &mut ShellState) -> i32 {
     0
 }
 
+/// `.filectrl` (shell.c.in:11347): `sqlite3_file_control()` operations.
+fn dot_cmd_filectrl(p: &mut ShellState) -> i32 {
+    // (zCtrlName, zUsage); "pragma" and "win32_av_retry" are commented out in C too
+    const A_CTRL: [(&str, &str); 9] = [
+        ("chunk_size", "SIZE"),
+        ("data_version", ""),
+        ("has_moved", ""),
+        ("lock_timeout", "MILLISEC"),
+        ("persist_wal", "[BOOLEAN]"),
+        ("psow", "[BOOLEAN]"),
+        ("reserve_bytes", "[N]"),
+        ("size_limit", "[LIMIT]"),
+        ("tempfilename", ""),
+    ];
+    let mut az = p.dot.az_arg.clone();
+    let mut n_arg = p.dot.n_arg;
+    let mut rc = 0;
+    let mut i_res: i64 = 0; // Integer result to display if rc2==1
+    let mut is_ok = 0; // 0: usage  1: %lld  2: no-result
+    let mut z_schema: Option<String> = None;
+    if !p.open_db(false) {
+        return 1;
+    }
+    let mut z_cmd = if n_arg >= 2 { az[1].clone() } else { "help".to_owned() };
+    if z_cmd.starts_with('-') && (z_cmd == "--schema" || z_cmd == "-schema") && n_arg >= 4 {
+        z_schema = Some(az[2].clone());
+        for i in 3..n_arg {
+            az[i - 2] = az[i].clone();
+        }
+        n_arg -= 2;
+        z_cmd = az[1].clone();
+    }
+    // The argument can optionally begin with "-" or "--"
+    let mut z = z_cmd.as_str();
+    if z.starts_with('-') && z.len() > 1 {
+        z = &z[1..];
+        if z.starts_with('-') && z.len() > 1 {
+            z = &z[1..];
+        }
+    }
+    let z_cmd = z.to_owned();
+    // --help lists all file-controls
+    if z_cmd == "help" {
+        p.outs("Available file-controls:\n");
+        for (name, usage) in A_CTRL {
+            p.outs(&format!("  .filectrl {name} {usage}\n"));
+        }
+        return 1;
+    }
+    // convert filectrl text option to value. allow any unique prefix of the option name, or
+    // a numerical value.
+    let mut i_ctrl: Option<usize> = None;
+    for (i, (name, _)) in A_CTRL.iter().enumerate() {
+        if name.starts_with(z_cmd.as_str()) {
+            if i_ctrl.is_none() {
+                i_ctrl = Some(i);
+            } else {
+                let _ = p.stdout.flush();
+                ceprintln!("Error: ambiguous file-control: \"{z_cmd}\"\nUse \".filectrl --help\" for help");
+                return 1;
+            }
+        }
+    }
+    let schema = z_schema.as_deref();
+    match i_ctrl {
+        None => {
+            let _ = p.stdout.flush();
+            ceprintln!("Error: unknown file-control: {z_cmd}\nUse \".filectrl --help\" for help");
+        }
+        Some(i) => match A_CTRL[i].0 {
+            "size_limit" => {
+                if n_arg == 2 || n_arg == 3 {
+                    i_res = if n_arg == 3 { crate::integer_value(&az[2]) } else { -1 };
+                    // memdbFileControl() answers; any other file: SQLITE_NOTFOUND
+                    if let Some(v) = p.db().file_control_size_limit(schema.unwrap_or("main"), i_res) {
+                        i_res = v;
+                    }
+                    is_ok = 1;
+                }
+            }
+            "lock_timeout" | "chunk_size" => {
+                if n_arg == 3 {
+                    let x = crate::integer_value(&az[2]) as i32;
+                    // SQLITE_FCNTL_LOCK_TIMEOUT needs SQLITE_ENABLE_SETLK_TIMEOUT: SQLITE_NOTFOUND
+                    if A_CTRL[i].0 == "chunk_size" {
+                        let _ = p.db().file_control_chunk_size(schema, x);
+                    }
+                    is_ok = 2;
+                }
+            }
+            "persist_wal" | "psow" => {
+                if n_arg == 2 || n_arg == 3 {
+                    let mut x = if n_arg == 3 { crate::boolean_value(&az[2]) } else { -1 };
+                    if A_CTRL[i].0 == "persist_wal" {
+                        if let Ok(b) = p.db().file_control_persist_wal(schema, x) {
+                            x = i32::from(b);
+                        }
+                    } else {
+                        let _ = p.db().file_control_powersafe_overwrite(&mut x);
+                    }
+                    i_res = i64::from(x);
+                    is_ok = 1;
+                }
+            }
+            "data_version" | "has_moved" => {
+                if n_arg == 2 {
+                    // (an unanswered control leaves C's "int x" unset)
+                    let x = if A_CTRL[i].0 == "data_version" {
+                        p.db().file_control_data_version(schema).map_or(0, |v| v as i32)
+                    } else {
+                        p.db().file_control_has_moved(schema).ok().flatten().map_or(0, i32::from)
+                    };
+                    i_res = i64::from(x);
+                    is_ok = 1;
+                }
+            }
+            "tempfilename" => {
+                if n_arg == 2 {
+                    if let Ok(Some(z)) = p.db().file_control_tempfilename(schema) {
+                        p.outs(&format!("{z}\n"));
+                    }
+                    is_ok = 2;
+                }
+            }
+            "reserve_bytes" => {
+                if n_arg >= 3 {
+                    let x = crate::atoi(&az[2]);
+                    let _ = p.db().file_control_reserve_bytes(schema, x);
+                }
+                let x = p.db().file_control_reserve_bytes(schema, -1).unwrap_or(-1);
+                p.outs(&format!("{x}\n"));
+                is_ok = 2;
+            }
+            _ => {}
+        },
+    }
+    if is_ok == 0 && let Some(i) = i_ctrl {
+        p.outs(&format!("Usage: .filectrl {z_cmd} {}\n", A_CTRL[i].1));
+        rc = 1;
+    } else if is_ok == 1 {
+        p.outs(&format!("{i_res}\n"));
+    }
+    rc
+}
+
 use sqliters::core::misc_ext::optname::{optimization_mask, optimization_name};
 
 /// `.testctrl` (shell.c.in:13345): `sqlite3_test_control()` operations. The engine behind this
@@ -3985,7 +4130,7 @@ fn meta_command_body(
     } else if c == b'e' && pfx(a0, "expert") {
         return unsupported(p, "expert");
     } else if c == b'f' && pfx(a0, "filectrl") {
-        return unsupported(p, "filectrl");
+        return dot_cmd_filectrl(p);
     } else if c == b'f' && pfx(a0, "fullschema") {
         let mut na = n_arg;
         let mut b_indent = 0;

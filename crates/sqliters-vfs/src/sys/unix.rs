@@ -121,6 +121,15 @@ fn named_temp_path(directory: &Path) -> Result<PathBuf> {
     Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()))
 }
 
+/// `unixGetTempname()`: a name for a temporary file in the first usable temporary directory
+/// (SQLITE_IOERR_GETTEMPPATH when there is none).
+pub(crate) fn unix_get_tempname() -> Result<PathBuf> {
+    let Some(dir) = temp_file_dir() else {
+        return Err(SqliteError::new(ErrorCode::IoErr, ErrorCode::IoErr.as_str()));
+    };
+    named_temp_path(&dir)
+}
+
 /// `unixOpen` first tries an unnamed inode, then constructs its named fallback.
 pub(crate) fn open_anonymous_temp() -> Result<(PathBuf, Option<File>)> {
     #[cfg(target_os = "linux")]

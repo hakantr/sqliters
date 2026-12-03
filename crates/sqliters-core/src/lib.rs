@@ -6992,6 +6992,12 @@ impl Connection {
         let Some(ref mut bt) = slot.btree else {
             return Err(SqliteError::new(ErrorCode::NotFound, "not found"));
         };
+        // sqlite3_file_control(): "else if( fd->pMethods ){ rc = sqlite3OsFileControl(...) }
+        // else{ rc = SQLITE_NOTFOUND; }" (an in-memory database has no open file, and
+        // memdbFileControl() does not answer SQLITE_FCNTL_PERSIST_WAL)
+        if !bt.pager().backing_file_is_open() {
+            return Err(SqliteError::new(ErrorCode::NotFound, "not found"));
+        }
         if mode < 0 {
             return bt.pager().query_persist_wal(mode);
         }
@@ -7069,6 +7075,34 @@ impl Connection {
             let _ = bt.set_reserve_wanted(n as u8);
         }
         Ok(prev)
+    }
+
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_HAS_MOVED, &x)` (`None`: main): the
+    /// `fileHasMoved()` answer of the database file, or `None` (SQLITE_NOTFOUND / no b-tree)
+    pub fn file_control_has_moved(&self, db_name: Option<&str>) -> Result<Option<bool>> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let file = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()).and_then(|bt| bt.pager().backing_file());
+        Ok(file.and_then(|f| f.has_moved().ok()))
+    }
+
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_TEMPFILENAME, &z)` (`None`: main): a new
+    /// temporary file name from the VFS of the database file, or `None` (SQLITE_NOTFOUND)
+    pub fn file_control_tempfilename(&self, db_name: Option<&str>) -> Result<Option<String>> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let file = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()).and_then(|bt| bt.pager().backing_file());
+        Ok(file.and_then(|f| f.temp_filename()))
     }
 
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_CHUNK_SIZE, &n)` (`None`: main);
