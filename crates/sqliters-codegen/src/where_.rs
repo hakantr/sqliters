@@ -185,6 +185,19 @@ fn index_in_affinity_ok(p: &mut Parse, term: &WhereTerm, idxaff: u8) -> Option<S
 /// `whereScanNext(pScan)`: advance to the next WhereTerm that matches according to the
 /// criteria established when the pScan object was initialized by whereScanInit(). Return
 /// NULL if there are no more matching WhereTerms.
+/// `whereScanEquivCollOk(pParse, pTerm, zCollName)` (trunk 6ddf633): pTerm is a WO_EQUIV term
+/// "X=Y" that whereScanNext() might use to add Y to the equivalence class of X. True if
+/// zCollName is NULL, the collation sequence of pTerm is BINARY, or it is zCollName.
+fn where_scan_equiv_coll_ok(p: &mut Parse, term_expr: ExprId, z_coll_name: Option<&str>) -> bool {
+    let Some(z_coll_name) = z_coll_name else { return true };
+    match crate::expr::sqlite3_expr_compare_coll_seq(p, term_expr) {
+        // sqlite3IsBinary(pColl)
+        None => true,
+        Some(coll) if coll.name.eq_ignore_ascii_case("BINARY") => true,
+        Some(coll) => coll.name.eq_ignore_ascii_case(z_coll_name),
+    }
+}
+
 fn where_scan_next(p: &mut Parse, w: &WhereInfo, scan: &mut WhereScan) -> Option<TermRef> {
     let mut k = scan.k as usize; // Where to start scanning
     let mut wc_opt = scan.p_wc;
@@ -203,7 +216,8 @@ fn where_scan_next(p: &mut Parse, w: &WhereInfo, scan: &mut WhereScan) -> Option
                 {
                     if (term.e_operator & WO_EQUIV) != 0 && (scan.n_equiv as usize) < scan.ai_cur.len() {
                         let x = where_right_subexpr_is_column(p, term.p_expr);
-                        if x.nn() {
+                        // (trunk 6ddf633) "&& whereScanEquivCollOk(pParse, pTerm, pScan->zCollName)"
+                        if x.nn() && where_scan_equiv_coll_ok(p, term.p_expr, scan.z_coll_name.as_deref()) {
                             let (xt, xc) = (p.e(x).i_table, p.e(x).i_column);
                             let mut j = 0;
                             while j < scan.n_equiv as usize {
