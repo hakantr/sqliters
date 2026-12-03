@@ -139,7 +139,7 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
     if is_alterable_table(p, tab) {
         return;
     }
-    if crate::build_tab::sqlite3_check_object_name(p, &z_name, "table", &z_name) {
+    if crate::build_tab::sqlite3_check_object_name(p, &z_name, "table", &z_name, &z_db) {
         return;
     }
     if p.tab(tab).is_view() {

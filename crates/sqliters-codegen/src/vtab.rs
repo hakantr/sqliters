@@ -676,22 +676,30 @@ pub fn sqlite3_mark_all_shadow_tables_of(p: &mut Parse, tab: TableId) {
     }
 }
 
-/// `sqlite3ShadowTableName(db, zName)`: return true if zName is a shadow table name in the
-/// current database connection.
-pub fn sqlite3_shadow_table_name(p: &mut Parse, z_name: &str) -> bool {
+/// `sqlite3ShadowTableName(db, zName, zDb)`: true if `z_name` is the name of a shadow table of
+/// a virtual table in schema `z_db`. With no `z_db`, true if `z_name` is a shadow table name of
+/// a virtual table in any schema of the database connection. Each schema is checked
+/// separately: an ordinary table in one schema (for example, a TEMP table) must not hide a
+/// same-named virtual table in another schema (trunk c1bf336).
+pub fn sqlite3_shadow_table_name(p: &mut Parse, z_name: &str, z_db: Option<&str>) -> bool {
     let Some(z_tail) = z_name.rfind('_') else { return false };
     let z_copy = &z_name[..z_tail];
     // sqlite3FindTable() sees the schemas C's connection has loaded; this Parse loads them on
-    // first use, and the callers (sqlite3CheckObjectName()) run before sqlite3ReadSchema().
+    // first use.
     if !p.db.schema_not_loaded && !p.db.init_busy {
         crate::build_tab::sqlite3_init(p);
     }
-    let tab = crate::schema::sqlite3_find_table(p, z_copy, None);
-    if tab.is_null() {
-        return false;
+    for i in 0..p.db.a_db.len() {
+        if let Some(z_db) = z_db
+            && !crate::ddl::sqlite3_db_is_named(p, i, z_db)
+        {
+            continue;
+        }
+        let z_schema = p.db.a_db[i].z_db_s_name.clone();
+        let tab = crate::schema::sqlite3_find_table(p, z_copy, Some(&z_schema));
+        if tab.nn() && p.tab(tab).is_virtual() && sqlite3_is_shadow_table_of(p, tab, z_name) {
+            return true;
+        }
     }
-    if !p.tab(tab).is_virtual() {
-        return false;
-    }
-    sqlite3_is_shadow_table_of(p, tab, z_name)
+    false
 }

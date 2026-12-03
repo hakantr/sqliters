@@ -742,7 +742,8 @@ pub fn sqlite3_begin_trigger(
     // exists
     let z_name = tok_name;
     let tname = p.tab(tab).z_name.clone();
-    if crate::build_tab::sqlite3_check_object_name(p, &z_name, "trigger", &tname) {
+    let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
+    if crate::build_tab::sqlite3_check_object_name(p, &z_name, "trigger", &tname, &z_db) {
         return;
     }
     while p.a_schema.len() <= i_db as usize {
@@ -925,10 +926,13 @@ pub fn sqlite3_finish_trigger(p: &mut Parse, step_list: Vec<TriggerStep>, all: &
         // Make sure that triggers do not write into shadow tables of virtual tables when
         // shadow tables are read-only.
         if crate::ddl::sqlite3_read_only_shadow_tables(p) {
+            // The targets of a TEMP trigger may be in any schema, so check all of them in
+            // that case.
+            let z_db = (i_db != 1).then(|| p.db.a_db[i_db as usize].z_db_s_name.clone());
             for st in &trig.step_list {
                 if st.p_src.nn() {
                     let zt = p.src(st.p_src).a[0].z_name.clone().unwrap_or_default();
-                    if crate::vtab::sqlite3_shadow_table_name(p, &zt) {
+                    if crate::vtab::sqlite3_shadow_table_name(p, &zt, z_db.as_deref()) {
                         p.error_msg(format!(
                             "trigger \"{z_name}\" may not write to shadow table \"{zt}\""
                         ));

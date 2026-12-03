@@ -118,3 +118,17 @@ fn converted_compound_order_by_keeps_column_collations() {
         assert_eq!(rows_of(&conn, sql), want, "{sql}");
     }
 }
+
+/// Trunk c1bf336 (build.c sqlite3ShadowTableName / sqlite3CheckObjectName): in DEFENSIVE mode
+/// the shadow table names of a virtual table stay reserved when a TEMP table has the same name
+/// as the virtual table (shadowname.test). The values below are what C gives.
+#[test]
+fn temp_table_does_not_hide_a_virtual_table_from_the_shadow_name_check() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute("CREATE VIRTUAL TABLE v USING fts5(x)").unwrap();
+    conn.execute("DROP TABLE v_idx").unwrap();
+    conn.set_defensive(true).unwrap();
+    conn.execute("CREATE TEMP TABLE v(x)").unwrap();
+    let e = conn.execute("CREATE TABLE main.v_idx(a)").unwrap_err();
+    assert_eq!(e.message, "object name reserved for internal use: v_idx");
+}

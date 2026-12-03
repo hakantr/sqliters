@@ -111,13 +111,16 @@ pub(crate) fn sqlite3_two_part_name(p: &mut Parse, name1: &Token, name2: &Token,
     }
 }
 
-/// `sqlite3CheckObjectName(pParse, zName, zType, zTblName)`: this routine is used to check if
-/// the UTF-8 string zName is a legal unqualified name for a new schema object (table, index,
-/// view or trigger). While the schema is loaded, the name, type and table name of the object
-/// must be the ones of the `sqlite_schema` row being parsed.
-pub(crate) fn sqlite3_check_object_name(p: &mut Parse, z_name: &str, z_type: &str, z_tbl_name: &str) -> bool {
-    if (p.db.flags & SQLITE_WriteSchema) != 0 && (p.db.flags & SQLITE_Defensive) == 0 {
-        // sqlite3WritableSchema(db)
+/// `sqlite3CheckObjectName(pParse, zName, zType, zTblName, zDb)`: this routine is used to check
+/// if the UTF-8 string zName is a legal unqualified name for a new schema object (table, index,
+/// view or trigger) of schema `z_db`. While the schema is loaded, the name, type and table name
+/// of the object must be the ones of the `sqlite_schema` row being parsed. If shadow tables are
+/// read-only, names that are shadow table names of a virtual table in schema `z_db` are also
+/// reserved.
+pub(crate) fn sqlite3_check_object_name(p: &mut Parse, z_name: &str, z_type: &str, z_tbl_name: &str, z_db: &str) -> bool {
+    // "if( sqlite3WritableSchema(db) || db->init.imposterTable || !sqlite3Config.bExtraSchemaChecks )"
+    if ((p.db.flags & SQLITE_WriteSchema) != 0 && (p.db.flags & SQLITE_Defensive) == 0) || p.init_imposter {
+        // Skip these error checks for writable_schema=ON
         return false;
     }
     if p.db.init_busy {
@@ -132,7 +135,7 @@ pub(crate) fn sqlite3_check_object_name(p: &mut Parse, z_name: &str, z_type: &st
         && z_name.len() >= 7
         && z_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_"))
         || (crate::ddl::sqlite3_read_only_shadow_tables(p)
-            && crate::vtab::sqlite3_shadow_table_name(p, z_name))
+            && crate::vtab::sqlite3_shadow_table_name(p, z_name, Some(z_db)))
     {
         p.error_msg(format!("object name reserved for internal use: {z_name}"));
         return true;
@@ -209,9 +212,17 @@ pub fn sqlite3_start_table(
         }
         i_db = d;
         z_name = sqlite3_dequote(p.tok_str(&name));
+        // "if( SQLITE_OK!=sqlite3ReadSchema(pParse) ) goto begin_table_error;"
+        let n_err = p.n_err;
+        crate::schema::sqlite3_read_schema(p);
+        if p.n_err != n_err {
+            p.check_schema = true;
+            return;
+        }
     }
     p.s_name_token = name;
-    if sqlite3_check_object_name(p, &z_name, if is_view { "view" } else { "table" }, &z_name) {
+    let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
+    if sqlite3_check_object_name(p, &z_name, if is_view { "view" } else { "table" }, &z_name, &z_db) {
         p.check_schema = true;
         return;
     }
@@ -223,7 +234,6 @@ pub fn sqlite3_start_table(
     // loaded (IN_SPECIAL_PARSE / db->init.busy).
     if p.e_parse_mode == 0 && !p.db.init_busy {
         let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
-        crate::schema::sqlite3_read_schema(p);
         let t = crate::schema::sqlite3_find_table(p, &z_name, Some(&z_db));
         if t.nn() {
             if !no_err {
@@ -1042,7 +1052,8 @@ pub fn sqlite3_end_table(
     if tab.is_null() {
         return;
     }
-    if select.is_null() && crate::vtab::sqlite3_shadow_table_name(p, &p.tab(tab).z_name.clone()) {
+    let tab_db = p.db.a_db[p.tab(tab).i_db.max(0) as usize].z_db_s_name.clone();
+    if select.is_null() && crate::vtab::sqlite3_shadow_table_name(p, &p.tab(tab).z_name.clone(), Some(&tab_db)) {
         p.tabm(tab).tab_flags |= TF_Shadow;
     }
 
@@ -1408,7 +1419,8 @@ pub fn sqlite3_create_index(
     if have_name {
         z_name = sqlite3_dequote(p.tok_str(&name));
         let tname = p.tab(tab).z_name.clone();
-        if sqlite3_check_object_name(p, &z_name, "index", &tname) {
+        let z_db = p.db.a_db[i_db].z_db_s_name.clone();
+        if sqlite3_check_object_name(p, &z_name, "index", &tname, &z_db) {
             return;
         }
         if !p.in_rename_object() {
