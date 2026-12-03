@@ -1290,11 +1290,16 @@ pub fn disable_unused_subquery_result_columns(p: &mut Parse, src: SrcListId, i: 
             if p.e(y).op != TK_NULL {
                 p.em(y).op = TK_NULL;
                 p.em(y).flags &= !(EP_Skip | EP_Unlikely);
-                p.sm(x).sel_flags |= SF_PushDown;
                 n_chng += 1;
             }
             x = p.s(x).p_prior;
         }
+    }
+    if n_chng != 0 {
+        // (trunk de3362c) If there were any changes, mark the SELECT as modified. This is to
+        // let isSelfJoinView() know not to allow another reference to this view to use the
+        // existing materialization.
+        p.sm(sub).sel_flags |= SF_PushDown;
     }
     n_chng
 }
