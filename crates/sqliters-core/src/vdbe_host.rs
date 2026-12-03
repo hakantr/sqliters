@@ -5196,9 +5196,12 @@ pub(crate) fn run_module_statement(
         }
     };
     let encoding = ctx.encoding();
-    // sqlite3CodeVerifySchema(pParse, 1): a statement that reads the TEMP database opens it
-    // while it is prepared (sqlite3OpenTempDatabase)
-    if prog.btree_mask & (1 << 1) != 0 && !ctx.db_set.is_temp_open() {
+    // sqlite3CodeVerifySchema(pParse, 1): a statement that verifies the TEMP schema (its
+    // OP_Transaction on database 1) opens the TEMP database while it is prepared
+    // (sqlite3OpenTempDatabase)
+    if !ctx.db_set.is_temp_open()
+        && prog.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p1 == 1)
+    {
         let writable_schema = *ctx.writable_schema;
         if let Err(e) = ctx.db_set.ensure_temp_open(encoding, writable_schema) {
             return Some(Err(e));
