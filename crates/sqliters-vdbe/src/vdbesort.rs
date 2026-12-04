@@ -874,6 +874,9 @@ pub struct VdbeSorter {
     sz_pma: i64,
     /// `list.pList` in insertion order (C's list has the newest record at its head)
     list: Vec<Vec<u8>>,
+    /// The budget shares of the records of `list` (`vdbeSorterWrite()`'s `sqlite3Malloc(nReq)`),
+    /// given back when the list is written to a PMA, reset or dropped.
+    list_guards: Vec<sqliters_types::membudget::MemGuard>,
     /// The sorted runs written so far (`bUsePMA` when not empty)
     pmas: Vec<Vec<Vec<u8>>>,
     // Drop readers, then level-0 and intermediate file handles in VDBE order.
@@ -960,6 +963,7 @@ impl VdbeSorter {
             i_memory: 0,
             sz_pma: 0,
             list: Vec::new(),
+            list_guards: Vec::new(),
             pmas: Vec::new(),
             worker_rows: None,
             auxiliary_tasks: Vec::new(),
@@ -1053,6 +1057,7 @@ impl VdbeSorter {
             let bytes = self.sz_pma as u64;
             let mmap_limit = self.worker_mmap_limit.clone();
             let list = std::mem::take(&mut self.list);
+            self.list_guards.clear();
             let mut file = worker.file.take();
             let spill = Arc::clone(&self.spill);
             worker.job = Some(SorterJob::start(move || {
@@ -1104,6 +1109,17 @@ impl VdbeSorter {
         fail_first_reserve: impl FnOnce() -> bool,
     ) -> SqlResult<()> {
         let no_mem = |_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str());
+        // vdbeSorterWrite(): "pNew = (SorterRecord*)sqlite3Malloc(nReq)" (the one buffer of the
+        // `aMemory` mode is not a per-record allocation)
+        let guard = if self.use_a_memory {
+            sqliters_types::membudget::MemGuard::none()
+        } else {
+            sqliters_types::membudget::charge(
+                val.len() + SZ_SORTER_RECORD as usize,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?
+        };
         let mut record = Vec::new();
         let capacity = if self.largest_pma_record == 0 && fail_first_reserve() { usize::MAX } else { val.len() };
         record.try_reserve_exact(capacity).map_err(no_mem)?;
@@ -1131,6 +1147,7 @@ impl VdbeSorter {
             self.i_memory += (n_req + 7) & !7;
         }
         self.list.push(record);
+        self.list_guards.push(guard);
         Ok(())
     }
 
@@ -1347,6 +1364,7 @@ impl VdbeSorter {
             task.intermediate.lock().unwrap().take();
         }
         self.list.clear();
+        self.list_guards.clear();
         self.pmas.clear();
         self.pma_merge = None;
         self.pma_file = None;

@@ -4982,6 +4982,19 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_db_release_memory(db)` (`main.c:922`): `sqlite3PagerShrink()` of every open
+    /// pager (main, TEMP, attached). Always `SQLITE_OK`.
+    pub fn db_release_memory(&self) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        for slot in inner.db_set.slots_mut() {
+            if let Some(bt) = slot.btree.as_mut() {
+                bt.shrink_memory();
+            }
+        }
+        Ok(())
+    }
+
     /// Pager bytes currently in use across the connection's databases.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]

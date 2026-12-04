@@ -40,6 +40,7 @@ pub mod fp;
 pub mod function_aux;
 pub mod json;
 pub mod limits;
+pub mod membudget;
 pub mod prng;
 pub mod record;
 pub mod log;

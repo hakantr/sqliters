@@ -444,13 +444,24 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_db_config_lookaside", "noop_zero"),
     ("sqlite3_config_lookaside", "noop_zero"),
     ("sqlite3_test_control", "sqlite3_test_control"),
-    ("sqlite3_soft_heap_limit", "noop_zero"),
-    ("sqlite3_soft_heap_limit64", "noop_zero"),
-    ("sqlite3_hard_heap_limit64", "noop_zero"),
-    ("sqlite3_release_memory", "noop_zero"),
+    ("sqlite3_soft_heap_limit", "sqlite3_soft_heap_limit"),
+    ("sqlite3_soft_heap_limit64", "sqlite3_soft_heap_limit64"),
+    ("sqlite3_hard_heap_limit64", "sqlite3_hard_heap_limit64"),
+    ("sqlite3_release_memory", "sqlite3_release_memory"),
+    ("sqlite3_db_release_memory", "sqlite3_db_release_memory"),
     ("sqlite3_enable_shared_cache", "noop_zero"),
-    ("sqlite3_config_memstatus", "noop_zero"),
+    ("sqlite3_config_memstatus", "sqlite3_config_memstatus"),
+    ("sqlite3_malloc", "sqlite3_malloc"),
+    ("sqlite3_realloc", "sqlite3_realloc"),
+    ("sqlite3_free", "sqlite3_free"),
     ("sqlite3_memdebug_settitle", "noop_zero"),
+    ("sqlite3_memory_used", "sqlite3_memory_used"),
+    ("sqlite3_memory_highwater", "sqlite3_memory_highwater"),
+    ("sqlite3_status", "sqlite3_status"),
+    ("sqlite3_config_pagecache", "sqlite3_config_pagecache"),
+    ("sqlite3_memdebug_fail", "sqlite3_memdebug_fail"),
+    ("sqlite3_memdebug_pending", "sqlite3_memdebug_pending"),
+    ("sqlite3_memdebug_malloc_count", "sqlite3_memdebug_malloc_count"),
     ("sqlite3_shutdown", "sqlite3_shutdown"),
     ("sqlite3_initialize", "sqlite3_initialize"),
     ("sqlite3_config_uri", "sqlite3_config_uri"),
@@ -1502,6 +1513,9 @@ pub struct SqliteTestHost {
     vfs_order: Vec<String>,
     /// `sqlite3_memdebug_vfs_oom_test` (os.c:65), initially 1.
     memdebug_vfs_oom_test: i32,
+    /// Buffers of the `sqlite3_malloc` / `sqlite3_realloc` Tcl commands, by pointer text.
+    tcl_mallocs: HashMap<String, (Vec<u8>, sqliters_types::membudget::MemGuard)>,
+    tcl_malloc_next: u64,
     sqlite_initialized: bool,
     default_uri: bool,
     pub report: TestFileReport,
@@ -1782,6 +1796,8 @@ impl SqliteTestHost {
                 .map(str::to_owned)
                 .to_vec(),
             memdebug_vfs_oom_test: 1,
+            tcl_mallocs: HashMap::new(),
+            tcl_malloc_next: 0x5500_0000,
             sqlite_initialized: true,
             default_uri: false,
             report: TestFileReport {
@@ -4118,6 +4134,228 @@ fn dispatch_host_builtin(
                 .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{value}\"")))?;
             sqliters_vdbe::functions::set_test_localtime_fault(mode);
             Ok(String::new())
+        }
+        // test_malloc.c test_memory_used
+        "sqlite3_memory_used" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
+            }
+            Ok(sqliters_types::membudget::memory_used().to_string())
+        }
+        // test_malloc.c test_memory_highwater: ?RESETFLAG?
+        "sqlite3_memory_highwater" => {
+            if args.len() > 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?RESET?\"")));
+            }
+            let reset = match args.first() {
+                Some(v) => parse_tcl_bool(v).map_err(TclControl::Error)?,
+                None => false,
+            };
+            Ok(sqliters_types::membudget::memory_highwater(reset).to_string())
+        }
+        // test_malloc.c test_status: PARAMETER RESETFLAG -> {rc current highwater}
+        "sqlite3_status" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} PARAMETER RESETFLAG\""
+                )));
+            }
+            use sqliters_types::membudget as mb;
+            let op = match args[0].as_str() {
+                "SQLITE_STATUS_MEMORY_USED" => mb::STATUS_MEMORY_USED,
+                "SQLITE_STATUS_MALLOC_SIZE" => mb::STATUS_MALLOC_SIZE,
+                "SQLITE_STATUS_PAGECACHE_USED" => mb::STATUS_PAGECACHE_USED,
+                "SQLITE_STATUS_PAGECACHE_OVERFLOW" => mb::STATUS_PAGECACHE_OVERFLOW,
+                "SQLITE_STATUS_PAGECACHE_SIZE" => mb::STATUS_PAGECACHE_SIZE,
+                "SQLITE_STATUS_SCRATCH_USED" => mb::STATUS_SCRATCH_USED,
+                "SQLITE_STATUS_SCRATCH_OVERFLOW" => mb::STATUS_SCRATCH_OVERFLOW,
+                "SQLITE_STATUS_SCRATCH_SIZE" => mb::STATUS_SCRATCH_SIZE,
+                "SQLITE_STATUS_PARSER_STACK" => mb::STATUS_PARSER_STACK,
+                "SQLITE_STATUS_MALLOC_COUNT" => mb::STATUS_MALLOC_COUNT,
+                other => parse_tcl_int(other.trim())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{other}\"")))?,
+            };
+            let reset = parse_tcl_bool(&args[1]).map_err(TclControl::Error)?;
+            // sqlite3_status() returns SQLITE_MISUSE (21) for an unknown opcode
+            let (rc, cur, hi) = match mb::status(op, reset) {
+                Some((c, h)) => (0, c, h),
+                None => (21, 0, 0),
+            };
+            Ok(format_list(&[rc.to_string(), cur.to_string(), hi.to_string()]))
+        }
+        // test1.c test_soft_heap_limit / test_hard_heap_limit: ?N?
+        "sqlite3_soft_heap_limit" | "sqlite3_soft_heap_limit64" | "sqlite3_hard_heap_limit64" => {
+            if args.len() > 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?N?\"")));
+            }
+            let n = match args.first() {
+                Some(v) => parse_tcl_int(v.trim())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))?,
+                None => -1,
+            };
+            Ok(if builtin == "sqlite3_hard_heap_limit64" {
+                sqliters_types::membudget::hard_heap_limit64(n)
+            } else {
+                sqliters_types::membudget::soft_heap_limit64(n)
+            }
+            .to_string())
+        }
+        // test1.c test_release_memory: ?N?; no process wide page cache group is reachable
+        // from here (the caches belong to their connections), so nothing is released
+        "sqlite3_release_memory" => {
+            if args.len() > 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?N?\"")));
+            }
+            Ok("0".to_string())
+        }
+        // test_malloc.c test_malloc / test_realloc / test_free: raw sqlite3_malloc() & co on the
+        // memory budget; the "pointer" is a text key of the held buffer ("0" is NULL)
+        "sqlite3_malloc" | "sqlite3_realloc" | "sqlite3_free" => {
+            let int = |v: &String| {
+                parse_tcl_int(v.trim())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+            };
+            let want = match builtin {
+                "sqlite3_malloc" => 1,
+                "sqlite3_realloc" => 2,
+                _ => 1,
+            };
+            if args.len() != want {
+                let usage = match builtin {
+                    "sqlite3_malloc" => "NBYTES",
+                    "sqlite3_realloc" => "PRIOR NBYTES",
+                    _ => "PRIOR",
+                };
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} {usage}\"")));
+            }
+            let mut h = host.borrow_mut();
+            let (prior, n) = match builtin {
+                "sqlite3_malloc" => (None, int(&args[0])?),
+                "sqlite3_realloc" => (Some(args[0].clone()), int(&args[1])?),
+                _ => (Some(args[0].clone()), 0),
+            };
+            if let Some(key) = &prior {
+                if key != "0" && !h.tcl_mallocs.contains_key(key) {
+                    return Err(TclControl::Error(format!("bad pointer: {key}")));
+                }
+            }
+            if builtin == "sqlite3_free" {
+                if let Some(key) = prior {
+                    h.tcl_mallocs.remove(&key);
+                }
+                return Ok(String::new());
+            }
+            // sqlite3_malloc(n): n<=0 gives NULL; sqlite3_realloc(p, 0) frees p
+            if n <= 0 {
+                if let Some(key) = prior {
+                    h.tcl_mallocs.remove(&key);
+                }
+                return Ok("0".to_string());
+            }
+            let Ok((buf, guard)) = sqliters_types::membudget::alloc_zeroed(
+                n as usize,
+                sqliters_types::membudget::Kind::Heap,
+            ) else {
+                return Ok("0".to_string());
+            };
+            let (mut buf, guard) = (buf, guard);
+            if let Some((old, _)) = prior.as_ref().and_then(|k| h.tcl_mallocs.get(k)) {
+                let m = old.len().min(buf.len());
+                buf[..m].copy_from_slice(&old[..m]);
+            }
+            if let Some(key) = prior {
+                h.tcl_mallocs.remove(&key);
+            }
+            h.tcl_malloc_next += 0x1000;
+            let key = format!("0x{:016x}", h.tcl_malloc_next);
+            h.tcl_mallocs.insert(key.clone(), (buf, guard));
+            Ok(key)
+        }
+        // test_malloc.c test_config_memstatus: BOOLEAN -> result code
+        "sqlite3_config_memstatus" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} BOOLEAN\"")));
+            }
+            let on = parse_tcl_bool(&args[0]).map_err(TclControl::Error)?;
+            sqliters_types::membudget::config_memstatus(on);
+            Ok("0".to_string())
+        }
+        // test1.c test_db_release_memory: DB -> result code
+        "sqlite3_db_release_memory" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            }
+            let (_, connection, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            connection.db_release_memory().map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            Ok("0".to_string())
+        }
+        // test_malloc.c test_config_pagecache: SIZE N -> {prior-size prior-n}
+        "sqlite3_config_pagecache" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} SIZE N\"")));
+            }
+            let int = |v: &String| {
+                parse_tcl_int(v.trim())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+            };
+            let (sz, n) = (int(&args[0])?, int(&args[1])?);
+            let (psz, pn) = sqliters_types::membudget::config_pagecache(sz, n);
+            Ok(format_list(&[psz.to_string(), pn.to_string()]))
+        }
+        // test_malloc.c test_memdebug_fail: COUNTER ?-repeat N? ?-benigncnt VAR?
+        "sqlite3_memdebug_fail" => {
+            if args.is_empty() {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} COUNTER ?OPTIONS?\""
+                )));
+            }
+            let int = |v: &String| {
+                parse_tcl_int(v.trim())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+            };
+            let delay = int(&args[0])?;
+            let mut repeat = 1;
+            let mut benign_var: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                let opt = args[i].as_str();
+                let is = |full: &str| opt.len() > 1 && full.starts_with(opt);
+                if is("-repeat") {
+                    let v = args.get(i + 1).ok_or_else(|| {
+                        TclControl::Error(format!("option requires an argument: {opt}"))
+                    })?;
+                    repeat = int(v)?;
+                } else if is("-benigncnt") {
+                    let v = args.get(i + 1).ok_or_else(|| {
+                        TclControl::Error(format!("option requires an argument: {opt}"))
+                    })?;
+                    benign_var = Some(v.clone());
+                } else {
+                    return Err(TclControl::Error(format!("unknown option: {opt}")));
+                }
+                i += 2;
+            }
+            let (benign, fail) = sqliters_types::membudget::memdebug_fail(delay, repeat);
+            if let Some(var) = benign_var {
+                interp.set_var(&var, benign.to_string()).map_err(TclControl::Error)?;
+            }
+            Ok(fail.to_string())
+        }
+        // test_malloc.c test_memdebug_pending
+        "sqlite3_memdebug_pending" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
+            }
+            Ok(sqliters_types::membudget::memdebug_pending().to_string())
+        }
+        // test_malloc.c test_memdebug_malloc_count: -1 without SQLITE_MEMDEBUG
+        "sqlite3_memdebug_malloc_count" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
+            }
+            Ok("-1".to_string())
         }
         "noop_zero" => Ok("0".to_string()),
         _ => Err(TclControl::Error(format!(
@@ -12227,11 +12465,28 @@ proc dbcksum {db dbname} {
 }
 
 proc test_set_config_pagecache {sz nPg} {
+  catch {db close}
+  catch {db2 close}
+  catch {db3 close}
+  sqlite3_shutdown
+  set ::old_pagecache_config [sqlite3_config_pagecache $sz $nPg]
+  sqlite3_initialize
+  autoinstall_test_functions
   reset_db
 }
 
 proc test_restore_config_pagecache {} {
-  reset_db
+  catch {db close}
+  catch {db2 close}
+  catch {db3 close}
+  sqlite3_shutdown
+  if {[info exists ::old_pagecache_config]} {
+    eval sqlite3_config_pagecache $::old_pagecache_config
+    unset ::old_pagecache_config
+  }
+  sqlite3_initialize
+  autoinstall_test_functions
+  sqlite3 db test.db
 }
 
 # Run fault types explicitly installed by a test through FAULTSIM. Allocator
@@ -12290,6 +12545,27 @@ proc faultsim_test_result {args} {
   if {($hits==0 && $outcome != [lindex $allowed 0]) || [lsearch -exact $allowed $outcome]<0} {
     error "nfail=$hits rc=$rc result=$result list=$allowed"
   }
+}
+
+# malloc_common.tcl: the allocator fault types (the budgeted allocation points of the port)
+set ::MEMDEBUG 1
+set ::oom_nbenign 0
+set ::FAULTSIM(oom-transient) [list          \
+  -injectstart   {oom_injectstart 0}       \
+  -injectstop    oom_injectstop            \
+  -injecterrlist {{1 {out of memory}}}     \
+]
+set ::FAULTSIM(oom-persistent) [list         \
+  -injectstart {oom_injectstart 1000000}   \
+  -injectstop oom_injectstop               \
+  -injecterrlist {{1 {out of memory}}}     \
+]
+proc oom_injectstart {nRepeat iFail} {
+  sqlite3_memdebug_fail [expr $iFail-1] -repeat $nRepeat
+}
+proc oom_injectstop {} {
+  set nFail [sqlite3_memdebug_fail -1 -benigncnt ::oom_nbenign]
+  set nFail
 }
 
 proc do_malloc_test {args} {}
