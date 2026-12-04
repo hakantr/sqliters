@@ -215,3 +215,12 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **Bağımlılık:** C ile tam eşit dosya 877 (d17: 877; gencol1 kazanıldı, 7cea26d). Derleyiciye ulaşan yalnız 2 deyim: altertab-25.2 (`ALTER TABLE json_each ...`) ve stat-9.1 (`DROP TABLE nosuchdb.dbstat`). İkisinde de üreteç eponim tabloyu bağlayamadı (hazırlama döngüsü hatayla biten hazırlamayı yeniden denemiyordu); bütün dosyaların sonucunu motorun derleyicisi bu iki alt test dışında belirlemiyor.
 - **Motorda koşan modül deyimi:** 3 (`PRAGMA page_count`, dbdata; 4de8a05 ile kalktı).
 - **Ham sonuçlar:** `target/c-ref-runs/ne5/`, `ne5.tsv`, `ne5-routes.md`; ikililer `target/c-ref-runs/bin/ne5/`.
+
+## d18 (2026-12-04, `f43aeec`; motorun derleyicisi, eski VM, fast_read, makine anahtarı ve deyim yürütücüsü silindi)
+
+- **Tcl:** C ile tam eşit dosya 878 (d17: 877; gencol1). del1 ve del2 ile dosya dosya aynı. Sayılan motor düşüşü yok: motorun derleyicisi ve yürütücüsü yok, C'nin programı olmayan deyim "not ported" hatası veriyor; tam koşuda böyle bir hata çıkmadı.
+- **Süre:** dosya sürelerinin toplamı 17716 sn (d17: 19413, o koşuda makine başka bir projeyle yüklüydü; del1: 17509).
+- **CLI betikleri:** misc002 2 hata (yeni): `pragma_journal_mode('temp')` gibi pragma tabloları iç SQL'i (`PRAGMA temp.journal_mode`) makinede koşamadı, motor da yoktu. Düzeltme: modülün değersiz pragmaları da makinede (bu kaydın commit'i).
+- **`cargo test`:** 55 başarısızlık. d17'ye göre 9 yeni: hepsi hata dönen collation geri çağrısı bekliyor (Y-01; C'de `xCmp` hata dönemez). 6 test kapandı/silindi (eski VM'i inceleyen 4 test silindi; `int_kernel` testi silindi; `main_check_pragma_resolves_double_quoted_table_name` düzeldi).
+- **Silinen kod:** d17'den bu yana ~45 bin satır (engine.rs 66 → 35 bin, compiler.rs 10.5 → 4.8 bin, fast_read.rs ve alter_cons.rs tamamen, driver.rs 3.4 → 0.35 bin).
+- **Ham sonuçlar:** `target/c-ref-runs/d18/`, `d18.tsv`, `d18-routes.md`, `d18-cargo-test.log`; ikililer `target/c-ref-runs/bin/d18/`.
