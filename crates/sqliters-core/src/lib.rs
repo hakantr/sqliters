@@ -42,9 +42,10 @@ use sqliters_btree::{Btree, BtreeCursorState, CursorId};
 pub use sqliters_btree::AutoVacuumPagesCallback;
 use sqliters_codegen::sqliteint::PartialIndexBinding;
 pub use sqliters_ext::{
-    Fts5AuxRegistry, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
+    ClosureModule, CsvModule, ExplainModule, Fts5AuxRegistry, PrefixesModule, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
 };
+pub use sqliters_ext::prefixes::prefix_length;
 pub use sqliters_ext::rtree::{
     RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo, RTreeWithin,
     rtree_geometry_argument, rtree_query_argument,
@@ -7496,7 +7497,7 @@ thread_local! {
 /// is held in the database encoding and `sqlite3VdbeDisplayP4()` hands out `pMem->z` as a C
 /// string: the bytes of the UTF-16 text up to the first zero byte (`"xyzzy"` lists as `x` in
 /// UTF-16le, as an empty string in UTF-16be).
-fn c_list_rows(prog: &sqliters_vdbe::vdbeaux::Program, enc: TextEncoding) -> Vec<Vec<Value>> {
+pub(crate) fn c_list_rows(prog: &sqliters_vdbe::vdbeaux::Program, enc: TextEncoding) -> Vec<Vec<Value>> {
     let explain = prog.explain.max(1);
     let mut rows = prog.list(explain);
     if explain != 1 || enc == TextEncoding::Utf8 {

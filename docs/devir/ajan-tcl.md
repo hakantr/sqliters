@@ -1,0 +1,97 @@
+# Devir notu: ajan-tcl (testfixture komutları ve statik uzantılar)
+
+Dal: `ajan-tcl` (21834cf1'den). Hedef: d18 denetiminde 87 "script-error" dosyasından mümkün olduğu kadarını C ile eşit yapmak
+(`target/c-ref-runs/d18.tsv` ↔ `taban-c.tsv`). Bu belge kendi başına yeterlidir; sonraki ajan buradan devam eder.
+
+## Yapılanlar (commit, C kaynağı, sonuç)
+
+| Commit | İş | C-eşit olan dosyalar |
+|---|---|---|
+| 885bab04 | testvfs: `xClose/xAccess/xFullPathname/xLock/xUnlock/xCheckReservedLock/xFileControl` olayları, `ioerr`/`cantopenerr` sayaçları (test_vfs.c tvfsInjectIoerr...), kısaltılabilir anahtarlar (`-szosfile`, `-mxpathname`), `vfs_shmlock` önek eşleme | journal2 (23/23), shmlock (37/37) |
+| 1c2cc8f2 | `speed_trial*` (tester.tcl), `sqlite3_exec_nr`, `sqlite3_vfs_list`, `vfs_open_tempfile`, `file_control_tempfilename`, `clock_seconds`, `sqlite3_memdebug_vfs_oom_test` (yalnız bayrak), expr `int()`/`wide()` sayısal metinle ("2.0") | e_select2 (205/205), tempdb2 (12/12), speed3 (4/4), speed1p (3/3), speed4p (boş = C boş) |
+| fe469cf2 | `csv`/`csv_wr` (ext/misc/csv.c, `sqliters-ext/src/csv.rs`) | csv01 467/469 (eşit değil; aşağıya bakın) |
+| 448494c9 | `explain` vtab (`sqliters-ext/src/explain.rs`) + modülün iç deyimi EXPLAIN adımlayabilir (`vdbe_host.rs` run_module_statement_once, `engine.rs` is_module_dml_or_query) | indexexpr2 (127/127) |
+| f52ac1c0 | `prefixes` + `prefix_length()` | prefixes (18/18) |
+| 7015bdd0 | `transitive_closure` (closure.c) | closure01 (41/41) |
+
+Yardımcı: `sqliters_vfs::rebase_relative` artık `pub` (uzantılar göreli dosya adını harness'in çalışma dizinine göre çözer);
+`sqliters-ext` artık `sqliters-vfs`'e bağlı. Yeni uzantılar `sqliters-ext/src/*.rs`'te, `sqliters-core` yeniden dışa aktarır,
+`load_static_extension` (harness.rs `cmd_load_static_extension`) kaydeder.
+
+Doğrulama: `tools/c-ref/run-all.sh rs ajan-tcl-N <liste>` ile testvfs kullanan 47 dosya + vtab/fts5 dosyaları koşuldu;
+d18'e göre hiçbir dosya kötüleşmedi (ayrıntı: `target/c-ref-runs/ajan-tcl-{1,2,4,5}/`, ana ağaçta).
+
+## Yarım iş
+Yok. Çalışma ağacı temiz, her şey commit'li.
+
+## Hâlâ eşit olmayan, ama yaklaşılanlar (neden)
+- **csv01 (467/469)**: csv01-5.1/5.3 `temp.pragma_table_info('t5_1')` (ana şemada sanal tablo) çekirdekte `not ported: Select`
+  veriyor. `tclsuite` altında `SELECT name FROM temp.pragma_table_info('tt')` (tt main'de) "not ported: Select"; CLI'da çalışıyor.
+  Neden: büyük olasılıkla `query_pragma`/iç deyim yolunda `temp.` önekli pragma tablosu (core). Çözülürse csv01 eşit olur.
+- **nolock (17/25)**: pager `nolock=1`/`immutable=1` URI parametrelerini hiç uygulamıyor (pager.c `noLock`, 5072/5093;
+  `sqlite3PagerWalSupported` noLock'ta 0). Rust pager `uses_temp_file_semantics()` yalnız geçici dosya için. Çekirdek iş:
+  `crates/sqliters-pager/src/lib.rs` lock_db_file/unlock_db_file + açılışta URI okuma. nolock-1.0/1.1 (xLock sayısı 7 yerine 11) ayrıca
+  Rust pager'ın C'den fazla xLock çağırdığını gösteriyor (karar eşliği: pagerLockDb yalnız `eLock<level` iken Os çağırır).
+- **pager1 (1357/1372)**: pager1-16.1.* `-mxpathname` (Vfs trait'inde mxPathname yok; sqlite3PagerOpen
+  `nPathname+8+1>mxPathname` ⇒ CANTOPEN), pager1-32.1, 44.3 ayrı bakılmalı.
+- **pendingrace (4/5)**: `tvfs2 ioerr 1 1` artık var; pendingrace-1.3 hâlâ "database is locked" yerine ok: `xUnlock` ioerr'ı
+  Rust pager'ın unlock hatasını yutuyor olabilir (pager.c pagerUnlockDb hatasını bırakma; PENDING kilidi tutma).
+- **incrblob3 (66/72)**: incrblob3-7.2 (schema changed), 9.* ("cannot open indexed column for writing"), 10.* (table locked).
+  Çekirdek (blob API) işi, testvfs ile ilgisiz.
+- **walroshm (2/6)**: `xShmMap` SQLITE_READONLY döndüren VFS ile salt-okunur WAL (WAL_SHM_RDONLY) çekirdekte yok
+  ("attempt to write a readonly database").
+- **pagerfault (192/192 pass, C 31079)**: artık script-error değil ama faultsim (malloc/io hata enjeksiyonu) olmadan test sayısı farklı.
+- **uri (71/…)**: 5.1.1 ATTACH 'file:...?vfs=tvfs2': çekirdek tek bir "custom VFS adı" biliyor (engine.rs ~1228
+  `no such vfs`); bağlantı başına birden çok VFS (ATTACH ile farklı VFS) yok.
+- **speed1/speed2/speed4**: komutlar tamam ama debug `tclsuite` altında 1500 sn zaman aşımı (C 3 alt test; 50000 satırlık döngüler).
+  Denetim ikilisi (`target/c-ref-runs/bin/rd2`, optimize) ile koşulmalı; belki eşit çıkar.
+
+## Atlanan aileler ve değerlendirme (hâlâ script-error)
+1. **Bellek/malloc hata benzetimi (`sqlite3_memdebug_fail`, `MEMDEBUG`, `sqlite3_memory_used/highwater`, `sqlite3_status`,
+   `sqlite3_config_pagecache`, `sqlite3_config_alt_pcache`, `memleak_check`, `pcache_stats`, `install_mutex_counters`):**
+   malloc*.test (16 dosya: malloc, malloc3-9, mallocA-G, vacuum3), capi3/capi3c, printf, vtab_err, fuzz_malloc, fuzz3, memsubsys1/2,
+   mutex1/2, dbstatus, vacuummem, shrink, zeroblob, incrblob2, memleak, pcache2, tkt2565, sortfault/tempfault/pagerfault2,
+   ioerr. Gerekçe: C'de `sqlite3_malloc` sayaçlı/hatalı; Rust'ta global ayırıcıyı sarmak `unsafe` ister (`unsafe_code=forbid`)
+   ve `std` ayırıcısı hata döndürmez. Sayaç uydurmak "taklit" olur (AGENTS kuralı). Gerçek çözüm çekirdekte kendi
+   hesaplayan bir bellek muhasebesi (pcache/lookaside/Mem boyutları) ve her ayırma noktasında hata enjeksiyonu: büyük, kapsamı
+   kullanıcıyla konuşulmalı. Komutların yalnız "var olması" yeterli olmaz; dosyalar C ile eşit sayıda alt test koşmalı.
+2. **crash9 (`crashsql`, `sqlite3_crash_enable`)**: test6.c çökme VFS'i + alt süreç (testfixture'ı `exec` eder). Büyük; crash*.test
+   dosyalarının çoğu zaten "empty/pass" görünüyor. Atlandı.
+3. **carray01/02 ("no such table: carray", `sqlite3_carray_bind`, `bind_carray_intptr`)**: `carray` çekirdek eklentisi
+   (src/carray.c) ve `sqlite3_bind_pointer`/işaretçi türü Rust'ta yok (docs/OZELLIKLER.md: "yok"). tabfunc01 de `remember`
+   ile aynı işaretçi yolunu ister. İki dosya + tabfunc01.
+4. **tryeval/schemareset, misc8-1.3**: `tryeval()` işlev içinden aynı bağlantıda `sqlite3_prepare_v2` çağırır; Rust `Connection`
+   aynı iş parçacığında yeniden girişi `SQLITE_MISUSE` ("reentrant call into active Connection") sayar. Çekirdekte iç içe
+   deyim (C'de serbest) olmadan tryeval/misc8 eşit olmaz. misc8-4 ayrıca `SQLITE_DBCONFIG_MAINDBNAME` ister (yalnız
+   `resolve.rs`'te kullanılıyor, `Connection`'da yok).
+5. **ext/misc modülleri (henüz yazılmadı; hepsi `sqliters-ext`/`misc_ext`'e, `load_static_extension`'a bağlanır)**:
+   - `unionvtab`, `swarmvtab` (unionvtab.c 1383 satır; unionvtab, swarmvtab, swarmvtab2/3 = 4 dosya, ~187 alt test).
+     swarmvtab kendi `sqlite3_open_v2` bağlantılarını açar ⇒ modül `sqliters-core`'da (misc_ext) olmalı (ext çekirdeğe
+     bağlı olamaz). unionvtab aynı bağlantıda hazırlanmış deyim kullanır; `ctx.query_sql` ile (satırlar toplu) yapılabilir.
+   - `fuzzer` (fuzzer.c 1195 satır; fuzzer1 85, fuzzer2 5 alt test; fuzzerfault malloc ister).
+   - `spellfix` (spellfix.c 3097; spellfix, 2, 3, 4 = 4 dosya, 139 alt test). Eşleştirme sözlüğü ve edit-distance
+     algoritmaları saf; shadow tablolar için `ctx.execute_sql`.
+   - `fileio` (fileio.c 1356; extension01, 12 alt test): `readfile/writefile/lsmode/fsdir`.
+   - `remember`, `cksumvfs` (sqlite3_register_cksumvfs: avfs? hayır; `cksumvfs` 2 dosya), `appendvfs` (avfs.test, 16 alt test).
+6. **VFS ara katmanları**: `multiplex` (test_multiplex.c 1369 satır; multiplex 2033, multiplex2 8, multiplex4 14, delete_db 10 =
+   4 dosya) ve `quota` (test_quota.c 1965; quota 1432, quota2 59). Bunlar `Vfs`/`VfsFile` sarmalayıcısı olarak yazılabilir
+   (harness'te `HarnessVfs` örneği var) ama: (a) `VfsFile` trait'inde genel `file_control(op, arg)` yok (multiplex
+   `sqlite3_multiplex_control` ve `multiplex_control()` SQL işlevi bunu kullanır), (b) `file_control_vfsname` (quota.test) bağlantının
+   VFS yığın adını ister, (c) `sqlite3_multiplex_initialize(parent, makeDefault)` adlı VFS kaydı: harness `vfs_order`/`named_vfs`
+   mekanizması buna uygun. En büyük tek getiri: multiplex.test (2033 alt test). Önerilen sıra: multiplex, sonra quota.
+7. **init.test (`init_wrapper_*`)**, `sqlite3_vfs_list` sonrası `vfs_unregister_all` vb.: `sqlite3_initialize/shutdown` yaşam
+   döngüsü ve `sqlite3_config(SQLITE_CONFIG_...)` sarmalayıcıları (test_init.c) çekirdekte yok.
+
+## Sıradaki adımlar (öncelik sırası)
+1. Ana ağaçta optimize ikiliyle speed1/2/4'ü koşturup eşitliği doğrula (komutlar hazır).
+2. csv01-5.1: `temp.pragma_table_info` "not ported: Select" nedenini bul (çekirdek) ⇒ csv01 eşit.
+3. multiplex (4 dosya): `VfsFile::file_control` ekle; `crates/sqliters-tcltest/src/` içinde ya da `sqliters-vfs`'te
+   `MultiplexVfs`; `sqlite3_multiplex_initialize/shutdown/control` komutları + `multiplex_control()` işlevi.
+4. unionvtab/swarmvtab (4 dosya), spellfix (4), fuzzer (2), fileio (1), appendvfs (1).
+5. nolock/immutable URI'si (pager) ⇒ nolock + e_uri vb.
+6. Bellek muhasebesi kararı (yukarıda madde 1): kullanıcıyla konuşulacak.
+
+## Notlar
+- `tclsuite` `puts` çıktısını göstermez; hata ayıklarken `do_test x {...} X` ile beklenen/çıkan değeri görün
+  (`--verbose` ile). Hızlı tek dosya koşucusu: `scratchpad/ajan-tcl/runone.sh <ad>` (yerel, git'te değil).
+- `cmp.py` (scratchpad) d18/taban-c ile karşılaştırır: EQUAL / NEWLY-EQUAL / WORSE!! / changed.
