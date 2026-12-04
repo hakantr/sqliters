@@ -289,6 +289,9 @@ pub struct Btree {
     /// The insert being run stores a cell prepared by `sqlite3BtreeTransferRow`
     /// (`BTREE_PREFORMAT`): its overflow pages are allocated with `nearby = 0`.
     preformat: bool,
+    /// `BtreePayload.nZero` of the insert being run (`sqlite3BtreeInsert`): the payload is
+    /// the data followed by this many zero bytes, which no caller buffer holds.
+    pay_zero: usize,
     /// `BtShared.pHasContent`: the pages moved to the free list as leaves by the current
     /// transaction (bit set, sized to the page count when the first one was freed). Such a
     /// page keeps its content when it is allocated again before the transaction ends.
@@ -402,6 +405,7 @@ impl Btree {
             in_place_rows: Vec::new(),
             in_place_serial: 0,
             preformat: false,
+            pay_zero: 0,
             has_content: None,
         }
     }

@@ -6101,8 +6101,6 @@ impl Vdbe {
                             host.set_last_rowid(n_key);
                         }
                     }
-                    // (C: `x.nZero = pData->u.nZero`; see `expand_blob_unbudgeted`)
-                    self.a_mem[op.p2 as usize].expand_blob_unbudgeted();
                     save_cursors!(ci);
                     let c = csr!(ci);
                     let seek_result = if op.p5 & OPFLAG_USESEEKRESULT != 0 { c.seek_result } else { 0 };
@@ -6111,6 +6109,11 @@ impl Vdbe {
                     let preformat = op.p5 & OPFLAG_PREFORMAT != 0;
                     let data: &[u8] = if preformat { &self.preformat_cell } else { &self.a_mem[op.p2 as usize].z };
                     bt.bc_set_preformat(preformat);
+                    // "if( pData->flags & MEM_Zero ){ x.nZero = pData->u.nZero; }else{ x.nZero = 0; }"
+                    let dm = &self.a_mem[op.p2 as usize];
+                    if !preformat && dm.flags & MEM_ZERO != 0 {
+                        bt.bc_set_zero(dm.n_zero.max(0) as usize);
+                    }
                     let rc = bt.bc_insert(
                         &mut c.cur,
                         n_key,

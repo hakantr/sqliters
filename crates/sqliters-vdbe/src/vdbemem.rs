@@ -343,9 +343,8 @@ impl Mem {
     }
 
     /// `sqlite3VdbeMemExpandBlob()` without the budget charge; true when the blob was expanded.
-    /// For `OP_Insert`, where C passes `BtreePayload.nZero` to the b-tree and holds no buffer
-    /// for the zero tail: the port's b-tree API takes the whole payload, so the zeros are
-    /// materialized here, and C holds no such bytes (no share is taken for them).
+    /// For a transient copy where C reads `n + nZero` without a buffer (`OP_Insert` passes
+    /// `nZero` to the b-tree, `Btree::bc_set_zero`): no share is taken for the zeros.
     #[inline]
     pub fn expand_blob_unbudgeted(&mut self) -> bool {
         if self.flags & MEM_ZERO != 0 {
