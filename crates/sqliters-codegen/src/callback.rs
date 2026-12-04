@@ -27,7 +27,12 @@ fn intern_coll(p: &mut Parse, name: &str) -> Arc<CollSeq> {
         return c.clone();
     }
     let enc = if name.eq_ignore_ascii_case("NOCASE") || name.eq_ignore_ascii_case("RTRIM") { 1 } else { p.db.enc };
-    let c = Arc::new(CollSeq { name: name.to_owned(), enc });
+    // (the built-in comparison unless the application replaced it: its sqlite3_create_collation
+    // is for UTF-8, so it is the CollSeq of a UTF-8 lookup - BINARY of a UTF-16 database stays
+    // binCollFunc, NOCASE and RTRIM exist in UTF-8 only and synthCollSeq() takes that one)
+    let builtin = BUILTIN_COLLATIONS.iter().any(|n| n.eq_ignore_ascii_case(name));
+    let app_cmp = !builtin || (enc == 1 && p.db.host.find_collation(name).is_some());
+    let c = Arc::new(CollSeq { name: name.to_owned(), enc, app_cmp });
     p.a_coll.push(c.clone());
     c
 }

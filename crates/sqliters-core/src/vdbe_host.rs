@@ -2253,15 +2253,6 @@ fn read_machine_program(
         trace(blocker, raw_sql);
         return Ok(None);
     }
-    if select.is_none()
-        && ["BINARY", "NOCASE", "RTRIM"].iter().any(|name| inner.collations.get_custom(name).is_some())
-    {
-        // C compares the index keys of the pragma's program (integrity_check) with the
-        // application's replacement of a built-in collating sequence; the machine binds the
-        // three built-ins itself (docs/ACIK_MADDELER.md Y-01, F1.8)
-        trace("fallback: application-defined built-in collation", raw_sql);
-        return Ok(None);
-    }
     if select.is_some_and(|select| crate::engine::schema_free_read_has_collation_override(select, &inner.collations)) {
         trace("fallback: registered scalar collation override", raw_sql);
         return Ok(None);
@@ -2745,24 +2736,6 @@ pub(crate) fn machine_write_program(
         // (the engine's own row-mutation trace, `Connection::set_mutation_trace_enabled`: not
         // a C feature; the machine does not record it)
         trace("fallback: mutation trace", raw_sql);
-        return (WriteRoute::Engine, false);
-    }
-    if matches!(stmt, Some(Stmt::CreateIndex(_))) && inner.collations.get_custom("BINARY").is_some() {
-        trace("fallback: application-defined BINARY collation", raw_sql);
-        return (WriteRoute::Engine, false);
-    }
-    if matches!(stmt, Some(Stmt::Reindex(_)))
-        && ["BINARY", "NOCASE", "RTRIM"].iter().any(|name| inner.collations.get_custom(name).is_some())
-    {
-        // (sqlite3RefillIndex sorts the keys with the application's replacement of a built-in
-        // collating sequence; the machine binds the three built-ins itself - Y-01, F1.8)
-        trace("fallback: application-defined built-in collation", raw_sql);
-        return (WriteRoute::Engine, false);
-    }
-    if let Some(Stmt::Update(update)) = stmt
-        && crate::engine::rowid_update_collation_operands(update, &inner.db_set, &inner.collations).is_some()
-    {
-        trace("fallback: registered UPDATE WHERE collation", raw_sql);
         return (WriteRoute::Engine, false);
     }
     let (r, _, loaded) = match bound_partial {

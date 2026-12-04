@@ -3062,6 +3062,12 @@ impl Vdbe {
             })
         };
         let find = |c: &CollSeq, host: &mut H| -> Result<Arc<CollRt>> {
+            // (the CollSeq's xCmp: the application's when it replaced a built-in one)
+            if c.app_cmp
+                && let Some(collation) = host.find_collation(&c.name)
+            {
+                return Ok(Arc::new(collation));
+            }
             if let Some(mut b) = builtin_coll(&c.name) {
                 b.enc = c.enc;
                 return Ok(Arc::new(b));

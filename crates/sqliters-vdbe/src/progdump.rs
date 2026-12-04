@@ -81,10 +81,14 @@ fn p4(f: &[&str], subs: &[Arc<SubProgram>], tokens: &[u64], cur: usize) -> Resul
     Ok(match kind {
         "-" => P4::NotUsed,
         "S" => P4::Dynamic(unhex(a.first().ok_or("missing string")?)?),
-        "C" => P4::CollSeq(Arc::new(CollSeq {
-            name: text(a.first().ok_or("missing collation")?)?,
-            enc: num(a.get(1))?,
-        })),
+        "C" => {
+            let name = text(a.first().ok_or("missing collation")?)?;
+            P4::CollSeq(Arc::new(CollSeq {
+                app_cmp: !["BINARY", "NOCASE", "RTRIM"].iter().any(|b| b.eq_ignore_ascii_case(&name)),
+                name,
+                enc: num(a.get(1))?,
+            }))
+        }
         "I" => P4::Int32(num(a.first())?),
         "P" => {
             let i: usize = num(a.first())?;
@@ -126,8 +130,10 @@ fn p4(f: &[&str], subs: &[Arc<SubProgram>], tokens: &[u64], cur: usize) -> Resul
                 let c = *a.get(4 + 2 * j).ok_or("missing collation")?;
                 if c != "-" {
                     let (name, enc) = c.split_once(':').ok_or("collation without encoding")?;
+                    let name = text(name)?;
                     k.a_coll[j] = Some(Arc::new(CollSeq {
-                        name: text(name)?,
+                        app_cmp: !["BINARY", "NOCASE", "RTRIM"].iter().any(|b| b.eq_ignore_ascii_case(&name)),
+                        name,
                         enc: enc.parse::<u8>().map_err(|e| e.to_string())?,
                     }));
                 }

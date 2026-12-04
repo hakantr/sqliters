@@ -4417,9 +4417,18 @@ fn group65_text_register_write_respects_registered_comparison() {
          INSERT INTO items VALUES(1,'Alpha','first'),(2,'alpha','second');",
     ).unwrap();
     db.register_collation("NOCASE", |left, right| left.cmp(right)).unwrap();
-    let statement = db.prepare(r"UPDATE items SET memo=unistr('\u0058') WHERE tag='alpha' COLLATE NOCASE")
+    let mut statement = db.prepare(r"UPDATE items SET memo=unistr('\u0058') WHERE tag='alpha' COLLATE NOCASE")
         .unwrap();
-    assert!(statement.c_program_for_testing().is_none());
+    // C's program runs: the UTF-16BE database has no NOCASE of its own encoding, so
+    // synthCollSeq() takes the UTF-8 one, the application's replacement (binary here), and
+    // only 'alpha' matches.
+    assert!(statement.c_program_for_testing().is_some());
+    assert!(matches!(statement.step().unwrap(), StepResult::Done));
+    statement.finalize().unwrap();
+    let rows = db.query("SELECT id, memo FROM items ORDER BY id", &[]).unwrap();
+    let got: Vec<(Option<i64>, Option<String>)> =
+        rows.rows.iter().map(|row| (row.get_i64(0), row.get_str(1).map(str::to_owned))).collect();
+    assert_eq!(got, [(Some(1), Some("first".to_owned())), (Some(2), Some("X".to_owned()))]);
 }
 
 #[test]

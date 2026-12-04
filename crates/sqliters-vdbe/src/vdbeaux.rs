@@ -48,6 +48,11 @@ pub struct CollSeq {
     pub name: String,
     /// `enc`: `SQLITE_UTF8`, `SQLITE_UTF16LE` or `SQLITE_UTF16BE`
     pub enc: u8,
+    /// `xCmp` is the application's (`sqlite3_create_collation`), not one of the built-in
+    /// comparisons (`binCollFunc`, `nocaseCollatingFunc`, `rtrimCollFunc`): always for a
+    /// collation the application defined, and for BINARY / NOCASE / RTRIM once the
+    /// application replaced them (createCollation() changes the existing CollSeq's `xCmp`).
+    pub app_cmp: bool,
 }
 
 /// `struct KeyInfo`: describes the key of an index / sorter / ephemeral table.
@@ -1268,8 +1273,8 @@ mod tests {
     #[test]
     fn p4_display() {
         let mut k = KeyInfo::alloc(SQLITE_UTF8, 3, 1);
-        k.a_coll[1] = Some(Arc::new(CollSeq { name: "NOCASE".into(), enc: SQLITE_UTF8 }));
-        k.a_coll[2] = Some(Arc::new(CollSeq { name: "BINARY".into(), enc: SQLITE_UTF8 }));
+        k.a_coll[1] = Some(Arc::new(CollSeq { name: "NOCASE".into(), enc: SQLITE_UTF8, app_cmp: false }));
+        k.a_coll[2] = Some(Arc::new(CollSeq { name: "BINARY".into(), enc: SQLITE_UTF8, app_cmp: false }));
         k.a_sort_flags[1] = KEYINFO_ORDER_DESC;
         k.a_sort_flags[2] = KEYINFO_ORDER_DESC | KEYINFO_ORDER_BIGNULL;
         let op = VdbeOp { p4: P4::KeyInfo(Arc::new(k)), ..VdbeOp::default() };
@@ -1300,7 +1305,7 @@ mod tests {
         assert_eq!(rows[1][5], Value::Blob(vec![0x41, 0xab, 0xcd, 0x42]));
         assert_eq!(rows[2][5], Value::Text("\u{e9}".to_owned()));
         // "%.18s-%s" counts bytes
-        let c = CollSeq { name: "abcdefghijklmnopq\u{e9}x".into(), enc: SQLITE_UTF8 };
+        let c = CollSeq { name: "abcdefghijklmnopq\u{e9}x".into(), enc: SQLITE_UTF8, app_cmp: true };
         let op = VdbeOp { p4: P4::CollSeq(Arc::new(c)), ..VdbeOp::default() };
         assert_eq!(sqlite3_vdbe_display_p4_bytes(&op), Some(b"abcdefghijklmnopq\xc3-8".to_vec()));
     }

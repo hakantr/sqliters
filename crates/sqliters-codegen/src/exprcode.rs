@@ -761,7 +761,8 @@ pub fn sqlite3_code_rhs_of_in(p: &mut Parse, e: ExprId, i_tab: i32, mut allow_bl
 pub fn sqlite3_is_binary(c: Option<&CollSeq>) -> bool {
     match c {
         None => true,
-        Some(c) => c.name.eq_ignore_ascii_case("BINARY"),
+        // "pColl->xCmp==binCollFunc": an application's replacement of BINARY is not binary
+        Some(c) => c.name.eq_ignore_ascii_case("BINARY") && !c.app_cmp,
     }
 }
 
