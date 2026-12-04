@@ -6535,51 +6535,6 @@ fn main_rowid_order_collation<'a>(
         .map(|(names, table, _)| (names.first, table.root_pgno))
 }
 
-/// A private BINARY TEXT sort field over a table with a native integer key.
-pub(crate) fn binary_sort_order_collation<'a>(
-    select: &'a SelectStmt,
-    db_set: &'a DatabaseSet,
-    collations: &CollationRegistry,
-) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema, bool, usize)> {
-    if !select.ctes.is_empty() || !select.body.compounds.is_empty()
-        || db_set.writable_schema_effective() || !collations.has_registration_comparator("BINARY")
-        || !matches!(select.body.head, SelectCore::Select { selection: None, .. })
-    {
-        return None;
-    }
-    let (names, table, total) =
-        main_table_order_collation(db_set, &select.body.head, &select.order_by, true)?;
-    let registered = collations.get_custom("BINARY").is_some();
-    let integer_key = if table.without_rowid {
-        table.has_strict_integer_without_rowid_key()
-    } else {
-        table.rowid_alias_col.is_some()
-    };
-    if !integer_key
-        || (table.without_rowid && !registered && !total && select.order_by.len() != names.count())
-    {
-        return None;
-    }
-    let stock_without_rowid_file_sort = table.without_rowid && !registered
-        && select.limit.is_none() && db_set.worker_threads_limit == 0
-        && db_set.temp_store() == TempStoreMode::File;
-    let (slot, name) = match (names.stock, names.second) {
-        (Some(stock), Some(second)) if (!table.without_rowid || registered || stock_without_rowid_file_sort)
-            && [names.first, second].into_iter().all(|name| collations.has_infallible_registration(name)) => stock,
-        (None, None) => (0, names.first),
-        _ => return None,
-    };
-    if !name.eq_ignore_ascii_case("BINARY") || table.columns.iter().any(|column| column.default_expr.is_some()) {
-        return None;
-    }
-    let Expr::Column(column) = (match &select.order_by.get(slot)?.expr {
-        Expr::Collate { expr, .. } => expr.as_ref(),
-        expr => expr,
-    }) else { return None };
-    let (_, field) = table.find_column(&column.column)?;
-    (field.affinity == TypeAffinity::Text).then_some((names, table, total, slot))
-}
-
 fn complete_order_sort_collation<'a>(
     db_set: &'a DatabaseSet,
     core: &SelectCore,
@@ -6703,28 +6658,6 @@ fn registered_prefix_top_n<'a>(
         && registered_order_prefix(selection, comparison, names, collations)
         && order_primary_prefix_and_threshold(selection, table))
         .then_some((names, table))
-}
-
-fn prefix_ge_top_n<'a>(
-    select: &'a SelectStmt, db_set: &'a DatabaseSet, collations: &CollationRegistry,
-) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema)> {
-    if !matches!(db_set.temp_store(), TempStoreMode::Default | TempStoreMode::File)
-        || !select.ctes.is_empty() || !select.body.compounds.is_empty()
-    {
-        return None;
-    }
-    registered_prefix_top_n(
-        &select.body.head, &select.order_by, select.limit.as_ref(), db_set, collations, BinaryOp::Ge,
-    )
-}
-
-pub(crate) fn bound_prefix_ge_top_n<'a>(
-    select: &'a SelectStmt, db_set: &'a DatabaseSet, collations: &CollationRegistry,
-) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema, usize)> {
-    let Expr::Bind(BindParam::Anonymous(index) | BindParam::Numbered(index) | BindParam::Named(_, index)) =
-        &select.limit.as_ref()?.limit else { return None; };
-    let (names, table) = prefix_ge_top_n(select, db_set, collations)?;
-    Some((names, table, *index))
 }
 
 fn default_prefix_top_n<'a>(
@@ -6900,56 +6833,6 @@ pub(crate) fn coercible_order_limit(limit: &LimitClause) -> Option<&Expr> {
     select_limit_integer(value).is_ok_and(|limit| limit != 0).then_some(literal)
 }
 
-pub(crate) fn custom_limit_order_collation<'a>(
-    select: &'a SelectStmt,
-    db_set: &'a DatabaseSet,
-    collations: &CollationRegistry,
-) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema)> {
-    let limit = select.limit.as_ref()?;
-    let SelectCore::Select { projection, selection, .. } = &select.body.head else { return None };
-    if !select.ctes.is_empty() || !select.body.compounds.is_empty() {
-        return None;
-    }
-    if let Some(sort) = default_prefix_top_n(&select.body.head, &select.order_by, Some(limit), db_set, collations) {
-        return Some(sort);
-    }
-    if (matches!(order_limit_literal(&limit.limit), Expr::Integer(value) if *value != 0)
-        || coercible_order_limit(limit).is_some() || order_limit_expression(limit).is_some())
-        && let Some(sort) = prefix_ge_top_n(select, db_set, collations)
-    {
-        return Some(sort);
-    }
-    let (names, table, _) = main_table_order_collation(db_set, &select.body.head, &select.order_by, true)?;
-    let expanded = selection.is_some() || names.second.is_some();
-    if !simple_order_limit(limit, expanded) {
-        return None;
-    }
-    let admitted = if expanded {
-        let max_fields = (if table.without_rowid { 4 } else { 3 }) + names.count() - 1;
-        let fields = projection.len() + select.order_by.len();
-        // The validated private top-N index can also store a second result column.
-        let stock_text_payload = db_set.temp_store() == TempStoreMode::File
-            && stock_text_top_n_payload(projection, names, table);
-        let mixed_stock_primary = stock_text_payload && table.without_rowid_pk_cols.len() == 2;
-        let filter_allowed = selection.as_ref().is_none_or(|filter| {
-            (names.second.is_none() || mixed_stock_primary)
-                && (order_integer_filter(filter, table, mixed_stock_primary)
-                    || (mixed_stock_primary && order_primary_prefix_and_threshold(filter, table)))
-        });
-        // This private index invokes both application callbacks on the caller thread.
-        let fallible_prefix_lt = mixed_stock_primary && selection.as_ref().is_some_and(|selection| {
-            registered_order_prefix(selection, BinaryOp::Lt, names, collations)
-        });
-        (fallible_prefix_lt || named_integer_order_scan(names, table, None, collations, false))
-            && filter_allowed
-            && (fields <= max_fields || (stock_text_payload && fields == max_fields + 1))
-            && table.columns.iter().all(|column| column.default_expr.is_none())
-    } else {
-        !table.without_rowid && registered_order_collation(names.first, collations)
-    };
-    admitted.then_some((names, table))
-}
-
 fn simple_order_limit_value(expr: &Expr, allow_null: bool) -> bool {
     match expr {
         Expr::Integer(_) | Expr::Bind(_) => true,
@@ -6962,46 +6845,6 @@ fn simple_order_limit_value(expr: &Expr, allow_null: bool) -> bool {
 pub(crate) fn simple_order_limit(limit: &LimitClause, allow_null: bool) -> bool {
     simple_order_limit_value(&limit.limit, allow_null)
         && limit.offset.as_ref().is_none_or(|expr| simple_order_limit_value(expr, allow_null))
-}
-
-pub(crate) fn custom_file_order_collation<'a>(
-    select: &'a SelectStmt,
-    db_set: &'a DatabaseSet,
-    collations: &CollationRegistry,
-) -> Option<(&'a str, u32)> {
-    if select.limit.is_some() || !select.ctes.is_empty() || !select.body.compounds.is_empty() {
-        return None;
-    }
-    main_rowid_order_collation(db_set, &select.body.head, &select.order_by)
-        .filter(|(name, _)| registered_order_collation(name, collations))
-}
-
-/// A serial DEFAULT sorter for a direct registered TEXT key and a native rowid.
-pub(crate) fn default_named_nulls_last_sort(
-    select: &SelectStmt, db_set: &DatabaseSet, collations: &CollationRegistry,
-) -> bool {
-    let [OrderByTerm {
-        expr: Expr::Collate { expr, collation }, desc: false, nulls_last: Some(true),
-    }] = select.order_by.as_slice() else { return false };
-    if select.limit.is_some() || !select.ctes.is_empty() || !select.body.compounds.is_empty()
-        || !matches!(select.body.head, SelectCore::Select { selection: None, .. })
-        || Collation::from_name(collation).is_some() || !collations.has_infallible_registration(collation)
-    {
-        return false;
-    }
-    let Some((_, table, _)) = main_table_order_collation(db_set, &select.body.head, &select.order_by, false)
-    else {
-        return false;
-    };
-    let Expr::Column(column) = expr.as_ref() else { return false };
-    table.strict && table.rowid_alias_col.is_some()
-        && !table.columns.iter().any(|field| field.default_expr.is_some())
-        && table.find_column(&column.column).is_some_and(|(_, field)| field.affinity == TypeAffinity::Text)
-}
-
-pub(crate) fn registered_worker_order_collation(name: &str, collations: &CollationRegistry) -> bool {
-    registered_builtin_name_collation(name, collations)
-        || (Collation::from_name(name).is_none() && collations.has_infallible_registration(name))
 }
 
 fn order_integer_filter(selection: &Expr, table: &TableSchema, allow_primary_prefix: bool) -> bool {
@@ -7046,74 +6889,6 @@ fn order_primary_prefix_and_threshold(selection: &Expr, table: &TableSchema) -> 
         && matches!(prefix.as_ref(), Expr::Binary { op: BinaryOp::Eq, .. })
         && order_integer_filter(prefix, table, true)
         && order_integer_filter(threshold, table, false)
-}
-
-fn named_integer_order_scan(
-    names: ApplicationSortCollations<'_>, table: &TableSchema, filter: Option<&Expr>, collations: &CollationRegistry,
-    with_workers: bool,
-) -> bool {
-    let registered = |name| Collation::from_name(name).is_none() && collations.has_infallible_registration(name);
-    collations.get_custom("BINARY").is_none() && registered(names.first)
-        && names.second.is_none_or(|name| filter.is_none() && registered(name))
-        && names.stock.is_none_or(|(_, name)| {
-            collations.get_custom(name).is_none() || (matches!(
-                Collation::from_name(name), Some(Collation::NoCase | Collation::RTrim))
-                && (!with_workers || collations.has_infallible_registration(name)))
-        })
-        && filter.is_none_or(|filter| order_integer_filter(filter, table, false))
-}
-
-pub(crate) fn registered_file_order_collation<'a>(
-    select: &'a SelectStmt,
-    db_set: &'a DatabaseSet,
-    collations: &CollationRegistry,
-    with_workers: bool,
-) -> Option<(ApplicationSortCollations<'a>, &'a TableSchema, bool)> {
-    if select.limit.is_some() || !select.ctes.is_empty() || !select.body.compounds.is_empty() {
-        return None;
-    }
-    let SelectCore::Select { projection, selection, .. } = &select.body.head else { return None };
-    let fields = projection.len() + select.order_by.len();
-    let (names, table, total) = main_table_order_collation(db_set, &select.body.head, &select.order_by, true)?;
-    let max_fields = (if table.without_rowid { 4 } else { 3 }) + names.count() - 1;
-    let registered = if !with_workers {
-        names.stock.is_some_and(|(_, name)| matches!(
-            Collation::from_name(name), Some(Collation::NoCase | Collation::RTrim))
-            && collations.get_custom(name).is_some())
-            && named_integer_order_scan(names, table, selection.as_ref(), collations, false)
-    } else if table.without_rowid || selection.is_some() || names.second.is_some() {
-        named_integer_order_scan(names, table, selection.as_ref(), collations, true)
-    } else {
-        registered_worker_order_collation(names.first, collations)
-    };
-    // A default for a column absent in an older record uses no space on its page.
-    (fields <= max_fields && registered && !table.columns.iter().any(|column| column.default_expr.is_some()))
-        .then_some((names, table, total))
-}
-
-/// A direct registered FILE sort can defer its route until MAIN is pinned.
-pub(crate) fn registered_worker_file_sort(
-    stmt: Option<&Stmt>, db_set: &DatabaseSet, collations: &CollationRegistry,
-    require_snapshot: bool,
-) -> bool {
-    if !(1..=sqliters_codegen::consts::SQLITE_MAX_WORKER_THREADS).contains(&db_set.worker_threads_limit)
-        || db_set.temp_store().is_memory()
-    {
-        return false;
-    }
-    let Some(Stmt::Select(select)) = stmt else { return false; };
-    if registered_file_order_collation(select, db_set, collations, true).is_none() {
-        return false;
-    }
-    if !require_snapshot {
-        return true;
-    }
-    db_set.main_btree().transaction_state() != TransactionState::Open
-}
-
-fn registered_order_collation(name: &str, collations: &CollationRegistry) -> bool {
-    registered_builtin_name_collation(name, collations)
-        || (Collation::from_name(name).is_none() && collations.get_custom(name).is_some())
 }
 
 fn registered_memory_sort_builtin(

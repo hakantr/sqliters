@@ -10018,34 +10018,8 @@ impl Statement {
         let Some(prog) = mapped_program.or_else(|| self.c_machine.clone()) else {
             return MachineStart::Fallback(lease_cursors, read_instances);
         };
-        if !self.c_machine_fixed && prog.nonnegative_sort_limit_parameter.is_some_and(|index| {
-            let value = index.checked_sub(1).and_then(|slot| self.params.get(slot));
-            match value {
-                Some(Value::Integer(_)) => false,
-                Some(value @ (Value::Text(_) | Value::Real(_))) => {
-                    // Use the same lossless conversion as the LIMIT's MustBeInt opcode.
-                    let mut cell = sqliters_vdbe::vdbemem::Mem::from_value(value);
-                    !cell.must_be_integer()
-                }
-                _ => true,
-            }
-        }) {
-            // Keep the genuine statement counters but report that this run used the legacy path.
-            self.bound_limit_sort_skipped = true;
-            return MachineStart::Fallback(lease_cursors, read_instances);
-        }
         let mut vm = match self.c_machine_vm.take() {
             Some(vm) if Arc::ptr_eq(&vm.prog, &prog) => vm,
-            Some(previous) if previous.prog.binary_sort_column.is_some()
-                || prog.binary_sort_column.is_some()
-                || (vdbe_host::registered_worker_file_sort(inner, self.stmt.as_ref(), false)
-                    && (previous.prog.fallible_file_sort_open.is_some() || prog.fallible_file_sort_open.is_some())) =>
-            {
-                // Both programs execute this prepared statement on successive snapshots.
-                let mut vm = Box::new(sqliters_vdbe::vdbe::Vdbe::new(prog));
-                vm.a_counter = previous.a_counter;
-                vm
-            }
             _ => Box::new(sqliters_vdbe::vdbe::Vdbe::new(prog)),
         };
 
@@ -10089,7 +10063,6 @@ impl Statement {
                 // SQLITE_SCHEMA from OP_Transaction (the schema cookie or generation is not the
                 // one the program was generated for): sqlite3Reprepare, then run again — once.
                 let counters = vm.a_counter;
-                let custom_sort = vm.prog.fallible_sort_open().is_some();
                 drop(vm);
                 if self.c_machine_fixed {
                     let _ = inner.finish_activity(
@@ -10102,16 +10075,11 @@ impl Statement {
                     };
                     return MachineStart::Stepped(Err(e));
                 }
+                // (sqlite3Reprepare(): C's program prepared again, with the values bound so far)
                 if !retried
-                    && let Some(prog) = if custom_sort {
-                        vdbe_host::custom_sort_read_program(inner, self.stmt.as_ref(), &self.raw_sql, self.params.len())
-                    } else {
-                        vdbe_host::strict_without_rowid_ordered_scan_program(
-                            inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(),
-                        ).or_else(|| vdbe_host::machine_program(
-                            inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(),
-                        ).ok().flatten())
-                    }
+                    && let Some(prog) = vdbe_host::machine_program_with_prepare(
+                        inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(), Some(&self.params), None,
+                    ).ok().flatten()
                 {
                     self.c_machine = Some(prog);
                     self.reprepare_machine_vm(counters);
@@ -13002,63 +12970,6 @@ impl Statement {
     }
 
 
-    fn mapped_read_program(&self, inner: &ConnectionInner) -> Option<Arc<sqliters_vdbe::vdbeaux::Program>> {
-        if self.category != Some(StmtCategory::Read) || self.expired {
-            return None;
-        }
-        if let Some(program) = self.registered_worker_file_sort_program(inner) {
-            return Some(program);
-        }
-        let binary_serial_policy_changed = !self.c_machine_fixed && self.c_machine.as_ref().is_some_and(|program| {
-            program.binary_sort_column.is_some() && program.fallible_file_sort_open.is_some()
-                && !vdbe_host::custom_sort_policy_matches(inner, program, self.stmt.as_ref(), true)
-        });
-        if let Some(program) = &self.c_machine && !binary_serial_policy_changed {
-            // TEMP storage can change after prepare without expiring the standard
-            // program. A validated DEFAULT sorter must use the registered callback.
-            return if !self.c_machine_fixed && program.fallible_sort_open().is_none()
-                && inner.db_set.temp_store() == TempStoreMode::Default
-            {
-                vdbe_host::custom_file_sort_read_program(
-                    inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(),
-                )
-            } else {
-                None
-            };
-        }
-        vdbe_host::custom_sort_read_program(inner, self.stmt.as_ref(), &self.raw_sql, self.params.len())
-            .or_else(|| {
-                let program = vdbe_host::worker_sort_read_program(
-                    inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(), binary_serial_policy_changed,
-                )?;
-                // Retain the statement's VM and counters when the validated stock sorter is unchanged.
-                Some(self.c_machine_vm.as_ref().filter(|vm| vm.prog == program)
-                    .map_or(program, |vm| Arc::clone(&vm.prog)))
-            })
-            .or_else(|| {
-                let prepared_functions = inner.functions.function_registry_at(self.compiled_function_generation);
-                vdbe_host::mapped_table_read_program(
-                    inner, prepared_functions.as_ref().unwrap_or(&inner.functions),
-                    self.stmt.as_ref(), &self.raw_sql, self.params.len(),
-                )
-            })
-    }
-
-    fn registered_worker_file_sort_program(
-        &self, inner: &ConnectionInner,
-    ) -> Option<Arc<sqliters_vdbe::vdbeaux::Program>> {
-        if self.c_machine_fixed || !vdbe_host::registered_worker_file_sort(inner, self.stmt.as_ref(), true) {
-            return None;
-        }
-        self.c_machine_vm.as_ref()
-            .filter(|vm| vm.prog.fallible_file_sort_open.is_some() && vm.prog.worker_file_sort
-                && vdbe_host::custom_sort_policy_matches(inner, &vm.prog, self.stmt.as_ref(), true))
-            .map(|vm| Arc::clone(&vm.prog))
-            .or_else(|| vdbe_host::registered_worker_file_sort_read_program(
-                inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(),
-            ))
-    }
-
     fn start_execution_in_session(
         &mut self,
         hid: HandleId,
@@ -13066,22 +12977,8 @@ impl Statement {
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
         self.last_execution_path = "engine";
-        // TEMP may change without expiring a held statement when the TEMP schema
-        // is unopened. The private sort must still use the active storage policy.
-        let mut serial_sort = None;
-        if let Some(vm) = self.c_machine_vm.as_ref().filter(|vm| vm.prog.binary_sort_column.is_none()
-            && !vdbe_host::custom_sort_policy_matches(inner, &vm.prog, self.stmt.as_ref(), false))
-        {
-            if vm.prog.worker_file_sort && !self.c_machine_fixed && !self.expired {
-                serial_sort = vdbe_host::mixed_stock_without_rowid_serial_sort_program(
-                    inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(),
-                );
-            }
-            if serial_sort.is_none() {
-                self.c_machine_vm = None;
-            }
-        }
-        let mut mapped_program = serial_sort.or_else(|| self.mapped_read_program(inner));
+        // (C's program as prepared: the sorter decides at run time, vdbesort.c)
+        let mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>> = None;
         let is_advisory_expired = self.expired
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation;
         let prepare_pending = is_advisory_expired
@@ -13181,7 +13078,6 @@ impl Statement {
             if expired_before_run {
                 self.c_reprepare_after_schema_check = false;
             }
-            mapped_program = self.mapped_read_program(inner);
         }
 
         let Some(category) = self.category else {
@@ -13682,7 +13578,6 @@ impl Statement {
                             cleanup_started_reads(inner, &started_here);
                             return self.start_execution_in_session(hid, shared, inner);
                         }
-                        mapped_program = self.mapped_read_program(inner);
                         specs = prepared_read_roots(
                             self.stmt.as_ref().expect("non-empty statement"),
                             self.requires_schema,
@@ -13825,9 +13720,6 @@ impl Statement {
 
                 // Diagnostic switch SQLITERS_VDBE_EXEC: the statement runs on the port of C's
                 // virtual machine, one row per step.
-                if !point_read && mapped_program.is_none() {
-                    mapped_program = self.registered_worker_file_sort_program(inner);
-                }
                 // (the engine's executor is gone: C's program runs, whatever sorter policy it
                 // was prepared for)
                 if !point_read && (self.c_machine.is_some() || mapped_program.is_some()) {

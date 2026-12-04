@@ -169,12 +169,11 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - Uygulamanın değiştirdiği yerleşik collation, C'deki gibi CollSeq'in karşılaştırması (b83b098; 5 test). Hata dönen collation bekleyen 6 test Y-01'e kaldı.
   - Test fonksiyonları test düzeneğindeki gibi bağlantıya kaydediliyor (39ec676).
   - Motorun mutasyon izi API'siyle silindi (C'de yok; testi de).
-- [ ] **Y-09 Okuma tek C hazırlamasına inince açığa çıkan sıralayıcı farkları (15 test, rd1).** Özel okuma programları (`custom_sort_read_program`, `file_sort_read_program`, `custom_limit_sort_read_program` …) makinenin sıralayıcısına program bayraklarıyla (`fallible_file_sort_open`, `worker_file_sort`, `fallible_limit_sort_open`, `binary_sort_column`) şunları yaptırıyordu; C'de bunlar vdbesort.c'nin ve geçici b-ağacının çalışma anı kararlarıdır:
-  - `temp_store=FILE`'da sıralayıcının / top-N geçici indeksinin VFS üzerinden geçici dosyaya taşması ve açılış hatasında CANTOPEN (`group64_file_limit_spills_only_to_a_transient_index`, `_file_sort_delivers_pma_comparisons_between_steps`);
-  - iş parçacıklı sıralayıcının uygulama collation'larıyla çalışması (`group64_file_sort_uses_registered_nocase_and_rtrim_utf8_slots`);
-  - hata dönen collation'ın sıralamayı durdurması (Y-01 uzantısı; geri kalan testlerin çoğu);
-  - 4 test (`group64_strict_without_rowid_mixed_topn_*`) yalnız bayrakları inceliyor, silinecek.
-  - Yapılacak: `OP_SorterOpen`/`OP_OpenEphemeral`'ın politikası programdan değil C'nin kurallarından (vdbesort.c `vdbeSorterOpenTempFile`, `sqlite3VdbeSorterInit` iş parçacığı sayısı, vdbe.c `OP_OpenEphemeral` → `sqlite3BtreeOpen` geçici dosya); sonra bayraklar ve onları kuran üreticiler silinir.
+- [x] **Y-09 Okuma tek C hazırlamasına inince açığa çıkan sıralayıcı farkları (15 test, rd1).** Özel okuma programları (`custom_sort_read_program`, `file_sort_read_program`, `custom_limit_sort_read_program` …) makinenin sıralayıcısına program bayraklarıyla (`fallible_file_sort_open`, `worker_file_sort`, `fallible_limit_sort_open`, `binary_sort_column`) davranış veriyordu. C'de bunlar vdbesort.c'nin ve geçici b-ağacının çalışma anı kararlarıdır. Kapandı (bu commit):
+  - `OP_OpenEphemeral` C'deki gibi: `temp_store` bellek değilse VFS üzerinden geçici dosya (önbellek taşınca). `group64_file_limit_spills_only_to_a_transient_index` geçti.
+  - İş parçacıklı sıralayıcı C'nin kuralıyla (`SQLITE_LIMIT_WORKER_THREADS`, en çok 15, bellekte geçici depoda 0); uygulama collation'ları işçi iş parçacığında da çağrılıyor.
+  - Bayraklar, onları kuran üreticiler ve adım yolundaki varyant mekanizması silindi; bayrakları inceleyen 5 test silindi.
+  - Kalan 13 test (rd1'deki 10 + rd2'de 4, biri ayrıca geri çağrının yalnız çağıran iş parçacığında çalışmasını bekliyor) hata dönen collation uzantısına dayanıyor: Y-01.
 - [ ] **Y-07 `tests/sqlite_test/*.rs` gömülü test kopyaları 3.54.1'den.** `sqlite_test_suite` 562 `.test` dosyasının uyarlanmış eski metnini gömüyor (`run_test_script(name, r#"..."#)`). Trunk'ta değişen testler (ör. date2-330 artık `COVERING INDEX t3b1`, with1 "too many FROM clause terms") bu kopyalarda eski beklentiyle kalıyor: tclsuite C ile eşitken cargo test başarısız oluyor (d13: date2, index6, with1). Yapılacak: kopyaları trunk `sqlite/test`'ten yeniden üretmek ya da bu düzeneği `tools/c-ref` koşucusuna bırakmak (F2.9).
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 

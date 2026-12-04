@@ -871,11 +871,6 @@ impl Vdbe {
             group_sorter_owns_rows: self.group_sorter_owns_rows,
             #[cfg(feature = "test-diagnostics")]
             window_input_sorters: self.window_input_sorters,
-            fallible_limit_sort_open: None,
-            nonnegative_sort_limit_parameter: None,
-            fallible_file_sort_open: None,
-            worker_file_sort: false,
-            binary_sort_column: None,
         }
     }
 }
@@ -938,17 +933,6 @@ pub struct Program {
     /// Sorters for ORDER BY clauses generated as input to a window stage.
     #[cfg(feature = "test-diagnostics")]
     pub window_input_sorters: Vec<i32>,
-    /// Address of the checked ORDER BY LIMIT private index's OpenEphemeral.
-    pub fallible_limit_sort_open: Option<usize>,
-    /// One-based LIMIT bind position checked before entering the private sort.
-    /// Signed INTEGER values and losslessly convertible TEXT and REAL are admitted.
-    pub nonnegative_sort_limit_parameter: Option<usize>,
-    /// Address of a checked complete FILE ORDER BY SorterOpen.
-    pub fallible_file_sort_open: Option<usize>,
-    /// The validated private full sorter may use PMA workers.
-    pub worker_file_sort: bool,
-    /// The private BINARY ordering field of a verified native integer-key scan.
-    pub binary_sort_column: Option<usize>,
     /// `usesStmtJournal`
     pub uses_stmt_journal: bool,
     /// `explain`: 0 normal, 1 EXPLAIN, 2 EXPLAIN QUERY PLAN
@@ -1007,10 +991,6 @@ impl Program {
         out
     }
 
-    #[doc(hidden)]
-    pub fn fallible_sort_open(&self) -> Option<usize> {
-        self.fallible_limit_sort_open.or(self.fallible_file_sort_open)
-    }
 
     /// The program opens a virtual-table cursor (`OP_VOpen`).
     pub fn uses_vtab(&self) -> bool {

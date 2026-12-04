@@ -1176,10 +1176,6 @@ impl CollationRegistry {
             || (Collation::from_name(name).is_some() && !self.removed_builtin_comparators.contains(&key))
     }
 
-    pub(crate) fn has_infallible_registration(&self, name: &str) -> bool {
-        self.custom.get(&name.to_ascii_uppercase()).is_some_and(|entry| entry.infallible)
-    }
-
     /// Looks up a registered custom collation descriptor by name (ASCII case-insensitive).
     #[inline]
     pub fn get_custom(&self, name: &str) -> Option<CustomCollation> {

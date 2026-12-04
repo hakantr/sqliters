@@ -216,9 +216,6 @@ pub trait VdbeHost {
     fn open_ephemeral(&mut self) -> Result<Btree>;
 
     /// A checked ORDER BY LIMIT owns one private index and may spill in FILE mode.
-    fn open_limit_sort_index(&mut self) -> Result<Btree> {
-        self.open_ephemeral()
-    }
     /// `db->aLimit[SQLITE_LIMIT_LENGTH]`
     fn limit_length(&self) -> i32;
     /// `AtomicLoad(&db->u1.isInterrupted)`: `Err(SQLITE_INTERRUPT)` when set.
@@ -2941,7 +2938,7 @@ impl Vdbe {
         let init_p1 = prog.a_op.first().map_or(0, |op| op.p1);
         let n_op = prog.a_op.len();
         let mwf = prog.min_write_file_format;
-        let sort_callback_error = prog.fallible_sort_open().map(|_| Arc::new(Mutex::new(None)));
+        let sort_callback_error = None;
         Vdbe {
             prog,
             preformat_cell: Vec::new(),
@@ -3041,9 +3038,7 @@ impl Vdbe {
     /// Binds the collations of the program to the connection.
     fn make_rt<H: VdbeHost>(&mut self, host: &mut H) -> Result<()> {
         let prog = Arc::clone(&self.prog);
-        self.rt = Self::bind_ops(&prog.a_op, host,
-            prog.fallible_sort_open().zip(self.sort_callback_error.as_ref())
-                .map(|(pc, error)| (pc, error, prog.worker_file_sort, prog.binary_sort_column)))?;
+        self.rt = Self::bind_ops(&prog.a_op, host, None)?;
         self.rt_ready = true;
         Ok(())
     }
@@ -3063,8 +3058,10 @@ impl Vdbe {
         };
         let find = |c: &CollSeq, host: &mut H| -> Result<Arc<CollRt>> {
             // (the CollSeq's xCmp: the application's when it replaced a built-in one)
+            // (a sorter of the program may run on worker threads, vdbesort.c: the
+            // application's function is called there too)
             if c.app_cmp
-                && let Some(collation) = host.find_collation(&c.name)
+                && let Some(collation) = host.find_worker_sort_collation(&c.name)
             {
                 return Ok(Arc::new(collation));
             }
@@ -3072,7 +3069,7 @@ impl Vdbe {
                 b.enc = c.enc;
                 return Ok(Arc::new(b));
             }
-            find_registered(&c.name, host, false)
+            find_registered(&c.name, host, true)
         };
         for (i, op) in a_op.iter().enumerate() {
             match &op.p4 {
@@ -3910,8 +3907,7 @@ impl Vdbe {
                     if !rewritten && n as i64 > i64::from(limit_length) {
                         return Err(too_big());
                     }
-                    let limit_literal = op.opcode == OP_String8 && self.cur_sub.is_none()
-                        && prog.fallible_limit_sort_open.is_some_and(|open| pc == open + 1);
+                    let limit_literal = false;
                     let is_blob = op.p3 > 0 && self.a_mem[op.p3 as usize].i == i64::from(op.p5);
                     let encoding = host.text_encoding();
                     let m = &mut self.a_mem[op.p2 as usize];
@@ -5622,11 +5618,7 @@ impl Vdbe {
                         e.bt.clear_tree(root)?;
                     } else {
                         self.allocate_cursor(host, ci, op.p2, CURTYPE_BTREE)?;
-                        let mut bt = if self.prog.fallible_limit_sort_open == Some(pc) {
-                            host.open_limit_sort_index()?
-                        } else {
-                            host.open_ephemeral()?
-                        };
+                        let mut bt = host.open_ephemeral()?;
                         let key_info = match &self.rt[pc] {
                             OpRt::KeyInfo(k) => Some(Arc::clone(k)),
                             _ => None,
@@ -5677,34 +5669,16 @@ impl Vdbe {
                     let mut sorter = VdbeSorter::init(k, op.p3, pgsz, cache_size, temp_in_memory);
                     sorter.set_vfs(host.sorter_vfs());
                     sorter.set_spill_sink(host.sorter_spill_sink());
-                    let worker_count = if self.prog.read_only && self.prog.worker_file_sort
-                        && self.prog.fallible_file_sort_open == Some(pc) && self.prog.binary_sort_column.is_some()
-                    {
-                        host.binary_sorter_worker_threads()
-                    } else {
-                        host.sorter_worker_threads()
-                    };
-                    let encoding = host.text_encoding() as u8;
+                    // sqlite3VdbeSorterInit(): "if( sqlite3TempInMemory(db) || ... ) nWorker = 0;
+                    // else nWorker = db->aLimit[SQLITE_LIMIT_WORKER_THREADS]", at most
+                    // SORTER_MAX_MERGE_COUNT-1
+                    let worker_count = host.sorter_worker_threads().min(15);
                     let within_worker_limit = worker_count <= 8;
-                    let registered_workers = self.prog.worker_file_sort
-                        && self.prog.fallible_file_sort_open == Some(pc)
-                        && within_worker_limit && k.enc == encoding;
-                    if !temp_in_memory && worker_count > 0
-                        && (registered_workers || (self.prog.fallible_sort_open().is_none()
-                            && (k.enc == 1 || k.enc == encoding)
-                            && (within_worker_limit || host.sorter_mmap_limit() <= 0)
-                            && matches!(&op.p4, P4::KeyInfo(key) if worker_order_sorter(&self.prog, op, key,
-                                encoding, None, false, |read, keys| host.sorter_has_worker_table_key(read, keys),
-                                |name| host.sorter_has_stock_collation(name)))
-                            && k.a_coll.iter().flatten().all(|coll| coll.custom.is_none())))
-                    {
+                    if !temp_in_memory && worker_count > 0 {
                         sorter.enable_workers(worker_count as usize);
                         if within_worker_limit {
                             sorter.set_worker_mmap_limit(host.share_sorter_mmap_limit());
                         }
-                    }
-                    if self.prog.fallible_file_sort_open == Some(pc) {
-                        sorter.set_sort_callback_error(self.sort_callback_error.clone());
                     }
                     let c = csr!(ci);
                     c.key_info = Some(Arc::clone(k));
@@ -6634,9 +6608,7 @@ impl Vdbe {
                         _ => 0,
                     };
                     let p3 = op.p3 as usize;
-                    let sort_error = self.prog.fallible_limit_sort_open
-                        .filter(|&open| self.prog.a_op[open].p1 == op.p1)
-                        .and(self.sort_callback_error.as_ref());
+                    let sort_error = None;
                     let rc = if n_mem > 0 {
                         // "r.aMem = pX->aMem; r.nField = pX->nMem; r.default_rc = 0"
                         let mut r = UnpackedRecord::new(&ki, &self.a_mem[p3..p3 + n_mem], n_mem as u16, 0);
