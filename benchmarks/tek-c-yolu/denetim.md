@@ -193,3 +193,18 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **Nedenler** (deyim): silinmiş stat1 satırları 7, Explain 4 (aynı neden), yüklenemeyen şema metni 2, table_list 1. Modül SQL'i bu sayaca girmiyor (ayrıca "module sql: <tür>").
 - **Sonra:** P-01 (üretecin kalıcı şeması) dördünü de kapattı. P-01'in tam koşusu p01c (`target/c-ref-runs/p01c.tsv`): 877 dosya C ile tam eşit (d16: 876; kazanılan trustschema1, kaybedilen yok), `cargo test` 52 başarısızlık (yeni yok), dosya sürelerinin toplamı 19285 → 18243 sn (table 116 → 44, e_fkey 394 → 122). Sayılan deyim düşüşü yalnız gencol1-15.20 ve corruptC'deki "yüklenemeyen şema metni".
 - **Ham sonuçlar:** `target/c-ref-runs/ne3/`, `ne3.tsv`.
+
+## d17 (2026-12-04, `b64ec33`; P-01, F1.2 yazma ve SELECT, modül SQL'i makinede, SQLITE_SCHEMA'da modül deyiminin yeniden hazırlanması)
+
+- **Tcl:** C ile tam eşit dosya 877 (d16: 876). p01c ve f12b ile dosya dosya aynı; tek fark ctime 71 → 70 alt test: d17'nin tclsuite'i tek başına derlendiği için `ENABLE_DBPAGE_VTAB`'sız kaldı (feature birleşmesi, 09a0437 ile düzeldi).
+- **Motora düşen deyim:** sayılan 9 (yüklenemeyen şema metni, corruptC ve gencol1-15.20; 7cea26d ile kalktı). Modül SQL'i 9187 → 3 (`PRAGMA` dbdata'da).
+- **Süre:** dosya sürelerinin toplamı 19413 sn (f12b: 17458). Koşu boyunca makinede başka bir projenin süreci ~50 çekirdek kullandı (yük 63); süreler karşılaştırılamaz.
+- **CLI betikleri:** d16 ile aynı.
+- **`cargo test`:** 52 başarısızlık, f12b ile aynı liste.
+- **Ham sonuçlar:** `target/c-ref-runs/d17/`, `d17.tsv`, `d17-routes.md`, `d17-cargo-test.log`; ikililer `target/c-ref-runs/bin/d17/`.
+
+## ne4 — motor kapalı ölçüm (2026-12-04, `b64ec33`, `SQLITERS_NO_ENGINE=1`)
+
+- **Bağımlılık:** C ile tam eşit dosya 877, d17 ile dosya dosya aynı (ne3: 872). Motor düşüşü görülen tek dosya gencol1 (7cea26d ile kalktı). Sayılan adımlar bakımından motor artık hiçbir dosyanın sonucunu belirlemiyor.
+- **Sayılmayanlar:** motorun derleyicisi hazırlamada hâlâ koşuyordu (PRAGMA, EXPLAIN, ATTACH/DETACH, VACUUM ve yeniden hazırlama; c3ecfff, 3940305 ile kalktı). Ondan sonra `SQLITERS_NO_ENGINE` derleyiciye ulaşan hazırlamayı da hata sayıyor (70852d0): sonraki motor kapalı koşu derleyicinin silinmesinin neyi kıracağını gösterir.
+- **Ham sonuçlar:** `target/c-ref-runs/ne4/`, `ne4.tsv`.

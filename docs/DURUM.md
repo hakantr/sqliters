@@ -14,7 +14,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d16 (`fdca98e`): 876 dosya C ile tam eşit; `cargo test` 52 başarısızlık. Motor kapalı ölçüm ne3 (`fdca98e`): 872 dosya. P-01 sonrası tam koşu p01c (`33f2585` öncesi çalışma ağacı): 877 dosya, sayılan deyim düşüşü 5. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
+- **Son tek yol denetimi:** d17 (`b64ec33`): 877 dosya C ile tam eşit; `cargo test` 52 başarısızlık. Motor kapalı ölçüm ne4 (`b64ec33`): 877 dosya, d17 ile aynı. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -39,7 +39,8 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - F1.2 (hazırlama = C hazırlaması): çekirdek her hazırlamada motorun derleyicisini (`compile_parsed_stmt`: doğrulama, yetkilendirici yürüyüşü, eski VM programı) hâlâ koşuyor; C'nin programı olduğunda yalnız AST'den gelen bilgiler (`read_artifacts`/`write_artifacts`) yeterli. `compile_in_session`'ın sırası değişmeli: önce C'nin programı, motor derlemesi yalnız C'nin "desteklemiyor" dediği yerde.
      - Yazmalar tamam (35de1bb): C'nin programı varken motor derlemesi yok.
      - SELECT'ler de tamam (9eb2ee04): motor derlemesinin hatasının yaptığı bayat şema yeniden denetimi artık C'deki gibi hazırlamanın kendi hatasından (`schemaIsValid` → yeniden hazırlama). Tam koşu f12b: 877 dosya, p01c ile birebir aynı.
-     - Kalan: motor derlemesi diğer deyimlerde (DDL'nin C programı olmayanları, pragmalar, EXPLAIN …) ve C'nin "desteklemiyor" dediği yerlerde koşuyor; yetkilendirici yürüyüşü ve eski VM programı (`compiled_vdbe`, `try_fast_*`) onlara bağlı.
+     - PRAGMA, ATTACH/DETACH, VACUUM ve C'nin listelediği EXPLAIN de tamam (c3ecfff); yeniden hazırlama yolu da aynı (3940305). 250 dosyalık örnekte derleyiciye ulaşan deyim kalmadı; 768 dosyalık sette 1 (bir ALTER TABLE).
+     - Ölçüm: `SQLITERS_NO_ENGINE=1` derleyiciye ulaşan hazırlamayı da hata sayıyor (70852d0); ne5 bunu tam koşuda gösterecek. Kalan çıkarsa C'nin programı yazılır; sonra `compile_parsed_stmt`, yetkilendirici yürüyüşü, eski VM programı (`compiled_vdbe`, `compiled_fast_read`, `try_fast_*`) ve `compiler.rs`/`fast_read.rs` silinir.
    - Adım yolundaki `try_fast_*` kısayolları yalnız motor programı olan deyimlerde çalışıyor; düşüşler bitince silinir.
    - Her grup kapanınca motor kodu aynı commit'te silinir; sonunda engine.rs/compiler.rs/fast_read.rs (84 bin satır) kalkar. Her adımdan sonra `SQLITERS_NO_ENGINE=1` ile ilgili dosyalar, 5–9 adımda bir tam ne koşusu.
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
