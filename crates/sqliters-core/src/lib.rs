@@ -42,7 +42,7 @@ use sqliters_btree::{Btree, BtreeCursorState, CursorId};
 pub use sqliters_btree::AutoVacuumPagesCallback;
 use sqliters_codegen::sqliteint::PartialIndexBinding;
 pub use sqliters_ext::{
-    Fts5AuxRegistry, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
+    CsvModule, Fts5AuxRegistry, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
 };
 pub use sqliters_ext::rtree::{

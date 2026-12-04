@@ -4096,7 +4096,9 @@ pub fn set_thread_relative_base(dir: Option<PathBuf>) {
     RELATIVE_BASE.with(|b| *b.borrow_mut() = dir);
 }
 
-fn rebase_relative(path: &Path) -> std::borrow::Cow<'_, Path> {
+/// `path` against the directory of [`set_thread_relative_base`] when it is relative (the
+/// working directory the OS would apply when it is not set).
+pub fn rebase_relative(path: &Path) -> std::borrow::Cow<'_, Path> {
     if path.is_relative()
         && !path.as_os_str().is_empty()
         && let Some(base) = RELATIVE_BASE.with(|b| b.borrow().clone())

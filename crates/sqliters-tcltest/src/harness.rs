@@ -10762,6 +10762,9 @@ fn cmd_load_static_extension(
             "strdup" => crate::vtab_helpers::register_strdup_extension(&conn),
             "randomjson" => crate::vtab_helpers::register_randomjson_extension(&conn),
             "eval" => crate::vtab_helpers::register_eval_extension(&conn, db_cmd_name.clone()),
+            "csv" => conn
+                .register_module(Arc::new(sqliters_core::CsvModule::new()))
+                .and_then(|()| conn.register_module(Arc::new(sqliters_core::CsvModule::faux_write()))),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
             "stmtrand" => sqliters_core::misc_ext::stmtrand::register_stmtrand(&conn),
