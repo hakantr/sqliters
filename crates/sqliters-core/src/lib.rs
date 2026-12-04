@@ -7711,6 +7711,28 @@ fn explain_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     }
 }
 
+/// The statement object of a statement C's generator compiled, from its syntax tree only
+/// (the machine runs C's program; [`Statement::apply_c_write`] fills in the rest).
+fn c_program_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
+    let mut max_param = 0usize;
+    let mut named_params = HashMap::new();
+    if let Some(st) = &stmt {
+        collect_stmt_params(st, &mut max_param, &mut named_params);
+    }
+    CompiledArtifacts {
+        requires_schema: stmt.as_ref().is_some_and(stmt_requires_schema),
+        category: stmt.as_ref().map(classify_stmt_category),
+        stmt,
+        compiled_vdbe: None,
+        compiled_fast_read: None,
+        ast_read_db_mask: None,
+        column_names: Vec::new(),
+        max_param,
+        named_params,
+        ignored_fk_parent_tables: Vec::new(),
+    }
+}
+
 /// The statement object of an INSERT / UPDATE / DELETE that C compiles and the engine's
 /// prepare rejects: the machine runs C's program ([`Statement::apply_c_write`] fills in the
 /// rest).
@@ -12248,6 +12270,9 @@ impl Statement {
             }
         }
 
+        // (C's generator compiled the statement and the machine runs its program: the
+        // engine's compile of it is not needed - F1.2)
+        let c_compiled_write = c_write.is_some();
         let try_compile =
             |inner: &mut ConnectionInner, stmt_opt: Option<Stmt>| -> Result<CompiledArtifacts> {
                 check_create_generated_column_errors(inner, stmt_opt.as_ref(), &raw_sql)?;
@@ -12257,6 +12282,9 @@ impl Statement {
                     inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                     })?;
+                }
+                if c_compiled_write {
+                    return Ok(c_program_artifacts(stmt_opt));
                 }
                 // (the generator asked the authorizer as C does: the engine's walk of the
                 // statement does not ask it again)
