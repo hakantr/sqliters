@@ -14,7 +14,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Son tek yol denetimi:** d16 (`fdca98e`): 876 dosya C ile tam eşit; `cargo test` 52 başarısızlık; sayılan deyim düşüşü 13 (hepsi P-01'e bağlı), modül SQL'inin motorda kalanı ayrıca sayılıyor. Motor kapalı ölçüm ne2 (`419f5c1`): 855 dosya. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
+- **Son tek yol denetimi:** d16 (`fdca98e`): 876 dosya C ile tam eşit; `cargo test` 52 başarısızlık. Motor kapalı ölçüm ne3 (`fdca98e`): 872 dosya. P-01 sonrası tam koşu p01c (`33f2585` öncesi çalışma ağacı): 877 dosya, sayılan deyim düşüşü 5. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
 
 ## Yapılanlar
@@ -34,7 +34,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 ## Sıradaki iş
 
 1. **Motoru kaldırma (Faz 1, kullanıcı önerisi 2026-12-03).** `SQLITERS_NO_ENGINE=1` motorda çalışan her adımı hataya çeviriyor (c3a0db0). Durum (ne2 ve sonrası):
-   - Sayılan düşüşlerden kalanlar yalnız P-01'e (üretecin kalıcı şeması) bağlı: silinmiş sqlite_stat1 satırları (analyze, analyzeC, existsexpr2; Explain dahil), `table_list`'in gizli görünüm geçmişi (pragma4) ve yüklenemeyen şema metni (C-33: trustschema1, gencol1, corruptC). P-01 Faz 7'den öne alınmalı: C'nin `Schema` nesnesi bağlantıda kalıcı tutulur, `sqlite3ResetOneSchema`/`ResetAllSchemasOfConnection` noktalarında sıfırlanır.
+   - P-01 tamam (33f2585): üretecin şema nesneleri C'deki gibi kalıcı; stat1, Explain ve `table_list` düşüşleri kalktı (f469730), C-33 kapandı. Sayılan düşüşten kalan: "yüklenemeyen şema metni" (gencol1-15.20, corruptC; üretecin eksik parçaları). Sıradaki temizlik: yalnız taze yüklemede okunan taklitlerin (`c_stat_*`, `tbl_hash_log` tekrarı, `created_since_load`, `maybe_reanalyze_tables`, `rowest_clamped*`) silinmesi; `CollationRegistry::has_application_collation` artık kullanılmıyor.
    - Sayılmayan iç kullanımlar (F1.10): modüllerin kendi SQL'i (`execute_internal_vtab_sql`/`query_internal_vtab_sql`), `shadow_*_direct` doğrudan btree erişimleri, CREATE VIRTUAL TABLE'ın xCreate yolu, VACUUM'un yeniden kurulumu. Modüllerin tek deyimlik SELECT/INSERT/UPDATE/DELETE'i, şema deyimleri (ee281b5d) ve şemayı okuyan pragmaları makinede (4a338b3b); motorda kalanlar yol sayacında "module sql: <tür>" (şema deyimleri, diğer pragmalar, SQLITE_SCHEMA sonrası yeniden hazırlama).
    - Adım yolundaki `try_fast_*` kısayolları yalnız motor programı olan deyimlerde çalışıyor; düşüşler bitince silinir.
    - Her grup kapanınca motor kodu aynı commit'te silinir; sonunda engine.rs/compiler.rs/fast_read.rs (84 bin satır) kalkar. Her adımdan sonra `SQLITERS_NO_ENGINE=1` ile ilgili dosyalar, 5–9 adımda bir tam ne koşusu.

@@ -167,6 +167,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
 - [ ] **F1.14 Rust API = C API'sinin portu.**
   - `Connection`/`Statement` üzerindeki karşılıklar: `sqlite3_prepare_v2/v3`, `step`, `column_*`, `bind_*`, `reset`, `finalize`, `changes`, `last_insert_rowid`, hook'lar, `db_status`/`stmt_status`.
   - Ek API'ler C karşılığıyla adlandırılır.
+- [x] **P-01 (Faz 7'den öne alındı) Üretecin kalıcı şeması:** 33f2585, f469730. `table.test` 116 → 44 sn.
 - [ ] **F1.15 Yeniden ölçüm.**
   - `docs/ACIK_MADDELER.md` M-01…M-10 C yolunda ölçülür; kalan farklar C sınıfına taşınır.
   - Tam denetim tek yolla yapılır: hiçbir dosya tabandaki iki hattın en iyisinin altına düşmemeli. Düşen dosya açık madde olur.
