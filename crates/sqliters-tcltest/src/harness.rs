@@ -353,6 +353,13 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_interrupt", "sqlite3_interrupt"),
     ("sqlite3_is_interrupted", "sqlite3_is_interrupted"),
     ("sqlite3_exec", "sqlite3_exec"),
+    ("sqlite3_exec_nr", "sqlite3_exec_nr"),
+    ("sqlite3_memdebug_vfs_oom_test", "sqlite3_memdebug_vfs_oom_test"),
+    ("clock_seconds", "clock_seconds"),
+    ("clock_milliseconds", "clock_milliseconds"),
+    ("sqlite3_vfs_list", "sqlite3_vfs_list"),
+    ("vfs_open_tempfile", "vfs_open_tempfile"),
+    ("file_control_tempfilename", "file_control_tempfilename"),
     ("sqlite3_exec_printf", "sqlite3_exec_printf"),
     ("sqlite3_get_table_printf", "sqlite3_get_table_printf"),
     ("sqlite3_exec_hex", "sqlite3_exec_hex"),
@@ -1491,6 +1498,10 @@ pub struct SqliteTestHost {
     disk_vfs: Arc<dyn Vfs>,
     named_vfs: HashMap<String, Arc<HarnessVfs>>,
     default_test_vfs: Option<String>,
+    /// The registered VFS names in `sqlite3_vfs_find(0)->pNext` order (the default first).
+    vfs_order: Vec<String>,
+    /// `sqlite3_memdebug_vfs_oom_test` (os.c:65), initially 1.
+    memdebug_vfs_oom_test: i32,
     sqlite_initialized: bool,
     default_uri: bool,
     pub report: TestFileReport,
@@ -1767,6 +1778,10 @@ impl SqliteTestHost {
             disk_vfs,
             named_vfs: HashMap::new(),
             default_test_vfs: None,
+            vfs_order: ["unix", "memdb", "unix-excl", "unix-dotfile", "unix-none"]
+                .map(str::to_owned)
+                .to_vec(),
+            memdebug_vfs_oom_test: 1,
             sqlite_initialized: true,
             default_uri: false,
             report: TestFileReport {
@@ -1813,6 +1828,18 @@ impl SqliteTestHost {
             temp_store_memory: false,
             uri: self.default_uri,
             ..ConnectionOpenOptions::default()
+        }
+    }
+
+    /// sqlite3_vfs_register(pVfs, makeDflt) (os.c:`sqlite3_vfs_register`): an existing entry of
+    /// that name is unlinked first; the VFS becomes the head when it is the default (or the list
+    /// is empty), else it goes right behind the head.
+    fn register_vfs_name(&mut self, name: &str, make_default: bool) {
+        self.vfs_order.retain(|n| n != name);
+        if make_default || self.vfs_order.is_empty() {
+            self.vfs_order.insert(0, name.to_owned());
+        } else {
+            self.vfs_order.insert(1, name.to_owned());
         }
     }
 
@@ -2988,7 +3015,9 @@ fn dispatch_host_builtin(
             if !args.is_empty() {
                 return Err(TclControl::Error("wrong # args: should be \"unregister_devsim\"".to_owned()));
             }
-            host.borrow_mut().named_vfs.remove("devsym");
+            let mut h = host.borrow_mut();
+            h.named_vfs.remove("devsym");
+            h.vfs_order.retain(|n| n != "devsym");
             Ok(String::new())
         }
         "test_sqlite3_log" => cmd_test_sqlite3_log(host, invoked_name, args),
@@ -3518,6 +3547,87 @@ fn dispatch_host_builtin(
                     Ok(format_list(&[rc.to_string(), e.err_msg()]))
                 }
             }
+        }
+        // test_malloc.c test_vfs_oom_test: ?INTEGER?; sets and returns sqlite3_memdebug_vfs_oom_test
+        "sqlite3_memdebug_vfs_oom_test" => {
+            if args.len() > 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?INTEGER?\"")));
+            }
+            if let Some(v) = args.first() {
+                let n = parse_tcl_int(v.trim())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))?;
+                host.borrow_mut().memdebug_vfs_oom_test = n;
+            }
+            Ok(host.borrow().memdebug_vfs_oom_test.to_string())
+        }
+        // test_thread.c clock_seconds_proc / clock_milliseconds_proc: Tcl_GetTime()
+        "clock_seconds" | "clock_milliseconds" => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            Ok(if builtin == "clock_seconds" { now / 1000 } else { now }.to_string())
+        }
+        // test1.c vfs_list: the names of the registered VFSes, the default first
+        "sqlite3_vfs_list" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
+            }
+            Ok(format_list(&host.borrow().vfs_order))
+        }
+        // test1.c vfs_open_tempfile ?VFS?: xOpen(NULL name, TEMP_DB|READWRITE|CREATE|EXCLUSIVE|
+        // DELETEONCLOSE), closed at once; returns "RC OUTFLAGS"
+        "vfs_open_tempfile" => {
+            if args.len() > 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?VFS?\"")));
+            }
+            let vfs = {
+                let h = host.borrow();
+                let name = args.first().map(String::as_str).or_else(|| h.vfs_order.first().map(String::as_str));
+                match name {
+                    Some(n) if h.named_vfs.contains_key(n) => Some(h.named_vfs[n].clone() as Arc<dyn Vfs>),
+                    Some(n) if h.vfs_order.iter().any(|v| v == n) => Some(Arc::clone(&h.disk_vfs)),
+                    _ => None,
+                }
+            };
+            let Some(vfs) = vfs else {
+                return Err(TclControl::Error("no such vfs".to_owned()));
+            };
+            let flags = OpenFlags::TEMP_DB | OpenFlags::READWRITE | OpenFlags::CREATE
+                | OpenFlags::EXCLUSIVE | OpenFlags::DELETEONCLOSE;
+            match vfs.open(None, flags) {
+                Ok(mut file) => {
+                    // (xOpen's *pOutFlags: READWRITE, or READONLY when the file turned out read-only)
+                    let out_flags = if file.is_readonly() { 0x01 } else { 0x02 };
+                    let _ = file.close();
+                    Ok(format_list(&["0".to_owned(), out_flags.to_string()]))
+                }
+                Err(e) => Ok(format_list(&[e.extended_code.to_string(), "0".to_owned()])),
+            }
+        }
+        // test1.c file_control_tempfilename DB ?AUXDB?
+        "file_control_tempfilename" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB ?AUXDB?")));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            let name = args.get(1).map(String::as_str).unwrap_or("main");
+            let name = (name != "main").then_some(name);
+            let temp = conn.file_control_tempfilename(name).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            Ok(temp.unwrap_or_default())
+        }
+        // test1.c test_exec_nr: DB SQL; sqlite3_exec() with no callback. The results are
+        // discarded, and sqlite3TestErrCode() only complains when the result code is not the
+        // connection's error code, which does not happen here.
+        "sqlite3_exec_nr" => {
+            let [dbn, sql] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{builtin} DB SQL")));
+            };
+            let Some(db_id) = host.borrow().resolve_db_id(dbn) else {
+                return Err(TclControl::Error(format!("not a database: {dbn}")));
+            };
+            let _ = run_sql_exec_with_headers(host, interp, db_id, sql);
+            Ok(String::new())
         }
         // test1.c test_exec_printf: DB FORMAT STRING
         "sqlite3_exec_printf" => {
@@ -4232,6 +4342,7 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
             device: Some(Arc::new(TestDevice::new(sector_size, characteristics))),
         });
         host.named_vfs.insert("devsym".to_owned(), vfs);
+        host.register_vfs_name("devsym", false);
     }
     Ok(String::new())
 }
@@ -4328,6 +4439,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         device: Some(Arc::new(TestDevice::new(-1, -1))),
     });
     h.named_vfs.insert(name.clone(), vfs);
+    h.register_vfs_name(name, make_default);
     if make_default {
         h.default_test_vfs = Some(name.clone());
     }
@@ -4339,6 +4451,7 @@ fn cmd_testvfs_instance(host: &SharedHost, interp: &mut TclInterp, name: &str, a
     if let [action] = args && action == "delete" {
         let mut h = host.borrow_mut();
         h.named_vfs.remove(name);
+        h.vfs_order.retain(|n| n != name);
         if h.default_test_vfs.as_deref() == Some(name) {
             h.default_test_vfs = None;
         }
@@ -11704,6 +11817,53 @@ proc output1 {args} {
 proc output2 {args} {
   set nArg [llength $args]
   uplevel puts $args
+}
+
+# (tester.tcl: speed_trial and friends, verbatim)
+proc speed_trial {name numstmt units sql} {
+  output2 -nonewline [format {%-21.21s } $name...]
+  flush stdout
+  set speed [time {sqlite3_exec_nr db $sql}]
+  set tm [lindex $speed 0]
+  if {$tm == 0} {
+    set rate [format %20s "many"]
+  } else {
+    set rate [format %20.5f [expr {1000000.0*$numstmt/$tm}]]
+  }
+  set u2 $units/s
+  output2 [format {%12d uS %s %s} $tm $rate $u2]
+  global total_time
+  set total_time [expr {$total_time+$tm}]
+  lappend ::speed_trial_times $name $tm
+}
+proc speed_trial_tcl {name numstmt units script} {
+  output2 -nonewline [format {%-21.21s } $name...]
+  flush stdout
+  set speed [time {eval $script}]
+  set tm [lindex $speed 0]
+  if {$tm == 0} {
+    set rate [format %20s "many"]
+  } else {
+    set rate [format %20.5f [expr {1000000.0*$numstmt/$tm}]]
+  }
+  set u2 $units/s
+  output2 [format {%12d uS %s %s} $tm $rate $u2]
+  global total_time
+  set total_time [expr {$total_time+$tm}]
+  lappend ::speed_trial_times $name $tm
+}
+proc speed_trial_init {name} {
+  global total_time
+  set total_time 0
+  set ::speed_trial_times [list]
+  sqlite3 versdb :memory:
+  set vers [versdb one {SELECT sqlite_source_id()}]
+  versdb close
+  output2 "SQLite $vers"
+}
+proc speed_trial_summary {name} {
+  global total_time
+  output2 [format {%-21.21s %12d uS TOTAL} $name $total_time]
 }
 
 proc output2_if_no_verbose {args} {
