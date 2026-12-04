@@ -5507,7 +5507,7 @@ fn is_module_dml_or_query(stmt: &Stmt) -> bool {
         | Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable { .. })
         || matches!(stmt, Stmt::Pragma { name, .. } if [
             "data_version", "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",
-            "foreign_key_list", "database_list",
+            "foreign_key_list", "database_list", "page_count",
         ].iter().any(|n| name.eq_ignore_ascii_case(n)))
 }
 
