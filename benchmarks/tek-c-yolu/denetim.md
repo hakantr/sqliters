@@ -208,3 +208,10 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **Bağımlılık:** C ile tam eşit dosya 877, d17 ile dosya dosya aynı (ne3: 872). Motor düşüşü görülen tek dosya gencol1 (7cea26d ile kalktı). Sayılan adımlar bakımından motor artık hiçbir dosyanın sonucunu belirlemiyor.
 - **Sayılmayanlar:** motorun derleyicisi hazırlamada hâlâ koşuyordu (PRAGMA, EXPLAIN, ATTACH/DETACH, VACUUM ve yeniden hazırlama; c3ecfff, 3940305 ile kalktı). Ondan sonra `SQLITERS_NO_ENGINE` derleyiciye ulaşan hazırlamayı da hata sayıyor (70852d0): sonraki motor kapalı koşu derleyicinin silinmesinin neyi kıracağını gösterir.
 - **Ham sonuçlar:** `target/c-ref-runs/ne4/`, `ne4.tsv`.
+
+## ne5 — motor kapalı ölçüm, derleyici de kapalı (2026-12-04, `5d4868c`, `SQLITERS_NO_ENGINE=1`)
+
+- **Ne ölçüldü:** motorun yürütücüsüne ek olarak motorun derleyicisine (`compile_parsed_stmt`) ulaşan her hazırlama da hata (70852d0). Derleyici ve eski VM silinirse neyin kırılacağını gösterir.
+- **Bağımlılık:** C ile tam eşit dosya 877 (d17: 877; gencol1 kazanıldı, 7cea26d). Derleyiciye ulaşan yalnız 2 deyim: altertab-25.2 (`ALTER TABLE json_each ...`) ve stat-9.1 (`DROP TABLE nosuchdb.dbstat`). İkisinde de üreteç eponim tabloyu bağlayamadı (hazırlama döngüsü hatayla biten hazırlamayı yeniden denemiyordu); bütün dosyaların sonucunu motorun derleyicisi bu iki alt test dışında belirlemiyor.
+- **Motorda koşan modül deyimi:** 3 (`PRAGMA page_count`, dbdata; 4de8a05 ile kalktı).
+- **Ham sonuçlar:** `target/c-ref-runs/ne5/`, `ne5.tsv`, `ne5-routes.md`; ikililer `target/c-ref-runs/bin/ne5/`.
