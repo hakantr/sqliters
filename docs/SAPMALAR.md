@@ -2,7 +2,9 @@
 
 Bu dosya, tasarım kararı gereği C SQLite'tan farklı çıktı veren testleri listeler. Kurallar `AGENTS.md` → "Bilinçli sapmalar ve düşen testlerin incelenmesi" bölümündedir. Koşucunun okuduğu karşılığı `tools/c-ref/sapmalar.tsv`'dir.
 
-Bir fark ancak kaydın "izin verilen fark" tanımına tam uyuyorsa bilinçli sapma sayılır. Tanıma uymayan her fark, işaretli dosyada da olsa, kodlama hatası kabul edilir ve incelenir.
+Her kaydın bir durumu vardır (`sapmalar.tsv` altıncı sütun): `kalıcı` ya da `geçici`. Kapsam eksikliği sapma değildir (AGENTS.md "Kapsam eksikliği sapma değildir"): C'nin ilgili ayırma noktaları henüz bütçede değilse oluşan sayı farkı açık iştir, kayıt `geçici` tutulur ve koşucu bunu "fark (kapsam eksik)" olarak raporlar, asla "bilinçli sapma" olarak değil. Bir kayıt `kalıcı` ancak dosyanın ilgili bütün C noktaları bütçeye alındıktan sonra, kalan fark Rust'ın ayırma yapısındaki gerçek bir farkla açıklanabiliyorsa olur; açıklama kayda yazılır. Hayalet bayt yasaktır: bütçe yalnız port'un gerçekten tuttuğu tamponları sayar.
+
+Bir fark ancak kalıcı kaydın "izin verilen fark" tanımına tam uyuyorsa bilinçli sapma sayılır. Tanıma uymayan her fark, işaretli dosyada da olsa, kodlama hatası kabul edilir ve incelenir.
 
 ## Sapma türleri
 
@@ -17,7 +19,7 @@ Makine tarafından okunan tam liste `tools/c-ref/sapmalar.tsv`'dedir (dosya baş
 
 | Dosyalar | Tür | İzin verilen fark | Gerekçe | Eklendiği commit |
 |---|---|---|---|---|
-| 81 `*fault*`/`malloc*` dosyası (liste: `sapmalar.tsv`; ör. `exprfault`, `indexfault`, `fts5fault1..I`, `recoverfault`, `wherefault`, `windowfault`) | `bellek-sayi` | Her iki tarafta `pass`, başarısız alt test yok; yalnız `do_faultsim_test` alt test toplamı C'den az | Port'un bütçeli ayırma noktaları yalnız sayfa önbelleği sayfaları, pager/btree geçici sayfası ve sıralayıcı kayıtlarıdır (`membudget.rs`). C her `sqlite3Malloc`'ta hata enjekte eder; küçük sabit ayırmalar kararlı güvenli Rust'ta hata dönemez (AGENTS.md "Bilinen sınır", Faz G). Sayı uydurulmaz. | 4fb1f319 |
+| **geçici** — 81 `*fault*`/`malloc*` dosyası (liste: `sapmalar.tsv`; ör. `exprfault`, `indexfault`, `fts5fault1..I`, `recoverfault`, `wherefault`, `windowfault`) | `bellek-sayi` | Her iki tarafta `pass`, başarısız alt test yok; yalnız `do_faultsim_test` alt test toplamı C'den az | Port'un bütçeli ayırma noktaları yalnız sayfa önbelleği sayfaları, pager/btree geçici sayfası ve sıralayıcı kayıtlarıdır (`membudget.rs`). C her `sqlite3Malloc`'ta hata enjekte eder; küçük sabit ayırmalar kararlı güvenli Rust'ta hata dönemez (AGENTS.md "Bilinen sınır", Faz G). Sayı uydurulmaz. | 4fb1f319 |
 
 Bir dosya bu listeye ancak şu üç koşul birlikte sağlanırsa girer: (1) iki tarafta `pass`, (2) başarısız alt test yok, (3) Rust toplamı C'nin altında ve dosya enjeksiyon kullanıyor. Bu koşullardan biri bozulursa dosya "fark" olarak raporlanır ve incelenir.
 
