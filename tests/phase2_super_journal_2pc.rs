@@ -894,6 +894,10 @@ fn test_group37_63_naming_8_3_suffix_collision_retry_and_name_guards() {
     assert_eq!(format_super_journal_name("main.db", 0, false), "main.db-mj000000900");
     let mem_vfs = Arc::new(MemoryVfs::new());
     let obs_vfs = Arc::new(ObservingFaultVfs::new(mem_vfs.clone()));
+    // (the PRNG seeds itself at its first draw: draw once so that the saved state is a seeded
+    // one, as testfixture's is by the time a test saves it)
+    let mut first = [0u8; 1];
+    sqliters::vfs::prng::randomness(&mut first);
     sqliters::vfs::prng::save_state();
     let candidates: Vec<String> = (0..=SUPER_JOURNAL_COLLISION_RETRY_LIMIT)
         .map(|_| {
