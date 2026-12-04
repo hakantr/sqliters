@@ -10322,9 +10322,19 @@ impl Statement {
         let compile = |inner: &mut ConnectionInner| {
             // C connects the virtual tables named by the statement during preparation.
             if let Some(st) = stmt {
-                let _ = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+                let connected = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
                     crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                 });
+                // (an allocation failure in a constructor is the prepare's error: the
+                // generator would find the table not connected and give up on the statement)
+                if let Err(e) = connected
+                    && e.code == ErrorCode::NoMem
+                {
+                    return (
+                        vdbe_host::WriteRoute::Error { code: ErrorCode::NoMem as i32, message: e.message, offset: -1 },
+                        false,
+                    );
+                }
             }
             vdbe_host::machine_write_program(inner, stmt, raw_sql, bound_partial)
         };
