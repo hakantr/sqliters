@@ -2132,7 +2132,11 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
             p.init_i_db = 0;
             return;
         }
-        if !parsed {
+        // (an error of C's own - sqlite3_prepare of the row failed in C too, e.g. a generated
+        // column sqlite3EndTable() could not resolve: the object C put into the schema
+        // stays, the load itself was accepted, PRAGMA writable_schema / SQLITE_NoSchemaError)
+        let c_error = matches!(p.init_last_err.take(), Some((_, _, false)));
+        if !parsed && !c_error {
             // C loaded this row without error (the engine runs on the same file): what failed
             // is a construct that is not ported. Statements that use the object, or the
             // table of the index, are reported as unsupported.
