@@ -290,10 +290,9 @@ impl Btree {
             return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let i_table = if i_table <= 1 && self.pager.page_count() == 0 { 0 } else { i_table };
-        if wr_flag {
-            // "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt)"
-            self.pager.ensure_btree_tmp_space()?;
-        }
+        // (C: "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt)": the port builds
+        // cells in place without a page-size scratch buffer, so there is nothing to allocate or
+        // to put on the budget.)
         Ok(BtCursor {
             e_state: CURSOR_INVALID,
             cur_flags: if wr_flag { BTCF_WRITE_FLAG } else { 0 },
