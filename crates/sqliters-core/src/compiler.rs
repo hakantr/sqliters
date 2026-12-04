@@ -2,24 +2,20 @@
 //! `EXPLAIN` / `EXPLAIN QUERY PLAN` planner.
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
 
 use sqliters_codegen::callback::{is_aggregate_def, sqlite3_find_function};
 use sqliters_codegen::consts::{SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG};
 use sqliters_syntax::{
-    BinaryOp, BindParam, ColumnRef, CommonTableExpr, CompoundOp, ConflictAction, CurrentTimeKind,
-    DeleteStmt, Expr, FromClause, FunctionArgs, IndexHint, InsertSource, InsertStmt,
+    BinaryOp, BindParam, ColumnRef, CommonTableExpr, CompoundOp, ConflictAction, CurrentTimeKind, Expr, FromClause, FunctionArgs, IndexHint, InsertSource, InsertStmt,
     JoinConstraint, JoinType, LikeOp, LimitClause, OrderByTerm, QualifiedName, ResultColumn,
     SelectBody, SelectCore, SelectStmt, SetAssignment, Stmt, TableOrSubquery, TriggerStep,
-    TriggerTiming, UnaryOp, UpdateStmt, UpsertAction, WindowFrameBound, WindowRef, WindowSpec,
+    TriggerTiming, UnaryOp, UpsertAction, WindowFrameBound, WindowRef, WindowSpec,
 };
 use sqliters_types::{
     Collation, DatabaseId, ErrorCode, KeySortOrder, Result, SqliteError, TypeAffinity, Value,
 };
 use sqliters_vdbe::{
-    AggregateKind, InsertValSource, Instruction, Opcode, P4, PointDmlIndex, PointProjCol,
-    PointUpdateSet, RowidKeySource, RowidPointDeletePlan, RowidPointSelectPlan,
-    RowidPointUpdatePlan, SingleRowInsertCol, SingleRowInsertIndex, SingleRowInsertPlan,
+    AggregateKind, InsertValSource, Instruction, Opcode, P4, PointProjCol, RowidKeySource, RowidPointSelectPlan, SingleRowInsertCol, SingleRowInsertIndex, SingleRowInsertPlan,
     VdbeProgram, affinity_to_p5, sqlite_compare_affinity,
 };
 

@@ -65,8 +65,8 @@ use crate::schema::{
 };
 use crate::trigger::{
     CreateTriggerPlan, TriggerEventKind, effective_trigger_step_conflict, expr_contains_raise,
-    fix_permanent_trigger, from_contains_raise, is_reserved_trigger_or_system_name,
-    reject_raise_outside_trigger_expr, reject_raise_outside_trigger_select,
+    fix_permanent_trigger, is_reserved_trigger_or_system_name,
+    reject_raise_outside_trigger_expr,
     replace_bind_params_with_null_in_trigger, resolve_and_validate_create_trigger,
     validate_trigger_body_dml_targets,
 };

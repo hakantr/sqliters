@@ -2616,7 +2616,6 @@ pub(crate) fn refused_write_program(
     if !matches!(stmt, Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)))
         || inner.authorizer.is_some()
         || inner.effective_encoding() != TextEncoding::Utf8
-        || inner.mutation_pipeline.is_trace_enabled()
         || !inner.db_set.open_blobs().is_empty()
     {
         return Ok(None);
@@ -2730,12 +2729,6 @@ pub(crate) fn machine_write_program(
         crate::engine::mixed_index_write(write, &inner.db_set, &inner.collations)
     }) {
         trace("fallback: mixed index write snapshot", raw_sql);
-        return (WriteRoute::Engine, false);
-    }
-    if inner.mutation_pipeline.is_trace_enabled() {
-        // (the engine's own row-mutation trace, `Connection::set_mutation_trace_enabled`: not
-        // a C feature; the machine does not record it)
-        trace("fallback: mutation trace", raw_sql);
         return (WriteRoute::Engine, false);
     }
     let (r, _, loaded) = match bound_partial {

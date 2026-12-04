@@ -4,21 +4,11 @@
 //! `std::panic::catch_unwind` isolation and reentrancy protection (`sqlite/src/auth.c`, `main.c`).
 #![forbid(unsafe_code)]
 
-use std::{cell::Cell, collections::HashMap, rc::Rc};
 
-use sqliters_syntax::{
-    AlterTableAction, BinaryOp, ColumnRef, CommonTableExpr, CreateIndexStmt, CreateTableStmt,
-    CreateTriggerStmt, CreateViewStmt, DeleteStmt, Expr, FkAction, FromClause,
-    InsertSource, InsertStmt, JoinConstraint, LikeOp, PragmaValue, QualifiedName, ResultColumn,
-    SelectCore, SelectStmt, SetAssignment, Stmt, TableOrSubquery, TriggerEvent, TriggerStep,
-    UpdateStmt, UpsertAction, WindowFrameBound, WindowRef, WindowSpec,
-};
-use sqliters_types::{DatabaseId, ErrorCode, Result, SqliteError};
+use sqliters_syntax::Stmt;
+use sqliters_types::{ErrorCode, Result, SqliteError};
 
-use crate::db_set::{DatabaseSet, ResolvedRelation};
-use crate::execution_context::{FunctionRegistry, catch_infallible_callback_panic};
-use crate::schema::{ForeignKeySchema, Schema, TableSchema};
-use crate::trigger::TriggerEventKind;
+use crate::execution_context::catch_infallible_callback_panic;
 
 /// Action code passed as the first parameter to an [`AuthorizerCallback`] (`sqlite3_set_authorizer`
 /// in `sqlite.h.in:3113-3148`).

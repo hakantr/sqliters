@@ -4431,19 +4431,6 @@ fn group65_text_register_write_respects_registered_comparison() {
     assert_eq!(got, [(Some(1), Some("first".to_owned())), (Some(2), Some("X".to_owned()))]);
 }
 
-#[test]
-fn group65_text_register_write_honors_mutation_trace_enabled_after_prepare() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "PRAGMA encoding='UTF-16le';
-         CREATE TABLE items(id INTEGER PRIMARY KEY, memo TEXT);
-         INSERT INTO items VALUES(1,'first');",
-    ).unwrap();
-    let mut stmt = db.prepare(r"UPDATE items SET memo=unistr('\u0058') WHERE id=1").unwrap();
-    db.set_mutation_trace_enabled(true).unwrap();
-    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
-    assert_eq!(db.take_mutation_trace().unwrap().len(), 1);
-}
 
 #[test]
 fn group64_limit_sort_uses_registered_nocase_and_rtrim_slots_on_reset() {

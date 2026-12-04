@@ -73,15 +73,14 @@ pub use sqliters_types::{
     VirtualTableModule,
 };
 use sqliters_types::{
-    ConflictResolutionEffect, DatabaseKind, ErrorCode, LockGeometry, Pgno, RawFieldSpan,
-    RecordPart, Result, SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_LENGTH,
-    SqliteError, TextEncoding, TypeAffinity, Value, encode_record_parts_into,
-    encode_value_refs_record_into, extended, locate_roundtrip_stable_fields,
+    ConflictResolutionEffect, DatabaseKind, ErrorCode, LockGeometry, Pgno, Result, SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_LENGTH,
+    SqliteError, TextEncoding, TypeAffinity, Value,
+    encode_value_refs_record_into, extended,
 };
 pub use sqliters_vdbe::BtreeAccess;
 use sqliters_vdbe::{
-    InsertValSource, PointDmlIndex, RowidKeySource, RowidPointDeletePlan, RowidPointUpdatePlan,
-    SingleRowInsertPlan, TestFunctionsScope, VdbeProgram, VdbeVm, VmRuntimeContext, VmStep,
+    InsertValSource,
+    SingleRowInsertPlan, TestFunctionsScope, VdbeProgram, VmRuntimeContext,
 };
 use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
 
@@ -4622,24 +4621,7 @@ impl Connection {
         Ok(out)
     }
 
-    /// Enables or disables recording of [`MutationContext`] events dispatched through the shared
-    /// row-mutation pipeline.
-    pub fn set_mutation_trace_enabled(&self, enabled: bool) -> Result<()> {
-        let mut session = self.shared.enter()?;
-        let inner = session.inner_mut();
-        inner.ensure_usable()?;
-        inner.mutation_pipeline.set_trace_enabled(enabled);
-        Ok(())
-    }
 
-    /// Drains and returns all [`MutationContext`] events recorded since tracing was enabled or
-    /// last drained.
-    pub fn take_mutation_trace(&self) -> Result<Vec<MutationContext>> {
-        let mut session = self.shared.enter()?;
-        let inner = session.inner_mut();
-        inner.ensure_usable()?;
-        Ok(inner.mutation_pipeline.take_events())
-    }
 
     /// Connection-level C diagnostic state (`sqlite3_extended_errcode`, `sqlite3_errmsg`, `sqlite3_error_offset`).
     #[doc(hidden)]
@@ -7512,7 +7494,6 @@ pub struct Statement {
     /// SQLITE_SCHEMA retries of the machine's write program in this step
     /// (`sqlite3Step` -> `sqlite3Reprepare`, at most SQLITE_MAX_SCHEMA_RETRY).
     c_write_schema_retries: usize,
-    write_vm_scratch: sqliters_vdbe::VdbeWriteScratch,
     compiled_function_generation: u64,
     compiled_schema_generation: u64,
     compiled_v1_expire_generation: u64,
@@ -9922,7 +9903,6 @@ impl ConnectionInner {
             || self.count_changes
             || self.writable_schema
             || self.mutation_pipeline.has_update_hook()
-            || self.mutation_pipeline.is_trace_enabled()
             || !self.activity.leases.is_empty()
             || !self.db_set.open_blobs().is_empty()
             || self.db_set.vtab_registry().has_any_in_tx()
@@ -12350,7 +12330,6 @@ impl Statement {
             c_machine_write: c_write,
             c_machine_fixed: false,
             c_write_schema_retries: 0,
-            write_vm_scratch: sqliters_vdbe::VdbeWriteScratch::default(),
             compiled_function_generation: inner.functions.function_generation(),
             compiled_schema_generation: inner.schema_generation,
             compiled_v1_expire_generation: inner.v1_expire_generation,
@@ -15590,12 +15569,7 @@ impl Statement {
                     }
                 }
 
-                let machine_write_ref = self.c_machine_write.as_ref().filter(|_| {
-                    // This can change without expiring a prepared statement. (A new authorizer
-                    // expires every statement, sqlite3_set_authorizer: the program was
-                    // generated with the current one.)
-                    self.c_machine_fixed || !inner.mutation_pipeline.is_trace_enabled()
-                });
+                let machine_write_ref = self.c_machine_write.as_ref();
                 let machine_write_used = machine_write_ref.is_some();
                 self.last_execution_path = if machine_write_used { "vdbe" } else { "engine" };
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
@@ -15718,7 +15692,6 @@ impl Statement {
                     None
                 };
                 let raw_sql_ref = self.raw_sql.as_str();
-                let write_scratch = &mut self.write_vm_scratch;
                 let params_ref = &self.params;
                 let param_text_encodings = &self.param_text_encodings;
                 let prev_ts = inner.runtime.stmt_timestamp_ms;

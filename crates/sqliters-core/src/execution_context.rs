@@ -2034,14 +2034,6 @@ impl MutationPipeline {
         self.update_hook.is_some()
     }
 
-    /// Enables or disables recording of [`MutationContext`] descriptors for inspection/testing.
-    #[inline]
-    pub fn set_trace_enabled(&mut self, enabled: bool) {
-        self.trace_enabled = enabled;
-        if !enabled {
-            self.events.clear();
-        }
-    }
 
     /// Returns `true` if mutation trace recording is currently active.
     #[inline]
