@@ -13599,7 +13599,18 @@ impl Statement {
         let shared = Arc::clone(&self.shared);
         let result = loop {
             let outer = cgen::begin_vtab_miss_log();
-            let result = self.recompile_in_open_tx(inner);
+            // (sqlite3Prepare: a failed parse that set checkSchema calls schemaIsValid(); a
+            // changed cookie resets the schema and the statement is prepared once more)
+            let result = match self.recompile_in_open_tx(inner) {
+                Err(e) if e.code == ErrorCode::Error && c_sets_check_schema(&e.message) => {
+                    match inner.ensure_schemas_loaded_for_prepare(true) {
+                        Ok(true) => self.recompile_in_open_tx(inner),
+                        Ok(false) => Err(e),
+                        Err(e2) => Err(e2),
+                    }
+                }
+                r => r,
+            };
             let misses = cgen::end_vtab_miss_log(outer);
             if result.is_err() || !connect_vtab_misses(&shared, inner, misses, &mut tried) {
                 break result;
@@ -13796,7 +13807,27 @@ impl Statement {
                 row_case_fallback = Some(program);
                 Ok(artifacts)
             };
-            let mut artifacts = match try_compile(inner, &parsed_stmt) {
+            // (as at prepare, F1.2: C's generator made the program the machine runs, the
+            // engine's compile is not needed)
+            let c_compiled = c_write.is_some()
+                || match &parsed_stmt {
+                    Some(Stmt::Explain { .. }) => c_explain.is_some(),
+                    Some(Stmt::Select(_) | Stmt::Pragma { .. } | Stmt::AttachDatabase { .. }
+                        | Stmt::DetachDatabase { .. } | Stmt::Vacuum { .. }) => true,
+                    _ => false,
+                };
+            let compiled = if c_compiled {
+                check_create_generated_column_errors(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
+                if let Some(st) = &parsed_stmt {
+                    inner.with_default_exec_ctx(&shared, ActivitySummary::default(), |ctx| {
+                        crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
+                    })?;
+                }
+                Ok(c_program_artifacts(parsed_stmt.clone()))
+            } else {
+                try_compile(inner, &parsed_stmt)
+            };
+            let mut artifacts = match compiled {
                 Ok(a) => a,
                 Err(err) if c_explain.is_some() && err.code == ErrorCode::Error => {
                     explain_artifacts(parsed_stmt.clone())
