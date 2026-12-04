@@ -24,3 +24,11 @@ Makine tarafından okunan tam liste `tools/c-ref/sapmalar.tsv`'dedir (dosya baş
 Bir dosya bu listeye ancak şu üç koşul birlikte sağlanırsa girer: (1) iki tarafta `pass`, (2) başarısız alt test yok, (3) Rust toplamı C'nin altında ve dosya enjeksiyon kullanıyor. Bu koşullardan biri bozulursa dosya "fark" olarak raporlanır ve incelenir.
 
 `bellek-bayt` için henüz kayıt yok: `dbstatus` (SCHEMA_USED/STMT_USED/LOOKASIDE, bayt değeri bekleyen alt testler) ve `dbstatus2` şu an `script-error`/`fail` durumunda; bütçe şema ve deyim tamponlarını saymadığı için bu alt testler bütçe genişletilene kadar düşer. Düşen alt testler adlarıyla bildirilip kayda girmeden "sapma" sayılmaz.
+
+## Kalıcı kayıtlar (2026-12-05, 843cef9c)
+
+| Dosya | Tür | İzin verilen fark | Açıklama (Rust'ın ayırma yapısındaki gerçek fark) |
+|---|---|---|---|
+| `pcache2.test` | `bellek-bayt` | yalnız `pcache2-1.4` | C `BtShared.pTmpSpace` için bir sayfa önbelleği yuvası alır (`btree.c:2912`, `sqlite3PageMalloc`); port hücreleri yerinde kurar, böyle bir tamponu yoktur (hayalet bayt yasak), kullanımdaki yuva 13 yerine 12. Dosyanın öteki C noktaları bütçede. |
+| `zeroblob.test` | `bellek-bayt` | yalnız `zeroblob-7.5` | `sqlite3_bind_zeroblob`: ana makine bağlı parametreleri açılmış `Value` olarak tutar; yazmaçtaki kopya, C'nin hiç ayırmadığı 450000 baytlık sıfır kuyruğunu tutar. Dosyanın öteki başarısızlıkları bellekle ilgili değil, dosya bu yüzden "fark" kalır. |
+

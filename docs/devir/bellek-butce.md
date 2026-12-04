@@ -18,6 +18,28 @@ Dal: `bellek-butce` (774d7103'ten). Tasarım: `AGENTS.md` → "Bellek ve kaynak 
 - **Gerçek NOMEM hatası (kodlama hatası, kapanmadı): `walfault-9-oom-*`** (6 alt test). `BEGIN; INSERT; SAVEPOINT s; …; ROLLBACK TO s` sırasında sayfa ayırma NOMEM verirse `ROLLBACK TO` "out of memory" döner ama işlem açık kalır (C: `sqlite3VdbeHalt` NOMEM, `usesStmtJournal` yok → `sqlite3RollbackAll`); ardından COMMIT kısmen geri alınmış sayfaları yazar → "database disk image is malformed". Neden: `Stmt::Savepoint/Release/Begin/Commit/Rollback` hâlâ eski motor yolunda (`vdbe_host.rs:590` `WriteRoute::Engine`); `lib.rs:3083` NOMEM kuralı bu yolda `OP_Savepoint` hatasına uygulanmıyor. Eski motor kaldırılınca (f25 ajanı) savepoint'ler VDBE yolundan geçecek; o zaman `walfault-9` yeniden koşulmalı. Yineleme: /tmp betiği yerine `sqlite3_memdebug_fail 28 -repeat 1` ile yukarıdaki deyim dizisi.
 - Düzeltilen gerçek hata: `Pager::cache_put` (backup/VACUUM başka sayfa boyutu) tampon ayrılamayınca sayfayı sessizce atıyordu; artık NOMEM dönüyor (pagerfault-26 bozuk veritabanı üretiyordu).
 
+## 2. oturum (bellek-butce, ikinci ajan)
+
+| Commit | İş | Etki |
+|---|---|---|
+| c61c9fe8 | `sapmalar.tsv` altıncı sütun `status` (`kalıcı`/`geçici`), `report.py`: `geçici` kayıt "fark (kapsam eksik)" olarak raporlanır, asla "bilinçli sapma" değil; 81 `bellek-sayi` kaydı `geçici` | `classify taban-c bellek-2`: eşit 54, sapma 0, fark(kapsam) 81, fark 66 |
+| (sonraki) | `Pager.pTmpSpace` gerçek tampon (`write_journal_hdr` = C `writeJournalHdr` zHeader, pager.c:1496); `BtShared.pTmpSpace` hayalet payı kaldırıldı (port hücreleri yerinde kurar; gerçek tampon taşıması `preformat_cell`/fill_in_cell yeniden yazımı ister); `cache_put` gap-page hataları yayılıyor (`page_count`/`database_size_pages` döngüden SONRA ilerler) | btreefault/notnullfault/rowvaluefault/wherefault toplamı 1-2 azaldı (hayalet pay gitti) |
+| 843cef9c | Vdbe yazmaç tamponları bütçede: `Mem.budget` (MemGuard), `Mem::account()` (`z` kapasitesini izler; set_str/set_blob/expand_blob/stringify/change_encoding, OP_Concat, OP_MakeRecord, OP_Copy, OP_Function sonucu), iş parçacığı yerel `db->mallocFailed` bayrağı (`membudget::set/take_malloc_failed`), opcode döngüsünün başında NOMEM; `exec` girişinde bayrak temizlenir. OP_Insert'in sıfır-blob açması ve `value_text_register` kopyası bütçesiz (`expand_blob_unbudgeted`: C `nZero`'yu btree'ye verir). 2 kalıcı kayıt (pcache2-1.4, zeroblob-7.5) | 201 dosyada toplam alt test 37766 → 51126 (C 769583); geçen sayı hiçbir dosyada düşmedi (toplamı düşenler: yukarıdaki hayalet pay) |
+| (sonraki) | unix `ENOSPC` → SQLITE_FULL iletisi "database or disk is full" (C ile aynı; önceden "No space left on device (os error 28)") | duman testi C ile eşit |
+| (sonraki) | `docs/REFERANS_C.md`: gerçek sınır duman testi tarifi | hard_heap_limit NOMEM, cgroup 64M süreç canlı, tmpfs ENOSPC, integrity_check ok |
+
+Alt test toplamı tablosu (201 dosya, `all201`): C 769583; bellek-2 37766; bellek-c2-d 51126. Dosya başına: `python3 -I scratch/cmp2.py bellek-2 bellek-c2-d` (betik `report.py summary` çıktısını toplar). `classify taban-c bellek-c2-d`: eşit 55, kalıcı sapma 1 (pcache2), fark(kapsam eksik) 81, fark 64.
+
+Madde 4 (testfixture): `cargo build -p sqliters-tcltest --bins` ile `testfixture` `tclsuite`'in yanına konuyor (`resolve_testfixture_binary`). Sonuç: lock2 11/11 eşit, wal 580/580 eşit, pragma3 23/23 (rd2 ile aynı, C 28), pager1 artık koşuyor (1357/1372; C 1372): kalan 15 alt test `pager1-16.1.*` = `testvfs -mxpathname` yok sayılıyor (bellek dışı, motor/VFS işi); walvfs 10/13: `walvfs-3.2` VFS geri çağrısı içinde aynı bağlantıda deyim ("reentrant call into active Connection on the same thread", motor sınırı), 4.0 onun artığı. rd2'de walvfs 32/34 idi (fail), şimdi script-error: `db` yok → değişmedi nedeni yukarıdaki.
+
+Performans (debug ikilileri, aynı zaman penceresinde sıralı çiftler, 3 tekrar): select4 0.40-0.49 s ↔ 0.40-0.46 s; index 1.65-1.72 ↔ 1.69-1.73; orderby1 3.26-3.31 ↔ 3.28-3.44. Fark gürültü içinde (<3%). Release ölçümü yapılmadı (benchmarks/ yazma izni yok): MakeRecord/Concat/Copy'de her çağrıda kapasite değişince 2-3 atomik işlem eklendi; insert yoğun iş yükünde release'te ölçülmeli.
+
+### Bir sonraki ajan için
+- Kapsam: sıralayıcı okuyucu tamponları (`PmaReader` kaydı), `vdbeSorterWrite` aMemory kipi, OP_Column taşma yükü kopyaları (C `sqlite3VdbeMemFromBtree`), OP_AggStep bağlamı (`sqlite3_aggregate_context`), bind_text/bind_blob (C: transient kopya; bugün `Vdbe::bind` hesaplıyor ama hata bildiremiyor, bayrak `exec` girişinde siliniyor), `sqlite3_db_status` (CACHE_USED), bağlantı düzeyi sayaç.
+- Eksik: `BindParam` sıfır-blob açılması ve OP_Insert'in sıfır-blob açması (btree API `nZero` almıyor): bayt farkı, kalıcı kayıt gerekçesi.
+- `IOERR` iletileri bugün `io::Error::to_string()` ("... (os error N)"); C `sqlite3ErrStr` ("disk I/O error"): ayrı C-fark, vfs/types işi.
+- Tüm `*fault*` dosyaları için `kalıcı` işaretlemesi: yalnız sayılar C'ye yaklaşınca (şimdi %6.6).
+
 ## Yarım iş
 Yok; her şey commit'li. Çalışan arka plan koşusu yok.
 
