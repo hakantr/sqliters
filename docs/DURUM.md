@@ -86,7 +86,7 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 | Worktree | Dal | İş | Devir notu | Durum (2026-12-05) |
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d20 koşuyor |
-| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: süre ölçümü, blob API (`sqlite3_blob_*`), VACUUM portu, altyapının taşınması, Y-10 | `docs/devir/f25-kabuk.md` | Ajan A2 çalışıyor (1. tur e3f9b8f'ye kadar birleşik) |
+| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: VACUUM portu (`sqlite3RunVacuum`), Y-10 (NOMEM'de geri alma), altyapının engine.rs'ten taşınması ve motor dosyalarının silinmesi | `docs/devir/f25-kabuk.md` | Ajan A3 çalışıyor (2. tur 42745ac: kalıcı modül deyimleri, blob G/Ç; d20'den sonra birleştirilecek) |
 | `/home/hakan/github/sqliters-wt` | `bellek-butce` | Bellek bütçesi (R+): zeroblob/`MEM_Zero`/`nZero`, walvfs gerilemesi, sıralayıcı okuyucu tamponları, aMemory, CACHE_USED, bağlantı sayacı, release ölçümü | `docs/devir/bellek-butce.md` | Ajan C3 çalışıyor (2. dilim 29ffa53 d20'den sonra birleştirilecek) |
 | (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: quota, ext/misc uzantıları, `-mxpathname`, nolock/immutable URI | `docs/devir/ajan-tcl.md` | 3. tur bitti (Y-11 caa8216, Y-12 720c31d); d20'den sonra birleştirilecek; yuva boşalınca devam |
 
