@@ -73,14 +73,10 @@ pub use sqliters_types::{
 };
 use sqliters_types::{
     ConflictResolutionEffect, DatabaseKind, ErrorCode, LockGeometry, Pgno, Result, SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_LENGTH,
-    SqliteError, TextEncoding, TypeAffinity, Value,
-    encode_value_refs_record_into, extended,
+    SqliteError, TextEncoding, Value, extended,
 };
 pub use sqliters_vdbe::BtreeAccess;
-use sqliters_vdbe::{
-    InsertValSource,
-    SingleRowInsertPlan, TestFunctionsScope, VdbeProgram, VmRuntimeContext,
-};
+use sqliters_vdbe::VmRuntimeContext;
 use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
 
 use crate::engine::{
@@ -7654,7 +7650,6 @@ fn small_int_extremum_bind_mask(
 #[derive(Default)]
 struct VtabReadPrepare {
     machine: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
-    engine: Option<Arc<engine::PreparedVtabScan>>,
     pattern_bind_mask: u32,
 }
 
@@ -10189,16 +10184,12 @@ impl Statement {
         }
     }
 
-    /// Diagnostic switch `SQLITERS_VDBE_EXEC`: the program the port of C's virtual machine
-    /// runs for the statement. When there is one, the engine's compiled forms of the
-    /// statement are dropped so that its step goes through the general read path, where the
-    /// machine takes the place of the executor.
+    /// The program the port of C's virtual machine runs for the statement, if any.
     fn c_machine_of(
         inner: &ConnectionInner,
         artifacts: &mut CompiledArtifacts,
         raw_sql: &str,
         is_explain: bool,
-        schema_use: Option<&cgen::SelectSchemaUse>,
         bound_values: Option<&[Value]>,
         prepared_vtab: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
@@ -10208,7 +10199,7 @@ impl Statement {
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
         let memo = cgen::begin_best_index_memo();
         let res = Self::c_machine_of_logged(
-            inner, artifacts, raw_sql, is_explain, schema_use, bound_values, prepared_vtab,
+            inner, artifacts, raw_sql, is_explain, bound_values, prepared_vtab,
         );
         if memo {
             cgen::end_best_index_memo();
@@ -10226,7 +10217,6 @@ impl Statement {
         artifacts: &mut CompiledArtifacts,
         raw_sql: &str,
         is_explain: bool,
-        schema_use: Option<&cgen::SelectSchemaUse>,
         bound_values: Option<&[Value]>,
         prepared_vtab: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
@@ -10932,13 +10922,6 @@ impl Statement {
         // EXPLAIN; `sqlite3DefaultRowEst()`): recorded for the generator's later statements.
         // (CREATE INDEX only raises an estimate below 99, which only statistics give: without
         // any, C's prepare has no side effect to mirror and is not run)
-        let c_has_stats = || {
-            inner
-                .db_set
-                .slots()
-                .iter()
-                .any(|s| !s.schema.stat1_rows.is_empty() || !s.c_stat_seen.is_empty())
-        };
         if matches!(stmt_opt, Some(Stmt::AlterTable { .. })) {
             let (r, _, _) = cgen::c_prepare_quiet(inner, &raw_sql);
             inner.db_set.c_alter_compiled =
@@ -11211,7 +11194,7 @@ impl Statement {
         } else if let Some(program) = row_case_fallback.into_inner() {
             Some(program)
         } else {
-            Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), select_schema_use.as_ref(), None, prepared_vtab)?
+            Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), None, prepared_vtab)?
                 .or_else(|| schema_free_fallback.into_inner())
         };
         apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, authorized_pragma.as_ref());
@@ -12474,7 +12457,7 @@ impl Statement {
             } else if let Some(program) = row_case_fallback {
                 Some(program)
             } else {
-                Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), select_schema_use.as_ref(), Some(&self.params), prepared_vtab)?
+                Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), Some(&self.params), prepared_vtab)?
                     .or(schema_free_fallback)
             };
             self.c_vtab_pattern_bind_mask = pattern_bind_mask;
@@ -13169,9 +13152,6 @@ impl Statement {
                     self.last_execution_path = "vdbe";
                 }
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
-                let default_main_optimize = !inner.authorizer.is_some()
-                    && matches!(&stmt_clone, Stmt::Pragma { name, .. }
-                        if name.eq_ignore_ascii_case("optimize"));
                 let expires_all = self.c_prepared_pragma.is_some()
                     && matches!(&stmt_clone, Stmt::Pragma { name, value: Some(_), .. }
                         if sqliters_codegen::pragma::flag_mask(name).is_some());
@@ -13352,8 +13332,7 @@ impl Statement {
 
             StmtCategory::Vacuum => {
                 let Some(Stmt::Vacuum {
-                    schema: vac_schema,
-                    into: vac_into,
+                    ..
                 }) = self.stmt.clone()
                 else {
                     unreachable!("StmtCategory::Vacuum requires Stmt::Vacuum");
@@ -13758,7 +13737,6 @@ impl Statement {
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
                     ..StmtTxTracker::default()
                 };
-                let stmt_timestamp_ms = inner.runtime.stmt_timestamp_ms;
                 self.last_execution_path = "engine";
                 let exec_res = inner.with_exec_ctx_and_bindings(
                     shared,
@@ -14452,17 +14430,6 @@ impl Statement {
                 }
 
                 let stmt_ref = self.stmt.as_ref().expect("non-empty statement");
-                let legacy_view_cookie = if self.mode == PrepareMode::V1
-                    && machine_write_ref.is_none()
-                    && engine::is_main_rowid_view_update(stmt_ref, &inner.db_set)
-                {
-                    let instance = inner.db_set.main_slot().schema_instance_id;
-                    self.compiled_slot_cookies
-                        .iter()
-                        .find(|(id, _, _)| *id == instance)
-                } else {
-                    None
-                };
                 let raw_sql_ref = self.raw_sql.as_str();
                 let params_ref = &self.params;
                 let param_text_encodings = &self.param_text_encodings;
@@ -14478,7 +14445,7 @@ impl Statement {
                     );
                 }
                 let mut expire_self_only = false;
-                let mut legacy_view_schema_changed = false;
+                let legacy_view_schema_changed = false;
                 let returning_cols = match stmt_ref {
                     Stmt::Insert(insert) => insert.returning.len(),
                     Stmt::Update(update) => update.returning.len(),

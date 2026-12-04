@@ -12,9 +12,8 @@ use crate::compiler::AccessPlan;
 use crate::db_set::DatabaseSet;
 use crate::engine::{CteStore, scalar_self_join_cte_columns};
 use crate::schema::{IndexSchema, TableSchema};
-use crate::trigger::{TriggerEventKind, TriggerSchema};
 use sqliters_syntax::ast::*;
-use sqliters_types::{DatabaseId, Pgno};
+use sqliters_types::Pgno;
 
 /// `ONEPASS_OFF` / `ONEPASS_SINGLE` / `ONEPASS_MULTI` (sqliteInt.h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

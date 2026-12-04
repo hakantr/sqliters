@@ -17,14 +17,14 @@ use std::sync::{Arc, atomic::AtomicI32};
 use sqliters_btree::Btree;
 use sqliters_codegen::PrepareResult;
 use sqliters_codegen::sqliteint::PartialIndexBinding;
-use sqliters_pager::{JournalMode, LockingMode, PagerOpenOptions, TransactionState};
+use sqliters_pager::{LockingMode, PagerOpenOptions, TransactionState};
 use sqliters_types::DatabaseKind;
-use sqliters_syntax::{BinaryOp, SelectStmt, Stmt};
+use sqliters_syntax::Stmt;
 use sqliters_types::{
     AggregateStepId, Collation, DatabaseId, ErrorCode, ExecutionServices, Result, RuntimeValue, SqliteError, TextEncoding, Value,
 };
 use sqliters_vdbe::vdbe::{
-    ApplicationSortCollations, COLTYPE_ANY, COLTYPE_BLOB, COLTYPE_CUSTOM, COLTYPE_INT, COLTYPE_INTEGER, COLTYPE_REAL, COLTYPE_TEXT, TableColRt, TableRt, Vdbe,
+    COLTYPE_ANY, COLTYPE_BLOB, COLTYPE_CUSTOM, COLTYPE_INT, COLTYPE_INTEGER, COLTYPE_REAL, COLTYPE_TEXT, TableColRt, TableRt, Vdbe,
     VdbeHost, unsupported_reason,
 };
 use sqliters_vdbe::vdbeaux::{COLNAME_NAME, FuncDef, KEYINFO_ORDER_DESC, Program, VdbeOp};
@@ -32,8 +32,8 @@ use sqliters_vdbe::vdbemem::{CollRt, Mem};
 use sqliters_vdbe::vdbeaux::{P4, P4Vtab};
 
 use crate::ConnectionInner;
-use crate::engine::{ExecContext, LimitBitwiseCounts, LimitBitwiseOperand, OrderLimitExpression};
-use crate::db_set::{DatabaseSet, TempStoreMode};
+use crate::engine::ExecContext;
+use crate::db_set::DatabaseSet;
 use crate::execution_context::{CollationRegistry, ExecutionContext, FunctionRegistry, ProgressTracker};
 use crate::schema::TableSchema;
 

@@ -8,22 +8,21 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use sqliters_btree::{Btree, CursorId, RootPageMove, VacuumCommitFailure, commit_btrees_two_phase};
+use sqliters_btree::{Btree, VacuumCommitFailure, commit_btrees_two_phase};
 use sqliters_pager::{
     AutoVacuumMode, JournalMode, LockingMode, PagerOpenOptions, TransactionState,
     VacuumErrorCleanup, WalCheckpointMode, WalCheckpointResult,
 };
 use sqliters_codegen::sqliteint::PartialIndexPredicate;
 use sqliters_syntax::{
-    AlterTableAction, BinaryOp, BindParam, ColumnDef, ColumnRef, CommonTableExpr, CompoundOp,
-    ConflictAction, CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, CreateViewStmt,
-    CurrentTimeKind, DeleteStmt, Expr, FkAction, FromClause, FunctionArgs, IdentSpanMap, IndexHint,
-    IndexedColumn, InsertSource, InsertStmt, JoinClause, JoinConstraint, JoinType, LikeOp,
+    BinaryOp, BindParam, ColumnRef, CommonTableExpr, CompoundOp,
+    ConflictAction, CreateTriggerStmt,
+    CurrentTimeKind, DeleteStmt, Expr, FromClause, FunctionArgs, IdentSpanMap, IndexHint, InsertSource, InsertStmt, JoinClause, JoinConstraint, JoinType, LikeOp,
     LimitClause, OrderByTerm, PragmaValue, QualifiedName, RaiseAction, ResultColumn, SelectBody,
     SelectCore, SelectStmt, SetAssignment, Stmt, TableOrSubquery, Token, TokenKind, TokenSpan,
     TriggerEvent, TriggerStep, TriggerTiming, UnaryOp, UpdateStmt, UpsertAction, WindowFrame,
-    WindowFrameBound, WindowRef, WindowSpec, apply_span_edits, dequote, keyword_kind, parse_one,
-    parse_one_with_spans, remove_column_def_from_create_table_sql, tokenize,
+    WindowFrameBound, WindowRef, WindowSpec, apply_span_edits, dequote, parse_one,
+    parse_one_with_spans, tokenize,
 };
 use sqliters_types::{
     Collation, ConflictResolutionEffect, DatabaseId, DatabaseKind, ErrorCode,
@@ -43,30 +42,26 @@ use sqliters_vdbe::{
 use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
 
 use crate::compiler::{
-    AccessPlan, QueryPlanContext, choose_access_plan_with_context,
-    explain_query_plan_in_db_set, expr_column_label, expr_contains_aggregate,
+    AccessPlan, QueryPlanContext, choose_access_plan_with_context, expr_column_label, expr_contains_aggregate,
     expr_contains_subquery, expr_implies_partial_where, is_aggregate_function_call,
 };
 use crate::SmallInstVec;
 use crate::db_set::{DatabaseSet, RelationRef, ResolvedRelation, SchemaInstanceId, TempStoreMode};
 use crate::execution_context::{
-    CollationRegistry, CommitCoordinatorHooks, ExecutionContext, FunctionRegistry, MutationContext,
-    MutationOrigin, MutationPipeline, MutationRow, ProgressTracker, catch_callback_panic,
+    CollationRegistry, CommitCoordinatorHooks, ExecutionContext, FunctionRegistry, MutationPipeline, ProgressTracker, catch_callback_panic,
     catch_infallible_callback_panic,
 };
 use crate::schema::{
     ColumnSchema, ForeignKeySchema, IndexSchema, IndexedColSchema, Schema, TableRowKey,
-    TableSchema, ViewSchema, build_index_schema_from_ast, build_table_schema_from_ast,
-    delete_schema_entry, fix_permanent_view_select, insert_schema_entry,
+    TableSchema, ViewSchema, build_table_schema_from_ast, fix_permanent_view_select, insert_schema_entry,
     scan_index_incremental_with_services, scan_table_incremental,
-    scan_table_incremental_with_services, update_schema_entry, validate_table_collations,
+    scan_table_incremental_with_services, update_schema_entry,
     validate_view_no_parameters,
 };
 use crate::trigger::{
-    CreateTriggerPlan, TriggerEventKind, effective_trigger_step_conflict, expr_contains_raise,
+    TriggerEventKind,
     fix_permanent_trigger, is_reserved_trigger_or_system_name,
-    reject_raise_outside_trigger_expr,
-    replace_bind_params_with_null_in_trigger, resolve_and_validate_create_trigger,
+    replace_bind_params_with_null_in_trigger,
     validate_trigger_body_dml_targets,
 };
 use crate::window::{

@@ -3,32 +3,25 @@
 #![forbid(unsafe_code)]
 
 
-use sqliters_codegen::callback::{is_aggregate_def, sqlite3_find_function};
-use sqliters_codegen::consts::{SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG};
 use sqliters_syntax::{
-    BinaryOp, BindParam, ColumnRef, CommonTableExpr, CompoundOp, ConflictAction, CurrentTimeKind, Expr, FromClause, FunctionArgs, IndexHint, InsertSource, InsertStmt,
-    JoinConstraint, JoinType, LikeOp, LimitClause, OrderByTerm, QualifiedName, ResultColumn,
-    SelectBody, SelectCore, SelectStmt, SetAssignment, Stmt, TableOrSubquery, TriggerStep,
-    TriggerTiming, UnaryOp, UpsertAction, WindowFrameBound, WindowRef, WindowSpec,
+    BinaryOp, BindParam, ColumnRef, CurrentTimeKind, Expr, FunctionArgs, IndexHint, InsertSource,
+    JoinConstraint, JoinType, OrderByTerm, QualifiedName, ResultColumn,
+    SelectBody, SelectCore, SelectStmt, Stmt, TableOrSubquery, UnaryOp, WindowRef,
 };
 use sqliters_types::{
-    Collation, DatabaseId, ErrorCode, KeySortOrder, Result, SqliteError, TypeAffinity, Value,
+    Collation, DatabaseId, ErrorCode, Result, SqliteError, TypeAffinity, Value,
 };
 use sqliters_vdbe::{
-    AggregateKind, InsertValSource, Instruction, Opcode, P4, PointProjCol, RowidKeySource, RowidPointSelectPlan, SingleRowInsertCol, SingleRowInsertIndex, SingleRowInsertPlan,
-    VdbeProgram, affinity_to_p5, sqlite_compare_affinity,
+    AggregateKind, sqlite_compare_affinity,
 };
 
 use crate::db_set::{DatabaseSet, ResolvedRelation};
-use crate::dml_c::{Walk, walk_expr};
-use crate::engine::{first_explicit_collate_in_expr, skip_unary_plus_for_collation};
-use crate::execution_context::{CollationRegistry, FunctionRegistry, step_clock_date_scalar};
+use crate::execution_context::{CollationRegistry, FunctionRegistry};
 use crate::schema::{
     IndexSchema, IndexedColSchema, Schema, TableSchema, ViewSchema, fix_permanent_view_select,
     sqlite_log_est, sqlite_log_est_add,
 };
-use crate::trigger::TriggerEventKind;
-use crate::window::{core_has_window, expr_contains_window, is_window_bound_constant};
+use crate::window::core_has_window;
 
 #[derive(Debug, Clone)]
 pub struct RangeBound {
