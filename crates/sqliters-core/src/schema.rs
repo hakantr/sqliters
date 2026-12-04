@@ -1153,68 +1153,6 @@ impl Schema {
         Self::load_for_schema(btree, None)
     }
 
-    /// CREATE INDEX's OP_ParseSchema selects the catalog rows by name and type
-    /// using the active BINARY collation and visits them in rowid order.
-    pub(crate) fn reparse_created_index(
-        &mut self,
-        btree: &mut Btree,
-        created_rowid: i64,
-        created_name: &str,
-        binary: &CustomCollation,
-    ) -> Result<()> {
-        let encoding = btree.encoding();
-        let mut created = None;
-        let mut parse_error = None;
-        for (rowid, record) in scan_table_incremental(btree, 1)? {
-            let columns = decode_record_with_encoding(&record, encoding)?;
-            let Some(name) = columns.get(1).and_then(Value::as_str) else { continue };
-            if !(binary.comparator)(name, created_name)?.is_eq() {
-                continue;
-            }
-            let Some(kind) = columns.first().and_then(Value::as_str) else { continue };
-            if !(binary.comparator)(kind, "index")?.is_eq() {
-                continue;
-            }
-            let root = columns.get(3).and_then(Value::as_i64)
-                .and_then(|value| Pgno::try_from(value).ok());
-            let sql = columns.get(4).and_then(Value::as_str).filter(|text| !text.is_empty());
-            if rowid == created_rowid
-                && let (Some(root), Some(sql)) = (root, sql)
-                && let Some(table) = columns.get(2).and_then(Value::as_str)
-                    .and_then(|name| self.tables.iter().find(|table| table.name.eq_ignore_ascii_case(name)))
-                && let Ok((Some(Stmt::CreateIndex(index)), tail)) = parse_one(sql)
-                && tail.trim().is_empty()
-            {
-                let mut index = build_index_schema_from_ast(&index, table, root)?;
-                index.schema_rowid = rowid;
-                index.name = name.to_owned();
-                index.raw_sql = Some(sql.to_owned());
-                created = Some(index);
-                continue;
-            }
-            if kind == "index" && sql.is_none()
-                && self.find_index(name).is_some_and(|index| Some(index.root_pgno) == root)
-            {
-                // Initialization only reattaches the root of a selected autoindex.
-                continue;
-            }
-            let message = if rowid == created_rowid {
-                format!("malformed database schema ({name})")
-            } else {
-                format!("malformed database schema ({name}) - {kind} {name} already exists")
-            };
-            parse_error.get_or_insert_with(|| SqliteError::corrupt(message));
-        }
-        if let Some(error) = parse_error {
-            return Err(error);
-        }
-        let index = created.ok_or_else(|| SqliteError::corrupt("database disk image is malformed"))?;
-        self.indexes.push(index);
-        self.schema_cookie = btree.pager().header().schema_cookie;
-        let _ = self.reload_stat1(btree);
-        Ok(())
-    }
-
     /// Loads the schema catalog from Page 1 (`sqlite_schema`), validating views against
     /// `db_schema_name` (`sqlite3InitOne` / `sqlite3FixInit` parity).
     pub fn load_for_schema(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
@@ -3369,46 +3307,6 @@ pub(crate) fn c_hash_iteration_order(keys: &[&str]) -> Vec<usize> {
         elem = elems[elem].next;
     }
     out
-}
-
-/// The rowid tables of `schema` in the order C's `analyzeDatabase` visits them: the iteration
-/// order of the schema's table hash, which `sqlite3InitOne` fills with the schema table itself
-/// and then every table, view and virtual table in `sqlite_schema` rowid order.
-/// `include_stat1 == false` leaves out an `sqlite_stat1` that the running `ANALYZE` created.
-///
-/// The hash of a C connection also remembers its history (tables created and dropped since the
-/// schema was last loaded); this reproduces a freshly loaded schema, which is what a connection
-/// has unless it dropped tables since.
-pub(crate) fn c_table_hash_order(
-    schema: &Schema,
-    is_temp: bool,
-    include_stat1: bool,
-) -> Vec<TableSchema> {
-    let mut objs: Vec<(i64, &str, Option<&TableSchema>)> = Vec::new();
-    for t in &schema.tables {
-        if !include_stat1 && t.name.eq_ignore_ascii_case("sqlite_stat1") {
-            continue;
-        }
-        objs.push((t.schema_rowid, t.name.as_str(), Some(t)));
-    }
-    for v in &schema.views {
-        objs.push((v.schema_rowid, v.name.as_str(), None));
-    }
-    for v in &schema.virtual_tables {
-        objs.push((v.schema_rowid, v.name.as_str(), None));
-    }
-    objs.sort_by_key(|o| o.0);
-    let mut keys: Vec<&str> = Vec::with_capacity(objs.len() + 1);
-    keys.push(if is_temp {
-        "sqlite_temp_master"
-    } else {
-        "sqlite_master"
-    });
-    keys.extend(objs.iter().map(|o| o.1));
-    c_hash_iteration_order(&keys)
-        .into_iter()
-        .filter_map(|i| i.checked_sub(1).and_then(|j| objs[j].2).cloned())
-        .collect()
 }
 
 /// The placeholder row `sqlite3StartTable` writes for a table being created (`OP_Blob 6

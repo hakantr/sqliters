@@ -1504,61 +1504,6 @@ pub(crate) fn run_init_check(
     r
 }
 
-/// Resolve the stored CREATE INDEX in C's rename parse mode using the current schema.
-pub(crate) fn reparse_rename_index(
-    ctx: &crate::engine::ExecContext<'_>,
-    owner: sqliters_types::DatabaseId,
-    sql: &str,
-) -> Option<sqliters_types::Result<()>> {
-    let host = EngineHost {
-        bindings: PrepareBindings::Unbound,
-        function_list_authorization: None,
-        authorizer: None,
-        auth_seq: std::cell::Cell::new(0),
-        functions: ctx.functions,
-        collations: ctx.collations,
-        db_set: ctx.db_set,
-        busy_timeout: None,
-        wal_autocheckpoint: *ctx.wal_autocheckpoint_threshold,
-        default_locking_mode: i64::from(*ctx.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
-        explain_file_control: false,
-        schema_loaded: std::cell::Cell::new(false),
-        suppress_vtab_callbacks: true,
-        deferred_vtab_connect: None,
-        vtab_misses: None,
-        vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture: None,
-        imposters: std::cell::OnceCell::new(),
-    };
-    let mut db = Db::new(&host);
-    db.a_db = database_infos(ctx.db_set);
-    db.flags ^= ctx.db_set.c_flags_toggled();
-    db.flags |= sqliters_codegen::consts::SQLITE_Comments;
-    if ctx.db_set.trusted_schema() {
-        db.flags |= SQLITE_TrustedSchema;
-    } else {
-        db.flags &= !SQLITE_TrustedSchema;
-    }
-    db.enc = match ctx.encoding() {
-        TextEncoding::Utf8 => 1,
-        TextEncoding::Utf16Le => 2,
-        TextEncoding::Utf16Be => 3,
-    };
-    let mut parse = sqliters_codegen::Parse::new(db, sql);
-    sqliters_codegen::schema::sqlite3_read_schema(&mut parse);
-    parse.init_i_db = owner.index();
-    parse.e_parse_mode = sqliters_codegen::consts::PARSE_MODE_RENAME as u8;
-    sqliters_codegen::tokenize::sqlite3_run_parser(&mut parse);
-    if parse.unsupported.is_some() {
-        return None;
-    }
-    Some(match parse.z_err_msg {
-        Some(message) => Err(SqliteError::with_extended(parse.rc, message)
-            .with_offset(usize::try_from(parse.err_byte_offset).unwrap_or(SqliteError::NO_OFFSET))),
-        None => Ok(()),
-    })
-}
-
 fn c_prepare_probe(
     inner: &ConnectionInner,
     sql: &str,

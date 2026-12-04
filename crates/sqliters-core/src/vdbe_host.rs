@@ -2145,10 +2145,6 @@ fn read_machine_program(
         trace(blocker, raw_sql);
         return Ok(None);
     }
-    if select.is_some_and(|select| crate::engine::schema_free_read_has_collation_override(select, &inner.collations)) {
-        trace("fallback: registered scalar collation override", raw_sql);
-        return Ok(None);
-    }
     let prepared = if scope == ReadMachineScope::SchemaFree {
         match crate::cgen::c_prepare(inner, raw_sql).0 {
             PrepareResult::Program(p) if p.n_var as usize == n_param && empty_program_path(&p) => {
@@ -4830,6 +4826,24 @@ fn reload_changed_schemas(ctx: &mut ExecContext<'_>) -> Result<()> {
 }
 
 /// One attempt of [`run_module_statement`].
+/// `sqlite3_column_count()` of a statement a module prepares (rtreecheck()'s
+/// "SELECT * FROM db.tab" of a view): the result columns of C's program, `None` when the
+/// prepare fails.
+pub(crate) fn module_statement_column_count(ctx: &ExecContext<'_>, sql: &str) -> Option<i64> {
+    let (res, _) = crate::cgen::prepare_nested(
+        &crate::cgen::DbState::of_ctx(ctx),
+        ctx.current_functions,
+        ctx.collations,
+        sql,
+        true,
+        None,
+    );
+    match res {
+        PrepareResult::Program(p) => Some(i64::from(p.n_res_column)),
+        _ => None,
+    }
+}
+
 fn run_module_statement_once(
     ctx: &mut ExecContext<'_>,
     sql: &str,
@@ -4844,18 +4858,40 @@ fn run_module_statement_once(
     let prog = match ctx.db_set.vtab_registry().module_program(sql, key) {
         Some(prog) => prog,
         None => {
-            let (res, tail) = {
-                let ctx = &*ctx;
-                crate::cgen::prepare_nested(
-                    &crate::cgen::DbState::of_ctx(ctx),
-                    ctx.current_functions,
-                    ctx.collations,
-                    sql,
-                    // (the module's statements are not shown to the authorizer: C shows them
-                    // once, when the module prepares the statement it keeps - F1.10)
-                    true,
-                    None,
-                )
+            // (C connects a virtual table the generator meets as it codes the statement,
+            // vtabCallConstructor(): one not connected yet is connected and the statement
+            // prepared again - PRAGMA table_list of a renamed fts5 table)
+            let mut tried: Vec<(usize, String)> = Vec::new();
+            let (res, tail) = loop {
+                let outer = crate::cgen::begin_vtab_miss_log();
+                let (res, tail) = {
+                    let ctx = &*ctx;
+                    crate::cgen::prepare_nested(
+                        &crate::cgen::DbState::of_ctx(ctx),
+                        ctx.current_functions,
+                        ctx.collations,
+                        sql,
+                        // (the module's statements are not shown to the authorizer: C shows
+                        // them once, when the module prepares the statement it keeps - F1.10)
+                        true,
+                        None,
+                    )
+                };
+                let misses = crate::cgen::end_vtab_miss_log(outer);
+                let mut connected = false;
+                for (i_db, table) in misses {
+                    if tried.iter().any(|(d, t)| *d == i_db && t.eq_ignore_ascii_case(&table)) {
+                        continue;
+                    }
+                    if let Err(e) = crate::vtab::ensure_vtab_connected(ctx, DatabaseId(i_db), &table, true) {
+                        return Some(Err(e));
+                    }
+                    tried.push((i_db, table));
+                    connected = true;
+                }
+                if !connected {
+                    break (res, tail);
+                }
             };
             let prog = match res {
                 PrepareResult::Program(p) => p,
@@ -5309,155 +5345,6 @@ pub(crate) struct ReadScanVmSteps {
 }
 
 impl ReadScanVmSteps {
-    pub(crate) fn prepare(
-        inner: &ConnectionInner, stmt: Option<&sqliters_syntax::Stmt>, sql: &str,
-    ) -> Option<Self> {
-        use sqliters_syntax::{
-            BinaryOp, Expr, FunctionArgs, ResultColumn, SelectCore, Stmt, TableOrSubquery, UnaryOp,
-        };
-        use sqliters_vdbe::opcodes::*;
-
-        let Some(Stmt::Select(select)) = stmt else { return None };
-        let SelectCore::Select {
-            distinct: false, from: Some(from), selection: Some(selection), projection,
-            group_by, having: None, windows,
-        } = &select.body.head else { return None };
-        if inner.authorizer.is_some()
-            || !select.ctes.is_empty()
-            || !select.body.compounds.is_empty()
-            || !select.order_by.is_empty()
-            || select.limit.is_some()
-            || !from.joins.is_empty()
-            || !group_by.is_empty()
-            || !windows.is_empty()
-            || projection.iter().any(|column| {
-                matches!(column, ResultColumn::Expr { expr, .. } if !matches!(expr, Expr::Column(_)))
-            })
-        {
-            return None;
-        }
-        let TableOrSubquery::Table { name, table_args: None, indexed_by: None, .. } = &from.head
-        else { return None };
-        let (virtual_table, ordinary_source, expected_branch) = if let Some((_, _, entry)) =
-            inner.db_set.find_connected_vtab_entry_in_set(name, false)
-        {
-            if !entry.module_name.eq_ignore_ascii_case("rtree")
-                && !entry.module_name.eq_ignore_ascii_case("rtree_i32")
-            {
-                return None;
-            }
-            let Expr::Binary { left, op: BinaryOp::Eq, right } = selection else { return None };
-            let classify_rowid = |expr: &Expr| {
-                let (operand, unary_plus) = match expr {
-                    Expr::Unary { op: UnaryOp::Plus, expr } => (expr.as_ref(), true),
-                    _ => (expr, false),
-                };
-                matches!(operand, Expr::Column(column)
-                    if entry.declared.table_schema.is_implicit_rowid_name(&column.column))
-                    .then_some(unary_plus)
-            };
-            let unary_plus = if matches!(right.as_ref(), Expr::Integer(_) | Expr::Bind(_)) {
-                classify_rowid(left)?
-            } else if matches!(left.as_ref(), Expr::Integer(_) | Expr::Bind(_)) {
-                classify_rowid(right)?
-            } else {
-                return None;
-            };
-            (true, None, unary_plus.then_some(OP_Ne))
-        } else {
-            let Expr::FunctionCall {
-                args: FunctionArgs::Exprs(args), distinct: false, filter: None, over: None, ..
-            } = selection else { return None };
-            let literal = |expr: &Expr| matches!(expr,
-                Expr::Integer(_) | Expr::Float(_) | Expr::String(_) | Expr::Blob(_)
-                | Expr::Bool(_) | Expr::Null | Expr::Bind(_)
-            );
-            if !args.iter().all(|arg| {
-                literal(arg) || matches!(arg, Expr::Column(_))
-                    || matches!(arg, Expr::Unary { op: UnaryOp::Negate | UnaryOp::Plus, expr }
-                        if literal(expr))
-            }) {
-                return None;
-            }
-            let (db, table) = inner.db_set.find_user_table_in_set(name)?;
-            if table.without_rowid {
-                return None;
-            }
-            (false, Some((db, table.root_pgno)), Some(OP_IfNot))
-        };
-
-        let (PrepareResult::Program(program), _, _) = crate::cgen::c_prepare_quiet(inner, sql)
-        else { return None };
-        let ops = &program.a_op;
-        let init = ops.first()?;
-        let init_tail = usize::try_from(init.p2).ok()?;
-        let halt = init_tail.checked_sub(1)?;
-        let advance = halt.checked_sub(1)?;
-        let (open_code, entry_code, advance_code) = if virtual_table {
-            (OP_VOpen, OP_VFilter, OP_VNext)
-        } else {
-            (OP_OpenRead, OP_Rewind, OP_Next)
-        };
-        let entry = ops.iter().position(|op| op.opcode == entry_code)?;
-        let body = entry + 1;
-        let open = ops.get(1)?;
-        let step_loop = ops.get(advance)?;
-        let init_end = ops.last()?;
-        if init.opcode != OP_Init || init_tail >= ops.len() || body >= advance
-            || open.opcode != open_code || open.p1 != ops[entry].p1
-            || ordinary_source.is_some_and(|(db, root)| {
-                open.p2 != root as i32 || open.p3 != db.index() as i32
-            })
-            || ops[entry].p2 != halt as i32 || ops[halt].opcode != OP_Halt
-            || step_loop.opcode != advance_code || step_loop.p1 != open.p1
-            || step_loop.p2 != body as i32
-            || init_end.opcode != OP_Goto || init_end.p2 != 1
-        {
-            return None;
-        }
-        let load = |opcode| matches!(opcode,
-            OP_Integer | OP_Int64 | OP_Real | OP_Null | OP_String8 | OP_String | OP_Blob
-            | OP_Variable | OP_Cast | OP_Explain | OP_ReleaseReg | OP_Noop
-        );
-        if !ops[2..entry].iter().all(|op| load(op.opcode))
-            || !ops[init_tail..ops.len() - 1].iter()
-                .all(|op| op.opcode == OP_Transaction || load(op.opcode))
-        {
-            return None;
-        }
-
-        let accepted = if let Some(branch) = expected_branch {
-            let check = body + ops[body..advance].iter().position(|op| op.opcode == branch)?;
-            if ops[check].p2 != advance as i32 || !ops[body..check].iter().all(|op| {
-                load(op.opcode) || matches!(op.opcode,
-                    OP_Column | OP_Rowid | OP_RealAffinity | OP_Copy | OP_SCopy | OP_Function
-                )
-            }) {
-                return None;
-            }
-            check + 1
-        } else {
-            body
-        };
-        let result = advance - 1;
-        if accepted > result || ops[result].opcode != OP_ResultRow
-            || !ops[accepted..result].iter().all(|op| {
-                load(op.opcode) || matches!(op.opcode,
-                    OP_Column | OP_VColumn | OP_Rowid | OP_RealAffinity | OP_Copy | OP_SCopy
-                )
-            })
-        {
-            return None;
-        }
-        Some(Self {
-            virtual_table,
-            start: (1 + ops.len() - init_tail + entry) as u32,
-            test: (accepted - body) as u32,
-            emit: (advance - accepted) as u32,
-            advance: (halt - advance) as u32,
-            halt: (init_tail - halt) as u32,
-        })
-    }
 }
 
 /// Operations visited since the previous result of a SELECT scan.
@@ -5671,60 +5558,6 @@ fn create_index_scan_steps(
         // Predicate evaluation through the reject jump, plus Next for either outcome.
         visit: (filter + 1) as u64,
         accepted_extra: accepted.len() as u64,
-    })
-}
-
-/// Runs C's inner `OP_ParseSchema` catalog scan on a fresh inner `Vdbe` when a progress
-/// handler is installed (`build.c:366` / `vdbe.c:6483`), so progress callbacks and interrupts
-/// during `CREATE INDEX`'s `OP_ParseSchema` fire at exact C boundaries before commit.
-pub(crate) fn run_parse_schema_progress(
-    inner_ctx: &mut ExecContext<'_>,
-    db_id: DatabaseId,
-    index_name: &str,
-) -> Result<()> {
-    if inner_ctx.progress.interval() == 0 {
-        return Ok(());
-    }
-    let Some(slot_name) = inner_ctx.db_set.slot(db_id).map(|s| s.name.clone()) else {
-        return Ok(());
-    };
-    let escaped_db = slot_name.replace('"', "\"\"");
-    let escaped_idx = index_name.replace('\'', "''");
-    let z_sql = format!(
-        "SELECT*FROM\"{escaped_db}\".sqlite_master WHERE name='{escaped_idx}' AND type='index' ORDER BY rowid"
-    );
-    let no_host = sqliters_codegen::NoHost;
-    let mut db = sqliters_codegen::Db::new(&no_host);
-    db.enc = match inner_ctx.encoding() {
-        TextEncoding::Utf8 => 1,
-        TextEncoding::Utf16Le => 2,
-        TextEncoding::Utf16Be => 3,
-    };
-    db.flags ^= inner_ctx.db_set.c_flags_toggled();
-    db.a_db = crate::cgen::database_infos(inner_ctx.db_set);
-    let PrepareResult::Program(prog) = sqliters_codegen::prepare_parse_schema_select(db, &z_sql) else {
-        return Ok(());
-    };
-    let mut inner_vm = Vdbe::new(Arc::new(*prog));
-    inner_vm.rewind();
-    with_write_host(inner_ctx, |host| {
-        let mut read_host = WriteHost {
-            ctx: host.ctx,
-            encoding: host.encoding,
-            control: false,
-            sp_pos: 0,
-            read_stmt: true,
-        };
-        loop {
-            match inner_vm.exec(&mut read_host) {
-                Ok(true) => continue,
-                Ok(false) => break Ok(()),
-                Err(e) => {
-                    inner_vm.halt(&mut read_host);
-                    break Err(e);
-                }
-            }
-        }
     })
 }
 

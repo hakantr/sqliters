@@ -1672,38 +1672,6 @@ impl DatabaseSet {
         self.interrupt_flag = flag;
     }
 
-    /// Starts the schema-cookie scope of one DDL statement on every open database (see
-    /// [`sqliters_btree::CookieStmt`]) and returns the states to hand back to
-    /// [`Self::cookie_scope_exit`]. Scopes nest (a virtual-table module running DDL).
-    pub(crate) fn cookie_scope_enter(&mut self) -> Vec<sqliters_btree::CookieStmt> {
-        self.ddl_cookie_depth += 1;
-        self.slots
-            .iter_mut()
-            .map(|slot| {
-                slot.btree
-                    .as_mut()
-                    .map_or(sqliters_btree::CookieStmt::Off, |bt| {
-                        bt.replace_cookie_stmt(sqliters_btree::CookieStmt::Pending)
-                    })
-            })
-            .collect()
-    }
-
-    /// Ends a DDL cookie scope and reports whether this scope changed TEMP's schema cookie.
-    pub(crate) fn cookie_scope_exit(&mut self, saved: &[sqliters_btree::CookieStmt]) -> bool {
-        self.ddl_cookie_depth = self.ddl_cookie_depth.saturating_sub(1);
-        let mut temp_cookie_changed = false;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(bt) = slot.btree.as_mut() {
-                let ended = bt.replace_cookie_stmt(saved.get(i).copied().unwrap_or_default());
-                if i == DatabaseId::TEMP.index() && let sqliters_btree::CookieStmt::Base(base) = ended {
-                    temp_cookie_changed = bt.pager().header().schema_cookie != base;
-                }
-            }
-        }
-        temp_cookie_changed
-    }
-
     /// Whether a DDL statement's schema-cookie scope is active.
     #[inline]
     pub(crate) const fn in_cookie_scope(&self) -> bool {

@@ -2,7 +2,6 @@
 //! and public `Connection` / `Statement` / `Row` API (`main.c`, `legacy.c`, `vdbeapi.c`).
 #![forbid(unsafe_code)]
 
-pub(crate) mod alter_cons;
 mod percentile;
 pub mod qrf;
 #[doc(hidden)]
@@ -88,7 +87,6 @@ use crate::engine::{
     ActivitySummary, BusyPolicy, CommitFailureDisposition, ExecContext, LeaseCursorSpec,
     SqlSavepoint, StmtCategory, StmtTxTracker, classify_stmt_category,
     collect_select_referenced_roots, commit_all_databases, commit_transaction,
-    execute_control_stmt, execute_nolock_stmt, execute_read_body, execute_write_body,
     parse_auto_vacuum_pragma, parse_incremental_vacuum_limit, parse_sqlite_uri,
     release_savepoint_op, rollback_all_databases, stmt_loads_schema_on_prepare,
     stmt_requires_schema,
@@ -1174,12 +1172,6 @@ pub(crate) enum RunningExec {
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
-    EngineRows {
-        rows: engine::EngineReadRows,
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
-        read_instances: SmallInstVec,
-        stmt_timestamp_ms: Option<i64>,
-    },
     /// Diagnostic switch `SQLITERS_VDBE_EXEC`: the statement is suspended at a result row of
     /// the port of C's virtual machine (`sqlite3_step` returned `SQLITE_ROW`).
     Machine {
@@ -1224,7 +1216,6 @@ pub(crate) enum RunningExec {
 
 enum EngineReadStart {
     Materialized(QueryOutput),
-    Rows(engine::EngineReadRows, Vec<String>),
 }
 
 pub(crate) struct ParkedReturningWrite {
@@ -1852,10 +1843,6 @@ impl Drop for ConnectionShared {
                         let lease_cursors = match *boxed_run {
                             RunningExec::Machine { mut vm, lease_cursors, .. } => {
                                 vdbe_host::halt(inner, &mut vm);
-                                lease_cursors
-                            }
-                            RunningExec::EngineRows { rows, lease_cursors, .. } => {
-                                drop(rows);
                                 lease_cursors
                             }
                             RunningExec::MaterializedRead { lease_cursors, .. } => {
@@ -3569,14 +3556,6 @@ impl ConnectionInner {
                 self.finish_activity(
                     hid,
                     Self::machine_activity_finish(no_lock, false, lease_cursors, read_instances),
-                    shared,
-                )
-            }
-            RunningExec::EngineRows { rows, lease_cursors, read_instances, .. } => {
-                drop(rows);
-                self.finish_activity(
-                    hid,
-                    ActivityFinish::ReadDone { lease_cursors, read_instances },
                     shared,
                 )
             }
@@ -7414,18 +7393,8 @@ pub struct Statement {
     compiled_recursive_triggers: bool,
     compiled_count_changes: bool,
     category: Option<StmtCategory>,
-    /// Physical loop order selected for an Engine RTree/rowid join.
-    rtree_rowid_join: Option<engine::RtreeRowidJoinPlan>,
-    /// Prepared xBestIndex output for an Engine single virtual-table scan.
-    prepared_vtab_scan: Option<Arc<engine::PreparedVtabScan>>,
-    /// Scalar overloads bound to the Engine SELECT's original result columns.
-    prepared_vtab_scalar_projections: Option<engine::PreparedVtabScalarProjections>,
-    /// A virtual outer cursor joined to an ordinary rowid seek in the Engine.
-    prepared_vtab_rowid_join: Option<Arc<engine::PreparedVtabRowidJoin>>,
     /// Parameter dependencies generated for an Engine LIKE/GLOB virtual-table scan.
     c_vtab_pattern_bind_mask: u32,
-    /// Instruction schedule from the generated single-table SELECT scan.
-    read_scan_vm_steps: Option<vdbe_host::ReadScanVmSteps>,
     /// `EXPLAIN <stmt>` only: the program C's code generator builds for the statement, when
     /// the port of the generator supports it (its listing is what `EXPLAIN` returns).
     c_explain: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
@@ -8288,6 +8257,19 @@ fn prepared_read_roots(stmt: &Stmt, requires_schema: bool, db_set: &DatabaseSet)
     } else {
         collect_select_referenced_roots(stmt, db_set)
     }
+}
+
+/// A step of a statement that has no program of C's to run (the engine's executor ran these;
+/// it is gone, F1.12): the step fails.
+fn statement_not_run(stmt: Option<&Stmt>) -> SqliteError {
+    let kind = stmt.map_or_else(String::new, |st| {
+        let kind = format!("{st:?}");
+        match st {
+            Stmt::Pragma { name, .. } => format!("Pragma {}", name.to_ascii_lowercase()),
+            _ => kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned(),
+        }
+    });
+    SqliteError::new(ErrorCode::Error, format!("not ported: {kind}"))
 }
 
 /// A statement C's generator did not make a program for (the generator reported it as not
@@ -9926,16 +9908,7 @@ impl Statement {
         if let Some(program) = self.c_program_for_testing() {
             return Ok(program.uses_stmt_journal);
         }
-        let Some(stmt @ (Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))) = self.stmt.as_ref() else {
-            return Err(SqliteError::misuse("statement journal diagnostics unavailable for this statement"));
-        };
-        let mut session = self.shared.enter()?;
-        Ok(session.inner_mut().with_default_exec_ctx(&self.shared, ActivitySummary::default(), |ctx| {
-            ctx.stmt_tx.prepared_recursive_triggers = Some(self.compiled_recursive_triggers);
-            ctx.stmt_tx.prepared_defer_fks = Some(self.compiled_defer_fks);
-            ctx.stmt_tx.prepared_vtab_scan = self.prepared_vtab_scan.clone();
-            engine::statement_journal_flags(ctx, stmt).0.uses_stmt_journal()
-        }))
+        Err(SqliteError::misuse("statement journal diagnostics unavailable for this statement"))
     }
 
     /// Execution route actually used by the most recent `step()` (`"vdbe"`, `"engine"`, or `"none"`).
@@ -10962,7 +10935,7 @@ impl Statement {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
         }
 
-        let VtabReadPrepare { machine: prepared_vtab, engine: prepared_pattern, pattern_bind_mask } =
+        let VtabReadPrepare { machine: prepared_vtab, pattern_bind_mask, .. } =
             check_c_prepare_error(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, None)?;
 
         if c_first_load {
@@ -11325,23 +11298,6 @@ impl Statement {
             Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), select_schema_use.as_ref(), None, prepared_vtab)?
                 .or_else(|| schema_free_fallback.into_inner())
         };
-        let rtree_rowid_join = c_machine.is_none().then(|| {
-            engine::prepare_rtree_rowid_join(inner, artifacts.stmt.as_ref(), &raw_sql)
-        }).flatten();
-        let read_scan_vm_steps = c_machine.is_none().then(|| {
-            vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &raw_sql)
-        }).flatten();
-        let prepared_vtab_scan = if prepared_pattern.is_some() {
-            prepared_pattern
-        } else {
-            None
-        };
-        let prepared_vtab_rowid_join = None;
-        let prepared_vtab_scalar_projections = if c_machine.is_none() {
-            engine::prepare_vtab_scalar_projections(artifacts.stmt.as_ref(), &inner.db_set, &inner.functions)?
-        } else {
-            None
-        };
         apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, authorized_pragma.as_ref());
         if let Some(prog) = &c_write
             && artifacts.category != Some(StmtCategory::Control)
@@ -11385,12 +11341,7 @@ impl Statement {
             compiled_recursive_triggers: inner.recursive_triggers,
             compiled_count_changes: inner.count_changes,
             category: artifacts.category,
-            rtree_rowid_join,
-            prepared_vtab_scan,
-            prepared_vtab_scalar_projections,
-            prepared_vtab_rowid_join,
             c_vtab_pattern_bind_mask: pattern_bind_mask,
-            read_scan_vm_steps,
             c_explain,
             c_machine,
             c_machine_vm: None,
@@ -12416,7 +12367,7 @@ impl Statement {
                 && !cgen::prepare_dump_requested(&self.raw_sql)
                 && (engine_pattern || machine_pattern))
                 .then_some(self.params.as_slice());
-            let VtabReadPrepare { machine: prepared_vtab, engine: prepared_pattern, pattern_bind_mask }
+            let VtabReadPrepare { machine: prepared_vtab, pattern_bind_mask, .. }
                 = check_c_prepare_error(
                 inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
                 bound_pattern_values,
@@ -12610,24 +12561,7 @@ impl Statement {
                 Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), select_schema_use.as_ref(), Some(&self.params), prepared_vtab)?
                     .or(schema_free_fallback)
             };
-            self.rtree_rowid_join = c_machine.is_none().then(|| {
-                engine::prepare_rtree_rowid_join(inner, artifacts.stmt.as_ref(), &self.raw_sql)
-            }).flatten();
-            self.read_scan_vm_steps = c_machine.is_none().then(|| {
-                vdbe_host::ReadScanVmSteps::prepare(inner, artifacts.stmt.as_ref(), &self.raw_sql)
-            }).flatten();
             self.c_vtab_pattern_bind_mask = pattern_bind_mask;
-            self.prepared_vtab_scan = if prepared_pattern.is_some() {
-                prepared_pattern
-            } else {
-                None
-            };
-            self.prepared_vtab_rowid_join = None;
-            self.prepared_vtab_scalar_projections = if c_machine.is_none() {
-                engine::prepare_vtab_scalar_projections(artifacts.stmt.as_ref(), &inner.db_set, &inner.functions)?
-            } else {
-                None
-            };
             if let Some(prog) = &c_write
                 && artifacts.category != Some(StmtCategory::Control)
             {
@@ -13119,20 +13053,9 @@ impl Statement {
         }
     }
 
-    fn uses_registered_builtin_memory_sort(&self, inner: &ConnectionInner) -> bool {
-        self.category == Some(StmtCategory::Read)
-            && !self.c_machine_fixed
-            && !matches!(&self.stmt, Some(Stmt::Select(select))
-                if engine::binary_sort_order_collation(select, &inner.db_set, &inner.collations).is_some())
-            && engine::registered_builtin_memory_sort(
-                self.stmt.as_ref(), &inner.db_set, &inner.collations, inner.effective_encoding(),
-            )
-    }
 
     fn mapped_read_program(&self, inner: &ConnectionInner) -> Option<Arc<sqliters_vdbe::vdbeaux::Program>> {
-        if self.category != Some(StmtCategory::Read) || self.expired
-            || self.uses_registered_builtin_memory_sort(inner)
-        {
+        if self.category != Some(StmtCategory::Read) || self.expired {
             return None;
         }
         if let Some(program) = self.registered_worker_file_sort_program(inner) {
@@ -13344,7 +13267,7 @@ impl Statement {
                     summary,
                     &mut stmt_tx,
                     &mut expire_self_only,
-                    |ctx| execute_control_stmt(ctx, &stmt_clone),
+                    |_ctx| Err(statement_not_run(Some(&stmt_clone))),
                 );
                 match res {
                     Ok(()) => {
@@ -13457,14 +13380,12 @@ impl Statement {
                             // when classified as `NoLockPragma`, execution is a 0-op `SQLITE_DONE`!
                             *ctx.expire_self_only = true;
                             Ok(QueryOutput::default())
-                        } else if default_main_optimize {
-                            engine::execute_optimize(ctx, &self.raw_sql)
                         } else if let Some(prog) = &self.c_nolock_program {
                             vdbe_host::run_nolock_pragma_program(
                                 ctx, prog, (&self.params, &self.param_text_encodings), &self.raw_sql,
                             )
                         } else {
-                            execute_nolock_stmt(ctx, &stmt_clone, &self.params)
+                            Err(statement_not_run(Some(&stmt_clone)))
                         }
                     },
                 );
@@ -13612,12 +13533,7 @@ impl Statement {
                             (&self.params, &self.param_text_encodings),
                             &self.raw_sql,
                         ),
-                        None => engine::exec_vacuum_checked(
-                            ctx,
-                            vac_schema.as_deref(),
-                            vac_into.as_ref(),
-                            &self.params,
-                        ),
+                        None => Err(engine::VacuumFail::Clean(statement_not_run(self.stmt.as_ref()))),
                     },
                 );
                 inner.activity.remove(hid);
@@ -13895,7 +13811,6 @@ impl Statement {
 
                 let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> =
                     Vec::with_capacity(specs.len());
-                let mut join_ordinary_cursor = None;
                 for spec in specs {
                     match spec {
                         LeaseCursorSpec::ReadTransaction(_) => {}
@@ -13909,11 +13824,7 @@ impl Statement {
                             };
                             let page_cnt = bt.pager().page_count();
                             let cid = bt.open_table_cursor(root, false);
-                            if self.prepared_vtab_rowid_join.as_ref().is_some_and(|plan| {
-                                plan.owns_ordinary_cursor(db_id, root)
-                            }) {
-                                join_ordinary_cursor = Some((inst, cid));
-                            } else if page_cnt >= root
+                            if page_cnt >= root
                                 && let Err(e) = bt.cursor_first(cid)
                             {
                                 lease_cursors.push((inst, cid));
@@ -13969,12 +13880,9 @@ impl Statement {
                 if !point_read && mapped_program.is_none() {
                     mapped_program = self.registered_worker_file_sort_program(inner);
                 }
-                if !point_read
-                    && (self.c_machine.as_ref().is_some_and(|prog| vdbe_host::custom_sort_policy_matches(
-                            inner, prog, self.stmt.as_ref(), true,
-                        )) || mapped_program.is_some())
-                    && !self.uses_registered_builtin_memory_sort(inner)
-                {
+                // (the engine's executor is gone: C's program runs, whatever sorter policy it
+                // was prepared for)
+                if !point_read && (self.c_machine.is_some() || mapped_program.is_some()) {
                     match self.machine_start(hid, shared, inner, lease_cursors, read_instances, mapped_program) {
                         MachineStart::Stepped(r) => return r,
                         // (the program is of another schema version, or names a database the
@@ -14008,10 +13916,6 @@ impl Statement {
                 let mut stmt_tx = StmtTxTracker {
                     prepared_function_generation: Some(self.compiled_function_generation),
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
-                    prepared_vtab_scan: self.prepared_vtab_scan.clone(),
-                    prepared_vtab_scalar_projections: self.prepared_vtab_scalar_projections.clone(),
-                    rtree_rowid_join: self.rtree_rowid_join,
-                    read_scan_vm_steps: self.read_scan_vm_steps,
                     ..StmtTxTracker::default()
                 };
                 let stmt_timestamp_ms = inner.runtime.stmt_timestamp_ms;
@@ -14025,31 +13929,7 @@ impl Statement {
                         values: &self.params,
                         text_encodings: &self.param_text_encodings,
                     }),
-                    |ctx| {
-                        crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt_ref)?;
-                        if let Some(plan) = &self.prepared_vtab_rowid_join
-                            && let Some(ordinary) = join_ordinary_cursor
-                        {
-                            let joined = engine::open_live_vtab_rowid_join(
-                                ctx, stmt_ref, Arc::clone(plan), ordinary, &self.params,
-                            );
-                            engine::note_corrupt_in_transaction(ctx, &joined);
-                            let (scan, names) = joined?;
-                            return Ok(EngineReadStart::Rows(engine::EngineReadRows::VirtualRowidJoin(scan), names));
-                        }
-                        let live = engine::try_open_live_vtab_select(ctx, stmt_ref, &self.params);
-                        engine::note_corrupt_in_transaction(ctx, &live);
-                        if let Some((scan, names)) = live? {
-                            return Ok(EngineReadStart::Rows(engine::EngineReadRows::VirtualTable(scan), names));
-                        }
-                        let output = execute_read_body(ctx, stmt_ref, &self.params)?;
-                        if let Some(projection) = ctx.staged_scalar_projection.take() {
-                            return Ok(EngineReadStart::Rows(
-                                engine::EngineReadRows::ScalarProjection(projection), output.column_names,
-                            ));
-                        }
-                        Ok(EngineReadStart::Materialized(output))
-                    },
+                    |_ctx| Err(statement_not_run(Some(stmt_ref))),
                 );
                 self.legacy_order_sort = stmt_tx.legacy_order_sort;
                 // `EXPLAIN <stmt>` of a statement C's code generator (the port) supports: the
@@ -14073,18 +13953,6 @@ impl Statement {
                 }
 
                 let exec_res = match exec_res {
-                    Ok(EngineReadStart::Rows(rows, names)) => {
-                        if !self.preserve_prepared_column_names && !names.is_empty() {
-                            self.column_names = names;
-                        }
-                        self.lifecycle = StatementLifecycle::Running(RunningExec::EngineRows {
-                            rows,
-                            lease_cursors,
-                            read_instances,
-                            stmt_timestamp_ms,
-                        });
-                        return self.advance_running_in_session(hid, shared, inner);
-                    }
                     Ok(EngineReadStart::Materialized(out)) => Ok(out),
                     Err(e) => Err(e),
                 };
@@ -14649,7 +14517,6 @@ impl Statement {
                     (inner.trace_hook.is_some() || inner.trace_v2.is_some()).then(|| self.raw_sql.clone())
                 };
                 let mut stmt_tx = StmtTxTracker {
-                    prepared_vtab_scan: self.prepared_vtab_scan.clone(),
                     prepared_defer_fks: Some(self.compiled_defer_fks),
                     prepared_function_generation: Some(self.compiled_function_generation),
                     prepared_ignore_checks: Some(self.compiled_ignore_checks),
@@ -14847,45 +14714,7 @@ impl Statement {
                                 vm_steps.as_mut(),
                             );
                         }
-                        if let Some(cookie) = legacy_view_cookie {
-                            // Use the snapshot that normal view materialization will read.
-                            ctx.ensure_read_db(DatabaseId::MAIN, true)?;
-                            if slot_cookies_changed_slice(std::slice::from_ref(cookie), ctx.db_set)
-                            {
-                                legacy_view_schema_changed = true;
-                                return Err(SqliteError::new(
-                                    ErrorCode::Schema,
-                                    "database schema has changed",
-                                ));
-                            }
-                        }
-                        engine::apply_stmt_journal_policy(ctx, stmt_ref);
-                        engine::check_autoinc_sequence_tables(ctx)?;
-                        if let Some(sp_slot) = ctx.stmt_tx.stmt_sp_slot
-                            && ctx.db_set.vtab_registry().has_any_in_tx()
-                        {
-                            engine::vtab_savepoint_before_stmt(ctx, sp_slot)?;
-                        }
-                        if ctx.runtime.stmt_timestamp_ms.is_none() {
-                            ctx.runtime.stmt_timestamp_ms =
-                                Some(ctx.db_set.main_btree().pager().vfs().current_unix_millis());
-                        }
-                        crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt_ref)?;
-                        engine::vtab_begin_for_dml(ctx, stmt_ref)?;
-                        ctx.stmt_tx.defer_returning_changes = returning;
-                        if returning
-                            && let Stmt::Update(update) = stmt_ref
-                            && update.from.is_none()
-                            && update.assignments.iter().any(|assignment| {
-                                !assignment.row_value && matches!(assignment.expr, Expr::Case { .. })
-                            })
-                        {
-                            ctx.stmt_tx.update_case_visits = Some(HashMap::new());
-                        }
-                        let result = execute_write_body(ctx, stmt_ref, params_ref);
-                        engine_interrupted = (returning || is_create_index)
-                            && result.as_ref().is_err_and(|error| error.code == ErrorCode::Interrupt);
-                        result
+                        Err(statement_not_run(Some(stmt_ref)))
                     },
                 )
                 };
@@ -15376,67 +15205,6 @@ impl Statement {
 
             RunningExec::Machine { .. } => self.machine_advance(hid, shared, inner),
 
-            RunningExec::EngineRows { rows, lease_cursors, read_instances, stmt_timestamp_ms } => {
-                let stepped = inner.check_any_interrupted().and_then(|()| {
-                    let summary = inner.activity.summary_excluding(hid, &inner.db_set);
-                    let prev_ts = inner.runtime.stmt_timestamp_ms;
-                    inner.runtime.stmt_timestamp_ms = *stmt_timestamp_ms;
-                    let mut expire_self_only = false;
-                    let mut stmt_tx = StmtTxTracker {
-                        prepared_function_generation: Some(self.compiled_function_generation),
-                        prepared_ignore_checks: Some(self.compiled_ignore_checks),
-                            exec_depth: 1,
-                        ..StmtTxTracker::default()
-                    };
-                    let result = inner.with_exec_ctx_and_bindings(
-                        shared,
-                        summary,
-                        &mut stmt_tx,
-                        &mut expire_self_only,
-                        Some(engine::ReadBindings {
-                            values: &self.params,
-                            text_encodings: &self.param_text_encodings,
-                        }),
-                        |ctx| {
-                            let result = rows.step(ctx);
-                            engine::note_corrupt_in_transaction(ctx, &result);
-                            result
-                        },
-                    );
-                    inner.runtime.stmt_timestamp_ms = prev_ts;
-                    let extra_read = mask_to_instances(&inner.db_set, stmt_tx.read_db_mask);
-                    merge_instances(read_instances, &extra_read);
-                    inner.activity.update_instances(hid, read_instances, &[]);
-                    result
-                });
-                let counter = &mut self.write_vm_counters[
-                    sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP
-                ];
-                *counter = counter.wrapping_add(rows.take_vm_steps());
-                let error = match stepped {
-                    Ok(Some(values)) => return Ok(StepResult::Row(Row::new(values))),
-                    Ok(None) => None,
-                    Err(error) => Some(error),
-                };
-                let lease_cursors = std::mem::take(lease_cursors);
-                let read_instances = std::mem::take(read_instances);
-                let finish = if error.is_none() {
-                    ActivityFinish::ReadDone { lease_cursors, read_instances }
-                } else {
-                    ActivityFinish::ReadAborted { lease_cursors, read_instances }
-                };
-                // Drop staged rows or release the virtual cursor before ending read activity.
-                self.lifecycle = StatementLifecycle::Halted { last_error: error.clone() };
-                let cleanup = inner.finish_activity(hid, finish, shared);
-                if let Some(error) = error {
-                    return Err(error);
-                }
-                if let Err(error) = cleanup {
-                    self.lifecycle = StatementLifecycle::Halted { last_error: Some(error.clone()) };
-                    return Err(error);
-                }
-                Ok(StepResult::Done)
-            }
 
             RunningExec::MaterializedRead {
                 rows,
