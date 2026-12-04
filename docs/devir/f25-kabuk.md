@@ -1,0 +1,50 @@
+# Devir notu: f25-kabuk (Ajan A, motor sökümü)
+
+Dal: `f25-kabuk` (worktree `/home/hakan/github/sqliters-f25`). Taban: rd2 (`target/c-ref-runs/rd2.tsv`).
+
+## Yapılanlar
+
+1. Kalıntı temizliği (iki commit): kullanılmayan import/değişkenler (`cargo fix`), `CapturedVtabIndex` ve `vtab_index_capture`,
+   `SelectSchemaUse.has_like/has_text_register_read` ve sondaları (`program_has_like`, `text_register_read`), `OnePass`,
+   `ScanInfo.rowid_seek`, `StmtTxTracker.prepared_*`/`view_update_range_tokens`/`rowid_view_text_range_tokens`/`create_index_steps`/
+   `rowid_point_update_root`/`defer_returning_changes`/`allow_mixed_where_one`, `Statement.compiled_*` (ignore_checks, reverse_order,
+   recursive_triggers, count_changes), `engine_create_index_steps`, `ReadMachineScope`, `CollationRegistration.infallible`,
+   `VtabStaticPlan.idx_flags/uses_in`, `VtabReadPrepare.engine`, `c_machine_of`'in `schema_use` parametresi. Davranış değişmedi.
+2. F1.10 (kısmi): `VTabHostContext` varsayılan metotları çekirdekte artık geçersiz kılınmıyor: `shadow_get_rowid`, `shadow_int_read`,
+   `shadow_insert_row`, `shadow_replace_blob/int`, `shadow_delete_counted`, `shadow_put_rowid`, `shadow_delete_rowid`,
+   `shadow_max_rowid`, `shadow_rowid_blob_eq`, `shadow_wr_seek`. Hepsi `query_sql`/`execute_sql(_counted)` ->
+   `vdbe_host::run_module_statement` üzerinden C'nin kalıcı deyimleri gibi çalışır. `engine::shadow_*_direct` karşılıkları silindi
+   (yaklaşık 730 satır).
+
+## Kalan (öncelik sırasıyla)
+
+A. `shadow_blob_get/read/write` hâlâ `engine::shadow_blob_*_direct` (doğrudan btree). C: `sqlite3_blob_open/reopen/read/write`
+   (fts5_index.c fts5DataRead, rtree.c nodeAcquire). `crates/sqliters-core/src/blob.rs` bugün `Connection`/oturum kilidi üzerinden
+   çalışıyor (modül deyiminin içinden çağrılamaz) ve kendisi de vdbeblob.c'nin VDBE programını değil doğrudan btree'yi kullanıyor.
+   Yapılacak: blob.rs'in çekirdeğini `ExecContext` üzerinde çalışan bir işleve ayır (açma/yeniden açma/okuma/yazma, handle yok),
+   hem `Blob` hem host metotları onu kullansın; sonra `shadow_blob_*_direct` ve `shadow_locate*`/`shadow_ensure_write` silinsin.
+B. VACUUM (`engine::run_vacuum`, `build_vacuum_image`, `xfer_copy*`; ~1500 satır). C `sqlite3RunVacuum` (vacuum.c:143-429) planı:
+   - `WriteHost::vacuum` (`vdbe_host.rs`) içinde `sql_exec_statements` ile iç içe SQL: `ATTACH %Q AS vacuum_<16 hex>`, `BEGIN`,
+     `SELECT sql FROM "%w".sqlite_schema WHERE type='table'...` (sonuç satırlarını CRE/INS önekiyle yeniden çalıştıran `execSql`),
+     INSERT ... SELECT (codegen `insert.rs` xfer'i DBFLAG_Vacuum/VacuumInto'yu zaten okuyor: insert.rs:1915-1983).
+   - Eksikler: (1) codegen `Db`'ye `init_i_db` (C `db->init.iDb`; şimdi yalnız `imposter` ile Parse.init_i_db doluyor, build_tab.rs:110/195),
+     (2) `DbState`/`db_set` üzerinden `mDbFlags` (DBFLAG_PreferBuiltin|Vacuum|VacuumInto) ve `flags` geçici değişimi
+     (WriteSchema|IgnoreChecks|Comments|AttachCreate|AttachWrite açık; ForeignKeys|ReverseOrder|Defensive|CountRows kapalı) ve
+     kaydet/geri yükle (nChange, nTotalChange, mTrace), (3) `sqlite3BtreeSetPageSize(pTemp, ps, nRes, 0)`, `SetAutoVacuum`,
+     meta kopyası (aCopy: SCHEMA_VERSION+1, DEFAULT_CACHE_SIZE, TEXT_ENCODING, USER_VERSION, APPLICATION_ID),
+     `sqlite3BtreeCopyFile` (şimdi `Pager::copy_pages_from`), `sqlite3BtreeCommit(pTemp)`, sonunda `sqlite3ResetAllSchemasOfConnection`.
+   - Hata yolları (`VacuumFail::{Clean,LockRecoveryPending,Poison}`, `commit_for_vacuum`/`rollback_for_vacuum`) ioerr/crash testleri
+     (vacuum*.test, ioerr*, crash*) tarafından yoklanıyor; port bunları koruyacak şekilde `sqlite3BtreeCopyFile` = backup.c
+     `sqlite3_backup_step` hata semantiğiyle yapılmalı.
+   - Doğrulama: vacuum*.test, vacuumfault, autovacuum*, incrvacuum*, attach*, dosya-bayt testleri (cargo).
+C. Altyapının engine.rs'ten taşınması (ExecContext, StmtTxTracker, QueryOutput, BusyPolicy, FkSuspects, işlem/savepoint/commit
+   yardımcıları, `vtab_call_create`, `attach_func/detach_func`, ...) ve yönlendirme taklitlerinin (`binary_sort_order_collation`,
+   `registered_*_collation`, `prepares_vtab_scalar_projections`, `simple_vtab_match_filter`, `small_int_scalar_prefix_bound`,
+   `is_main_rowid_view_update`, `mixed_*`; `cgen.rs` içindeki `sorter_owns_rows` taklidi) C'nin programını alarak kaldırılması.
+D. rustc'nin bildirdiği, engine.rs içindeki ölü alanlar (VtabReadScan, LiveVtabSelect/StagedScalar*, MixedIndexWritePlan,
+   XferDest::Slot, XferMode::Insert, VacuumTarget::Schema, VacuumInto::Expr, vdbe_host `CreateIndex*` silindi): bunlar B ve C ile
+   birlikte düşecek; ayrı ayrı silmek zincirleme yaptığı için bekletildi.
+
+## Teknik
+
+`deldead.py`/`fixerr.py` (scratchpad) ile döngü: derle, `deldead.py w.txt .`, `fixerr.py`, tekrar. Yalnız üst düzey öğeleri siler.
