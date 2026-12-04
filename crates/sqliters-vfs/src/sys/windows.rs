@@ -213,7 +213,7 @@ pub(crate) fn file_id_by_handle(file: &File) -> Result<(u64, u64)> {
         let err = std::io::Error::last_os_error();
         return Err(SqliteError::with_extended(
             extended::SQLITE_IOERR_FSTAT,
-            err.to_string(),
+            ErrorCode::IoErr.as_str(),
         ));
     }
     let vol = u64::from(info.dw_volume_serial_number);
@@ -488,7 +488,7 @@ pub(crate) fn open_shm_handle(shm_path: &Path, create_writable: bool) -> Result<
             Err(e) => {
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_IOERR_SHMOPEN,
-                    e.to_string(),
+                    ErrorCode::IoErr.as_str(),
                 ));
             }
         }
@@ -497,7 +497,7 @@ pub(crate) fn open_shm_handle(shm_path: &Path, create_writable: bool) -> Result<
         .read(true)
         .share_mode(share)
         .open(shm_path)
-        .map_err(|e| SqliteError::with_extended(extended::SQLITE_IOERR_SHMOPEN, e.to_string()))?;
+        .map_err(|e| SqliteError::with_extended(extended::SQLITE_IOERR_SHMOPEN, ErrorCode::IoErr.as_str()))?;
     Ok((f, true))
 }
 
@@ -514,7 +514,7 @@ pub(crate) fn pread_until_eof(file: &File, buf: &mut [u8], offset: u64) -> Resul
             Err(e) => {
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_IOERR_READ,
-                    e.to_string(),
+                    ErrorCode::IoErr.as_str(),
                 ));
             }
         }
@@ -545,9 +545,9 @@ pub(crate) fn pwrite_all(file: &File, buf: &[u8], offset: u64, ioerr_code: i32) 
                     e.raw_os_error(),
                     Some(c) if c == ERROR_DISK_FULL as i32 || c == ERROR_HANDLE_DISK_FULL as i32
                 ) {
-                    return Err(SqliteError::new(ErrorCode::Full, e.to_string()));
+                    return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
                 }
-                return Err(SqliteError::with_extended(ioerr_code, e.to_string()));
+                return Err(SqliteError::with_extended(ioerr_code, ErrorCode::IoErr.as_str()));
             }
         }
     }
@@ -634,7 +634,7 @@ impl SysShmBacking {
             {
                 first_err = Some(SqliteError::with_extended(
                     extended::SQLITE_IOERR_DELETE,
-                    e.to_string(),
+                    ErrorCode::IoErr.as_str(),
                 ));
             }
         }
@@ -698,7 +698,7 @@ impl SysMapView {
 
         let (ptr, map_handle) = backing.with_file(|file| {
             let meta = file.metadata().map_err(|e| {
-                SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, e.to_string())
+                SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, ErrorCode::IoErr.as_str())
             })?;
             if meta.len() < end_offset {
                 return Err(SqliteError::with_extended(
