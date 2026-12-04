@@ -2009,7 +2009,10 @@ pub fn ensure_vtab_connected(
             let vt_box = catch_callback_panic("vtab xConnect", || {
                 module.connect(&mut host_ctx, &vt_def.args)
             })
-            .map_err(|e| constructor_failed(e, &vt_def.name))?;
+            .map_err(|e| {
+                crate::cgen::note_vtab_constructor_failed(db_id.index(), &vt_def.name);
+                constructor_failed(e, &vt_def.name)
+            })?;
             let declared = Arc::new(host_ctx.take_declared_schema()?);
             (vt_box, declared)
         };
@@ -2062,7 +2065,10 @@ pub fn ensure_vtab_connected(
                 host_ctx.module_has_update = !module.is_read_only();
                 let vt_box =
                     catch_callback_panic("vtab xConnect", || module.connect(&mut host_ctx, &[]))
-                        .map_err(|e| constructor_failed(e, &mod_name))?;
+                        .map_err(|e| {
+                            crate::cgen::note_vtab_constructor_failed(db_id.index(), table_name);
+                            constructor_failed(e, &mod_name)
+                        })?;
                 let declared = Arc::new(host_ctx.take_declared_schema()?);
                 (vt_box, declared)
             };

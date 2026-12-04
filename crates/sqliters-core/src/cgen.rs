@@ -172,6 +172,28 @@ thread_local! {
     /// and the connection could not connect (`(iDb, table, rc, zErr)`).
     static VTAB_CONNECT_ERRORS: std::cell::RefCell<Vec<(usize, String, i32, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// While a statement is prepared ([`VtabConnectErrorsScope`]): the virtual tables whose
+    /// constructor already failed in this prepare (`(iDb, table)`), wherever it ran.
+    static VTAB_CONSTRUCTOR_FAILED: std::cell::RefCell<Option<Vec<(usize, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The constructor (xConnect / xCreate) of virtual table `table` of database `i_db` failed
+/// while a statement is prepared: C ran it once, in the prepare (vtabCallConstructor()), so the
+/// prepare is not tried again for it.
+pub(crate) fn note_vtab_constructor_failed(i_db: usize, table: &str) {
+    VTAB_CONSTRUCTOR_FAILED.with(|f| {
+        if let Some(failed) = f.borrow_mut().as_mut() {
+            failed.push((i_db, table.to_owned()));
+        }
+    });
+}
+
+/// Whether the constructor of `table` of database `i_db` failed in the statement being prepared.
+pub(crate) fn vtab_constructor_failed(i_db: usize, table: &str) -> bool {
+    VTAB_CONSTRUCTOR_FAILED.with(|f| {
+        f.borrow().as_ref().is_some_and(|failed| failed.iter().any(|(d, t)| *d == i_db && t.eq_ignore_ascii_case(table)))
+    })
 }
 
 fn note_vtab_miss(i_db: usize, table: &str) {
@@ -211,11 +233,15 @@ pub(crate) fn note_vtab_connect_error(i_db: usize, table: &str, rc: i32, z_err: 
 
 /// The constructor errors of [`note_vtab_connect_error`] belong to one prepare: entering
 /// sets those of an enclosing prepare aside, dropping restores them.
-pub(crate) struct VtabConnectErrorsScope(Vec<(usize, String, i32, String)>);
+/// (The failed constructors of [`note_vtab_constructor_failed`] too.)
+pub(crate) struct VtabConnectErrorsScope(Vec<(usize, String, i32, String)>, Option<Vec<(usize, String)>>);
 
 impl VtabConnectErrorsScope {
     pub(crate) fn enter() -> Self {
-        Self(VTAB_CONNECT_ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut())))
+        Self(
+            VTAB_CONNECT_ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut())),
+            VTAB_CONSTRUCTOR_FAILED.with(|f| f.borrow_mut().replace(Vec::new())),
+        )
     }
 }
 
@@ -223,6 +249,8 @@ impl Drop for VtabConnectErrorsScope {
     fn drop(&mut self) {
         let outer = std::mem::take(&mut self.0);
         VTAB_CONNECT_ERRORS.with(|e| *e.borrow_mut() = outer);
+        let outer_failed = self.1.take();
+        VTAB_CONSTRUCTOR_FAILED.with(|f| *f.borrow_mut() = outer_failed);
     }
 }
 

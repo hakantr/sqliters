@@ -7853,7 +7853,7 @@ fn connect_vtab_misses(
 ) -> bool {
     let mut any = false;
     for (i_db, table) in misses {
-        if tried.contains(&(i_db, table.clone())) {
+        if tried.contains(&(i_db, table.clone())) || cgen::vtab_constructor_failed(i_db, &table) {
             continue;
         }
         let res = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
@@ -11738,8 +11738,12 @@ impl Statement {
                 Self::prepare_program_in_session(shared, inner, sql, mode)
             };
             let misses = cgen::end_vtab_miss_log(outer);
-            // (a prepare that failed reported its error: C ran the constructor once)
-            if result.is_err() || !connect_vtab_misses(shared, inner, misses, &mut tried) {
+            // (C connects a virtual table the generator meets as it codes the statement -
+            // vtabCallConstructor(), sqlite3VtabEponymousTableInit() - and goes on: a table
+            // not connected yet is connected and the statement prepared again, also when the
+            // prepare failed without it. A constructor runs once: a table already tried
+            // returns its error to the generator.)
+            if !connect_vtab_misses(shared, inner, misses, &mut tried) {
                 break result;
             }
             // (prepared again with the tables connected)
@@ -13623,7 +13627,7 @@ impl Statement {
                 r => r,
             };
             let misses = cgen::end_vtab_miss_log(outer);
-            if result.is_err() || !connect_vtab_misses(&shared, inner, misses, &mut tried) {
+            if !connect_vtab_misses(&shared, inner, misses, &mut tried) {
                 break result;
             }
         };
