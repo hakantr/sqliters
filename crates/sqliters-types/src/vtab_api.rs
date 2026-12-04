@@ -249,6 +249,13 @@ pub trait VTabHostContext {
         self.query_sql(sql, &[])
     }
 
+    /// Resolves a file name a module opens itself the way the host resolves its own file
+    /// names (C: `fopen()` against the process working directory; the test harness keeps a
+    /// working directory of its own per thread). The default is the name as given.
+    fn resolve_path(&self, path: &std::path::Path) -> std::path::PathBuf {
+        path.to_path_buf()
+    }
+
     fn observes_progress(&self) -> bool {
         false
     }
