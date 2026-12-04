@@ -147,7 +147,8 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
 - [ ] **F1.10 Sanal tablolar ve yeniden giriş.**
   - [x] Üretecin bağlı bulamadığı sanal tabloyu bağlantı bağlıyor ve deyim yeniden hazırlanıyor (C: `vtabCallConstructor()` kod üretimi sırasında); yapıcı hatası kodu ve mesajıyla üretecin hatası oluyor. `PRAGMA integrity_check`'in sanal tablo geçişi (pragma.c:2230) böylece makinede: 8d75c748.
   - [x] Modüllerin tek deyimlik SELECT/INSERT/UPDATE/DELETE'i ve `PRAGMA data_version`'ı C'nin üreteci + makinede (`vdbe_host::run_module_statement`); program, C'nin modülde sakladığı kalıcı deyim gibi bağlantı durumu değişmedikçe saklanıyor (`cgen::nested_prepare_key`): 4a338b3b. Motorda kalan modül SQL'i yol sayacında "module sql: <tür>".
-  - [x] Modüllerin şema deyimleri (xCreate/xDestroy/xRename'in CREATE/DROP/ALTER TABLE'ı) ve şemayı okuyan pragmaları (table_info, index_list, index_info …) da makinede; deyim günlüğünü C'nin iç içe `OP_Transaction`'ı gibi `usesStmtJournal`'a göre açıyor: ee281b5d. Motorda kalan: hazırlama anı etkisi olan pragmalar, çok deyimli metin, SQLITE_SCHEMA sonrası yeniden hazırlama.
+  - [x] Modüllerin şema deyimleri (xCreate/xDestroy/xRename'in CREATE/DROP/ALTER TABLE'ı) ve şemayı okuyan pragmaları (table_info, index_list, index_info …) da makinede; deyim günlüğünü C'nin iç içe `OP_Transaction`'ı gibi `usesStmtJournal`'a göre açıyor: ee281b5d. Motorda kalan: hazırlama anı etkisi olan pragmalar, çok deyimli metin.
+  - [x] SQLITE_SCHEMA'da modül deyimi C'nin `sqlite3_step`'i gibi tazelenen şemada yeniden hazırlanıyor (2d3440b9); hazırlaması başarısız olan modül deyimi C'nin hatasını alıyor, `PRAGMA database_list` makinede (b64ec33b). vtab/rtree/fts5 dosyalarında motorda koşan modül deyimi kalmadı.
   - `vtab.rs` `ExecContext`'ten ayrılır.
   - Modüllerin kendi SQL'i ve gölge tablo G/Ç'si, C'deki gibi aynı bağlantıda normal `prepare`/`step` ile çalışır. `shadow_*_direct` ve `EngineScopedSql` kalkar.
   - Bu, bağlantıya yeniden girişi gerektirir (C-01): fonksiyonlar, vtab'lar, hook'lar, `eval`.
@@ -167,7 +168,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
 - [ ] **F1.14 Rust API = C API'sinin portu.**
   - `Connection`/`Statement` üzerindeki karşılıklar: `sqlite3_prepare_v2/v3`, `step`, `column_*`, `bind_*`, `reset`, `finalize`, `changes`, `last_insert_rowid`, hook'lar, `db_status`/`stmt_status`.
   - Ek API'ler C karşılığıyla adlandırılır.
-- [x] **P-01 (Faz 7'den öne alındı) Üretecin kalıcı şeması:** 33f2585, f469730. `table.test` 116 → 44 sn.
+- [x] **P-01 (Faz 7'den öne alındı) Üretecin kalıcı şeması:** 33f2585, f469730. `table.test` 116 → 44 sn. Yüklemesi C'nin kendi hatasıyla biten şema satırının nesnesi C'deki gibi şemada kalıyor (7cea26d7; gencol1 C ile eşit, corruptC'de motor adımı yok).
 - [ ] **F1.15 Yeniden ölçüm.**
   - `docs/ACIK_MADDELER.md` M-01…M-10 C yolunda ölçülür; kalan farklar C sınıfına taşınır.
   - Tam denetim tek yolla yapılır: hiçbir dosya tabandaki iki hattın en iyisinin altına düşmemeli. Düşen dosya açık madde olur.
