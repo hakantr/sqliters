@@ -342,8 +342,12 @@ pub(crate) struct PageCache {
 
 impl PageCache {
     pub(crate) fn memory_used(&self) -> u64 {
-        let metadata = std::mem::size_of::<CachedPage>() + std::mem::size_of::<PgIdent>();
-        u64::from(self.n_page) * (u64::from(self.sz_page) + metadata as u64)
+        // sqlite3PagerMemUsed(): "perPageSize = pPager->pageSize + pPager->nExtra +
+        // (int)(sizeof(PgHdr) + 5*sizeof(void*))" (sizeof(PgHdr) = 80 on a 64-bit target),
+        // times the pages of the cache
+        const SIZEOF_PGHDR: u64 = 80;
+        let per_page = u64::from(self.sz_page) + PCACHE_SZ_EXTRA as u64 + SIZEOF_PGHDR + 5 * 8;
+        u64::from(self.n_page) * per_page
     }
 
     /// `pcache1UnderMemoryPressure(pCache)`: slot pool low (`bUnderPressure`) when a page fits
