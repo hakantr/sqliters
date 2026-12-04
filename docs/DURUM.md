@@ -94,7 +94,11 @@ Yok.
 
 ## Verilen kararlar (son)
 
-- **2026-12-05, bellek muhasebesi ve malloc hata benzetimi: seçenek (b).** C'nin malloc.c katmanı ve mantıksal ayırma muhasebesi port edilecek (ayrıntı `AGENTS.md` → "Motorun kaldırılması ve C karşılığı olmayan API'ler"). Etkilenen testler: 22 `malloc*.test`, `do_faultsim_test` kullanan 116 dosya, capi3/memsubsys/mutex/dbstatus/shrink/pcache2 … Yuva boşalınca ayrı bir ajan hattı olarak başlar.
+- **2026-12-05, bellek ve kaynak güvenceleri: "R+".** Rust'a özgü bellek bütçesi (`try_reserve`, RAII payları, gerçek baytlar, soft/hard sınır), bütçeli noktalar C'nin ayırma yerlerine hizalı. Önceki (b) kararının yerine geçer. Ayrıntı `AGENTS.md` → "Bellek ve kaynak güvenceleri" ve "Bilinçli sapmalar".
+  - Etkilenen testler: 22 `malloc*.test`, `do_faultsim_test` kullanan 116 dosya, capi3/memsubsys/mutex/dbstatus/shrink/pcache2 …
+  - Tasarım gereği C'den farklı kalan testler `docs/SAPMALAR.md` ve `tools/c-ref/sapmalar.tsv`'de işaretlenir. Tanıma uymayan her fark kodlama hatası olarak incelenir.
+  - Güvencelerin C düzeyine çıkarılması uygulama tam çalıştıktan sonraya bırakıldı: Faz G (`docs/YOL_HARITASI.md`).
+  - Hat, ilk boşalan ajan yuvasında başlar.
 
 ## Karar bekleyen konular
 

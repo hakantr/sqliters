@@ -16,6 +16,7 @@ Her maddenin bir kimliği vardır (F1.3 gibi). Biten madde `[x]` yapılır ve ya
 | 5 | CLI ve araçlar | C kabuğunun bütün komutları; analyzer, sqldiff, dbhash |
 | 6 | Test paketinin tamamı | C'de geçen her test dosyası Rust'ta aynı sayılarla geçiyor |
 | U | C eşliğinden hemen sonra: upstream hata, şikâyet ve istek ön raporu | Liste ve ön rapor hazır; kullanıcıyla madde madde görüşülmek üzere sırada |
+| G | Uygulama tam çalıştıktan sonra: bellek ve disk güvencelerinin C düzeyine çıkarılması | Bilinçli sapma listesindeki `bellek-*` kayıtları kapandı ya da gerekçeyle kaldı; gerçek OOM ve disk dolması testleri temiz |
 | 7 | Performans ≤ C | Her iş yükünde süre ≤ C; bellek ve ikili boyutu raporlu |
 | 8 | Kapanış ve ileri sürüm | İkili küçültme; `docs/ILERI_SURUM.md` işleri |
 
@@ -308,6 +309,15 @@ Kullanıcı kararı (2026-12-02): tam C eşliği sağlanınca, yani Faz 1–6'n�
   - C uyumuna ve dosya biçimine etkisi;
   - öneri.
 - [ ] FU.4 Ön rapor kullanıcıyla madde madde görüşülür. Kararlar `docs/DURUM.md` → "Karar bekleyen konular"a ve ilgili faz maddelerine yazılır.
+
+## Faz G — Bellek ve disk güvencelerinin C düzeyine çıkarılması (uygulama tam çalıştıktan sonra)
+
+Kullanıcı kararı (2026-12-05): bellek bütçesi (R+) tam eşlik çalışması içinde kurulur (`AGENTS.md` → "Bellek ve kaynak güvenceleri"). Güvencelerin C düzeyine çıkarılması için gereken inceleme ve geliştirme uygulama tam çalıştıktan sonraya bırakıldı. Faz U ile sırası o noktada kullanıcıyla belirlenir.
+
+- [ ] FG.1 Kalan "hata dönemez" ayırmaların envanteri: `Box::new`, küçük `Vec`/`String` büyümeleri, biçimlendirme. Her biri için seçenek: önceden ayırma, havuz, `try_reserve` ile yeniden yazma, ya da kararlı Rust'ta çıkacak hata dönebilir API'ler.
+- [ ] FG.2 Gerçek OOM'da hiç durmama hedefi: bütçe ayarlı değilken de işletim sistemi belleği tükenince süreç durmasın. Kararlı Rust'ın o andaki olanakları ve `unsafe` yasağı içinde ne yapılabileceğinin raporu.
+- [ ] FG.3 Kapsamlı OOM ve disk hatası incelemesi: her hata yolunun C'nin karar tablosuyla karşılaştırılması; cgroup ve tmpfs ile gerçek sınır testlerinin bütün test paketine yayılması.
+- [ ] FG.4 Bilinçli sapma listesindeki `bellek-sayi` ve `bellek-bayt` kayıtlarının her biri için: kapatılabilir mi, yoksa gerekçeyle kalıcı mı?
 
 ## Faz 7 — Performans ≤ C
 

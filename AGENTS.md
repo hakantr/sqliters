@@ -61,7 +61,7 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
 
 ### Hedef ve sıra
 1. **Tam C eşliğine kadar durmadan çalışılır** ("bu adıma kadar hiç durma"). Açıklar tur tur kapatılır; kullanıcıdan turlar arasında onay beklenmez. Önceden var olan açık da kapatılır.
-2. **Tam eşlikten sonra Faz U.** SQLite hata kayıtları, şikâyetler ve istekler toplanır (sqlite.org forum ve hata takibi, trunk check-in'lerindeki `[bugs:…]` bağlantıları). Liste `docs/upstream/hata-istek-listesi.md`'ye, ön rapor `docs/upstream/on-rapor.md`'ye yazılır; kullanıcıyla tek tek görüşmeye sıraya konur. Faz U erken başlatılmaz.
+2. **Tam eşlikten sonra Faz U ve Faz G.** Faz G, uygulama tam çalıştıktan sonra bellek ve disk güvencelerinin C düzeyine çıkarılmasıdır (`docs/YOL_HARITASI.md`). Faz U: SQLite hata kayıtları, şikâyetler ve istekler toplanır (sqlite.org forum ve hata takibi, trunk check-in'lerindeki `[bugs:…]` bağlantıları). Liste `docs/upstream/hata-istek-listesi.md`'ye, ön rapor `docs/upstream/on-rapor.md`'ye yazılır; kullanıcıyla tek tek görüşmeye sıraya konur. Faz U erken başlatılmaz.
 3. **Sonra Faz 7, performans.** Hedef, her iş yükünde C'ye eşit ya da C'den hızlı olmak.
 4. **Kullanıcı kararı gereken konular** `docs/DURUM.md` → "Karar bekleyen konular"a yazılır. Çalışma bu yüzden durdurulmaz.
 
@@ -90,18 +90,29 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
 - **C karşılığı olmayan, motora özgü API'ler kaldırılır.** Motorun mutasyon izi (`set_mutation_trace_enabled`) silindi.
 - **Hata dönen collation** (`register_fallible_collation`): C'de `xCmp` hata dönemez. Karar bekliyor (`docs/ACIK_MADDELER.md` Y-01, F1.14).
 - Test düzeneğinin fonksiyonları, C'nin testfixture'ı gibi bağlantıya `sqlite3_create_function` karşılığıyla kaydedilir.
-- **Bellek muhasebesi ve malloc hata benzetimi (kullanıcı kararı, 2026-12-05: seçenek b).**
-  - C'nin malloc.c katmanı port edilir: `sqlite3_memory_used/highwater`, `sqlite3_status`, `sqlite3_db_status`, soft/hard heap limit, `SQLITE_CONFIG_PAGECACHE/LOOKASIDE/HEAP` (memsys5) ve `sqlite3_memdebug_fail` hata enjeksiyonu.
-  - Global ayırıcı sarılmaz; `unsafe` yasağı sürer. Rust'ın gerçek heap'i de sayılmaz.
-  - Sayılan, C'nin mantıksal ayırmalarıdır: C'nin her `sqlite3Malloc`/`sqlite3DbMalloc*` çağrısına port'ta aynı yerde, C'nin boyut formülüyle bir muhasebe çağrısı konur (64 bit C yapı boyutları ve C ayırıcısının yuvarlaması). Her çağrı bir hata enjeksiyon noktasıdır; hata C'nin `mallocFailed`/`sqlite3OomFault` yollarıyla yayılır.
-  - Sıra: malloc.c katmanı ve durum API'leri → pager/pcache çağrı noktaları → diğer modüller → OOM hata yolları.
-  - Sayılar ve "N'inci ayırma" ancak port C'yi satır satır izlediği ölçüde C ile tutar. Tutmayan yer açık madde olarak kaydedilir.
-  - Ne doğrulanır? Hata enjeksiyonu C'de de kasıtlıdır. Sınanan, enjekte edilen hataya verilen gerçek tepkidir: hata yolları, geri alma, veritabanı tutarlılığı (`integrity_check`, içerik, hata kodu). Alt test sayısı, port'un C ile aynı ayırma adımlarından geçtiğini ölçer.
-  - Ne doğrulanmaz? Gerçek bellek tükenmesi (Rust'ta süreç durur), gerçek bellek kullanımı ve gerçek sızıntılar. `sqlite3_memory_used` port'ta C'nin mantıksal kullanımıdır; bu API belgesine yazılır. Gerçek ölçüm Faz 7'de, gerçek sızıntı denetimi valgrind/heaptrack gibi araçlarla yapılır.
-  - Sahte hata yolu yasak:
-    - Hata noktası yalnız C'nin ayırma yaptığı yere konur; teste özel nokta konmaz.
-    - Hata C'nin yollarıyla yayılır (`mallocFailed`, `sqlite3OomFault`, deyim iptali, geri alma).
-    - Her OOM yolu için C'nin karar tablosu çıkarılır. Gerekirse "N'inci ayırma hangi fonksiyonda ve hangi durumdaydı" izi C ile karşılaştırılır.
+- **Bellek ve kaynak güvenceleri: Rust'a özgü bellek bütçesi, C'ye hizalı noktalar (kullanıcı kararı, 2026-12-05: "R+").** Önceki "C'nin mantıksal ayırmalarını say" kararının (b) yerine geçer.
+  - **Bütçe (`MemBudget`):** bağlantı ve süreç düzeyinde atomik sayaç; soft/hard sınır, C'deki anlamıyla (soft: önbelleği boşalt, hard: `SQLITE_NOMEM`). Sayılan, SQLite verisini tutan gerçek tampon baytlarıdır.
+  - **Hata dönebilen ayırma:** veriye bağlı büyüyen her tampon (sayfa önbelleği, kayıt/`Mem` tamponları, sıralayıcı, geçici tablolar, büyük metin/blob) kararlı Rust'ın `try_reserve` ailesiyle ayrılır. Ayrılamazsa süreç durmaz, `SQLITE_NOMEM` döner. Her tampon bütçe payını RAII ile taşır ve Drop'ta iade eder.
+  - `unsafe` yok, global ayırıcıya dokunulmaz.
+  - **Noktalar C'ye hizalı:** bütçeli ayırma noktaları port'ta C'nin karşılık gelen ayırma yerlerine konur (sayfa ayırma, `sqlite3VdbeMemGrow`, sıralayıcı tamponu, Vdbe …). Böylece `do_faultsim_test` sayıları tuttuğu yerde C ile tutar. Tutmayan yerde C'nin sayısı uydurulmaz; fark bilinçli sapma olarak işaretlenir.
+  - **Doğrulama, taklit değil gerçek:**
+    1. Kendi bütçeli noktalarımızda "N'inci ayırma başarısız" enjeksiyonu.
+    2. Gerçek işletim sistemi sınırlarıyla test: cgroup `MemoryMax` ile bellek; küçük tmpfs ya da loop diskte gerçek `ENOSPC` ile disk dolması. Ölçüt: süreç ölmez, `SQLITE_NOMEM`/`SQLITE_FULL` döner, ardından `integrity_check` temiz.
+    3. Aynı senaryolarda C ile güvenlik özelliklerinin karşılaştırılması (hata veriyor mu, veri bozulmadan kalıyor mu), sayıların değil.
+  - **Bilinen sınır:** kararlı ve güvenli Rust'ta küçük, sabit ayırmalar (`Box::new`, küçük `Vec`/`String` büyümeleri) hata dönemez. Bellek bulunamazsa süreç durur. Bu yüzden bütçe sınırı gerçek belleğin altında, pay bırakılarak ayarlanır. Verilen güvence: "bütçe ayarlıysa SQLite, sistem belleği tükenmeden önce düzenli `SQLITE_NOMEM` verir; çökmez, veri bozulmaz." Bu, C'nin "her malloc hatası işlenir" güvencesinden zayıftır.
+  - **Güvenceleri C düzeyine çıkarma** (küçük ayırmaların da hata dönebilir olması, gerçek OOM'da hiç durmama, kapsamlı OOM/disk hatası incelemesi) uygulama tam çalıştıktan sonraki aşamaya bırakılmıştır: `docs/YOL_HARITASI.md` → Faz G.
+
+### Bilinçli sapmalar ve düşen testlerin incelenmesi (kullanıcı kararı, 2026-12-05)
+- Tasarım gereği C'den farklı çıktı veren testler bilinçli sapma listesinde işaretlenir: `docs/SAPMALAR.md` (gerekçeli, insan okur) ve `tools/c-ref/sapmalar.tsv` (koşucu okur). Bir kaydın alanları: dosya, sapma türü, izin verilen fark, gerekçe, karar.
+- Sapma türleri:
+  - `bellek-sayi`: `do_faultsim_test` alt test sayısı, port'un bütçeli ayırma noktası sayısına bağlı.
+  - `bellek-bayt`: bayt değeri ya da eşiği bekleyen kontroller; gerçek bayt sayılır.
+  - Yeni tür ancak kullanıcı kararıyla eklenir.
+- Karşılaştırma araçları (`report.py`) işaretli dosyayı ayrı gösterir. **Bir fark yalnız şu koşulda "bilinçli sapma" sayılır:** dosyanın durumu ve başarısız alt testleri izin verilen farkın tanımına tam uyuyor. Örnek: `bellek-sayi` için her iki tarafta da `pass`, başarısız alt test yok, yalnız toplam farklı.
+- Tanıma uymayan her fark, işaretli dosyada da olsa, **kodlama hatası kabul edilir ve incelenir**. Örnekler: bir alt test düşüyor, hata metni farklı, veritabanı tutarsız. İnceleme sırası:
+  1. Fark sapmanın tanımındaki nedene mi bağlı (ayırma noktası sayısı, gerçek bayt), yoksa başka bir yere mi?
+  2. Neden belirlenmeden "sapma" denmez. Sapmanın kapsamı genişletilecekse gerekçesi ve kararı kayda girer.
+- Sapma listesi tam eşlik ölçütünden ayrı raporlanır: "C ile eşit", "bilinçli sapma (tanıma uyuyor)", "fark".
 
 ### Açık kapatma döngüsü
 - Her açık için C'nin karar tablosu çıkarılır: koşul, eşik, sonuç, kaynak satırı. Rust karşılığının doğru yerde çalıştığı gösterilir.
