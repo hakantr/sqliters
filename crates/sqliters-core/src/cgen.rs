@@ -1142,40 +1142,76 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
 /// once and keeps) is the one the generator would code again while the number is unchanged.
 /// C prepares such a statement again when it expires (sqlite3ExpirePreparedStatements: flag
 /// pragmas, function and collation changes) or the schema changes (SQLITE_SCHEMA).
+/// A cheap word-at-a-time hasher for [`nested_prepare_key`] (the key is compared, not stored
+/// as a secret; SipHash costs more than the rest of the lookup).
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_i32(&mut self, n: i32) {
+        self.write_u64(n as u32 as u64);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
 pub(crate) fn nested_prepare_key(
     st: &DbState<'_>,
     functions: &FunctionRegistry,
-    collations: &CollationRegistry,
+    _collations: &CollationRegistry,
     schema_generation: u64,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
-    let host = EngineHost {
-        bindings: PrepareBindings::Unbound,
-        function_list_authorization: None,
-        authorizer: None,
-        auth_seq: std::cell::Cell::new(0),
-        functions,
-        collations,
-        db_set: st.db_set,
-        busy_timeout: None,
-        wal_autocheckpoint: 0,
-        default_locking_mode: 0,
-        explain_file_control: false,
-        schema_loaded: std::cell::Cell::new(false),
-        suppress_vtab_callbacks: false,
-        deferred_vtab_connect: None,
-        vtab_misses: None,
-        vtabs: std::cell::RefCell::new(Vec::new()),
-        imposters: std::cell::OnceCell::new(),
-    };
-    let db = make_db_from(st, &host);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // (what `make_db_from` copies into `Db` and the generator reads, hashed where it is kept:
+    // a module statement is looked up once per call, the key must not build a `Db`)
+    let ds = st.db_set;
+    let mut h = KeyHasher(0);
     schema_generation.hash(&mut h);
-    st.db_set.c_expire_seq().hash(&mut h);
+    ds.c_expire_seq().hash(&mut h);
     functions.function_generation().hash(&mut h);
-    (db.flags, db.m_db_flags, db.db_opt_flags, db.enc, db.a_limit, db.auto_commit, db.n_sql_exec).hash(&mut h);
-    for d in &db.a_db {
-        (&d.z_db_s_name, d.has_bt, d.read_only, d.schema_cookie, d.i_generation).hash(&mut h);
+    functions.test_internal_functions.hash(&mut h);
+    (st.opt_mask, st.err_byte_offset, st.auto_commit, st.n_sql_exec, st.length_limit).hash(&mut h);
+    (st.encoding as u8, st.foreign_keys, st.recursive_triggers, st.count_changes, st.legacy_alter_table).hash(&mut h);
+    st.has_authorizer.hash(&mut h);
+    ds.imposter.map(|(db_id, on, tnum)| (db_id.index(), tnum, on)).hash(&mut h);
+    (ds.dqs_dml(), ds.dqs_ddl(), ds.c_flags_toggled(), ds.trusted_schema(), ds.legacy_file_format()).hash(&mut h);
+    (ds.writable_schema_flag(), ds.cell_size_check(), ds.cache_spill, ds.enable_view()).hash(&mut h);
+    (ds.enable_trigger(), ds.defensive(), ds.column_limit(), ds.expr_depth_limit()).hash(&mut h);
+    (ds.function_arg_limit(), ds.trigger_depth_limit(), ds.trigger_steps_limit()).hash(&mut h);
+    (ds.analysis_limit(), ds.worker_threads_limit, ds.c_case_sensitive_like(), ds.c_prepare_unloaded()).hash(&mut h);
+    ds.c_encoding_fixed().hash(&mut h);
+    ds.c_limits.hash(&mut h);
+    let ahead = ds.c_cookie_ahead();
+    for (i, s) in ds.slots().iter().enumerate() {
+        s.name.hash(&mut h);
+        (
+            s.btree.is_some(),
+            s.btree.as_ref().is_some_and(|bt| bt.pager().is_readonly()),
+            s.schema.schema_cookie as i32 + i32::from(ahead == Some(i)),
+            s.c_generation,
+            s.btree.as_ref().map_or(4, |bt| (bt.pager().header().schema_format as u8).max(1)),
+            s.c_loaded,
+        )
+            .hash(&mut h);
     }
     h.finish()
 }
