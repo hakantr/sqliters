@@ -5173,6 +5173,52 @@ pub(crate) fn run_module_statement(
     sql: &str,
     params: &[Value],
 ) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
+    // sqlite3_step(): "while( (rc = sqlite3Step(v))==SQLITE_SCHEMA && cnt++ <
+    // SQLITE_MAX_SCHEMA_RETRY ){ ... rc2 = rc = sqlite3Reprepare(v); ... }"
+    for _ in 0..crate::SQLITE_MAX_SCHEMA_RETRY {
+        match run_module_statement_once(ctx, sql, params)? {
+            Err(e) if e.code == ErrorCode::Schema => {
+                // (OP_Transaction found the schema cookie changed: sqlite3ResetOneSchema(db,
+                // iDb); sqlite3Reprepare() prepares the statement on the reloaded schema)
+                if let Err(e) = reload_changed_schemas(ctx) {
+                    return Some(Err(e));
+                }
+            }
+            r => return Some(r),
+        }
+    }
+    Some(Err(SqliteError::new(ErrorCode::Schema, "database schema has changed")))
+}
+
+/// The schemas whose cookie another connection changed are read again (sqlite3ResetOneSchema
+/// and the load of sqlite3Reprepare's prepare).
+fn reload_changed_schemas(ctx: &mut ExecContext<'_>) -> Result<()> {
+    let mut changed = false;
+    for i in 0..ctx.db_set.slot_count() {
+        let Some(slot) = ctx.db_set.slots_mut().get_mut(i) else { continue };
+        let name = slot.name.clone();
+        let Some(bt) = slot.btree.as_mut() else { continue };
+        let cookie = bt.pager().header().schema_cookie;
+        if slot.schema.loaded && slot.schema.schema_cookie != cookie {
+            slot.schema.ensure_fresh_in_tx_for_schema(bt, &name)?;
+            ctx.db_set.c_vtab_schema_clear(i);
+            changed = true;
+        }
+    }
+    if changed {
+        ctx.db_set.rebind_all_collations(ctx.collations);
+        ctx.db_set.reconcile_temp_triggers()?;
+        *ctx.schema_generation += 1;
+    }
+    Ok(())
+}
+
+/// One attempt of [`run_module_statement`].
+fn run_module_statement_once(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
     let key = {
         let ctx = &*ctx;
         crate::cgen::nested_prepare_key(
@@ -5279,16 +5325,12 @@ pub(crate) fn run_module_statement(
     host.ctx.progress.add_ops(vm.n_vm_step);
     // (sqlite3VdbeCloseStatement: SAVEPOINT_RELEASE, or SAVEPOINT_ROLLBACK then RELEASE)
     close_module_stmt_journals(host.ctx, &stmt_journals, result.is_ok());
-    match result {
-        // (OP_Transaction found the schema changed by another connection: C's sqlite3_step()
-        // prepares the module's statement again on the reloaded schema. Reloading it from
-        // here is not ported (C-01): the statement runs the other way, as before.)
-        Err(e) if e.code == ErrorCode::Schema => {
-            host.ctx.db_set.vtab_registry_mut().forget_module_program(sql);
-            None
-        }
-        result => Some(result.map(|rows| (rows, vm.n_change as u64))),
+    if let Err(e) = &result
+        && e.code == ErrorCode::Schema
+    {
+        host.ctx.db_set.vtab_registry_mut().forget_module_program(sql);
     }
+    Some(result.map(|rows| (rows, vm.n_change as u64)))
 }
 
 /// Ends the statement transactions [`run_module_statement`] opened.
