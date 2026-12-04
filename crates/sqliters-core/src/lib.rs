@@ -12284,6 +12284,13 @@ impl Statement {
         // (C's generator compiled the statement and the machine runs its program: the
         // engine's compile of it is not needed - F1.2)
         let c_compiled_write = c_write.is_some();
+        // (sqlite3Pragma / sqlite3Attach / sqlite3Detach / sqlite3Vacuum and an EXPLAIN that
+        // C lists: the machine runs C's program, the engine's compile is not needed either)
+        let c_compiled_other = match &stmt_opt {
+            Some(Stmt::Explain { .. }) => c_explain.is_some(),
+            Some(Stmt::Pragma { .. } | Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. } | Stmt::Vacuum { .. }) => true,
+            _ => false,
+        };
         let try_compile =
             |inner: &mut ConnectionInner, stmt_opt: Option<Stmt>| -> Result<CompiledArtifacts> {
                 check_create_generated_column_errors(inner, stmt_opt.as_ref(), &raw_sql)?;
@@ -12294,8 +12301,19 @@ impl Statement {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                     })?;
                 }
-                if c_compiled_write || matches!(stmt_opt, Some(Stmt::Select(_))) {
+                if c_compiled_write || c_compiled_other || matches!(stmt_opt, Some(Stmt::Select(_))) {
                     return Ok(c_program_artifacts(stmt_opt));
+                }
+                // (SQLITERS_ROUTE_STATS: the statements the engine's compiler still prepares, F1.2)
+                if vdbe_host::route_stats_enabled()
+                    && let Some(st) = &stmt_opt
+                {
+                    let kind = format!("{st:?}");
+                    let mut kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
+                    if let Stmt::Pragma { name, .. } = st {
+                        kind = format!("Pragma {}", name.to_ascii_lowercase());
+                    }
+                    vdbe_host::note_engine_statement(&format!("engine compile: {kind}"), &raw_sql);
                 }
                 // (the generator asked the authorizer as C does: the engine's walk of the
                 // statement does not ask it again)
@@ -13957,6 +13975,20 @@ impl Statement {
             vdbe_host::take_c_compile_error();
         }
         let res = self.step_inner();
+        // (SQLITERS_ROUTE_STATS: a step that ran neither C's program nor the engine's executor
+        // but the core's own code for the statement's category, F1.2/F1.12)
+        if self.last_execution_path == "engine"
+            && self.engine_route_reason.is_none()
+            && vdbe_host::route_stats_enabled()
+            && let Some(st) = &self.stmt
+        {
+            let kind = format!("{st:?}");
+            let mut kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
+            if let Stmt::Pragma { name, .. } = st {
+                kind = format!("Pragma {}", name.to_ascii_lowercase());
+            }
+            vdbe_host::note_engine_statement(&format!("core step: {kind}"), self.sql());
+        }
         if self.last_execution_path == "engine" && self.engine_route_reason.is_some()
             // (a re-prepare that C's generator rejected: the step fails with C's error)
             && !(res.is_err() && vdbe_host::take_c_compile_error())

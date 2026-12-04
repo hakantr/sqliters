@@ -209,15 +209,19 @@ pub(crate) fn machine_program_with_prepare(
         if schema.eq_ignore_ascii_case("main") && name.eq_ignore_ascii_case("quick_check"))
     {
         let (result, _, _) = crate::cgen::c_prepare_quiet(inner, raw_sql);
-        return Ok(match result {
+        return match result {
             PrepareResult::Program(program)
                 if program.read_only && program.btree_mask == 1 && program.n_var as usize == n_param
                     && unsupported_reason(&program).is_none() =>
             {
-                Some(Arc::new(*program))
+                Ok(Some(Arc::new(*program)))
             }
-            _ => None,
-        });
+            // (pragma.c: sqlite3LocateTable() of the argument failed - "no such table:
+            // main.<name>", the database's own name - the error of the prepare)
+            PrepareResult::Error { code, message, offset } => Err(SqliteError::with_extended(code, message)
+                .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET })),
+            _ => Ok(None),
+        };
     }
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, prepared)
 }
