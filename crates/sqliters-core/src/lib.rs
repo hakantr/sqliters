@@ -10265,64 +10265,12 @@ impl Statement {
         if is_explain || artifacts.category != Some(StmtCategory::Read) {
             return Ok(None);
         }
-        let custom_sort = vdbe_host::custom_sort_read_program(
-            inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param,
-        );
-        let result = if custom_sort.is_some() {
-            Ok(custom_sort)
-        } else if let Some(ordered_scan) = vdbe_host::strict_without_rowid_ordered_scan_program(
-            inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param,
-        ) {
-            Ok(Some(ordered_scan))
-        } else if let Some(point_read) = vdbe_host::without_rowid_point_read_program(
-            inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param,
-        ) {
-            Ok(Some(point_read))
-        } else if (schema_use.is_some_and(|usage| usage.has_text_register_read)
-            || (schema_use.is_none_or(|usage| usage.btree_mask.is_none())
-                && cgen::has_table_text_register_projection(artifacts.stmt.as_ref())))
-            && let Some(program) = vdbe_host::text_register_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param,
-            )
-        {
-            Ok(Some(program))
-        } else if schema_use.is_some_and(|usage| usage.has_like) {
-            vdbe_host::like_machine_program(inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values)
-        } else {
-            let bound_values = bound_values.filter(|_| {
-                small_int_extremum_bind_mask(inner, artifacts.stmt.as_ref(), schema_use, raw_sql) != 0
-            });
-            vdbe_host::machine_program_with_prepare(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values, prepared_vtab,
-            )
-        };
-        let mut program = result?;
-        // (C's code generator decides these reads: its program runs, or its error is the
-        // prepare's)
-        type ReadRule = fn(
-            &ConnectionInner, Option<&Stmt>, &str, usize, Option<&[Value]>,
-        ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>;
-        let rules: [ReadRule; 8] = [
-            vdbe_host::reverse_order_read_program,
-            vdbe_host::grouped_descending_read_program,
-            vdbe_host::in_operator_index_read_program,
-            vdbe_host::distinct_order_read_program,
-            vdbe_host::volatile_read_program,
-            vdbe_host::computed_index_read_program,
-            vdbe_host::app_collation_order_read_program,
-            vdbe_host::untrusted_generated_column_read_program,
-        ];
-        for rule in rules {
-            if program.is_some() {
-                break;
-            }
-            program = rule(inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values)?;
-        }
-        let program = program.or_else(|| {
-            vdbe_host::live_table_join_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values,
-            )
-        });
+        // (C's program for the statement; when it is prepared again the values bound so far,
+        // which the generator reads where C calls sqlite3VdbeGetBoundValue(): sqlite3Reprepare()
+        // sets pParse->pReprepare)
+        let program = vdbe_host::machine_program_with_prepare(
+            inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values, prepared_vtab,
+        )?;
         let Some(prog) = program else {
             return Ok(None);
         };

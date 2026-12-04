@@ -2097,7 +2097,14 @@ fn expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32, bo
                 _ => p.db.host.bound_value(i_var as usize),
             };
             if let Some(value) = bound_value {
-                return if sqlite3_mem_compare(&Mem::from_value(&value), &Mem::from_value(&literal), None) == 0 {
+                // "The bound value and the literal must be interchangeable, not just compare
+                // equal. For example, integer 1 and real 1.0 are equal according to
+                // MemCompare(), but are different if TEXT affinity is applied to them."
+                // (expr.c exprCompareVariable(): eType==sqlite3_value_type(pR))
+                let same_type = std::mem::discriminant(&value) == std::mem::discriminant(&literal);
+                return if same_type
+                    && sqlite3_mem_compare(&Mem::from_value(&value), &Mem::from_value(&literal), None) == 0
+                {
                     0
                 } else {
                     2

@@ -2888,76 +2888,6 @@ pub(crate) fn c_statement_halt(ctx: &mut ExecContext<'_>) {
     }
 }
 
-/// A single projected row has no scan, index, or sort callback schedule to
-/// preserve. Use its fallible comparator only for an explicitly chosen name.
-pub(crate) fn schema_free_read_has_collation_override(
-    select: &SelectStmt,
-    collations: &CollationRegistry,
-) -> bool {
-    if (collations.get_custom("NOCASE").is_none() && collations.get_custom("RTRIM").is_none())
-        || !select.ctes.is_empty() || !select.body.compounds.is_empty()
-        || !select.order_by.is_empty() || select.limit.is_some()
-    {
-        return false;
-    }
-    let SelectCore::Select {
-        distinct: false, projection, from: None, selection: None, group_by, having: None, windows,
-    } = &select.body.head else { return false };
-    if !group_by.is_empty() || !windows.is_empty() {
-        return false;
-    }
-    let mut uses_override = false;
-    for column in projection {
-        let ResultColumn::Expr { expr, .. } = column else { return false };
-        match expr {
-            Expr::Binary { left, op, right }
-                if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
-                    | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Is | BinaryOp::IsNot)
-                    && scalar_operand(left) && scalar_operand(right) =>
-            {
-                uses_override |= scalar_operand_may_be_text(left) && scalar_operand_may_be_text(right)
-                    && explicit_comparison_collation(left, right)
-                        .is_some_and(|name| registered_builtin_name_collation(name, collations));
-            }
-            Expr::Binary { left, op: BinaryOp::Is | BinaryOp::IsNot, right }
-                if matches!(right.as_ref(), Expr::Integer(1))
-                    && normalized_scalar_truth_operand(left) => {}
-            Expr::IsNull { expr, .. } if scalar_operand(expr) => {}
-            _ if scalar_operand(expr) => {}
-            _ => return false,
-        }
-    }
-    uses_override
-}
-
-// truth_is lowers IS [NOT] TRUE/FALSE to one or two NOTs compared with 1.
-// The normalized operand cannot invoke a text comparator.
-fn normalized_scalar_truth_operand(expr: &Expr) -> bool {
-    let Expr::Unary { op: UnaryOp::Not, expr } = expr else { return false };
-    let operand = match expr.as_ref() {
-        Expr::Unary { op: UnaryOp::Not, expr } => expr.as_ref(),
-        other => other,
-    };
-    scalar_operand(operand)
-}
-
-fn scalar_operand(expr: &Expr) -> bool {
-    match expr {
-        Expr::Collate { expr, .. } => scalar_operand(expr),
-        Expr::Null | Expr::Bool(_) | Expr::Integer(_) | Expr::Float(_) | Expr::String(_)
-        | Expr::Blob(_) | Expr::Bind(_) => true,
-        _ => false,
-    }
-}
-
-fn scalar_operand_may_be_text(expr: &Expr) -> bool {
-    match expr {
-        Expr::Collate { expr, .. } => scalar_operand_may_be_text(expr),
-        Expr::String(_) | Expr::Bind(_) => true,
-        _ => false,
-    }
-}
-
 fn registered_builtin_name_collation(name: &str, collations: &CollationRegistry) -> bool {
     (name.eq_ignore_ascii_case("NOCASE") || name.eq_ignore_ascii_case("RTRIM"))
         && collations.get_custom(name).is_some()
@@ -3726,6 +3656,9 @@ fn is_module_dml_or_query(stmt: &Stmt) -> bool {
             "data_version", "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",
             "foreign_key_list", "database_list", "page_count", "table_list",
         ].iter().any(|n| name.eq_ignore_ascii_case(n)))
+        // (a pragma read without a value - the form of the pragma_* tables, pragma.c's
+        // pragmaVtabFilter: its prepare changes nothing; PRAGMA shrink_memory does)
+        || matches!(stmt, Stmt::Pragma { name, value: None, .. } if !name.eq_ignore_ascii_case("shrink_memory"))
 }
 
 /// SQLITERS_ROUTE_STATS: a module statement the engine runs ("module sql: <kind>").
@@ -7194,29 +7127,6 @@ fn registered_memory_sort_builtin(
         return collations.get_custom(name).is_some();
     }
     registered_builtin_name_collation(name, collations)
-}
-
-/// Prefer the checked relational comparator only for the current memory sort.
-pub(crate) fn registered_builtin_memory_sort(
-    stmt: Option<&Stmt>,
-    db_set: &DatabaseSet,
-    collations: &CollationRegistry,
-    encoding: TextEncoding,
-) -> bool {
-    let Some(Stmt::Select(select)) = stmt else { return false };
-    let has_override = match select.order_by.first().map(|term| &term.expr) {
-        Some(Expr::Collate { collation, .. }) => registered_memory_sort_builtin(collation, encoding, collations),
-        Some(Expr::Column(_)) => ["BINARY", "NOCASE", "RTRIM"].iter()
-            .any(|name| registered_memory_sort_builtin(name, encoding, collations)),
-        _ => false,
-    };
-    has_override
-        && db_set.temp_store().is_memory()
-        && select.ctes.is_empty()
-        && select.body.compounds.is_empty()
-        && complete_order_sort_collation(
-            db_set, &select.body.head, &select.order_by, select.limit.as_ref(),
-        ).is_some_and(|name| registered_memory_sort_builtin(name, encoding, collations))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -22528,13 +22438,6 @@ fn eval_row_value_comparison_with_left(
         }
         _ => unreachable!(),
     }
-}
-
-fn explicit_comparison_collation<'a>(left: &'a Expr, right: &'a Expr) -> Option<&'a str> {
-    [left, right].into_iter().find_map(|expr| match expr {
-        Expr::Collate { collation, .. } => Some(collation.as_str()),
-        _ => None,
-    })
 }
 
 fn resolve_custom_binary_collation_name<'a>(

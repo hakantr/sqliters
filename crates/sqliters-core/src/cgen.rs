@@ -1076,16 +1076,6 @@ fn is_text_register_observer(name: &str) -> bool {
         .any(|builtin| name.eq_ignore_ascii_case(builtin))
 }
 
-/// The initial schema probe can run before the table catalog is loaded.
-pub(crate) fn has_table_text_register_projection(stmt: Option<&sqliters_syntax::Stmt>) -> bool {
-    use sqliters_syntax::{Expr, ResultColumn, SelectCore, Stmt};
-    let Some(Stmt::Select(select)) = stmt else { return false; };
-    let SelectCore::Select { projection, from: Some(_), .. } = &select.body.head else { return false; };
-    projection.iter().any(|column| matches!(column,
-        ResultColumn::Expr { expr: Expr::FunctionCall { name, .. }, .. }
-            if is_text_register_observer(name.as_str())))
-}
-
 /// A scalar program that can retain the bytes of SQLite text registers.
 #[allow(non_upper_case_globals)]
 pub(crate) fn text_register_read(program: &sqliters_vdbe::vdbeaux::Program) -> bool {
