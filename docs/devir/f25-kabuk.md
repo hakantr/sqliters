@@ -18,7 +18,7 @@ Dal: `f25-kabuk` (worktree `/home/hakan/github/sqliters-f25`). Taban: rd2 (`targ
 
 ## Kalan (öncelik sırasıyla)
 
-A. `shadow_blob_get/read/write` hâlâ `engine::shadow_blob_*_direct` (doğrudan btree). C: `sqlite3_blob_open/reopen/read/write`
+A. (TAMAM, 42745ac5 - aşağıdaki "Oturum 2" bölümüne bakın) `shadow_blob_get/read/write` hâlâ `engine::shadow_blob_*_direct` (doğrudan btree). C: `sqlite3_blob_open/reopen/read/write`
    (fts5_index.c fts5DataRead, rtree.c nodeAcquire). `crates/sqliters-core/src/blob.rs` bugün `Connection`/oturum kilidi üzerinden
    çalışıyor (modül deyiminin içinden çağrılamaz) ve kendisi de vdbeblob.c'nin VDBE programını değil doğrudan btree'yi kullanıyor.
    Yapılacak: blob.rs'in çekirdeğini `ExecContext` üzerinde çalışan bir işleve ayır (açma/yeniden açma/okuma/yazma, handle yok),
@@ -57,3 +57,41 @@ D. rustc'nin bildirdiği, engine.rs içindeki ölü alanlar (VtabReadScan, LiveV
   fts5optimize2 168->295 sn gibi yavaşlamalar yük altında ölçüldü; temiz makinede yeniden ölçülmeli (debug derleme). Saf ölçüm için
   `target/c-ref-runs/ajan-f25-a1` ham çıktıları ve `a1.tsv` (scratchpad/ajan-f25) var.
 - `cargo test -p sqliters-core -p sqliters-ext -p sqliters-types`: 9 başarısızlık, hepsi `rd2-cargo-fails.txt`'te var.
+
+
+## Oturum 2 (42745ac5)
+
+- Performans kontrolü yapıldı (tclsuite debug, JOBS=1, dönüşümlü): gerileme GERÇEK. fts5corrupt2 30 sn (35a00794) -> 64 sn (cd07a037);
+  fts5aa 43 -> ~48 sn. Neden: modül deyimi her çağrıda `nested_prepare_key` (tam `Db` kurulumu + SipHash), SQL çözümleme,
+  `ensure_stmt_vtabs_connected` AST gezisi ve yeni `Vdbe` tahsisi yapıyordu. Düzeltme (C: modül deyimini bir kez hazırlar, sonra
+  sqlite3_reset+step): anahtar doğrudan hash'leniyor, `run_kept_module_statement` (vdbe_host.rs) kalıcı programı çözümleme/hazırlama
+  olmadan çalıştırıyor, kalıcı `Vdbe` `VTabRegistry::module_vms`'te tutulup `rewind()` ile yeniden kullanılıyor. fts5corrupt2 -> 47 sn.
+  Kalan ~%55 fark makinenin C programlarını koşmasından (eskiden doğrudan btree okuması). Daha da inmek için: `Vdbe::new`/`rewind`
+  maliyeti (OpRt tahsisi, `a_mem` temizliği), `Mem::to_value` kopyaları, `shadow_get_rowid` dönüşünde tüm satırın kopyası,
+  `run_module_program` içindeki op taraması (OP_Transaction p1==1 araması her çağrıda `a_op` gezer: Program'a önceden hesaplanmış
+  bayrak koyun). perf kullanımı: `sudo perf record -F 200 -g` (kullanıcı perf izni yok; dwarf çağrı grafiği çalışmadı, düz profil işe yarar).
+- Madde A bitti: `crates/sqliters-core/src/shadow_blob.rs` (vdbeblob.c açma denetimleri, ShadowHint = açık tutulan handle, şema damgasıyla
+  süre dolumu). `engine::shadow_blob_*_direct`, `shadow_locate*`, `shadow_ensure_write`, `shadow_get/put_rowid_direct` silindi.
+- Doğrulama: 314 dosya (l1.txt) rd2 ile karşılaştırıldı, gerileme yok (iyileşmeler: fts5corrupt3/5, rtreefuzz001, fts5interrupt);
+  fts5multiclient yalnız tclsuite'i başka dizine kopyalayınca "script_error" veriyor (kendi ikilisini yan dizinde arıyor), gerçek
+  ikiliyle geçiyor. rtreedoc3 taban çizgide de timeout. cargo test -p sqliters-core -p sqliters-ext: rd2'deki 9 başarısızlık.
+  Tam `cargo test --workspace` koşulmadı.
+
+## Madde B (VACUUM) için çıkarılanlar - BAŞLANMADI
+
+`engine::run_vacuum` (~27210) + `build_vacuum_image` (~26835) C'nin SQL'ini elle taklit ediyor (şema satırlarını okuyup CREATE'leri
+btree seviyesinde çalıştırır, `xfer_copy` ile veriyi kopyalar, `copy_pages_from` ile sayfaları taşır). Yerine `sqlite3RunVacuum`
+portu için gereken parçalar: (1) geçici özel db'yi ATTACH eden bir yol (`ATTACH %Q AS vacuum_%016llx`; bugün `Btree::open_private_temporary`
++ doğrudan `Btree` kullanılıyor, `db_set`'e slot olarak eklenmiyor), (2) `sql_exec_statements` (vdbe_host.rs:1482) ile iç içe
+SELECT/CREATE/INSERT çalıştırma ve `execSql` (satırları CRE/INS önekiyle yeniden çalıştıran sürüm), (3) codegen `Db.init_i_db`,
+`mDbFlags` (DBFLAG_Vacuum/VacuumInto/PreferBuiltin) ve `flags` kaydet/geri yükle, (4) `sqlite3BtreeCopyFile` + hata semantiği
+(`VacuumFail::{Clean,LockRecoveryPending,Poison}` ve `commit_for_vacuum`/`rollback_for_vacuum` korunmalı; ioerr/crash testleri yoklar),
+(5) VACUUM INTO'nun dosya yolu/URI/`reserve=` işleme kodu (run_vacuum içinde elle) C'de ATTACH'in işi (attachFunc). Önerilen sıra:
+önce VACUUM INTO (daha az hata yolu), sonra yerinde VACUUM. Doğrulama: vacuum*.test, vacuumfault, autovacuum*, incrvacuum*, attach*, ioerr*,
+crash* ve dosya-bayt cargo testleri.
+
+## Sıradaki işler (öncelik)
+
+1. B (yukarıdaki plan).
+2. Madde C/D (engine.rs altyapısını taşıma; yönlendirme taklitlerinin kaldırılması).
+3. İsteğe bağlı: modül deyimi performansını (yukarıdaki kalem listesi) iyileştirmek.
