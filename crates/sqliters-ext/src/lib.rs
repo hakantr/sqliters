@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod csv;
+pub mod explain;
 pub mod fts5;
 mod fts5_index;
 mod fts5_tokenize;
@@ -27,6 +28,7 @@ pub use fts5_unicode::{fts5_fold_for_testing, fts5_isalnum_for_testing};
 /// `FTS5_INSTTOKEN_SUBTYPE`: the subtype `fts5_insttoken()` gives its result.
 pub const FTS5_INSTTOKEN_SUBTYPE: u8 = 73;
 pub use csv::CsvModule;
+pub use explain::ExplainModule;
 pub use generate_series::GenerateSeriesModule;
 pub use json_vtab::{JsonEachModule, JsonTreeModule, JsonbEachModule, JsonbTreeModule};
 pub use rtree::{RTreeCoordMode, RTreeModule, eval_rtreedepth, eval_rtreenode, run_rtreecheck};

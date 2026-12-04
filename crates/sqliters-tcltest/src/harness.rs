@@ -10765,6 +10765,7 @@ fn cmd_load_static_extension(
             "csv" => conn
                 .register_module(Arc::new(sqliters_core::CsvModule::new()))
                 .and_then(|()| conn.register_module(Arc::new(sqliters_core::CsvModule::faux_write()))),
+            "explain" => conn.register_module(Arc::new(sqliters_core::ExplainModule)),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
             "stmtrand" => sqliters_core::misc_ext::stmtrand::register_stmtrand(&conn),

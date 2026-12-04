@@ -4082,6 +4082,11 @@ fn run_module_statement_once(
             {
                 return None;
             }
+            // (a module that steps an `EXPLAIN <sql>` statement it prepared - ext/misc/explain.c:
+            // sqlite3_step() on it is sqlite3VdbeList(), one row per instruction)
+            if prog.explain != 0 {
+                return Some(Ok((crate::c_list_rows(&prog, ctx.encoding()), 0)));
+            }
             let unsupported = if prog.read_only {
                 sqliters_vdbe::vdbe::unsupported_reason(&prog)
             } else {
