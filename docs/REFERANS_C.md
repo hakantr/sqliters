@@ -127,3 +127,29 @@ Referans yalnız yukarıdaki adımlarla ve bir commit'le değişir. Ara noktaya 
 Bunların dışında ALTER/FK/RETURNING/WAL/secure_delete ve FTS3/FTS5/R-Tree bozuk kayıt sertleştirmeleri gibi çok sayıda hata düzeltmesi var.
 
 Port sırası ve takibi `docs/YOL_HARITASI.md` → Faz 2'dedir.
+
+## Gerçek sınır duman testi (bellek bütçesi, R+)
+
+Ölçüt: süreç ölmez, `out of memory` / `database or disk is full` döner, sınırdan sonra `PRAGMA integrity_check` `ok` verir. `B=target/debug/sqliters` (`cargo build -j 4 -p sqliters-cli`).
+
+```bash
+# 1) Sert yığın sınırı: C ile aynı ileti ("out of memory"); C'de de: target/sqlite-ref/cbin/sqlite3
+$B t.db "PRAGMA hard_heap_limit=20000000; CREATE TABLE t(a); INSERT INTO t VALUES(1); SELECT length(randomblob(30000000));"
+$B t.db "SELECT count(*) FROM t; PRAGMA integrity_check;"      # 1 / ok
+
+# 2) cgroup bellek sınırı (systemd --user kullanılabilir; sudo gerekmez): sınırın altında bir hard_heap_limit
+systemd-run --user --scope -q -p MemoryMax=64M $B :memory: \
+  "PRAGMA hard_heap_limit=40000000; CREATE TABLE t(a); INSERT INTO t SELECT randomblob(1000000) FROM generate_series(1,100);"
+# beklenen: "out of memory", çıkış kodu 0 (süreç OOM-kill edilmez)
+
+# 3) Sayfa önbelleği sınırı: önbellek sınırı tutar, deyim yine de biter (sayfalar diske taşar)
+/usr/bin/time -f "maxrss=%MKB" $B t.db < iş.sql   # hard_heap_limit=20000000 + cache_size=-500000: maxrss ~41 MB, 400000 satır eklenir
+
+# 4) Gerçek ENOSPC: küçük tmpfs
+sudo mount -t tmpfs -o size=2m tmpfs mnt && sudo chown $USER mnt
+$B mnt/f.db "CREATE TABLE t(a,b); INSERT INTO t SELECT value, randomblob(1000) FROM generate_series(1,5000);"   # "No space left on device"
+$B mnt/f.db "PRAGMA integrity_check;"                          # ok
+sudo umount mnt
+```
+
+2026-12-05 sonuçları: 1) NOMEM ve `ok`; 2) NOMEM, süreç canlı; 3) maxrss 41 MB (sınırsız 255 MB); 4) ENOSPC hatası, `integrity_check` `ok`.
