@@ -797,6 +797,61 @@ pub struct TriggerPrg {
 
 /// The in-memory schema of one database (`struct Schema`: `tblHash`, `idxHash`) as the
 /// generator loads it (`build_tab::sqlite3_init`).
+/// The schema objects of the connection (C's `Schema` of each database: the tables, indexes
+/// and triggers sqlite3InitOne() parsed, with what later statements changed in them - the
+/// columns of a view, the statistics, planner flags). C keeps them for the life of the
+/// schema (`DB_SchemaLoaded`); the port keeps the arenas of the generator run that loaded
+/// them and the next run starts from them while what they were loaded from is unchanged
+/// (`key`). Ids of other objects in the arenas belong to earlier statements and are unused.
+/// A change C's schema of one database took after it was loaded, as the statement that
+/// made it applied it to the objects in memory.
+#[derive(Debug, Clone)]
+pub enum SchemaEvent {
+    /// OP_ParseSchema with a WHERE clause: sqlite3InitCallback() for each row it selected
+    Parse(Vec<crate::build_tab::SchemaRow>),
+    /// OP_DropTable / OP_DropIndex / OP_DropTrigger: sqlite3UnlinkAndDeleteTable / Index /
+    /// Trigger
+    Unlink { opcode: u8, name: String },
+    /// OP_LoadAnalysis: sqlite3AnalysisLoad() with the sqlite_stat1 rows it read
+    LoadAnalysis(Vec<(String, Option<String>, String)>),
+    /// OP_Destroy moved the root page `from` to `to` (auto-vacuum): sqlite3RootPageMoved()
+    RootMoved { from: u32, to: u32 },
+}
+
+/// A position in a database's schema history: the database (an identity the host gives it
+/// for as long as it is attached), C's `iGeneration` of the schema, the number of changes
+/// noted since it was loaded, and a fingerprint of the schema rows there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaPos {
+    pub database: u64,
+    pub generation: u64,
+    pub n_event: usize,
+    pub fingerprint: u64,
+}
+
+#[derive(Default)]
+pub struct SchemaCache {
+    pub key: u64,
+    /// The position in each database's schema history the objects are at
+    /// ([`Host::schema_log_position`])
+    pub(crate) sync: Vec<Option<SchemaPos>>,
+    pub(crate) a_expr: Vec<Expr>,
+    pub(crate) a_list: Vec<ExprList>,
+    pub(crate) a_select: Vec<Select>,
+    pub(crate) a_src: Vec<SrcList>,
+    pub(crate) a_idlist: Vec<IdList>,
+    pub(crate) a_with: Vec<With>,
+    pub(crate) a_win: Vec<Window>,
+    pub(crate) a_tab: Vec<Table>,
+    pub(crate) a_idx: Vec<Index>,
+    pub(crate) a_coll: Vec<Arc<CollSeq>>,
+    pub(crate) a_func: Vec<Arc<FuncDef>>,
+    pub(crate) a_cte_use: Vec<CteUse>,
+    pub(crate) a_upsert: Vec<Upsert>,
+    pub(crate) a_trigger: Vec<Trigger>,
+    pub(crate) a_schema: Vec<SchemaState>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SchemaState {
     /// `DB_SchemaLoaded`
@@ -820,6 +875,10 @@ pub struct SchemaState {
     pub n_trigger_rows: usize,
     /// Triggers whose SQL text the generator could not load: lower-case table name -> reason
     pub bad_trig: std::collections::HashMap<String, &'static str>,
+    /// The virtual tables of this schema as they were loaded: a run that starts from kept
+    /// schema objects ([`SchemaCache`]) connects them again through the connection, from this
+    /// state (C keeps the connected VTable with the table instead)
+    pub vtab_loaded: Vec<(TableId, Table)>,
 }
 
 /// `struct Table` as far as the V1 code generator reads it. Tables come from one adapter
@@ -1318,6 +1377,25 @@ pub trait Host {
     /// (schema load or ANALYZE): C's Index objects of the table then still have the row
     /// estimates `sqlite3CreateIndex()` computed, which differ from the ones of a schema load
     /// when `convertToWithoutRowidTable()` removed redundant PRIMARY KEY columns afterwards.
+    /// The schema objects a generator run left for the connection ([`SchemaCache`]); `None`
+    /// when there are none.
+    fn take_schema_cache(&self) -> Option<Box<SchemaCache>> {
+        None
+    }
+    /// Keeps the schema objects of a generator run for the next one.
+    fn keep_schema_cache(&self, _cache: Box<SchemaCache>) {}
+    /// The position in database `i_db`'s schema history now (see
+    /// [`Self::schema_events_since`]); `None` when the host keeps none.
+    fn schema_log_position(&self, _i_db: usize) -> Option<SchemaPos> {
+        None
+    }
+    /// What happened to C's schema of database `i_db` since `at` (OP_ParseSchema, OP_Drop*,
+    /// OP_LoadAnalysis) and the position after it; `None` when C's schema was cleared since
+    /// (sqlite3SchemaClear: a new generation), is not loaded, or the schema rows changed in
+    /// another way.
+    fn schema_events_since(&self, _i_db: usize, _at: SchemaPos) -> Option<(SchemaPos, Vec<SchemaEvent>)> {
+        None
+    }
     fn created_since_load(&self, _i_db: usize, _name: &str) -> bool {
         false
     }
@@ -1665,6 +1743,13 @@ pub struct Parse<'a> {
     pub init_imposter: bool,
     /// `db->init.imposterTable>=2`: the imposter table is read-only
     pub init_imposter_readonly: bool,
+    /// The key of the schema objects this run adopted or loaded ([`SchemaCache`])
+    pub schema_cache_key: Option<u64>,
+    /// The position in each database's schema history the objects are at
+    pub schema_sync: Vec<Option<SchemaPos>>,
+    /// The lengths of the arenas where the schema objects end (after the last schema load or
+    /// change applied): what follows belongs to the statement and is not kept
+    pub schema_arena_lens: Option<[usize; 14]>,
     /// `db->init.azInit`: type, name and tbl_name of the sqlite_schema row being loaded
     pub init_az: [String; 3],
     /// Why the last schema row failed to load (see `build_tab::init_parse`)
@@ -1857,6 +1942,9 @@ impl<'a> Parse<'a> {
             init_new_tnum: 0,
             init_imposter: false,
             init_imposter_readonly: false,
+            schema_cache_key: None,
+            schema_sync: Vec::new(),
+            schema_arena_lens: None,
             init_az: [String::new(), String::new(), String::new()],
             init_fail: None,
             init_errors: Vec::new(),
@@ -1958,6 +2046,142 @@ impl<'a> Parse<'a> {
     pub fn tab(&self, id: TableId) -> &Table {
         &self.a_tab[id.ix()]
     }
+    /// The key of the schema objects this run starts from or leaves ([`SchemaCache`]): C
+    /// keeps its schema objects whatever the flags, limits, functions or modules of the
+    /// connection become; they are cleared (a new generation of a database's schema,
+    /// [`Host::schema_events_since`]) where C clears them. The text encoding of the schema
+    /// is theirs.
+    pub(crate) fn schema_cache_key(&self) -> u64 {
+        u64::from(self.db.enc)
+    }
+
+    /// Starts from the schema objects an earlier run left (C's `Schema` objects): each
+    /// database's objects take the changes C made to them since (OP_ParseSchema, OP_Drop*,
+    /// OP_LoadAnalysis); a database whose schema C cleared since, or that is not loaded, is
+    /// loaded again (sqlite3ReadSchema). The objects are kept as long as the connection state
+    /// a load reads besides the schema (flags, limits, functions, modules) is unchanged.
+    pub fn adopt_schema_cache(&mut self) {
+        let key = self.schema_cache_key();
+        self.schema_cache_key = Some(key);
+        let Some(c) = self.db.host.take_schema_cache() else { return };
+        if c.key != key {
+            return;
+        }
+        let c = *c;
+        let sync = c.sync;
+        self.a_expr = c.a_expr;
+        self.a_list = c.a_list;
+        self.a_select = c.a_select;
+        self.a_src = c.a_src;
+        self.a_idlist = c.a_idlist;
+        self.a_with = c.a_with;
+        self.a_win = c.a_win;
+        self.a_tab = c.a_tab;
+        self.a_idx = c.a_idx;
+        self.a_coll = c.a_coll;
+        self.a_func = c.a_func;
+        self.a_cte_use = c.a_cte_use;
+        self.a_upsert = c.a_upsert;
+        self.a_trigger = c.a_trigger;
+        self.a_schema = c.a_schema;
+        // (a virtual table is reached through the instance the connection hands this run;
+        // the view a statement was expanding is not busy in the next one)
+        for t in &mut self.a_tab {
+            t.vtab = None;
+            t.view_busy = false;
+            // (sqlite3DeleteTable() at the end of each statement takes back the references
+            // it held)
+            t.n_tab_ref = 1;
+        }
+        for s in &self.a_schema {
+            for (id, t) in &s.vtab_loaded {
+                self.a_tab[id.ix()] = t.clone();
+            }
+        }
+        let n_db = self.db.a_db.len();
+        self.a_schema.truncate(n_db);
+        self.schema_sync = vec![None; n_db];
+        for i in 0..n_db {
+            if i >= self.a_schema.len() {
+                self.a_schema.push(SchemaState::default());
+                continue;
+            }
+            let events = sync.get(i).copied().flatten().and_then(|at| self.db.host.schema_events_since(i, at));
+            match events {
+                Some((at, ev)) if self.a_schema[i].loaded => {
+                    crate::build_tab::apply_schema_events(self, i, ev);
+                    self.schema_sync[i] = Some(at);
+                }
+                _ => self.a_schema[i] = SchemaState::default(),
+            }
+        }
+        self.note_schema_arena_end();
+    }
+
+    /// The schema objects end here in the arenas (see `schema_arena_lens`).
+    pub(crate) fn note_schema_arena_end(&mut self) {
+        self.schema_arena_lens = Some([
+            self.a_expr.len(), self.a_list.len(), self.a_select.len(), self.a_src.len(),
+            self.a_idlist.len(), self.a_with.len(), self.a_win.len(), self.a_tab.len(),
+            self.a_idx.len(), self.a_coll.len(), self.a_func.len(), self.a_cte_use.len(),
+            self.a_upsert.len(), self.a_trigger.len(),
+        ]);
+    }
+
+    /// Leaves the schema objects for the next run (see [`Self::adopt_schema_cache`]), when
+    /// every schema is loaded.
+    pub fn release_schema_cache(&mut self) {
+        let Some(key) = self.schema_cache_key.take() else { return };
+        if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
+            return;
+        }
+        // (sqlite3DeleteReturning, a cleanup of the parse: the RETURNING trigger leaves the
+        // TEMP schema's trigHash)
+        // (no schema trigger has that name: "sqlite_" names are reserved)
+        if let Some(s) = self.a_schema.get_mut(1) {
+            s.trig_hash.remove("sqlite_returning");
+        }
+        // (the statement's objects are not kept)
+        if let Some(l) = self.schema_arena_lens {
+            self.a_expr.truncate(l[0]);
+            self.a_list.truncate(l[1]);
+            self.a_select.truncate(l[2]);
+            self.a_src.truncate(l[3]);
+            self.a_idlist.truncate(l[4]);
+            self.a_with.truncate(l[5]);
+            self.a_win.truncate(l[6]);
+            self.a_tab.truncate(l[7]);
+            self.a_idx.truncate(l[8]);
+            self.a_coll.truncate(l[9]);
+            self.a_func.truncate(l[10]);
+            self.a_cte_use.truncate(l[11]);
+            self.a_upsert.truncate(l[12]);
+            self.a_trigger.truncate(l[13]);
+        }
+        let mut sync = std::mem::take(&mut self.schema_sync);
+        sync.resize(self.a_schema.len(), None);
+        let c = SchemaCache {
+            key,
+            sync,
+            a_expr: std::mem::take(&mut self.a_expr),
+            a_list: std::mem::take(&mut self.a_list),
+            a_select: std::mem::take(&mut self.a_select),
+            a_src: std::mem::take(&mut self.a_src),
+            a_idlist: std::mem::take(&mut self.a_idlist),
+            a_with: std::mem::take(&mut self.a_with),
+            a_win: std::mem::take(&mut self.a_win),
+            a_tab: std::mem::take(&mut self.a_tab),
+            a_idx: std::mem::take(&mut self.a_idx),
+            a_coll: std::mem::take(&mut self.a_coll),
+            a_func: std::mem::take(&mut self.a_func),
+            a_cte_use: std::mem::take(&mut self.a_cte_use),
+            a_upsert: std::mem::take(&mut self.a_upsert),
+            a_trigger: std::mem::take(&mut self.a_trigger),
+            a_schema: std::mem::take(&mut self.a_schema),
+        };
+        self.db.host.keep_schema_cache(Box::new(c));
+    }
+
     #[inline]
     pub fn tabm(&mut self, id: TableId) -> &mut Table {
         debug_assert!(id.nn());

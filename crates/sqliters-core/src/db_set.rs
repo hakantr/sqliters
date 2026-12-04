@@ -134,6 +134,15 @@ pub struct DbSlot {
     /// C's `DB_SchemaLoaded` of this database as far as the engine can tell: a statement that
     /// reads the schema was prepared since the schema was last cleared.
     pub c_loaded: bool,
+    /// The changes C made to its loaded schema of this database since it was loaded
+    /// (OP_ParseSchema, OP_Drop*, OP_LoadAnalysis), each with the catalog fingerprint after
+    /// it ([`DbSlot::catalog_fingerprint`]): the generator's kept schema objects take them
+    /// (`sqliters_codegen::sqliteint::SchemaCache`). Cleared with C's schema.
+    pub(crate) c_schema_log: Vec<(sqliters_codegen::sqliteint::SchemaEvent, u64)>,
+    /// The number of times C's schema of this database was cleared (sqlite3SchemaClear, also
+    /// when it was not loaded): the generator's kept schema objects of the database are loaded
+    /// again after each.
+    pub(crate) c_clear_seq: u64,
     /// `sqlite_stat1` of this database was written by a statement and not read back by ANALYZE
     /// since: C's in-memory statistics may differ from the engine's (which may have re-read
     /// them). C's code generator (the port) then reports the tables of this database as
@@ -194,12 +203,21 @@ pub struct DbSlot {
 
 impl DbSlot {
     /// sqlite3SchemaClear: discard the generator's loaded-schema metadata.
+    /// The generator's kept schema objects of this database are loaded again (a reset of C's
+    /// schema: see `c_clear_seq`).
+    pub(crate) fn note_c_schema_reset(&mut self) {
+        self.c_clear_seq += 1;
+        self.c_schema_log.clear();
+    }
+
     pub(crate) fn c_clear_schema(&mut self) {
+        self.note_c_schema_reset();
         if !self.c_loaded {
             return;
         }
         self.c_generation += 1;
         self.c_loaded = false;
+        self.c_schema_log.clear();
         self.c_stat_dirty = false;
         self.c_stat_rows = None;
         self.c_stat_seen.clear();
@@ -209,6 +227,37 @@ impl DbSlot {
         self.c_rowest_clamped = false;
         self.c_rowest_tables.clear();
         self.c_maybe_reanalyze.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    /// The schema objects of the catalog as one number (their rows; not the statistics): the
+    /// generator's kept objects are only brought up to date by the changes of `c_schema_log`
+    /// while the catalog changed by those alone.
+    pub(crate) fn catalog_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let schema = &self.schema;
+        for t in &schema.tables {
+            (t.schema_rowid, &t.name, t.root_pgno, &t.raw_sql, t.imposter).hash(&mut h);
+        }
+        for ix in &schema.indexes {
+            (ix.schema_rowid, &ix.name, &ix.table_name, ix.root_pgno, &ix.raw_sql).hash(&mut h);
+        }
+        for v in &schema.views {
+            (v.schema_rowid, &v.name, &v.raw_sql).hash(&mut h);
+        }
+        for vt in &schema.virtual_tables {
+            (vt.schema_rowid, &vt.name, &vt.sql).hash(&mut h);
+        }
+        for tr in &schema.triggers {
+            (tr.schema_rowid, &tr.name, &tr.tbl_name, &tr.raw_sql, tr.detached_to_temp).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Notes a change C made to its loaded schema of this database (see `c_schema_log`).
+    pub(crate) fn note_c_schema_event(&mut self, event: sqliters_codegen::sqliteint::SchemaEvent) {
+        let fp = self.catalog_fingerprint();
+        self.c_schema_log.push((event, fp));
     }
 
     /// Reloads `self.schema` from `self.btree` using `self.name` for `SchemaFixer` permanent-view
@@ -295,6 +344,9 @@ pub const SQLITE_HARD_MAX_COLUMN: usize = 32_767;
 /// Connection database array (`db->aDb[0..db->nDb]`) managing `"main"`, lazy `"temp"`, and
 /// attached databases (`2..nDb`).
 pub struct DatabaseSet {
+    /// The generator's schema objects (C's `Schema` of each database, see
+    /// `sqliters_codegen::sqliteint::SchemaCache`): kept between generator runs.
+    pub(crate) c_schema_cache: std::sync::Mutex<Option<Box<sqliters_codegen::sqliteint::SchemaCache>>>,
     slots: Vec<DbSlot>,
     max_attached: usize,
     enable_view: bool,
@@ -434,6 +486,8 @@ impl DatabaseSet {
                 c_generation: 0,
                 late_drop_tx_gen: 0,
                 c_loaded: false,
+                c_schema_log: Vec::new(),
+                c_clear_seq: 0,
                 c_stat_dirty: false,
                 c_stat_rows: None,
                 c_stat_seen: Default::default(),
@@ -457,6 +511,8 @@ impl DatabaseSet {
                 c_generation: 0,
                 late_drop_tx_gen: 0,
                 c_loaded: false,
+                c_schema_log: Vec::new(),
+                c_clear_seq: 0,
                 c_stat_dirty: false,
                 c_stat_rows: None,
                 c_stat_seen: Default::default(),
@@ -485,6 +541,7 @@ impl DatabaseSet {
             open_nofollow: false,
             reset_database: false,
             imposter: None,
+            c_schema_cache: std::sync::Mutex::new(None),
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
             max_column_ceiling: SQLITE_MAX_COLUMN,
             column_limit: SQLITE_MAX_COLUMN,
@@ -1219,6 +1276,13 @@ impl DatabaseSet {
             .filter_map(|&i| self.slots.get(i).map(|slot| slot.name.clone()))
             .collect();
         self.vtab_registry.retire_schemas(Some(&names));
+        // "DbSetProperty(db, iDb, DB_ResetWanted); DbSetProperty(db, 1, DB_ResetWanted)": the
+        // generator's kept objects of both are loaded again
+        for i in [i_db, 1] {
+            if let Some(slot) = self.slots.get_mut(i) {
+                slot.note_c_schema_reset();
+            }
+        }
     }
 
     /// Records stale in-memory schema state left on `state.db_idx` after a late `DROP COLUMN`
@@ -2377,6 +2441,8 @@ impl DatabaseSet {
             c_generation: 0,
             late_drop_tx_gen: 0,
             c_loaded: false,
+            c_schema_log: Vec::new(),
+            c_clear_seq: 0,
             c_stat_dirty: false,
                 c_stat_rows: None,
             c_stat_seen: Default::default(),

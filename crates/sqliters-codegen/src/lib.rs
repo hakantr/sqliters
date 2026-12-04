@@ -98,6 +98,7 @@ pub fn prepare_parse_schema_select(mut db: Db<'_>, z_sql: &str) -> PrepareResult
     db.encoding_fixed = true;
     db.schema_not_loaded = false;
     let mut p = Parse::new(db, z_sql);
+    p.adopt_schema_cache();
     build_tab::sqlite3_init(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let mut res = prepare_result(p);
@@ -117,6 +118,7 @@ pub fn prepare_with_tree_dump(db: Db<'_>, z_sql: &str, want_dump: bool) -> (Prep
     if want_dump {
         p.tree_dump = Some(Vec::new());
     }
+    p.adopt_schema_cache();
     begin_imposter(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let tail = p.z_tail;
@@ -129,6 +131,7 @@ pub fn prepare_with_tree_dump(db: Db<'_>, z_sql: &str, want_dump: bool) -> (Prep
 pub fn prepare_with_where_dump(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize, Vec<String>) {
     let mut p = Parse::new(db, z_sql);
     p.where_dump = Some(Vec::new());
+    p.adopt_schema_cache();
     begin_imposter(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let tail = p.z_tail;
@@ -146,6 +149,7 @@ pub fn schema_dump(db: Db<'_>) -> Vec<String> {
 #[allow(dead_code)]
 fn prepare_tail_plain(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize) {
     let mut p = Parse::new(db, z_sql);
+    p.adopt_schema_cache();
     begin_imposter(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let tail = p.z_tail;
@@ -170,6 +174,12 @@ fn begin_imposter(p: &mut Parse) {
 }
 
 fn prepare_result(mut p: Parse<'_>) -> PrepareResult {
+    let r = prepare_result_of(&mut p);
+    p.release_schema_cache();
+    r
+}
+
+fn prepare_result_of(p: &mut Parse<'_>) -> PrepareResult {
     #[cfg(test)]
     for e in &p.init_errors {
         eprintln!("schema load: {e}");
@@ -207,7 +217,7 @@ fn prepare_result(mut p: Parse<'_>) -> PrepareResult {
         // An empty statement (only white space, comments or ";"): no program.
         return PrepareResult::Unsupported("empty statement");
     }
-    PrepareResult::Program(Box::new(build::sqlite3_vdbe_make_ready(&mut p)))
+    PrepareResult::Program(Box::new(build::sqlite3_vdbe_make_ready(p)))
 }
 
 /// The `EXPLAIN` listing of a program as text lines `addr|opcode|p1|p2|p3|p4|p5|comment`

@@ -626,6 +626,45 @@ impl Host for EngineHost<'_> {
             .and_then(|s| s.c_tbl_hash.clone())
     }
 
+    fn take_schema_cache(&self) -> Option<Box<sqliters_codegen::sqliteint::SchemaCache>> {
+        self.db_set.c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    fn keep_schema_cache(&self, cache: Box<sqliters_codegen::sqliteint::SchemaCache>) {
+        *self.db_set.c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
+    }
+
+    fn schema_log_position(&self, i_db: usize) -> Option<sqliters_codegen::sqliteint::SchemaPos> {
+        let slot = self.db_set.slots().get(i_db)?;
+        Some(sqliters_codegen::sqliteint::SchemaPos {
+            database: slot.schema_instance_id.0,
+            generation: slot.c_clear_seq,
+            n_event: slot.c_schema_log.len(),
+            fingerprint: slot.catalog_fingerprint(),
+        })
+    }
+
+    fn schema_events_since(&self, i_db: usize, at: sqliters_codegen::sqliteint::SchemaPos)
+        -> Option<(sqliters_codegen::sqliteint::SchemaPos, Vec<sqliters_codegen::sqliteint::SchemaEvent>)>
+    {
+        let slot = self.db_set.slots().get(i_db)?;
+        let n = slot.c_schema_log.len();
+        if slot.schema_instance_id.0 != at.database || slot.c_clear_seq != at.generation
+            || !slot.c_loaded || at.n_event > n
+        {
+            return None;
+        }
+        // (the schema rows changed by the noted changes only: otherwise the objects are
+        // loaded again)
+        let expected = if at.n_event < n { slot.c_schema_log[n - 1].1 } else { at.fingerprint };
+        let now = slot.catalog_fingerprint();
+        if expected != now {
+            return None;
+        }
+        let events = slot.c_schema_log[at.n_event..].iter().map(|(e, _)| e.clone()).collect();
+        Some((sqliters_codegen::sqliteint::SchemaPos { n_event: n, fingerprint: now, ..at }, events))
+    }
+
     fn created_since_load(&self, i_db: usize, name: &str) -> bool {
         self.db_set.slots().get(i_db).is_some_and(|s| s.c_incremental.contains(name))
     }
@@ -860,14 +899,9 @@ impl Host for EngineHost<'_> {
         }
     }
 
-    fn table_unsupported(&self, i_db: usize, name: &str) -> Option<&'static str> {
-        // C's in-memory statistics are not known to be the engine's (see DbSlot)
-        let slot = self.db_set.slots().get(i_db)?;
-        if slot.c_stat_stale.contains(name) {
-            Some("table whose removed sqlite_stat1 rows C still remembers")
-        } else {
-            None
-        }
+    fn table_unsupported(&self, _i_db: usize, _name: &str) -> Option<&'static str> {
+        // (the generator's schema objects keep the statistics C keeps: SchemaCache)
+        None
     }
 }
 

@@ -186,3 +186,10 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **CLI betikleri:** d15 ile aynı (misc001 3, misc003 1, misc004 12, if.sql 3 hata).
 - **`cargo test`:** 52 başarısızlık (d15: 56). Yeni yok; düzelenler: collation v2 yıkıcı sırası (fb0a577) ve feature birleşmesine bağlanan üç test (05b5f92).
 - **Ham sonuçlar:** `target/c-ref-runs/d16/`, `d16.tsv`, `d16-routes.md`, `d16-cargo-test.log`; ikililer `target/c-ref-runs/bin/d16/`.
+
+## ne3 — motor kapalı ölçüm (2026-12-04, `fdca98e`, `SQLITERS_NO_ENGINE=1`)
+
+- **Bağımlılık:** C ile tam eşit dosya 872 (ne2: 855; d16 normal: 876). Motora bağlı 4 dosya: analyze, analyzeC, existsexpr2 (silinmiş sqlite_stat1 satırları) ve pragma4 (`table_list`). Düşüş görülen 7 dosya.
+- **Nedenler** (deyim): silinmiş stat1 satırları 7, Explain 4 (aynı neden), yüklenemeyen şema metni 2, table_list 1. Modül SQL'i bu sayaca girmiyor (ayrıca "module sql: <tür>").
+- **Sonra:** P-01 (üretecin kalıcı şeması) dördünü de kapattı. P-01'in tam koşusu p01c (`target/c-ref-runs/p01c.tsv`): 877 dosya C ile tam eşit (d16: 876; kazanılan trustschema1, kaybedilen yok), `cargo test` 52 başarısızlık (yeni yok), dosya sürelerinin toplamı 19285 → 18243 sn (table 116 → 44, e_fkey 394 → 122). Sayılan deyim düşüşü yalnız gencol1-15.20 ve corruptC'deki "yüklenemeyen şema metni".
+- **Ham sonuçlar:** `target/c-ref-runs/ne3/`, `ne3.tsv`.

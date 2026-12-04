@@ -4757,14 +4757,15 @@ fn where_omit_noop_join(p: &Parse, w: &mut WhereInfo, mut not_ready: Bitmask) ->
 /// generator that builds the filter at the right moment.
 /// `pTab->tabFlags |= TF_MaybeReanalyze` on C's live table (which only "PRAGMA optimize"
 /// reads): the connection records it, since the generator's tables last one prepare.
-fn note_maybe_reanalyze(p: &Parse, tab: TableId) {
+fn note_maybe_reanalyze(p: &mut Parse, tab: TableId) {
+    p.tabm(tab).tab_flags |= TF_MaybeReanalyze;
     let t = p.tab(tab);
     if t.i_db >= 0 {
         p.db.host.note_maybe_reanalyze(t.i_db as usize, &t.z_name);
     }
 }
 
-fn where_check_if_bloom_filter_is_useful(p: &Parse, w: &mut WhereInfo) {
+fn where_check_if_bloom_filter_is_useful(p: &mut Parse, w: &mut WhereInfo) {
     let mut n_search: LogEst = 0;
     for i in 0..w.n_level as usize {
         let k = w.a[i].p_w_loop;

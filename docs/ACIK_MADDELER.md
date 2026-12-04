@@ -82,7 +82,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - C'nin sırası: `sqlite3PagerOkToChangeJournalMode` → WAL'a giriş/çıkışta `sqlite3PagerCloseWal` → `sqlite3BtreeSetVersion` (işlem + sayfa 1 baytları 18/19) → `sqlite3PagerSetJournalMode`. İşlem, deyimin `sqlite3VdbeHalt` commit'inde biter.
   - Port edilecekler: bu fonksiyonlar pager/btree'de C'deki adlarıyla; sahneleme ve `coordinated_journal_mode` kalkar. Testler: jrnlmode*, wal*, e_walckpt, attach4.
 
-- [ ] **C-33 Şema yüklendikten sonra kaydedilen fonksiyon şema ifadelerini değiştiriyor (P-01'in davranış sonucu).**
+- [x] **C-33 Şema yüklendikten sonra kaydedilen fonksiyon şema ifadelerini değiştiriyor (P-01'in davranış sonucu).** Kapandı (COMMIT_P01): şema nesneleri C'deki gibi bir kez ayrıştırılıp saklanıyor; trustschema1 C ile aynı.
   - C şemayı bir kez ayrıştırır. Yükleme anında kayıtlı olmayan bir fonksiyon (`no_such_func`, `init.busy`'de hata değil) sonradan kaydedilince ifade yalnız kod üretiminde denetlenir (`sqlite3ExprFunctionUsable`, EP_FromDDL; trunk 40fed3d).
   - Rust her hazırlamada şemayı yeniden ayrıştırdığı için fonksiyonu o anki haliyle görüyor. DIRECTONLY ise yeniden ayrıştırma hata veriyor ("schema object whose SQL text the generator could not load") ve deyim motora düşüyor.
   - Test: trustschema1-5.1 (C hata veriyor, Rust INSERT'i yapıyor). Kalıcı şema (P-01) ile kapanır.
@@ -115,7 +115,12 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
   - En küçük örnek: `CREATE TABLE t(v); CREATE INDEX tv ON t(v);`, ardından 2000 satır `INSERT INTO t SELECT x%7 FROM ...`. 5. sayfada 3 bayt fark var. 1000 satırda fark yok.
   - Muhtemel yer: btree.c'de ortadan bölünen eklemeler (`balance_nonroot` → `editPage` / `pageFreeArray` / `dropCell`'in işaretçi kaydırması). d9 öncesinden beri var (2026-12-03'te bulundu).
 
-- [ ] **P-01 Kod üretecinin şeması deyimler arasında kalıcı değil.** C şemayı bağlantı boyunca bir kez ayrıştırır (`DB_SchemaLoaded`). Rust kod üreteci ise her hazırlamada bütün `sqlite_schema` satırlarını yeniden ayrıştırıyor (`build_tab::init_parse`). Çok tablolu şemalarda her deyim O(n) oluyor; table.test (2000 tablo) d1'de 59 s, d2'de 110 s. Faz 7'de kalıcı şema (C'nin `Schema` nesnesi) port edilecek.
+- [x] **P-01 Kod üretecinin şeması deyimler arasında kalıcı değil.** C şemayı bağlantı boyunca bir kez ayrıştırır (`DB_SchemaLoaded`). Rust kod üreteci her hazırlamada bütün `sqlite_schema` satırlarını yeniden ayrıştırıyordu; table.test (2000 tablo) d16'da 116 sn.
+  - Kapandı (COMMIT_P01): üretecin şema nesneleri (`sqliteint::SchemaCache`: arenalar ve `SchemaState`) bağlantıda saklanıyor.
+  - Her veritabanı yuvası C'nin yüklü şemasına yaptığı değişikliklerin günlüğünü tutuyor (`DbSlot::c_schema_log`): `OP_ParseSchema`'nın seçtiği satırlar (`sqlite3InitCallback`), `OP_Drop*` (`sqlite3UnlinkAndDelete*`), `OP_LoadAnalysis` (okuduğu stat1 satırlarıyla `sqlite3AnalysisLoad`) ve `OP_Destroy`'un kök taşıması (`sqlite3RootPageMoved`). Sonraki hazırlama yalnız bunları uyguluyor.
+  - Yeniden yükleme C'nin yaptığı yerde: `sqlite3SchemaClear` (yeni nesil) ya da şema yüklü değilken. Katalog günlük dışında değişmişse (parmak izi) güvenlik için yeniden yükleme.
+  - Sonuçlar: table.test 116 → 44 sn; "silinmiş sqlite_stat1 satırları" reddi ve `table_list`'in gizli görünüm reddi kalktı, C-33 kapandı.
+  - Kalan temizlik: yalnız taze yüklemede anlamı kalan taklitler (`c_stat_*`, `tbl_hash_log` tekrarı, `created_since_load`, `maybe_reanalyze_tables`, `rowest_clamped*`) sonraki adımda silinecek.
 - [ ] **P-02 rtree4.test C'de 75 sn, Rust'ta ~1000 sn.** (`aggorderby` ve `sqllimits1`'in yavaşlığı koşucunun karesel `lappend`'inden geliyordu; 2026-12-03'te düzeldi: 973 → 8 sn, 565 → 98 sn.) rtree4 her sorguyu farklı sabitlerle yazıyor, yani yüz binden fazla ayrı deyim hazırlanıyor. Maliyet büyük olasılıkla hazırlamadan geliyor (P-01; ayrıca motor ve C derlemesi iki kez yapılıyor). Faz 7'de ölçülecek.
 
 ## T — Trunk farkları (Faz 2'de port edilecek)

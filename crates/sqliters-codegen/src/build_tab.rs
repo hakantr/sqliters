@@ -2211,6 +2211,17 @@ fn too_many_schema_objects(p: &mut Parse, i_db: usize, rc: i32) -> bool {
 }
 
 fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
+    init_one(p, i_db);
+    // (the schema objects end here: SchemaCache)
+    p.note_schema_arena_end();
+}
+
+fn init_one(p: &mut Parse, i_db: usize) {
+    // (the position in the schema history this load is at, SchemaCache)
+    if p.schema_sync.len() <= i_db {
+        p.schema_sync.resize(i_db + 1, None);
+    }
+    p.schema_sync[i_db] = p.db.host.schema_log_position(i_db);
     // Construct the in-memory representation schema tables (sqlite_schema or
     // sqlite_temp_schema) by invoking the parser directly. The appropriate table definition
     // is created by the parser.
@@ -2297,27 +2308,26 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
         if std::env::var_os("SQLITERS_CG_HASHDBG").is_some() {
             eprintln!("tblhash {i_db}: base {base:?} events {events:?}");
         }
-        let mut h: crate::trigger::CHash<()> = crate::trigger::CHash::default();
-        h.insert(schema_tab, ());
+        // (the hash itself, with its keys and buckets: later inserts and removes act on it as
+        // in C)
+        let mut order: crate::trigger::CHash<TableId> = crate::trigger::CHash::default();
+        order.insert(schema_tab, TableId::NULL);
         for n in &base {
-            h.insert(n, ());
+            order.insert(n, TableId::NULL);
         }
         for (ins, n) in &events {
             if *ins {
-                h.insert(n, ());
+                order.insert(n, TableId::NULL);
             } else {
-                h.remove(n);
+                order.remove(n);
             }
         }
-        let mut order: crate::trigger::CHash<TableId> = crate::trigger::CHash::default();
-        let names = h.keys();
-        let mut ids = Vec::new();
-        for n in names {
-            if let Some(&t) = p.a_schema[i_db].tbl_hash.get(&n.to_ascii_lowercase()) {
-                ids.push(t);
+        for n in order.keys() {
+            match p.a_schema[i_db].tbl_hash.get(&n.to_ascii_lowercase()) {
+                Some(&t) => order.insert(&n, t),
+                None => order.remove(&n),
             }
         }
-        order.set_order(ids);
         p.a_schema[i_db].tbl_order = order;
     }
     for t in std::mem::take(&mut p.a_schema[i_db].triggers) {
@@ -2326,6 +2336,132 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
         }
     }
     p.a_schema[i_db].loaded = true;
+}
+
+/// The changes C made to the loaded schema of database `i_db` (see
+/// [`crate::sqliteint::SchemaEvent`]), applied to the objects of this run.
+pub(crate) fn apply_schema_events(p: &mut Parse, i_db: usize, events: Vec<crate::sqliteint::SchemaEvent>) {
+    use crate::sqliteint::SchemaEvent;
+    for ev in events {
+        match ev {
+            SchemaEvent::Parse(rows) => {
+                // (OP_ParseSchema: "db->init.busy = 1; ... sqlite3_exec(db, zSql,
+                // sqlite3InitCallback, &initData, 0)")
+                for row in &rows {
+                    sqlite3_init_callback(p, i_db, row);
+                }
+                for t in std::mem::take(&mut p.a_schema[i_db].triggers) {
+                    if let Some(&tab) = p.a_schema[i_db].tbl_hash.get(&t) {
+                        p.tabm(tab).has_trigger = true;
+                    }
+                }
+            }
+            SchemaEvent::Unlink { opcode, name } => match opcode {
+                sqliters_vdbe::opcodes::OP_DropTable => unlink_and_delete_table(p, i_db, &name),
+                sqliters_vdbe::opcodes::OP_DropIndex => unlink_and_delete_index(p, i_db, &name),
+                _ => unlink_and_delete_trigger(p, i_db, &name),
+            },
+            SchemaEvent::LoadAnalysis(rows) => analysis_load_rows(p, i_db, &rows),
+            SchemaEvent::RootMoved { from, to } => root_page_moved(p, i_db, from, to),
+        }
+    }
+}
+
+/// `sqlite3RootPageMoved(db, iDb, iFrom, iTo)`: the tables and indexes of the schema rooted
+/// at page `i_from` are rooted at `i_to` now.
+fn root_page_moved(p: &mut Parse, i_db: usize, i_from: u32, i_to: u32) {
+    let tabs: Vec<TableId> = p.a_schema[i_db].tbl_hash.values().copied().collect();
+    for tab in tabs {
+        if p.tab(tab).tnum == i_from {
+            p.tabm(tab).tnum = i_to;
+        }
+    }
+    let idxs: Vec<IndexId> = p.a_schema[i_db].idx_hash.values().copied().collect();
+    for ix in idxs {
+        if p.idx(ix).tnum == i_from {
+            p.idxm(ix).tnum = i_to;
+        }
+    }
+    for (_, t) in &mut p.a_schema[i_db].vtab_loaded {
+        if t.tnum == i_from {
+            t.tnum = i_to;
+        }
+    }
+}
+
+/// `sqlite3UnlinkAndDeleteTable(db, iDb, zTabName)`: the table leaves tblHash;
+/// sqlite3DeleteTable() takes its indexes out of idxHash.
+fn unlink_and_delete_table(p: &mut Parse, i_db: usize, z_tab_name: &str) {
+    let key = z_tab_name.to_ascii_lowercase();
+    let Some(tab) = p.a_schema[i_db].tbl_hash.remove(&key) else { return };
+    p.a_schema[i_db].tbl_order.remove(z_tab_name);
+    for ix in p.tab(tab).p_index.clone() {
+        let zn = p.idx(ix).z_name.to_ascii_lowercase();
+        if p.a_schema[i_db].idx_hash.get(&zn) == Some(&ix) {
+            p.a_schema[i_db].idx_hash.remove(&zn);
+        }
+    }
+    p.a_schema[i_db].bad.remove(&key);
+    p.a_schema[i_db].bad_trig.remove(&key);
+    p.a_schema[i_db].vtab_loaded.retain(|(t, _)| *t != tab);
+}
+
+/// `sqlite3UnlinkAndDeleteIndex(db, iDb, zIdxName)`: the index leaves idxHash and the index
+/// list of its table.
+fn unlink_and_delete_index(p: &mut Parse, i_db: usize, z_idx_name: &str) {
+    let key = z_idx_name.to_ascii_lowercase();
+    let Some(ix) = p.a_schema[i_db].idx_hash.remove(&key) else { return };
+    let tab = p.idx(ix).p_table;
+    if tab.nn() {
+        p.tabm(tab).p_index.retain(|&i| i != ix);
+    }
+    p.a_schema[i_db].bad.remove(&key);
+}
+
+/// `sqlite3UnlinkAndDeleteTrigger(db, iDb, zName)`: the trigger leaves trigHash and, when it
+/// is in the schema of its table, the trigger list of the table.
+fn unlink_and_delete_trigger(p: &mut Parse, i_db: usize, z_name: &str) {
+    let Some(id) = p.a_schema[i_db].trig_hash.find(z_name) else { return };
+    p.a_schema[i_db].trig_hash.remove(z_name);
+    let (same, table, tab_schema) = {
+        let t = p.trig(id);
+        (t.i_schema == t.i_tab_schema, t.table.to_ascii_lowercase(), t.i_tab_schema)
+    };
+    if same
+        && let Some(&tab) = p.a_schema.get(tab_schema as usize).and_then(|s| s.tbl_hash.get(&table))
+    {
+        p.tabm(tab).p_trigger.retain(|&t| t != id);
+    }
+    p.a_schema[i_db].n_trigger_rows = p.a_schema[i_db].n_trigger_rows.saturating_sub(1);
+}
+
+/// `sqlite3AnalysisLoad(db, iDb)` on the loaded schema: "Clear any prior statistics", load
+/// the rows of sqlite_stat1 (`rows`, as OP_LoadAnalysis read them), then "Set appropriate
+/// defaults on all indexes not in the sqlite_stat1 table".
+fn analysis_load_rows(p: &mut Parse, i_db: usize, rows: &[(String, Option<String>, String)]) {
+    let tabs: Vec<TableId> = p.a_schema[i_db].tbl_hash.values().copied().collect();
+    for tab in tabs {
+        p.tabm(tab).tab_flags &= !TF_HasStat1;
+    }
+    let idxs: Vec<IndexId> = p.a_schema[i_db].idx_hash.values().copied().collect();
+    for &ix in &idxs {
+        p.idxm(ix).has_stat1 = false;
+    }
+    let has_stat1 = p.a_schema[i_db].tbl_hash.get("sqlite_stat1").is_some_and(|&t| p.tab(t).is_ordinary());
+    if has_stat1 {
+        for (tbl, idx, stat) in rows {
+            analysis_loader(p, i_db, tbl, idx.as_deref(), stat);
+        }
+    }
+    let idxs: Vec<IndexId> = p.a_schema[i_db].idx_hash.values().copied().collect();
+    for ix in idxs {
+        if !p.idx(ix).has_stat1 {
+            let tab = p.idx(ix).p_table;
+            let mut n = p.tab(tab).n_row_log_est;
+            sqlite3_default_row_est(p.idxm(ix), &mut n);
+            p.tabm(tab).n_row_log_est = n;
+        }
+    }
 }
 
 /// `corruptSchema(pData, azObj, zExtra)` of a checking load: the first error is kept.

@@ -305,6 +305,9 @@ pub fn sqlite3_vtab_finish_parse(p: &mut Parse, _end: Option<&Token>) {
         p.a_schema[i_db].tbl_hash.insert(key, tab);
         let zn = p.tab(tab).z_name.clone();
         p.a_schema[i_db].tbl_order.insert(&zn, tab);
+        // (the table as loaded, before a statement connects it: see SchemaState::vtab_loaded)
+        let loaded = p.tab(tab).clone();
+        p.a_schema[i_db].vtab_loaded.push((tab, loaded));
         p.p_new_table = TableId::NULL;
     }
 }
