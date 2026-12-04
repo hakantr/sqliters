@@ -64,26 +64,31 @@ fn explain_pragma_checks_that_the_named_btree_exists_before_lookup() {
 }
 
 #[test]
-fn table_list_does_not_approximate_a_hidden_views_initialization_history() {
+fn table_list_reports_a_hidden_views_columns_as_c_initialized_them() {
+    // C reports nCol=0 for a view the dummy SELECT of table_list cannot reach (its name is
+    // hidden by main.t) before a statement used it, and its columns afterwards: the schema
+    // objects keep them.
+    let sql = "ATTACH ':memory:' AS aux; CREATE TABLE t(a); CREATE VIEW aux.t AS SELECT 1 AS x, 2 AS y; \
+               PRAGMA aux.table_list; SELECT * FROM aux.t; PRAGMA aux.table_list;";
+    let c = Command::new("sqlite3").args([":memory:", sql]).output().unwrap();
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "ATTACH ':memory:' AS aux; CREATE TABLE t(a); CREATE VIEW aux.t AS SELECT 1 AS x, 2 AS y;",
     )
     .unwrap();
-    for initialized in [false, true] {
-        if initialized {
-            conn.query("SELECT * FROM aux.t", &[]).unwrap();
+    let mut out = String::new();
+    let mut list = |conn: &Connection, out: &mut String| {
+        for row in conn.query("PRAGMA aux.table_list", &[]).unwrap().rows {
+            let v: Vec<String> = row.values().iter().map(|v| v.to_text_lossy()).collect();
+            out.push_str(&v.join("|"));
+            out.push('\n');
         }
-        // C reports nCol=0 before the view is used and nCol=2 afterwards.
-        // This history is not represented by the schema adapter yet.
-        let error = conn
-            .c_generated_program("PRAGMA aux.table_list")
-            .unwrap_err();
-        assert!(
-            error.starts_with("unsupported: PRAGMA table_list hidden view"),
-            "{error}"
-        );
-    }
+    };
+    list(&conn, &mut out);
+    out.push_str("1|2\n");
+    conn.query("SELECT * FROM aux.t", &[]).unwrap();
+    list(&conn, &mut out);
+    assert_eq!(out, String::from_utf8(c.stdout).unwrap());
 }
 
 #[test]

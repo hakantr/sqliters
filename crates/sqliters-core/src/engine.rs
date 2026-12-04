@@ -2079,6 +2079,8 @@ pub(crate) fn stmt_loads_schema_on_prepare(stmt: &Stmt) -> bool {
             if matches!(
                 name.to_ascii_uppercase().as_str(),
                 "AUTO_VACUUM" | "INCREMENTAL_VACUUM" | "DEFAULT_CACHE_SIZE" | "CACHE_SIZE" | "SYNCHRONOUS"
+                    // (PragFlg_NeedSchema: pragma.c reads the schema before coding it)
+                    | "TABLE_LIST"
             )
     )
 }
@@ -2196,7 +2198,8 @@ pub(crate) fn classify_stmt_category(stmt: &Stmt) -> StmtCategory {
             "TABLE_INFO" | "TABLE_XINFO" if value.is_none() => StmtCategory::NoLockPragma,
             "INTEGRITY_CHECK" | "QUICK_CHECK" | "PAGE_COUNT" | "MAX_PAGE_COUNT"
             | "FREELIST_COUNT" | "FOREIGN_KEY_LIST" | "FOREIGN_KEY_CHECK" | "TABLE_INFO"
-            | "TABLE_XINFO" | "INDEX_LIST" | "INDEX_INFO" | "INDEX_XINFO" | "DATA_VERSION" => StmtCategory::Read,
+            | "TABLE_XINFO" | "INDEX_LIST" | "INDEX_INFO" | "INDEX_XINFO" | "DATA_VERSION"
+            | "TABLE_LIST" => StmtCategory::Read,
             "INCREMENTAL_VACUUM" => StmtCategory::IncrementalVacuum,
             "USER_VERSION" | "APPLICATION_ID" | "DEFAULT_CACHE_SIZE" | "SCHEMA_VERSION" => {
                 if value.is_some() {

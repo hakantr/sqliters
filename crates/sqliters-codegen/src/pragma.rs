@@ -879,12 +879,6 @@ fn table_list(p: &mut Parse, right: Option<&str>, z_db: Option<&str>) {
             };
             let name = p.tab(tab).z_name.clone();
             let resolved = sqlite3_locate_table(p, 0, &name, None);
-            if resolved.nn() && resolved != tab {
-                // C can also retain columns initialized by an earlier use of this
-                // hidden view. Schema SQL alone does not represent that history.
-                p.not_supported("PRAGMA table_list hidden view initialization history (V6b)");
-                return;
-            }
             // "(void)sqlite3_prepare_v3(db, zSql, -1, SQLITE_PREPARE_DONT_LOG, &pDummy, 0)": a
             // statement of its own, whose error is dropped; a view that cannot be resolved
             // keeps nCol at 0 (viewGetColumnNames: "if( pSelTab==0 ){ pTable->nCol = 0;")
