@@ -87,8 +87,8 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d20 koşuyor |
 | `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: süre ölçümü, blob API (`sqlite3_blob_*`), VACUUM portu, altyapının taşınması, Y-10 | `docs/devir/f25-kabuk.md` | Ajan A2 çalışıyor (1. tur e3f9b8f'ye kadar birleşik) |
-| `/home/hakan/github/sqliters-wt` | `bellek-butce` | Bellek bütçesi (R+): geçici kayıtlar, `pTmpSpace`, `Mem` tamponları ve diğer C noktaları | `docs/devir/bellek-butce.md` | Ajan C2 çalışıyor (1. dilim 1631136'ya kadar birleşik) |
-| (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: Y-11, quota, ext/misc uzantıları, nolock/immutable URI | `docs/devir/ajan-tcl.md` | 2 tur birleşik (e027a73); yuva boşalınca devam |
+| `/home/hakan/github/sqliters-wt` | `ajan-tcl` | testfixture: Y-11 (ext→vfs bağımlılığı), Y-12 (G/Ç iletileri), quota, ext/misc uzantıları, `-mxpathname`, nolock/immutable URI | `docs/devir/ajan-tcl.md` | Ajan B3 çalışıyor |
+| (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): sıralayıcı okuyucu tamponları, aMemory, `nZero`/zeroblob (zeroblob-7.5 kaydı geçiciye alınacak: port'un eksiği, Rust'ın yapısı değil), CACHE_USED, bağlantı sayacı, release ölçümü | `docs/devir/bellek-butce.md` | 2. dilim bitti (29ffa53), d20'den sonra birleştirilecek; yuva boşalınca devam |
 
 ## Verilen kararlar (son)
 
