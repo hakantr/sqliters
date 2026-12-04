@@ -315,6 +315,8 @@ struct PmaDiskReader {
     end: u64,
     buffer_start: u64,
     buffer: Vec<u8>,
+    /// The budget share of `buffer` (`PmaReader.aBuffer = sqlite3Malloc(pgsz)`).
+    buffer_guard: sqliters_types::membudget::MemGuard,
     page_size: usize,
 }
 
@@ -323,7 +325,7 @@ impl PmaDiskReader {
         let mapping = map.fetch(file, end)?;
         Ok(Self { mapping, worker_mapping: matches!(map, PmaMap::Worker(_)),
             file: Arc::clone(file), offset: start, end, buffer_start: start,
-            buffer: Vec::new(), page_size })
+            buffer: Vec::new(), buffer_guard: sqliters_types::membudget::MemGuard::none(), page_size })
     }
 
     fn read_exact(&mut self, mut output: &mut [u8]) -> SqlResult<()> {
@@ -345,6 +347,15 @@ impl PmaDiskReader {
         while !output.is_empty() {
             let offset = (self.offset - self.buffer_start) as usize;
             if offset >= self.buffer.len() {
+                if self.buffer_guard.bytes() == 0 {
+                    // vdbePmaReaderSeek(): "pReadr->aBuffer = (u8*)sqlite3Malloc(pgsz); if(
+                    // !pReadr->aBuffer ) return SQLITE_NOMEM_BKPT;"
+                    self.buffer_guard = sqliters_types::membudget::charge(
+                        self.page_size.max(1),
+                        sqliters_types::membudget::Kind::Heap,
+                    )
+                    .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+                }
                 let page = self.page_size as u64;
                 let count = ((self.end - self.offset).min(page - self.offset % page)) as usize;
                 self.buffer.resize(count, 0);
@@ -870,6 +881,14 @@ pub struct VdbeSorter {
     use_a_memory: bool,
     /// `iMemory`
     i_memory: i64,
+    /// `nMemory`: the size of the `list.aMemory` allocation
+    n_memory: i64,
+    /// The budget share of `list.aMemory` (`sqlite3Malloc(pgsz)` in `sqlite3VdbeSorterInit`,
+    /// `sqlite3Realloc` in `vdbeSorterWrite`); the port keeps the records themselves in
+    /// `list`, this share stands for their bytes.
+    a_memory_guard: sqliters_types::membudget::MemGuard,
+    /// `pgsz` of the connection (`VdbeSorter.pgsz`)
+    pgsz: i64,
     /// `list.szPMA`
     sz_pma: i64,
     /// `list.pList` in insertion order (C's list has the newest record at its head)
@@ -957,6 +976,9 @@ impl VdbeSorter {
             mx_pma_size: 0,
             use_a_memory: false,
             i_memory: 0,
+            n_memory: pgsz.max(1),
+            a_memory_guard: sqliters_types::membudget::MemGuard::none(),
+            pgsz,
             sz_pma: 0,
             list: Vec::new(),
             list_guards: Vec::new(),
@@ -996,6 +1018,17 @@ impl VdbeSorter {
             s.use_a_memory = true;
         }
         s
+    }
+
+    /// The rest of `sqlite3VdbeSorterInit()`: "pSorter->nMemory = pgsz;
+    /// pSorter->list.aMemory = (u8*)sqlite3Malloc(pgsz); if( !pSorter->list.aMemory )
+    /// rc = SQLITE_NOMEM_BKPT;" (malloc is charged, so it can fail: [`Self::init`] cannot).
+    pub fn alloc_a_memory(&mut self) -> SqlResult<()> {
+        if self.use_a_memory {
+            self.a_memory_guard = sqliters_types::membudget::charge(self.pgsz.max(1) as usize, sqliters_types::membudget::Kind::Heap)
+                .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+        }
+        Ok(())
     }
 
     /// `vdbeSorterMerge(pTask, p1, p2)`: merges two sorted lists; on a tie the record of
@@ -1108,6 +1141,7 @@ impl VdbeSorter {
         // vdbeSorterWrite(): "pNew = (SorterRecord*)sqlite3Malloc(nReq)" (the one buffer of the
         // `aMemory` mode is not a per-record allocation)
         let guard = if self.use_a_memory {
+            // (the bytes of the record are part of `list.aMemory`: see below)
             sqliters_types::membudget::MemGuard::none()
         } else {
             sqliters_types::membudget::charge(
@@ -1139,6 +1173,28 @@ impl VdbeSorter {
         self.sz_pma += n_pma;
         self.largest_pma_record = self.largest_pma_record.max(n_pma as usize);
         if self.use_a_memory {
+            // "int nMin = pSorter->iMemory + nReq; if( nMin>pSorter->nMemory ){ ... nNew = 2 *
+            //  nMemory; while( nNew < nMin ) nNew = nNew*2; if( nNew > mxPmaSize ) nNew =
+            //  mxPmaSize; if( nNew < nMin ) nNew = nMin; aNew = sqlite3Realloc(aMemory, nNew);
+            //  if( !aNew ) return SQLITE_NOMEM_BKPT;"
+            let n_min = self.i_memory + n_req;
+            if n_min > self.n_memory {
+                let mut n_new = 2 * self.n_memory;
+                while n_new < n_min {
+                    n_new *= 2;
+                }
+                if n_new > self.mx_pma_size {
+                    n_new = self.mx_pma_size;
+                }
+                if n_new < n_min {
+                    n_new = n_min;
+                }
+                self.a_memory_guard =
+                    sqliters_types::membudget::charge(n_new as usize, sqliters_types::membudget::Kind::Heap).map_err(|_| {
+                        SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str())
+                    })?;
+                self.n_memory = n_new;
+            }
             // ROUND8(nReq)
             self.i_memory += (n_req + 7) & !7;
         }
