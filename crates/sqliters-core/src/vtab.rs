@@ -1484,6 +1484,13 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         Ok(Some((pager.page_size(), pager.page_count(), pager.lock_byte_page())))
     }
 
+    fn dbstat_btree_rows(&mut self, i_db: usize, root: u32, is_agg: bool) -> Result<Vec<Vec<Value>>> {
+        let db_id = DatabaseId(i_db);
+        // (the statement's transaction on the database: sqlite3VtabUsesAllSchemas)
+        self.ctx.ensure_read_db(db_id, false)?;
+        dbstat_btree_rows(self.ctx.db_set, db_id, root, is_agg)
+    }
+
     fn db_read_page(&mut self, i_db: usize, pgno: u32) -> Result<Vec<u8>> {
         let db_id = DatabaseId(i_db);
         self.ctx.ensure_read_db(db_id, false)?;
@@ -3863,12 +3870,8 @@ impl VirtualCursor for DbStatCursor {
             let name = r.first().cloned().unwrap_or(Value::Null);
             // (u32)sqlite3_column_int64(pCsr->pStmt, 1)
             let root = r.get(1).map_or(0, Value::to_integer_lossy) as u32;
-            let walk_sql = format!(
-                "PRAGMA \"{}\".__sqliters_internal_dbstat('{}:{root}')",
-                schema.replace('"', "\"\""),
-                u8::from(is_agg)
-            );
-            for w in ctx.query_sql(&walk_sql, &[])? {
+            let i_db = ctx.find_db_name(&schema).unwrap_or(0);
+            for w in ctx.dbstat_btree_rows(i_db, root, is_agg)? {
                 match w.first().map(Value::to_text_lossy).as_deref() {
                     Some("row") => {
                         let mut row = Vec::with_capacity(12);
@@ -3932,7 +3935,7 @@ impl VirtualCursor for DbStatCursor {
     }
 }
 
-/// The columns of the engine's internal dbstat walk (`PRAGMA __sqliters_internal_dbstat`).
+/// The columns of a row of the dbstat walk ([`dbstat_btree_rows`]).
 pub const DBSTAT_WALK_COLUMNS: [&str; 11] =
     ["kind", "path", "pageno", "pagetype", "ncell", "payload", "unused", "mx_payload", "pgoffset", "pgsize", "rowid"];
 

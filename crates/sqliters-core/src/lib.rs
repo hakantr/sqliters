@@ -9548,8 +9548,7 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
     let table_info_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
             if name.eq_ignore_ascii_case("table_info") || name.eq_ignore_ascii_case("table_xinfo"));
     let unknown = matches!(stmt, Some(Stmt::Pragma { name, .. })
-            if !sqliters_codegen::pragma::pragma_names().any(|known| known.eq_ignore_ascii_case(name))
-                && !name.to_ascii_lowercase().starts_with("__sqliters"));
+            if !sqliters_codegen::pragma::pragma_names().any(|known| known.eq_ignore_ascii_case(name)));
     if !defer_query && !function_list_query && !constant_query && !checkpoint && !attach && !unknown
         && !table_info_query
         && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("lock_status") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {

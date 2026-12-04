@@ -314,6 +314,13 @@ pub trait VTabHostContext {
     fn db_read_page(&mut self, _i_db: usize, _pgno: u32) -> Result<Vec<u8>> {
         Err(SqliteError::new(ErrorCode::Error, "no page access"))
     }
+    /// dbstat.c `statNext()` over the b-tree of database `i_db` rooted at `root`, reading its
+    /// pages with `sqlite3PagerGet` (dbstatGetPage): one row per page (or one for the b-tree
+    /// when `is_agg`), `[kind, path, pageno, pagetype, ncell, payload, unused, mx_payload,
+    /// pgoffset, pgsize, rowid]`; kind "row", or a last row "empty" (no pages) or "error".
+    fn dbstat_btree_rows(&mut self, _i_db: usize, _root: u32, _is_agg: bool) -> Result<Vec<Vec<Value>>> {
+        Err(SqliteError::new(ErrorCode::Error, "no page access"))
+    }
     /// `sqlite3BtreeBeginTrans(pBt, 1, 0)` on every database that has a b-tree, in order;
     /// the first error stops it.
     fn db_begin_write_all(&mut self) -> Result<()> {

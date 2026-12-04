@@ -55545,22 +55545,6 @@ fn exec_pragma_rows(
                 rows,
             });
         }
-        "__SQLITERS_INTERNAL_DBSTAT" => {
-            // ('AGG:ROOT': the dbstat walk of one b-tree, see vtab::dbstat_btree_rows)
-            let arg = match value {
-                Some(PragmaValue::String(s) | PragmaValue::Ident(s)) => s.clone(),
-                Some(PragmaValue::Integer(i)) => i.to_string(),
-                None => String::new(),
-            };
-            let (agg, root) = arg.split_once(':').unwrap_or(("0", "1"));
-            let agg = agg.trim() == "1";
-            let root = root.trim().parse::<u32>().unwrap_or(1);
-            let rows = crate::vtab::dbstat_btree_rows(ctx.db_set, db_id, root, agg)?;
-            return Ok(QueryOutput {
-                column_names: crate::vtab::DBSTAT_WALK_COLUMNS.iter().map(|c| (*c).to_owned()).collect(),
-                rows,
-            });
-        }
         "ENCODING" => {
             if let Some(pv) = value {
                 // `PragTyp_ENCODING` (`pragma.c:2278`): the encoding can be chosen until the
@@ -58973,7 +58957,6 @@ fn infer_pragma_columns(name: &str, value: Option<&PragmaValue>) -> Vec<String> 
                 vec!["trusted_schema".to_owned()]
             }
         }
-        "__SQLITERS_INTERNAL_DBSTAT" => crate::vtab::DBSTAT_WALK_COLUMNS.iter().map(|c| (*c).to_owned()).collect(),
         "COMPILE_OPTIONS" => vec!["compile_options".to_owned()],
         _ => Vec::new(),
     }
