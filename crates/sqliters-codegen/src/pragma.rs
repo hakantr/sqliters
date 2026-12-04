@@ -228,33 +228,15 @@ pub fn get_temp_store(z: &str) -> u8 {
     }
 }
 
-/// malloc.c `mem0.alarmThreshold` and `mem0.hardLimit`: process-wide, as in C.
-static SOFT_HEAP_LIMIT: std::sync::Mutex<(i64, i64)> = std::sync::Mutex::new((0, 0));
-
-/// `sqlite3_soft_heap_limit64(n)`: the prior soft limit; a negative `n` only reads it.
+/// `sqlite3_soft_heap_limit64(n)` (`malloc.c`): the process-wide limits live in the memory
+/// budget (`sqliters_types::membudget`).
 pub fn soft_heap_limit64(n: i64) -> i64 {
-    let mut limits = SOFT_HEAP_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (soft, hard) = *limits;
-    if n < 0 {
-        return soft;
-    }
-    let n = if hard > 0 && (n > hard || n == 0) { hard } else { n };
-    limits.0 = n;
-    soft
+    sqliters_types::membudget::soft_heap_limit64(n)
 }
 
-/// `sqlite3_hard_heap_limit64(n)`: the prior hard limit; a negative `n` only reads it. A hard
-/// limit below the soft one (or with no soft limit) lowers the soft limit to it.
+/// `sqlite3_hard_heap_limit64(n)`.
 pub fn hard_heap_limit64(n: i64) -> i64 {
-    let mut limits = SOFT_HEAP_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (soft, hard) = *limits;
-    if n >= 0 {
-        limits.1 = n;
-        if n < soft || soft == 0 {
-            limits.0 = n;
-        }
-    }
-    hard
+    sqliters_types::membudget::hard_heap_limit64(n)
 }
 
 /// sqlite3DecOrHexToI64: strict decimal, or unsigned hex with at most 16 significant digits.

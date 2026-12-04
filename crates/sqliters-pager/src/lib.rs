@@ -321,6 +321,11 @@ struct SqlJournalModeTransition {
 const MEMDB_DEFAULT_MAXSIZE: i64 = 1_073_741_824;
 
 pub struct Pager {
+    /// Budget shares of `Pager.pTmpSpace` (`sqlite3PagerSetPagesize()`: `sqlite3PageMalloc(
+    /// pageSize+8)`) and of `BtShared.pTmpSpace` (`lockBtree()`: `sqlite3PageMalloc(pageSize)`).
+    /// Both are page-size buffers the port does not keep as such; only the share is held. The
+    /// b-tree's is taken by the first write cursor (`allocateTempSpace()`, `btree.c:2903`).
+    tmp_guards: [sqliters_types::membudget::MemGuard; 2],
     vfs: Arc<dyn Vfs>,
     lock_geometry: LockGeometry,
     db_kind: DatabaseKind,
@@ -724,7 +729,9 @@ impl Pager {
         let mut candidate_header = DatabaseHeader::new_with_page_size(default_page_size);
         candidate_header.database_size_pages = 0;
 
+        let tmp_guards = [Self::charge_pager_tmp(candidate_header.page_size)?, Default::default()];
         Ok(Self {
+            tmp_guards,
             vfs,
             lock_geometry,
             db_kind,
@@ -1818,8 +1825,33 @@ impl Pager {
     /// The cache serves the page size of the header (`sqlite3PagerSetPagesize` →
     /// `sqlite3PcacheSetPageSize`: a new, empty cache with the same `szCache` / `szSpill`).
     #[inline]
+    /// `Pager.pTmpSpace` on the budget (`sqlite3PageMalloc(pageSize+8)`, `pager.c:3872`).
+    fn charge_pager_tmp(page_size: u32) -> Result<sqliters_types::membudget::MemGuard> {
+        use sqliters_types::membudget as mb;
+        mb::charge(page_size as usize + 8, mb::Kind::Page)
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))
+    }
+
+    /// `allocateTempSpace()` (`btree.c:2903`): `BtShared.pTmpSpace`, taken by the first write
+    /// cursor; NOMEM when the allocation fails.
+    pub fn ensure_btree_tmp_space(&mut self) -> Result<()> {
+        use sqliters_types::membudget as mb;
+        if self.tmp_guards[1].bytes() == 0 {
+            self.tmp_guards[1] = mb::charge(self.header.page_size as usize, mb::Kind::Page)
+                .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?;
+        }
+        Ok(())
+    }
+
     fn pcache_sync_page_size(&mut self) {
         if self.cache.page_size() != self.header.page_size {
+            // `sqlite3PagerSetPagesize()`: the new buffer is allocated before the old one is
+            // freed; a failure keeps the old buffer (the pager reports NOMEM there).
+            if let Ok(g) = Self::charge_pager_tmp(self.header.page_size) {
+                self.tmp_guards[0] = g;
+            }
+            // (the b-tree's scratch buffer has the old size: the next write cursor takes one)
+            self.tmp_guards[1] = Default::default();
             self.release_mapped_pages();
             self.cache.set_page_size(self.header.page_size);
             self.transient_pin = 0;
@@ -2750,7 +2782,7 @@ impl Pager {
     /// Puts `data` into the cache as the content of `pgno` for the paths that copy whole
     /// database images (backup, VACUUM of another page size): the page is fetched without
     /// asking the cache to write anything out, takes the content, and is released.
-    fn cache_put(&mut self, pgno: Pgno, data: Vec<u8>, dirty: bool) {
+    fn cache_put(&mut self, pgno: Pgno, data: Vec<u8>, dirty: bool) -> Result<()> {
         self.release_transient();
         self.pcache_sync_page_size();
         let slot = match self.cache.slot_of(pgno) {
@@ -2760,7 +2792,8 @@ impl Pager {
             }
             None => match self.cache.pcache1_fetch_stage2(pgno, 2) {
                 Stage2::Slot(s) => s,
-                Stage2::Refused => return,
+                // the page buffer could not be allocated (`pcache1AllocPage()` returned 0)
+                Stage2::Refused => return Err(SqliteError::new(ErrorCode::NoMem, "out of memory")),
             },
         };
         self.cache.shadow.forget(pgno);
@@ -2771,6 +2804,7 @@ impl Pager {
             *self.cache.flags_mut(slot) |= PGHDR_WRITEABLE;
         }
         self.cache.release(slot);
+        Ok(())
     }
 
     /// `sqlite3PcacheDrop` of a page nobody else refers to: the page leaves the cache.
@@ -5571,7 +5605,7 @@ impl Pager {
 
             self.pcache_reset();
             for (pg, buf) in new_cache {
-                self.cache_put(pg, buf, true);
+                self.cache_put(pg, buf, true)?;
             }
             self.page_count = n_dest_pages;
             self.tx_journaled
@@ -5658,7 +5692,7 @@ impl Pager {
                 .grow_to(self.tx_orig_page_count.max(s_pgno));
         }
 
-        self.cache_put(s_pgno, src_page_bytes.to_vec(), true);
+        self.cache_put(s_pgno, src_page_bytes.to_vec(), true)?;
         self.cache_modified = true;
         self.commit_phase_one_done = false;
         self.notify_backup_page_write(s_pgno);
@@ -5809,7 +5843,7 @@ impl Pager {
                 p1[105..107].copy_from_slice(&content_start.to_be_bytes());
                 p1[107] = 0;
                 patched_hdr.write_into(&mut p1[0..DB_HEADER_SIZE]);
-                self.cache_put(1, p1, true);
+                self.cache_put(1, p1, true)?;
             } else {
                 let p1_slot = self.mark_page_writable(1)?;
                 patched_hdr.write_into(&mut self.cache.entry_data_mut(p1_slot)[0..DB_HEADER_SIZE]);
@@ -5927,7 +5961,7 @@ impl Pager {
 
         self.pcache_reset();
         for (pg, buf) in new_cache {
-            self.cache_put(pg, buf, true);
+            self.cache_put(pg, buf, true)?;
         }
         self.page_count = n_dest_pages;
         self.tx_journaled

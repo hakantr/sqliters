@@ -2,7 +2,13 @@
 """Test file list and result reports for tools/c-ref runs.
 
   report.py list                      test files, one per line (repo-relative)
-  report.py summary <label>           TSV per file: file status passed total secs failed-names
+  report.py summary <label> [<c-label>]
+                                      TSV per file: file status passed total secs failed-names
+                                      [class kind]  (class/kind columns only with <c-label>:
+                                      class is eşit|sapma|fark, kind from sapmalar.tsv or empty)
+  report.py classify <c-label> <label>
+                                      Markdown: files by class against the C run: "C ile eşit",
+                                      "bilinçli sapma (tanıma uyuyor)", "fark" (rules: sapmalar.tsv)
   report.py compare <ref> <label>...  Markdown: totals and files whose result differs from <ref>
   report.py routes <label>            Markdown: statements that ran on the engine, by reason
                                       (runs made with SQLITERS_ROUTE_STATS=1)
@@ -101,9 +107,82 @@ def results(label):
     return out
 
 
-def summary(label):
-    for name, (status, passed, total, secs, failed) in sorted(results(label).items()):
-        print('\t'.join([name, status, str(passed), str(total), str(secs), ' '.join(failed[:20])]))
+SAPMALAR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sapmalar.tsv')
+
+
+def load_sapmalar():
+    """file -> (kind, allowed). Columns: file, kind, allowed, reason, commit.
+    `allowed` for bellek-bayt is a space/comma separated list of subtest names
+    (fnmatch patterns); for bellek-sayi it is descriptive text only."""
+    out = {}
+    if not os.path.exists(SAPMALAR):
+        return out
+    for line in open(SAPMALAR, encoding='utf-8'):
+        if not line.strip() or line.startswith('#'):
+            continue
+        cols = line.rstrip('\n').split('\t')
+        if len(cols) < 3 or cols[0] == 'file':
+            continue
+        out[cols[0]] = (cols[1], cols[2])
+    return out
+
+
+def classify_one(c, r, rec):
+    """Return 'eşit', 'sapma' or 'fark' for one file (c, r: parse() tuples)."""
+    if c is not None and r is not None and (c[0], c[1], c[2]) == (r[0], r[1], r[2]):
+        return 'eşit'
+    if c is None or r is None or rec is None:
+        return 'fark'
+    kind, allowed = rec
+    if kind == 'bellek-sayi':
+        # both pass, no failing subtest, only the total differs
+        if c[0] == 'pass' and r[0] == 'pass' and not c[4] and not r[4]:
+            return 'sapma'
+    elif kind == 'bellek-bayt':
+        import fnmatch
+        pats = [x for x in re.split(r'[\s,]+', allowed) if x]
+        extra = [f for f in r[4] if not any(fnmatch.fnmatchcase(f, p) for p in pats)]
+        # C's own failures must be a subset of Rust's (same status class), Rust may
+        # additionally fail only the named subtests; totals must match.
+        if (r[0] in ('pass', 'fail') and c[0] in ('pass', 'fail') and not extra
+                and r[2] == c[2] and set(c[4]) <= set(r[4])):
+            return 'sapma'
+    return 'fark'
+
+
+def summary(label, c_label=None):
+    cres = results(c_label) if c_label else None
+    sap = load_sapmalar()
+    for name, r in sorted(results(label).items()):
+        status, passed, total, secs, failed = r
+        row = [name, status, str(passed), str(total), str(secs), ' '.join(failed[:20])]
+        if cres is not None:
+            row.append(classify_one(cres.get(name), r, sap.get(name)))
+            row.append(sap[name][0] if name in sap else '')
+        print('\t'.join(row))
+
+
+def classify(c_label, label):
+    cres, res = results(c_label), results(label)
+    sap = load_sapmalar()
+    groups = {'eşit': [], 'sapma': [], 'fark': []}
+    for name, r in sorted(res.items()):
+        groups[classify_one(cres.get(name), r, sap.get(name))].append(name)
+    print(f'- C ile eşit: {len(groups["eşit"])}')
+    print(f'- bilinçli sapma (tanıma uyuyor): {len(groups["sapma"])}')
+    print(f'- fark: {len(groups["fark"])}')
+    for key, title in (('sapma', 'Bilinçli sapma'), ('fark', 'Fark')):
+        if groups[key]:
+            print(f'\n## {title}\n')
+            print('| Dosya | C | Rust | Tür |')
+            print('|---|---|---|---|')
+            for n in groups[key]:
+                c, r = cres.get(n), res[n]
+                cc = f'{c[1]}/{c[2]} {c[0]}' if c else '—'
+                print(f'| {n} | {cc} | {r[1]}/{r[2]} {r[0]} | {sap[n][0] if n in sap else ""} |')
+    stale = [n for n in sap if n not in res]
+    if stale:
+        print('\nsapmalar.tsv kayıtları bu koşuda yok: ' + ', '.join(stale))
 
 
 def totals(res):
@@ -169,8 +248,10 @@ def main():
     cmd = sys.argv[1]
     if cmd == 'list':
         print('\n'.join(list_files()))
-    elif cmd == 'summary' and len(sys.argv) == 3:
-        summary(sys.argv[2])
+    elif cmd == 'summary' and len(sys.argv) in (3, 4):
+        summary(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)
+    elif cmd == 'classify' and len(sys.argv) == 4:
+        classify(sys.argv[2], sys.argv[3])
     elif cmd == 'routes' and len(sys.argv) == 3:
         routes(sys.argv[2])
     elif cmd == 'compare' and len(sys.argv) >= 4:
