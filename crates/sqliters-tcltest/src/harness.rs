@@ -10766,6 +10766,19 @@ fn cmd_load_static_extension(
                 .register_module(Arc::new(sqliters_core::CsvModule::new()))
                 .and_then(|()| conn.register_module(Arc::new(sqliters_core::CsvModule::faux_write()))),
             "explain" => conn.register_module(Arc::new(sqliters_core::ExplainModule)),
+            "prefixes" => conn.register_module(Arc::new(sqliters_core::PrefixesModule)).and_then(|()| {
+                // sqlite3_create_function(db, "prefix_length", 2, SQLITE_UTF8, 0, prefixLengthFunc)
+                conn.create_scalar_function("prefix_length", 2, FunctionFlags::NONE, |args| {
+                    let text = |v: &sqliters_core::RuntimeValue| {
+                        (!v.value.is_null()).then(|| v.value.to_text_lossy().into_bytes())
+                    };
+                    let (l, r) = (text(&args[0]), text(&args[1]));
+                    Ok(sqliters_core::RuntimeValue::plain(Value::Integer(sqliters_core::prefix_length(
+                        l.as_deref(),
+                        r.as_deref(),
+                    ))))
+                })
+            }),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
             "stmtrand" => sqliters_core::misc_ext::stmtrand::register_stmtrand(&conn),
