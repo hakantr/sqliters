@@ -317,11 +317,6 @@ impl FunctionRegistry {
         })
     }
 
-    pub(crate) fn has_scoped_scalar(&self, name: &str, argc: usize) -> bool {
-        self.find_scalar_entry(name, argc)
-            .is_some_and(|entry| entry.scoped_callback.is_some())
-    }
-
     /// Registers or replaces a scalar function (`arity: Some(n)` for fixed arity, `None` for variadic).
     pub fn register_scalar<F>(
         &mut self,
@@ -1582,85 +1577,8 @@ pub struct ExecutionContext<'a> {
     pub strict_subtype: bool,
 }
 
-pub(crate) struct TablelessStorage;
 
-impl sqliters_vdbe::BtreeAccess for TablelessStorage {
-    fn btree_ref(&self, _db: DatabaseId) -> Result<&sqliters_btree::Btree> {
-        Err(SqliteError::new(ErrorCode::Internal, "tableless program accessed a B-tree"))
-    }
 
-    fn btree_mut(&mut self, _db: DatabaseId) -> Result<&mut sqliters_btree::Btree> {
-        Err(SqliteError::new(ErrorCode::Internal, "tableless program accessed a B-tree"))
-    }
-}
-
-pub(crate) struct ScopedReadServices<'a> {
-    pub(crate) shared: &'a Arc<crate::ConnectionShared>,
-    pub(crate) inner: &'a mut crate::ConnectionInner,
-    pub(crate) functions: FunctionRegistry,
-    pub(crate) runtime: VmRuntimeContext,
-}
-
-impl ScopedReadServices<'_> {
-    pub(crate) fn refresh_changes(&mut self) {
-        let current = &self.inner.runtime;
-        self.runtime.last_insert_rowid = current.last_insert_rowid;
-        self.runtime.last_changes = current.last_changes;
-        self.runtime.total_changes = current.total_changes;
-        self.runtime.nested_changes = current.nested_changes;
-    }
-
-    fn services(&mut self) -> ExecutionContext<'_> {
-        ExecutionContext {
-            interrupt_flag: &self.inner.active_interrupt_flag,
-            runtime: &self.runtime,
-            encoding: self.runtime.text_encoding,
-            functions: &self.functions,
-            collations: &self.inner.collations,
-            progress: &mut self.inner.progress,
-            strict_subtype: self.inner.strict_subtype,
-        }
-    }
-}
-
-impl ExecutionServices for ScopedReadServices<'_> {
-    fn check_interrupted(&mut self) -> Result<()> {
-        self.services().check_interrupted()
-    }
-
-    fn tick_progress(&mut self) -> Result<()> {
-        self.services().tick_progress()
-    }
-
-    fn call_scalar(&mut self, name: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
-        if let Some(invocation) = self.functions.scoped_scalar(name, args.len())
-            && let Some(result) = crate::call_scoped_scalar_in_session(
-                self.shared, self.inner, invocation, args,
-            )
-        {
-            self.refresh_changes();
-            return result;
-        }
-        self.services().call_scalar(name, args)
-    }
-
-    fn call_scalar_with_auxiliary_data(
-        &mut self,
-        name: &str,
-        args: &[RuntimeValue],
-        auxiliary_data: &mut sqliters_vdbe::function_aux::FunctionAuxData<'_>,
-    ) -> Option<Result<RuntimeValue>> {
-        self.services().call_scalar_with_auxiliary_data(name, args, auxiliary_data)
-    }
-
-    fn compare_collated(&mut self, name: &str, left: &str, right: &str) -> Result<Ordering> {
-        self.services().compare_collated(name, left, right)
-    }
-
-    fn strict_subtype(&self) -> bool {
-        self.inner.strict_subtype
-    }
-}
 
 impl ExecutionContext<'_> {
     /// Phase 2 `vdbeCommit` Step 2 (`sqlite3VtabSync`).

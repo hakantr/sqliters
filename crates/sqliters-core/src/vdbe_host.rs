@@ -5860,37 +5860,6 @@ impl ReadScanVm {
         Self { steps, pending: steps.start }
     }
 
-    /// Check that the legacy reader has the same visit and rejection loop.
-    pub(crate) fn for_legacy(
-        steps: Option<ReadScanVmSteps>, program: &sqliters_vdbe::VdbeProgram,
-    ) -> Option<Self> {
-        use sqliters_vdbe::Opcode;
-
-        let steps = steps.filter(|steps| !steps.virtual_table)?;
-        let ops = &program.ops;
-        let one = |opcode| {
-            let mut found = ops.iter().enumerate().filter(|(_, op)| op.opcode == opcode);
-            let first = found.next()?;
-            found.next().is_none().then_some(first)
-        };
-        let (rewind, entry) = one(Opcode::Rewind)?;
-        let (test, reject) = one(Opcode::JumpIfFalse)?;
-        let (row, _) = one(Opcode::ResultRow)?;
-        let (next, advance) = one(Opcode::Next)?;
-        (rewind < test && test < row && row < next
-            && entry.p2 == next as i32 + 1
-            && reject.p2 == next as i32
-            && advance.p2 == rewind as i32 + 1
-            && advance.p1 == entry.p1)
-            .then(|| Self::new(steps))
-    }
-
-    pub(crate) fn record(&mut self, events: sqliters_vdbe::ReadScanEvents) {
-        self.pending = self.pending
-            .wrapping_add(self.steps.test.wrapping_mul(events.tests))
-            .wrapping_add(self.steps.advance.wrapping_mul(events.advances));
-    }
-
     pub(crate) fn tested(&mut self) {
         self.pending = self.pending.wrapping_add(self.steps.test);
     }

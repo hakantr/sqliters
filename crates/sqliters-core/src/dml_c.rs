@@ -2400,16 +2400,6 @@ pub(crate) fn compiled_dml_flags(db_set: &DatabaseSet, stmt: CompiledDml<'_>) ->
     a.f
 }
 
-/// [`dml_stmt_flags`] of a top-level INSERT.
-pub(crate) fn dml_insert_flags(
-    db_set: &DatabaseSet,
-    ins: &InsertStmt,
-    fk_on: bool,
-    rec_triggers: bool,
-) -> StmtFlags {
-    dml_insert_flags_with_defer(db_set, ins, fk_on, rec_triggers, db_set.c_defer_foreign_keys())
-}
-
 pub(crate) fn dml_insert_flags_with_defer(
     db_set: &DatabaseSet, ins: &InsertStmt, fk_on: bool, rec_triggers: bool, defer_fks: bool,
 ) -> StmtFlags {

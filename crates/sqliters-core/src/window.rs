@@ -129,23 +129,6 @@ pub fn reject_window_in_ddl_expr(expr: &Expr) -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` if `wspec` (`PARTITION BY` or `ORDER BY`) contains any regular aggregate call.
-pub fn window_spec_contains_aggregate(wspec: &WindowSpec) -> bool {
-    wspec.partition_by.iter().any(expr_contains_aggregate)
-        || wspec
-            .order_by
-            .iter()
-            .any(|ob| expr_contains_aggregate(&ob.expr))
-}
-
-/// Returns `true` if `wref` directly contains any regular aggregate call in an inline `WindowSpec`.
-pub fn window_ref_contains_aggregate(wref: &WindowRef) -> bool {
-    match wref {
-        WindowRef::Name(_) => false,
-        WindowRef::Spec(spec) => window_spec_contains_aggregate(spec),
-    }
-}
-
 /// Returns `true` if `core` or `order_by` invokes any window function (`OVER ...`).
 pub fn core_has_window(core: &SelectCore, order_by: &[OrderByTerm]) -> bool {
     let in_core = match core {
@@ -348,60 +331,6 @@ pub fn is_window_bound_constant(expr: &Expr) -> bool {
     }
 }
 
-/// Checks whether an outer `WHERE` predicate `outer_where` (already rewritten in terms of the
-/// subquery's result expressions) may be safely pushed into `subquery` when `subquery` uses
-/// window functions (`pushDownWindowCheck` in `sqlite/src/select.c:4177-4210`).
-///
-/// Safe iff `subquery` is a non-compound `SELECT` where every window function shares the same
-/// `PARTITION BY` list, and every column/aggregate referenced by `outer_where` appears in that
-/// common `PARTITION BY` list.
-pub fn can_push_where_into_window_select(subquery: &SelectStmt, outer_where: &Expr) -> bool {
-    if !subquery.body.compounds.is_empty() {
-        return false;
-    }
-    let SelectCore::Select {
-        projection,
-        windows,
-        ..
-    } = &subquery.body.head
-    else {
-        return false;
-    };
-    if !core_has_window(&subquery.body.head, &subquery.order_by) {
-        return true;
-    }
-    let Ok(defs) = chain_window_definitions(windows) else {
-        return false;
-    };
-    let mut specs = Vec::new();
-    for rc in projection {
-        if let ResultColumn::Expr { expr, .. } = rc
-            && !collect_resolved_specs_in_expr(expr, &defs, &mut specs)
-        {
-            return false;
-        }
-    }
-    for ob in &subquery.order_by {
-        if !collect_resolved_specs_in_expr(&ob.expr, &defs, &mut specs) {
-            return false;
-        }
-    }
-    let Some(first) = specs.first() else {
-        return true;
-    };
-    if first.partition_by.is_empty() {
-        return false;
-    }
-    if specs
-        .iter()
-        .skip(1)
-        .any(|s| s.partition_by != first.partition_by)
-    {
-        return false;
-    }
-    expr_only_references_partition_terms(outer_where, &first.partition_by)
-}
-
 fn order_by_terms_match(a: &OrderByTerm, b: &OrderByTerm) -> bool {
     a.expr == b.expr
         && a.desc == b.desc
@@ -580,103 +509,6 @@ fn collect_resolved_specs_in_expr(
             .iter()
             .all(|e| collect_resolved_specs_in_expr(e, defs, out)),
         _ => true,
-    }
-}
-
-fn expr_only_references_partition_terms(expr: &Expr, partition_by: &[Expr]) -> bool {
-    if partition_by.contains(expr) {
-        return true;
-    }
-    match expr {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Integer(_)
-        | Expr::Float(_)
-        | Expr::String(_)
-        | Expr::Blob(_)
-        | Expr::Bind(_)
-        | Expr::CurrentTimeKw(_) => true,
-        Expr::Column(cref) => partition_by.iter().any(|pe| match pe {
-            Expr::Column(pcref) => {
-                pcref.column.eq_ignore_ascii_case(&cref.column)
-                    && (cref.table.is_none()
-                        || pcref.table.is_none()
-                        || pcref
-                            .table
-                            .as_deref()
-                            .zip(cref.table.as_deref())
-                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
-            }
-            _ => false,
-        }),
-        Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. }
-        | Expr::InTable { .. }
-        | Expr::Raise { .. }
-        | Expr::OversizedHex(_) => false,
-        Expr::Unary { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. } => {
-            expr_only_references_partition_terms(inner, partition_by)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_only_references_partition_terms(left, partition_by)
-                && expr_only_references_partition_terms(right, partition_by)
-        }
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            expr_only_references_partition_terms(e, partition_by)
-                && expr_only_references_partition_terms(low, partition_by)
-                && expr_only_references_partition_terms(high, partition_by)
-        }
-        Expr::InList { expr: e, list, .. } => {
-            expr_only_references_partition_terms(e, partition_by)
-                && list
-                    .iter()
-                    .all(|x| expr_only_references_partition_terms(x, partition_by))
-        }
-        Expr::Like {
-            expr: e,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_only_references_partition_terms(e, partition_by)
-                && expr_only_references_partition_terms(pattern, partition_by)
-                && escape
-                    .as_deref()
-                    .is_none_or(|esc| expr_only_references_partition_terms(esc, partition_by))
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand
-                .as_deref()
-                .is_none_or(|o| expr_only_references_partition_terms(o, partition_by))
-                && branches.iter().all(|(w, t)| {
-                    expr_only_references_partition_terms(w, partition_by)
-                        && expr_only_references_partition_terms(t, partition_by)
-                })
-                && else_expr
-                    .as_deref()
-                    .is_none_or(|el| expr_only_references_partition_terms(el, partition_by))
-        }
-        Expr::FunctionCall {
-            args, filter, over, ..
-        } => {
-            if over.is_some() || filter.is_some() || expr_contains_aggregate(expr) {
-                return false;
-            }
-            args.all_exprs().all(|a| expr_only_references_partition_terms(a, partition_by))
-        }
-        Expr::RowValue(es) => es
-            .iter()
-            .all(|e| expr_only_references_partition_terms(e, partition_by)),
     }
 }
 

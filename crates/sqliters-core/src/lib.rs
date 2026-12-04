@@ -10,23 +10,22 @@ pub use cgen::{begin_best_index_memo, end_best_index_memo};
 pub mod backup;
 pub mod blob;
 pub(crate) mod cgen;
-pub mod compiler;
+pub(crate) mod compiler;
 pub mod db_set;
 mod dbpage;
 pub(crate) mod cscan;
 pub(crate) mod dml_c;
-pub mod driver;
-pub mod engine;
+pub(crate) mod driver;
+pub(crate) mod engine;
 pub mod execution_context;
 pub mod misc_ext;
-pub mod fast_read;
 pub mod schema;
 pub mod trigger;
 mod truth_is;
 pub(crate) mod vdbe_host;
 pub use vdbe_host::route_stats;
 pub mod vtab;
-pub mod window;
+pub(crate) mod window;
 
 pub use backup::{Backup, BackupStepResult};
 pub use blob::Blob;
@@ -93,7 +92,7 @@ use crate::engine::{
     execute_control_stmt, execute_nolock_stmt, execute_read_body, execute_write_body,
     parse_auto_vacuum_pragma, parse_incremental_vacuum_limit, parse_sqlite_uri,
     release_savepoint_op, rollback_all_databases, stmt_loads_schema_on_prepare,
-    stmt_requires_schema, validate_and_infer_columns,
+    stmt_requires_schema,
 };
 pub use db_set::{
     DatabaseSet, DbSlot, ResolvedRelation, SQLITE_MAX_PAGE_COUNT, SchemaInstanceId, TempStoreMode,
@@ -1170,15 +1169,6 @@ pub(crate) struct WriteAbortSnapshot {
 }
 
 pub(crate) enum RunningExec {
-    Vdbe {
-        vm: VdbeVm,
-        scan_vm: Option<vdbe_host::ReadScanVm>,
-        read_instances: SmallInstVec,
-        function_generation: u64,
-    },
-    PointSelectRowYielded {
-        read_instances: SmallInstVec,
-    },
     MaterializedRead {
         rows: std::vec::IntoIter<Vec<Value>>,
         vm_steps: Option<std::vec::IntoIter<u32>>,
@@ -1199,13 +1189,6 @@ pub(crate) enum RunningExec {
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
         function_generation: u64,
-    },
-    FastSingleTextArena {
-        arena: String,
-        spans: Vec<(u32, u32)>,
-        pos: usize,
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
-        read_instances: SmallInstVec,
     },
     MaterializedNoLock {
         rows: std::vec::IntoIter<Vec<Value>>,
@@ -1892,10 +1875,6 @@ impl Drop for ConnectionShared {
                 PendingDrop::Statement { handle_id, running } => {
                     if let Some(boxed_run) = running {
                         let lease_cursors = match *boxed_run {
-                            RunningExec::Vdbe { mut vm, .. } => {
-                                vm.close_cursors(&mut inner.db_set);
-                                Vec::new()
-                            }
                             RunningExec::Machine { mut vm, lease_cursors, .. } => {
                                 vdbe_host::halt(inner, &mut vm);
                                 lease_cursors
@@ -1904,8 +1883,7 @@ impl Drop for ConnectionShared {
                                 drop(rows);
                                 lease_cursors
                             }
-                            RunningExec::MaterializedRead { lease_cursors, .. }
-                            | RunningExec::FastSingleTextArena { lease_cursors, .. } => {
+                            RunningExec::MaterializedRead { lease_cursors, .. } => {
                                 lease_cursors
                             }
                             _ => Vec::new(),
@@ -2221,16 +2199,6 @@ impl ConnectionInner {
             || (is_read && self.db_set.c_ddl_rollback_expiry().is_some())
         {
             self.c_connection_diagnostic_code = status;
-        }
-    }
-
-    fn binds_require_length_check(&self, params: &[Value], text_encodings: &[Option<TextEncoding>]) -> bool {
-        self.runtime.length_limit.is_some() && {
-            let default_encoding = self.effective_encoding();
-            params.iter().enumerate().any(|(i, param)| {
-                let encoding = text_encodings.get(i).copied().flatten().unwrap_or(default_encoding);
-                self.runtime.bound_value_exceeds_length_limit(param, encoding)
-            })
         }
     }
 
@@ -2747,33 +2715,6 @@ impl ConnectionInner {
         let cleanup = self.finish_activity(hid, ActivityFinish::ExplainHalted, shared);
         self.maybe_run_wal_autocheckpoint();
         result.and(cleanup)
-    }
-
-    fn finish_point_read(
-        &mut self,
-        hid: HandleId,
-        read_instances: SmallInstVec,
-        shared: &ConnectionShared,
-    ) -> Result<()> {
-        self.runtime.stmt_timestamp_ms = None;
-        let interrupted = self.default_interrupt_pending(shared);
-        let outcome = if interrupted {
-            ActivityFinish::ReadAborted {
-                lease_cursors: Vec::new(),
-                read_instances,
-            }
-        } else {
-            ActivityFinish::ReadDone {
-                lease_cursors: Vec::new(),
-                read_instances,
-            }
-        };
-        let cleanup = self.finish_activity(hid, outcome, shared);
-        if interrupted {
-            Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"))
-        } else {
-            cleanup
-        }
     }
 
     fn finish_activity(
@@ -3642,21 +3583,6 @@ impl ConnectionInner {
         shared: &ConnectionShared,
     ) -> Result<()> {
         match running {
-            RunningExec::Vdbe {
-                mut vm,
-                read_instances,
-                ..
-            } => {
-                vm.close_cursors(&mut self.db_set);
-                self.finish_activity(
-                    hid,
-                    ActivityFinish::ReadDone {
-                        lease_cursors: Vec::new(),
-                        read_instances,
-                    },
-                    shared,
-                )
-            }
             RunningExec::Machine {
                 mut vm,
                 no_lock,
@@ -3671,14 +3597,6 @@ impl ConnectionInner {
                     shared,
                 )
             }
-            RunningExec::PointSelectRowYielded { read_instances } => self.finish_activity(
-                hid,
-                ActivityFinish::ReadDone {
-                    lease_cursors: Vec::new(),
-                    read_instances,
-                },
-                shared,
-            ),
             RunningExec::EngineRows { rows, lease_cursors, read_instances, .. } => {
                 drop(rows);
                 self.finish_activity(
@@ -3688,11 +3606,6 @@ impl ConnectionInner {
                 )
             }
             RunningExec::MaterializedRead {
-                lease_cursors,
-                read_instances,
-                ..
-            }
-            | RunningExec::FastSingleTextArena {
                 lease_cursors,
                 read_instances,
                 ..
@@ -7538,8 +7451,6 @@ pub struct Statement {
     compiled_recursive_triggers: bool,
     compiled_count_changes: bool,
     category: Option<StmtCategory>,
-    compiled_vdbe: Option<Arc<VdbeProgram>>,
-    compiled_fast_read: Option<Arc<fast_read::FastReadPlan>>,
     /// Physical loop order selected for an Engine RTree/rowid join.
     rtree_rowid_join: Option<engine::RtreeRowidJoinPlan>,
     /// Prepared xBestIndex output for an Engine single virtual-table scan.
@@ -7577,7 +7488,6 @@ pub struct Statement {
     /// SQLITE_SCHEMA retries of the machine's write program in this step
     /// (`sqlite3Step` -> `sqlite3Reprepare`, at most SQLITE_MAX_SCHEMA_RETRY).
     c_write_schema_retries: usize,
-    cached_read_vm: Option<VdbeVm>,
     write_vm_scratch: sqliters_vdbe::VdbeWriteScratch,
     compiled_function_generation: u64,
     compiled_schema_generation: u64,
@@ -7701,8 +7611,6 @@ fn explain_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
         stmt,
         requires_schema: false,
         category: Some(StmtCategory::Read),
-        compiled_vdbe: None,
-        compiled_fast_read: None,
         ast_read_db_mask: None,
         column_names: explain_column_names(1),
         max_param,
@@ -7723,8 +7631,6 @@ fn c_program_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
         requires_schema: stmt.as_ref().is_some_and(stmt_requires_schema),
         category: stmt.as_ref().map(classify_stmt_category),
         stmt,
-        compiled_vdbe: None,
-        compiled_fast_read: None,
         ast_read_db_mask: None,
         column_names: Vec::new(),
         max_param,
@@ -7746,8 +7652,6 @@ fn write_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
         stmt,
         requires_schema: true,
         category: Some(StmtCategory::Write),
-        compiled_vdbe: None,
-        compiled_fast_read: None,
         ast_read_db_mask: None,
         column_names: Vec::new(),
         max_param,
@@ -7769,8 +7673,6 @@ fn read_artifacts(stmt: Option<Stmt>, column_names: Vec<String>) -> CompiledArti
         stmt,
         requires_schema: true,
         category: Some(StmtCategory::Read),
-        compiled_vdbe: None,
-        compiled_fast_read: None,
         ast_read_db_mask: None,
         column_names,
         max_param,
@@ -7783,8 +7685,6 @@ struct CompiledArtifacts {
     stmt: Option<Stmt>,
     requires_schema: bool,
     category: Option<StmtCategory>,
-    compiled_vdbe: Option<Arc<VdbeProgram>>,
-    compiled_fast_read: Option<Arc<fast_read::FastReadPlan>>,
     /// Databases verified by the legacy compiler when its attached-slot plan must run via AST.
     ast_read_db_mask: Option<u16>,
     column_names: Vec<String>,
@@ -8106,11 +8006,6 @@ fn vtab_pattern_bind_mask(stmt: Option<&Stmt>) -> u32 {
 fn apply_select_schema_use(artifacts: &mut CompiledArtifacts, usage: Option<&cgen::SelectSchemaUse>) {
     if usage.is_some_and(|usage| usage.btree_mask == Some(0)) {
         artifacts.requires_schema = false;
-        // Legacy plans may retain a source C eliminated (e.g. an unused CTE).
-        if artifacts.compiled_vdbe.as_ref().is_some_and(|p| p.referenced_db_mask() != 0) {
-            artifacts.compiled_vdbe = None;
-        }
-        artifacts.compiled_fast_read = None;
     }
 }
 
@@ -8255,8 +8150,6 @@ impl PreparedReadSchemas {
 impl CompiledArtifacts {
     fn read_db_mask(&self, machine: Option<&sqliters_vdbe::vdbeaux::Program>) -> Option<u32> {
         machine.map(|program| program.btree_mask)
-            .or_else(|| self.compiled_fast_read.as_ref().map(|plan| 1 << plan.db_id.index()))
-            .or_else(|| self.compiled_vdbe.as_ref().map(|program| u32::from(program.referenced_db_mask())))
             .or_else(|| self.ast_read_db_mask.map(u32::from))
     }
 }
@@ -8481,211 +8374,17 @@ fn prepared_read_roots(stmt: &Stmt, requires_schema: bool, db_set: &DatabaseSet)
     }
 }
 
-/// SQLITERS_ROUTE_STATS: a statement the engine's compiler still prepares (F1.2), counted as
-/// "engine compile: <kind>"; with SQLITERS_NO_ENGINE the prepare fails instead, so that a full
-/// run shows what removing the compiler leaves without a prepare.
-fn note_engine_compile(stmt: Option<&Stmt>, sql: &str) -> Result<()> {
-    if !vdbe_host::route_stats_enabled() {
-        return Ok(());
-    }
-    let Some(st) = stmt else { return Ok(()) };
+/// A statement C's generator did not make a program for (the generator reported it as not
+/// supported - a part of C the port does not have yet): the prepare fails. (The engine's
+/// compiler prepared these statements; it is gone, F1.2.) An empty statement has no program.
+fn statement_not_prepared(stmt: Option<Stmt>) -> Result<CompiledArtifacts> {
+    let Some(st) = &stmt else { return Ok(c_program_artifacts(stmt)) };
     let kind = format!("{st:?}");
     let mut kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
     if let Stmt::Pragma { name, .. } = st {
         kind = format!("Pragma {}", name.to_ascii_lowercase());
     }
-    let reason = format!("engine compile: {kind}");
-    vdbe_host::note_engine_statement(&reason, sql);
-    if vdbe_host::no_engine() {
-        return Err(SqliteError::new(ErrorCode::Error, format!("engine fallback: {reason}")));
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compile_first_sql(
-    raw_sql: &str,
-    db_set: &DatabaseSet,
-    writable_schema: bool,
-    foreign_keys: bool,
-    recursive_triggers: bool,
-    count_changes: bool,
-    enable_test_functions: bool,
-    functions: &FunctionRegistry,
-    collations: &CollationRegistry,
-    authorizer: &mut AuthorizerSlot,
-) -> Result<CompiledArtifacts> {
-    let (stmt_opt, _) = parse_one_for_prepare(raw_sql)?;
-    compile_parsed_stmt(
-        stmt_opt,
-        db_set,
-        writable_schema,
-        foreign_keys,
-        recursive_triggers,
-        count_changes,
-        enable_test_functions,
-        functions,
-        collations,
-        authorizer,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compile_parsed_stmt(
-    stmt_opt: Option<Stmt>,
-    db_set: &DatabaseSet,
-    writable_schema: bool,
-    foreign_keys: bool,
-    recursive_triggers: bool,
-    count_changes: bool,
-    enable_test_functions: bool,
-    functions: &FunctionRegistry,
-    collations: &CollationRegistry,
-    authorizer: &mut AuthorizerSlot,
-) -> Result<CompiledArtifacts> {
-    let _tf_guard = TestFunctionsScope::enter(enable_test_functions);
-    let Some(mut stmt) = stmt_opt else {
-        return Ok(CompiledArtifacts {
-            stmt: None,
-            requires_schema: false,
-            category: None,
-            compiled_vdbe: None,
-            compiled_fast_read: None,
-            ast_read_db_mask: None,
-            column_names: Vec::new(),
-            max_param: 0,
-            named_params: HashMap::new(),
-            ignored_fk_parent_tables: Vec::new(),
-        });
-    };
-
-    let requires_schema = stmt_requires_schema(&stmt);
-    let mut max_param = 0usize;
-    let mut named_params = HashMap::new();
-    collect_stmt_params(&stmt, &mut max_param, &mut named_params);
-    truth_is::resolve_simple_truth_tests(&mut stmt, db_set);
-
-    let column_names = validate_and_infer_columns(
-        &stmt,
-        db_set,
-        writable_schema,
-        foreign_keys,
-        recursive_triggers,
-        count_changes,
-        functions,
-        collations,
-    )?;
-
-    let has_authorizer = authorizer.is_some();
-    let has_collation = |n: &str| collations.has_collation(n);
-    let (stmt_opt_auth, ignored_fk_parent_tables) = driver::authorize_stmt_with_slot_and_fks(
-        &stmt,
-        db_set,
-        functions,
-        foreign_keys,
-        &has_collation,
-        authorizer,
-    )?;
-    let Some(mut stmt) = stmt_opt_auth else {
-        return Ok(CompiledArtifacts {
-            stmt: None,
-            requires_schema,
-            category: None,
-            compiled_vdbe: None,
-            compiled_fast_read: None,
-            ast_read_db_mask: None,
-            column_names: Vec::new(),
-            max_param,
-            named_params,
-            ignored_fk_parent_tables,
-        });
-    };
-
-    engine::validate_check_pragma_table(&stmt, db_set)?;
-
-    if !has_authorizer
-        && let Stmt::Select(select) = &mut stmt
-        && engine::mixed_collation_table_scan(select, db_set, collations).is_some()
-        && let SelectCore::Select { from: Some(from), .. } = &mut select.body.head
-        && let TableOrSubquery::Table { indexed_by, .. } = &mut from.head
-        && indexed_by.is_none()
-    {
-        // The legacy compiler, fast read and engine all honor this access hint.
-        *indexed_by = Some(sqliters_syntax::IndexHint::NotIndexed);
-    }
-
-    if !has_authorizer
-        && let Stmt::Select(select) = &mut stmt
-        && let Some(index) = compiler::rtrim_extremum_pair_index(select, db_set, functions, collations)
-        && let SelectCore::Select { from: Some(from), .. } = &mut select.body.head
-        && let TableOrSubquery::Table { indexed_by, .. } = &mut from.head
-    {
-        *indexed_by = Some(sqliters_syntax::IndexHint::IndexedBy(index));
-    }
-
-    let category = Some(classify_stmt_category(&stmt));
-    let mixed_index_write = engine::MixedIndexWrite::from_stmt(&stmt, !has_authorizer)
-        .is_some_and(|write| engine::mixed_index_write(write, db_set, collations));
-    let mut compiled_vdbe = None;
-    let mut compiled_fast_read = None;
-    let mut ast_read_db_mask = None;
-    // Only use fast-path `VdbeVm` when all `DatabaseId` slots are `0` (`main`) or `1` (`temp`),
-    // which never shift on `DETACH`. Attached `slots[2..]` queries run via `MaterializedRead`
-    // keyed by `SchemaInstanceId` so `DETACH` slot-collapse never shifts active cursor indices!
-    match &stmt {
-        Stmt::Select(sel) if !engine::schema_free_read_has_collation_override(sel, collations) => {
-            if let Some(fp) =
-                fast_read::try_compile_fast_read_plan(sel, db_set, functions, collations)
-                && fp.db_id == DatabaseId::MAIN
-            {
-                compiled_fast_read = Some(Arc::new(fp));
-            } else if let Some(prog) =
-                compiler::try_compile_select_in_db_set_with_collations(sel, db_set, functions, Some(collations))?
-            {
-                let mask = prog.referenced_db_mask();
-                if mask & !0b11 == 0 {
-                    compiled_vdbe = Some(Arc::new(prog));
-                } else {
-                    ast_read_db_mask = Some(mask);
-                }
-            }
-        }
-        Stmt::Insert(ins) if !count_changes && !mixed_index_write => {
-            if let Some(prog) = compiler::try_compile_insert_in_db_set(ins, db_set, functions)?
-                && (prog.referenced_db_mask() & !0b11) == 0
-            {
-                compiled_vdbe = Some(Arc::new(prog));
-            }
-        }
-        Stmt::Update(upd) if !count_changes && !mixed_index_write => {
-            if let Some(prog) = compiler::try_compile_update_in_db_set(upd, db_set, functions)?
-                && (prog.referenced_db_mask() & !0b11) == 0
-            {
-                compiled_vdbe = Some(Arc::new(prog));
-            }
-        }
-        Stmt::Delete(del) if !count_changes && !mixed_index_write => {
-            if let Some(prog) = compiler::try_compile_delete_in_db_set(del, db_set, functions)?
-                && (prog.referenced_db_mask() & !0b11) == 0
-            {
-                compiled_vdbe = Some(Arc::new(prog));
-            }
-        }
-        _ => {}
-    }
-
-    Ok(CompiledArtifacts {
-        stmt: Some(stmt),
-        requires_schema,
-        category,
-        compiled_vdbe,
-        compiled_fast_read,
-        ast_read_db_mask,
-        column_names,
-        max_param,
-        named_params,
-        ignored_fk_parent_tables,
-    })
+    Err(SqliteError::new(ErrorCode::Error, format!("not ported: {kind}")))
 }
 
 fn select_references_temp_catalog(sel: &SelectStmt, db_set: &DatabaseSet) -> bool {
@@ -9607,8 +9306,6 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
 fn apply_data_free_program(artifacts: &mut CompiledArtifacts, program: &sqliters_vdbe::vdbeaux::Program) {
     artifacts.category = Some(StmtCategory::Read);
     artifacts.requires_schema = false;
-    artifacts.compiled_vdbe = None;
-    artifacts.compiled_fast_read = None;
     artifacts.column_names = vdbe_host::column_names(program).unwrap_or_default();
 }
 
@@ -11031,8 +10728,6 @@ impl Statement {
         if prog.n_var as usize > self.params.len() {
             return Err("more parameters than the statement has".to_owned());
         }
-        self.compiled_vdbe = None;
-        self.compiled_fast_read = None;
         self.compiled_read_schemas = None;
         self.c_machine_vm = None;
         if write {
@@ -11531,8 +11226,6 @@ impl Statement {
         let Some(prog) = program else {
             return Ok(None);
         };
-        artifacts.compiled_vdbe = None;
-        artifacts.compiled_fast_read = None;
         if let Some(names) = vdbe_host::column_names(&prog)
             && (names.len() == artifacts.column_names.len() || artifacts.column_names.is_empty())
         {
@@ -11664,8 +11357,6 @@ impl Statement {
     /// engine's compiled forms are dropped.
     fn apply_c_write(artifacts: &mut CompiledArtifacts, prog: &sqliters_vdbe::vdbeaux::Program) {
         // (the engine's compiled program goes: its fast write paths run before the machine)
-        artifacts.compiled_vdbe = None;
-        artifacts.compiled_fast_read = None;
         artifacts.category = Some(StmtCategory::Write);
         artifacts.column_names = vdbe_host::column_names(prog).unwrap_or_default();
         artifacts.max_param = artifacts.max_param.max(prog.n_var as usize);
@@ -12329,27 +12020,7 @@ impl Statement {
                 if c_compiled_write || c_compiled_other || matches!(stmt_opt, Some(Stmt::Select(_))) {
                     return Ok(c_program_artifacts(stmt_opt));
                 }
-                note_engine_compile(stmt_opt.as_ref(), &raw_sql)?;
-                // (the generator asked the authorizer as C does: the engine's walk of the
-                // statement does not ask it again)
-                let mut no_authorizer = AuthorizerSlot::default();
-                let authorizer = if inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed) {
-                    &mut no_authorizer
-                } else {
-                    &mut inner.authorizer
-                };
-                compile_parsed_stmt(
-                    stmt_opt,
-                    &inner.db_set,
-                    inner.writable_schema,
-                    inner.foreign_keys,
-                    inner.recursive_triggers,
-                    inner.count_changes,
-                    inner.runtime.enable_test_functions,
-                    &inner.functions,
-                    &inner.collations,
-                    authorizer,
-                )
+                statement_not_prepared(stmt_opt)
             };
 
         // (decision trace only: the statement, to report what a failed compilation had
@@ -12639,8 +12310,6 @@ impl Statement {
             compiled_recursive_triggers: inner.recursive_triggers,
             compiled_count_changes: inner.count_changes,
             category: artifacts.category,
-            compiled_vdbe: artifacts.compiled_vdbe,
-            compiled_fast_read: artifacts.compiled_fast_read,
             rtree_rowid_join,
             prepared_vtab_scan,
             prepared_vtab_scalar_projections,
@@ -12657,7 +12326,6 @@ impl Statement {
             c_machine_write: c_write,
             c_machine_fixed: false,
             c_write_schema_retries: 0,
-            cached_read_vm: None,
             write_vm_scratch: sqliters_vdbe::VdbeWriteScratch::default(),
             compiled_function_generation: inner.functions.function_generation(),
             compiled_schema_generation: inner.schema_generation,
@@ -13407,22 +13075,6 @@ impl Statement {
                 Some(err) => Err(err),
                 None => Ok(()),
             },
-            StatementLifecycle::Running(RunningExec::Vdbe {
-                mut vm,
-                read_instances,
-                ..
-            }) => {
-                vm.reset_with_btree(&mut inner.db_set);
-                self.cached_read_vm = Some(vm);
-                inner.finish_activity(
-                    hid,
-                    ActivityFinish::ReadDone {
-                        lease_cursors: Vec::new(),
-                        read_instances,
-                    },
-                    shared,
-                )
-            }
             StatementLifecycle::Running(RunningExec::Machine {
                 mut vm,
                 no_lock,
@@ -13742,26 +13394,7 @@ impl Statement {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                     })?;
                 }
-                note_engine_compile(parsed_stmt.as_ref(), &self.raw_sql)?;
-                // (as at prepare: the generator asked the authorizer)
-                let mut no_authorizer = AuthorizerSlot::default();
-                let authorizer = if inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed) {
-                    &mut no_authorizer
-                } else {
-                    &mut inner.authorizer
-                };
-                compile_first_sql(
-                    &self.raw_sql,
-                    &inner.db_set,
-                    inner.writable_schema,
-                    inner.foreign_keys,
-                    inner.recursive_triggers,
-                    inner.count_changes,
-                    inner.runtime.enable_test_functions,
-                    &inner.functions,
-                    &inner.collations,
-                    authorizer,
-                )
+                statement_not_prepared(parsed_stmt.clone())
             };
             let c_write = if self.c_machine_fixed {
                 None
@@ -13968,15 +13601,11 @@ impl Statement {
             self.stmt = artifacts.stmt;
             self.requires_schema = artifacts.requires_schema;
             self.category = artifacts.category;
-            self.compiled_vdbe = artifacts.compiled_vdbe;
-            self.compiled_fast_read = artifacts.compiled_fast_read;
             self.c_sorter_owns_rows = select_schema_use.as_ref().is_some_and(|usage| usage.sorter_owns_rows);
             self.c_explain = c_explain;
             if self.c_machine_fixed {
                 // (a program handed in by `set_c_program` belongs to the schema it was
                 // generated for: the statement stays on it)
-                self.compiled_vdbe = None;
-                self.compiled_fast_read = None;
             } else {
                 self.c_machine = c_machine;
                 self.c_machine_write = c_write;
@@ -14051,390 +13680,9 @@ impl Statement {
     }
 
     fn step_inner(&mut self) -> Result<StepResult> {
-        // Zero-`Arc::clone` fast completion for step #2 of a single-row `rowid` point `SELECT`.
-        if let StatementLifecycle::Running(RunningExec::PointSelectRowYielded {
-            ref read_instances,
-        }) = self.lifecycle
-            && let Some(hid) = self.handle_id
-        {
-            let r_insts = read_instances.clone();
-            let mut session = self.shared.enter()?;
-            let inner = session.inner_mut();
-            inner.ensure_usable()?;
-            let fin_res = inner.finish_point_read(hid, r_insts, &self.shared);
-            self.lifecycle = StatementLifecycle::Halted {
-                last_error: fin_res.as_ref().err().cloned(),
-            };
-            fin_res.map_err(|e| Self::read_step_error(inner, &self.shared, self.mode, e))?;
-            inner.note_c_step_status(ErrorCode::Done, true);
-            return Ok(StepResult::Done);
-        }
 
-        // Zero-`Arc::clone` / zero-`VdbeVm` / zero-`BtreeCursor` fast path for step #1 of
-        // `SELECT <cols> FROM main.<tbl> WHERE <rowid/ipk> = ?`.
-        if let Some(hid) = self.handle_id
-            && matches!(
-                self.lifecycle,
-                StatementLifecycle::Ready | StatementLifecycle::Halted { .. }
-            )
-            && self.category == Some(StmtCategory::Read)
-            && !self.expired
-            && let Some(ref prog) = self.compiled_vdbe
-            && prog.referenced_db_mask() == 1u16
-            && let Some(plan) = prog.rowid_point_select()
-            && plan.db == DatabaseId::MAIN
-        {
-            enum PointOutcome {
-                Fallback,
-                EarlyErr(SqliteError),
-                HaltedErr(SqliteError),
-                Hit(Vec<Value>, SmallInstVec),
-                Miss,
-            }
-            let mut session = self.shared.enter()?;
-            let inner = session.inner_mut();
-            let outcome = {
-                if let Err(e) = inner.ensure_usable() {
-                    PointOutcome::EarlyErr(e)
-                } else if self.compiled_advisory_expire_generation
-                    != inner.advisory_expire_generation
-                    || self.compiled_schema_generation != inner.schema_generation
-                    || self.compiled_v1_expire_generation != inner.v1_expire_generation
-                    || inner.trace_hook.is_some()
-        || inner.trace_v2.is_some()
-        || inner.profile_hook.is_some()
-                    || inner.trace_v2.is_some()
-        || inner.profile_hook.is_some()
-                    || inner.profile_hook.is_some()
-                    || inner.authorizer.is_some()
-                    || inner.progress.is_enabled()
-                    || inner.db_set.c_defer_foreign_keys()
-                    || inner.simulated_cleanup_io_error.is_some()
-                    || inner.db_set.vtab_registry().has_any_in_tx()
-                    || inner.db_set.late_drop_cookie_ahead().is_some()
-                    || self.late_drop_gen_changed(inner)
-                    || inner.db_set.main_slot().btree.as_ref().is_some_and(|bt| bt.pager().uses_fetch())
-                    || inner.binds_require_length_check(&self.params, &self.param_text_encodings)
-                {
-                    PointOutcome::Fallback
-                } else {
-                    self.last_execution_path = "engine";
-                    let main_slot = inner.db_set.main_slot();
-                    if !main_slot.schema.loaded || main_slot.btree.is_none() {
-                        PointOutcome::Fallback
-                    } else {
-                        let main_inst = main_slot.schema_instance_id;
-                        let main_cookie = main_slot.schema.schema_cookie;
-                        let main_had_pages = main_slot.schema.had_pages;
-                        let cookie_mismatch = if inner.db_set.main_btree().transaction_state()
-                            != TransactionState::Open
-                        {
-                            let bt = inner.db_set.main_btree();
-                            (bt.pager().page_count() > 0) != main_had_pages
-                                || bt.pager().header().schema_cookie != main_cookie
-                        } else {
-                            false
-                        };
-                        if cookie_mismatch || self.slot_cookies_changed(inner) {
-                            PointOutcome::Fallback
-                        } else {
-                            inner.clear_idle_interrupt(&self.shared);
-                            let started_here = inner.db_set.main_btree().transaction_state()
-                                == TransactionState::Open;
-                            let mut begin_err = None;
-                            let mut stale_after_begin = false;
-                            if started_here {
-                                let res = {
-                                    let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-                                    inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-                                };
-                                if let Err(e) = res {
-                                    begin_err = Some(e);
-                                } else {
-                                    let bt = inner.db_set.main_btree();
-                                    if (bt.pager().page_count() > 0) != main_had_pages
-                                        || bt.pager().header().schema_cookie != main_cookie
-                                    {
-                                        stale_after_begin = true;
-                                        if !inner.in_user_btree_tx && inner.is_autocommit() {
-                                            let sum = inner
-                                                .activity
-                                                .summary_excluding(hid, &inner.db_set);
-                                            if (sum.other_read_db_mask & 1) == 0
-                                                && (sum.other_write_db_mask & 1) == 0
-                                                && sum.other_writers == 0
-                                                && let Some(ref mut bt_mut) =
-                                                    inner.db_set.slots_mut()[0].btree
-                                                && bt_mut.transaction_state()
-                                                    == TransactionState::Read
-                                            {
-                                                let _ = bt_mut.end_read_if_unused();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
 
-                            if let Some(e) = begin_err {
-                                PointOutcome::HaltedErr(e)
-                            } else if stale_after_begin {
-                                PointOutcome::Fallback
-                            } else {
-                                let rowid_opt = match plan.key {
-                                    RowidKeySource::ConstRowid(r) => Some(r),
-                                    RowidKeySource::Param1Based(p) => self
-                                        .params
-                                        .get((p as usize) - 1)
-                                        .and_then(Value::to_exact_rowid_i64),
-                                };
-                                let lookup_res = match inner.check_any_interrupted() {
-                                    Err(e) => Err(e),
-                                    Ok(()) => match rowid_opt {
-                                        None => Ok(None),
-                                        Some(rowid) => inner.db_set.slots_mut()[0]
-                                            .btree
-                                            .as_mut()
-                                            .unwrap()
-                                            .point_lookup_table_columns(
-                                                plan.root_pgno,
-                                                rowid,
-                                                &plan.cols,
-                                            ),
-                                    },
-                                };
 
-                                match lookup_res {
-                                    Ok(Some(vals)) => {
-                                        if !inner.is_autocommit() {
-                                            inner.in_user_btree_tx = true;
-                                        }
-                                        let read_instances = SmallInstVec::single(main_inst);
-                                        inner.activity.start_with_instances(
-                                            hid,
-                                            true,
-                                            false,
-                                            read_instances.clone(),
-                                            SmallInstVec::new(),
-                                        );
-                                        PointOutcome::Hit(vals, read_instances)
-                                    }
-                                    Ok(None) => {
-                                        if !inner.is_autocommit() || inner.in_user_btree_tx {
-                                            // `sqlite3VdbeHalt` → `closeAllCursors`: the
-                                            // statement ends here, its cursor gives the pages
-                                            // of the failed seek back.
-                                            let sum = inner
-                                                .activity
-                                                .summary_excluding(hid, &inner.db_set);
-                                            if sum.other_active == 0
-                                                && let Some(ref mut bt) =
-                                                    inner.db_set.slots_mut()[0].btree
-                                            {
-                                                bt.statement_end();
-                                            }
-                                        }
-                                        if !inner.is_autocommit() {
-                                            inner.in_user_btree_tx = true;
-                                            PointOutcome::Miss
-                                        } else if inner.in_user_btree_tx {
-                                            PointOutcome::Miss
-                                        } else {
-                                            let sum = inner
-                                                .activity
-                                                .summary_excluding(hid, &inner.db_set);
-                                            if (sum.other_read_db_mask & 1) == 0
-                                                && (sum.other_write_db_mask & 1) == 0
-                                                && sum.other_writers == 0
-                                                && let Some(ref mut bt) =
-                                                    inner.db_set.slots_mut()[0].btree
-                                                && bt.transaction_state() == TransactionState::Read
-                                                && let Err(e) = bt.end_read_if_unused()
-                                            {
-                                                PointOutcome::HaltedErr(inner.poison_with(e))
-                                            } else {
-                                                PointOutcome::Miss
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if !inner.in_user_btree_tx && inner.is_autocommit() {
-                                            let sum = inner
-                                                .activity
-                                                .summary_excluding(hid, &inner.db_set);
-                                            if (sum.other_read_db_mask & 1) == 0
-                                                && (sum.other_write_db_mask & 1) == 0
-                                                && sum.other_writers == 0
-                                                && let Some(ref mut bt) =
-                                                    inner.db_set.slots_mut()[0].btree
-                                                && bt.transaction_state() == TransactionState::Read
-                                            {
-                                                let _ = bt.end_read_if_unused();
-                                            }
-                                        }
-                                        PointOutcome::HaltedErr(e)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            match outcome {
-                PointOutcome::Fallback => {}
-                PointOutcome::EarlyErr(e) => return Err(e),
-                PointOutcome::HaltedErr(e) => {
-                    self.lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(e.clone()),
-                    };
-                    return Err(Self::read_step_error(inner, &self.shared, self.mode, e));
-                }
-                PointOutcome::Hit(vals, read_instances) => {
-                    self.lifecycle =
-                        StatementLifecycle::Running(RunningExec::PointSelectRowYielded {
-                            read_instances,
-                        });
-                    inner.note_c_step_status(ErrorCode::Row, true);
-                    return Ok(StepResult::Row(Row::new(vals)));
-                }
-                PointOutcome::Miss => {
-                    self.lifecycle = StatementLifecycle::Halted { last_error: None };
-                    inner.note_c_step_status(ErrorCode::Done, true);
-                    return Ok(StepResult::Done);
-                }
-            }
-        }
-
-        // Zero-`Arc::clone` fast path for compiled single-DB `main` writes (`INSERT`/`UPDATE`/`DELETE`).
-        if let Some(hid) = self.handle_id
-            && matches!(
-                self.lifecycle,
-                StatementLifecycle::Ready | StatementLifecycle::Halted { .. }
-            )
-            && self.category == Some(StmtCategory::Write)
-            && !self.expired
-            && self.compiled_vdbe.is_some()
-            && !self.c_v1_write_exec_diagnostic
-        {
-            let fast_write = {
-                let mode = self.mode;
-                let Self {
-                    ref shared,
-                    category,
-                    expired,
-                    compiled_advisory_expire_generation,
-                    compiled_schema_generation,
-                    compiled_v1_expire_generation,
-                    ref compiled_slot_cookies,
-                    ref compiled_vdbe,
-                    ref params,
-                    ref mut lifecycle,
-                    ref mut write_vm_scratch,
-                    ref mut c_v1_write_exec_diagnostic,
-                    ..
-                } = *self;
-                let mut session = shared.enter()?;
-                let inner = session.inner_mut();
-                let result = if let Err(e) = inner.ensure_usable() {
-                    Some(Err(e))
-                } else {
-                    inner.clear_idle_interrupt(shared);
-                    try_fast_compiled_main_write_fields(
-                        hid,
-                        shared,
-                        inner,
-                        category,
-                        expired,
-                        compiled_advisory_expire_generation,
-                        compiled_schema_generation,
-                        compiled_v1_expire_generation,
-                        compiled_slot_cookies,
-                        compiled_vdbe.as_deref(),
-                        params,
-                        lifecycle,
-                        write_vm_scratch,
-                    )
-                };
-                result.map(|result| {
-                    inner.note_c_step_result(&result, false);
-                    *c_v1_write_exec_diagnostic = mode == PrepareMode::V1
-                        && result.as_ref().is_err_and(|error| matches!(error.code, ErrorCode::Constraint | ErrorCode::TooBig));
-                    result.map_err(|error| Self::write_step_error(inner, mode, error))
-                })
-            };
-            if let Some(res) = fast_write {
-                return res;
-            }
-        }
-
-        // Zero-`Arc::clone` fast path for pre-compiled `FastReadPlan` on `main`.
-        if let Some(hid) = self.handle_id
-            && matches!(
-                self.lifecycle,
-                StatementLifecycle::Ready | StatementLifecycle::Halted { .. }
-            )
-            && self.category == Some(StmtCategory::Read)
-            && !self.expired
-            && self.compiled_fast_read.is_some()
-            && !matches!(&self.lifecycle, StatementLifecycle::Halted { last_error }
-                if self.c_v1_read_exec_diagnostic(last_error.as_ref()))
-        {
-            let mode = self.mode;
-            let fast_read_res = {
-                let Self {
-                    ref shared,
-                    category,
-                    expired,
-                    compiled_advisory_expire_generation,
-                    compiled_schema_generation,
-                    compiled_v1_expire_generation,
-                    ref compiled_slot_cookies,
-                    ref compiled_fast_read,
-                    ref stmt,
-                    ref params,
-                    ref param_text_encodings,
-                    ref mut lifecycle,
-                    ..
-                } = *self;
-                let mut session = shared.enter()?;
-                let inner = session.inner_mut();
-                let result = if let Err(e) = inner.ensure_usable() {
-                    Some(Err(e))
-                } else if inner.trace_hook.is_some() || inner.authorizer.is_some()
-                    || engine::registered_builtin_memory_sort(
-                        stmt.as_ref(), &inner.db_set, &inner.collations, inner.effective_encoding(),
-                    )
-                    || vdbe_host::registered_worker_file_sort(inner, stmt.as_ref(), false)
-                    || inner.db_set.main_slot().btree.as_ref().is_some_and(|bt| bt.pager().uses_fetch())
-                {
-                    None
-                } else {
-                    inner.clear_idle_interrupt(shared);
-                    try_fast_read_plan_fields(
-                        hid,
-                        shared,
-                        inner,
-                        category,
-                        expired,
-                        compiled_advisory_expire_generation,
-                        compiled_schema_generation,
-                        compiled_v1_expire_generation,
-                        compiled_slot_cookies,
-                        compiled_fast_read.as_deref(),
-                        params,
-                        param_text_encodings,
-                        lifecycle,
-                    )
-                };
-                result.map(|res| {
-                    inner.note_c_step_result(&res, true);
-                    res.map_err(|e| Self::read_step_error(inner, shared, mode, e))
-                })
-            };
-            if let Some(res) = fast_read_res {
-                return res;
-            }
-        }
 
         let shared = Arc::clone(&self.shared);
         let mut session = shared.enter()?;
@@ -14757,171 +14005,8 @@ impl Statement {
         self.advance_running_in_session(hid, shared, inner)
     }
 
-    fn try_fast_compiled_main_write(
-        &mut self,
-        hid: HandleId,
-        shared: &Arc<ConnectionShared>,
-        inner: &mut ConnectionInner,
-    ) -> Option<Result<StepResult>> {
-        if inner.db_set.late_drop_cookie_ahead().is_some() || self.late_drop_gen_changed(inner) {
-            return None;
-        }
-        try_fast_compiled_main_write_fields(
-            hid,
-            shared,
-            inner,
-            self.category,
-            self.expired,
-            self.compiled_advisory_expire_generation,
-            self.compiled_schema_generation,
-            self.compiled_v1_expire_generation,
-            &self.compiled_slot_cookies,
-            self.compiled_vdbe.as_deref(),
-            &self.params,
-            &mut self.lifecycle,
-            &mut self.write_vm_scratch,
-        )
-    }
 
-    fn try_fast_read_plan(
-        &mut self,
-        hid: HandleId,
-        shared: &Arc<ConnectionShared>,
-        inner: &mut ConnectionInner,
-    ) -> Option<Result<StepResult>> {
-        if inner.db_set.late_drop_cookie_ahead().is_some() || self.late_drop_gen_changed(inner) {
-            return None;
-        }
-        try_fast_read_plan_fields(
-            hid,
-            shared,
-            inner,
-            self.category,
-            self.expired,
-            self.compiled_advisory_expire_generation,
-            self.compiled_schema_generation,
-            self.compiled_v1_expire_generation,
-            &self.compiled_slot_cookies,
-            self.compiled_fast_read.as_deref(),
-            &self.params,
-            &self.param_text_encodings,
-            &mut self.lifecycle,
-        )
-    }
 
-    fn try_fast_compiled_main_read(
-        &mut self,
-        hid: HandleId,
-        shared: &Arc<ConnectionShared>,
-        inner: &mut ConnectionInner,
-    ) -> Option<Result<StepResult>> {
-        if self.category != Some(StmtCategory::Read)
-            || self.expired
-            || inner.db_set.c_defer_foreign_keys()
-            || inner.db_set.late_drop_cookie_ahead().is_some()
-            || self.late_drop_gen_changed(inner)
-            || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
-            || self.compiled_schema_generation != inner.schema_generation
-            || self.compiled_v1_expire_generation != inner.v1_expire_generation
-            || inner.db_set.vtab_registry().has_any_in_tx()
-        {
-            return None;
-        }
-        let prog = self.compiled_vdbe.as_ref()?;
-        if prog.referenced_db_mask() != 1u16 {
-            return None;
-        }
-        let main_slot = inner.db_set.main_slot();
-        if !main_slot.schema.loaded || main_slot.btree.is_none() {
-            return None;
-        }
-        let main_inst = main_slot.schema_instance_id;
-        let main_cookie = main_slot.schema.schema_cookie;
-        let main_had_pages = main_slot.schema.had_pages;
-        if inner.db_set.main_btree().transaction_state() != TransactionState::Open {
-            let bt = inner.db_set.main_btree();
-            let has_pages = bt.pager().page_count() > 0;
-            let cur_cookie = bt.pager().header().schema_cookie;
-            if main_had_pages != has_pages || main_cookie != cur_cookie {
-                return None;
-            }
-        }
-        if self.slot_cookies_changed(inner) {
-            return None;
-        }
-
-        let started_here = inner.db_set.main_btree().transaction_state() == TransactionState::Open;
-        if started_here {
-            let res = {
-                let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-                inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-            };
-            if let Err(e) = res {
-                self.lifecycle = StatementLifecycle::Halted {
-                    last_error: Some(e.clone()),
-                };
-                return Some(Err(e));
-            }
-            let bt = inner.db_set.main_btree();
-            let has_pages = bt.pager().page_count() > 0;
-            let cur_cookie = bt.pager().header().schema_cookie;
-            if has_pages != main_had_pages || cur_cookie != main_cookie {
-                if !inner.in_user_btree_tx && inner.is_autocommit() {
-                    let sum = inner.activity.summary_excluding(hid, &inner.db_set);
-                    if (sum.other_read_db_mask & 1) == 0
-                        && (sum.other_write_db_mask & 1) == 0
-                        && sum.other_writers == 0
-                        && let Some(ref mut bt_mut) = inner.db_set.slots_mut()[0].btree
-                        && bt_mut.transaction_state() == TransactionState::Read
-                    {
-                        let _ = bt_mut.end_read_if_unused();
-                    }
-                }
-                return None;
-            }
-        }
-
-        if !inner.is_autocommit() {
-            inner.in_user_btree_tx = true;
-        }
-        let read_instances = SmallInstVec::single(main_inst);
-        inner.activity.start_with_instances(
-            hid,
-            true,
-            false,
-            read_instances.clone(),
-            SmallInstVec::new(),
-        );
-        let mut vm_rt = inner.runtime;
-        vm_rt.text_encoding = inner.effective_encoding();
-        if vm_rt.stmt_timestamp_ms.is_none()
-            && prog.needs_stmt_timestamp()
-            && !prog.uses_step_clock(inner.db_set.main_btree().pager().db_kind())
-        {
-            vm_rt.stmt_timestamp_ms = Some(
-                inner
-                    .db_set
-                    .main_btree()
-                    .pager()
-                    .vfs()
-                    .current_unix_millis(),
-            );
-        }
-        let mut vm = if let Some(mut reused) = self.cached_read_vm.take() {
-            reused.prepare_for_reuse(prog, &self.params, vm_rt);
-            reused
-        } else {
-            VdbeVm::from_shared(Arc::clone(prog), &self.params, vm_rt)
-        };
-        vm.set_param_text_encodings(&self.param_text_encodings);
-        self.lifecycle = StatementLifecycle::Running(RunningExec::Vdbe {
-            vm,
-            scan_vm: vdbe_host::ReadScanVm::for_legacy(self.read_scan_vm_steps, prog),
-            read_instances,
-            function_generation: self.compiled_function_generation,
-        });
-        Some(self.advance_running_in_session(hid, shared, inner))
-    }
 
     /// One `sqlite3_step` of a transaction-control statement the machine runs (see
     /// [`vdbe_host::run_control`]).
@@ -15042,9 +14127,6 @@ impl Statement {
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
         self.last_execution_path = "engine";
-        if let Some(fast_res) = self.try_fast_compiled_main_write(hid, shared, inner) {
-            return fast_res;
-        }
         // TEMP may change without expiring a held statement when the TEMP schema
         // is unopened. The private sort must still use the active storage policy.
         let mut serial_sort = None;
@@ -15061,16 +14143,6 @@ impl Statement {
             }
         }
         let mut mapped_program = serial_sort.or_else(|| self.mapped_read_program(inner));
-        if mapped_program.is_none() && !self.uses_registered_builtin_memory_sort(inner)
-            && (self.c_machine_fixed || !vdbe_host::registered_worker_file_sort(inner, self.stmt.as_ref(), false))
-        {
-            if let Some(fast_res) = self.try_fast_read_plan(hid, shared, inner) {
-                return fast_res;
-            }
-            if let Some(fast_res) = self.try_fast_compiled_main_read(hid, shared, inner) {
-                return fast_res;
-            }
-        }
         let is_advisory_expired = self.expired
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation;
         let prepare_pending = is_advisory_expired
@@ -15171,11 +14243,6 @@ impl Statement {
                 self.c_reprepare_after_schema_check = false;
             }
             mapped_program = self.mapped_read_program(inner);
-            if mapped_program.is_none()
-                && let Some(fast_res) = self.try_fast_read_plan(hid, shared, inner)
-            {
-                return fast_res;
-            }
         }
 
         let Some(category) = self.category else {
@@ -15580,184 +14647,6 @@ impl Statement {
                     }
                 }
 
-                if mapped_program.is_none() && !self.uses_registered_builtin_memory_sort(inner)
-                    && let Some(ref prog) = self.compiled_vdbe
-                {
-                    let tx_db_mask = prog.referenced_db_mask();
-                    let mut rem = tx_db_mask;
-                    while rem != 0 {
-                        let idx = rem.trailing_zeros() as usize;
-                        rem &= rem - 1;
-                        let db_id = DatabaseId(idx);
-                        let Some(inst) = inner
-                            .db_set
-                            .slot(db_id)
-                            .filter(|s| s.btree.is_some())
-                            .map(|s| s.schema_instance_id)
-                        else {
-                            continue;
-                        };
-                        let is_open = inner
-                            .db_set
-                            .slot(db_id)
-                            .unwrap()
-                            .btree
-                            .as_ref()
-                            .unwrap()
-                            .transaction_state()
-                            == TransactionState::Open;
-                        if is_open {
-                            let res = {
-                                let bt = inner
-                                    .db_set
-                                    .slot_mut(db_id)
-                                    .unwrap()
-                                    .btree
-                                    .as_mut()
-                                    .unwrap();
-                                inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-                            };
-                            if let Err(e) = res {
-                                cleanup_started_reads(inner, &started_here);
-                                self.lifecycle = StatementLifecycle::Halted {
-                                    last_error: Some(e.clone()),
-                                };
-                                return Err(e);
-                            }
-                            push_unique_instance(&mut started_here, inst);
-                        }
-                        push_unique_instance(&mut read_instances, inst);
-                    }
-
-                    if !started_here.is_empty() && tx_db_mask != 0 && self.requires_schema {
-                        if let Err(e) = inner.refresh_open_tx_schemas() {
-                            cleanup_started_reads(inner, &started_here);
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            };
-                            return Err(e);
-                        }
-                        if self.needs_reprepare(inner) {
-                            if self.mode == PrepareMode::V1 {
-                                cleanup_started_reads(inner, &started_here);
-                                let err = SqliteError::new(
-                                    ErrorCode::Schema,
-                                    "database schema has changed",
-                                );
-                                self.lifecycle = StatementLifecycle::Halted {
-                                    last_error: Some(err.clone()),
-                                };
-                                return Err(err);
-                            }
-                            if let Err(e) = self.reprepare_in_open_tx(inner) {
-                                cleanup_started_reads(inner, &started_here);
-                                self.lifecycle = StatementLifecycle::Halted {
-                                    last_error: Some(e.clone()),
-                                };
-                                return Err(e);
-                            }
-                            if self.category != Some(StmtCategory::Read) {
-                                cleanup_started_reads(inner, &started_here);
-                                return self.start_execution_in_session(hid, shared, inner);
-                            }
-                            if let Some(ref prog2) = self.compiled_vdbe {
-                                let mut rem2 = prog2.referenced_db_mask();
-                                while rem2 != 0 {
-                                    let idx2 = rem2.trailing_zeros() as usize;
-                                    rem2 &= rem2 - 1;
-                                    let db_id = DatabaseId(idx2);
-                                    let Some(inst) = inner
-                                        .db_set
-                                        .slot(db_id)
-                                        .filter(|s| s.btree.is_some())
-                                        .map(|s| s.schema_instance_id)
-                                    else {
-                                        continue;
-                                    };
-                                    let is_open = inner
-                                        .db_set
-                                        .slot(db_id)
-                                        .unwrap()
-                                        .btree
-                                        .as_ref()
-                                        .unwrap()
-                                        .transaction_state()
-                                        == TransactionState::Open;
-                                    if is_open {
-                                        let res = {
-                                            let bt = inner
-                                                .db_set
-                                                .slot_mut(db_id)
-                                                .unwrap()
-                                                .btree
-                                                .as_mut()
-                                                .unwrap();
-                                            inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-                                        };
-                                        if let Err(e) = res {
-                                            cleanup_started_reads(inner, &started_here);
-                                            self.lifecycle = StatementLifecycle::Halted {
-                                                last_error: Some(e.clone()),
-                                            };
-                                            return Err(e);
-                                        }
-                                        push_unique_instance(&mut started_here, inst);
-                                    }
-                                    push_unique_instance(&mut read_instances, inst);
-                                }
-                            }
-                        }
-                    }
-
-                    mapped_program = self.registered_worker_file_sort_program(inner);
-                    if let Some(ref prog_final) = self.compiled_vdbe
-                        && mapped_program.is_none() && !self.uses_registered_builtin_memory_sort(inner)
-                    {
-                        if !inner.is_autocommit()
-                            && (!read_instances.is_empty() || inner.db_set.any_in_transaction())
-                        {
-                            inner.in_user_btree_tx = true;
-                        }
-                        inner.activity.start_with_instances(
-                            hid,
-                            self.c_is_reader,
-                            false,
-                            read_instances.clone(),
-                            SmallInstVec::new(),
-                        );
-                        let mut vm_rt = inner.runtime;
-                        vm_rt.text_encoding = inner.effective_encoding();
-                        if vm_rt.stmt_timestamp_ms.is_none()
-                            && prog_final.needs_stmt_timestamp()
-                            && !prog_final.uses_step_clock(inner.db_set.main_btree().pager().db_kind())
-                        {
-                            vm_rt.stmt_timestamp_ms = Some(
-                                inner
-                                    .db_set
-                                    .main_btree()
-                                    .pager()
-                                    .vfs()
-                                    .current_unix_millis(),
-                            );
-                        }
-                        let mut vm = if let Some(mut reused) = self.cached_read_vm.take() {
-                            reused.prepare_for_reuse(prog_final, &self.params, vm_rt);
-                            reused
-                        } else {
-                            VdbeVm::from_shared(Arc::clone(prog_final), &self.params, vm_rt)
-                        };
-                        vm.set_param_text_encodings(&self.param_text_encodings);
-                        self.lifecycle = StatementLifecycle::Running(RunningExec::Vdbe {
-                            vm,
-                            scan_vm: vdbe_host::ReadScanVm::for_legacy(
-                                self.read_scan_vm_steps, prog_final,
-                            ),
-                            read_instances,
-                            function_generation: self.compiled_function_generation,
-                        });
-                        return self.advance_running_in_session(hid, shared, inner);
-                    }
-                }
 
                 // Check both mapped and interpreted reads. Only the connection's default
                 // interrupt flag can be cleared when starting an idle statement.
@@ -16445,9 +15334,7 @@ impl Statement {
                 self.last_execution_path = "pre-vm";
                 let pre_summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let base_sp_depth = inner.savepoints.len();
-                let (target_db, skip_prelock) = if let Some(ref prog) = self.compiled_vdbe {
-                    (Some(prog.primary_write_db()), false)
-                } else {
+                let (target_db, skip_prelock) = {
                     let stmt_ref = self.stmt.as_ref().expect("non-empty statement");
                     // (a C program that opens no write transaction - OP_Transaction with
                     // P2 0 only, `readOnly`, as PRAGMA optimize with at most one table to
@@ -16745,8 +15632,7 @@ impl Statement {
                     None => SmallInstVec::new(),
                 };
 
-                let is_dml = self.compiled_vdbe.is_some()
-                    || self.stmt.as_ref().is_some_and(|st| {
+                let is_dml = self.stmt.as_ref().is_some_and(|st| {
                         matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
                     });
                 let schemas_before = if is_dml && !inner.writable_schema {
@@ -16796,10 +15682,8 @@ impl Statement {
                 }
 
                 let stmt_ref = self.stmt.as_ref().expect("non-empty statement");
-                let compiled_prog_ref = self.compiled_vdbe.as_ref();
                 let legacy_view_cookie = if self.mode == PrepareMode::V1
                     && machine_write_ref.is_none()
-                    && compiled_prog_ref.is_none()
                     && engine::is_main_rowid_view_update(stmt_ref, &inner.db_set)
                 {
                     let instance = inner.db_set.main_slot().schema_instance_id;
@@ -16814,9 +15698,7 @@ impl Statement {
                 let params_ref = &self.params;
                 let param_text_encodings = &self.param_text_encodings;
                 let prev_ts = inner.runtime.stmt_timestamp_ms;
-                let needs_ts_for_compiled =
-                    compiled_prog_ref.is_none_or(|p| p.needs_stmt_timestamp());
-                if prev_ts.is_none() && needs_ts_for_compiled {
+                if prev_ts.is_none() {
                     inner.runtime.stmt_timestamp_ms = Some(
                         inner
                             .db_set
@@ -16921,17 +15803,6 @@ impl Statement {
                             && ctx.db_set.vtab_registry().has_any_in_tx()
                         {
                             engine::vtab_savepoint_before_stmt(ctx, sp_slot)?;
-                        }
-                        if let (Some(prog), Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)) =
-                            (compiled_prog_ref, stmt_ref)
-                            && let Some(out) = engine::try_execute_compiled_insert(
-                                ctx,
-                                prog,
-                                write_scratch,
-                                params_ref,
-                            )?
-                        {
-                            return Ok(out);
                         }
                         if ctx.runtime.stmt_timestamp_ms.is_none() {
                             ctx.runtime.stmt_timestamp_ms =
@@ -17440,159 +16311,6 @@ impl Statement {
         };
 
         match running {
-            RunningExec::PointSelectRowYielded { read_instances } => {
-                let read_instances = std::mem::take(read_instances);
-                let fin_res = inner.finish_point_read(hid, read_instances, shared);
-                self.lifecycle = StatementLifecycle::Halted {
-                    last_error: fin_res.as_ref().err().cloned(),
-                };
-                fin_res?;
-                Ok(StepResult::Done)
-            }
-            RunningExec::Vdbe { vm, scan_vm, read_instances, function_generation } => {
-                // `db->nChange`, `db->nTotalChange` and `db->lastRowid` belong to the
-                // connection: statements that ran since this one last returned a row have
-                // moved them, and this statement goes on from their values.
-                vm.runtime_ctx.last_insert_rowid = inner.runtime.last_insert_rowid;
-                vm.runtime_ctx.last_changes = inner.runtime.last_changes;
-                vm.runtime_ctx.total_changes = inner.runtime.total_changes;
-                vm.runtime_ctx.nested_changes = inner.runtime.nested_changes;
-                vm.runtime_ctx.length_limit = inner.runtime.length_limit;
-                let mut scan_events = sqliters_vdbe::ReadScanEvents::default();
-                let step_res = {
-                    let encoding = inner.effective_encoding();
-                    let rt_snapshot = vm.runtime_ctx;
-                    let prepared_functions = inner.functions.function_registry_at(*function_generation);
-                    let scoped_step = self.compiled_vdbe.as_ref().filter(|program| {
-                        use sqliters_vdbe::{Opcode, P4};
-                        let functions = prepared_functions.as_ref().unwrap_or(&inner.functions);
-                        program.read_only
-                            && program.num_cursors == 0
-                            && program.referenced_db_mask() == 0
-                            && !program.uses_step_clock(inner.db_set.main_btree().pager().db_kind())
-                            && (encoding == TextEncoding::Utf8
-                                || !program.ops.iter().any(|op| op.opcode == Opcode::Cast))
-                            && program.ops.iter().any(|op| {
-                                matches!(&op.p4, P4::Func { name, argc }
-                                    if functions.has_scoped_scalar(name, *argc))
-                            })
-                    }).map(|_| {
-                        // This program never holds a B-tree borrow. The normal
-                        // active statement lease stays registered while SQL runs.
-                        let functions = prepared_functions.as_ref().unwrap_or(&inner.functions).clone();
-                        let mut services = execution_context::ScopedReadServices {
-                            shared, inner, functions, runtime: rt_snapshot,
-                        };
-                        let result = vm.step_observing_scan(
-                            &mut execution_context::TablelessStorage, &mut services,
-                            scan_vm.as_ref().map(|_| &mut scan_events),
-                        );
-                        services.refresh_changes();
-                        vm.runtime_ctx.last_insert_rowid = services.runtime.last_insert_rowid;
-                        vm.runtime_ctx.last_changes = services.runtime.last_changes;
-                        vm.runtime_ctx.total_changes = services.runtime.total_changes;
-                        vm.runtime_ctx.nested_changes = services.runtime.nested_changes;
-                        result
-                    });
-                    if let Some(result) = scoped_step {
-                        result
-                    } else {
-                        let mut services = ExecutionContext {
-                            interrupt_flag: &inner.active_interrupt_flag,
-                            runtime: &rt_snapshot,
-                            encoding,
-                            functions: prepared_functions.as_ref().unwrap_or(&inner.functions),
-                            collations: &inner.collations,
-                            progress: &mut inner.progress,
-                            strict_subtype: inner.strict_subtype,
-                        };
-                        vm.step_observing_scan(
-                            &mut inner.db_set, &mut services, scan_vm.as_ref().map(|_| &mut scan_events),
-                        )
-                    }
-                };
-                if let Some(scan_vm) = scan_vm {
-                    scan_vm.record(scan_events);
-                    match &step_res {
-                        Ok(VmStep::Row(_)) => scan_vm.emitted(),
-                        Ok(VmStep::Done) => scan_vm.halted(),
-                        Err(_) => {}
-                    }
-                    let counter = &mut self.write_vm_counters[
-                        sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP
-                    ];
-                    *counter = counter.wrapping_add(scan_vm.take());
-                }
-                match step_res {
-                    Ok(VmStep::Row(vals)) => {
-                        let rt_changed = inner.runtime.last_insert_rowid
-                            != vm.runtime_ctx.last_insert_rowid
-                            || inner.runtime.last_changes != vm.runtime_ctx.last_changes
-                            || inner.runtime.total_changes != vm.runtime_ctx.total_changes;
-                        inner.runtime = vm.runtime_ctx;
-                        inner.runtime.stmt_timestamp_ms = None;
-                        if rt_changed {
-                            inner.publish(shared);
-                        }
-                        Ok(StepResult::Row(Row::new(vals)))
-                    }
-                    Ok(VmStep::Done) => {
-                        vm.close_cursors(&mut inner.db_set);
-                        let r_insts = std::mem::take(read_instances);
-                        let rt_changed = inner.runtime.last_insert_rowid
-                            != vm.runtime_ctx.last_insert_rowid
-                            || inner.runtime.last_changes != vm.runtime_ctx.last_changes
-                            || inner.runtime.total_changes != vm.runtime_ctx.total_changes;
-                        inner.runtime = vm.runtime_ctx;
-                        inner.runtime.stmt_timestamp_ms = None;
-                        if rt_changed {
-                            inner.publish(shared);
-                        }
-                        let fin_res = inner.finish_activity(
-                            hid,
-                            ActivityFinish::ReadDone {
-                                lease_cursors: Vec::new(),
-                                read_instances: r_insts,
-                            },
-                            shared,
-                        );
-                        let prev = std::mem::replace(
-                            &mut self.lifecycle,
-                            StatementLifecycle::Halted {
-                                last_error: fin_res.as_ref().err().cloned(),
-                            },
-                        );
-                        if let StatementLifecycle::Running(RunningExec::Vdbe { vm, .. }) = prev {
-                            self.cached_read_vm = Some(vm);
-                        }
-                        fin_res?;
-                        Ok(StepResult::Done)
-                    }
-                    Err(e) => {
-                        vm.close_cursors(&mut inner.db_set);
-                        let r_insts = std::mem::take(read_instances);
-                        inner.runtime.stmt_timestamp_ms = None;
-                        let _ = inner.finish_activity(
-                            hid,
-                            ActivityFinish::ReadAborted {
-                                lease_cursors: Vec::new(),
-                                read_instances: r_insts,
-                            },
-                            shared,
-                        );
-                        let prev = std::mem::replace(
-                            &mut self.lifecycle,
-                            StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            },
-                        );
-                        if let StatementLifecycle::Running(RunningExec::Vdbe { vm, .. }) = prev {
-                            self.cached_read_vm = Some(vm);
-                        }
-                        Err(e)
-                    }
-                }
-            }
 
             RunningExec::Machine { .. } => self.machine_advance(hid, shared, inner),
 
@@ -17779,115 +16497,6 @@ impl Statement {
                 }
             }
 
-            RunningExec::FastSingleTextArena {
-                arena,
-                spans,
-                pos,
-                lease_cursors,
-                read_instances,
-            } => {
-                if let Err(e) = inner.check_any_interrupted() {
-                    std::mem::take(arena);
-                    std::mem::take(spans);
-                    let cursors = std::mem::take(lease_cursors);
-                    let r_insts = std::mem::take(read_instances);
-                    let _ = inner.finish_activity(
-                        hid,
-                        ActivityFinish::ReadAborted {
-                            lease_cursors: cursors,
-                            read_instances: r_insts,
-                        },
-                        shared,
-                    );
-                    self.lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(e.clone()),
-                    };
-                    return Err(e);
-                }
-
-                for &(inst, cid) in lease_cursors.iter() {
-                    let Some(slot) = inner.db_set.slot_by_instance_mut(inst) else {
-                        continue;
-                    };
-                    let Some(ref mut bt) = slot.btree else {
-                        continue;
-                    };
-                    if let Some(&BtreeCursorState::Fault(code)) = bt.cursor_state(cid) {
-                        let msg = if code == extended::SQLITE_ABORT_ROLLBACK {
-                            "abort due to ROLLBACK"
-                        } else {
-                            ErrorCode::from_raw_primary(code).as_str()
-                        };
-                        let err = SqliteError::with_extended(code, msg);
-                        std::mem::take(arena);
-                        std::mem::take(spans);
-                        let cursors = std::mem::take(lease_cursors);
-                        let r_insts = std::mem::take(read_instances);
-                        let _ = inner.finish_activity(
-                            hid,
-                            ActivityFinish::ReadAborted {
-                                lease_cursors: cursors,
-                                read_instances: r_insts,
-                            },
-                            shared,
-                        );
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(err.clone()),
-                        };
-                        return Err(err);
-                    }
-                    if let Err(e) = bt.restore_cursor_position(cid) {
-                        std::mem::take(arena);
-                        std::mem::take(spans);
-                        let cursors = std::mem::take(lease_cursors);
-                        let r_insts = std::mem::take(read_instances);
-                        let _ = inner.finish_activity(
-                            hid,
-                            ActivityFinish::ReadAborted {
-                                lease_cursors: cursors,
-                                read_instances: r_insts,
-                            },
-                            shared,
-                        );
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
-                }
-
-                if *pos < spans.len() {
-                    let (off, len) = spans[*pos];
-                    *pos += 1;
-                    let val = if len == u32::MAX {
-                        Value::Null
-                    } else {
-                        Value::Text(arena[off as usize..(off + len) as usize].to_owned())
-                    };
-                    Ok(StepResult::Row(Row::new(vec![val])))
-                } else {
-                    std::mem::take(arena);
-                    std::mem::take(spans);
-                    let cursors = std::mem::take(lease_cursors);
-                    let r_insts = std::mem::take(read_instances);
-                    let fin_res = inner.finish_activity(
-                        hid,
-                        ActivityFinish::ReadDone {
-                            lease_cursors: cursors,
-                            read_instances: r_insts,
-                        },
-                        shared,
-                    );
-                    if let Err(e) = fin_res {
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
-                    self.lifecycle = StatementLifecycle::Halted { last_error: None };
-                    Ok(StepResult::Done)
-                }
-            }
 
             RunningExec::MaterializedNoLock { rows, explain } => {
                 // sqlite3VdbeList: "if( AtomicLoad(&db->u1.isInterrupted) ){ p->rc =
@@ -18570,970 +17179,13 @@ fn execute_single_row_insert_plan(
     run_res
 }
 
-/// Result of a direct point `UPDATE` / `DELETE` plan.
-enum PointDmlOutcome {
-    /// The statement ran to completion: `changes` rows changed, and the VDBE program would have
-    /// executed `ticks` instructions.
-    Done { changes: u64, ticks: u64 },
-    /// Nothing was modified; the VDBE program must run the statement.
-    NotHandled,
-}
-
 #[cfg(test)]
 thread_local! {
     /// Statements completed by a direct point plan on this thread (test instrumentation).
     static POINT_DML_PLAN_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Columns / key fields a point plan handles (`POINT_DML_MAX_COLS` in the compiler).
-const POINT_DML_MAX_FIELDS: usize = 16;
 
-/// Reads the row `rowid` of a point plan: `Ok(Some((leaf_pgno, cell_idx)))` with its record in
-/// `row` and its first `n_cols` fields in `spans`, `Ok(None)` when there is no such row, and
-/// `Err(())` when the plan has to decline (record on overflow pages, unreadable page, a field
-/// the program would read that does not survive `decode -> encode`, or fewer stored fields
-/// than columns).
-#[allow(clippy::too_many_arguments)]
-fn point_dml_read_row(
-    bt: &mut Btree,
-    root_pgno: Pgno,
-    rowid: i64,
-    n_cols: usize,
-    read_mask: u32,
-    parse_record: bool,
-    row: &mut Vec<u8>,
-    spans: &mut [RawFieldSpan; POINT_DML_MAX_FIELDS],
-) -> std::result::Result<Option<(Pgno, usize)>, ()> {
-    match bt.seek_table_row_local(root_pgno, rowid, row) {
-        Ok(sqliters_btree::TableRowSeek::Missing) => Ok(None),
-        Ok(sqliters_btree::TableRowSeek::Local {
-            leaf_pgno,
-            cell_idx,
-        }) => {
-            if parse_record
-                && !locate_roundtrip_stable_fields(
-                    row,
-                    bt.encoding(),
-                    read_mask,
-                    &mut spans[..n_cols],
-                )
-            {
-                return Err(());
-            }
-            Ok(Some((leaf_pgno, cell_idx)))
-        }
-        Ok(sqliters_btree::TableRowSeek::Spilled) | Err(_) => Err(()),
-    }
-}
-
-/// Builds the key record of `idx` for the row `rowid`: stored fields are copied from `row`
-/// except the columns overridden by `new_vals` (assigned columns of an `UPDATE`).
-fn point_dml_index_key(
-    idx: &PointDmlIndex,
-    row: &[u8],
-    spans: &[RawFieldSpan; POINT_DML_MAX_FIELDS],
-    new_vals: Option<&[Option<&Value>; POINT_DML_MAX_FIELDS]>,
-    rid_val: &Value,
-    enc: TextEncoding,
-    out: &mut Vec<u8>,
-) {
-    let mut parts = [RecordPart::Value(rid_val); POINT_DML_MAX_FIELDS + 1];
-    let k_len = idx.col_slots.len();
-    for (part, slot) in parts.iter_mut().zip(&idx.col_slots) {
-        if let Some(ci) = *slot {
-            *part = match new_vals.and_then(|nv| nv[ci]) {
-                Some(v) => RecordPart::Value(v),
-                None => RecordPart::Raw {
-                    serial_type: spans[ci].serial_type,
-                    body: &row[spans[ci].start..spans[ci].end],
-                },
-            };
-        }
-    }
-    encode_record_parts_into(&parts[..=k_len], enc, out);
-}
-
-/// Runs `DELETE FROM <tbl> WHERE <rowid> = <param|literal>` directly on the B-tree: the same
-/// index and table deletions, with the same key bytes, as the VDBE program compiled for the
-/// statement. Declines (`NotHandled`, nothing modified) whenever it cannot prove that.
-fn execute_rowid_point_delete_plan(
-    plan: &RowidPointDeletePlan,
-    params: &[Value],
-    row: &mut Vec<u8>,
-    rec: &mut Vec<u8>,
-    bt: &mut Btree,
-) -> Result<PointDmlOutcome> {
-    let enc = bt.encoding();
-    if enc != TextEncoding::Utf8
-        || plan.n_cols > POINT_DML_MAX_FIELDS
-        || plan
-            .indexes
-            .iter()
-            .any(|i| i.col_slots.len() >= POINT_DML_MAX_FIELDS)
-    {
-        return Ok(PointDmlOutcome::NotHandled);
-    }
-    bt.check_interrupted()?;
-    if bt.transaction_state() != TransactionState::Write {
-        bt.begin_write()?;
-    }
-    let Some(rowid) = resolve_insert_val_source(&plan.key, params).to_exact_rowid_i64() else {
-        return Ok(PointDmlOutcome::Done {
-            changes: 0,
-            ticks: plan.ticks_miss,
-        });
-    };
-    let mut spans = [RawFieldSpan::default(); POINT_DML_MAX_FIELDS];
-    // OP_SeekRowid on the table's write cursor (the loop of a `rowid = ?` statement).
-    bt.cc_seek_rowid(plan.root_pgno, sqliters_btree::VC_WRITE, rowid)?;
-    let position = match point_dml_read_row(
-        bt,
-        plan.root_pgno,
-        rowid,
-        plan.n_cols,
-        plan.read_mask,
-        !plan.indexes.is_empty(),
-        row,
-        &mut spans,
-    ) {
-        Ok(Some(position)) => position,
-        Ok(None) => {
-            return Ok(PointDmlOutcome::Done {
-                changes: 0,
-                ticks: plan.ticks_miss,
-            });
-        }
-        Err(()) => return Ok(PointDmlOutcome::NotHandled),
-    };
-
-    let rid_val = Value::Integer(rowid);
-    for idx in &plan.indexes {
-        point_dml_index_key(idx, row, &spans, None, &rid_val, enc, rec);
-        bt.delete_index_raw(idx.root_pgno, rec, &idx.orders)?;
-    }
-
-    let deleted = bt.delete_table_at(plan.root_pgno, rowid, Some(position))?;
-    Ok(PointDmlOutcome::Done {
-        changes: u64::from(deleted),
-        ticks: plan.ticks_hit,
-    })
-}
-
-/// Runs `UPDATE <tbl> SET c = <param|literal>, ... WHERE <rowid> = <param|literal>` directly on
-/// the B-tree: the same index deletions / insertions and row replacement, with the same record
-/// bytes, as the VDBE program compiled for the statement. Declines (`NotHandled`, nothing
-/// modified) whenever it cannot prove that — including a NOT NULL violation, which the program
-/// then reports.
-fn execute_rowid_point_update_plan(
-    plan: &RowidPointUpdatePlan,
-    params: &[Value],
-    row: &mut Vec<u8>,
-    rec: &mut Vec<u8>,
-    bt: &mut Btree,
-) -> Result<PointDmlOutcome> {
-    let enc = bt.encoding();
-    if enc != TextEncoding::Utf8
-        || plan.n_cols > POINT_DML_MAX_FIELDS
-        || plan.sets.len() > POINT_DML_MAX_FIELDS
-        || plan
-            .indexes
-            .iter()
-            .any(|i| i.col_slots.len() >= POINT_DML_MAX_FIELDS)
-    {
-        return Ok(PointDmlOutcome::NotHandled);
-    }
-    bt.check_interrupted()?;
-    if bt.transaction_state() != TransactionState::Write {
-        bt.begin_write()?;
-    }
-    let Some(rowid) = resolve_insert_val_source(&plan.key, params).to_exact_rowid_i64() else {
-        return Ok(PointDmlOutcome::Done {
-            changes: 0,
-            ticks: plan.ticks_miss,
-        });
-    };
-    let mut spans = [RawFieldSpan::default(); POINT_DML_MAX_FIELDS];
-    // OP_SeekRowid on the table's write cursor (the loop of a `rowid = ?` statement).
-    bt.cc_seek_rowid(plan.root_pgno, sqliters_btree::VC_WRITE, rowid)?;
-    let position = match point_dml_read_row(
-        bt,
-        plan.root_pgno,
-        rowid,
-        plan.n_cols,
-        plan.read_mask,
-        true,
-        row,
-        &mut spans,
-    ) {
-        Ok(Some(position)) => position,
-        Ok(None) => {
-            return Ok(PointDmlOutcome::Done {
-                changes: 0,
-                ticks: plan.ticks_miss,
-            });
-        }
-        Err(()) => return Ok(PointDmlOutcome::NotHandled),
-    };
-
-    // New values: column affinity, then NOT NULL (left to the program to report).
-    let mut coerced: [Value; POINT_DML_MAX_FIELDS] = std::array::from_fn(|_| Value::Null);
-    let mut is_coerced = [false; POINT_DML_MAX_FIELDS];
-    for (i, set) in plan.sets.iter().enumerate() {
-        let raw_val = resolve_insert_val_source(&set.src, params);
-        let is_null = if set.affinity == TypeAffinity::Blob
-            || affinity_is_noop_for_insert(set.affinity, raw_val)
-        {
-            raw_val.is_null()
-        } else {
-            coerced[i] = set.affinity.apply(raw_val.clone());
-            is_coerced[i] = true;
-            coerced[i].is_null()
-        };
-        if is_null && set.not_null {
-            return Ok(PointDmlOutcome::NotHandled);
-        }
-    }
-    let mut new_vals: [Option<&Value>; POINT_DML_MAX_FIELDS] = [None; POINT_DML_MAX_FIELDS];
-    for (i, set) in plan.sets.iter().enumerate() {
-        new_vals[set.col] = Some(if is_coerced[i] {
-            &coerced[i]
-        } else {
-            resolve_insert_val_source(&set.src, params)
-        });
-    }
-
-    let rid_val = Value::Integer(rowid);
-    // update.c: every old index entry is deleted first (`sqlite3GenerateRowIndexDelete`), then
-    // the new entries are inserted and the table row is written last
-    // (`sqlite3CompleteInsertion`).
-    for idx in &plan.indexes {
-        point_dml_index_key(idx, row, &spans, None, &rid_val, enc, rec);
-        bt.delete_index_raw(idx.root_pgno, rec, &idx.orders)?;
-    }
-    // REAL-affinity columns are re-encoded in the statement's storage form, whether assigned
-    // or carried over from the old record (see `RowidPointUpdatePlan::real_cols`).
-    let mut real_fix: Vec<(usize, Value)> = Vec::new();
-    for &ci in &plan.real_cols {
-        let fixed = match new_vals[ci] {
-            Some(&Value::Real(r)) if plan.real_as_int => {
-                sqliters_types::real_affinity_storage_int(r).map(Value::Integer)
-            }
-            Some(_) => None,
-            None => {
-                let span = &spans[ci];
-                let body = &row[span.start..span.end];
-                match span.serial_type {
-                    7 if plan.real_as_int && body.len() == 8 => {
-                        let mut b = [0u8; 8];
-                        b.copy_from_slice(body);
-                        sqliters_types::real_affinity_storage_int(f64::from_bits(
-                            u64::from_be_bytes(b),
-                        ))
-                        .map(Value::Integer)
-                    }
-                    1..=6 | 8 | 9 if !plan.real_as_int => {
-                        let iv = match span.serial_type {
-                            8 => 0i64,
-                            9 => 1i64,
-                            _ => body.iter().fold(
-                                if body.first().is_some_and(|b| b & 0x80 != 0) {
-                                    -1i64
-                                } else {
-                                    0i64
-                                },
-                                |acc, &b| (acc << 8) | i64::from(b),
-                            ),
-                        };
-                        Some(Value::real(iv as f64))
-                    }
-                    _ => None,
-                }
-            }
-        };
-        if let Some(v) = fixed {
-            real_fix.push((ci, v));
-        }
-    }
-    for (ci, v) in &real_fix {
-        new_vals[*ci] = Some(v);
-    }
-    for idx in &plan.indexes {
-        point_dml_index_key(idx, row, &spans, Some(&new_vals), &rid_val, enc, rec);
-        bt.insert_index(idx.root_pgno, rec, &idx.orders)?;
-    }
-
-    let mut parts = [RecordPart::Value(&Value::Null); POINT_DML_MAX_FIELDS];
-    for (ci, part) in parts[..plan.n_cols].iter_mut().enumerate() {
-        if plan.rowid_alias_col == Some(ci) {
-            continue;
-        }
-        *part = match new_vals[ci] {
-            Some(v) => RecordPart::Value(v),
-            None => RecordPart::Raw {
-                serial_type: spans[ci].serial_type,
-                body: &row[spans[ci].start..spans[ci].end],
-            },
-        };
-    }
-    encode_record_parts_into(&parts[..plan.n_cols], enc, rec);
-    bt.insert_table_at(plan.root_pgno, rowid, rec, Some(position))?;
-    Ok(PointDmlOutcome::Done {
-        changes: 1,
-        ticks: plan.ticks_hit,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_fast_read_plan_fields(
-    hid: HandleId,
-    shared: &Arc<ConnectionShared>,
-    inner: &mut ConnectionInner,
-    category: Option<StmtCategory>,
-    expired: bool,
-    compiled_advisory_expire_generation: u64,
-    compiled_schema_generation: u64,
-    compiled_v1_expire_generation: u64,
-    compiled_slot_cookies: &[(SchemaInstanceId, u32, bool)],
-    fast_plan: Option<&fast_read::FastReadPlan>,
-    params: &[Value],
-    param_text_encodings: &[Option<TextEncoding>],
-    lifecycle: &mut StatementLifecycle,
-) -> Option<Result<StepResult>> {
-    if category != Some(StmtCategory::Read)
-        || expired
-        || inner.db_set.c_defer_foreign_keys()
-        || compiled_advisory_expire_generation != inner.advisory_expire_generation
-        || compiled_schema_generation != inner.schema_generation
-        || compiled_v1_expire_generation != inner.v1_expire_generation
-        || inner.progress.is_enabled()
-        || inner.simulated_cleanup_io_error.is_some()
-        || inner.db_set.vtab_registry().has_any_in_tx()
-        || inner.binds_require_length_check(params, param_text_encodings)
-    {
-        return None;
-    }
-    let fast_plan = fast_plan?;
-    if fast_plan.db_id != DatabaseId::MAIN {
-        return None;
-    }
-    let main_slot = inner.db_set.main_slot();
-    if !main_slot.schema.loaded || main_slot.btree.is_none() {
-        return None;
-    }
-    let main_inst = main_slot.schema_instance_id;
-    let main_cookie = main_slot.schema.schema_cookie;
-    let main_had_pages = main_slot.schema.had_pages;
-    if inner.db_set.main_btree().transaction_state() != TransactionState::Open {
-        let bt = inner.db_set.main_btree();
-        let has_pages = bt.pager().page_count() > 0;
-        let cur_cookie = bt.pager().header().schema_cookie;
-        if main_had_pages != has_pages || main_cookie != cur_cookie {
-            return None;
-        }
-    }
-    if slot_cookies_changed_slice(compiled_slot_cookies, &inner.db_set) {
-        return None;
-    }
-
-    let started_here = inner.db_set.main_btree().transaction_state() == TransactionState::Open;
-    if started_here {
-        let res = {
-            let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-            inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-        };
-        if let Err(e) = res {
-            *lifecycle = StatementLifecycle::Halted {
-                last_error: Some(e.clone()),
-            };
-            return Some(Err(e));
-        }
-        let bt = inner.db_set.main_btree();
-        let has_pages = bt.pager().page_count() > 0;
-        let cur_cookie = bt.pager().header().schema_cookie;
-        if has_pages != main_had_pages || cur_cookie != main_cookie {
-            if !inner.in_user_btree_tx && inner.is_autocommit() {
-                let sum = inner.activity.summary_excluding(hid, &inner.db_set);
-                if (sum.other_read_db_mask & 1) == 0
-                    && (sum.other_write_db_mask & 1) == 0
-                    && sum.other_writers == 0
-                    && let Some(ref mut bt_mut) = inner.db_set.slots_mut()[0].btree
-                    && bt_mut.transaction_state() == TransactionState::Read
-                {
-                    let _ = bt_mut.end_read_if_unused();
-                }
-            }
-            return None;
-        }
-    }
-
-    if let Err(e) = inner.check_any_interrupted() {
-        if !inner.in_user_btree_tx && inner.is_autocommit() {
-            let sum = inner.activity.summary_excluding(hid, &inner.db_set);
-            if (sum.other_read_db_mask & 1) == 0
-                && (sum.other_write_db_mask & 1) == 0
-                && sum.other_writers == 0
-                && let Some(ref mut bt) = inner.db_set.slots_mut()[0].btree
-                && bt.transaction_state() == TransactionState::Read
-            {
-                let _ = bt.end_read_if_unused();
-            }
-        }
-        *lifecycle = StatementLifecycle::Halted {
-            last_error: Some(e.clone()),
-        };
-        return Some(Err(e));
-    }
-
-    let enc = inner.effective_encoding();
-    let exec_res = {
-        let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-        fast_plan.execute(bt, params, enc)
-    };
-
-    match exec_res {
-        Ok(None) => {
-            if started_here && !inner.in_user_btree_tx && inner.is_autocommit() {
-                let sum = inner.activity.summary_excluding(hid, &inner.db_set);
-                if (sum.other_read_db_mask & 1) == 0
-                    && (sum.other_write_db_mask & 1) == 0
-                    && sum.other_writers == 0
-                    && let Some(ref mut bt) = inner.db_set.slots_mut()[0].btree
-                    && bt.transaction_state() == TransactionState::Read
-                    && let Err(e) = bt.end_read_if_unused()
-                {
-                    let error = inner.poison_with(e);
-                    *lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(error.clone()),
-                    };
-                    return Some(Err(error));
-                }
-            }
-            None
-        }
-        Ok(Some(fast_read::FastReadExecOut::Empty)) => {
-            if !inner.is_autocommit() {
-                inner.in_user_btree_tx = true;
-            } else if !inner.in_user_btree_tx {
-                let sum = inner.activity.summary_excluding(hid, &inner.db_set);
-                if (sum.other_read_db_mask & 1) == 0
-                    && (sum.other_write_db_mask & 1) == 0
-                    && sum.other_writers == 0
-                    && let Some(ref mut bt) = inner.db_set.slots_mut()[0].btree
-                    && bt.transaction_state() == TransactionState::Read
-                    && let Err(e) = bt.end_read_if_unused()
-                {
-                    let p_err = inner.poison_with(e);
-                    *lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(p_err.clone()),
-                    };
-                    return Some(Err(p_err));
-                }
-            }
-            *lifecycle = StatementLifecycle::Halted { last_error: None };
-            Some(Ok(StepResult::Done))
-        }
-        Ok(Some(fast_read::FastReadExecOut::SingleRow(vals))) => {
-            if !inner.is_autocommit() {
-                inner.in_user_btree_tx = true;
-            }
-            let read_instances = SmallInstVec::single(main_inst);
-            inner.activity.start_with_instances(
-                hid,
-                true,
-                false,
-                read_instances.clone(),
-                SmallInstVec::new(),
-            );
-            *lifecycle =
-                StatementLifecycle::Running(RunningExec::PointSelectRowYielded { read_instances });
-            Some(Ok(StepResult::Row(Row::new(vals))))
-        }
-        Ok(Some(out_multi)) => {
-            if !inner.is_autocommit() {
-                inner.in_user_btree_tx = true;
-            }
-            let read_instances = SmallInstVec::single(main_inst);
-            inner.activity.start_with_instances(
-                hid,
-                true,
-                false,
-                read_instances.clone(),
-                SmallInstVec::new(),
-            );
-            let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> =
-                Vec::with_capacity(fast_plan.lease_roots.len());
-            for &root in fast_plan.lease_roots.iter() {
-                let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-                let page_cnt = bt.pager().page_count();
-                let cid = bt.open_table_cursor(root, false);
-                if page_cnt >= root
-                    && let Err(e) = bt.cursor_first(cid)
-                {
-                    lease_cursors.push((main_inst, cid));
-                    let _ = inner.finish_activity(
-                        hid,
-                        ActivityFinish::ReadAborted {
-                            lease_cursors,
-                            read_instances,
-                        },
-                        shared,
-                    );
-                    *lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(e.clone()),
-                    };
-                    return Some(Err(e));
-                }
-                lease_cursors.push((main_inst, cid));
-            }
-
-            match out_multi {
-                fast_read::FastReadExecOut::Rows(rows) => {
-                    let mut iter = rows.into_iter();
-                    let first = iter.next().expect("Rows has >= 2 elements");
-                    *lifecycle = StatementLifecycle::Running(RunningExec::MaterializedRead {
-                        rows: iter,
-                        vm_steps: None,
-                        lease_cursors,
-                        read_instances,
-                    });
-                    Some(Ok(StepResult::Row(Row::new(first))))
-                }
-                fast_read::FastReadExecOut::SingleTextArena { arena, spans } => {
-                    let (off0, len0) = spans[0];
-                    let first_val = if len0 == u32::MAX {
-                        Value::Null
-                    } else {
-                        Value::Text(arena[off0 as usize..(off0 + len0) as usize].to_owned())
-                    };
-                    *lifecycle = StatementLifecycle::Running(RunningExec::FastSingleTextArena {
-                        arena,
-                        spans,
-                        pos: 1,
-                        lease_cursors,
-                        read_instances,
-                    });
-                    Some(Ok(StepResult::Row(Row::new(vec![first_val]))))
-                }
-                _ => unreachable!(),
-            }
-        }
-        Err(e) => {
-            if !inner.in_user_btree_tx && inner.is_autocommit() {
-                let sum = inner.activity.summary_excluding(hid, &inner.db_set);
-                if (sum.other_read_db_mask & 1) == 0
-                    && (sum.other_write_db_mask & 1) == 0
-                    && sum.other_writers == 0
-                    && let Some(ref mut bt) = inner.db_set.slots_mut()[0].btree
-                    && bt.transaction_state() == TransactionState::Read
-                {
-                    let _ = bt.end_read_if_unused();
-                }
-            }
-            *lifecycle = StatementLifecycle::Halted {
-                last_error: Some(e.clone()),
-            };
-            Some(Err(e))
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_fast_compiled_main_write_fields(
-    hid: HandleId,
-    shared: &Arc<ConnectionShared>,
-    inner: &mut ConnectionInner,
-    category: Option<StmtCategory>,
-    expired: bool,
-    compiled_advisory_expire_generation: u64,
-    compiled_schema_generation: u64,
-    compiled_v1_expire_generation: u64,
-    compiled_slot_cookies: &[(SchemaInstanceId, u32, bool)],
-    prog: Option<&VdbeProgram>,
-    params: &[Value],
-    lifecycle: &mut StatementLifecycle,
-    write_vm_scratch: &mut sqliters_vdbe::VdbeWriteScratch,
-) -> Option<Result<StepResult>> {
-    if category != Some(StmtCategory::Write)
-        || expired
-        || compiled_advisory_expire_generation != inner.advisory_expire_generation
-        || compiled_schema_generation != inner.schema_generation
-        || compiled_v1_expire_generation != inner.v1_expire_generation
-        || !inner.activity.leases.is_empty()
-        || inner.authorizer.is_some()
-        || inner.trace_hook.is_some()
-        || inner.trace_v2.is_some()
-        || inner.profile_hook.is_some()
-        || inner.count_changes
-        || inner.writable_schema
-        || inner.db_set.c_query_only()
-        || inner.mutation_pipeline.has_update_hook()
-        || inner.mutation_pipeline.is_trace_enabled()
-        || !inner.db_set.open_blobs().is_empty()
-        || inner.db_set.vtab_registry().has_any_in_tx()
-        || inner.binds_require_length_check(params, &[])
-    {
-        return None;
-    }
-    let prog = prog?;
-    if prog.primary_write_db() != DatabaseId::MAIN || prog.referenced_db_mask() != 1u16 {
-        return None;
-    }
-    let plan_runs = prog.single_row_insert().is_some_and(|p| {
-        !p.has_builtin_jsonb || !inner.functions.has_user_functions()
-    }) && !inner.progress.is_enabled();
-    if !inner.is_autocommit()
-        && !prog.needs_stmt_subsavepoint()
-        && !prog.abort_safe_without_stmt_journal()
-        && !plan_runs
-    {
-        return None;
-    }
-    if !inner.db_set.main_slot().schema.loaded {
-        return None;
-    }
-    if inner.foreign_keys
-        && inner
-            .db_set
-            .slots()
-            .iter()
-            .any(|s| s.schema.tables.iter().any(|t| !t.foreign_keys.is_empty()))
-    {
-        return None;
-    }
-
-    let main_inst = inner.db_set.main_slot().schema_instance_id;
-    let main_cookie = inner.db_set.main_slot().schema.schema_cookie;
-    let main_had_pages = inner.db_set.main_slot().schema.had_pages;
-    if inner.db_set.main_btree().transaction_state() != TransactionState::Open {
-        let bt = inner.db_set.main_btree();
-        let has_pages = bt.pager().page_count() > 0;
-        let cur_cookie = bt.pager().header().schema_cookie;
-        if main_had_pages != has_pages || main_cookie != cur_cookie {
-            return None;
-        }
-    }
-    if slot_cookies_changed_slice(compiled_slot_cookies, &inner.db_set) {
-        return None;
-    }
-
-    let base_sp_depth = inner.savepoints.len();
-    let prev_tx_state = inner.db_set.main_btree().transaction_state();
-    let opened_write_here = prev_tx_state != TransactionState::Write;
-    if opened_write_here {
-        let res = {
-            let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-            inner.busy_policy.retry_btree(bt, |b| {
-                b.pager_mut()
-                    .begin_write_with_savepoint_depth(base_sp_depth)
-            })
-        };
-        if let Err(e) = res {
-            *lifecycle = StatementLifecycle::Halted {
-                last_error: Some(e.clone()),
-            };
-            return Some(Err(e));
-        }
-        let bt = inner.db_set.main_btree();
-        let has_pages = bt.pager().page_count() > 0;
-        let cur_cookie = bt.pager().header().schema_cookie;
-        if cur_cookie != main_cookie || has_pages != main_had_pages {
-            let retain_read = prev_tx_state == TransactionState::Read;
-            if let Some(ref mut bt_mut) = inner.db_set.slots_mut()[0].btree
-                && let Err(rb_err) =
-                    bt_mut.rollback_with_trip(extended::SQLITE_ABORT_ROLLBACK, true, retain_read)
-            {
-                let p_err = inner.poison_with(rb_err);
-                *lifecycle = StatementLifecycle::Halted {
-                    last_error: Some(p_err.clone()),
-                };
-                return Some(Err(p_err));
-            }
-            return None;
-        }
-    } else if base_sp_depth > 0
-        && let Err(e) = inner.db_set.slots_mut()[0]
-            .btree
-            .as_mut()
-            .unwrap()
-            .pager_mut()
-            .ensure_subsavepoints(base_sp_depth)
-    {
-        *lifecycle = StatementLifecycle::Halted {
-            last_error: Some(e.clone()),
-        };
-        return Some(Err(e));
-    }
-
-    let is_autocommit = inner.is_autocommit();
-    // (C's `usesStmtJournal`; see `try_fast_exec_literal_insert_step`.)
-    let can_elide_sp = !prog.needs_stmt_subsavepoint();
-    sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(!can_elide_sp));
-    let stmt_sp_slot = if !is_autocommit {
-        if can_elide_sp {
-            inner.in_user_btree_tx = true;
-            Some(ELIDED_STMT_SP)
-        } else {
-            sqliters_types::dtrace!("TR|stmt|journal|open");
-            let sp_idx = inner.savepoints.len();
-            if let Err(e) = inner.db_set.slots_mut()[0]
-                .btree
-                .as_mut()
-                .unwrap()
-                .pager_mut()
-                .ensure_subsavepoints(sp_idx + 1)
-            {
-                if opened_write_here {
-                    let retain_read = prev_tx_state == TransactionState::Read;
-                    if let Some(ref mut bt_mut) = inner.db_set.slots_mut()[0].btree
-                        && let Err(rb_err) = bt_mut.rollback_with_trip(
-                            extended::SQLITE_ABORT_ROLLBACK,
-                            true,
-                            retain_read,
-                        )
-                    {
-                        let p_err = inner.poison_with(rb_err);
-                        *lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(p_err.clone()),
-                        };
-                        return Some(Err(p_err));
-                    }
-                }
-                *lifecycle = StatementLifecycle::Halted {
-                    last_error: Some(e.clone()),
-                };
-                return Some(Err(e));
-            }
-            inner.in_user_btree_tx = true;
-            Some(sp_idx)
-        }
-    } else {
-        None
-    };
-
-    let rt_before = inner.runtime;
-    let mutation_len_before = inner.mutation_pipeline.len();
-    let schema_gen_before = inner.schema_generation;
-    let v1_expire_gen_before = inner.v1_expire_generation;
-    let schema_changed_before = inner.schema_changed_in_tx;
-
-    if let Err(e) = inner.check_any_interrupted() {
-        let snap = WriteAbortSnapshot {
-            stmt_sp_slot,
-            touched_write_instances: SmallInstVec::single(main_inst),
-            started_read_instances: SmallInstVec::new(),
-            fk_before: inner.deferred_fk_suspects.clone(),
-            rt_before,
-            is_dml: true,
-            mutation_len_before,
-            schemas_before: Vec::new(),
-            schema_gen_before,
-            v1_expire_gen_before,
-            schema_changed_before,
-        };
-        let final_err = inner.abort_write_statement(hid, &e, snap, shared);
-        *lifecycle = StatementLifecycle::Halted {
-            last_error: Some(final_err.clone()),
-        };
-        return Some(Err(final_err));
-    }
-
-    let (mut run_res, new_last_rowid, new_changes) = if let Some(ins_plan) =
-        prog.single_row_insert()
-        && (!ins_plan.has_builtin_jsonb || !inner.functions.has_user_functions())
-        && !inner.progress.is_enabled()
-    {
-        let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-        let (scratch_rec, scratch_jb) = write_vm_scratch.scratch_buffers_mut();
-        match execute_single_row_insert_plan(ins_plan, params, scratch_rec, scratch_jb, bt) {
-            Ok(rid) => {
-                inner
-                    .progress
-                    .add_ticks_without_handler(prog.ops.len() as u64);
-                (Ok(()), rid, 1u64)
-            }
-            Err(e) => (Err(e), inner.runtime.last_insert_rowid, 0u64),
-        }
-    } else if let Some(point_res) = {
-        // Direct B-tree plan for single-row `UPDATE` / `DELETE` by rowid, when one is attached
-        // and applies; otherwise the VDBE program below runs.
-        let point_outcome = if inner.progress.is_enabled() {
-            None
-        } else if let Some(upd_plan) = prog.rowid_point_update() {
-            let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-            let (row, rec) = write_vm_scratch.point_dml_buffers_mut();
-            Some(execute_rowid_point_update_plan(
-                upd_plan, params, row, rec, bt,
-            ))
-        } else if let Some(del_plan) = prog.rowid_point_delete() {
-            let bt = inner.db_set.slots_mut()[0].btree.as_mut().unwrap();
-            let (row, rec) = write_vm_scratch.point_dml_buffers_mut();
-            Some(execute_rowid_point_delete_plan(
-                del_plan, params, row, rec, bt,
-            ))
-        } else {
-            None
-        };
-        match point_outcome {
-            Some(Ok(PointDmlOutcome::Done { changes, ticks })) => {
-                #[cfg(test)]
-                POINT_DML_PLAN_RUNS.with(|runs| runs.set(runs.get() + 1));
-                inner.progress.add_ticks_without_handler(ticks);
-                Some((Ok(()), inner.runtime.last_insert_rowid, changes))
-            }
-            Some(Err(e)) => Some((Err(e), inner.runtime.last_insert_rowid, 0u64)),
-            Some(Ok(PointDmlOutcome::NotHandled)) | None => None,
-        }
-    } {
-        point_res
-    } else {
-        let prev_ts = inner.runtime.stmt_timestamp_ms;
-        let stmt_ts = if prev_ts.is_some() {
-            prev_ts
-        } else if prog.needs_stmt_timestamp() {
-            Some(
-                inner
-                    .db_set
-                    .main_btree()
-                    .pager()
-                    .vfs()
-                    .current_unix_millis(),
-            )
-        } else {
-            None
-        };
-        let enc = inner.effective_encoding();
-        let mut vm_rt = VmRuntimeContext {
-            last_insert_rowid: inner.runtime.last_insert_rowid,
-            last_changes: 0,
-            total_changes: 0,
-            nested_changes: 0,
-            stmt_timestamp_ms: stmt_ts,
-            enable_test_functions: inner.runtime.enable_test_functions,
-            text_encoding: enc,
-            length_limit: inner.runtime.length_limit,
-            like_pattern_limit: inner.runtime.like_pattern_limit,
-        };
-        let svc_rt = vm_rt;
-        let r = {
-            let mut exec_svc = ExecutionContext {
-                interrupt_flag: &inner.active_interrupt_flag,
-                runtime: &svc_rt,
-                encoding: enc,
-                functions: &inner.functions,
-                collations: &inner.collations,
-                progress: &mut inner.progress,
-                strict_subtype: inner.strict_subtype,
-            };
-            sqliters_vdbe::VdbeVm::run_write_program(
-                prog,
-                params,
-                &mut vm_rt,
-                write_vm_scratch,
-                &mut inner.db_set,
-                &mut exec_svc,
-            )
-        };
-        (r, vm_rt.last_insert_rowid, vm_rt.last_changes)
-    };
-
-    if new_last_rowid != inner.runtime.last_insert_rowid {
-        inner.runtime.last_insert_rowid = new_last_rowid;
-    }
-    if run_res.is_ok() {
-        let slot = inner.db_set.main_slot();
-        if let Some(ref bt) = slot.btree
-            && bt.pager().page_count() > slot.max_page_count
-        {
-            run_res = Err(SqliteError::new(
-                ErrorCode::Full,
-                "database or disk is full",
-            ));
-        }
-    }
-    if let Err(err) = run_res {
-        let snap = WriteAbortSnapshot {
-            stmt_sp_slot,
-            touched_write_instances: SmallInstVec::single(main_inst),
-            started_read_instances: SmallInstVec::new(),
-            fk_before: inner.deferred_fk_suspects.clone(),
-            rt_before,
-            is_dml: true,
-            mutation_len_before,
-            schemas_before: Vec::new(),
-            schema_gen_before,
-            v1_expire_gen_before,
-            schema_changed_before,
-        };
-        let final_err = inner.abort_write_statement(hid, &err, snap, shared);
-        *lifecycle = StatementLifecycle::Halted {
-            last_error: Some(final_err.clone()),
-        };
-        return Some(Err(final_err));
-    }
-
-    inner.runtime.last_changes = new_changes;
-    inner.runtime.total_changes += new_changes;
-
-    if !is_autocommit && inner.simulated_cleanup_io_error.is_none() {
-        if let Some(sp_slot) = stmt_sp_slot
-            && let Some(ref mut bt) = inner.db_set.slots_mut()[0].btree
-            && bt.transaction_state() == TransactionState::Write
-        {
-            if sp_slot != ELIDED_STMT_SP
-                && let Err(e) = bt.pager_mut().release_subsavepoint(sp_slot)
-            {
-                let p_err = inner.poison_with(e);
-                *lifecycle = StatementLifecycle::Halted {
-                    last_error: Some(p_err.clone()),
-                };
-                return Some(Err(p_err));
-            }
-            if let Err(e) = bt.spill_if_over_cache_size() {
-                let p_err = inner.poison_with(e);
-                *lifecycle = StatementLifecycle::Halted {
-                    last_error: Some(p_err.clone()),
-                };
-                return Some(Err(p_err));
-            }
-        }
-        inner.publish(shared);
-        *lifecycle = StatementLifecycle::Halted { last_error: None };
-        return Some(Ok(StepResult::Done));
-    }
-
-    let snap = WriteAbortSnapshot {
-        stmt_sp_slot,
-        touched_write_instances: SmallInstVec::single(main_inst),
-        started_read_instances: SmallInstVec::new(),
-        fk_before: inner.deferred_fk_suspects.clone(),
-        rt_before,
-        is_dml: true,
-        mutation_len_before,
-        schemas_before: Vec::new(),
-        schema_gen_before,
-        v1_expire_gen_before,
-        schema_changed_before,
-    };
-    match inner.finish_activity(
-        hid,
-        ActivityFinish::WriteCompleted {
-            abort_snapshot: snap,
-            pending_changes: None,
-        },
-        shared,
-    ) {
-        Ok(()) => {
-            *lifecycle = StatementLifecycle::Halted { last_error: None };
-            Some(Ok(StepResult::Done))
-        }
-        Err(e) => {
-            *lifecycle = StatementLifecycle::Halted {
-                last_error: Some(e.clone()),
-            };
-            Some(Err(e))
-        }
-    }
-}
 
 impl Drop for Statement {
     fn drop(&mut self) {
@@ -20079,714 +17731,7 @@ mod tests {
         }
     }
 
-    /// The direct point `UPDATE` / `DELETE` plans must be indistinguishable from the VDBE
-    /// programs they shadow: same outcome and error per statement, same `changes()` /
-    /// `total_changes()`, same progress-tick count, same table and index contents. One
-    /// connection runs the plans; the other has a (never firing) progress handler installed,
-    /// which routes every statement through the VDBE program.
-    ///
-    /// Covers bound parameters and literals of every type (column affinity, NOT NULL, rowid keys
-    /// given as text / real / NULL / blob), missing rows, rows on overflow pages (old or new),
-    /// rows shorter than the table (`ALTER TABLE ADD COLUMN`), NOCASE / DESC / rowid index
-    /// columns, explicit transactions and savepoints with rollbacks, a `SELECT` being stepped
-    /// on the same table, and schema changes (index, trigger, dropped index) under statements
-    /// that stay prepared.
-    #[test]
-    fn point_update_delete_plans_match_vdbe_programs() {
-        let _off = vdbe_host::ForceMachine::off();
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        enum Plan {
-            Update,
-            Delete,
-            None,
-        }
-        fn next(state: &mut u64) -> u64 {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state
-        }
-        /// A value of any type; text / blob stay short (they may land in indexed columns).
-        fn value(state: &mut u64) -> Value {
-            let r = next(state);
-            let ints: [i64; 10] = [
-                0,
-                1,
-                -1,
-                100,
-                -129,
-                40_000,
-                -9_000_000,
-                3_000_000_000,
-                150_000_000_000_000,
-                i64::MIN,
-            ];
-            match (r >> 8) % 12 {
-                0 => Value::Null,
-                1..=3 => Value::Integer(ints[((r >> 16) % 10) as usize]),
-                4 => Value::Integer(((r >> 16) % 50) as i64),
-                5 => Value::Real([1.5, -0.0, 3.0, -2.25, 1e300][((r >> 16) % 5) as usize]),
-                6 => Value::Text(
-                    [
-                        "12", " 7 ", "1e2", "abc", "ABC", "", "h\u{e9}", "0x10", "-3.0",
-                    ][((r >> 16) % 9) as usize]
-                        .to_owned(),
-                ),
-                7 => Value::Text(format!("C-{:04}", (r >> 16) % 40)),
-                8 => Value::Text("x".repeat(((r >> 16) % 40) as usize)),
-                9 => Value::Blob(vec![(r >> 16) as u8; ((r >> 24) % 5) as usize]),
-                _ => Value::Integer(((r >> 16) % 10_000) as i64),
-            }
-        }
-        /// A value for non-indexed columns: often long enough to push the row (or, on small
-        /// pages, the value alone) onto overflow pages.
-        fn wide_value(state: &mut u64, page_size: u32) -> Value {
-            let r = next(state);
-            match (r >> 8) % 6 {
-                0 => Value::Text("w".repeat(((r >> 16) % (2 * page_size as u64)) as usize)),
-                1 => Value::Blob(vec![7u8; ((r >> 16) % (page_size as u64 / 2)) as usize]),
-                2 => Value::Text("m".repeat(((r >> 16) % 200) as usize)),
-                _ => value(state),
-            }
-        }
-        fn key(state: &mut u64, n_rows: i64) -> Value {
-            let r = next(state);
-            let id = 1 + ((r >> 16) % (n_rows as u64 + 5)) as i64;
-            match (r >> 8) % 16 {
-                0 => Value::Null,
-                1 => Value::Text(id.to_string()),
-                2 => Value::Real(id as f64),
-                3 => Value::Real(id as f64 + 0.5),
-                4 => Value::Blob(vec![1]),
-                5 => Value::Text("nope".to_owned()),
-                6 => Value::Text(format!(" {id}.0 ")),
-                _ => Value::Integer(id),
-            }
-        }
 
-        const SCHEMA: &str =
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT, c REAL NOT NULL, d INT, e BLOB);
-             CREATE INDEX t_ad ON t(a, d);
-             CREATE INDEX t_b ON t(b COLLATE NOCASE);
-             CREATE INDEX t_c ON t(c DESC, id, a);
-             CREATE TABLE u(x NOT NULL, y);
-             CREATE TABLE v(id INTEGER PRIMARY KEY, p UNIQUE, q);
-             CREATE TABLE w(k INTEGER PRIMARY KEY, a, b);
-             CREATE TABLE log(id, a);";
-        // Rows of `w` written before this are two fields short of the table.
-        const WIDEN_W: &str = "ALTER TABLE w ADD COLUMN z;
-             ALTER TABLE w ADD COLUMN y TEXT;
-             CREATE INDEX w_za ON w(z, a);";
-        // ?1, ?2: short values; ?3: rowid key; ?4: wide value (never indexed).
-        let statements: [(&str, Plan); 30] = [
-            ("UPDATE t SET d = ?1, a = ?2 WHERE id = ?3", Plan::Update),
-            ("UPDATE t SET b = ?1 WHERE id = ?3", Plan::Update),
-            ("UPDATE t SET c = ?2 WHERE id = ?3", Plan::Update),
-            (
-                "UPDATE t SET e = ?4, c = ?2, b = ?1 WHERE rowid = ?3",
-                Plan::Update,
-            ),
-            ("UPDATE t SET a = 7, d = 'seven' WHERE id = 5", Plan::Update),
-            (
-                "UPDATE t SET a = NULL, b = x'00ff', c = 2.5, d = TRUE WHERE id = '7'",
-                Plan::Update,
-            ),
-            (
-                "UPDATE t SET d = 3.0, a = '12', c = 4, b = 5 WHERE id = 9.0",
-                Plan::Update,
-            ),
-            ("UPDATE t SET c = NULL WHERE id = ?3", Plan::Update),
-            ("UPDATE t SET e = ?4 WHERE ?3 = id", Plan::Update),
-            (
-                "UPDATE t SET e = ?4, d = ?1 WHERE _rowid_ = ?3",
-                Plan::Update,
-            ),
-            ("DELETE FROM t WHERE id = ?3", Plan::Delete),
-            ("DELETE FROM t WHERE id = 11", Plan::Delete),
-            ("DELETE FROM t WHERE rowid = '13'", Plan::Delete),
-            ("DELETE FROM t WHERE 17.0 = id", Plan::Delete),
-            ("UPDATE u SET x = ?1, y = ?4 WHERE rowid = ?3", Plan::Update),
-            ("DELETE FROM u WHERE rowid = ?3", Plan::Delete),
-            ("UPDATE v SET q = ?4 WHERE id = ?3", Plan::Update),
-            ("DELETE FROM v WHERE id = ?3", Plan::Delete),
-            ("UPDATE w SET a = ?1 WHERE k = ?3", Plan::Update),
-            ("UPDATE w SET z = ?2, b = ?4 WHERE k = ?3", Plan::Update),
-            ("UPDATE w SET y = ?1 WHERE k = ?3", Plan::Update),
-            ("DELETE FROM w WHERE k = ?3", Plan::Delete),
-            // Shapes a point plan must not be attached to.
-            ("UPDATE v SET p = ?1 WHERE id = ?3", Plan::None),
-            ("UPDATE t SET d = d + 1 WHERE id = ?3", Plan::None),
-            (
-                "UPDATE t SET a = ?1 WHERE id = ?3 AND d IS NOT NULL",
-                Plan::None,
-            ),
-            ("UPDATE OR REPLACE t SET a = ?1 WHERE id = ?3", Plan::None),
-            ("DELETE FROM t WHERE id = ?3 + 0", Plan::None),
-            // Refills, so that the tables do not drain.
-            (
-                "INSERT OR IGNORE INTO t VALUES (?3, ?1, ?2, 0.5, ?2, ?4)",
-                Plan::None,
-            ),
-            ("INSERT OR IGNORE INTO v VALUES (?3, ?3, ?4)", Plan::None),
-            (
-                "INSERT OR IGNORE INTO w(k, a, b) VALUES (?3, ?1, ?2)",
-                Plan::None,
-            ),
-        ];
-        let dumps = [
-            "SELECT * FROM t ORDER BY id",
-            "SELECT id FROM t ORDER BY a, d, id",
-            "SELECT id FROM t ORDER BY b COLLATE NOCASE, id",
-            "SELECT id FROM t ORDER BY c DESC, id, a",
-            "SELECT rowid, * FROM u ORDER BY rowid",
-            "SELECT * FROM v ORDER BY id",
-            "SELECT k FROM v, w WHERE k = id AND p IS q ORDER BY p",
-            "SELECT * FROM w ORDER BY k",
-            "SELECT k FROM w ORDER BY z, a, k",
-            "SELECT count(*), total(id), group_concat(a) FROM log",
-            "PRAGMA integrity_check",
-        ];
-        let tx_controls = [
-            "BEGIN",
-            "COMMIT",
-            "ROLLBACK",
-            "SAVEPOINT s1",
-            "RELEASE s1",
-            "ROLLBACK TO s1",
-            "COMMIT",
-            "SAVEPOINT s2",
-        ];
-        // Applied one after another while the statements stay prepared.
-        let schema_changes = [
-            "CREATE INDEX t_d ON t(d, b)",
-            "CREATE TRIGGER t_au AFTER UPDATE OF a ON t BEGIN INSERT INTO log VALUES (old.id, new.a); END",
-            "DROP INDEX t_ad",
-            "DROP TRIGGER t_au",
-        ];
-
-        for (page_size, n_rows, auto_vacuum) in [
-            (4096u32, 600i64, false),
-            (512, 300, false),
-            (1024, 40, true),
-            (65_536, 200, false),
-        ] {
-            let plan_conn = Connection::open_in_memory().unwrap();
-            let vdbe_conn = Connection::open_in_memory().unwrap();
-            let conns = [&plan_conn, &vdbe_conn];
-            let mut seed = 0x51_7C_C1_B7_27_22_0A_95u64 ^ u64::from(page_size);
-            for conn in conns {
-                conn.execute_batch(&format!(
-                    "PRAGMA page_size={page_size}; PRAGMA auto_vacuum={};",
-                    u8::from(auto_vacuum)
-                ))
-                .unwrap();
-                conn.execute_batch(SCHEMA).unwrap();
-            }
-            for id in 1..=n_rows {
-                let params = [
-                    Value::Integer(id),
-                    value(&mut seed),
-                    value(&mut seed),
-                    Value::Real(id as f64 / 4.0),
-                    value(&mut seed),
-                    wide_value(&mut seed, page_size),
-                ];
-                for conn in conns {
-                    conn.query("INSERT INTO t VALUES (?1, ?2, ?3, ?4, ?5, ?6)", &params)
-                        .unwrap();
-                    // `u.x` is NOT NULL: a NULL here is simply skipped on both connections.
-                    conn.query(
-                        "INSERT INTO u VALUES (?1, ?2)",
-                        &[params[1].clone(), params[5].clone()],
-                    )
-                    .ok();
-                    conn.query(
-                        "INSERT INTO v VALUES (?1, ?1, ?2)",
-                        &[params[0].clone(), params[5].clone()],
-                    )
-                    .unwrap();
-                    conn.query("INSERT INTO w VALUES (?1, ?2, ?3)", &params[..3])
-                        .unwrap();
-                }
-            }
-            for conn in conns {
-                conn.execute_batch(WIDEN_W).unwrap();
-            }
-            vdbe_conn
-                .progress_handler(i32::MAX, Some(Box::new(|| false)))
-                .unwrap();
-
-            let mut plan_stmts: Vec<Statement> = statements
-                .iter()
-                .map(|(sql, _)| plan_conn.prepare(sql).unwrap())
-                .collect();
-            let mut vdbe_stmts: Vec<Statement> = statements
-                .iter()
-                .map(|(sql, _)| vdbe_conn.prepare(sql).unwrap())
-                .collect();
-            for (stmt, (sql, expect)) in plan_stmts.iter().zip(statements) {
-                let got = match stmt.compiled_vdbe.as_deref() {
-                    Some(prog) if prog.rowid_point_update().is_some() => Plan::Update,
-                    Some(prog) if prog.rowid_point_delete().is_some() => Plan::Delete,
-                    _ => Plan::None,
-                };
-                assert_eq!(got, expect, "point plan of {sql}");
-            }
-            let mut plan_readers: Vec<Statement> = Vec::new();
-            let mut vdbe_readers: Vec<Statement> = Vec::new();
-            for sql in ["SELECT id, a, d FROM t ORDER BY id", "SELECT k, z FROM w"] {
-                plan_readers.push(plan_conn.prepare(sql).unwrap());
-                vdbe_readers.push(vdbe_conn.prepare(sql).unwrap());
-            }
-
-            let plan_runs_before = POINT_DML_PLAN_RUNS.with(std::cell::Cell::get);
-            let mut rows_changed = 0u64;
-            let mut readers_open = false;
-            let n_ops = 9_000u32;
-            for op in 0..n_ops {
-                let r = next(&mut seed);
-                if r.is_multiple_of(97) {
-                    let sql = tx_controls[((r >> 8) % tx_controls.len() as u64) as usize];
-                    let a = plan_conn.execute_batch(sql).map_err(|e| e.to_string());
-                    let b = vdbe_conn.execute_batch(sql).map_err(|e| e.to_string());
-                    assert_eq!(a, b, "op {op}: {sql}");
-                    continue;
-                }
-                if r.is_multiple_of(if readers_open { 151 } else { 1_201 }) {
-                    // Start (or finish) scans that stay open across the following statements.
-                    for (readers, label) in
-                        [(&mut plan_readers, "plan"), (&mut vdbe_readers, "vdbe")]
-                    {
-                        for reader in readers.iter_mut() {
-                            if readers_open {
-                                reader.reset().unwrap();
-                            } else {
-                                assert!(
-                                    matches!(reader.step(), Ok(StepResult::Row(_))),
-                                    "{label} reader"
-                                );
-                            }
-                        }
-                    }
-                    readers_open = !readers_open;
-                    continue;
-                }
-                if readers_open && r.is_multiple_of(7) {
-                    let mut seen = Vec::new();
-                    for readers in [&mut plan_readers, &mut vdbe_readers] {
-                        for reader in readers.iter_mut() {
-                            seen.push(match reader.step() {
-                                Ok(StepResult::Row(row)) => Ok(Some(row.get(0).cloned())),
-                                Ok(StepResult::Done) => Ok(None),
-                                Err(e) => Err(e.to_string()),
-                            });
-                        }
-                    }
-                    let (plan_seen, vdbe_seen) = seen.split_at(plan_readers.len());
-                    assert_eq!(plan_seen, vdbe_seen, "op {op}: open scans diverged");
-                }
-                if op > n_ops / 2 && (op - n_ops / 2).is_multiple_of(n_ops / 10) {
-                    let idx = ((op - n_ops / 2) / (n_ops / 10)) as usize - 1;
-                    if let Some(sql) = schema_changes.get(idx) {
-                        // DDL on a table with a scan in progress is refused (SQLITE_LOCKED).
-                        if readers_open {
-                            for reader in plan_readers.iter_mut().chain(&mut vdbe_readers) {
-                                reader.reset().unwrap();
-                            }
-                            readers_open = false;
-                        }
-                        for conn in conns {
-                            conn.execute_batch(sql).unwrap();
-                        }
-                    }
-                }
-                let which = ((r >> 8) % statements.len() as u64) as usize;
-                let sql = statements[which].0;
-                let params = [
-                    value(&mut seed),
-                    value(&mut seed),
-                    key(&mut seed, n_rows),
-                    wide_value(&mut seed, page_size),
-                ];
-                let ticks_before = (
-                    plan_conn.progress_op_count().unwrap(),
-                    vdbe_conn.progress_op_count().unwrap(),
-                );
-                let mut outcomes = Vec::new();
-                for (conn, stmts) in [(&plan_conn, &mut plan_stmts), (&vdbe_conn, &mut vdbe_stmts)]
-                {
-                    let stmt = &mut stmts[which];
-                    for (i, p) in params.iter().enumerate() {
-                        if sql.contains(&format!("?{}", i + 1)) {
-                            stmt.bind(i + 1, p.clone()).unwrap();
-                        }
-                    }
-                    let res = stmt
-                        .step()
-                        .map(|r| matches!(r, StepResult::Done))
-                        .map_err(|e| (e.extended_code, e.to_string()));
-                    stmt.reset().ok();
-                    outcomes.push((res, conn.changes(), conn.total_changes()));
-                }
-                assert_eq!(outcomes[0], outcomes[1], "op {op}: {sql} with {params:?}");
-                if statements[which].1 != Plan::None {
-                    assert_eq!(
-                        plan_conn.progress_op_count().unwrap() - ticks_before.0,
-                        vdbe_conn.progress_op_count().unwrap() - ticks_before.1,
-                        "op {op}: tick count of {sql} with {params:?}"
-                    );
-                }
-                if outcomes[0].0.is_ok() {
-                    rows_changed += outcomes[0].1;
-                }
-                if op % 500 == 499 || op + 1 == n_ops {
-                    for sql in dumps {
-                        let a = plan_conn.query(sql, &[]).unwrap().rows;
-                        let b = vdbe_conn.query(sql, &[]).unwrap().rows;
-                        assert_eq!(a, b, "{sql} after op {op}");
-                    }
-                }
-            }
-            assert!(rows_changed > 1_500, "only {rows_changed} rows changed");
-            let plan_runs = POINT_DML_PLAN_RUNS.with(std::cell::Cell::get) - plan_runs_before;
-            // (On 64 KiB pages only statements that find no row are completed by a plan.)
-            assert!(
-                plan_runs > 3_000,
-                "only {plan_runs} statements took a point plan"
-            );
-            drop((plan_readers, vdbe_readers));
-            for conn in conns {
-                while conn.execute_batch("COMMIT").is_ok() {}
-                let ok = conn
-                    .query_row("PRAGMA integrity_check", &[])
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(ok.get(0), Some(&Value::Text("ok".to_owned())));
-            }
-        }
-    }
-
-    /// The integer row kernel of the covering-index aggregate plans (and the integer range
-    /// probe of the index seek under them) must be invisible: for every statement and binding,
-    /// the plan with its kernel and the same plan with the kernel removed (every row through
-    /// the general row code) return the same rows or the same error. Where the result cannot
-    /// depend on the order rows reach the aggregates (no i64 overflow), the generic executor
-    /// (a connection with a progress handler never takes a fast-read plan) must agree too.
-    ///
-    /// Covers statements re-used across bindings of every type (INTEGER, REAL, numeric and
-    /// other TEXT, BLOB, NULL, the i64 extremes), `=` / `<` / `<=` / `>` / `>=` / `!=` / `IS` /
-    /// `BETWEEN` / `NOT BETWEEN`, `count` / `sum` / `total` / `avg` / `min` / `max` including
-    /// integer overflow, rowid columns read from the index, a `DESC` index, group keys mixing
-    /// `1`, `1.0`, text, blobs and NULL, rows that leave the kernel mid-scan (NULL / REAL /
-    /// TEXT / BLOB values in otherwise integer columns), ranges that are empty, cover
-    /// everything or end on duplicate keys, and 512-byte to 64 KiB pages (multi-level indexes).
-    #[test]
-    fn int_kernel_covering_aggregates_match_general_row_code() {
-        let _off = vdbe_host::ForceMachine::off();
-        fn next(state: &mut u64) -> u64 {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state
-        }
-        /// A value for an indexed column: mostly small integers.
-        fn cell(state: &mut u64, span: u64, odd_per_64: u64, extremes: bool) -> Value {
-            let r = next(state);
-            if (r >> 40) % 64 >= odd_per_64 {
-                return Value::Integer(((r >> 8) % span) as i64);
-            }
-            match (r >> 8) % if extremes { 8 } else { 6 } {
-                0 | 1 => Value::Null,
-                2 => Value::Real(((r >> 16) % span) as f64 + 0.5),
-                3 => Value::Real(((r >> 16) % span) as f64),
-                4 => Value::Text(["abc", "", "7x", "Z"][((r >> 16) % 4) as usize].to_owned()),
-                5 => Value::Blob(vec![1u8; ((r >> 16) % 3) as usize]),
-                6 => Value::Integer(
-                    [i64::MAX, i64::MIN, i64::MAX / 2, -40_000, 1 << 40][((r >> 16) % 5) as usize],
-                ),
-                7 => Value::Integer(-(((r >> 16) % span) as i64)),
-                _ => Value::Integer(-(((r >> 16) % span) as i64)),
-            }
-        }
-        /// A comparison operand: mostly integers in (and just around) the stored range.
-        fn operand(state: &mut u64, span: u64) -> Value {
-            let r = next(state);
-            let i = ((r >> 8) % (span + 2)) as i64 - 1;
-            match (r >> 40) % 24 {
-                0 => Value::Null,
-                1 => Value::Real(i as f64 + 0.5),
-                2 => Value::Real(i as f64),
-                3 => Value::Text(i.to_string()),
-                4 => Value::Text("abc".to_owned()),
-                5 => Value::Blob(vec![1]),
-                6 => Value::Integer([i64::MAX, i64::MIN, i64::MAX / 2][((r >> 16) % 3) as usize]),
-                _ => Value::Integer(i),
-            }
-        }
-
-        const SCHEMA: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, s INT, x, y TEXT);
-             CREATE INDEX t_gs ON t(g, s);
-             CREATE INDEX t_xg ON t(x, g, id);
-             CREATE TABLE u(a INTEGER, b INTEGER, c INTEGER, d);
-             CREATE INDEX u_abc ON u(a, b, c);
-             CREATE INDEX u_c_desc ON u(c DESC, a);";
-        // (statement, must carry an integer kernel)
-        let statements: [(&str, bool); 22] = [
-            (
-                "SELECT count(*), sum(s) FROM t WHERE g = ?1 AND s BETWEEN ?2 AND ?3",
-                true,
-            ),
-            (
-                "SELECT g, count(*), sum(s), avg(s) FROM t WHERE s > ?2 GROUP BY g ORDER BY g",
-                true,
-            ),
-            (
-                "SELECT g, count(*), total(s), min(s), max(s) FROM t \
-                 WHERE s >= ?2 AND s < ?3 GROUP BY g ORDER BY g DESC",
-                true,
-            ),
-            (
-                "SELECT count(s), min(s), max(s), total(s), avg(s) FROM t WHERE g = ?1",
-                true,
-            ),
-            (
-                "SELECT count(*), sum(s), max(id), min(id) FROM t WHERE g = ?1 AND s > ?2",
-                true,
-            ),
-            (
-                "SELECT count(*), sum(s) FROM t WHERE g = ?1 AND s NOT BETWEEN ?2 AND ?3",
-                true,
-            ),
-            (
-                "SELECT count(*), count(s), sum(s) FROM t WHERE g IS ?1 AND s != ?2",
-                true,
-            ),
-            (
-                "SELECT count(*), sum(s) FROM t WHERE g = ?1 AND s <= ?3 AND ?2 <= s",
-                true,
-            ),
-            (
-                "SELECT g, count(*), sum(s) FROM t WHERE s BETWEEN ?2 AND ?3 GROUP BY g",
-                true,
-            ),
-            ("SELECT g, max(s), min(s), count(g) FROM t GROUP BY g", true),
-            (
-                "SELECT count(*), sum(b), sum(c) FROM u WHERE a = ?1 AND b >= ?2",
-                true,
-            ),
-            (
-                "SELECT count(*), total(b), avg(c), min(c), max(b) FROM u WHERE a = ?1 AND b = ?2",
-                true,
-            ),
-            (
-                "SELECT a, sum(b), total(b), avg(c), count(c) FROM u WHERE c != ?2 GROUP BY a",
-                true,
-            ),
-            (
-                "SELECT a, sum(c), count(*) FROM u WHERE b < ?3 GROUP BY a ORDER BY a DESC",
-                true,
-            ),
-            (
-                "SELECT c, count(*), sum(a) FROM u INDEXED BY u_c_desc GROUP BY c ORDER BY c DESC",
-                true,
-            ),
-            (
-                "SELECT count(*), sum(a), max(a) FROM u INDEXED BY u_c_desc WHERE c = ?2 AND a > ?1",
-                true,
-            ),
-            (
-                "SELECT x, count(*), sum(g), min(id) FROM t INDEXED BY t_xg \
-                 WHERE g < ?1 GROUP BY x ORDER BY x",
-                true,
-            ),
-            (
-                "SELECT count(*), sum(g), sum(id) FROM t INDEXED BY t_xg WHERE x = ?1 AND g >= ?1",
-                true,
-            ),
-            (
-                "SELECT count(*), sum(s), total(g) FROM t INDEXED BY t_gs",
-                true,
-            ),
-            // Shapes outside the kernel: they must simply keep working.
-            (
-                "SELECT count(*), sum(s) FROM t WHERE g = ?1 AND (s < ?2 OR s > ?3)",
-                false,
-            ),
-            (
-                "SELECT count(*), sum(s + 1) FROM t WHERE g = ?1 AND s BETWEEN ?2 AND ?3",
-                false,
-            ),
-            (
-                "SELECT count(*), sum(s) FROM t WHERE g = ?1 AND y BETWEEN ?2 AND ?3",
-                false,
-            ),
-        ];
-
-        type Outcome = std::result::Result<Vec<Vec<Value>>, (i32, String)>;
-        fn run(stmt: &mut Statement, sql: &str, params: &[Value]) -> Outcome {
-            for (i, p) in params.iter().enumerate() {
-                if sql.contains(&format!("?{}", i + 1)) {
-                    stmt.bind(i + 1, p.clone()).unwrap();
-                }
-            }
-            let mut rows = Vec::new();
-            let res = loop {
-                match stmt.step() {
-                    Ok(StepResult::Row(row)) => rows.push(row.into_values()),
-                    Ok(StepResult::Done) => break Ok(rows),
-                    Err(e) => break Err((e.extended_code, e.to_string())),
-                }
-            };
-            stmt.reset().ok();
-            res
-        }
-
-        // `extremes`: values near the i64 limits, so that sums overflow (then the outcome
-        // depends on the order rows are aggregated in, which only the two plan variants share).
-        for (page_size, n_rows, odd_per_64, extremes) in [
-            (4096u32, 5_000u64, 2u64, true),
-            (4096, 3_000, 2, false),
-            (512, 2_000, 3, true),
-            (512, 2_000, 4, false),
-            (65_536, 1_500, 0, true),
-            (1024, 1_000, 20, false),
-            (4096, 0, 0, false),
-            (512, 1, 0, false),
-        ] {
-            let kernel_conn = Connection::open_in_memory().unwrap();
-            let general_conn = Connection::open_in_memory().unwrap();
-            let generic_conn = Connection::open_in_memory().unwrap();
-            let conns = [&kernel_conn, &general_conn, &generic_conn];
-            let mut seed = 0x0D15_EA5E_F00D_4B1Du64 ^ (u64::from(page_size) << 20) ^ n_rows;
-            for conn in conns {
-                conn.execute_batch(&format!("PRAGMA page_size={page_size};"))
-                    .unwrap();
-                conn.execute_batch(SCHEMA).unwrap();
-                conn.execute_batch("BEGIN").unwrap();
-            }
-            for id in 1..=n_rows {
-                let t_row = [
-                    Value::Integer(id as i64),
-                    cell(&mut seed, 12, odd_per_64, extremes),
-                    cell(&mut seed, 10_000, odd_per_64, extremes),
-                    cell(&mut seed, 4, 24, extremes),
-                    Value::Text(format!("y{}", id % 7)),
-                ];
-                // `u`: integers only, with sums that overflow i64 for some `a`.
-                let r = next(&mut seed);
-                let big = [i64::MAX / 2, i64::MAX / 3, i64::MIN / 2, 1 << 50];
-                let u_row = [
-                    Value::Integer(((r >> 8) % 9) as i64),
-                    if extremes && (r >> 16).is_multiple_of(5) {
-                        Value::Integer(big[((r >> 24) % 4) as usize])
-                    } else {
-                        Value::Integer(((r >> 24) % 300) as i64 - 20)
-                    },
-                    if extremes && (r >> 40).is_multiple_of(40) {
-                        Value::Integer(i64::MAX - ((r >> 48) % 3) as i64)
-                    } else {
-                        Value::Integer(((r >> 48) % 50) as i64)
-                    },
-                    cell(&mut seed, 5, odd_per_64, extremes),
-                ];
-                for conn in conns {
-                    conn.query("INSERT INTO t VALUES (?1, ?2, ?3, ?4, ?5)", &t_row)
-                        .unwrap();
-                    conn.query("INSERT INTO u VALUES (?1, ?2, ?3, ?4)", &u_row)
-                        .unwrap();
-                }
-            }
-            for conn in conns {
-                conn.execute_batch("COMMIT").unwrap();
-            }
-            generic_conn
-                .progress_handler(i32::MAX, Some(Box::new(|| false)))
-                .unwrap();
-
-            let mut stmts: Vec<[Statement; 3]> = statements
-                .iter()
-                .map(|(sql, _)| conns.map(|conn| conn.prepare(sql).unwrap()))
-                .collect();
-            for (trio, (sql, expect_kernel)) in stmts.iter_mut().zip(statements) {
-                let plan = trio[0].compiled_fast_read.as_deref();
-                assert_eq!(
-                    plan.is_some_and(fast_read::FastReadPlan::has_int_kernel),
-                    expect_kernel,
-                    "integer kernel of {sql}"
-                );
-                // Same plan, every row through the general row code.
-                let stripped = trio[1]
-                    .compiled_fast_read
-                    .as_deref()
-                    .map(|p| Arc::new(p.without_int_kernel()));
-                trio[1].compiled_fast_read = stripped;
-            }
-
-            let rows_before = fast_read::INT_KERNEL_ROWS.with(std::cell::Cell::get);
-            let mut errors = 0u32;
-            let mut nonempty = 0u32;
-            for op in 0..700u32 {
-                let which = (next(&mut seed) % statements.len() as u64) as usize;
-                let sql = statements[which].0;
-                let lo = operand(&mut seed, 10_000);
-                let mut hi = operand(&mut seed, 10_000);
-                if let (Value::Integer(a), Value::Integer(b)) = (&lo, &hi)
-                    && !next(&mut seed).is_multiple_of(6)
-                {
-                    hi = Value::Integer((*a).max(*b));
-                }
-                let params = [operand(&mut seed, 12), lo, hi];
-                let [k, g, v] = &mut stmts[which];
-                let with_kernel = run(k, sql, &params);
-                let without_kernel = run(g, sql, &params);
-                let generic = run(v, sql, &params);
-                assert_eq!(
-                    with_kernel, without_kernel,
-                    "op {op} page {page_size}: kernel vs general row code: {sql} with {params:?}"
-                );
-                if !extremes {
-                    assert_eq!(
-                        with_kernel, generic,
-                        "op {op} page {page_size}: fast-read plan vs generic executor: {sql} with {params:?}"
-                    );
-                }
-                match &with_kernel {
-                    Err(_) => errors += 1,
-                    Ok(rows) => {
-                        if rows
-                            .iter()
-                            .any(|r| !matches!(r.first(), Some(Value::Integer(0))))
-                        {
-                            nonempty += 1;
-                        }
-                    }
-                }
-            }
-            let (hits, misses) = fast_read::INT_KERNEL_ROWS.with(std::cell::Cell::get);
-            let (hits, misses) = (hits - rows_before.0, misses - rows_before.1);
-            if n_rows >= 1_000 {
-                assert!(hits > 50_000, "page {page_size}: only {hits} kernel rows");
-                assert!(
-                    nonempty > 250,
-                    "page {page_size}: only {nonempty} non-empty results"
-                );
-                if extremes {
-                    assert!(
-                        errors > 5,
-                        "page {page_size}: only {errors} overflow errors"
-                    );
-                } else {
-                    assert_eq!(errors, 0, "page {page_size}: unexpected errors");
-                }
-                if odd_per_64 > 0 {
-                    assert!(
-                        misses > 3_000,
-                        "page {page_size}: only {misses} fallback rows"
-                    );
-                }
-            }
-        }
-    }
 
     /// Streaming aggregate plans over a non-covering index scan must visit rows in index order
     /// (ascending groups, per-group rowid order here) and group `1` with `1.0`.
@@ -23854,319 +20799,10 @@ mod c_parity_tests {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn group64_named_collation_reverse_covering_index_uses_last_and_prev() {
-    use sqliters_vdbe::Opcode;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
-        for (physical, query_order, expected) in [
-            ("ASC", "DESC", [Some("one"), Some("three"), Some("two"), None]),
-            ("DESC", "ASC", [None, Some("two"), Some("three"), Some("one")]),
-        ] {
-            let db = Connection::open_in_memory().unwrap();
-            let comparisons = Arc::new(AtomicUsize::new(0));
-            let observed = Arc::clone(&comparisons);
-            db.register_collation("reverse sort", move |left, right| {
-                observed.fetch_add(1, Ordering::Relaxed);
-                right.cmp(left)
-            }).unwrap();
-            db.execute_batch(&format!(
-                r#"PRAGMA encoding='{encoding}'; CREATE TABLE rq(x COLLATE "reverse sort");
-                   INSERT INTO rq VALUES ('one'), (NULL), ('two'), ('three');
-                   CREATE INDEX rq_i ON rq(x {physical});"#
-            )).unwrap();
-
-            for order_expression in ["x", r#"x COLLATE "reverse sort""#] {
-                let sql = format!("SELECT x FROM rq ORDER BY {order_expression} {query_order}");
-                let mut statement = db.prepare(&sql).unwrap();
-                let program = statement.compiled_vdbe.as_ref().unwrap();
-                let code: Vec<_> = program.ops.iter().map(|op| op.opcode).collect();
-                assert!(code.contains(&Opcode::OpenReadIndex));
-                assert!(code.contains(&Opcode::Last) && code.contains(&Opcode::Prev));
-                assert!(!code.contains(&Opcode::SorterOpen));
-                assert!(!db.select_uses_temp_sort(&sql));
-                comparisons.store(0, Ordering::Relaxed);
-                for _ in 0..2 {
-                    let mut rows = Vec::new();
-                    while let StepResult::Row(row) = statement.step().unwrap() {
-                        assert!(matches!(&statement.lifecycle, StatementLifecycle::Running(RunningExec::Vdbe { .. })));
-                        rows.push(row.get_str(0).map(str::to_owned));
-                    }
-                    assert_eq!(rows.iter().map(|row| row.as_deref()).collect::<Vec<_>>(), expected);
-                    assert_eq!(comparisons.load(Ordering::Relaxed), 0, "{encoding}: {sql}");
-                    statement.reset().unwrap();
-                }
-                println!("{encoding} {physical} {order_expression} {query_order}: Last/Prev, native cursor, zero comparisons");
-            }
-        }
-    }
-}
 
 
-#[cfg(test)]
-#[test]
-fn group64_named_collation_desc_covering_index_uses_rewind_and_next() {
-    use sqliters_vdbe::Opcode;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
 
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
-        let db = Connection::open_in_memory().unwrap();
-        let comparisons = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&comparisons);
-        db.register_collation("reverse sort", move |left, right| {
-            observed.fetch_add(1, Ordering::Relaxed);
-            right.cmp(left)
-        })
-        .unwrap();
-        db.execute_batch(&format!(
-            r#"PRAGMA encoding='{encoding}'; CREATE TABLE rq(x COLLATE "reverse sort");
-               INSERT INTO rq VALUES ('one'), (NULL), ('two'), ('three');
-               CREATE INDEX rq_i ON rq(x DESC);"#
-        ))
-        .unwrap();
 
-        for order_expression in ["x", r#"x COLLATE "reverse sort""#] {
-            let sql = format!("SELECT x FROM rq ORDER BY {order_expression} DESC");
-            let mut statement = db.prepare(&sql).unwrap();
-            let program = statement.compiled_vdbe.as_ref().unwrap();
-            let cursor = program.ops.iter()
-                .find(|op| op.opcode == Opcode::OpenReadIndex).unwrap().p1;
-            for opcode in [Opcode::Rewind, Opcode::Next] {
-                assert!(program.ops.iter().any(|op| op.opcode == opcode && op.p1 == cursor));
-            }
-            assert!(!program.ops.iter().any(|op| matches!(
-                op.opcode, Opcode::Last | Opcode::Prev | Opcode::SorterOpen
-            )));
-            assert!(!db.select_uses_temp_sort(&sql));
-            comparisons.store(0, Ordering::Relaxed);
-            for _ in 0..2 {
-                let mut rows = Vec::new();
-                while let StepResult::Row(row) = statement.step().unwrap() {
-                    assert!(matches!(
-                        &statement.lifecycle, StatementLifecycle::Running(RunningExec::Vdbe { .. })
-                    ));
-                    rows.push(row.get_str(0).map(str::to_owned));
-                }
-                assert_eq!(
-                    rows.iter().map(|row| row.as_deref()).collect::<Vec<_>>(),
-                    [Some("one"), Some("three"), Some("two"), None]
-                );
-                assert_eq!(comparisons.load(Ordering::Relaxed), 0, "{encoding}: {sql}");
-                statement.reset().unwrap();
-            }
-            println!("{encoding} {order_expression} DESC: Rewind/Next, native cursor, zero comparisons");
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn group64_named_collation_temp_covering_index_uses_temp_cursor() {
-    use sqliters_vdbe::Opcode;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
-        let db = Connection::open_in_memory().unwrap();
-        let comparisons = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&comparisons);
-        db.register_collation("reverse sort", move |left, right| {
-            observed.fetch_add(1, Ordering::Relaxed);
-            right.cmp(left)
-        })
-        .unwrap();
-        db.execute_batch(&format!(
-            r#"PRAGMA encoding='{encoding}';
-               CREATE TABLE same_name(x COLLATE "reverse sort");
-               INSERT INTO main.same_name VALUES ('main-z'), (NULL), ('main-a');
-               CREATE INDEX main.same_ix ON same_name(x ASC);
-               CREATE TEMP TABLE same_name(x COLLATE "reverse sort");
-               INSERT INTO temp.same_name VALUES ('one'), (NULL), ('two'), ('three');"#
-        ))
-        .unwrap();
-
-        let temp_asc = [None, Some("two"), Some("three"), Some("one")];
-        let temp_desc = [Some("one"), Some("three"), Some("two"), None];
-        let main_asc = [None, Some("main-z"), Some("main-a")];
-        for physical_order in ["ASC", "DESC"] {
-            db.execute_batch(&format!(
-                "CREATE INDEX temp.same_ix ON same_name(x {physical_order})"
-            )).unwrap();
-            for (table, expected_db, query_order, expected) in [
-                ("same_name", DatabaseId::TEMP, "ASC", &temp_asc[..]),
-                ("same_name", DatabaseId::TEMP, "DESC", &temp_desc[..]),
-                ("temp.same_name", DatabaseId::TEMP, "ASC", &temp_asc[..]),
-                ("temp.same_name", DatabaseId::TEMP, "DESC", &temp_desc[..]),
-                ("main.same_name", DatabaseId::MAIN, "ASC", &main_asc[..]),
-            ] {
-                let reversed = expected_db == DatabaseId::TEMP && physical_order != query_order;
-                let forward_ops = [Opcode::Rewind, Opcode::Next];
-                let reverse_ops = [Opcode::Last, Opcode::Prev];
-                let (scan_ops, other_ops) = if reversed {
-                    (reverse_ops, forward_ops)
-                } else {
-                    (forward_ops, reverse_ops)
-                };
-                let shapes = [
-                    ("x", "x"),
-                    ("x", r#"x COLLATE "reverse sort""#),
-                    (r#"x COLLATE "reverse sort" AS label"#, "label"),
-                    (r#"x COLLATE "reverse sort" AS "new name""#, r#""new name""#),
-                ];
-                let queries = if expected_db == DatabaseId::TEMP { &shapes[..] } else { &shapes[..3] };
-                for (projection, order) in queries {
-                    let sql = format!("SELECT {projection} FROM {table} ORDER BY {order} {query_order}");
-                    let mut statement = db.prepare(&sql).unwrap();
-                    let program = statement.compiled_vdbe.as_ref().unwrap();
-                    assert_eq!(program.referenced_db_mask(), 1u16 << expected_db.index());
-                    let index_open = program.ops.iter()
-                        .find(|op| op.opcode == Opcode::OpenReadIndex).unwrap();
-                    assert_eq!(index_open.db, expected_db);
-                    for opcode in scan_ops {
-                        assert!(program.ops.iter().any(|op| op.opcode == opcode && op.p1 == index_open.p1));
-                    }
-                    assert!(!program.ops.iter().any(|op| {
-                        op.opcode == Opcode::SorterOpen || other_ops.contains(&op.opcode)
-                    }));
-                    assert!(!db.select_uses_temp_sort(&sql));
-                    comparisons.store(0, Ordering::Relaxed);
-                    for _ in 0..2 {
-                        let mut rows = Vec::new();
-                        while let StepResult::Row(row) = statement.step().unwrap() {
-                            assert!(matches!(
-                                &statement.lifecycle, StatementLifecycle::Running(RunningExec::Vdbe { .. })
-                            ));
-                            rows.push(row.get_str(0).map(str::to_owned));
-                        }
-                        assert_eq!(rows.iter().map(|row| row.as_deref()).collect::<Vec<_>>(), expected);
-                        assert_eq!(comparisons.load(Ordering::Relaxed), 0, "{encoding}: {sql}");
-                        statement.reset().unwrap();
-                    }
-                    println!(
-                        "{encoding} {physical_order} {sql}: {scan_ops:?} on DatabaseId({}), zero comparisons",
-                        expected_db.index()
-                    );
-                }
-            }
-            db.execute_batch("DROP INDEX temp.same_ix").unwrap();
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn group64_named_collation_temp_concat_alias_reads_expression_index() {
-    use sqliters_vdbe::Opcode;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    let asc = [None, Some("two"), Some("three"), Some("one"), Some("17"), Some("02")];
-    let desc = [Some("02"), Some("17"), Some("one"), Some("three"), Some("two"), None];
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
-        for store in ["DEFAULT", "FILE", "MEMORY"] {
-            for physical in ["ASC", "DESC"] {
-                let db = Connection::open_in_memory().unwrap();
-                db.register_collation("reverse sort", |left, right| right.cmp(left)).unwrap();
-                db.execute_batch(&format!(
-                    r#"PRAGMA encoding='{encoding}'; PRAGMA temp_store={store};
-                       CREATE TABLE same_name(x COLLATE "reverse sort");
-                       INSERT INTO main.same_name VALUES('main-z'), (NULL), ('main-a');
-                       CREATE INDEX main.same_ix ON same_name(x);
-                       CREATE TEMP TABLE same_name(x COLLATE "reverse sort", label TEXT);
-                       INSERT INTO temp.same_name VALUES
-                           ('one','f'), (NULL,'e'), ('two','d'), ('three','c'), (17,'b'), ('02','a');
-                       CREATE INDEX temp.same_ix
-                           ON same_name((x || '') COLLATE "reverse sort" {physical});"#
-                )).unwrap();
-
-                let comparisons = Arc::new(AtomicUsize::new(0));
-                let seen = Arc::clone(&comparisons);
-                db.register_fallible_collation("reverse sort", move |_, _| {
-                    seen.fetch_add(1, Ordering::Relaxed);
-                    Err(SqliteError::new(ErrorCode::Error, "unused compare"))
-                }).unwrap();
-
-                for (table, alias) in [("temp.same_name", "shifted"), ("same_name", r#""new name""#)] {
-                    for (order, natural_nulls, expected) in [
-                        ("ASC", " NULLS FIRST", &asc[..]), ("DESC", " NULLS LAST", &desc[..]),
-                    ] {
-                        let scan_ops = if order == physical {
-                            [Opcode::Rewind, Opcode::Next]
-                        } else {
-                            [Opcode::Last, Opcode::Prev]
-                        };
-                        for nulls in ["", natural_nulls] {
-                            let sql = format!(
-                                r#"SELECT (x || '') COLLATE "reverse sort" AS {alias}
-                                   FROM {table} ORDER BY {alias} {order}{nulls}"#
-                            );
-                            let mut stmt = db.prepare(&sql).unwrap();
-                            let program = stmt.compiled_vdbe.as_ref().unwrap();
-                            assert_eq!(program.referenced_db_mask(), 1 << DatabaseId::TEMP.index());
-                            let open = program.ops.iter()
-                                .find(|op| op.opcode == Opcode::OpenReadIndex).unwrap();
-                            assert_eq!(open.db, DatabaseId::TEMP);
-                            assert_eq!(open.comment.as_deref(), Some("same_ix"));
-                            for opcode in scan_ops {
-                                assert!(program.ops.iter().any(|op| op.opcode == opcode && op.p1 == open.p1));
-                            }
-                            assert!(program.ops.iter().any(|op| {
-                                op.opcode == Opcode::Column && op.p1 == open.p1 && op.p2 == 0
-                            }));
-                            assert!(!program.ops.iter().any(|op| matches!(
-                                op.opcode, Opcode::SorterOpen | Opcode::Concat
-                            )));
-                            assert!(!db.select_uses_temp_sort(&sql));
-
-                            for _ in 0..2 {
-                                let mut actual = Vec::new();
-                                while let StepResult::Row(row) = stmt.step().unwrap() {
-                                    assert!(matches!(
-                                        &stmt.lifecycle, StatementLifecycle::Running(RunningExec::Vdbe { .. })
-                                    ));
-                                    actual.push(row.get_str(0).map(str::to_owned));
-                                }
-                                assert_eq!(actual.iter().map(|row| row.as_deref()).collect::<Vec<_>>(), expected);
-                                assert_eq!(comparisons.load(Ordering::Relaxed), 0);
-                                stmt.reset().unwrap();
-                            }
-                            println!(
-                                "{encoding} {store} {physical} {table} {order}{nulls}: expression index key, zero comparisons"
-                            );
-                        }
-                    }
-                }
-
-                let calls = Arc::new(AtomicUsize::new(0));
-                let seen = Arc::clone(&calls);
-                db.register_scalar_function("fail_text", 1, FunctionFlags::NONE, move |_| {
-                    seen.fetch_add(1, Ordering::Relaxed);
-                    Err(SqliteError::new(ErrorCode::Error, "scalar stopped"))
-                }).unwrap();
-                let error = db.query(
-                    r#"SELECT (fail_text(x) || '') COLLATE "reverse sort" AS shifted
-                       FROM temp.same_name ORDER BY shifted"#, &[],
-                ).unwrap_err();
-                assert_eq!(error.code, ErrorCode::Error);
-                assert_eq!(error.message, "scalar stopped");
-                assert_eq!(calls.load(Ordering::Relaxed), 1);
-                assert_eq!(comparisons.load(Ordering::Relaxed), 0);
-            }
-        }
-    }
-}
 
 /// sqlite3VdbeExpandSql: inside a nested execution (`db->nVdbeExec>1`) every line is shown
 /// as an SQL comment ("-- "); otherwise each host parameter (findNextHostParameter) is replaced
