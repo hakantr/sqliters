@@ -324,6 +324,7 @@ Kullanıcı kararı (2026-12-05): bellek bütçesi (R+) tam eşlik çalışması
 - [ ] F7.1 Taban: C'ye karşı `speedtest1` (C'nin `test/speedtest1.c`; Rust karşılığı API üzerinden), `speedbench` W01–W14 ve `./sqltest` CLI işleri. Süre, tepe RSS ve ikili boyutu ölçülür. Kayıt `benchmarks/tek-c-yolu/`'na.
 - [ ] F7.2 Profilleme: VDBE dağıtımı, `Mem` temsili, kayıt çözme, btree imleci, pager ve önbellek. Her adım tek değişiklik, tek ölçüm, tek commit.
 - [ ] F7.3 Deney izleri (`docs/ILERI_SURUM.md` §D): swar, morsel, io-mmap, pgo, hibrit. simd yalnız kullanıcı kararıyla. Her iz C çıktısını değiştirmeden ölçülür.
+- [ ] F7.5 Modül deyimlerinin maliyeti (2026-12-05 bulgusu): fts5/rtree gölge tablo erişimi C'nin kalıcı deyimleriyle makinede koşuyor (cd07a03, 42745ac). Doğrudan btree erişimine göre ~%55 yavaş (fts5corrupt2 30 → 47 sn, hata ayıklama derlemesi). C'de aynı deyimler hızlıdır: makinenin basit programları (tek satır okuma, REPLACE) koşturma maliyeti incelenecek: VM kurulumu, `Mem` kopyaları, imleç açma.
 - [ ] F7.4 Kapanış raporu: C'nin önde kaldığı her nokta için donanım ve bellek düzeyinde kanıtlı açıklama.
 
 ## Faz 8 — Kapanış ve ileri sürüm
