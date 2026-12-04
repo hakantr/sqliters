@@ -20,4 +20,6 @@ sqliters-pager = { path = "../sqliters-pager", features = ["test-diagnostics"] }
 sqliters-btree = { path = "../sqliters-btree" }
 sqliters-syntax = { path = "../sqliters-syntax" }
 sqliters-vdbe = { path = "../sqliters-vdbe" }
-sqliters-core = { path = "../sqliters-core", features = ["test-diagnostics"] }
+# (C's testfixture is built with SQLITE_ENABLE_DBPAGE_VTAB: ctime.test and the sqlite_dbpage
+# tests see it whether or not the build also has the shell)
+sqliters-core = { path = "../sqliters-core", features = ["test-diagnostics", "dbpage-vtab"] }
