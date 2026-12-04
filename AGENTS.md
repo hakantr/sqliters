@@ -96,6 +96,12 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
   - Sayılan, C'nin mantıksal ayırmalarıdır: C'nin her `sqlite3Malloc`/`sqlite3DbMalloc*` çağrısına port'ta aynı yerde, C'nin boyut formülüyle bir muhasebe çağrısı konur (64 bit C yapı boyutları ve C ayırıcısının yuvarlaması). Her çağrı bir hata enjeksiyon noktasıdır; hata C'nin `mallocFailed`/`sqlite3OomFault` yollarıyla yayılır.
   - Sıra: malloc.c katmanı ve durum API'leri → pager/pcache çağrı noktaları → diğer modüller → OOM hata yolları.
   - Sayılar ve "N'inci ayırma" ancak port C'yi satır satır izlediği ölçüde C ile tutar. Tutmayan yer açık madde olarak kaydedilir.
+  - Ne doğrulanır? Hata enjeksiyonu C'de de kasıtlıdır. Sınanan, enjekte edilen hataya verilen gerçek tepkidir: hata yolları, geri alma, veritabanı tutarlılığı (`integrity_check`, içerik, hata kodu). Alt test sayısı, port'un C ile aynı ayırma adımlarından geçtiğini ölçer.
+  - Ne doğrulanmaz? Gerçek bellek tükenmesi (Rust'ta süreç durur), gerçek bellek kullanımı ve gerçek sızıntılar. `sqlite3_memory_used` port'ta C'nin mantıksal kullanımıdır; bu API belgesine yazılır. Gerçek ölçüm Faz 7'de, gerçek sızıntı denetimi valgrind/heaptrack gibi araçlarla yapılır.
+  - Sahte hata yolu yasak:
+    - Hata noktası yalnız C'nin ayırma yaptığı yere konur; teste özel nokta konmaz.
+    - Hata C'nin yollarıyla yayılır (`mallocFailed`, `sqlite3OomFault`, deyim iptali, geri alma).
+    - Her OOM yolu için C'nin karar tablosu çıkarılır. Gerekirse "N'inci ayırma hangi fonksiyonda ve hangi durumdaydı" izi C ile karşılaştırılır.
 
 ### Açık kapatma döngüsü
 - Her açık için C'nin karar tablosu çıkarılır: koşul, eşik, sonuç, kaynak satırı. Rust karşılığının doğru yerde çalıştığı gösterilir.
