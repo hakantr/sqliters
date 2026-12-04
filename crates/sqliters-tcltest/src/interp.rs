@@ -489,6 +489,10 @@ pub struct TclInterp<'scope> {
     pub script_path: String,
     pub subprocess_mode: bool,
     pub last_result_is_bytearray: bool,
+    /// The next `eval` is a loop body: its last command's result is dropped by the loop.
+    discard_next_eval: bool,
+    /// The command being dispatched has its result dropped (see `cmd_append`).
+    discard_result: bool,
     /// While a Tcl SQL function runs: the strings that carry a numeric internal representation
     /// in C Tcl (results of `expr` / `incr`, numeric SQL arguments), with `true` for a double.
     /// tclSqlFunc types the result by that representation, so other strings are TEXT.
@@ -553,6 +557,8 @@ impl<'scope> TclInterp<'scope> {
             script_path: String::new(),
             subprocess_mode: false,
             last_result_is_bytearray: false,
+            discard_next_eval: false,
+            discard_result: false,
             numeric_reps: None,
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
@@ -669,6 +675,8 @@ impl<'scope> TclInterp<'scope> {
             script_path: String::new(),
             subprocess_mode: false,
             last_result_is_bytearray: false,
+            discard_next_eval: false,
+            discard_result: false,
             numeric_reps: None,
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
@@ -1049,6 +1057,7 @@ impl<'scope> TclInterp<'scope> {
     // -------------------------------------------------------------------------
 
     pub fn eval(&mut self, script: &str) -> TclResult<String> {
+        let body_discards = std::mem::take(&mut self.discard_next_eval);
         let bytes = script.as_bytes();
         let len = bytes.len();
         let mut i = 0usize;
@@ -1148,7 +1157,12 @@ impl<'scope> TclInterp<'scope> {
                     }
                 }
                 let is_proc = self.procs.contains_key(words[0].as_str());
-                last_result = self.dispatch_command_with_types(&words, &bytearrays)?;
+                // (the result of a command that is not the last of the script, or of the last
+                // one of a loop body, is dropped: `append` need not build it)
+                self.discard_result = body_discards || script_has_more_commands(bytes, i);
+                let dispatched = self.dispatch_command_with_types(&words, &bytearrays);
+                self.discard_result = false;
+                last_result = dispatched?;
                 // (these commands return a new string object: a numeric representation another
                 // object with the same text had is not this result's)
                 if matches!(words[0].as_str(),
@@ -1778,11 +1792,46 @@ impl<'scope> TclInterp<'scope> {
                 "wrong # args: should be \"append varName ?value ...?\"".to_string(),
             ));
         }
+        // (Tcl appends to the variable's object in place; with the result dropped, a plain
+        // variable is extended without copying it)
+        if std::mem::take(&mut self.discard_result) && self.append_in_place(&args[0], &args[1..]) {
+            return Ok(String::new());
+        }
         let mut cur = self.get_var(&args[0]).unwrap_or_default();
         for v in &args[1..] {
             cur.push_str(v);
         }
         self.set_var(&args[0], cur).map_err(TclControl::Error)
+    }
+
+    /// `append` on an existing plain scalar of the current frame that nothing watches or traces;
+    /// false when the variable is anything else (the general path then runs).
+    fn append_in_place(&mut self, raw_name: &str, parts: &[String]) -> bool {
+        if raw_name.contains(['(', ':']) || self.current_frame == 0 && !self.variable_watches.is_empty() {
+            return false;
+        }
+        // (variables the host links to the library are set through `set_scalar`)
+        if self.current_frame == 0
+            && (raw_name.starts_with("sqlite") || raw_name == "tcl_precision" || raw_name == FUNCTION_ARGUMENT_LIMIT_VAR)
+        {
+            return false;
+        }
+        let frame = self.current_frame;
+        if self.frames[frame].write_traces.contains_key(raw_name)
+            || self.literal_vars.contains_key(&(frame, raw_name.to_owned()))
+        {
+            return false;
+        }
+        match self.frames[frame].vars.get_mut(raw_name) {
+            Some(VarSlot::Scalar(scalar)) if !scalar.bytearray => {
+                for part in parts {
+                    scalar.text.push_str(part);
+                }
+                scalar.canonical_list = false;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn cmd_lappend(&mut self, args: &[String]) -> TclResult<String> {
@@ -2122,6 +2171,7 @@ impl<'scope> TclInterp<'scope> {
             if !cond {
                 break;
             }
+            self.discard_next_eval = true;
             match self.eval(&args[3]) {
                 Ok(_) => {}
                 Err(TclControl::Continue) => {}
@@ -2167,6 +2217,7 @@ impl<'scope> TclInterp<'scope> {
                 }
             }
             if !body.trim().is_empty() {
+                self.discard_next_eval = true;
                 match self.eval(body) {
                     Ok(_) => {}
                     Err(TclControl::Continue) => {}
@@ -2191,6 +2242,7 @@ impl<'scope> TclInterp<'scope> {
             if !cond {
                 break;
             }
+            self.discard_next_eval = true;
             match self.eval(&args[1]) {
                 Ok(_) => {}
                 Err(TclControl::Continue) => {}
@@ -6130,4 +6182,33 @@ fn tcl_remove_dir_all(p: &std::path::Path) -> std::io::Result<()> {
         }
     }
     fs::remove_dir(p)
+}
+
+/// Whether a command follows at or after `i` in the script `bytes` (not just separators and
+/// comments).
+fn script_has_more_commands(bytes: &[u8], mut i: usize) -> bool {
+    let len = bytes.len();
+    loop {
+        while i < len {
+            match bytes[i] {
+                b' ' | b'\t' | b'\r' | b'\n' | b';' => i += 1,
+                b'\\' if i + 1 < len && bytes[i + 1] == b'\n' => i += 2,
+                _ => break,
+            }
+        }
+        if i < len && bytes[i] == b'#' {
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else if bytes[i] == b'\n' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        return i < len;
+    }
 }

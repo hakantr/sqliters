@@ -358,6 +358,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("clock_seconds", "clock_seconds"),
     ("clock_milliseconds", "clock_milliseconds"),
     ("sqlite3_vfs_list", "sqlite3_vfs_list"),
+    ("sqlite3_multiplex_initialize", "sqlite3_multiplex_initialize"),
+    ("sqlite3_multiplex_shutdown", "sqlite3_multiplex_shutdown"),
+    ("sqlite3_multiplex_control", "sqlite3_multiplex_control"),
     ("vfs_open_tempfile", "vfs_open_tempfile"),
     ("file_control_tempfilename", "file_control_tempfilename"),
     ("sqlite3_exec_printf", "sqlite3_exec_printf"),
@@ -1509,6 +1512,8 @@ pub struct SqliteTestHost {
     disk_vfs: Arc<dyn Vfs>,
     named_vfs: HashMap<String, Arc<HarnessVfs>>,
     default_test_vfs: Option<String>,
+    /// test_multiplex.c: the "multiplex" VFS (`crate::multiplex::current()`) is the default VFS.
+    multiplex_default: bool,
     /// The registered VFS names in `sqlite3_vfs_find(0)->pNext` order (the default first).
     vfs_order: Vec<String>,
     /// `sqlite3_memdebug_vfs_oom_test` (os.c:65), initially 1.
@@ -1792,6 +1797,7 @@ impl SqliteTestHost {
             disk_vfs,
             named_vfs: HashMap::new(),
             default_test_vfs: None,
+            multiplex_default: false,
             vfs_order: ["unix", "memdb", "unix-excl", "unix-dotfile", "unix-none"]
                 .map(str::to_owned)
                 .to_vec(),
@@ -1860,6 +1866,11 @@ impl SqliteTestHost {
     }
 
     fn disk_vfs(&self) -> Arc<dyn Vfs> {
+        if self.multiplex_default
+            && let Some(vfs) = crate::multiplex::current()
+        {
+            return vfs as Arc<dyn Vfs>;
+        }
         self.default_test_vfs
             .as_ref()
             .and_then(|name| self.named_vfs.get(name))
@@ -3794,6 +3805,9 @@ fn dispatch_host_builtin(
         "sqlite3_wal_checkpoint" => cmd_wal_checkpoint(host, interp, args),
         "sqlite3_wal_checkpoint_v2" => cmd_wal_checkpoint_v2(host, interp, args),
         "sqlite3_wal_autocheckpoint" => cmd_wal_autocheckpoint(host, args),
+        "sqlite3_multiplex_initialize" => cmd_multiplex_initialize(host, invoked_name, args),
+        "sqlite3_multiplex_shutdown" => cmd_multiplex_shutdown(host, invoked_name, args),
+        "sqlite3_multiplex_control" => cmd_multiplex_control(host, invoked_name, args),
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
         "file_control_powersafe_overwrite" => cmd_file_control_powersafe_overwrite(host, args),
         "file_control_external_reader" => cmd_file_control_external_reader(host, args),
@@ -4434,6 +4448,9 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             None | Some("") => h.disk_vfs(),
             Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
+            Some("multiplex") if crate::multiplex::current().is_some() => {
+                crate::multiplex::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
+            }
             Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
         };
@@ -5583,15 +5600,18 @@ fn eval_statement_cached(host: &SharedHost, db_id: DbId, sql: &str) -> Option<bo
         .map(|stmt| !stmt.c_reprepare_pending())
 }
 
+/// `stmt_text` is the statement at the start of `sql`: it is what gets prepared, the rest of the
+/// script is only counted (a statement keeps a copy of the text it was prepared from).
 fn checkout_eval_statement(
     host: &SharedHost, interp: &mut TclInterp, db_id: DbId, conn: Rc<Connection>, sql: &str,
+    stmt_text: &str,
 ) -> TclResult<(Statement, usize)> {
     let prepared = if let Some(cached) = take_eval_statement(host, db_id, sql) {
         Ok(cached)
     } else {
         let _interp_guard = enter_interp_scope(interp);
-        conn.prepare(sql).map(|stmt| {
-            let tail_len = stmt.tail().len();
+        conn.prepare(stmt_text).map(|stmt| {
+            let tail_len = stmt.tail().len() + (sql.len() - stmt_text.len());
             (stmt, tail_len)
         })
     };
@@ -5756,28 +5776,34 @@ fn db_eval(
         // (the engine's executor asks the modules itself when the machine does not run the
         // statement: there the probe stays outside the interpreter, as before)
         let memo_guard = BestIndexMemoGuard(sqliters_core::begin_best_index_memo());
-        let sort_key = (db_id.0, cache_sql(rem).to_owned());
+        // (the statement's own text, not the rest of the script after it: a script of 100000
+        // statements would otherwise key and scan 100000 ever longer strings)
+        let stmt_text = match sqliters_syntax::parse_one(rem) {
+            Ok((Some(_), tail)) if tail.len() < rem.len() => &rem[..rem.len() - tail.len()],
+            _ => rem,
+        };
+        let sort_key = (db_id.0, cache_sql(stmt_text).to_owned());
         let cached = eval_statement_cached(host, db_id, rem);
         let sort_count = match EVAL_SORT_COUNTS.with(|m| m.borrow().get(&sort_key).copied()) {
             Some(n) if cached == Some(true) => n,
             // (an expired cached statement is prepared again when it runs: that prepare asks
             // the virtual tables, the probe does not)
             _ if cached == Some(false) => {
-                let n = conn.select_temp_sort_count_without_vtab_calls(rem);
+                let n = conn.select_temp_sort_count_without_vtab_calls(stmt_text);
                 EVAL_SORT_COUNTS.with(|m| m.borrow_mut().insert(sort_key, n));
                 n
             }
             _ => {
                 let n = {
                     let _interp_guard = enter_interp_scope(interp);
-                    conn.select_temp_sort_count(rem)
+                    conn.select_temp_sort_count(stmt_text)
                 };
                 EVAL_SORT_COUNTS.with(|m| m.borrow_mut().insert(sort_key, n));
                 n
             }
         };
         let used_sort = sort_count > 0;
-        let is_count_query = rem.to_ascii_lowercase().contains("count(");
+        let is_count_query = stmt_text.to_ascii_lowercase().contains("count(");
         let mut vmstep_estimate = 20u64;
         if used_sort {
             for var in ["sqlite_sort_count", "::sqlite_sort_count"] {
@@ -5789,7 +5815,7 @@ fn db_eval(
                 let _ = interp.set_var(var, (prev + i64::from(sort_count)).to_string());
             }
         }
-        let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem)?;
+        let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem, stmt_text)?;
         drop(memo_guard);
         let cur_rem_len = rem.len();
         let mut wrote_array_star = false;
@@ -5949,7 +5975,7 @@ fn db_eval_first(
         }
         rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
         let (conn, nv) = checkout_db_conn(host, db_id)?;
-        let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem)?;
+        let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem, rem)?;
         let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt);
         match step_res {
             Ok(StepResult::Row(row)) => {
@@ -6334,6 +6360,100 @@ fn cmd_wal_autocheckpoint(host: &SharedHost, args: &[String]) -> TclResult<Strin
             Ok(sqlite_err_name(eff).to_string())
         }
     }
+}
+
+/// test_multiplex.c `sqlite3_multiplex_initialize NAME MAKEDEFAULT`.
+fn cmd_multiplex_initialize(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
+    if args.len() != 2 {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{cmd_name} NAME MAKEDEFAULT\"")));
+    }
+    let make_default = parse_tcl_bool(&args[1])
+        .map_err(|_| TclControl::Error(format!("expected boolean value but got \"{}\"", args[1])))?;
+    let rc = {
+        let mut h = host.borrow_mut();
+        if crate::multiplex::current().is_some() {
+            ErrorCode::Misuse as i32
+        } else {
+            // sqlite3_vfs_find(zOrigVfsName): the default VFS for NULL
+            let orig: Option<Arc<dyn Vfs>> = match args[0].as_str() {
+                "" => Some(h.disk_vfs()),
+                name => match h.named_vfs.get(name) {
+                    Some(vfs) => Some(Arc::clone(vfs) as Arc<dyn Vfs>),
+                    None if h.vfs_order.iter().any(|n| n == name) => Some(Arc::clone(&h.disk_vfs)),
+                    None => None,
+                },
+            };
+            match orig {
+                None => ErrorCode::Error as i32,
+                Some(orig) => match crate::multiplex::initialize(orig) {
+                    Ok(_) => {
+                        h.register_vfs_name("multiplex", make_default);
+                        if make_default {
+                            h.multiplex_default = true;
+                        }
+                        0
+                    }
+                    Err(e) => e.extended_code,
+                },
+            }
+        }
+    };
+    Ok(sqlite_err_name(rc).to_owned())
+}
+
+/// test_multiplex.c `sqlite3_multiplex_shutdown ?-force?`.
+fn cmd_multiplex_shutdown(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
+    if args.len() > 1 || (args.len() == 1 && args[0] != "-force") {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{cmd_name} ?-force?\"")));
+    }
+    let rc = match crate::multiplex::shutdown() {
+        Ok(()) => {
+            // sqlite3_vfs_unregister(&gMultiplex.sThisVfs)
+            let mut h = host.borrow_mut();
+            h.vfs_order.retain(|n| n != "multiplex");
+            h.multiplex_default = false;
+            0
+        }
+        Err(e) => e.extended_code,
+    };
+    Ok(sqlite_err_name(rc).to_owned())
+}
+
+/// test_multiplex.c `sqlite3_multiplex_control HANDLE DBNAME SUB-COMMAND INT-VALUE`.
+fn cmd_multiplex_control(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
+    use crate::multiplex::{MULTIPLEX_CTRL_ENABLE, MULTIPLEX_CTRL_SET_CHUNK_SIZE, MULTIPLEX_CTRL_SET_MAX_CHUNKS};
+    if args.len() != 4 {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{cmd_name} HANDLE DBNAME SUB-COMMAND INT-VALUE\""
+        )));
+    }
+    let conn = {
+        let h = host.borrow();
+        let Some(DbSlot::Present(db)) = h.resolve_db_id(&args[0]).and_then(|id| h.dbs.get(&id)) else {
+            return Err(TclControl::Error(format!("expected database handle, got \"{}\"", args[0])));
+        };
+        Rc::clone(&db.conn)
+    };
+    let subs = [
+        ("enable", MULTIPLEX_CTRL_ENABLE),
+        ("chunk_size", MULTIPLEX_CTRL_SET_CHUNK_SIZE),
+        ("max_chunks", MULTIPLEX_CTRL_SET_MAX_CHUNKS),
+    ];
+    let matches: Vec<_> = subs.iter().filter(|(n, _)| n.starts_with(args[2].as_str())).collect();
+    let op = match matches.as_slice() {
+        [(_, op)] => *op,
+        _ => {
+            return Err(TclControl::Error(format!(
+                "bad sub-command \"{}\": must be enable, chunk_size, or max_chunks",
+                args[2]
+            )));
+        }
+    };
+    let mut value = parse_tcl_int(args[3].trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[3])))? as i32;
+    let rc = conn.file_control_int(Some(&args[1]), op, &mut value).map_err(|e| TclControl::Error(sqlite_err_name(e.extended_code).to_owned()))?;
+    let name = sqlite_err_name(rc).to_owned();
+    if rc == 0 { Ok(name) } else { Err(TclControl::Error(name)) }
 }
 
 fn cmd_file_control_persist_wal(

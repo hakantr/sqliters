@@ -14,6 +14,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
+- **Son tam denetim:** d19 (`9c4a881`, testfixture hattının ilk turu birleşik): 887 dosya C ile tam eşit (rd2: 878); gerileme yok (önceki script hataları ilerledi); CLI betikleri rd2 ile aynı; `cargo test` 69: iki yeni = Y-11 (crate grafiği), biri düzeldi. Süre toplamı 24728 sn (iki ajan aynı anda çalışıyordu). Ardından birleştirilenler: motor hattı 1. tur (e3f9b8f), bellek bütçesi 1. dilim (1631136), testfixture 2. tur (e027a73); doğrulama d20.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
 - **Son tek yol denetimi:** d18 (`f43aeec`, motorun derleyicisi ve yürütücüsü silindikten sonra): 878 dosya C ile tam eşit; `cargo test` 55 başarısızlık (9 yeni, hepsi Y-01'in hata dönen collation'ı); CLI misc002'de pragma tablosu düzeltildi. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
@@ -82,15 +83,12 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölümündedir. Her satır bir alt ajanın worktree'sini, dalını, işini ve devir notunu gösterir. Koordinatör ajan başlatınca ya da birleştirince günceller.
 
-| Worktree | Dal | İş | Devir notu | Durum (2026-12-04) |
+| Worktree | Dal | İş | Devir notu | Durum (2026-12-05) |
 |---|---|---|---|---|
-| `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör |
-| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü (F1.10/F1.12): kalıntı temizliği, `shadow_*_direct`, VACUUM portu, altyapının engine.rs'ten taşınması, motor dosyalarının silinmesi | `docs/devir/f25-kabuk.md` | Ajan A çalışıyor (Y-09 86e0eb4 ile kapandı; taban: rd2) |
-| `/home/hakan/github/sqliters-wt` | `ajan-tcl` | d18'de script hatası veren 87 dosyanın eksik testfixture komutları (`sqliters-tcltest`) | `docs/devir/ajan-tcl.md` | Ajan B çalışıyor |
-
-## Yarım iş
-
-Yok.
+| `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d20 koşuyor |
+| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: süre ölçümü, blob API (`sqlite3_blob_*`), VACUUM portu, altyapının taşınması, Y-10 | `docs/devir/f25-kabuk.md` | Ajan A2 çalışıyor (1. tur e3f9b8f'ye kadar birleşik) |
+| `/home/hakan/github/sqliters-wt` | `ajan-tcl` | testfixture: Y-11 (ext→vfs bağımlılığı), Y-12 (G/Ç iletileri), quota, ext/misc uzantıları, `-mxpathname`, nolock/immutable URI | `docs/devir/ajan-tcl.md` | Ajan B3 çalışıyor |
+| (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): sıralayıcı okuyucu tamponları, aMemory, `nZero`/zeroblob (zeroblob-7.5 kaydı geçiciye alınacak: port'un eksiği, Rust'ın yapısı değil), CACHE_USED, bağlantı sayacı, release ölçümü | `docs/devir/bellek-butce.md` | 2. dilim bitti (29ffa53), d20'den sonra birleştirilecek; yuva boşalınca devam |
 
 ## Verilen kararlar (son)
 

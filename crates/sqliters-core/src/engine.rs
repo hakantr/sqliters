@@ -8,22 +8,21 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use sqliters_btree::{Btree, CursorId, RootPageMove, VacuumCommitFailure, commit_btrees_two_phase};
+use sqliters_btree::{Btree, VacuumCommitFailure, commit_btrees_two_phase};
 use sqliters_pager::{
     AutoVacuumMode, JournalMode, LockingMode, PagerOpenOptions, TransactionState,
     VacuumErrorCleanup, WalCheckpointMode, WalCheckpointResult,
 };
 use sqliters_codegen::sqliteint::PartialIndexPredicate;
 use sqliters_syntax::{
-    AlterTableAction, BinaryOp, BindParam, ColumnDef, ColumnRef, CommonTableExpr, CompoundOp,
-    ConflictAction, CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, CreateViewStmt,
-    CurrentTimeKind, DeleteStmt, Expr, FkAction, FromClause, FunctionArgs, IdentSpanMap, IndexHint,
-    IndexedColumn, InsertSource, InsertStmt, JoinClause, JoinConstraint, JoinType, LikeOp,
+    BinaryOp, BindParam, ColumnRef, CommonTableExpr, CompoundOp,
+    ConflictAction, CreateTriggerStmt,
+    CurrentTimeKind, DeleteStmt, Expr, FromClause, FunctionArgs, IdentSpanMap, IndexHint, InsertSource, InsertStmt, JoinClause, JoinConstraint, JoinType, LikeOp,
     LimitClause, OrderByTerm, PragmaValue, QualifiedName, RaiseAction, ResultColumn, SelectBody,
     SelectCore, SelectStmt, SetAssignment, Stmt, TableOrSubquery, Token, TokenKind, TokenSpan,
     TriggerEvent, TriggerStep, TriggerTiming, UnaryOp, UpdateStmt, UpsertAction, WindowFrame,
-    WindowFrameBound, WindowRef, WindowSpec, apply_span_edits, dequote, keyword_kind, parse_one,
-    parse_one_with_spans, remove_column_def_from_create_table_sql, tokenize,
+    WindowFrameBound, WindowRef, WindowSpec, apply_span_edits, dequote, parse_one,
+    parse_one_with_spans, tokenize,
 };
 use sqliters_types::{
     Collation, ConflictResolutionEffect, DatabaseId, DatabaseKind, ErrorCode,
@@ -43,30 +42,26 @@ use sqliters_vdbe::{
 use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
 
 use crate::compiler::{
-    AccessPlan, QueryPlanContext, choose_access_plan_with_context,
-    explain_query_plan_in_db_set, expr_column_label, expr_contains_aggregate,
+    AccessPlan, QueryPlanContext, choose_access_plan_with_context, expr_column_label, expr_contains_aggregate,
     expr_contains_subquery, expr_implies_partial_where, is_aggregate_function_call,
 };
 use crate::SmallInstVec;
 use crate::db_set::{DatabaseSet, RelationRef, ResolvedRelation, SchemaInstanceId, TempStoreMode};
 use crate::execution_context::{
-    CollationRegistry, CommitCoordinatorHooks, ExecutionContext, FunctionRegistry, MutationContext,
-    MutationOrigin, MutationPipeline, MutationRow, ProgressTracker, catch_callback_panic,
+    CollationRegistry, CommitCoordinatorHooks, ExecutionContext, FunctionRegistry, MutationPipeline, ProgressTracker, catch_callback_panic,
     catch_infallible_callback_panic,
 };
 use crate::schema::{
     ColumnSchema, ForeignKeySchema, IndexSchema, IndexedColSchema, Schema, TableRowKey,
-    TableSchema, ViewSchema, build_index_schema_from_ast, build_table_schema_from_ast,
-    delete_schema_entry, fix_permanent_view_select, insert_schema_entry,
+    TableSchema, ViewSchema, build_table_schema_from_ast, fix_permanent_view_select, insert_schema_entry,
     scan_index_incremental_with_services, scan_table_incremental,
-    scan_table_incremental_with_services, update_schema_entry, validate_table_collations,
+    scan_table_incremental_with_services, update_schema_entry,
     validate_view_no_parameters,
 };
 use crate::trigger::{
-    CreateTriggerPlan, TriggerEventKind, effective_trigger_step_conflict, expr_contains_raise,
+    TriggerEventKind,
     fix_permanent_trigger, is_reserved_trigger_or_system_name,
-    reject_raise_outside_trigger_expr,
-    replace_bind_params_with_null_in_trigger, resolve_and_validate_create_trigger,
+    replace_bind_params_with_null_in_trigger,
     validate_trigger_body_dml_targets,
 };
 use crate::window::{
@@ -201,8 +196,6 @@ pub struct StmtTxTracker {
     pub(crate) read_scan_vm_steps: Option<crate::vdbe_host::ReadScanVmSteps>,
     /// VM step increments at each row and at completion for a buffered SELECT.
     pub(crate) buffered_scan_vm_steps: Option<Vec<u32>>,
-    /// Instruction counts from the generated CREATE INDEX program.
-    pub(crate) create_index_steps: Option<crate::vdbe_host::CreateIndexSteps>,
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
     pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
     /// Rows from the full table scan and rows retained by its WHERE clause.
@@ -215,19 +208,7 @@ pub struct StmtTxTracker {
     pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
     pub prepared_defer_fks: Option<bool>,
-    /// CHECK elision is decided when the statement is prepared.
-    pub(crate) prepared_ignore_checks: Option<bool>,
     pub(crate) prepared_function_generation: Option<u64>,
-    /// The generated rowid loop direction is fixed when the statement is prepared.
-    pub(crate) prepared_reverse_order: bool,
-    /// The top-level view UPDATE has a plain numeric range in an existing write snapshot.
-    pub(crate) view_update_range_tokens: bool,
-    /// The top-level rowid view write has two ranges with plain integer limits.
-    pub(crate) rowid_view_text_range_tokens: bool,
-    /// Named trigger recursion is fixed by the prepared program.
-    pub(crate) prepared_recursive_triggers: Option<bool>,
-    /// The prepared DML result shape follows CountRows at compilation.
-    pub(crate) prepared_count_changes: Option<bool>,
     /// Bitmask of `DatabaseId` slots whose `Read` transaction was started from `Open` by this statement.
     pub started_read_mask: u16,
     /// Bitmask of `DatabaseId` slots whose `Write` transaction (and optional `stmt_sp_slot`) was entered in this statement.
@@ -247,8 +228,6 @@ pub struct StmtTxTracker {
     /// them), whether C rewrites its entry (`aRegIdx[i] != 0` in update.c). Entries of the
     /// other indexes are left untouched and the table row is overwritten in place.
     pub update_index_rewrite: Option<(Pgno, Vec<bool>)>,
-    /// The table root of a top-level UPDATE compiled as a single rowid seek.
-    pub(crate) rowid_point_update_root: Option<Pgno>,
     /// Number of sort operations entered by this write statement's engine path.
     pub(crate) sort_operations: u32,
     /// Set while an UPDATE writes a row: whether this statement stores integral values of
@@ -257,8 +236,6 @@ pub struct StmtTxTracker {
     /// Set while a one-pass DELETE removes a row: root of the index the scan runs on
     /// (`iIdxNoSeek` of `sqlite3GenerateRowDelete`), whose entry is deleted after the table row.
     pub delete_idx_no_seek: Option<Pgno>,
-    /// Hold a prepared legacy DML change count while its returned rows are being stepped.
-    pub(crate) defer_returning_changes: bool,
     /// SQL journal transitions prepared by this result-producing statement.
     pub(crate) staged_journal_modes: SmallInstVec,
     /// The statement's own TEMP SetCookie invalidated other prepared statements.
@@ -293,8 +270,6 @@ pub struct StmtTxTracker {
     pub(crate) c_rowid_hi: Option<Option<(i64, bool)>>,
     /// Set only for a simple mixed-index write after validating the active snapshot.
     pub(crate) reverse_mixed_scan: bool,
-    /// Allows a top-level SQL DELETE WHERE 1 to use the mixed-index writer.
-    pub(crate) allow_mixed_where_one: bool,
     /// Set when REPLACE resolved a rowid conflict by keeping the table row (only its index
     /// entries are deleted, `insert.c` `case OE_Replace`) on a table without any index:
     /// `(table root, rowid)`. C's data cursor was then only positioned by `OP_NotExists` and
@@ -2979,9 +2954,6 @@ pub(crate) fn streaming_vtab_cursor_keys(stmt: &Stmt, db_set: &DatabaseSet) -> V
 pub(crate) struct VtabStaticPlan {
     pub idx_num: i32,
     pub idx_str: Option<String>,
-    pub idx_flags: u32,
-    /// An `IN (...)` constraint is part of the plan (the scan runs once per value).
-    pub uses_in: bool,
     /// `sqlite3_index_info.estimatedCost`
     pub estimated_cost: f64,
     /// `sqlite3_index_info.estimatedRows`
@@ -3298,15 +3270,13 @@ pub(crate) fn plan_vtab_scan_static_ob(
     }
     let is_self = |e: &Expr| resolve_vtab_col(e).is_some();
     let mut constraints: Vec<VTabConstraint> = Vec::new();
-    let mut in_flags: Vec<bool> = Vec::new();
-    let mut push = |cs: &mut Vec<VTabConstraint>, col: i32, op: VOp, u: bool, is_in: bool| {
+    let push = |cs: &mut Vec<VTabConstraint>, col: i32, op: VOp, u: bool, is_in: bool| {
         cs.push(VTabConstraint {
             i_column: col,
             op,
             usable: u,
             in_values: is_in,
         });
-        in_flags.push(is_in);
     };
     let rewritten = where_expr.and_then(|w| {
         rewrite_vtab_or_eq_to_in(w, &resolve_vtab_col, &|e| {
@@ -3447,7 +3417,6 @@ pub(crate) fn plan_vtab_scan_static_ob(
     if c_keys.iter().any(|k| k.0 == 1) {
         let order = vtab_constraint_order(&c_keys, n_conj);
         constraints = order.iter().map(|&i| constraints[i].clone()).collect();
-        in_flags = order.iter().map(|&i| in_flags[i]).collect();
     }
     let entry = db_set.vtab_registry().get_connected(db_name, vt_name)?;
     let crate::vtab::VTabInstanceState::Available(ref vt) = entry.state else {
@@ -3474,18 +3443,11 @@ pub(crate) fn plan_vtab_scan_static_ob(
         info.col_used = cu;
     }
     crate::vtab::catch_callback_panic("vtab xBestIndex", || vt.best_index(&mut info)).ok()?;
-    let uses_in = info
-        .constraint_usage
-        .iter()
-        .zip(&in_flags)
-        .any(|(u, is_in)| *is_in && u.argv_index > 0);
     // C includes WO_AUX constraints (such as MATCH) in the terms eligible for OR scans.
     let n_terms = info.constraints.len();
     Some(VtabStaticPlan {
         idx_num: info.idx_num,
         idx_str: info.idx_str,
-        idx_flags: info.idx_flags,
-        uses_in,
         estimated_cost: info.estimated_cost,
         estimated_rows: info.estimated_rows,
         n_terms,
@@ -4040,139 +4002,6 @@ pub fn shadow_blob_get_direct(
     })
 }
 
-/// One seek on the primary B-tree of a `WITHOUT ROWID` shadow table keyed by its first two
-/// columns (see `VTabHostContext::shadow_wr_seek`): the entry a `SeekLE` / `SeekGT` on
-/// `(k0, k1)` lands on, if its first column is `k0`. `Ok(None)` when the table does not have
-/// that shape (the caller runs the SQL statement instead).
-pub fn shadow_wr_seek_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    k0: i64,
-    k1: &[u8],
-    le: bool,
-) -> Result<Option<Option<Vec<Value>>>> {
-    let Some(db_id) = ctx.db_set.find_db_id(db_name) else {
-        return Ok(None);
-    };
-    let check_schema = ctx.db_set.slot(db_id).is_some_and(|s| !s.schema.loaded);
-    ctx.ensure_read_db(db_id, check_schema)?;
-    let Some(slot) = ctx.db_set.slot_mut(db_id) else {
-        return Ok(None);
-    };
-    let Some((root_pgno, orders, n_cols)) = slot
-        .schema
-        .tables
-        .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(shadow_table))
-        .filter(|t| {
-            t.without_rowid
-                && t.root_pgno > 0
-                && t.without_rowid_pk_cols.len() == 2
-                && t.without_rowid_pk_cols[0].col_idx == Some(0)
-                && t.without_rowid_pk_cols[1].col_idx == Some(1)
-                && t.without_rowid_pk_cols.iter().all(|ic| {
-                    !ic.sort_order.desc
-                        && ic.sort_order.custom_collation.is_none()
-                        && ic.sort_order.collation == Collation::Binary
-                })
-                && t.columns
-                    .iter()
-                    .all(|c| c.generated.is_none() && c.default_expr.is_none())
-        })
-        .map(|t| (t.root_pgno, t.without_rowid_pk_orders(), t.columns.len()))
-    else {
-        return Ok(None);
-    };
-    let Some(ref mut bt) = slot.btree else {
-        return Ok(None);
-    };
-    let enc = bt.encoding();
-    let prefix = [Value::Integer(k0)];
-    let bound = Value::Blob(k1.to_vec());
-    let (lower, upper) = if le {
-        (None, Some((&bound, true)))
-    } else {
-        (Some((&bound, false)), None)
-    };
-    let mut hit: Option<Vec<Value>> = None;
-    bt.seek_index_range_raw_cells(root_pgno, &prefix, lower, upper, &orders, le, |rec| {
-        let mut vals = decode_record_with_encoding(rec, enc)?;
-        vals.resize(n_cols, Value::Null);
-        hit = Some(vals);
-        Ok(std::ops::ControlFlow::Break(()))
-    })?;
-    Ok(Some(hit))
-}
-
-/// Zero-allocation fast check comparing a `BLOB` column on an ordinary rowid shadow table row.
-pub fn shadow_rowid_blob_eq_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    rowid: i64,
-    col_idx: usize,
-    expected: &[u8],
-) -> Result<Option<bool>> {
-    if let Some(db_id) = ctx.db_set.find_db_id(db_name) {
-        let check_schema = ctx.db_set.slot(db_id).is_some_and(|s| !s.schema.loaded);
-        ctx.ensure_read_db(db_id, check_schema)?;
-        if let Some(slot) = ctx.db_set.slot_mut(db_id)
-            && let Some(tbl_info) = slot
-                .schema
-                .tables
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(shadow_table))
-                .filter(|t| {
-                    !t.without_rowid
-                        && t.root_pgno > 0
-                        && col_idx < t.columns.len()
-                        && t.rowid_alias_col != Some(col_idx)
-                        && t.columns
-                            .iter()
-                            .all(|c| c.generated.is_none() && c.default_expr.is_none())
-                })
-                .map(|t| t.root_pgno)
-            && let Some(ref mut bt) = slot.btree
-        {
-            return bt.table_rowid_col_blob_eq(tbl_info, rowid, col_idx, expected);
-        }
-    }
-    Ok(None)
-}
-
-/// Fast-path direct B-tree `MAX(rowid)` read on an ordinary rowid shadow table.
-pub fn shadow_max_rowid_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-) -> Result<Option<i64>> {
-    if let Some(db_id) = ctx.db_set.find_db_id(db_name) {
-        let check_schema = ctx.db_set.slot(db_id).is_some_and(|s| !s.schema.loaded);
-        ctx.ensure_read_db(db_id, check_schema)?;
-        if let Some(slot) = ctx.db_set.slot_mut(db_id)
-            && let Some(root_pgno) = slot
-                .schema
-                .tables
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(shadow_table))
-                .filter(|t| !t.without_rowid && t.root_pgno > 0)
-                .map(|t| t.root_pgno)
-            && let Some(ref mut bt) = slot.btree
-        {
-            return bt.max_table_rowid(root_pgno);
-        }
-    }
-    let db_q = quote_shadow_ident(db_name);
-    let tbl_q = quote_shadow_ident(shadow_table);
-    let sql = format!("SELECT max(rowid) FROM {db_q}.{tbl_q}");
-    let rows = query_internal_vtab_sql(ctx, &sql, &[])?;
-    match rows.first().and_then(|r| r.first()) {
-        Some(Value::Integer(v)) => Ok(Some(*v)),
-        _ => Ok(None),
-    }
-}
-
 /// Fast-path direct B-tree point `INSERT [OR REPLACE]` by `rowid` on an ordinary rowid shadow table
 /// with no secondary indexes, triggers, foreign keys, or active mutation hooks.
 pub fn shadow_put_rowid_direct(
@@ -4325,68 +4154,6 @@ pub fn shadow_put_rowid_direct(
     let sql = format!("{verb} INTO {db_q}.{tbl_q} VALUES ({ph})");
     execute_internal_vtab_sql(ctx, &sql, cols)?;
     Ok(())
-}
-
-/// Fast-path direct B-tree point `DELETE` by `rowid` on an ordinary rowid shadow table.
-pub fn shadow_delete_rowid_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    rowid: i64,
-) -> Result<bool> {
-    if (!ctx.is_connection_readonly || db_name.eq_ignore_ascii_case("temp"))
-        && !ctx.mutation_pipeline.is_trace_enabled()
-        && !ctx.mutation_pipeline.has_update_hook()
-        && let Some(db_id) = ctx.db_set.find_db_id(db_name)
-    {
-        let check_schema = ctx.db_set.slot(db_id).is_some_and(|s| !s.schema.loaded);
-        ctx.ensure_write_db(db_id, check_schema)?;
-        let no_triggers = !ctx.db_set.has_any_triggers()
-            || ctx
-                .db_set
-                .triggers_for_relation(db_id, shadow_table)
-                .is_empty();
-        if no_triggers && let Some(slot) = ctx.db_set.slot_mut(db_id) {
-            let fk_enabled = *ctx.foreign_keys;
-            let inst_id = slot.schema_instance_id;
-            let root_opt = slot
-                .schema
-                .tables
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(shadow_table))
-                .filter(|tbl| {
-                    let no_indexes = !slot
-                        .schema
-                        .indexes
-                        .iter()
-                        .any(|idx| idx.table_name.eq_ignore_ascii_case(&tbl.name));
-                    let no_fks = !fk_enabled
-                        || (tbl.foreign_keys.is_empty()
-                            && !slot.schema.tables.iter().any(|ot| {
-                                ot.foreign_keys
-                                    .iter()
-                                    .any(|fk| fk.ref_table.eq_ignore_ascii_case(&tbl.name))
-                            }));
-                    !tbl.without_rowid && tbl.root_pgno > 0 && no_indexes && no_fks
-                })
-                .map(|t| t.root_pgno);
-            if let Some(root_pgno) = root_opt
-                && let Some(ref mut bt) = slot.btree
-            {
-                let deleted = bt.delete_table(root_pgno, rowid)?;
-                if deleted && !ctx.db_set.open_blobs().is_empty() {
-                    ctx.db_set
-                        .expire_blobs_for_row(inst_id, shadow_table, rowid);
-                }
-                return Ok(deleted);
-            }
-        }
-    }
-
-    let db_q = quote_shadow_ident(db_name);
-    let tbl_q = quote_shadow_ident(shadow_table);
-    let sql = format!("DELETE FROM {db_q}.{tbl_q} WHERE rowid = ?1");
-    Ok(execute_internal_vtab_sql(ctx, &sql, &[Value::Integer(rowid)])? > 0)
 }
 
 /// What the direct shadow-table paths need to know about a table.
@@ -4694,361 +4461,6 @@ fn record_column_span(record: &[u8], col_idx: usize) -> Result<Option<(u64, usiz
         cur += 1;
     }
     Ok(None)
-}
-
-/// `SELECT <column> FROM shadow_table WHERE rowid = ?1` read with `sqlite3_column_int64`
-/// (see `VTabHostContext::shadow_int_read`).
-pub fn shadow_int_read_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    hint: &mut sqliters_types::ShadowHint,
-    rowid: i64,
-    col_idx: usize,
-) -> Result<Option<i64>> {
-    if let Some(target) = shadow_locate(ctx, db_name, shadow_table, hint, false) {
-        let bit = 1u16.checked_shl(target.db_id.index() as u32).unwrap_or(0);
-        if (ctx.stmt_tx.read_db_mask & bit) == 0
-            || ctx
-                .db_set
-                .slot(target.db_id)
-                .and_then(|s| s.btree.as_ref())
-                .is_none_or(|bt| bt.transaction_state() == TransactionState::Open)
-        {
-            ctx.ensure_read_db(target.db_id, false)?;
-        }
-        if let Some(bt) = ctx
-            .db_set
-            .slot_mut(target.db_id)
-            .and_then(|s| s.btree.as_mut())
-        {
-            let enc = bt.encoding();
-            return bt.with_table_row_payload(target.root_pgno, rowid, |payload| {
-                let Some((st, off, len)) = record_column_span(payload, col_idx)? else {
-                    return Ok(0);
-                };
-                Ok(match st {
-                    0 => 0,
-                    8 => 0,
-                    9 => 1,
-                    1..=6 => {
-                        // big-endian two's complement of 1, 2, 3, 4, 6 or 8 bytes
-                        let b = &payload[off..off + len];
-                        let mut v: i64 = if b[0] & 0x80 != 0 { -1 } else { 0 };
-                        for &x in b {
-                            v = (v << 8) | i64::from(x);
-                        }
-                        v
-                    }
-                    _ => sqliters_types::decode_serial_value_with_encoding(
-                        st,
-                        &payload[off..off + len],
-                        enc,
-                    )?
-                    .to_integer_lossy(),
-                })
-            });
-        }
-    }
-    let Some(row) = shadow_get_rowid_direct(ctx, db_name, shadow_table, rowid)? else {
-        return Ok(None);
-    };
-    Ok(Some(row.get(col_idx).map_or(0, Value::to_integer_lossy)))
-}
-
-/// The record `(NULL, <value>)` of a two-column table whose first column is the rowid.
-enum ShadowCell<'a> {
-    Blob(&'a [u8]),
-    Int(Option<i64>),
-}
-
-/// `INSERT OR REPLACE INTO shadow_table VALUES(?1, ?2)` as the statement a C module steps:
-/// `OP_NewRowid` for a NULL key, `OP_NotExists`, then `OP_Insert` on a cursor that has not
-/// parsed the old cell (a row of the same size is not overwritten in place), one row
-/// counted, `db->lastRowid` set.
-fn shadow_replace_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    hint: &mut sqliters_types::ShadowHint,
-    rowid: Option<i64>,
-    cell: ShadowCell<'_>,
-    ordinary_only: bool,
-) -> Result<i64> {
-    if let Some(target) = shadow_locate(ctx, db_name, shadow_table, hint, true) {
-        if ctx.progress.is_enabled() && !ctx.authorizer.is_some()
-            && ctx.db_set.open_blobs().is_empty()
-        {
-            let db = quote_shadow_ident(db_name);
-            let table = quote_shadow_ident(shadow_table);
-            let sql = format!("INSERT OR REPLACE INTO {db}.{table} VALUES(?1, ?2)");
-            if let Some(program) = crate::cgen::prepare_shadow_program(ctx, &sql) {
-                let value = match cell {
-                    ShadowCell::Blob(bytes) => Value::Blob(bytes.to_vec()),
-                    ShadowCell::Int(value) => value.map_or(Value::Null, Value::Integer),
-                };
-                shadow_ensure_write(ctx, target.db_id)?;
-                let args = [rowid.map_or(Value::Null, Value::Integer), value];
-                crate::vdbe_host::run_shadow_write(ctx, program, &args)?;
-                return Ok(ctx.runtime.last_insert_rowid);
-            }
-        }
-        shadow_ensure_write(ctx, target.db_id)?;
-        let mut scratch = std::mem::take(&mut ctx.db_set.vtab_registry_mut().shadow_scratch);
-        scratch.clear();
-        match cell {
-            ShadowCell::Blob(b) => {
-                let st = 12 + 2 * (b.len() as u64);
-                let st_len = sqliters_types::varint_len(st);
-                // header: its own length, the NULL of the rowid alias, the blob type
-                let hdr_len = 1 + 1 + st_len;
-                scratch.reserve(hdr_len + b.len());
-                scratch.push(hdr_len as u8);
-                scratch.push(0);
-                sqliters_types::push_varint(&mut scratch, st);
-                scratch.extend_from_slice(b);
-            }
-            ShadowCell::Int(v) => {
-                let val = v.map_or(Value::Null, Value::Integer);
-                let (st, len) = sqliters_types::serial_type_for(&val);
-                scratch.push(3);
-                scratch.push(0);
-                scratch.push(st as u8);
-                if let Some(i) = v {
-                    scratch.extend_from_slice(&i.to_be_bytes()[8 - len..]);
-                }
-            }
-        }
-        let res = (|| {
-            let Some(bt) = ctx
-                .db_set
-                .slot_mut(target.db_id)
-                .and_then(|s| s.btree.as_mut())
-            else {
-                return Err(SqliteError::new(ErrorCode::Error, "database is not open"));
-            };
-            let key = match rowid {
-                Some(k) => k,
-                None => bt.next_rowid(target.root_pgno)?,
-            };
-            // vdbe.c OP_Insert: `db->lastRowid` is assigned before `sqlite3BtreeInsert` runs.
-            ctx.runtime.last_insert_rowid = key;
-            bt.insert_table_replace_unparsed(target.root_pgno, key, &scratch)?;
-            if bt.pager().page_count() > target.max_pages {
-                return Err(SqliteError::new(
-                    ErrorCode::Full,
-                    "database or disk is full",
-                ));
-            }
-            Ok(key)
-        })();
-        ctx.db_set.vtab_registry_mut().shadow_scratch = scratch;
-        return match res {
-            Ok(key) => {
-                if !ctx.db_set.open_blobs().is_empty() {
-                    ctx.db_set
-                        .expire_blobs_for_row(target.inst_id, shadow_table, key);
-                }
-                note_nested_statement_changes(ctx, 1);
-                Ok(key)
-            }
-            Err(e) => {
-                ctx.runtime.last_changes = 0;
-                Err(e)
-            }
-        };
-    }
-    let db_q = quote_shadow_ident(db_name);
-    let tbl_q = quote_shadow_ident(shadow_table);
-    let sql = format!("INSERT OR REPLACE INTO {db_q}.{tbl_q} VALUES(?1, ?2)");
-    let key = rowid.map_or(Value::Null, Value::Integer);
-    let val = match cell {
-        ShadowCell::Blob(b) => Value::Blob(b.to_vec()),
-        ShadowCell::Int(v) => v.map_or(Value::Null, Value::Integer),
-    };
-    execute_internal_vtab_sql_counted_mode(ctx, &sql, &[key, val], ordinary_only)?;
-    Ok(rowid.unwrap_or(ctx.runtime.last_insert_rowid))
-}
-
-/// See `VTabHostContext::shadow_insert_row`: the statement a C module steps on a table like
-/// FTS5's `%_content` — `OP_NewRowid` for a NULL key, `OP_NotExists` (an existing key is
-/// SQLITE_CONSTRAINT_PRIMARYKEY for INSERT; REPLACE writes over it with a cursor that has not
-/// parsed the old cell), `OP_Insert`, one row counted, `db->lastRowid` set.
-#[allow(clippy::too_many_arguments)]
-pub fn shadow_insert_row_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    hint: &mut sqliters_types::ShadowHint,
-    sql: &str,
-    rowid: Option<i64>,
-    values: &[Value],
-    replace: bool,
-) -> Result<i64> {
-    if values.len() < 31
-        && let Some(target) = shadow_locate_shape(ctx, db_name, shadow_table, hint, true, true)
-    {
-        shadow_ensure_write(ctx, target.db_id)?;
-        let mut scratch = std::mem::take(&mut ctx.db_set.vtab_registry_mut().shadow_scratch);
-        let res = (|| {
-            let Some(bt) = ctx
-                .db_set
-                .slot_mut(target.db_id)
-                .and_then(|s| s.btree.as_mut())
-            else {
-                return Err(SqliteError::new(ErrorCode::Error, "database is not open"));
-            };
-            // the record `(NULL, values...)`: the rowid alias is stored as NULL
-            let null = Value::Null;
-            let mut parts = [sqliters_types::RecordPart::Value(&null); 32];
-            for (slot, v) in parts[1..].iter_mut().zip(values) {
-                *slot = sqliters_types::RecordPart::Value(v);
-            }
-            sqliters_types::encode_record_parts_into(
-                &parts[..=values.len()],
-                bt.encoding(),
-                &mut scratch,
-            );
-            let key = match rowid {
-                Some(k) => k,
-                None => bt.next_rowid(target.root_pgno)?,
-            };
-            // vdbe.c OP_Insert: `db->lastRowid` is assigned before `sqlite3BtreeInsert`.
-            let prev_rowid = ctx.runtime.last_insert_rowid;
-            ctx.runtime.last_insert_rowid = key;
-            if replace {
-                bt.insert_table_replace_unparsed(target.root_pgno, key, &scratch)?;
-            } else if !bt.insert_table_unique(target.root_pgno, key, &scratch)? {
-                // (`OP_NotExists` found the key: the statement halts before `OP_Insert`)
-                ctx.runtime.last_insert_rowid = prev_rowid;
-                return Err(SqliteError::with_extended(
-                    extended::SQLITE_CONSTRAINT_PRIMARYKEY,
-                    "constraint failed",
-                ));
-            }
-            if bt.pager().page_count() > target.max_pages {
-                return Err(SqliteError::new(
-                    ErrorCode::Full,
-                    "database or disk is full",
-                ));
-            }
-            Ok(key)
-        })();
-        ctx.db_set.vtab_registry_mut().shadow_scratch = scratch;
-        return match res {
-            Ok(key) => {
-                if !ctx.db_set.open_blobs().is_empty() {
-                    ctx.db_set
-                        .expire_blobs_for_row(target.inst_id, shadow_table, key);
-                }
-                note_nested_statement_changes(ctx, 1);
-                Ok(key)
-            }
-            Err(e) => {
-                ctx.runtime.last_changes = 0;
-                Err(e)
-            }
-        };
-    }
-    let mut row = Vec::with_capacity(values.len() + 1);
-    row.push(rowid.map_or(Value::Null, Value::Integer));
-    row.extend(values.iter().cloned());
-    execute_internal_vtab_sql_counted(ctx, sql, &row)?;
-    Ok(ctx.runtime.last_insert_rowid)
-}
-
-/// See `VTabHostContext::shadow_replace_blob`.
-pub fn shadow_replace_blob_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    hint: &mut sqliters_types::ShadowHint,
-    rowid: Option<i64>,
-    blob: &[u8],
-    ordinary_only: bool,
-) -> Result<i64> {
-    shadow_replace_direct(
-        ctx,
-        db_name,
-        shadow_table,
-        hint,
-        rowid,
-        ShadowCell::Blob(blob),
-        ordinary_only,
-    )
-}
-
-/// See `VTabHostContext::shadow_replace_int`.
-pub fn shadow_replace_int_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    hint: &mut sqliters_types::ShadowHint,
-    rowid: Option<i64>,
-    value: Option<i64>,
-    ordinary_only: bool,
-) -> Result<i64> {
-    shadow_replace_direct(
-        ctx,
-        db_name,
-        shadow_table,
-        hint,
-        rowid,
-        ShadowCell::Int(value),
-        ordinary_only,
-    )
-}
-
-/// `DELETE FROM shadow_table WHERE rowid = ?1` as the statement a C module steps: one row
-/// counted when it existed.
-pub fn shadow_delete_counted_direct(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    shadow_table: &str,
-    hint: &mut sqliters_types::ShadowHint,
-    rowid: i64,
-    ordinary_only: bool,
-) -> Result<()> {
-    if let Some(target) = shadow_locate(ctx, db_name, shadow_table, hint, true) {
-        if ctx.progress.is_enabled() && !ctx.authorizer.is_some()
-            && ctx.db_set.open_blobs().is_empty()
-        {
-            let db = quote_shadow_ident(db_name);
-            let table = quote_shadow_ident(shadow_table);
-            let sql = format!("DELETE FROM {db}.{table} WHERE rowid = ?1");
-            if let Some(program) = crate::cgen::prepare_shadow_program(ctx, &sql) {
-                shadow_ensure_write(ctx, target.db_id)?;
-                return crate::vdbe_host::run_shadow_write(ctx, program, &[Value::Integer(rowid)]);
-            }
-        }
-        shadow_ensure_write(ctx, target.db_id)?;
-        let Some(bt) = ctx
-            .db_set
-            .slot_mut(target.db_id)
-            .and_then(|s| s.btree.as_mut())
-        else {
-            return Err(SqliteError::new(ErrorCode::Error, "database is not open"));
-        };
-        return match bt.delete_table(target.root_pgno, rowid) {
-            Ok(deleted) => {
-                if deleted && !ctx.db_set.open_blobs().is_empty() {
-                    ctx.db_set
-                        .expire_blobs_for_row(target.inst_id, shadow_table, rowid);
-                }
-                note_nested_statement_changes(ctx, u64::from(deleted));
-                Ok(())
-            }
-            Err(e) => {
-                ctx.runtime.last_changes = 0;
-                Err(e)
-            }
-        };
-    }
-    let db_q = quote_shadow_ident(db_name);
-    let tbl_q = quote_shadow_ident(shadow_table);
-    let sql = format!("DELETE FROM {db_q}.{tbl_q} WHERE rowid = ?1");
-    execute_internal_vtab_sql_counted_mode(ctx, &sql, &[Value::Integer(rowid)], ordinary_only)?;
-    Ok(())
 }
 
 #[inline]
@@ -24674,18 +24086,6 @@ fn main_direct_view_dml_source<'db>(
     Some((view, table, projection, alias))
 }
 
-fn view_dml_named_column(item: &ResultColumn) -> Option<&ColumnRef> {
-    let ResultColumn::Expr {
-        expr: Expr::Column(column),
-        alias: None,
-        ..
-    } = item
-    else {
-        return None;
-    };
-    (column.schema.is_none() && column.table.is_none() && !column.double_quoted).then_some(column)
-}
-
 fn view_dml_index_term(term: &Expr) -> Option<(&ColumnRef, BinaryOp, &Expr)> {
     let Expr::Binary { left, op, right } = term else {
         return None;
@@ -24825,111 +24225,6 @@ pub(crate) fn bound_view_partial_index(
         return None;
     }
     Some((partial.root_pgno, slot, predicate))
-}
-
-pub(crate) fn view_update_range_tokens(stmt: &Stmt, db_set: &DatabaseSet, sql: &str) -> bool {
-    let Stmt::Update(update) = stmt else {
-        return false;
-    };
-    let Some(selection) = update.selection.as_ref() else {
-        return false;
-    };
-    let integer_bound = |bound: &Expr| {
-        matches!(bound, Expr::Integer(value) if (0..=i64::from(i32::MAX)).contains(value))
-    };
-    if let Some((column, BinaryOp::Ge | BinaryOp::Lt, bound)) = view_dml_index_term(selection)
-        && !column.double_quoted
-        && integer_bound(bound)
-        && main_direct_view_update_source(update, db_set).is_some_and(|(_, table, projection, alias)| {
-            table.without_rowid
-                && alias.is_none()
-                && projection.iter().all(|item| view_dml_named_column(item).is_some())
-                && update.returning.iter().all(|item| view_dml_named_column(item).is_some())
-                && db_set.main_slot().schema.indexes.iter().any(|index| {
-                    index.table_name.eq_ignore_ascii_case(&table.name) && index.where_clause.is_some()
-                })
-        })
-    {
-        return has_plain_integer_tokens(sql, true);
-    }
-    let (comparable, literal_equality) = if let Expr::Binary {
-        left,
-        op: BinaryOp::And,
-        right,
-    } = selection
-    {
-        let (Some((left_col, left_op, left_bound)), Some((right_col, right_op, right_bound))) =
-            (view_dml_index_term(left), view_dml_index_term(right))
-        else {
-            return false;
-        };
-        let comparable = !left_col.double_quoted
-            && !right_col.double_quoted
-            && integer_bound(left_bound)
-            && integer_bound(right_bound)
-            && matches!(
-                (left_op, right_op),
-                (BinaryOp::Ge, BinaryOp::Lt | BinaryOp::Le)
-                    | (BinaryOp::Lt | BinaryOp::Le, BinaryOp::Ge)
-                    | (BinaryOp::Ge | BinaryOp::Gt, BinaryOp::Ge | BinaryOp::Gt)
-                    | (BinaryOp::Lt | BinaryOp::Le, BinaryOp::Lt | BinaryOp::Le)
-                    | (BinaryOp::Eq, BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Le)
-                    | (BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Le, BinaryOp::Eq)
-            );
-        (comparable, left_op == BinaryOp::Eq || right_op == BinaryOp::Eq)
-    } else {
-        let Some((column, BinaryOp::Ge, bound)) = view_dml_index_term(selection) else {
-            return false;
-        };
-        let comparable = !column.double_quoted
-            && (integer_bound(bound)
-                || matches!(bound, Expr::Float(value) if (0.0..=f64::from(i32::MAX)).contains(value)));
-        (comparable, false)
-    };
-    comparable
-        && is_main_rowid_view_update(stmt, db_set)
-        && has_plain_integer_tokens(sql, literal_equality)
-}
-
-pub(crate) fn rowid_view_text_range_tokens(stmt: &Stmt, db_set: &DatabaseSet, sql: &str) -> bool {
-    let (selection, source) = match stmt {
-        Stmt::Update(update)
-            if update.returning.iter().all(|item| view_dml_named_column(item).is_some()) =>
-        {
-            (update.selection.as_ref(), main_direct_view_update_source(update, db_set))
-        }
-        Stmt::Delete(delete)
-            if delete.alias.is_none()
-                && delete.indexed_by.is_none()
-                && delete.ctes.is_empty()
-                && delete.returning.is_empty() =>
-        {
-            (delete.selection.as_ref(), main_direct_view_dml_source(&delete.table, db_set))
-        }
-        _ => return false,
-    };
-    let Some(Expr::Binary { left, op: BinaryOp::And, right }) = selection else {
-        return false;
-    };
-    let (Some((left_col, left_op, left_bound)), Some((right_col, right_op, right_bound))) =
-        (view_dml_index_term(left), view_dml_index_term(right))
-    else {
-        return false;
-    };
-    let integer_bound = |bound: &Expr| {
-        matches!(bound, Expr::Integer(value) if (0..=i64::from(i32::MAX)).contains(value))
-    };
-    !left_col.double_quoted && !right_col.double_quoted
-        && !left_col.column.eq_ignore_ascii_case(&right_col.column)
-        && integer_bound(left_bound)
-        && integer_bound(right_bound)
-        && matches!((left_op, right_op), (BinaryOp::Gt, BinaryOp::Lt) | (BinaryOp::Lt, BinaryOp::Gt))
-        && source.is_some_and(|(_, table, projection, alias)| {
-            !table.without_rowid
-                && alias.is_none()
-                && projection.iter().all(|item| view_dml_named_column(item).is_some())
-        })
-        && has_plain_integer_tokens(sql, true)
 }
 
 // ============================================================================

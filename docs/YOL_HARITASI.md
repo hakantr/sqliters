@@ -317,7 +317,7 @@ Kullanıcı kararı (2026-12-05): bellek bütçesi (R+) tam eşlik çalışması
 - [ ] FG.1 Kalan "hata dönemez" ayırmaların envanteri: `Box::new`, küçük `Vec`/`String` büyümeleri, biçimlendirme. Her biri için seçenek: önceden ayırma, havuz, `try_reserve` ile yeniden yazma, ya da kararlı Rust'ta çıkacak hata dönebilir API'ler.
 - [ ] FG.2 Gerçek OOM'da hiç durmama hedefi: bütçe ayarlı değilken de işletim sistemi belleği tükenince süreç durmasın. Kararlı Rust'ın o andaki olanakları ve `unsafe` yasağı içinde ne yapılabileceğinin raporu.
 - [ ] FG.3 Kapsamlı OOM ve disk hatası incelemesi: her hata yolunun C'nin karar tablosuyla karşılaştırılması; cgroup ve tmpfs ile gerçek sınır testlerinin bütün test paketine yayılması.
-- [ ] FG.4 Bilinçli sapma listesindeki `bellek-sayi` ve `bellek-bayt` kayıtlarının her biri için: kapatılabilir mi, yoksa gerekçeyle kalıcı mı?
+- [ ] FG.4 Bilinçli sapma listesindeki `bellek-sayi` ve `bellek-bayt` kayıtlarının her biri için: kapatılabilir mi, yoksa gerekçeyle kalıcı mı? Özellikle pcache2-1.4: port hücreleri C'nin `BtShared.pTmpSpace`'i olmadan kurduğu için bir sayfa önbelleği yuvası eksik (5748c8b). Btree'nin C'nin yapısını izlemesi yeniden değerlendirilecek.
 
 ## Faz 7 — Performans ≤ C
 

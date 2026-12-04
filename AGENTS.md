@@ -113,6 +113,8 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
   1. Fark sapmanın tanımındaki nedene mi bağlı (ayırma noktası sayısı, gerçek bayt), yoksa başka bir yere mi?
   2. Neden belirlenmeden "sapma" denmez. Sapmanın kapsamı genişletilecekse gerekçesi ve kararı kayda girer.
 - Sapma listesi tam eşlik ölçütünden ayrı raporlanır: "C ile eşit", "bilinçli sapma (tanıma uyuyor)", "fark".
+- **Kapsam eksikliği sapma değildir (koordinatör kararı, 2026-12-05, kullanıcı kuralının uygulaması):** C'nin ayırma noktalarının henüz bütçeye bağlanmamış olmasından gelen fark tasarım gereği değil, açık iştir. Bu dosyaların kaydı "geçici (kapsam eksik)" durumunda tutulur ve raporda "fark" sayılır. `bellek-sayi` kaydı, ilgili C noktalarının hepsi bağlandıktan sonra kalan fark için kalıcı olur.
+- **Hayalet bayt yasak:** bütçe yalnız port'ta gerçekten var olan tamponu sayar. C'de olup port'ta karşılığı olmayan bir tampon için pay tutulmaz. Ya port C'deki gibi gerçek tamponu tutar ve bütçeye bağlar (ör. `BtShared.pTmpSpace`), ya da sayılmaz.
 
 ### Açık kapatma döngüsü
 - Her açık için C'nin karar tablosu çıkarılır: koşul, eşik, sonuç, kaynak satırı. Rust karşılığının doğru yerde çalıştığı gösterilir.

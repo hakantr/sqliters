@@ -74,14 +74,10 @@ pub use sqliters_types::{
 };
 use sqliters_types::{
     ConflictResolutionEffect, DatabaseKind, ErrorCode, LockGeometry, Pgno, Result, SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_LENGTH,
-    SqliteError, TextEncoding, TypeAffinity, Value,
-    encode_value_refs_record_into, extended,
+    SqliteError, TextEncoding, Value, extended,
 };
 pub use sqliters_vdbe::BtreeAccess;
-use sqliters_vdbe::{
-    InsertValSource,
-    SingleRowInsertPlan, TestFunctionsScope, VdbeProgram, VmRuntimeContext,
-};
+use sqliters_vdbe::VmRuntimeContext;
 use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
 
 use crate::engine::{
@@ -7103,6 +7099,29 @@ impl Connection {
         bt.pager().set_chunk_size(size)
     }
 
+    /// `sqlite3_file_control(db, zName, op, &int)` for an operation only a VFS shim answers
+    /// (main.c sqlite3_file_control): the result code, SQLITE_ERROR for an unknown database,
+    /// SQLITE_NOTFOUND when the file has no such file control.
+    #[doc(hidden)]
+    pub fn file_control_int(&self, db_name: Option<&str>, op: i32, arg: &mut i32) -> Result<i32> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(bt) = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()) else {
+            return Ok(ErrorCode::Error as i32);
+        };
+        let Some(file) = bt.pager().backing_file() else { return Ok(ErrorCode::NotFound as i32) };
+        Ok(match file.file_control_int(op, arg) {
+            None => ErrorCode::NotFound as i32,
+            Some(Ok(())) => 0,
+            Some(Err(e)) => e.extended_code,
+        })
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_DATA_VERSION, &iVers)`:
     /// `sqlite3PagerDataVersion()` of the named database (`None`: main); SQLITE_ERROR when
     /// it has no b-tree.
@@ -7402,10 +7421,6 @@ pub struct Statement {
     /// C bIsReader, independently of the selected execution strategy.
     c_is_reader: bool,
     compiled_defer_fks: bool,
-    compiled_ignore_checks: bool,
-    compiled_reverse_order: bool,
-    compiled_recursive_triggers: bool,
-    compiled_count_changes: bool,
     category: Option<StmtCategory>,
     /// Parameter dependencies generated for an Engine LIKE/GLOB virtual-table scan.
     c_vtab_pattern_bind_mask: u32,
@@ -7668,7 +7683,6 @@ fn small_int_extremum_bind_mask(
 #[derive(Default)]
 struct VtabReadPrepare {
     machine: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
-    engine: Option<Arc<engine::PreparedVtabScan>>,
     pattern_bind_mask: u32,
 }
 
@@ -10203,16 +10217,12 @@ impl Statement {
         }
     }
 
-    /// Diagnostic switch `SQLITERS_VDBE_EXEC`: the program the port of C's virtual machine
-    /// runs for the statement. When there is one, the engine's compiled forms of the
-    /// statement are dropped so that its step goes through the general read path, where the
-    /// machine takes the place of the executor.
+    /// The program the port of C's virtual machine runs for the statement, if any.
     fn c_machine_of(
         inner: &ConnectionInner,
         artifacts: &mut CompiledArtifacts,
         raw_sql: &str,
         is_explain: bool,
-        schema_use: Option<&cgen::SelectSchemaUse>,
         bound_values: Option<&[Value]>,
         prepared_vtab: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
@@ -10222,7 +10232,7 @@ impl Statement {
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
         let memo = cgen::begin_best_index_memo();
         let res = Self::c_machine_of_logged(
-            inner, artifacts, raw_sql, is_explain, schema_use, bound_values, prepared_vtab,
+            inner, artifacts, raw_sql, is_explain, bound_values, prepared_vtab,
         );
         if memo {
             cgen::end_best_index_memo();
@@ -10240,7 +10250,6 @@ impl Statement {
         artifacts: &mut CompiledArtifacts,
         raw_sql: &str,
         is_explain: bool,
-        schema_use: Option<&cgen::SelectSchemaUse>,
         bound_values: Option<&[Value]>,
         prepared_vtab: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
@@ -10946,13 +10955,6 @@ impl Statement {
         // EXPLAIN; `sqlite3DefaultRowEst()`): recorded for the generator's later statements.
         // (CREATE INDEX only raises an estimate below 99, which only statistics give: without
         // any, C's prepare has no side effect to mirror and is not run)
-        let c_has_stats = || {
-            inner
-                .db_set
-                .slots()
-                .iter()
-                .any(|s| !s.schema.stat1_rows.is_empty() || !s.c_stat_seen.is_empty())
-        };
         if matches!(stmt_opt, Some(Stmt::AlterTable { .. })) {
             let (r, _, _) = cgen::c_prepare_quiet(inner, &raw_sql);
             inner.db_set.c_alter_compiled =
@@ -11225,7 +11227,7 @@ impl Statement {
         } else if let Some(program) = row_case_fallback.into_inner() {
             Some(program)
         } else {
-            Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), select_schema_use.as_ref(), None, prepared_vtab)?
+            Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), None, prepared_vtab)?
                 .or_else(|| schema_free_fallback.into_inner())
         };
         apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, authorized_pragma.as_ref());
@@ -11265,11 +11267,6 @@ impl Statement {
             read_io_during_prepare: false,
             c_is_reader,
             compiled_defer_fks: inner.db_set.c_defer_foreign_keys(),
-            compiled_ignore_checks: inner.db_set.c_ignore_checks(),
-            compiled_reverse_order: inner.db_set.c_flags_toggled()
-                & sqliters_codegen::consts::SQLITE_ReverseOrder != 0,
-            compiled_recursive_triggers: inner.recursive_triggers,
-            compiled_count_changes: inner.count_changes,
             category: artifacts.category,
             c_vtab_pattern_bind_mask: pattern_bind_mask,
             c_explain,
@@ -12488,7 +12485,7 @@ impl Statement {
             } else if let Some(program) = row_case_fallback {
                 Some(program)
             } else {
-                Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), select_schema_use.as_ref(), Some(&self.params), prepared_vtab)?
+                Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), Some(&self.params), prepared_vtab)?
                     .or(schema_free_fallback)
             };
             self.c_vtab_pattern_bind_mask = pattern_bind_mask;
@@ -12512,11 +12509,6 @@ impl Statement {
             transferred[..copy_len].clone_from_slice(&self.params[..copy_len]);
 
             self.compiled_defer_fks = inner.db_set.c_defer_foreign_keys();
-            self.compiled_ignore_checks = inner.db_set.c_ignore_checks();
-            self.compiled_reverse_order = inner.db_set.c_flags_toggled()
-                & sqliters_codegen::consts::SQLITE_ReverseOrder != 0;
-            self.compiled_recursive_triggers = inner.recursive_triggers;
-            self.compiled_count_changes = inner.count_changes;
             self.c_is_reader = c_explain.as_ref().or(c_machine.as_ref()).or(c_write.as_ref())
                 .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
                 .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
@@ -13183,9 +13175,6 @@ impl Statement {
                     self.last_execution_path = "vdbe";
                 }
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
-                let default_main_optimize = !inner.authorizer.is_some()
-                    && matches!(&stmt_clone, Stmt::Pragma { name, .. }
-                        if name.eq_ignore_ascii_case("optimize"));
                 let expires_all = self.c_prepared_pragma.is_some()
                     && matches!(&stmt_clone, Stmt::Pragma { name, value: Some(_), .. }
                         if sqliters_codegen::pragma::flag_mask(name).is_some());
@@ -13366,8 +13355,7 @@ impl Statement {
 
             StmtCategory::Vacuum => {
                 let Some(Stmt::Vacuum {
-                    schema: vac_schema,
-                    into: vac_into,
+                    ..
                 }) = self.stmt.clone()
                 else {
                     unreachable!("StmtCategory::Vacuum requires Stmt::Vacuum");
@@ -13769,10 +13757,8 @@ impl Statement {
                 let mut expire_self_only = false;
                 let mut stmt_tx = StmtTxTracker {
                     prepared_function_generation: Some(self.compiled_function_generation),
-                    prepared_ignore_checks: Some(self.compiled_ignore_checks),
                     ..StmtTxTracker::default()
                 };
-                let stmt_timestamp_ms = inner.runtime.stmt_timestamp_ms;
                 self.last_execution_path = "engine";
                 let exec_res = inner.with_exec_ctx_and_bindings(
                     shared,
@@ -14373,23 +14359,6 @@ impl Statement {
                 let mut stmt_tx = StmtTxTracker {
                     prepared_defer_fks: Some(self.compiled_defer_fks),
                     prepared_function_generation: Some(self.compiled_function_generation),
-                    prepared_ignore_checks: Some(self.compiled_ignore_checks),
-                    prepared_reverse_order: self.compiled_reverse_order,
-                    view_update_range_tokens: !inner.authorizer.is_some()
-                        && machine_write_ref.is_none()
-                        && self.stmt.as_ref().is_some_and(|stmt| {
-                            inner.explicit_tx
-                                && inner.db_set.main_btree().transaction_state() == TransactionState::Write
-                                && engine::view_update_range_tokens(stmt, &inner.db_set, &self.raw_sql)
-                        }),
-                    rowid_view_text_range_tokens: !inner.authorizer.is_some()
-                        && machine_write_ref.is_none()
-                        && self.stmt.as_ref().is_some_and(|stmt| {
-                            engine::rowid_view_text_range_tokens(stmt, &inner.db_set, &self.raw_sql)
-                        }),
-                    prepared_recursive_triggers: Some(self.compiled_recursive_triggers),
-                    prepared_count_changes: Some(self.compiled_count_changes),
-                    allow_mixed_where_one: !inner.authorizer.is_some(),
                     stmt_sp_slot,
                     top_level_sql,
                     trace_stmt_id: self.trace_stmt_id(),
@@ -14466,17 +14435,6 @@ impl Statement {
                 }
 
                 let stmt_ref = self.stmt.as_ref().expect("non-empty statement");
-                let legacy_view_cookie = if self.mode == PrepareMode::V1
-                    && machine_write_ref.is_none()
-                    && engine::is_main_rowid_view_update(stmt_ref, &inner.db_set)
-                {
-                    let instance = inner.db_set.main_slot().schema_instance_id;
-                    self.compiled_slot_cookies
-                        .iter()
-                        .find(|(id, _, _)| *id == instance)
-                } else {
-                    None
-                };
                 let raw_sql_ref = self.raw_sql.as_str();
                 let params_ref = &self.params;
                 let param_text_encodings = &self.param_text_encodings;
@@ -14492,7 +14450,7 @@ impl Statement {
                     );
                 }
                 let mut expire_self_only = false;
-                let mut legacy_view_schema_changed = false;
+                let legacy_view_schema_changed = false;
                 let returning_cols = match stmt_ref {
                     Stmt::Insert(insert) => insert.returning.len(),
                     Stmt::Update(update) => update.returning.len(),
@@ -14515,8 +14473,6 @@ impl Statement {
                     prior_write_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                 let is_create_index = matches!(stmt_ref, Stmt::CreateIndex(_));
                 if machine_write_ref.is_none() && is_create_index {
-                    stmt_tx.create_index_steps =
-                        vdbe_host::engine_create_index_steps(inner, raw_sql_ref);
                     stmt_tx.engine_vm_tracker =
                         Some(vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval()));
                 }

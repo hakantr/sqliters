@@ -60,19 +60,9 @@ struct EngineHost<'a> {
     vtab_misses: Option<&'a std::cell::RefCell<Vec<(usize, String)>>>,
     /// The virtual-table instances handed to the generator: id -> (database, table)
     vtabs: std::cell::RefCell<Vec<(u64, String, String)>>,
-    vtab_index_capture: Option<&'a std::cell::RefCell<Vec<CapturedVtabIndex>>>,
     /// The imposter tables of every database (lower case) and their `imposterTable`, computed
     /// on first use: the generator asks for each table of a schema it loads.
     imposters: std::cell::OnceCell<Vec<(usize, String, u8)>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct CapturedVtabIndex {
-    pub(crate) db_name: String,
-    pub(crate) table_name: String,
-    pub(crate) input: VTabIndexInfo,
-    pub(crate) output: VTabIndexInfo,
-    pub(crate) rhs: Vec<Option<Value>>,
 }
 
 /// `SQLITE_INDEX_CONSTRAINT_*` -> the engine's operator.
@@ -811,7 +801,6 @@ impl Host for EngineHost<'_> {
             // (the plan of a program that never runs: the input as it is)
             return (0, None);
         }
-        let capture_input = self.vtab_index_capture.map(|capture| (capture, v.clone()));
         let memo_key = BEST_INDEX_MEMO.with(|m| m.borrow().is_some()).then(|| {
             let rhs: Vec<Option<Value>> = (0..info.a_constraint.len()).map(|i| hidden.rhs_value(i as i32).1).collect();
             (v.clone(), rhs, hidden.distinct())
@@ -863,24 +852,6 @@ impl Host for EngineHost<'_> {
             }
             r
         };
-        if let Some((capture, input)) = capture_input {
-            let rhs = input.constraints.iter().enumerate().map(|(index, constraint)| {
-                if matches!(constraint.op, VTabConstraintOp::Ge | VTabConstraintOp::Lt) {
-                    hidden.rhs_value(index as i32).1
-                } else {
-                    None
-                }
-            }).collect();
-            capture.borrow_mut().push(
-                CapturedVtabIndex {
-                    db_name: db,
-                    table_name: tab,
-                    input,
-                    output: v.clone(),
-                    rhs,
-                },
-            );
-        }
         for (u, cu) in info.a_constraint_usage.iter_mut().zip(v.constraint_usage.iter()) {
             u.argv_index = cu.argv_index as i32;
             u.omit = cu.omit;
@@ -1005,7 +976,7 @@ pub(crate) fn c_prepare_with_file_control(inner: &ConnectionInner, sql: &str) ->
 /// Run C's parser and code generator over one statement (`sqlite3Prepare`).
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
 pub(crate) fn c_prepare(inner: &ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions, None, None)
+    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions, None)
 }
 
 /// Compile only after the engine's direct PRAGMA authorization returned its decision.
@@ -1015,7 +986,7 @@ pub(crate) fn c_prepare_authorized_function_list(
     let quiet = C_QUIET.with(|c| c.replace(true));
     let result = c_prepare_impl(
         inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions,
-        Some(authorization), None,
+        Some(authorization),
     ).0;
     C_QUIET.with(|c| c.set(quiet));
     result
@@ -1023,7 +994,7 @@ pub(crate) fn c_prepare_authorized_function_list(
 
 /// Recompile with the old statement's parameter values (pParse->pReprepare).
 pub(crate) fn c_prepare_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, None, &inner.functions, None, None)
+    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, None, &inner.functions, None)
 }
 
 pub(crate) fn c_prepare_bound_partial_index(
@@ -1032,14 +1003,14 @@ pub(crate) fn c_prepare_bound_partial_index(
     root: u32,
     binding: PartialIndexBinding<'_>,
 ) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::PartialIndex { root, binding }, None, false, None, &inner.functions, None, None)
+    c_prepare_impl(inner, sql, false, PrepareBindings::PartialIndex { root, binding }, None, false, None, &inner.functions, None)
 }
 
 pub(crate) fn c_prepare_table_scan(
     inner: &ConnectionInner, sql: &str, values: Option<&[Value]>, root: u32,
 ) -> PrepareResult {
     let bindings = values.map_or(PrepareBindings::Unbound, PrepareBindings::Read);
-    c_prepare_impl(inner, sql, false, bindings, None, false, Some(root), &inner.functions, None, None).0
+    c_prepare_impl(inner, sql, false, bindings, None, false, Some(root), &inner.functions, None).0
 }
 
 pub(crate) fn c_explain_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> CExplain {
@@ -1057,84 +1028,8 @@ pub(crate) struct SelectSchemaUse {
     pub reads_schema: bool,
     pub btree_mask: Option<u32>,
     pub is_reader: Option<bool>,
-    pub has_like: bool,
-    pub has_text_register_read: bool,
     pub sorter_owns_rows: bool,
     pub smimask: u32,
-}
-
-pub(crate) fn program_has_like(p: &sqliters_vdbe::vdbeaux::Program) -> bool {
-    p.references_like || p.a_op.iter().any(|op| match &op.p4 {
-        sqliters_vdbe::vdbeaux::P4::FuncDef(f) => f.name.eq_ignore_ascii_case("like"),
-        sqliters_vdbe::vdbeaux::P4::FuncCtx(c) => c.p_func.name.eq_ignore_ascii_case("like"),
-        _ => false,
-    })
-}
-
-fn is_text_register_observer(name: &str) -> bool {
-    ["hex", "length", "octet_length", "unicode", "quote", "unistr_quote"].iter()
-        .any(|builtin| name.eq_ignore_ascii_case(builtin))
-}
-
-/// A scalar program that can retain the bytes of SQLite text registers.
-#[allow(non_upper_case_globals)]
-pub(crate) fn text_register_read(program: &sqliters_vdbe::vdbeaux::Program) -> bool {
-    use sqliters_codegen::consts::SQLITE_FUNC_BUILTIN;
-    use sqliters_vdbe::{opcodes::*, vdbeaux::P4};
-
-    if !matches!(program.btree_mask, 0 | 1) || program.explain != 0 || !program.read_only
-        || !program.p_program.is_empty()
-    {
-        return false;
-    }
-    let table_read = program.btree_mask == 1;
-    let mut table_cursor = None;
-    let mut has_text_producer = false;
-    let mut has_text_observer = false;
-    let mut has_bound_byte_observer = false;
-    for op in &program.a_op {
-        match op.opcode {
-            OP_Function | OP_PureFunc => {
-                let P4::FuncCtx(ctx) = &op.p4 else { return false; };
-                let func = &ctx.p_func;
-                if func.func_flags & SQLITE_FUNC_BUILTIN == 0 {
-                    return false;
-                }
-                if is_text_register_observer(&func.name) {
-                    has_text_observer = true;
-                    if !table_read && ctx.argc == 1
-                        && (func.name.eq_ignore_ascii_case("hex") || func.name.eq_ignore_ascii_case("octet_length"))
-                        && program.a_op.iter().any(|source| source.opcode == OP_Variable && source.p2 == op.p2)
-                    {
-                        has_bound_byte_observer = true;
-                    }
-                } else if func.name.eq_ignore_ascii_case("unistr") || func.name.eq_ignore_ascii_case("char") {
-                    has_text_producer = true;
-                } else if !["substr", "substring", "replace", "concat", "concat_ws", "trim", "ltrim", "rtrim", "lower", "upper"].iter()
-                    .any(|name| func.name.eq_ignore_ascii_case(name))
-                {
-                    return false;
-                }
-            }
-            OP_Init | OP_Goto | OP_Halt | OP_Once | OP_ResultRow | OP_String8 | OP_String
-            | OP_Blob | OP_Integer | OP_Int64 | OP_Real | OP_Null | OP_Variable | OP_Copy
-            | OP_SCopy | OP_Move | OP_Concat => {}
-            OP_OpenRead if table_read && op.p2 > 1 && op.p3 == 0
-                && matches!(&op.p4, P4::Int32(_)) && table_cursor.is_none() => {
-                table_cursor = Some(op.p1);
-            }
-            OP_Transaction if table_read && op.p1 == 0 && op.p2 == 0 => {}
-            OP_Column | OP_Rowid | OP_SeekRowid | OP_NotExists | OP_Rewind | OP_Last | OP_Next | OP_Prev
-                if table_cursor == Some(op.p1) => {}
-            OP_Close | OP_RealAffinity | OP_Noop if table_read => {}
-            _ => return false,
-        }
-    }
-    if table_read {
-        table_cursor.is_some() && has_text_observer
-    } else {
-        has_text_producer || has_bound_byte_observer
-    }
 }
 
 pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<SelectSchemaUse> {
@@ -1144,8 +1039,6 @@ pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<Se
             reads_schema,
             btree_mask: Some(p.btree_mask),
             is_reader: Some(p.b_is_reader),
-            has_like: program_has_like(&p),
-            has_text_register_read: text_register_read(&p),
             smimask: p.smimask,
             sorter_owns_rows: p.group_sorter_owns_rows && p.explain == 0
                 && !inner.authorizer.is_some()
@@ -1157,8 +1050,6 @@ pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<Se
             reads_schema,
             btree_mask: None,
             is_reader: None,
-            has_like: false,
-            has_text_register_read: false,
             sorter_owns_rows: false,
             smimask: 0,
         }),
@@ -1230,7 +1121,6 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
         deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
     let mut db = make_db(inner, &host);
@@ -1276,7 +1166,6 @@ pub(crate) fn nested_prepare_key(
         deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
     let db = make_db_from(st, &host);
@@ -1320,7 +1209,6 @@ pub(crate) fn prepare_nested(
         deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
     let mut db = make_db_from(st, &host);
@@ -1372,7 +1260,6 @@ pub(crate) fn run_alter_function(
         deferred_vtab_connect: None,
         vtab_misses: Some(vtab_misses),
         vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
     let mut db = make_db_from(st, &host);
@@ -1483,7 +1370,6 @@ pub(crate) fn run_init_check(
         deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
     let mut db = make_db_from(st, &host);
@@ -1506,7 +1392,7 @@ fn c_prepare_probe(
     let rowest = take_c_rowest_clamped();
     let quiet = C_QUIET.with(|c| c.replace(true));
     let (result, _, reads_schema) = c_prepare_impl(
-        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, None, functions, None, None,
+        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, None, functions, None,
     );
     C_QUIET.with(|c| c.set(quiet));
     C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
@@ -1525,7 +1411,6 @@ fn c_prepare_impl(
     table_scan_root: Option<u32>,
     functions: &FunctionRegistry,
     function_list_authorization: Option<FunctionListAuthorization>,
-    vtab_index_capture: Option<&std::cell::RefCell<Vec<CapturedVtabIndex>>>,
 ) -> (PrepareResult, usize, bool) {
     #[cfg(feature = "test-diagnostics")]
     sqliters_types::test_diagnostics::new_codegen_log_pass();
@@ -1550,7 +1435,6 @@ fn c_prepare_impl(
         deferred_vtab_connect,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture,
         imposters: std::cell::OnceCell::new(),
     };
     if schema_dump_on() && !C_QUIET.with(std::cell::Cell::get) && sql.contains("/*#schemadump*/") {
@@ -1619,7 +1503,6 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::engine::ExecContext<'_>, sql: 
         deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
     let mut db = Db::new(&host);
@@ -1666,7 +1549,6 @@ pub(crate) fn prepare_nested_pragma_program_with(
         deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
-        vtab_index_capture: None,
         imposters: std::cell::OnceCell::new(),
     };
     let mut db = Db::new(&host);

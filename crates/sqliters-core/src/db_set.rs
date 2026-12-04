@@ -997,11 +997,6 @@ impl DatabaseSet {
         self.c_flags_toggled & sqliters_codegen::consts::SQLITE_QueryOnly != 0
     }
 
-    /// `db->flags & SQLITE_IgnoreChecks` (the reference default is off).
-    pub(crate) const fn c_ignore_checks(&self) -> bool {
-        self.c_flags_toggled & sqliters_codegen::consts::SQLITE_IgnoreChecks != 0
-    }
-
     /// `sqlite3ExpirePreparedStatements(db, 0)`.
     pub fn c_expire_all(&mut self) {
         self.c_expire_seq += 1;
@@ -2256,6 +2251,12 @@ impl DatabaseSet {
                 && slot.schema.find_view(&qname.name).is_none()
                 && let Some(entry) = self.vtab_registry.get_connected(&slot.name, &qname.name)
             {
+                // (an eponymous table is the module's own, in main whatever schema the name
+                // is qualified with: sqlite3VtabEponymousTableInit(), vtab.c, "pTab->pSchema =
+                // db->aDb[0].pSchema"; its OP_Transaction is on database 0)
+                if entry.is_eponymous {
+                    return Some((DatabaseId::MAIN, self.slots[0].name.as_str(), entry));
+                }
                 return Some((db_id, slot.name.as_str(), entry));
             }
             return None;

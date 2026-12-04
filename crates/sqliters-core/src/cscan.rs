@@ -12,9 +12,5 @@
 //! cursor, which is closed when the write cursors are opened under the same cursor numbers
 //! (`sqlite3OpenTableAndIndices`); each row is then found again with `OP_NotExists`.
 
-use crate::ExecContext;
-use crate::dml_c::{OnePass, ScanInfo, ScanShape};
-use sqliters_btree::{IdxScan, VC_READ, VC_WRITE};
-use sqliters_types::{DatabaseId, Pgno, Result};
 
 
