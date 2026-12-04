@@ -3580,6 +3580,9 @@ impl Vdbe {
             return Ok(false);
         }
         self.not_halted = false;
+        // A refusal outside the opcode loop (a register setter used by the host) has no
+        // statement to end; it must not fail this statement.
+        let _ = sqliters_types::membudget::take_malloc_failed();
         self.reset_schema_on_fault = 0;
         self.app_aggregate_callback_error = false;
         self.unpark_cursors(host);
@@ -3732,6 +3735,12 @@ impl Vdbe {
                     tr_prev = Some(pc);
                     self.tr_pc = pc;
                 }
+            }
+            // "if( db->mallocFailed ) goto no_mem": a register buffer the previous opcode
+            // could not allocate (`Mem::account()`)
+            if sqliters_types::membudget::take_malloc_failed() {
+                self.err_pc = pc;
+                return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
             }
             self.n_vm_step += 1;
             self.call_steps += 1;
@@ -4013,6 +4022,8 @@ impl Vdbe {
                         let v = self.a_mem[p1].clone();
                         let out = &mut self.a_mem[p2];
                         *out = v;
+                        // sqlite3VdbeMemCopy() -> sqlite3VdbeMemMakeWriteable()
+                        out.account();
                         if out.flags & MEM_SUBTYPE != 0 && op.p5 & 0x0002 != 0 {
                             out.clear_pointer();
                             out.flags &= !MEM_SUBTYPE;
@@ -4094,6 +4105,8 @@ impl Vdbe {
                         out.set_type_flag(MEM_STR);
                         out.flags |= MEM_TERM;
                         out.enc = encoding as u8;
+                        // "if( sqlite3VdbeMemGrow(pOut, (int)nByte+3, pOut==pIn2) ) goto no_mem"
+                        out.account();
                     }
                 }
 
@@ -5139,6 +5152,8 @@ impl Vdbe {
                         out.n_zero = n_zero as i32;
                         out.flags |= MEM_ZERO;
                     }
+                    // "if( sqlite3VdbeMemClearAndResize(pOut, (int)nByte) ) goto no_mem"
+                    out.account();
                 }
 
                 OP_Count => {
@@ -6079,7 +6094,8 @@ impl Vdbe {
                             host.set_last_rowid(n_key);
                         }
                     }
-                    self.a_mem[op.p2 as usize].expand_blob();
+                    // (C: `x.nZero = pData->u.nZero`; see `expand_blob_unbudgeted`)
+                    self.a_mem[op.p2 as usize].expand_blob_unbudgeted();
                     save_cursors!(ci);
                     let c = csr!(ci);
                     let seek_result = if op.p5 & OPFLAG_USESEEKRESULT != 0 { c.seek_result } else { 0 };
@@ -7163,6 +7179,8 @@ impl Vdbe {
                         return Err(too_big());
                     }
                     self.a_mem[op.p3 as usize] = out;
+                    // the result buffer (`sqlite3VdbeMemGrow()` / `contextMalloc()`)
+                    self.a_mem[op.p3 as usize].account();
                 }
 
                 OP_ClrSubtype => {

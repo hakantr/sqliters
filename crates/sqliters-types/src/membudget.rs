@@ -298,6 +298,25 @@ impl Drop for MemGuard {
     }
 }
 
+thread_local! {
+    /// `db->mallocFailed`: a budgeted allocation inside an operation that cannot report it
+    /// (the register setters of the VDBE) failed. The statement loop looks at it in front of
+    /// every opcode and ends the statement with SQLITE_NOMEM.
+    static MALLOC_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `db->mallocFailed = 1`.
+#[cold]
+pub fn set_malloc_failed() {
+    MALLOC_FAILED.with(|c| c.set(true));
+}
+
+/// True (and cleared) when `set_malloc_failed()` was called since the last look.
+#[inline]
+pub fn take_malloc_failed() -> bool {
+    MALLOC_FAILED.with(|c| c.replace(false))
+}
+
 /// What a budgeted buffer is, for the status counters.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

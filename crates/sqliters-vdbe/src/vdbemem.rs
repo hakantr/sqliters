@@ -192,6 +192,9 @@ pub struct Mem {
     pub(crate) pointer: Option<RuntimePointer>,
     /// External allocation installed by sqlite3_result_text.
     pub(crate) owned_text: Option<Box<OwnedResultText>>,
+    /// Budget share of the `z` buffer (`pMem->zMalloc`, sized by `sqlite3VdbeMemGrow()`):
+    /// `account()` keeps it equal to the capacity of `z`. A clone starts without one.
+    pub(crate) budget: sqliters_types::membudget::MemGuard,
 }
 
 impl Clone for Mem {
@@ -207,11 +210,43 @@ impl Clone for Mem {
             z: self.z.clone(),
             pointer: self.pointer.clone(),
             owned_text: None,
+            budget: Default::default(),
         }
     }
 }
 
 impl Mem {
+    /// The `sqlite3VdbeMemGrow()` / `sqlite3VdbeMemClearAndResize()` charge: the budget share
+    /// follows the capacity of `z` (the new share is taken before the old one is given back, as
+    /// `sqlite3DbRealloc` does). A refused charge sets `db->mallocFailed` (the statement ends
+    /// with NOMEM at the next opcode) and returns false.
+    #[inline]
+    pub fn account(&mut self) -> bool {
+        let cap = self.z.capacity();
+        if cap == self.budget.bytes() {
+            return true;
+        }
+        self.account_slow(cap)
+    }
+
+    #[cold]
+    fn account_slow(&mut self, cap: usize) -> bool {
+        if cap == 0 {
+            self.budget = Default::default();
+            return true;
+        }
+        match sqliters_types::membudget::charge(cap, sqliters_types::membudget::Kind::Heap) {
+            Ok(g) => {
+                self.budget = g;
+                true
+            }
+            Err(_) => {
+                sqliters_types::membudget::set_malloc_failed();
+                false
+            }
+        }
+    }
+
     /// A cell holding SQL NULL (`sqlite3VdbeMemInit(p, db, MEM_Null)`).
     #[inline]
     pub fn null() -> Mem {
@@ -250,6 +285,7 @@ impl Mem {
         self.z.extend_from_slice(z);
         self.set_flags(MEM_STR);
         self.enc = 1;
+        self.account();
     }
 
     /// `sqlite3VdbeMemSetStr(p, z, n, 0, ..)`: a blob.
@@ -258,6 +294,7 @@ impl Mem {
         self.z.clear();
         self.z.extend_from_slice(z);
         self.set_flags(MEM_BLOB);
+        self.account();
     }
 
     /// `sqlite3VdbeMemSetZeroBlob`
@@ -300,11 +337,24 @@ impl Mem {
     /// `sqlite3VdbeMemExpandBlob` (`ExpandBlob(P)`)
     #[inline]
     pub fn expand_blob(&mut self) {
+        if self.expand_blob_unbudgeted() {
+            self.account();
+        }
+    }
+
+    /// `sqlite3VdbeMemExpandBlob()` without the budget charge; true when the blob was expanded.
+    /// For `OP_Insert`, where C passes `BtreePayload.nZero` to the b-tree and holds no buffer
+    /// for the zero tail: the port's b-tree API takes the whole payload, so the zeros are
+    /// materialized here, and C holds no such bytes (no share is taken for them).
+    #[inline]
+    pub fn expand_blob_unbudgeted(&mut self) -> bool {
         if self.flags & MEM_ZERO != 0 {
             let n = self.z.len() + self.n_zero.max(0) as usize;
             self.z.resize(n, 0);
             self.flags &= !(MEM_ZERO | MEM_TERM);
+            return true;
         }
+        false
     }
 
     /// `sqlite3VdbeMemTooBig`
@@ -337,6 +387,7 @@ impl Mem {
         }
         self.enc = 1;
         self.flags |= MEM_STR | MEM_TERM;
+        self.account();
         if b_force {
             self.flags &= !(MEM_INT | MEM_REAL | MEM_INT_REAL);
         }
@@ -354,6 +405,7 @@ impl Mem {
             self.enc = encoding;
             self.flags |= MEM_TERM;
             self.owned_text = None;
+            self.account();
         }
     }
 
