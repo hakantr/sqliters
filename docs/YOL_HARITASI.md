@@ -66,8 +66,10 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - Tam koşu `f11`, `taban-rsv` ile dosya dosya aynı. Neden tablosu: `benchmarks/tek-c-yolu/f11-dusus-nedenleri.md`.
   - `cargo test`'te açığa çıkanlar `docs/ACIK_MADDELER.md` Y-01…Y-05'te.
   - Yalnız motorda C ile eşit 6 dosyanın hepsi trunk'ta değişmiş testler; Faz 2'de C düzeltme commit'leri port edilerek kapanır (unionall3 → 935f63e, selectE → c788573/34a05a3, in7 → c143087/e55553e, orderby1 → 3863fd3, tkt3922 → ac429ff, seekscan1 → 0ccc01d).
-- [ ] **F1.2 Prepare = C prepare.**
+- [x] **F1.2 Prepare = C prepare.**
   - [x] C'nin programı olan yazma (35de1bb), SELECT (9eb2ee04), PRAGMA/ATTACH/DETACH/VACUUM/EXPLAIN (c3ecfff9) ve yeniden hazırlama (39403056) motorun derleyicisinden geçmiyor. `SQLITERS_NO_ENGINE` derleyiciye ulaşan hazırlamayı hata sayıyor (70852d06).
+  - [x] Motorun derleyicisi silindi (81e2e4f8): C'nin programı olmayan deyim "not ported: <tür>" hatası veriyor. Eski VM programı, `fast_read.rs`, yetkilendirici yürüyüşü ve doğrulama da gitti (~20 bin satır). Açığa çıkan `cargo test` boşlukları Y-08 (b83b098c, 39ec6760, c6abf6f3).
+  - `compiler.rs`'in kalanı (~9.5 bin satır) vdbe_host'un yönlendirme kurallarında kullanılıyor; F1.12'de gider.
   - Motorun prepare işi kalkar: `validate_and_infer_columns`, `driver` yetki yürüyüşü, `truth_is`, `compiler`/`fast_read` derlemesi (`lib.rs` `compile_parsed_stmt`).
   - Sütun meta verisi, hata metni ve deyim sınıfı (`readonly`, `isexplain`) kod üreticisinden gelir (prepare.c, `sqlite3LockAndPrepare`).
 - [ ] **F1.3 DDL makinede.**

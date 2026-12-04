@@ -5,7 +5,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 ## Son durum
 
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
-- **Faz:** 1. F1.1 tamam.
+- **Faz:** 1. F1.1 ve F1.2 tamam (motorun derleyicisi silindi, 81e2e4f).
   - F1.3: bütün CREATE/DROP, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u, ANALYZE ve ALTER makinede. ALTER'da motora düşenler: `OP_VRename`, `sqlite_check_type()` (C-01) ve yetkilendirici (F1.6).
   - F1.4: ATTACH/DETACH ve VACUUM makinede.
   - F1.5: PRAGMA'ların hemen hepsi makinede.
@@ -40,7 +40,8 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
      - Yazmalar tamam (35de1bb): C'nin programı varken motor derlemesi yok.
      - SELECT'ler de tamam (9eb2ee04): motor derlemesinin hatasının yaptığı bayat şema yeniden denetimi artık C'deki gibi hazırlamanın kendi hatasından (`schemaIsValid` → yeniden hazırlama). Tam koşu f12b: 877 dosya, p01c ile birebir aynı.
      - PRAGMA, ATTACH/DETACH, VACUUM ve C'nin listelediği EXPLAIN de tamam (c3ecfff); yeniden hazırlama yolu da aynı (3940305). 250 dosyalık örnekte derleyiciye ulaşan deyim kalmadı; 768 dosyalık sette 1 (bir ALTER TABLE).
-     - ne5: derleyiciye ulaşan yalnız 2 deyim kaldı (eponim tablo bağlama, 1e531a3 ile kalktı). Derleyici silindi (bu commit): `compile_parsed_stmt` yerine "not ported: <tür>" hatası; eski VM programı (`compiled_vdbe`, `compiled_fast_read`, `try_fast_*`, `RunningExec::Vdbe`), `fast_read.rs` tamamen, `compiler.rs`/`driver.rs`/`engine.rs`/`window.rs`'in kullanılmayan kısmı (~18 bin satır). Tam koşu del1: 878 dosya C ile eşit; `cargo test` 13 yeni başarısızlık = motorun örttüğü boşluklar (ACIK_MADDELER Y-08), sırayla kapatılacak.
+     - ne5: derleyiciye ulaşan yalnız 2 deyim kaldı (eponim tablo bağlama, 1e531a3 ile kalktı). Derleyici silindi (bu commit): `compile_parsed_stmt` yerine "not ported: <tür>" hatası; eski VM programı (`compiled_vdbe`, `compiled_fast_read`, `try_fast_*`, `RunningExec::Vdbe`), `fast_read.rs` tamamen, `compiler.rs`/`driver.rs`/`engine.rs`/`window.rs`'in kullanılmayan kısmı (~18 bin satır). Tam koşu del1: 878 dosya C ile eşit; `cargo test`'te açığa çıkan 13 boşluğun 7'si kapandı (b83b098 yerleşik collation değişikliği, 39ec676 test fonksiyonları, c6abf6f mutasyon izi), 6'sı C karşılığı olmayan hata dönen collation (Y-01). `cargo test` yeniden 52.
+     - Sıradaki (F1.12 b): motorun deyim yürütücüsüne giden adım dalları (`execute_control_stmt`, `execute_nolock_stmt`, `execute_read_body`, `execute_write_body`, `exec_vacuum_checked`, `execute_optimize`, literal INSERT kısayolu) "not ported" hatasına çevrilip engine.rs'in yürütücüsü ölü kod olarak silinecek; testlerdeki `exec_switch_on`/`ForceMachine` anahtarı da.
    - Adım yolundaki `try_fast_*` kısayolları yalnız motor programı olan deyimlerde çalışıyor; düşüşler bitince silinir.
    - Her grup kapanınca motor kodu aynı commit'te silinir; sonunda engine.rs/compiler.rs/fast_read.rs (84 bin satır) kalkar. Her adımdan sonra `SQLITERS_NO_ENGINE=1` ile ilgili dosyalar, 5–9 adımda bir tam ne koşusu.
 2. **ALTER'ın 5. adımı: motorun ALTER'ının silinmesi** (`exec_alter_*`, yaklaşık 3000 satır).
