@@ -5241,18 +5241,19 @@ fn run_module_statement_once(
                     None,
                 )
             };
-            if tail < sql.len()
-                && !sql[tail..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';').is_empty()
-            {
-                return None;
-            }
             let prog = match res {
                 PrepareResult::Program(p) => p,
+                // (sqlite3_prepare of the statement failed: the module gets C's error)
                 PrepareResult::Error { code, message, .. } => {
                     return Some(Err(SqliteError::with_extended(code, message)));
                 }
                 PrepareResult::Unsupported(_) => return None,
             };
+            if tail < sql.len()
+                && !sql[tail..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';').is_empty()
+            {
+                return None;
+            }
             let unsupported = if prog.read_only {
                 sqliters_vdbe::vdbe::unsupported_reason(&prog)
             } else {
