@@ -11513,7 +11513,7 @@ impl Statement {
         artifacts.compiled_vdbe = None;
         artifacts.compiled_fast_read = None;
         if let Some(names) = vdbe_host::column_names(&prog)
-            && names.len() == artifacts.column_names.len()
+            && (names.len() == artifacts.column_names.len() || artifacts.column_names.is_empty())
         {
             artifacts.column_names = names;
         }
@@ -11827,7 +11827,18 @@ impl Statement {
                 other => other,
             }
         } else {
-            Self::compile_in_session(shared, inner, sql, mode, false)
+            match Self::compile_in_session(shared, inner, sql, mode, false) {
+                // sqlite3Prepare(): "if( pParse->checkSchema && db->init.busy==0 ){
+                // schemaIsValid(pParse); }" - a schema another connection changed is reset
+                // (SQLITE_SCHEMA) and sqlite3LockAndPrepare() prepares the statement again
+                Err(e) if e.code == ErrorCode::Error
+                    && c_sets_check_schema(&e.message)
+                    && inner.ensure_schemas_loaded_for_prepare(true)? =>
+                {
+                    Self::compile_in_session(shared, inner, sql, mode, false)
+                }
+                r => r,
+            }
         };
         // prepare.c:821–842 clears the diagnostic on success and copies the parser error otherwise.
         inner.record_c_prepare_error(result.as_ref().err());
@@ -12283,7 +12294,7 @@ impl Statement {
                         crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                     })?;
                 }
-                if c_compiled_write {
+                if c_compiled_write || matches!(stmt_opt, Some(Stmt::Select(_))) {
                     return Ok(c_program_artifacts(stmt_opt));
                 }
                 // (the generator asked the authorizer as C does: the engine's walk of the
