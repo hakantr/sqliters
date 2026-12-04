@@ -86,7 +86,8 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör |
 | `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü (F1.10/F1.12): kalıntı temizliği, `shadow_*_direct`, VACUUM portu, altyapının engine.rs'ten taşınması, motor dosyalarının silinmesi | `docs/devir/f25-kabuk.md` | Ajan A çalışıyor (Y-09 86e0eb4 ile kapandı; taban: rd2) |
-| `/home/hakan/github/sqliters-wt` | `ajan-tcl` | d18'de script hatası veren 87 dosyanın eksik testfixture komutları (`sqliters-tcltest`) | `docs/devir/ajan-tcl.md` | Ajan B çalışıyor |
+| `/home/hakan/github/sqliters-wt` | `bellek-butce` | Bellek ve kaynak güvenceleri (R+): `MemBudget`, durum API'leri, hata enjeksiyonu, bilinçli sapma işaretleri | `docs/devir/bellek-butce.md` | Ajan C çalışıyor |
+| (aynı worktree, bekliyor) | `ajan-tcl` | testfixture komutları: quota, ext/misc uzantıları, nolock/immutable URI | `docs/devir/ajan-tcl.md` | 2. tur bitti (7993fa7, e027a73), d19'dan sonra birleştirilecek; yuva boşalınca devam |
 
 ## Yarım iş
 
