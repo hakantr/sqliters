@@ -77,6 +77,16 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
    - misc004 2000–2004: kabukta percentile/median yok (`configure-cli` profili); 2100/2110: paylaşımlı önbellek kilitleri (C-49).
    - C kabuğuyla koşulan test sayısı farkı `configure-cli` profilinin eksik özelliklerinden (OZELLIKLER.md).
 
+## Etkin ajanlar
+
+Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölümündedir. Her satır bir alt ajanın worktree'sini, dalını, işini ve devir notunu gösterir. Koordinatör ajan başlatınca ya da birleştirince günceller.
+
+| Worktree | Dal | İş | Devir notu | Durum (2026-12-04) |
+|---|---|---|---|---|
+| `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör |
+| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü (F1.10/F1.12): Y-09 sıralayıcı, `shadow_*_direct`, VACUUM portu, altyapının engine.rs'ten taşınması | `docs/devir/f25-kabuk.md` | Y-09 değişikliği commit edilmedi; rd2 tam koşusuyla doğrulanıyor; ardından Ajan A başlayacak |
+| `/home/hakan/github/sqliters-wt` | `ajan-tcl` | d18'de script hatası veren 87 dosyanın eksik testfixture komutları (`sqliters-tcltest`) | `docs/devir/ajan-tcl.md` | Ajan B çalışıyor |
+
 ## Yarım iş
 
 Yok.

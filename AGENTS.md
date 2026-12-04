@@ -25,7 +25,9 @@ sqliters, SQLite'ın Rust'a satır satır portudur. Kullanılan bir kütüphane 
 
 - **Tek yol: C'nin yolu.** Yürütme yalnız C'nin boru hattının portudur: `sqliters-syntax`/`sqliters-codegen` (tokenize/parse/resolve/expr/select/where/build…) → `sqliters-vdbe` (vdbe.c) → `sqliters-btree` → `sqliters-pager` → `sqliters-vfs`.
   - İkinci bir yürütücü, "hızlı yol" ya da C kararını başka yoldan taklit eden kod yazılmaz.
-  - Eski motor (`engine.rs`, `compiler.rs`, `fast_read.rs`) kaldırılmaktadır (Faz 1).
+  - Eski motor kaldırılmaktadır (Faz 1). Motorun derleyicisi, eski VM'i, `fast_read.rs` ve deyim yürütücüsü silindi (2026-12-04). `engine.rs`/`compiler.rs`'te kalan, henüz C portuna taşınmamış yardımcılardır; onlar da gider.
+  - C'nin programı olmayan deyim "not ported: <tür>" hatası verir. Motora ya da başka bir yola düşüş eklenmez: açık bu hatayla görünür olur ve C'den yazılır (kullanıcı kararı, 2026-12-03).
+  - Çalışma anı kararı C'nin verdiği yerde verilir. Ör. sıralayıcının iş parçacığı ve dosyaya taşma kararı vdbesort.c'de verilir, programa bayrakla gömülmez. "Program varyantı" ya da yönlendirme kuralıyla C davranışı taklit edilmez.
   - "ON hattı/OFF hattı" ve `SQLITERS_VDBE_EXEC` terimleri ortadan kalkar.
 - **C karar eşliği.** Kodun var olması kanıt değildir. C'nin her karar noktasının Rust'ta doğru yerde, aynı koşulla çalışan bir karşılığı olmalı; bu C kaynağına satır referansıyla gösterilir. Düzeltmeler bir test dosyasına değil, testin hedeflediği mantığa yapılır.
 - **Referans C trunk'tır.** Geçerli check-in `docs/REFERANS_C.md`'dedir. Referans değişince fark port edilir ve kaydedilir.
@@ -46,8 +48,53 @@ sqliters, SQLite'ın Rust'a satır satır portudur. Kullanılan bir kütüphane 
   - Ham test çıktıları `target/` altında kalır.
   - Eski ham girdiler yeniden üretilmez.
 - **Kullanıcıyla dil.** Kullanıcıya Türkçe yazılır. Kod, kod yorumları ve commit mesajları İngilizcedir.
-- **Alt ajanlar.** Kullanıcının kuralı: aynı anda en fazla bir alt ajan çalışır, ajanlar alt ajan açmaz. Paralel derleme gerekiyorsa ayrı git worktree kullanılır. Ajanın işi bitince sonucu bizzat doğrulanır.
+- **Alt ajanlar ve koordinasyon.** Ayrıntı aşağıda, "Çalışma düzeni ve kararlar" bölümünde.
+  - Her iş bir alt ajana yaptırılır.
+  - Aynı anda en fazla 2 ajan çalışır, her biri kendi git worktree'sinde ve dalında.
+  - Ajanlar alt ajan açmaz.
+  - Koordinatör ajanların işini bizzat doğrular ve birleştirir.
 - **Sistem paketleri.** `sudo` şifresiz çalışır; gereken paketler kurulabilir. Kurulan paket `docs/REFERANS_C.md`'ye yazılır.
+
+## Çalışma düzeni ve kararlar
+
+Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafızası kaybolsa da geçerlidir.
+
+### Hedef ve sıra
+1. **Tam C eşliğine kadar durmadan çalışılır** ("bu adıma kadar hiç durma"). Açıklar tur tur kapatılır; kullanıcıdan turlar arasında onay beklenmez. Önceden var olan açık da kapatılır.
+2. **Tam eşlikten sonra Faz U.** SQLite hata kayıtları, şikâyetler ve istekler toplanır (sqlite.org forum ve hata takibi, trunk check-in'lerindeki `[bugs:…]` bağlantıları). Liste `docs/upstream/hata-istek-listesi.md`'ye, ön rapor `docs/upstream/on-rapor.md`'ye yazılır; kullanıcıyla tek tek görüşmeye sıraya konur. Faz U erken başlatılmaz.
+3. **Sonra Faz 7, performans.** Hedef, her iş yükünde C'ye eşit ya da C'den hızlı olmak.
+4. **Kullanıcı kararı gereken konular** `docs/DURUM.md` → "Karar bekleyen konular"a yazılır. Çalışma bu yüzden durdurulmaz.
+
+### Koordinasyon (kullanıcı kararı, 2026-12-04)
+- **Koordinatör:** ana oturumdaki ajan. İş yapmaz, işleri alt ajanlara verir. Ajanların sonuçlarını bizzat doğrular, dallarını birleştirme dalı `tek-c-yolu`'na birleştirir. Tam denetimleri (`d<N>`) ana worktree'de koşar. Ortak belgeleri (`docs/DURUM.md`, `docs/YOL_HARITASI.md`, `docs/ACIK_MADDELER.md`, `benchmarks/`) günceller.
+- **Alt ajanlar:**
+  - Aynı anda en fazla 2 ajan çalışır. Her biri ayrı bir git worktree'de, kendi dalında çalışır; worktree'ler ve dallar `docs/DURUM.md` → "Etkin ajanlar"da listelenir.
+  - Ajanlar alt ajan açmaz.
+  - İki ajan birbirinin dosyalarıyla çakışmayacak alanlara verilir.
+  - Ajanlar ortak belgeleri düzenlemez; paralel düzenleme çakışma doğurur. İlerlemelerini kendi devir notlarına yazarlar.
+- **Devir notu:** `docs/devir/<dal>.md`.
+  - **Ne zaman:** ajan bağlamı dolmaya yaklaşınca, 6–8 commit'te bir ya da doğal bir duraklama noktasında. Önce bütün işini commit eder, sonra notu yazıp commit eder ve durur.
+  - **İçerik:** (1) yapılanlar, commit kimlikleri ve C ile eşitlenen dosyalar; (2) şu anki durum; (3) yarım iş: değişen dosyalar ve sonraki adım; (4) öncelik sırasıyla kalan işler ve atlanan konuların değerlendirmesi.
+  - Not kendi başına yeterli olmalı. Koordinatör yeni bir ajanı yalnız bu notla başlatır, ajan kaldığı yerden devam eder.
+- **Birleştirme:** koordinatör ajanın dalını kendisi doğrular (ilgili testler, gerekirse tam denetim). Sonra `tek-c-yolu`'na birleştirir ve ortak belgelere işler. Yeni ajandan önce worktree dalı `tek-c-yolu` ile güncellenir.
+- **Tek başına çalışırken:** tek ajan ya da koordinatör kendisi çalışıyorsa aşağıdaki "Bir oturuma nasıl başlanır" adımları olduğu gibi geçerlidir.
+
+### Uzun koşular (kullanıcı kararı, 2026-12-04)
+- 10 dakikayı aşan koşular araç zincirinin izlediği arka plan göreviyle başlatılır (Claude Code: Bash `run_in_background`). Böylece görünür olurlar ve bitince bildirim gelir. Tam Tcl koşusu ~70 dk, `cargo test --workspace` ~15 dk sürer.
+- İş `&`, `nohup` ya da `disown` ile koparılmaz. Sahipsiz arka plan işi bırakılmaz.
+- Uzun koşudan önce ikililer dondurulur (`tools/c-ref/freeze.sh <etiket>` ya da `target/c-ref-runs/bin/<etiket>/`'e kopya). Koşu, derlediği ağacı kullanıyorsa o ağaç koşu bitene kadar değiştirilmez.
+- Paralel çalışmada derleme `nice -n 19 -j 4`, Tcl koşuları `JOBS=3` ile yapılır.
+
+### Motorun kaldırılması ve C karşılığı olmayan API'ler
+- **Faz 1 kararı (kullanıcı, 2026-12-03):** eski motor tamamen kaldırılır. Böylece C portunun her eksiği hata olarak ortaya çıkar ve o adım C'den yazılır. Ölçüm anahtarı `SQLITERS_NO_ENGINE` bu geçiş için eklendi.
+- **C karşılığı olmayan, motora özgü API'ler kaldırılır.** Motorun mutasyon izi (`set_mutation_trace_enabled`) silindi.
+- **Hata dönen collation** (`register_fallible_collation`): C'de `xCmp` hata dönemez. Karar bekliyor (`docs/ACIK_MADDELER.md` Y-01, F1.14).
+- Test düzeneğinin fonksiyonları, C'nin testfixture'ı gibi bağlantıya `sqlite3_create_function` karşılığıyla kaydedilir.
+
+### Açık kapatma döngüsü
+- Her açık için C'nin karar tablosu çıkarılır: koşul, eşik, sonuç, kaynak satırı. Rust karşılığının doğru yerde çalıştığı gösterilir.
+- Gerekirse karar izi farkı alınır. Bunun için `./sqlite` değiştirilmez; scratch'te enstrümanlı bir C derlemesi kullanılır.
+- İlk denemede kapanmayan açık sıranın sonuna gider. İkinci denemede de kapanmazsa "denendi, kapanmadı" diye raporlanır.
 
 ## Depo haritası
 
@@ -72,7 +119,7 @@ sqliters, SQLite'ın Rust'a satır satır portudur. Kullanılan bir kütüphane 
 
 ## Bir oturuma nasıl başlanır
 
-1. `git status` ve `git log --oneline -10`. Çalışma ağacı temiz değilse önce `docs/DURUM.md`'deki "yarım iş" notuna bakın.
+1. `git status` ve `git log --oneline -10`. Çalışma ağacı temiz değilse önce `docs/DURUM.md`'deki "yarım iş" notuna bakın. Alt ajan olarak başlatıldıysanız size verilen devir notunu (`docs/devir/<dal>.md`) okuyun. Koordinatörseniz `docs/DURUM.md` → "Etkin ajanlar" bölümünü okuyun.
 2. `docs/DURUM.md` → "Sıradaki iş" maddesini alın.
 3. İşi yapın; C kaynağına satır referansı verin; ilgili testleri C ve Rust ile karşılaştırın.
 4. Commit edin. Aynı commit'te ya da hemen ardından:
