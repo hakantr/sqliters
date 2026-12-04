@@ -2256,6 +2256,12 @@ impl DatabaseSet {
                 && slot.schema.find_view(&qname.name).is_none()
                 && let Some(entry) = self.vtab_registry.get_connected(&slot.name, &qname.name)
             {
+                // (an eponymous table is the module's own, in main whatever schema the name
+                // is qualified with: sqlite3VtabEponymousTableInit(), vtab.c, "pTab->pSchema =
+                // db->aDb[0].pSchema"; its OP_Transaction is on database 0)
+                if entry.is_eponymous {
+                    return Some((DatabaseId::MAIN, self.slots[0].name.as_str(), entry));
+                }
                 return Some((db_id, slot.name.as_str(), entry));
             }
             return None;
