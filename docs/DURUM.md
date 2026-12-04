@@ -92,6 +92,10 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 
 Yok.
 
+## Verilen kararlar (son)
+
+- **2026-12-05, bellek muhasebesi ve malloc hata benzetimi: seçenek (b).** C'nin malloc.c katmanı ve mantıksal ayırma muhasebesi port edilecek (ayrıntı `AGENTS.md` → "Motorun kaldırılması ve C karşılığı olmayan API'ler"). Etkilenen testler: 22 `malloc*.test`, `do_faultsim_test` kullanan 116 dosya, capi3/memsubsys/mutex/dbstatus/shrink/pcache2 … Yuva boşalınca ayrı bir ajan hattı olarak başlar.
+
 ## Karar bekleyen konular
 
 - **Sıradaki görüşme (Faz U):** Tam C eşliği sağlanınca SQLite hata, şikâyet ve istek listesi ile ön rapor hazırlanır ve kullanıcıyla görüşülmek üzere sıraya konur. Kullanıcı kararı 2026-12-02: o noktaya kadar iş durmadan sürer.

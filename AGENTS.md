@@ -90,6 +90,12 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
 - **C karşılığı olmayan, motora özgü API'ler kaldırılır.** Motorun mutasyon izi (`set_mutation_trace_enabled`) silindi.
 - **Hata dönen collation** (`register_fallible_collation`): C'de `xCmp` hata dönemez. Karar bekliyor (`docs/ACIK_MADDELER.md` Y-01, F1.14).
 - Test düzeneğinin fonksiyonları, C'nin testfixture'ı gibi bağlantıya `sqlite3_create_function` karşılığıyla kaydedilir.
+- **Bellek muhasebesi ve malloc hata benzetimi (kullanıcı kararı, 2026-12-05: seçenek b).**
+  - C'nin malloc.c katmanı port edilir: `sqlite3_memory_used/highwater`, `sqlite3_status`, `sqlite3_db_status`, soft/hard heap limit, `SQLITE_CONFIG_PAGECACHE/LOOKASIDE/HEAP` (memsys5) ve `sqlite3_memdebug_fail` hata enjeksiyonu.
+  - Global ayırıcı sarılmaz; `unsafe` yasağı sürer. Rust'ın gerçek heap'i de sayılmaz.
+  - Sayılan, C'nin mantıksal ayırmalarıdır: C'nin her `sqlite3Malloc`/`sqlite3DbMalloc*` çağrısına port'ta aynı yerde, C'nin boyut formülüyle bir muhasebe çağrısı konur (64 bit C yapı boyutları ve C ayırıcısının yuvarlaması). Her çağrı bir hata enjeksiyon noktasıdır; hata C'nin `mallocFailed`/`sqlite3OomFault` yollarıyla yayılır.
+  - Sıra: malloc.c katmanı ve durum API'leri → pager/pcache çağrı noktaları → diğer modüller → OOM hata yolları.
+  - Sayılar ve "N'inci ayırma" ancak port C'yi satır satır izlediği ölçüde C ile tutar. Tutmayan yer açık madde olarak kaydedilir.
 
 ### Açık kapatma döngüsü
 - Her açık için C'nin karar tablosu çıkarılır: koşul, eşik, sonuç, kaynak satırı. Rust karşılığının doğru yerde çalıştığı gösterilir.
