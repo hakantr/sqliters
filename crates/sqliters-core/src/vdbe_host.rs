@@ -2931,33 +2931,6 @@ pub(crate) fn run_vacuum_program(
     }
 }
 
-/// Step a nested point write while leaving the enclosing statement's journal
-/// and transaction in its owner's hands.
-pub(crate) fn run_shadow_write(
-    ctx: &mut ExecContext<'_>,
-    prog: Arc<Program>,
-    params: &[Value],
-) -> Result<()> {
-    let encoding = ctx.encoding();
-    let mut vm = Vdbe::new(prog);
-    vm.rewind();
-    for (index, value) in params.iter().enumerate() {
-        vm.bind(index + 1, value);
-    }
-    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
-    let result = vm.exec(&mut host).map(|_| ());
-    if vm.not_halted {
-        vm.halt(&mut host);
-    }
-    host.ctx.progress.add_ops(vm.n_vm_step);
-    if result.is_ok() {
-        crate::engine::note_nested_statement_changes(host.ctx, vm.n_change as u64);
-    } else {
-        host.ctx.runtime.last_changes = 0;
-    }
-    result
-}
-
 /// Step the nested shadow lookup to its first row. The storage module resets a
 /// successful lookup at SQLITE_ROW, so the read does not step through OP_Halt.
 pub(crate) fn run_shadow_row_lookup(
