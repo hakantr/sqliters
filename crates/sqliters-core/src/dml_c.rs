@@ -12,33 +12,8 @@ use crate::compiler::AccessPlan;
 use crate::db_set::DatabaseSet;
 use crate::engine::{CteStore, scalar_self_join_cte_columns};
 use crate::schema::{IndexSchema, TableSchema};
-use crate::trigger::{TriggerEventKind, TriggerSchema};
 use sqliters_syntax::ast::*;
-use sqliters_types::{DatabaseId, Pgno};
-
-/// `ONEPASS_OFF` / `ONEPASS_SINGLE` / `ONEPASS_MULTI` (sqliteInt.h).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OnePass {
-    /// Two passes: the keys of the matching rows are collected first (RowSet / ephemeral table,
-    /// read back in rowid / PRIMARY KEY order), then each row is processed.
-    Off,
-    /// The WHERE clause names at most one row.
-    Single,
-    /// Rows are processed while the scan is positioned on them, in scan order.
-    Multi,
-}
-
-impl OnePass {
-    /// (name used by the decision trace)
-    #[allow(dead_code)]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "two-pass",
-            Self::Single => "onepass-single",
-            Self::Multi => "onepass-multi",
-        }
-    }
-}
+use sqliters_types::Pgno;
 
 /// The kind of loop the planner picked for the one table of a DELETE / UPDATE (as far as the
 /// replay of its cursor movements needs to know, see `cscan.rs`).
@@ -66,8 +41,6 @@ pub(crate) struct ScanInfo {
     /// `WHERE_MULTI_OR`: the loop is a union of index scans (OR optimisation). An UPDATE then
     /// cannot run in one pass (a DELETE can: it passes `WHERE_DUPLICATES_OK`).
     pub multi_or: bool,
-    /// `rowid = X`: the loop is one `OP_NotExists` / `OP_SeekRowid` on the table cursor.
-    pub rowid_seek: bool,
 }
 
 /// `Index.uniqNotNull`: a UNIQUE index all of whose key columns are NOT NULL table columns.
@@ -92,7 +65,6 @@ pub(crate) fn scan_info(plan: &AccessPlan, tbl: &TableSchema, hinted: bool) -> S
             one_row: true,
             index_root: None,
             multi_or: false,
-            rowid_seek: true,
         },
         // parse.y: `x IN (y)` with a single constant right-hand side is rewritten to `x == y`.
         AccessPlan::RowidIn { list } if list.len() == 1 => ScanInfo {
@@ -100,14 +72,12 @@ pub(crate) fn scan_info(plan: &AccessPlan, tbl: &TableSchema, hinted: bool) -> S
             one_row: true,
             index_root: None,
             multi_or: false,
-            rowid_seek: false,
         },
         AccessPlan::MultiIndexOr { .. } => ScanInfo {
             shape: ScanShape::Other,
             one_row: false,
             index_root: None,
             multi_or: true,
-            rowid_seek: false,
         },
         AccessPlan::IndexSeek {
             index,
@@ -126,7 +96,6 @@ pub(crate) fn scan_info(plan: &AccessPlan, tbl: &TableSchema, hinted: bool) -> S
                 one_row: all_eq && (shortcut || general || is_pk_tree),
                 index_root: (!is_pk_tree).then_some(index.root_pgno),
                 multi_or: false,
-                rowid_seek: false,
             }
         }
         AccessPlan::IndexFullScan { index, .. } | AccessPlan::IndexRangeScan { index, .. } => {
@@ -136,7 +105,6 @@ pub(crate) fn scan_info(plan: &AccessPlan, tbl: &TableSchema, hinted: bool) -> S
                 one_row: false,
                 index_root: (!is_pk_tree).then_some(index.root_pgno),
                 multi_or: false,
-                rowid_seek: false,
             }
         }
         // (a WITHOUT ROWID table: the loop runs on its PRIMARY KEY b-tree)

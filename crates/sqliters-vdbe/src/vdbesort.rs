@@ -940,10 +940,6 @@ impl VdbeSorter {
         self.mmap_limit = limit;
     }
 
-    pub(crate) fn set_sort_callback_error(&mut self, error: Option<SortCallbackError>) {
-        self.comparator.error = error;
-    }
-
     /// `sqlite3VdbeSorterInit(db, nField, pCsr)`. `pgsz` is the page size of the main
     /// database, `cache_size` is `db->aDb[0].pSchema->cache_size`, `temp_in_memory` is
     /// `sqlite3TempInMemory(db)`.

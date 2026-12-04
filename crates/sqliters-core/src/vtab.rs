@@ -1681,10 +1681,6 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         }
     }
 
-    fn shadow_get_rowid(&mut self, shadow_table: &str, rowid: i64) -> Result<Option<Vec<Value>>> {
-        crate::engine::shadow_get_rowid_direct(self.ctx, self.db_name, shadow_table, rowid)
-    }
-
     fn shadow_blob_get(
         &mut self,
         shadow_table: &str,
@@ -1702,62 +1698,6 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             col_idx,
             out,
         )
-    }
-
-    fn shadow_wr_seek(
-        &mut self,
-        shadow_table: &str,
-        k0: i64,
-        k1: &[u8],
-        le: bool,
-    ) -> Result<Option<Option<Vec<Value>>>> {
-        crate::engine::shadow_wr_seek_direct(self.ctx, self.db_name, shadow_table, k0, k1, le)
-    }
-
-    fn shadow_put_rowid(
-        &mut self,
-        shadow_table: &str,
-        rowid: i64,
-        cols: &[Value],
-        or_replace: bool,
-    ) -> Result<()> {
-        self.refuse_write_after_corruption(true)?;
-        let r = crate::engine::shadow_put_rowid_direct(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            rowid,
-            cols,
-            or_replace,
-        );
-        self.nested(r)
-    }
-
-    fn shadow_delete_rowid(&mut self, shadow_table: &str, rowid: i64) -> Result<bool> {
-        self.refuse_write_after_corruption(true)?;
-        let r = crate::engine::shadow_delete_rowid_direct(self.ctx, self.db_name, shadow_table, rowid);
-        self.nested(r)
-    }
-
-    fn shadow_rowid_blob_eq(
-        &mut self,
-        shadow_table: &str,
-        rowid: i64,
-        col_idx: usize,
-        expected: &[u8],
-    ) -> Result<Option<bool>> {
-        crate::engine::shadow_rowid_blob_eq_direct(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            rowid,
-            col_idx,
-            expected,
-        )
-    }
-
-    fn shadow_max_rowid(&mut self, shadow_table: &str) -> Result<Option<i64>> {
-        crate::engine::shadow_max_rowid_direct(self.ctx, self.db_name, shadow_table)
     }
 
     fn execute_sql_counted(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
@@ -1840,103 +1780,6 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.nested(r)
     }
 
-    fn shadow_int_read(
-        &mut self,
-        shadow_table: &str,
-        hint: &mut sqliters_types::ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-    ) -> Result<Option<i64>> {
-        crate::engine::shadow_int_read_direct(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            hint,
-            rowid,
-            col_idx,
-        )
-    }
-
-    fn shadow_insert_row(
-        &mut self,
-        shadow_table: &str,
-        hint: &mut sqliters_types::ShadowHint,
-        sql: &str,
-        rowid: Option<i64>,
-        values: &[Value],
-        replace: bool,
-    ) -> Result<i64> {
-        self.refuse_write_after_corruption(true)?;
-        let r = crate::engine::shadow_insert_row_direct(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            hint,
-            sql,
-            rowid,
-            values,
-            replace,
-        );
-        self.nested(r)
-    }
-
-    fn shadow_replace_blob(
-        &mut self,
-        shadow_table: &str,
-        hint: &mut sqliters_types::ShadowHint,
-        rowid: Option<i64>,
-        blob: &[u8],
-    ) -> Result<i64> {
-        self.refuse_write_after_corruption(true)?;
-        let r = crate::engine::shadow_replace_blob_direct(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            hint,
-            rowid,
-            blob,
-            self.ordinary_counted_sql,
-        );
-        self.nested(r)
-    }
-
-    fn shadow_replace_int(
-        &mut self,
-        shadow_table: &str,
-        hint: &mut sqliters_types::ShadowHint,
-        rowid: Option<i64>,
-        value: Option<i64>,
-    ) -> Result<i64> {
-        self.refuse_write_after_corruption(true)?;
-        let r = crate::engine::shadow_replace_int_direct(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            hint,
-            rowid,
-            value,
-            self.ordinary_counted_sql,
-        );
-        self.nested(r)
-    }
-
-    fn shadow_delete_counted(
-        &mut self,
-        shadow_table: &str,
-        hint: &mut sqliters_types::ShadowHint,
-        rowid: i64,
-    ) -> Result<()> {
-        self.refuse_write_after_corruption(true)?;
-        let r = crate::engine::shadow_delete_counted_direct(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            hint,
-            rowid,
-            self.ordinary_counted_sql,
-        );
-        self.nested(r)
-    }
 }
 
 /// Ensures that a persistent virtual table `(db_id, vt_def)` or an eponymous module is connected

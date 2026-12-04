@@ -22,7 +22,7 @@
 #![allow(unexpected_cfgs, non_upper_case_globals, dead_code)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, atomic::AtomicI32};
+use std::sync::{Arc, atomic::AtomicI32};
 
 use sqliters_btree::Btree;
 use sqliters_btree::btcursor::{BTREE_AUXDELETE, BTREE_SEEK_EQ, BcParked, BtCursor, CURSOR_REQUIRESEEK};
