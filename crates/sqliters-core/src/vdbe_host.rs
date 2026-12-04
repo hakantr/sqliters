@@ -173,7 +173,7 @@ pub(crate) fn machine_program_with_prepare(
             _ => Ok(None),
         };
     }
-    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, prepared)
+    read_machine_program(inner, stmt, raw_sql, n_param, bound_values, prepared)
 }
 
 fn has_declared_unique_sort_key(db_set: &DatabaseSet, root: u32, keys: &[VdbeOp]) -> bool {
@@ -311,17 +311,7 @@ pub(crate) fn machine_owns_without_rowid_seek(
 pub(crate) fn schema_free_read_program(
     inner: &ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, n_param: usize,
 ) -> Result<Option<Arc<Program>>> {
-    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::SchemaFree, None, None)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadMachineScope {
-    Standard,
-    SchemaFree,
-    TextRegister,
-    Like,
-    RowCase,
-    LiveTableJoin,
+    read_machine_program(inner, stmt, raw_sql, n_param, None, None)
 }
 
 /// A read the engine refuses with "row value misused" or a sub-select size error: whether the
@@ -340,7 +330,7 @@ pub(crate) fn refused_read_program(
     if !matches!(stmt, Stmt::Select(_)) {
         return Ok(None);
     }
-    read_machine_program(inner, Some(stmt), sql, n_param, ReadMachineScope::RowCase, bound_values, None)
+    read_machine_program(inner, Some(stmt), sql, n_param, bound_values, None)
 }
 
 /// A SELECT with a parenthesized FROM list of more than one term (C's SF_NestedFrom subquery):
@@ -355,7 +345,7 @@ pub(crate) fn nested_from_read_program(
     if !matches!(stmt, Stmt::Select(_)) {
         return Ok(None);
     }
-    read_machine_program(inner, Some(stmt), sql, n_param, ReadMachineScope::RowCase, None, None)
+    read_machine_program(inner, Some(stmt), sql, n_param, None, None)
 }
 
 /// SQLITE_TESTCTRL_INTERNAL_FUNCTIONS: expr_compare(), expr_implies_expr() and
@@ -372,7 +362,7 @@ pub(crate) fn internal_test_function_read_program(
     if !matches!(stmt, Stmt::Select(_)) {
         return Ok(None);
     }
-    read_machine_program(inner, Some(stmt), sql, n_param, ReadMachineScope::RowCase, bound_values, None)
+    read_machine_program(inner, Some(stmt), sql, n_param, bound_values, None)
 }
 
 /// Replace only the confirmed prepare-time diagnostic for a row subquery
@@ -435,7 +425,7 @@ fn read_codegen_blocker(_inner: &ConnectionInner) -> Option<&'static str> {
 }
 
 fn read_machine_program(
-    inner: &ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, _n_param: usize, _scope: ReadMachineScope, bound_values: Option<&[Value]>,
+    inner: &ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, _n_param: usize, bound_values: Option<&[Value]>,
     precompiled: Option<Box<Program>>,
 ) -> Result<Option<Arc<Program>>> {
     // (a SELECT, or a pragma whose program only reads: integrity_check, page_count,
@@ -3664,19 +3654,6 @@ impl EngineVmTracker {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CreateIndexSteps {
-    pub(crate) entry: u64,
-    pub(crate) setup: u64,
-    pub(crate) scan: Option<CreateIndexScanSteps>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CreateIndexScanSteps {
-    pub(crate) visit: u64,
-    pub(crate) accepted_extra: u64,
-}
-
 #[allow(non_upper_case_globals)]
 fn is_straight_line_op(op: &VdbeOp) -> bool {
     use sqliters_vdbe::opcodes::*;
@@ -3694,74 +3671,6 @@ fn rejects_row_at(op: &VdbeOp, target: usize) -> bool {
             op.opcode,
             OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge | OP_If | OP_IfNot | OP_IsNull | OP_NotNull
         )
-}
-
-/// Counts the preparation and straight-line index scan of the generated program.
-#[allow(non_upper_case_globals)]
-pub(crate) fn engine_create_index_steps(inner: &ConnectionInner, sql: &str) -> Option<CreateIndexSteps> {
-    use sqliters_vdbe::opcodes::*;
-
-    let PrepareResult::Program(program) = crate::cgen::c_prepare_no_auth_quiet(inner, sql) else {
-        return None;
-    };
-    let ops = &program.a_op;
-    let init = ops.first()?;
-    if init.opcode != OP_Init {
-        return None;
-    }
-    let init_at = usize::try_from(init.p2).ok()?;
-    let (goto, startup) = ops.get(init_at..)?.split_last()?;
-    if goto.opcode != OP_Goto || startup.first()?.opcode != OP_Transaction {
-        return None;
-    }
-    let setup_at = usize::try_from(goto.p2).ok()?;
-    let setup = ops.get(setup_at..init_at)?;
-    let sorter = setup.iter().position(|op| op.opcode == OP_SorterOpen)?;
-    let [open_read, rewind] = setup.get(sorter + 1..=sorter + 2)? else {
-        return None;
-    };
-    if open_read.opcode != OP_OpenRead || rewind.opcode != OP_Rewind || rewind.p1 != open_read.p1 {
-        return None;
-    }
-    if !startup.iter().chain(&setup[..=sorter + 1]).all(is_straight_line_op) {
-        return None;
-    }
-    let setup_steps = sorter + 3;
-    Some(CreateIndexSteps {
-        entry: (startup.len() + 2) as u64,
-        setup: setup_steps as u64,
-        scan: create_index_scan_steps(ops, setup_at + setup_steps, rewind, setup[sorter].p1),
-    })
-}
-
-#[allow(non_upper_case_globals)]
-fn create_index_scan_steps(
-    ops: &[VdbeOp],
-    start: usize,
-    rewind: &VdbeOp,
-    sorter_cursor: i32,
-) -> Option<CreateIndexScanSteps> {
-    use sqliters_vdbe::opcodes::*;
-
-    let end = usize::try_from(rewind.p2).ok()?;
-    let (next, body) = ops.get(start..end)?.split_last()?;
-    if next.opcode != OP_Next || next.p1 != rewind.p1 || next.p2 != start as i32 {
-        return None;
-    }
-    // An unfiltered scan, including an optimized constant-true predicate, starts with the key.
-    let filter = body.iter().position(|op| rejects_row_at(op, end - 1)).map_or(0, |pc| pc + 1);
-    let accepted = &body[filter..];
-    let insert = accepted.last()?;
-    if insert.opcode != OP_SorterInsert || insert.p1 != sorter_cursor
-        || !body[..filter.saturating_sub(1)].iter().chain(accepted).all(is_straight_line_op)
-    {
-        return None;
-    }
-    Some(CreateIndexScanSteps {
-        // Predicate evaluation through the reject jump, plus Next for either outcome.
-        visit: (filter + 1) as u64,
-        accepted_extra: accepted.len() as u64,
-    })
 }
 
 #[derive(Clone, Copy)]

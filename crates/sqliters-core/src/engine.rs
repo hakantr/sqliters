@@ -196,8 +196,6 @@ pub struct StmtTxTracker {
     pub(crate) read_scan_vm_steps: Option<crate::vdbe_host::ReadScanVmSteps>,
     /// VM step increments at each row and at completion for a buffered SELECT.
     pub(crate) buffered_scan_vm_steps: Option<Vec<u32>>,
-    /// Instruction counts from the generated CREATE INDEX program.
-    pub(crate) create_index_steps: Option<crate::vdbe_host::CreateIndexSteps>,
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
     pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
     /// Rows from the full table scan and rows retained by its WHERE clause.
@@ -210,19 +208,7 @@ pub struct StmtTxTracker {
     pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
     pub prepared_defer_fks: Option<bool>,
-    /// CHECK elision is decided when the statement is prepared.
-    pub(crate) prepared_ignore_checks: Option<bool>,
     pub(crate) prepared_function_generation: Option<u64>,
-    /// The generated rowid loop direction is fixed when the statement is prepared.
-    pub(crate) prepared_reverse_order: bool,
-    /// The top-level view UPDATE has a plain numeric range in an existing write snapshot.
-    pub(crate) view_update_range_tokens: bool,
-    /// The top-level rowid view write has two ranges with plain integer limits.
-    pub(crate) rowid_view_text_range_tokens: bool,
-    /// Named trigger recursion is fixed by the prepared program.
-    pub(crate) prepared_recursive_triggers: Option<bool>,
-    /// The prepared DML result shape follows CountRows at compilation.
-    pub(crate) prepared_count_changes: Option<bool>,
     /// Bitmask of `DatabaseId` slots whose `Read` transaction was started from `Open` by this statement.
     pub started_read_mask: u16,
     /// Bitmask of `DatabaseId` slots whose `Write` transaction (and optional `stmt_sp_slot`) was entered in this statement.
@@ -242,8 +228,6 @@ pub struct StmtTxTracker {
     /// them), whether C rewrites its entry (`aRegIdx[i] != 0` in update.c). Entries of the
     /// other indexes are left untouched and the table row is overwritten in place.
     pub update_index_rewrite: Option<(Pgno, Vec<bool>)>,
-    /// The table root of a top-level UPDATE compiled as a single rowid seek.
-    pub(crate) rowid_point_update_root: Option<Pgno>,
     /// Number of sort operations entered by this write statement's engine path.
     pub(crate) sort_operations: u32,
     /// Set while an UPDATE writes a row: whether this statement stores integral values of
@@ -252,8 +236,6 @@ pub struct StmtTxTracker {
     /// Set while a one-pass DELETE removes a row: root of the index the scan runs on
     /// (`iIdxNoSeek` of `sqlite3GenerateRowDelete`), whose entry is deleted after the table row.
     pub delete_idx_no_seek: Option<Pgno>,
-    /// Hold a prepared legacy DML change count while its returned rows are being stepped.
-    pub(crate) defer_returning_changes: bool,
     /// SQL journal transitions prepared by this result-producing statement.
     pub(crate) staged_journal_modes: SmallInstVec,
     /// The statement's own TEMP SetCookie invalidated other prepared statements.
@@ -288,8 +270,6 @@ pub struct StmtTxTracker {
     pub(crate) c_rowid_hi: Option<Option<(i64, bool)>>,
     /// Set only for a simple mixed-index write after validating the active snapshot.
     pub(crate) reverse_mixed_scan: bool,
-    /// Allows a top-level SQL DELETE WHERE 1 to use the mixed-index writer.
-    pub(crate) allow_mixed_where_one: bool,
     /// Set when REPLACE resolved a rowid conflict by keeping the table row (only its index
     /// entries are deleted, `insert.c` `case OE_Replace`) on a table without any index:
     /// `(table root, rowid)`. C's data cursor was then only positioned by `OP_NotExists` and
@@ -2974,9 +2954,6 @@ pub(crate) fn streaming_vtab_cursor_keys(stmt: &Stmt, db_set: &DatabaseSet) -> V
 pub(crate) struct VtabStaticPlan {
     pub idx_num: i32,
     pub idx_str: Option<String>,
-    pub idx_flags: u32,
-    /// An `IN (...)` constraint is part of the plan (the scan runs once per value).
-    pub uses_in: bool,
     /// `sqlite3_index_info.estimatedCost`
     pub estimated_cost: f64,
     /// `sqlite3_index_info.estimatedRows`
@@ -3293,15 +3270,13 @@ pub(crate) fn plan_vtab_scan_static_ob(
     }
     let is_self = |e: &Expr| resolve_vtab_col(e).is_some();
     let mut constraints: Vec<VTabConstraint> = Vec::new();
-    let mut in_flags: Vec<bool> = Vec::new();
-    let mut push = |cs: &mut Vec<VTabConstraint>, col: i32, op: VOp, u: bool, is_in: bool| {
+    let push = |cs: &mut Vec<VTabConstraint>, col: i32, op: VOp, u: bool, is_in: bool| {
         cs.push(VTabConstraint {
             i_column: col,
             op,
             usable: u,
             in_values: is_in,
         });
-        in_flags.push(is_in);
     };
     let rewritten = where_expr.and_then(|w| {
         rewrite_vtab_or_eq_to_in(w, &resolve_vtab_col, &|e| {
@@ -3442,7 +3417,6 @@ pub(crate) fn plan_vtab_scan_static_ob(
     if c_keys.iter().any(|k| k.0 == 1) {
         let order = vtab_constraint_order(&c_keys, n_conj);
         constraints = order.iter().map(|&i| constraints[i].clone()).collect();
-        in_flags = order.iter().map(|&i| in_flags[i]).collect();
     }
     let entry = db_set.vtab_registry().get_connected(db_name, vt_name)?;
     let crate::vtab::VTabInstanceState::Available(ref vt) = entry.state else {
@@ -3469,18 +3443,11 @@ pub(crate) fn plan_vtab_scan_static_ob(
         info.col_used = cu;
     }
     crate::vtab::catch_callback_panic("vtab xBestIndex", || vt.best_index(&mut info)).ok()?;
-    let uses_in = info
-        .constraint_usage
-        .iter()
-        .zip(&in_flags)
-        .any(|(u, is_in)| *is_in && u.argv_index > 0);
     // C includes WO_AUX constraints (such as MATCH) in the terms eligible for OR scans.
     let n_terms = info.constraints.len();
     Some(VtabStaticPlan {
         idx_num: info.idx_num,
         idx_str: info.idx_str,
-        idx_flags: info.idx_flags,
-        uses_in,
         estimated_cost: info.estimated_cost,
         estimated_rows: info.estimated_rows,
         n_terms,
@@ -24668,18 +24635,6 @@ fn main_direct_view_dml_source<'db>(
     Some((view, table, projection, alias))
 }
 
-fn view_dml_named_column(item: &ResultColumn) -> Option<&ColumnRef> {
-    let ResultColumn::Expr {
-        expr: Expr::Column(column),
-        alias: None,
-        ..
-    } = item
-    else {
-        return None;
-    };
-    (column.schema.is_none() && column.table.is_none() && !column.double_quoted).then_some(column)
-}
-
 fn view_dml_index_term(term: &Expr) -> Option<(&ColumnRef, BinaryOp, &Expr)> {
     let Expr::Binary { left, op, right } = term else {
         return None;
@@ -24819,111 +24774,6 @@ pub(crate) fn bound_view_partial_index(
         return None;
     }
     Some((partial.root_pgno, slot, predicate))
-}
-
-pub(crate) fn view_update_range_tokens(stmt: &Stmt, db_set: &DatabaseSet, sql: &str) -> bool {
-    let Stmt::Update(update) = stmt else {
-        return false;
-    };
-    let Some(selection) = update.selection.as_ref() else {
-        return false;
-    };
-    let integer_bound = |bound: &Expr| {
-        matches!(bound, Expr::Integer(value) if (0..=i64::from(i32::MAX)).contains(value))
-    };
-    if let Some((column, BinaryOp::Ge | BinaryOp::Lt, bound)) = view_dml_index_term(selection)
-        && !column.double_quoted
-        && integer_bound(bound)
-        && main_direct_view_update_source(update, db_set).is_some_and(|(_, table, projection, alias)| {
-            table.without_rowid
-                && alias.is_none()
-                && projection.iter().all(|item| view_dml_named_column(item).is_some())
-                && update.returning.iter().all(|item| view_dml_named_column(item).is_some())
-                && db_set.main_slot().schema.indexes.iter().any(|index| {
-                    index.table_name.eq_ignore_ascii_case(&table.name) && index.where_clause.is_some()
-                })
-        })
-    {
-        return has_plain_integer_tokens(sql, true);
-    }
-    let (comparable, literal_equality) = if let Expr::Binary {
-        left,
-        op: BinaryOp::And,
-        right,
-    } = selection
-    {
-        let (Some((left_col, left_op, left_bound)), Some((right_col, right_op, right_bound))) =
-            (view_dml_index_term(left), view_dml_index_term(right))
-        else {
-            return false;
-        };
-        let comparable = !left_col.double_quoted
-            && !right_col.double_quoted
-            && integer_bound(left_bound)
-            && integer_bound(right_bound)
-            && matches!(
-                (left_op, right_op),
-                (BinaryOp::Ge, BinaryOp::Lt | BinaryOp::Le)
-                    | (BinaryOp::Lt | BinaryOp::Le, BinaryOp::Ge)
-                    | (BinaryOp::Ge | BinaryOp::Gt, BinaryOp::Ge | BinaryOp::Gt)
-                    | (BinaryOp::Lt | BinaryOp::Le, BinaryOp::Lt | BinaryOp::Le)
-                    | (BinaryOp::Eq, BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Le)
-                    | (BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Le, BinaryOp::Eq)
-            );
-        (comparable, left_op == BinaryOp::Eq || right_op == BinaryOp::Eq)
-    } else {
-        let Some((column, BinaryOp::Ge, bound)) = view_dml_index_term(selection) else {
-            return false;
-        };
-        let comparable = !column.double_quoted
-            && (integer_bound(bound)
-                || matches!(bound, Expr::Float(value) if (0.0..=f64::from(i32::MAX)).contains(value)));
-        (comparable, false)
-    };
-    comparable
-        && is_main_rowid_view_update(stmt, db_set)
-        && has_plain_integer_tokens(sql, literal_equality)
-}
-
-pub(crate) fn rowid_view_text_range_tokens(stmt: &Stmt, db_set: &DatabaseSet, sql: &str) -> bool {
-    let (selection, source) = match stmt {
-        Stmt::Update(update)
-            if update.returning.iter().all(|item| view_dml_named_column(item).is_some()) =>
-        {
-            (update.selection.as_ref(), main_direct_view_update_source(update, db_set))
-        }
-        Stmt::Delete(delete)
-            if delete.alias.is_none()
-                && delete.indexed_by.is_none()
-                && delete.ctes.is_empty()
-                && delete.returning.is_empty() =>
-        {
-            (delete.selection.as_ref(), main_direct_view_dml_source(&delete.table, db_set))
-        }
-        _ => return false,
-    };
-    let Some(Expr::Binary { left, op: BinaryOp::And, right }) = selection else {
-        return false;
-    };
-    let (Some((left_col, left_op, left_bound)), Some((right_col, right_op, right_bound))) =
-        (view_dml_index_term(left), view_dml_index_term(right))
-    else {
-        return false;
-    };
-    let integer_bound = |bound: &Expr| {
-        matches!(bound, Expr::Integer(value) if (0..=i64::from(i32::MAX)).contains(value))
-    };
-    !left_col.double_quoted && !right_col.double_quoted
-        && !left_col.column.eq_ignore_ascii_case(&right_col.column)
-        && integer_bound(left_bound)
-        && integer_bound(right_bound)
-        && matches!((left_op, right_op), (BinaryOp::Gt, BinaryOp::Lt) | (BinaryOp::Lt, BinaryOp::Gt))
-        && source.is_some_and(|(_, table, projection, alias)| {
-            !table.without_rowid
-                && alias.is_none()
-                && projection.iter().all(|item| view_dml_named_column(item).is_some())
-        })
-        && has_plain_integer_tokens(sql, true)
 }
 
 // ============================================================================

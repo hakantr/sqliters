@@ -7384,10 +7384,6 @@ pub struct Statement {
     /// C bIsReader, independently of the selected execution strategy.
     c_is_reader: bool,
     compiled_defer_fks: bool,
-    compiled_ignore_checks: bool,
-    compiled_reverse_order: bool,
-    compiled_recursive_triggers: bool,
-    compiled_count_changes: bool,
     category: Option<StmtCategory>,
     /// Parameter dependencies generated for an Engine LIKE/GLOB virtual-table scan.
     c_vtab_pattern_bind_mask: u32,
@@ -11234,11 +11230,6 @@ impl Statement {
             read_io_during_prepare: false,
             c_is_reader,
             compiled_defer_fks: inner.db_set.c_defer_foreign_keys(),
-            compiled_ignore_checks: inner.db_set.c_ignore_checks(),
-            compiled_reverse_order: inner.db_set.c_flags_toggled()
-                & sqliters_codegen::consts::SQLITE_ReverseOrder != 0,
-            compiled_recursive_triggers: inner.recursive_triggers,
-            compiled_count_changes: inner.count_changes,
             category: artifacts.category,
             c_vtab_pattern_bind_mask: pattern_bind_mask,
             c_explain,
@@ -12481,11 +12472,6 @@ impl Statement {
             transferred[..copy_len].clone_from_slice(&self.params[..copy_len]);
 
             self.compiled_defer_fks = inner.db_set.c_defer_foreign_keys();
-            self.compiled_ignore_checks = inner.db_set.c_ignore_checks();
-            self.compiled_reverse_order = inner.db_set.c_flags_toggled()
-                & sqliters_codegen::consts::SQLITE_ReverseOrder != 0;
-            self.compiled_recursive_triggers = inner.recursive_triggers;
-            self.compiled_count_changes = inner.count_changes;
             self.c_is_reader = c_explain.as_ref().or(c_machine.as_ref()).or(c_write.as_ref())
                 .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
                 .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
@@ -13734,7 +13720,6 @@ impl Statement {
                 let mut expire_self_only = false;
                 let mut stmt_tx = StmtTxTracker {
                     prepared_function_generation: Some(self.compiled_function_generation),
-                    prepared_ignore_checks: Some(self.compiled_ignore_checks),
                     ..StmtTxTracker::default()
                 };
                 self.last_execution_path = "engine";
@@ -14337,23 +14322,6 @@ impl Statement {
                 let mut stmt_tx = StmtTxTracker {
                     prepared_defer_fks: Some(self.compiled_defer_fks),
                     prepared_function_generation: Some(self.compiled_function_generation),
-                    prepared_ignore_checks: Some(self.compiled_ignore_checks),
-                    prepared_reverse_order: self.compiled_reverse_order,
-                    view_update_range_tokens: !inner.authorizer.is_some()
-                        && machine_write_ref.is_none()
-                        && self.stmt.as_ref().is_some_and(|stmt| {
-                            inner.explicit_tx
-                                && inner.db_set.main_btree().transaction_state() == TransactionState::Write
-                                && engine::view_update_range_tokens(stmt, &inner.db_set, &self.raw_sql)
-                        }),
-                    rowid_view_text_range_tokens: !inner.authorizer.is_some()
-                        && machine_write_ref.is_none()
-                        && self.stmt.as_ref().is_some_and(|stmt| {
-                            engine::rowid_view_text_range_tokens(stmt, &inner.db_set, &self.raw_sql)
-                        }),
-                    prepared_recursive_triggers: Some(self.compiled_recursive_triggers),
-                    prepared_count_changes: Some(self.compiled_count_changes),
-                    allow_mixed_where_one: !inner.authorizer.is_some(),
                     stmt_sp_slot,
                     top_level_sql,
                     trace_stmt_id: self.trace_stmt_id(),
@@ -14468,8 +14436,6 @@ impl Statement {
                     prior_write_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                 let is_create_index = matches!(stmt_ref, Stmt::CreateIndex(_));
                 if machine_write_ref.is_none() && is_create_index {
-                    stmt_tx.create_index_steps =
-                        vdbe_host::engine_create_index_steps(inner, raw_sql_ref);
                     stmt_tx.engine_vm_tracker =
                         Some(vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval()));
                 }

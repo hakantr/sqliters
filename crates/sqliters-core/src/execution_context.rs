@@ -875,7 +875,6 @@ pub type FallibleCollationCallback = Arc<dyn Fn(&str, &str) -> Result<Ordering> 
 #[derive(Clone)]
 struct CollationRegistration {
     collation: CustomCollation,
-    infallible: bool,
 }
 
 /// A collating function as `sqlite3_create_collation_v2()` registers it for one encoding.
@@ -1032,7 +1031,7 @@ impl CollationRegistry {
     {
         let name_str = name.into();
         let label = format!("collation {name_str}");
-        self.register_comparator(name_str, true, move |a, b| {
+        self.register_comparator(name_str, move |a, b| {
             catch_infallible_callback_panic(&label, || callback(a, b))
         });
     }
@@ -1043,7 +1042,7 @@ impl CollationRegistry {
     where
         F: Fn(&str, &str) -> Result<Ordering> + Send + Sync + 'static,
     {
-        self.register_comparator(name.into(), false, callback);
+        self.register_comparator(name.into(), callback);
     }
 
     /// [`Self::register_fallible_collation`] with the `xDel` of `sqlite3_create_collation_v2()`.
@@ -1052,7 +1051,7 @@ impl CollationRegistry {
         F: Fn(&str, &str) -> Result<Ordering> + Send + Sync + 'static,
     {
         let name = name.into();
-        self.register_comparator(name.clone(), false, callback);
+        self.register_comparator(name.clone(), callback);
         self.set_destroy(&name, 0, destroy);
     }
 
@@ -1112,11 +1111,11 @@ impl CollationRegistry {
                 None => Ok(a.cmp(b)),
             }
         });
-        self.custom.insert(key.clone(), CollationRegistration { collation, infallible: false });
+        self.custom.insert(key.clone(), CollationRegistration { collation });
         self.enc_slots.insert(key, slots);
     }
 
-    fn register_comparator<F>(&mut self, name: String, infallible: bool, callback: F)
+    fn register_comparator<F>(&mut self, name: String, callback: F)
     where
         F: Fn(&str, &str) -> Result<Ordering> + Send + Sync + 'static,
     {
@@ -1135,7 +1134,7 @@ impl CollationRegistry {
         let collation = CustomCollation::new(name_str, move |a, b| {
             catch_callback_panic(&label, || callback(a, b))
         });
-        self.custom.insert(key, CollationRegistration { collation, infallible });
+        self.custom.insert(key, CollationRegistration { collation });
     }
 
 
