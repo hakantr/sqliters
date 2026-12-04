@@ -446,7 +446,7 @@ pub(crate) fn pwrite_all(file: &File, buf: &[u8], offset: u64, ioerr_code: i32) 
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
                 if e.raw_os_error() == Some(ENOSPC) {
-                    return Err(SqliteError::new(ErrorCode::Full, e.to_string()));
+                    return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
                 }
                 return Err(SqliteError::with_extended(ioerr_code, e.to_string()));
             }
@@ -471,7 +471,7 @@ pub(crate) fn ftruncate_fd(fd: RawFd, size: u64, ioerr_code: i32) -> Result<()> 
         match err.raw_os_error() {
             Some(e) if e == EINTR => continue,
             Some(e) if e == ENOSPC => {
-                return Err(SqliteError::new(ErrorCode::Full, err.to_string()));
+                return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
             }
             _ => return Err(SqliteError::with_extended(ioerr_code, err.to_string())),
         }
