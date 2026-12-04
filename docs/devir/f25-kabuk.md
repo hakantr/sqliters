@@ -48,3 +48,12 @@ D. rustc'nin bildirdiği, engine.rs içindeki ölü alanlar (VtabReadScan, LiveV
 ## Teknik
 
 `deldead.py`/`fixerr.py` (scratchpad) ile döngü: derle, `deldead.py w.txt .`, `fixerr.py`, tekrar. Yalnız üst düzey öğeleri siler.
+
+## Doğrulama (cd07a037 sonrası)
+
+- `ajan-f25-a1`: fts5/fts3/rtree/geopoly/vtab*/vacuum*/incrblob*/dbstat dosyaları (314) rd2 ile karşılaştırıldı: gerileme yok;
+  fts5corrupt3 2019->2021, fts5corrupt5 31->35, rtreefuzz001 6->7 (iyileşme), fts5interrupt 294->307 alt test (hâlâ pass).
+  Süreler makine yükü (load 12-35, öteki ajan) yüzünden gürültülü: vtab1 koşuda 49 sn, tek başına 1,6 sn (rd2: 9 sn). fts5aj 575->866 sn,
+  fts5optimize2 168->295 sn gibi yavaşlamalar yük altında ölçüldü; temiz makinede yeniden ölçülmeli (debug derleme). Saf ölçüm için
+  `target/c-ref-runs/ajan-f25-a1` ham çıktıları ve `a1.tsv` (scratchpad/ajan-f25) var.
+- `cargo test -p sqliters-core -p sqliters-ext -p sqliters-types`: 9 başarısızlık, hepsi `rd2-cargo-fails.txt`'te var.
