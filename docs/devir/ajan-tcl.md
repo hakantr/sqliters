@@ -14,6 +14,9 @@ Dal: `ajan-tcl` (21834cf1'den). Hedef: d18 denetiminde 87 "script-error" dosyas�
 | f52ac1c0 | `prefixes` + `prefix_length()` | prefixes (18/18) |
 | 7015bdd0 | `transitive_closure` (closure.c) | closure01 (41/41) |
 
+| 7993fa79 | Eponymous sanal tablo (ör. `temp.pragma_table_info('t')`) şema niteliğinden bağımsız main'e aittir (build.c sqlite3LocateTable + vtab.c sqlite3VtabEponymousTableInit `pSchema=aDb[0]`); `db_set.rs find_connected_vtab_entry_in_set` eponymous girişi main olarak döndürür (TEMP açılmamışken ana şemadan okuma işlemi başlamıyor, `OP_Transaction` Schema hatası → "not ported: Select" veriyordu) | csv01 (469/469) |
+| (bu oturumun 2. commit'i, aşağıya bakın) | multiplex VFS + Tcl `db eval` ölçek düzeltmeleri | multiplex2 (8/8), multiplex4 (14/14), delete_db (10/10), speed1 (3/3), speed2 (3/3), speed4 (boş = C boş) |
+
 Yardımcı: `sqliters_vfs::rebase_relative` artık `pub` (uzantılar göreli dosya adını harness'in çalışma dizinine göre çözer);
 `sqliters-ext` artık `sqliters-vfs`'e bağlı. Yeni uzantılar `sqliters-ext/src/*.rs`'te, `sqliters-core` yeniden dışa aktarır,
 `load_static_extension` (harness.rs `cmd_load_static_extension`) kaydeder.
@@ -23,6 +26,22 @@ d18'e göre hiçbir dosya kötüleşmedi (ayrıntı: `target/c-ref-runs/ajan-tcl
 
 ## Yarım iş
 Yok. Çalışma ağacı temiz, her şey commit'li.
+
+## Bu oturumun notları (ikinci commit)
+- **multiplex** (`crates/sqliters-tcltest/src/multiplex.rs`, test_multiplex.c portu; komutlar harness.rs `cmd_multiplex_*`;
+  `VfsFile::file_control_int` + `Connection::file_control_int` genel `int*` file_control yolu). `multiplex_control()` SQL işlevi
+  auto-extension ile kaydolur ama bağlantının main dosyasını değil, çoklayıcının en son açtığı main DB grubunu kullanır
+  (scalar callback'te db tutamacı yok; tek bağlantıda eşdeğer). 8_3_names derlenmiyor (testler zaten atlıyor).
+  multiplex.test 784/784 geçiyor ama C 2033: kalan ~1250 alt test `do_faultsim_test` (malloc/io hata benzetimi = ASKIYA alınan aile).
+  multiplex3 zaten boş (C de boş).
+- **speed1/2/4**: yalnız `--release` tclsuite ile (debug çok yavaş). Asıl neden bellek/zaman karesel büyümeydi:
+  `db eval` her deyim için kalan betiği anahtar/kopya yapıyordu (harness.rs EVAL_SORT_COUNTS anahtarı, prepare(rem),
+  `rem.to_ascii_lowercase()`) ve Tcl `append` her çağrıda değişkeni 3 kez kopyalıyordu (interp.rs). Düzeltildi: deyim metni
+  anahtar, `append` sonucu atılıyorsa yerinde ekleme (`discard_result`, `discard_next_eval`; for/while/foreach gövdeleri).
+  Süre (release): speed1 70 sn, speed2 119 sn, speed4 22 sn. Release ikilisi için `testfixture` da aynı dizinde olmalı
+  (lock_common.tcl çok-süreçli testler `info nameofexec` ile onu başlatır: `cargo build --bins`).
+- Doğrulama: 126 örnek dosya (sqlite/test, `db eval`/append kullanan, rd2'de pass/fail) kötüleşmedi; cargo test -p sqliters-tcltest -p sqliters-vfs temiz;
+  -p sqliters-core yalnız rd2-cargo-fails'teki eski hatalar.
 
 ## Hâlâ eşit olmayan, ama yaklaşılanlar (neden)
 - **csv01 (467/469)**: csv01-5.1/5.3 `temp.pragma_table_info('t5_1')` (ana şemada sanal tablo) çekirdekte `not ported: Select`
@@ -83,10 +102,11 @@ Yok. Çalışma ağacı temiz, her şey commit'li.
    döngüsü ve `sqlite3_config(SQLITE_CONFIG_...)` sarmalayıcıları (test_init.c) çekirdekte yok.
 
 ## Sıradaki adımlar (öncelik sırası)
-1. Ana ağaçta optimize ikiliyle speed1/2/4'ü koşturup eşitliği doğrula (komutlar hazır).
-2. csv01-5.1: `temp.pragma_table_info` "not ported: Select" nedenini bul (çekirdek) ⇒ csv01 eşit.
-3. multiplex (4 dosya): `VfsFile::file_control` ekle; `crates/sqliters-tcltest/src/` içinde ya da `sqliters-vfs`'te
-   `MultiplexVfs`; `sqlite3_multiplex_initialize/shutdown/control` komutları + `multiplex_control()` işlevi.
+1. (yapıldı: speed1/2/4, csv01, multiplex/delete_db)
+2. quota (quota.test 1432, quota2 59): test_quota.c 1965 satır; `MultiplexVfs` ile aynı kalıp (grup + global durum),
+   ek olarak glob eşleme (quotaStrglob), sınır aşımında Tcl geri çağrısı (`quota_check filename limitvar size`; `upvar` ile
+   limit değişkeni yazılır), `quota_FILE` (fopen/fread/fwrite/fseek/ftell/ftruncate/...) Tcl komutları ve `quota_dump`.
+   Geri çağrı VFS yazma yolundan interp'e girer: testvfs'in `TestVfsScript` kalıbına bakın.
 4. unionvtab/swarmvtab (4 dosya), spellfix (4), fuzzer (2), fileio (1), appendvfs (1).
 5. nolock/immutable URI'si (pager) ⇒ nolock + e_uri vb.
 6. Bellek muhasebesi kararı (yukarıda madde 1): kullanıcıyla konuşulacak.

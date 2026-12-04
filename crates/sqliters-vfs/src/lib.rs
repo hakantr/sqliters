@@ -408,6 +408,13 @@ pub trait VfsFile: Send + Sync {
         Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
     }
 
+    /// `xFileControl` for an operation whose argument is an `int *` that a VFS shim answers
+    /// (the `MULTIPLEX_CTRL_*` operations of `test_multiplex.c`). `None` is SQLITE_NOTFOUND:
+    /// the file does not know the operation.
+    fn file_control_int(&self, _op: i32, _arg: &mut i32) -> Option<Result<()>> {
+        None
+    }
+
     /// SQLITE_FCNTL_SIZE_HINT. A backend may use it to prepare for upcoming writes.
     fn size_hint(&self, _size: u64) -> Result<()> {
         Ok(())

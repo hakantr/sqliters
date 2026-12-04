@@ -7090,6 +7090,29 @@ impl Connection {
         bt.pager().set_chunk_size(size)
     }
 
+    /// `sqlite3_file_control(db, zName, op, &int)` for an operation only a VFS shim answers
+    /// (main.c sqlite3_file_control): the result code, SQLITE_ERROR for an unknown database,
+    /// SQLITE_NOTFOUND when the file has no such file control.
+    #[doc(hidden)]
+    pub fn file_control_int(&self, db_name: Option<&str>, op: i32, arg: &mut i32) -> Result<i32> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(bt) = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()) else {
+            return Ok(ErrorCode::Error as i32);
+        };
+        let Some(file) = bt.pager().backing_file() else { return Ok(ErrorCode::NotFound as i32) };
+        Ok(match file.file_control_int(op, arg) {
+            None => ErrorCode::NotFound as i32,
+            Some(Ok(())) => 0,
+            Some(Err(e)) => e.extended_code,
+        })
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_DATA_VERSION, &iVers)`:
     /// `sqlite3PagerDataVersion()` of the named database (`None`: main); SQLITE_ERROR when
     /// it has no b-tree.
