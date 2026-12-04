@@ -37,56 +37,9 @@ use crate::db_set::{DatabaseSet, TempStoreMode};
 use crate::execution_context::{CollationRegistry, ExecutionContext, FunctionRegistry, ProgressTracker};
 use crate::schema::TableSchema;
 
-/// True: statements the generator and the machine support completely are executed by the
-/// machine. Only in-crate tests can still force the engine (`ForceMachine`), until the engine
-/// is removed (phase 1.12).
-pub(crate) fn exec_switch_on() -> bool {
-    #[cfg(test)]
-    if let Some(on) = FORCE.with(std::cell::Cell::get) {
-        return on;
-    }
-    true
-}
-
 thread_local! {
-    /// An override of the process switch for statements prepared on the test thread.
-    #[cfg(test)]
-    static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Number of statements the machine has run on this thread.
     static RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Overrides the switch on the calling thread until dropped (tests).
-#[cfg(test)]
-#[must_use]
-pub(crate) struct ForceMachine {
-    previous: Option<bool>,
-    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-#[cfg(test)]
-impl ForceMachine {
-    pub(crate) fn on() -> Self {
-        Self::set(true)
-    }
-
-    pub(crate) fn off() -> Self {
-        Self::set(false)
-    }
-
-    fn set(on: bool) -> Self {
-        Self {
-            previous: FORCE.with(|f| f.replace(Some(on))),
-            _thread: std::marker::PhantomData,
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for ForceMachine {
-    fn drop(&mut self) {
-        FORCE.with(|f| f.set(self.previous));
-    }
 }
 
 /// Number of statements the machine has run on the calling thread (tests).
@@ -202,9 +155,6 @@ pub(crate) fn machine_program_with_prepare(
     bound_values: Option<&[Value]>,
     prepared: Option<Box<Program>>,
 ) -> Result<Option<Arc<Program>>> {
-    if !exec_switch_on() {
-        return Ok(None);
-    }
     if matches!(stmt, Some(Stmt::Pragma { schema: Some(schema), name, value: Some(_) })
         if schema.eq_ignore_ascii_case("main") && name.eq_ignore_ascii_case("quick_check"))
     {
@@ -223,20 +173,6 @@ pub(crate) fn machine_program_with_prepare(
             _ => Ok(None),
         };
     }
-    read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, prepared)
-}
-
-/// A SELECT that reads a virtual table: the planner of C's code generator talks to the
-/// modules (xBestIndex with every term where.c offers, LIMIT / OFFSET terms, IN handled
-/// at once, the right-hand values) and the machine runs its program.
-pub(crate) fn virtual_table_read_program(
-    inner: &ConnectionInner,
-    stmt: Option<&Stmt>,
-    raw_sql: &str,
-    n_param: usize,
-    bound_values: Option<&[Value]>,
-    prepared: Option<Box<Program>>,
-) -> Result<Option<Arc<Program>>> {
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::Standard, bound_values, prepared)
 }
 
@@ -1065,7 +1001,7 @@ pub(crate) fn worker_sort_read_program(
     let encoding = inner.effective_encoding();
     // The standard prepare handles UTF-8 ON unless a verified serial sort was
     // prepared before the connection enabled sorter workers.
-    if (encoding == TextEncoding::Utf8 && exec_switch_on() && !binary_serial_policy_changed)
+    if (encoding == TextEncoding::Utf8 && !binary_serial_policy_changed)
         || inner.db_set.worker_threads_limit <= 0 || inner.db_set.temp_store().is_memory()
         || (inner.db_set.worker_threads_limit > sqliters_codegen::consts::SQLITE_MAX_WORKER_THREADS
             && inner.db_set.sorter_mmap_limit() > 0)
@@ -1372,50 +1308,6 @@ pub(crate) fn schema_free_read_program(
     inner: &ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, n_param: usize,
 ) -> Result<Option<Arc<Program>>> {
     read_machine_program(inner, stmt, raw_sql, n_param, ReadMachineScope::SchemaFree, None, None)
-}
-
-/// The C planner orders explicit WHERE terms before implicit table-function
-/// constraints. A duplicate constraint on the hidden schema column can leave
-/// one of the terms for the VM to evaluate after VFilter.
-#[allow(non_upper_case_globals)]
-pub(crate) fn locking_mode_table_read_program(
-    inner: &ConnectionInner,
-    stmt: Option<&Stmt>,
-    sql: &str,
-    n_param: usize,
-) -> Result<Option<Arc<Program>>> {
-    use sqliters_syntax::{SelectCore, TableOrSubquery};
-
-    let Some(Stmt::Select(select)) = stmt else {
-        return Ok(None);
-    };
-    let SelectCore::Select { from: Some(from), .. } = &select.body.head else {
-        return Ok(None);
-    };
-    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !from.joins.is_empty() {
-        return Ok(None);
-    }
-    let TableOrSubquery::TableFunction { schema: None, name, args, .. } = &from.head else {
-        return Ok(None);
-    };
-    if args.len() != 1
-        || !name.eq_ignore_ascii_case("pragma_locking_mode")
-        || !inner.db_set.vtab_registry().has_automatic_pragma_module(name)
-    {
-        return Ok(None);
-    }
-    Ok(read_machine_program(inner, stmt, sql, n_param, ReadMachineScope::Standard, None, None)?.filter(|program| {
-        use sqliters_vdbe::opcodes::{OP_OpenRead, OP_ReopenIdx, OP_VOpen};
-
-        !program.a_op.iter().any(|op| {
-            matches!(op.opcode, OP_OpenRead | OP_ReopenIdx)
-                || (op.opcode == OP_VOpen
-                    && !matches!(&op.p4, P4::Vtab(table)
-                        if table.name.eq_ignore_ascii_case("pragma_locking_mode")))
-        }) && program.a_op.iter().any(|op| {
-            matches!(&op.p4, P4::Vtab(vtab) if vtab.name.eq_ignore_ascii_case("pragma_locking_mode"))
-        })
-    }))
 }
 
 /// A simple ordered index scan can omit its sorter only when the planner and the
@@ -2412,198 +2304,6 @@ pub(crate) enum WriteRoute {
     Error { code: i32, message: String, offset: i32 },
 }
 
-/// Plain rowid writes whose assignment can keep SQLite's raw text bytes in the VM.
-pub(crate) fn text_register_write(stmt: Option<&Stmt>) -> bool {
-    use sqliters_syntax::InsertSource;
-    let (table, uses_register) = match stmt {
-        Some(Stmt::Insert(insert)) if insert.ctes.is_empty() && insert.or_conflict.is_none()
-            && insert.upsert_clauses.is_empty() && insert.returning.is_empty() => {
-            let InsertSource::Values(rows) = &insert.source else { return false; };
-            (&insert.table, rows.iter().flatten().any(text_register_expression))
-        }
-        Some(Stmt::Update(update)) if update.ctes.is_empty() && update.or_conflict.is_none()
-            && update.from.is_none() && update.indexed_by.is_none() && update.returning.is_empty() => {
-            (&update.table, update.assignments.iter().filter(|a| !a.row_value)
-                .any(|a| text_register_expression(&a.expr)))
-        }
-        _ => return false,
-    };
-    uses_register && table.schema.as_ref().is_none_or(|schema| schema.eq_ignore_ascii_case("main"))
-}
-
-fn text_register_expression(expr: &sqliters_syntax::Expr) -> bool {
-    use sqliters_syntax::{Expr, FunctionArgs};
-    match expr {
-        Expr::FunctionCall { name, args: FunctionArgs::Exprs(args), filter: None, over: None, .. } => {
-            name.eq_ignore_ascii_case("unistr") || name.eq_ignore_ascii_case("char")
-                || args.iter().any(text_register_expression)
-        }
-        Expr::Binary { left, right, .. } => text_register_expression(left) || text_register_expression(right),
-        Expr::Collate { expr, .. } | Expr::Unary { expr, .. } => text_register_expression(expr),
-        _ => false,
-    }
-}
-
-/// Restrict the exception to the main rowid write program and original built-ins.
-#[allow(non_upper_case_globals)]
-fn text_register_write_program(prog: &Program, collations: &CollationRegistry) -> bool {
-    use sqliters_vdbe::opcodes::*;
-    use sqliters_codegen::consts::SQLITE_FUNC_BUILTIN;
-    if prog.read_only || prog.btree_mask != 1 || !prog.p_program.is_empty()
-        || prog.n_res_column != 0 || !prog.a_op.iter().any(|op| op.opcode == OP_Insert)
-        || prog.a_op.iter().filter(|op| op.opcode == OP_OpenWrite).count() != 1
-    {
-        return false;
-    }
-    let mut has_producer = false;
-    for op in &prog.a_op {
-        if matches!(op.p4, P4::KeyInfo(_))
-            || matches!(&op.p4, P4::CollSeq(coll) if collations.get_custom(&coll.name).is_some())
-            || matches!(op.opcode, OP_VBegin | OP_VUpdate | OP_VOpen | OP_VFilter | OP_VColumn | OP_VNext | OP_RowCell)
-        {
-            return false;
-        }
-        if matches!(op.opcode, OP_Function | OP_PureFunc) {
-            let P4::FuncCtx(ctx) = &op.p4 else { return false; };
-            let func = &ctx.p_func;
-            if func.func_flags & SQLITE_FUNC_BUILTIN == 0 {
-                return false;
-            }
-            if func.name.eq_ignore_ascii_case("unistr") || func.name.eq_ignore_ascii_case("char") {
-                has_producer = true;
-            } else if !["hex", "length", "octet_length", "unicode", "quote", "unistr_quote",
-                        "substr", "substring", "replace"].iter()
-                .any(|name| func.name.eq_ignore_ascii_case(name))
-            {
-                return false;
-            }
-        }
-    }
-    has_producer
-}
-
-#[allow(non_upper_case_globals)]
-fn plain_fk_action_chain(program: &Program) -> bool {
-    use sqliters_vdbe::opcodes::{OP_Init, OP_Program};
-
-    let mut caller = program.a_op.as_slice();
-    // The generator stores SubPrograms in reverse allocation order.
-    for action in program.p_program.iter().rev() {
-        let mut calls = caller.iter().filter(|op| op.opcode == OP_Program);
-        let Some(P4::SubProgram(callee)) = calls.next().map(|op| &op.p4) else {
-            return false;
-        };
-        if calls.next().is_some()
-            || !Arc::ptr_eq(action, callee)
-            || !action.a_op.first().is_some_and(|op| op.opcode == OP_Init && !op.p4.is_used())
-        {
-            return false;
-        }
-        caller = &action.a_op;
-    }
-    caller.iter().all(|op| op.opcode != OP_Program)
-}
-
-#[allow(non_upper_case_globals)]
-fn fk_actions_with_terminal_branches(program: &Program) -> bool {
-    use sqliters_vdbe::opcodes::{OP_Init, OP_Program};
-
-    let mut entries = program.a_op.iter().filter(|op| op.opcode == OP_Program);
-    let (Some(first), Some(second), None) = (entries.next(), entries.next(), entries.next()) else {
-        return false;
-    };
-    let mut expected = program.p_program.iter().rev();
-    let mut action_of = |call: &VdbeOp| {
-        let P4::SubProgram(callee) = &call.p4 else {
-            return None;
-        };
-        let action = expected.next()?;
-        (Arc::ptr_eq(action, callee)
-            && action.a_op.first().is_some_and(|op| op.opcode == OP_Init && !op.p4.is_used()))
-            .then_some(action)
-    };
-    // The root has two direct actions. Each action may call one
-    // registered terminal subprogram.
-    for entry in [first, second] {
-        let Some(action) = action_of(entry) else {
-            return false;
-        };
-        let mut calls = action.a_op.iter().filter(|op| op.opcode == OP_Program);
-        if let Some(call) = calls.next() {
-            let Some(nested) = action_of(call) else {
-                return false;
-            };
-            if calls.next().is_some() || nested.a_op.iter().any(|op| op.opcode == OP_Program) {
-                return false;
-            }
-        }
-    }
-    expected.next().is_none()
-}
-
-#[allow(non_upper_case_globals)]
-fn parent_fk_counter_program(
-    program: &Program,
-    collations: &CollationRegistry,
-    scope: crate::engine::ParentFkProgramScope,
-) -> bool {
-    use crate::engine::ParentFkProgramScope;
-    use sqliters_vdbe::opcodes::*;
-    let action_count = program.p_program.len();
-    let matches_scope = match scope {
-        ParentFkProgramScope::SingleRelation => action_count <= 1 || plain_fk_action_chain(program),
-        ParentFkProgramScope::SiblingActions(count) => action_count == count
-            || (count == 2
-                && matches!(action_count, 3 | 4)
-                && fk_actions_with_terminal_branches(program)),
-    };
-    if program.read_only || program.btree_mask != 1 || program.n_res_column != 0 || !matches_scope {
-        return false;
-    }
-    let actions = program.p_program.iter();
-    program.a_op.iter().any(|op| op.opcode == OP_FkCounter)
-        && actions.clone().all(|action| action.a_op.iter().any(|op| op.opcode == OP_Param))
-        && program.a_op.iter().chain(actions.flat_map(|action| &action.a_op)).all(|op| {
-            !matches!(op.opcode, OP_VBegin | OP_VUpdate | OP_VOpen | OP_VFilter | OP_VColumn
-                | OP_VNext | OP_RowCell | OP_Function | OP_PureFunc)
-                && !matches!(&op.p4, P4::CollSeq(coll) if collations.get_custom(&coll.name).is_some())
-        })
-}
-
-pub(crate) fn is_returning_dml(stmt: Option<&Stmt>) -> bool {
-    match stmt {
-        Some(Stmt::Insert(s)) => !s.returning.is_empty(),
-        Some(Stmt::Update(s)) => !s.returning.is_empty(),
-        Some(Stmt::Delete(s)) => !s.returning.is_empty(),
-        _ => false,
-    }
-}
-
-/// An INSERT whose rows come from a recursive common table expression: C's program inserts
-/// each row as the recursion produces it (so an error or a write stops the recursion),
-/// while the engine computes the whole source first, without end when the recursion has
-/// none. Such a statement runs C's program.
-pub(crate) fn insert_from_recursive_cte(stmt: Option<&Stmt>) -> bool {
-    use sqliters_syntax::{InsertSource, SelectCore, TableOrSubquery};
-    let Some(Stmt::Insert(ins)) = stmt else { return false };
-    let names_itself = |cte: &sqliters_syntax::CommonTableExpr| {
-        let body = &cte.query.body;
-        !body.compounds.is_empty()
-            && std::iter::once(&body.head).chain(body.compounds.iter().map(|(_, c)| c)).any(|core| {
-                let SelectCore::Select { from: Some(from), .. } = core else { return false };
-                std::iter::once(&from.head).chain(from.joins.iter().map(|j| &j.right)).any(|t| {
-                    matches!(t, TableOrSubquery::Table { name, .. }
-                        if name.schema.is_none() && name.name.eq_ignore_ascii_case(&cte.name))
-                })
-            })
-    };
-    let source_ctes = match &ins.source {
-        InsertSource::Select(sel) => sel.ctes.as_slice(),
-        _ => &[],
-    };
-    ins.ctes.iter().chain(source_ctes).any(names_itself)
-}
-
 /// An INSERT, UPDATE or DELETE the engine's validator refused: whether it is valid is decided
 /// by C's code generator. A statement it compiles runs its program on the machine (UTF-8
 /// databases, programs the machine runs); one it refuses fails with C's error; `None` leaves
@@ -2647,19 +2347,6 @@ pub(crate) fn refused_write_program(
     }
 }
 
-/// A COLLATE clause of the statement names a collating sequence the connection does not
-/// have: whether that is an error, and when, is the code generator's decision, since
-/// sqlite3LocateCollSeq runs only where the sequence is used (a comparison, a compound
-/// SELECT, an ORDER BY), not where it is named (an assigned value). Such a write is
-/// compiled by C's code generator: its program runs, or its error is the prepare's.
-pub(crate) fn names_unknown_collation(inner: &ConnectionInner, raw_sql: &str) -> bool {
-    let Ok(tokens) = sqliters_syntax::tokenize(raw_sql) else { return false };
-    tokens.windows(2).any(|pair| {
-        pair[0].kind == sqliters_syntax::TokenKind::Collate
-            && !inner.collations.has_collation(&sqliters_syntax::dequote(pair[1].text))
-    })
-}
-
 /// The route of an INSERT / UPDATE / DELETE (also with a WITH prefix): C's compile result —
 /// the program or C's error — decides before the engine's own prepare (diagnostic switch
 /// `SQLITERS_VDBE_EXEC`). The second value: C's `sqlite3Init()` loaded the schemas during the
@@ -2676,26 +2363,6 @@ pub(crate) fn machine_write_program(
     raw_sql: &str,
     bound_partial: Option<(u32, PartialIndexBinding<'_>)>,
 ) -> (WriteRoute, bool) {
-    let use_codegen_switch = exec_switch_on();
-    let standard_write = use_codegen_switch;
-    let returning_scope = is_returning_dml(stmt);
-    let recursive_scope = !use_codegen_switch
-        && inner.effective_encoding() == TextEncoding::Utf8
-        && insert_from_recursive_cte(stmt);
-    let scoped_text = !standard_write && text_register_write(stmt);
-    let collation_scope = !use_codegen_switch
-        && inner.effective_encoding() == TextEncoding::Utf8
-        && names_unknown_collation(inner, raw_sql);
-    let fk_scope = if !standard_write && inner.foreign_keys {
-        crate::engine::parent_fk_counter_program_scope(stmt, &inner.db_set)
-    } else {
-        None
-    };
-    if !use_codegen_switch && !returning_scope && !scoped_text && fk_scope.is_none() && !recursive_scope
-        && !collation_scope
-    {
-        return (WriteRoute::Engine, false);
-    }
     if !matches!(
         stmt,
         Some(
@@ -2737,28 +2404,10 @@ pub(crate) fn machine_write_program(
     };
     let route = match r {
         PrepareResult::Program(p) => {
-            let fk_program = fk_scope.is_some_and(|scope| {
-                parent_fk_counter_program(&p, &inner.collations, scope)
-            });
-            let returning_program = returning_scope && has_parkable_returning_tail(&p);
-            if p.explain != 0
-                || !(standard_write
-                    || recursive_scope
-                    || collation_scope
-                    || returning_program
-                    || scoped_text && text_register_write_program(&p, &inner.collations)
-                    || fk_program)
-            {
+            if p.explain != 0 {
                 return (WriteRoute::Engine, loaded);
             }
-            let unsupported = if fk_program {
-                sqliters_vdbe::vdbe::unsupported_reason_fk_action_write(&p, inner.effective_encoding() as u8)
-            } else if returning_program && !standard_write && !recursive_scope && !collation_scope {
-                sqliters_vdbe::vdbe::unsupported_reason_returning_write(&p, inner.effective_encoding() as u8)
-            } else {
-                sqliters_vdbe::vdbe::unsupported_reason_write(&p)
-            };
-            if let Some(why) = unsupported {
+            if let Some(why) = sqliters_vdbe::vdbe::unsupported_reason_write(&p) {
                 trace(&format!("fallback: {why}"), raw_sql);
                 return (WriteRoute::Engine, loaded);
             }
@@ -2771,9 +2420,6 @@ pub(crate) fn machine_write_program(
             }
             trace("machine", raw_sql);
             WriteRoute::Program(Arc::new(*p))
-        }
-        PrepareResult::Error { .. } if !standard_write && !recursive_scope && !collation_scope => {
-            WriteRoute::Engine
         }
         PrepareResult::Error { code, message, offset } => {
             // A function the engine's library has and the generator's function table does not

@@ -43,7 +43,6 @@ fn run(conn: &Connection, sql: &[&str]) -> Vec<String> {
 
 fn run_on(sql: &[&str]) -> Vec<String> {
     let conn = Connection::open_in_memory().unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     run(&conn, sql)
 }
 
@@ -158,7 +157,6 @@ fn m3_idxdelete_searches_an_expression_index() {
             "INSERT INTO t1(a, b) VALUES('b', 695)",
         ],
     );
-    let _on = crate::vdbe_host::ForceMachine::on();
     let out = run(
         &conn,
         &["DELETE FROM t1 RETURNING b", "SELECT count(*) FROM t1"],
@@ -172,7 +170,6 @@ fn m3_idxdelete_searches_an_expression_index() {
 fn m3_update_hook_events_of_the_machine() {
     use std::sync::{Arc, Mutex};
     let conn = Connection::open_in_memory().unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
     let l2 = Arc::clone(&log);
     conn.update_hook(Some(Box::new(move |op, db, tb, rowid| {

@@ -1008,22 +1008,6 @@ pub(crate) fn c_prepare(inner: &ConnectionInner, sql: &str) -> (PrepareResult, u
     c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions, None, None)
 }
 
-/// Prepare a single virtual-table read and retain its actual xBestIndex result for Engine.
-pub(crate) fn c_prepare_vtab_pattern(
-    inner: &ConnectionInner, sql: &str, values: Option<&[Value]>,
-) -> (PrepareResult, Option<CapturedVtabIndex>) {
-    let capture = std::cell::RefCell::new(Vec::new());
-    let bindings = values.map_or(PrepareBindings::Unbound, PrepareBindings::Read);
-    let quiet = C_QUIET.with(|c| c.replace(true));
-    let (result, _, _) = c_prepare_impl(
-        inner, sql, false, bindings, None, false, None, &inner.functions, None, Some(&capture),
-    );
-    C_QUIET.with(|c| c.set(quiet));
-    let mut plans = capture.into_inner();
-    let selected = if plans.len() == 1 { plans.pop() } else { None };
-    (result, selected)
-}
-
 /// Compile only after the engine's direct PRAGMA authorization returned its decision.
 pub(crate) fn c_prepare_authorized_function_list(
     inner: &ConnectionInner, sql: &str, authorization: FunctionListAuthorization,

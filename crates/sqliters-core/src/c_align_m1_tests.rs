@@ -23,7 +23,6 @@ fn check(setup: &[&str], cases: &[(&str, &[&str], Option<&str>)]) {
     for s in setup {
         conn.execute(s).unwrap();
     }
-    let _on = crate::vdbe_host::ForceMachine::on();
     for (sql, want_rows, want_err) in cases {
         let before = crate::vdbe_host::machine_runs();
         let mut got: Vec<String> = Vec::new();

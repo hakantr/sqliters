@@ -46,7 +46,6 @@ fn run(script: &[&str]) -> Vec<String> {
 /// to its end.
 fn run_dump(script: &[&str], dump: &str) -> Vec<String> {
     let conn = Connection::open_in_memory().unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     let mut out = Vec::new();
     let mut slots: HashMap<usize, Statement> = HashMap::new();
     let n_progress = Arc::new(AtomicU64::new(0));

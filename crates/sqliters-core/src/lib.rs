@@ -1300,25 +1300,6 @@ pub(crate) enum ActivityFinish {
     PendingCommitAborted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LitArgShape {
-    Param,
-    JsonbCall,
-}
-
-pub(crate) struct CachedLiteralInsert {
-    pub(crate) table_name: String,
-    pub(crate) shapes: Vec<LitArgShape>,
-    pub(crate) schema_generation: u64,
-    pub(crate) v1_expire_generation: u64,
-    pub(crate) advisory_expire_generation: u64,
-    pub(crate) main_instance_id: SchemaInstanceId,
-    pub(crate) main_cookie: u32,
-    pub(crate) main_had_pages: bool,
-    pub(crate) temp_open: bool,
-    pub(crate) program: Arc<VdbeProgram>,
-}
-
 pub(crate) struct ConnectionInner {
     pub(crate) db_set: DatabaseSet,
     pub(crate) connection_encoding: TextEncoding,
@@ -1386,11 +1367,6 @@ pub(crate) struct ConnectionInner {
     pub(crate) advisory_expire_generation: u64,
     pub(crate) simulated_cleanup_io_error: Option<SqliteError>,
     pub(crate) panic_on_next_pending_drop: bool,
-    pub(crate) cached_lit_insert: Option<CachedLiteralInsert>,
-    pub(crate) lit_insert_neg_table: Option<(String, u64)>,
-    pub(crate) lit_insert_params: Vec<Value>,
-    pub(crate) lit_insert_shapes: Vec<LitArgShape>,
-    pub(crate) lit_insert_scratch: sqliters_vdbe::VdbeWriteScratch,
 }
 
 #[derive(Clone, Copy)]
@@ -4206,11 +4182,6 @@ impl Connection {
             advisory_expire_generation: 0,
             simulated_cleanup_io_error: None,
             panic_on_next_pending_drop: false,
-            cached_lit_insert: None,
-            lit_insert_neg_table: None,
-            lit_insert_params: Vec::new(),
-            lit_insert_shapes: Vec::new(),
-            lit_insert_scratch: sqliters_vdbe::VdbeWriteScratch::default(),
         };
 
         let shared = Arc::new(ConnectionShared {
@@ -4522,20 +4493,6 @@ impl Connection {
                 if trimmed.is_empty() {
                     session.inner_mut().record_c_prepare_error(None);
                     break;
-                }
-                if let Some((res, tail)) = session
-                    .inner_mut()
-                    .try_fast_exec_literal_insert_step(&self.shared, trimmed)
-                {
-                    let inner = session.inner_mut();
-                    inner.c_retained_error_message = None;
-                    inner.c_connection_diagnostic_code =
-                        res.as_ref().err().map_or(ErrorCode::Ok, |error| error.code);
-                    inner.c_error_byte_offset = res.as_ref().err()
-                        .and_then(|e| e.offset).and_then(|n| i32::try_from(n).ok()).unwrap_or(-1);
-                    res?;
-                    sql = tail;
-                    continue;
                 }
             }
             // (decision trace only: a caller that gets an error from a batch prepares the
@@ -7724,15 +7681,6 @@ fn small_int_extremum_bind_mask(
     }
 }
 
-/// A SELECT of the OFF lane that reads a virtual table runs C's program (see
-/// [`vdbe_host::virtual_table_read_program`]): the engine's own scan does not offer the
-/// modules what where.c offers.
-fn virtual_table_machine_read(inner: &ConnectionInner, stmt: Option<&Stmt>) -> bool {
-    !vdbe_host::exec_switch_on()
-        && !inner.authorizer.is_some()
-        && matches!(stmt, Some(Stmt::Select(select))
-            if engine::select_reads_virtual_table(select, &inner.db_set))
-}
 
 #[derive(Default)]
 struct VtabReadPrepare {
@@ -7809,41 +7757,14 @@ fn check_c_prepare_error(
     {
         return Ok(VtabReadPrepare::default());
     }
-    let machine_vtab = virtual_table_machine_read(inner, stmt);
-    let engine_vtab = !vdbe_host::exec_switch_on()
-        && !machine_vtab
-        && !inner.authorizer.is_some()
-        && !cgen::prepare_dump_requested(sql);
-    if engine_vtab && (engine::prepares_engine_vtab_read(stmt, &inner.db_set)
-        || engine::prepares_live_vtab_rowid_join(stmt, &inner.db_set, &inner.functions))
-    {
-        // The Engine prepares this scan after validation. Here C would invoke
-        // the planner again even though its program is not used.
-        return Ok(VtabReadPrepare::default());
-    }
-    let capture_pattern = engine_vtab && inner.effective_encoding() == TextEncoding::Utf8
-        && engine::prepares_engine_vtab_pattern(stmt, &inner.db_set);
-    let (result, captured) = if capture_pattern {
-        cgen::c_prepare_vtab_pattern(inner, sql, bound_pattern_values)
-    } else {
-        // (the engine's executor runs this statement and asks the modules itself: the
-        // diagnostic compile does not ask them a second time)
-        let compile = |inner: &mut ConnectionInner| match bound_pattern_values {
-            Some(values) => cgen::c_prepare_bound(inner, sql, values),
-            None => cgen::c_prepare_quiet(inner, sql),
-        };
-        let (result, _, _) = if engine_vtab {
-            cgen::without_best_index_calls(|| compile(inner))
-        } else {
-            compile(inner)
-        };
-        (result, None)
+    let (result, _, _) = match bound_pattern_values {
+        Some(values) => cgen::c_prepare_bound(inner, sql, values),
+        None => cgen::c_prepare_quiet(inner, sql),
     };
     apply_codegen_pragma_effects(inner)?;
     match result {
         sqliters_codegen::PrepareResult::Error { code, message, offset }
-            if capture_pattern
-                || code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
+            if code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
                 || message.eq_ignore_ascii_case("wrong number of arguments to function sqlite_compileoption_get()")
                 || message.eq_ignore_ascii_case("wrong number of arguments to function sqlite_compileoption_used()")
                 || message.eq_ignore_ascii_case("no such function: regexp")
@@ -7857,18 +7778,8 @@ fn check_c_prepare_error(
             Err(SqliteError::with_extended(code, message)
                 .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }))
         }
-        sqliters_codegen::PrepareResult::Program(prog) if capture_pattern => {
-            Ok(VtabReadPrepare {
-                engine: captured.and_then(|captured| {
-                    engine::prepare_c_vtab_pattern(stmt, &inner.db_set, &prog, captured)
-                }),
-                pattern_bind_mask: prog.expmask,
-                ..VtabReadPrepare::default()
-            })
-        }
         sqliters_codegen::PrepareResult::Program(prog)
-            if (vdbe_host::exec_switch_on() || machine_vtab)
-                && inner.effective_encoding() == TextEncoding::Utf8
+            if inner.effective_encoding() == TextEncoding::Utf8
                 && !cgen::prepare_dump_requested(sql)
                 && is_single_vtab_scan_select(stmt, &prog) =>
         {
@@ -9888,786 +9799,6 @@ impl ConnectionInner {
         }
     }
 
-    pub(crate) fn try_fast_exec_literal_insert_step<'a>(
-        &mut self,
-        shared: &Arc<ConnectionShared>,
-        sql: &'a str,
-    ) -> Option<(Result<()>, &'a str)> {
-        if !matches!(self.state, ConnectionState::Open)
-            || vdbe_host::exec_switch_on()
-            || self.trace_hook.is_some()
-            || self.trace_v2.is_some()
-            || self.profile_hook.is_some()
-            || self.authorizer.is_some()
-            || self.db_set.c_query_only()
-            || self.count_changes
-            || self.writable_schema
-            || self.mutation_pipeline.has_update_hook()
-            || !self.activity.leases.is_empty()
-            || !self.db_set.open_blobs().is_empty()
-            || self.db_set.vtab_registry().has_any_in_tx()
-            || self.effective_encoding() != TextEncoding::Utf8
-        {
-            return None;
-        }
-
-        // Quick first-byte rejection before scanning: must start with `I` or `i` (`INSERT`).
-        let first_byte = *sql.as_bytes().first()?;
-        if first_byte != b'I' && first_byte != b'i' {
-            return None;
-        }
-
-        if !self.db_set.main_slot().schema.loaded {
-            return None;
-        }
-        if self.foreign_keys
-            && self
-                .db_set
-                .slots()
-                .iter()
-                .any(|s| s.schema.tables.iter().any(|t| !t.foreign_keys.is_empty()))
-        {
-            return None;
-        }
-
-        let (table_name, n_args, tail) = parse_simple_literal_insert_prefix(
-            sql,
-            &mut self.lit_insert_params,
-            &mut self.lit_insert_shapes,
-        )?;
-
-        if let Some((ref neg_tbl, neg_gen)) = self.lit_insert_neg_table
-            && neg_gen == self.schema_generation
-            && neg_tbl.eq_ignore_ascii_case(table_name)
-        {
-            return None;
-        }
-
-        let temp_open = self.db_set.is_temp_open();
-        let main_inst = self.db_set.main_slot().schema_instance_id;
-        if self.db_set.main_btree().transaction_state() != TransactionState::Open {
-            let bt = self.db_set.main_btree();
-            let has_pages = bt.pager().page_count() > 0;
-            let cur_cookie = bt.pager().header().schema_cookie;
-            let main_schema = &self.db_set.main_slot().schema;
-            if main_schema.had_pages != has_pages || main_schema.schema_cookie != cur_cookie {
-                return None;
-            }
-        }
-        let main_cookie = self.db_set.main_slot().schema.schema_cookie;
-        let main_had_pages = self.db_set.main_slot().schema.had_pages;
-
-        let cache_hit = self.cached_lit_insert.as_ref().is_some_and(|c| {
-            c.schema_generation == self.schema_generation
-                && c.v1_expire_generation == self.v1_expire_generation
-                && c.advisory_expire_generation == self.advisory_expire_generation
-                && c.main_instance_id == main_inst
-                && c.main_cookie == main_cookie
-                && c.main_had_pages == main_had_pages
-                && c.temp_open == temp_open
-                && c.shapes == self.lit_insert_shapes
-                && c.table_name.eq_ignore_ascii_case(table_name)
-        });
-
-        let prog = if cache_hit {
-            Arc::clone(&self.cached_lit_insert.as_ref().unwrap().program)
-        } else {
-            let mut synth = String::with_capacity(32 + table_name.len() + n_args * 12);
-            synth.push_str("INSERT INTO \"");
-            synth.push_str(table_name);
-            synth.push_str("\" VALUES (");
-            for (i, shape) in self.lit_insert_shapes.iter().enumerate() {
-                if i > 0 {
-                    synth.push(',');
-                }
-                let p_idx = i + 1;
-                match shape {
-                    LitArgShape::Param => {
-                        use std::fmt::Write as _;
-                        let _ = write!(synth, "?{p_idx}");
-                    }
-                    LitArgShape::JsonbCall => {
-                        use std::fmt::Write as _;
-                        let _ = write!(synth, "jsonb(?{p_idx})");
-                    }
-                }
-            }
-            synth.push(')');
-            let Ok((Some(Stmt::Insert(ins)), _)) = parse_one(&synth) else {
-                return None;
-            };
-            if engine::mixed_index_write(engine::MixedIndexWrite::Insert(&ins), &self.db_set, &self.collations) {
-                return None;
-            }
-            if !temp_open
-                && matches!(
-                    self.db_set.resolve_catalog_table(&ins.table),
-                    Ok(Some(DatabaseId::TEMP))
-                )
-            {
-                return None;
-            }
-            let compiled = {
-                let _tf_guard = TestFunctionsScope::enter(self.runtime.enable_test_functions);
-                compiler::try_compile_insert_in_db_set(&ins, &self.db_set, &self.functions)
-            };
-            let Ok(Some(compiled_prog)) = compiled else {
-                self.lit_insert_neg_table = Some((table_name.to_owned(), self.schema_generation));
-                return None;
-            };
-            if compiled_prog.primary_write_db() != DatabaseId::MAIN
-                || compiled_prog.referenced_db_mask() != 1u16
-            {
-                self.lit_insert_neg_table = Some((table_name.to_owned(), self.schema_generation));
-                return None;
-            }
-            let arc_prog = Arc::new(compiled_prog);
-            self.cached_lit_insert = Some(CachedLiteralInsert {
-                table_name: table_name.to_owned(),
-                shapes: self.lit_insert_shapes.clone(),
-                schema_generation: self.schema_generation,
-                v1_expire_generation: self.v1_expire_generation,
-                advisory_expire_generation: self.advisory_expire_generation,
-                main_instance_id: main_inst,
-                main_cookie,
-                main_had_pages,
-                temp_open,
-                program: Arc::clone(&arc_prog),
-            });
-            arc_prog
-        };
-
-        // (the one-row plan tests every constraint before its first write, whatever the order
-        // of the indexes)
-        let plan_runs = prog.single_row_insert().is_some_and(|p| {
-            !p.has_builtin_jsonb || !self.functions.has_user_functions()
-        }) && !self.progress.is_enabled();
-        if !self.is_autocommit()
-            && !prog.needs_stmt_subsavepoint()
-            && !prog.abort_safe_without_stmt_journal()
-            && !plan_runs
-        {
-            // No statement journal in C, and the program is not built to fail before its
-            // first write: leave the statement to the general executor.
-            return None;
-        }
-        let base_sp_depth = self.savepoints.len();
-        let prev_tx_state = self.db_set.main_btree().transaction_state();
-        let opened_write_here = prev_tx_state != TransactionState::Write;
-        if opened_write_here {
-            let res = {
-                let bt = self.db_set.slots_mut()[0].btree.as_mut().unwrap();
-                self.busy_policy.retry_btree(bt, |b| {
-                    b.pager_mut()
-                        .begin_write_with_savepoint_depth(base_sp_depth)
-                })
-            };
-            if let Err(e) = res {
-                return Some((Err(e), tail));
-            }
-            let bt = self.db_set.main_btree();
-            let has_pages = bt.pager().page_count() > 0;
-            let cur_cookie = bt.pager().header().schema_cookie;
-            if cur_cookie != main_cookie || has_pages != main_had_pages {
-                let retain_read = prev_tx_state == TransactionState::Read;
-                if let Some(ref mut bt_mut) = self.db_set.slots_mut()[0].btree
-                    && let Err(rb_err) = bt_mut.rollback_with_trip(
-                        extended::SQLITE_ABORT_ROLLBACK,
-                        true,
-                        retain_read,
-                    )
-                {
-                    return Some((Err(self.poison_with(rb_err)), tail));
-                }
-                self.cached_lit_insert = None;
-                return None;
-            }
-        } else if base_sp_depth > 0
-            && let Err(e) = self.db_set.slots_mut()[0]
-                .btree
-                .as_mut()
-                .unwrap()
-                .pager_mut()
-                .ensure_subsavepoints(base_sp_depth)
-        {
-            return Some((Err(e), tail));
-        }
-
-        let is_autocommit = self.is_autocommit();
-        // C opens a statement journal exactly when the statement was compiled with
-        // `usesStmtJournal`; without one an interrupt, SQLITE_FULL or I/O error rolls the whole
-        // transaction back (`sqlite3VdbeHalt`), which is what `ELIDED_STMT_SP` does.
-        let can_elide_sp = !prog.needs_stmt_subsavepoint();
-        sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(!can_elide_sp));
-        let stmt_sp_slot = if !is_autocommit {
-            if can_elide_sp {
-                self.in_user_btree_tx = true;
-                Some(ELIDED_STMT_SP)
-            } else {
-                sqliters_types::dtrace!("TR|stmt|journal|open");
-                let sp_idx = self.savepoints.len();
-                if let Err(e) = self.db_set.slots_mut()[0]
-                    .btree
-                    .as_mut()
-                    .unwrap()
-                    .pager_mut()
-                    .ensure_subsavepoints(sp_idx + 1)
-                {
-                    if opened_write_here {
-                        let retain_read = prev_tx_state == TransactionState::Read;
-                        if let Some(ref mut bt_mut) = self.db_set.slots_mut()[0].btree
-                            && let Err(rb_err) = bt_mut.rollback_with_trip(
-                                extended::SQLITE_ABORT_ROLLBACK,
-                                true,
-                                retain_read,
-                            )
-                        {
-                            return Some((Err(self.poison_with(rb_err)), tail));
-                        }
-                    }
-                    return Some((Err(e), tail));
-                }
-                self.in_user_btree_tx = true;
-                Some(sp_idx)
-            }
-        } else {
-            None
-        };
-
-        let rt_before = self.runtime;
-        let mutation_len_before = self.mutation_pipeline.len();
-        let schema_gen_before = self.schema_generation;
-        let v1_expire_gen_before = self.v1_expire_generation;
-        let schema_changed_before = self.schema_changed_in_tx;
-
-        if let Err(e) = self.check_any_interrupted() {
-            let snap = WriteAbortSnapshot {
-                stmt_sp_slot,
-                touched_write_instances: SmallInstVec::single(main_inst),
-                started_read_instances: SmallInstVec::new(),
-                fk_before: self.deferred_fk_suspects.clone(),
-                rt_before,
-                is_dml: true,
-                mutation_len_before,
-                schemas_before: Vec::new(),
-                schema_gen_before,
-                v1_expire_gen_before,
-                schema_changed_before,
-            };
-            return Some((
-                Err(self.abort_write_statement(HandleId(0), &e, snap, shared)),
-                tail,
-            ));
-        }
-
-        let (mut run_res, new_last_rowid, new_changes) = if let Some(ins_plan) =
-            prog.single_row_insert()
-            && (!ins_plan.has_builtin_jsonb || !self.functions.has_user_functions())
-            && !self.progress.is_enabled()
-        {
-            let bt = self.db_set.slots_mut()[0].btree.as_mut().unwrap();
-            let (scratch_rec, scratch_jb) = self.lit_insert_scratch.scratch_buffers_mut();
-            match execute_single_row_insert_plan(
-                ins_plan,
-                &self.lit_insert_params[..n_args],
-                scratch_rec,
-                scratch_jb,
-                bt,
-            ) {
-                Ok(rid) => {
-                    self.progress
-                        .add_ticks_without_handler(prog.ops.len() as u64);
-                    (Ok(()), rid, 1u64)
-                }
-                Err(e) => (Err(e), self.runtime.last_insert_rowid, 0u64),
-            }
-        } else {
-            let prev_ts = self.runtime.stmt_timestamp_ms;
-            let stmt_ts = if prev_ts.is_some() {
-                prev_ts
-            } else if prog.needs_stmt_timestamp() {
-                Some(self.db_set.main_btree().pager().vfs().current_unix_millis())
-            } else {
-                None
-            };
-            let enc = self.effective_encoding();
-            let mut vm_rt = VmRuntimeContext {
-                last_insert_rowid: self.runtime.last_insert_rowid,
-                last_changes: 0,
-                total_changes: 0,
-                nested_changes: 0,
-                stmt_timestamp_ms: stmt_ts,
-                enable_test_functions: self.runtime.enable_test_functions,
-                text_encoding: enc,
-                length_limit: self.runtime.length_limit,
-                like_pattern_limit: self.runtime.like_pattern_limit,
-            };
-            let svc_rt = vm_rt;
-            let r = {
-                let mut exec_svc = ExecutionContext {
-                    interrupt_flag: &self.active_interrupt_flag,
-                    runtime: &svc_rt,
-                    encoding: enc,
-                    functions: &self.functions,
-                    collations: &self.collations,
-                    progress: &mut self.progress,
-                    strict_subtype: self.strict_subtype,
-                };
-                sqliters_vdbe::VdbeVm::run_write_program(
-                    &prog,
-                    &self.lit_insert_params[..n_args],
-                    &mut vm_rt,
-                    &mut self.lit_insert_scratch,
-                    &mut self.db_set,
-                    &mut exec_svc,
-                )
-            };
-            (r, vm_rt.last_insert_rowid, vm_rt.last_changes)
-        };
-        if new_last_rowid != self.runtime.last_insert_rowid {
-            self.runtime.last_insert_rowid = new_last_rowid;
-        }
-        if run_res.is_ok() {
-            let slot = self.db_set.main_slot();
-            if let Some(ref bt) = slot.btree
-                && bt.pager().page_count() > slot.max_page_count
-            {
-                run_res = Err(SqliteError::new(
-                    ErrorCode::Full,
-                    "database or disk is full",
-                ));
-            }
-        }
-        if let Err(err) = run_res {
-            let snap = WriteAbortSnapshot {
-                stmt_sp_slot,
-                touched_write_instances: SmallInstVec::single(main_inst),
-                started_read_instances: SmallInstVec::new(),
-                fk_before: self.deferred_fk_suspects.clone(),
-                rt_before,
-                is_dml: true,
-                mutation_len_before,
-                schemas_before: Vec::new(),
-                schema_gen_before,
-                v1_expire_gen_before,
-                schema_changed_before,
-            };
-            return Some((
-                Err(self.abort_write_statement(HandleId(0), &err, snap, shared)),
-                tail,
-            ));
-        }
-
-        self.runtime.last_changes = new_changes;
-        self.runtime.total_changes += new_changes;
-
-        if !is_autocommit && self.simulated_cleanup_io_error.is_none() {
-            if let Some(sp_slot) = stmt_sp_slot
-                && let Some(ref mut bt) = self.db_set.slots_mut()[0].btree
-                && bt.transaction_state() == TransactionState::Write
-            {
-                if sp_slot != ELIDED_STMT_SP
-                    && let Err(e) = bt.pager_mut().release_subsavepoint(sp_slot)
-                {
-                    return Some((Err(self.poison_with(e)), tail));
-                }
-                if let Err(e) = bt.spill_if_over_cache_size() {
-                    return Some((Err(self.poison_with(e)), tail));
-                }
-            }
-            self.publish(shared);
-            return Some((Ok(()), tail));
-        }
-
-        let snap = WriteAbortSnapshot {
-            stmt_sp_slot,
-            touched_write_instances: SmallInstVec::single(main_inst),
-            started_read_instances: SmallInstVec::new(),
-            fk_before: self.deferred_fk_suspects.clone(),
-            rt_before,
-            is_dml: true,
-            mutation_len_before,
-            schemas_before: Vec::new(),
-            schema_gen_before,
-            v1_expire_gen_before,
-            schema_changed_before,
-        };
-        let fin_res = self.finish_activity(
-            HandleId(0),
-            ActivityFinish::WriteCompleted {
-                abort_snapshot: snap,
-                pending_changes: None,
-            },
-            shared,
-        );
-        Some((fin_res, tail))
-    }
-}
-
-#[inline]
-fn skip_ascii_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
-}
-
-#[inline]
-fn hex_nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_sql_string_into(sql: &str, mut pos: usize, slot: &mut Value) -> Option<usize> {
-    let b = sql.as_bytes();
-    if pos >= b.len() || b[pos] != b'\'' {
-        return None;
-    }
-    pos += 1;
-    let start = pos;
-    let mut has_escaped = false;
-    while pos < b.len() {
-        if b[pos] == b'\'' {
-            if pos + 1 < b.len() && b[pos + 1] == b'\'' {
-                has_escaped = true;
-                pos += 2;
-                continue;
-            }
-            let raw = &sql[start..pos];
-            if let Value::Text(s) = slot {
-                s.clear();
-                if !has_escaped {
-                    s.push_str(raw);
-                } else {
-                    s.reserve(raw.len());
-                    let mut chars = raw.chars();
-                    while let Some(ch) = chars.next() {
-                        s.push(ch);
-                        if ch == '\'' {
-                            let _ = chars.next();
-                        }
-                    }
-                }
-            } else if !has_escaped {
-                *slot = Value::Text(raw.to_owned());
-            } else {
-                let mut s = String::with_capacity(raw.len());
-                let mut chars = raw.chars();
-                while let Some(ch) = chars.next() {
-                    s.push(ch);
-                    if ch == '\'' {
-                        let _ = chars.next();
-                    }
-                }
-                *slot = Value::Text(s);
-            }
-            return Some(pos + 1);
-        }
-        pos += 1;
-    }
-    None
-}
-
-fn parse_sql_hex_blob_into(b: &[u8], mut pos: usize, slot: &mut Value) -> Option<usize> {
-    if pos + 1 >= b.len() || (b[pos] != b'X' && b[pos] != b'x') || b[pos + 1] != b'\'' {
-        return None;
-    }
-    pos += 2;
-    let start = pos;
-    while pos < b.len() && b[pos] != b'\'' {
-        pos += 1;
-    }
-    if pos >= b.len() {
-        return None;
-    }
-    let hex_len = pos - start;
-    if !hex_len.is_multiple_of(2) {
-        return None;
-    }
-    let out_len = hex_len / 2;
-    let buf = if let Value::Blob(v) = slot {
-        v.clear();
-        v.reserve(out_len);
-        v
-    } else {
-        *slot = Value::Blob(Vec::with_capacity(out_len));
-        let Value::Blob(v) = slot else {
-            unreachable!();
-        };
-        v
-    };
-    let mut k = start;
-    while k < pos {
-        let hi = hex_nibble(b[k])?;
-        let lo = hex_nibble(b[k + 1])?;
-        buf.push((hi << 4) | lo);
-        k += 2;
-    }
-    Some(pos + 1)
-}
-
-fn parse_sql_hex_utf8_into(b: &[u8], mut pos: usize, slot: &mut Value) -> Option<usize> {
-    if pos + 1 >= b.len() || (b[pos] != b'X' && b[pos] != b'x') || b[pos + 1] != b'\'' {
-        return None;
-    }
-    pos += 2;
-    let start = pos;
-    while pos < b.len() && b[pos] != b'\'' {
-        pos += 1;
-    }
-    if pos >= b.len() {
-        return None;
-    }
-    let hex_len = pos - start;
-    if !hex_len.is_multiple_of(2) {
-        return None;
-    }
-    let out_len = hex_len / 2;
-    if out_len <= 256 {
-        let mut stack_buf = [0u8; 256];
-        let mut k = start;
-        let mut idx = 0usize;
-        while k < pos {
-            let hi = hex_nibble(b[k])?;
-            let lo = hex_nibble(b[k + 1])?;
-            stack_buf[idx] = (hi << 4) | lo;
-            idx += 1;
-            k += 2;
-        }
-        let raw = &stack_buf[..out_len];
-        match std::str::from_utf8(raw) {
-            Ok(valid) => {
-                if let Value::Text(s) = slot {
-                    s.clear();
-                    s.push_str(valid);
-                } else {
-                    *slot = Value::Text(valid.to_owned());
-                }
-            }
-            Err(_) => {
-                *slot = Value::Text(String::from_utf8_lossy(raw).into_owned());
-            }
-        }
-    } else {
-        let mut heap_buf = Vec::with_capacity(out_len);
-        let mut k = start;
-        while k < pos {
-            let hi = hex_nibble(b[k])?;
-            let lo = hex_nibble(b[k + 1])?;
-            heap_buf.push((hi << 4) | lo);
-            k += 2;
-        }
-        match String::from_utf8(heap_buf) {
-            Ok(valid) => *slot = Value::Text(valid),
-            Err(e) => *slot = Value::Text(String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        }
-    }
-    Some(pos + 1)
-}
-
-fn parse_simple_literal_insert_prefix<'a>(
-    sql: &'a str,
-    params_out: &mut Vec<Value>,
-    shapes_out: &mut Vec<LitArgShape>,
-) -> Option<(&'a str, usize, &'a str)> {
-    let b = sql.as_bytes();
-    if b.len() < 20 || !b[..6].eq_ignore_ascii_case(b"INSERT") {
-        return None;
-    }
-    let mut i = skip_ascii_ws(b, 6);
-    if i == 6 || i + 4 >= b.len() || !b[i..i + 4].eq_ignore_ascii_case(b"INTO") {
-        return None;
-    }
-    let after_into = i + 4;
-    i = skip_ascii_ws(b, after_into);
-    if i == after_into || i >= b.len() {
-        return None;
-    }
-    let tbl_start = i;
-    if !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
-        return None;
-    }
-    i += 1;
-    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-        i += 1;
-    }
-    let table_name = &sql[tbl_start..i];
-    let after_tbl = i;
-    i = skip_ascii_ws(b, after_tbl);
-    if i == after_tbl || i + 6 >= b.len() || !b[i..i + 6].eq_ignore_ascii_case(b"VALUES") {
-        return None;
-    }
-    i = skip_ascii_ws(b, i + 6);
-    if i >= b.len() || b[i] != b'(' {
-        return None;
-    }
-    i += 1;
-
-    shapes_out.clear();
-    let mut arg_idx = 0usize;
-    loop {
-        i = skip_ascii_ws(b, i);
-        if i >= b.len() {
-            return None;
-        }
-        if arg_idx == params_out.len() {
-            params_out.push(Value::Null);
-        }
-        let slot = &mut params_out[arg_idx];
-        let c = b[i];
-        if c == b'\'' {
-            i = parse_sql_string_into(sql, i, slot)?;
-            shapes_out.push(LitArgShape::Param);
-        } else if (c == b'X' || c == b'x') && i + 1 < b.len() && b[i + 1] == b'\'' {
-            i = parse_sql_hex_blob_into(b, i, slot)?;
-            shapes_out.push(LitArgShape::Param);
-        } else if (c == b'N' || c == b'n')
-            && i + 4 <= b.len()
-            && b[i..i + 4].eq_ignore_ascii_case(b"NULL")
-            && (i + 4 == b.len() || matches!(b[i + 4], b',' | b')' | b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            *slot = Value::Null;
-            shapes_out.push(LitArgShape::Param);
-            i += 4;
-        } else if (c == b'C' || c == b'c')
-            && i + 4 < b.len()
-            && b[i..i + 4].eq_ignore_ascii_case(b"CAST")
-        {
-            let mut p = skip_ascii_ws(b, i + 4);
-            if p >= b.len() || b[p] != b'(' {
-                return None;
-            }
-            p = skip_ascii_ws(b, p + 1);
-            if p < b.len() && b[p] == b'\'' {
-                p = parse_sql_string_into(sql, p, slot)?;
-            } else {
-                p = parse_sql_hex_utf8_into(b, p, slot)?;
-            }
-            let after_inner = p;
-            p = skip_ascii_ws(b, after_inner);
-            if p == after_inner || p + 2 >= b.len() || !b[p..p + 2].eq_ignore_ascii_case(b"AS") {
-                return None;
-            }
-            let after_as = p + 2;
-            p = skip_ascii_ws(b, after_as);
-            if p == after_as || p + 4 >= b.len() || !b[p..p + 4].eq_ignore_ascii_case(b"TEXT") {
-                return None;
-            }
-            p = skip_ascii_ws(b, p + 4);
-            if p >= b.len() || b[p] != b')' {
-                return None;
-            }
-            shapes_out.push(LitArgShape::Param);
-            i = p + 1;
-        } else if (c == b'J' || c == b'j')
-            && i + 5 < b.len()
-            && b[i..i + 5].eq_ignore_ascii_case(b"jsonb")
-        {
-            let mut p = skip_ascii_ws(b, i + 5);
-            if p >= b.len() || b[p] != b'(' {
-                return None;
-            }
-            p = skip_ascii_ws(b, p + 1);
-            p = parse_sql_string_into(sql, p, slot)?;
-            p = skip_ascii_ws(b, p);
-            if p >= b.len() || b[p] != b')' {
-                return None;
-            }
-            shapes_out.push(LitArgShape::JsonbCall);
-            i = p + 1;
-        } else if c == b'-' || c == b'+' || c.is_ascii_digit() || c == b'.' {
-            let num_start = i;
-            if c == b'-' || c == b'+' {
-                i += 1;
-            }
-            let mut has_digits = false;
-            let mut is_float = false;
-            if i + 1 < b.len() && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X') {
-                return None;
-            }
-            while i < b.len() && b[i].is_ascii_digit() {
-                has_digits = true;
-                i += 1;
-            }
-            if i < b.len() && b[i] == b'.' {
-                is_float = true;
-                i += 1;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    has_digits = true;
-                    i += 1;
-                }
-            }
-            if !has_digits {
-                return None;
-            }
-            if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-                is_float = true;
-                i += 1;
-                if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-                    i += 1;
-                }
-                let exp_start = i;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i == exp_start {
-                    return None;
-                }
-            }
-            let num_str = &sql[num_start..i];
-            if !is_float {
-                if let Ok(iv) = num_str.parse::<i64>() {
-                    *slot = Value::Integer(iv);
-                } else {
-                    let fv = sqliters_types::sqlite_atof(num_str.as_bytes()).0;
-                    if !fv.is_finite() {
-                        return None;
-                    }
-                    *slot = Value::real(fv);
-                }
-            } else {
-                let fv = sqliters_types::sqlite_atof(num_str.as_bytes()).0;
-                if !fv.is_finite() {
-                    return None;
-                }
-                *slot = Value::real(fv);
-            }
-            shapes_out.push(LitArgShape::Param);
-        } else {
-            return None;
-        }
-
-        arg_idx += 1;
-        i = skip_ascii_ws(b, i);
-        if i >= b.len() {
-            return None;
-        }
-        if b[i] == b',' {
-            i += 1;
-            continue;
-        }
-        if b[i] == b')' {
-            i += 1;
-            break;
-        }
-        return None;
-    }
-
-    if arg_idx == 0 {
-        return None;
-    }
-    i = skip_ascii_ws(b, i);
-    if i == b.len() {
-        Some((table_name, arg_idx, ""))
-    } else if b[i] == b';' {
-        Some((table_name, arg_idx, &sql[i + 1..]))
-    } else {
-        None
-    }
 }
 
 /// Outcome of [`Statement::machine_start`].
@@ -11029,7 +10160,7 @@ impl Statement {
     }
 
     fn legacy_app_aggregate_error(&self, vm: &sqliters_vdbe::vdbe::Vdbe, error: &SqliteError) -> bool {
-        self.mode == PrepareMode::V1 && vdbe_host::exec_switch_on()
+        self.mode == PrepareMode::V1
             && self.category == Some(StmtCategory::Read) && !self.c_machine_fixed
             && matches!(error.code, ErrorCode::Error | ErrorCode::Busy | ErrorCode::Schema)
             && vm.has_app_aggregate_callback_error()
@@ -11184,20 +10315,12 @@ impl Statement {
             Ok(Some(program))
         } else if schema_use.is_some_and(|usage| usage.has_like) {
             vdbe_host::like_machine_program(inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values)
-        } else if !vdbe_host::exec_switch_on() && virtual_table_machine_read(inner, artifacts.stmt.as_ref()) {
-            vdbe_host::virtual_table_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values, prepared_vtab,
-            )
-        } else if vdbe_host::exec_switch_on() {
+        } else {
             let bound_values = bound_values.filter(|_| {
                 small_int_extremum_bind_mask(inner, artifacts.stmt.as_ref(), schema_use, raw_sql) != 0
             });
             vdbe_host::machine_program_with_prepare(
                 inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param, bound_values, prepared_vtab,
-            )
-        } else {
-            vdbe_host::locking_mode_table_read_program(
-                inner, artifacts.stmt.as_ref(), raw_sql, artifacts.max_param,
             )
         };
         let mut program = result?;
@@ -11238,43 +10361,7 @@ impl Statement {
         Ok(Some(prog))
     }
 
-    /// Prepare the Engine's virtual-table scan before any cursor or write is opened.
-    fn prepare_engine_vtab_scan(
-        shared: &Arc<ConnectionShared>,
-        inner: &mut ConnectionInner,
-        stmt: Option<&Stmt>,
-        sql: &str,
-    ) -> Result<Option<Arc<engine::PreparedVtabScan>>> {
-        if vdbe_host::exec_switch_on() || inner.authorizer.is_some() {
-            return Ok(None);
-        }
-        let engine_read = matches!(stmt, Some(Stmt::Select(_)))
-            && !cgen::prepare_dump_requested(sql)
-            && (engine::prepares_engine_vtab_read(stmt, &inner.db_set)
-                || engine::prepares_vtab_scalar_projections(stmt, &inner.db_set, &inner.functions));
-        if (!engine_read && !matches!(stmt, Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))))
-            || inner.db_set.slots().iter().all(|slot| slot.schema.virtual_tables.is_empty())
-        {
-            return Ok(None);
-        }
-        inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
-            engine::prepare_engine_vtab_scan(ctx, stmt)
-        })
-    }
 
-    fn prepare_live_vtab_rowid_join(
-        shared: &Arc<ConnectionShared>,
-        inner: &mut ConnectionInner,
-        stmt: Option<&Stmt>,
-        sql: &str,
-    ) -> Result<Option<Arc<engine::PreparedVtabRowidJoin>>> {
-        if vdbe_host::exec_switch_on() || inner.authorizer.is_some() || cgen::prepare_dump_requested(sql) {
-            return Ok(None);
-        }
-        inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
-            engine::prepare_live_vtab_rowid_join(ctx, stmt)
-        })
-    }
 
     /// Diagnostic switch `SQLITERS_VDBE_EXEC`: an INSERT / UPDATE / DELETE is compiled by the
     /// port of C's code generator before the engine prepares it. C's program is returned (the
@@ -11288,13 +10375,7 @@ impl Statement {
         raw_sql: &str,
         bound_partial: Option<(u32, PartialIndexBinding<'_>)>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
-        let use_codegen_switch = vdbe_host::exec_switch_on();
-        if (!use_codegen_switch && !vdbe_host::is_returning_dml(stmt) && !vdbe_host::text_register_write(stmt)
-            && !vdbe_host::insert_from_recursive_cte(stmt)
-            && !(inner.foreign_keys
-                && engine::parent_fk_counter_program_scope(stmt, &inner.db_set).is_some())
-            && !vdbe_host::names_unknown_collation(inner, raw_sql))
-            || !matches!(
+        if !matches!(
                 stmt,
                 Some(
                     Stmt::Insert(_)
@@ -11325,7 +10406,7 @@ impl Statement {
         }
         let compile = |inner: &mut ConnectionInner| {
             // C connects the virtual tables named by the statement during preparation.
-            if use_codegen_switch && let Some(st) = stmt {
+            if let Some(st) = stmt {
                 let _ = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
                     crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                 });
@@ -11969,11 +11050,7 @@ impl Statement {
                 .iter()
                 .any(|s| !s.schema.stat1_rows.is_empty() || !s.c_stat_seen.is_empty())
         };
-        if matches!(stmt_opt, Some(Stmt::AlterTable { .. }))
-            || (matches!(stmt_opt, Some(Stmt::CreateIndex(_)))
-                && !vdbe_host::exec_switch_on()
-                && c_has_stats())
-        {
+        if matches!(stmt_opt, Some(Stmt::AlterTable { .. })) {
             let (r, _, _) = cgen::c_prepare_quiet(inner, &raw_sql);
             inner.db_set.c_alter_compiled =
                 matches!(r, sqliters_codegen::PrepareResult::Program(_));
@@ -12080,7 +11157,7 @@ impl Statement {
                 refused_write.replace(Some(program));
                 return Ok(write_artifacts(stmt));
             }
-            if !vdbe_host::exec_switch_on() || !matches!(stmt, Some(Stmt::Select(_))) {
+            if !matches!(stmt, Some(Stmt::Select(_))) {
                 return Err(err);
             }
             let probe = read_artifacts(stmt.clone(), Vec::new());
@@ -12256,16 +11333,10 @@ impl Statement {
         }).flatten();
         let prepared_vtab_scan = if prepared_pattern.is_some() {
             prepared_pattern
-        } else if c_write.is_none() && c_machine.is_none() {
-            Self::prepare_engine_vtab_scan(shared, inner, artifacts.stmt.as_ref(), &raw_sql)?
         } else {
             None
         };
-        let prepared_vtab_rowid_join = if c_machine.is_none() {
-            Self::prepare_live_vtab_rowid_join(shared, inner, artifacts.stmt.as_ref(), &raw_sql)?
-        } else {
-            None
-        };
+        let prepared_vtab_rowid_join = None;
         let prepared_vtab_scalar_projections = if c_machine.is_none() {
             engine::prepare_vtab_scalar_projections(artifacts.stmt.as_ref(), &inner.db_set, &inner.functions)?
         } else {
@@ -13548,16 +12619,10 @@ impl Statement {
             self.c_vtab_pattern_bind_mask = pattern_bind_mask;
             self.prepared_vtab_scan = if prepared_pattern.is_some() {
                 prepared_pattern
-            } else if c_write.is_none() && c_machine.is_none() {
-                Self::prepare_engine_vtab_scan(&shared, inner, artifacts.stmt.as_ref(), &self.raw_sql)?
             } else {
                 None
             };
-            self.prepared_vtab_rowid_join = if c_machine.is_none() {
-                Self::prepare_live_vtab_rowid_join(&shared, inner, artifacts.stmt.as_ref(), &self.raw_sql)?
-            } else {
-                None
-            };
+            self.prepared_vtab_rowid_join = None;
             self.prepared_vtab_scalar_projections = if c_machine.is_none() {
                 engine::prepare_vtab_scalar_projections(artifacts.stmt.as_ref(), &inner.db_set, &inner.functions)?
             } else {
@@ -16912,270 +15977,6 @@ fn slot_cookies_changed_slice(
     false
 }
 
-#[inline(always)]
-fn affinity_is_noop_for_insert(aff: TypeAffinity, val: &Value) -> bool {
-    match (aff, val) {
-        (TypeAffinity::Blob, _) => true,
-        (TypeAffinity::Text, Value::Null | Value::Blob(_) | Value::Text(_)) => true,
-        (
-            TypeAffinity::Numeric | TypeAffinity::Integer,
-            Value::Null | Value::Blob(_) | Value::Integer(_),
-        ) => true,
-        (TypeAffinity::Real, Value::Null | Value::Blob(_)) => true,
-        (TypeAffinity::Real, Value::Real(r)) => r.to_bits() != (-0.0_f64).to_bits(),
-        _ => false,
-    }
-}
-
-#[inline(always)]
-fn resolve_insert_val_source<'a>(src: &'a InsertValSource, params: &'a [Value]) -> &'a Value {
-    match src {
-        InsertValSource::Null => &Value::Null,
-        InsertValSource::Const(v) => v,
-        InsertValSource::Param1Based(p) | InsertValSource::JsonbParam1Based(p) => {
-            params.get((*p as usize) - 1).unwrap_or(&Value::Null)
-        }
-    }
-}
-
-#[inline]
-fn reclaim_jsonb_scratch(coerced: &mut [Value], scratch_jsonb: &mut Vec<u8>) {
-    for v in coerced {
-        if let Value::Blob(b) = v
-            && b.capacity() > scratch_jsonb.capacity()
-        {
-            *scratch_jsonb = std::mem::take(b);
-        }
-    }
-}
-
-fn execute_single_row_insert_plan(
-    plan: &SingleRowInsertPlan,
-    params: &[Value],
-    scratch_rec: &mut Vec<u8>,
-    scratch_jsonb: &mut Vec<u8>,
-    bt: &mut Btree,
-) -> Result<i64> {
-    if bt.transaction_state() != TransactionState::Write {
-        bt.begin_write()?;
-    }
-
-    let n_cols = plan.cols.len();
-    let mut coerced: [Value; 16] = std::array::from_fn(|_| Value::Null);
-    let mut is_coerced = [false; 16];
-
-    // 1. Evaluate any built-in `jsonb(?p)` expressions first (matching VDBE step-2 expression order).
-    if plan.has_builtin_jsonb {
-        for (i, col) in plan.cols.iter().enumerate() {
-            if let InsertValSource::JsonbParam1Based(p) = col.src {
-                let raw_arg = params.get((p as usize) - 1).unwrap_or(&Value::Null);
-                let mut jb_buf = std::mem::take(scratch_jsonb);
-                match sqliters_types::eval_jsonb_value_into(raw_arg, &mut jb_buf) {
-                    Ok(true) => {
-                        coerced[i] = Value::Blob(jb_buf);
-                        is_coerced[i] = true;
-                    }
-                    Ok(false) => {
-                        *scratch_jsonb = jb_buf;
-                        coerced[i] = Value::Null;
-                        is_coerced[i] = true;
-                    }
-                    Err(e) => {
-                        *scratch_jsonb = jb_buf;
-                        reclaim_jsonb_scratch(&mut coerced[..n_cols], scratch_jsonb);
-                        return Err(e);
-                    }
-                }
-            }
-        }
-    }
-
-    let run_res = (|| -> Result<i64> {
-        let explicit_rowid = match plan.rowid_src {
-            None => None,
-            Some(ref src) => {
-                let raw_rid = resolve_insert_val_source(src, params);
-                if raw_rid.is_null() {
-                    None
-                } else if let Value::Integer(rid) = *raw_rid {
-                    Some(rid)
-                } else {
-                    match TypeAffinity::Integer.apply(raw_rid.clone()) {
-                        Value::Integer(rid) => Some(rid),
-                        _ => {
-                            return Err(SqliteError::new(ErrorCode::Mismatch, "datatype mismatch"));
-                        }
-                    }
-                }
-            }
-        };
-
-        for (i, col) in plan.cols.iter().enumerate() {
-            if is_coerced[i] {
-                if coerced[i].is_null()
-                    && let Some(ref msg) = col.notnull_msg
-                {
-                    return Err(SqliteError::constraint(
-                        extended::SQLITE_CONSTRAINT_NOTNULL,
-                        msg.clone(),
-                    ));
-                }
-                continue;
-            }
-            let raw_val = resolve_insert_val_source(&col.src, params);
-            if affinity_is_noop_for_insert(col.affinity, raw_val) {
-                if raw_val.is_null()
-                    && let Some(ref msg) = col.notnull_msg
-                {
-                    return Err(SqliteError::constraint(
-                        extended::SQLITE_CONSTRAINT_NOTNULL,
-                        msg.clone(),
-                    ));
-                }
-            } else {
-                let v = col.affinity.apply(raw_val.clone());
-                if v.is_null()
-                    && let Some(ref msg) = col.notnull_msg
-                {
-                    return Err(SqliteError::constraint(
-                        extended::SQLITE_CONSTRAINT_NOTNULL,
-                        msg.clone(),
-                    ));
-                }
-                coerced[i] = v;
-                is_coerced[i] = true;
-            }
-        }
-
-        if plan.real_as_int {
-            for (i, col) in plan.cols.iter().enumerate() {
-                if col.affinity != TypeAffinity::Real {
-                    continue;
-                }
-                let cur = if is_coerced[i] {
-                    &coerced[i]
-                } else {
-                    resolve_insert_val_source(&col.src, params)
-                };
-                if let Value::Real(r) = cur
-                    && let Some(iv) = sqliters_types::real_affinity_storage_int(*r)
-                {
-                    coerced[i] = Value::Integer(iv);
-                    is_coerced[i] = true;
-                }
-            }
-        }
-
-        let mut val_refs: [&Value; 16] = [&Value::Null; 16];
-        for (i, col) in plan.cols.iter().enumerate() {
-            val_refs[i] = if is_coerced[i] {
-                &coerced[i]
-            } else {
-                resolve_insert_val_source(&col.src, params)
-            };
-        }
-
-        let (rowid, need_dup_check) = match explicit_rowid {
-            Some(rid) => (rid, true),
-            None => (bt.next_rowid(plan.root_pgno)?, false),
-        };
-
-        let enc = bt.encoding();
-        // `sqlite3CompleteInsertion`: the index entries are written before the table row. The
-        // rowid uniqueness test therefore comes first when there are indexes (`OP_NotExists`;
-        // nothing may be written if it fails: the plan runs without a statement savepoint) and
-        // the table insert reuses the leaf it found.
-        let probed_leaf = if need_dup_check && !plan.indexes.is_empty() {
-            match bt.probe_table_insert_leaf(plan.root_pgno, rowid)? {
-                Some(leaf) => Some(leaf),
-                None => {
-                    return Err(SqliteError::constraint(
-                        plan.dup_ext_code,
-                        plan.dup_msg.clone(),
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-
-        if !plan.indexes.is_empty() {
-            let rid_val = Value::Integer(rowid);
-            // `sqlite3GenerateConstraintChecks`: every UNIQUE index is tested before anything
-            // is written (`OP_NoConflict` on its write cursor, in `pTab->pIndex` order; a key
-            // with a NULL is never in conflict). Nothing of the row exists if one fails.
-            if plan.indexes.iter().any(|i| i.unique.is_some()) {
-                bt.cc_clear_seek_hints();
-                for idx in &plan.indexes {
-                    let Some((ext_code, msg)) = idx.unique.as_ref() else {
-                        continue;
-                    };
-                    let mut key_vals: Vec<Value> = Vec::with_capacity(idx.col_slots.len());
-                    for &slot in &idx.col_slots {
-                        let v = match slot {
-                            None => &rid_val,
-                            Some(ci) => val_refs[ci],
-                        };
-                        if v.is_null() {
-                            break;
-                        }
-                        key_vals.push(v.clone());
-                    }
-                    if key_vals.len() != idx.col_slots.len() {
-                        continue;
-                    }
-                    let n_key = key_vals.len().min(idx.orders.len());
-                    let hits =
-                        bt.seek_index_no_conflict(idx.root_pgno, &key_vals, &idx.orders[..n_key])?;
-                    if !hits.is_empty() {
-                        return Err(SqliteError::constraint(*ext_code, msg.clone()));
-                    }
-                }
-            }
-            // (`OP_Close` at the end of the statement: the index cursors in the order of the
-            // list)
-            if plan.indexes.len() >= 2 && !bt.cc_index_order_has(plan.indexes[0].root_pgno) {
-                let roots: Vec<Pgno> = plan.indexes.iter().map(|i| i.root_pgno).collect();
-                bt.cc_index_order(&roots);
-            }
-            let mut idx_refs: [&Value; 17] = [&Value::Null; 17];
-            for idx in &plan.indexes {
-                let k_len = idx.col_slots.len();
-                for (k, &slot) in idx.col_slots.iter().enumerate() {
-                    idx_refs[k] = match slot {
-                        None => &rid_val,
-                        Some(ci) => val_refs[ci],
-                    };
-                }
-                idx_refs[k_len] = &rid_val;
-                encode_value_refs_record_into(&idx_refs[..=k_len], enc, scratch_rec);
-                bt.insert_index(idx.root_pgno, scratch_rec, &idx.orders)?;
-            }
-        }
-
-        encode_value_refs_record_into(&val_refs[..n_cols], enc, scratch_rec);
-        if let Some(leaf) = probed_leaf {
-            bt.insert_table_at_leaf(plan.root_pgno, rowid, scratch_rec, leaf)?;
-        } else if need_dup_check {
-            if !bt.insert_table_unique(plan.root_pgno, rowid, scratch_rec)? {
-                return Err(SqliteError::constraint(
-                    plan.dup_ext_code,
-                    plan.dup_msg.clone(),
-                ));
-            }
-        } else {
-            bt.insert_table(plan.root_pgno, rowid, scratch_rec)?;
-        }
-
-        Ok(rowid)
-    })();
-
-    if plan.has_builtin_jsonb {
-        reclaim_jsonb_scratch(&mut coerced[..n_cols], scratch_jsonb);
-    }
-    run_res
-}
-
 #[cfg(test)]
 thread_local! {
     /// Statements completed by a direct point plan on this thread (test instrumentation).
@@ -19245,9 +18046,7 @@ mod tests {
              CREATE TABLE typed(x REAL NOT NULL DEFAULT 17.5); INSERT INTO typed DEFAULT VALUES;"
         ).unwrap();
         let sql = "PRAGMA main.quick_check(t)";
-        for use_machine in [false, true] {
-            let _switch = if use_machine { vdbe_host::ForceMachine::on() }
-                else { vdbe_host::ForceMachine::off() };
+        for use_machine in [true] {
             let explain = db.prepare("EXPLAIN PRAGMA main.quick_check(t)").unwrap();
             let program = explain.c_program_for_testing().unwrap();
             assert_eq!(program.a_op.len(), 28);
@@ -19291,7 +18090,6 @@ mod tests {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
         use sqliters_vdbe::vdbeaux::P4;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for declared in ["TEXT", "VARCHAR(17)", "CLOB"] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -19323,7 +18121,6 @@ mod tests {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
         use sqliters_vdbe::vdbeaux::P4;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for declared in ["INT", "INTEGER", "NUMERIC"] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -19363,7 +18160,6 @@ mod tests {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
         use sqliters_vdbe::vdbeaux::P4;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for declared in ["REAL", "FLOAT", "DOUBLE PRECISION"] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -19415,7 +18211,6 @@ mod tests {
         use sqliters_vdbe::opcodes::{OP_Affinity, OP_Column, OP_IsType, OP_Next, OP_RealAffinity};
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for declared in ["BLOB", "bLoB"] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -19460,7 +18255,6 @@ mod tests {
         use sqliters_vdbe::opcodes::{OP_IsType, OP_Next};
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for (declared, opcodes, type_tests) in [
             ("BLOB(8)", 28, 0),
             ("BLOB(32)", 28, 0),
@@ -19496,7 +18290,6 @@ mod tests {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
         use sqliters_vdbe::vdbeaux::P4;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for declared in ["", "BLOB ", "BLOB(8) "] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -19531,7 +18324,6 @@ mod tests {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
         use sqliters_vdbe::vdbeaux::P4;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for declared in ["TEXT", "VARCHAR(17)", "CLOB"] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -19571,7 +18363,6 @@ mod tests {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
         use sqliters_vdbe::vdbeaux::P4;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for declared in ["INT", "INTEGER", "NUMERIC"] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -19614,7 +18405,6 @@ mod tests {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
         use sqliters_vdbe::vdbeaux::P4;
 
-        let _switch = vdbe_host::ForceMachine::on();
         for declared in ["REAL", "FLOAT", "DOUBLE PRECISION"] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(&format!(
@@ -19659,7 +18449,6 @@ mod tests {
         use sqliters_vdbe::opcodes::{OP_Column, OP_Gt, OP_Integer};
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
 
-        let _switch = vdbe_host::ForceMachine::on();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE t(x BLOB CHECK (x > 0));
@@ -19701,7 +18490,6 @@ mod tests {
         use sqliters_vdbe::opcodes::{OP_Column, OP_Next, OP_NotNull};
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP;
 
-        let _switch = vdbe_host::ForceMachine::on();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE t(x BLOB CHECK (x IS NOT NULL));

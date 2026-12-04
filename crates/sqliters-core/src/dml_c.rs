@@ -2375,31 +2375,6 @@ fn collect_expr<'a>(e: &'a Expr, abort: &mut bool, subs: &mut Vec<&'a SelectStmt
     subs_of(e, subs);
 }
 
-/// [`dml_stmt_flags`] for the programs of the VDBE compiler (compiler.rs), which only accepts
-/// tables without triggers, foreign keys, CHECK constraints, generated columns, defaults and
-/// partial / expression indexes: the flags then depend on the statement and the table alone.
-pub(crate) fn compiled_dml_flags(db_set: &DatabaseSet, stmt: CompiledDml<'_>) -> StmtFlags {
-    let mut a = Analyzer {
-        db_set,
-        fk_on: false,
-        rec_triggers: false,
-        defer_fks: db_set.c_defer_foreign_keys(),
-        f: StmtFlags::default(),
-        coded_triggers: Vec::new(),
-        coded_fk_actions: Vec::new(),
-        depth: 0,
-        view_stack: Vec::new(),
-        set_null_fk: None,
-        autoinc: Vec::new(),
-    };
-    match stmt {
-        CompiledDml::Insert(i) => a.insert(i, i.or_conflict),
-        CompiledDml::Update(u) => a.update(u, u.or_conflict),
-        CompiledDml::Delete(d) => a.delete(d),
-    }
-    a.f
-}
-
 pub(crate) fn dml_insert_flags_with_defer(
     db_set: &DatabaseSet, ins: &InsertStmt, fk_on: bool, rec_triggers: bool, defer_fks: bool,
 ) -> StmtFlags {
@@ -2418,13 +2393,6 @@ pub(crate) fn dml_insert_flags_with_defer(
     };
     a.insert(ins, ins.or_conflict);
     a.f
-}
-
-/// The statement a VDBE write program is compiled from.
-pub(crate) enum CompiledDml<'a> {
-    Insert(&'a InsertStmt),
-    Update(&'a UpdateStmt),
-    Delete(&'a DeleteStmt),
 }
 
 /// `Parse.isMultiWrite` / `Parse.mayAbort` after C has generated the code of the top-level DML

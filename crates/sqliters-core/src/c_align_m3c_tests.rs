@@ -40,7 +40,6 @@ fn run(conn: &Connection, sql: &[&str]) -> Vec<String> {
 #[test]
 fn m3c_transaction_statements_run_on_the_machine() {
     let conn = Connection::open_in_memory().unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     let before = crate::vdbe_host::machine_runs();
     let out = run(
         &conn,
@@ -86,7 +85,6 @@ fn m3c_transaction_statements_run_on_the_machine() {
 #[test]
 fn m3c_deferred_foreign_keys_hold_commit_and_release() {
     let conn = Connection::open_in_memory().unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     let out = run(
         &conn,
         &[
@@ -117,7 +115,6 @@ fn m3c_busy_commit_leaves_the_transaction_open() {
     let _ = std::fs::remove_file(&path);
     let c1 = Connection::open(&path).unwrap();
     let c2 = Connection::open(&path).unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     c1.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(1);").unwrap();
     assert!(run(&c1, &["BEGIN", "INSERT INTO t VALUES(2)"]).is_empty());
     c2.execute_batch("BEGIN; SELECT count(*) FROM t;").unwrap();
@@ -140,7 +137,6 @@ fn m3c_busy_commit_leaves_the_transaction_open() {
 #[test]
 fn m3c_returning_changes_counted_at_halt() {
     let conn = Connection::open_in_memory().unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     conn.execute_batch("CREATE TABLE t(a INTEGER PRIMARY KEY, b)").unwrap();
     let mut st = conn.prepare("INSERT INTO t(b) VALUES(1),(2) RETURNING a").unwrap();
     assert!(matches!(st.step(), Ok(StepResult::Row(_))));
@@ -234,7 +230,6 @@ fn legacy_update_delete_returning_defers_top_level_changes_until_halt() {
 fn m3c_virtual_table_reads_take_c_plans() {
     let conn = Connection::open_in_memory().unwrap();
     conn.register_module(std::sync::Arc::new(crate::GenerateSeriesModule)).unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     let out = run(
         &conn,
         &[
@@ -287,7 +282,6 @@ fn legacy_pragma_locking_mode_offset_is_reported_at_step() {
 #[test]
 fn d58_rejected_select_gets_c_compile_error() {
     let conn = Connection::open_in_memory().unwrap();
-    let _on = crate::vdbe_host::ForceMachine::on();
     for (sql, ofs) in [
         ("SELECT main.\"a.b\".* FROM (SELECT 1)", 18usize),
         ("SELECT aux.items.* FROM (SELECT 1)", 17),
