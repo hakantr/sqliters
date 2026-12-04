@@ -4804,6 +4804,30 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.runtime.enable_test_functions = enabled;
+        // (the test harness registers its functions with sqlite3_create_function(), as
+        // test_func.c does: C's code generator then finds them like any other function)
+        for (name, lo, hi) in [
+            ("randstr", 2usize, 2usize),
+            ("test_set_subtype", 2, 2),
+            ("test_bad_subtype", 2, 2),
+            ("test_error", 1, 2),
+            ("test_plain_arg_subtype", 1, 1),
+        ] {
+            for argc in lo..=hi {
+                if enabled {
+                    let flags = sqliters_vdbe::builtin_scalar_flags(name, true).unwrap_or(FunctionFlags::INNOCUOUS);
+                    inner.functions.register_scalar(name, Some(argc), flags, move |args| {
+                        let ctx = sqliters_vdbe::VmRuntimeContext {
+                            enable_test_functions: true,
+                            ..sqliters_vdbe::VmRuntimeContext::default()
+                        };
+                        sqliters_vdbe::eval_scalar_function_rt(name, args, &ctx)
+                    });
+                } else {
+                    inner.functions.unregister_scalar(name, Some(argc));
+                }
+            }
+        }
         Ok(())
     }
 
