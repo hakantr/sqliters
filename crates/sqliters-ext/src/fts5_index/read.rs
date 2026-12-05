@@ -214,6 +214,10 @@ impl ChunkCb<'_> {
                         skip_varint(a, &mut p);
                         i = p - off;
                     }
+                    // fts5_index.c:3643 (C fce5d43): the skip may overshoot the chunk.
+                    if i > n_chunk {
+                        return true;
+                    }
                     if *e_state != 0 {
                         append_range(out, a, off + i_start, off + i);
                     }
@@ -488,7 +492,8 @@ impl Fts5Index {
         if let Some(last) = last {
             it.i_leaf_pgno = pgno_last;
             let mut i_off = last.first_rowid_off();
-            if i_off > last.sz_leaf {
+            // fts5_index.c:2534 (C 0bd04ad): `>=`, as the varint below needs a byte.
+            if i_off >= last.sz_leaf {
                 it.leaf = Some(last);
                 return Err(self.corrupt_iter(it));
             }
