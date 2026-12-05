@@ -405,9 +405,7 @@ pub struct Btree {
     /// Index roots in `pTab->pIndex` order, for the tables the statement writes.
     pub(crate) idx_order: Vec<Pgno>,
     /// Per nested program frame: what `vc_frame_pop` puts back.
-    pub(crate) frame_saved: Vec<(u32, Option<Pgno>, usize)>,
-    /// The core is reading rows ahead of C's program (see `pins::VC_SILENT`).
-    pub(crate) c_silent: u32,
+    pub(crate) frame_saved: Vec<(Option<Pgno>, usize)>,
     /// Roots of the b-trees whose scans are delivering rows right now (innermost last).
     pub(crate) read_scans: Vec<Pgno>,
     /// The cursor (index into `vcursors`) the write that is starting goes through: it keeps
@@ -460,7 +458,6 @@ impl Btree {
             wr_roots: Vec::new(),
             idx_order: Vec::new(),
             frame_saved: Vec::new(),
-            c_silent: 0,
             read_scans: Vec::new(),
             vc_keep: usize::MAX,
             cursor_slots: Vec::new(),

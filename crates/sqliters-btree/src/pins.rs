@@ -69,11 +69,6 @@ pub(crate) struct VCursor {
     pub(crate) is_index: bool,
 }
 
-/// Role bit of a cursor whose movements are not C's: the core is reading rows ahead of the
-/// point at which C's program visits them (the scan of a DELETE / UPDATE is replayed later,
-/// see `cscan.rs` of the core). Such a cursor moves over the pages without referencing them.
-pub(crate) const VC_SILENT: u8 = 0x80;
-
 /// Role of the page stack a cursor of the machine lends to a write ([`Btree::vc_lend`]).
 pub(crate) const VC_MACHINE: u8 = 0x7f;
 
@@ -185,13 +180,9 @@ impl Btree {
     }
 
     /// The cursor of a read function of this layer on `root`: a scan that is still delivering
-    /// rows of the same b-tree keeps its own cursor (a second cursor number in C). While the
-    /// engine reads ahead of C's program the cursor is a silent one.
+    /// rows of the same b-tree keeps its own cursor (a second cursor number in C).
     pub(crate) fn vc_open_read(&mut self, root: Pgno) -> usize {
-        let mut role = VC_READ + self.read_scans.iter().filter(|&&r| r == root).count() as u8;
-        if self.c_silent > 0 {
-            role |= VC_SILENT;
-        }
+        let role = VC_READ + self.read_scans.iter().filter(|&&r| r == root).count() as u8;
         self.vc_open(root, role)
     }
 
@@ -201,8 +192,7 @@ impl Btree {
         self.vc_frames.push(self.vcursors.len());
         // (the nested program starts in step with C: what the enclosing statement set up for
         // its own loop does not apply to it)
-        self.frame_saved.push((self.c_silent, self.c_save_position, self.read_scans.len()));
-        self.c_silent = 0;
+        self.frame_saved.push((self.c_save_position, self.read_scans.len()));
         self.c_save_position = None;
     }
 
@@ -210,8 +200,7 @@ impl Btree {
     pub fn vc_frame_pop(&mut self) {
         let base = self.vc_frames.pop().unwrap_or(0);
         self.vc_close_from(base);
-        if let Some((silent, save_pos, n_scans)) = self.frame_saved.pop() {
-            self.c_silent = silent;
+        if let Some((save_pos, n_scans)) = self.frame_saved.pop() {
             self.c_save_position = save_pos;
             self.read_scans.truncate(n_scans);
         }
@@ -220,7 +209,6 @@ impl Btree {
     /// The statement ends (`sqlite3VdbeHalt` → `closeAllCursors`): every cursor gives its
     /// pages back, cursors in the order they were opened, each from the root down.
     pub fn vc_close_all(&mut self) {
-        self.c_silent = 0;
         self.c_save_position = None;
         self.c_defer_idx = false;
         self.c_idx_search_quiet = false;
@@ -350,11 +338,9 @@ impl Btree {
             return;
         }
         let n = self.vcursors[vc].n as usize;
-        if self.vcursors[vc].role & VC_SILENT == 0 {
-            for i in 0..n {
-                let pg = self.vcursors[vc].pages[i];
-                self.pager.unpin_page(pg, self.vcursors[vc].sources[i]);
-            }
+        for i in 0..n {
+            let pg = self.vcursors[vc].pages[i];
+            self.pager.unpin_page(pg, self.vcursors[vc].sources[i]);
         }
         self.vcursors[vc].n = 0;
     }
@@ -402,16 +388,12 @@ impl Btree {
 
     fn vc_pin(&mut self, vc: usize, pgno: Pgno) -> Result<PageSource> {
         let cursor = &self.vcursors[vc];
-        if cursor.role & VC_SILENT != 0 {
-            return Ok(PageSource::CACHE);
-        }
         self.pager.pin_btree_page(pgno, cursor.readonly)
     }
 
     fn vc_page_data(&mut self, vc: usize, pgno: Pgno) -> Result<&[u8]> {
         let cursor = &self.vcursors[vc];
         if self.pager.has_mapped_pages()
-            && cursor.role & VC_SILENT == 0
             && let Some(i) = cursor.pages[..cursor.n as usize].iter().rposition(|&p| p == pgno)
         {
             return self.pager.pinned_page(pgno, cursor.sources[i]);
@@ -430,13 +412,10 @@ impl Btree {
         self.vcursors[vc].seek_rowid = None;
         self.vcursors[vc].seek_key = None;
         if self.vc_live(vc) && self.vcursors[vc].n > 0 {
-            let silent = self.vcursors[vc].role & VC_SILENT != 0;
             while self.vcursors[vc].n > 1 {
                 let i = self.vcursors[vc].n as usize - 1;
                 let pg = self.vcursors[vc].pages[i];
-                if !silent {
-                    self.pager.unpin_page(pg, self.vcursors[vc].sources[i]);
-                }
+                self.pager.unpin_page(pg, self.vcursors[vc].sources[i]);
                 self.vcursors[vc].n -= 1;
             }
             return Ok(());
@@ -549,9 +528,7 @@ impl Btree {
         if c.n > 1 {
             c.n -= 1;
             let pg = c.pages[c.n as usize];
-            if c.role & VC_SILENT == 0 {
-                self.pager.unpin_page(pg, c.sources[c.n as usize]);
-            }
+            self.pager.unpin_page(pg, c.sources[c.n as usize]);
         }
     }
 
@@ -749,9 +726,7 @@ impl Btree {
         c.ix = c.ai[n - 2];
         c.n -= 1;
         let pg = c.pages[n - 1];
-        if c.role & VC_SILENT == 0 {
-            self.pager.unpin_page(pg, c.sources[n - 1]);
-        }
+        self.pager.unpin_page(pg, c.sources[n - 1]);
     }
 
     /// `moveToLeftmost`.
@@ -1313,36 +1288,13 @@ impl Btree {
         }
     }
 
-    /// The core reads rows ahead of C's program (`true`: until the matching `false`; the
-    /// statement end resets it): the read functions of this layer do not move C's cursors.
-    pub fn cc_silent(&mut self, on: bool) {
-        if on {
-            self.c_silent += 1;
-            return;
-        }
-        self.c_silent = self.c_silent.saturating_sub(1);
-        if self.c_silent == 0 {
-            for c in &mut self.vcursors {
-                if c.role & VC_SILENT != 0 {
-                    c.root = 0;
-                    c.n = 0;
-                    c.valid = false;
-                }
-            }
-            let base = self.vc_frames.last().copied().unwrap_or(0);
-            while self.vcursors.len() > base && self.vcursors.last().is_some_and(|c| c.root == 0) {
-                self.vcursors.pop();
-            }
-        }
-    }
-
     /// `OP_SeekRowid` of a point lookup whose own descent takes the references
     /// (`emu_seek_child` at each step, `emu_seek_leaf` on the leaf): the cursor to move, or
-    /// `usize::MAX` when there is nothing left to do — the read functions are silent, or the
+    /// `usize::MAX` when there is nothing left to do — the
     /// cursor knew a row already (the shortcuts of `sqlite3BtreeTableMoveto` then decide, and
     /// the whole seek ran here).
     pub(crate) fn emu_seek_start(&mut self, root: Pgno, rowid: i64) -> Result<usize> {
-        if self.pager.page_count() == 0 || root == 0 || self.c_silent > 0 {
+        if self.pager.page_count() == 0 || root == 0 {
             return Ok(usize::MAX);
         }
         let vc = self.vc_open_read(root);
@@ -1387,7 +1339,7 @@ impl Btree {
     /// page and the cell (checked against the page: the cell there holds `rowid`). `None`:
     /// no cursor is modelled here, or the row was not found by it.
     pub(crate) fn emu_seek_rowid_pos(&mut self, root: Pgno, rowid: i64) -> Result<Option<(Pgno, usize)>> {
-        if self.pager.page_count() == 0 || root == 0 || self.c_silent > 0 {
+        if self.pager.page_count() == 0 || root == 0 {
             return Ok(None);
         }
         let vc = self.vc_open_read(root);
@@ -1548,7 +1500,7 @@ impl Btree {
     /// read cursor at once).
     #[inline]
     pub(crate) fn idx_scan_is_deferred(&self) -> bool {
-        self.c_silent > 0 || self.c_defer_idx
+        self.c_defer_idx
     }
 
     /// An index scan of this layer is over (`first`: the first entry it delivered, `n`: how
