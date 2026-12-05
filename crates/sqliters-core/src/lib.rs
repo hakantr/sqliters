@@ -12957,18 +12957,6 @@ impl Statement {
                     self.c_v1_retained_expiry_diagnostic = true;
                     return Err(inner.legacy_c_step_error_with_diagnostic(inner.c_connection_diagnostic_code));
                 }
-                if self.expired
-                    && self.c_machine_write.is_none()
-                    && self
-                        .stmt
-                        .as_ref()
-                        .is_some_and(|stmt| engine::is_main_rowid_view_update(stmt, &inner.db_set))
-                {
-                    if !expired_before_run {
-                        inner.c_connection_diagnostic_code = ErrorCode::Error;
-                    }
-                    return Err(inner.legacy_c_step_error());
-                }
                 return Err(err);
             }
             if let Err(e) = self.reprepare_in_open_tx(inner) {
