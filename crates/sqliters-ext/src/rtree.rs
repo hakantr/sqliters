@@ -1354,11 +1354,14 @@ impl Rtree {
             if let Some(i_node) = row {
                 // Before setting pChild->pParent, test that we are not creating a loop of
                 // references.
+                // rtree.c:2783 (C 7bc8f5b): also refuse chains longer than the tree is deep.
                 let mut test = leaf;
+                let mut n = 0;
                 while test != NIL && self.nodes[test].i_node != i_node {
                     test = self.nodes[test].parent;
+                    n += 1;
                 }
-                if test == NIL {
+                if test == NIL && n <= self.depth {
                     let parent = self.node_acquire(ctx, i_node, NIL)?;
                     self.nodes[child].parent = parent;
                 }
