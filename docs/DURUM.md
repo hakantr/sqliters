@@ -89,11 +89,13 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d20 koşuyor |
 | `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: Y-10 (NOMEM'de işlemin tamamen geri alınması), Y-14 (VACUUM'un son kopyası backup.c yoluyla, dışlayıcı BEGIN), altyapının engine.rs'ten taşınması | `docs/devir/f25-kabuk.md` | Ajan A4 çalışıyor. 3. tur (VACUUM portu 4d6a129, eski VACUUM kodunun silinmesi 343f732) koordinatör doğrulamasında, d21'den sonra birleştirilecek |
-| `/home/hakan/github/sqliters-fts3` | `fts3` | FTS3/FTS4 portu (F4.4): `ext/fts3/*.c` dosya dosya; gölge tablolar makinede, C'nin kalıcı deyimleriyle | `docs/devir/fts3.md` | Ajan F1 çalışıyor (yeni hat) |
+| `/home/hakan/github/sqliters-fts3` | `fts3` | FTS3/FTS4 portu (F4.4): script hatalarının ayıklanması, yardımcı fonksiyonlar (imleç işaretçisi), porter/unicode61, fts4aux/fts3tokenize, test kancaları, artımlı birleştirme, `content=` | `docs/devir/fts3.md` | Ajan F2 çalışıyor. 1. tur 01f56bb (çekirdek modül, segment yazıcı/okuyucu, sorgu ayrıştırıcı; 12 dosya tam geçiyor) |
 | (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: spellfix, unionvtab/swarmvtab, appendvfs/cksumvfs/carray, nolock, pager1-32.1 (`dbFileSize`), pager1-44.3 | `docs/devir/ajan-tcl.md` | 4. tur bitti (e18d7bd: Y-12 artığı, quota, fuzzer, fileio, `-mxpathname`); koordinatör doğrulamasında, d21'den sonra birleştirilecek |
 | (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): `bind_text`/`bind_blob` NOMEM'i, PmaReader kuyruğu, kullanıcı aggregate bağlamı, faultsim toplamlarının yeniden ölçümü | `docs/devir/bellek-butce.md` | 3. tur birleştirildi (3f5cd52); yuva boşalınca devam |
 
-## Verilen kararlar (son)
+## Verilen kararlar
+
+- **FTS3 yardımcı fonksiyonları (koordinatör, 2026-12-05):** ajan F1 "çekirdeğe FTS5 benzeri dağıtım" için kullanıcı kararı istedi. Karar C'den çıkıyor, kullanıcıya gerek yok: C'de imleç gizli sütundan `sqlite3_result_pointer(…, "fts3cursor")` ile verilir, `xFindFunction` ile aşırı yüklenen fonksiyon onu `sqlite3_value_pointer` ile alır. Port'ta türlü işaretçi değeri (`RuntimePointer`) ve `find_function` zaten var. Yalnız `xColumn`'un işaretçi döndürebilmesi eklenir; FTS'ye özgü çekirdek dağıtımı eklenmez. (son)
 
 - **2026-12-05, bellek ve kaynak güvenceleri: "R+".** Rust'a özgü bellek bütçesi (`try_reserve`, RAII payları, gerçek baytlar, soft/hard sınır), bütçeli noktalar C'nin ayırma yerlerine hizalı. Önceki (b) kararının yerine geçer. Ayrıntı `AGENTS.md` → "Bellek ve kaynak güvenceleri" ve "Bilinçli sapmalar".
   - Etkilenen testler: 22 `malloc*.test`, `do_faultsim_test` kullanan 116 dosya, capi3/memsubsys/mutex/dbstatus/shrink/pcache2 …
