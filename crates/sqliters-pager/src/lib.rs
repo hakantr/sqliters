@@ -6212,6 +6212,22 @@ impl Pager {
             let ps = u64::from(self.header.page_size);
             if let Some(ref pending) = self.pending_byte_copy {
                 self.cache.shadow.clear();
+                if pending.early_truncate {
+                    // backup.c:512-522 (`pgszSrc<pgszDest`): the pages of the old image past the
+                    // new end were made writable (`sqlite3PagerWrite`), so they are dirty and
+                    // `sqlite3PagerCommitPhaseOne(pDestPager, 0, 1)` writes them back unchanged
+                    // before `backupTruncateFile` cuts the file.
+                    let old_ps = u64::from(self.tx_orig_header.page_size);
+                    let old_lock_pg = self.lock_geometry.lock_byte_page(self.tx_orig_header.page_size);
+                    for pgno in (self.page_count + 1)..=self.tx_orig_page_count {
+                        if pgno == old_lock_pg {
+                            continue;
+                        }
+                        if let Some(data) = self.tx_preimages.get(&pgno) {
+                            self.db_file()?.write_at(data, u64::from(pgno - 1) * old_ps)?;
+                        }
+                    }
+                }
                 if let Some((tail_off, ref tail_bytes)) = pending.post_pending_tail {
                     self.db_file()?.write_at(tail_bytes, tail_off)?;
                 }
