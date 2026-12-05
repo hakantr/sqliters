@@ -5963,7 +5963,10 @@ impl Pager {
         let Some(z_super) = super_name else {
             return Ok(());
         };
-        if z_super.is_empty()
+        // (e1c5821, f44e342) `pPager->zJournal==0`: a TEMP database has no filename, so its
+        // journal has no name and is never listed in the super-journal.
+        if self.journal_path.is_none()
+            || z_super.is_empty()
             || self.set_super
             || self.use_wal()
             || matches!(self.journal_mode, JournalMode::Memory | JournalMode::Off)
