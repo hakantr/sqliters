@@ -98,11 +98,11 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
          - başarısız şema değişikliğinden sonra C'nin bellekteki şeması önde kalıyor (ce52ad2);
          - `OP_OpenWrite` `minWriteFileFormat`'ı düşürüyor: DROP COLUMN'un yeniden yazdığı kayıtlar C'nin baytlarıyla (b5f65c3);
          - ADD COLUMN'un `pragma_quick_check` denetimi C yolunda (0d95489, 07c0e07).
-    5. Motorun ALTER'ı (`exec_alter_*`, `rename_*_internal_function`) kalkar. C-01 (`OP_VRename`, `sqlite_check_type`) ve F1.6 (yetkilendirici) kapanınca.
+    5. [x] Motorun ALTER'ı (`exec_alter_*`, `rename_*_internal_function`) kalkar (671dbb5 ile silindi; A9 envanteri doğruladı). Kalan taklit: AST ayrıştırıcısının hatası C'ninkinden önce çıkıyor (altertab2-9.0/9.1), kök nedeni F1.13. C-01 (`OP_VRename`, `sqlite_check_type`) ve F1.6 (yetkilendirici) kapanınca.
   - Deyimler: CREATE TABLE/AS/VIEW/TRIGGER/VIRTUAL TABLE, DROP TABLE/VIEW/INDEX/TRIGGER, ALTER, REINDEX, ANALYZE.
   - Makinede port edilecek opcode'lar: `Destroy`, `DropTable`, `DropIndex`, `DropTrigger`, `ParseSchema` (tam yeniden yükleme ve p5), `CreateBtree` bayrakları, `ReadCookie`, `Expire p1=0`, `VCreate`, `VDestroy`, `VRename`, `LoadAnalysis`, `IFindKey`.
   - İlgili `engine.rs` `exec_*` fonksiyonları silinir.
-- [ ] **F1.4 ATTACH/DETACH ve VACUUM.**
+- [x] **F1.4 ATTACH/DETACH ve VACUUM.** (A9 envanteri: VACUUM `sqlite3RunVacuum` portu ve `execSql` yolu, `vdbe_host/vacuum.rs`; motorun görüntü kurucusu yok. VACUUM yazma sayıları C ile aynı: 8846df5.)
   - [x] ATTACH/DETACH makinede: `codeAttach`'in programı `sqlite_attach`/`sqlite_detach`'i (`attachFunc`/`detachFunc` portları, `engine::attach_func`/`detach_func`) bağlantı bağlamıyla çağırıyor. 98 dosya d4 ile aynı.
   - [x] VACUUM makinede: `sqlite3Vacuum`'un programı (INTO ifadesi, sonra `OP_Vacuum`) çalışıyor. `OP_Vacuum`, `engine::run_vacuum`'u (`sqlite3RunVacuum` girişi) bağlantı bağlamıyla çağırıyor. Yeniden kurma motorun görüntü kurucusunda kalıyor; C'nin `execSql` yolu (`OP_SqlExec`) C-01 ile gelecek. 57 dosya d4 ile aynı.
   - ATTACH/DETACH: attach.c'nin `sqlite_attach`/`sqlite_detach` fonksiyonları.
@@ -131,7 +131,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.
   - [x] auth.c portu (16840df). DML, DDL ve okumalar C yolunda; tekrarlanan hazırlamalar için `cgen::AuthMemo` (902ff46). auth.test 379/379.
-  - [ ] Yetkilendiricili PRAGMA ve ATTACH/DETACH C yolunda; ardından `FunctionListAuthorization` taklidi ve `driver.rs`'in yürüyüşü kalkar.
+  - [x] Yetkilendiricili PRAGMA ve ATTACH/DETACH C yolunda; ardından `FunctionListAuthorization` taklidi ve `driver.rs`'in yürüyüşü kalkar (d2d7bce). Kalan taklit: `AuthMemo` ve `ensure_schemas_loaded_for_prepare` (Y-27).
 - [ ] **F1.7 UTF-16 veritabanları makinede.** "UTF-16 database/key" retleri kalkar.
   - [x] UTF-16 veritabanlarının genel kısıtı kalktı: okuma ve yazma programları makinede.
     - BLOB'lar C'deki gibi veritabanı kodlamasını alıyor (`OP_Blob`, fonksiyon sonuçları, `sqlite3VdbeChangeEncoding`).
@@ -139,10 +139,10 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] Uygulama collation'ı kayıtlı UTF-16 veritabanlarında okuma ve yazma da makinede: fb0a5775. Engel, collation'ın `xDel`'inin önbellekteki programla yaşamasıydı; artık createCollation'daki gibi değiştirme/silme anında ya da bağlantı kapanınca çalışıyor.
 - [ ] **F1.8 Uygulama fonksiyonları ve collation'lar.**
   - [x] `randstr` C'deki gibi koşucunun uygulama fonksiyonu (test_func.c `randStr`); 19 dosyada 44 bin deyim artık C yolunda (sonuçlar değişmedi. Commit mesajındaki savepoint/pragma3 ilerlemesi yanlış atıftı: o fark, dondurulmuş dizinde eksik olan `testfixture`'dan geliyordu).
-  - "needs a collation" retleri kalkar; collation geri çağrı hatası C'deki gibi döner (C-23).
+  - "needs a collation" retleri kalkar (01966d5); collation geri çağrı hatası C'deki gibi döner (C-23, Y-01 kararını bekliyor).
   - Collation'a bağlı sıralama politikası kuralları kalkar.
   - Motor kitaplığında ya da testfixture'da olup C fonksiyon tablosunda olmayan fonksiyonlar `FuncDef` olarak kaydedilir (func.c ve test_func.c karşılığı).
-  - "rtreecheck", `sqlite_rename_*` ve `sqlite_offset` retleri kalkar.
+  - [x] "rtreecheck", `sqlite_rename_*` ve `sqlite_offset` retleri kalkar (A9 envanteri: kodda yok).
 - [ ] **F1.9 Bağlantı ve deyim yaşam döngüsü (main.c, vdbeapi.c, vdbeaux.c).**
   - Motor bağlamının makinenin kullandığı parçaları C'nin `sqlite3`/`Vdbe`/`Btree` durumuna taşınır:
     - `ExecContext`, `StmtTxTracker`, `SqlSavepoint`, `check_deferred_fks`, `commit_all_databases`/`rollback_*`, `c_statement_halt`, vtab savepoint.
@@ -153,6 +153,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] Modüllerin tek deyimlik SELECT/INSERT/UPDATE/DELETE'i ve `PRAGMA data_version`'ı C'nin üreteci + makinede (`vdbe_host::run_module_statement`); program, C'nin modülde sakladığı kalıcı deyim gibi bağlantı durumu değişmedikçe saklanıyor (`cgen::nested_prepare_key`): 4a338b3b. Motorda kalan modül SQL'i yol sayacında "module sql: <tür>".
   - [x] Modüllerin şema deyimleri (xCreate/xDestroy/xRename'in CREATE/DROP/ALTER TABLE'ı) ve şemayı okuyan pragmaları (table_info, index_list, index_info …) da makinede; deyim günlüğünü C'nin iç içe `OP_Transaction`'ı gibi `usesStmtJournal`'a göre açıyor: ee281b5d. Motorda kalan: hazırlama anı etkisi olan pragmalar, çok deyimli metin.
   - [x] SQLITE_SCHEMA'da modül deyimi C'nin `sqlite3_step`'i gibi tazelenen şemada yeniden hazırlanıyor (2d3440b9); hazırlaması başarısız olan modül deyimi C'nin hatasını alıyor, `PRAGMA database_list` makinede (b64ec33b). vtab/rtree/fts5 dosyalarında motorda koşan modül deyimi kalmadı.
+  - [x] Modül deyimlerinin "yalnız sıradan tablolar" denetimi C'nin `SQLITE_PREPARE_NO_VTAB`'ı (build.c:442,465) ile; AST yürüyüşü kalktı (7e202309). Kalan: `ensure_stmt_vtabs_connected` AST yürüyüşü.
   - `vtab.rs` `ExecContext`'ten ayrılır.
   - Modüllerin kendi SQL'i ve gölge tablo G/Ç'si, C'deki gibi aynı bağlantıda normal `prepare`/`step` ile çalışır. `shadow_*_direct` ve `EngineScopedSql` kalkar.
   - Bu, bağlantıya yeniden girişi gerektirir (C-01): fonksiyonlar, vtab'lar, hook'lar, `eval`.
