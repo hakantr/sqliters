@@ -16982,3 +16982,31 @@ fn view_chain_body() {
         assert!(err.to_string().contains("VIEWs and/or subqueries nested too deep"), "{err}");
     }
 }
+
+/// altertab2-9.0/9.1: C raises "all VALUES must have the same number of terms" at parse time
+/// only where sqlite3MultiValues() (insert.c:697) uses the co-routine method (constant rows);
+/// rows that read a column fall back to UNION ALL and fail when the select is resolved.
+/// Expected results are those of the C CLI built from bb144c77.
+#[test]
+fn mismatched_values_rows_fail_where_c_fails() {
+    use sqliters::Connection;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE t1(a,b,c,d)").unwrap();
+    db.execute("CREATE TABLE t2(a,b,c,d,x)").unwrap();
+    // constant rows: parse time (C CREATE TRIGGER fails)
+    let e = db
+        .execute("CREATE TRIGGER r1 AFTER INSERT ON t2 BEGIN SELECT * FROM (VALUES(1,2),(3)); END")
+        .unwrap_err();
+    assert!(e.to_string().contains("all VALUES must have the same number of terms"), "{e}");
+    // rows that read a column: the trigger is created, ALTER (re-parse) fails
+    db.execute(
+        "CREATE TRIGGER AFTER INSERT ON t2 BEGIN SELECT group_conct(123 ORDER BY (SELECT 1 FROM (VALUES(a,'b'),('c')))) FROM t1; END",
+    )
+    .unwrap();
+    let e = db.execute("ALTER TABLE t2 RENAME TO newname").unwrap_err();
+    assert!(
+        e.to_string().contains("error in trigger AFTER: all VALUES must have the same number of terms"),
+        "{e}"
+    );
+}
