@@ -1,0 +1,577 @@
+//! Transaction ends of a connection: `sqlite3RollbackAll()` (main.c), `vdbeCommit()` and the
+//! deferred foreign key checks of `sqlite3VdbeHalt()` (vdbeaux.c), RELEASE of a savepoint (vdbe.c
+//! `OP_Savepoint`).
+
+use std::path::{Path};
+use std::collections::HashMap;
+use std::sync::Arc;
+use sqliters_btree::{Btree, commit_btrees_two_phase};
+use sqliters_pager::{TransactionState};
+use sqliters_types::{ErrorCode, Result, SqliteError, extended};
+use crate::engine::*;
+use crate::engine::{fk_constraint_err, verify_fk_suspects};
+use crate::execution_context::{ExecutionContext};
+use crate::db_set::SchemaInstanceId;
+use crate::schema::{Schema, TableRowKey};
+
+/// Rolls back all active `Read` and `Write` transactions across every slot in `ctx.db_set`
+/// (`sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK)`).
+pub(crate) fn rollback_all_databases(
+    ctx: &mut ExecContext<'_>,
+    reload_schemas_if_changed: bool,
+) -> Result<()> {
+    rollback_all_databases_trip(ctx, reload_schemas_if_changed, extended::SQLITE_ABORT_ROLLBACK)
+}
+
+/// `sqlite3RollbackAll(db, tripCode)`: `trip_code` 0 (SQLITE_OK) saves the cursors of the other
+/// statements instead of tripping them (`sqlite3BtreeRollback`), as `sqlite3VdbeHalt` does for
+/// a statement that fails in autocommit mode.
+pub(crate) fn rollback_all_databases_trip(
+    ctx: &mut ExecContext<'_>,
+    reload_schemas_if_changed: bool,
+    trip_code: i32,
+) -> Result<()> {
+    // main.c `sqlite3RollbackAll`: `db->flags &= ~(SQLITE_DeferFKs|SQLITE_CorruptRdOnly)`.
+    ctx.db_set.set_corrupt_rdonly(false);
+    ctx.db_set.invalidate_all_blobs();
+    let write_only = !*ctx.schema_changed_in_tx;
+    let mut first_err: Option<SqliteError> = None;
+
+    for idx in 0..ctx.db_set.slot_count() {
+        let bit = 1u16.checked_shl(idx as u32).unwrap_or(0);
+        let retain_read = ((ctx.activity.other_read_db_mask & bit) != 0) && write_only;
+        if let Some(ref mut bt) = ctx.db_set.slots_mut()[idx].btree {
+            let res = match bt.transaction_state() {
+                TransactionState::Open => Ok(()),
+                TransactionState::Read => {
+                    let trip_res = if trip_code == 0 {
+                        match bt.save_cursors_for_mutation(None, None) {
+                            Ok(()) => Ok(()),
+                            Err(e) => bt.trip_cursors(e.extended_code, false).and(Err(e)),
+                        }
+                    } else {
+                        bt.trip_cursors(trip_code, write_only)
+                    };
+                    let end_res = if !retain_read {
+                        bt.end_read_if_unused()
+                    } else {
+                        Ok(())
+                    };
+                    end_res.and(trip_res)
+                }
+                TransactionState::Write => {
+                    bt.rollback_with_trip(trip_code, write_only, retain_read)
+                }
+            };
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+    }
+
+    let had_late_drop = ctx.db_set.clear_late_drop_cookie_ahead().is_some();
+    if reload_schemas_if_changed && (*ctx.schema_changed_in_tx || had_late_drop) {
+        // sqlite3RollbackAll(): schemaChange -> sqlite3ResetAllSchemasOfConnection()
+        ctx.db_set.c_reset_all_schemas();
+        for slot in ctx.db_set.slots_mut() {
+            if let Some(ref mut bt) = slot.btree
+                && let Ok(mut fresh) = Schema::load_for_schema(bt, Some(&slot.name))
+            {
+                fresh.rebind_collations(ctx.collations);
+                slot.schema = fresh;
+            }
+        }
+        let _ = ctx.db_set.reconcile_temp_triggers();
+        *ctx.schema_generation += 1;
+        *ctx.v1_expire_generation += 1;
+    }
+
+    crate::vtab::vtab_rollback_all(ctx);
+    // main.c:1551–1553, after xRollback and before the rollback hook.
+    ctx.deferred_fk_suspects.clear();
+    ctx.db_set.set_c_pragma_flags_at_prepare(0, sqliters_codegen::consts::SQLITE_DeferFKs);
+
+    if let Some(e) = first_err {
+        Err(e)
+    } else {
+        Ok(())
+    }
+}
+
+/// OP_AutoCommit ROLLBACK (vdbe.c:4181). SQLite runs the rollback hook
+/// while autocommit is still off, then the caller ends the SQL transaction.
+pub(crate) fn rollback_before_autocommit(ctx: &mut ExecContext<'_>) -> Result<()> {
+    let schema_changed = *ctx.schema_changed_in_tx;
+    let result = rollback_all_databases(ctx, true);
+    if schema_changed && result.is_ok() {
+        ctx.db_set.c_note_explicit_ddl_rollback();
+    }
+    *ctx.rollback_count += 1;
+    *ctx.in_user_btree_tx = false;
+    *ctx.schema_changed_in_tx = false;
+    ctx.deferred_fk_suspects.clear();
+    ctx.mutation_pipeline.clear();
+    ctx.publish();
+    ctx.commit_hooks.invoke_rollback_hook()
+}
+
+/// Whether the commit error leaves the transaction open or already caused a rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitFailureDisposition {
+    /// Transaction remains open (e.g. `FK` constraint failure or `Busy` on `acquire_exclusive_lock`).
+    LeaveOpen,
+    /// Transaction was rolled back across all slots (e.g. `SQLITE_CONSTRAINT_COMMITHOOK` or Phase 1 I/O error).
+    RolledBack,
+}
+
+/// Roll back across all b-trees and expose the autocommit state to the hook.
+fn rollback_failed_commit(ctx: &mut ExecContext<'_>) -> Result<()> {
+    *ctx.explicit_tx = false;
+    *ctx.implicit_savepoint_tx = false;
+    *ctx.in_user_btree_tx = false;
+    let _ = rollback_all_databases(ctx, true);
+    *ctx.schema_changed_in_tx = false;
+    ctx.savepoints.clear();
+    *ctx.rollback_count += 1;
+    ctx.publish();
+    ctx.commit_hooks.invoke_rollback_hook()
+}
+
+fn pager_commit_failure(
+    ctx: &mut ExecContext<'_>,
+    error: SqliteError,
+) -> (SqliteError, CommitFailureDisposition) {
+    // sqlite3VdbeHalt leaves a COMMIT ready to retry only for SQLITE_BUSY.
+    if error.extended_code == ErrorCode::Busy as i32 {
+        return (error, CommitFailureDisposition::LeaveOpen);
+    }
+    // Keep the commit error if rollback also encounters an error.
+    let _ = rollback_failed_commit(ctx);
+    (error, CommitFailureDisposition::RolledBack)
+}
+
+/// Full 6-step multi-database commit coordinator (`vdbeCommit` in `sqlite/src/vdbeaux.c:2940-3190`).
+pub(crate) fn commit_all_databases(
+    ctx: &mut ExecContext<'_>,
+) -> std::result::Result<(), (SqliteError, CommitFailureDisposition)> {
+    // Step 1: Deferred foreign key check (`sqlite3VdbeCheckFkDeferred`).
+    if let Err(fk_err) = check_deferred_fks(ctx) {
+        return Err((fk_err, CommitFailureDisposition::LeaveOpen));
+    }
+
+    let has_active_vtabs = !ctx.db_set.vtab_registry().active_tx_vtabs().is_empty();
+    let need_xcommit = ctx.db_set.any_in_write_transaction() || has_active_vtabs;
+
+    // Step 2: Virtual table pre-commit sync (`sqlite3VtabSync`).
+    if need_xcommit {
+        let enc = ctx.encoding();
+        let sync_res = {
+            let mut exec_svc = ExecutionContext {
+                interrupt_flag: ctx.interrupt_flag,
+                runtime: ctx.runtime,
+                encoding: enc,
+                functions: ctx.functions,
+                collations: ctx.collations,
+                progress: ctx.progress,
+                strict_subtype: ctx.strict_subtype,
+            };
+            exec_svc.vtab_sync_all(ctx.commit_hooks)
+        };
+        if let Err(e) = sync_res {
+            return Err((e, CommitFailureDisposition::LeaveOpen));
+        }
+        // xSync can write ordinary tables. Recheck any deferred references added by it.
+        if let Err(e) = crate::vtab::vtab_sync_all(ctx).and_then(|()| check_deferred_fks(ctx)) {
+            let _ = rollback_failed_commit(ctx);
+            return Err((e, CommitFailureDisposition::RolledBack));
+        }
+    }
+
+    // Step 3: Acquire EXCLUSIVE lock across all write-transaction pagers in `0..nDb` order using
+    // `busy_policy.retry_btree`. If slot `i` returns `Busy`, stop immediately WITHOUT rolling back
+    // so `PendingCommit` preserves already-upgraded `Pending` locks (`attach2-4.10.2`).
+    if need_xcommit {
+        for idx in 0..ctx.db_set.slot_count() {
+            if let Some(ref mut bt) = ctx.db_set.slots_mut()[idx].btree
+                && bt.transaction_state() == TransactionState::Write
+                && let Err(e) = ctx
+                    .busy_policy
+                    .retry_btree(bt, Btree::acquire_exclusive_lock)
+            {
+                return Err(pager_commit_failure(ctx, e));
+            }
+        }
+    }
+
+    // Step 4: Invoke connection commit hook (`xCommitCallback`, `vdbeaux.c:2997-3002`).
+    // Non-zero (`true`) aborts with `SQLITE_CONSTRAINT_COMMITHOOK` and rolls back ALL write transactions!
+    if need_xcommit {
+        ctx.publish();
+        let enc = ctx.encoding();
+        let hook_res = {
+            let mut exec_svc = ExecutionContext {
+                interrupt_flag: ctx.interrupt_flag,
+                runtime: ctx.runtime,
+                encoding: enc,
+                functions: ctx.functions,
+                collations: ctx.collations,
+                progress: ctx.progress,
+                strict_subtype: ctx.strict_subtype,
+            };
+            exec_svc.invoke_commit_hook(ctx.commit_hooks)
+        };
+        if let Err(e) = hook_res {
+            let rb_hook_res = rollback_failed_commit(ctx);
+            if e.code == ErrorCode::Constraint
+                && let Err(rb_err) = rb_hook_res
+            {
+                return Err((rb_err, CommitFailureDisposition::RolledBack));
+            }
+            return Err((e, CommitFailureDisposition::RolledBack));
+        }
+    }
+
+    // Step 5: Atomic two-phase commit across all open `Btree`s (`commit_btrees_two_phase`).
+    let vfs = Arc::clone(ctx.db_set.disk_vfs());
+    let main_db_path = ctx.db_set.main_btree().db_path().map(Path::to_path_buf);
+    let enable_8_3 = ctx.db_set.slots().iter().any(|s| s.enable_8_3_names);
+
+    let mut open_indices = Vec::with_capacity(ctx.db_set.slot_count());
+    let mut retain_reads = Vec::with_capacity(ctx.db_set.slot_count());
+    for (idx, slot) in ctx.db_set.slots().iter().enumerate() {
+        if slot.btree.is_some() {
+            open_indices.push(idx);
+            let bit = 1u16.checked_shl(idx as u32).unwrap_or(0);
+            retain_reads.push((ctx.activity.other_read_db_mask & bit) != 0);
+        }
+    }
+
+    let two_phase_res = {
+        let mut bt_refs: Vec<&mut Btree> = ctx
+            .db_set
+            .slots_mut()
+            .iter_mut()
+            .filter_map(|s| s.btree.as_mut())
+            .collect();
+        commit_btrees_two_phase(
+            vfs.as_ref(),
+            main_db_path.as_deref(),
+            enable_8_3,
+            &mut bt_refs,
+            &retain_reads,
+        )
+    };
+
+    if let Err(e) = two_phase_res {
+        return Err(pager_commit_failure(ctx, e));
+    }
+
+    // Step 6: Virtual table post-commit notification (`sqlite3VtabCommit`).
+    if need_xcommit {
+        let enc = ctx.encoding();
+        {
+            let mut exec_svc = ExecutionContext {
+                interrupt_flag: ctx.interrupt_flag,
+                runtime: ctx.runtime,
+                encoding: enc,
+                functions: ctx.functions,
+                collations: ctx.collations,
+                progress: ctx.progress,
+                strict_subtype: ctx.strict_subtype,
+            };
+            exec_svc.vtab_commit_all(ctx.commit_hooks);
+        }
+        let _ = crate::vtab::vtab_commit_all(ctx);
+    }
+
+    // vdbeaux.c:3447–3449: clear only after the full commit succeeds.
+    ctx.deferred_fk_suspects.clear();
+    ctx.db_set.set_c_pragma_flags_at_prepare(0, sqliters_codegen::consts::SQLITE_DeferFKs);
+    Ok(())
+}
+
+/// Checks all outstanding deferred foreign key suspects (`sqlite3VdbeCheckFkDeferred`).
+pub(crate) fn check_deferred_fks(ctx: &mut ExecContext<'_>) -> Result<()> {
+    // "if( (db->nDeferredCons+db->nDeferredImmCons)==0 ) return SQLITE_OK;" (the counters of
+    // the machine; `> 0`: a statement of the engine's executor does not count, so a machine
+    // statement that resolves its violation can take the sum below zero)
+    if ctx.deferred_fk_suspects.n_deferred_cons + ctx.deferred_fk_suspects.n_deferred_imm_cons > 0 {
+        return Err(fk_constraint_err());
+    }
+    if *ctx.foreign_keys && !ctx.deferred_fk_suspects.is_empty() {
+        let suspects = ctx.deferred_fk_suspects.clone();
+        verify_fk_suspects(ctx, &suspects)?;
+    }
+    Ok(())
+}
+
+/// Executes `COMMIT` (`OP_AutoCommit` with `desiredAutoCommit = 1, iRollback = 0`).
+/// If `acquire_exclusive_lock` returns `ErrorCode::Busy`, leaves the transaction open so it can be retried.
+pub(crate) fn commit_transaction(ctx: &mut ExecContext<'_>) -> Result<()> {
+    if !*ctx.explicit_tx && !*ctx.implicit_savepoint_tx {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            "cannot commit - no transaction is active",
+        ));
+    }
+    if ctx.activity.other_writers > 0 {
+        return Err(SqliteError::new(
+            ErrorCode::Busy,
+            "cannot commit transaction - SQL statements in progress",
+        ));
+    }
+
+    // vdbe.c:4192–4195: check FK before changing autoCommit, then make
+    // autoCommit=1 visible during Halt's xSync/commit/rollback callbacks.
+    check_deferred_fks(ctx)?;
+    let saved_explicit = *ctx.explicit_tx;
+    let saved_implicit = *ctx.implicit_savepoint_tx;
+    *ctx.explicit_tx = false;
+    *ctx.implicit_savepoint_tx = false;
+    ctx.publish();
+
+    // vdbeaux.c `sqlite3VdbeHalt`: `else if( db->flags & SQLITE_CorruptRdOnly ){ rc =
+    // SQLITE_CORRUPT; db->flags &= ~SQLITE_CorruptRdOnly; }` — the commit is not attempted
+    // and the transaction is rolled back (`sqlite3RollbackAll`).
+    if ctx.db_set.corrupt_rdonly() {
+        ctx.db_set.set_corrupt_rdonly(false);
+        let rollback_res = rollback_all_databases(ctx, true);
+        *ctx.rollback_count += 1;
+        *ctx.explicit_tx = false;
+        *ctx.implicit_savepoint_tx = false;
+        *ctx.in_user_btree_tx = false;
+        ctx.savepoints.clear();
+        *ctx.schema_changed_in_tx = false;
+        ctx.deferred_fk_suspects.clear();
+        ctx.publish();
+        rollback_res?;
+        return Err(SqliteError::new(
+            ErrorCode::Corrupt,
+            "database disk image is malformed",
+        ));
+    }
+
+    match commit_all_databases(ctx) {
+        Ok(()) => {
+            *ctx.explicit_tx = false;
+            *ctx.implicit_savepoint_tx = false;
+            *ctx.in_user_btree_tx = false;
+            ctx.savepoints.clear();
+            *ctx.schema_changed_in_tx = false;
+            ctx.deferred_fk_suspects.clear();
+            ctx.publish();
+            Ok(())
+        }
+        Err((err, CommitFailureDisposition::LeaveOpen)) => {
+            *ctx.explicit_tx = saved_explicit;
+            *ctx.implicit_savepoint_tx = saved_implicit;
+            ctx.publish();
+            Err(err)
+        }
+        Err((err, CommitFailureDisposition::RolledBack)) => {
+            *ctx.explicit_tx = false;
+            *ctx.implicit_savepoint_tx = false;
+            *ctx.in_user_btree_tx = false;
+            ctx.savepoints.clear();
+            *ctx.schema_changed_in_tx = false;
+            ctx.deferred_fk_suspects.clear();
+            ctx.publish();
+            Err(err)
+        }
+    }
+}
+
+/// Executes `RELEASE [SAVEPOINT] <name>` (`OP_Savepoint` `SAVEPOINT_RELEASE`).
+pub(crate) fn release_savepoint_op(ctx: &mut ExecContext<'_>, sp_name: &str) -> Result<()> {
+    let Some(pos) = ctx
+        .savepoints
+        .iter()
+        .rposition(|sp| sp.name.eq_ignore_ascii_case(sp_name))
+    else {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("no such savepoint: {sp_name}"),
+        ));
+    };
+    if ctx.activity.other_writers > 0 {
+        return Err(SqliteError::new(
+            ErrorCode::Busy,
+            "cannot release savepoint - SQL statements in progress",
+        ));
+    }
+
+    let is_tx_sp = pos == 0 && ctx.savepoints[0].is_transaction_savepoint;
+    if is_tx_sp {
+        // vdbe.c:4074–4089: a transaction RELEASE temporarily enters
+        // autocommit. A failed Halt restores autoCommit=0 and leaves the
+        // SQL savepoint chain in place even if the Btrees rolled back.
+        check_deferred_fks(ctx)?;
+        let saved_explicit = *ctx.explicit_tx;
+        let saved_implicit = *ctx.implicit_savepoint_tx;
+        let saved_savepoints = ctx.savepoints.clone();
+        *ctx.explicit_tx = false;
+        *ctx.implicit_savepoint_tx = false;
+        ctx.publish();
+        match commit_all_databases(ctx) {
+            Ok(()) => {
+                *ctx.implicit_savepoint_tx = false;
+                *ctx.in_user_btree_tx = false;
+                ctx.savepoints.clear();
+                *ctx.schema_changed_in_tx = false;
+                ctx.deferred_fk_suspects.clear();
+                ctx.mutation_pipeline.clear();
+                ctx.publish();
+                Ok(())
+            }
+            Err((err, CommitFailureDisposition::LeaveOpen)) => {
+                *ctx.explicit_tx = saved_explicit;
+                *ctx.implicit_savepoint_tx = saved_implicit;
+                ctx.publish();
+                Err(err)
+            }
+            Err((err, CommitFailureDisposition::RolledBack)) => {
+                *ctx.explicit_tx = saved_explicit;
+                *ctx.implicit_savepoint_tx = saved_implicit;
+                *ctx.in_user_btree_tx = false;
+                *ctx.savepoints = saved_savepoints;
+                *ctx.schema_changed_in_tx = false;
+                ctx.deferred_fk_suspects.clear();
+                ctx.mutation_pipeline.clear();
+                ctx.publish();
+                Err(err)
+            }
+        }
+    } else {
+        let slot_depth = ctx.savepoints[pos].subsavepoint_depth;
+        for db_slot in ctx.db_set.slots_mut() {
+            if let Some(ref mut bt) = db_slot.btree
+                && bt.transaction_state() == TransactionState::Write
+            {
+                bt.pager_mut().release_subsavepoint(slot_depth)?;
+            }
+        }
+        // vdbe.c OP_Savepoint: the savepoints are destroyed (`db->nSavepoint--`) before
+        // `sqlite3VtabSavepoint(db, SAVEPOINT_RELEASE, ..)` — what a module writes from
+        // xRelease (FTS5 flushes there after a nested savepoint) belongs to the enclosing
+        // level and must not reopen the released one.
+        ctx.savepoints.truncate(pos);
+        crate::vtab::vtab_release_all(ctx, slot_depth)?;
+        Ok(())
+    }
+}
+
+/// Executes a `Read` statement body (`SELECT`, `EXPLAIN`, or read `PRAGMA`) lazily opening `Read`
+/// transactions on referenced `DatabaseSet` slots without ending them prematurely.
+/// vdbe.c `abort_due_to_error`: `if( rc==SQLITE_CORRUPT && db->autoCommit==0 ) db->flags |=
+/// SQLITE_CorruptRdOnly` — the result code without extended bits (a module's
+/// SQLITE_CORRUPT_VTAB does not count). From then on `OP_Transaction` refuses every write
+/// statement with SQLITE_CORRUPT, and COMMIT rolls the transaction back (`sqlite3VdbeHalt`).
+#[inline]
+pub(crate) fn note_corrupt_in_transaction<T>(ctx: &mut ExecContext<'_>, res: &Result<T>) {
+    if let Err(e) = res
+        && e.code == ErrorCode::Corrupt
+        && e.extended_code == ErrorCode::Corrupt as i32
+        && (*ctx.explicit_tx || *ctx.implicit_savepoint_tx)
+    {
+        ctx.db_set.set_corrupt_rdonly(true);
+    }
+}
+
+/// `sqlite3VdbeHalt` → `closeAllCursors`: the statement's cursors give their pages back, before
+/// its statement journal is released and before an autocommit transaction ends.
+pub(crate) fn c_statement_halt(ctx: &mut ExecContext<'_>) {
+    ctx.stmt_tx.exec_depth = ctx.stmt_tx.exec_depth.saturating_sub(1);
+    if ctx.stmt_tx.exec_depth == 0 && ctx.stmt_tx.subprogram_stack.is_empty() {
+        ctx.stmt_tx.c_rowid_seek = None;
+        ctx.stmt_tx.c_rowid_lo = None;
+        ctx.stmt_tx.c_rowid_hi = None;
+        ctx.stmt_tx.reverse_mixed_scan = false;
+        for slot in ctx.db_set.slots_mut() {
+            if let Some(ref mut bt) = slot.btree {
+                bt.statement_end();
+            }
+        }
+    }
+}
+
+/// The deferred foreign key state of the connection: the rows the engine's executor
+/// suspects (checked again at commit) and C's counters `db->nDeferredCons` /
+/// `db->nDeferredImmCons`, which the machine's `OP_FkCounter` keeps. Saved and restored
+/// with the suspects (statement rollback, `SAVEPOINT` / `ROLLBACK TO`), reset with them at
+/// the end of the transaction.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct FkSuspects {
+    pub list: Vec<(SchemaInstanceId, String, TableRowKey, usize)>,
+    /// `db->nDeferredCons`
+    pub n_deferred_cons: i64,
+    /// `db->nDeferredImmCons`
+    pub n_deferred_imm_cons: i64,
+    machine_debts: HashMap<(SchemaInstanceId, u32), (i64, i64)>,
+    machine_schema_generation: Option<u64>,
+    unattributed_machine_count: bool,
+}
+
+impl FkSuspects {
+    /// No suspect, counters at zero (`db->nDeferredCons = 0; db->nDeferredImmCons = 0;`).
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.n_deferred_cons = 0;
+        self.n_deferred_imm_cons = 0;
+        self.machine_debts.clear();
+        self.machine_schema_generation = None;
+        self.unattributed_machine_count = false;
+    }
+
+    pub(crate) fn add_machine_count(
+        &mut self,
+        immediate: bool,
+        count: i64,
+        table: Option<(SchemaInstanceId, u32)>,
+        schema_generation: u64,
+    ) {
+        if immediate {
+            self.n_deferred_imm_cons += count;
+        } else {
+            self.n_deferred_cons += count;
+        }
+        let Some(table) = table else {
+            self.unattributed_machine_count = true;
+            return;
+        };
+        let generation = self.machine_schema_generation.get_or_insert(schema_generation);
+        if *generation != schema_generation {
+            self.unattributed_machine_count = true;
+            return;
+        }
+        let (deferred, deferred_immediate) = self.machine_debts.entry(table).or_default();
+        if immediate {
+            *deferred_immediate += count;
+        } else {
+            *deferred += count;
+        }
+    }
+
+    /// ROLLBACK TO restores both the debt counters and the saved schema.
+    pub(crate) fn restore_machine_schema_generation(&mut self, saved: u64, restored: u64) {
+        if self.machine_schema_generation == Some(saved) {
+            self.machine_schema_generation = Some(restored);
+        }
+    }
+
+}
+
+impl std::ops::Deref for FkSuspects {
+    type Target = Vec<(SchemaInstanceId, String, TableRowKey, usize)>;
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for FkSuspects {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.list
+    }
+}
