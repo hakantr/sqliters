@@ -134,32 +134,34 @@ fn offsets_func(ctx: &mut dyn VTabHostContext, args: &[RuntimeValue]) -> Result<
     Ok(text_result(r))
 }
 
-/// `fts3OptimizeFunc` (fts3.c:3855)
+/// `fts3OptimizeFunc` (fts3.c:3855) with `sqlite3Fts3Optimize` (fts3_write.c:3866). The
+/// SAVEPOINT / RELEASE statements call back into the table's xSavepoint / xRelease (the
+/// table is re-entered, as in C), so its state is not locked while they run.
 fn optimize_func(ctx: &mut dyn VTabHostContext, args: &[RuntimeValue]) -> Result<RuntimeValue> {
     let csr_arc = function_arg("optimize", &args[0])?;
     let csr = lock_csr(&csr_arc);
     let st = Arc::clone(&csr.st);
     drop(csr);
-    let mut p = lock(&st);
-    match optimize(&mut p, ctx)? {
-        true => Ok(RuntimeValue::plain(Value::Text("Index already optimal".to_owned()))),
-        false => Ok(RuntimeValue::plain(Value::Text("Index optimized".to_owned()))),
-    }
-}
-
-/// `sqlite3Fts3Optimize` (fts3_write.c:3866). `Ok(true)` is `SQLITE_DONE`.
-pub(crate) fn optimize(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext) -> Result<bool> {
-    p.exec(ctx, "SAVEPOINT fts3", &[])?;
-    match super::segment::do_optimize(p, ctx) {
+    let exec = |ctx: &mut dyn VTabHostContext, sql: &str| ctx.execute_sql_counted(sql, &[]).map(|_| ()).map_err(super::table::bare_rc);
+    exec(ctx, "SAVEPOINT fts3")?;
+    let r = {
+        let mut p = lock(&st);
+        super::segment::do_optimize(&mut p, ctx)
+    };
+    let done = match r {
         Ok(done) => {
-            p.exec(ctx, "RELEASE fts3", &[])?;
-            Ok(done)
+            exec(ctx, "RELEASE fts3")?;
+            done
         }
         Err(e) => {
-            let _ = p.exec(ctx, "ROLLBACK TO fts3", &[]);
-            let _ = p.exec(ctx, "RELEASE fts3", &[]);
-            Err(e)
+            let _ = exec(ctx, "ROLLBACK TO fts3");
+            let _ = exec(ctx, "RELEASE fts3");
+            return Err(e);
         }
+    };
+    match done {
+        true => Ok(RuntimeValue::plain(Value::Text("Index already optimal".to_owned()))),
+        false => Ok(RuntimeValue::plain(Value::Text("Index optimized".to_owned()))),
     }
 }
 
