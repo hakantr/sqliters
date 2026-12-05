@@ -60,3 +60,8 @@ fn incrblob_write_handles_respect_partial_index_columns_and_no_writer() {
 fn insert_into_a_page_with_corrupt_free_space_fails() {
     run_script("insertfree.test");
 }
+
+#[test]
+fn vdbe_trunk_changes_clear_bindings_readonly_triggers_and_rce_stale() {
+    run_script("vdbetrunk.test");
+}
