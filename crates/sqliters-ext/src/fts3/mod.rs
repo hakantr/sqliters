@@ -6,6 +6,7 @@
 //! `%_segdir`, `%_docsize`, `%_stat`) are read and written through SQL run on the host.
 #![forbid(unsafe_code)]
 
+mod aux;
 mod eval;
 mod expr;
 mod segment;
@@ -19,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sqliters_types::{
     ErrorCode, Result, ShadowHint, SqliteError, VTabConfigOption, VTabConstraintOp,
     VTabHostContext, VTabIndexInfo, VTabRiskFlags, VTabUpdateOperation, Value, VirtualCursor,
-    VirtualTable, VirtualTableModule, SQLITE_INDEX_SCAN_UNIQUE,
+    VirtualTable, VirtualTableModule, RuntimeValue, VTabScalarFunction, SQLITE_INDEX_SCAN_UNIQUE,
 };
 
 use self::eval::{Eval, eval_start};
@@ -608,7 +609,7 @@ impl Fts3Vtab {
         let zs = String::from_utf8_lossy(&z).into_owned();
         let lower = zs.to_ascii_lowercase();
         if lower == "optimize" {
-            segment::do_optimize(p, ctx).map(|_| ())
+            aux::optimize(p, ctx).map(|_| ())
         } else if lower == "flush" {
             p.pending_terms_flush(ctx)
         } else {
@@ -740,7 +741,8 @@ impl VirtualTable for Fts3Vtab {
     }
 
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
-        Ok(Box::new(Fts3Csr {
+        let n_col = lock(&self.st).az_column.len();
+        Ok(Box::new(Fts3CsrHandle { n_col, csr: Arc::new(Mutex::new(Fts3Csr {
             st: Arc::clone(&self.st),
             e_search: 0,
             is_eof: false,
@@ -755,7 +757,19 @@ impl VirtualTable for Fts3Vtab {
             cur_row: None,
             require_seek: false,
             has_expr: false,
-        }))
+            mi_format: None,
+            mi_global: Vec::new(),
+            n_phrase: 0,
+        })) }))
+    }
+
+    /// `fts3FindFunctionMethod` (fts3.c:3907)
+    fn has_scalar_overloads(&self) -> bool {
+        true
+    }
+
+    fn find_function(&self, name: &str, _n_arg: usize) -> Option<VTabScalarFunction> {
+        aux::find_function(&self.st, name)
     }
 
     /// `sqlite3Fts3UpdateMethod` (fts3_write.c:3822)
@@ -990,6 +1004,52 @@ struct Fts3Csr {
     /// `isRequireSeek`
     require_seek: bool,
     has_expr: bool,
+    /// `pMIBuffer->zMatchinfo`, the global values (`aMI`) and `nPhrase` of matchinfo()
+    mi_format: Option<Vec<u8>>,
+    mi_global: Vec<u32>,
+    n_phrase: usize,
+}
+
+/// The cursor SQL sees: the state is shared with the `"fts3cursor"` pointer of the hidden
+/// column, which the auxiliary functions take back.
+struct Fts3CsrHandle {
+    n_col: usize,
+    csr: Arc<Mutex<Fts3Csr>>,
+}
+
+impl Fts3CsrHandle {
+    fn g(&self) -> MutexGuard<'_, Fts3Csr> {
+        self.csr.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl VirtualCursor for Fts3CsrHandle {
+    fn filter(&mut self, ctx: &mut dyn VTabHostContext, idx_num: i32, idx_str: Option<&str>, args: &[Value]) -> Result<()> {
+        self.g().filter(ctx, idx_num, idx_str, args)
+    }
+    fn next(&mut self) -> Result<()> {
+        self.g().next()
+    }
+    fn eof(&self) -> bool {
+        self.g().eof()
+    }
+    fn rowid(&self) -> Result<i64> {
+        self.g().rowid()
+    }
+    fn column(&self, col_idx: usize) -> Result<Value> {
+        self.g().column(col_idx)
+    }
+    fn column_ctx(&mut self, ctx: &mut dyn VTabHostContext, col_idx: usize) -> Result<Value> {
+        self.g().column_ctx(ctx, col_idx)
+    }
+    /// `sqlite3_result_pointer(pCtx, pCsr, "fts3cursor", 0)` (fts3.c:3535)
+    fn column_pointer(&self, col_idx: usize) -> Option<sqliters_types::RuntimePointer> {
+        if col_idx == self.n_col {
+            RuntimeValue::with_pointer(aux::CURSOR_TAG, Arc::clone(&self.csr)).pointer().cloned()
+        } else {
+            None
+        }
+    }
 }
 
 impl Fts3Csr {
@@ -1013,7 +1073,7 @@ impl Fts3Csr {
     }
 }
 
-impl VirtualCursor for Fts3Csr {
+impl Fts3Csr {
     /// `fts3FilterMethod` (fts3.c:1975)
     fn filter(&mut self, ctx: &mut dyn VTabHostContext, idx_num: i32, idx_str: Option<&str>, args: &[Value]) -> Result<()> {
         let mut p = lock(&self.st);
@@ -1050,6 +1110,10 @@ impl VirtualCursor for Fts3Csr {
         self.has_expr = false;
         self.lang = 0;
         self.n_write = p.n_write;
+        // fts3ClearCursor: sqlite3Fts3MIBufferFree(pCsr->pMIBuffer)
+        self.mi_format = None;
+        self.mi_global.clear();
+        self.n_phrase = 0;
         fn docid_range(v: Option<&Value>, default: i64) -> i64 {
             match v {
                 Some(Value::Integer(i)) => *i,

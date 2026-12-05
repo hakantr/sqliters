@@ -55,6 +55,9 @@ pub(crate) struct Phrase {
     /// the bytes of the list (with its 0x00 terminator unless trimmed by NEAR)
     pub poslist: Vec<u8>,
     pub has_list: bool,
+    /// `pOrPoslist` (offset into `doclist.a_all`) and `iOrDocid`
+    pub or_poslist: Option<usize>,
+    pub or_docid: i64,
 }
 
 /// `Fts3Expr`
@@ -69,6 +72,9 @@ pub(crate) struct Fts3Expr {
     pub i_docid: i64,
     pub b_eof: bool,
     pub b_start: bool,
+    /// `aMI` (3 values per column), `iPhrase`
+    pub a_mi: Option<Vec<u32>>,
+    pub i_phrase: i32,
 }
 
 /// An expression: nodes and the index of the root.

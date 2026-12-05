@@ -275,6 +275,31 @@ impl SegReader {
     }
 }
 
+/// `sqlite3Fts3DoclistNext` (fts3.c:4709)
+pub(crate) fn doclist_next(desc_idx: bool, a: &[u8], iter: &mut Option<usize>, docid: &mut i64, eof: &mut bool) {
+    match *iter {
+        None => {
+            let (v, n) = get_varint(a, 0);
+            *docid = v;
+            *iter = Some(n);
+        }
+        Some(mut p) => {
+            poslist_copy(None, a, &mut p);
+            while p < a.len() && a[p] == 0 {
+                p += 1;
+            }
+            if p >= a.len() {
+                *eof = true;
+            } else {
+                let (v, n) = get_varint(a, p);
+                p += n;
+                *docid = docid.wrapping_add(if desc_idx { v.wrapping_neg() } else { v });
+            }
+            *iter = Some(p);
+        }
+    }
+}
+
 /// `sqlite3Fts3DoclistPrev` (fts3.c:2850)
 pub(crate) fn doclist_prev(
     desc_idx: bool,

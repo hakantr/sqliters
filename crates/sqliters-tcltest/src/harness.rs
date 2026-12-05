@@ -494,6 +494,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("install_malloc_faultsim", "noop_zero"),
     ("database_never_corrupt", "noop_zero"),
     ("database_may_be_corrupt", "noop_zero"),
+    ("sqlite3_fts3_may_be_corrupt", "fts3_may_be_corrupt"),
     ("extra_schema_checks", "extra_schema_checks"),
     ("sqlite3_sleep", "sqlite3_sleep"),
     ("sqlite3_global_recover", "sqlite3_global_recover"),
@@ -4373,6 +4374,20 @@ fn dispatch_host_builtin(
             Ok("-1".to_string())
         }
         "noop_zero" => Ok("0".to_string()),
+        // fts3_test.c fts3_may_be_corrupt: sqlite3_fts3_may_be_corrupt ?BOOLEAN?
+        "fts3_may_be_corrupt" => {
+            static FTS3_MAY_BE_CORRUPT: AtomicBool = AtomicBool::new(true);
+            match args {
+                [] => {}
+                [value] => {
+                    let new = parse_tcl_bool(value).map_err(TclControl::Error)?;
+                    let old = FTS3_MAY_BE_CORRUPT.swap(new, Ordering::SeqCst);
+                    return Ok(i32::from(old).to_string());
+                }
+                _ => return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?BOOLEAN?\""))),
+            }
+            Ok(i32::from(FTS3_MAY_BE_CORRUPT.load(Ordering::SeqCst)).to_string())
+        }
         _ => Err(TclControl::Error(format!(
             "invalid command name \"{invoked_name}\""
         ))),

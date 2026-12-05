@@ -216,6 +216,18 @@ fn register_builtin_extension_functions(
         }),
     );
 
+    // The auxiliary functions of FTS3 (sqlite3Fts3Init: `sqlite3_overload_function(db,
+    // "snippet", -1)`, "offsets" 1, "matchinfo" 1 and 2, "optimize" 1): called with a column of
+    // an FTS3 table as first argument `xFindFunction` of the table replaces them.
+    for (name, n_arg) in [("offsets", 1), ("matchinfo", 1), ("matchinfo", 2), ("optimize", 1)] {
+        functions.register_scalar(name, Some(n_arg), FunctionFlags::NONE, move |_args| {
+            Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("unable to use function {name} in the requested context"),
+            ))
+        });
+    }
+
     // The auxiliary functions of FTS5 (`sqlite3_overload_function`): called with a column
     // of an FTS5 table as first argument they run on that table's cursor (the engine
     // dispatches those calls, `fts5ApiCallback`); anywhere else they are not usable.

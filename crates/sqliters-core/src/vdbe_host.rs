@@ -1919,6 +1919,17 @@ impl VdbeHost for WriteHost<'_, '_> {
         crate::vtab::catch_callback_panic("vtab xNext", || cur.next_ctx(&mut host_ctx))
     }
 
+    fn vtab_scalar_call(&mut self, callback: &sqliters_types::VTabScalarFunction, args: &[RuntimeValue]) -> Result<RuntimeValue> {
+        match callback.host_target() {
+            Some((db, table)) => {
+                let (db, table) = (db.to_owned(), table.to_owned());
+                let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &table);
+                callback.call_with_host(&mut host_ctx, args)
+            }
+            None => callback.call(args),
+        }
+    }
+
     fn vtab_column_skips_nochange(&self, vt: &P4Vtab, i_col: usize) -> bool {
         // fts5ColumnMethod: "if( !sqlite3_vtab_nochange(pCtx) && pConfig->eContent!=
         // FTS5_CONTENT_NONE )" for a column below nCol (the hidden table and rank columns are

@@ -422,7 +422,7 @@ impl Eval {
     }
 
     /// `fts3EvalTestExpr` (fts3.c:3495) without deferred tokens.
-    fn test_expr(&self, t: &mut ExprTree, e: usize, i_prev_id: i64) -> bool {
+    pub(crate) fn test_expr(&self, t: &mut ExprTree, e: usize, i_prev_id: i64) -> bool {
         match t.nodes[e].e_type {
             FTSQUERY_NEAR | FTSQUERY_AND => {
                 let l = t.nodes[e].left.unwrap();
