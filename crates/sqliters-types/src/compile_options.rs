@@ -1,7 +1,6 @@
 //! Diagnostic profile of the pinned SQLite 3.54.1 C reference build.
 //! COMPILER describes that compatibility target; the Rust toolchain is pinned separately.
 
-#[cfg(not(feature = "dbpage-vtab"))]
 pub const SQLITE_REFERENCE_COMPILE_OPTIONS: &[&str] = &[
     "ATOMIC_INTRINSICS=1",
     "COMPILER=gcc-15.2.0",
@@ -19,50 +18,6 @@ pub const SQLITE_REFERENCE_COMPILE_OPTIONS: &[&str] = &[
     "DEFAULT_WAL_SYNCHRONOUS=2",
     "DEFAULT_WORKER_THREADS=0",
     "DIRECT_OVERFLOW_READ",
-    "MALLOC_SOFT_LIMIT=1024",
-    "MAX_ATTACHED=10",
-    "MAX_COLUMN=2000",
-    "MAX_COMPOUND_SELECT=500",
-    "MAX_DEFAULT_PAGE_SIZE=8192",
-    "MAX_EXPR_DEPTH=1000",
-    "MAX_FUNCTION_ARG=1000",
-    "MAX_LENGTH=1000000000",
-    "MAX_LIKE_PATTERN_LENGTH=50000",
-    "MAX_MMAP_SIZE=0x1000000000",
-    "MAX_PAGE_COUNT=0xfffffffe",
-    "MAX_PAGE_SIZE=65536",
-    "MAX_SCHEMA=10000000",
-    "MAX_SQL_LENGTH=1000000000",
-    "MAX_TRIGGER_DEPTH=1000",
-    "MAX_VARIABLE_NUMBER=32766",
-    "MAX_VDBE_OP=250000000",
-    "MAX_WORKER_THREADS=8",
-    "MUTEX_PTHREADS",
-    "SYSTEM_MALLOC",
-    "TEMP_STORE=1",
-    "THREADSAFE=1",
-];
-
-/// The same with `SQLITE_ENABLE_DBPAGE_VTAB` (the `dbpage-vtab` feature).
-#[cfg(feature = "dbpage-vtab")]
-pub const SQLITE_REFERENCE_COMPILE_OPTIONS: &[&str] = &[
-    "ATOMIC_INTRINSICS=1",
-    "COMPILER=gcc-15.2.0",
-    "DEFAULT_AUTOVACUUM",
-    "DEFAULT_CACHE_SIZE=-2000",
-    "DEFAULT_FILE_FORMAT=4",
-    "DEFAULT_JOURNAL_SIZE_LIMIT=-1",
-    "DEFAULT_MMAP_SIZE=0",
-    "DEFAULT_PAGE_SIZE=4096",
-    "DEFAULT_PCACHE_INITSZ=20",
-    "DEFAULT_RECURSIVE_TRIGGERS",
-    "DEFAULT_SECTOR_SIZE=4096",
-    "DEFAULT_SYNCHRONOUS=2",
-    "DEFAULT_WAL_AUTOCHECKPOINT=1000",
-    "DEFAULT_WAL_SYNCHRONOUS=2",
-    "DEFAULT_WORKER_THREADS=0",
-    "DIRECT_OVERFLOW_READ",
-    "ENABLE_DBPAGE_VTAB",
     "MALLOC_SOFT_LIMIT=1024",
     "MAX_ATTACHED=10",
     "MAX_COLUMN=2000",
@@ -131,7 +86,7 @@ pub fn fts3_tokenizer_option() -> bool {
 // `fts5`, `rtree`, `dbstat-vtab` and `math-functions` features; the reference shell
 // `sqlite3_ext` has all four, the bare `sqlite3` none). The Tcl test binaries switch them on
 // at start as testfixture has them, as the FTS3 options.
-const EXT_BITS: [(&str, u8); 6] = [
+const EXT_BITS: [(&str, u8); 7] = [
     ("ENABLE_FTS5", 1),
     ("ENABLE_RTREE", 2),
     ("ENABLE_DBSTAT_VTAB", 4),
@@ -140,24 +95,28 @@ const EXT_BITS: [(&str, u8); 6] = [
     ("ENABLE_GEOPOLY", 16),
     // SQLITE_ENABLE_CARRAY (src/carray.c, part of the core in C)
     ("ENABLE_CARRAY", 32),
+    // SQLITE_ENABLE_DBPAGE_VTAB (src/dbpage.c; bit 6 is SERIES_CONSTRAINT_VERIFY, not listed)
+    ("ENABLE_DBPAGE_VTAB", 128),
 ];
 static EXT_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
     (cfg!(feature = "fts5") as u8)
         | ((cfg!(feature = "rtree") as u8) << 1)
         | ((cfg!(feature = "dbstat-vtab") as u8) << 2)
-        | ((cfg!(feature = "math-functions") as u8) << 3),
+        | ((cfg!(feature = "math-functions") as u8) << 3)
+        | ((cfg!(feature = "geopoly") as u8) << 4)
+        | ((cfg!(feature = "carray") as u8) << 5)
+        | ((cfg!(feature = "dbpage-vtab") as u8) << 7),
 );
-// (GEOPOLY and CARRAY are not set by their Cargo features: a workspace build unifies the
-// features the Tcl binaries need into every crate. The embedder switches them on with
-// `set_geopoly_option` / `set_carray_option`, as the Tcl harness does.)
+// (The Tcl binaries build only the code (`geopoly-code`, `carray-code` of sqliters-core) and
+// switch the options on with `set_geopoly_option` / `set_carray_option`.)
 
 /// Sets the `ENABLE_FTS5`, `ENABLE_RTREE`, `ENABLE_DBSTAT_VTAB` and `ENABLE_MATH_FUNCTIONS`
 /// options of this build.
 pub fn set_ext_options(fts5: bool, rtree: bool, dbstat: bool, math: bool) {
     let v = u8::from(fts5) | (u8::from(rtree) << 1) | (u8::from(dbstat) << 2) | (u8::from(math) << 3);
-    // (the GEOPOLY bit is not one of the four: it keeps its value)
+    // (the other bits keep their value)
     let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
-        Some((old & 112) | v)
+        Some((old & !15) | v)
     });
 }
 
@@ -167,6 +126,19 @@ pub fn set_geopoly_option(geopoly: bool) {
     let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
         Some((old & !16) | (u8::from(geopoly) << 4))
     });
+}
+
+/// Sets the `ENABLE_DBPAGE_VTAB` option of this build (the Tcl test binaries switch it on at
+/// start, as testfixture has it).
+pub fn set_dbpage_option(on: bool) {
+    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+        Some((old & !128) | (u8::from(on) << 7))
+    });
+}
+
+/// `SQLITE_ENABLE_DBPAGE_VTAB`
+pub fn dbpage_enabled() -> bool {
+    EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 128 != 0
 }
 
 /// `SQLITE_ENABLE_FTS5`

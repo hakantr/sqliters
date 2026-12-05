@@ -374,7 +374,7 @@ impl VTabRegistry {
             reg.register_module(Arc::new(RTreeModule::new_f32()));
             reg.register_module(Arc::new(RTreeModule::new_i32()));
             // sqlite3_geopoly_init() runs last in sqlite3RtreeInit (rtree.c:4436)
-            #[cfg(feature = "geopoly")]
+            #[cfg(feature = "geopoly-code")]
             if sqliters_types::geopoly_enabled() {
                 reg.register_module(Arc::new(sqliters_ext::rtree::geopoly::GeopolyModule));
             }
@@ -436,7 +436,7 @@ impl VTabRegistry {
             "jsonb_each" => Arc::new(JsonbEachModule),
             "jsonb_tree" => Arc::new(JsonbTreeModule),
             // build.c:452: sqlite3CarrayRegister() when "carray" is looked up as a table
-            #[cfg(feature = "carray")]
+            #[cfg(feature = "carray-code")]
             "carray" if sqliters_types::carray_enabled() => Arc::new(sqliters_ext::CarrayModule),
             _ => {
                 let pragma = PragmaVTabModule::try_for_module_name(name)?;

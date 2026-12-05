@@ -368,7 +368,7 @@ fn register_builtin_extension_functions(
 
         // sqlite3_geopoly_init() (rtree.c:4436, SQLITE_ENABLE_GEOPOLY): the geopoly_*()
         // functions, then the aggregate geopoly_group_bbox()
-        #[cfg(feature = "geopoly")]
+        #[cfg(feature = "geopoly-code")]
         if sqliters_types::geopoly_enabled() {
             use sqliters_ext::rtree::geopoly;
             for &(name, n_arg, pure) in geopoly::GEOPOLY_FUNCS.iter() {
@@ -397,11 +397,11 @@ fn register_builtin_extension_functions(
 }
 
 /// `geopoly_group_bbox(X)` (`geopolyBBoxStep` / `geopolyBBoxFinal`)
-#[cfg(feature = "geopoly")]
+#[cfg(feature = "geopoly-code")]
 #[derive(Default)]
 struct GeopolyGroupBBox(sqliters_ext::rtree::geopoly::GeoBBox);
 
-#[cfg(feature = "geopoly")]
+#[cfg(feature = "geopoly-code")]
 impl execution_context::WindowAggregateInstance for GeopolyGroupBBox {
     fn step(&mut self, args: &[RuntimeValue]) -> Result<()> {
         self.0.step(&args[0]);
