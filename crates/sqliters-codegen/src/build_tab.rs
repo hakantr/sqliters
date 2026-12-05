@@ -111,6 +111,19 @@ pub(crate) fn sqlite3_two_part_name(p: &mut Parse, name1: &Token, name2: &Token,
     }
 }
 
+/// `sqlite3Config.bExtraSchemaChecks` (global.c:245, `SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS`):
+/// on by default, one setting for the process.
+static EXTRA_SCHEMA_CHECKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets `sqlite3Config.bExtraSchemaChecks`.
+pub fn set_extra_schema_checks(on: bool) {
+    EXTRA_SCHEMA_CHECKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn extra_schema_checks() -> bool {
+    EXTRA_SCHEMA_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `sqlite3CheckObjectName(pParse, zName, zType, zTblName, zDb)`: this routine is used to check
 /// if the UTF-8 string zName is a legal unqualified name for a new schema object (table, index,
 /// view or trigger) of schema `z_db`. While the schema is loaded, the name, type and table name
@@ -119,7 +132,7 @@ pub(crate) fn sqlite3_two_part_name(p: &mut Parse, name1: &Token, name2: &Token,
 /// reserved.
 pub(crate) fn sqlite3_check_object_name(p: &mut Parse, z_name: &str, z_type: &str, z_tbl_name: &str, z_db: &str) -> bool {
     // "if( sqlite3WritableSchema(db) || db->init.imposterTable || !sqlite3Config.bExtraSchemaChecks )"
-    if ((p.db.flags & SQLITE_WriteSchema) != 0 && (p.db.flags & SQLITE_Defensive) == 0) || p.init_imposter {
+    if ((p.db.flags & SQLITE_WriteSchema) != 0 && (p.db.flags & SQLITE_Defensive) == 0) || p.init_imposter || !extra_schema_checks() {
         // Skip these error checks for writable_schema=ON
         return false;
     }
@@ -2105,7 +2118,7 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
             // pData->mxPage && pData->mxPage>0) ){ if( sqlite3Config.bExtraSchemaChecks ){
             // corruptSchema(pData, argv, "invalid rootpage"); } }"
             let mx = p.init_check.as_ref().map_or(0, |c| c.mx_page);
-            if mx > 0 && row.rootpage > mx {
+            if mx > 0 && row.rootpage > mx && extra_schema_checks() {
                 corrupt_schema(p, row, Some("invalid rootpage"));
             }
         }
@@ -2169,7 +2182,11 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
             if ix.is_null() {
                 corrupt_schema(p, row, Some("orphan index"));
             } else if row.rootpage < 2 || (mx > 0 && row.rootpage > mx) {
-                corrupt_schema(p, row, Some("invalid rootpage"));
+                if extra_schema_checks() {
+                    corrupt_schema(p, row, Some("invalid rootpage"));
+                } else {
+                    p.idxm(ix).tnum = row.rootpage;
+                }
             } else {
                 p.idxm(ix).tnum = row.rootpage;
             }

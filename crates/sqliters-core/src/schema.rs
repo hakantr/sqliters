@@ -211,6 +211,7 @@ static EXTRA_SCHEMA_CHECKS: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// sqlite3InitCallback).
 pub fn set_extra_schema_checks(on: bool) {
     EXTRA_SCHEMA_CHECKS.store(on, std::sync::atomic::Ordering::Relaxed);
+    sqliters_codegen::build_tab::set_extra_schema_checks(on);
 }
 
 pub(crate) fn extra_schema_checks() -> bool {
