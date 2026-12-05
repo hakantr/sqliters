@@ -14,6 +14,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
+- **Koşan tam denetim:** d21 (`cde4ab7`): motor 2. tur, bellek 2.–3. tur, testfixture 3. tur birleşik.
 - **Son tam denetim:** d20 (`d94f3cd`): 900 dosya C ile tam eşit (d19: 887), kayıp yok; `cargo test` 102 (33 yeni: bellek bütçesi durumunun paralel betiklere sızması, bellek hattında). Ardından birleştirilenler: motor 2. tur (d255760), bellek 2. dilim (29ffa53), testfixture 3. tur (f8ebc01); doğrulama d21. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`.
 - **Önceki tam denetim:** d19 (`9c4a881`, testfixture hattının ilk turu birleşik): 887 dosya C ile tam eşit (rd2: 878); gerileme yok (önceki script hataları ilerledi); CLI betikleri rd2 ile aynı; `cargo test` 69: iki yeni = Y-11 (crate grafiği), biri düzeldi. Süre toplamı 24728 sn (iki ajan aynı anda çalışıyordu). Ardından birleştirilenler: motor hattı 1. tur (e3f9b8f), bellek bütçesi 1. dilim (1631136), testfixture 2. tur (e027a73); doğrulama d20.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
@@ -88,8 +89,8 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d20 koşuyor |
 | `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: VACUUM portu (`sqlite3RunVacuum`), Y-10 (NOMEM'de geri alma), altyapının engine.rs'ten taşınması ve motor dosyalarının silinmesi | `docs/devir/f25-kabuk.md` | Ajan A3 çalışıyor (2. tur 42745ac: kalıcı modül deyimleri, blob G/Ç; d20'den sonra birleştirilecek) |
-| `/home/hakan/github/sqliters-wt` | `bellek-butce` | Bellek bütçesi (R+): zeroblob/`MEM_Zero`/`nZero`, walvfs gerilemesi, sıralayıcı okuyucu tamponları, aMemory, CACHE_USED, bağlantı sayacı, release ölçümü | `docs/devir/bellek-butce.md` | Ajan C3 çalışıyor (2. dilim 29ffa53 d20'den sonra birleştirilecek) |
-| (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: quota, ext/misc uzantıları, `-mxpathname`, nolock/immutable URI | `docs/devir/ajan-tcl.md` | 3. tur bitti (Y-11 caa8216, Y-12 720c31d); d20'den sonra birleştirilecek; yuva boşalınca devam |
+| `/home/hakan/github/sqliters-wt` | `ajan-tcl` | testfixture: Y-12 artığı (G/Ç hatasında `lastErrno`, uyarılar), quota, ext/misc uzantıları, `-mxpathname`, nolock/immutable URI | `docs/devir/ajan-tcl.md` | Ajan B4 çalışıyor |
+| (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): `bind_text`/`bind_blob` NOMEM'i, PmaReader kuyruğu, kullanıcı aggregate bağlamı, faultsim toplamlarının yeniden ölçümü | `docs/devir/bellek-butce.md` | 3. tur bitti, birleştirildi (3f5cd52); yuva boşalınca devam |
 
 ## Verilen kararlar (son)
 
