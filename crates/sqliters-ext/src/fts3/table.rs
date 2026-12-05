@@ -10,7 +10,7 @@ use sqliters_types::{
     ErrorCode, Result, ShadowHint, SqliteError, VTabHostContext, Value, extended,
 };
 
-use super::tokenizer::{Tokenizer, TokenizerRegistry};
+use super::tokenizer::Tokenizer;
 use super::util::*;
 
 pub(crate) const FTS3_MERGE_COUNT: i32 = 16;
@@ -19,6 +19,7 @@ pub(crate) const FTS3_SEGDIR_MAXLEVEL: i64 = 1024;
 pub(crate) const FTS3_SEGCURSOR_PENDING: i32 = -1;
 pub(crate) const FTS3_SEGCURSOR_ALL: i32 = -2;
 pub(crate) const FTS_STAT_DOCTOTAL: i64 = 0;
+pub(crate) const FTS_STAT_INCRMERGEHINT: i64 = 1;
 pub(crate) const FTS_STAT_AUTOINCRMERGE: i64 = 2;
 /// `sizeof(Fts3HashElem)` on a 64-bit build: next, prev, data, pKey, int nKey.
 const SIZEOF_HASH_ELEM: i64 = 40;
@@ -53,7 +54,6 @@ pub(crate) struct Fts3Table {
     pub az_column: Vec<String>,
     pub ab_notindexed: Vec<bool>,
     pub tokenizer: Arc<dyn Tokenizer>,
-    pub registry: Arc<TokenizerRegistry>,
     pub content_tbl: Option<String>,
     pub languageid: Option<String>,
     pub n_autoincrmerge: i32,
@@ -153,9 +153,10 @@ impl Fts3Table {
         format!("{}.{}", sq(&self.db), sq(&format!("{}_{}", self.name, suffix)))
     }
 
-    /// Runs a statement for its effect (`fts3SqlExec`, results ignored).
+    /// Runs a statement for its effect (`fts3SqlExec`, results ignored). The rows it changes
+    /// count in `sqlite3_total_changes()` (`sqlite3VdbeSetChanges` of the nested statement).
     pub(crate) fn exec(&self, ctx: &mut dyn VTabHostContext, sql: &str, params: &[Value]) -> Result<()> {
-        ctx.execute_sql(sql, params).map(|_| ()).map_err(bare_rc)
+        ctx.execute_sql_counted(sql, params).map(|_| ()).map_err(bare_rc)
     }
 
     pub(crate) fn query(&self, ctx: &mut dyn VTabHostContext, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {

@@ -551,9 +551,9 @@ pub(crate) fn expr_balance(t: &mut ExprTree, root: usize, n_max_depth: i32) -> R
             t.nodes[p].parent = None;
             if let Some(pp) = p_parent {
                 t.nodes[pp].left = None;
-            } else {
-                p_root = None;
             }
+            // (C also sets pRoot=0 here, fts3_expr.c:852; pRoot is only read on the error
+            // path, where the arena frees the nodes)
             let mut pn = Some(expr_balance(t, p, n_max_depth - 1)?);
             let mut i_lvl = 0usize;
             while pn.is_some() && (i_lvl as i32) < n_max_depth {
@@ -592,9 +592,8 @@ pub(crate) fn expr_balance(t: &mut ExprTree, root: usize, n_max_depth: i32) -> R
             t.nodes[pr].parent = t.nodes[pp].parent;
             if let Some(ppp) = t.nodes[pp].parent {
                 t.nodes[ppp].left = Some(pr);
-            } else {
-                p_root = Some(pr);
             }
+            // (C: pRoot = pParent->pRight when pParent is the root, fts3_expr.c:893; see above)
             // "Link pParent into the free node list."
             t.nodes[pp].parent = p_free;
             p_free = Some(pp);

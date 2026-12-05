@@ -10,6 +10,7 @@ mod aux;
 mod auxtab;
 mod eval;
 mod expr;
+mod incrmerge;
 mod porter;
 mod unicode;
 mod test;
@@ -259,7 +260,6 @@ impl Fts3Module {
             az_column,
             ab_notindexed,
             tokenizer,
-            registry: Arc::clone(&self.registry),
             content_tbl: z_content,
             languageid: z_languageid,
             n_autoincrmerge: 0xff,
@@ -637,6 +637,10 @@ impl Fts3Vtab {
             special::do_integrity_check(p, ctx)
         } else if lower == "flush" {
             p.pending_terms_flush(ctx)
+        } else if z.len() > 6 && lower.starts_with("merge=") {
+            incrmerge::do_incrmerge(p, ctx, &z[6..])
+        } else if z.len() > 10 && lower.starts_with("automerge=") {
+            incrmerge::do_autoincrmerge(p, ctx, &z[10..])
         } else {
             // "nodesize=" and the other test-only commands
             if let Some(v) = lower.strip_prefix("nodesize=") {
@@ -887,8 +891,7 @@ impl VirtualTable for Fts3Vtab {
     fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let mut p = lock(&self.st);
         let last = ctx.last_insert_rowid();
-        let rc = p.pending_terms_flush(ctx);
-        // TODO(fts3): automerge (sqlite3Fts3Incrmerge) when nAutoincrmerge is set
+        let rc = p.pending_terms_flush(ctx).and_then(|_| incrmerge::sync_automerge(&mut p, ctx));
         ctx.set_last_insert_rowid(last);
         rc
     }
@@ -1081,7 +1084,7 @@ impl Fts3Csr {
     /// `fts3CursorSeek` (fts3.c:1046)
     fn cursor_seek(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         if self.require_seek {
-            let mut p = lock(&self.st);
+            let p = lock(&self.st);
             let rows = p.query(ctx, &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist), &[Value::Integer(self.i_prev_id)])?;
             self.require_seek = false;
             if let Some(r) = rows.into_iter().next() {

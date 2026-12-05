@@ -229,13 +229,6 @@ impl TokenizerModule for SimpleModule {
     }
 }
 
-struct SimpleCursor<'a> {
-    t: &'a Simple,
-    input: &'a [u8],
-    offset: usize,
-    token: i32,
-}
-
 impl Simple {
     /// `simpleDelim`
     fn is_delim(&self, ch: u8) -> bool {
@@ -280,5 +273,3 @@ impl TokenizerCursor for OwnedSimpleCursor<'_> {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: SimpleCursor<'_>) {}
