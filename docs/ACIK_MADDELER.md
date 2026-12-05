@@ -212,6 +212,10 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - En küçük örnekler `docs/devir/f25-kabuk.md` → Oturum 8.
   - Kapandı (f25-kabuk, A10): 3241b0b (auth2-2.4: yeniden hazırlamada yetkilendirici yeniden soruluyor) ve d81123a (auth2-3.2: kök neden düzenekte; tester.tcl:135'in her bağlantıda koştuğu `cache size 3` eksikti; C'de `dbReleaseStmt` (tclsqlite.c:1573) önbellekteki deyimi atıyor). auth2 14/14. Not: `AuthMemo`'nun kendisi taklit (C yetkilendiriciyi her kod üretiminde sorar); kaldırılması A11'e verildi.
 - [ ] **Y-28 P3 birleştirmesinden gelen gerilemeler (koord-m3, 2026-12-05; ilk iş).** Kaynak: `ef23562` birleşik ağaçta `cargo test`, d24'e göre 5 yeni başarısızlık.
+  - **Durum (koord-m5, 3f05f71):** 5 cargo testi kapandı (R1, `btree-esit`). Açık kalan: incrblob4-5.x (`uzanti` kuyruğunda) ve bind2-1.2 (Y-13).
+    - Blob testi: koordinatörün ilk teşhisi yanlıştı. Testteki `blob_20` yazılabilir açılıyor (`read_write = true`); C'de yazılabilir blob açıkken ALTER `SQLITE_LOCKED` verir. Port doğruydu, test C'ye göre düzeltildi (668dd67).
+    - group65 minmax: üç C farkı. EP_SubtArg aggregate tekilleştirmesi (391a143, C b2762e6/2b2b496/37a6d8d), V1 hazırlamada `smimask` 0 (fbc5dc1), `OP_TypeCheck` (7faf365, C efc2ea3).
+    - `recursive_cte_listing`: beklenti C'nin listesine güncellendi (e38a3c2).
   - **`blob_expiry_on_row_mutation_reopen_and_schema_invalidation`: gerçek gerileme.** Salt okunur blob açıkken `ALTER TABLE c ADD COLUMN` port'ta "database table is locked" veriyor.
     - C testfixture'da (koordinatör denedi) `-readonly` blobla ALTER çalışıyor; yalnız yazılabilir blobla kilitli.
     - Kaynak büyük olasılıkla ad38c5c (b0d4fd0: açık incrblob tutamacı OP_NoWriter için çalışan deyim sayılıyor). Port bunu yazılabilir olup olmadığına bakmadan uyguluyor.

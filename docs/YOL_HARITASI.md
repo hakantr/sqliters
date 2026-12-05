@@ -218,6 +218,8 @@ Değişen satır sayısıyla `src/` dosyaları:
 - [ ] **F2.10 Referans güncellemesi `5af112c8` → `9118365b` (2026-12-05):** 85 birleştirme dışı commit; değişen 112 dosyanın 29'u `src/`. Her commit tabloya dökülür (var / port edildi / özellik gelince / geçerli değil / kaldı) ve eksikler port edilir.
   - Çekirdek kısmı: `src/` (39 commit) ve yalnız test değiştirenler (11).
   - Uzantı kısmı: `ext/` (~35 commit).
+  - Durum (2026-12-05): çekirdek 50 commit tabloya döküldü ve eksikler port edildi (R1, `btree-esit`, c9cd5d8 → 3f05f71; tablo `docs/devir/btree-esit.md`). Özellik gelince: SORTER_REFERENCES (07c55dd), bytecode vtab (694d904, ebf9188), sandbox (a87eb97, 97e9560). Kalan: iç içe yazma (misc003-1990, misc004-211/2100, misc8-1.x), shellB fp_digits, backup5-4.x (paylaşımlı önbellek).
+  - Uzantı 35 commit tabloya döküldü (R2, `uzanti`, 01d51b8; tablo `docs/devir/uzanti.md`): 14 port edildi, 2 var, 10 geçerli değil (sızıntı, OOM, Apple testi), ~12 özellik gelince (session ad06758, rbu, vec1, VFS shim, zipfile, amatch/btreeinfo/spellfix, fossildelta).
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`

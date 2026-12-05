@@ -327,3 +327,12 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
   - 1 gerçek gerileme: salt okunur blob açıkken ALTER kilitli;
   - 3 group65_minmax yeniden hazırlama testi;
   - 1 eski EXPLAIN beklentisi.
+
+### Referans güncellemesi ve R1 birleştirme doğrulaması (koord-m5, `3f05f71`, 2026-12-05)
+
+- **C referansı:** `5af112c8` → `9118365b` (GitHub `master`, 2026-12-05 11:40 UTC). Yeni C tabanı `taban-c`: 1543 dosya (pass 1366, empty 165, no-result 10, fail 2). 39 dosyanın alt test sayısı değişti; fts5corrupt3 C'de artık 2021/2021.
+- **Ortam düzeltmesi:** `cargo test`'in kendi derlediği C ara ürünleri (`target/sqlite-ref/amalg`, `c_*_helper`, `sqlite3.o`) 2026-12-02'den, eski kaynaktandı. `target/sqlite-ref-5af112c8/test-artifacts/`'e taşındı; testler yeni kaynaktan yeniden derledi.
+- **`cargo test`:** 63 başarısızlık (koord-m4: 68). Yeni yok; Y-28'in 5 testi geçiyor.
+- **Tcl, 402 çekirdek dosya** (select, where, expr, join, with, in, rowvalue, upsert, vacuum, alter, date, like, misc, trigger, view, insert/update/delete, func, collate, e_*, tkt-*, journal, pager, attach, window, json …): yeni C tabanına göre 340 eşit, 23 kapsam eksik (bellek-sayi geçici), 39 fark.
+  - d24'e göre iyileşen 12: alterdropcol 108/108, date 1804/1804, intreal 68/68, join 199/199, mjournal 98/98, rowvalueA 49/49, sorterref 8/8, vacuum2 37/37 (yeni testler), indexexpr1 132 → 141, incrblob3 72/73, misc8, tkt-f777251dc7a.
+  - Kötüleşen 2, ikisi de R1'den değil: intck1-8.1 (yeni referansın testi; port'u `uzanti`'de), incrblob4-5.x (koord-m3'ten beri, Y-28).
