@@ -315,3 +315,15 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **CLI betikleri:** d23 ile aynı.
 - **Süre:** Tcl 6235 sn, cargo 641 sn.
 - **Not:** bu denetim C referansı `5af112c` (2026-12-01) ile yapıldı. GitHub `master`'da 85 yeni commit var. Bundan sonra referans her tam denetimden önce güncellenecek (AGENTS.md, 2026-12-05).
+
+### d24 sonrası birleştirme doğrulaması (koord-m3, `ef23562`: A10 + P3 + S1)
+
+- **Tcl, 278 dosya** (insert, delete, update, trigger, hook, incrblob, corrupt, fts5corrupt, auth, pragma, bind, capi, with, upsert, returning, without_rowid, fkey, blob, schema, alter, e_*, tkt-*, join, select):
+  - İyileşenler: auth2 14/14, hook2 34/34 (önce koşmuyordu), hook 102/107, incrblob3 72/73, zeroblob 77/81, fts5corrupt3 2012/2021.
+  - Kötüleşen görünenler, preupdate hook'la yeni koşan alt testler:
+    - bind2-1.2: Y-13;
+    - incrblob4: 13/13 → 22/25; 3 alt test Tcl kanalında yazma tamponu olmadığı için düşüyor.
+- **`cargo test`:** 68 (d24: 63). 5 yeni başarısızlık, Y-28:
+  - 1 gerçek gerileme: salt okunur blob açıkken ALTER kilitli;
+  - 3 group65_minmax yeniden hazırlama testi;
+  - 1 eski EXPLAIN beklentisi.

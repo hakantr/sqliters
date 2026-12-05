@@ -211,6 +211,17 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - auth2-3.2: C, Tcl önbelleğindeki INSERT..SELECT'i yeniden hazırlıyor, port hazırlamıyor; neden bilinmiyor.
   - En küçük örnekler `docs/devir/f25-kabuk.md` → Oturum 8.
   - Kapandı (f25-kabuk, A10): 3241b0b (auth2-2.4: yeniden hazırlamada yetkilendirici yeniden soruluyor) ve d81123a (auth2-3.2: kök neden düzenekte; tester.tcl:135'in her bağlantıda koştuğu `cache size 3` eksikti; C'de `dbReleaseStmt` (tclsqlite.c:1573) önbellekteki deyimi atıyor). auth2 14/14. Not: `AuthMemo`'nun kendisi taklit (C yetkilendiriciyi her kod üretiminde sorar); kaldırılması A11'e verildi.
+- [ ] **Y-28 P3 birleştirmesinden gelen gerilemeler (koord-m3, 2026-12-05; ilk iş).** Kaynak: `ef23562` birleşik ağaçta `cargo test`, d24'e göre 5 yeni başarısızlık.
+  - **`blob_expiry_on_row_mutation_reopen_and_schema_invalidation`: gerçek gerileme.** Salt okunur blob açıkken `ALTER TABLE c ADD COLUMN` port'ta "database table is locked" veriyor.
+    - C testfixture'da (koordinatör denedi) `-readonly` blobla ALTER çalışıyor; yalnız yazılabilir blobla kilitli.
+    - Kaynak büyük olasılıkla ad38c5c (b0d4fd0: açık incrblob tutamacı OP_NoWriter için çalışan deyim sayılıyor). Port bunu yazılabilir olup olmadığına bakmadan uyguluyor.
+  - **group65_stock_minmax_{reprepares_on_small_integer_class_changes, uses_bound_type_for_text_prefix_reprepare}, group65_stock_scalar_minmax_reprepares_for_small_integer_prefix_class_changes:**
+    - Biri yeniden hazırlama sayısında (4 ≠ 5), biri "database schema has changed" hatasıyla düşüyor; bu bir V2 deyiminde otomatik yeniden hazırlama olmaması demek.
+    - Kaynak büyük olasılıkla 33e0d6e (78793be, `expmask`/`smimask`). C trunk ile karşılaştırılmalı.
+  - **`plan_tests::recursive_cte_listing`: testin beklentisi eski.** C referansı (5af112c) 9. adımda `Stale` veriyor, port da öyle (802f993). Test C trunk'ın listesine güncellenir.
+  - **Tcl:**
+    - incrblob4-5.2.2/5.3.2/5.4.4: preupdate hook'la koşmaya başlayan alt testler. Tcl incrblob kanalında yazma tamponu yok (tclsqlite.c `incrblobOutput`); düzenek işi.
+    - bind2-1.2: Y-13.
 - [ ] **Y-07 `tests/sqlite_test/*.rs` gömülü test kopyaları 3.54.1'den.** `sqlite_test_suite` 562 `.test` dosyasının uyarlanmış eski metnini gömüyor (`run_test_script(name, r#"..."#)`). Trunk'ta değişen testler (ör. date2-330 artık `COVERING INDEX t3b1`, with1 "too many FROM clause terms") bu kopyalarda eski beklentiyle kalıyor: tclsuite C ile eşitken cargo test başarısız oluyor (d13: date2, index6, with1). Yapılacak: kopyaları trunk `sqlite/test`'ten yeniden üretmek ya da bu düzeneği `tools/c-ref` koşucusuna bırakmak (F2.9).
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
