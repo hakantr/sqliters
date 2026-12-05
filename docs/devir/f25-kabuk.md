@@ -415,3 +415,6 @@ Commitler (dal f25-kabuk, taban 689eb1f8):
 - V1 sezgiselleri (item 3): başlanmadı. Kapsam: lib.rs'te 65 `c_v1_*`/`late_drop_op_tx`/`c_*_transfers_diagnostic` kullanımı + harness.rs 4 okuyucu (8428/8470/8580/8624). Plan (Oturum 9'daki gibi) değişmedi: Statement'a C'nin `Vdbe.rc/zErrMsg/pc` alanları, bayraklar bunlardan türetilir.
 - `ensure_schemas_loaded_for_prepare`: ölü değil (gerçek sqlite3Init karşılığı, 18 çağrı yeri); "C'nin yerine taşıma" büyük iş, dokunulmadı.
 - C-32, C-14: başlanmadı.
+
+Sonuç (oturum 10): Tcl `ajan-f25-k-2/3/4` (298 + 265 dosya: auth*/alter*/tkt*/e_*/vtab*/trigger*/view*/pragma*/with*/schema*/date*/expr*/vacuum*/autovac*) d23'e göre kötüleşme yok (düzelenler auth2 14/14, alter4 63/63). `cargo test --workspace --no-fail-fast`: 71 satır (d23: 69; fazla satırlar test sonuç özetleri), yeni başarısız test yok (doktest satır kayması hariç: libversion line 90 -> 91), 7 test d23'te düşerken düzgün. securedel2 300 sn'lik yük altında zaman aşımı verdi (k-av koşusu); k-4'te (TIMEOUT=600) d23 ile eşit.
+Kalan öncelik: (1) csv01 temp.-nitelikli eponymous kök neden -> `ensure_stmt_vtabs_connected` yürüyüşünü sil, (2) V1 sezgiselleri (Vdbe.rc/zErrMsg/pc), (3) `ensure_schemas_loaded_for_prepare` C yerine taşıma, (4) C-32, C-14.
