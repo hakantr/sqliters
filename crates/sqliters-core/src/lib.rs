@@ -12021,6 +12021,10 @@ impl Statement {
         if self.expired
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
             || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+            // OP_Transaction found the schema cookie changed: SQLITE_SCHEMA, and
+            // sqlite3Reprepare() prepares the statement afresh (vdbeapi.c sqlite3_step), which
+            // asks the authorizer again
+            || (self.requires_schema && self.slot_cookies_changed(inner))
         {
             self.c_auth_memo = Arc::default();
             inner.c_auth_memo = Arc::clone(&self.c_auth_memo);
