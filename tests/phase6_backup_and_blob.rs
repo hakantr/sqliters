@@ -938,17 +938,26 @@ fn blob_expiry_on_row_mutation_reopen_and_schema_invalidation() {
 
     // 6. `ALTER TABLE ... ADD COLUMN` writes only `sqlite_schema`: C's open blob handle on `c`
     // keeps reading (its cursor is not invalidated, blobReadWrite()).
+    // (C testfixture: a WRITABLE incrblob handle counts as a running writer on the root page
+    // for OP_NoWriter (vdbeaux.c sqlite3VdbeOtherWriter, b0d4fd0), so while `blob_20` is open
+    // the ALTER fails with SQLITE_LOCKED; with only a read-only handle it succeeds.)
+    assert_eq!(
+        conn.execute("ALTER TABLE c ADD COLUMN extra INT DEFAULT 0;")
+            .unwrap_err()
+            .code,
+        ErrorCode::Locked
+    );
+    blob_20.close().unwrap();
     conn.execute("ALTER TABLE c ADD COLUMN extra INT DEFAULT 0;")
         .unwrap();
     blob_10.read_at(&mut buf3, 0).unwrap();
     assert_eq!(buf3, [0xDD, 0xEE, 0xFF]);
 
-    // While `blob_10` and `blob_20` are still open (even expired), `conn.try_close()` returns `ErrorCode::Busy`!
+    // While `blob_10` is still open, `conn.try_close()` returns `ErrorCode::Busy`!
     let close_err = conn.try_close().unwrap_err();
     assert_eq!(close_err.error.code, ErrorCode::Busy);
     let conn = close_err.connection;
     blob_10.close().unwrap();
-    blob_20.close().unwrap();
     conn.try_close().unwrap();
 }
 

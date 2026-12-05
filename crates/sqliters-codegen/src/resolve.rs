@@ -43,6 +43,7 @@ fn resolve_alias(p: &mut Parse, e_list: ExprListId, i_col: i32, e: ExprId, n_sub
     if p.e(e).p_agg_info.nn() {
         return;
     }
+    let b_subt_arg = p.e(e).has(EP_SubtArg);
     let mut dup = sqlite3_expr_dup(p, orig, 0);
     incr_agg_function_depth(p, dup, n_subquery);
     if p.e(e).op == TK_COLLATE {
@@ -51,6 +52,11 @@ fn resolve_alias(p: &mut Parse, e_list: ExprListId, i_col: i32, e: ExprId, n_sub
     }
     // memcpy(&temp, pDup, sizeof(Expr)); memcpy(pDup, pExpr, sizeof(Expr)); memcpy(pExpr, &temp, ...)
     p.a_expr.swap(dup.ix(), e.ix());
+    if b_subt_arg {
+        // The alias was an argument to a function that might use subtypes: mark the
+        // already-resolved copy that replaces it the same way (b2762e6).
+        resolve_set_one_expr_subtype_arg(p, e, true);
+    }
     if p.e(e).has(EP_WinFunc) {
         let wn = p.e(e).y_win;
         if wn.nn() {
@@ -800,33 +806,45 @@ fn expr_probability(p: &Parse, e: ExprId) -> i32 {
     (r * 134217728.0) as i32
 }
 
-/// `resolveSetExprSubtypeArg(pList)`: mark each argument (and what it is a transparent
+/// `resolveSetOneExprSubtypeArg(pExpr, bDeep)`: set EP_SubtArg on `e`; through a subquery's first
+/// result column, UPLUS/CAST/COLLATE and CASE as well. With `deep`, also on the arguments of
+/// the functions `e` computes (needed when `e` is already resolved, as when it replaces an
+/// alias; b2762e6).
+fn resolve_set_one_expr_subtype_arg(p: &mut Parse, mut e: ExprId, deep: bool) {
+    loop {
+        p.em(e).flags |= EP_SubtArg;
+        if p.e(e).op == TK_SELECT {
+            let el = p.s(p.e(e).x_select()).p_e_list;
+            resolve_set_expr_subtype_arg(p, el, deep);
+            break;
+        }
+        // (trunk 5ec1156) also through CAST and COLLATE
+        let op = p.e(e).op;
+        if op == TK_UPLUS || op == TK_CAST || op == TK_COLLATE {
+            e = p.e(e).p_left;
+            debug_assert!(e.nn());
+        } else if op == TK_CASE {
+            // (trunk 425bfb8) subtypes pass through a CASE expression
+            let l = p.e(e).x_list();
+            resolve_set_expr_subtype_arg(p, l, deep);
+            break;
+        } else if deep && (op == TK_FUNCTION || op == TK_AGG_FUNCTION) {
+            let l = p.e(e).x_list();
+            resolve_set_expr_subtype_arg(p, l, true);
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
+/// `resolveSetExprSubtypeArg(pList, bDeep)`: mark each argument (and what it is a transparent
 /// wrapper for) as an argument of a function that reads subtypes.
-fn resolve_set_expr_subtype_arg(p: &mut Parse, list: ExprListId) {
+fn resolve_set_expr_subtype_arg(p: &mut Parse, list: ExprListId, deep: bool) {
     let nn = if list.nn() { p.l(list).a.len() } else { 0 };
     for ii in 0..nn {
-        let mut e = p.l(list).a[ii].p_expr;
-        loop {
-            p.em(e).flags |= EP_SubtArg;
-            if p.e(e).op == TK_SELECT {
-                let el = p.s(p.e(e).x_select()).p_e_list;
-                resolve_set_expr_subtype_arg(p, el);
-                break;
-            }
-            // (trunk 5ec1156) also through CAST and COLLATE
-            let op = p.e(e).op;
-            if op == TK_UPLUS || op == TK_CAST || op == TK_COLLATE {
-                e = p.e(e).p_left;
-                debug_assert!(e.nn());
-            } else if op == TK_CASE {
-                // (trunk 425bfb8) subtypes pass through a CASE expression
-                let l = p.e(e).x_list();
-                resolve_set_expr_subtype_arg(p, l);
-                break;
-            } else {
-                break;
-            }
-        }
+        let e = p.l(list).a[ii].p_expr;
+        resolve_set_one_expr_subtype_arg(p, e, deep);
     }
 }
 
@@ -1028,7 +1046,7 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                     // where.c from replacing the expressions with correlated
                     // sub-expressions from an expression index.
                     if (d.func_flags & SQLITE_SUBTYPE as u32) != 0 || p.e(e).has(EP_SubtArg) {
-                        resolve_set_expr_subtype_arg(p, list);
+                        resolve_set_expr_subtype_arg(p, list, false);
                     }
                     if d.func_flags & (SQLITE_FUNC_CONSTANT | SQLITE_FUNC_SLOCHNG) != 0 {
                         // For the purposes of the EP_ConstFunc flag, date and time functions

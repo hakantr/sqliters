@@ -57,6 +57,26 @@ fn ordinal(n: i32) -> String {
 /// clause described by pUpsert. Resolve all symbols in the conflict-target clause. Then
 /// make sure that the conflict-target clause matches a PRIMARY KEY or UNIQUE constraint
 /// (index) of the table. Return non-zero on error.
+/// `upsertIdxColExpr(pIdx, ii, sCol)`: an expression for column `ii` of index `ix`, using the
+/// scratch nodes `col0` (TK_COLLATE) and `col1` (TK_COLUMN).
+fn upsert_idx_col_expr(p: &mut Parse, ix: IndexId, ii: usize, col0: ExprId, col1: ExprId) -> ExprId {
+    let coll = p.idx(ix).az_coll[ii].clone();
+    p.em(col0).z_token = Some(coll);
+    if p.idx(ix).ai_column[ii] as i32 == XN_EXPR {
+        let ce = p.l(p.idx(ix).a_col_expr).a[ii].p_expr;
+        if p.e(ce).op != TK_COLLATE {
+            p.em(col0).p_left = ce;
+            col0
+        } else {
+            ce
+        }
+    } else {
+        p.em(col0).p_left = col1;
+        p.em(col1).i_column = p.idx(ix).ai_column[ii];
+        col0
+    }
+}
+
 pub fn sqlite3_upsert_analyze_target(p: &mut Parse, tab_list: SrcListId, upsert: UpsertId, all: UpsertId) -> i32 {
     let snc = p.new_nc(NameContext { p_src_list: tab_list, ..NameContext::default() });
     let mut up = upsert;
@@ -116,22 +136,7 @@ pub fn sqlite3_upsert_analyze_target(p: &mut Parse, tab_list: SrcListId, upsert:
             let mut m_target: Bitmask = 0;
             let mut ii = 0;
             while ii < nn {
-                let coll = p.idx(ix).az_coll[ii].clone();
-                p.em(col0).z_token = Some(coll);
-                let e;
-                if p.idx(ix).ai_column[ii] as i32 == XN_EXPR {
-                    let ce = p.l(p.idx(ix).a_col_expr).a[ii].p_expr;
-                    if p.e(ce).op != TK_COLLATE {
-                        p.em(col0).p_left = ce;
-                        e = col0;
-                    } else {
-                        e = ce;
-                    }
-                } else {
-                    p.em(col0).p_left = col1;
-                    p.em(col1).i_column = p.idx(ix).ai_column[ii];
-                    e = col0;
-                }
+                let e = upsert_idx_col_expr(p, ix, ii, col0, col1);
                 let mut m_col: Bitmask = 0; // Target terms matched by index column ii
                 let mut b_hit = false; // Index column matches some target term
                 for jj in 0..nn {
@@ -162,8 +167,31 @@ pub fn sqlite3_upsert_analyze_target(p: &mut Parse, tab_list: SrcListId, upsert:
                 // term of the target matches no column of the index. This can happen if the
                 // index contains the same column twice, as in UNIQUE(b,b) versus a conflict
                 // target of (b,c). Not a match. Only the first BMS terms of the target are
-                // checked this way.
+                // checked this way. Any remaining terms are checked by the loop below.
                 continue;
+            }
+            if nn as i32 > BMS {
+                // a6a782d: with more than BMS terms in the index/target, check that every
+                // target term not covered by the mTarget mask maps to an index term.
+                let mut jj = BMS as usize;
+                while jj < nn {
+                    let tj = p.l(target).a[jj].p_expr;
+                    let mut ii = 0;
+                    while ii < nn {
+                        let e = upsert_idx_col_expr(p, ix, ii, col0, col1);
+                        if sqlite3_expr_compare(p, false, tj, e, i_cursor) < 2 {
+                            break;
+                        }
+                        ii += 1;
+                    }
+                    if ii == nn {
+                        break;
+                    }
+                    jj += 1;
+                }
+                if jj < nn {
+                    continue;
+                }
             }
             p.upm(up).p_upsert_idx = ix;
             if sqlite3_upsert_of_index(p, all, ix) != up {

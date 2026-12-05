@@ -203,8 +203,8 @@ fn where_vector_term_coll_seq(p: &mut Parse, x: ExprId) -> Option<Arc<sqliters_v
         return sqlite3_expr_compare_coll_seq(p, x);
     }
     let (xl, xr) = (p.e(x).p_left, p.e(x).p_right);
-    let mut l = sqlite3_vector_field_subexpr(p, xl, 0);
-    let mut r = sqlite3_vector_field_subexpr(p, xr, 0);
+    let mut l = sqlite3_vector_field_coll_expr(p, xl, 0);
+    let mut r = sqlite3_vector_field_coll_expr(p, xr, 0);
     if p.e(x).has(EP_Commuted) {
         std::mem::swap(&mut l, &mut r);
     }
@@ -1613,6 +1613,8 @@ fn where_range_vector_len(p: &mut Parse, i_cur: i32, idx: IndexId, n_eq: i32, te
         if aff != idxaff {
             break;
         }
+        // A column of a sub-select has no collating sequence (b003241).
+        rhs = sqlite3_vector_field_coll_expr(p, p.e(e).p_right, i);
         if p.e(e).has(EP_Commuted) {
             std::mem::swap(&mut rhs, &mut lhs);
         }

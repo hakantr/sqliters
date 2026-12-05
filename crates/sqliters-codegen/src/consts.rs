@@ -173,6 +173,7 @@ pub const COLFLAG_NOTAVAIL: i32 = 128;
 pub const COLFLAG_BUSY: i32 = 0x100;
 pub const COLFLAG_HASCOLL: i32 = 0x200;
 pub const COLFLAG_NOEXPAND: i32 = 0x400;
+pub const COLFLAG_NOTTEXT: i32 = 0x800; // TEXT affinity but might be a number
 pub const COLFLAG_GENERATED: i32 = 96;
 pub const COLFLAG_NOINSERT: i32 = 98;
 pub const SQLITE_SO_ASC: i32 = 0;

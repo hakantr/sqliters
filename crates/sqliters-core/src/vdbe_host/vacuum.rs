@@ -83,11 +83,16 @@ impl WriteHost<'_, '_> {
         };
         let mut vm = Vdbe::new(Arc::new(*prog));
         vm.rewind();
+        // 7379e92: "bSelect = sqlite3_strnicmp(zSql,"SELECT",6)==0": only rows from a SELECT
+        // are run, so that rows returned by a corrupt INSERT...RETURNING cannot cause
+        // unbounded recursion.
+        let b_select = sql.len() >= 6 && sql.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT");
         let r = (|| -> Result<()> {
             while vm.exec(self)? {
                 let sub = vm.result_row().first().and_then(sqliters_vdbe::attach_c::value_text);
                 // "The secondary SQL must be one of CREATE TABLE, CREATE INDEX, or INSERT."
-                if let Some(sub) = sub
+                if b_select
+                    && let Some(sub) = sub
                     && (sub.starts_with("CRE") || sub.starts_with("INS"))
                 {
                     self.vacuum_exec_sql(&sub)?;

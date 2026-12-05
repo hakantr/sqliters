@@ -253,8 +253,14 @@ fn parse_hh_mm_ss(z_date: &[u8], p: &mut DateTime, b_allow_tz: bool) -> bool {
     p.m = m;
     p.s = f64::from(s) + ms;
     // (trunk 99d1584) "if( !bAllowTZ && zDate[0] ) return 1;"
-    if !b_allow_tz && at(z_date, z) != 0 {
-        return true;
+    if !b_allow_tz {
+        // 082dea3: allow whitespace after a time shift, even if the TZ is disallowed
+        while is_space(at(z_date, z)) {
+            z += 1;
+        }
+        if at(z_date, z) != 0 {
+            return true;
+        }
     }
     parse_timezone(&z_date[z.min(z_date.len())..], p)
 }

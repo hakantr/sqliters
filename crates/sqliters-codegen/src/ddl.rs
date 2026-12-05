@@ -1213,8 +1213,12 @@ pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&Token>, into: ExprId) {
             return;
         }
     }
-    if i_db != 1 {
+    // c7db54d: VACUUM temp INTO works as well.
+    if i_db != 1 || into.nn() {
         let mut i_into_reg = 0;
+        if i_db == 1 {
+            crate::build::sqlite3_open_temp_database(p);
+        }
         if into.nn()
             && crate::resolve::sqlite3_resolve_self_reference(
                 p,

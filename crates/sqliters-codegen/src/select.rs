@@ -1674,6 +1674,19 @@ pub fn sqlite3_subquery_column_types(p: &mut Parse, tab: TableId, select: Select
                 affinity = SQLITE_AFF_FLEXNUM;
             }
         }
+        if affinity == SQLITE_AFF_TEXT {
+            // Remember if the column might hold a number despite TEXT affinity, as the USING
+            // column of a FULL JOIN can (107cbc8).
+            let mut s3 = select;
+            while s3.nn() {
+                let ex = p.l(p.s(s3).p_e_list).a[i].p_expr;
+                if crate::expr::sqlite3_expr_text_may_be_numeric(p, ex) {
+                    p.tabm(tab).a_col[i].col_flags |= crate::consts::COLFLAG_NOTTEXT as u16;
+                    break;
+                }
+                s3 = p.s(s3).p_next;
+            }
+        }
         let mut z_type = column_type(p, &nc, e);
         if z_type.as_deref().is_none_or(|z| affinity != crate::util::sqlite3_affinity_type(z)) {
             if affinity == SQLITE_AFF_NUMERIC || affinity == SQLITE_AFF_FLEXNUM {
@@ -3871,7 +3884,11 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
         // OFFSET clause. In this case the OFFSET must be applied after duplicates are
         // discarded, so the DISTINCT is required.
         let limit = p.s(sel).p_limit;
-        if dest.e_dest as i32 != SRT_Exists || (limit.nn() && p.e(limit).p_right.is_null()) {
+        // (4a3d077) Likewise a trigger step (SRT_Discard) with a LIMIT keeps its DISTINCT: it
+        // determines which rows are computed, and computing a row can RAISE().
+        if (dest.e_dest as i32 != SRT_Exists || (limit.nn() && p.e(limit).p_right.is_null()))
+            && (dest.e_dest as i32 != SRT_Discard || limit.is_null())
+        {
             p.sm(sel).sel_flags &= !SF_Distinct;
         }
     }

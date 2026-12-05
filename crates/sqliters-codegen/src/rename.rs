@@ -308,7 +308,8 @@ fn rename_column_join_check(p: &mut Parse, src: SrcListId) {
         let mut left = TableId::NULL;
         for j in 0..i {
             left = p.src(src).a[j].p_s_tab;
-            if left.nn() && crate::resolve::sqlite3_column_index(p, left, &z_old) >= 0 {
+            // (fd07996) a table with no columns comes from a CTE that failed to resolve
+            if left.nn() && !p.tab(left).a_col.is_empty() && crate::resolve::sqlite3_column_index(p, left, &z_old) >= 0 {
                 break;
             }
         }
@@ -1078,7 +1079,6 @@ pub fn sqlite_rename_test(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
         p.db.flags &= !(SQLITE_DqsDML | SQLITE_DqsDDL);
     }
     let mut rc = rename_parse_sql(&mut p, z_db, b_temp);
-    p.db.flags = flags;
     if rc == SQLITE_OK {
         if !is_legacy && p.p_new_table.nn() && p.tab(p.p_new_table).is_view() {
             let nc = p.new_nc(NameContext::default());
@@ -1101,6 +1101,8 @@ pub fn sqlite_rename_test(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
             }
         }
     }
+    // 49ddb71: the flags (DQS) stay off while the view and trigger are resolved above.
+    p.db.flags = flags;
     if let Some(why) = p.unsupported {
         return FuncOutcome::Unsupported(why);
     }

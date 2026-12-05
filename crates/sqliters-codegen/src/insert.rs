@@ -572,10 +572,11 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
         // definition.
         if column.is_null() && n_column > 0 {
             ipk_column = p.tab(tab).i_p_key as i32;
-            if ipk_column >= 0 && (p.tab(tab).tab_flags & TF_HasGenerated) != 0 {
+            // (c490851) skip hidden columns as well as generated ones
+            if ipk_column >= 0 && (p.tab(tab).tab_flags & (TF_HasGenerated | TF_HasHidden)) != 0 {
                 let mut i = ipk_column - 1;
                 while i >= 0 {
-                    if p.tab(tab).a_col[i as usize].col_flags & COLFLAG_GENERATED as u16 != 0 {
+                    if p.tab(tab).a_col[i as usize].col_flags & COLFLAG_NOINSERT as u16 != 0 {
                         ipk_column -= 1;
                     }
                     i -= 1;

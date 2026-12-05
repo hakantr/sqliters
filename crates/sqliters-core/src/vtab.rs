@@ -3645,7 +3645,14 @@ fn stat_best_index(info: &mut VTabIndexInfo, mut calls: Option<&mut dyn sqliters
                         i_name = Some(i);
                     }
                 }
-                10 => i_schema = Some(i), // schema
+                10 => {
+                    // 11f44a0: schema names are matched without regard to case, so the
+                    // constraint is only used with collation BINARY or NOCASE.
+                    let z_coll = calls.as_mut().map_or_else(|| "BINARY".to_owned(), |c| c.collation(i));
+                    if z_coll.eq_ignore_ascii_case("BINARY") || z_coll.eq_ignore_ascii_case("NOCASE") {
+                        i_schema = Some(i);
+                    }
+                }
                 11 => i_agg = Some(i),    // aggregate
                 _ => {}
             }
