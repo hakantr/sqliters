@@ -203,3 +203,9 @@ Kalan işler:
    çalışıyor; VFS geri çağrıları için aynı model gerekir: pager'ın VFS çağrıları `&mut dyn Reenter` (bağlantı bağlamı) alacak
    şekilde değişmeli (pager -> btree -> vdbe zincirinin tamamı bağlamı taşımalı) ya da çağrı sırasında bağlantı durumu
    geçici olarak "askıya alınmalı" (tüm üst çerçevelerin durumu yapıda tutulmalı). Büyük yapısal iş: ayrı bir karar gerektirir.
+
+Doğrulama (oturum 4): d20'ye karşı `ajan-f25-e-1` (69 dosya bind/like/where/stat4...), `ajan-f25-e-3` (317 dosya: bind/like/where/vtab/rtree/collate/index/view/
+select/trigger/alter...) ve `ajan-f25-e-4` (314 dosya: vtab*/fts5*/rtree*, SAVEPOINT commit'inden sonra): gerileme yok (fts5tokfail 491->547 geçen /
+749 başarısız aynı; rtree.test, reprepare, altermalloc*, vtab_err, rtree3 taban çizgiyle aynı). `cargo test -p sqliters-core -p sqliters-codegen
+-p sqliters-vdbe`: d20-cargo-fails'teki 9 başarısızlık, yeni yok. Tam `cargo test --workspace` koşulmadı. fts5ac ve rtreedoc3 (tabanda timeout) koşulmadı.
+Arka plan işi kalmadı. Yardımcı betik: scratchpad/ajan-f25/dd.sh (derle + ölü fonksiyon silme döngüsü).
