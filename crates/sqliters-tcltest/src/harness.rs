@@ -2827,7 +2827,7 @@ pub fn bootstrap_tester(
     let thread_common = host.borrow().sqlite_test_dir.join("thread_common.tcl");
     if let Ok(script) = std::fs::read_to_string(&thread_common) {
         let script = script.replace("proc run_thread_tests ", "proc tester_thread_common_run_thread_tests ");
-        match interp.eval(&script) {
+        match interp.eval_file(&script) {
             Ok(_) | Err(TclControl::Return { .. }) => {}
             Err(e) => return Err(e),
         }
@@ -5966,15 +5966,25 @@ fn current_db_nullvalue(host: &SharedHost, db_id: DbId, fallback: &str) -> Strin
 
 pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<Value> {
     let lookup = name.strip_prefix(['$', ':', '@'])?;
-    Some(match interp.get_scalar(lookup) {
+    Some(match interp.get_scalar(lookup).map(|mut v| { v.rep = interp.eff_rep(&v); v }) {
         Ok(value) if value.bytearray && !name.starts_with('@') && RAW_TEXT_REPS.with(|r| r.borrow().contains(&value.text)) => {
             Value::RawText(value.text.chars().map(|ch| ch as u8).collect())
         }
         Ok(value) if value.bytearray || name.starts_with('@') => {
             Value::Blob(value.text.chars().map(|ch| ch as u8).collect())
         }
-        // (a pure string object, see `TclScalar::pure_str`, is bound as TEXT)
-        Ok(value) if value.pure_str => Value::Text(value.text),
+        // dbPrepareAndBind (tclsqlite.c:1498-1545) binds by the object's typePtr: a pure
+        // string object is TEXT even when it looks like a number; int/wideInt/boolean objects
+        // bind as INTEGER (their value, not their text), double objects as REAL.
+        Ok(value) if matches!(value.rep, crate::interp::Rep::Str | crate::interp::Rep::Lit | crate::interp::Rep::List) => Value::Text(value.text),
+        Ok(value) if value.rep == crate::interp::Rep::Int => match parse_tcl_int(value.text.trim()) {
+            Some(i) => Value::Integer(i),
+            None => tcl_string_to_sqlite_value(&value.text),
+        },
+        Ok(value) if value.rep == crate::interp::Rep::Double => match parse_tcl_float(value.text.trim()) {
+            Some(f) if f.is_finite() => Value::real(f),
+            _ => tcl_string_to_sqlite_value(&value.text),
+        },
         Ok(value) => tcl_string_to_sqlite_value(&value.text),
         Err(_) => Value::Null,
     })
@@ -6185,6 +6195,7 @@ fn db_eval(
 
     let mut rem: &str = sql;
     let mut flat_out: Vec<String> = Vec::new();
+    let mut flat_types: Vec<crate::interp::Rep> = Vec::new();
 
     while !rem.is_empty() {
         let is_empty_stmt = match sqliters_syntax::parse_one(rem) {
@@ -6315,7 +6326,9 @@ fn db_eval(
                     } else {
                         // (dbEvalColumnValue: a BLOB is a Tcl byte array, one character per byte)
                         for v in row.values() {
-                            flat_out.push(value_to_tcl_scalar(v, &nv).text);
+                            let scalar = value_to_tcl_scalar(v, &nv);
+                            flat_types.push(if scalar.bytearray { crate::interp::Rep::Infer } else { scalar.rep });
+                            flat_out.push(scalar.text);
                         }
                     }
                 }
@@ -6358,7 +6371,12 @@ fn db_eval(
     if body_spec.is_some() {
         Ok(String::new())
     } else {
-        Ok(format_list(&flat_out))
+        interp.last_result_rep = crate::interp::Rep::List;
+        let out = format_list(&flat_out);
+        if flat_types.len() == flat_out.len() {
+            interp.note_list_types(&out, flat_types);
+        }
+        Ok(out)
     }
 }
 
@@ -6395,6 +6413,7 @@ fn db_eval_first(
                 let _ = release_eval_statement(host, interp, db_id, stmt);
                 host.borrow_mut().clear_db_error(db_id);
                 interp.last_result_is_bytearray = result.bytearray;
+                interp.last_result_rep = result.rep;
                 return Ok(result.text);
             }
             Ok(StepResult::Done) => {
@@ -6572,7 +6591,7 @@ fn cmd_source(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tcl
                 &mut interp.script_path,
                 candidate.to_string_lossy().into_owned(),
             );
-            let eval_res = interp.eval(&script);
+            let eval_res = interp.eval_file(&script);
             interp.script_path = prev_script_path;
             match eval_res {
                 Ok(v) => Ok(v),
@@ -11647,7 +11666,7 @@ impl Drop for TclFunctionDestructor {
             if let Ok(text) = interp.eval(&self.0) {
                 FUNCTION_DESTRUCTOR_RESULTS.with(|stack| {
                     if let Some(slot) = stack.borrow_mut().last_mut() {
-                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false, pure_str: false });
+                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false, rep: crate::interp::Rep::Infer });
                     }
                 });
             }
@@ -12580,7 +12599,7 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
             text: bytes.iter().copied().map(char::from).collect(),
             bytearray: true,
             canonical_list: false,
-            pure_str: false,
+            rep: crate::interp::Rep::Infer,
         }
     } else if let Value::RawText(bytes) = value {
         // A TEXT value whose bytes are not valid UTF-8: Tcl keeps them in a string object, and
@@ -12588,9 +12607,16 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
         // for them, as for a byte array; the text is remembered so that binding it gives TEXT.
         let text: String = bytes.iter().copied().map(char::from).collect();
         RAW_TEXT_REPS.with(|r| r.borrow_mut().insert(text.clone()));
-        TclScalar { text, bytearray: true, canonical_list: false, pure_str: false }
+        TclScalar { text, bytearray: true, canonical_list: false, rep: crate::interp::Rep::Infer }
     } else {
-        value_to_tcl_str(value, nullvalue).into()
+        // (dbEvalColumnValue: an INTEGER is a wide-int object, a REAL a double, TEXT and NULL
+        // pure strings)
+        let rep = match value {
+            Value::Integer(_) => crate::interp::Rep::Int,
+            Value::Real(_) => crate::interp::Rep::Double,
+            _ => crate::interp::Rep::Str,
+        };
+        TclScalar { text: value_to_tcl_str(value, nullvalue), bytearray: false, canonical_list: false, rep }
     }
 }
 

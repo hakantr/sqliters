@@ -1,0 +1,53 @@
+# Tcl object internal representations (tclsqlite.c:1498-1545 dbPrepareAndBind binds a $var by
+# the object's typePtr, not by what its text looks like).  Each tag=value pair is the SQLite
+# type typeof() reports for a value of the given origin; the expected list is what the C
+# testfixture (target/sqlite-ref/testfixture) prints for this very script.
+if {[info exists ::env(SQLITE_TESTDIR)]} {
+  set testdir $::env(SQLITE_TESTDIR)
+} else {
+  set testdir [file dirname $argv0]
+}
+source $testdir/tester.tcl
+sqlite3 db :memory:
+proc ty {name} { upvar $name v; return [db eval {SELECT typeof($v)}] }
+proc tyv {v} { db eval {SELECT typeof($v)} }
+do_test rep-all {
+set out {}
+proc rec {tag val} { lappend ::out "$tag=$val" }
+db eval {CREATE TABLE t(a,b,c); INSERT INTO t VALUES(1,'2',3.5)}
+foreach {x y z} [db eval {SELECT a,b,c FROM t}] { rec f1 [tyv $x]; rec f2 [tyv $y]; rec f3 [tyv $z] }
+set r [db eval {SELECT a,b,c FROM t}]
+rec lidx0 [tyv [lindex $r 0]]
+rec lidx1 [tyv [lindex $r 1]]
+rec lidx2 [tyv [lindex $r 2]]
+set r [db eval {SELECT a,b FROM t} ]; set x [lindex $r 1]; rec lset1 [ty x]
+db eval {SELECT a,b,c FROM t} {rec row1 [tyv $a]; rec row2 [tyv $b]; rec row3 [tyv $c]}
+db eval {SELECT a,b,c FROM t} arr {rec arr1 [tyv $arr(a)]; rec arr2 [tyv $arr(b)]}
+set l [list 10 20]; rec listlit [tyv [lindex $l 0]]
+set l [list [expr {1}] 20]; rec listexpr [tyv [lindex $l 0]]
+set n 4; set l [list $n 5]; rec listvar [tyv [lindex $l 0]]
+set n [expr {4+0}]; set l [list $n 5]; rec listvar2 [tyv [lindex $l 0]]
+lappend l2 [expr {9+1}]; rec lappendexpr [tyv [lindex $l2 0]]
+set s "a b"; rec strwithspace [ty s]
+set d 1e3; rec sci [ty d]
+set d 0x1F; rec hex [ty d]
+set d " 5"; rec padded [ty d]
+set d 1.0; rec onepoint [ty d]
+set d [expr {1.0}]; rec exprone [ty d]
+set d [expr {10/4.0}]; rec exprq [ty d]
+set d [format %.1f 2.5]; rec fmt [ty d]
+set d [expr {"5"}]; rec exprq5 [ty d]
+set d [string trim 5]; rec trim [ty d]
+set d [db one {SELECT 7}]; set e $d; rec dbone-copy [ty e]
+set d [db one {SELECT 7}]; incr d; rec dbone-incr [ty d]
+proc p1 {x} { return [tyv $x] }
+rec pa1 [p1 [expr {3}]]
+rec pa2 [p1 [string length abc]]
+set v 11; rec pa3 [p1 $v]
+set v 12; set w [expr {$v*2}]; rec pa4 [p1 $v]
+proc p2 {x} { set y [expr {$x+1}]; return [tyv $x] }
+set v 13; rec pa5 [p2 $v]
+rec pa6 [tyv $v]
+set out
+} {f1=integer f2=text f3=real lidx0=integer lidx1=text lidx2=real lset1=text row1=integer row2=text row3=real arr1=integer arr2=text listlit=text listexpr=integer listvar=text listvar2=integer lappendexpr=integer strwithspace=text sci=text hex=text padded=text onepoint=real exprone=real exprq=real fmt=text exprq5=integer trim=integer dbone-copy=integer dbone-incr=integer pa1=integer pa2=integer pa3=text pa4=integer pa5=integer pa6=integer}
+finish_test

@@ -712,12 +712,29 @@ impl<'a> ExprParser<'a, '_> {
                     return Err(self.err("unclosed '\"' in expression"));
                 }
                 self.pos += 1;
+                // (a quoted numeric constant is a shared literal object that the expression then
+                // uses as a number)
+                if let Some(n) = ExprVal::Str(out.clone()).coerce_numeric() {
+                    let rep = match n {
+                        ExprVal::Int(_) => crate::interp::Rep::Int,
+                        _ => crate::interp::Rep::Double,
+                    };
+                    if eval {
+                        self.interp.lit_reps.insert(out.clone(), rep);
+                    }
+                }
                 Ok(ExprVal::Str(out))
             }
             b'$' => {
                 let (val, nxt) = self.interp.subst_dollar(self.src, self.pos, eval)?;
                 self.pos = nxt;
-                Ok(str_to_expr_val(val))
+                let v = str_to_expr_val(val);
+                self.interp.shimmer_last_var(match v.coerce_numeric() {
+                    Some(ExprVal::Int(_)) => crate::interp::Rep::Int,
+                    Some(ExprVal::Float(_)) => crate::interp::Rep::Double,
+                    _ => crate::interp::Rep::Str,
+                });
+                Ok(v)
             }
             b'[' => {
                 let (val, nxt) = self.interp.subst_bracket(self.src, self.pos, eval)?;
@@ -740,6 +757,9 @@ impl<'a> ExprParser<'a, '_> {
                     let tok = &self.src[start..self.pos];
                     let iv = parse_tcl_int128(tok)
                         .ok_or_else(|| self.err(format!("invalid integer \"{tok}\"")))?;
+                    // (a numeric constant of an expression is a literal object with that
+                    // representation, shared with every script literal of the same text)
+                    self.interp.lit_reps.insert(tok.to_owned(), crate::interp::Rep::Int);
                     return Ok(ExprVal::Int(iv));
                 }
 
@@ -772,10 +792,13 @@ impl<'a> ExprParser<'a, '_> {
                 if is_float {
                     let fv = parse_tcl_float(tok)
                         .ok_or_else(|| self.err(format!("invalid float \"{tok}\"")))?;
+                    self.interp.lit_reps.insert(tok.to_owned(), crate::interp::Rep::Double);
                     Ok(ExprVal::Float(fv))
                 } else if let Some(iv) = parse_tcl_int128(tok) {
+                    self.interp.lit_reps.insert(tok.to_owned(), crate::interp::Rep::Int);
                     Ok(ExprVal::Int(iv))
                 } else if let Some(fv) = parse_tcl_float(tok) {
+                    self.interp.lit_reps.insert(tok.to_owned(), crate::interp::Rep::Double);
                     Ok(ExprVal::Float(fv))
                 } else {
                     Err(self.err(format!("invalid number \"{tok}\"")))

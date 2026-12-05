@@ -1,0 +1,100 @@
+# Tcl object internal representations (tclsqlite.c:1498-1545 dbPrepareAndBind binds a $var by
+# the object's typePtr, not by what its text looks like).  Each tag=value pair is the SQLite
+# type typeof() reports for a value of the given origin; the expected list is what the C
+# testfixture (target/sqlite-ref/testfixture) prints for this very script.
+if {[info exists ::env(SQLITE_TESTDIR)]} {
+  set testdir $::env(SQLITE_TESTDIR)
+} else {
+  set testdir [file dirname $argv0]
+}
+source $testdir/tester.tcl
+sqlite3 db :memory:
+proc ty {name} {
+  upvar $name v
+  return [db eval {SELECT typeof($v)}]
+}
+proc tyv {v} { db eval {SELECT typeof($v)} }
+proc ret5 {} { return 5 }
+proc retv {x} { return $x }
+proc retx {x} { set y $x; return $y }
+do_test rep-all {
+set out {}
+proc rec {tag val} { lappend ::out "$tag=$val" }
+set a 12
+rec lit [ty a]
+set l {1 2 3}
+rec lindex-lit [tyv [lindex $l 0]]
+foreach e $l { rec foreach-lit [ty e]; break }
+foreach e [list 1 2] { rec foreach-list [ty e]; break }
+set e2 [lindex $l 1]; rec lindex-set [ty e2]
+set l2 [list [expr {1+1}] 2]
+set e3 [lindex $l2 0]; rec lindex-expr [ty e3]
+rec procarg-lit [tyv 7]
+rec procarg-var [tyv $a]
+set r [ret5]; rec proc-ret-lit [ty r]
+set r [retv 9]; rec proc-ret-var [ty r]
+set r [retx 9]; rec proc-ret-var2 [ty r]
+set b [expr {1==1}]; rec bool [ty b]
+set c [expr {"abc"}]; rec exprstr [ty c]
+set d [format %d 5]; rec format [ty d]
+set d [string length abc]; rec slen [ty d]
+set d [string index 12345 1]; rec sidx [ty d]
+set d 0x10; set q [expr {$d+0}]; rec hexshim [ty d]
+set d 1.50; set q [expr {$d+0}]; rec dblshim [ty d]
+set d 007; set q [expr {$d+0}]; rec octshim [ty d]
+set d abc; catch {expr {$d+0}}; rec strshim [ty d]
+set arr(x) 5; rec arr-lit [tyv $arr(x)]
+set arr(y) [expr {5}]; rec arr-expr [tyv $arr(y)]
+array set arr2 {k 5}; rec arrayset [tyv $arr2(k)]
+db eval {SELECT 5 AS n, 'x' AS s, 2.5 AS f, '7' AS t} row {}
+rec row-int [tyv $row(n)]
+rec row-text [tyv $row(t)]
+rec row-real [tyv $row(f)]
+set v [db eval {SELECT 5}]; rec dbeval-int [ty v]
+set v [lindex [db eval {SELECT 5}] 0]; rec dbeval-lindex [ty v]
+set v [db one {SELECT 5}]; rec dbone [ty v]
+set v [db one {SELECT '5'}]; rec dbone-text [ty v]
+set v [db changes]; rec changes [ty v]
+set v [db last_insert_rowid]; rec rowid [ty v]
+set v [llength $l]; rec llength [ty v]
+set v [lsearch $l 2]; rec lsearch [ty v]
+set v [string compare a b]; rec scompare [ty v]
+set v [string first b abc]; rec sfirst [ty v]
+set v [regexp {a} abc]; rec regexp [ty v]
+set v [info exists nosuch]; rec infoexists [ty v]
+set v [clock seconds]; rec clock [ty v]
+set v [string match a* abc]; rec smatch [ty v]
+set v [file exists /]; rec fexists [ty v]
+set v [expr {3}]; set w $v; rec copy-expr [ty w]
+set v 3; set w "$v"; rec quoted [ty w]
+set v 3; set w "${v}0"; rec concat [ty w]
+set v 3; append v 4; rec append [ty v]
+set v 3; lappend vv $v; rec lappend [ty v]
+set v [join {1 2} ""]; rec join [ty v]
+set v [concat 1]; rec concatcmd [ty v]
+set v [lindex {5} 0]; rec lindex1 [ty v]
+set v [lrange {5 6} 0 0]; rec lrange [ty v]
+set v [subst 5]; rec subst [ty v]
+set v [string trim " 5 "]; rec strim [ty v]
+set v [string tolower 5]; rec stolower [ty v]
+set v [expr {int(5.5)}]; rec exprint [ty v]
+set v [expr {5.0}]; rec exprdbl [ty v]
+set v [expr {7/2}]; rec exprdiv [ty v]
+set v [set nn 5]; rec setres [ty v]
+set v [incr nn]; rec incrres [ty v]
+set v [lsort {3 1 2}]; set v [lindex $v 0]; rec lsort [ty v]
+set v [dict get {a 5} a]; rec dictget [ty v]
+set v [string map {a 5} a]; rec smap [ty v]
+set v [scan 5 %d x]; rec scan [ty v]
+set v [binary format c 65]; rec bytes [ty v]
+set v [encoding convertto utf-8 5]; rec encode [ty v]
+set v [string repeat 5 2]; rec srepeat [ty v]
+set v [string range 12345 1 2]; rec srange [ty v]
+set v [lindex [split 1,2 ,] 0]; rec split [ty v]
+set v [llength {}]; rec llength0 [ty v]
+set v [expr {rand()>2}]; rec exprbool [ty v]
+set v 5; set u [expr {$v}]; rec exprvar [ty u]
+set v 5; db eval {SELECT $v}; rec afterbind [ty v]
+set out
+} {lit=text lindex-lit=text foreach-lit=text foreach-list=text lindex-set=text lindex-expr=integer procarg-lit=text procarg-var=text proc-ret-lit=integer proc-ret-var=text proc-ret-var2=text bool=integer exprstr=text format=integer slen=integer sidx=text hexshim=integer dblshim=real octshim=integer strshim=text arr-lit=integer arr-expr=integer arrayset=text row-int=integer row-text=text row-real=real dbeval-int=text dbeval-lindex=integer dbone=integer dbone-text=text changes=integer rowid=integer llength=integer lsearch=integer scompare=integer sfirst=integer regexp=integer infoexists=integer clock=integer smatch=integer fexists=integer copy-expr=integer quoted=integer concat=text append=text lappend=integer join=text concatcmd=integer lindex1=text lrange=text subst=text strim=text stolower=text exprint=integer exprdbl=real exprdiv=integer setres=text incrres=integer lsort=text dictget=text smap=text scan=integer bytes=blob encode=blob srepeat=text srange=text split=text llength0=integer exprbool=integer exprvar=integer afterbind=integer}
+finish_test
