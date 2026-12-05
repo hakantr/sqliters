@@ -1833,6 +1833,8 @@ impl SqliteTestHost {
         sqliters_types::set_geopoly_option(true);
         // ... and SQLITE_ENABLE_CARRAY.
         sqliters_types::set_carray_option(true);
+        // main.mk:1848: TESTFIXTURE_FLAGS has -DSQLITE_SERIES_CONSTRAINT_VERIFY=1.
+        sqliters_types::set_series_constraint_verify(true);
         // ... and with SQLITE_ENABLE_PREUPDATE_HOOK and SQLITE_ENABLE_SESSION.
         sqliters_types::set_session_options(true, true);
         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)

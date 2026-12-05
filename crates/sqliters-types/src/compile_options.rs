@@ -156,7 +156,7 @@ pub fn set_ext_options(fts5: bool, rtree: bool, dbstat: bool, math: bool) {
     let v = u8::from(fts5) | (u8::from(rtree) << 1) | (u8::from(dbstat) << 2) | (u8::from(math) << 3);
     // (the GEOPOLY bit is not one of the four: it keeps its value)
     let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
-        Some((old & 48) | v)
+        Some((old & 112) | v)
     });
 }
 
@@ -184,6 +184,19 @@ pub fn set_carray_option(carray: bool) {
     let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
         Some((old & !32) | (u8::from(carray) << 5))
     });
+}
+
+/// Sets `SQLITE_SERIES_CONSTRAINT_VERIFY=1` (main.mk:1848, testfixture only): series.c then
+/// leaves the start=, stop= and step= constraints to the core to verify.
+pub fn set_series_constraint_verify(v: bool) {
+    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+        Some((old & !64) | (u8::from(v) << 6))
+    });
+}
+
+/// `SQLITE_SERIES_CONSTRAINT_VERIFY`
+pub fn series_constraint_verify() -> bool {
+    EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 64 != 0
 }
 
 /// `SQLITE_ENABLE_CARRAY`
