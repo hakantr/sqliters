@@ -5827,6 +5827,9 @@ fn current_db_nullvalue(host: &SharedHost, db_id: DbId, fallback: &str) -> Strin
 pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<Value> {
     let lookup = name.strip_prefix(['$', ':', '@'])?;
     Some(match interp.get_scalar(lookup) {
+        Ok(value) if value.bytearray && !name.starts_with('@') && RAW_TEXT_REPS.with(|r| r.borrow().contains(&value.text)) => {
+            Value::RawText(value.text.chars().map(|ch| ch as u8).collect())
+        }
         Ok(value) if value.bytearray || name.starts_with('@') => {
             Value::Blob(value.text.chars().map(|ch| ch as u8).collect())
         }
@@ -12052,6 +12055,11 @@ fn value_to_tcl_str(v: &Value, nullvalue: &str) -> String {
     }
 }
 
+thread_local! {
+    /// Latin-1 spellings of the invalid-UTF-8 TEXT values the database handed to Tcl.
+    static RAW_TEXT_REPS: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
 pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
     if let Value::Blob(bytes) = value {
         TclScalar {
@@ -12059,6 +12067,13 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
             bytearray: true,
             canonical_list: false,
         }
+    } else if let Value::RawText(bytes) = value {
+        // A TEXT value whose bytes are not valid UTF-8: Tcl keeps them in a string object, and
+        // dbPrepareAndBind (tclsqlite.c) binds the object's bytes as TEXT. The Latin-1 text stands
+        // for them, as for a byte array; the text is remembered so that binding it gives TEXT.
+        let text: String = bytes.iter().copied().map(char::from).collect();
+        RAW_TEXT_REPS.with(|r| r.borrow_mut().insert(text.clone()));
+        TclScalar { text, bytearray: true, canonical_list: false }
     } else {
         value_to_tcl_str(value, nullvalue).into()
     }

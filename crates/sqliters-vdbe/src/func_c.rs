@@ -41,10 +41,11 @@ fn cstr(z: &[u8]) -> &[u8] {
 }
 
 fn text_value(bytes: Vec<u8>) -> Value {
-    Value::Text(match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    })
+    // (sqlite3_result_text keeps the bytes it is given, valid UTF-8 or not)
+    match String::from_utf8(bytes) {
+        Ok(s) => Value::Text(s),
+        Err(e) => Value::RawText(e.into_bytes()),
+    }
 }
 
 fn too_big() -> SqliteError {
@@ -1066,19 +1067,17 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                         "ESCAPE expression must be a single character",
                     )));
                 }
-                escape = char::from_u32(utf8_read(e).0);
+                escape = Some(utf8_read(e).0);
             }
             let (Some(pat), Some(txt)) = (value_text(&args[0], enc), value_text(&args[1], enc))
             else {
                 return Some(Ok(Value::Null));
             };
-            let pat = String::from_utf8_lossy(cstr(&pat));
-            let txt = String::from_utf8_lossy(cstr(&txt));
             crate::functions::note_like_compare();
             let matched = if upper == "GLOB" {
-                crate::functions::sqlite_glob_match(&pat, &txt)
+                glob_compare(&pat, &txt)
             } else {
-                crate::functions::sqlite_like_match(&pat, &txt, escape)
+                like_pattern_compare(cstr(&pat), cstr(&txt), escape.unwrap_or(0), true)
             };
             Ok(Value::Integer(i64::from(matched)))
         }

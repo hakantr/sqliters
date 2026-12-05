@@ -503,9 +503,15 @@ fn eval_scalar_function_rt_upper(
             RuntimeValue::plain(Value::Text(crate::func_c::hex_bytes(bytes)))
         }
         _ => {
-            let plain_vals: Vec<Value> = filtered.iter().map(|rv| rv.value.clone()).collect();
-            let v = eval_scalar_function_plain(name, upper, &plain_vals, ctx)?;
-            RuntimeValue::plain(v)
+            // (sqlite3_value_text() hands the stored bytes over: TEXT that is not valid UTF-8 keeps them)
+            let plain_vals: Vec<Value> = filtered
+                .iter()
+                .map(RuntimeValue::value_with_raw_text)
+                .collect();
+            match eval_scalar_function_plain(name, upper, &plain_vals, ctx)? {
+                Value::RawText(bytes) => RuntimeValue::from_utf8_text(bytes),
+                v => RuntimeValue::plain(v),
+            }
         }
     };
 
@@ -974,10 +980,10 @@ fn eval_scalar_function_plain(
                 }
             };
             match crate::printf::sqlite_printf(fmt, &args[1..]) {
-                Ok(bytes) => Ok(Value::Text(match String::from_utf8(bytes) {
-                    Ok(s) => s,
-                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-                })),
+                Ok(bytes) => Ok(match String::from_utf8(bytes) {
+                    Ok(s) => Value::Text(s),
+                    Err(e) => Value::RawText(e.into_bytes()),
+                }),
                 Err(crate::printf::PrintfTooBig) => Err(SqliteError::new(
                     ErrorCode::TooBig,
                     "string or blob too big",
@@ -1000,8 +1006,11 @@ fn eval_scalar_function_plain(
                 None
             };
             note_like_compare();
-            let matched =
-                sqlite_like_match(&args[0].to_text_lossy(), &args[1].to_text_lossy(), esc);
+            let matched = crate::func_c::like_compare(
+                &value_bytes_c(&args[0]),
+                &value_bytes_c(&args[1]),
+                esc.map_or(0, u32::from),
+            );
             Ok(Value::Integer(i64::from(matched)))
         }
         "GLOB" => {
@@ -1011,7 +1020,7 @@ fn eval_scalar_function_plain(
                 return Ok(Value::Null);
             }
             note_like_compare();
-            let matched = sqlite_glob_match(&args[0].to_text_lossy(), &args[1].to_text_lossy());
+            let matched = crate::func_c::glob_compare(&value_bytes_c(&args[0]), &value_bytes_c(&args[1]));
             Ok(Value::Integer(i64::from(matched)))
         }
         "SQLITE_VERSION" => {
@@ -1926,6 +1935,15 @@ fn like_tokens_str(pat: &[LikeToken], mut txt: &str, case_sensitive: bool) -> bo
 }
 
 /// SQLite `LIKE` matcher (`%` = 0+ chars, `_` = 1 char, ASCII case-insensitive).
+/// `sqlite3_value_text()` of an argument as bytes: TEXT keeps the bytes it holds.
+fn value_bytes_c(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Text(s) => s.as_bytes().to_vec(),
+        Value::RawText(b) | Value::Blob(b) => b.clone(),
+        other => other.to_text_lossy().into_bytes(),
+    }
+}
+
 pub fn sqlite_like_match(pattern: &str, text: &str, escape: Option<char>) -> bool {
     crate::func_c::like_compare(pattern.as_bytes(), text.as_bytes(), escape.map_or(0, u32::from))
 }

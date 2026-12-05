@@ -230,6 +230,12 @@ impl RuntimeValue {
         remaining.is_empty().then_some(bytes.as_slice())
     }
 
+    /// The value as `sqlite3_value_text()` gives it: TEXT that is not valid UTF-8 keeps its bytes
+    /// ([`Value::RawText`]).
+    pub fn value_with_raw_text(&self) -> Value {
+        self.raw_utf8_text().map_or_else(|| self.value.clone(), |b| Value::RawText(b.to_vec()))
+    }
+
     /// Converts a non-NULL UTF-8 expression operand to the bytes used by `||` and `hex()`.
     #[doc(hidden)]
     pub fn utf8_expr_bytes(&self) -> Option<Cow<'_, [u8]>> {

@@ -732,7 +732,7 @@ macro_rules! host_common {
             if func.name.eq_ignore_ascii_case("like") {
                 let svc = self.svc();
                 if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0 {
-                    let values: Vec<Value> = args.iter().map(|v| v.value.clone()).collect();
+                    let values: Vec<Value> = args.iter().map(RuntimeValue::value_with_raw_text).collect();
                     return sqliters_vdbe::eval_registered_like(&values, svc.runtime, false).map(RuntimeValue::plain);
                 }
                 return svc.functions.call_scalar_bound(

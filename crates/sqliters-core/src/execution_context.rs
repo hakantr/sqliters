@@ -511,7 +511,7 @@ impl FunctionRegistry {
             return false;
         }
         self.register_scalar("like", Some(arity), FunctionFlags::INNOCUOUS, move |args| {
-            let values: Vec<Value> = args.iter().map(|v| v.value.clone()).collect();
+            let values: Vec<Value> = args.iter().map(RuntimeValue::value_with_raw_text).collect();
             sqliters_vdbe::eval_registered_like(&values, &VmRuntimeContext::default(), case_sensitive)
                 .map(RuntimeValue::plain)
         });
@@ -532,7 +532,7 @@ impl FunctionRegistry {
         if def.name.eq_ignore_ascii_case("like")
             && let Some(&mode) = self.c_like_modes.get(&def.arity)
         {
-            let values: Vec<Value> = args.iter().map(|v| v.value.clone()).collect();
+            let values: Vec<Value> = args.iter().map(RuntimeValue::value_with_raw_text).collect();
             return sqliters_vdbe::eval_registered_like(&values, runtime_ctx, mode).map(RuntimeValue::plain);
         }
         let callback = Arc::clone(&def.callback);
