@@ -882,14 +882,24 @@ impl Wal {
         }
 
         if mx_i == 0 {
-            return if !shm_readonly && saw_busy {
-                Ok(TryBeginOutcome::Retry)
-            } else {
-                Err(SqliteError::with_extended(
-                    extended::SQLITE_READONLY_CANTINIT,
-                    "no usable WAL read-mark slot available",
-                ))
-            };
+            // trunk 196f6a9 (wal.c:3292): with a read-only -shm and no usable slot, "check if
+            // the wal-index header has been modified by another connection since it was read.
+            // If not, return SQLITE_READONLY_CANTINIT. If it has been modified, fall through
+            // and return WAL_RETRY."
+            if shm_readonly {
+                let unchanged = match shm_ref.try_read_header_and_ckpt_info()? {
+                    Some((live_hdr, _)) => live_hdr == self.hdr,
+                    None => false,
+                };
+                if unchanged {
+                    return Err(SqliteError::with_extended(
+                        extended::SQLITE_READONLY_CANTINIT,
+                        "no usable WAL read-mark slot available",
+                    ));
+                }
+            }
+            let _ = saw_busy;
+            return Ok(TryBeginOutcome::Retry);
         }
 
         // Step A.3b (`wal.c:3294-3306`): Acquire `SHARED WAL_READ_LOCK(mx_i)` as a distinct step.
@@ -1008,6 +1018,13 @@ impl Wal {
         let shm_readonly = (self.read_only_flags & WAL_SHM_RDONLY) != 0;
         if shm_readonly {
             return match shm.probe_readonly_bad_header()? {
+                ReadonlyHeaderProbe::HeaderNowValid(live_hdr, ckpt_info) => {
+                    if !self.hdr_valid || live_hdr != self.hdr {
+                        self.apply_loaded_header(live_hdr);
+                        *changed = true;
+                    }
+                    Ok((TryBeginOutcome::Ok, Some(ckpt_info)))
+                }
                 ReadonlyHeaderProbe::ReadonlyRecovery => Err(SqliteError::with_extended(
                     extended::SQLITE_READONLY_RECOVERY,
                     "cannot recover WAL-index on read-only shared memory",
@@ -1059,7 +1076,9 @@ impl Wal {
 
     fn retry_after_busy_header(shm: &WalShm) -> Result<TryBeginOutcome> {
         match shm.probe_recover_lock()? {
-            ReadonlyHeaderProbe::WriterActiveRetry | ReadonlyHeaderProbe::ReadonlyRecovery => {
+            ReadonlyHeaderProbe::WriterActiveRetry
+            | ReadonlyHeaderProbe::ReadonlyRecovery
+            | ReadonlyHeaderProbe::HeaderNowValid(..) => {
                 Ok(TryBeginOutcome::Retry)
             }
             ReadonlyHeaderProbe::BusyRecovery => Err(SqliteError::with_extended(
@@ -1631,10 +1650,7 @@ impl Wal {
             };
             self.hdr.frame_cksum = next_cksum;
             let wal_fd = self.wal_file.as_deref().expect("checked Some");
-            // walWriteOneFrame: the header and page are two VFS writes.
-            // Failure writing the header must leave the page write unissued.
-            wal_fd.write_at(&fhdr, i_offset)?;
-            wal_fd.write_at(frame.data, i_offset + WAL_FRAME_HDRSIZE as u64)?;
+            Self::wal_write_one_frame(wal_fd, &fhdr, frame.data, i_offset, 0, None)?;
             i_offset += sz_frame;
             appended_pgnos.push(frame.pgno);
             last_idx = Some(idx);
@@ -1667,19 +1683,13 @@ impl Wal {
                             last_frame.data,
                         )?;
                         self.hdr.frame_cksum = next_cksum;
-                        Self::write_with_sync_point(
+                        Self::wal_write_one_frame(
                             wal_fd.as_ref(),
                             &fhdr,
+                            last_frame.data,
                             i_offset,
                             i_sync_point,
-                            w_sync,
-                        )?;
-                        Self::write_with_sync_point(
-                            wal_fd.as_ref(),
-                            last_frame.data,
-                            i_offset + (WAL_FRAME_HDRSIZE as u64),
-                            i_sync_point,
-                            w_sync,
+                            Some(w_sync),
                         )?;
                         i_offset += sz_frame;
                         n_extra += 1;
@@ -1732,6 +1742,32 @@ impl Wal {
         }
         self.hdr_valid = true;
         Ok(())
+    }
+
+    /// `walWriteOneFrame` (trunk b712057, wal.c:4070): a frame that reaches the sync point
+    /// (a padding frame) is written header first so that nothing ahead of the sync point is
+    /// written after the sync; every other frame is written page data first, then the frame
+    /// header, so a crash of the process never leaves a header that vouches for stale data.
+    /// `sync_point == 0` means no sync point (`p->iSyncPoint`).
+    fn wal_write_one_frame(
+        wal_fd: &dyn VfsFile,
+        fhdr: &[u8],
+        data: &[u8],
+        offset: u64,
+        sync_point: u64,
+        sync_flags: Option<SyncFlags>,
+    ) -> Result<()> {
+        let data_off = offset + (WAL_FRAME_HDRSIZE as u64);
+        if let Some(flags) = sync_flags
+            && offset < sync_point
+            && offset + (WAL_FRAME_HDRSIZE as u64) + data.len() as u64 >= sync_point
+        {
+            Self::write_with_sync_point(wal_fd, fhdr, offset, sync_point, flags)?;
+            return Self::write_with_sync_point(wal_fd, data, data_off, sync_point, flags);
+        }
+        // Write the page data before the frame header.
+        wal_fd.write_at(data, data_off)?;
+        wal_fd.write_at(fhdr, offset)
     }
 
     fn write_with_sync_point(

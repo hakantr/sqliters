@@ -1,0 +1,34 @@
+# Trunk b712057 (wal.c walWriteOneFrame): when frames are appended to the WAL, the page
+# data is written before the frame header.  The expected write order was taken from the C
+# testfixture built from trunk.
+if {[info exists ::env(SQLITE_TESTDIR)]} {
+  set testdir $::env(SQLITE_TESTDIR)
+} else {
+  set testdir [file dirname $argv0]
+}
+source $testdir/tester.tcl
+set testprefix walorder
+ifcapable !wal {finish_test ; return }
+db close
+forcedelete test.db test.db-wal test.db-shm
+testvfs tvfs
+tvfs filter xWrite
+set ::log {}
+proc wcb {method file args} {
+  if {[string match *-wal $file]} { lappend ::log [lrange $args 1 2] }
+  return SQLITE_OK
+}
+tvfs script wcb
+sqlite3 db test.db -vfs tvfs
+db eval {
+  PRAGMA page_size=1024; PRAGMA journal_mode=wal;
+  CREATE TABLE t(a,b); INSERT INTO t VALUES(1,2); PRAGMA synchronous=full;
+}
+set ::log {}
+db eval {INSERT INTO t VALUES(zeroblob(1500), 1); INSERT INTO t VALUES(3,4);}
+do_test 1.0 {
+  set ::log
+} {{3200 1024} {3176 24} {4248 1024} {4224 24} {5296 1024} {5272 24} {6344 1024} {6320 24}}
+db close
+tvfs delete
+finish_test
