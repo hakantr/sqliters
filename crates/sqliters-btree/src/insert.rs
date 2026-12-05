@@ -424,10 +424,17 @@ impl Btree {
                 top = 65_536;
             }
             let has_freeblock = d[hdr + 1] != 0 || d[hdr + 2] != 0;
-            if gap + 2 + sz <= top && top <= usable {
+            if !has_freeblock && gap + 2 + sz <= top && top <= usable {
                 // The gap alone takes the cell, so `sz+2 <= nFree`; `allocateSpace` only
-                // needs `nFree` when it has to defragment.
-                (!has_freeblock, 0)
+                // needs `nFree` when it has to defragment. C computes `nFree` of the page
+                // before it inserts (sqlite3BtreeInsert: `if( pPage->nFree<0 )
+                // btreeComputeFreeSpace()`) and fails on a corrupt page; with no freeblock
+                // the only check left is `nFree>usableSize` (the `nFree<iCellFirst` check
+                // holds because the cell fits in the gap).
+                if usize::from(d[hdr + 7]) + top > usable {
+                    return Err(corrupt("free space of page out of range"));
+                }
+                (true, 0)
             } else {
                 let n_free = compute_free_space(d, hdr, k.child_ptr, n_cell, usable)?;
                 if sz as i32 + 2 > n_free {

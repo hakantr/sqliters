@@ -55,3 +55,8 @@ fn modeof_uri_parameter_sets_the_mode_of_a_new_database() {
 fn incrblob_write_handles_respect_partial_index_columns_and_no_writer() {
     run_script("incrblobwrite.test");
 }
+
+#[test]
+fn insert_into_a_page_with_corrupt_free_space_fails() {
+    run_script("insertfree.test");
+}

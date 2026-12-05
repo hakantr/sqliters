@@ -1,0 +1,98 @@
+# Trunk btree.c sqlite3BtreeInsert: `if( pPage->nFree<0 ) btreeComputeFreeSpace(pPage)` runs
+# before every insert into a page whose free space is not yet known, so an insert into a page
+# with a corrupt freeblock list or fragment count fails with SQLITE_CORRUPT even when the new
+# cell would fit in the gap.  (fts5corrupt3-77.1 and 82.2 depend on it.)  Expected values come
+# from the C testfixture.
+if {[info exists ::env(SQLITE_TESTDIR)]} {
+  set testdir $::env(SQLITE_TESTDIR)
+} else {
+  set testdir [file dirname $argv0]
+}
+source $testdir/tester.tcl
+set testprefix insertfree
+database_may_be_corrupt
+
+foreach {tn off val} {
+  1 1025 03f0
+  2 1031 ff
+  3 1025 03fc
+} {
+  reset_db
+  do_execsql_test $tn.0 {
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t1 VALUES(1, 'one');
+  }
+  db close
+  hexio_write test.db $off $val
+  sqlite3 db test.db
+  do_catchsql_test $tn.1 {
+    INSERT INTO t1 VALUES(2, 'two');
+  } {1 {database disk image is malformed}}
+}
+
+# The same, for the comparison of a corrupt index record: C's vdbeRecordCompareInt reads the
+# 8 bytes at `pKey1[pKey1[0] & 0x3f]` without a bounds check, which for a corrupt header-size
+# byte are bytes of the page that follow the cell (sqlite3VdbeRecordCompareWithSkip reads past
+# nKey1 the same way).  The port gives the comparison the rest of the page.
+reset_db
+do_execsql_test 4.0 {
+  PRAGMA page_size = 1024;
+  CREATE TABLE t2(a INTEGER PRIMARY KEY, b) WITHOUT ROWID;
+  INSERT INTO t2 VALUES(1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  INSERT INTO t2 VALUES(2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+  INSERT INTO t2 VALUES(3, 'cccccccccccccccccccccccccccccc');
+  INSERT INTO t2 VALUES(4, 'dddddddddddddddddddddddddddddd');
+  INSERT INTO t2 VALUES(5, 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeee');
+}
+db close
+set ::orig [hexio_read test.db 1024 1024]
+set ::mid [expr {[hexio_get_int [hexio_read test.db 1034 2]]}]
+proc corrupt_mid {hb st} {
+  forcedelete test.db2
+  file copy -force test.db test.db2
+  hexio_write test.db2 [expr {1024 + $::mid + 1}] [format %02x%02x $hb $st]
+}
+do_test 4.1 {
+  corrupt_mid 228 2
+  sqlite3 db2 test.db2
+  set r [catchsql {SELECT a FROM t2 WHERE a>=2} db2]
+  db2 close
+  set r
+} {1 {database disk image is malformed}}
+do_test 4.2 {
+  corrupt_mid 234 1
+  sqlite3 db2 test.db2
+  set r [catchsql {SELECT a FROM t2 WHERE a>=2} db2]
+  db2 close
+  set r
+} {1 {database disk image is malformed}}
+do_test 4.3 {
+  corrupt_mid 237 4
+  sqlite3 db2 test.db2
+  set r [catchsql {SELECT a FROM t2 WHERE a>=2} db2]
+  db2 close
+  set r
+} {1 {database disk image is malformed}}
+do_test 4.4 {
+  corrupt_mid 243 2
+  sqlite3 db2 test.db2
+  set r [catchsql {SELECT a FROM t2 WHERE a>=2} db2]
+  db2 close
+  set r
+} {1 {database disk image is malformed}}
+do_test 4.5 {
+  corrupt_mid 249 1
+  sqlite3 db2 test.db2
+  set r [catchsql {SELECT a FROM t2 WHERE a>=2} db2]
+  db2 close
+  set r
+} {1 {database disk image is malformed}}
+do_test 4.6 {
+  corrupt_mid 252 4
+  sqlite3 db2 test.db2
+  set r [catchsql {SELECT a FROM t2 WHERE a>=2} db2]
+  db2 close
+  set r
+} {1 {database disk image is malformed}}
+
+finish_test
