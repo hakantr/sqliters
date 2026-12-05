@@ -60,13 +60,19 @@ impl Blob {
         rowid: i64,
         read_write: bool,
     ) -> Result<Self> {
-        match Self::open_attempt(conn, db_name, table_name, column_name, rowid, read_write, false)? {
-            Some(blob) => Ok(blob),
-            // (OP_Transaction found another schema cookie: SQLITE_SCHEMA, and
-            // sqlite3_blob_open() tries again with the schema read once more)
-            None => Self::open_attempt(conn, db_name, table_name, column_name, rowid, read_write, true)?
-                .ok_or_else(|| SqliteError::new(ErrorCode::Schema, "database schema has changed")),
+        // vdbeblob.c:177-363: "while(1){ ... rc = blobSeekToRow(pBlob, iRow, &zErr); if(
+        // (++nAttempt)>=SQLITE_MAX_SCHEMA_RETRY || rc!=SQLITE_SCHEMA ) break; ... }" - OP_Transaction
+        // finds another schema cookie (SQLITE_SCHEMA, the schema is reset) and the blob is
+        // opened again with the schema read once more, up to SQLITE_MAX_SCHEMA_RETRY (50) times.
+        const SQLITE_MAX_SCHEMA_RETRY: u32 = 50;
+        for n_attempt in 0..SQLITE_MAX_SCHEMA_RETRY {
+            if let Some(blob) =
+                Self::open_attempt(conn, db_name, table_name, column_name, rowid, read_write, n_attempt > 0)?
+            {
+                return Ok(blob);
+            }
         }
+        Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -295,7 +301,7 @@ impl Blob {
             prev
         };
         // OP_Transaction: the schema cookie of the database against the loaded schema's.
-        if !recheck_schema && started_slot_tx {
+        if started_slot_tx {
             let slot = inner
                 .db_set
                 .slot(db_id)
