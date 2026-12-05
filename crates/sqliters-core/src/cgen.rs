@@ -1199,6 +1199,7 @@ pub(crate) fn nested_prepare_key(
     (ds.function_arg_limit(), ds.trigger_depth_limit(), ds.trigger_steps_limit()).hash(&mut h);
     (ds.analysis_limit(), ds.worker_threads_limit, ds.c_case_sensitive_like(), ds.c_prepare_unloaded()).hash(&mut h);
     ds.c_encoding_fixed().hash(&mut h);
+    ds.vacuum.hash(&mut h);
     ds.c_limits.hash(&mut h);
     let ahead = ds.c_cookie_ahead();
     for (i, s) in ds.slots().iter().enumerate() {
@@ -1836,6 +1837,13 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a EngineHost<'a>) -> Db<'a> {
         db.a_limit[SQLITE_LIMIT_TRIGGER_DEPTH as usize] = clamp(st.db_set.trigger_depth_limit());
         db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = clamp(st.db_set.trigger_steps_limit());
         fill_c_limits(&mut db, st.db_set, st.length_limit);
+    }
+    // sqlite3RunVacuum: the flags, mDbFlags and init.iDb of its nested statements
+    if let Some(v) = st.db_set.vacuum {
+        db.flags |= v.flags_set;
+        db.flags &= !v.flags_clear;
+        db.m_db_flags |= v.m_db_flags;
+        db.init_i_db = v.init_i_db;
     }
     db.x_auth = st.has_authorizer;
     db.n_analysis_limit = st.db_set.analysis_limit();

@@ -31,6 +31,9 @@ use sqliters_vdbe::vdbeaux::{COLNAME_NAME, FuncDef, KEYINFO_ORDER_DESC, Program,
 use sqliters_vdbe::vdbemem::{CollRt, Mem};
 use sqliters_vdbe::vdbeaux::{P4, P4Vtab};
 
+mod vacuum;
+pub(crate) use vacuum::VacuumFail;
+
 use crate::ConnectionInner;
 use crate::engine::ExecContext;
 use crate::db_set::DatabaseSet;
@@ -2279,9 +2282,8 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn vacuum(&mut self, i_db: usize, into: Option<Value>) -> Result<()> {
-        use crate::engine::{run_vacuum, VacuumFail, VacuumInto, VacuumTarget};
-        match run_vacuum(self.ctx, VacuumTarget::Index(i_db), into.map(VacuumInto::Value)) {
-            Ok(_) => Ok(()),
+        match self.run_vacuum(i_db, into) {
+            Ok(()) => Ok(()),
             Err(VacuumFail::Clean(e)) => Err(e),
             Err(VacuumFail::LockRecoveryPending(e)) => {
                 self.ctx.stmt_tx.vacuum_fail = Some(1);
@@ -2902,8 +2904,7 @@ pub(crate) fn run_vacuum_program(
     prog: &Arc<Program>,
     params: (&[Value], &[Option<TextEncoding>]),
     sql: &str,
-) -> std::result::Result<crate::engine::QueryOutput, crate::engine::VacuumFail> {
-    use crate::engine::VacuumFail;
+) -> std::result::Result<crate::engine::QueryOutput, VacuumFail> {
     let encoding = ctx.encoding();
     let mut vm = Vdbe::new(Arc::clone(prog));
     vm.rewind();

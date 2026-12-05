@@ -13343,7 +13343,7 @@ impl Statement {
                             (&self.params, &self.param_text_encodings),
                             &self.raw_sql,
                         ),
-                        None => Err(engine::VacuumFail::Clean(statement_not_run(self.stmt.as_ref()))),
+                        None => Err(vdbe_host::VacuumFail::Clean(statement_not_run(self.stmt.as_ref()))),
                     },
                 );
                 inner.activity.remove(hid);
@@ -13357,7 +13357,7 @@ impl Statement {
                 // before it starts. That expires no statement (unlike sqlite3RollbackAll).
                 let early = matches!(
                     &res,
-                    Err(engine::VacuumFail::Clean(e))
+                    Err(vdbe_host::VacuumFail::Clean(e))
                         if e.message.starts_with("cannot VACUUM") || e.message == "non-text filename"
                 );
                 if !early {
@@ -13383,13 +13383,13 @@ impl Statement {
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
                     }
-                    Err(engine::VacuumFail::Clean(e) | engine::VacuumFail::LockRecoveryPending(e)) => {
+                    Err(vdbe_host::VacuumFail::Clean(e) | vdbe_host::VacuumFail::LockRecoveryPending(e)) => {
                         self.lifecycle = StatementLifecycle::Halted {
                             last_error: Some(e.clone()),
                         };
                         Err(e)
                     }
-                    Err(engine::VacuumFail::Poison(e)) => {
+                    Err(vdbe_host::VacuumFail::Poison(e)) => {
                         let p_err = inner.poison_with(e);
                         self.lifecycle = StatementLifecycle::Halted {
                             last_error: Some(p_err.clone()),

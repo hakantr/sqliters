@@ -366,6 +366,9 @@ pub struct DatabaseSet {
     /// db->init.newTnum)` - a CREATE TABLE then only builds the table object over b-tree
     /// `newTnum` (`db->init.busy`).
     pub(crate) imposter: Option<(DatabaseId, i32, u32)>,
+    /// What `sqlite3RunVacuum` changes of `db->flags`, `db->mDbFlags`, `db->init.iDb` and
+    /// `db->openFlags` while its SQL runs (vacuum.c:206-215, 249, 277-279).
+    pub(crate) vacuum: Option<VacuumState>,
     expr_depth_limit: usize,
     max_column_ceiling: usize,
     column_limit: usize,
@@ -541,6 +544,7 @@ impl DatabaseSet {
             open_nofollow: false,
             reset_database: false,
             imposter: None,
+            vacuum: None,
             c_schema_cache: std::sync::Mutex::new(None),
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
             max_column_ceiling: SQLITE_MAX_COLUMN,
@@ -2974,3 +2978,18 @@ pub(crate) const SQLITE_LIMIT_HARD: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 8,
     2500, 10_000_000, 65_000, 50_000,
 ];
+
+/// The connection state `sqlite3RunVacuum` (vacuum.c) overrides while it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct VacuumState {
+    /// `db->flags |= ...` (SQLITE_WriteSchema | IgnoreChecks | Comments | AttachCreate | AttachWrite)
+    pub(crate) flags_set: u64,
+    /// `db->flags &= ~...` (ForeignKeys | ReverseOrder | Defensive | CountRows)
+    pub(crate) flags_clear: u64,
+    /// `db->mDbFlags |= ...` (DBFLAG_PreferBuiltin | DBFLAG_Vacuum | DBFLAG_VacuumInto)
+    pub(crate) m_db_flags: u32,
+    /// `db->init.iDb`
+    pub(crate) init_i_db: usize,
+    /// VACUUM INTO: `db->openFlags` gets CREATE|READWRITE and loses READONLY
+    pub(crate) open_rw: bool,
+}
