@@ -1641,6 +1641,9 @@ impl Btree {
         //  if( rc && rc!=SQLITE_EMPTY ) return rc; }"
         if cur.e_state >= CURSOR_REQUIRESEEK {
             self.bc_move_to_root(cur)?;
+            // "loc = 0;  /* Indicate the the cursor is not in a known position */" (trunk
+            // 2692a56, btree.c:9495)
+            loc = 0;
         }
         let mut overwrite = false;
         if !cur.has_key_info {
