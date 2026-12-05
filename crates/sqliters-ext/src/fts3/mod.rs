@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod aux;
+mod auxtab;
 mod eval;
 mod expr;
 mod porter;
@@ -33,6 +34,7 @@ use self::tokenizer::{TokenizerRegistry, dequote, init_tokenizer, is_id_char, ne
 
 pub use self::expr::ENABLE_PARENTHESES as FTS3_ENABLE_PARENTHESES;
 pub use self::tokenizer::TokenizerRegistry as Fts3TokenizerRegistry;
+pub use self::auxtab::Fts4AuxModule;
 pub use self::test::{fts3_exprtest, fts3_tokenizer_test_tokens};
 
 const FTS3_FULLSCAN_SEARCH: i32 = 0;
@@ -310,7 +312,8 @@ impl Fts3Module {
             sq(&name),
             sq(&langid_col)
         ))?;
-        Ok(Box::new(Fts3Vtab { st: Arc::new(Mutex::new(t)) }))
+        let tab_id = self.registry.tab_connected(&db, &name, b_desc_idx);
+        Ok(Box::new(Fts3Vtab { st: Arc::new(Mutex::new(t)), registry: Arc::clone(&self.registry), tab_id }))
     }
 }
 
@@ -424,6 +427,14 @@ impl VirtualTableModule for Fts3Module {
 /// `Fts3Table` as the host holds it.
 struct Fts3Vtab {
     st: Arc<Mutex<Fts3Table>>,
+    registry: Arc<TokenizerRegistry>,
+    tab_id: u64,
+}
+
+impl Drop for Fts3Vtab {
+    fn drop(&mut self) {
+        self.registry.tab_disconnected(self.tab_id);
+    }
 }
 
 impl Fts3Vtab {

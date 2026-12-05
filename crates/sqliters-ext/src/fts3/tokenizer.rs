@@ -45,6 +45,10 @@ pub(crate) trait TokenizerModule: Send + Sync {
 #[derive(Default)]
 pub struct TokenizerRegistry {
     map: Mutex<HashMap<String, Arc<dyn TokenizerModule>>>,
+    /// `Fts3HashWrapper.pTabList`: the connected fts3/4 tables, the newest first, as
+    /// `(id, schema, name, bDescIdx)`.
+    tabs: Mutex<Vec<(u64, String, String, bool)>>,
+    next_tab_id: std::sync::atomic::AtomicU64,
 }
 
 impl TokenizerRegistry {
@@ -58,6 +62,24 @@ impl TokenizerRegistry {
 
     pub(crate) fn register(&self, name: &str, m: Arc<dyn TokenizerModule>) {
         self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), m);
+    }
+
+    /// Links a connected fts3/4 table into `pTabList` (fts3.c:2418); returns its id.
+    pub(crate) fn tab_connected(&self, db: &str, name: &str, desc: bool) -> u64 {
+        let id = self.next_tab_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tabs.lock().unwrap_or_else(|e| e.into_inner()).insert(0, (id, db.to_owned(), name.to_owned(), desc));
+        id
+    }
+
+    /// Unlinks a table at disconnect (fts3DisconnectMethod, fts3.c:174).
+    pub(crate) fn tab_disconnected(&self, id: u64) {
+        self.tabs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.0 != id);
+    }
+
+    /// The `bDescIdx` of the newest connected table `db.name` (fts3auxConfigureTable).
+    pub(crate) fn tab_desc_idx(&self, db: &str, name: &str) -> Option<bool> {
+        let g = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().find(|t| t.2.eq_ignore_ascii_case(name) && t.1.eq_ignore_ascii_case(db)).map(|t| t.3)
     }
 
     pub(crate) fn find(&self, name: &str) -> Option<Arc<dyn TokenizerModule>> {

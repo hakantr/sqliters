@@ -357,6 +357,7 @@ impl VTabRegistry {
         let (fts3, fts4) = sqliters_ext::Fts3Module::pair_with(Arc::clone(&fts3_tokenizers));
         reg.register_module(Arc::new(fts3));
         reg.register_module(Arc::new(fts4));
+        reg.register_module(Arc::new(sqliters_ext::Fts4AuxModule::new(Arc::clone(&fts3_tokenizers))));
         reg.register_module(Arc::new(Fts5Module::new(Arc::clone(&fts5_aux))));
         reg.register_module(Arc::new(Fts5VocabModule::new(fts5_aux)));
         reg.register_module(Arc::new(RTreeModule::new_f32()));

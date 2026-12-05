@@ -139,6 +139,15 @@ pub(crate) fn value_text_bytes(v: &Value) -> Option<Vec<u8>> {
     }
 }
 
+/// The error of a statement the module runs on its shadow tables (`fts3SqlStmt`,
+/// `fts3SqlExec`): C returns the bare result code, the message of the inner statement is not
+/// handed on, so the outer statement reports `sqlite3ErrStr(rc)`.
+pub(crate) fn bare_rc(e: SqliteError) -> SqliteError {
+    let mut out = SqliteError::new(e.code, e.code.as_str());
+    out.extended_code = e.extended_code;
+    out
+}
+
 impl Fts3Table {
     pub(crate) fn tbl(&self, suffix: &str) -> String {
         format!("{}.{}", sq(&self.db), sq(&format!("{}_{}", self.name, suffix)))
@@ -146,11 +155,11 @@ impl Fts3Table {
 
     /// Runs a statement for its effect (`fts3SqlExec`, results ignored).
     pub(crate) fn exec(&self, ctx: &mut dyn VTabHostContext, sql: &str, params: &[Value]) -> Result<()> {
-        ctx.execute_sql(sql, params).map(|_| ())
+        ctx.execute_sql(sql, params).map(|_| ()).map_err(bare_rc)
     }
 
     pub(crate) fn query(&self, ctx: &mut dyn VTabHostContext, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
-        ctx.query_sql(sql, params)
+        ctx.query_sql(sql, params).map_err(bare_rc)
     }
 
     /// `fts3Writelock` (fts3_write.c:241)
