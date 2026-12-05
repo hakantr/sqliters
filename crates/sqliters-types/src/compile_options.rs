@@ -19,10 +19,6 @@ pub const SQLITE_REFERENCE_COMPILE_OPTIONS: &[&str] = &[
     "DEFAULT_WAL_SYNCHRONOUS=2",
     "DEFAULT_WORKER_THREADS=0",
     "DIRECT_OVERFLOW_READ",
-    "ENABLE_DBSTAT_VTAB",
-    "ENABLE_FTS5",
-    "ENABLE_MATH_FUNCTIONS",
-    "ENABLE_RTREE",
     "MALLOC_SOFT_LIMIT=1024",
     "MAX_ATTACHED=10",
     "MAX_COLUMN=2000",
@@ -67,10 +63,6 @@ pub const SQLITE_REFERENCE_COMPILE_OPTIONS: &[&str] = &[
     "DEFAULT_WORKER_THREADS=0",
     "DIRECT_OVERFLOW_READ",
     "ENABLE_DBPAGE_VTAB",
-    "ENABLE_DBSTAT_VTAB",
-    "ENABLE_FTS5",
-    "ENABLE_MATH_FUNCTIONS",
-    "ENABLE_RTREE",
     "MALLOC_SOFT_LIMIT=1024",
     "MAX_ATTACHED=10",
     "MAX_COLUMN=2000",
@@ -135,13 +127,63 @@ pub fn fts3_tokenizer_option() -> bool {
     FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 4 != 0
 }
 
+// SQLITE_ENABLE_FTS5 / _RTREE / _DBSTAT_VTAB / _MATH_FUNCTIONS: compile-time options of C (the
+// `fts5`, `rtree`, `dbstat-vtab` and `math-functions` features; the reference shell
+// `sqlite3_ext` has all four, the bare `sqlite3` none). The Tcl test binaries switch them on
+// at start as testfixture has them, as the FTS3 options.
+const EXT_BITS: [(&str, u8); 4] = [
+    ("ENABLE_FTS5", 1),
+    ("ENABLE_RTREE", 2),
+    ("ENABLE_DBSTAT_VTAB", 4),
+    ("ENABLE_MATH_FUNCTIONS", 8),
+];
+static EXT_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
+    (cfg!(feature = "fts5") as u8)
+        | ((cfg!(feature = "rtree") as u8) << 1)
+        | ((cfg!(feature = "dbstat-vtab") as u8) << 2)
+        | ((cfg!(feature = "math-functions") as u8) << 3),
+);
+
+/// Sets the `ENABLE_FTS5`, `ENABLE_RTREE`, `ENABLE_DBSTAT_VTAB` and `ENABLE_MATH_FUNCTIONS`
+/// options of this build.
+pub fn set_ext_options(fts5: bool, rtree: bool, dbstat: bool, math: bool) {
+    let v = u8::from(fts5) | (u8::from(rtree) << 1) | (u8::from(dbstat) << 2) | (u8::from(math) << 3);
+    EXT_OPTIONS.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `SQLITE_ENABLE_FTS5`
+pub fn fts5_enabled() -> bool {
+    EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
+}
+
+/// `SQLITE_ENABLE_RTREE`
+pub fn rtree_enabled() -> bool {
+    EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+}
+
+/// `SQLITE_ENABLE_DBSTAT_VTAB`
+pub fn dbstat_vtab_enabled() -> bool {
+    EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 4 != 0
+}
+
+/// `SQLITE_ENABLE_MATH_FUNCTIONS`
+pub fn math_functions_enabled() -> bool {
+    EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 8 != 0
+}
+
 /// ctime.c: the options in the sorted order of `sqlite3azCompileOpt`.
 pub fn compile_options() -> Vec<&'static str> {
-    let bits = FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let fts3 = FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let ext = EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
     let mut v: Vec<&'static str> = SQLITE_REFERENCE_COMPILE_OPTIONS.to_vec();
     for (name, bit) in FTS3_BITS {
-        if bits & bit != 0 {
-            // before ENABLE_FTS5 (the list is sorted)
+        if fts3 & bit != 0 {
+            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+            v.insert(at, name);
+        }
+    }
+    for (name, bit) in EXT_BITS {
+        if ext & bit != 0 {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
             v.insert(at, name);
         }

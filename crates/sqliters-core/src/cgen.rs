@@ -8,7 +8,8 @@
 
 use std::sync::Arc;
 
-use sqliters_codegen::builtin_funcs::{BUILTIN_FUNCS, BuiltinFunc, CONNECTION_FUNCS};
+use sqliters_codegen::builtin_funcs::BuiltinFunc;
+use sqliters_codegen::builtin_gate::{enabled_builtin_funcs, enabled_connection_funcs};
 use sqliters_codegen::build_tab::SchemaRow;
 use sqliters_codegen::consts::{SQLITE_DqsDML, SQLITE_LegacyFileFmt, SQLITE_TrustedSchema};
 use sqliters_codegen::pragma::FunctionListAuthorization;
@@ -291,7 +292,7 @@ pub(crate) fn registration_replaces_definition(
     };
     if scalar == Some(arity)
         || aggregates.iter().any(|&(registered_arity, _, _)| registered_arity == arity)
-        || CONNECTION_FUNCS.iter().any(exact_utf8)
+        || enabled_connection_funcs().any(exact_utf8)
     {
         return true;
     }
@@ -299,13 +300,13 @@ pub(crate) fn registration_replaces_definition(
     // built-in with the requested arity would otherwise be a better match.
     if scalar.is_some()
         || aggregates.iter().any(|&(registered_arity, _, _)| registered_arity.is_none())
-        || CONNECTION_FUNCS.iter().any(|&(candidate, registered_arity, _, _, _, _)| {
+        || enabled_connection_funcs().any(|&(candidate, registered_arity, _, _, _, _)| {
             candidate.eq_ignore_ascii_case(name) && registered_arity == -1
         })
     {
         return false;
     }
-    BUILTIN_FUNCS.iter().any(exact_utf8)
+    enabled_builtin_funcs().any(exact_utf8)
 }
 
 /// The function catalog used when the legacy compiler needs C's function flags.
@@ -328,7 +329,7 @@ impl Host for FunctionHost<'_> {
         // The MATCH stub has those same flags in the registry. Include its definitions so
         // the compiler can also see application replacements and additional arities.
         if !name.eq_ignore_ascii_case("match")
-            && CONNECTION_FUNCS.iter().any(|f| f.0.eq_ignore_ascii_case(name))
+            && enabled_connection_funcs().any(|f| f.0.eq_ignore_ascii_case(name))
         {
             return Vec::new();
         }

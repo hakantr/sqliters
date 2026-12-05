@@ -53,7 +53,7 @@ pub mod vtab_api;
 
 pub use bitvec::Bitvec;
 pub use compile_options::{
-    SQLITE_REFERENCE_COMPILE_OPTIONS, compile_options, fts3_enabled, fts3_parenthesis_option, fts3_tokenizer_option, set_fts3_options,
+    SQLITE_REFERENCE_COMPILE_OPTIONS, compile_options, dbstat_vtab_enabled, fts3_enabled, fts3_parenthesis_option, fts3_tokenizer_option, fts5_enabled, math_functions_enabled, rtree_enabled, set_ext_options, set_fts3_options,
     sqlite_compileoption_get, sqlite_compileoption_used,
 };
 pub use error::{ConflictResolutionEffect, ErrorCode, Result, SqliteError, extended};

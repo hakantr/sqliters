@@ -17,6 +17,10 @@ fts3 = ["sqliters-types/fts3"]
 fts4 = ["sqliters-types/fts4"]
 fts3-parenthesis = ["sqliters-types/fts3-parenthesis"]
 fts3-tokenizer = ["sqliters-types/fts3-tokenizer"]
+fts5 = ["sqliters-types/fts5"]
+rtree = ["sqliters-types/rtree"]
+dbstat-vtab = ["sqliters-types/dbstat-vtab"]
+math-functions = ["sqliters-types/math-functions"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

@@ -1802,6 +1802,7 @@ impl SqliteTestHost {
         sqliters_core::set_dbpage_vtab_enabled(true);
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
         sqliters_types::set_fts3_options(true, false, false, true);
+    sqliters_types::set_ext_options(true, true, true, true);
         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
         sqliters_core::set_extra_schema_checks(true);
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);

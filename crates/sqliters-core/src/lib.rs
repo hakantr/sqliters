@@ -261,7 +261,11 @@ fn register_builtin_extension_functions(
     // The auxiliary functions of FTS5 (`sqlite3_overload_function`): called with a column
     // of an FTS5 table as first argument they run on that table's cursor (the core
     // dispatches those calls, `fts5ApiCallback`); anywhere else they are not usable.
+    // ("snippet" is also an overload of FTS3, sqlite3Fts3Init)
     for name in ["snippet", "highlight", "bm25", "fts5_get_locale"] {
+        if !sqliters_types::fts5_enabled() && !(name == "snippet" && sqliters_types::fts3_enabled()) {
+            continue;
+        }
         functions.register_scalar(name, None, FunctionFlags::NONE, move |_args| {
             Err(SqliteError::new(
                 ErrorCode::Error,
@@ -270,82 +274,86 @@ fn register_builtin_extension_functions(
         });
     }
 
-    functions.register_scalar_shared(
-        "fts5", Some(1), FunctionFlags::NONE, Arc::clone(fts5_api_scalar()),
-    );
-
-    functions.register_scalar(
-        "fts5_source_id",
-        Some(0),
-        FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS,
-        |_args| Ok(RuntimeValue::plain(Fts5AuxRegistry::eval_fts5_source_id())),
-    );
-
-    // fts5_locale(LOCALE, TEXT) and fts5_insttoken(X) (`fts5LocaleFunc`, `fts5InsttokenFunc`).
-    {
-        let aux = Arc::clone(&fts5_aux);
-        let cb: crate::execution_context::ScalarFunctionCallback = Arc::new(move |args: &[RuntimeValue]| {
-            Ok(RuntimeValue::plain(aux.eval_fts5_locale(&args[0].value, &args[1].value)))
-        });
+    if sqliters_types::fts5_enabled() {
         functions.register_scalar_shared(
-            "fts5_locale",
-            Some(2),
-            FunctionFlags::INNOCUOUS | FunctionFlags::RESULT_SUBTYPE | FunctionFlags::SUBTYPE,
-            cb,
+            "fts5", Some(1), FunctionFlags::NONE, Arc::clone(fts5_api_scalar()),
+        );
+
+        functions.register_scalar(
+            "fts5_source_id",
+            Some(0),
+            FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS,
+            |_args| Ok(RuntimeValue::plain(Fts5AuxRegistry::eval_fts5_source_id())),
+        );
+
+        // fts5_locale(LOCALE, TEXT) and fts5_insttoken(X) (`fts5LocaleFunc`, `fts5InsttokenFunc`).
+        {
+            let aux = Arc::clone(&fts5_aux);
+            let cb: crate::execution_context::ScalarFunctionCallback = Arc::new(move |args: &[RuntimeValue]| {
+                Ok(RuntimeValue::plain(aux.eval_fts5_locale(&args[0].value, &args[1].value)))
+            });
+            functions.register_scalar_shared(
+                "fts5_locale",
+                Some(2),
+                FunctionFlags::INNOCUOUS | FunctionFlags::RESULT_SUBTYPE | FunctionFlags::SUBTYPE,
+                cb,
+            );
+        }
+        functions.register_scalar_shared(
+            "fts5_insttoken",
+            Some(1),
+            FunctionFlags::INNOCUOUS | FunctionFlags::RESULT_SUBTYPE,
+            Arc::new(|args: &[RuntimeValue]| {
+                Ok(RuntimeValue::with_subtype(
+                    args[0].value.clone(),
+                    u32::from(sqliters_ext::FTS5_INSTTOKEN_SUBTYPE),
+                ))
+            }),
         );
     }
-    functions.register_scalar_shared(
-        "fts5_insttoken",
-        Some(1),
-        FunctionFlags::INNOCUOUS | FunctionFlags::RESULT_SUBTYPE,
-        Arc::new(|args: &[RuntimeValue]| {
-            Ok(RuntimeValue::with_subtype(
-                args[0].value.clone(),
-                u32::from(sqliters_ext::FTS5_INSTTOKEN_SUBTYPE),
+
+    if sqliters_types::rtree_enabled() {
+        functions.register_scalar(
+            "rtreenode",
+            Some(2),
+            FunctionFlags::NONE,
+            |args| {
+                // sqlite3_value_blob() / sqlite3_value_bytes(): a TEXT argument's own bytes
+                let raw = args[1].raw_utf8_text().map(|b| Value::Blob(b.to_vec()));
+                Ok(RuntimeValue::plain(sqliters_ext::eval_rtreenode(
+                    &args[0].value,
+                    raw.as_ref().unwrap_or(&args[1].value),
+                    // sqlite3_str_appendf(pOut, " %g", (double)cell.aCoord[jj].f)
+                    &|out, v| {
+                        if let Ok(bytes) =
+                            sqliters_vdbe::printf::sqlite_printf(b"%g", &[Value::Real(v)])
+                        {
+                            out.push_str(&String::from_utf8_lossy(&bytes));
+                        }
+                    },
+                )?))
+            },
+        );
+
+        functions.register_scalar(
+            "rtreedepth",
+            Some(1),
+            FunctionFlags::NONE,
+            |args| {
+                Ok(RuntimeValue::plain(sqliters_ext::eval_rtreedepth(
+                    &args[0].value,
+                )?))
+            },
+        );
+
+        // rtree.c registers rtreecheck with nArg = -1 and checks the count when it is called.
+        functions.register_scalar("rtreecheck", None, FunctionFlags::NONE, |_| {
+            Err(SqliteError::new(
+                ErrorCode::Internal,
+                "__sqliters_builtin_rtreecheck__",
             ))
-        }),
-    );
-
-    functions.register_scalar(
-        "rtreenode",
-        Some(2),
-        FunctionFlags::NONE,
-        |args| {
-            // sqlite3_value_blob() / sqlite3_value_bytes(): a TEXT argument's own bytes
-            let raw = args[1].raw_utf8_text().map(|b| Value::Blob(b.to_vec()));
-            Ok(RuntimeValue::plain(sqliters_ext::eval_rtreenode(
-                &args[0].value,
-                raw.as_ref().unwrap_or(&args[1].value),
-                // sqlite3_str_appendf(pOut, " %g", (double)cell.aCoord[jj].f)
-                &|out, v| {
-                    if let Ok(bytes) =
-                        sqliters_vdbe::printf::sqlite_printf(b"%g", &[Value::Real(v)])
-                    {
-                        out.push_str(&String::from_utf8_lossy(&bytes));
-                    }
-                },
-            )?))
-        },
-    );
-
-    functions.register_scalar(
-        "rtreedepth",
-        Some(1),
-        FunctionFlags::NONE,
-        |args| {
-            Ok(RuntimeValue::plain(sqliters_ext::eval_rtreedepth(
-                &args[0].value,
-            )?))
-        },
-    );
-
-    // rtree.c registers rtreecheck with nArg = -1 and checks the count when it is called.
-    functions.register_scalar("rtreecheck", None, FunctionFlags::NONE, |_| {
-        Err(SqliteError::new(
-            ErrorCode::Internal,
-            "__sqliters_builtin_rtreecheck__",
-        ))
-    });
+        });
+    }
 }
 
 fn fts5_api_scalar() -> &'static ScalarFunctionCallback {

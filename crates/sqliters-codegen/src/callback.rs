@@ -150,7 +150,9 @@ pub fn sqlite3_find_function(p: &mut Parse, z_name: &str, n_arg: i32, _create_fl
     }
     let mut best_conn: Option<&BuiltinFunc> = None;
     let deleted_arities = p.db.host.deleted_user_arities(z_name);
-    for b in CONNECTION_FUNCS.iter().filter(|b| b.0.eq_ignore_ascii_case(z_name)) {
+    for b in crate::builtin_gate::enabled_connection_funcs()
+        .filter(|b| b.0.eq_ignore_ascii_case(z_name))
+    {
         // An any-arity existence check ignores deleted definitions (C xSFunc == NULL).
         if n_arg == -2 && deleted_arities.contains(&b.1) {
             continue;
@@ -179,7 +181,9 @@ pub fn sqlite3_find_function(p: &mut Parse, z_name: &str, n_arg: i32, _create_fl
     if (!masked && best.is_none()) || (p.db.m_db_flags & DBFLAG_PreferBuiltin as u32) != 0 {
         best_score = 0;
         let mut best_b: Option<&BuiltinFunc> = None;
-        for b in BUILTIN_FUNCS.iter().filter(|b| b.0.eq_ignore_ascii_case(z_name)) {
+        for b in crate::builtin_gate::enabled_builtin_funcs()
+            .filter(|b| b.0.eq_ignore_ascii_case(z_name))
+        {
             let score = match_quality(b.1 as i32, b.2, n_arg, enc);
             if score > best_score {
                 best_b = Some(b);

@@ -100,7 +100,7 @@ fn describe_dlidx(out: &mut String, blob: &[u8]) -> Result<()> {
         if i >= blob.len() {
             break;
         }
-        page = page.wrapping_add((i - off) as i32 + 1);
+        page = super::add_pgno(page, (i - off) as i32 + 1);
         let (delta, n) = get_varint(blob, i);
         rowid = rowid.wrapping_add(delta as i64);
         off = i + n;

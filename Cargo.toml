@@ -47,6 +47,11 @@ fts3 = ["sqliters-core/fts3"]
 fts4 = ["sqliters-core/fts4"]
 fts3-parenthesis = ["sqliters-core/fts3-parenthesis"]
 fts3-tokenizer = ["sqliters-core/fts3-tokenizer"]
+# SQLITE_ENABLE_FTS5 / RTREE / DBSTAT_VTAB / MATH_FUNCTIONS
+fts5 = ["sqliters-core/fts5"]
+rtree = ["sqliters-core/rtree"]
+dbstat-vtab = ["sqliters-core/dbstat-vtab"]
+math-functions = ["sqliters-core/math-functions"]
 
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types" }
@@ -60,6 +65,9 @@ sqliters-core = { path = "crates/sqliters-core" }
 
 [dev-dependencies]
 sqliters-tcltest = { path = "crates/sqliters-tcltest" }
+# The integration tests run against the library with the options of the reference test fixture
+# that this crate has (docs/OZELLIKLER.md): FTS5, R-Tree, DBSTAT and the math functions.
+sqliters-core = { path = "crates/sqliters-core", features = ["fts5", "rtree", "dbstat-vtab", "math-functions"] }
 
 [profile.test]
 opt-level = 2

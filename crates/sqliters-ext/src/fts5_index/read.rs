@@ -153,37 +153,43 @@ enum ChunkCb<'a> {
     /// `fts5PoslistOffsetsCallback` (`PoslistOffsetsCtx`).
     Offsets {
         colset: &'a [i32],
-        i_read: i32,
-        i_write: i32,
+        n_col: i32,
+        i_read: i64,
+        i_write: i64,
     },
 }
 
 impl ChunkCb<'_> {
-    /// One chunk `a[off..off+n]` of a position list.
-    fn chunk(&mut self, out: &mut Vec<u8>, a: &[u8], off: usize, n: i32) {
+    /// One chunk `a[off..off+n]` of a position list. Returns true when the chunk is corrupt
+    /// (`FTS5_CORRUPT_IDX` in the C callback).
+    fn chunk(&mut self, out: &mut Vec<u8>, a: &[u8], off: usize, n: i32) -> bool {
         if n <= 0 {
-            return;
+            return false;
         }
         let n_chunk = n as usize;
         match self {
             ChunkCb::Copy => append_range(out, a, off, off + n_chunk),
             ChunkCb::Offsets {
                 colset,
+                n_col,
                 i_read,
                 i_write,
             } => {
+                // fts5PoslistOffsetsCallback (fts5_index.c:3588): iRead and iWrite carry the
+                // state across the chunks of a list; a column number below 2 or beyond
+                // nCol is corruption (the output buffer would otherwise overflow).
                 let mut i = 0usize;
                 while i < n_chunk {
                     let (v, nb) = get_varint32(a, off + i);
                     i += nb;
-                    let i_val = v.wrapping_add(*i_read).wrapping_sub(2);
-                    *i_read = i_val;
-                    if colset_test(colset, i_val) {
-                        put_varint(
-                            out,
-                            i64::from(i_val.wrapping_add(2).wrapping_sub(*i_write)) as u64,
-                        );
-                        *i_write = i_val;
+                    let i_val = v as u32;
+                    *i_read += i64::from(i_val) - 2;
+                    if i > n_chunk || i_val < 2 || *i_read >= i64::from(*n_col) {
+                        return true;
+                    }
+                    if colset_test(colset, *i_read as i32) {
+                        put_varint(out, (*i_read + 2 - *i_write) as u64);
+                        *i_write = *i_read;
                     }
                 }
             }
@@ -219,6 +225,9 @@ impl ChunkCb<'_> {
                         } else {
                             let (i_col, nb) = get_varint32(a, off + i);
                             i += nb;
+                            if i > n_chunk {
+                                return true;
+                            }
                             *e_state = i32::from(colset_test(colset, i_col));
                             if *e_state != 0 {
                                 append_range(out, a, off + i_start, off + i);
@@ -232,6 +241,7 @@ impl ChunkCb<'_> {
                 }
             }
         }
+        false
     }
 }
 
@@ -643,7 +653,12 @@ impl Fts5Index {
         if (seg.flags & FTS5_SEGITER_REVERSE) == 0 {
             pgno_save = pgno + 1;
         }
-        cb.chunk(out, &leaf.p, seg.i_leaf_offset.max(0) as usize, n_chunk as i32);
+        if n_chunk < 0 {
+            return Err(self.corrupt_idx());
+        }
+        if cb.chunk(out, &leaf.p, seg.i_leaf_offset.max(0) as usize, n_chunk as i32) {
+            return Err(self.corrupt_idx());
+        }
         n_rem -= n_chunk;
         loop {
             if n_rem <= 0 {
@@ -654,7 +669,9 @@ impl Fts5Index {
             pgno += 1;
             let data = self.leaf_read(ctx, segment_rowid(seg.seg.i_segid, pgno))?;
             let n_chunk = n_rem.min(i64::from(data.sz_leaf) - 4);
-            cb.chunk(out, &data.p, 4, n_chunk as i32);
+            if cb.chunk(out, &data.p, 4, n_chunk as i32) {
+                return Err(self.corrupt_idx());
+            }
             n_rem -= n_chunk;
             if pgno == pgno_save {
                 seg.next_leaf = Some(data);
@@ -684,6 +701,7 @@ impl Fts5Index {
                 } else {
                     let mut cb = ChunkCb::Offsets {
                         colset: cs,
+                        n_col: self.config.n_col as i32,
                         i_read: 0,
                         i_write: 0,
                     };
