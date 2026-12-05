@@ -352,6 +352,16 @@ pub fn sqlite3_vector_field_subexpr(p: &Parse, vector: ExprId, i: i32) -> ExprId
     }
 }
 
+/// `sqlite3VectorFieldCollExpr(pVector, i)` (b003241): the expression that has the collating
+/// sequence of field `i` of `vector`. A column of a sub-select, like a scalar sub-select, has no
+/// collating sequence, so `vector` itself is returned for a `(SELECT ...)`.
+pub fn sqlite3_vector_field_coll_expr(p: &Parse, vector: ExprId, i: i32) -> ExprId {
+    if p.e(vector).op == TK_SELECT {
+        return vector;
+    }
+    sqlite3_vector_field_subexpr(p, vector, i)
+}
+
 /// `sqlite3ExprForVectorField(pParse, pVector, iField, nField)`: compute and return a new
 /// Expr object which, when passed to sqlite3ExprCode(), will generate all necessary code to
 /// compute the `i_field`-th column of the vector expression.

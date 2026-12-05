@@ -66,9 +66,19 @@ fn expr_code_subselect(p: &mut Parse, e: ExprId) -> i32 {
 /// Returns (register, the expression of the field, register to free).
 fn expr_vector_register(p: &mut Parse, vector: ExprId, i_field: i32, reg_select: i32) -> (i32, ExprId, i32) {
     let op = p.e(vector).op;
+    let mut reg_select = reg_select;
+    let mut op = op;
     if op == TK_REGISTER {
-        let e = sqlite3_vector_field_subexpr(p, vector, i_field);
-        return (p.e(vector).i_table + i_field, e, 0);
+        if p.e(vector).op2 == TK_SELECT {
+            // 8951c5b: a sub-select that has already been coded into registers (the LHS of a
+            // BETWEEN, the base of a CASE) is handled like the TK_SELECT case below, so that
+            // the collation of the sub-select result expression is not used.
+            op = TK_SELECT;
+            reg_select = p.e(vector).i_table;
+        } else {
+            let e = sqlite3_vector_field_subexpr(p, vector, i_field);
+            return (p.e(vector).i_table + i_field, e, 0);
+        }
     }
     if op == TK_SELECT {
         let n = p.l(p.s(p.e(vector).x_select()).p_e_list).n_expr();
@@ -369,7 +379,7 @@ pub fn sqlite3_find_in_index(
 
                     let mut col_used: Bitmask = 0; // Columns of index used so far
                     for i in 0..n_expr {
-                        let lhs = sqlite3_vector_field_subexpr(p, left, i);
+                        let lhs = sqlite3_vector_field_coll_expr(p, left, i);
                         let rhs = p.l(e_list).a[i as usize].p_expr;
                         let req = sqlite3_binary_compare_coll_seq(p, lhs, rhs);
                         let rhs_col = p.e(rhs).i_column;
@@ -666,7 +676,7 @@ pub fn sqlite3_code_rhs_of_in(p: &mut Parse, e: ExprId, i_tab: i32, mut allow_bl
             dest.z_aff_sdst = Some(expr_in_affinity(p, e));
             p.sm(select).i_limit = 0;
             for i in 0..n_val {
-                let x = sqlite3_vector_field_subexpr(p, left, i);
+                let x = sqlite3_vector_field_coll_expr(p, left, i);
                 let rhs = p.l(e_list).a[i as usize].p_expr;
                 let coll = sqlite3_binary_compare_coll_seq(p, x, rhs);
                 if !sqlite3_is_binary(coll.as_deref()) {
@@ -1071,7 +1081,7 @@ fn sqlite3_expr_code_in(p: &mut Parse, e: ExprId, dest_if_false: i32, dest_if_nu
     let dest_not_null = if n_vector > 1 { p.v.make_label() } else { dest_if_false };
     for i in 0..n_vector {
         let r3 = sqlite3_get_temp_reg(p);
-        let x = sqlite3_vector_field_subexpr(p, left, i);
+        let x = sqlite3_vector_field_coll_expr(p, left, i);
         let coll = if p.e(e).use_x_select() {
             let rhs = p.l(p.s(p.e(e).x_select()).p_e_list).a[i as usize].p_expr;
             sqlite3_binary_compare_coll_seq(p, x, rhs)
