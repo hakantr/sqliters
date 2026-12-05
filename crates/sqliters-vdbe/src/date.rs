@@ -563,6 +563,11 @@ fn os_localtime(ctx: &DateCtx, t: i64, p_tm: &mut Tm) -> bool {
 fn to_localtime(p: &mut DateTime, ctx: &mut DateCtx) -> bool {
     let mut s_local = Tm::default();
     compute_jd(p);
+    if !valid_julian_day(p.iJD) {
+        // There is no local time for a date that is out of range (trunk 00f330b, date.c:650)
+        datetime_error(p);
+        return false;
+    }
     let i_year_diff;
     let t;
     if p.iJD < 2_108_667_600 * 100_000 /* 1970-01-01 */ || p.iJD > 2_130_141_456 * 100_000
@@ -674,16 +679,10 @@ fn parse_modifier(ctx: &mut DateCtx, z_in: &[u8], p: &mut DateTime, idx: usize) 
             p.tz = 0;
             p.validJD = false;
             if str_eq(z, "month") {
-                p.D = 1;
-                p.M += 1;
-                if p.M > 12 {
-                    p.Y += 1;
-                    p.M = 1;
-                }
-                compute_floor(p);
-                compute_jd(p);
-                p.iJD -= i64::from((p.nFloor + 1) * 86_400_000);
-                clear_ymd_hms_tz(p);
+                // Set the day directly, as the first day of the next month is out of range
+                // for December of 9999 (trunk cd8fdd9, date.c:823).
+                p.D = days_of_month(p.Y, p.M);
+                p.nFloor = 0;
                 rc = false;
             } else if str_eq(z, "year") {
                 p.M = 12;
@@ -755,6 +754,10 @@ fn parse_modifier(ctx: &mut DateCtx, z_in: &[u8], p: &mut DateTime, idx: usize) 
                         new.validJD = true;
                         if to_localtime(&mut new, ctx) {
                             return true;
+                        }
+                        if new.isError {
+                            datetime_error(p);
+                            return false;
                         }
                         compute_jd(&mut new);
                         i_err = new.iJD - i_orig_jd;
@@ -1061,6 +1064,9 @@ fn is_date(ctx: &mut DateCtx, argv: &[Value], p: &mut DateTime) -> bool {
     for (i, arg) in argv.iter().enumerate().skip(1) {
         let Some(z) = value_text(arg, ctx.rt.text_encoding) else { return true };
         if parse_modifier(ctx, &z, p, i) {
+            return true;
+        }
+        if p.isError {
             return true;
         }
     }
