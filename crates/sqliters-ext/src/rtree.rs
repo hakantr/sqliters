@@ -334,6 +334,10 @@ struct Rtree {
     col_names: Vec<String>,
     /// `pWriteRowid` when there are auxiliary columns (an UPSERT).
     write_rowid_upsert_sql: String,
+    /// Index (rtree.c azSql order) of the first statement `rtreeSqlInit` could not prepare
+    /// (8: none). That one and the later ones stay NULL in C, and the code driving a NULL
+    /// statement silently does nothing (bind/step fail with SQLITE_MISUSE, reset(NULL) is OK).
+    first_bad_stmt: usize,
     /// `pWriteAux`
     write_aux_sql: String,
     /// Buffers of the last finished scan, kept for the next one.
@@ -957,6 +961,11 @@ impl Rtree {
     }
 
     /// `rowidWrite`
+    /// Statement `i` (azSql order) was prepared.
+    fn stmt_ok(&self, i: usize) -> bool {
+        i < self.first_bad_stmt
+    }
+
     fn rowid_write(
         &mut self,
         ctx: &mut dyn VTabHostContext,
@@ -964,6 +973,9 @@ impl Rtree {
         i_node: i64,
     ) -> Result<()> {
         sqliters_types::dtrace!("TR|rt|w|tbl=rowid k={} v={}", rowid, i_node);
+        if !self.stmt_ok(3) {
+            return Ok(());
+        }
         if self.n_aux == 0 {
             ctx.shadow_replace_int(
                 &self.rowid_tbl,
@@ -988,6 +1000,9 @@ impl Rtree {
         i_par: i64,
     ) -> Result<()> {
         sqliters_types::dtrace!("TR|rt|w|tbl=parent k={} v={}", i_node, i_par);
+        if !self.stmt_ok(6) {
+            return Ok(());
+        }
         ctx.shadow_replace_int(
             &self.parent_tbl,
             &mut self.parent_hint,
@@ -1350,7 +1365,11 @@ impl Rtree {
         let mut child = leaf;
         while self.nodes[child].i_node != 1 && self.nodes[child].parent == NIL {
             let i_child = self.nodes[child].i_node;
-            let row = ctx.shadow_int_read(&self.parent_tbl, &mut self.parent_hint, i_child, 1)?;
+            let row = if self.stmt_ok(5) {
+                ctx.shadow_int_read(&self.parent_tbl, &mut self.parent_hint, i_child, 1)?
+            } else {
+                None
+            };
             if let Some(i_node) = row {
                 // Before setting pChild->pParent, test that we are not creating a loop of
                 // references.
@@ -1401,10 +1420,14 @@ impl Rtree {
         let i_node = self.nodes[node].i_node;
         // Remove the xxx_node entry.
         sqliters_types::dtrace!("TR|rt|d|tbl=node k={}", i_node);
-        ctx.shadow_delete_counted(&self.node_tbl, &mut self.node_hint, i_node)?;
+        if self.stmt_ok(1) {
+            ctx.shadow_delete_counted(&self.node_tbl, &mut self.node_hint, i_node)?;
+        }
         // Remove the xxx_parent entry.
         sqliters_types::dtrace!("TR|rt|d|tbl=parent k={}", i_node);
-        ctx.shadow_delete_counted(&self.parent_tbl, &mut self.parent_hint, i_node)?;
+        if self.stmt_ok(7) {
+            ctx.shadow_delete_counted(&self.parent_tbl, &mut self.parent_hint, i_node)?;
+        }
 
         // Remove the node from the in-memory hash table and link it into the
         // Rtree.pDeleted list. Its contents will be re-inserted later on.
@@ -1522,6 +1545,9 @@ impl Rtree {
         ctx: &mut dyn VTabHostContext,
         rowid: i64,
     ) -> Result<Option<(usize, i64)>> {
+        if !self.stmt_ok(2) {
+            return Ok(None);
+        }
         match ctx.shadow_int_read(&self.rowid_tbl, &mut self.rowid_hint, rowid, 1)? {
             Some(i_node) => {
                 let leaf = self.node_acquire(ctx, i_node, NIL)?;
@@ -1558,7 +1584,7 @@ impl Rtree {
         }
 
         // Delete the corresponding entry in the <rtree>_rowid table.
-        if rc.is_ok() {
+        if rc.is_ok() && self.stmt_ok(4) {
             sqliters_types::dtrace!("TR|rt|d|tbl=rowid k={}", i_delete);
             rc = ctx.shadow_delete_counted(&self.rowid_tbl, &mut self.rowid_hint, i_delete);
         }
@@ -1693,9 +1719,10 @@ impl Rtree {
             if !id.is_null() {
                 cell.rowid = value_to_i64(id);
                 if old.is_null() || value_to_i64(old) != cell.rowid {
-                    let exists = ctx
-                        .shadow_int_read(&self.rowid_tbl, &mut self.rowid_hint, cell.rowid, 1)?
-                        .is_some();
+                    let exists = self.stmt_ok(2)
+                        && ctx
+                            .shadow_int_read(&self.rowid_tbl, &mut self.rowid_hint, cell.rowid, 1)?
+                            .is_some();
                     if exists {
                         if ctx.vtab_on_conflict() == VTabConflictMode::Replace {
                             rc = self.rtree_delete_rowid(ctx, cell.rowid);
@@ -2613,7 +2640,13 @@ impl RTreeTable {
         } else {
             write_rowid_upsert_sql.clone()
         };
-        for sql in [
+        // rtree.c:3561-3606: the loop stops at the first statement that does not prepare,
+        // but when the table has auxiliary columns the write-aux statement is prepared
+        // afterwards whatever `rc` is (unless it is SQLITE_NOMEM) and its result replaces
+        // `rc`: a damaged %_rowid that still takes the UPDATE connects (rtreefuzz001-500).
+        let mut rc: Result<()> = Ok(());
+        let mut first_bad_stmt = 8usize;
+        for (i_stmt, sql) in [
             format!("INSERT OR REPLACE INTO {q_db}.{q_node} VALUES(?1, ?2)"),
             format!("DELETE FROM {q_db}.{q_node} WHERE nodeno = ?1"),
             format!("SELECT nodeno FROM {q_db}.{q_rowid} WHERE rowid = ?1"),
@@ -2622,12 +2655,20 @@ impl RTreeTable {
             format!("SELECT parentnode FROM {q_db}.{q_parent} WHERE nodeno = ?1"),
             format!("INSERT OR REPLACE INTO {q_db}.{q_parent} VALUES(?1, ?2)"),
             format!("DELETE FROM {q_db}.{q_parent} WHERE nodeno = ?1"),
-        ] {
-            ctx.validate_ordinary_sql(&sql)?;
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Err(e) = ctx.validate_ordinary_sql(&sql) {
+                rc = Err(e);
+                first_bad_stmt = i_stmt;
+                break;
+            }
         }
-        if n_aux > 0 {
-            ctx.validate_ordinary_sql(&write_aux_sql)?;
+        if n_aux > 0 && !matches!(&rc, Err(e) if e.code == ErrorCode::NoMem) {
+            rc = ctx.validate_ordinary_sql(&write_aux_sql);
         }
+        rc?;
 
         let rt = Rtree {
             db_name,
@@ -2653,6 +2694,7 @@ impl RTreeTable {
             deleted: Vec::new(),
             col_names,
             write_rowid_upsert_sql,
+            first_bad_stmt,
             write_aux_sql,
             search_pool: None,
         };
@@ -3641,6 +3683,7 @@ mod tests {
             deleted: Vec::new(),
             col_names: Vec::new(),
             write_rowid_upsert_sql: String::new(),
+            first_bad_stmt: 8,
             write_aux_sql: String::new(),
             search_pool: None,
         }
