@@ -7,13 +7,14 @@ Bu belge, sqliters'ın 1:1 karşılaştırıldığı C SQLite referansının ner
 | Alan | Değer |
 |---|---|
 | Hat | SQLite trunk (`github.com/sqlite/sqlite`, `master` dalı; Fossil deposunun aynası) |
-| Git commit | `9118365b7928edf33d9755e0792401efe3c00cc1` |
-| Fossil check-in | `4d42fad0d16d12d399117923a32d83e8b17893defb7c0d6862c36b5d73f8e114` |
-| Sürüm | `3.55.0` (check-in zamanı 2026-12-05 11:40:16 UTC) |
+| Git commit | `bb144c77ba6af174b41eff9bce8c804f9dda9aa3` |
+| Fossil check-in | `1ee4f33ae8abb954fc0867038036dbe054173bab4aaee157156b10e86fa34ce2` |
+| Sürüm | `3.55.0` (check-in zamanı 2026-12-05 14:11:50 UTC) |
 | Kaynak ağacı | `sqlite/` (git'e dahil değil; `.gitignore`) |
 | Kayıt | `target/sqlite-ref/REFERENCE.txt` |
 
 Referans geçmişi:
+- 2026-12-05 (d25 öncesi): `9118365b` → `bb144c77` (2026-12-05 14:11 UTC); 6 commit (bb144c7 alt sorgular ifade derinliğine sayılır, 258e9f7 CLI heredoc taşması, 1a9b057 JSON SQLITE_LIMIT_LENGTH, 00f330b ve cd8fdd9 tarih/saat sınır durumları, 033e67e kvvfs). Eski ikililer `target/sqlite-ref-9118365b/`. `compile_options` değişmedi. Testlerin derlediği C ara ürünleri (`amalg/`, `c_*_helper`, `sqlite3.o`, `sqlite3_strict_subtype.o`) referansla birlikte eskir: güncellemede `target/sqlite-ref-<eski>/test-artifacts/` altına taşınır, `cargo test` yeniden derler. `tests/sqlite_test_manifest.json` `tools/generate_sqlite_test_wrappers.py` ile yeniden üretilir.
 - 2026-12-05: `5af112c8` (2026-12-01 22:23 UTC) → `9118365b` (2026-12-05 11:40 UTC); 85 birleştirme dışı commit, 112 dosya. Eski ikililer `target/sqlite-ref-5af112c8/` altında. testfixture'ın `compile_options` listesi değişmedi. Fark, iki ajan hattında tabloya dökülüp port ediliyor (`docs/YOL_HARITASI.md` F2.10).
 - Önceki referans 3.54.1'di (check-in `555e07ef…`). O kaynak `target/upstream/sqlite-3.54.1/`, eski ikililer `target/sqlite-ref-3.54.1/` altında duruyor. Yalnız fark incelemek için tutulurlar; yeni karşılaştırmalarda kullanılmazlar.
 

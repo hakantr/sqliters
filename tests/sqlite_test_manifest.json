@@ -5375,7 +5375,7 @@
       "source_root": "sqlite/test",
       "relative_path": "view.test",
       "source_path": "sqlite/test/view.test",
-      "sha256": "61444e53a8789f08513b4e7ba6d1575e7a8c5ceaa38283b9a6fa354bfb123faf",
+      "sha256": "eb979d117badc2ce999b7cf7a097b10068d642ae569244e0e6daeec6ebe4c008",
       "wrapper_path": "tests/sqlite_test/view.rs",
       "module_name": "view",
       "test_fn": "test_view",
