@@ -11851,6 +11851,8 @@ fn cmd_load_static_extension(
             "unionvtab" => sqliters_core::misc_ext::unionvtab::register_unionvtab(&conn),
             "tryeval" => sqliters_core::misc_ext::tryeval::register_tryeval(&conn),
             "remember" => sqliters_core::misc_ext::remember::register_remember(&conn),
+            "spellfix" | "spellfix1" => sqliters_core::misc_ext::spellfix::register_spellfix(&conn),
+            "nextchar" => sqliters_core::misc_ext::nextchar::register_nextchar(&conn),
             "fileio" => sqliters_core::misc_ext::fileio::register_fileio(&conn),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
