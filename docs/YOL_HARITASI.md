@@ -156,7 +156,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - `vtab.rs` `ExecContext`'ten ayrılır.
   - Modüllerin kendi SQL'i ve gölge tablo G/Ç'si, C'deki gibi aynı bağlantıda normal `prepare`/`step` ile çalışır. `shadow_*_direct` ve `EngineScopedSql` kalkar.
   - Bu, bağlantıya yeniden girişi gerektirir (C-01): fonksiyonlar, vtab'lar, hook'lar, `eval`.
-- [ ] **F1.11 EXPLAIN/EQP yalnız C listesinden.** `CExplain::Unsupported` ve motorun plan listesi kalkar.
+- [x] **F1.11 EXPLAIN/EQP yalnız C listesinden.** `CExplain::Unsupported` ve motorun plan listesi kalkar. dad572e: üretecin desteklemediği deyimin EXPLAIN'i "not ported: EXPLAIN <neden>" hatası veriyor; EXPLAIN geçen 137 dosya d23 ile aynı.
 - [ ] **F1.12 Silme ve terim temizliği.** Durum (2026-12-05):
   - Silindi: `engine.rs`, `compiler.rs`, `window.rs`, `dml_c.rs` (671dbb5, ~31 bin satır); daha önce `fast_read.rs`, `alter_cons.rs`. Canlı yardımcılar `stmt_class`, `lease_roots`, `vtab_sql`, `vtab_calls`, `journal`, `txn`, `ast_util`, `ast_walk`, `ast_window` modüllerine taşındı.
   - Kalan: `truth_is.rs`, `cscan.rs`, `driver.rs`; sqliters-vdbe'deki eski VM (`VdbeProgram`, `VdbeVm`); motora özgü API'ler (`last_execution_path`, `progress_op_count`, `completed_sort_count`, `select_uses_temp_sort`, `set_c_program`); lib.rs'teki V1 sezgisel bayrakları (`c_v1_*`) ve eski "engine" adları.

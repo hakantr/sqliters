@@ -496,7 +496,7 @@ impl Fts3Vtab {
         rowid: &Value,
         a_sz: &mut [u32],
     ) -> Result<bool> {
-        let rows = p.query(ctx, &format!("SELECT {} WHERE rowid=?", p.z_read_exprlist), &[rowid.clone()])?;
+        let rows = p.query_allow_vtab(ctx, &format!("SELECT {} WHERE rowid=?", p.z_read_exprlist), &[rowid.clone()])?;
         let Some(row) = rows.first() else { return Ok(false) };
         let langid = if p.languageid.is_some() { value_int64(row.get(p.az_column.len() + 1).unwrap_or(&Value::Null)) as i32 } else { 0 };
         let docid = value_int64(&row[0]);
@@ -567,7 +567,8 @@ impl Fts3Vtab {
         let sql = format!("INSERT INTO {} VALUES({})", p.tbl("content"), p.z_write_exprlist);
         // fts3SqlStmt/sqlite3_reset: only the result code is handed on, the message of the
         // inner statement is not (the outer statement reports sqlite3ErrStr(rc))
-        ctx.execute_sql_counted(&sql, &params).map_err(bare_rc)?;
+        // SQL_CONTENT_INSERT: sqlite3Fts3PrepareStmt(FROM_DDL|NO_VTAB), fts3_write.c:419-432
+        p.exec(ctx, &sql, &params)?;
         Ok(ctx.last_insert_rowid())
     }
 
@@ -1134,7 +1135,7 @@ impl Fts3Csr {
             let mut p = lock(&self.st);
             // fts3CursorSeekStmt / fts3CursorSeek: bLock++ around the content statement
             p.b_lock += 1;
-            let rows = p.query(ctx, &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist), &[Value::Integer(self.i_prev_id)]);
+            let rows = p.query_allow_vtab(ctx, &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist), &[Value::Integer(self.i_prev_id)]);
             p.b_lock -= 1;
             let rows = rows?;
             self.require_seek = false;
@@ -1246,8 +1247,7 @@ impl Fts3Csr {
             if e_search == FTS3_FULLSCAN_SEARCH {
                 let order = if self.b_desc { "DESC" } else { "ASC" };
                 let rows = if p_docid_ge.is_some() || p_docid_le.is_some() {
-                    p.query(
-                        ctx,
+                    p.query_allow_vtab(ctx,
                         &format!(
                             "SELECT {} WHERE rowid BETWEEN {} AND {} ORDER BY rowid {}",
                             p.z_read_exprlist, self.i_min_docid, self.i_max_docid, order
@@ -1255,12 +1255,11 @@ impl Fts3Csr {
                         &[],
                     )?
                 } else {
-                    p.query(ctx, &format!("SELECT {} ORDER BY rowid {}", p.z_read_exprlist, order), &[])?
+                    p.query_allow_vtab(ctx, &format!("SELECT {} ORDER BY rowid {}", p.z_read_exprlist, order), &[])?
                 };
                 self.rows = rows.into();
             } else if e_search == FTS3_DOCID_SEARCH {
-                let rows = p.query(
-                    ctx,
+                let rows = p.query_allow_vtab(ctx,
                     &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist),
                     &[p_cons.cloned().unwrap_or(Value::Null)],
                 )?;

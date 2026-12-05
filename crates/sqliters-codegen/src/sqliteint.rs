@@ -1427,6 +1427,9 @@ pub struct Db<'a> {
     /// statement prepared while one runs (an SQL function of alter.c, `OP_SqlExec`, the
     /// statements of a virtual table module) sees 1 or more.
     pub n_vdbe_exec: i32,
+    /// `sqlite3Prepare()`'s `prepFlags` argument (`SQLITE_PREPARE_*`, with `SQLITE_PREPARE_SAVESQL`
+    /// for the v2/v3 interfaces); copied to `Parse.prepFlags` (prepare.c:757).
+    pub prep_flags: u8,
     /// `nSqlExec`: the number of pending OP_SqlExec opcodes (a statement prepared by one of
     /// them sees 1 or more)
     pub n_sql_exec: u8,
@@ -1497,6 +1500,7 @@ impl<'a> Db<'a> {
         Db {
             err_byte_offset: -1,
             n_vdbe_exec: 0,
+            prep_flags: 0,
             n_sql_exec: 0,
             flags: SQLITE_ShortColNames | SQLITE_EnableTrigger | SQLITE_EnableView | SQLITE_CacheSpill
                 | SQLITE_TrustedSchema | SQLITE_DqsDML | SQLITE_DqsDDL | SQLITE_AutoIndex | SQLITE_Comments,
@@ -1822,6 +1826,7 @@ impl<'a> Parse<'a> {
     pub fn new(db: Db<'a>, z_sql: &str) -> Parse<'a> {
         let err_byte_offset = db.err_byte_offset;
         let init_i_db = db.init_i_db;
+        let prep_flags = db.prep_flags;
         sqliters_vdbe::vdbeaux::set_op_limit(db.a_limit[SQLITE_LIMIT_VDBE_OP as usize]);
         sqliters_vdbe::vdbeaux::set_length_limit(db.a_limit[SQLITE_LIMIT_LENGTH as usize]);
         Parse {
@@ -1836,7 +1841,7 @@ impl<'a> Parse<'a> {
             nested: 0,
             n_temp_reg: 0,
             is_multi_write: false,
-            prep_flags: 0,
+            prep_flags,
             within_rj_subrtn: 0,
             m_subrtn_sig: 0,
             may_abort: false,

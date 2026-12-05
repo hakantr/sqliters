@@ -1627,6 +1627,21 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.ordinary_counted_sql = true;
     }
 
+    fn execute_sql_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<usize> {
+        let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
+        self.execute_sql(sql, params)
+    }
+
+    fn execute_sql_counted_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<usize> {
+        let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
+        self.execute_sql_counted(sql, params)
+    }
+
+    fn query_sql_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
+        let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
+        self.query_sql(sql, params)
+    }
+
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let result = crate::vtab_sql::query_internal_vtab_sql(self.ctx, sql, params);

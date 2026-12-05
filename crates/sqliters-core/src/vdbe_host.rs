@@ -2964,6 +2964,9 @@ fn run_module_statement_once(
                 let outer = crate::cgen::begin_vtab_miss_log();
                 let (res, tail) = {
                     let ctx = &*ctx;
+                    // (sqlite3_prepare_v3() of the module's statement: its flags)
+                    let module_flags = crate::cgen::module_prep_flags();
+                    let _prep_flags = (module_flags != 0).then(|| crate::cgen::PrepFlagsScope::enter(module_flags));
                     crate::cgen::prepare_nested(
                         &crate::cgen::DbState::of_ctx(ctx),
                         ctx.current_functions,

@@ -3773,18 +3773,18 @@ fn dispatch_host_builtin(
         "sqlite3_prepare" => cmd_prepare(host, interp, invoked_name, PrepareMode::V1, args),
         "sqlite3_prepare_v2" => cmd_prepare(host, interp, invoked_name, PrepareMode::V2, args),
         "sqlite3_prepare_v3" => {
-            // test1.c test_prepare_v3: DB sql bytes flags ?tailvar? (sqlite3_prepare_v3; the
-            // SQLITE_PREPARE_* flags change no decision the engine makes yet)
+            // test1.c test_prepare_v3: DB sql bytes flags ?tailvar? (sqlite3_prepare_v3)
             if args.len() != 4 && args.len() != 5 {
                 return Err(TclControl::Error(format!(
                     "wrong # args: should be \"{invoked_name} DB sql bytes flags tailvar"
                 )));
             }
-            parse_tcl_int(args[3].trim())
+            let flags = parse_tcl_int(args[3].trim())
                 .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[3])))?;
             let mut v2_args: Vec<String> = args[..3].to_vec();
             v2_args.extend(args.get(4).cloned());
-            cmd_prepare(host, interp, invoked_name, PrepareMode::V2, &v2_args)
+            // (the flags are `unsigned int`: sqlite3_prepare_v3(..., (unsigned int)flags, ...))
+            cmd_prepare_flags(host, interp, invoked_name, PrepareMode::V2, &v2_args, Some(flags as u32))
         }
         "sqlite3_step" => cmd_step(host, interp, args),
         "sqlite3_column_count" => cmd_col_count(host, false, args),
@@ -8227,6 +8227,18 @@ fn cmd_prepare(
     mode: PrepareMode,
     args: &[String],
 ) -> TclResult<String> {
+    cmd_prepare_flags(host, interp, cmd_name, mode, args, None)
+}
+
+/// `cmd_prepare`; `flags` is the `sqlite3_prepare_v3` flags argument (`None`: v1/v2).
+fn cmd_prepare_flags(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    cmd_name: &str,
+    mode: PrepareMode,
+    args: &[String],
+    flags: Option<u32>,
+) -> TclResult<String> {
     if args.len() != 3 && args.len() != 4 {
         return Err(TclControl::Error(format!(
             "wrong # args: should be \"{cmd_name} DB sql bytes ?tailvar?\""
@@ -8272,7 +8284,10 @@ fn cmd_prepare(
         Err(SqliteError::new(ErrorCode::TooBig, "statement too long"))
     } else {
         let _interp_guard = enter_interp_scope(interp);
-        conn.prepare_with_mode(slice_sql, mode)
+        match flags {
+            Some(flags) => conn.prepare_v3(slice_sql, flags),
+            None => conn.prepare_with_mode(slice_sql, mode),
+        }
     };
     drop(conn);
 

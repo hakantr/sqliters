@@ -285,3 +285,45 @@ KALAN (öncelik sırasıyla):
    lib.rs `Statement` içinde `machine_stmt_status` adı, `MachineStart::Fallback` (lease cursor emülasyonu: step_in_session `lease_cursors`/`LeaseCursorSpec` yolu eski motorun
    okuma kiralamasıdır, `Fallback` kolu "statement_not_run" ile biter) ve `StmtTxTracker` içindeki eski motor alanları hâlâ ayıklanabilir (`cargo build` + `deldead` döngüsü; dd.sh).
 4. Y-13 karar bekliyor.
+
+## Oturum 7 (h-serisi)
+
+Commitler (dal `f25-kabuk`, e8301f05 sonrası; `tek-c-yolu` en sonda dala birleştirildi, birleştirme commit'i "Merge tek-c-yolu into f25-kabuk"):
+- `91f443d7` Test düzeltmesi: `tests/phase6_backup_and_blob.rs` 3. kısım. C: ROLLBACK şema değişikliği yoksa yalnız yazma imleçlerini
+  düşürür (btree.c:4504-4520 `sqlite3BtreeTripAllCursors(.., writeOnly)`); salt okunur blob imleci kaydedilir, `sqlite3BtreePayloadChecked`
+  SQLITE_MOVED döner, `blobReadWriteRetry` (vdbeblob.c:424-460) satırı yeniden arar ve okuma başarılı olur; DROP TABLE kapanışa kadar "locked".
+  Yazılabilir tutaçta okuma Abort. Test C davranışına yazıldı.
+- `c9cdec3d` Y-18: `sqlite3_prepare_v3` bayrakları. `Db.prep_flags` -> `Parse.prep_flags` -> `Vdbe.prepFlags` (build.rs `sqlite3_vdbe_make_ready`),
+  çekirdekte `Statement.prep_flags` (reprepare aynı bayraklarla, prepare.c:926-934), `Connection::prepare_v3(sql, flags)` + `SQLITE_PREPARE_*`
+  sabitleri (`sqliters` kökünde), v2/v3 `SQLITE_PREPARE_SAVESQL` ekler (prepare.c:994-1011), `DONT_LOG` ayrıştırma hatası günlüğünü bastırır
+  (tokenize.c:739), Tcl `sqlite3_prepare_v3` bayrağı geçirir. `PERSISTENT` yalnız lookaside seçer (prepare.c:753): karşılığı yok.
+  Bayrak taşıma: `cgen::PrepFlagsScope` (iş parçacığı yerel; `make_db_from` okur). Yeni test: `tests/prepare_v3_flags.rs`
+  (14 durum C testfixture ile aynı).
+- `29409ae0` V1: C'de `sqlite3Step` SAVESQL'siz deyimde SQLITE_ERROR döner (vdbeapi.c:848-870, 978-980); yalnız `p->expired` bayrağı çalıştırmadan
+  döner. Şema çerezi değişikliği (slot cookie) için OP_Transaction programı çalıştırır (`p->expired=1; rc=SQLITE_SCHEMA`), V1'de reprepare yok.
+  Eski kod bu durumu çalıştırmadan "uydurma SCHEMA" ile bitiriyordu; şimdi `start_execution_in_session` V1 dalı yalnız `expired_before_run`
+  (veya `late_drop_op_tx`) için erken döner; diğer V1 durumda makine çalışır, `machine_start_inner` V1+Schema kolu reprepare etmeden
+  `expired=true` yapıp yürütülmüş hata yolundan döner. 252 Tcl dosyası (capi*/tkt*/schema*/reprepare/misuse/e_*/errmsg/bind*/close/trace*/auth*/
+  pragma*/alter*/lock*/busy*/attach*/misc*) taban koşuyla birebir; core lib ve prepare_v1 kullanan 11 test dosyasında yeni cargo düşüşü yok.
+  KALAN V1 sezgiselleri: `c_v1_late_drop_expired`, `late_drop_op_tx` (ALTER DROP COLUMN sonrası "C+1" şema çerezi taklidi, `late_drop_cookie_ahead`),
+  `c_v1_retained_expiry_diagnostic`, `c_v1_app_aggregate_diagnostic`, `c_v1_write_exec_diagnostic`, `c_legacy_autoreset_transfers_diagnostic`,
+  `c_cleanup_transfers_diagnostic` ve `expired_before_run` içindeki uçlar (flag_pragma_expired, function_expired, builtin_collation_expired, ...). Bunlar
+  tcltest harness ve `tests/phase2_ast_runtime_subtype.rs` tarafından okunuyor; silmek için önce `late_drop_cookie_ahead` taklidinin makinede doğal
+  karşılığı (OP_Transaction'ın `C+1 != C` kontrolü) bulunmalı.
+- fts3 modül deyimleri: `VTabHostContext::{execute_sql_flags, execute_sql_counted_flags, query_sql_flags}` (varsayılan: bayrak yok sayılır),
+  çekirdekte `cgen::ModulePrepFlagsScope` + `module_prep_flags()` (`run_module_statement_once` prepare'ı bayrakla yapar, program anahtarına katılır).
+  fts3 `table.rs`: `exec`/`query` = FROM_DDL|NO_VTAB, `query_allow_vtab` = FROM_DDL (bAllowVtab: `z_read_exprlist` SELECT'leri) — fts3_write.c:277-292.
+  fts5 (FROM_DDL, fts5_storage.c:202-205: PERSISTENT|FROM_DDL, NO_VTAB `eStmt>FTS5_STMT_LOOKUP2`; fts5_config.c:1086 FROM_DDL) ve rtree
+  (rtree.c:3516 PERSISTENT|NO_VTAB; rtree.c:1830 bayrak 0) çağrı noktaları BAŞLANMADI: uzantı ajanının alanı; `validate_ordinary_sql`/
+  `restrict_counted_sql_to_ordinary_tables` (NO_VTAB taklidi) yerini bayrağa bırakabilir.
+- fts3 içerik INSERT'i (`mod.rs` `p.exec`): SQL_CONTENT_INSERT FROM_DDL|NO_VTAB (fts3_write.c:419-432): fts3comp1 34/34.
+- Gerileme düzeltmesi (önceki turdan): eski motor izleyici bloğu silinirken yazma adımındaki `inner.runtime.stmt_timestamp_ms = prev_ts;` da silinmişti;
+  ilk yazma deyiminden sonra `CURRENT_TIME`/`now` test VFS saatini (`sqlite_current_time`) yok sayıyordu (expr 657, e_createtable 530, e_expr 16614). Geri eklendi.
+- F1.11: `CExplain::Unsupported(why)` -> `not ported: EXPLAIN <why>` (`explain_not_ported`, lib.rs); `c_explain_of` ve reddedilen-EXPLAIN dalı artık
+  eski çıktıya düşmüyor. EXPLAIN geçen 137 Tcl dosyası d23 ile aynı.
+
+Kalan (öncelik sırasıyla): (1) V1 sezgisellerinin geri kalanı (yukarıdaki liste; `late_drop_cookie_ahead` taklidi çözülmeden silinemez);
+(2) fts5/rtree modül deyimlerinin C bayrakları (`execute_sql_flags`/`query_sql_flags`; fts5_storage.c:202-205, fts5_config.c:1086, rtree.c:3516) ve
+`validate_ordinary_sql`/`restrict_counted_sql_to_ordinary_tables` taklidinin NO_VTAB bayrağıyla değişmesi (uzantı ajanıyla çakışmamak için ona bırakıldı);
+(3) `reprepare_in_open_tx`'in `(Error|Unsupported) => (None, None)` kolu (lib.rs ~12230) EXPLAIN reprepare hatasını yutuyor: C'de sqlite3Reprepare hatası adımın hatasıdır;
+(4) Y-13 karar bekliyor.
