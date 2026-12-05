@@ -3150,8 +3150,29 @@ fn run_module_program(
         vm.halt(&mut host);
     }
     host.ctx.progress.add_ops(vm.n_vm_step);
-    // (sqlite3VdbeCloseStatement: SAVEPOINT_RELEASE, or SAVEPOINT_ROLLBACK then RELEASE)
-    close_module_stmt_journals(host.ctx, &stmt_journals, result.is_ok());
+    // sqlite3VdbeHalt (vdbeaux.c): "else{ /* A(nother) error other than OE_Fail/OE_Abort: OE_Rollback
+    // (or a special error) */ sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
+    // sqlite3CloseSavepoints(db); db->autoCommit = 1; p->nChange = 0; }": the module's own
+    // statement (spellfix's INSERT OR ROLLBACK) ends the whole transaction of the caller.
+    let rolled_back_all = matches!(&result, Err(e) if e.conflict_effect == sqliters_types::ConflictResolutionEffect::Rollback);
+    if rolled_back_all {
+        let had_write_tx = host.ctx.db_set.any_in_write_transaction();
+        let _ = crate::txn::rollback_all_databases(host.ctx, true);
+        *host.ctx.explicit_tx = false;
+        *host.ctx.implicit_savepoint_tx = false;
+        *host.ctx.in_user_btree_tx = false;
+        host.ctx.savepoints.clear();
+        host.ctx.deferred_fk_suspects.clear();
+        *host.ctx.rollback_count += 1;
+        host.ctx.publish();
+        if had_write_tx {
+            let _ = host.ctx.commit_hooks.invoke_rollback_hook();
+        }
+        vm.n_change = 0;
+    } else {
+        // (sqlite3VdbeCloseStatement: SAVEPOINT_RELEASE, or SAVEPOINT_ROLLBACK then RELEASE)
+        close_module_stmt_journals(host.ctx, &stmt_journals, result.is_ok());
+    }
     if let Err(e) = &result
         && e.code == ErrorCode::Schema
     {
