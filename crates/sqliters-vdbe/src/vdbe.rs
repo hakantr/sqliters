@@ -6572,6 +6572,7 @@ impl Vdbe {
 
                 OP_SorterSort | OP_Sort | OP_Rewind => {
                     if op.opcode != OP_Rewind {
+                        crate::functions::note_sort();
                         crate::functions::note_search(-1);
                         self.a_counter[SQLITE_STMTSTATUS_SORT] += 1;
                     }

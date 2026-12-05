@@ -1,16 +1,9 @@
 //! The connection as the port of C's virtual machine sees it (`sqliters_vdbe::vdbe`).
 //!
-//! Every statement goes to C's path first: the program of `sqliters-codegen` runs on the port
-//! of C's virtual machine. A statement the generator or the machine cannot handle yet still
-//! falls back to the old engine executor; those fallbacks are being removed one by one
-//! (`docs/YOL_HARITASI.md`, phase 1).
-//! - `SQLITERS_VDBE_TRACE` prints `vm: machine :: <sql>` or `vm: fallback: <reason> :: <sql>` on
-//!   stderr for every prepared statement.
-//! - `SQLITERS_ROUTE_STATS` counts the statements that ran on the engine, by fallback reason
-//!   ([`route_stats`]); the Tcl test runner prints the counts at the end of a run.
-//! - `SQLITERS_NO_ENGINE` (a measurement switch for removing the engine, phase 1): a step that
-//!   ran on the engine fails with "engine fallback: <reason>", so every test that still needs
-//!   the engine shows up as a failure. Implies `SQLITERS_ROUTE_STATS`.
+//! Every statement runs on C's path: the program of `sqliters-codegen` runs on the port of
+//! C's virtual machine. A statement the generator cannot handle yet fails with
+//! "not ported: <kind>".
+//! - `SQLITERS_VDBE_TRACE` prints `vm: <what> :: <sql>` on stderr for every prepared statement.
 
 use std::sync::{Arc, atomic::AtomicI32};
 
@@ -55,82 +48,7 @@ fn trace_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("SQLITERS_VDBE_TRACE").is_some())
 }
 
-fn route_stats_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SQLITERS_ROUTE_STATS").is_some() || no_engine())
-}
-
-/// `SQLITERS_NO_ENGINE`: a step that ran on the engine fails (see the module documentation).
-pub(crate) fn no_engine() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SQLITERS_NO_ENGINE").is_some())
-}
-
-thread_local! {
-    /// The last fallback reason traced on this thread (only with `SQLITERS_ROUTE_STATS`).
-    static LAST_FALLBACK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Statements that ran on the engine, by fallback reason (only with `SQLITERS_ROUTE_STATS`).
-static ROUTE_STATS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// The fallback reason recorded since the last call (and clears it), when route statistics are
-/// on.
-pub(crate) fn take_fallback_reason() -> Option<String> {
-    if !route_stats_on() {
-        return None;
-    }
-    LAST_FALLBACK.with(|r| r.borrow_mut().take())
-}
-
-/// True when route statistics are collected (`SQLITERS_ROUTE_STATS`).
-pub(crate) fn route_stats_enabled() -> bool {
-    route_stats_on()
-}
-
-/// Counts one statement that ran on the engine for `reason`.
-pub(crate) fn note_engine_statement(reason: &str, sql: &str) {
-    if let Ok(mut stats) = ROUTE_STATS.lock() {
-        *stats.entry(reason.to_owned()).or_insert(0) += 1;
-    }
-    // (SQLITERS_ROUTE_SQL: each statement that ran on the engine, for finding the cause)
-    static SQL_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SQL_ON.get_or_init(|| std::env::var_os("SQLITERS_ROUTE_SQL").is_some()) {
-        let first: String = sql.chars().take(160).map(|c| if c == '\n' { ' ' } else { c }).collect();
-        eprintln!("route-sql\t{reason}\t{first}");
-    }
-}
-
-/// Statements that ran on the engine since the process started, by fallback reason, most
-/// frequent first (empty unless `SQLITERS_ROUTE_STATS` is set).
-pub fn route_stats() -> Vec<(String, u64)> {
-    let mut out: Vec<(String, u64)> = ROUTE_STATS
-        .lock()
-        .map(|s| s.iter().map(|(k, v)| (k.clone(), *v)).collect())
-        .unwrap_or_default();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    out
-}
-
-thread_local! {
-    /// (route statistics) C's code generator rejected the statement with an error since the
-    /// last `take_c_compile_error`: the statement fails with C's error, the engine runs nothing
-    static C_COMPILE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// See [`C_COMPILE_ERROR`].
-pub(crate) fn take_c_compile_error() -> bool {
-    C_COMPILE_ERROR.with(|c| c.replace(false))
-}
-
 fn trace(what: &str, sql: &str) {
-    if route_stats_on() && what.starts_with("fallback") {
-        LAST_FALLBACK.with(|r| *r.borrow_mut() = Some(what.to_owned()));
-    }
-    if route_stats_on() && what.starts_with("machine: C compile error") {
-        C_COMPILE_ERROR.with(|c| c.set(true));
-    }
     if trace_on() {
         let first: String = sql.chars().take(200).map(|c| if c == '\n' { ' ' } else { c }).collect();
         eprintln!("vm: {what} :: {first}");

@@ -157,14 +157,6 @@ pub(crate) fn module_statement_not_run(stmt: &Stmt) -> SqliteError {
     SqliteError::new(ErrorCode::Error, format!("not ported: module sql: {kind}"))
 }
 
-pub(crate) fn note_module_sql_on_engine(stmt: &Stmt, sql: &str) {
-    if crate::vdbe_host::route_stats_enabled() {
-        let kind = format!("{stmt:?}");
-        let kind = kind.split(['(', ' ', '{']).next().unwrap_or("");
-        crate::vdbe_host::note_engine_statement(&format!("module sql: {kind}"), sql);
-    }
-}
-
 pub(crate) fn execute_internal_vtab_sql_impl(
     ctx: &mut ExecContext<'_>,
     sql: &str,
@@ -213,7 +205,6 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                     QueryOutput::default()
                 }),
                 None => {
-                    note_module_sql_on_engine(&stmt_arc, sql);
                     Err(module_statement_not_run(&stmt_arc))
                 }
             };
@@ -263,7 +254,6 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                         QueryOutput::default()
                     }),
                     None => {
-                        note_module_sql_on_engine(&stmt, stmt_sql);
                         Err(module_statement_not_run(&stmt))
                     }
                 };
@@ -351,7 +341,6 @@ pub fn query_internal_vtab_sql(
             None
         };
         if machine.is_none() {
-            note_module_sql_on_engine(&stmt_arc, sql);
         }
         let run_res = match machine {
             Some(r) => r.map(|(rows, _)| QueryOutput { column_names: Vec::new(), rows }),

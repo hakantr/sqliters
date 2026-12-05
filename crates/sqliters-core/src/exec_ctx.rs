@@ -121,8 +121,6 @@ pub struct StmtTxTracker {
     /// them), whether C rewrites its entry (`aRegIdx[i] != 0` in update.c). Entries of the
     /// other indexes are left untouched and the table row is overwritten in place.
     pub update_index_rewrite: Option<(Pgno, Vec<bool>)>,
-    /// Number of sort operations entered by this write statement's engine path.
-    pub(crate) sort_operations: u32,
     /// Set while an UPDATE writes a row: whether this statement stores integral values of
     /// REAL-affinity columns as integers (see `real_cols_stored_as_int_on_update`).
     pub update_real_as_int: Option<bool>,
@@ -223,8 +221,6 @@ pub struct StmtTxTracker {
     /// CTE), 0 otherwise: a row-by-row scan of it that fails part-way has delivered the rows
     /// before the failing one (`sqlite3_step` returned SQLITE_ROW for them).
     pub top_core: usize,
-    /// Completed ORDER BY count for the tracked legacy top-N execution.
-    pub(crate) legacy_order_sort: Option<u32>,
     /// Those rows (column names, rows), for the statement object to hand out before the error.
     pub partial_rows: Option<(Vec<String>, Vec<Vec<Value>>)>,
     /// `OP_Once` for the right-hand side of `x IN (SELECT ...)`: C fills the ephemeral index

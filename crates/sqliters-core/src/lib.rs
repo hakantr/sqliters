@@ -30,7 +30,6 @@ pub(crate) mod txn;
 pub(crate) mod uri;
 pub mod trigger;
 pub(crate) mod vdbe_host;
-pub use vdbe_host::route_stats;
 pub mod vtab;
 pub(crate) mod ast_window;
 
@@ -5922,36 +5921,6 @@ impl Connection {
         }
     }
 
-    /// Returns `true` if `sql` is a `SELECT` statement whose query plan uses a temporary B-tree
-    /// sorter for `ORDER BY` (`USE TEMP B-TREE FOR ORDER BY`).
-    pub fn select_uses_temp_sort(&self, sql: &str) -> bool {
-        self.select_temp_sort_count(sql) > 0
-    }
-
-    /// How much `sqlite3_sort_count` (testfixture) grows when `sql` runs: C counts each OP_Sort /
-    /// OP_SorterSort its program executes, so this is the number of them in C's program for the
-    /// statement (`sqlite3_sort_count` counts the sorter's `OP_Sort`/`OP_SorterSort` the same way).
-    #[doc(hidden)]
-    pub fn select_temp_sort_count(&self, sql: &str) -> u32 {
-        if let Ok(session) = self.shared.enter()
-            && let Ok((Some(Stmt::Select(_)), _)) = sqliters_syntax::parse_one(sql)
-            // (a measurement of the test harness: the application's authorizer is not asked)
-            && let cgen::CExplain::Program(program) =
-                cgen::without_authorizer(|| cgen::c_explain(session.inner(), sql))
-        {
-            use sqliters_vdbe::opcodes::{OP_Sort, OP_SorterSort};
-            return program.a_op.iter().filter(|op| op.opcode == OP_Sort || op.opcode == OP_SorterSort).count() as u32;
-        }
-        0
-    }
-
-    /// [`Self::select_temp_sort_count`] without asking virtual tables for their plans: for a
-    /// statement that will be prepared again when it next runs (its own prepare asks them).
-    #[doc(hidden)]
-    pub fn select_temp_sort_count_without_vtab_calls(&self, sql: &str) -> u32 {
-        cgen::without_best_index_calls(|| self.select_temp_sort_count(sql))
-    }
-
     /// Installs or clears the connection commit hook (`sqlite3_commit_hook`).
     /// Returning `true` (non-zero) aborts the commit with `SQLITE_CONSTRAINT_COMMITHOOK` and rolls back.
     pub fn commit_hook(&self, hook: Option<CommitHookCallback>) -> Result<()> {
@@ -7550,13 +7519,8 @@ pub struct Statement {
     /// The `Vdbe` of the statement while it is not running: kept between executions
     /// (`sqlite3_reset` + `sqlite3_step` run the same `Vdbe` again, `sqlite3VdbeRewind`).
     c_machine_vm: Option<Box<sqliters_vdbe::vdbe::Vdbe>>,
-    engine_sort_operations: u32,
     /// `Vdbe.aCounter` preserved across generated write executions (`VM_STEP`, `REPREPARE`, `SORT`, ...).
     write_vm_counters: [u32; 9],
-    /// ORDER BY count recorded by the legacy executor for the current execution.
-    legacy_order_sort: Option<u32>,
-    /// The cached private sorter was bypassed for this execution's LIMIT binding.
-    bound_limit_sort_skipped: bool,
     /// Test oracle of the machine ([`Statement::set_c_program`]): the program C generated for
     /// this INSERT / UPDATE / DELETE, run by the machine in place of the engine's executor.
     c_machine_write: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
@@ -7576,11 +7540,6 @@ pub struct Statement {
     op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
     c_small_int_bind_mask: u32,
-    last_execution_path: &'static str,
-    /// Why the statement would run on the engine (only with `SQLITERS_ROUTE_STATS`).
-    engine_route_reason: Option<String>,
-    /// A step of the statement ran on the engine (only with `SQLITERS_ROUTE_STATS`).
-    ran_on_engine: bool,
     expired: bool,
     c_v1_expired_before_run: bool,
     c_v1_late_drop_expired: bool,
@@ -9885,11 +9844,6 @@ impl Statement {
         Err(SqliteError::misuse("statement journal diagnostics unavailable for this statement"))
     }
 
-    /// Execution route actually used by the most recent `step()` (`"vdbe"`, `"engine"`, or `"none"`).
-    pub fn last_execution_path(&self) -> &'static str {
-        self.last_execution_path
-    }
-
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)` for the available execution counters.
     #[doc(hidden)]
     pub fn machine_stmt_status(&mut self, op: usize, reset: bool) -> u32 {
@@ -9897,14 +9851,6 @@ impl Statement {
             &mut self.lifecycle
         {
             let v = state.vm.stmt_status(op, reset);
-            if op == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT {
-                let extra = if reset {
-                    std::mem::take(&mut self.engine_sort_operations)
-                } else {
-                    self.engine_sort_operations
-                };
-                return v.wrapping_add(extra);
-            }
             return v;
         }
         let machine = if let StatementLifecycle::Running(RunningExec::Machine { vm, .. }) = &mut self.lifecycle {
@@ -9916,35 +9862,7 @@ impl Statement {
         } else {
             0
         };
-        if op == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT {
-            let extra = if reset {
-                std::mem::take(&mut self.engine_sort_operations)
-            } else {
-                self.engine_sort_operations
-            };
-            return machine.wrapping_add(extra);
-        }
         machine
-    }
-
-    /// The last completed execution's SORT count, when the machine recorded it.
-    #[doc(hidden)]
-    pub fn completed_machine_sort_count(&mut self) -> Option<u32> {
-        if self.bound_limit_sort_skipped || !matches!(self.lifecycle, StatementLifecycle::Halted { .. }) {
-            return None;
-        }
-        self.c_machine_vm.as_mut().map(|vm| {
-            vm.stmt_status(sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT, false)
-        })
-    }
-
-    /// The SORT count of a completed execution when its executor recorded it.
-    #[doc(hidden)]
-    pub fn completed_sort_count(&mut self) -> Option<u32> {
-        if !matches!(self.lifecycle, StatementLifecycle::Halted { .. }) {
-            return None;
-        }
-        self.legacy_order_sort.or_else(|| self.completed_machine_sort_count())
     }
 
     fn reprepare_machine_vm(&mut self, counters: [u32; 9]) {
@@ -9999,7 +9917,6 @@ impl Statement {
 
         let no_lock = self.category == Some(StmtCategory::NoLockPragma);
         let function_generation = self.compiled_function_generation;
-        self.last_execution_path = "vdbe";
         let (result, pragma_schema_error_offset) =
             vdbe_host::step(inner, shared, hid, &mut vm, (&self.params, &self.param_text_encodings, &self.param_zero), true, &self.raw_sql, function_generation);
         // OP_Expire of this statement ("p->expired = pOp->p2+1"), or of every statement
@@ -10059,7 +9976,6 @@ impl Statement {
                     self.reprepare_machine_vm(counters);
                     return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, true);
                 }
-                self.last_execution_path = "engine";
                 MachineStart::Fallback(lease_cursors, read_instances)
             }
             Err(e) => {
@@ -10358,13 +10274,9 @@ impl Statement {
         // (its `P4_VTAB` operands) are noted for it.
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
-        let stats = vdbe_host::route_stats_enabled();
-        if stats {
-            vdbe_host::take_fallback_reason();
-        }
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
         let mut tried = Vec::new();
-        let mut result = loop {
+        let result = loop {
             let outer = cgen::begin_vtab_miss_log();
             let result = {
                 Self::prepare_program_in_session(shared, inner, sql, mode)
@@ -10380,25 +10292,7 @@ impl Statement {
             }
             // (prepared again with the tables connected)
             drop(result);
-            if stats {
-                vdbe_host::take_fallback_reason();
-            }
         };
-        if stats && let Ok(stmt) = result.as_mut() {
-            stmt.engine_route_reason = Some(vdbe_host::take_fallback_reason().unwrap_or_else(|| {
-                match stmt.stmt.as_ref() {
-                    Some(Stmt::Pragma { name, .. }) => {
-                        format!("not routed: Pragma {}", name.to_ascii_lowercase())
-                    }
-                    Some(s) => {
-                        let kind = format!("{s:?}");
-                        let kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
-                        format!("not routed: {kind}")
-                    }
-                    None => "not routed: (no statement)".to_owned(),
-                }
-            }));
-        }
         let registry = inner.db_set.vtab_registry_mut();
         registry.enter_stmt(prev_stmt);
         match result.as_ref().ok().and_then(|stmt| stmt.handle_id) {
@@ -11216,10 +11110,7 @@ impl Statement {
             c_explain,
             c_machine,
             c_machine_vm: None,
-            engine_sort_operations: 0,
             write_vm_counters: [0; 9],
-            legacy_order_sort: None,
-            bound_limit_sort_skipped: false,
             c_machine_write: c_write,
             c_machine_fixed: false,
             c_write_schema_retries: 0,
@@ -11233,9 +11124,6 @@ impl Statement {
             op_transaction_db_mask,
             compiled_read_schemas,
             c_small_int_bind_mask,
-            last_execution_path: "none",
-            engine_route_reason: None,
-            ran_on_engine: false,
             expired: false,
             c_v1_expired_before_run: false,
             c_v1_late_drop_expired: false,
@@ -12200,7 +12088,6 @@ impl Statement {
         if result.is_err() {
             // (sqlite3_step: sqlite3Reprepare failed, the step returns its error without
             // running a program)
-            self.last_execution_path = "pre-vm";
         }
         result
     }
@@ -12492,34 +12379,7 @@ impl Statement {
     /// on a statement in `Halted` (`Done` or post-error) automatically rewinds under the held
     /// connection lease, preserves bound parameters, and starts a fresh execution.
     pub fn step(&mut self) -> Result<StepResult> {
-        if self.engine_route_reason.is_some() {
-            vdbe_host::take_c_compile_error();
-        }
         let res = self.step_inner();
-        // (SQLITERS_ROUTE_STATS: a step that ran neither C's program nor the engine's executor
-        // but the core's own code for the statement's category, F1.2/F1.12)
-        if self.last_execution_path == "engine"
-            && self.engine_route_reason.is_none()
-            && vdbe_host::route_stats_enabled()
-            && let Some(st) = &self.stmt
-        {
-            let kind = format!("{st:?}");
-            let mut kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
-            if let Stmt::Pragma { name, .. } = st {
-                kind = format!("Pragma {}", name.to_ascii_lowercase());
-            }
-            vdbe_host::note_engine_statement(&format!("core step: {kind}"), self.sql());
-        }
-        if self.last_execution_path == "engine" && self.engine_route_reason.is_some()
-            // (a re-prepare that C's generator rejected: the step fails with C's error)
-            && !(res.is_err() && vdbe_host::take_c_compile_error())
-        {
-            self.ran_on_engine = true;
-            if vdbe_host::no_engine() {
-                let reason = self.engine_route_reason.clone().unwrap_or_default();
-                return Err(SqliteError::new(ErrorCode::Error, format!("engine fallback: {reason}")));
-            }
-        }
         self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
         res.map_err(|e| self.shared.c_errmsg(e))
     }
@@ -12800,8 +12660,6 @@ impl Statement {
         }
 
         if matches!(self.lifecycle, StatementLifecycle::Ready) {
-            self.legacy_order_sort = None;
-            self.bound_limit_sort_skipped = false;
             // vdbeapi.c:865–867: a fresh VM can discard an idle interrupt.
             inner.clear_idle_interrupt(shared);
             let traced = if inner.trace_hook.is_some() && inner.trace_legacy {
@@ -12918,7 +12776,6 @@ impl Statement {
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
-        self.last_execution_path = "engine";
         // (C's program as prepared: the sorter decides at run time, vdbesort.c)
         let mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>> = None;
         let is_advisory_expired = self.expired
@@ -12952,7 +12809,6 @@ impl Statement {
             if self.mode == PrepareMode::V1 {
                 // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
                 // SQLITE_SCHEMA, no statement runs)
-                self.last_execution_path = "pre-vm";
                 self.c_v1_expired_before_run = expired_before_run;
                 // A slot-cookie mismatch reaches OP_Transaction, which sets expired
                 // for subsequent steps. The first step transfers an execution error.
@@ -13018,7 +12874,6 @@ impl Statement {
         match category {
             StmtCategory::Control if self.c_machine_write.is_some() => {
                 // Diagnostic switch SQLITERS_VDBE_EXEC: C's program on the machine
-                self.last_execution_path = "vdbe";
                 let prog = Arc::clone(self.c_machine_write.as_ref().expect("checked"));
                 let mut vm = Box::new(sqliters_vdbe::vdbe::Vdbe::new(prog));
                 // Preserve the machine's handling of a caller-supplied Rust interrupt flag.
@@ -13096,7 +12951,6 @@ impl Statement {
                 if self.c_explain.is_some() || self.c_nolock_program.is_some() {
                     // sqlite3Step -> sqlite3VdbeList: the rows are the listing of C's program
                     // (or C's program runs)
-                    self.last_execution_path = "vdbe";
                 }
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
                 let expires_all = self.c_prepared_pragma.is_some()
@@ -13286,7 +13140,6 @@ impl Statement {
                 };
                 inner.activity.start(hid, true, true);
                 if self.c_vacuum.is_some() {
-                    self.last_execution_path = "vdbe";
                 }
                 let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let mut expire_self_only = false;
@@ -13379,7 +13232,6 @@ impl Statement {
             StmtCategory::Read => {
                 // (see the Write branch: the read transaction work before a program runs is not
                 // the engine's execution)
-                self.last_execution_path = "pre-vm";
                 let mut started_here = SmallInstVec::new();
                 let mut read_instances = SmallInstVec::new();
 
@@ -13700,7 +13552,6 @@ impl Statement {
                     prepared_function_generation: Some(self.compiled_function_generation),
                     ..StmtTxTracker::default()
                 };
-                self.last_execution_path = "engine";
                 let exec_res = inner.with_exec_ctx(
                     shared,
                     summary,
@@ -13708,7 +13559,6 @@ impl Statement {
                     &mut expire_self_only,
                     |_ctx| Err(statement_not_run(Some(stmt_ref))),
                 );
-                self.legacy_order_sort = stmt_tx.legacy_order_sort;
                 // `EXPLAIN <stmt>` of a statement C's code generator (the port) supports: the
                 // rows are C's listing.
                 let exec_res = match &self.c_explain {
@@ -14038,7 +13888,6 @@ impl Statement {
             StmtCategory::Write => {
                 // (the transaction and lock work before the program runs is not the engine's
                 // execution: an error there is not counted as a statement that ran on it)
-                self.last_execution_path = "pre-vm";
                 let pre_summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let base_sp_depth = inner.savepoints.len();
                 let (target_db, skip_prelock) = {
@@ -14275,7 +14124,6 @@ impl Statement {
 
                 let machine_write_ref = self.c_machine_write.as_ref();
                 let machine_write_used = machine_write_ref.is_some();
-                self.last_execution_path = if machine_write_used { "vdbe" } else { "engine" };
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
                 let stmt_sp_slot = (!inner.is_autocommit() || pre_summary.other_writers > 0)
                     .then_some(inner.savepoints.len());
@@ -14464,8 +14312,6 @@ impl Statement {
                     inner.progress = restored;
                 }
                 inner.runtime.stmt_timestamp_ms = prev_ts;
-                self.engine_sort_operations =
-                    self.engine_sort_operations.wrapping_add(stmt_tx.sort_operations);
 
                 let mut exec_res = exec_res;
                 if machine_write_ref.is_none()
@@ -15491,11 +15337,6 @@ thread_local! {
 
 impl Drop for Statement {
     fn drop(&mut self) {
-        if self.ran_on_engine
-            && let Some(reason) = &self.engine_route_reason
-        {
-            vdbe_host::note_engine_statement(reason, &self.raw_sql);
-        }
         let Some(hid) = self.handle_id.take() else {
             return;
         };
@@ -15905,10 +15746,6 @@ mod tests {
                     assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
                     assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
                     assert_eq!(stmt.step().unwrap(), StepResult::Done);
-                    assert_eq!(
-                        stmt.last_execution_path(),
-                        "vdbe"
-                    );
                     assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
                 }
             }
@@ -15952,10 +15789,6 @@ mod tests {
                 .unwrap();
                 for (id, steps) in [(10, 57), (20, 60)] {
                     assert!(matches!(stmt.step().unwrap(), StepResult::Row(row) if row.get_i64(0) == Some(id)));
-                    assert_eq!(
-                        stmt.last_execution_path(),
-                        "vdbe"
-                    );
                     assert!(stmt.is_busy());
                     assert_eq!(stmt.machine_stmt_status(VM_STEP, false), steps);
                     assert_eq!(calls.load(Ordering::Relaxed), steps);
@@ -16010,10 +15843,6 @@ mod tests {
             stmt.bind(1, Value::Integer(10)).unwrap();
             stmt.bind(2, Value::Integer(11)).unwrap();
             assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
-            assert_eq!(
-                stmt.last_execution_path(),
-                "vdbe"
-            );
             assert_eq!(stmt.machine_stmt_status(VM_STEP, true), 78);
             assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);
             assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));

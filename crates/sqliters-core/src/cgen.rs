@@ -139,20 +139,6 @@ thread_local! {
 }
 
 thread_local! {
-    /// A code generation pass whose program never runs (a diagnostic compile while the engine's
-    /// own executor plans and asks the modules itself): xBestIndex is not called.
-    static DRY_BEST_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` with the modules' xBestIndex left out of C's code generator (see [`DRY_BEST_INDEX`]).
-pub(crate) fn without_best_index_calls<R>(f: impl FnOnce() -> R) -> R {
-    let prev = DRY_BEST_INDEX.with(|c| c.replace(true));
-    let r = f();
-    DRY_BEST_INDEX.with(|c| c.set(prev));
-    r
-}
-
-thread_local! {
     /// While a statement is prepared ([`begin_vtab_miss_log`]): the virtual tables the
     /// generator asked for that are not connected, in the order it asked.
     static VTAB_MISSES: std::cell::RefCell<Option<Vec<(usize, String)>>> =
@@ -789,10 +775,6 @@ impl Host for EngineHost<'_> {
         v.estimated_rows = info.estimated_rows;
         v.idx_flags = info.idx_flags as u32;
         v.col_used = info.col_used;
-        if DRY_BEST_INDEX.with(std::cell::Cell::get) {
-            // (the plan of a program that never runs: the input as it is)
-            return (0, None);
-        }
         let memo_key = BEST_INDEX_MEMO.with(|m| m.borrow().is_some()).then(|| {
             let rhs: Vec<Option<Value>> = (0..info.a_constraint.len()).map(|i| hidden.rhs_value(i as i32).1).collect();
             (v.clone(), rhs, hidden.distinct())
