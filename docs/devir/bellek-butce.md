@@ -38,13 +38,13 @@ Performans (debug ikilileri, aynı zaman penceresinde sıralı çiftler, 3 tekra
 
 | Commit | İş | Etki |
 |---|---|---|
-| (log) | `sqlite3_bind_zeroblob` artık `MEM_Zero` + `nZero` tutuyor: `Statement.param_zero` (params yuvası boş blob), `Vdbe::bind_zeroblob` (`sqlite3VdbeMemSetZeroBlob`), `expand_sql` "zeroblob(N)" yazıyor (vdbetrace.c); eski yürütücü hâlâ açılmış bayt alıyor | zeroblob-7.5 geçti |
-| (log) | `OP_Insert` `nZero`'yu b-tree'ye veriyor (`Btree::bc_set_zero` → `fill_in_cell`, `fill_overflow_chain`, `replace_cell`, `overwrite_cell` sıfır kuyruğunu doğrudan sayfaya yazıyor); `expand_blob_unbudgeted` OP_Insert'ten kalktı. `zeroblob.test` kalıcı kaydı silindi (geriye kalan 12 başarısızlık eksik test komutları: `sqlite3_bind_zeroblob64`, `test_zeroblob`, incrblob) | 14 deyimlik zeroblob betiği C ile bayt bayt aynı veritabanı |
-| (log) | Sıralayıcı: `list.aMemory` (init: pgsz, büyüme: 2x .. mxPmaSize, NOMEM) ve `PmaDiskReader` tamponu (pgsz) bütçede; `VdbeSorter::alloc_a_memory` OP_SorterOpen'dan çağrılıyor; aMemory kipinde kayıt başına pay yok | |
-| (log) | `sqlite3_db_status(CACHE_USED)` C formülü (pager.c:6939 `sqlite3PagerMemUsed`) | dbstatus-1.1/1.2 geçiyor (dosya sonrası script-error: lookaside/schema bayt sayaçları, bellek dışı) |
-| (log) | OP_Column değer kopyası `account()` (C `sqlite3VdbeMemGrow(pDest,len+2)`), taşma önbelleği `VdbeTxtBlbCache` payı (`sqlite3RCStrNew(len+3)`, NOMEM), OP_AggStep bağlamı (`sqlite3VdbeMemClearAndResize`, en az 32 bayt) | |
-| (log) | `c_write_of`: sanal tablo kurucusunun NOMEM'i artık hazırlama hatası (önce yutuluyordu → adım anında "not ported: AlterTable") | rtree3 3745/3745 |
-| (log) | sıralayıcıda aMemory kipinde boş `MemGuard` itilmiyor (RSS +9 MB / 600k kayıt) | |
+| f43f3700 | `sqlite3_bind_zeroblob` artık `MEM_Zero` + `nZero` tutuyor: `Statement.param_zero` (params yuvası boş blob), `Vdbe::bind_zeroblob` (`sqlite3VdbeMemSetZeroBlob`), `expand_sql` "zeroblob(N)" yazıyor (vdbetrace.c); eski yürütücü hâlâ açılmış bayt alıyor | zeroblob-7.5 geçti |
+| e56b414a | `OP_Insert` `nZero`'yu b-tree'ye veriyor (`Btree::bc_set_zero` → `fill_in_cell`, `fill_overflow_chain`, `replace_cell`, `overwrite_cell` sıfır kuyruğunu doğrudan sayfaya yazıyor); `expand_blob_unbudgeted` OP_Insert'ten kalktı. `zeroblob.test` kalıcı kaydı silindi (geriye kalan 12 başarısızlık eksik test komutları: `sqlite3_bind_zeroblob64`, `test_zeroblob`, incrblob) | 14 deyimlik zeroblob betiği C ile bayt bayt aynı veritabanı |
+| 098de538 | Sıralayıcı: `list.aMemory` (init: pgsz, büyüme: 2x .. mxPmaSize, NOMEM) ve `PmaDiskReader` tamponu (pgsz) bütçede; `VdbeSorter::alloc_a_memory` OP_SorterOpen'dan çağrılıyor; aMemory kipinde kayıt başına pay yok | |
+| d9f0ceff | `sqlite3_db_status(CACHE_USED)` C formülü (pager.c:6939 `sqlite3PagerMemUsed`) | dbstatus-1.1/1.2 geçiyor (dosya sonrası script-error: lookaside/schema bayt sayaçları, bellek dışı) |
+| 7c035528 | OP_Column değer kopyası `account()` (C `sqlite3VdbeMemGrow(pDest,len+2)`), taşma önbelleği `VdbeTxtBlbCache` payı (`sqlite3RCStrNew(len+3)`, NOMEM), OP_AggStep bağlamı (`sqlite3VdbeMemClearAndResize`, en az 32 bayt) | |
+| 64a587e6 | `c_write_of`: sanal tablo kurucusunun NOMEM'i artık hazırlama hatası (önce yutuluyordu → adım anında "not ported: AlterTable") | rtree3 3745/3745 |
+| 5ba19acc | sıralayıcıda aMemory kipinde boş `MemGuard` itilmiyor (RSS +9 MB / 600k kayıt) | |
 
 Alt test toplamı (201 dosya): C 769583; bellek-c2-d 51126; bellek-c3-a (bu oturumun ilk 4 adımı) 62386.
 `bellek-c3-a` karşılaştırması (`cmp2.py bellek-c2-d bellek-c3-a`): geçen sayı düşen dosya yalnızca `tkt-9d68c883` (99 → 95) ve `rtree3` (yeni enjeksiyon noktaları; sonra düzeltildi, c3-b: 3745/3745).
