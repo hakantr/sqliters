@@ -193,7 +193,7 @@ fn open_pma_file(vfs: &dyn Vfs) -> SqlResult<Arc<dyn VfsFile>> {
         | OpenFlags::EXCLUSIVE | OpenFlags::DELETEONCLOSE;
     let file = vfs.open(None, flags)?;
     // vdbeSorterOpenTempFile issues a hint even with sorter xFetch disabled.
-    let _ = file.mmap_size(0x7fff_0000);
+    let _ = file.mmap_size(sqliters_vfs::SQLITE_MAX_MMAP_SIZE);
     Ok(Arc::from(file))
 }
 

@@ -992,7 +992,7 @@ pub(crate) fn can_copy_self_bytes() -> bool {
 
 impl ReadMapping {
     pub(crate) fn map(file: &File, len: usize) -> Option<Self> {
-        debug_assert!(len > 0 && len <= 0x7fff0000);
+        debug_assert!(len > 0 && len as u64 <= crate::SQLITE_MAX_MMAP_SIZE as u64);
         // SAFETY: the caller established a nonzero file-backed length; offset
         // zero is page aligned. The kernel chooses the address. The successful
         // mapping is owned here and unmapped exactly once in Drop.

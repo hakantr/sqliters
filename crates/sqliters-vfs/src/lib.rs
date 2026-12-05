@@ -115,6 +115,10 @@ pub const IOCAP_POWERSAFE_OVERWRITE: u32 = 0x0000_1000;
 pub const IOCAP_UNDELETABLE_WHEN_OPEN: u32 = 0x0000_0800;
 
 /// SQLite Julian Day millisecond offset for `1970-01-01 00:00:00 UTC`.
+/// `SQLITE_MAX_MMAP_SIZE` (sqliteInt.h:1135): 64GiB on 64-bit Linux; the default of
+/// `sqlite3GlobalConfig.mxMmap`, which `SQLITE_FCNTL_MMAP_SIZE` clamps to (os_unix.c:4232).
+pub const SQLITE_MAX_MMAP_SIZE: i64 = 0x10_0000_0000;
+
 pub const UNIX_EPOCH_JD_MS: i64 = 210_866_760_000_000;
 
 /// File lock states matching `NO_LOCK..EXCLUSIVE_LOCK` in `sqlite/src/os.h`.
@@ -2798,7 +2802,7 @@ impl VfsFile for OsFile {
         {
             let _ = file;
             let old = if new_limit >= 0 {
-                self.mmap_size_max.swap(new_limit.min(0x7fff0000), AtomicOrdering::Relaxed)
+                self.mmap_size_max.swap(new_limit.min(SQLITE_MAX_MMAP_SIZE), AtomicOrdering::Relaxed)
             } else {
                 self.mmap_size_max.load(AtomicOrdering::Relaxed)
             };

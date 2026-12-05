@@ -50,7 +50,7 @@ impl FetchState {
 pub(crate) fn set_limit(state: &Mutex<FetchState>, file: &File, requested: i64) -> Result<i64> {
     let mut state = lock(state)?;
     let old = state.limit;
-    let requested = requested.min(0x7fff0000);
+    let requested = requested.min(crate::SQLITE_MAX_MMAP_SIZE);
     // os_unix.c:4243: an outstanding fetch vetoes the update, not just remapping.
     if requested >= 0 && requested != old && state.outstanding == 0 {
         state.limit = requested;

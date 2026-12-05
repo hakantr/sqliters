@@ -3578,7 +3578,7 @@ impl Pager {
         let pushed = self.file.as_ref().is_some_and(|f| f.io_methods_version() >= 3);
         self.mmap_size().map(|current| {
             current.map(|n| match request {
-                Some(limit) if pushed && limit >= 0 && self.mapped_pages.is_empty() => limit.min(0x7fff0000),
+                Some(limit) if pushed && limit >= 0 && self.mapped_pages.is_empty() => limit.min(sqliters_vfs::SQLITE_MAX_MMAP_SIZE),
                 _ => n,
             })
         })

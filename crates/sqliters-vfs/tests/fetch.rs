@@ -60,7 +60,7 @@ fn fetch_preserves_c_eof_buffer_and_explicit_invalidation() {
     let file = scratch.file();
     file.write_at(&vec![0x3c; 8192], 0).unwrap();
     file.mmap_size(i64::MAX).unwrap();
-    assert_eq!(file.mmap_size(-1).unwrap(), Some(0x7fff0000));
+    assert_eq!(file.mmap_size(-1).unwrap(), Some(0x10_0000_0000));
     assert!(file.fetch(4096, 4096).unwrap().is_none());
     assert!(file.fetch(4096 - 256, 4096).unwrap().is_some());
     file.write_at(&vec![0x7f; 8192], 8192).unwrap();
