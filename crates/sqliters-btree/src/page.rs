@@ -564,7 +564,7 @@ pub fn find_table_interior_child(
     let mut lo = 0usize;
     let mut hi = n_cell;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off + 5 > usable {
@@ -733,7 +733,7 @@ pub fn seek_table_leaf_cell(
     let mut lo = 0usize;
     let mut hi = n_cell;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off >= usable {
@@ -1151,7 +1151,7 @@ pub fn find_index_interior_slot_in_place(
     let mut lo = 0usize;
     let mut hi = n_cell;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off + 5 > usable {
@@ -1249,7 +1249,7 @@ pub fn probe_index_interior_slot_raw(
     let mut lo = 0usize;
     let mut hi = n_cell;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off + 5 > usable {
@@ -1358,7 +1358,7 @@ pub fn probe_delete_index_leaf_raw(
     let mut lo = 0usize;
     let mut hi = n_cell;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < content_top || off >= usable {
@@ -1445,7 +1445,7 @@ pub fn probe_delete_index_leaf_in_place(
     let mut lo = 0usize;
     let mut hi = n_cell;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < content_top || off >= usable {
@@ -1622,7 +1622,7 @@ pub fn try_delete_table_leaf_in_place(
     let mut found: Option<(usize, usize, usize, Option<Pgno>)> = None;
     let bounds = PayloadBounds::for_table_leaf(usable_size);
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < content_top || off >= usable {
@@ -2102,7 +2102,7 @@ pub fn binary_search_table_leaf(
     let mut lo = 0usize;
     let mut hi = n_cell;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off >= usable {
@@ -2147,7 +2147,7 @@ pub fn binary_search_table_leaf_with_span(
     let mut lo = 0usize;
     let mut hi = n_cell;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi - 1) / 2; // sqlite3BtreeTableMoveto: idx = (lwr+upr)>>1 with upr = hi-1
         let p = ptr_base + 2 * mid;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off >= usable {

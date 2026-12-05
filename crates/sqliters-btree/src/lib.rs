@@ -2811,38 +2811,41 @@ impl Btree {
         rowid: i64,
         f: impl FnOnce(&[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
-        let Some((leaf_pgno, local_start, local_len, total_payload_len, overflow_page)) = ({
-            // (the usual case in one look at the page: the modelled cursor is on the row
-            // and the record has no overflow pages)
-            match self.emu_seek_rowid_pos(root_pgno, rowid)? {
-                Some((pg, ix)) => {
-                    let usable = self.pager.usable_size();
-                    let raw = self.pager.read_page(pg)?;
-                    let (_, n_cell, _) = raw_page_header(pg, usable, raw)?;
-                    if ix < n_cell {
-                        let l = table_leaf_cell_layout(pg, usable, raw, n_cell, ix)?;
-                        if l.4.is_none() && (l.2 as u32) == l.3 {
-                            return f(&raw[l.1..l.1 + l.2]).map(Some);
-                        }
-                        Some(l)
-                    } else {
-                        self.locate_table_leaf_cell_by_descent(root_pgno, rowid)?
-                    }
-                }
-                None => self.locate_table_leaf_cell_by_descent(root_pgno, rowid)?,
-            }
-        }) else {
+        if self.pager.page_count() == 0 || root_pgno == 0 {
             return Ok(None);
-        };
-        if overflow_page.is_none() && (local_len as u32) == total_payload_len {
-            let raw = self.pager.read_page(leaf_pgno)?;
-            return f(&raw[local_start..local_start + local_len]).map(Some);
         }
-        let local = {
-            let raw = self.pager.read_page(leaf_pgno)?;
-            raw[local_start..local_start + local_len].to_vec()
-        };
-        let full = self.read_full_payload(total_payload_len, &local, overflow_page)?;
+        // The seek of `blobSeekToRow()` (vdbeblob.c:54) and the read of `sqlite3_blob_read()`
+        // are those of a cursor: `sqlite3BtreeTableMoveto()` (btree.c:5846) decides where the
+        // row is, on a corrupt page too, and `sqlite3BtreePayload()` reads it.
+        let mut cur = self.bc_cursor(root_pgno, false, false)?;
+        let r = self.table_row_payload_with_cursor(&mut cur, rowid, f);
+        self.bc_close_cursor(&mut cur);
+        r
+    }
+
+    fn table_row_payload_with_cursor<R>(
+        &mut self,
+        cur: &mut crate::btcursor::BtCursor,
+        rowid: i64,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        if self.bc_table_moveto(cur, rowid, false)? != 0 {
+            return Ok(None);
+        }
+        let size = self.bc_payload_size(cur)?;
+        {
+            // (the usual case: the record is on the leaf page, passed in place)
+            let local = self.bc_payload_fetch(cur)?;
+            if local.len() == size as usize {
+                return f(local).map(Some);
+            }
+        }
+        // `accessPayload()` fails on a record longer than the file can hold
+        if i64::from(size) > self.bc_max_record_size() {
+            return Err(crate::corrupt_bkpt("table cell payload larger than the database"));
+        }
+        let mut full = vec![0u8; size as usize];
+        self.bc_payload(cur, 0, &mut full)?;
         f(&full).map(Some)
     }
 
