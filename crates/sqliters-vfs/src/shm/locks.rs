@@ -998,6 +998,10 @@ pub enum ReadonlyHeaderProbe {
     /// Both `WAL_WRITE_LOCK` and `WAL_RECOVER_LOCK` were busy: another process is actively
     /// recovering the WAL, so caller must fail with `SQLITE_BUSY_RECOVERY`.
     BusyRecovery,
+    /// `SHARED WAL_WRITE_LOCK` succeeded and the header, read again while the lock is held, is
+    /// valid after all (trunk 9a9446f, wal.c:2788: a writer finished initializing it after the
+    /// first read): the caller continues with this header instead of failing.
+    HeaderNowValid(super::WalIndexHeaderData, super::WalCkptInfoSnapshot),
 }
 
 /// Owned RAII guard holding standalone `EXCLUSIVE WAL_WRITE_LOCK` on an `Arc<WalShm>` for
