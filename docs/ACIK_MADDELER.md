@@ -206,10 +206,11 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - 44.3: `ORDER BY rank` eşit sıra, sıralayıcı kararlılığı.
   - 32.1, 83.1: hata metni farkı.
   - Ayrıca açık: fts5corrupt5-11.3/14.1, rtree1-28.*, rtreefuzz001-500.
-- [ ] **Y-27 Yetkilendirici ve prepare anında şema yoklaması (A9 bulgusu).**
+- [x] **Y-27 Yetkilendirici ve prepare anında şema yoklaması (A9 bulgusu).**
   - auth2-2.4: `ensure_schemas_loaded_for_prepare` (core lib.rs ~2410) şema çerezini C'nin yerine kendisi yokluyor.
   - auth2-3.2: C, Tcl önbelleğindeki INSERT..SELECT'i yeniden hazırlıyor, port hazırlamıyor; neden bilinmiyor.
   - En küçük örnekler `docs/devir/f25-kabuk.md` → Oturum 8.
+  - Kapandı (f25-kabuk, A10): 3241b0b (auth2-2.4: yeniden hazırlamada yetkilendirici yeniden soruluyor) ve d81123a (auth2-3.2: kök neden düzenekte; tester.tcl:135'in her bağlantıda koştuğu `cache size 3` eksikti; C'de `dbReleaseStmt` (tclsqlite.c:1573) önbellekteki deyimi atıyor). auth2 14/14. Not: `AuthMemo`'nun kendisi taklit (C yetkilendiriciyi her kod üretiminde sorar); kaldırılması A11'e verildi.
 - [ ] **Y-07 `tests/sqlite_test/*.rs` gömülü test kopyaları 3.54.1'den.** `sqlite_test_suite` 562 `.test` dosyasının uyarlanmış eski metnini gömüyor (`run_test_script(name, r#"..."#)`). Trunk'ta değişen testler (ör. date2-330 artık `COVERING INDEX t3b1`, with1 "too many FROM clause terms") bu kopyalarda eski beklentiyle kalıyor: tclsuite C ile eşitken cargo test başarısız oluyor (d13: date2, index6, with1). Yapılacak: kopyaları trunk `sqlite/test`'ten yeniden üretmek ya da bu düzeneği `tools/c-ref` koşucusuna bırakmak (F2.9).
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
