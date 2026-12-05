@@ -5685,12 +5685,6 @@ impl Pager {
         // `pgszSrc<pgszDest`: every page past nDestTruncate is journalled before the file is cut
         // (backup.c:512-522).
         let journal_upto = if pgsz_src < pgsz_dest { self.page_count } else { self.page_count.min(n_dest_pages) };
-        for pgno in 1..=journal_upto {
-            if pgno != dest_lock_pg {
-                self.mark_page_writable(pgno)?;
-            }
-        }
-
         let mut new_cache: Vec<(Pgno, Vec<u8>)> = Vec::with_capacity(n_dest_pages as usize);
         for d_pgno in 1..=n_dest_pages {
             if d_pgno == dest_lock_pg {
@@ -5736,9 +5730,30 @@ impl Pager {
             None
         };
 
-        self.pcache_reset();
-        for (pg, buf) in new_cache {
-            self.cache_put(pg, buf, true)?;
+        // backupOnePage(): each destination page is fetched, made writable (its old content is
+        // journalled) and then receives the new content, so a page the cache writes out in
+        // between is written once, with its new content.
+        let mut new_cache = new_cache.into_iter().peekable();
+        // (the image is as large as the larger of the two while the pages are put: a page the
+        // cache writes out in between is inside the file image)
+        self.page_count = self.page_count.max(n_dest_pages);
+        for pgno in 1..=journal_upto.max(n_dest_pages) {
+            if pgno == dest_lock_pg {
+                continue;
+            }
+            if pgno <= journal_upto {
+                self.mark_page_writable(pgno)?;
+            }
+            if new_cache.peek().is_some_and(|(pg, _)| *pg == pgno) {
+                let (pg, buf) = new_cache.next().unwrap();
+                self.cache_put(pg, buf, true)?;
+            }
+        }
+        // (the old pages past the new end were journalled and stay out of the new image)
+        for pgno in (n_dest_pages + 1)..=journal_upto {
+            if pgno != dest_lock_pg {
+                self.cache_drop(pgno);
+            }
         }
         self.page_count = n_dest_pages;
         self.tx_journaled
