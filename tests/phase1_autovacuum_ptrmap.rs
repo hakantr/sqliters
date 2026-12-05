@@ -1642,8 +1642,23 @@ fn group51_vacuum_ast_into_modes_errors_and_rowid_semantics() {
                 &[Value::Text(pre_existing.to_string_lossy().into_owned())],
             )
             .unwrap_err();
-        assert!(e_exists.message.contains("output file already exists"));
+        // C (sqlite3 CLI): the ATTACH of the output file fails first, "file is not a database".
+        assert!(e_exists.message.contains("file is not a database"), "got: {}", e_exists.message);
         assert_eq!(fs::read(&pre_existing).unwrap(), b"DO_NOT_TOUCH_ME");
+
+        // A valid, non-empty database as the target: C says "output file already exists"
+        // (vacuum.c: "if( sqlite3BtreeGetPageSize... / nonempty target").
+        let valid_target = sandbox.path().join("valid_target.db");
+        run_c_sql(&valid_target, "CREATE TABLE q(a); INSERT INTO q VALUES(1);");
+        let before = fs::read(&valid_target).unwrap();
+        let e_valid = conn
+            .execute_params(
+                "VACUUM main INTO ?1;",
+                &[Value::Text(valid_target.to_string_lossy().into_owned())],
+            )
+            .unwrap_err();
+        assert!(e_valid.message.contains("output file already exists"), "got: {}", e_valid.message);
+        assert_eq!(fs::read(&valid_target).unwrap(), before);
 
         // `"cannot VACUUM from within a transaction"` & `"cannot VACUUM - SQL statements in progress"`:
         conn.execute("BEGIN;").unwrap();
