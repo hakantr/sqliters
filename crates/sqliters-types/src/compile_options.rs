@@ -171,8 +171,32 @@ pub fn math_functions_enabled() -> bool {
     EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 8 != 0
 }
 
+// SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION: compile-time options of C (the
+// `preupdate-hook` and `session` features; testfixture has both, the reference shells
+// neither). The Tcl test binaries switch them on at start, as the options above.
+const SESSION_BITS: [(&str, u8); 2] = [("ENABLE_PREUPDATE_HOOK", 1), ("ENABLE_SESSION", 2)];
+static SESSION_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
+    (cfg!(feature = "preupdate-hook") as u8) | ((cfg!(feature = "session") as u8) << 1),
+);
+
+/// Sets the `ENABLE_PREUPDATE_HOOK` and `ENABLE_SESSION` options of this build.
+pub fn set_session_options(preupdate_hook: bool, session: bool) {
+    SESSION_OPTIONS.store(u8::from(preupdate_hook) | (u8::from(session) << 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `SQLITE_ENABLE_PREUPDATE_HOOK`
+pub fn preupdate_hook_enabled() -> bool {
+    SESSION_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
+}
+
+/// `SQLITE_ENABLE_SESSION`
+pub fn session_enabled() -> bool {
+    SESSION_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+}
+
 /// ctime.c: the options in the sorted order of `sqlite3azCompileOpt`.
 pub fn compile_options() -> Vec<&'static str> {
+    let sess = SESSION_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
     let fts3 = FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
     let ext = EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
     let mut v: Vec<&'static str> = SQLITE_REFERENCE_COMPILE_OPTIONS.to_vec();
@@ -184,6 +208,12 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     for (name, bit) in EXT_BITS {
         if ext & bit != 0 {
+            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+            v.insert(at, name);
+        }
+    }
+    for (name, bit) in SESSION_BITS {
+        if sess & bit != 0 {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
             v.insert(at, name);
         }

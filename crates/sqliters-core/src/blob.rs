@@ -744,6 +744,41 @@ impl Blob {
             ));
         }
 
+        // sqlite3_blob_write(): "if( xCall==sqlite3BtreePutData && db->xPreUpdateCallback )":
+        // the pre-update hook is passed SQLITE_DELETE, with the open column as iBlobWrite
+        // (vdbeblob.c:499).
+        if inner.mutation_pipeline.has_preupdate_hook() {
+            let slot = inner.db_set.slot_mut(db_id).unwrap();
+            let db_name = slot.name.clone();
+            let table = slot
+                .schema
+                .tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&state.table_name))
+                .map(|t| (t.name.clone(), t.preupdate_table()));
+            let rec = slot.btree.as_mut().unwrap().with_table_row_payload(state.root_pgno, state.rowid, |r| Ok(r.to_vec()));
+            if let (Some((tname, ptab)), Ok(Some(rec))) = (table, rec) {
+                let n_field = if ptab.pk_cols.is_some() {
+                    ptab.n_col
+                } else {
+                    ptab.storage.iter().copied().max().map_or(0, |m| m + 1)
+                };
+                let pu = sqliters_types::PreUpdate::new(
+                    sqliters_types::preupdate::PREUPDATE_DELETE,
+                    0,
+                    state.col_idx as i32,
+                    if ptab.pk_cols.is_some() { 0 } else { state.rowid },
+                    if ptab.pk_cols.is_some() { 0 } else { state.rowid },
+                    std::sync::Arc::new(ptab),
+                    n_field,
+                    rec,
+                    Vec::new(),
+                    Vec::new(),
+                );
+                inner.mutation_pipeline.invoke_preupdate_hook(&db_name, &tname, &pu)?;
+            }
+        }
+
         let slot = inner.db_set.slot_mut(db_id).unwrap();
         let bt = slot.btree.as_mut().unwrap();
         let res = bt.write_table_payload_slice(

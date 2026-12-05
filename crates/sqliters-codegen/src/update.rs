@@ -795,8 +795,26 @@ pub fn sqlite3_update(
 
         // If changing the rowid value, or if there are foreign key constraints to process,
         // delete the old record.
-        // (SQLITE_ENABLE_PREUPDATE_HOOK is not part of the build)
-        if has_fk > 1 || chng_key {
+        // Otherwise (SQLITE_ENABLE_PREUPDATE_HOOK), add a noop OP_Delete to invoke the
+        // pre-update hook. That (regNew==regnewRowid+1) is true is also important for the
+        // pre-update hook: the value preupdate_new() returns is copied from memory cell
+        // (regNewRowid+1+iCol).
+        if sqliters_types::preupdate_hook_enabled() {
+            p.v.add_op3(
+                OP_Delete,
+                i_data_cur,
+                OPFLAG_ISUPDATE | if has_fk > 1 || chng_key { 0 } else { OPFLAG_ISNOOP },
+                reg_new_rowid,
+            );
+            if e_one_pass == ONEPASS_MULTI {
+                debug_assert!(has_fk == 0 && !chng_key);
+                p.v.change_p5(OPFLAG_SAVEPOSITION as u16);
+            }
+            if p.nested == 0 {
+                let p4 = p4_table_of(p, tab);
+                p.v.append_p4(p4);
+            }
+        } else if has_fk > 1 || chng_key {
             p.v.add_op2(OP_Delete, i_data_cur, 0);
         }
 

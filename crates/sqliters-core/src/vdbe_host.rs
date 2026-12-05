@@ -511,7 +511,18 @@ pub(crate) fn machine_write_program(
             }
             // (a virtual table the program scans gets C's idxNum / idxStr / argv through
             // VirtualCursor::filter_c: every module of the core takes C's plan there, D35)
-            if p.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_RowCell) {
+            // (with SQLITE_ENABLE_PREUPDATE_HOOK the table copy is `OP_RowData` + `OP_Insert`
+            // with OPFLAG_APPEND instead of `OP_RowCell`: insert.c:3416)
+            let xfer_coded = p.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_RowCell)
+                || (sqliters_types::preupdate_hook_enabled()
+                    && p.a_op.windows(3).any(|w| {
+                        w[0].opcode == sqliters_vdbe::opcodes::OP_RowData
+                            && w[0].p3 == 1
+                            && w[1..].iter().any(|n| {
+                                n.opcode == sqliters_vdbe::opcodes::OP_Insert && n.p2 == w[0].p2 && n.p5 & (0x08 | 0x40) != 0
+                            })
+                    }));
+            if xfer_coded {
                 // insert.c xferOptimization: "#ifdef SQLITE_TEST sqlite3_xferopt_count++" (the
                 // transfer is coded)
                 inner.db_set.record_xferopt();
@@ -1863,6 +1874,18 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn has_update_hook(&self) -> bool {
         self.ctx.mutation_pipeline.has_update_hook()
+    }
+
+    fn has_preupdate_hook(&self) -> bool {
+        self.ctx.mutation_pipeline.has_preupdate_hook()
+    }
+
+    fn preupdate_hook(&mut self, i_db: usize, table: &str, pu: &sqliters_types::PreUpdate) -> Result<()> {
+        let Some(slot) = self.ctx.db_set.slot(DatabaseId(i_db)) else {
+            return Ok(());
+        };
+        let db_name = slot.name.clone();
+        self.ctx.mutation_pipeline.invoke_preupdate_hook(&db_name, table, pu)
     }
 
     fn max_page_count(&self, i_db: usize) -> Option<u32> {

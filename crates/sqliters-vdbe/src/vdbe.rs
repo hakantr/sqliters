@@ -62,6 +62,9 @@ const OPFLAG_APPEND: u16 = 0x08;
 const OPFLAG_SAVEPOSITION: u16 = 0x02;
 /// `OPFLAG_ISUPDATE`: this OP_Insert is an sql UPDATE
 const OPFLAG_ISUPDATE: u16 = 0x04;
+/// `OPFLAG_ISNOOP`: OP_Insert/OP_Delete that only invokes the pre-update hook
+const OPFLAG_ISNOOP: u16 = 0x40;
+use sqliters_types::preupdate::{PREUPDATE_DELETE, PREUPDATE_INSERT, PREUPDATE_UPDATE};
 /// `OPFLAG_NOCHNG`: OP_VColumn nochange for UPDATE
 const OPFLAG_NOCHNG: u16 = 0x01;
 const OPFLAG_PREFORMAT: u16 = 0x80;
@@ -331,10 +334,19 @@ pub trait VdbeHost {
     fn max_page_count(&self, _i_db: usize) -> Option<u32> {
         None
     }
-    /// `HAS_UPDATE_HOOK(db)`: `db->xUpdateCallback!=0` (the pre-update hook is not part of the
-    /// build).
+    /// `db->xUpdateCallback!=0`
     fn has_update_hook(&self) -> bool {
         false
+    }
+    /// `db->xPreUpdateCallback!=0` (SQLITE_ENABLE_PREUPDATE_HOOK)
+    fn has_preupdate_hook(&self) -> bool {
+        false
+    }
+    /// `db->xPreUpdateCallback(db->pPreUpdateArg, db, op, zDb, zTbl, iKey1, iKey2)` with
+    /// `db->pPreUpdate` set to `pu` for the duration of the call (`sqlite3VdbePreUpdateHook`);
+    /// `zDb` is the name of database `i_db`.
+    fn preupdate_hook(&mut self, _i_db: usize, _table: &str, _pu: &sqliters_types::PreUpdate) -> Result<()> {
+        Ok(())
     }
     /// `db->xUpdateCallback(db->pUpdateArg, op, zDb, pTab->zName, iRowid)` with `op`
     /// `SQLITE_INSERT` (18), `SQLITE_UPDATE` (23) or `SQLITE_DELETE` (9); `zDb` is the name of
@@ -3271,6 +3283,54 @@ impl Vdbe {
 
     /// `saveAllCursors(pBt, iRoot, pExcept)` for the cursors of the machine on ephemeral
     /// b-tree `btx`, root `root`, before a write through cursor `except`.
+    /// The captured state of `sqlite3VdbePreUpdateHook(p, pCsr, op, zDb, pTab, iKey1, iReg,
+    /// iBlobWrite)` (vdbeaux.c:5793): "if( HasRowid(pTab)==0 ){ iKey1 = iKey2 = 0; } else if(
+    /// op==SQLITE_UPDATE ){ iKey2 = v->aMem[iReg].u.i; } else { iKey2 = iKey1; }"
+    #[allow(clippy::too_many_arguments)]
+    fn make_preupdate(
+        &self,
+        op: i32,
+        t: &Arc<crate::vdbeaux::P4Table>,
+        key1: i64,
+        i_reg: usize,
+        blobwrite: i32,
+        n_field: i32,
+        old_record: Vec<u8>,
+    ) -> sqliters_types::PreUpdate {
+        let table = t.pre.clone().unwrap_or_default();
+        let (mut key1, mut key2) = (key1, key1);
+        if table.pk_cols.is_some() {
+            key1 = 0;
+            key2 = 0;
+        } else if op == PREUPDATE_UPDATE {
+            key2 = self.a_mem[i_reg].i;
+        }
+        let (mut new_record, mut new_regs) = (Vec::new(), Vec::new());
+        if op == PREUPDATE_INSERT {
+            // ExpandBlob(pData)
+            let m = &self.a_mem[i_reg];
+            new_record = m.z.clone();
+            if m.flags & MEM_ZERO != 0 {
+                new_record.resize(m.z.len() + m.n_zero.max(0) as usize, 0);
+            }
+        } else if op == PREUPDATE_UPDATE {
+            let end = (i_reg + 1 + n_field.max(0) as usize).min(self.a_mem.len());
+            new_regs = self.a_mem[i_reg + 1..end].iter().map(Mem::to_value).collect();
+        }
+        sqliters_types::PreUpdate::new(
+            op,
+            self.frames.len() as i32,
+            blobwrite,
+            key1,
+            key2,
+            table,
+            n_field,
+            old_record,
+            new_record,
+            new_regs,
+        )
+    }
+
     fn save_all_cursors(&mut self, btx: usize, root: Pgno, except: usize) -> Result<()> {
         for i in (0..self.ap_csr.len()).rev() {
             if i == except {
@@ -6095,14 +6155,33 @@ impl Vdbe {
                     out.i = v;
                 }
 
-                OP_Insert => {
+                OP_Insert => 'op_insert: {
                     let ci = op.p1 as usize;
                     let n_key = self.a_mem[op.p3 as usize].i;
                     // "if( pOp->p4type==P4_TABLE && HAS_UPDATE_HOOK(db) ) pTab = pOp->p4.pTab"
-                    let hook_tab = match &op.p4 {
-                        P4::Table(t) if host.has_update_hook() => Some(Arc::clone(t)),
+                    // (HAS_UPDATE_HOOK: xPreUpdateCallback||xUpdateCallback)
+                    let has_pre = host.has_preupdate_hook();
+                    let mut hook_tab = match &op.p4 {
+                        P4::Table(t) if has_pre || host.has_update_hook() => Some(Arc::clone(t)),
                         _ => None,
                     };
+                    if has_pre && let Some(t) = &hook_tab {
+                        // Invoke the pre-update hook, if any
+                        if op.p5 & OPFLAG_ISUPDATE == 0 {
+                            let c = csr!(ci);
+                            let i_db = c.i_db as usize;
+                            let n_field = c.n_field;
+                            let pu = self.make_preupdate(PREUPDATE_INSERT, t, n_key, op.p2 as usize, -1, n_field, Vec::new());
+                            host.preupdate_hook(i_db, &t.name, &pu)?;
+                        }
+                        if !host.has_update_hook() || t.no_cols {
+                            // Prevent post-update hook from running in cases when it should not
+                            hook_tab = None;
+                        }
+                    }
+                    if op.p5 & OPFLAG_ISNOOP != 0 {
+                        break 'op_insert;
+                    }
                     if op.p5 & OPFLAG_NCHANGE != 0 {
                         self.n_change += 1;
                         if op.p5 & OPFLAG_LASTROWID != 0 {
@@ -6379,12 +6458,13 @@ impl Vdbe {
                     r?;
                 }
 
-                OP_Delete => {
+                OP_Delete => 'op_delete: {
                     let ci = op.p1 as usize;
                     let has_incrblob = host.has_incrblob();
                     save_cursors!(ci);
+                    let has_pre = host.has_preupdate_hook();
                     let hook_tab = match &op.p4 {
-                        P4::Table(t) if host.has_update_hook() => Some(Arc::clone(t)),
+                        P4::Table(t) if has_pre || host.has_update_hook() => Some(Arc::clone(t)),
                         _ => None,
                     };
                     let c = csr!(ci);
@@ -6393,6 +6473,31 @@ impl Vdbe {
                         // pC->movetoTarget = sqlite3BtreeIntegerKey(pC->uc.pCursor)
                         c.moveto_target = bt.bc_integer_key(&mut c.cur)?;
                     }
+                    if has_pre && let Some(t) = &hook_tab {
+                        // Invoke the pre-update-hook if required.
+                        let (i_db, target, n_field) = (c.i_db as usize, c.moveto_target, c.n_field);
+                        let n = bt.bc_payload_size(&mut c.cur).unwrap_or(0) as usize;
+                        let mut rec = vec![0u8; n];
+                        if bt.bc_payload(&mut c.cur, 0, &mut rec).is_err() {
+                            rec.clear();
+                        }
+                        let isupd = op.p2 as u16 & OPFLAG_ISUPDATE != 0;
+                        let pu = self.make_preupdate(
+                            if isupd { PREUPDATE_UPDATE } else { PREUPDATE_DELETE },
+                            t,
+                            target,
+                            op.p3 as usize,
+                            if isupd { 0 } else { -1 },
+                            n_field,
+                            rec,
+                        );
+                        host.preupdate_hook(i_db, &t.name, &pu)?;
+                    }
+                    if op.p2 as u16 & OPFLAG_ISNOOP != 0 {
+                        break 'op_delete;
+                    }
+                    let c = csr!(ci);
+                    let bt = btree_of!(c);
                     if c.cur.e_state >= CURSOR_REQUIRESEEK && bt.bc_needs_index_restore(&c.cur) {
                         // (sqlite3BtreeDelete: btreeRestoreCursorPosition of an index cursor)
                         restore_cursor_position(bt, c)?;

@@ -1141,7 +1141,7 @@ pub(crate) fn nested_prepare_key(
     functions.test_internal_functions.hash(&mut h);
     (st.opt_mask, st.err_byte_offset, st.auto_commit, st.n_sql_exec, st.length_limit).hash(&mut h);
     (st.encoding as u8, st.foreign_keys, st.recursive_triggers, st.count_changes, st.legacy_alter_table).hash(&mut h);
-    st.has_authorizer.hash(&mut h);
+    (st.has_authorizer, st.has_preupdate).hash(&mut h);
     ds.imposter.map(|(db_id, on, tnum)| (db_id.index(), tnum, on)).hash(&mut h);
     (ds.dqs_dml(), ds.dqs_ddl(), ds.c_flags_toggled(), ds.trusted_schema(), ds.legacy_file_format()).hash(&mut h);
     (ds.writable_schema_flag(), ds.cell_size_check(), ds.cache_spill, ds.enable_view()).hash(&mut h);
@@ -1573,6 +1573,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
         fill_c_limits(&mut db, &ctx.db_set, ctx.runtime.effective_length_limit());
     }
     db.x_auth = ctx.authorizer.is_some();
+    db.x_preupdate_callback = ctx.mutation_pipeline.has_preupdate_hook();
     db.case_sensitive_like = ctx.db_set.c_case_sensitive_like();
     db.encoding_fixed = ctx.db_set.c_encoding_fixed();
     db.a_db = database_infos(ctx.db_set);
@@ -1638,6 +1639,8 @@ pub(crate) struct DbState<'s> {
     pub count_changes: bool,
     pub legacy_alter_table: bool,
     pub has_authorizer: bool,
+    /// `db->xPreUpdateCallback!=0`
+    pub has_preupdate: bool,
     /// `db->xAuth` itself
     pub authorizer: Option<&'s crate::driver::AuthorizerSlot>,
     pub length_limit: i32,
@@ -1658,6 +1661,7 @@ impl<'s> DbState<'s> {
             count_changes: inner.count_changes,
             legacy_alter_table: inner.legacy_alter_table,
             has_authorizer: inner.authorizer.is_some(),
+            has_preupdate: inner.mutation_pipeline.has_preupdate_hook(),
             authorizer: Some(&inner.authorizer),
             length_limit: inner.runtime.effective_length_limit(),
             n_sql_exec: 0,
@@ -1676,6 +1680,7 @@ impl<'s> DbState<'s> {
             count_changes: *ctx.count_changes,
             legacy_alter_table: *ctx.legacy_alter_table,
             has_authorizer: ctx.authorizer.is_some(),
+            has_preupdate: ctx.mutation_pipeline.has_preupdate_hook(),
             authorizer: Some(&*ctx.authorizer),
             length_limit: ctx.runtime.effective_length_limit(),
             n_sql_exec: ctx.stmt_tx.n_sql_exec,
@@ -1788,6 +1793,7 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'a>) -> Db<'a> {
         db.init_i_db = v.init_i_db;
     }
     db.x_auth = st.has_authorizer;
+    db.x_preupdate_callback = st.has_preupdate;
     db.n_analysis_limit = st.db_set.analysis_limit();
     db.a_limit[sqliters_codegen::consts::SQLITE_LIMIT_WORKER_THREADS as usize] = st.db_set.worker_threads_limit;
     db.case_sensitive_like = st.db_set.c_case_sensitive_like();

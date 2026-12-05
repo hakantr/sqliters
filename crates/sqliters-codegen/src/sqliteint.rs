@@ -1468,6 +1468,8 @@ pub struct Db<'a> {
     pub x_auth: bool,
     /// `nAnalysisLimit`: PRAGMA analysis_limit
     pub n_analysis_limit: i32,
+    /// `xPreUpdateCallback!=0` (SQLITE_ENABLE_PREUPDATE_HOOK): a pre-update hook is registered
+    pub x_preupdate_callback: bool,
     /// The core side
     pub host: &'a dyn Host,
 }
@@ -1518,6 +1520,7 @@ impl<'a> Db<'a> {
             case_sensitive_like: false,
             x_auth: false,
             n_analysis_limit: 0,
+            x_preupdate_callback: false,
             host,
         }
     }
