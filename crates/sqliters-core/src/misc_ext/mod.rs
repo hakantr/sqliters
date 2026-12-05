@@ -16,3 +16,5 @@ pub mod optname;
 pub mod dbdata;
 pub mod recover;
 pub mod unionvtab;
+pub mod tryeval;
+pub mod remember;
