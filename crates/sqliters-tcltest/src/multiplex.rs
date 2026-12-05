@@ -317,6 +317,10 @@ impl Vfs for MultiplexVfs {
         self.shared.orig.lock_geometry()
     }
 
+    fn max_pathname(&self) -> usize {
+        self.shared.orig.max_pathname()
+    }
+
     fn temporary_directory_writable(&self, path: &Path) -> bool {
         self.shared.orig.temporary_directory_writable(path)
     }

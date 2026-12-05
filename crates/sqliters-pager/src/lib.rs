@@ -642,6 +642,12 @@ impl Pager {
                     ));
                 }
                 let canonical = vfs.full_pathname(raw_path)?;
+                // pager.c:4887 sqlite3PagerOpen: "if( rc==SQLITE_OK && nPathname+8>pVfs->mxPathname )
+                // rc = SQLITE_CANTOPEN_BKPT": the journal name would not fit, so the database
+                // could not even be checked for a hot journal.
+                if canonical.as_os_str().len() + 8 > vfs.max_pathname() {
+                    return Err(SqliteError::new(ErrorCode::CantOpen, ErrorCode::CantOpen.as_str()));
+                }
                 let jpath = derive_sidecar_path(&canonical, "-journal");
                 let wpath = derive_sidecar_path(&canonical, "-wal");
                 let spath = derive_sidecar_path(&canonical, "-shm");

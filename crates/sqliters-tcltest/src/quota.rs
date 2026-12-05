@@ -315,6 +315,10 @@ impl Vfs for QuotaVfs {
         self.orig.lock_geometry()
     }
 
+    fn max_pathname(&self) -> usize {
+        self.orig.max_pathname()
+    }
+
     fn temporary_directory_writable(&self, path: &Path) -> bool {
         self.orig.temporary_directory_writable(path)
     }

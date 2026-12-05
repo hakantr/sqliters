@@ -7115,6 +7115,27 @@ impl Connection {
         bt.pager().set_chunk_size(size)
     }
 
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_SIZE_HINT, &n)` (`None`: main): goes to
+    /// the database file's xFileControl (main.c sqlite3_file_control); SQLITE_ERROR when the
+    /// database has no b-tree, SQLITE_NOTFOUND when the file is not open.
+    #[doc(hidden)]
+    pub fn file_control_size_hint(&self, db_name: Option<&str>, size: i64) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(bt) = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()) else {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        };
+        let Some(file) = bt.pager().backing_file() else {
+            return Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()));
+        };
+        file.size_hint(size.max(0) as u64)
+    }
+
     /// `sqlite3_file_control(db, zName, op, &int)` for an operation only a VFS shim answers
     /// (main.c sqlite3_file_control): the result code, SQLITE_ERROR for an unknown database,
     /// SQLITE_NOTFOUND when the file has no such file control.

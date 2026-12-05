@@ -450,6 +450,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("file_control_external_reader", "file_control_external_reader"),
     ("file_control_data_version", "file_control_data_version"),
     ("file_control_chunksize_test", "file_control_chunksize_test"),
+    ("file_control_sizehint_test", "file_control_sizehint_test"),
     ("file_control_reservebytes", "file_control_reservebytes"),
     ("sqlite3_delete_database", "sqlite3_delete_database"),
     ("unregister_devsim", "unregister_devsim"),
@@ -834,6 +835,8 @@ struct HarnessVfs {
     script: Option<Arc<Mutex<TestVfsScript>>>,
     wal_index_vfs: Option<Arc<MemoryVfs>>,
     device: Option<Arc<TestDevice>>,
+    /// `sqlite3_vfs.mxPathname` (testvfs -mxpathname)
+    max_pathname: usize,
 }
 
 struct HarnessVfsFile {
@@ -1376,6 +1379,10 @@ impl Vfs for HarnessVfs {
         self.inner.lock_geometry()
     }
 
+    fn max_pathname(&self) -> usize {
+        self.max_pathname
+    }
+
     fn temporary_directory_writable(&self, path: &Path) -> bool {
         // unixAccess(): SimulateIOError( return SQLITE_IOERR_ACCESS; ) - the PRAGMA reports a
         // failing xAccess as "not a writable directory"
@@ -1800,6 +1807,7 @@ impl SqliteTestHost {
             script: None,
             wal_index_vfs: None,
             device: None,
+            max_pathname: 512,
         });
 
         Rc::new(RefCell::new(Self {
@@ -2478,6 +2486,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         script: None,
         wal_index_vfs: None,
         device: None,
+        max_pathname: 512,
     });
     Ok(old)
 }
@@ -3886,6 +3895,22 @@ fn dispatch_host_builtin(
                 Err(e) => sqlite_err_name(e.extended_code).to_owned(),
             })
         }
+        "file_control_sizehint_test" => {
+            // test1.c file_control_sizehint_test DB DBNAME SIZE ("" names main)
+            let [db, db_name, size] = args else {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"file_control_sizehint_test DB DBNAME SIZE\"".to_owned(),
+                ));
+            };
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+            let n = parse_tcl_int(size.trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{size}\"")))?;
+            let name = (!db_name.is_empty()).then_some(db_name.as_str());
+            match conn.file_control_size_hint(name, n) {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
         "file_control_chunksize_test" => {
             // test1.c file_control_chunksize_test DB DBNAME SIZE ("" names main)
             let [db, db_name, size] = args else {
@@ -4648,6 +4673,7 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
             script: None,
             wal_index_vfs: None,
             device: Some(Arc::new(TestDevice::new(sector_size, characteristics))),
+            max_pathname: 512,
         });
         host.named_vfs.insert("devsym".to_owned(), vfs);
         host.register_vfs_name("devsym", false);
@@ -4686,6 +4712,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         ));
     };
     let mut io_version = 3;
+    let mut max_pathname = 512usize;
     let mut make_default = false;
     let mut no_shm = false;
     let mut full_shm = false;
@@ -4711,7 +4738,9 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             }
         } else if is("-default") {
             make_default = parse_tcl_bool(value).map_err(TclControl::Error)?;
-        } else if is("-szosfile") || is("-mxpathname") {
+        } else if is("-mxpathname") {
+            max_pathname = int_arg(value)?.max(0) as usize;
+        } else if is("-szosfile") {
             int_arg(value)?;
         } else if is("-iversion") {
             io_version = int_arg(value)?;
@@ -4745,6 +4774,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         wal_index_vfs: (!full_shm && !no_shm && io_version >= 2)
             .then(|| Arc::new(MemoryVfs::with_lock_geometry(h.lock_geometry))),
         device: Some(Arc::new(TestDevice::new(-1, -1))),
+        max_pathname,
     });
     h.named_vfs.insert(name.clone(), vfs);
     h.register_vfs_name(name, make_default);

@@ -562,6 +562,12 @@ pub trait Vfs: Send + Sync {
         LockGeometry::PRODUCTION
     }
 
+    /// `sqlite3_vfs.mxPathname`: the longest full path name the VFS accepts (os_unix.c
+    /// MAX_PATHNAME, 512).
+    fn max_pathname(&self) -> usize {
+        512
+    }
+
     /// Opens a file at `path` (or creates a temporary/anonymous file if `path` is `None`).
     fn open(&self, path: Option<&Path>, flags: OpenFlags) -> Result<Box<dyn VfsFile>>;
 
