@@ -97,6 +97,8 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 
 ## Verilen kararlar
 
+- **Y-19, sanal tablo arayüzünde metin değerleri (koordinatör, 2026-12-05):** ajan U1 "kullanıcı kararı" istedi. Karar C'den çıkıyor: C'de `sqlite3_value` metni ham baytlarla taşır, xUpdate/xFilter/xColumn/sqlite3_result_text geçersiz UTF-8'i de olduğu gibi iletir. Dosya baytlarının C ile aynı olması da zorunlu. Port'ta VDBE'nin `RuntimeValue`'su ham baytları zaten taşıyor; sanal tablo arayüzü değerleri aynı yoldan (ham baytlı metin) taşır. `Value::Text`'in `String` olması modül sınırında bayt kaybettirmemeli. Uygulama biçimi C'ye en yakın ve en dar değişiklik olacak şekilde ajanca seçilir.
+
 - **FTS3 yardımcı fonksiyonları (koordinatör, 2026-12-05):** ajan F1 "çekirdeğe FTS5 benzeri dağıtım" için kullanıcı kararı istedi. Karar C'den çıkıyor, kullanıcıya gerek yok: C'de imleç gizli sütundan `sqlite3_result_pointer(…, "fts3cursor")` ile verilir, `xFindFunction` ile aşırı yüklenen fonksiyon onu `sqlite3_value_pointer` ile alır. Port'ta türlü işaretçi değeri (`RuntimePointer`) ve `find_function` zaten var. Yalnız `xColumn`'un işaretçi döndürebilmesi eklenir; FTS'ye özgü çekirdek dağıtımı eklenmez. (son)
 
 - **2026-12-05, bellek ve kaynak güvenceleri: "R+".** Rust'a özgü bellek bütçesi (`try_reserve`, RAII payları, gerçek baytlar, soft/hard sınır), bütçeli noktalar C'nin ayırma yerlerine hizalı. Önceki (b) kararının yerine geçer. Ayrıntı `AGENTS.md` → "Bellek ve kaynak güvenceleri" ve "Bilinçli sapmalar".
