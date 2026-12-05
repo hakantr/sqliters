@@ -108,6 +108,19 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `ext/vec1` (vektör arama) | `vec1` | – | yok | trunk'ta var; K10 "Vector" maddesiyle ilişkili |
 | `MEMSTATVTAB` | `memstatvtab` | 1 | yok | |
 
+#### `ext/misc` ve `ext/recover` uzantıları (Y-30)
+
+C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in` INCLUDE listesi, `open_db()`) ve testfixture (`load_static_extension`) kaydeder. Port'ta her biri C dosyasının adıyla bir `ext-<ad>` feature'ıdır; `sqliters-core` (`misc_ext/`) ve `sqliters-ext` modülleri yalnız açıkken derlenir, `sqliters` kökü feature'ı iletir. Varsayılan kütüphane (`cargo build -p sqliters`) hiçbirini içermez. Kabuk ve test ikilileri açar:
+
+| Feature | C dosyası | CLI (`shell.c.in`) | tclsuite (testfixture) |
+|---|---|---|---|
+| `ext-sha` | `shathree.c`, `sha1.c` | açık | açık |
+| `ext-stmtrand`, `ext-diskused`, `ext-decimal`, `ext-ieee754`, `ext-regexp`, `ext-basexx` (`base64.c`, `base85.c`), `ext-tryeval`, `ext-fileio`, `ext-series` (`series.c`, `GenerateSeriesModule`) | aynı adlı dosya | açık | açık |
+| `ext-optname`, `ext-intck` (`ext/intck`), `ext-dbdata`, `ext-recover` (`ext/recover`) | `optname.c`, `sqlite3_intck.c`, `dbdata.c`, `sqlite3recover.c` | açık (`.recover` yine `dbpage-vtab` ister) | açık |
+| `ext-unionvtab`, `ext-amatch`, `ext-nextchar`, `ext-spellfix`, `ext-remember`, `ext-totype`, `ext-csv`, `ext-closure`, `ext-explain`, `ext-fuzzer`, `ext-prefixes` | aynı adlı dosya | kapalı (kabukta yok) | açık |
+
+`uint` (kabuk harmanı) kabuğun kendisindedir. `json_each/json_tree` ve `carray` `ext/misc` değildir (çekirdek). C'nin derlemesinde `generate_series` kabuk dışında yalnız testfixture'dadır; kütüphane kullanıcısı `ext-series` açmadan `GenerateSeriesModule`'ü göremez.
+
 ### 2.3 Depolama, VFS ve eşzamanlılık
 
 | C seçeneği | Cargo | C blok | Durum | Not |
@@ -165,7 +178,7 @@ Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature
 | `recover`, `dbdata` (`.recover`) | yok | `tryeval` (trunk'ta yeni) | yok |
 | `optname`, `strdup`, `sqlite3_stdio` | C'ye özgü yardımcılar | | |
 
-`ext/misc` altındaki diğer yüklenebilir uzantılar (`csv`, `uuid`, `spellfix`, `closure`, `amatch`, `fuzzer`, `unionvtab`, `cksumvfs`, `vtablog`, `zorder`, `totype`, `nextchar`, `rot13`, `wholenumber`, `prefixes`, `qpvtab`, `randomjson`, `remember`, `urifuncs`, `vfsstat`, `vfslog`, `tmstmpvfs`, `btreeinfo`, `memstat`, `mmapwarm`, `explain`, `eval`, `noop`, `anycollseq`, `compress`, `fossildelta`, `normalize`, `templatevtab`) testfixture'a gömülüdür ve testlerde kullanılır. Her biri `sqliters-ext` içinde ayrı bir `ext-<ad>` feature'ı olur. Port sırasını, onları kullanan test dosyalarının sayısı belirler (Faz 4).
+`ext/misc` altındaki diğer yüklenebilir uzantılar (`csv`, `uuid`, `spellfix`, `closure`, `amatch`, `fuzzer`, `unionvtab`, `cksumvfs`, `vtablog`, `zorder`, `totype`, `nextchar`, `rot13`, `wholenumber`, `prefixes`, `qpvtab`, `randomjson`, `remember`, `urifuncs`, `vfsstat`, `vfslog`, `tmstmpvfs`, `btreeinfo`, `memstat`, `mmapwarm`, `explain`, `eval`, `noop`, `anycollseq`, `compress`, `fossildelta`, `normalize`, `templatevtab`) testfixture'a gömülüdür ve testlerde kullanılır. Her biri `ext-<ad>` feature'ıdır (yukarıdaki Y-30 tablosu; henüz port edilmeyenler gelince aynı kuralla). Port sırasını, onları kullanan test dosyalarının sayısı belirler (Faz 4).
 
 ## 5. Araçlar
 

@@ -49,10 +49,21 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use sqliters_btree::{Btree, BtreeCursorState, CursorId};
 pub use sqliters_btree::AutoVacuumPagesCallback;
 pub use sqliters_ext::{
-    ClosureModule, CsvModule, ExplainModule, Fts5AuxRegistry, FuzzerModule, PrefixesModule, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
+    Fts5AuxRegistry, Fts5Module, Fts5VocabModule, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
 };
-pub use sqliters_ext::prefixes::prefix_length;
+#[cfg(feature = "ext-closure")]
+pub use sqliters_ext::ClosureModule;
+#[cfg(feature = "ext-csv")]
+pub use sqliters_ext::CsvModule;
+#[cfg(feature = "ext-explain")]
+pub use sqliters_ext::ExplainModule;
+#[cfg(feature = "ext-fuzzer")]
+pub use sqliters_ext::FuzzerModule;
+#[cfg(feature = "ext-prefixes")]
+pub use sqliters_ext::{PrefixesModule, prefixes::prefix_length};
+#[cfg(feature = "ext-series")]
+pub use sqliters_ext::GenerateSeriesModule;
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
 pub use sqliters_ext::FTS3_ENABLE_PARENTHESES;
@@ -17850,7 +17861,7 @@ mod backup_locking_tests;
 mod c_reference_tests;
 #[cfg(test)]
 mod c_align_5g_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "ext-series"))]
 mod c_align_5h_tests;
 #[cfg(test)]
 mod c_align_5j_tests;
@@ -17870,7 +17881,7 @@ mod c_align_h5_tests;
 mod c_align_h6_tests;
 #[cfg(test)]
 mod c_align_h7_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "ext-series"))]
 mod c_align_h7b_tests;
 #[cfg(test)]
 mod c_align_h6b_tests;
@@ -17888,7 +17899,7 @@ mod c_align_m1_tests;
 mod c_align_m2_tests;
 #[cfg(test)]
 mod c_align_m3_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "ext-series"))]
 mod c_align_m3c_tests;
 /// Regression tests for behaviour that has to match C SQLite 3.54.1 (step 5e): every expected
 /// value below is what the reference `sqlite3` produces for the same statements.
