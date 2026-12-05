@@ -27,7 +27,10 @@ impl FetchState {
             Some(size) => size,
             None => file
                 .metadata()
-                .map_err(|e| SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str()))?
+                .map_err(|e| {
+                    crate::store_last_errno(&e);
+                    SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str())
+                })?
                 .len(),
         };
         let size = file_size.min(self.limit as u64);
@@ -159,8 +162,10 @@ pub(crate) fn size_hint(shared: &Mutex<FetchState>, file: &File, size: u64) -> R
     let chunk = state.chunk_size;
     if chunk != 0 {
         let ioerr = extended::SQLITE_IOERR_WRITE;
-        let metadata = file.metadata().map_err(|error|
-            SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str()))?;
+        let metadata = file.metadata().map_err(|error| {
+            crate::store_last_errno(&error);
+            SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str())
+        })?;
         let rounded = size.div_ceil(chunk).checked_mul(chunk)
             .ok_or_else(|| SqliteError::with_extended(ioerr, ErrorCode::IoErr.as_str()))?;
         let block = metadata.blksize().max(1);

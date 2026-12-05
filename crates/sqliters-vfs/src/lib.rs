@@ -1867,6 +1867,7 @@ impl shm::ShmBackend for UnixShmSession {
             let cur_size = file
                 .metadata()
                 .map_err(|e| {
+                    store_last_errno(&e);
                     SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, ErrorCode::IoErr.as_str())
                 })?
                 .len();
@@ -2974,7 +2975,10 @@ impl VfsFile for OsFile {
         let meta = self
             .file_ref()?
             .metadata()
-            .map_err(|e| SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str()))?;
+            .map_err(|e| {
+                store_last_errno(&e);
+                SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str())
+            })?;
         Ok(meta.len())
     }
 
@@ -3525,6 +3529,7 @@ impl VfsFile for OsFile {
 
             // Verify `.db` FD still corresponds to `self.inode_key` and resides on a local FS.
             let db_meta = db_file.metadata().map_err(|e| {
+                store_last_errno(&e);
                 SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str())
             })?;
             if (db_meta.dev(), db_meta.ino()) != self.inode_key {
@@ -3572,6 +3577,7 @@ impl VfsFile for OsFile {
                 // Verify on-disk `-shm` via `lstat` (NEVER `open`+`close`!) so we never drop
                 // process-scoped POSIX `fcntl` locks on `-shm`!
                 let lmeta = fs::symlink_metadata(&shm_path).map_err(|e| {
+                    store_last_errno(&e);
                     SqliteError::with_extended(extended::SQLITE_IOERR_SHMOPEN, ErrorCode::IoErr.as_str())
                 })?;
                 if lmeta.file_type().is_symlink()
@@ -3675,6 +3681,7 @@ impl VfsFile for OsFile {
             let fmeta = match shm_file.metadata() {
                 Ok(m) => m,
                 Err(e) => {
+                    store_last_errno(&e);
                     let _ = sys::unix::close_file_fd(shm_file);
                     return Err(SqliteError::with_extended(
                         extended::SQLITE_IOERR_FSTAT,
@@ -4042,17 +4049,50 @@ impl OsVfs {
                     Ok(())
                 }
             }
-            Err(e) => Err(SqliteError::with_extended(
-                extended::SQLITE_IOERR_DELETE,
-                ErrorCode::IoErr.as_str(),
-            )),
+            Err(e) => {
+                // unixDelete: unixLogError(SQLITE_IOERR_DELETE, "unlink", zPath)
+                unix_log_error(extended::SQLITE_IOERR_DELETE, "unlink", &path.to_string_lossy(), 6863, &e);
+                Err(SqliteError::with_extended(extended::SQLITE_IOERR_DELETE, ErrorCode::IoErr.as_str()))
+            }
         }
     }
 }
 
+thread_local! {
+    static LAST_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// `storeLastErrno()` (os_unix.c:1464): remembers the OS error of the failed call for
+/// `sqlite3_system_errno()` / `xGetLastError`. (C keeps it in `unixFile.lastErrno`; the port
+/// keeps the most recent one of the calling thread.)
+pub fn store_last_errno(error: &std::io::Error) {
+    LAST_ERRNO.with(|c| c.set(error.raw_os_error().unwrap_or(0)));
+}
+
+/// The errno stored by [`store_last_errno`] (`unixGetLastError`, os_unix.c).
+#[must_use]
+pub fn last_errno() -> i32 {
+    LAST_ERRNO.with(std::cell::Cell::get)
+}
+
+/// `unixLogErrorAtLine()` (os_unix.c:1384): logs "os_unix.c:LINE: (errno) func(path) - strerror"
+/// through `sqlite3_log()` and remembers the errno. `line` is the C source line of the call.
+pub fn unix_log_error(code: i32, func: &str, path: &str, line: u32, error: &std::io::Error) {
+    store_last_errno(error);
+    let errno = error.raw_os_error().unwrap_or(0);
+    let mut text = error.to_string();
+    if let Some(i) = text.rfind(" (os error ") {
+        text.truncate(i);
+    }
+    sqliters_types::log::log(code, || format!("os_unix.c:{line}: ({errno}) {func}({path}) - {text}"));
+}
+
 /// unixOpen(): a file that cannot be opened is SQLITE_CANTOPEN ("unable to open database
 /// file"; C writes the OS error to the log, unixLogError).
-fn native_open_error(_error: std::io::Error, _path: Option<&Path>) -> SqliteError {
+fn native_open_error(error: std::io::Error, path: Option<&Path>) -> SqliteError {
+    // os_unix.c:6721: unixLogError(SQLITE_CANTOPEN_BKPT, "open", zName)
+    let name = path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    unix_log_error(ErrorCode::CantOpen as i32, "open", &name, 6721, &error);
     SqliteError::new(ErrorCode::CantOpen, ErrorCode::CantOpen.as_str())
 }
 
@@ -4345,6 +4385,7 @@ impl Vfs for OsVfs {
             let meta = match file.metadata() {
                 Ok(m) => m,
                 Err(e) => {
+                    store_last_errno(&e);
                     let _ = sys::unix::close_file_fd(file);
                     return Err(SqliteError::with_extended(
                         extended::SQLITE_IOERR_FSTAT,

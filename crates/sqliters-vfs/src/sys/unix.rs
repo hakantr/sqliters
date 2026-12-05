@@ -413,6 +413,7 @@ pub(crate) fn pread_until_eof(file: &File, buf: &mut [u8], offset: u64) -> Resul
             Ok(n) => total += n,
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
+                crate::store_last_errno(&e);
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_IOERR_READ,
                     ErrorCode::IoErr.as_str(),
@@ -1114,6 +1115,7 @@ impl SysMapView {
 
         let ptr = backing.with_file(|file| {
             let meta = file.metadata().map_err(|e| {
+                crate::store_last_errno(&e);
                 SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, ErrorCode::IoErr.as_str())
             })?;
             if meta.len() < end_offset {
@@ -1145,7 +1147,9 @@ impl SysMapView {
                 )
             };
             if (raw as usize) == MAP_FAILED_ADDR {
+                // os_unix.c:5212: unixLogError(SQLITE_IOERR_SHMMAP, "mmap", pShmNode->zFilename)
                 let err = std::io::Error::last_os_error();
+                crate::unix_log_error(extended::SQLITE_IOERR_SHMMAP, "mmap", "", 5212, &err);
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_IOERR_SHMMAP,
                     ErrorCode::IoErr.as_str(),
