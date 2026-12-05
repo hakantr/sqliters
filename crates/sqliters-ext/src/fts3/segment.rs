@@ -782,21 +782,26 @@ pub(crate) fn seg_reader_step(
                 let i_docid = csr.segs[0].i_docid;
                 let ret = csr.segs[0].next_docid(desc, true);
                 let (ls, ln) = ret.unwrap_or((0, 0));
-                let mut list: Vec<u8> = csr.segs[0].node()[ls.min(csr.segs[0].node().len())..(ls + ln).min(csr.segs[0].node().len())].to_vec();
+                // (the bytes after the list stay visible: fts3ColumnFilter on a malformed list reads
+                // into the following bytes and the zeroed node padding)
+                let mut list: Vec<u8> = csr.segs[0].node()[ls.min(csr.segs[0].node().len())..].to_vec();
+                list.truncate(ln.max(list.len().min(ln + 64)));
                 // (the list is read before nextDocid moved on; copied above)
                 let mut j = 1;
                 while j < n_merge && csr.segs[j].p_offset_list.is_some() && csr.segs[j].i_docid == i_docid {
                     csr.segs[j].next_docid(desc, false);
                     j += 1;
                 }
-                let mut n_list = list.len();
+                let mut n_list = ln;
                 let mut lstart = 0usize;
                 if is_col_filter {
                     let (s, l) = column_filter(csr.filter.i_col, false, &mut list, 0, n_list);
                     lstart = s;
                     n_list = l;
                 }
-                let list = &list[lstart..lstart + n_list];
+                let Some(list) = list.get(lstart..lstart + n_list) else {
+                    return Err(corrupt());
+                };
                 if !is_ignore_empty || n_list > 0 {
                     let delta;
                     if desc && !doclist.is_empty() {

@@ -1047,23 +1047,18 @@ fn eval_math_func(name: &str, args: &[ExprVal]) -> Result<ExprVal, String> {
             args.first().ok_or("arg")?.as_bool()?,
         ))),
         "srand" => {
-            static SRAND: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-            let seed = args.first().map(|v| v.as_int()).transpose()?.unwrap_or(1) as u64;
-            SRAND.store(seed | 1, std::sync::atomic::Ordering::Relaxed);
+            // Tcl's generator (tclExecute/tclBasic.c): Park-Miller, seed 0 and IM-1 are remapped, and
+            // the seed is stepped once so the first rand() is the second value of the sequence.
+            let mut seed = args.first().map(|v| v.as_int()).transpose()?.unwrap_or(1) as i64;
+            seed = seed.rem_euclid(TCL_RAND_IM - 1);
+            if seed == 0 {
+                seed = 123_459_876;
+            }
+            RAND_STATE.store(seed, std::sync::atomic::Ordering::Relaxed);
+            let _ = tcl_rand_step();
             Ok(ExprVal::Float(0.5))
         }
-        "rand" => {
-            static STATE: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-            let mut x = STATE.load(std::sync::atomic::Ordering::Relaxed);
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            STATE.store(x, std::sync::atomic::Ordering::Relaxed);
-            let f = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-            Ok(ExprVal::Float(f))
-        }
+        "rand" => Ok(ExprVal::Float(tcl_rand_step() as f64 * (1.0 / TCL_RAND_IM as f64))),
         other => Err(format!("unknown math function \"{other}\"")),
     }
 }
@@ -1188,4 +1183,19 @@ pub fn c_format_g(v: f64, prec: usize, upper: bool) -> String {
 fn c_nonfinite(v: f64, upper: bool) -> String {
     let s = if v.is_nan() { "nan" } else if v < 0.0 { "-inf" } else { "inf" };
     if upper { s.to_uppercase() } else { s.to_owned() }
+}
+
+const TCL_RAND_IM: i64 = 2_147_483_647;
+static RAND_STATE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1_234_567);
+
+/// One step of Tcl's Park-Miller generator (IA=16807, IQ=127773, IR=2836).
+fn tcl_rand_step() -> i64 {
+    let s = RAND_STATE.load(std::sync::atomic::Ordering::Relaxed);
+    let t = s / 127_773;
+    let mut n = 16_807 * (s - t * 127_773) - 2_836 * t;
+    if n < 0 {
+        n += TCL_RAND_IM;
+    }
+    RAND_STATE.store(n, std::sync::atomic::Ordering::Relaxed);
+    n
 }
