@@ -51,6 +51,8 @@ impl TokenizerRegistry {
     pub(crate) fn new() -> Self {
         let r = Self::default();
         r.register("simple", Arc::new(SimpleModule));
+        r.register("porter", Arc::new(super::porter::PorterModule));
+        r.register("unicode61", Arc::new(super::unicode::UnicodeModule));
         r
     }
 

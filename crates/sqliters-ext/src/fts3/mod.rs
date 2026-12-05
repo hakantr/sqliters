@@ -9,6 +9,8 @@
 mod aux;
 mod eval;
 mod expr;
+mod porter;
+mod unicode;
 mod segment;
 mod table;
 mod tokenizer;
