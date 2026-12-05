@@ -3531,7 +3531,9 @@ impl<'a> Parser<'a> {
                 match kw.kind {
                     TokenKind::Between => {
                         // Parse bounds above AND (bp 5) so `AND` separates low and high!
-                        let low = self.parse_expr_bp(8)?;
+                        // (parse.y: the low bound is any `expr` before the AND, `x BETWEEN a<>b AND c`
+                        // included: the operators of BETWEEN's own level shift inside it)
+                        let low = self.parse_expr_bp(6)?;
                         self.expect(TokenKind::And)?;
                         let high = self.parse_expr_bp(8)?;
                         lhs = Expr::Between {
