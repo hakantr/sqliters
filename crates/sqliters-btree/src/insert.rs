@@ -41,6 +41,8 @@ pub(crate) struct NewCell<'a> {
     head: [u8; 24],
     n_head: usize,
     local: &'a [u8],
+    /// Zero bytes after `local` (`nZero` reaching into the local part).
+    local_zero: usize,
     /// First overflow page, 0 when the whole payload is local.
     ovfl: Pgno,
     /// Bytes the cell takes on a page (`*pnSize`, at least 4).
@@ -55,6 +57,8 @@ impl NewCell<'_> {
         let mut p = self.n_head;
         dst[p..p + self.local.len()].copy_from_slice(self.local);
         p += self.local.len();
+        dst[p..p + self.local_zero].fill(0);
+        p += self.local_zero;
         if self.ovfl != 0 {
             dst[p..p + 4].copy_from_slice(&self.ovfl.to_be_bytes());
             p += 4;
@@ -242,6 +246,20 @@ impl AppendCursor {
     }
 }
 
+/// Whether `buf` equals the bytes of `payload ++ zeros` from `start` (`nZero` of
+/// `sqlite3BtreeInsert`: bytes past `payload` are zero).
+fn virt_eq(buf: &[u8], payload: &[u8], start: usize) -> bool {
+    let n_data = payload.len().saturating_sub(start).min(buf.len());
+    buf[..n_data] == payload[start.min(payload.len())..][..n_data] && buf[n_data..].iter().all(|&b| b == 0)
+}
+
+/// Copies `payload ++ zeros` from `start` into `buf`.
+fn virt_copy(buf: &mut [u8], payload: &[u8], start: usize) {
+    let n_data = payload.len().saturating_sub(start).min(buf.len());
+    buf[..n_data].copy_from_slice(&payload[start.min(payload.len())..][..n_data]);
+    buf[n_data..].fill(0);
+}
+
 impl Btree {
     /// Decision trace only: `ins` inside an insert, `del` inside a delete (C: which of
     /// `sqlite3BtreeInsert` / `sqlite3BtreeDelete` is running).
@@ -257,7 +275,7 @@ impl Btree {
     /// after it, pointer-map and pending-byte pages skipped) and gets its pointer-map entry at
     /// once — the first page as `PTRMAP_OVERFLOW1` of page 0, corrected by `insertCell` (or by
     /// the balancer) once the page of the cell is known.
-    fn fill_overflow_chain(&mut self, rest: &[u8]) -> Result<Pgno> {
+    fn fill_overflow_chain(&mut self, rest: &[u8], rest_zero: usize) -> Result<Pgno> {
         let usable = self.pager.usable_size();
         let chunk_cap = usable as usize - 4;
         let auto_vac = self.is_auto_vacuum();
@@ -270,7 +288,12 @@ impl Btree {
         // `pToRelease`: the overflow page being filled stays referenced until the next one is
         // allocated ("releasePage(pToRelease); pToRelease = pOvfl").
         let mut to_release: Pgno = 0;
-        for chunk in rest.chunks(chunk_cap) {
+        let total = rest.len() + rest_zero;
+        let mut done = 0usize;
+        while done < total {
+            let n_chunk = chunk_cap.min(total - done);
+            let chunk = if done < rest.len() { &rest[done..rest.len().min(done + n_chunk)] } else { &[][..] };
+            done += n_chunk;
             let mut nearby = prev;
             if transfer {
                 nearby = 0;
@@ -301,6 +324,8 @@ impl Btree {
             let d = self.pager.write_page(pg)?;
             d[..4].fill(0);
             d[4..4 + chunk.len()].copy_from_slice(chunk);
+            // (`nZero`: the zero tail of the payload, written straight to the page)
+            d[4 + chunk.len()..4 + n_chunk].fill(0);
             prev = pg;
         }
         if to_release != 0 {
@@ -319,9 +344,10 @@ impl Btree {
         payload: &'a [u8],
     ) -> Result<NewCell<'a>> {
         let usable = self.pager.usable_size();
-        let n_payload = u32::try_from(payload.len())
+        let n_payload = u32::try_from(payload.len() + self.pay_zero)
             .map_err(|_| SqliteError::new(ErrorCode::TooBig, "row payload exceeds 4GiB"))?;
         let mut head = [0u8; 24];
+        let total = payload.len() + self.pay_zero;
         let mut n = 0;
         if !k.leaf {
             head[..4].copy_from_slice(&child);
@@ -337,27 +363,32 @@ impl Btree {
                 "TR|xf|row|pay={} local={} o={}",
                 n_payload,
                 n_local,
-                if n_local == payload.len() {
+                if n_local == total {
                     "local"
                 } else {
                     "overflow"
                 }
             );
         }
-        if n_local == payload.len() {
+        if n_local == total {
             return Ok(NewCell {
                 head,
                 n_head: n,
                 local: payload,
+                local_zero: self.pay_zero,
                 ovfl: 0,
                 size: (n + n_local).max(4),
             });
         }
-        let first = self.fill_overflow_chain(&payload[n_local..])?;
+        // `nZero` reaching into the local part: the first `n_local` bytes of data ++ zeros
+        let local_data = n_local.min(payload.len());
+        let local_zero = n_local - local_data;
+        let first = self.fill_overflow_chain(&payload[local_data..], self.pay_zero - local_zero)?;
         Ok(NewCell {
             head,
             n_head: n,
-            local: &payload[..n_local],
+            local: &payload[..local_data],
+            local_zero,
             ovfl: first,
             size: n + n_local + 4,
         })
@@ -534,16 +565,17 @@ impl Btree {
     ) -> Result<()> {
         let usable = self.pager.usable_size() as usize;
         let n_local = info.n_local as usize;
+        let n_total = payload.len() + self.pay_zero;
         let pay = off + info.n_hdr;
         let (same, ovfl) = {
             let d = self.pager.read_page(pgno)?;
             // `pCur->info.pPayload + pCur->info.nLocal > pPage->aDataEnd
             //  || pCur->info.pPayload < pPage->aData + pPage->cellOffset`
-            if pay + n_local > d.len() || pay < cell_offset || n_local > payload.len() {
+            if pay + n_local > d.len() || pay < cell_offset || n_local > n_total {
                 return Err(corrupt("cell to overwrite lies outside its page"));
             }
-            let same = d[pay..pay + n_local] == payload[..n_local];
-            let ovfl = if n_local == payload.len() {
+            let same = virt_eq(&d[pay..pay + n_local], payload, 0);
+            let ovfl = if n_local == n_total {
                 0
             } else {
                 if pay + n_local + 4 > d.len() {
@@ -554,13 +586,12 @@ impl Btree {
             (same, ovfl)
         };
         if !same {
-            self.pager.write_page(pgno)?[pay..pay + n_local].copy_from_slice(&payload[..n_local]);
+            virt_copy(&mut self.pager.write_page(pgno)?[pay..pay + n_local], payload, 0);
         }
-        if n_local == payload.len() {
+        if n_local == n_total {
             return Ok(());
         }
         // `btreeOverwriteOverflowCell`
-        let n_total = payload.len();
         let chunk = usable - 4;
         let page_count = self.pager.page_count();
         let mut i_offset = n_local;
@@ -577,12 +608,11 @@ impl Btree {
                 let raw = self.pager.read_page_unchecked(ovfl_pgno)?;
                 (
                     get4(raw, 0),
-                    raw[4..4 + n] == payload[i_offset..i_offset + n],
+                    virt_eq(&raw[4..4 + n], payload, i_offset),
                 )
             };
             if !same {
-                self.pager.write_page(ovfl_pgno)?[4..4 + n]
-                    .copy_from_slice(&payload[i_offset..i_offset + n]);
+                virt_copy(&mut self.pager.write_page(ovfl_pgno)?[4..4 + n], payload, i_offset);
             }
             if more {
                 ovfl_pgno = next;
@@ -636,7 +666,8 @@ impl Btree {
         let hdr = hdr_of(pgno);
         let ptr0 = hdr + 8 + k.child_ptr;
         let auto_vac = self.is_auto_vacuum();
-        let n_payload_new = u32::try_from(payload.len())
+        let total_new = payload.len() + self.pay_zero;
+        let n_payload_new = u32::try_from(total_new)
             .map_err(|_| SqliteError::new(ErrorCode::TooBig, "row payload exceeds 4GiB"))?;
         let (mut n_cell, off, info, child, same_size) = {
             let d = self.pager.read_page(pgno)?;
@@ -665,7 +696,7 @@ impl Btree {
                     } else {
                         0
                     };
-                let sz_new = if n_local_new == payload.len() {
+                let sz_new = if n_local_new == total_new {
                     (n_head + n_local_new).max(4)
                 } else {
                     n_head + n_local_new + 4

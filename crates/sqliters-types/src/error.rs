@@ -251,6 +251,10 @@ impl SqliteError {
     #[cold]
     #[inline(never)]
     fn new_owned(code: ErrorCode, message: String) -> Self {
+        // sqlite3_errmsg(): "if( db->mallocFailed ) return sqlite3ErrStr(SQLITE_NOMEM)" — an
+        // out-of-memory error reads "out of memory" whatever message the failing layer gave
+        // (e.g. "vtable constructor failed: x" of a module whose constructor ran out of memory)
+        let message = if code == ErrorCode::NoMem { String::from("out of memory") } else { message };
         Self {
             code,
             extended_code: code as i32,

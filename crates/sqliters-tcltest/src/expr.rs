@@ -934,6 +934,19 @@ fn arith_binop(a: &ExprVal, b: &ExprVal, op: u8) -> Result<ExprVal, String> {
     }
 }
 
+/// The argument of `int()` / `wide()`: a number (a string such as "2.0" is read as one) is
+/// truncated toward zero, as Tcl's ExprIntFunc does.
+fn math_int_arg(arg: &ExprVal) -> Result<i128, String> {
+    match arg {
+        ExprVal::Str(s) if parse_tcl_int128(s.trim()).is_none() => match parse_tcl_float(s.trim()) {
+            Some(f) if f.is_finite() => Ok(f.trunc() as i128),
+            _ => arg.as_int(),
+        },
+        ExprVal::Float(f) if !f.is_finite() => Err("integer value too large to represent".to_string()),
+        _ => arg.as_int(),
+    }
+}
+
 fn eval_math_func(name: &str, args: &[ExprVal]) -> Result<ExprVal, String> {
     match name {
         "abs" => {
@@ -950,13 +963,13 @@ fn eval_math_func(name: &str, args: &[ExprVal]) -> Result<ExprVal, String> {
             if args.len() != 1 {
                 return Err("wrong # args to mathfunc wide".to_string());
             }
-            Ok(ExprVal::Int((args[0].as_int()? as i64) as i128))
+            Ok(ExprVal::Int((math_int_arg(&args[0])? as i64) as i128))
         }
         "int" | "entier" => {
             if args.len() != 1 {
                 return Err(format!("wrong # args to mathfunc {name}"));
             }
-            Ok(ExprVal::Int(args[0].as_int()?))
+            Ok(ExprVal::Int(math_int_arg(&args[0])?))
         }
         "double" => {
             if args.len() != 1 {

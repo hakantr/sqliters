@@ -106,6 +106,8 @@ pub(crate) type FastPgnoMap<V> = HashMap<Pgno, V, MulXorBuildHasher>;
 pub(crate) struct CachedPage {
     pub(crate) pgno: Pgno,
     pub(crate) data: Vec<u8>,
+    /// The page buffer's share of the memory budget (`pcache1AllocPage()`).
+    pub(crate) guard: sqliters_types::membudget::MemGuard,
     /// `PgHdr.flags`.
     pub(crate) flags: u16,
     pub(crate) occupied: bool,
@@ -340,8 +342,18 @@ pub(crate) struct PageCache {
 
 impl PageCache {
     pub(crate) fn memory_used(&self) -> u64 {
-        let metadata = std::mem::size_of::<CachedPage>() + std::mem::size_of::<PgIdent>();
-        u64::from(self.n_page) * (u64::from(self.sz_page) + metadata as u64)
+        // sqlite3PagerMemUsed(): "perPageSize = pPager->pageSize + pPager->nExtra +
+        // (int)(sizeof(PgHdr) + 5*sizeof(void*))" (sizeof(PgHdr) = 80 on a 64-bit target),
+        // times the pages of the cache
+        const SIZEOF_PGHDR: u64 = 80;
+        let per_page = u64::from(self.sz_page) + PCACHE_SZ_EXTRA as u64 + SIZEOF_PGHDR + 5 * 8;
+        u64::from(self.n_page) * per_page
+    }
+
+    /// `pcache1UnderMemoryPressure(pCache)`: slot pool low (`bUnderPressure`) when a page fits
+    /// a `SQLITE_CONFIG_PAGECACHE` slot, else `sqlite3HeapNearlyFull()` (soft heap limit).
+    fn under_memory_pressure(&self) -> bool {
+        sqliters_types::membudget::under_memory_pressure(i64::from(self.sz_page) + PCACHE_SZ_EXTRA)
     }
 
     /// `sqlite3PcacheOpen` + `pcache1Create` + `sqlite3PcacheSetCachesize(100)`.
@@ -547,6 +559,7 @@ impl PageCache {
         e.occupied = false;
         e.flags = 0;
         e.data = Vec::new();
+        e.guard = sqliters_types::membudget::MemGuard::none();
         let id = e.ident;
         self.idents[id as usize] = PgIdent::new(slot);
         self.free_slots.push(slot);
@@ -624,7 +637,12 @@ impl PageCache {
     pub(crate) fn pcache1_fetch_stage2(&mut self, pgno: Pgno, create_flag: u8) -> Stage2 {
         // Step 3: "Abort if createFlag is 1 but the cache is nearly full".
         let n_pinned = self.n_page - self.n_recyclable;
-        if create_flag == 1 && (n_pinned >= self.mx_pinned || n_pinned >= self.n90pct) {
+        let pressure = self.under_memory_pressure();
+        if create_flag == 1
+            && (n_pinned >= self.mx_pinned
+                || n_pinned >= self.n90pct
+                || (pressure && self.n_recyclable < n_pinned))
+        {
             pctr!(
                 self,
                 "TR|pc|miss|c={} pg={} cf={} npage={} nrec={} nmax={} o=refuse",
@@ -640,7 +658,8 @@ impl PageCache {
 
         // Step 4: "Try to recycle a page."
         let slot;
-        if self.b_purgeable && self.lru_tail != NIL && self.n_page + 1 >= self.n_max {
+        let mut fresh = None;
+        if self.b_purgeable && self.lru_tail != NIL && (self.n_page + 1 >= self.n_max || pressure) {
             let id = self.lru_tail;
             slot = self.idents[id as usize].slot;
             #[cfg(sqliters_dtrace)]
@@ -677,6 +696,21 @@ impl PageCache {
                 self.n_recyclable,
                 self.n_max
             );
+            // pcache1AllocPage(pCache, createFlag==1): the page buffer. "if( benignMalloc )
+            // sqlite3BeginBenignMalloc()" (pcache1.c); a failure leaves the cache unchanged
+            // and the caller asks `sqlite3PcacheFetchStress()` / retries with createFlag 2.
+            use sqliters_types::membudget as mb;
+            if create_flag == 1 {
+                mb::begin_benign();
+            }
+            let buf = mb::alloc_zeroed(self.sz_page as usize, mb::Kind::Page);
+            if create_flag == 1 {
+                mb::end_benign();
+            }
+            let Ok((buf, guard)) = buf else {
+                return Stage2::Refused;
+            };
+            fresh = Some((buf, guard));
             slot = if let Some(s) = self.free_slots.pop() {
                 s
             } else {
@@ -684,6 +718,7 @@ impl PageCache {
                 self.entries.push(CachedPage {
                     pgno: 0,
                     data: Vec::new(),
+                    guard: mb::MemGuard::none(),
                     flags: 0,
                     occupied: false,
                     ident: s,
@@ -694,6 +729,10 @@ impl PageCache {
         }
         self.n_page += 1;
         let e = &mut self.entries[slot as usize];
+        if let Some((buf, guard)) = fresh {
+            e.data = buf;
+            e.guard = guard;
+        }
         e.pgno = pgno;
         e.occupied = true;
         // pcacheFetchFinishWithInit: `pPgHdr->flags = PGHDR_CLEAN`, nRef = 0, no dirty links.

@@ -5,6 +5,7 @@
 mod durability;
 pub mod expr;
 mod fs_metadata_fixture;
+mod multiplex;
 mod fts5_fixture;
 pub mod harness;
 pub mod interp;
@@ -37,6 +38,19 @@ pub fn evaluate_test_script_in_root(
     test_name: &str,
     script: &str,
 ) -> TestFileReport {
+    // The memory budget (fault injection, heap limits, page-cache slots, counters) is
+    // process-wide, as in C, where testfixture runs one script at a time: scripts of one
+    // process run one after the other, each starting from the start-up configuration.
+    static SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct ResetMemConfig;
+    impl Drop for ResetMemConfig {
+        fn drop(&mut self) {
+            sqliters_types::membudget::reset_config();
+        }
+    }
+    let _script_guard = SCRIPT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    sqliters_types::membudget::reset_config();
+    let _reset_mem = ResetMemConfig;
     struct RestoreLocaltimeFault(i32);
     impl Drop for RestoreLocaltimeFault {
         fn drop(&mut self) {

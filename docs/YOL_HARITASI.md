@@ -16,6 +16,7 @@ Her maddenin bir kimliği vardır (F1.3 gibi). Biten madde `[x]` yapılır ve ya
 | 5 | CLI ve araçlar | C kabuğunun bütün komutları; analyzer, sqldiff, dbhash |
 | 6 | Test paketinin tamamı | C'de geçen her test dosyası Rust'ta aynı sayılarla geçiyor |
 | U | C eşliğinden hemen sonra: upstream hata, şikâyet ve istek ön raporu | Liste ve ön rapor hazır; kullanıcıyla madde madde görüşülmek üzere sırada |
+| G | Uygulama tam çalıştıktan sonra: bellek ve disk güvencelerinin C düzeyine çıkarılması | Bilinçli sapma listesindeki `bellek-*` kayıtları kapandı ya da gerekçeyle kaldı; gerçek OOM ve disk dolması testleri temiz |
 | 7 | Performans ≤ C | Her iş yükünde süre ≤ C; bellek ve ikili boyutu raporlu |
 | 8 | Kapanış ve ileri sürüm | İkili küçültme; `docs/ILERI_SURUM.md` işleri |
 
@@ -309,11 +310,21 @@ Kullanıcı kararı (2026-12-02): tam C eşliği sağlanınca, yani Faz 1–6'n�
   - öneri.
 - [ ] FU.4 Ön rapor kullanıcıyla madde madde görüşülür. Kararlar `docs/DURUM.md` → "Karar bekleyen konular"a ve ilgili faz maddelerine yazılır.
 
+## Faz G — Bellek ve disk güvencelerinin C düzeyine çıkarılması (uygulama tam çalıştıktan sonra)
+
+Kullanıcı kararı (2026-12-05): bellek bütçesi (R+) tam eşlik çalışması içinde kurulur (`AGENTS.md` → "Bellek ve kaynak güvenceleri"). Güvencelerin C düzeyine çıkarılması için gereken inceleme ve geliştirme uygulama tam çalıştıktan sonraya bırakıldı. Faz U ile sırası o noktada kullanıcıyla belirlenir.
+
+- [ ] FG.1 Kalan "hata dönemez" ayırmaların envanteri: `Box::new`, küçük `Vec`/`String` büyümeleri, biçimlendirme. Her biri için seçenek: önceden ayırma, havuz, `try_reserve` ile yeniden yazma, ya da kararlı Rust'ta çıkacak hata dönebilir API'ler.
+- [ ] FG.2 Gerçek OOM'da hiç durmama hedefi: bütçe ayarlı değilken de işletim sistemi belleği tükenince süreç durmasın. Kararlı Rust'ın o andaki olanakları ve `unsafe` yasağı içinde ne yapılabileceğinin raporu.
+- [ ] FG.3 Kapsamlı OOM ve disk hatası incelemesi: her hata yolunun C'nin karar tablosuyla karşılaştırılması; cgroup ve tmpfs ile gerçek sınır testlerinin bütün test paketine yayılması.
+- [ ] FG.4 Bilinçli sapma listesindeki `bellek-sayi` ve `bellek-bayt` kayıtlarının her biri için: kapatılabilir mi, yoksa gerekçeyle kalıcı mı? Özellikle pcache2-1.4: port hücreleri C'nin `BtShared.pTmpSpace`'i olmadan kurduğu için bir sayfa önbelleği yuvası eksik (5748c8b). Btree'nin C'nin yapısını izlemesi yeniden değerlendirilecek.
+
 ## Faz 7 — Performans ≤ C
 
 - [ ] F7.1 Taban: C'ye karşı `speedtest1` (C'nin `test/speedtest1.c`; Rust karşılığı API üzerinden), `speedbench` W01–W14 ve `./sqltest` CLI işleri. Süre, tepe RSS ve ikili boyutu ölçülür. Kayıt `benchmarks/tek-c-yolu/`'na.
 - [ ] F7.2 Profilleme: VDBE dağıtımı, `Mem` temsili, kayıt çözme, btree imleci, pager ve önbellek. Her adım tek değişiklik, tek ölçüm, tek commit.
 - [ ] F7.3 Deney izleri (`docs/ILERI_SURUM.md` §D): swar, morsel, io-mmap, pgo, hibrit. simd yalnız kullanıcı kararıyla. Her iz C çıktısını değiştirmeden ölçülür.
+- [ ] F7.5 Modül deyimlerinin maliyeti (2026-12-05 bulgusu): fts5/rtree gölge tablo erişimi C'nin kalıcı deyimleriyle makinede koşuyor (cd07a03, 42745ac). Doğrudan btree erişimine göre ~%55 yavaş (fts5corrupt2 30 → 47 sn, hata ayıklama derlemesi). C'de aynı deyimler hızlıdır: makinenin basit programları (tek satır okuma, REPLACE) koşturma maliyeti incelenecek: VM kurulumu, `Mem` kopyaları, imleç açma.
 - [ ] F7.4 Kapanış raporu: C'nin önde kaldığı her nokta için donanım ve bellek düzeyinde kanıtlı açıklama.
 
 ## Faz 8 — Kapanış ve ileri sürüm

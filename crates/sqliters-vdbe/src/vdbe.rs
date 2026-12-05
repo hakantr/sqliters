@@ -605,6 +605,8 @@ struct VdbeTxtBlbCache {
     i_col: u32,
     cache_status: u32,
     col_cache_ctr: u32,
+    /// The budget share of `p_c_value` (`sqlite3RCStrNew(len+3)`).
+    _guard: sqliters_types::membudget::MemGuard,
 }
 
 /// `uc.pVCur`: the cursor of a virtual table (`CURTYPE_VTAB`) and the table it was opened
@@ -2994,6 +2996,13 @@ impl Vdbe {
         }
     }
 
+    /// `sqlite3_bind_zeroblob`: `sqlite3VdbeMemSetZeroBlob` (no buffer for the zeros).
+    pub fn bind_zeroblob(&mut self, i: usize, n: i32) {
+        if i >= 1 && i <= self.a_var.len() {
+            self.a_var[i - 1].set_zero_blob(n);
+        }
+    }
+
     /// Returns the opcode that failed in the most recent execution step.
     #[doc(hidden)]
     pub fn failed_opcode(&self) -> Option<u8> {
@@ -3580,6 +3589,9 @@ impl Vdbe {
             return Ok(false);
         }
         self.not_halted = false;
+        // A refusal outside the opcode loop (a register setter used by the host) has no
+        // statement to end; it must not fail this statement.
+        let _ = sqliters_types::membudget::take_malloc_failed();
         self.reset_schema_on_fault = 0;
         self.app_aggregate_callback_error = false;
         self.unpark_cursors(host);
@@ -3732,6 +3744,12 @@ impl Vdbe {
                     tr_prev = Some(pc);
                     self.tr_pc = pc;
                 }
+            }
+            // "if( db->mallocFailed ) goto no_mem": a register buffer the previous opcode
+            // could not allocate (`Mem::account()`)
+            if sqliters_types::membudget::take_malloc_failed() {
+                self.err_pc = pc;
+                return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
             }
             self.n_vm_step += 1;
             self.call_steps += 1;
@@ -4013,6 +4031,8 @@ impl Vdbe {
                         let v = self.a_mem[p1].clone();
                         let out = &mut self.a_mem[p2];
                         *out = v;
+                        // sqlite3VdbeMemCopy() -> sqlite3VdbeMemMakeWriteable()
+                        out.account();
                         if out.flags & MEM_SUBTYPE != 0 && op.p5 & 0x0002 != 0 {
                             out.clear_pointer();
                             out.flags &= !MEM_SUBTYPE;
@@ -4094,6 +4114,8 @@ impl Vdbe {
                         out.set_type_flag(MEM_STR);
                         out.flags |= MEM_TERM;
                         out.enc = encoding as u8;
+                        // "if( sqlite3VdbeMemGrow(pOut, (int)nByte+3, pOut==pIn2) ) goto no_mem"
+                        out.account();
                     }
                 }
 
@@ -4860,9 +4882,18 @@ impl Vdbe {
                                             && c.i_offset == i_off_now
                                     });
                                     if !hit {
+                                        // "pCache->pCValue = sqlite3RCStrNew(len+3); if( pCache->pCValue==0 )
+                                        //  rc = SQLITE_NOMEM_BKPT;"
+                                        pc_.p_cache = None;
+                                        let guard = sqliters_types::membudget::charge(
+                                            len as usize + 3,
+                                            sqliters_types::membudget::Kind::Heap,
+                                        )
+                                        .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
                                         let mut buf = vec![0u8; len as usize];
                                         bt.bc_payload(&mut pc_.cur, off as u32, &mut buf)?;
                                         pc_.p_cache = Some(Box::new(VdbeTxtBlbCache {
+                                            _guard: guard,
                                             p_c_value: buf,
                                             i_offset: i_off_now,
                                             i_col: p2,
@@ -4884,6 +4915,9 @@ impl Vdbe {
                         }
                         break 'col;
                     }
+                    // "sqlite3VdbeMemGrow(pDest, len+2, 0) ... goto no_mem": the copy of the
+                    // column value (`pDest->zMalloc`) is on the budget
+                    self.a_mem[p3].account();
                 }
 
                 OP_Affinity => {
@@ -5139,6 +5173,8 @@ impl Vdbe {
                         out.n_zero = n_zero as i32;
                         out.flags |= MEM_ZERO;
                     }
+                    // "if( sqlite3VdbeMemClearAndResize(pOut, (int)nByte) ) goto no_mem"
+                    out.account();
                 }
 
                 OP_Count => {
@@ -5667,6 +5703,7 @@ impl Vdbe {
                     };
                     let (pgsz, cache_size, temp_in_memory) = host.sorter_config();
                     let mut sorter = VdbeSorter::init(k, op.p3, pgsz, cache_size, temp_in_memory);
+                    sorter.alloc_a_memory()?;
                     sorter.set_vfs(host.sorter_vfs());
                     sorter.set_spill_sink(host.sorter_spill_sink());
                     // sqlite3VdbeSorterInit(): "if( sqlite3TempInMemory(db) || ... ) nWorker = 0;
@@ -6079,7 +6116,6 @@ impl Vdbe {
                             host.set_last_rowid(n_key);
                         }
                     }
-                    self.a_mem[op.p2 as usize].expand_blob();
                     save_cursors!(ci);
                     let c = csr!(ci);
                     let seek_result = if op.p5 & OPFLAG_USESEEKRESULT != 0 { c.seek_result } else { 0 };
@@ -6088,6 +6124,11 @@ impl Vdbe {
                     let preformat = op.p5 & OPFLAG_PREFORMAT != 0;
                     let data: &[u8] = if preformat { &self.preformat_cell } else { &self.a_mem[op.p2 as usize].z };
                     bt.bc_set_preformat(preformat);
+                    // "if( pData->flags & MEM_Zero ){ x.nZero = pData->u.nZero; }else{ x.nZero = 0; }"
+                    let dm = &self.a_mem[op.p2 as usize];
+                    if !preformat && dm.flags & MEM_ZERO != 0 {
+                        bt.bc_set_zero(dm.n_zero.max(0) as usize);
+                    }
                     let rc = bt.bc_insert(
                         &mut c.cur,
                         n_key,
@@ -6976,6 +7017,19 @@ impl Vdbe {
                         self.a_agg[reg] = Some(ctx);
                         self.a_mem[reg].z.clear();
                         self.a_mem[reg].set_flags(MEM_AGG);
+                        // sqlite3_aggregate_context(): "sqlite3VdbeMemClearAndResize(pMem, nByte)"
+                        // (at least 32 bytes: sqlite3VdbeMemGrow); the sizes of the built-in
+                        // contexts: CountCtx 8, SumCtx 40, a Mem for min()/max().
+                        let n_byte = match &self.a_agg[reg] {
+                            Some(AggCtx::MinMax { .. }) => 56,
+                            Some(AggCtx::Host(_)) if matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "total" | "avg") => 40,
+                            _ => 32,
+                        };
+                        let m = &mut self.a_mem[reg];
+                        let _ = m.z.try_reserve_exact(n_byte);
+                        if !m.account() {
+                            return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()));
+                        }
                     }
                     let p2 = op.p2 as usize;
                     let mut skip = false;
@@ -7180,6 +7234,8 @@ impl Vdbe {
                         return Err(too_big());
                     }
                     self.a_mem[op.p3 as usize] = out;
+                    // the result buffer (`sqlite3VdbeMemGrow()` / `contextMalloc()`)
+                    self.a_mem[op.p3 as usize].account();
                 }
 
                 OP_ClrSubtype => {

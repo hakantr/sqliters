@@ -110,7 +110,7 @@ pub(crate) fn sync_fd_macos(fd: RawFd, full: bool, _data_only: bool) -> Result<(
         }
         return Err(SqliteError::with_extended(
             extended::SQLITE_IOERR_FSYNC,
-            err.to_string(),
+            ErrorCode::IoErr.as_str(),
         ));
     }
 }
@@ -163,7 +163,7 @@ pub(crate) fn verify_local_filesystem_macos(fd: RawFd) -> Result<()> {
         }
         return Err(SqliteError::with_extended(
             extended::SQLITE_IOERR_SHMOPEN,
-            err.to_string(),
+            ErrorCode::IoErr.as_str(),
         ));
     }
 

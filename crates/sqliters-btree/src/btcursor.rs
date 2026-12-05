@@ -290,6 +290,9 @@ impl Btree {
             return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let i_table = if i_table <= 1 && self.pager.page_count() == 0 { 0 } else { i_table };
+        // (C: "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt)": the port builds
+        // cells in place without a page-size scratch buffer, so there is nothing to allocate or
+        // to put on the budget.)
         Ok(BtCursor {
             e_state: CURSOR_INVALID,
             cur_flags: if wr_flag { BTCF_WRITE_FLAG } else { 0 },
@@ -1609,6 +1612,20 @@ impl Btree {
         seek_result: i32,
         key: Option<&mut dyn IdxKeyCompare>,
     ) -> Result<()> {
+        let res = self.bc_insert_inner(cur, n_key, payload, flags, seek_result, key);
+        self.pay_zero = 0;
+        res
+    }
+
+    fn bc_insert_inner(
+        &mut self,
+        cur: &mut BtCursor,
+        n_key: i64,
+        payload: &[u8],
+        flags: u8,
+        seek_result: i32,
+        key: Option<&mut dyn IdxKeyCompare>,
+    ) -> Result<()> {
         let mut loc = seek_result;
         let root = cur.pgno_root;
         self.tr_ins = true;
@@ -1707,6 +1724,13 @@ impl Btree {
             }
         }
         Ok(())
+    }
+
+    /// `BtreePayload.nZero` for the next [`Self::bc_insert`] (cleared by it): the payload is
+    /// `payload` followed by `n_zero` zero bytes (fillInCell / btreeOverwriteCell take them
+    /// from `nZero`, no buffer holds them).
+    pub fn bc_set_zero(&mut self, n_zero: usize) {
+        self.pay_zero = n_zero;
     }
 
     /// `BTREE_PREFORMAT` for the next [`Self::bc_insert`]: the payload is a cell that

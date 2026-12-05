@@ -408,6 +408,13 @@ pub trait VfsFile: Send + Sync {
         Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
     }
 
+    /// `xFileControl` for an operation whose argument is an `int *` that a VFS shim answers
+    /// (the `MULTIPLEX_CTRL_*` operations of `test_multiplex.c`). `None` is SQLITE_NOTFOUND:
+    /// the file does not know the operation.
+    fn file_control_int(&self, _op: i32, _arg: &mut i32) -> Option<Result<()>> {
+        None
+    }
+
     /// SQLITE_FCNTL_SIZE_HINT. A backend may use it to prepare for upcoming writes.
     fn size_hint(&self, _size: u64) -> Result<()> {
         Ok(())
@@ -1860,7 +1867,7 @@ impl shm::ShmBackend for UnixShmSession {
             let cur_size = file
                 .metadata()
                 .map_err(|e| {
-                    SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, e.to_string())
+                    SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, ErrorCode::IoErr.as_str())
                 })?
                 .len();
             if cur_size < req_total_bytes {
@@ -2412,7 +2419,7 @@ impl shm::ShmBackend for WinShmSession {
             let sz = file
                 .metadata()
                 .map_err(|e| {
-                    SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, e.to_string())
+                    SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, ErrorCode::IoErr.as_str())
                 })?
                 .len();
             if sz < min_bytes {
@@ -2933,7 +2940,7 @@ impl VfsFile for OsFile {
                 SyncFlags::Normal | SyncFlags::Full => file.sync_all(),
             };
             res.map_err(|e| {
-                SqliteError::with_extended(extended::SQLITE_IOERR_FSYNC, e.to_string())
+                SqliteError::with_extended(extended::SQLITE_IOERR_FSYNC, ErrorCode::IoErr.as_str())
             })?;
         }
         if self.pending_dir_sync.swap(false, AtomicOrdering::SeqCst)
@@ -2967,7 +2974,7 @@ impl VfsFile for OsFile {
         let meta = self
             .file_ref()?
             .metadata()
-            .map_err(|e| SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, e.to_string()))?;
+            .map_err(|e| SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str()))?;
         Ok(meta.len())
     }
 
@@ -3489,7 +3496,7 @@ impl VfsFile for OsFile {
         {
             first_err = Some(SqliteError::with_extended(
                 extended::SQLITE_IOERR_DELETE,
-                e.to_string(),
+                ErrorCode::IoErr.as_str(),
             ));
         }
 
@@ -3518,7 +3525,7 @@ impl VfsFile for OsFile {
 
             // Verify `.db` FD still corresponds to `self.inode_key` and resides on a local FS.
             let db_meta = db_file.metadata().map_err(|e| {
-                SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, e.to_string())
+                SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str())
             })?;
             if (db_meta.dev(), db_meta.ino()) != self.inode_key {
                 return Err(SqliteError::with_extended(
@@ -3565,7 +3572,7 @@ impl VfsFile for OsFile {
                 // Verify on-disk `-shm` via `lstat` (NEVER `open`+`close`!) so we never drop
                 // process-scoped POSIX `fcntl` locks on `-shm`!
                 let lmeta = fs::symlink_metadata(&shm_path).map_err(|e| {
-                    SqliteError::with_extended(extended::SQLITE_IOERR_SHMOPEN, e.to_string())
+                    SqliteError::with_extended(extended::SQLITE_IOERR_SHMOPEN, ErrorCode::IoErr.as_str())
                 })?;
                 if lmeta.file_type().is_symlink()
                     || (lmeta.dev(), lmeta.ino()) != node.backing.inode_key()
@@ -3671,7 +3678,7 @@ impl VfsFile for OsFile {
                     let _ = sys::unix::close_file_fd(shm_file);
                     return Err(SqliteError::with_extended(
                         extended::SQLITE_IOERR_FSTAT,
-                        e.to_string(),
+                        ErrorCode::IoErr.as_str(),
                     ));
                 }
             };
@@ -4037,7 +4044,7 @@ impl OsVfs {
             }
             Err(e) => Err(SqliteError::with_extended(
                 extended::SQLITE_IOERR_DELETE,
-                e.to_string(),
+                ErrorCode::IoErr.as_str(),
             )),
         }
     }
@@ -4096,7 +4103,9 @@ pub fn set_thread_relative_base(dir: Option<PathBuf>) {
     RELATIVE_BASE.with(|b| *b.borrow_mut() = dir);
 }
 
-fn rebase_relative(path: &Path) -> std::borrow::Cow<'_, Path> {
+/// `path` against the directory of [`set_thread_relative_base`] when it is relative (the
+/// working directory the OS would apply when it is not set).
+pub fn rebase_relative(path: &Path) -> std::borrow::Cow<'_, Path> {
     if path.is_relative()
         && !path.as_os_str().is_empty()
         && let Some(base) = RELATIVE_BASE.with(|b| b.borrow().clone())
@@ -4339,7 +4348,7 @@ impl Vfs for OsVfs {
                     let _ = sys::unix::close_file_fd(file);
                     return Err(SqliteError::with_extended(
                         extended::SQLITE_IOERR_FSTAT,
-                        e.to_string(),
+                        ErrorCode::IoErr.as_str(),
                     ));
                 }
             };
@@ -4479,7 +4488,7 @@ impl Vfs for OsVfs {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(SqliteError::with_extended(
                 extended::SQLITE_IOERR_ACCESS,
-                e.to_string(),
+                ErrorCode::IoErr.as_str(),
             )),
         }
     }

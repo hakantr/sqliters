@@ -2712,16 +2712,22 @@ pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Re
     }
 }
 
+/// The bound parameters: values, text encodings, and zero-blob lengths (`sqlite3_bind_zeroblob`).
+pub(crate) type BoundParams<'a> = (&'a [Value], &'a [Option<TextEncoding>], &'a [i32]);
+
 /// Load text registers in the encoding from `bind`, including after a reprepare.
 fn bind_machine_parameters(
     vm: &mut Vdbe,
-    (values, text_encodings): (&[Value], &[Option<TextEncoding>]),
+    (values, text_encodings, zero): BoundParams<'_>,
     current_encoding: TextEncoding,
 ) {
     debug_assert_eq!(values.len(), text_encodings.len());
     for (i, (value, encoding)) in values.iter().zip(text_encodings).enumerate() {
         let encoding = encoding.unwrap_or(current_encoding) as u8;
-        vm.bind(i + 1, value);
+        match zero.get(i) {
+            Some(&n) if n > 0 => vm.bind_zeroblob(i + 1, n),
+            _ => vm.bind(i + 1, value),
+        }
         vm.a_var[i].change_encoding(encoding);
         vm.a_var[i].enc = encoding;
     }
@@ -2752,7 +2758,7 @@ impl ReturningVmSteps {
 pub(crate) fn run_write(
     ctx: &mut ExecContext<'_>,
     prog: &Arc<Program>,
-    params: (&[Value], &[Option<TextEncoding>]),
+    params: BoundParams<'_>,
     sql: &str,
     mut returning_steps: Option<&mut ReturningVmSteps>,
 ) -> Result<crate::engine::QueryOutput> {
@@ -2790,7 +2796,7 @@ pub(crate) fn run_write(
 pub(crate) fn begin_write_vm(
     ctx: &mut ExecContext<'_>,
     prog: &Arc<Program>,
-    params: (&[Value], &[Option<TextEncoding>]),
+    params: BoundParams<'_>,
     sql: &str,
 ) -> Result<Vdbe> {
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
@@ -2851,7 +2857,7 @@ fn with_write_host<R>(
 pub(crate) fn run_nolock_pragma_program(
     ctx: &mut ExecContext<'_>,
     prog: &Arc<Program>,
-    params: (&[Value], &[Option<TextEncoding>]),
+    params: BoundParams<'_>,
     sql: &str,
 ) -> Result<crate::engine::QueryOutput> {
     use sqliters_vdbe::opcodes::OP_JournalMode;
@@ -2902,7 +2908,7 @@ pub(crate) fn run_nolock_pragma_program(
 pub(crate) fn run_vacuum_program(
     ctx: &mut ExecContext<'_>,
     prog: &Arc<Program>,
-    params: (&[Value], &[Option<TextEncoding>]),
+    params: BoundParams<'_>,
     sql: &str,
 ) -> std::result::Result<crate::engine::QueryOutput, VacuumFail> {
     let encoding = ctx.encoding();
@@ -3072,6 +3078,11 @@ fn run_module_statement_once(
                 && !sql[tail..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';').is_empty()
             {
                 return None;
+            }
+            // (a module that steps an `EXPLAIN <sql>` statement it prepared - ext/misc/explain.c:
+            // sqlite3_step() on it is sqlite3VdbeList(), one row per instruction)
+            if prog.explain != 0 {
+                return Some(Ok((crate::c_list_rows(&prog, ctx.encoding()), 0)));
             }
             let unsupported = if prog.read_only {
                 sqliters_vdbe::vdbe::unsupported_reason(&prog)
@@ -3430,7 +3441,7 @@ pub(crate) fn step(
     shared: &Arc<crate::ConnectionShared>,
     hid: crate::HandleId,
     vm: &mut Vdbe,
-    params: (&[Value], &[Option<TextEncoding>]),
+    params: BoundParams<'_>,
     start: bool,
     sql: &str,
     function_generation: u64,

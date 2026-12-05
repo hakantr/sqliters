@@ -43,9 +43,10 @@ use sqliters_btree::{Btree, BtreeCursorState, CursorId};
 pub use sqliters_btree::AutoVacuumPagesCallback;
 use sqliters_codegen::sqliteint::PartialIndexBinding;
 pub use sqliters_ext::{
-    Fts5AuxRegistry, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
+    ClosureModule, CsvModule, ExplainModule, Fts5AuxRegistry, PrefixesModule, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
 };
+pub use sqliters_ext::prefixes::prefix_length;
 pub use sqliters_ext::rtree::{
     RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo, RTreeWithin,
     rtree_geometry_argument, rtree_query_argument,
@@ -4978,6 +4979,19 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_db_release_memory(db)` (`main.c:922`): `sqlite3PagerShrink()` of every open
+    /// pager (main, TEMP, attached). Always `SQLITE_OK`.
+    pub fn db_release_memory(&self) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        for slot in inner.db_set.slots_mut() {
+            if let Some(bt) = slot.btree.as_mut() {
+                bt.shrink_memory();
+            }
+        }
+        Ok(())
+    }
+
     /// Pager bytes currently in use across the connection's databases.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
@@ -7086,6 +7100,29 @@ impl Connection {
         bt.pager().set_chunk_size(size)
     }
 
+    /// `sqlite3_file_control(db, zName, op, &int)` for an operation only a VFS shim answers
+    /// (main.c sqlite3_file_control): the result code, SQLITE_ERROR for an unknown database,
+    /// SQLITE_NOTFOUND when the file has no such file control.
+    #[doc(hidden)]
+    pub fn file_control_int(&self, db_name: Option<&str>, op: i32, arg: &mut i32) -> Result<i32> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(bt) = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()) else {
+            return Ok(ErrorCode::Error as i32);
+        };
+        let Some(file) = bt.pager().backing_file() else { return Ok(ErrorCode::NotFound as i32) };
+        Ok(match file.file_control_int(op, arg) {
+            None => ErrorCode::NotFound as i32,
+            Some(Ok(())) => 0,
+            Some(Err(e)) => e.extended_code,
+        })
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_DATA_VERSION, &iVers)`:
     /// `sqlite3PagerDataVersion()` of the named database (`None`: main); SQLITE_ERROR when
     /// it has no b-tree.
@@ -7451,6 +7488,9 @@ pub struct Statement {
     preserve_prepared_column_names: bool,
     params: Vec<Value>,
     param_text_encodings: Vec<Option<TextEncoding>>,
+    /// `sqlite3_bind_zeroblob()`: the length of a parameter held as an unexpanded zero blob
+    /// (`MEM_Zero`, `u.nZero`; its `params` slot is an empty blob); 0 for every other value.
+    param_zero: Vec<i32>,
     named_params: HashMap<String, usize>,
     ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
     unparsed_tail: String,
@@ -7489,7 +7529,7 @@ thread_local! {
 /// is held in the database encoding and `sqlite3VdbeDisplayP4()` hands out `pMem->z` as a C
 /// string: the bytes of the UTF-16 text up to the first zero byte (`"xyzzy"` lists as `x` in
 /// UTF-16le, as an empty string in UTF-16be).
-fn c_list_rows(prog: &sqliters_vdbe::vdbeaux::Program, enc: TextEncoding) -> Vec<Vec<Value>> {
+pub(crate) fn c_list_rows(prog: &sqliters_vdbe::vdbeaux::Program, enc: TextEncoding) -> Vec<Vec<Value>> {
     let explain = prog.explain.max(1);
     let mut rows = prog.list(explain);
     if explain != 1 || enc == TextEncoding::Utf8 {
@@ -10019,7 +10059,7 @@ impl Statement {
         let function_generation = self.compiled_function_generation;
         self.last_execution_path = "vdbe";
         let (result, pragma_schema_error_offset) =
-            vdbe_host::step(inner, shared, hid, &mut vm, (&self.params, &self.param_text_encodings), true, &self.raw_sql, function_generation);
+            vdbe_host::step(inner, shared, hid, &mut vm, (&self.params, &self.param_text_encodings, &self.param_zero), true, &self.raw_sql, function_generation);
         // OP_Expire of this statement ("p->expired = pOp->p2+1"), or of every statement
         if vm.expired_on_reset || vm.expired { self.expired = true; }
         match result {
@@ -10135,7 +10175,7 @@ impl Statement {
             unreachable!("machine_advance requires a statement suspended on the machine");
         };
         let (res, pragma_schema_error_offset) =
-            vdbe_host::step(inner, shared, hid, vm, (&self.params, &self.param_text_encodings), false, &self.raw_sql, *function_generation);
+            vdbe_host::step(inner, shared, hid, vm, (&self.params, &self.param_text_encodings, &self.param_zero), false, &self.raw_sql, *function_generation);
         // OP_Expire of this statement ("p->expired = pOp->p2+1"), or of every statement
         if vm.expired_on_reset || vm.expired { self.expired = true; }
         if let Ok(Some(row)) = res {
@@ -10283,9 +10323,19 @@ impl Statement {
         let compile = |inner: &mut ConnectionInner| {
             // C connects the virtual tables named by the statement during preparation.
             if let Some(st) = stmt {
-                let _ = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+                let connected = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
                     crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
                 });
+                // (an allocation failure in a constructor is the prepare's error: the
+                // generator would find the table not connected and give up on the statement)
+                if let Err(e) = connected
+                    && e.code == ErrorCode::NoMem
+                {
+                    return (
+                        vdbe_host::WriteRoute::Error { code: ErrorCode::NoMem as i32, message: e.message, offset: -1 },
+                        false,
+                    );
+                }
             }
             vdbe_host::machine_write_program(inner, stmt, raw_sql, bound_partial)
         };
@@ -11274,6 +11324,7 @@ impl Statement {
             preserve_prepared_column_names,
             params: vec![Value::Null; artifacts.max_param],
             param_text_encodings: vec![None; artifacts.max_param],
+            param_zero: vec![0; artifacts.max_param],
             named_params: artifacts.named_params,
             ignored_fk_parent_tables: artifacts.ignored_fk_parent_tables,
             unparsed_tail,
@@ -11333,14 +11384,14 @@ impl Statement {
         if self.params.is_empty() {
             std::borrow::Cow::Borrowed(self.raw_sql.as_str())
         } else {
-            std::borrow::Cow::Owned(expand_sql(&self.raw_sql, &self.params, &self.named_params, false))
+            std::borrow::Cow::Owned(expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, false))
         }
     }
 
     /// `sqlite3_expanded_sql(pStmt)`: the statement text with each host parameter replaced by
     /// a literal of its bound value (sqlite3VdbeExpandSql).
     pub fn expanded_sql(&self) -> String {
-        expand_sql(&self.raw_sql, &self.params, &self.named_params, false)
+        expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, false)
     }
 
     /// `db->aLimit[SQLITE_LIMIT_LENGTH]` of the statement's connection: the largest string an
@@ -11660,6 +11711,7 @@ impl Statement {
             // C vdbeUnbind clears the old value before validating the new payload.
             self.params[index] = Value::Null;
             self.param_text_encodings[index] = None;
+            self.param_zero[index] = 0;
             return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
         }
         Ok(())
@@ -11672,6 +11724,7 @@ impl Statement {
         let index = index_1_based - 1;
         self.check_bind_size(index, value.as_bytes().map_or(0, <[u8]>::len), settings.length_limit)?;
         self.param_text_encodings[index] = matches!(value, Value::Text(_)).then_some(settings.encoding);
+        self.param_zero[index] = 0;
         self.params[index] = value;
         Ok(())
     }
@@ -11682,6 +11735,7 @@ impl Statement {
         let index = index_1_based - 1;
         self.check_bind_size(index, text.len(), settings.length_limit)?;
         self.param_text_encodings[index] = Some(settings.encoding);
+        self.param_zero[index] = 0;
         let slot = &mut self.params[index];
         if let Value::Text(buffer) = slot {
             buffer.clear();
@@ -11708,6 +11762,7 @@ impl Statement {
             self.expire_for_binding(i + 1, Some(v));
             self.check_bind_size(i, v.as_bytes().map_or(0, <[u8]>::len), settings.length_limit)?;
             self.param_text_encodings[i] = matches!(v, Value::Text(_)).then_some(settings.encoding);
+            self.param_zero[i] = 0;
             self.params[i] = v.clone();
         }
         Ok(())
@@ -11772,7 +11827,11 @@ impl Statement {
     /// is not checked against SQLITE_LIMIT_LENGTH here: `OP_Variable` checks it when the
     /// statement runs.
     pub fn bind_zeroblob(&mut self, index_1_based: usize, n: usize) -> Result<&mut Self> {
-        self.bind_unchecked_size(index_1_based, Value::Blob(vec![0u8; n]))
+        // C keeps the value as `MEM_Zero` + `u.nZero` and allocates no buffer for the zeros:
+        // the slot holds an empty blob and the length goes into `param_zero`.
+        self.bind_unchecked_size(index_1_based, Value::Blob(Vec::new()))?;
+        self.param_zero[index_1_based - 1] = i32::try_from(n).unwrap_or(i32::MAX);
+        Ok(self)
     }
 
     /// A bind whose size the caller has checked against SQLITE_LIMIT_LENGTH in C's terms
@@ -11878,6 +11937,7 @@ impl Statement {
             if self.c_bind_expmask() != 0 { self.expired = true; }
             self.params.fill(Value::Null);
             self.param_text_encodings.fill(None);
+            self.param_zero.fill(0);
             return Ok(());
         }
         let shared = Arc::clone(&self.shared);
@@ -11886,6 +11946,7 @@ impl Statement {
         if self.c_bind_expmask() != 0 { self.expired = true; }
         self.params.fill(Value::Null);
         self.param_text_encodings.fill(None);
+        self.param_zero.fill(0);
         Ok(())
     }
 
@@ -12507,6 +12568,7 @@ impl Statement {
             self.column_names = artifacts.column_names;
             self.params = transferred;
             self.param_text_encodings.resize(artifacts.max_param, None);
+            self.param_zero.resize(artifacts.max_param, 0);
             self.named_params = artifacts.named_params;
             self.ignored_fk_parent_tables = artifacts.ignored_fk_parent_tables;
             self.compiled_function_generation = inner.functions.function_generation();
@@ -12849,7 +12911,7 @@ impl Statement {
             inner.clear_idle_interrupt(shared);
             let traced = if inner.trace_hook.is_some() && inner.trace_legacy {
                 let nested = shared.steps_active.load(Ordering::Acquire) > 1;
-                std::borrow::Cow::Owned(expand_sql(&self.raw_sql, &self.params, &self.named_params, nested))
+                std::borrow::Cow::Owned(expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, nested))
             } else {
                 std::borrow::Cow::Borrowed(self.raw_sql.as_str())
             };
@@ -13193,7 +13255,7 @@ impl Statement {
                             Ok(QueryOutput::default())
                         } else if let Some(prog) = &self.c_nolock_program {
                             vdbe_host::run_nolock_pragma_program(
-                                ctx, prog, (&self.params, &self.param_text_encodings), &self.raw_sql,
+                                ctx, prog, (&self.params, &self.param_text_encodings, &self.param_zero), &self.raw_sql,
                             )
                         } else {
                             Err(statement_not_run(Some(&stmt_clone)))
@@ -13340,7 +13402,7 @@ impl Statement {
                         Some(prog) => vdbe_host::run_vacuum_program(
                             ctx,
                             prog,
-                            (&self.params, &self.param_text_encodings),
+                            (&self.params, &self.param_text_encodings, &self.param_zero),
                             &self.raw_sql,
                         ),
                         None => Err(vdbe_host::VacuumFail::Clean(statement_not_run(self.stmt.as_ref()))),
@@ -13724,13 +13786,22 @@ impl Statement {
                     ..StmtTxTracker::default()
                 };
                 self.last_execution_path = "engine";
+                // (the legacy executor reads whole values: a zero blob is expanded for it)
+                let any_zero = self.param_zero.iter().any(|&z| z > 0);
+                let engine_values: Vec<Value> = if any_zero {
+                    self.params.iter().zip(&self.param_zero)
+                        .map(|(v, &z)| if z > 0 { Value::Blob(vec![0u8; z as usize]) } else { v.clone() })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let exec_res = inner.with_exec_ctx_and_bindings(
                     shared,
                     summary,
                     &mut stmt_tx,
                     &mut expire_self_only,
                     Some(engine::ReadBindings {
-                        values: &self.params,
+                        values: if any_zero { &engine_values } else { &self.params },
                         text_encodings: &self.param_text_encodings,
                     }),
                     |_ctx| Err(statement_not_run(Some(stmt_ref))),
@@ -14316,7 +14387,7 @@ impl Statement {
                 // legacy trace (sqlite3VdbeExpandSql), as written for SQLITE_TRACE_STMT
                 let top_level_sql = if inner.trace_hook.is_some() && inner.trace_legacy {
                     let nested = shared.steps_active.load(Ordering::Acquire) > 1;
-                    Some(expand_sql(&self.raw_sql, &self.params, &self.named_params, nested))
+                    Some(expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, nested))
                 } else {
                     (inner.trace_hook.is_some() || inner.trace_v2.is_some()).then(|| self.raw_sql.clone())
                 };
@@ -14402,6 +14473,7 @@ impl Statement {
                 let raw_sql_ref = self.raw_sql.as_str();
                 let params_ref = &self.params;
                 let param_text_encodings = &self.param_text_encodings;
+                let param_zero = &self.param_zero;
                 let prev_ts = inner.runtime.stmt_timestamp_ms;
                 if prev_ts.is_none() {
                     inner.runtime.stmt_timestamp_ms = Some(
@@ -14473,7 +14545,7 @@ impl Statement {
                             }
                             if step_live_vm {
                                 let mut vm = Box::new(vdbe_host::begin_write_vm(
-                                    ctx, prog, (params_ref, param_text_encodings), raw_sql_ref,
+                                    ctx, prog, (params_ref, param_text_encodings, param_zero), raw_sql_ref,
                                 )?);
                                 vm.a_counter = prior_write_counters;
                                 let step = vdbe_host::step_parked_write(ctx, &mut vm, false, raw_sql_ref);
@@ -14484,7 +14556,7 @@ impl Statement {
                                 });
                             }
                             return vdbe_host::run_write(
-                                ctx, prog, (params_ref, param_text_encodings), raw_sql_ref,
+                                ctx, prog, (params_ref, param_text_encodings, param_zero), raw_sql_ref,
                                 vm_steps.as_mut(),
                             );
                         }
@@ -19136,6 +19208,12 @@ mod c_parity_tests {
 /// by its value: NULL, an integer, a real ("%!.15g"), a quoted string ("'%q'"), zeroblob(N)
 /// or a blob literal.
 pub(crate) fn expand_sql(raw: &str, params: &[Value], named: &HashMap<String, usize>, nested: bool) -> String {
+    expand_sql_z(raw, params, &[], named, nested)
+}
+
+/// `expand_sql` with the zero-blob lengths of `Statement::param_zero` ("zeroblob(%d)":
+/// vdbetrace.c, `pVar->flags & MEM_Zero`).
+pub(crate) fn expand_sql_z(raw: &str, params: &[Value], zero: &[i32], named: &HashMap<String, usize>, nested: bool) -> String {
     use sqliters_codegen::tk::TK_VARIABLE;
     use sqliters_codegen::tokenize::sqlite3_get_token;
     let mut out = String::with_capacity(raw.len() + 16);
@@ -19197,6 +19275,9 @@ pub(crate) fn expand_sql(raw: &str, params: &[Value], named: &HashMap<String, us
                 out.push('\'');
                 out.push_str(&t.replace('\'', "''"));
                 out.push('\'');
+            }
+            Some(Value::Blob(_)) if idx.checked_sub(1).and_then(|k| zero.get(k)).is_some_and(|&z| z > 0) => {
+                out.push_str(&format!("zeroblob({})", zero[idx - 1]));
             }
             Some(Value::Blob(b)) => {
                 out.push_str("x'");

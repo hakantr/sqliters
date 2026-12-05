@@ -224,3 +224,18 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **`cargo test`:** 55 başarısızlık. d17'ye göre 9 yeni: hepsi hata dönen collation geri çağrısı bekliyor (Y-01; C'de `xCmp` hata dönemez). 6 test kapandı/silindi (eski VM'i inceleyen 4 test silindi; `int_kernel` testi silindi; `main_check_pragma_resolves_double_quoted_table_name` düzeldi).
 - **Silinen kod:** d17'den bu yana ~45 bin satır (engine.rs 66 → 35 bin, compiler.rs 10.5 → 4.8 bin, fast_read.rs ve alter_cons.rs tamamen, driver.rs 3.4 → 0.35 bin).
 - **Ham sonuçlar:** `target/c-ref-runs/d18/`, `d18.tsv`, `d18-routes.md`, `d18-cargo-test.log`; ikililer `target/c-ref-runs/bin/d18/`.
+
+## d19 (2026-12-05, `9c4a881`; testfixture hattının 1. turu)
+
+- **Tcl:** C ile tam eşit dosya 887 (rd2: 878). Yeni eşit: journal2, shmlock, e_select2, tempdb2, speed3, speed1p, indexexpr2, prefixes, closure01 …; gerileme yok (önceki script hataları ilerledi: pager1 1027 → 1357).
+- **`cargo test`:** 69; iki yeni = Y-11 (crate grafiği, caa8216 ile kapandı).
+- **Süre:** 24728 sn (iki ajan aynı anda derliyordu; karşılaştırılamaz).
+
+## d20 (2026-12-05, `d94f3cd`; motor 1. tur, bellek bütçesi 1. dilim, testfixture 2. tur birleşik)
+
+- **Tcl:** C ile tam eşit dosya 900 (d19: 887); C eşitliğini kaybeden yok. Yeni eşit: memsubsys1/2, pcache2, shrink, softheap1, malloc4, multiplex2/4, delete_db, csv01, vacuummem, speed1, speed2.
+- **Hata benzetimi:** 105 dosyada alt test sayısı arttı; `do_faultsim_test` artık gerçekten koşuyor (pagerfault 192 → 1367, C 31079). İlk kez koşan gövdeler açık gösterdi: walfault (Y-10), walvfs (gerileme, bellek hattında), fts5fault6, sortfault, dbpagefault, swarmvtabfault, returningfault.
+- **Sınıflar** (`report.py classify`): eşit 1065, bilinçli sapma 81 (bu birleşimde henüz "geçici" durumu yoktu; 29ffa53 ile "fark (kapsam eksik)" sayılır), fark 397.
+- **`cargo test`:** 102 (d19: 69). 33 yeni, hepsi gömülü `sqlite_test_suite` betikleri, "out of memory": bellek bütçesinin süreç düzeyi durumu (hata enjeksiyonu, heap sınırı) aynı süreçte paralel koşan betiklere sızıyor. Bellek hattına öncelikli iş olarak verildi.
+- **CLI betikleri:** d19 ile aynı.
+- **Ham sonuçlar:** `target/c-ref-runs/d20/`, `d20.tsv`, `d20-classes.txt`, `d20-cargo-test.log`; ikililer `target/c-ref-runs/bin/d20/`.

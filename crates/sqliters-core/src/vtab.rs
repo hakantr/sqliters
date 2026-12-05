@@ -1366,6 +1366,9 @@ impl CoreVTabHostContext<'_, '_, '_> {
 }
 
 impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
+    fn resolve_path(&self, path: &std::path::Path) -> std::path::PathBuf {
+        sqliters_vfs::rebase_relative(path).into_owned()
+    }
     fn with_table(
         &mut self,
         db_name: &str,
