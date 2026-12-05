@@ -2988,7 +2988,7 @@ fn generate_with_recursive_query(p: &mut Parse, sel: SelectId, dest: &mut Select
             let addr_top = p.v.add_op2(OP_Rewind, i_queue, addr_break);
 
             // Transfer the next row in Queue over to Current
-            p.v.add_op1(OP_NullRow, i_current); // To reset column cache
+            p.v.add_op1(OP_Stale, i_current); // To reset column cache (trunk 802f993)
             if order_by.nn() {
                 let n = p.l(order_by).n_expr();
                 p.v.add_op3(OP_Column, i_queue, n + 1, reg_current);
