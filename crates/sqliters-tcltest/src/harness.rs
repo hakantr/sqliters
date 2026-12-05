@@ -5504,7 +5504,11 @@ fn dispatch_db_method(
         "trace" => db_trace_cmd(host, db_name, db_id, &args[1..]),
         "trace_v2" => db_trace_v2_cmd(host, db_name, db_id, &args[1..]),
         "wal_hook" => db_wal_hook_cmd(host, db_name, db_id, &args[1..]),
-        "incrblob" => db_incrblob_cmd(host, db_name, db_id, &args[1..]),
+        "incrblob" => {
+            // (sqlite3_blob_open runs the test VFS's xAccess script: the interpreter is in scope)
+            let _interp = enter_interp_scope(interp);
+            db_incrblob_cmd(host, db_name, db_id, &args[1..])
+        }
         "backup" => db_backup_or_restore_cmd(host, interp, db_name, db_id, false, &args[1..]),
         "restore" => db_backup_or_restore_cmd(host, interp, db_name, db_id, true, &args[1..]),
         "cache" => {

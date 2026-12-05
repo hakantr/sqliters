@@ -818,11 +818,6 @@ pub fn raw_page_free_space(
     if i_size < 4 || hdr_off + 8 > usable || i_start > usable.saturating_sub(i_size) {
         return false;
     }
-    let raw_top = u16::from_be_bytes([raw[hdr_off + 5], raw[hdr_off + 6]]) as usize;
-    let content_top = if raw_top == 0 { 65_536 } else { raw_top };
-    if i_start < content_top || content_top > usable {
-        return false;
-    }
 
     let mut i_end = i_start + i_size;
     let mut i_ptr = hdr_off + 1;
@@ -887,7 +882,13 @@ pub fn raw_page_free_space(
         // option is enabled".
         raw[i_start..i_start + i_size].fill(0);
     }
-    if i_start == content_top {
+    // btree.c:2015 "x = get2byte(pTmp)": the raw field, 0 is not read as 65536 here.
+    let x = u16::from_be_bytes([raw[hdr_off + 5], raw[hdr_off + 6]]) as usize;
+    if i_start <= x {
+        // btree.c:2025 "if( iStart<x ) return SQLITE_CORRUPT_PAGE(pPage);"
+        if i_start < x {
+            return false;
+        }
         if i_ptr != hdr_off + 1 {
             return false;
         }

@@ -451,6 +451,7 @@ impl Btree {
         let usable = self.pager.usable_size();
         let page_size = self.pager.page_size();
         let hdr: usize = if pgno == 1 { 100 } else { 0 };
+        let was_init = self.bc_page_is_init(pgno);
         let d = match self.pager.pinned_page(pgno, source) {
             Ok(d) => d,
             Err(e) => {
@@ -482,8 +483,8 @@ impl Btree {
             m.max1byte_payload = if idx_max_local > 127 { 127 } else { idx_max_local as u8 };
             m.cell_offset = (hdr + 8 + usize::from(m.child_ptr_size)) as u16;
             let n_cell = get2(d, hdr + 3);
-            // MX_CELL(pBt) = (pageSize-8)/6
-            if n_cell > (page_size as usize - 8) / 6 {
+            // MX_CELL(pBt) = (pageSize-8)/6; btreeInitPage runs only for a page whose isInit is 0
+            if n_cell > (page_size as usize - 8) / 6 && !was_init {
                 ok = false;
             }
             m.n_cell = n_cell as u16;
@@ -495,7 +496,22 @@ impl Btree {
             self.pager.unpin_page(pgno, source);
             return Err(corrupt());
         }
+        self.bc_mark_page_init(pgno);
         Ok(m)
+    }
+
+    /// `pPage->isInit` of a page of the cache.
+    fn bc_page_is_init(&self, pgno: Pgno) -> bool {
+        self.init_epoch == self.pager.pcache_epoch() && self.init_pages.contains(&pgno)
+    }
+
+    fn bc_mark_page_init(&mut self, pgno: Pgno) {
+        let e = self.pager.pcache_epoch();
+        if self.init_epoch != e {
+            self.init_pages.clear();
+            self.init_epoch = e;
+        }
+        self.init_pages.insert(pgno);
     }
 
     /// `findCell(pPage, iCell)`: offset of cell `i`.
@@ -1551,10 +1567,14 @@ impl Btree {
         m.max1byte_payload = if idx_max_local > 127 { 127 } else { idx_max_local as u8 };
         m.cell_offset = (hdr + 8 + usize::from(m.child_ptr_size)) as u16;
         let n_cell = get2(d, hdr + 3);
-        if n_cell > (page_size as usize - 8) / 6 || usize::from(m.cell_offset) + 2 * n_cell > d.len() {
+        // (a page the caller has just written is initialised: C keeps nCell in the MemPage and
+        // does not compare it with MX_CELL again; page 2 of corruptI-3.2 holds 85 cells)
+        let _ = page_size;
+        if usize::from(m.cell_offset) + 2 * n_cell > d.len() {
             return Err(corrupt());
         }
         m.n_cell = n_cell as u16;
+        self.bc_mark_page_init(pgno);
         Ok(m)
     }
 

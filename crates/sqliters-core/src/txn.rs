@@ -93,6 +93,8 @@ pub(crate) fn rollback_all_databases_trip(
         *ctx.schema_generation += 1;
         *ctx.v1_expire_generation += 1;
     }
+    // Without DBFLAG_SchemaChange (main.c:1534) sqlite3RollbackAll keeps the schema as it is,
+    // even one that was loaded inside the transaction after PRAGMA writable_schema=RESET.
 
     crate::vtab::vtab_rollback_all(ctx);
     // main.c:1551–1553, after xRollback and before the rollback hook.

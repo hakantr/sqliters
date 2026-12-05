@@ -2354,7 +2354,7 @@ impl ConnectionInner {
         res
     }
 
-    fn snapshot_slot_cookies(&self) -> Vec<(SchemaInstanceId, u32, bool)> {
+    fn snapshot_slot_cookies(&self) -> Vec<(SchemaInstanceId, u32)> {
         self.db_set
             .slots()
             .iter()
@@ -2363,7 +2363,6 @@ impl ConnectionInner {
                 (
                     s.schema_instance_id,
                     s.schema.schema_cookie,
-                    s.schema.had_pages,
                 )
             })
             .collect()
@@ -2419,6 +2418,26 @@ impl ConnectionInner {
     /// Ensures `sqlite_schema` catalogs across open database slots are loaded for `prepare`,
     /// releasing any temporary `Read` transaction immediately if no user/statement B-tree
     /// transaction was active (`sqlite3InitOne.openedTransaction`).
+    /// prepare.c:331-345 (`sqlite3InitOne`): "if( meta[BTREE_TEXT_ENCODING-1] ){ if( iDb==0 &&
+    /// (db->mDbFlags & DBFLAG_EncodingFixed)==0 ){ ENC(db) = meta&3 (0 -> UTF-8) } else if(
+    /// (meta&3)!=ENC(db) ) -> error }". Returns true when the stored encoding mismatches ENC(db)
+    /// (the main database once its encoding is fixed, and every attached one); otherwise sets
+    /// `connection_encoding` for the main database whose encoding is not fixed yet.
+    fn c_init_one_encoding_mismatch(&mut self, idx: usize) -> bool {
+        let enc_fixed = idx != 0 || self.db_set.c_encoding_fixed();
+        let Some(bt) = self.db_set.slots()[idx].btree.as_ref() else { return false };
+        if bt.pager().page_count() == 0 || idx == 1 {
+            return false;
+        }
+        if !enc_fixed {
+            self.connection_encoding = bt.encoding();
+            return false;
+        }
+        let hdr = bt.pager().header();
+        let raw = if hdr.text_encoding_stored != 0 { hdr.text_encoding_stored & 3 } else { hdr.text_encoding };
+        !hdr.text_encoding_unset && raw != self.connection_encoding as u32
+    }
+
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
         let mut any_changed = false;
         let slot_cnt = self.db_set.slot_count();
@@ -2465,7 +2484,6 @@ impl ConnectionInner {
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
-                let prev_had_pages = slot.schema.had_pages;
                 let prev_loaded = slot.schema.loaded;
                 let load_res = slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name);
                 let mut enc_mismatch = false;
@@ -2490,8 +2508,7 @@ impl ConnectionInner {
                     Ok(())
                 };
                 let reloaded = !prev_loaded
-                    || prev_cookie != slot.schema.schema_cookie
-                    || prev_had_pages != slot.schema.had_pages;
+                    || prev_cookie != slot.schema.schema_cookie;
                 // Another connection changed the schema: OP_Transaction / schemaIsValid find
                 // the cookie changed and call sqlite3ResetOneSchema.
                 let cookie_changed = prev_loaded && prev_cookie != slot.schema.schema_cookie;
@@ -2528,16 +2545,29 @@ impl ConnectionInner {
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
-                let prev_had_pages = slot.schema.had_pages;
                 let prev_loaded = slot.schema.loaded;
-                slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name)?;
-                if idx == 0 && bt.pager().page_count() > 0 {
-                    self.connection_encoding = bt.encoding();
+                let load_res = slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name);
+                let callback_ran = load_res.is_err() && crate::schema::init_callback_ran();
+                // (sqlite3InitOne runs only when the schema is loaded afresh)
+                let reloaded = !prev_loaded
+                    || prev_cookie != slot.schema.schema_cookie;
+                let enc_mismatch = reloaded && self.c_init_one_encoding_mismatch(idx);
+                if callback_ran {
+                    self.db_set.c_set_encoding_fixed();
                 }
+                if enc_mismatch {
+                    // (initone_error_out: the schema is left unloaded)
+                    self.db_set.slots_mut()[idx].schema = Schema::default();
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "attached databases must use the same text encoding as main database",
+                    ));
+                }
+                load_res?;
+                let slot = &mut self.db_set.slots_mut()[idx];
                 let cookie_changed = prev_loaded && prev_cookie != slot.schema.schema_cookie;
                 if !prev_loaded
                     || prev_cookie != slot.schema.schema_cookie
-                    || prev_had_pages != slot.schema.had_pages
                 {
                     any_changed = true;
                 }
@@ -2587,7 +2617,6 @@ impl ConnectionInner {
             // cookie survived sqlite3SchemaClear.
             let cur_cookie = bt.pager().header().schema_cookie;
             if slot.schema.loaded
-                && !slot.schema.had_pages
                 && bt.pager().has_uncommitted_empty_schema_page()
             {
                 if idx == DatabaseId::TEMP.index() && slot.schema.schema_cookie != cur_cookie {
@@ -2600,7 +2629,6 @@ impl ConnectionInner {
             }
             let has_pages = bt.pager().page_count() > 0;
             if !slot.schema.loaded
-                || slot.schema.had_pages != has_pages
                 || slot.schema.schema_cookie != cur_cookie
             {
                 let cookie_changed = slot.schema.loaded && slot.schema.schema_cookie != cur_cookie;
@@ -7688,7 +7716,7 @@ pub struct Statement {
     compiled_v1_expire_generation: u64,
     compiled_advisory_expire_generation: u64,
     compiled_c_expire_seq: u64,
-    compiled_slot_cookies: Vec<(SchemaInstanceId, u32, bool)>,
+    compiled_slot_cookies: Vec<(SchemaInstanceId, u32)>,
     compiled_late_drop_gens: Vec<(SchemaInstanceId, u64)>,
     op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
@@ -11943,7 +11971,7 @@ impl Statement {
     }
 
     fn has_detached_slot(&self, inner: &ConnectionInner) -> bool {
-        self.compiled_slot_cookies.iter().any(|&(inst, _, _)| {
+        self.compiled_slot_cookies.iter().any(|&(inst, _)| {
             !inner
                 .db_set
                 .slots()
@@ -12000,11 +12028,10 @@ impl Statement {
         if let Some(mask) = self.op_transaction_db_mask {
             return slot_cookies_changed_masked(&self.compiled_slot_cookies, &inner.db_set, mask);
         }
-        if let [(inst, cookie, had_pages)] = *self.compiled_slot_cookies.as_slice() {
+        if let [(inst, cookie)] = *self.compiled_slot_cookies.as_slice() {
             let main_slot = inner.db_set.main_slot();
             if main_slot.schema_instance_id == inst && main_slot.btree.is_some() {
-                return main_slot.schema.schema_cookie != cookie
-                    || main_slot.schema.had_pages != had_pages;
+                return main_slot.schema.schema_cookie != cookie;
             }
         }
         slot_cookies_changed_slice(&self.compiled_slot_cookies, &inner.db_set)
@@ -14955,14 +14982,14 @@ fn compute_op_transaction_db_mask(
 
 #[inline]
 fn slot_cookies_changed_masked(
-    compiled_slot_cookies: &[(SchemaInstanceId, u32, bool)],
+    compiled_slot_cookies: &[(SchemaInstanceId, u32)],
     db_set: &DatabaseSet,
     mask: u32,
 ) -> bool {
     if mask == 0 {
         return false;
     }
-    for &(inst, cookie, had_pages) in compiled_slot_cookies {
+    for &(inst, cookie) in compiled_slot_cookies {
         let Some((idx, slot)) = db_set
             .slots()
             .iter()
@@ -14974,7 +15001,7 @@ fn slot_cookies_changed_masked(
         if (mask & (1u32.checked_shl(idx as u32).unwrap_or(0))) == 0 {
             continue;
         }
-        if slot.schema.schema_cookie != cookie || slot.schema.had_pages != had_pages {
+        if slot.schema.schema_cookie != cookie {
             return true;
         }
     }
@@ -14983,17 +15010,16 @@ fn slot_cookies_changed_masked(
 
 #[inline]
 fn slot_cookies_changed_slice(
-    compiled_slot_cookies: &[(SchemaInstanceId, u32, bool)],
+    compiled_slot_cookies: &[(SchemaInstanceId, u32)],
     db_set: &DatabaseSet,
 ) -> bool {
-    if let [(inst, cookie, had_pages)] = *compiled_slot_cookies {
+    if let [(inst, cookie)] = *compiled_slot_cookies {
         let main_slot = db_set.main_slot();
         if main_slot.schema_instance_id == inst && main_slot.btree.is_some() {
-            return main_slot.schema.schema_cookie != cookie
-                || main_slot.schema.had_pages != had_pages;
+            return main_slot.schema.schema_cookie != cookie;
         }
     }
-    for &(inst, cookie, had_pages) in compiled_slot_cookies {
+    for &(inst, cookie) in compiled_slot_cookies {
         let Some(slot) = db_set
             .slots()
             .iter()
@@ -15001,7 +15027,7 @@ fn slot_cookies_changed_slice(
         else {
             return true;
         };
-        if slot.schema.schema_cookie != cookie || slot.schema.had_pages != had_pages {
+        if slot.schema.schema_cookie != cookie {
             return true;
         }
     }
