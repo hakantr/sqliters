@@ -9367,58 +9367,6 @@ fn prepare_constant_pragma(
     Ok(Some(Box::new(QueryOutput { column_names: columns, rows })))
 }
 
-/// Called only after the core has authorized this direct PRAGMA. A denied
-/// compilation returned its error already; an absent AST here is SQLITE_IGNORE.
-fn prepare_authorized_function_list(
-    inner: &mut ConnectionInner,
-    original: Option<&Stmt>,
-    sql: &str,
-    artifacts: &mut CompiledArtifacts,
-    prepared: &mut Option<Box<QueryOutput>>,
-) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
-    use sqliters_codegen::pragma::FunctionListAuthorization;
-    // (only when the core's walk decided the PRAGMA: C's generator did not)
-    if !inner.authorizer.is_some()
-        || !is_function_list_pragma(original)
-        || inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return Ok(None);
-    }
-    let decision = match artifacts.stmt.as_ref() {
-        Some(stmt) if is_function_list_pragma(Some(stmt)) => FunctionListAuthorization::Allow,
-        None => FunctionListAuthorization::Ignore,
-        Some(_) => return Ok(None),
-    };
-    // (the core's walk already asked the authorizer for this PRAGMA: the generator's own
-    // sqlite3AuthCheck does not ask it again - until PRAGMA statements of a connection with an
-    // authorizer take C's path, F1.6)
-    let result = cgen::without_authorizer(|| cgen::c_prepare_authorized_function_list(inner, sql, decision));
-    let expected_columns = match decision {
-        FunctionListAuthorization::Allow => 6,
-        FunctionListAuthorization::Ignore => 0,
-    };
-    let program = finish_pragma_prepare(inner, result)?.filter(|program| {
-        program.read_only && !program.b_is_reader && program.btree_mask == 0
-            && program.n_res_column == expected_columns
-            && sqliters_vdbe::vdbe::unsupported_reason(program).is_none()
-    });
-    if let Some(program) = program {
-        // Preserve the original identity for reset diagnostics, even when the
-        // authorized program is the empty SQLITE_IGNORE program.
-        if artifacts.stmt.is_none() {
-            artifacts.stmt = original.cloned();
-        }
-        apply_data_free_program(artifacts, &program);
-        artifacts.category = Some(StmtCategory::NoLockPragma);
-        return Ok(Some(Arc::new(*program)));
-    }
-    *prepared = Some(Box::new(match decision {
-        FunctionListAuthorization::Allow => crate::stmt_class::pragma_function_list(&inner.functions),
-        FunctionListAuthorization::Ignore => QueryOutput::default(),
-    }));
-    Ok(None)
-}
-
 fn apply_prepared_pragma(
     artifacts: &mut CompiledArtifacts,
     prepared: &mut Option<Box<QueryOutput>>,
@@ -10859,15 +10807,6 @@ impl Statement {
         let mut c_prepared_pragma = prepare_constant_pragma(
             inner, stmt_opt.as_ref(), &raw_sql, c_row_pragma.is_some(),
         )?;
-        // (the core's walk decided an authorized PRAGMA only when C's generator did not)
-        let authorized_pragma = if inner.authorizer.is_some()
-            && !inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed)
-            && (c_prepared_pragma.is_some() || is_function_list_pragma(stmt_opt.as_ref()))
-        {
-            stmt_opt.clone()
-        } else {
-            None
-        };
         let c_integer_collation = prepare_integer_collation_select(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
         let c_vacuum = prepare_vacuum_program(inner, stmt_opt.as_ref(), &raw_sql)?;
         let c_nolock_program = prepare_nolock_pragma_program(inner, stmt_opt.as_ref(), &raw_sql)?;
@@ -11152,12 +11091,7 @@ impl Statement {
             }
         }
 
-        let authorized_program = prepare_authorized_function_list(
-            inner, authorized_pragma.as_ref(), &raw_sql, &mut artifacts, &mut c_prepared_pragma,
-        )?;
-        let c_machine = if authorized_program.is_some() {
-            authorized_program
-        } else if let Some(program) = c_row_pragma.or(c_header_data_free)
+        let c_machine = if let Some(program) = c_row_pragma.or(c_header_data_free)
             .or(c_integer_collation.filter(|p| p.n_var as usize == artifacts.max_param))
         {
             apply_data_free_program(&mut artifacts, &program);
@@ -11168,7 +11102,7 @@ impl Statement {
             Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), None, prepared_vtab)?
                 .or_else(|| schema_free_fallback.into_inner())
         };
-        apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, authorized_pragma.as_ref());
+        apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, None);
         if let Some(prog) = &c_write
             && artifacts.category != Some(StmtCategory::Control)
         {
@@ -12239,7 +12173,12 @@ impl Statement {
                     cgen::CExplain::Program(prog) => {
                         (parse_one("EXPLAIN SELECT 1").ok().and_then(|(st, _)| st), Some(prog))
                     }
-                    _ => (None, None),
+                    // (sqlite3Reprepare: the error of the new prepare is the step's error)
+                    cgen::CExplain::Unsupported(why) => return Err(explain_not_ported(why)),
+                    cgen::CExplain::Error { code, message, offset } => {
+                        return Err(SqliteError::with_extended(code, message)
+                            .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+                    }
                 },
                 st => {
                     let c = Self::c_explain_of(inner, st.as_ref(), &self.raw_sql, Some(&self.params))?;
@@ -12367,9 +12306,6 @@ impl Statement {
             if c_write.is_none() && c_header_data_free.is_none() {
                 apply_prepare_auto_vacuum_pragma(inner, &mut artifacts, c_prepared_auto_vacuum);
             }
-            let authorized_program = prepare_authorized_function_list(
-                inner, parsed_stmt.as_ref(), &self.raw_sql, &mut artifacts, &mut c_prepared_pragma,
-            )?;
             apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, parsed_stmt.as_ref());
             self.c_prepared_pragma = c_prepared_pragma;
             if let Some(prog) = &c_explain {
@@ -12377,9 +12313,7 @@ impl Statement {
                 artifacts.requires_schema = false;
                 artifacts.column_names = explain_column_names(prog.explain);
             }
-            let c_machine = if authorized_program.is_some() {
-                authorized_program
-            } else if let Some(program) = c_row_pragma.or(c_header_data_free)
+            let c_machine = if let Some(program) = c_row_pragma.or(c_header_data_free)
                 .or(c_integer_collation.filter(|p| p.n_var as usize == artifacts.max_param))
             {
                 apply_data_free_program(&mut artifacts, &program);

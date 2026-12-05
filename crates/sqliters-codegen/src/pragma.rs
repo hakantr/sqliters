@@ -22,13 +22,6 @@ pub(super) struct PragmaName {
     arg: u64,
 }
 
-/// The result of the host's prepare-time authorization of a direct function_list.
-#[derive(Clone, Copy)]
-pub enum FunctionListAuthorization {
-    Allow,
-    Ignore,
-}
-
 /// Changes pragma.c makes while preparing (before sqlite3_step).
 #[derive(Debug, Clone)]
 pub enum PrepareEffect {
