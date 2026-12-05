@@ -1198,6 +1198,14 @@ pub fn sqlite3_column_default(p: &mut Parse, tab: TableId, i: i32, i_reg: i32) {
 /// compute the value of generated column pCol and store the result in register regOut.
 pub fn sqlite3_expr_code_generated_column(p: &mut Parse, tab: TableId, i_col: usize, reg_out: i32) {
     let n_err = p.n_err;
+    // 4f052ec: limit the depth of generated columns that depend on other generated columns,
+    // to avoid a stack overflow.
+    if p.n_nest_sel >= p.db.a_limit[crate::consts::SQLITE_LIMIT_EXPR_DEPTH as usize] {
+        p.error_msg("generated columns nested too deep");
+        p.err_byte_offset = -1;
+        return;
+    }
+    p.n_nest_sel += 1;
     let i_addr = if p.i_self_tab > 0 { p.v.add_op3(OP_IfNullRow, p.i_self_tab - 1, 0, reg_out) } else { 0 };
     let x = crate::build_tab::sqlite3_column_expr(p, tab, i_col);
     sqlite3_expr_code_copy(p, x, reg_out);
@@ -1216,6 +1224,7 @@ pub fn sqlite3_expr_code_generated_column(p: &mut Parse, tab: TableId, i_col: us
     if p.n_err > n_err {
         p.err_byte_offset = -1;
     }
+    p.n_nest_sel -= 1;
 }
 
 /// `sqlite3ExprCodeGetColumnOfTable(v, pTab, iTabCur, iCol, regOut)`: generate code to extract
