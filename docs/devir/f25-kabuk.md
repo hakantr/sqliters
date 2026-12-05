@@ -263,7 +263,14 @@ Commitler (dal `f25-kabuk`, 08e1812e sonrası):
   (4096->1024: 7279=7279, 1024->4096, 1024->1024, 4096->4096, 512->8192 dahil; 4096->512'de temp dosyasında 1 yazma fark, eskiden de vardı), dosya baytları aynı, integrity_check ok.
 - btree `pins.rs`: `c_silent`/`VC_SILENT`/`cc_silent` (eski motorun ileri okuması) silindi.
 
-Doğrulama: bkz. aşağıdaki sonuç satırı. Ölçüm betiği: `scratchpad/ajan-f25/vac2/run2.sh <kaynak_ps> <hedef_ps> <satır>` (strace pwrite sayımı, C ve Rust).
+Doğrulama (son ağaç, dfd0c659): `ajan-f25-g-3` (188 dosya: vacuum*/backup*/incrvacuum*/autovacuum*/orderby*/sort*/select*/where*/window*/trigger*/view/insert/update/delete/
+alter/e_select/e_vacuum/attach/reprepare/capi3/walfault/ioerr/savepoint*/pager1/schema*/analyze*/join*/index*/fts5aa/ab/rtree1...) d22 ile karşılaştırıldı: gerileme YOK
+(reprepare 35->42 iyileşme; vacuum3 pass 3002/3002, d22 2962; pager1 ve schema3 g-3'te "No such file" çıktı çünkü tclsuite başka dizine kopyalanmıştı, gerçek
+ikiliyle `ajan-f25-g-4`: pager1 1370/1372, schema3 44/44 = d22). Daha önce (g-1/g-2 geniş koşular) yük 20-58 olduğu için yarıda durduruldu (TaskStop), sonuçları kullanılmadı.
+`cargo test --workspace --no-fail-fast` (PATH'e cbin): 80 başarısızlık; d22-cargo-fails'e göre YENİ yalnız `blob_trigger_expiry_table_clear_vacuum_detach_and_drop_table`
+(tests/phase6_backup_and_blob.rs:1062: ROLLBACK sonrası açık blob `read_at` Abort yerine Ok): taban 08e1812e'de de düşüyor (bu oturumun değişikliği değil; d22'den sonraki bir
+birleştirmeden gelmiş olmalı, F2.3/Y-10 sonrası?). Düzelenler: group51_vacuum_ast_into..., phase4_end_to_end..., test_bulgu_y1....
+Ölçüm betiği: `scratchpad/ajan-f25/vac2/run2.sh <kaynak_ps> <hedef_ps> <satır>` (strace pwrite sayımı, C ve Rust).
 
 KALAN (öncelik sırasıyla):
 1. V1 süre dolumu sezgiselleri (`c_v1_*`, lib.rs `start_execution_in_session` ~12700-12790 ve `c_legacy_autoreset_transfers_diagnostic`):
