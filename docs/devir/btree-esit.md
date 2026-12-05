@@ -2,6 +2,55 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 4. tur: Y-28 ve F2.10 (çekirdek yarısı), referans 5af112c -> 9118365b
+
+Taban `ada76719` (`tek-c-yolu`, yeni referans). Yöntem: `git -C sqlite log --no-merges 5af112c..9118365b -- src tool` (39) ve yalnız `test/` değiştirenler (11). Her C değişikliği için C CLI/testfixture ve Rust karşılaştırıldı; değişen test dosyaları (misc003/004/005.sql, modeA.sql, date, intreal, join, mjournal, vacuum2, alterdropcol, backup5 ...) yeni C sonucuyla karşılaştırıldı. CLI betik koşucusu: scratchpad `ref-a/sqlrun.sh c|rs <ad>...` (sqlite/test/<ad>.sql). Durum: `var`, `port edildi`, `özellik gelince`, `geçerli değil`, `kaldı`.
+
+## Y-28 (ilk iş)
+- `blob_expiry_on_row_mutation_reopen_and_schema_invalidation`: gerileme değil, test C'den farklıydı. C testfixture: yazılabilir incrblob açıkken `ALTER TABLE ADD COLUMN` "database table is locked" (b0d4fd0), salt okunur tutamakla geçer. Port zaten aynı; test yazılabilir `blob_20`yi ALTER'dan önce kapatmıyordu. Test C davranışına çevrildi.
+- `group65_stock_*minmax*` (3 test): iki neden. (a) `sqlite3_clear_bindings` V1 (SAVESQL'siz) deyimde expmask/smimask 0 olmalı (vdbeaux.c:73-75); port smimask'ı V1'de sıfırlamıyordu, bu "database schema has changed" doğuruyordu (düzeltildi). (b) testler ikinci `clear_bindings`ın yeniden hazırlama saymasını bekliyordu; C 9118365b'de saymıyor (C programıyla doğrulandı: 4 -> 4); beklenti 4'e çekildi.
+- `plan_tests::recursive_cte_listing`: C CLI'de 9. adım `Stale`; beklenti güncellendi. (Not: `cargo test -p sqliters-codegen` tek başına `explain_tests::explain_equals_c` "no such function: sqrt" ile düşer; çalışma alanı testinde geçer, özellik birleşimi farkı.)
+
+## Tablo (39 + 11)
+| C commit | Başlık | Durum |
+|---|---|---|
+| 107cbc8 | FULL JOIN USING sütunu TEXT ama sayı olabilir (push-down) | port edildi: `sqlite3ExprTextMayBeNumeric`, COLFLAG_NOTTEXT (misc005 3400-3450) |
+| 34975cd | LIKE iyileştirmesi UTF-16BE, DEL ile biten önek | port edildi (misc003 171-176) |
+| 082dea3 | zaman kaydırma değiştiricisinden sonra boşluk | port edildi (date.test 24.13-20 C CLI ile) |
+| 49ddb71 | ALTER sonrası şema denetiminde DQS kapalı kalır | port edildi (alterdropcol 108/108) |
+| e1c5821, f44e342 | TEMP veritabanı journal'ına super-journal adı yazılmaz | port edildi (mjournal 98/98) |
+| efc2ea3 | OP_TypeCheck VIRTUAL sütunda gerçek REAL | port edildi (intreal 68/68) |
+| b73de4d | IN listesindeki GROUP BY terimi ilgisiz (push-down) | port edildi (misc005 3300/3310) |
+| b003241, 8951c5b | vektör alt sorgu sütununun harmanlaması yok | port edildi: `sqlite3_vector_field_coll_expr`, exprVectorRegister (misc005 1900/1910) |
+| b2762e6, 2b2b496 | takma ad EP_SubtArg, toplama aynılığı | port edildi + 37a6d8d eksikleri (analyzeAggregate'in indeks-ifadesi dalı: walkerDepth, bMaybeNullRow, EP_SubtArg) (misc005 1800-1850) |
+| 4f052ec | üretilmiş sütun iç içeliği EXPR_DEPTH ile sınırlı | port edildi (misc005 3000-3040) |
+| 5fcc3da | RIGHT JOIN sınırı | port edildi (join 199/199) |
+| 7379e92 | VACUUM yalnız SELECT satırlarını çalıştırır | port edildi (vacuum2 37/37) |
+| 821617a | büyük TEXT/BLOB önbelleği: iType, HandleMovedCursor | port edildi; ayrıca çalışan deyimin imleçleri kullanıcı işlevi çağrısı sırasında "park" ediliyor (C'de hepsi BtShared.pCursor'da) (misc005 1500-1520) |
+| a6a782d | UPSERT hedefi > 64 terim | port edildi (misc005 2000/2010) |
+| c7db54d | VACUUM temp INTO | port edildi (misc005 2300-2330) |
+| 4a3d077 | tetikleyici adımı SELECT DISTINCT ... LIMIT | port edildi (misc005 2500-2530) |
+| 11f44a0 | dbstat/dbpage schema=? yalnız BINARY/NOCASE | port edildi (misc005 2600-2630) |
+| 2cb96ee | tryeval() derinliği 10 | port edildi (CLI) (misc005 2700-2720; yığın taşması bitti) |
+| feab0b7 | QRF CSV: BLOB tırnaklanır | port edildi (modeA 139/139) |
+| c490851 | gizli sütunlar IPK'dan önce | port edildi (HIDDEN_COLUMNS özelliği yok; davranışsız ama C'nin koşulu) |
+| fd07996 | renameColumnJoinCheck nCol>0 | port edildi |
+| 6d1d312 | backup: genişletilmiş BUSY/LOCKED yeniden denenebilir | var (`error.code` birincil kod); backup5-4.x paylaşımlı önbellek ister (portta shared-cache testi 19/23) |
+| d95803c | concat/JSON uzunluk sınırı | var (C CLI ile 11 probe aynı) |
+| 09d7113 | sqlite3Reprepare OOM ApiExit | geçerli değil (OOM yolu, bütçe modeli) |
+| 1322a54 | ATTACH / paylaşımlı önbellek yarışı | geçerli değil (kilit sırası; Rust'ta sahiplik) |
+| 07c55dd | SORTER_REFERENCES seçenekleri | özellik gelince: `sorter-references` (sorterref.test C 8 alt test; portta özellik yok) |
+| 0835c54, a68922f, 5cd2f20, 6f2a869, fb6eb13, 6e28cec, 5264ae4, 04f07f0, 0efadf7, 08755a8, 16030c6, 43891bc, aa8ecca, d0c118d, d60b630, eca6b00, 985af5e, 915a0db, 54728c3, 2f4e072 | ext/misc, fts3/fts5, rtree: uzantı yarısı | `uzanti` dalı (sqliters-ext). misc005 2400-2440 (generate_series), 2800 (sha1_query), regexp2 9.x bu kümede |
+| 694d904, ebf9188 | bytecode()/tables_used() vtab | özellik gelince: `bytecode-vtab` |
+| a87eb97, 97e9560 | sandbox(N1,E,N2) deneysel işlev | özellik gelince: `SQLITE_ENABLE_SANDBOX_FUNCTION` (sandbox1.sql C varsayılan derlemede abort) |
+| e44b26c, 691c35d, 18213f9, 4656dbc, cddd666, 1e3f584, fd07996 (uyarı), d53b48a, f9c94ba, 821bed3, 8f22cb5, 07ea4cd, ea893ee, bba0334, 1739514, 68b8d1b | uyarı/belge/yalnız test uyarlaması | geçerli değil (test dosyaları yeni C sonucuyla koşuldu; mjournal, misc004 ve shellB C ile aynı sınıf, aşağı bkz.) |
+
+## Kalan (bu turun açıkları)
+- misc005 1990 değil, misc003 testcase 1990: `tryeval('CREATE INDEX ...')` çalışan bir yazma deyimi (CREATE TABLE AS) içinden; `NestedScopedSql` yazma deyimlerini çalıştırmıyor ("no SQL access here"). Aynı küme: misc004 211/2100, misc8-1.x, bestindexH (01c844d). Çözüm: çalışan yazma deyimi içinden iç içe yürütme (core, A10).
+- shellB-fpdigits: `.testctrl fp_digits` kabukta yok (57cf19c, önceki referans).
+- crash.test (empty), altertab2-9.0/9.1 ("all VALUES must have the same number of terms"), misc004 percentile/rtree: önceden var.
+- shared-cache (backup5-4.x) ve SORTER_REFERENCES, bytecode, sandbox: özellikler.
+
 # 3. tur: F2.2 vdbe*.c commit denetimi (3.54.1 -> trunk, 60 commit) ve Y-26 btree kısmı
 
 Aralık `5752022..5af112c`, dosyalar `vdbe.c vdbeaux.c vdbemem.c vdbeblob.c vdbesort.c vdbeapi.c vdbevtab.c vdbeInt.h`, birleştirme dışı 60 commit. Yöntem: C farkı okunur; portta karşılığı aranır; davranış C CLI (`sqlite/bld/sqlite3`), C `testfixture` ve Rust CLI/`tclsuite` ile sınanır. Durum: `var` = portta zaten var, `port edildi` = bu turdaki commit, `özellik gelince` = C derleme seçeneği portta yok, `geçerli değil` = gerekçe, `kaldı` = neden.
