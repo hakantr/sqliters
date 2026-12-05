@@ -1502,7 +1502,11 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
+        // (a module's statement is stepped inside the calling statement: OP_Init traces it as
+        // "-- <sql>", vdbe.c "db->nVdbeExec>1")
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let r = crate::engine::execute_internal_vtab_sql(self.ctx, sql, params);
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
         self.nested(r)
     }
 
@@ -1616,7 +1620,14 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let result = crate::engine::query_internal_vtab_sql(self.ctx, sql, params);
+        if let Ok(rows) = &result {
+            for _ in rows {
+                crate::vdbe_host::nested_trace_row(self.ctx, &trace, sql)?;
+            }
+        }
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
         if let Err(error) = &result {
             self.note_pragma_schema_error(sql, error, PRAGMA_SQL_PREFIX.len());
         }
@@ -1764,12 +1775,14 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql_counted(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let r = crate::engine::execute_internal_vtab_sql_counted_mode(
             self.ctx,
             sql,
             params,
             self.ordinary_counted_sql,
         );
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
         self.nested(r)
     }
 
