@@ -214,3 +214,23 @@ Tek tek dosyalar C ile karşılaştırıldı (yukarıdaki sayılar). Tam `cargo 
 1. Y-21 genel nesne türü izlemesi (değer başına tür bayrağı; WIP yamanın `num` alanı fikri geçerli, ama `expr.rs` shimmer ve `numeric_reps` ile birleştirilmeli).
 2. Y-23 GEOPOLY, ardından carray.
 3. fts5corrupt5-14.1 (OOM sınıfı).
+
+# Tur 7 (referans bb144c77; dal uzanti)
+
+## Yapılanlar
+| Commit | İçerik |
+|---|---|
+| af2a8f2c | **Y-23 GEOPOLY** (`ext/rtree/geopoly.c`, `crates/sqliters-ext/src/rtree/geopoly.rs`): geopoly modülü R-Tree üstünde (nDim=2, nAux `_shape` dahil, `a0=coalesce(?2,a0)` yazma SQL'i), `geopoly_*` işlevleri, `geopoly_group_bbox`, geopolyOverlap taraması, xBestIndex/xFilter/xUpdate/xFindFunction. Feature `geopoly` (rtree ister), seçenek ENABLE_GEOPOLY, `geopoly_enabled()`. iVersion 3 olduğundan integrity_check atlar (pragma.c:2236). İşlev bayrakları `tools/funcdump.c` + `gen_funcs.py`, `builtin_funcs.rs` yeniden üretildi. **carray** (`src/carray.c`, `crates/sqliters-ext/src/carray.rs`): eponim modül (build.c:452'deki gibi aramada kaydolur), `"carray-bind"` ve `"carray"` işaretçileri, `Statement::bind_pointer` (BoundParams'a 4. eleman `param_ptr`, `Vdbe::bind_pointer`), `CarrayMemory` metin/blob dizilerine genişledi (`CarrayData`), Tcl: `sqlite3_carray_bind`, `bind_carray_intptr`, `intarray_addr` vb., `inttoptr()`, `ifcapable carray`. Ayrıca `x IN tvf(?)` argümanlarındaki parametreler artık sayılıyor (`collect_expr_params`). ENABLE_CARRAY yalnız Tcl ikililerinde açık, CLI varsayılanında kapalı. |
+| 493dc9c1 | `SQLITE_SERIES_CONSTRAINT_VERIFY=1` (main.mk:1848, yalnız testfixture): `set_series_constraint_verify`, `generate_series(0,0,0)` boş döner (tabfunc01-1370). |
+
+## Doğrulama
+- Ad hoc geo1/geo2 betikleri C testfixture ile birebir (pragma function_list/module_list, gölge tablolar, rename, update, replace, savepoint, 300 satırlık ağaç).
+- Tcl (run-all.sh, etiket ref-k-*): rtree*.test taban ile eşit (rtree3 sayı farkı eskiden de vardı; rtreeD eskiden de boş). carray01 30/30, carray02 25/25, carrayfault 17/17 (C 181: carray ayırma noktaları bütçeye bağlı değil, `bellek-sayi` kapsam eksiği), tabfunc01 262/262.
+- generate_series kullanan 8 dosyada merge1 (8/16) ve schemareset (19/29) önceki Rust koşularıyla aynı, yeni bozulma yok.
+- CLI varsayılan ve `--no-default-features` derlenir; ikisinde de geopoly/carray modülü yok. `cargo check -p sqliters-core --features geopoly,carray --tests` tamam.
+
+## Yapılmayanlar / kalan
+1. **Y-21 genel nesne türü izlemesi** (Görev 3) bu turda BAŞLANMADI. `pure_str` (interp.rs:55, harness.rs:5977) yerinde duruyor. Plan: TclScalar'a tür bayrağı (int/double iç temsili: sayısal kullanımda kazanılır, `set y $x` paylaşır), dbPrepareAndBind (tclsqlite.c:1498-1545) karar noktası bayrakla verilir. Etkisi tüm Tcl dosyalarında ölçülmeli (tam koşu ~70 dk).
+2. fts5corrupt5-14.1 (OOM sınıfı) yapılmadı.
+3. carrayfault: C'nin 181 alt testine ulaşmak için carray ayırma noktalarının bütçeye bağlanması (sqlite3_carray_bind malloc, metin kopyası) gerekir.
+4. `-static`/`-malloc` carray bağlamalarında veri her zaman kopyalanır (güvenli Rust'ta Tcl ile paylaşılan bellek yok); seçenek denetimleri C'deki gibi.
