@@ -80,3 +80,52 @@ Tur 1 notu geçerli (docs/devir/uzanti-y21-wip.patch yeni kod tabanına uygulanm
 2. fts5corrupt3 32.1/44.3/77.1/82.2/82.3/83.1 (yukarıda nedenleriyle).
 3. Y-23 GEOPOLY (ext/rtree/geopoly.c).
 4. rtree1-28.*, rtreefuzz001-500 farkları (tur 1 notu).
+
+
+# Tur 3: F2.10 uzantılar (ext/) commit denetimi, `5af112c..9118365` (referans 9118365b)
+
+Yöntem: `git -C sqlite log --no-merges 5af112c..9118365b -- ext` (35 commit). Her commit için portta karşılığı arandı; çökme düzeltmelerinin girdisi C ve port CLI/tclsuite ile çalıştırıldı. Durum: `var` / `port edildi` / `özellik gelince` / `geçerli değil`.
+Rust ikilileri: `CARGO_TARGET_DIR=<worktree>/target-dev` (yalnız yerel). Hex veritabanı yeniden üretimi: testten `| ...` satırlarını bir dosyaya çıkarıp `.open --hexdb dosya`.
+
+| C commit | Başlık | Durum |
+|---|---|---|
+| fce5d43 | fts5 PoslistFilterCallback taşması | port edildi: `408c2d93` (read.rs ChunkCb::Filter; fts5corruptC-15.1) |
+| 0bd04ad | fts5 `ORDER BY rowid DESC` iOff>=szLeaf | port edildi: `408c2d93` (corruptC-14.2, corrupt3-35.1/59.1/70.x/74.1/75.1 yeni C beklentisiyle geçer) |
+| 8e878f8 | fts5 ExprAnd derinlik hatası sızıntısı | port edildi (davranış kısmı): `edc5e611`; ExprAnd derinlik aşımı artık yalın SQLITE_ERROR (fts5misc-33.1); sızıntı kısmı geçerli değil |
+| eca6b00 | boş seviye OOM sanılmasın (StructureMakeWritable) | geçerli değil (Vec klonu, boş seviye sorun değil) |
+| 985af5e | içerik tablosu LOOKUP adımı bLock | var: fts5.rs read_content_row (External) `lock_guard`. Sınanamadı: misc005.sql `bytecode()` ister (F4.3) |
+| 915a0db | imleç varsayılan rank kopyası | var: imleç kendi `z_rank` Stringlerini tutar (main.rs). Sınanamadı: misc005.sql bytecode ister |
+| d60b630 | fts3 OOM sızıntısı | geçerli değil (OOM + sızıntı) |
+| d0c118d | fts3 sıfıra bölme (%_stat) | port edildi: `517d1e4c` (fts3/eval.rs; fts3corrupt-9.x) |
+| 7bc8f5b | rtree fixLeafParent derinlik | port edildi: `a6fd1906` (rtreeA-9.x CORRUPT_VTAB) |
+| ad06758 | session: PK tam eşleşme | özellik gelince: F4.2 `session` (kayıt/changeset üretimi portta yok; yalnız yineleyici+invert) |
+| 9118365, 5f41e81 | rbu sızıntı / taşma | özellik gelince: F4.6 `rbu` |
+| 269fe65, 6c16732, 54c7302 | vec1 | özellik gelince: F4.10 `vec1` |
+| 2f4e072 | appendvfs/cksumvfs/tmstmpvfs/vfsstat xShm | özellik gelince: F4.11 (`cksumvfs` öncelikli) |
+| 0efadf7 | zipfile UAF | özellik gelince: F5.2 (zlib) + `zipfile` |
+| 08755a8, 16030c6, 43891bc | amatch / btreeinfo / spellfix UAF | özellik gelince: F4.11 (`amatch`, `spellfix`, `btreeinfo`; testfixture static extension) |
+| bdb1d84 | btreeinfo | özellik gelince: F4.11 |
+| 5cd2f20 | fossildelta | özellik gelince: F4.11 (fossildelta.clitest) |
+| 04f07f0 | eval sızıntısı | geçerli değil (sızıntı). Davranış misc8-1.11 portta çekirdeğin "reentrant call" eksiği yüzünden koşamıyor (core, A10) |
+| aa8ecca | csv sızıntısı | geçerli değil; csv01 472/472 |
+| fb6eb13 | decimal OOM/NaN | geçerli değil (OOM); decimal.test C'de 599 alt test, portta 85 (faultsim alt testleri koşmuyor, hepsi geçer) |
+| 6f2a869 | ieee754 NULL blob | geçerli değil (yalnız OOM'da NULL) |
+| 0835c54 | ieee754(Y,E) yuvarlama | port edildi: `c766b5f3` (ieee754.test 39/39; ayrıca önceki 25ba73b `m==0` kolu eksikti, aynı commit) |
+| a68922f | generate_series ±2^63 REAL | port edildi: `c766b5f3` (misc005 2400-2450 CLI eşit) |
+| 5264ae4 | sha1 column_bytes | geçerli değil |
+| 6e28cec | diskused OOM | geçerli değil |
+| 54728c3 | REGEXP iç içe derinlik | port edildi: `1e5edbd5` (regexp2 81/81) |
+| 247022b | intck WITHOUT ROWID anahtar sırası | port edildi: `1e5edbd5` (intck1 77/77) |
+| 2cb96ee | tryeval derinliği 10 | port edildi: `1e5edbd5` (CLI shell_funcs.rs; misc005 2700-2720 CLI eşit). Tcl `load_static_extension db tryeval` portta hâlâ yok |
+| e3e7f05 | qrfEscape int taşması | geçerli değil (usize) |
+| feab0b7 | qrf CSV BLOB | port edildi: `4d404497` (modeA 2100-2130 CLI eşit) |
+| f063a17 | fts5bigtok2 Apple | geçerli değil |
+
+Ek (önceki referans noktalarından kalan fts5 açıkları, bu turda kapandı, `edc5e611`): df881a7 (tablo adı sütunu `BLOB HIDDEN`, fts5misc-31.2), 4f6dc90 (detail=none UNINDEXED poslist üretme), 01f9950 (ZeroPoslistAt, NOT bEof; fts5aux-16/17: 116/116). Sonuç: 17 `port edildi`/kapanan, 9 `özellik gelince` küme, 8 `geçerli değil`, 2 `var`.
+
+## Bulgular
+- fts5corrupt3-32.1 ve 83.1: C "fts5: corruption found reading blob N" verir, port "database disk image is malformed". Kök neden FTS5'te değil: `sqliters-btree/src/lib.rs:2808 with_table_row_payload` (emu_seek_rowid_pos + `table_leaf_cell_layout`) bozuk sayfada satırı reddediyor; aynı satır `SELECT ... WHERE id=` ile (gerçek imleç) okunuyor ve C'deki `sqlite3_blob_open` de okuyor (83.1: %_data rowid 412316860417, sayfa 6 hücre 1-2 bozuk). Gerçek çözüm: `shadow_blob_get` C'nin yolu (blob_open programı + imleç) üzerinden olmalı (core/btree alanı, `btree-esit` ajanı). Hex veritabanları: testlerin 32.0/83.0 bloklarından.
+- fts5corrupt3-44.3: sıralayıcı eşit rank sırası (değişmedi).
+- fts5corrupt5-11.3 (C malformed, port 0 {}), 14.1 (OOM beklenir, port "corrupt structure record"): değişmedi; 13.1 bu turda düzeldi.
+- Testfixture static extension eksikleri (testlerde `load_static_extension`): zipfile 17, unionvtab 11, amatch 5, spellfix 4, nextchar 4, appendvfs 3, tryeval 1, remember 1 (tabfunc01 script-error), diskused 1, carray 1. Tabloda yok ama sıradaki F4.11 işi.
+- misc8: `dbconfig_maindbname_icecube` komutu ve iç içe `eval` yeniden girişi (core). shellB-fpdigits/shell7: CLI `dualrep`/fp_digits (başka iz).
