@@ -14,6 +14,7 @@ mod porter;
 mod unicode;
 mod test;
 mod segment;
+mod special;
 mod table;
 mod tokenizer;
 mod util;
@@ -630,6 +631,10 @@ impl Fts3Vtab {
         let lower = zs.to_ascii_lowercase();
         if lower == "optimize" {
             aux::optimize(p, ctx).map(|_| ())
+        } else if lower == "rebuild" {
+            special::do_rebuild(p, ctx)
+        } else if lower == "integrity-check" {
+            special::do_integrity_check(p, ctx)
         } else if lower == "flush" {
             p.pending_terms_flush(ctx)
         } else {
