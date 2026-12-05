@@ -468,3 +468,21 @@ Kalan: yazma/DDL adımlarının başındaki benzer AST tabanlı ön-işlem (`Stm
 - Tcl (tclsuite kopya dizininde kardeş `testfixture` ile, `JOBS=3`): `ref-h-12` = 609 dosya (564 hızlı küme + 159 V1 listesi + önceki farklı 32; TIMEOUT=900), `ref-h-14` = 7 parça x 50 dosya ek küme (fts*/rtree*/vtab*/json/date/utf16...). d25'e göre HİÇBİR dosya kötüleşmedi. Fark gösterenler hepsi aynı ikiliyle (bu oturumun başındaki ağaç) da aynı: schemareset (10 başarısız, d25 script-error idi), utf16align-2.1, recover.test SKIP, shell*.test "empty" (kopya ikilinin yanında `sqliters` CLI'si yok; gerçek ikiliyle koşun). Düzelenler: altertab2-9.x, incrblob4-5.x, view-33.x, corruptN-7.x, pcacheleak-2.0, date-*.
 - `cargo test --workspace --no-fail-fast -j 4` (cargo-full-1): koord-m5 listesine göre YENİ: 6 `group65_date*/strftime*` (ana ağaçtaki ikiliyle de aynı: `PRAGMA encoding='UTF-16le'; SELECT datetime(CAST(.. AS BLOB),..)` NULL), `c_align_5h_tests::b_functions` (özellik/birleşim artefaktı gibi, B/T2 ile ilgisiz: işlev kaydı), ve V1 testleri (`explicit_interrupt_flag_preserves_legacy_cancellation`, `test_group7_*`, `test_audit2_*`, `test_gate2_2_*`, `test_group53_57_*`, `view_queries_*`, `phase3_/phase4_end_to_end_differential_*`): hepsi "V1 step SCHEMA/INTERRUPT dönüyor" beklentisiydi, C'ye göre ERROR yapıldı (ayrı commit), tek tek koşuldu, geçiyor. koord-m6 listesi çıkınca karşılaştırın.
 - Tcl çevre notu: tclsuite'i başka dizine kopyalarken yanına `testfixture` (ve CLI testleri için `sqliters`) da kopyalayın; yoksa wal*/lock*/busy*/shell* "No such file" ya da empty verir.
+
+
+## Oturum 13 (n-serisi): returningfault, late_drop, prepared_read_roots, C-14
+
+### Bulgular (görev 1)
+- `returningfault-2-oom-*` (m5 7/10 -> m6 6/10): dört altsınamanın dördü de aynı hatayla düşüyor: "reentrant call into active Connection on the same thread" (xConnect içindeki `db eval`, Y-13). m5'te `persistent.1` yalnızca ilk enjekte edilen ayırma hatası xConnect'e varmadan deyimi bitirdiği için geçiyordu; R6 (7da0ce92, 3b6e53a1: sanal tabloların bağlanması C'nin yerine, OP_Transaction/prepare, taşındı) ayırma noktalarının sırasını değiştirdi. Neden Y-13'tür, bellek sayısı etkisi değil; Y-13 kapanınca kapanır. (`bellek-sayi` tanımına UYMAZ: alt test düşüyor.)
+- `utf16align-1.2`: d25'te de düşüyordu (C 6/6). m6'da yalnız 2.1 düzeldi (R12 f7bdcc9). 1.2, `unaligned_string_counter`'ı bekler: C'de `SQLITE_UTF16` (hizasız) harmanlama işlevi sayfadaki kaydın İŞARETÇİSİNİ alır ve işaretçi tek adrestir (test1.c:3588 `1&PTR`); port harmanlama işlevine çözülmüş `&str` verir, adres kavramı yok, harness `unaligned_string_counter`'ı hiç güncellemiyor. Düzeltilecek kod yok; kullanıcı kararı gerekir (yeni sapma türü ya da testin atlanması).
+- `unused variable inst` (vdbe_host.rs 1096): birleştirmenin bıraktığı ikinci `let inst` idi, silindi.
+
+### Yapılan
+- late_drop_* ailesi kaldırıldı (commit "Remove the late_drop_* family"): tek `c_cookie_ahead` durumu, OP_Transaction'da (`Host::schema_mismatch`, vdbe.c:4028-4060) çözülüyor; iMeta yalnız dosyadan, P3 bellek çerezinden (+1). Prepare anındaki `c_apply_cookie_ahead` kalktı.
+- prepared_read_roots, `lease_roots.rs` ve okuma kolundaki imleç döngüleri kaldırıldı.
+- C-14: `poison_with`/`ConnectionState::Poisoned`/`VacuumFail::Poison` kaldırıldı; ioerr.test'in "disk I/O error" betik hatası (ioerr-2'nin .5 adımındaki `db one`, zehirli bağlantı) buradan geliyordu.
+
+### Kalan işler (öncelik sırasıyla)
+1. `c_v1_expired_before_run` -> C'nin modeli (deyim READY kalır, `rc`=SCHEMA, `pc<0`): yalnız ad değişikliği olmayacak şekilde `Halted` yerine `Ready` + `rc: Option<SqliteError>`; okuyucular harness.rs 8570/8680/8724, tests/phase2 9 yer, lib.rs iki test. Tüm V1 sınamalarını etkiler; ayrı tur.
+2. journal_mode V1 bloğu ve `legacy_app_aggregate_error` (lib.rs step_in_session_c ~12284, machine_start_inner SCHEMA kolları): C'de legacy sqlite3_step ERROR/BUSY ayrımı, vdbe.c `abort_due_to_error`'un `rc = SQLITE_ERROR` ataması ile OP_Transaction/OP_AutoCommit'in `p->rc = rc; goto vdbe_return` (BUSY) çıkışı arasındadır. Plan: `Vdbe`'de "BUSY'yi vdbe_return yoluyla döndürdü" bayrağı (vdbe.rs OP_Transaction BUSY kolu 5262, OP_AutoCommit/Savepoint BUSY kolları), sarmalayıcı bayrağa bakıp deyim türüne bakmasın. Sonra iki blok silinir.
+3. C-32: başlanmadı.
