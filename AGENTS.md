@@ -30,7 +30,10 @@ sqliters, SQLite'ın Rust'a satır satır portudur. Kullanılan bir kütüphane 
   - Çalışma anı kararı C'nin verdiği yerde verilir. Ör. sıralayıcının iş parçacığı ve dosyaya taşma kararı vdbesort.c'de verilir, programa bayrakla gömülmez. "Program varyantı" ya da yönlendirme kuralıyla C davranışı taklit edilmez.
   - "ON hattı/OFF hattı" ve `SQLITERS_VDBE_EXEC` terimleri ortadan kalkar.
 - **C karar eşliği.** Kodun var olması kanıt değildir. C'nin her karar noktasının Rust'ta doğru yerde, aynı koşulla çalışan bir karşılığı olmalı; bu C kaynağına satır referansıyla gösterilir. Düzeltmeler bir test dosyasına değil, testin hedeflediği mantığa yapılır.
-- **Referans C trunk'tır.** Geçerli check-in `docs/REFERANS_C.md`'dedir. Referans değişince fark port edilir ve kaydedilir.
+- **Referans C trunk'tır: GitHub `master`'ın son yamalar dahil son hâli** (kullanıcı, 2026-12-05). Geçerli check-in `docs/REFERANS_C.md`'dedir.
+  - Referans her tam denetimden (`d<N>`) önce `origin/master`'a güncellenir: C ikilileri yeniden derlenir, C tabanı yeniden koşulur.
+  - Aradaki C commit'leri tek tek tabloya dökülür (port'ta var / port edildi / özellik gelince / geçerli değil / kaldı) ve eksikler port edilir.
+  - Güncelleme, `sqlite/test`'i kullanan koşu ya da ajan çalışırken yapılmaz.
 - **Commit.**
   - Her açık ya da adım ayrı commit olur. Commit mesajı İngilizce yazılır.
   - Yalnız yerel commit yapılır: push, tag ve yayın yok.
