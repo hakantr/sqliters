@@ -9939,6 +9939,22 @@ impl Statement {
                 };
                 MachineStart::Stepped(fin_res.map(|()| StepResult::Done))
             }
+            Err(e) if self.mode == PrepareMode::V1 && !no_lock && e.code == ErrorCode::Schema
+                && !vm.has_sort_callback_error() && !self.legacy_app_aggregate_error(&vm, &e) =>
+            {
+                // vdbe.c OP_Transaction: "p->expired = 1; rc = SQLITE_SCHEMA". A statement of
+                // sqlite3_prepare() is not prepared again (sqlite3_step reprepares only for
+                // SQLITE_SCHEMA, which sqlite3Step returns as SQLITE_ERROR without SAVESQL,
+                // vdbeapi.c:848-870, 978-980): the step fails, reset returns SQLITE_SCHEMA.
+                self.expired = true;
+                self.c_machine_vm = Some(vm);
+                let _ = inner.finish_activity(
+                    hid,
+                    ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                    shared,
+                );
+                MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, pragma_schema_error_offset)))
+            }
             Err(e) if !no_lock && e.code == ErrorCode::Schema && !vm.has_sort_callback_error()
                 && !self.legacy_app_aggregate_error(&vm, &e) =>
             {
@@ -12800,7 +12816,7 @@ impl Statement {
             let expired_before_run = is_advisory_expired
                 || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
                 || !self.slot_cookies_changed(inner) && !late_drop_op_tx;
-            if self.mode == PrepareMode::V1 {
+            if self.mode == PrepareMode::V1 && (expired_before_run || late_drop_op_tx) {
                 // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
                 // SQLITE_SCHEMA, no statement runs)
                 self.c_v1_expired_before_run = expired_before_run;
@@ -12848,7 +12864,11 @@ impl Statement {
                 }
                 return Err(err);
             }
-            if let Err(e) = self.reprepare_in_open_tx(inner) {
+            // (a V1 statement that gets here met a changed schema cookie only: OP_Transaction
+            // returns SQLITE_SCHEMA when the program runs, it is not prepared again)
+            if self.mode != PrepareMode::V1
+                && let Err(e) = self.reprepare_in_open_tx(inner)
+            {
                 self.read_io_during_prepare = true;
                 self.lifecycle = StatementLifecycle::Halted {
                     last_error: Some(e.clone()),
