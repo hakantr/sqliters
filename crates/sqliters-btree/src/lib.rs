@@ -351,6 +351,12 @@ pub struct Btree {
     /// `sqlite3PagerTempSpace`, `aSpace1`, `CellArray.apCell[]` / `szCell[]`.
     bal_pool: Vec<Vec<u8>>,
     bal_tmp: Vec<u8>,
+    /// Pages whose `MemPage.isInit` is 1 (btreeInitPage succeeded while the page stayed in the
+    /// cache): an insert may take `nCell` past `MX_CELL` and C does not look again until the
+    /// page is initialised afresh. Valid for the pager cache epoch `init_epoch`; emptied by a
+    /// rollback (`pageReinit`).
+    init_pages: std::collections::HashSet<Pgno>,
+    init_epoch: u32,
     bal_space1: Vec<u8>,
     bal_ap: Vec<u32>,
     bal_sz: Vec<u16>,
@@ -472,6 +478,8 @@ impl Btree {
             cookie_stmt: CookieStmt::Off,
             bal_pool: Vec::new(),
             bal_tmp: Vec::new(),
+            init_pages: std::collections::HashSet::new(),
+            init_epoch: 0,
             bal_space1: Vec::new(),
             bal_ap: Vec::new(),
             bal_sz: Vec::new(),
@@ -944,6 +952,7 @@ impl Btree {
             Ok(())
         };
         self.vc_close_all();
+        self.init_pages.clear();
         // `btreeClearHasContent`
         self.has_content = None;
         let rb_res = if let Some((failed_main_write, cleanup)) = vacuum_cleanup.filter(|_| trip_res.is_ok()) {
@@ -965,6 +974,7 @@ impl Btree {
     /// sqlite3BtreeSavepoint(SAVEPOINT_ROLLBACK): restore page images, then
     /// recreate page 1 if the restored database was initially empty.
     pub fn rollback_to_subsavepoint(&mut self, index: usize) -> Result<()> {
+        self.init_pages.clear();
         self.pager.rollback_to_subsavepoint(index)?;
         self.pager.initialize_empty_btree_after_savepoint()
     }
