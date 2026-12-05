@@ -72,6 +72,7 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
   - Ajanlar alt ajan açmaz.
   - İki ajan birbirinin dosyalarıyla çakışmayacak alanlara verilir.
   - Ajanlar ortak belgeleri düzenlemez; paralel düzenleme çakışma doğurur. İlerlemelerini kendi devir notlarına yazarlar.
+  - Ajanlar yalnız kendi başlattıkları süreçleri durdurur. Desenle süreç öldürülmez (`pkill`, `killall`, `kill $(pgrep …)`): aynı makinede koordinatörün denetimi ve öbür ajanın koşuları çalışır (2026-12-05'te bir ajan bunu denedi, izin sistemi engelledi).
 - **Devir notu:** `docs/devir/<dal>.md`.
   - **Ne zaman:** ajan bağlamı dolmaya yaklaşınca, 6–8 commit'te bir ya da doğal bir duraklama noktasında. Önce bütün işini commit eder, sonra notu yazıp commit eder ve durur.
   - **İçerik:** (1) yapılanlar, commit kimlikleri ve C ile eşitlenen dosyalar; (2) şu anki durum; (3) yarım iş: değişen dosyalar ve sonraki adım; (4) öncelik sırasıyla kalan işler ve atlanan konuların değerlendirmesi.
