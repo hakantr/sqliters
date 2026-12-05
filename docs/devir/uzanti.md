@@ -167,3 +167,23 @@ Sıra önerisi aynı: unionvtab (11 test), amatch/spellfix, tryeval (Tcl; `regis
 ## Doğrulama (tur 4)
 - Tcl (taban-c.tsv, bb144c77): aile koşusu `ref-d-fam` (75 dosya: rtree*, fts5corrupt*, fts5 aux/misc/config/...): hiçbir dosya koord-m5'ten kötü değil; rtreefuzz001 8/8 (C 10: geopoly), fts5corrupt3 2019/2021 (32.1, 83.1: btree, diğer ajan), fts5corrupt5 36/38 (11.3, 14.1). `ref-d-inc3/4` incrblob ailesi + incrblob geçen 27 dosya. session: `ref-d-sess`.
 - cargo test --workspace: koord-m5-cargo-fails.txt (63) + 10 group65 tarih testi dışında yeni başarısızlık yok, tek ek: `view::test_view` + `phase3_non_trigger_sections_of_ignored_phase3_tcl_suites` (view-33.2/33.3 "nested too deep": C bb144c7, core/diğer ajan alanı, bu turda değişmedi).
+
+# Tur 5 (referans bb144c77; dal uzanti)
+
+## Görev 1: F4.11, ext/misc (testfixture'ın statik yüklediği eklentiler)
+| Commit | İçerik |
+|---|---|
+| (git log: "unionvtab: port ...") | unionvtab (unionvtab.test 117/117, C 117); `VTabHostContext::table_column_metadata` |
+| (git log: "tryeval ... remember ...") | tryeval (`register_tryeval` CLI'dan core'a taşındı, CLI devreder), remember, `CarrayMemory` (sqliters-types), series TEXT/BLOB işlenenleri (series.c 2026-10-26; tabfunc01-1540..1550) |
+| (git log: "spellfix1 ... next_char") | spellfix1 + nextchar (spellfix 98/100, spellfix2 9/9, spellfix3 10/10, spellfix4 23/23) |
+| cebdeca6 | amatch (amatch1 34/34) + fts4aux'un TEMP şemadan (`CREATE VIRTUAL TABLE temp.x USING fts4aux(main,t1)`) shadow tabloları FTS tablosunun şeması üzerinden okuması (`with_table`) |
+
+Çekirdeğe dokunan küçük kancalar: `vtab_sql.rs` `is_module_dml_or_query` listesine `Stmt::CreateIndex` (spellfix xCreate); `VTabHostContext::table_column_metadata` + `table_column_metadata_in`.
+
+Kalanlar: swarmvtab (ana db tutacağı + kapanışta UDF yok), carray (src/carray.c, çekirdek yerleşik) ve `intarray_addr/inttoptr/...` Tcl yardımcıları (tabfunc01-700..751), `a IN generate_series(...)` sözdizimi hatası (tabfunc01-600, çekirdek), `generate_series(0,0,0)` (tabfunc01-1370), spellfix 7.4.2.3.3/7.5.2.3.3 (iç içe `INSERT OR ROLLBACK` dış işlemi geri almalı, çekirdek), appendvfs (avfs.test 18), zipfile (zlib, atlandı), misc8 (`dbconfig_maindbname_icecube`, çekirdek).
+
+## Görev 2-4: yapılmadı (bağlam)
+Y-21 (WIP yama eski), fts5corrupt5-11.3/14.1 (kök neden Tur 4'te), Y-23 GEOPOLY.
+
+## Doğrulama
+Tek tek dosyalar C ile karşılaştırıldı (yukarıdaki sayılar). Tam `cargo test --workspace` ve aile koşusu bu turda KOŞULMADI.
