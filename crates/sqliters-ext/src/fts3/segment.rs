@@ -1228,7 +1228,7 @@ pub(crate) fn promote_segments(tab: &mut Fts3Table, ctx: &mut dyn VTabHostContex
         ok = true;
     }
     if ok {
-        let rows = tab.query(ctx, &sel, &[Value::Integer(abs_level), Value::Integer(abs_level)])?;
+        let rows = tab.query(ctx, &sel, &[Value::Integer(abs_level), Value::Integer(i_last)])?; // (parameter 2 keeps iLast: fts3_write.c:2057)
         let mut i_idx = 0;
         for r in &rows {
             tab.exec(

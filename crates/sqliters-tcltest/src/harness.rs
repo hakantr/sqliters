@@ -496,6 +496,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("database_may_be_corrupt", "noop_zero"),
     ("sqlite3_fts3_may_be_corrupt", "fts3_may_be_corrupt"),
     ("fts3_test_varint", "fts3_test_varint"),
+    ("filc_build", "noop_zero"),
     ("fts3_test_tokenizer", "fts3_test_tokenizer"),
     ("sqlite3_drop_modules", "sqlite3_drop_modules"),
     ("read_fts3varint", "read_fts3varint"),
