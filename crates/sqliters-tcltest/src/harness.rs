@@ -11364,6 +11364,7 @@ fn cmd_load_static_extension(
                 })
             }),
             "closure" => conn.register_module(Arc::new(sqliters_core::ClosureModule)),
+            "fuzzer" => conn.register_module(Arc::new(sqliters_core::FuzzerModule)),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
             "stmtrand" => sqliters_core::misc_ext::stmtrand::register_stmtrand(&conn),
