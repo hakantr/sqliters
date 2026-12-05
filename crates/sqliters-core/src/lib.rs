@@ -14356,6 +14356,7 @@ impl Statement {
                     },
                 )
                 };
+                inner.runtime.stmt_timestamp_ms = prev_ts;
                 if self.c_prepared_default_cache.is_some() || self.c_prepared_auto_vacuum.is_some() { self.expired = true; }
                 if expire_self_only {
                     // OP_Expire with P1 set ran in C's program (sqlite3VdbeRunOnlyOnce, ATTACH)
