@@ -496,6 +496,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("database_may_be_corrupt", "noop_zero"),
     ("sqlite3_fts3_may_be_corrupt", "fts3_may_be_corrupt"),
     ("fts3_test_varint", "fts3_test_varint"),
+    ("read_fts3varint", "read_fts3varint"),
+    ("make_fts3record", "make_fts3record"),
+    ("install_fts3_rank_function", "install_fts3_rank_function"),
     ("fts3_near_match", "fts3_near_match"),
     ("fts3_configure_incr_load", "fts3_configure_incr_load"),
     ("extra_schema_checks", "extra_schema_checks"),
@@ -4379,6 +4382,112 @@ fn dispatch_host_builtin(
             Ok("-1".to_string())
         }
         "noop_zero" => Ok("0".to_string()),
+        // test_hexio.c read_fts3varint BLOB VARNAME
+        "read_fts3varint" => {
+            let [blob, var] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} BLOB VARNAME\"")));
+            };
+            let bytes: Vec<u8> = blob.chars().map(|c| (c as u32 & 0xff) as u8).collect();
+            // getFts3Varint: at most 9 bytes of 7 bits; the ninth contributes all its bits
+            let mut v: u64 = 0;
+            let mut n = 0usize;
+            loop {
+                let c = bytes.get(n).copied().unwrap_or(0) as u64;
+                v |= (c & 0x7f) << (7 * n as u32);
+                n += 1;
+                if c & 0x80 == 0 || n >= 10 {
+                    break;
+                }
+            }
+            interp.set_var(var, (v as i64).to_string()).map_err(|e| TclControl::Error(e.to_string()))?;
+            Ok(n.to_string())
+        }
+        // test_hexio.c make_fts3record ARGLIST
+        "make_fts3record" => {
+            let [list] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} LIST\"")));
+            };
+            let mut out: Vec<u8> = Vec::new();
+            for el in crate::list::parse_list(list).map_err(TclControl::Error)? {
+                if let Some(w) = parse_tcl_int(el.trim()) {
+                    // putFts3Varint
+                    let mut vu = w as u64;
+                    loop {
+                        out.push((vu & 0x7f) as u8 | 0x80);
+                        vu >>= 7;
+                        if vu == 0 {
+                            break;
+                        }
+                    }
+                    let l = out.len();
+                    out[l - 1] &= 0x7f;
+                } else {
+                    out.extend_from_slice(el.as_bytes());
+                }
+            }
+            interp.last_result_is_bytearray = true;
+            Ok(out.into_iter().map(char::from).collect())
+        }
+        // test_func.c install_fts3_rank_function DB
+        "install_fts3_rank_function" => {
+            let [db] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            };
+            let conn = {
+                let h = host.borrow();
+                let Some(id) = h.resolve_db_id(db) else {
+                    return Err(TclControl::Error(format!("no such db: {db}")));
+                };
+                let Some(DbSlot::Present(d)) = h.dbs.get(&id) else {
+                    return Err(TclControl::Error(format!("no such db: {db}")));
+                };
+                Rc::clone(&d.conn)
+            };
+            conn.create_scalar_function("rank", -1, FunctionFlags::NONE, move |args| {
+                // rankfunc (test_func.c:859)
+                let wrong = || SqliteError::new(sqliters_types::ErrorCode::Error, "wrong number of arguments to function rank()");
+                if args.is_empty() {
+                    return Err(wrong());
+                }
+                let blob: Vec<u8> = match &args[0].value {
+                    Value::Blob(b) => b.clone(),
+                    Value::Null => Vec::new(),
+                    other => other.to_text_lossy().into_bytes(),
+                };
+                let a: Vec<i32> = blob.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let (mut n_phrase, mut n_col) = (0i64, 0i64);
+                if a.len() >= 2 {
+                    n_phrase = a[0] as i64;
+                    n_col = a[1] as i64;
+                }
+                if a.len() as i64 != 2 + 3 * n_col * n_phrase {
+                    return Err(SqliteError::new(
+                        sqliters_types::ErrorCode::Error,
+                        "invalid matchinfo blob passed to function rank()",
+                    ));
+                }
+                if args.len() as i64 != 1 + n_col {
+                    return Err(wrong());
+                }
+                let mut score = 0.0f64;
+                for i_phrase in 0..n_phrase {
+                    for i_col in 0..n_col {
+                        let base = (2 + i_phrase * n_col * 3 + 3 * i_col) as usize;
+                        let (hit, global) = (a[base], a[base + 1]);
+                        let weight = match &args[i_col as usize + 1].value {
+                            Value::Integer(i) => *i as f64,
+                            Value::Real(f) => *f,
+                            other => other.to_text_lossy().trim().parse::<f64>().unwrap_or(0.0),
+                        };
+                        if hit > 0 {
+                            score += (hit as f64 / global as f64) * weight;
+                        }
+                    }
+                }
+                Ok(Value::Real(score).into())
+            }).map_err(|e| TclControl::Error(e.to_string()))?;
+            Ok(String::new())
+        }
         // fts3_test.c fts3_test_varint_cmd
         "fts3_test_varint" => {
             let [arg] = args else {
