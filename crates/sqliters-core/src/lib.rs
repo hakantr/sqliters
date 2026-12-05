@@ -50,6 +50,7 @@ pub use sqliters_ext::prefixes::prefix_length;
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
 pub use sqliters_ext::FTS3_ENABLE_PARENTHESES;
+pub use sqliters_ext::{NearPhrase as Fts3NearPhrase, fts3_near_match_counts, fts3_test_varint};
 pub use sqliters_ext::rtree::{
     RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo, RTreeWithin,
     rtree_geometry_argument, rtree_query_argument,

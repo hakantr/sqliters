@@ -109,3 +109,99 @@ pub fn fts3_tokenizer_test_tokens(
     }
     Ok(out)
 }
+
+/// `fts3_test_varint_cmd` (fts3_test.c:524): the error text, if the round trip fails.
+pub fn fts3_test_varint(w: i64) -> std::result::Result<(), String> {
+    let mut buf = Vec::new();
+    let n = super::util::put_varint(&mut buf, w);
+    let (w2, n2) = super::util::get_varint(&buf, 0);
+    if w != w2 || n != n2 {
+        return Err(format!("error testing {w}"));
+    }
+    if (0..=2147483647).contains(&w) {
+        let (i, n2) = super::util::get_varint32(&buf, 0);
+        if w as i32 != i || n != n2 {
+            return Err(format!("error testing {w} (32-bit)"));
+        }
+    }
+    Ok(())
+}
+
+/// A phrase of `fts3_near_match` (`NearPhrase`): the NEAR distance that precedes it and
+/// its tokens.
+pub struct NearPhrase {
+    pub n_near: i32,
+    pub tokens: Vec<Vec<u8>>,
+}
+
+/// `nm_phrase_match` (fts3_test.c:53)
+fn nm_phrase_match(p: &NearPhrase, doc: &[Vec<u8>], at: usize) -> bool {
+    for (ii, tok) in p.tokens.iter().enumerate() {
+        let d = &doc[at + ii];
+        if tok.last() == Some(&b'*') {
+            if d.len() < tok.len() - 1 || d[..tok.len() - 1] != tok[..tok.len() - 1] {
+                return false;
+            }
+        } else if d != tok {
+            return false;
+        }
+    }
+    true
+}
+
+/// `nm_near_chain` (fts3_test.c:73)
+fn nm_near_chain(dir: i32, doc: &[Vec<u8>], pos: i64, phrases: &[NearPhrase], i_phrase: usize) -> bool {
+    let n_near;
+    if dir == 1 {
+        if i_phrase + 1 == phrases.len() {
+            return true;
+        }
+        n_near = phrases[i_phrase + 1].n_near as i64;
+    } else {
+        if i_phrase == 0 {
+            return true;
+        }
+        n_near = phrases[i_phrase].n_near as i64;
+    }
+    let prev = &phrases[i_phrase];
+    let i2 = (i_phrase as i64 + dir as i64) as usize;
+    let p = &phrases[i2];
+    let mut start = pos - n_near - p.tokens.len() as i64;
+    let mut stop = pos + n_near + prev.tokens.len() as i64;
+    if start < 0 {
+        start = 0;
+    }
+    if stop > doc.len() as i64 - p.tokens.len() as i64 {
+        stop = doc.len() as i64 - p.tokens.len() as i64;
+    }
+    let mut ii = start;
+    while ii <= stop {
+        if nm_phrase_match(p, doc, ii as usize) && nm_near_chain(dir, doc, ii, phrases, i2) {
+            return true;
+        }
+        ii += 1;
+    }
+    false
+}
+
+/// `nm_match_count` (fts3_test.c:117)
+fn nm_match_count(doc: &[Vec<u8>], phrases: &[NearPhrase], i_phrase: usize) -> i32 {
+    let p = &phrases[i_phrase];
+    let mut n_occ = 0;
+    let mut ii = 0i64;
+    while ii < doc.len() as i64 + 1 - p.tokens.len() as i64 {
+        if nm_phrase_match(p, doc, ii as usize)
+            && nm_near_chain(1, doc, ii, phrases, i_phrase)
+            && nm_near_chain(-1, doc, ii, phrases, i_phrase)
+        {
+            n_occ += 1;
+        }
+        ii += 1;
+    }
+    n_occ
+}
+
+/// The counting of `fts3_near_match_cmd` (fts3_test.c:146): per-phrase match counts.
+pub fn fts3_near_match_counts(doc: &[Vec<u8>], phrases: &[NearPhrase]) -> Vec<i32> {
+    (0..phrases.len()).map(|i| nm_match_count(doc, phrases, i)).collect()
+}
