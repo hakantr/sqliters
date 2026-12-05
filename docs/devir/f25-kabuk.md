@@ -126,3 +126,34 @@ Kalan (oncelik):
 3. VACUUM: `Pager::copy_pages_from` journal sayfa sayisi (yukaridaki gozlem) ve `begin_exclusive` (C: BeginTrans(pMain,2)) yerine
    su an `begin_write` kullaniliyor; ikisi de testlerde sorun cikarmadi.
 Arka plan kosusu kalmadi.
+
+## Oturum 3 (Y-10, Y-14, altyapı taşıma)
+
+Commitler (dal `f25-kabuk`):
+- `0d3b0548` Y-14: VACUUM'un son kopyası `Btree::copy_file` (sqlite3BtreeCopyFile) + `backup_one_page` (backupOnePage), `main` için
+  `begin_exclusive`. `Pager::copy_pages_from` silindi. `backup_finalize`: yeni sonun ötesindeki eski sayfalar yalnız
+  `pgszSrc<pgszDest` iken journal'a yazılır (backup.c:512-522); aksi halde dosya işlem sonunda kısalır (`PendingByteCopy.early_truncate`).
+  `commit_for_vacuum`/`VacuumFail` commit-hata kategorileri için duruyor.
+- `26938e39` Y-10: sqlite3VdbeHalt "özel hata" yolu (vdbeaux.c:3409-3436): okuyucu programda NOMEM/IOERR/INTERRUPT/FULL/TOOBIG ->
+  RollbackAll; deyim-journal bırakma hatası zorunlu RollbackAll; `DbSlot.reset_on_fault` (vdbe.c:9656) ile hata sonrası şema yeniden yükleme.
+- `e805f235` Taşıma (davranış değişmedi): `txn.rs`, `attach.rs`, `uri.rs`, `busy.rs`, `exec_ctx.rs` (engine.rs 30.7k -> 29.8k satır).
+
+Doğrulama:
+- d-3 (Y-10 + Y-14'ün ilk hali, 249 dosya) d20'ye karşı: tek gerileme vacuum3 ioerr (4 alt test, "malformed") -> pager düzeltmesiyle kapandı.
+- d-4 (düzeltilmiş yapı): vacuum3 2962/2962 pass, vacuum, vacuum2, backup, backup2 eşit; tkt-9d68c883 pass (101/101, d20'de 99/101).
+- DİKKAT: vacuum3 alt test sayısı d20'ye göre 3043 -> 2962 (C: 5979). Journal yazımı backupOnePage'e yaklaştığı için ioerr döngüsü
+  daha az işlemle bitiyor; hepsi geçiyor. Koordinatör "alt test kaybı" kuralı açısından değerlendirsin.
+- `cargo test -p sqliters-btree -p sqliters-pager` geçiyor; `-p sqliters-core --lib`: 367 geçti, 9 düştü (hepsi d19-cargo-fails.txt'te).
+- d-3'te pager düzeltmesinden önceki ikili vardı; fault ailesinin (walfault, pagerfault, savepoint6, ioerr, malloc...) tam yeniden
+  koşusu yapılmadı, yalnız vacuum/backup grubu. Önerilen: d21'den sonra ilgili aileyi bir kez daha koş.
+
+Kalan (öncelik sırasıyla):
+1. Yönlendirme taklitleri (lib.rs'ten çağrılanlar): `small_int_scalar_prefix_bound`, `prepares_vtab_scalar_projections`,
+   `simple_vtab_match_filter`, `mixed_collation_table_scan`, `prepares_engine_vtab_pattern`, `bound_view_partial_index`,
+   `is_main_rowid_view_update`, `streaming_vtab_cursor_keys`, cgen.rs `c_sorter_owns_rows`. Her biri C'nin programıyla
+   değiştirilip ilgili testlerle doğrulanacak.
+2. Eski yürütücüye dış kökler: window.rs (`eval_expr_pub`...), dml_c.rs (`CteStore`, `scalar_self_join_cte_columns`), compiler.rs,
+   vtab.rs'in `execute_internal_vtab_sql*`/`query_internal_vtab_sql` çağrıları. Bunlar bitince engine.rs/compiler.rs silinir.
+3. engine.rs ölü kod uyarıları (`VtabReadScan`, `LiveVtabSelect`, `StagedScalar*`, `MixedIndexWritePlan`, `FastSingleVtabOutcome::LiveVtab`,
+   `VtabScanStart::Planned`).
+4. Kaynak sayfa okuma farkı: VACUUM senaryosunda Rust 1270 okuma, C 969 (~300 fazla); vacuum3 işlem sayısı Rust 4095 / C 3781.
