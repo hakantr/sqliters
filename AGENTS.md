@@ -86,6 +86,7 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
 ### Uzun koşular (kullanıcı kararı, 2026-12-04)
 - 10 dakikayı aşan koşular araç zincirinin izlediği arka plan göreviyle başlatılır (Claude Code: Bash `run_in_background`). Böylece görünür olurlar ve bitince bildirim gelir. Tam Tcl koşusu ~70 dk, `cargo test --workspace` ~15 dk sürer.
 - İş `&`, `nohup` ya da `disown` ile koparılmaz. Sahipsiz arka plan işi bırakılmaz.
+- Bekleme döngüsü yazılmaz (`until …; do sleep …; done`, `while pgrep …`). Bitiş, izlenen arka plan görevinin bildirimiyle beklenir. 2026-12-05'te ajanların bıraktığı dokuz döngü 13 saate kadar açık kaldı; bazıları başka oturumların `cargo test`'ini bekliyordu. Koordinatör her ajan bitince `ps` ile ajandan süreç kalmadığını denetler.
 - Uzun koşudan önce ikililer dondurulur (`tools/c-ref/freeze.sh <etiket>` ya da `target/c-ref-runs/bin/<etiket>/`'e kopya). Koşu, derlediği ağacı kullanıyorsa o ağaç koşu bitene kadar değiştirilmez.
 - Paralel çalışmada derleme `nice -n 19 -j 4`, Tcl koşuları `JOBS=3` ile yapılır.
 
