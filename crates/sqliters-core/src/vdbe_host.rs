@@ -1093,7 +1093,6 @@ impl VdbeHost for MachineHost<'_> {
             }
         }
         if slot.btree.as_ref().is_some_and(|bt| bt.transaction_state() == TransactionState::Open) {
-            let inst = slot.schema_instance_id;
             let inner = &mut *self.inner;
             let bt = inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()).expect("checked");
             inner.busy_policy.retry_btree(bt, |b| b.begin_read())?;
