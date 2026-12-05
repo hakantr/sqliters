@@ -4,6 +4,7 @@
 pub mod closure;
 pub mod csv;
 pub mod explain;
+pub mod fts3;
 pub mod fts5;
 mod fts5_index;
 mod fts5_tokenize;
@@ -29,6 +30,7 @@ pub use fts5_unicode::{fts5_fold_for_testing, fts5_isalnum_for_testing};
 
 /// `FTS5_INSTTOKEN_SUBTYPE`: the subtype `fts5_insttoken()` gives its result.
 pub const FTS5_INSTTOKEN_SUBTYPE: u8 = 73;
+pub use fts3::Fts3Module;
 pub use closure::ClosureModule;
 pub use csv::CsvModule;
 pub use explain::ExplainModule;

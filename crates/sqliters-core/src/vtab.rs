@@ -349,6 +349,10 @@ impl VTabRegistry {
             internal_sql_depth: 0,
             shadow_scratch: Vec::new(),
         };
+        // sqlite3BuiltinExtensions: sqlite3Fts3Init comes before sqlite3Fts5Init
+        let (fts3, fts4) = sqliters_ext::Fts3Module::pair();
+        reg.register_module(Arc::new(fts3));
+        reg.register_module(Arc::new(fts4));
         reg.register_module(Arc::new(Fts5Module::new(Arc::clone(&fts5_aux))));
         reg.register_module(Arc::new(Fts5VocabModule::new(fts5_aux)));
         reg.register_module(Arc::new(RTreeModule::new_f32()));

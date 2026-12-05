@@ -98,6 +98,9 @@ fn is_core_sql_test(stem: &str) -> bool {
         .collect();
     CORE_SQL_FAMILIES.contains(&alpha_prefix.as_str())
         || stem.starts_with("fts5")
+        || stem.starts_with("fts3")
+        || stem.starts_with("fts4")
+        || stem == "e_fts3"
         || stem.starts_with("json")
         || stem.starts_with("vtab")
         || stem.starts_with("rtree")
