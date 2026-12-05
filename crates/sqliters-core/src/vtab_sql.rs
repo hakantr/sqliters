@@ -166,9 +166,16 @@ pub(crate) fn execute_internal_vtab_sql_impl(
 ) -> Result<usize> {
     ctx.db_set.vtab_registry_mut().internal_sql_depth += 1;
     let prepared_functions = std::mem::replace(&mut ctx.functions, ctx.current_functions);
-    let prepare = |ctx: &mut ExecContext<'_>, stmt: &Stmt| {
+    // (sqlite3_prepare_v3(..., SQLITE_PREPARE_NO_VTAB): build.c:442, 465 refuse a virtual table
+    // in C's generator; the statement runs with the flag too)
+    let _no_vtab = ordinary_only.then(|| {
+        crate::cgen::ModulePrepFlagsScope::enter(
+            u32::from(crate::cgen::module_prep_flags()) | sqliters_codegen::consts::SQLITE_PREPARE_NO_VTAB as u32,
+        )
+    });
+    let prepare = |ctx: &mut ExecContext<'_>, stmt: &Stmt, stmt_sql: &str| {
         if ordinary_only {
-            crate::vtab::validate_ordinary_vtab_statement(ctx, stmt).map_err(|e| {
+            crate::vdbe_host::module_statement_prepare_check(ctx, stmt_sql).map_err(|e| {
                 // RTree's persistent shadow statements return the result of sqlite3_reset
                 // from xUpdate without supplying the nested preparation message.
                 if e.code == ErrorCode::Error {
@@ -188,7 +195,7 @@ pub(crate) fn execute_internal_vtab_sql_impl(
     {
         crate::vtab::CachedSubSql::Empty => Ok(0),
         crate::vtab::CachedSubSql::Single(stmt_arc) => {
-            prepare(ctx, &stmt_arc)?;
+            prepare(ctx, &stmt_arc, sql)?;
             let prev_last_changes = ctx.runtime.last_changes;
             let prev_total_changes = ctx.runtime.total_changes;
             let prev_last_rowid = ctx.runtime.last_insert_rowid;
@@ -235,14 +242,14 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                 let Some(stmt) = opt_stmt else {
                     continue;
                 };
-                prepare(ctx, &stmt)?;
+                let stmt_sql = &sql[sql.len() - rest_before.len()..sql.len() - rest.len()];
+                prepare(ctx, &stmt, stmt_sql)?;
                 let prev_last_changes = ctx.runtime.last_changes;
                 let prev_total_changes = ctx.runtime.total_changes;
                 let prev_last_rowid = ctx.runtime.last_insert_rowid;
                 ctx.runtime.last_changes = 0;
                 // (sqlite3_exec(): each statement of the text is prepared and run on its own,
                 // C's program on the machine)
-                let stmt_sql = &sql[sql.len() - rest_before.len()..sql.len() - rest.len()];
                 let machine = if is_module_dml_or_query(&stmt) {
                     crate::vdbe_host::run_module_statement(ctx, stmt_sql, params)
                 } else {
