@@ -1,0 +1,443 @@
+diff --git a/crates/sqliters-tcltest/src/expr.rs b/crates/sqliters-tcltest/src/expr.rs
+index 878a3d24..96f9e2cb 100644
+--- a/crates/sqliters-tcltest/src/expr.rs
++++ b/crates/sqliters-tcltest/src/expr.rs
+@@ -715,8 +715,22 @@ impl<'a> ExprParser<'a, '_> {
+                 Ok(ExprVal::Str(out))
+             }
+             b'$' => {
++                let start = self.pos;
+                 let (val, nxt) = self.interp.subst_dollar(self.src, self.pos, eval)?;
+                 self.pos = nxt;
++                if eval {
++                    // (a variable operand is shimmered to a number, unless it is only
++                    // compared as a string)
++                    let rest = self.src[nxt..].trim_start();
++                    let string_op = ["eq", "ne", "in", "ni"].iter().any(|kw| {
++                        rest.strip_prefix(kw).is_some_and(|r| r.starts_with(|c: char| c.is_whitespace() || c == '"' || c == '{'))
++                    });
++                    let name = &self.src[start + 1..nxt];
++                    let name = name.strip_prefix('{').and_then(|n| n.strip_suffix('}')).unwrap_or(name);
++                    if !string_op && !name.contains(['$', '[']) {
++                        self.interp.shimmer_scalar_num(name);
++                    }
++                }
+                 Ok(str_to_expr_val(val))
+             }
+             b'[' => {
+diff --git a/crates/sqliters-tcltest/src/fts5_fixture.rs b/crates/sqliters-tcltest/src/fts5_fixture.rs
+index 000ab5b9..562a66b2 100644
+--- a/crates/sqliters-tcltest/src/fts5_fixture.rs
++++ b/crates/sqliters-tcltest/src/fts5_fixture.rs
+@@ -325,7 +325,7 @@ impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
+                 let value = TclScalar {
+                     text: text.clone(),
+                     bytearray: types.get(1).copied().unwrap_or(false),
+-                    canonical_list: false,
++                    canonical_list: false, num: 0,
+                 };
+                 self.context.set_auxdata(Box::new(value));
+                 Ok(String::new())
+diff --git a/crates/sqliters-tcltest/src/harness.rs b/crates/sqliters-tcltest/src/harness.rs
+index eb73aa88..8354fe51 100644
+--- a/crates/sqliters-tcltest/src/harness.rs
++++ b/crates/sqliters-tcltest/src/harness.rs
+@@ -1802,6 +1802,8 @@ impl SqliteTestHost {
+         sqliters_core::set_dbpage_vtab_enabled(true);
+         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
+         sqliters_types::set_fts3_options(true, false, false, true);
++        // ... and SQLITE_ENABLE_FTS5, _RTREE, _DBSTAT_VTAB and _MATH_FUNCTIONS.
++        sqliters_types::set_ext_options(true, true, true, true);
+         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
+         sqliters_core::set_extra_schema_checks(true);
+         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
+@@ -5829,7 +5831,9 @@ pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<
+         Ok(value) if value.bytearray || name.starts_with('@') => {
+             Value::Blob(value.text.chars().map(|ch| ch as u8).collect())
+         }
+-        Ok(value) => tcl_string_to_sqlite_value(&value.text),
++        // dbPrepareAndBind: an `int` / `wideInt` object binds an integer, a `double` object a real
++        // and any other object its string as text
++        Ok(value) => tcl_scalar_to_sqlite_value(&value.text, value.num),
+         Err(_) => Value::Null,
+     })
+ }
+@@ -5859,7 +5863,7 @@ fn bind_tcl_sql_parameters(stmt: &mut Statement, interp: &mut TclInterp, db_id:
+                     let value = if raw_param.starts_with('@') || interp.last_result_is_bytearray {
+                         Value::Blob(r.chars().map(|ch| ch as u8).collect())
+                     } else {
+-                        tcl_string_to_sqlite_value(&r)
++                        tcl_scalar_to_sqlite_value(&r, interp.last_result_num)
+                     };
+                     if let Err(err) = stmt.bind(pidx, value)
+                         && err.code != ErrorCode::TooBig
+@@ -9590,6 +9594,7 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
+                     }
+                 }
+                 interp.last_result_is_bytearray = value.bytearray;
++                interp.last_result_num = value.num;
+                 return Ok(value.text);
+             }
+             if flat {
+@@ -11209,7 +11214,7 @@ impl Drop for TclFunctionDestructor {
+             if let Ok(text) = interp.eval(&self.0) {
+                 FUNCTION_DESTRUCTOR_RESULTS.with(|stack| {
+                     if let Some(slot) = stack.borrow_mut().last_mut() {
+-                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false });
++                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false, num: 0 });
+                     }
+                 });
+             }
+@@ -12130,10 +12135,27 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
+         TclScalar {
+             text: bytes.iter().copied().map(char::from).collect(),
+             bytearray: true,
+-            canonical_list: false,
++            canonical_list: false, num: 0,
+         }
+     } else {
+-        value_to_tcl_str(value, nullvalue).into()
++        // (dbEvalColumnValue: an INTEGER column is a wide-int object, a REAL one a double)
++        let mut scalar: TclScalar = value_to_tcl_str(value, nullvalue).into();
++        scalar.num = match value {
++            Value::Integer(_) => 1,
++            Value::Real(_) => 2,
++            _ => 0,
++        };
++        scalar
++    }
++}
++
++/// tclsqlite.c dbPrepareAndBind (1517-1545): the value bound for a Tcl object with the numeric
++/// representation `num` (see `TclScalar::num`).
++fn tcl_scalar_to_sqlite_value(s: &str, num: u8) -> Value {
++    match num {
++        1 => parse_tcl_int(s.trim()).map_or_else(|| Value::Text(s.to_string()), Value::Integer),
++        2 => parse_tcl_float(s.trim()).map_or_else(|| Value::Text(s.to_string()), Value::real),
++        _ => Value::Text(s.to_string()),
+     }
+ }
+ 
+diff --git a/crates/sqliters-tcltest/src/interp.rs b/crates/sqliters-tcltest/src/interp.rs
+index e5659ede..0f47a68c 100644
+--- a/crates/sqliters-tcltest/src/interp.rs
++++ b/crates/sqliters-tcltest/src/interp.rs
+@@ -49,11 +49,14 @@ pub(crate) struct TclScalar {
+     /// `text` is a canonical list that `lappend` built (`format_list` of its own elements):
+     /// appending to it does not need the list parsed again.
+     pub(crate) canonical_list: bool,
++    /// The Tcl internal representation the value object has: 0 none (a pure string), 1 `int` /
++    /// `wideInt`, 2 `double`. dbPrepareAndBind (tclsqlite.c:1517) binds a `$var` by it.
++    pub(crate) num: u8,
+ }
+ 
+ impl From<String> for TclScalar {
+     fn from(text: String) -> Self {
+-        Self { text, bytearray: false, canonical_list: false }
++        Self { text, bytearray: false, canonical_list: false, num: 0 }
+     }
+ }
+ 
+@@ -489,6 +492,11 @@ pub struct TclInterp<'scope> {
+     pub script_path: String,
+     pub subprocess_mode: bool,
+     pub last_result_is_bytearray: bool,
++    /// The numeric representation (see `TclScalar::num`) of the last result when it is a single
++    /// object (`$var`, `[cmd]`): what `last_result_is_bytearray` is for byte arrays.
++    pub last_result_num: u8,
++    /// `TclScalar::num` of the words of the command being dispatched (index 0 = the command).
++    cur_word_nums: Vec<u8>,
+     /// The next `eval` is a loop body: its last command's result is dropped by the loop.
+     discard_next_eval: bool,
+     /// The command being dispatched has its result dropped (see `cmd_append`).
+@@ -557,6 +565,8 @@ impl<'scope> TclInterp<'scope> {
+             script_path: String::new(),
+             subprocess_mode: false,
+             last_result_is_bytearray: false,
++            last_result_num: 0,
++            cur_word_nums: Vec::new(),
+             discard_next_eval: false,
+             discard_result: false,
+             numeric_reps: None,
+@@ -598,6 +608,8 @@ impl<'scope> TclInterp<'scope> {
+         std::mem::swap(&mut self.script_path, &mut other.script_path);
+         std::mem::swap(&mut self.subprocess_mode, &mut other.subprocess_mode);
+         std::mem::swap(&mut self.last_result_is_bytearray, &mut other.last_result_is_bytearray);
++        std::mem::swap(&mut self.last_result_num, &mut other.last_result_num);
++        std::mem::swap(&mut self.cur_word_nums, &mut other.cur_word_nums);
+         std::mem::swap(&mut self.numeric_reps, &mut other.numeric_reps);
+         std::mem::swap(&mut self.literal_vars, &mut other.literal_vars);
+         std::mem::swap(&mut self.shimmered_literals, &mut other.shimmered_literals);
+@@ -675,6 +687,8 @@ impl<'scope> TclInterp<'scope> {
+             script_path: String::new(),
+             subprocess_mode: false,
+             last_result_is_bytearray: false,
++            last_result_num: 0,
++            cur_word_nums: Vec::new(),
+             discard_next_eval: false,
+             discard_result: false,
+             numeric_reps: None,
+@@ -762,6 +776,32 @@ impl<'scope> TclInterp<'scope> {
+         (frame_idx, name)
+     }
+ 
++    /// A variable used as a number (`expr {$x + 1}`) gets the integer or double representation
++    /// of its object (Tcl_GetWideIntFromObj / Tcl_GetDoubleFromObj shimmer the object that
++    /// the variable holds).
++    pub(crate) fn shimmer_scalar_num(&mut self, raw_name: &str) {
++        let (is_global, base, idx) = self.parse_var_ref(raw_name);
++        let start_frame = if is_global { 0 } else { self.current_frame };
++        let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
++        let Some(frame) = self.frames.get_mut(fidx) else { return };
++        let scalar = match (frame.vars.get_mut(&bname), idx) {
++            (Some(VarSlot::Scalar(v)), None) => v,
++            (Some(VarSlot::Array(map)), Some(k)) => match map.entries.get_mut(k) {
++                Some(entry) => &mut entry.value,
++                None => return,
++            },
++            _ => return,
++        };
++        if scalar.num == 0 && !scalar.bytearray {
++            let t = scalar.text.trim();
++            if crate::expr::parse_tcl_int(t).is_some() {
++                scalar.num = 1;
++            } else if crate::expr::parse_tcl_float(t).is_some_and(f64::is_finite) {
++                scalar.num = 2;
++            }
++        }
++    }
++
+     pub fn get_var(&self, raw_name: &str) -> Result<String, String> {
+         self.get_scalar(raw_name).map(|value| value.text)
+     }
+@@ -1110,6 +1150,7 @@ impl<'scope> TclInterp<'scope> {
+             // Parse words of a single command
+             let mut words: Vec<String> = Vec::new();
+             let mut bytearrays = Vec::new();
++            let mut word_nums: Vec<u8> = Vec::new();
+             let mut last_word_literal = false;
+             while i < len {
+                 // Skip horizontal whitespace (and backslash-newline)
+@@ -1140,7 +1181,15 @@ impl<'scope> TclInterp<'scope> {
+                 }
+ 
+                 let word_start = i;
++                self.last_result_num = 0;
+                 let (word, next_i, bytearray) = self.parse_word(script, i)?;
++                // (a word that is a single `$var` / `[cmd]` is that object, with its
++                // representation)
++                let word_num = if is_single_substitution(script.get(word_start..next_i).unwrap_or("")) {
++                    self.last_result_num
++                } else {
++                    0
++                };
+                 let literal_word = script.get(word_start..next_i)
+                     .is_some_and(|raw| raw.starts_with('{') || !raw.contains(['$', '[']));
+                 i = next_i;
+@@ -1148,9 +1197,11 @@ impl<'scope> TclInterp<'scope> {
+                     let items = parse_list(&word).map_err(TclControl::Error)?;
+                     words.extend(items);
+                     bytearrays.resize(words.len(), false);
++                    word_nums.resize(words.len(), 0);
+                 } else {
+                     words.push(word);
+                     bytearrays.push(bytearray);
++                    word_nums.push(word_num);
+                 }
+                 last_word_literal = literal_word && !expand;
+             }
+@@ -1172,6 +1223,7 @@ impl<'scope> TclInterp<'scope> {
+                 // (the result of a command that is not the last of the script, or of the last
+                 // one of a loop body, is dropped: `append` need not build it)
+                 self.discard_result = body_discards || script_has_more_commands(bytes, i);
++                self.cur_word_nums = word_nums;
+                 let dispatched = self.dispatch_command_with_types(&words, &bytearrays);
+                 self.discard_result = false;
+                 last_result = dispatched?;
+@@ -1330,6 +1382,7 @@ impl<'scope> TclInterp<'scope> {
+     fn subst_scalar_var(&mut self, name: &str) -> TclResult<String> {
+         let value = self.get_scalar(name).map_err(TclControl::Error)?;
+         self.last_result_is_bytearray = value.bytearray;
++        self.last_result_num = value.num;
+         Ok(value.text)
+     }
+ 
+@@ -1505,7 +1558,10 @@ impl<'scope> TclInterp<'scope> {
+         let cmd = raw_cmd.strip_prefix("::").unwrap_or(raw_cmd);
+         let args = &words[1..];
+         let arg_types = bytearrays.get(1..).unwrap_or_default();
++        let arg_nums = std::mem::take(&mut self.cur_word_nums);
++        let arg_nums = arg_nums.get(1..).unwrap_or_default().to_vec();
+         self.last_result_is_bytearray = false;
++        self.last_result_num = 0;
+ 
+         if self.scoped_command.as_ref().is_some_and(|command| {
+             command.accepts(cmd) && (command.shadows_script_command() || !self.procs.contains_key(cmd))
+@@ -1519,7 +1575,7 @@ impl<'scope> TclInterp<'scope> {
+         // 1. User/tester.tcl defined procs take precedence over built-ins when overridden
+         //    (e.g., `proc puts` in tester.tcl!)
+         if let Some(proc_def) = self.procs.get(cmd).cloned() {
+-            return self.call_proc(cmd, &proc_def, args, arg_types);
++            return self.call_proc(cmd, &proc_def, args, arg_types, &arg_nums);
+         }
+ 
+         // 2. Host commands (`sqlite3`, `db`, `do_test`, `hexio_*`, etc.)
+@@ -1538,7 +1594,7 @@ impl<'scope> TclInterp<'scope> {
+         };
+ 
+         match target {
+-            "set" => self.cmd_set(args, arg_types),
++            "set" => self.cmd_set(args, arg_types, &arg_nums),
+             "unset" | "unset_nocomplain" => self.cmd_unset(target == "unset_nocomplain", args),
+             "incr" => {
+                 if let Some(var) = args.first() {
+@@ -1550,6 +1606,7 @@ impl<'scope> TclInterp<'scope> {
+                     }
+                 }
+                 let out = self.cmd_incr(args)?;
++                self.last_result_num = 1;
+                 if let Some(reps) = self.numeric_reps.as_mut() {
+                     reps.insert(out.clone(), false);
+                 }
+@@ -1588,6 +1645,11 @@ impl<'scope> TclInterp<'scope> {
+                 // (expr's result is a new number or string object, never a byte array)
+                 self.last_result_is_bytearray = false;
+                 let out = val.to_tcl_string();
++                self.last_result_num = match val {
++                    crate::expr::ExprVal::Int(_) => 1,
++                    crate::expr::ExprVal::Float(_) => 2,
++                    crate::expr::ExprVal::Str(_) => 0,
++                };
+                 if let Some(reps) = self.numeric_reps.as_mut() {
+                     match val {
+                         crate::expr::ExprVal::Int(_) => { reps.insert(out.clone(), false); }
+@@ -1613,6 +1675,7 @@ impl<'scope> TclInterp<'scope> {
+             "llength" => {
+                 let items = parse_list(args.first().map_or("", String::as_str))
+                     .map_err(TclControl::Error)?;
++                self.last_result_num = 1;
+                 Ok(items.len().to_string())
+             }
+             "lindex" => self.cmd_lindex(args),
+@@ -1671,7 +1734,7 @@ impl<'scope> TclInterp<'scope> {
+         }
+     }
+ 
+-    fn call_proc(&mut self, _name: &str, proc_def: &TclProc, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
++    fn call_proc(&mut self, _name: &str, proc_def: &TclProc, args: &[String], bytearrays: &[bool], nums: &[u8]) -> TclResult<String> {
+         let mut frame = CallFrame::default();
+         let min_args = proc_def
+             .params
+@@ -1694,6 +1757,7 @@ impl<'scope> TclInterp<'scope> {
+                 text: val,
+                 bytearray: bytearrays.get(i).copied().unwrap_or(false),
+                 canonical_list: false,
++                num: if args.get(i).is_some() { nums.get(i).copied().unwrap_or(0) } else { 0 },
+             }));
+         }
+ 
+@@ -1738,19 +1802,21 @@ impl<'scope> TclInterp<'scope> {
+     // Individual Built-in Commands
+     // -------------------------------------------------------------------------
+ 
+-    fn cmd_set(&mut self, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
++    fn cmd_set(&mut self, args: &[String], bytearrays: &[bool], nums: &[u8]) -> TclResult<String> {
+         let value = match args {
+             [name] => self.get_scalar(name),
+             [name, text] => self.set_scalar(name, TclScalar {
+                 text: text.clone(),
+                 bytearray: bytearrays.get(1).copied().unwrap_or(false),
+                 canonical_list: false,
++                num: nums.get(1).copied().unwrap_or(0),
+             }),
+             _ => return Err(TclControl::Error(
+                 "wrong # args: should be \"set varName ?newValue?\"".to_string(),
+             )),
+         }.map_err(TclControl::Error)?;
+         self.last_result_is_bytearray = value.bytearray;
++        self.last_result_num = value.num;
+         Ok(value.text)
+     }
+ 
+@@ -1795,7 +1861,10 @@ impl<'scope> TclInterp<'scope> {
+         let next = cur.checked_add(delta)
+             .ok_or_else(|| TclControl::Error("integer value too large to represent".to_owned()))?
+             .to_string();
+-        self.set_var(&args[0], next).map_err(TclControl::Error)
++        // (the result of incr is an integer object)
++        self.set_scalar(&args[0], TclScalar { text: next, bytearray: false, canonical_list: false, num: 1 })
++            .map(|value| value.text)
++            .map_err(TclControl::Error)
+     }
+ 
+     fn cmd_append(&mut self, args: &[String]) -> TclResult<String> {
+@@ -1840,6 +1909,7 @@ impl<'scope> TclInterp<'scope> {
+                     scalar.text.push_str(part);
+                 }
+                 scalar.canonical_list = false;
++                scalar.num = 0;
+                 true
+             }
+             _ => false,
+@@ -1867,7 +1937,7 @@ impl<'scope> TclInterp<'scope> {
+             }
+             Err(_) => format_list(&args[1..]),
+         };
+-        self.set_scalar(&args[0], TclScalar { text: formatted, bytearray: false, canonical_list: true })
++        self.set_scalar(&args[0], TclScalar { text: formatted, bytearray: false, canonical_list: true, num: 0 })
+             .map(|value| value.text)
+             .map_err(TclControl::Error)
+     }
+@@ -2382,7 +2452,7 @@ impl<'scope> TclInterp<'scope> {
+             && !var_name.is_empty()
+         {
+             let bytearray = matches!(code, 0 | 2) && self.last_result_is_bytearray;
+-            self.set_scalar(var_name, TclScalar { text: val, bytearray, canonical_list: false })
++            self.set_scalar(var_name, TclScalar { text: val, bytearray, canonical_list: false, num: 0 })
+                 .map_err(TclControl::Error)?;
+         }
+         self.last_result_is_bytearray = false;
+@@ -6198,6 +6268,43 @@ fn tcl_remove_dir_all(p: &std::path::Path) -> std::io::Result<()> {
+ 
+ /// Whether a command follows at or after `i` in the script `bytes` (not just separators and
+ /// comments).
++/// Whether the source text of a word is exactly one `$var` or one `[cmd]` substitution, so that
++/// the word's value is that object itself (Tcl keeps its internal representation).
++fn is_single_substitution(raw: &str) -> bool {
++    let b = raw.as_bytes();
++    match b.first() {
++        Some(b'$') => {
++            let rest = &raw[1..];
++            if let Some(inner) = rest.strip_prefix('{') {
++                return inner.strip_suffix('}').is_some_and(|n| !n.contains('}'));
++            }
++            let name_len = rest.bytes().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':')).count();
++            if name_len == 0 {
++                return false;
++            }
++            let tail = &rest[name_len..];
++            tail.is_empty() || (tail.starts_with('(') && tail.ends_with(')') && !tail.contains(['$', '[']))
++        }
++        Some(b'[') => {
++            let mut depth = 0usize;
++            for (k, c) in b.iter().enumerate() {
++                match c {
++                    b'[' => depth += 1,
++                    b']' => {
++                        depth -= 1;
++                        if depth == 0 {
++                            return k + 1 == b.len();
++                        }
++                    }
++                    _ => {}
++                }
++            }
++            false
++        }
++        _ => false,
++    }
++}
++
+ fn script_has_more_commands(bytes: &[u8], mut i: usize) -> bool {
+     let len = bytes.len();
+     loop {
