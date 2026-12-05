@@ -166,4 +166,4 @@ Sıra önerisi aynı: unionvtab (11 test), amatch/spellfix, tryeval (Tcl; `regis
 
 ## Doğrulama (tur 4)
 - Tcl (taban-c.tsv, bb144c77): aile koşusu `ref-d-fam` (75 dosya: rtree*, fts5corrupt*, fts5 aux/misc/config/...): hiçbir dosya koord-m5'ten kötü değil; rtreefuzz001 8/8 (C 10: geopoly), fts5corrupt3 2019/2021 (32.1, 83.1: btree, diğer ajan), fts5corrupt5 36/38 (11.3, 14.1). `ref-d-inc3/4` incrblob ailesi + incrblob geçen 27 dosya. session: `ref-d-sess`.
-- cargo test: bkz. rapor.
+- cargo test --workspace: koord-m5-cargo-fails.txt (63) + 10 group65 tarih testi dışında yeni başarısızlık yok, tek ek: `view::test_view` + `phase3_non_trigger_sections_of_ignored_phase3_tcl_suites` (view-33.2/33.3 "nested too deep": C bb144c7, core/diğer ajan alanı, bu turda değişmedi).
