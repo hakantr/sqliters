@@ -910,6 +910,11 @@ impl NonRoot {
         put2(d, 3, n_cell);
         put2(d, 5, p_data);
         d[7] = 0;
+        if self.secure {
+            // "if( pPg->pBt->btsFlags & BTS_FAST_SECURE ){ memset(pCellptr, 0, pData - pCellptr);
+            // }" (btree.c:7753): the stale content of the unallocated gap
+            d[cellptr..p_data].fill(0);
+        }
         Ok(())
     }
 
