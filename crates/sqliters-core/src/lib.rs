@@ -19,7 +19,6 @@ pub(crate) mod ast_walk;
 pub(crate) mod exec_ctx;
 pub(crate) mod driver;
 pub(crate) mod journal;
-pub(crate) mod lease_roots;
 pub(crate) mod stmt_class;
 pub(crate) mod vtab_calls;
 pub(crate) mod vtab_sql;
@@ -108,7 +107,6 @@ use crate::busy::{BusyPolicy};
 
 use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transaction, release_savepoint_op, rollback_all_databases};
 
-use crate::lease_roots::{LeaseCursorSpec, collect_select_referenced_roots};
 
 use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_incremental_vacuum_limit, stmt_loads_schema_on_prepare, stmt_requires_schema};
 
@@ -975,11 +973,6 @@ pub(crate) struct ActiveLease {
     /// sub-programs, opens a write cursor on (`vdbeProgramOpensWriter`): set for a statement
     /// that runs C's program
     pub(crate) write_roots: Vec<(usize, u32)>,
-}
-
-#[inline]
-fn push_unique_instance(dst: &mut SmallInstVec, id: SchemaInstanceId) {
-    dst.push_unique(id);
 }
 
 #[inline]
@@ -8048,7 +8041,7 @@ impl PreparedReadSchemas {
     ) -> Option<Self> {
         use sqliters_syntax::{JoinConstraint, JoinType};
 
-        let stmt @ Stmt::Select(select) = artifacts.stmt.as_ref()? else {
+        let Stmt::Select(select) = artifacts.stmt.as_ref()? else {
             return None;
         };
         let SelectCore::Select { from: Some(from), .. } = &select.body.head else {
@@ -8114,12 +8107,7 @@ impl PreparedReadSchemas {
             return None;
         }
         // An interpreter join uses these same cursor roots when it starts the reads.
-        let execution_mask = artifacts.read_db_mask(machine).unwrap_or_else(|| {
-            prepared_read_roots(stmt, artifacts.requires_schema, db_set).iter().fold(0, |mask, spec| {
-                let db = spec.db_id();
-                mask | (1 << db.index())
-            })
-        });
+        let execution_mask = artifacts.read_db_mask(machine)?;
         if execution_mask != mask {
             return None;
         }
@@ -8355,14 +8343,6 @@ fn refused_read_fallback(
     };
     artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
     Ok(Some((artifacts, program)))
-}
-
-fn prepared_read_roots(stmt: &Stmt, requires_schema: bool, db_set: &DatabaseSet) -> Vec<LeaseCursorSpec> {
-    if !requires_schema && matches!(stmt, Stmt::Select(_)) {
-        Vec::new()
-    } else {
-        collect_select_referenced_roots(stmt, db_set)
-    }
 }
 
 /// A step of a statement that has no program of C's to run (the core's executor ran these;
@@ -13026,29 +13006,7 @@ impl Statement {
             StmtCategory::Read => {
                 // (see the Write branch: the read transaction work before a program runs is not
                 // the core's execution)
-                let mut started_here = SmallInstVec::new();
                 let mut read_instances = SmallInstVec::new();
-
-                let cleanup_started_reads =
-                    |inner: &mut ConnectionInner, started: &[SchemaInstanceId]| {
-                        if !inner.in_user_btree_tx && inner.is_autocommit() {
-                            let sum = inner.activity.summary_excluding(hid, &inner.db_set);
-                            let active = sum.other_read_db_mask | sum.other_write_db_mask;
-                            for &inst in started {
-                                if let Some(db_id) = inner.db_set.find_db_id_by_instance(inst) {
-                                    let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
-                                    if (active & bit) == 0
-                                        && sum.other_writers == 0
-                                        && let Some(slot) = inner.db_set.slot_mut(db_id)
-                                        && let Some(ref mut bt) = slot.btree
-                                        && bt.transaction_state() == TransactionState::Read
-                                    {
-                                        let _ = bt.end_read_if_unused();
-                                    }
-                                }
-                            }
-                        }
-                    };
 
                 // If any virtual table has buffered in-tx writes, flush them before a `Read`
                 // statement executes so direct shadow-table queries or VDBE reads see fresh rows.
@@ -13068,7 +13026,6 @@ impl Statement {
                 // Check both mapped and interpreted reads. Only the connection's default
                 // interrupt flag can be cleared when starting an idle statement.
                 if let Err(e) = inner.check_any_interrupted() {
-                    cleanup_started_reads(inner, &started_here);
                     self.lifecycle = StatementLifecycle::Halted {
                         last_error: Some(e.clone()),
                     };
@@ -13083,8 +13040,7 @@ impl Statement {
                 {
                     let enc = inner.effective_encoding();
                     if let Err(e) = inner.db_set.ensure_temp_open(enc, inner.writable_schema) {
-                        cleanup_started_reads(inner, &started_here);
-                        self.lifecycle = StatementLifecycle::Halted {
+                            self.lifecycle = StatementLifecycle::Halted {
                             last_error: Some(e.clone()),
                         };
                         return Err(e);
@@ -13094,139 +13050,6 @@ impl Statement {
                 // vdbe.c OP_Transaction begins the read transactions of the program
                 // (`MachineHost::begin_read_trans`); a program the machine does not run has no
                 // transaction to begin.
-                let mut specs = if self.c_machine.is_some() {
-                    Vec::new()
-                } else {
-                    prepared_read_roots(
-                        self.stmt.as_ref().expect("non-empty statement"),
-                        self.requires_schema,
-                        &inner.db_set,
-                    )
-                };
-                for spec in &specs {
-                    let db_id = spec.db_id();
-                    let Some(inst) = inner
-                        .db_set
-                        .slot(db_id)
-                        .filter(|s| s.btree.is_some())
-                        .map(|s| s.schema_instance_id)
-                    else {
-                        continue;
-                    };
-                    let is_open = inner
-                        .db_set
-                        .slot(db_id)
-                        .unwrap()
-                        .btree
-                        .as_ref()
-                        .unwrap()
-                        .transaction_state()
-                        == TransactionState::Open;
-                    if is_open {
-                        let res = {
-                            let bt = inner
-                                .db_set
-                                .slot_mut(db_id)
-                                .unwrap()
-                                .btree
-                                .as_mut()
-                                .unwrap();
-                            inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-                        };
-                        if let Err(e) = res {
-                            cleanup_started_reads(inner, &started_here);
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            };
-                            return Err(e);
-                        }
-                        push_unique_instance(&mut started_here, inst);
-                    }
-                    push_unique_instance(&mut read_instances, inst);
-                }
-
-                if !read_instances.is_empty() && self.requires_schema {
-                    if let Err(e) = inner.refresh_open_tx_schemas() {
-                        cleanup_started_reads(inner, &started_here);
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
-                    if self.needs_reprepare(inner) {
-                        if self.mode == PrepareMode::V1 {
-                            cleanup_started_reads(inner, &started_here);
-                            let err =
-                                SqliteError::new(ErrorCode::Schema, "database schema has changed");
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(err.clone()),
-                            };
-                            return Err(err);
-                        }
-                        if let Err(e) = self.reprepare_in_open_tx(inner) {
-                            cleanup_started_reads(inner, &started_here);
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            };
-                            return Err(e);
-                        }
-                        if self.category != Some(StmtCategory::Read) {
-                            cleanup_started_reads(inner, &started_here);
-                            return self.start_execution_in_session(hid, shared, inner);
-                        }
-                        specs = if self.c_machine.is_some() {
-                            Vec::new()
-                        } else {
-                            prepared_read_roots(
-                                self.stmt.as_ref().expect("non-empty statement"),
-                                self.requires_schema,
-                                &inner.db_set,
-                            )
-                        };
-                        for spec in &specs {
-                            let db_id = spec.db_id();
-                            let Some(inst) = inner
-                                .db_set
-                                .slot(db_id)
-                                .filter(|s| s.btree.is_some())
-                                .map(|s| s.schema_instance_id)
-                            else {
-                                continue;
-                            };
-                            let is_open = inner
-                                .db_set
-                                .slot(db_id)
-                                .unwrap()
-                                .btree
-                                .as_ref()
-                                .unwrap()
-                                .transaction_state()
-                                == TransactionState::Open;
-                            if is_open {
-                                let res = {
-                                    let bt = inner
-                                        .db_set
-                                        .slot_mut(db_id)
-                                        .unwrap()
-                                        .btree
-                                        .as_mut()
-                                        .unwrap();
-                                    inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-                                };
-                                if let Err(e) = res {
-                                    cleanup_started_reads(inner, &started_here);
-                                    self.lifecycle = StatementLifecycle::Halted {
-                                        last_error: Some(e.clone()),
-                                    };
-                                    return Err(e);
-                                }
-                                push_unique_instance(&mut started_here, inst);
-                            }
-                            push_unique_instance(&mut read_instances, inst);
-                        }
-                    }
-                }
-
                 if !inner.is_autocommit()
                     && (!read_instances.is_empty() || inner.db_set.any_in_transaction())
                 {
@@ -13252,71 +13075,7 @@ impl Statement {
                     }
                 }
 
-                let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> =
-                    Vec::with_capacity(specs.len());
-                for spec in specs {
-                    match spec {
-                        LeaseCursorSpec::ReadTransaction(_) => {}
-                        LeaseCursorSpec::Table(db_id, root) => {
-                            let Some(slot) = inner.db_set.slot_mut(db_id) else {
-                                continue;
-                            };
-                            let inst = slot.schema_instance_id;
-                            let Some(ref mut bt) = slot.btree else {
-                                continue;
-                            };
-                            let page_cnt = bt.pager().page_count();
-                            let cid = bt.open_table_cursor(root, false);
-                            if page_cnt >= root
-                                && let Err(e) = bt.cursor_first(cid)
-                            {
-                                lease_cursors.push((inst, cid));
-                                let _ = inner.finish_activity(
-                                    hid,
-                                    ActivityFinish::ReadAborted {
-                                        lease_cursors,
-                                        read_instances,
-                                    },
-                                    shared,
-                                );
-                                self.lifecycle = StatementLifecycle::Halted {
-                                    last_error: Some(e.clone()),
-                                };
-                                return Err(e);
-                            }
-                            lease_cursors.push((inst, cid));
-                        }
-                        LeaseCursorSpec::Index(db_id, root, orders) => {
-                            let Some(slot) = inner.db_set.slot_mut(db_id) else {
-                                continue;
-                            };
-                            let inst = slot.schema_instance_id;
-                            let Some(ref mut bt) = slot.btree else {
-                                continue;
-                            };
-                            let page_cnt = bt.pager().page_count();
-                            let cid = bt.open_index_cursor(root, orders, false);
-                            if page_cnt >= root
-                                && let Err(e) = bt.cursor_first(cid)
-                            {
-                                lease_cursors.push((inst, cid));
-                                let _ = inner.finish_activity(
-                                    hid,
-                                    ActivityFinish::ReadAborted {
-                                        lease_cursors,
-                                        read_instances,
-                                    },
-                                    shared,
-                                );
-                                self.lifecycle = StatementLifecycle::Halted {
-                                    last_error: Some(e.clone()),
-                                };
-                                return Err(e);
-                            }
-                            lease_cursors.push((inst, cid));
-                        }
-                    }
-                }
+                let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> = Vec::new();
 
                 // Diagnostic switch SQLITERS_VDBE_EXEC: the statement runs on the port of C's
                 // virtual machine, one row per step.

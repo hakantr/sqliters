@@ -5,17 +5,8 @@
 
 use std::sync::Arc;
 
-use sqliters_syntax::{
-    SelectStmt, Stmt, parse_one,
-};
-use sqliters_types::{
-    DatabaseId, ErrorCode, Result, SqliteError, Value,
-};
-
-use crate::schema::{
-    ViewSchema, fix_permanent_view_select,
-    validate_view_no_parameters,
-};
+use sqliters_syntax::{Stmt, parse_one};
+use sqliters_types::{ErrorCode, Result, SqliteError, Value};
 
 use crate::exec_ctx::*;
 
@@ -404,16 +395,4 @@ pub(crate) fn quote_shadow_ident(ident: &str) -> String {
 // Relational SELECT Engine (Joins, CTEs, Aggregates, Compounds, Subqueries)
 // ============================================================================
 
-pub(crate) fn prepare_fixed_view_select(
-    db_id: DatabaseId,
-    schema_name: &str,
-    view: &ViewSchema,
-) -> Result<SelectStmt> {
-    validate_view_no_parameters(&view.select)?;
-    if db_id != DatabaseId::TEMP {
-        fix_permanent_view_select(&view.name, schema_name, &view.select)
-    } else {
-        Ok(view.select.clone())
-    }
-}
 
