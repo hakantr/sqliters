@@ -88,7 +88,7 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 | Worktree | Dal | İş | Devir notu | Durum (2026-12-05) |
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d20 koşuyor |
-| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: VACUUM portu (`sqlite3RunVacuum`), Y-10 (NOMEM'de geri alma), altyapının engine.rs'ten taşınması ve motor dosyalarının silinmesi | `docs/devir/f25-kabuk.md` | Ajan A3 çalışıyor (2. tur 42745ac: kalıcı modül deyimleri, blob G/Ç; d20'den sonra birleştirilecek) |
+| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: Y-10 (NOMEM'de işlemin tamamen geri alınması), Y-14 (VACUUM'un son kopyası backup.c yoluyla, dışlayıcı BEGIN), altyapının engine.rs'ten taşınması | `docs/devir/f25-kabuk.md` | Ajan A4 çalışıyor. 3. tur (VACUUM portu 4d6a129, eski VACUUM kodunun silinmesi 343f732) koordinatör doğrulamasında, d21'den sonra birleştirilecek |
 | `/home/hakan/github/sqliters-wt` | `ajan-tcl` | testfixture: Y-12 artığı (G/Ç hatasında `lastErrno`, uyarılar), quota, ext/misc uzantıları, `-mxpathname`, nolock/immutable URI | `docs/devir/ajan-tcl.md` | Ajan B4 çalışıyor |
 | (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): `bind_text`/`bind_blob` NOMEM'i, PmaReader kuyruğu, kullanıcı aggregate bağlamı, faultsim toplamlarının yeniden ölçümü | `docs/devir/bellek-butce.md` | 3. tur bitti, birleştirildi (3f5cd52); yuva boşalınca devam |
 
