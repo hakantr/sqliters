@@ -485,8 +485,16 @@ impl Eval {
         let mut p1 = 0usize;
         let mut p2 = 0usize;
         let pl = std::mem::take(poslist);
-        let res = poslist_near_merge(&mut out, n_param1, n_param2, &pl, &mut p1, &phrase.poslist, &mut p2);
-        if res {
+        let (res, merged) = poslist_near_merge(&mut out, n_param1, n_param2, &pl, &mut p1, &phrase.poslist, &mut p2);
+        if res && !merged {
+            // fts3PoslistMerge returned FTS_CORRUPT_VTAB (ignored by fts3PoslistNearMerge) before
+            // "*pp = p": pOut did not move, so nNew = -1 and nList stays, but the bytes it had
+            // written went over the phrase's own list (fts3.c:5383, in-place output)
+            let n = out.len().min(phrase.poslist.len());
+            phrase.poslist[..n].copy_from_slice(&out[..n]);
+            *poslist = phrase.poslist.clone();
+            *n_token = phrase.tokens.len() as i32;
+        } else if res {
             // nNew = (pOut - pList) - 1 where the output starts at the phrase's own list
             let n_new = out.len().saturating_sub(1);
             out.truncate(n_new);
