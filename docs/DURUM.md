@@ -88,7 +88,7 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 | Worktree | Dal | İş | Devir notu | Durum (2026-12-05) |
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör |
-| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: `is_main_rowid_view_update`, eski yürütücüye dış kökler ve engine.rs/compiler.rs'in silinmesi, Y-14 kalanı, Y-13 tasarım notu (`docs/tasarim/y13-yeniden-giris.md`) | `docs/devir/f25-kabuk.md` | Ajan A6 çalışıyor |
+| (sqliters-f25, bekliyor) | `f25-kabuk` | Motor hattı: V1 sezgisel bayrakları (`c_v1_*`), büyüyen imajda VACUUM'un çift yazımı (1199'a karşı 1061), lib.rs'teki eski "engine" adları, Y-13 (kullanıcı kararı; ilk iki adım karardan önce yapılabilir) | `docs/devir/f25-kabuk.md` | 6. tur bitti ve birleştirildi (d0305ca: engine.rs/compiler.rs/window.rs/dml_c.rs silindi, ~31 bin satır; d22 gerilemeleri kapandı) |
 | (sqliters-wt, bekliyor) | `btree-esit` | Faz 2 depolama (F2.3) için aday: btree.c/wal.c/pager.c'nin 3.54.1 → trunk farkları; rastgele bayt fark testinin ATTACH/temp/WAL checkpoint/çok bağlantıyla genişletilmesi | `docs/devir/btree-esit.md` | 1. tur bitti ve birleştirildi (9fbb9ba: Y-15 kapandı, Y-16 geçersiz, secure_delete `rebuildPage` farkı kapandı) |
 | `/home/hakan/github/sqliters-fts3` | `fts3` | FTS3/FTS4: SAVEPOINT yolunun doğrulanması (optimize), ertelenmiş belirteçler, `fts3_tokenizer()`, `sqlite3_drop_modules`, artımlı doclist, kısmi dosyalar | `docs/devir/fts3.md` | Ajan F4 çalışıyor (dal `f25-kabuk` 5. turunu da içeriyor: 3a935c3) |
 | (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: spellfix, unionvtab/swarmvtab, appendvfs/cksumvfs/carray, nolock, pager1-32.1 (`dbFileSize`), pager1-44.3 | `docs/devir/ajan-tcl.md` | 4. tur bitti (e18d7bd: Y-12 artığı, quota, fuzzer, fileio, `-mxpathname`); koordinatör doğrulamasında, d21'den sonra birleştirilecek |
@@ -113,3 +113,9 @@ Kullanıcı konuları teker teker konuşmak istiyor. Açık kararlar:
 - `ICU`, `MEMSYS3/5`, `LOAD_EXTENSION` için yaklaşım (`docs/OZELLIKLER.md`, "karar" satırları).
 - `simd`/`asm` performans izleri (`docs/ILERI_SURUM.md` §D): yalnız yaprak crate'te `core::arch` izni.
 - PGO için `llvm-tools` kurulumu.
+- **Y-13, aynı bağlantıda iç içe deyim: mimari seçim (2026-12-05).** Tasarım notu `docs/tasarim/y13-yeniden-giris.md`.
+  - Öneri (ajan ve koordinatör): A+B. Bağlam pager→btree→vdbe zincirinde açık parametre olarak taşınır (modül ana bilgisayarında zaten çalışan model). `ConnectionInner`, çağıranın tuttuğu kısım ile geri çağrıya verilebilir kısım olarak ayrılır.
+  - Reddedilenler:
+    - C, içsel değişkenlik (`RefCell`): performansı ve derleme anı güvencesini zayıflatır.
+    - D, ertelenmiş yürütme: C'den sıra farkı doğurur.
+  - Davranış değiştirmeyen ilk iki adım (envanter; `ConnectionInner`'ın bölünmesi) karardan önce başlayabilir.
