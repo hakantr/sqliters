@@ -4415,7 +4415,18 @@ impl Connection {
                 if unloaded { inner.db_set.c_note_stats(false); }
             }
         }
-        let (r, _, _) = cgen::c_prepare(session.inner(), sql);
+        // (C connects a virtual table while the generator codes the statement: a table it did
+        // not find connected is connected and the statement coded again, as prepare does)
+        let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
+        let mut tried = Vec::new();
+        let r = loop {
+            let outer = cgen::begin_vtab_miss_log();
+            let (r, _, _) = cgen::c_prepare(session.inner(), sql);
+            let misses = cgen::end_vtab_miss_log(outer);
+            if !connect_vtab_misses(&self.shared, session.inner_mut(), misses, &mut tried) {
+                break r;
+            }
+        };
         // The preview's top-level PRAGMA effects must not leak
         // into a later prepare/reprepare, including one on another connection.
         let _ = cgen::take_c_pragma_effects();
