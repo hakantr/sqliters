@@ -12834,6 +12834,7 @@ proc do_faultsim_test {name args} {
     # -prep and an undisturbed -body leave them.
     # (a step that needs a fixture command this harness lacks does not stop the script)
     catch $opts(-install)
+    set iFail 1
     if {[catch $opts(-prep)]==0} {
       set rc [catch $opts(-body) result]
       proc fixture_faultsim_result {testrc testresult testnfail testerrlist} $opts(-test)
@@ -12849,15 +12850,17 @@ proc do_faultsim_test {name args} {
     proc fixture_faultsim_result {testrc testresult testnfail testerrlist} $opts(-test)
     eval $hook(-injectinstall)
     eval $opts(-install)
-    for {set trial $opts(-start)} {$opts(-end)==0 || $trial<=$opts(-end)} {incr trial} {
+    # (iFail: the loop variable of malloc_common.tcl's do_one_faultsim_test, visible to -prep)
+    for {set iFail $opts(-start)} {$opts(-end)==0 || $iFail<=$opts(-end)} {incr iFail} {
+      set trial $iFail
       eval $opts(-prep)
-      eval $hook(-injectstart) $trial
+      eval $hook(-injectstart) $iFail
       set rc [catch $opts(-body) result]
       set hits [eval $hook(-injectstop)]
       set check [list fixture_faultsim_result $rc $result $hits $hook(-injecterrlist)]
       set checkrc [catch $check message]
       if {$checkrc==0} { set message ok }
-      do_test $name-$method.$trial [list list $checkrc $message] {0 ok}
+      do_test $name-$method.$iFail [list list $checkrc $message] {0 ok}
       if {$hits==0} { break }
     }
     eval $opts(-uninstall)

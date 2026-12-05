@@ -997,6 +997,27 @@ impl VirtualTable for Fts3Vtab {
         Ok(())
     }
 
+    /// `fts3IntegrityMethod` (fts3.c:4082)
+    fn integrity(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        schema: &str,
+        table: &str,
+        _is_quick: bool,
+    ) -> Result<Option<String>> {
+        let mut p = lock(&self.st);
+        let n = if p.b_fts4 { 4 } else { 3 };
+        match special::integrity_check(&mut p, ctx) {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(format!("malformed inverted index for FTS{n} table {schema}.{table}"))),
+            Err(e) if e.code == ErrorCode::Error || e.code == ErrorCode::Corrupt => Ok(Some(format!(
+                "unable to validate the inverted index for FTS{n} table {schema}.{table}: {}",
+                e.code.as_str()
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
     fn disconnect(&mut self) -> Result<()> {
         Ok(())
     }
