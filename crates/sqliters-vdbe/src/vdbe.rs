@@ -623,6 +623,8 @@ struct VdbeTxtBlbCache {
     i_col: u32,
     cache_status: u32,
     col_cache_ctr: u32,
+    /// `iType`: the serial type of the cached value (821617a).
+    i_type: u32,
     /// The budget share of `p_c_value` (`sqlite3RCStrNew(len+3)`).
     _guard: sqliters_types::membudget::MemGuard,
 }
@@ -2845,6 +2847,10 @@ fn handle_moved_cursor(bt: &mut Btree, pc: &mut VdbeCursor) -> Result<()> {
     let rc = restore_cursor_position(bt, pc);
     let is_different_row = rc.is_err() || !pc.cur.is_valid();
     pc.cache_status = CACHE_STALE;
+    // 821617a: `if( p->colCache ) p->pCache->cacheStatus = CACHE_STALE;`
+    if let Some(c) = pc.p_cache.as_mut() {
+        c.cache_status = CACHE_STALE;
+    }
     if is_different_row {
         pc.null_row = true;
     }
@@ -4932,6 +4938,7 @@ impl Vdbe {
                                         c.i_col == p2
                                             && c.cache_status == self.cache_ctr
                                             && c.col_cache_ctr == col_cache_ctr
+                                            && c.i_type == t
                                             && c.i_offset == i_off_now
                                     });
                                     if !hit {
@@ -4952,6 +4959,7 @@ impl Vdbe {
                                             i_col: p2,
                                             cache_status: self.cache_ctr,
                                             col_cache_ctr,
+                                            i_type: t,
                                         }));
                                     }
                                     let c = pc_.p_cache.as_ref().map(|c| &c.p_c_value[..]).unwrap_or(&[]);
@@ -7316,13 +7324,18 @@ impl Vdbe {
                         out = value?;
                     } else {
                         let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc].iter().map(Mem::to_runtime_value).collect();
+                        // C keeps every cursor in BtShared.pCursor, so a statement the function
+                        // runs (tryeval(), a nested write) saves this statement's cursors
+                        // (saveAllCursors) and OP_Column then sees sqlite3BtreeCursorHasMoved().
+                        self.park_cursors(host);
                         let rv = host.call_function_with_auxiliary_data(
                             func,
                             &args,
                             (op.opcode == OP_PureFunc).then_some(op.p5),
                             &mut self.function_aux_data.for_call(pc, op.p1 as u32),
-                        )?;
-                        out = mem_from_runtime(rv);
+                        );
+                        self.unpark_cursors(host);
+                        out = mem_from_runtime(rv?);
                     }
                     // vdbeapi.c:sqlite3_result_text/value stores text in pCtx->enc; OP_Function:
                     // "if( pOut->flags & (MEM_Str|MEM_Blob) ) sqlite3VdbeChangeEncoding(pOut,
