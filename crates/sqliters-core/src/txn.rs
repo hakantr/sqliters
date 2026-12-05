@@ -8,11 +8,11 @@ use std::sync::Arc;
 use sqliters_btree::{Btree, commit_btrees_two_phase};
 use sqliters_pager::{TransactionState};
 use sqliters_types::{ErrorCode, Result, SqliteError, extended};
-use crate::engine::*;
-use crate::engine::{fk_constraint_err, verify_fk_suspects};
+use crate::execution_context::catch_infallible_callback_panic;
+use crate::exec_ctx::*;
 use crate::execution_context::{ExecutionContext};
 use crate::db_set::SchemaInstanceId;
-use crate::schema::{Schema, TableRowKey};
+use crate::schema::Schema;
 
 /// Rolls back all active `Read` and `Write` transactions across every slot in `ctx.db_set`
 /// (`sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK)`).
@@ -300,10 +300,6 @@ pub(crate) fn check_deferred_fks(ctx: &mut ExecContext<'_>) -> Result<()> {
     if ctx.deferred_fk_suspects.n_deferred_cons + ctx.deferred_fk_suspects.n_deferred_imm_cons > 0 {
         return Err(fk_constraint_err());
     }
-    if *ctx.foreign_keys && !ctx.deferred_fk_suspects.is_empty() {
-        let suspects = ctx.deferred_fk_suspects.clone();
-        verify_fk_suspects(ctx, &suspects)?;
-    }
     Ok(())
 }
 
@@ -504,7 +500,6 @@ pub(crate) fn c_statement_halt(ctx: &mut ExecContext<'_>) {
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct FkSuspects {
-    pub list: Vec<(SchemaInstanceId, String, TableRowKey, usize)>,
     /// `db->nDeferredCons`
     pub n_deferred_cons: i64,
     /// `db->nDeferredImmCons`
@@ -517,7 +512,6 @@ pub struct FkSuspects {
 impl FkSuspects {
     /// No suspect, counters at zero (`db->nDeferredCons = 0; db->nDeferredImmCons = 0;`).
     pub fn clear(&mut self) {
-        self.list.clear();
         self.n_deferred_cons = 0;
         self.n_deferred_imm_cons = 0;
         self.machine_debts.clear();
@@ -563,15 +557,52 @@ impl FkSuspects {
 
 }
 
-impl std::ops::Deref for FkSuspects {
-    type Target = Vec<(SchemaInstanceId, String, TableRowKey, usize)>;
-    fn deref(&self) -> &Self::Target {
-        &self.list
-    }
+pub(crate) fn fk_constraint_err() -> SqliteError {
+    SqliteError::constraint(
+        extended::SQLITE_CONSTRAINT_FOREIGNKEY,
+        "FOREIGN KEY constraint failed",
+    )
 }
 
-impl std::ops::DerefMut for FkSuspects {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.list
-    }
+// ============================================================================
+// DML Executors: `INSERT`, `UPDATE`, `DELETE`
+// ============================================================================
+
+pub(crate) fn is_in_autocommit(ctx: &ExecContext<'_>) -> bool {
+    !*ctx.explicit_tx && !*ctx.implicit_savepoint_tx
 }
+
+/// vdbe.c OP_Trace, and the OP_Init of a sub-program: "if( (db->mTrace &
+/// (SQLITE_TRACE_STMT|SQLITE_TRACE_LEGACY))!=0 && (zTrace = (pOp->p4.z ? pOp->p4.z :
+/// p->zSql))!=0 )" the legacy trace gets sqlite3VdbeExpandSql(p, zTrace), the
+/// SQLITE_TRACE_STMT callback zTrace. `text`: P4 (`-- TRIGGER name`, `-- <step>`); `None`:
+/// the statement's own SQL (already expanded for the legacy trace).
+pub(crate) fn trace_subprogram(ctx: &mut ExecContext<'_>, text: Option<&str>) -> Result<()> {
+    if ctx.trace_hook.is_none() && !ctx.trace_v2.as_ref().is_some_and(|(mask, _)| mask & crate::TRACE_STMT != 0) {
+        return Ok(());
+    }
+    let own;
+    let text = match text {
+        Some(text) => text,
+        None => match ctx.stmt_tx.top_level_sql.clone() {
+            Some(sql) => {
+                own = sql;
+                own.as_str()
+            }
+            None => return Ok(()),
+        },
+    };
+    if let Some(cb) = ctx.trace_hook.as_mut() {
+        catch_infallible_callback_panic("trace_hook", || cb(text))?;
+    }
+    let stmt = ctx.stmt_tx.trace_stmt_id;
+    if let Some((mask, cb)) = ctx.trace_v2.as_mut()
+        && *mask & crate::TRACE_STMT != 0
+    {
+        let (sql, expanded) = ctx.stmt_tx.trace_stmt_text.as_ref().map_or(("", ""), |(s, e)| (s.as_str(), e.as_str()));
+        let event = crate::TraceV2Event::Stmt { stmt, sql: text, text: crate::TraceStmtText { sql, expanded } };
+        catch_infallible_callback_panic("trace_v2", || cb(event))?;
+    }
+    Ok(())
+}
+

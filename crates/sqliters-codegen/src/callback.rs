@@ -136,9 +136,6 @@ fn intern_func(p: &mut Parse, b: &BuiltinFunc) -> Arc<FuncDef> {
 /// functions (`db->aFunc`) are preferred over built-in functions unless `DBFLAG_PreferBuiltin`
 /// is set.
 pub fn sqlite3_find_function(p: &mut Parse, z_name: &str, n_arg: i32, _create_flag: u8) -> Option<Arc<FuncDef>> {
-    if z_name.eq_ignore_ascii_case("like") {
-        p.v.references_like = true;
-    }
     let enc = p.db.enc;
     let mut best: Option<Arc<FuncDef>> = None;
     let mut best_score = 0;

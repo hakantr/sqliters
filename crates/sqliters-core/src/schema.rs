@@ -29,7 +29,7 @@ use crate::trigger::{
     reject_raise_outside_trigger_expr, replace_bind_params_with_null_in_trigger,
     validate_trigger_body_dml_targets,
 };
-use crate::window::{is_window_bound_constant, reject_window_in_ddl_expr};
+use crate::ast_window::{is_window_bound_constant, reject_window_in_ddl_expr};
 
 #[derive(Debug, Clone)]
 pub struct CheckSchema {
@@ -553,16 +553,6 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    /// A valid STRICT table stores these WITHOUT ROWID key fields as integers.
-    pub(crate) fn has_strict_integer_without_rowid_key(&self) -> bool {
-        self.strict && self.without_rowid && !self.without_rowid_pk_cols.is_empty()
-            && self.without_rowid_pk_cols.iter().all(|part| {
-                part.col_idx.and_then(|index| self.columns.get(index)).is_some_and(|column| {
-                    let declared = column.type_name.trim();
-                    declared.eq_ignore_ascii_case("INT") || declared.eq_ignore_ascii_case("INTEGER")
-                })
-            })
-    }
 
     /// Whether any column has REAL affinity (C stores integral values of such columns as
     /// integers in some statements and converts them back when the column is read).
@@ -1040,12 +1030,6 @@ impl Schema {
             .iter()
             .filter_map(TableSchema::without_rowid_pk_as_index)
             .find(|idx| idx.name.eq_ignore_ascii_case(name))
-    }
-
-    /// Resolves INDEXED BY against the named table's persistent indexes.
-    pub(crate) fn find_index_for_table(&self, table: &TableSchema, name: &str) -> Option<IndexSchema> {
-        self.find_index_including_without_rowid_pk(name)
-            .filter(|index| index.table_name.eq_ignore_ascii_case(&table.name))
     }
 
     pub fn indexes_for_table(&self, table_name: &str) -> Vec<IndexSchema> {
@@ -2979,15 +2963,6 @@ fn resolve_indexed_columns(
             && ic.name_double_quoted
             && !table_cols.iter().any(|c| c.name.eq_ignore_ascii_case(&ic.name))
         {
-            if crate::engine::ddl_dqs_current() == Some(false) {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!(
-                        "no such column: \"{}\" - should this be a string literal in single-quotes?",
-                        ic.name
-                    ),
-                ));
-            }
             dqs_expr = Some(Expr::String(ic.name.clone()));
             &dqs_expr
         } else {
@@ -3015,7 +2990,7 @@ fn resolve_indexed_columns(
             out.push(IndexedColSchema {
                 col_idx: None,
                 expr: Some(e.clone()),
-                name: crate::compiler::expr_column_label(e),
+                name: crate::ast_util::expr_column_label(e),
                 sort_order: KeySortOrder {
                     desc,
                     nulls_last,
@@ -3403,86 +3378,6 @@ pub(crate) fn scan_table_incremental(
             if !btree.cursor_next(cid)? {
                 break;
             }
-        }
-        Ok(out)
-    })();
-    btree.close_cursor(cid);
-    res
-}
-
-/// Scans all `(rowid, payload)` entries of a Table B+Tree while driving `services` interrupt and
-/// progress ticks on every row.
-pub(crate) fn scan_table_incremental_with_services(
-    btree: &mut Btree,
-    root_pgno: Pgno,
-    reverse: bool,
-    services: &mut dyn ExecutionServices,
-) -> Result<Vec<(i64, Vec<u8>)>> {
-    services.check_interrupted()?;
-    services.tick_progress()?;
-    if root_pgno == 0 {
-        return Ok(Vec::new());
-    }
-    let cid = btree.open_table_cursor(root_pgno, false);
-    btree.cursor_mark_c(cid);
-    let res = (|| {
-        let mut out = Vec::new();
-        let mut valid = if reverse {
-            btree.cursor_last(cid)?
-        } else {
-            btree.cursor_first(cid)?
-        };
-        while valid {
-            services.check_interrupted()?;
-            services.tick_progress()?;
-            let rowid = btree.cursor_rowid(cid)?;
-            let payload = btree.cursor_payload(cid)?;
-            out.push((rowid, payload));
-            valid = if reverse {
-                btree.cursor_prev(cid)?
-            } else {
-                btree.cursor_next(cid)?
-            };
-        }
-        Ok(out)
-    })();
-    btree.close_cursor(cid);
-    res
-}
-
-/// Scans all key payloads of an Index B-Tree while driving `services` interrupt and progress
-/// ticks on every entry.
-pub(crate) fn scan_index_incremental_with_services(
-    btree: &mut Btree,
-    root_pgno: Pgno,
-    orders: Vec<KeySortOrder>,
-    reverse: bool,
-    services: &mut dyn ExecutionServices,
-) -> Result<Vec<Vec<u8>>> {
-    services.check_interrupted()?;
-    services.tick_progress()?;
-    if root_pgno == 0 {
-        return Ok(Vec::new());
-    }
-    let cid = btree.open_index_cursor(root_pgno, orders, false);
-    btree.cursor_mark_c(cid);
-    let res = (|| {
-        let mut out = Vec::new();
-        let mut valid = if reverse {
-            btree.cursor_last(cid)?
-        } else {
-            btree.cursor_first(cid)?
-        };
-        while valid {
-            services.check_interrupted()?;
-            services.tick_progress()?;
-            let payload = btree.cursor_payload(cid)?;
-            out.push(payload);
-            valid = if reverse {
-                btree.cursor_prev(cid)?
-            } else {
-                btree.cursor_next(cid)?
-            };
         }
         Ok(out)
     })();

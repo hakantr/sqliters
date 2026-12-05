@@ -123,6 +123,9 @@ impl WriteHost<'_, '_> {
         // vacuum.c:222-238: the flags and counters restored at `end_of_vacuum`
         let saved_changes = (self.ctx.runtime.last_changes, self.ctx.runtime.total_changes);
         let saved_next_page_size = self.ctx.db_set.next_page_size;
+        // "saved_mDbFlags = db->mDbFlags" (vacuum.c:194): DBFLAG_SchemaChange, which the CREATE
+        // statements of the rebuild set, is not left behind ("db->mDbFlags = saved_mDbFlags", :400)
+        let saved_schema_change = *self.ctx.schema_changed_in_tx;
         let mut state = VacuumState {
             flags_set: SQLITE_WriteSchema | SQLITE_IgnoreChecks | SQLITE_Comments | SQLITE_AttachCreate
                 | SQLITE_AttachWrite,
@@ -138,6 +141,7 @@ impl WriteHost<'_, '_> {
         self.ctx.runtime.last_changes = saved_changes.0;
         self.ctx.runtime.total_changes = saved_changes.1;
         let _ = saved_next_page_size;
+        *self.ctx.schema_changed_in_tx = saved_schema_change;
         // "db->autoCommit = 1"
         *self.ctx.explicit_tx = false;
         *self.ctx.implicit_savepoint_tx = false;

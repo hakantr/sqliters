@@ -12,7 +12,7 @@ use sqliters_syntax::{
 use sqliters_types::{DatabaseId, ErrorCode, Result, SqliteError};
 
 use crate::db_set::{DatabaseSet, ResolvedRelation, SchemaInstanceId};
-use crate::window::is_window_bound_constant;
+use crate::ast_window::is_window_bound_constant;
 
 /// Default `SQLITE_LIMIT_TRIGGER_STEPS` (`SQLITE_MAX_TRIGGER_STEPS` in `sqliteLimit.h`).
 pub const SQLITE_MAX_TRIGGER_STEPS: usize = 65_000;

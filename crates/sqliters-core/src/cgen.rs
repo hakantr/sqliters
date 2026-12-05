@@ -12,7 +12,7 @@ use sqliters_codegen::builtin_funcs::{BUILTIN_FUNCS, BuiltinFunc, CONNECTION_FUN
 use sqliters_codegen::build_tab::SchemaRow;
 use sqliters_codegen::consts::{SQLITE_DqsDML, SQLITE_LegacyFileFmt, SQLITE_TrustedSchema};
 use sqliters_codegen::pragma::FunctionListAuthorization;
-use sqliters_codegen::sqliteint::{PartialIndexBinding, VTable, VtabConnect, VtabModule};
+use sqliters_codegen::sqliteint::{VTable, VtabConnect, VtabModule};
 use sqliters_codegen::vtab::{IndexInfo, IndexInfoHidden};
 use sqliters_codegen::{Db, DbInfo, Host, PrepareResult};
 use sqliters_types::{
@@ -31,7 +31,6 @@ const SQLITE_FUNC_UNSAFE: u32 = 0x0020_0000;
 enum PrepareBindings<'a> {
     Unbound,
     Read(&'a [Value]),
-    PartialIndex { root: u32, binding: PartialIndexBinding<'a> },
 }
 
 struct EngineHost<'a> {
@@ -385,13 +384,6 @@ impl Host for EngineHost<'_> {
             .filter(|v| !matches!(v, Value::Null)).cloned()
     }
 
-    fn partial_index_predicate_binding(&self, root_pgno: u32) -> Option<PartialIndexBinding<'_>> {
-        match self.bindings {
-            PrepareBindings::PartialIndex { root, binding } if root == root_pgno => Some(binding),
-            _ => None,
-        }
-    }
-
     fn pragma_collations(&self) -> Option<Vec<String>> {
         Some(self.collations.all_collation_names())
     }
@@ -421,7 +413,7 @@ impl Host for EngineHost<'_> {
         self.function_list_authorization
     }
     fn pragma_function_list(&self) -> Option<Vec<Vec<Value>>> {
-        Some(crate::engine::pragma_function_list(self.functions).rows)
+        Some(crate::stmt_class::pragma_function_list(self.functions).rows)
     }
     fn pragma_file_control(&self, i_db: usize, name: &str, value: Option<&str>)
         -> sqliters_types::Result<Option<String>> {
@@ -976,7 +968,7 @@ pub(crate) fn c_prepare_with_file_control(inner: &ConnectionInner, sql: &str) ->
 /// Run C's parser and code generator over one statement (`sqlite3Prepare`).
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
 pub(crate) fn c_prepare(inner: &ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions, None)
+    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, &inner.functions, None)
 }
 
 /// Compile only after the engine's direct PRAGMA authorization returned its decision.
@@ -985,7 +977,7 @@ pub(crate) fn c_prepare_authorized_function_list(
 ) -> PrepareResult {
     let quiet = C_QUIET.with(|c| c.replace(true));
     let result = c_prepare_impl(
-        inner, sql, false, PrepareBindings::Unbound, None, false, None, &inner.functions,
+        inner, sql, false, PrepareBindings::Unbound, None, false, &inner.functions,
         Some(authorization),
     ).0;
     C_QUIET.with(|c| c.set(quiet));
@@ -994,23 +986,7 @@ pub(crate) fn c_prepare_authorized_function_list(
 
 /// Recompile with the old statement's parameter values (pParse->pReprepare).
 pub(crate) fn c_prepare_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, None, &inner.functions, None)
-}
-
-pub(crate) fn c_prepare_bound_partial_index(
-    inner: &ConnectionInner,
-    sql: &str,
-    root: u32,
-    binding: PartialIndexBinding<'_>,
-) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::PartialIndex { root, binding }, None, false, None, &inner.functions, None)
-}
-
-pub(crate) fn c_prepare_table_scan(
-    inner: &ConnectionInner, sql: &str, values: Option<&[Value]>, root: u32,
-) -> PrepareResult {
-    let bindings = values.map_or(PrepareBindings::Unbound, PrepareBindings::Read);
-    c_prepare_impl(inner, sql, false, bindings, None, false, Some(root), &inner.functions, None).0
+    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, &inner.functions, None)
 }
 
 pub(crate) fn c_explain_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> CExplain {
@@ -1028,7 +1004,6 @@ pub(crate) struct SelectSchemaUse {
     pub reads_schema: bool,
     pub btree_mask: Option<u32>,
     pub is_reader: Option<bool>,
-    pub sorter_owns_rows: bool,
     pub smimask: u32,
 }
 
@@ -1040,17 +1015,11 @@ pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<Se
             btree_mask: Some(p.btree_mask),
             is_reader: Some(p.b_is_reader),
             smimask: p.smimask,
-            sorter_owns_rows: p.group_sorter_owns_rows && p.explain == 0
-                && !inner.authorizer.is_some()
-                && inner.collations.get_custom("BINARY").is_none()
-                && !inner.functions.has_aggregate_name("count")
-                && !inner.functions.has_scalar_name("count"),
         }),
         PrepareResult::Error { .. } => Some(SelectSchemaUse {
             reads_schema,
             btree_mask: None,
             is_reader: None,
-            sorter_owns_rows: false,
             smimask: 0,
         }),
         PrepareResult::Unsupported(_) => None,
@@ -1108,7 +1077,7 @@ pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> Pre
         collations: &inner.collations,
         db_set: &inner.db_set,
         busy_timeout: match inner.busy_policy {
-            crate::engine::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
+            crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
             _ => Some(0),
         },
         wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
@@ -1429,7 +1398,7 @@ fn c_prepare_probe(
     let rowest = take_c_rowest_clamped();
     let quiet = C_QUIET.with(|c| c.replace(true));
     let (result, _, reads_schema) = c_prepare_impl(
-        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, None, functions, None,
+        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, functions, None,
     );
     C_QUIET.with(|c| c.set(quiet));
     C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
@@ -1445,7 +1414,6 @@ fn c_prepare_impl(
     bindings: PrepareBindings<'_>,
     deferred_vtab_connect: Option<&std::cell::Cell<bool>>,
     suppress_vtab_callbacks: bool,
-    table_scan_root: Option<u32>,
     functions: &FunctionRegistry,
     function_list_authorization: Option<FunctionListAuthorization>,
 ) -> (PrepareResult, usize, bool) {
@@ -1462,7 +1430,7 @@ fn c_prepare_impl(
         functions,
         collations: &inner.collations,
         db_set: &inner.db_set,
-        busy_timeout: match inner.busy_policy { crate::engine::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
+        busy_timeout: match inner.busy_policy { crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
         wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
         default_locking_mode: i64::from(inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
         explain_file_control: (is_explain(sql) && !C_QUIET.with(std::cell::Cell::get))
@@ -1481,7 +1449,6 @@ fn c_prepare_impl(
         }
     }
     let mut db = make_db(inner, &host);
-    db.table_scan_root = table_scan_root;
     if interrupted {
         db.schema_not_loaded = inner.db_set.c_any_schema_unloaded();
     }
@@ -1522,7 +1489,7 @@ fn c_prepare_impl(
 
 /// Compile a nested statement over an ordinary shadow table. For writes the
 /// caller has also verified the storage shape, triggers, and foreign keys.
-pub(crate) fn prepare_shadow_program(ctx: &crate::engine::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
+pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
@@ -1557,14 +1524,14 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::engine::ExecContext<'_>, sql: 
 
 /// The program C builds for the PRAGMA `sql` of a nested statement (pragmaVtabFilter prepares
 /// "PRAGMA ..." against the connection).
-pub(crate) fn prepare_nested_pragma_program(ctx: &crate::engine::ExecContext<'_>, sql: &str) -> Option<Box<Program>> {
+pub(crate) fn prepare_nested_pragma_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Box<Program>> {
     prepare_nested_pragma_program_with(ctx, sql, false)
 }
 
 /// [`prepare_nested_pragma_program`]; `connect_vtabs`: the generator may connect the virtual
 /// tables it names (sqlite3ViewGetColumnNames), as the caller has already.
 pub(crate) fn prepare_nested_pragma_program_with(
-    ctx: &crate::engine::ExecContext<'_>, sql: &str, connect_vtabs: bool,
+    ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str, connect_vtabs: bool,
 ) -> Option<Box<Program>> {
     let host = EngineHost {
         bindings: PrepareBindings::Unbound,
@@ -1575,7 +1542,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
         collations: ctx.collations,
         db_set: ctx.db_set,
         busy_timeout: match *ctx.busy_policy {
-            crate::engine::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
+            crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
             _ => Some(0),
         },
         wal_autocheckpoint: *ctx.wal_autocheckpoint_threshold,
@@ -1723,7 +1690,7 @@ impl<'s> DbState<'s> {
         }
     }
 
-    pub(crate) fn of_ctx(ctx: &'s crate::engine::ExecContext<'_>) -> Self {
+    pub(crate) fn of_ctx(ctx: &'s crate::exec_ctx::ExecContext<'_>) -> Self {
         DbState {
             db_set: ctx.db_set,
             opt_mask: 0,

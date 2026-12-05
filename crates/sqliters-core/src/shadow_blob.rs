@@ -16,7 +16,7 @@ use sqliters_syntax::QualifiedName;
 use sqliters_types::{DatabaseId, ErrorCode, Pgno, Result, ShadowBlobRead, ShadowHint, SqliteError};
 
 use crate::db_set::{ResolvedRelation, SchemaInstanceId};
-use crate::engine::ExecContext;
+use crate::exec_ctx::ExecContext;
 
 /// The table `sqlite3_blob_open()` accepted.
 struct BlobTarget {

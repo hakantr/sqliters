@@ -4,16 +4,16 @@
 
 use std::collections::{HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
 use sqliters_pager::{LockingMode, TransactionState};
-use sqliters_syntax::{BindParam, Expr, QualifiedName, SelectStmt};
-use sqliters_types::{DatabaseId, ErrorCode, KeySortOrder, Pgno, Result, RuntimeValue, SqliteError, TextEncoding, Value};
+use sqliters_syntax::SelectStmt;
+use sqliters_types::{DatabaseId, ErrorCode, Pgno, Result, RuntimeValue, SqliteError, TextEncoding, Value};
 use sqliters_vdbe::{VmRuntimeContext};
-use crate::engine::*;
+use crate::txn::*;
+use crate::busy::*;
 use crate::SmallInstVec;
 use crate::db_set::{DatabaseSet, SchemaInstanceId};
-use crate::execution_context::{CollationRegistry, CommitCoordinatorHooks, ExecutionContext, FunctionRegistry, MutationPipeline, ProgressTracker};
-use crate::schema::{Schema, TableRowKey, scan_index_incremental_with_services, scan_table_incremental_with_services};
+use crate::execution_context::{CollationRegistry, CommitCoordinatorHooks, FunctionRegistry, MutationPipeline, ProgressTracker};
+use crate::schema::Schema;
 
 
 /// Materialized result set (`column_names` + `rows`) produced by executing a statement.
@@ -65,50 +65,8 @@ pub(crate) struct DmlScanCounts {
     pub(crate) matched: usize,
 }
 
-/// Whether a sub-select reads nothing outside itself (C codes such a sub-select under
-/// `OP_Once`: it runs once per run of its program frame). Decided once per sub-select.
-pub(crate) fn once_select_is_contained(ctx: &mut ExecContext<'_>, sub: &SelectStmt, ctes: &CteStore) -> bool {
-    let key = sub as *const SelectStmt as usize;
-    if let Some((known_sel, known)) = ctx.stmt_tx.once_select_contained.get(&key)
-        && **known_sel == *sub
-    {
-        return *known;
-    }
-    let contained = crate::dml_c::select_is_self_contained_in_scope(ctx.db_set, sub, ctes);
-    ctx.stmt_tx.once_select_contained.insert(key, (Box::new(sub.clone()), contained));
-    contained
-}
-
-/// The OP_Once value kept for `sub` in the current program frame, if any.
-pub(crate) fn once_select_value(ctx: &ExecContext<'_>, sub: &SelectStmt) -> Option<Value> {
-    let key = (sub as *const SelectStmt as usize, ctx.stmt_tx.current_frame_id());
-    ctx.stmt_tx.once_select_values.get(&key).filter(|(s, _)| **s == *sub).map(|(_, v)| v.clone())
-}
-
-/// Keeps the OP_Once value of `sub` for the current program frame.
-pub(crate) fn set_once_select_value(ctx: &mut ExecContext<'_>, sub: &SelectStmt, v: Value) {
-    let key = (sub as *const SelectStmt as usize, ctx.stmt_tx.current_frame_id());
-    ctx.stmt_tx.once_select_values.insert(key, (Box::new(sub.clone()), v));
-}
-
 impl StmtTxTracker {
 
-    /// The current program frame (0: the statement's own program).
-    pub(crate) fn current_frame_id(&self) -> u64 {
-        self.frame_ids.last().copied().unwrap_or(0)
-    }
-}
-
-/// A statement run's auxiliary function data (shared by clones of the tracker).
-#[derive(Default, Clone)]
-pub struct StmtFunctionAux(
-    pub(crate) std::sync::Arc<std::sync::Mutex<sqliters_vdbe::function_aux::FunctionAuxDataStore>>,
-);
-
-impl std::fmt::Debug for StmtFunctionAux {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("StmtFunctionAux")
-    }
 }
 
 /// Per-statement tracking of `DatabaseId` slots locked or dirtied during a single execution.
@@ -131,21 +89,12 @@ pub struct StmtTxTracker {
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
     /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
     pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
-    /// The prepared SELECT scans an RTree before probing an ordinary table by rowid.
-    pub(crate) rtree_rowid_join: Option<RtreeRowidJoinPlan>,
-    /// The xBestIndex result from preparation of a simple virtual-table scan.
-    pub(crate) prepared_vtab_scan: Option<Arc<PreparedVtabScan>>,
-    pub(crate) prepared_vtab_scalar_projections: Option<PreparedVtabScalarProjections>,
-    /// Plan-based counts for the top-level simple SELECT scan.
-    pub(crate) read_scan_vm_steps: Option<crate::vdbe_host::ReadScanVmSteps>,
     /// VM step increments at each row and at completion for a buffered SELECT.
     pub(crate) buffered_scan_vm_steps: Option<Vec<u32>>,
     /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
     pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
     /// Rows from the full table scan and rows retained by its WHERE clause.
     pub(crate) update_scan_counts: Option<DmlScanCounts>,
-    /// Identity of the active INSERT source table reference, scoped to its SELECT.
-    pub(crate) insert_select_source: Option<usize>,
     /// Rows visited and produced by a plain INSERT source SELECT.
     pub(crate) insert_select_scan_counts: Option<DmlScanCounts>,
     /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
@@ -199,8 +148,6 @@ pub struct StmtTxTracker {
     /// Nesting of `execute_read_body` / `execute_write_body` (a statement run from inside
     /// another one). The cursors of a statement are closed when the outermost one ends.
     pub exec_depth: u32,
-    /// A schema-free SELECT with an explicit registered NOCASE or RTRIM comparison.
-    pub(crate) explicit_collation_override: bool,
     /// The rowids a `rowid IN (...)` loop seeks, ascending (left by the access plan for the
     /// replay of the loop's cursor, `cscan.rs`).
     pub c_rowid_in: Option<Vec<i64>>,
@@ -259,9 +206,6 @@ pub struct StmtTxTracker {
     /// application-defined function whose arguments are constant (address of the call), as C
     /// factors such an expression out of the loops (`sqlite3ExprIsConstant`, okConstFactor).
     pub once_functions: HashMap<usize, RuntimeValue>,
-    /// The statement's `Vdbe.pAuxData`: what functions keep with sqlite3_set_auxdata() during
-    /// this run (by call site, or statement-wide under a negative key).
-    pub function_aux: StmtFunctionAux,
     /// Request to the next virtual-table scan that is opened: 1 = let the cursor step row
     /// by row (`VirtualCursor::set_lazy`), 2 = the same if the scan needs no sorting by
     /// the engine. Cleared when the scan is opened; `vtab_lazy_on` says what it got.
@@ -270,18 +214,6 @@ pub struct StmtTxTracker {
     /// The plan of the virtual-table scan opened last delivers its rows in the order of
     /// the statement's ORDER BY (`orderByConsumed`): no sorting by the engine.
     pub vtab_order_consumed: bool,
-    /// The columns of FROM-subqueries that returned no row, by the address of the subquery,
-    /// between the evaluation of a FROM clause and the SELECT that reads it.
-    pub(crate) empty_sub_cols: Vec<(usize, Vec<ScopedColumn>)>,
-    /// The column names of the dropped ORDER BY of an aggregate query without GROUP BY
-    /// (read on the first row of its loop, like C's `OP_VColumn` behind the first-row flag).
-    pub(crate) agg_order_cols: Vec<String>,
-    /// Result expressions are being checked against an all-NULL row because the scan
-    /// produced no row.
-    pub(crate) dummy_row_eval: bool,
-    /// The row a lazily stepped virtual-table scan is on, handed to the SELECT core that
-    /// runs once per row (rows, the WHERE terms the scan's plan covers).
-    pub(crate) lazy_vtab_preset: Option<(Vec<EvalRow>, Vec<Expr>)>,
     /// The result expressions of an aggregate SELECT are being evaluated: its column
     /// references are TK_AGG_COLUMN in C, so `sqlite3VtabOverloadFunction` does not apply
     /// to function calls there (an FTS5 auxiliary function is "unable to use function ...
@@ -331,8 +263,6 @@ pub struct StmtTxTracker {
     /// The virtual-table scan being opened is the row scan of an UPDATE / DELETE: its WHERE
     /// clause does not go through `sqlite3Select`, so `propagateConstants` has not run on it.
     pub vtab_dml_scan: bool,
-    /// Top-level statement immediate FK suspects (`Vdbe::nFkConstraint` in `vdbeaux.c:3306-3309`).
-    pub stmt_fk_suspects: Vec<(SchemaInstanceId, String, TableRowKey, usize)>,
     /// Table roots pinned by `OP_CursorLock` during `UPDATE` `OE_Replace` conflict delete triggers
     /// (`(schema_inst, root_pgno, pin_frame_depth)` per `insert.c:2626-2634` and `btree.c:773-775`).
     pub pinned_table_roots: Vec<(SchemaInstanceId, Pgno, usize)>,
@@ -358,11 +288,6 @@ pub struct StmtTxTracker {
 }
 
 impl StmtTxTracker {
-    pub(crate) fn record_insert_select_scan(&mut self, name: &QualifiedName, visited: usize) {
-        if self.insert_select_source == Some(std::ptr::from_ref(name).addr()) {
-            self.insert_select_scan_counts = Some(DmlScanCounts { visited, matched: 0 });
-        }
-    }
 
 }
 
@@ -379,12 +304,6 @@ pub struct AutoincCounter {
     pub seq_rowid: Option<i64>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ReadBindings<'a> {
-    pub(crate) values: &'a [Value],
-    pub(crate) text_encodings: &'a [Option<TextEncoding>],
-}
-
 /// Mutable database state passed into statement execution.
 pub struct ExecContext<'a> {
     pub db_set: &'a mut DatabaseSet,
@@ -392,8 +311,6 @@ pub struct ExecContext<'a> {
     pub uri_enabled: bool,
     pub is_connection_readonly: bool,
     pub runtime: &'a mut VmRuntimeContext,
-    pub(crate) datetime_schema_location: Option<&'static str>,
-    pub(crate) read_bindings: Option<ReadBindings<'a>>,
     pub interrupt_flag: &'a std::sync::atomic::AtomicBool,
     pub functions: &'a FunctionRegistry,
     pub(crate) current_functions: &'a FunctionRegistry,
@@ -413,8 +330,6 @@ pub struct ExecContext<'a> {
     pub schema_changed_in_tx: &'a mut bool,
     pub activity: ActivitySummary,
     pub stmt_tx: &'a mut StmtTxTracker,
-    /// Transferred exactly once to the statement when its join rows are ready.
-    pub(crate) staged_scalar_projection: Option<Box<StagedScalarProjection>>,
     pub foreign_keys: &'a mut bool,
     pub recursive_triggers: &'a mut bool,
     pub legacy_alter_table: &'a mut bool,
@@ -444,31 +359,12 @@ pub struct ExecContext<'a> {
 impl ExecContext<'_> {
 
     #[inline]
-    pub(crate) fn in_trigger_program(&self) -> bool {
-        self.stmt_tx.subprogram_stack.iter().any(Option::is_some)
-    }
-
-    #[inline]
     pub(crate) fn encoding(&self) -> TextEncoding {
         if self.db_set.main_btree().pager().page_count() > 0 {
             self.db_set.main_btree().encoding()
         } else {
             *self.connection_encoding
         }
-    }
-
-    pub(crate) fn bound_value<'p>(&self, parameter: &BindParam, params: &'p [Value]) -> Result<&'p Value> {
-        let position = match parameter {
-            BindParam::Anonymous(i) | BindParam::Numbered(i) | BindParam::Named(_, i) => *i,
-        };
-        let index = position.saturating_sub(1);
-        let value = params.get(index).unwrap_or(&Value::Null);
-        // Nested evaluation can use a different set of parameters in the same execution context.
-        let encoding = self.read_bindings.filter(|bindings| std::ptr::eq(bindings.values, params))
-            .and_then(|bindings| bindings.text_encodings.get(index).copied().flatten())
-            .unwrap_or_else(|| self.encoding());
-        self.runtime.check_bound_value_limit(value, encoding)?;
-        Ok(value)
     }
 
     #[inline]
@@ -479,125 +375,6 @@ impl ExecContext<'_> {
             *self.implicit_savepoint_tx,
             *self.rollback_count,
         );
-    }
-
-    #[inline]
-    pub(crate) fn step_tick(&mut self) -> Result<()> {
-        if self
-            .interrupt_flag
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
-        }
-        self.progress.tick()
-    }
-
-    pub(crate) fn call_scalar_rt(
-        &mut self,
-        name: &str,
-        args: &[RuntimeValue],
-    ) -> Result<RuntimeValue> {
-        self.publish();
-        // (an application function that runs SQL runs it on this statement's connection)
-        if let Some(invocation) = self.functions.scoped_scalar(name, args.len()) {
-            let strict = self.strict_subtype;
-            return invocation.call(args, strict, &mut EngineScopedSql { ctx: self });
-        }
-        let res = self.functions.call_scalar_in_schema(
-            name,
-            args,
-            self.runtime,
-            self.strict_subtype,
-            self.datetime_schema_location,
-        );
-        match res {
-            Err(e)
-                if e.code == ErrorCode::Internal
-                    && e.message == "__sqliters_builtin_rtreecheck__" =>
-            {
-                eval_rtreecheck_in_engine(self, args)
-            }
-            Err(e)
-                if e.code == ErrorCode::Internal
-                    && e.message == "__sqliters_builtin_rename_column__" =>
-            {
-                rename_column_internal_function(self.db_set, args).map(RuntimeValue::plain)
-            }
-            Err(e)
-                if e.code == ErrorCode::Internal
-                    && e.message == "__sqliters_builtin_rename_quotefix__" =>
-            {
-                rename_quotefix_internal_function(self.db_set, self.functions, args).map(RuntimeValue::plain)
-            }
-            other => other,
-        }
-    }
-
-    pub(crate) fn scan_table_in_db(
-        &mut self,
-        db_id: DatabaseId,
-        root_pgno: Pgno,
-    ) -> Result<Vec<(i64, Vec<u8>)>> {
-        self.scan_table_in_db_ordered(db_id, root_pgno, false)
-    }
-
-    pub(crate) fn scan_table_in_db_ordered(
-        &mut self,
-        db_id: DatabaseId,
-        root_pgno: Pgno,
-        reverse: bool,
-    ) -> Result<Vec<(i64, Vec<u8>)>> {
-        if root_pgno == 0 {
-            // btreeCursor: a root page below 1 is SQLITE_CORRUPT (a corrupt schema)
-            return Err(SqliteError::corrupt("database disk image is malformed"));
-        }
-        let Some(slot) = self.db_set.slot_mut(db_id) else {
-            return Ok(Vec::new());
-        };
-        let Some(ref mut bt) = slot.btree else {
-            return Ok(Vec::new());
-        };
-        let enc = bt.encoding();
-        let mut svc = ExecutionContext {
-            interrupt_flag: self.interrupt_flag,
-            runtime: self.runtime,
-            encoding: enc,
-            functions: self.functions,
-            collations: self.collations,
-            progress: self.progress,
-            strict_subtype: self.strict_subtype,
-        };
-        scan_table_incremental_with_services(bt, root_pgno, reverse, &mut svc)
-    }
-
-    pub(crate) fn scan_index_in_db(
-        &mut self,
-        db_id: DatabaseId,
-        root_pgno: Pgno,
-        orders: Vec<KeySortOrder>,
-        reverse: bool,
-    ) -> Result<Vec<Vec<u8>>> {
-        if root_pgno == 0 {
-            // btreeCursor: a root page below 1 is SQLITE_CORRUPT (a corrupt schema)
-            return Err(SqliteError::corrupt("database disk image is malformed"));
-        }
-        let Some(slot) = self.db_set.slot_mut(db_id) else {
-            return Ok(Vec::new());
-        };
-        let Some(ref mut bt) = slot.btree else {
-            return Ok(Vec::new());
-        };
-        let enc = bt.encoding();
-        let mut svc = ExecutionContext {
-            interrupt_flag: self.interrupt_flag,
-            runtime: self.runtime,
-            encoding: enc,
-            functions: self.functions,
-            collations: self.collations,
-            progress: self.progress,
-            strict_subtype: self.strict_subtype,
-        };
-        scan_index_incremental_with_services(bt, root_pgno, orders, reverse, &mut svc)
     }
 
     /// Ensures `db_id` has at least a `Read` transaction open (`OP_Transaction` `P2 = 0`),

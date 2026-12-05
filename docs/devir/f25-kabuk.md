@@ -157,3 +157,88 @@ Kalan (öncelik sırasıyla):
 3. engine.rs ölü kod uyarıları (`VtabReadScan`, `LiveVtabSelect`, `StagedScalar*`, `MixedIndexWritePlan`, `FastSingleVtabOutcome::LiveVtab`,
    `VtabScanStart::Planned`).
 4. Kaynak sayfa okuma farkı: VACUUM senaryosunda Rust 1270 okuma, C 969 (~300 fazla); vacuum3 işlem sayısı Rust 4095 / C 3781.
+
+## Oturum 4 (e-serisi)
+
+Commitler (dal `f25-kabuk`):
+- `Take Vdbe.smimask from the compiled program ...`: `small_int_scalar_prefix_bound` / `small_int_bound_extremum_index` silindi;
+  hazırlanan deyim programın tam `smimask`'ını taşır (vdbeapi.c:185,1767; eskiden yalnız bağ 1).
+- `Remove routing imitations ...` (d77c2cc1): `prepares_vtab_scalar_projections`, `simple_vtab_match_filter`,
+  `prepares_engine_vtab_pattern` + `is_single_vtab_scan_select` (hata denetimi derlemesinin programı her deyimde yeniden kullanılır,
+  C bir kez hazırlar), `bound_view_partial_index` + `PartialIndexBinding`/`PartialIndexPredicate` (expr.c exprCompareVariable
+  Host::bound_value ile, yazma deyimleri de yeniden hazırlanırken bağlı değerleri alır: `machine_write_program(.., bound_values)`),
+  `mixed_collation_table_scan` + `Db.table_scan_root` (select.rs'te zorunlu NOT INDEXED), `streaming_vtab_cursor_keys`
+  (makine zaten `positioned_vtab_keys` kaydeder), `c_sorter_owns_rows`/`group_sorter_owns_rows`/`references_like` (C'de olmayan yönlendirme alanları).
+- Koordinatör isteği 1: modül deyimleri SAVEPOINT / RELEASE / ROLLBACK TO artık makinede çalışır (`is_module_dml_or_query`,
+  `run_module_statement_once`: salt-okunur görünen OP_Savepoint programı yazma makinesine verilir). C kuralları: OP_Savepoint BEGIN
+  `nVdbeWrite>0` iken BUSY ("cannot open savepoint - SQL statements in progress"); bunun için OP_VUpdate çalıştıran deyim xUpdate
+  süresince `activity.other_writers`'a sayılır (`WriteHost::vtab_update`). Kendi geri çağrısı içinde olan (Busy) bir sanal tablonun
+  xSavepoint/xRelease/xRollbackTo'su atlanır (`vtab_savepoint_all` vb.): C bunu yeniden girişle çağırır, FTS3 `bIgnoreSavepoint`
+  ile yok sayar (fts3_write.c:4633, fts3.c:4012); Rust'ta ödünç alınmış modüle girilemez. Not: FTS3 optimize `SELECT optimize(t)`
+  işlevinden gelir (okuyucu deyim, nVdbeWrite=0), `INSERT INTO t(t) VALUES('optimize')` yolu SAVEPOINT açmaz.
+  Pozitif yol (okuyucu dış deyim) için FTS3 dalı birleşince fts3d/fts4growth ile doğrulanmalı.
+- Koordinatör isteği 2 (`column_pointer` iletimi): engine.rs'teki `InLoopVtabCursor`/`BufferedVtabCursor` eski yürütücünün
+  (`eval_vtab_scan`, `try_exec_*_single_vtab_select`) parçası; makine yolu `OP_VColumn`'u kendi imleciyle çalıştırır. Bu sarmalayıcılar
+  C yolunda kullanılmaz; eski yürütücü silinince biter. Hâlâ derlenir; `fts3` birleştikten sonra gerekirse `column_pointer`'ı ileten
+  bir satır eklenir (bağımlılık: fts3 dalı 9d5f1651).
+
+Kalan işler:
+1. `is_main_rowid_view_update` (lib.rs, V1 hazırlanmış deyimin süresi dolunca hata ayrıntısı): C `sqlite3Step` SQLITE_SCHEMA sonrası
+   `sqlite3Reprepare` hatasını aynen döndürür; port V1 yolunda elle kurulmuş `legacy_c_step_error` kullanıyor. Kaldırmak için V1
+   süre dolumu yolunun (lib.rs ~12900-12990) C'nin `OP_Transaction` SQLITE_SCHEMA davranışıyla yeniden yazılması gerekir; başlanmadı.
+2. Dış kökler: window.rs (`eval_expr_pub`, `CteStore`, `EvalRow`...), dml_c.rs (`CteStore`, `scalar_self_join_cte_columns`),
+   compiler.rs, vtab.rs `execute_internal_vtab_sql*`/`query_internal_vtab_sql` (bunlar zaten `run_module_statement`'a gidiyor; yalnız
+   engine.rs'ten başka bir modüle taşınmaları kaldı). engine.rs hâlâ ~29k satır; canlı olanlar (ExecContext kullanıcıları,
+   `QueryOutput`, savepoint/commit yardımcıları) konu bazında taşınmalı, kalan ölü kod `dd.sh` döngüsüyle (derle, `deldead.py --kinds function`)
+   silinir. Bu oturumda yalnız yönlendirme taklitleri ve bağlı ölü kod silindi (~900 satır).
+3. Y-14: bu oturumda strace ile (C `sqlite3` ve `target/debug/sqliters`, `pread64/pwrite64` sayımı) VACUUM karşılaştırıldı: 1024 ve 4096 sayfa,
+   auto_vacuum, page_size değişimi 4096->4096/1024/512 ve 1024->4096/512: dosya baytları aynı, okuma sayıları aynı (833=833, 199=199);
+   sayfa boyutu küçülürken (4096->1024: C 1359 yazma, Rust 1315; 1024->512: 3306 / 3076) C yeni sonun ÖTESİNDEKİ eski sayfaları da
+   ana dosyaya yazar (backup.c `pgszSrc<pgszDest` olmayan dal: `sqlite3PagerTruncateImage` + `CommitPhaseOne`; ~44 sayfa), Rust yazmaz.
+   Devir notundaki 1270/969 okuma farkı bu senaryolarda yeniden üretilemedi: vacuum3'ün kendi PRAGMA dizisiyle (cache_size, WAL?) ölçülmeli.
+4. Y-13 (yeniden giriş) değerlendirmesi: "reentrant call" `ConnectionShared::enter` (lib.rs ~1560) içinde, aynı iş parçacığında etkin bağlantıya
+   giriş reddi. C'de iç içe deyim aynı `sqlite3*` üzerinde çalışır; Rust'ta çağıran yığın çerçeveleri `&mut ConnectionInner`'ı
+   tutar (pager -> VFS xWrite -> Tcl geri çağrısı -> `catchsql`), iç deyimin aynı duruma girmesi ödünç alma kuralını bozar. Yerel
+   çözüm yok. Modül ana bilgisayarı (`CoreVTabHostContext`/`ExecContext`) bağlamı geri çağrıya parametre olarak geçirdiği için
+   çalışıyor; VFS geri çağrıları için aynı model gerekir: pager'ın VFS çağrıları `&mut dyn Reenter` (bağlantı bağlamı) alacak
+   şekilde değişmeli (pager -> btree -> vdbe zincirinin tamamı bağlamı taşımalı) ya da çağrı sırasında bağlantı durumu
+   geçici olarak "askıya alınmalı" (tüm üst çerçevelerin durumu yapıda tutulmalı). Büyük yapısal iş: ayrı bir karar gerektirir.
+
+Doğrulama (oturum 4): d20'ye karşı `ajan-f25-e-1` (69 dosya bind/like/where/stat4...), `ajan-f25-e-3` (317 dosya: bind/like/where/vtab/rtree/collate/index/view/
+select/trigger/alter...) ve `ajan-f25-e-4` (314 dosya: vtab*/fts5*/rtree*, SAVEPOINT commit'inden sonra): gerileme yok (fts5tokfail 491->547 geçen /
+749 başarısız aynı; rtree.test, reprepare, altermalloc*, vtab_err, rtree3 taban çizgiyle aynı). `cargo test -p sqliters-core -p sqliters-codegen
+-p sqliters-vdbe`: d20-cargo-fails'teki 9 başarısızlık, yeni yok. Tam `cargo test --workspace` koşulmadı. fts5ac ve rtreedoc3 (tabanda timeout) koşulmadı.
+Arka plan işi kalmadı. Yardımcı betik: scratchpad/ajan-f25/dd.sh (derle + ölü fonksiyon silme döngüsü).
+
+## Oturum 5 (f-serisi)
+
+Commitler (dal `f25-kabuk`, 5e1cbd54 sonrası):
+- `245a8ebc` V1 süre dolumunda `is_main_rowid_view_update` özel durumu silindi (C `sqlite3Step` vdbeapi.c:848-870 tür ayırmaz; kol yalnız
+  makine programı olmayan UPDATE içindi, böyle UPDATE kalmadı). V1 süre dolumunun öteki sezgisel bayrakları (`c_v1_*`, lib.rs ~12900) duruyor;
+  C'ye göre yeniden yazımı yapılmadı.
+- `671dbb5b` Eski yürütücü ve `engine.rs`/`compiler.rs`/`window.rs`/`dml_c.rs` çözüldü (~31k satır silindi): rustc'nin ulaşılamaz saydığı her şey
+  (deldead döngüsü), statik canlı ama dinamik ölü kökler elle (`FkSuspects.list` + `verify_fk_suspects`, `select_uses_temp_sort_by_plan` /
+  EQP-AST, `OptMaskGuard`, `MixedIndexWrite` yönlendirmesi, ölü alanlar). Canlı yardımcılar rolle adlanan modüllere: `stmt_class.rs`,
+  `lease_roots.rs`, `vtab_sql.rs` (modül içi SQL, `NestedScopedSql`), `vtab_calls.rs`, `journal.rs`, `txn.rs` (+fk_constraint_err, trace_subprogram),
+  `ast_util.rs`/`ast_walk.rs`/`ast_window.rs` (eski compiler/dml_c/window). **engine.rs ve compiler.rs artık yok.** `docs/tasarim/y13-yeniden-giris.md` eklendi.
+  DİKKAT: `db_set.rs::take_window_sort_reserve_fault` `test-diagnostics` özelliğinde kullanılıyor; `#[cfg_attr(..allow(dead_code))]` ile korunuyor
+  (deldead özellik kapalı derlemede siler; her döngüden sonra `cargo build --workspace --all-targets` ile doğrulayın).
+- `a67ed39c` Koordinatör önceliği 1: VACUUM INTO sonrası kaynak okuma işlemi açık kalıyordu (DETACH "locked"); `sqlite3VdbeHalt` gibi
+  deyim sonunda otomatik işlem bitirme (lib.rs Vacuum kolu).
+- `9204dcca` Öncelik 2: `group51` testi C'nin metnine ("file is not a database"; geçerli dolu db için "output file already exists").
+- `2ebfa913` Öncelik 3: VACUUM `end_of_vacuum` `mDbFlags` geri yükleme (`schema_changed_in_tx`); başarısız VACUUM sonrası RollbackAll şemayı
+  hemen yeniden yüklüyor, sıcak günlük erken kurtarılıyordu.
+- Y-14 kalanı: backup.c:512-522 (`pgszSrc<pgszDest`) yeni sonun ötesindeki eski sayfalar commit'te yazılıyor (`commit_phase_one`, pending_byte_copy).
+  Kalan fark: büyüyen imajda (4096->1024, çok veri) ana dosyaya 2..139. sayfalar iki kez yazılıyor (önbellek taşması + commit; C 1061, Rust 1199).
+  vacuum3'ün kendi PRAGMA dizisiyle okuma farkı (1270/969) yeniden ölçülmedi.
+
+Doğrulama: `cargo test --test phase4_trigger_gate --test phase1_autovacuum_ptrmap --test bulgular_regressions` (PATH'e target/sqlite-ref/cbin) geçiyor;
+`cargo test -p sqliters-pager` geçiyor; `cargo build --workspace --all-targets` temiz. Tcl: bkz. aşağıdaki sonuç satırı.
+
+Kalan: (1) Tcl geniş koşu sonucu ve `cargo test --workspace` d22 tabanıyla; (2) lib.rs içindeki V1 sezgisel bayrakları; (3) büyüyen imaj çift yazım;
+(4) Y-13 uygulaması karar bekliyor (tasarım notu); (5) lib.rs'te "engine" geçen eski yorumlar/alan adları (`engine_tracker`, `ran_on_engine`, ...).
+
+Oturum 5 sonuçları: `ajan-f25-f-3` (369 dosya: select/where/window/vtab/rtree/fts5/fts3/trigger/view/insert/update/delete/alter/e_*/vacuum/backup/attach/
+walfault/savepoint/ioerr/tkt/schema/capi...) d21 ile karşılaştırıldı: gerileme yok. İyileşmeler: reprepare 35->42, tkt-9d68c883 95->101, walfault 338->359.
+vacuum3 alt test sayısı 3043 -> 2962 (oturum 3'te not edilen; hepsi geçiyor). `cargo test --workspace`: d22-cargo-fails'e göre yeni başarısızlık yok (75 vs 82;
+düzelenler: group51, phase4_end_to_end..., test_bulgu_y1..., ve PATH'e cbin konulunca düzelen manifest testleri). Arka plan işi kalmadı.
