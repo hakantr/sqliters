@@ -148,18 +148,36 @@ pub(crate) fn bare_rc(e: SqliteError) -> SqliteError {
     out
 }
 
+/// `SQLITE_PREPARE_NO_VTAB` / `SQLITE_PREPARE_FROM_DDL` (sqlite3.h).
+const PREPARE_NO_VTAB: u32 = 0x04;
+const PREPARE_FROM_DDL: u32 = 0x20;
+
 impl Fts3Table {
     pub(crate) fn tbl(&self, suffix: &str) -> String {
         format!("{}.{}", sq(&self.db), sq(&format!("{}_{}", self.name, suffix)))
     }
 
     /// Runs a statement for its effect (`fts3SqlExec`, results ignored).
+    ///
+    /// `sqlite3Fts3PrepareStmt` (fts3_write.c:277-292): `SQLITE_PREPARE_FROM_DDL` always, and
+    /// `SQLITE_PREPARE_NO_VTAB` unless the statement may use virtual tables (`bAllowVtab`).
     pub(crate) fn exec(&self, ctx: &mut dyn VTabHostContext, sql: &str, params: &[Value]) -> Result<()> {
-        ctx.execute_sql(sql, params).map(|_| ()).map_err(bare_rc)
+        ctx.execute_sql_flags(sql, params, PREPARE_FROM_DDL | PREPARE_NO_VTAB).map(|_| ()).map_err(bare_rc)
     }
 
     pub(crate) fn query(&self, ctx: &mut dyn VTabHostContext, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
-        ctx.query_sql(sql, params).map_err(bare_rc)
+        ctx.query_sql_flags(sql, params, PREPARE_FROM_DDL | PREPARE_NO_VTAB).map_err(bare_rc)
+    }
+
+    /// [`Self::query`] of a statement that may use virtual tables (`bAllowVtab`: the SELECTs of
+    /// the content table's read expression list).
+    pub(crate) fn query_allow_vtab(
+        &self,
+        ctx: &mut dyn VTabHostContext,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<Vec<Value>>> {
+        ctx.query_sql_flags(sql, params, PREPARE_FROM_DDL).map_err(bare_rc)
     }
 
     /// `fts3Writelock` (fts3_write.c:241)

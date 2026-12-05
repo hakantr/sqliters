@@ -242,6 +242,17 @@ pub trait VTabHostContext {
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize>;
     /// Executes an internal SQL query within the active connection/transaction context and returns all rows.
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>>;
+    /// [`VTabHostContext::execute_sql`] for a statement the module prepares with
+    /// `sqlite3_prepare_v3(..., flags, ...)` (`SQLITE_PREPARE_*`: e.g. fts3's
+    /// `sqlite3Fts3PrepareStmt` always sets `FROM_DDL`, and `NO_VTAB` unless the statement may
+    /// use virtual tables).
+    fn execute_sql_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<usize> {
+        self.execute_sql(sql, params)
+    }
+    /// [`VTabHostContext::query_sql`] with `sqlite3_prepare_v3()` flags, see [`Self::execute_sql_flags`].
+    fn query_sql_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
+        self.query_sql(sql, params)
+    }
     /// The statement of an eponymous pragma table (pragma.c `pragmaVtabFilter`:
     /// `sqlite3_prepare_v2()` and `sqlite3_step()` on the connection): its rows. A prepare error
     /// carries the nested message; a step error only its code.

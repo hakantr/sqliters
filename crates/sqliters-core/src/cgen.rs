@@ -932,6 +932,39 @@ thread_local! {
     static C_PREP_FLAGS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// `SQLITE_PREPARE_*` flags a virtual table module prepares its statements with
+    /// (`sqlite3_prepare_v3`), while one of its statements runs; 0: none given.
+    static C_MODULE_PREP_FLAGS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, the module statements run on this thread are prepared with `flags`.
+pub(crate) struct ModulePrepFlagsScope(u8);
+
+impl ModulePrepFlagsScope {
+    pub(crate) fn enter(flags: u32) -> Self {
+        let f = (flags & SQLITE_PREPARE_MASK_U32) as u8;
+        ModulePrepFlagsScope(C_MODULE_PREP_FLAGS.with(|c| c.replace(f)))
+    }
+}
+
+impl Drop for ModulePrepFlagsScope {
+    fn drop(&mut self) {
+        C_MODULE_PREP_FLAGS.with(|c| c.set(self.0));
+    }
+}
+
+const SQLITE_PREPARE_MASK_U32: u32 = sqliters_codegen::consts::SQLITE_PREPARE_MASK as u32;
+
+/// The `prepFlags` a module statement is prepared with: `SQLITE_PREPARE_SAVESQL` (v3) and the
+/// module's flags; 0 when the module gave none (the flags of the surrounding prepare apply).
+pub(crate) fn module_prep_flags() -> u8 {
+    match C_MODULE_PREP_FLAGS.with(std::cell::Cell::get) {
+        0 => 0,
+        f => f | sqliters_codegen::consts::SQLITE_PREPARE_SAVESQL as u8,
+    }
+}
+
 /// The `prepFlags` of the statement being prepared (or prepared again) on this thread.
 pub(crate) fn prep_flags() -> u8 {
     C_PREP_FLAGS.with(std::cell::Cell::get)
@@ -1119,6 +1152,7 @@ pub(crate) fn nested_prepare_key(
     let ds = st.db_set;
     let mut h = KeyHasher(0);
     schema_generation.hash(&mut h);
+    module_prep_flags().hash(&mut h);
     ds.c_expire_seq().hash(&mut h);
     functions.function_generation().hash(&mut h);
     functions.test_internal_functions.hash(&mut h);

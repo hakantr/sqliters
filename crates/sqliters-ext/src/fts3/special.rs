@@ -18,7 +18,7 @@ fn langid_from_select(p: &Fts3Table, row: &[Value]) -> i32 {
 pub(crate) fn do_rebuild(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext) -> Result<()> {
     Fts3Vtab::delete_all(p, ctx, false)?;
     let n_col = p.az_column.len();
-    let rows = p.query(ctx, &format!("SELECT {}", p.z_read_exprlist), &[])?;
+    let rows = p.query_allow_vtab(ctx, &format!("SELECT {}", p.z_read_exprlist), &[])?;
     let mut a_sz = vec![0u32; n_col + 1];
     let mut a_sz_ins = vec![0u32; n_col + 1];
     let a_sz_del = vec![0u32; n_col + 1];
@@ -144,7 +144,7 @@ pub(crate) fn integrity_check(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext) 
             }
         }
         if !bcontentless {
-            let rows = p.query(ctx, &format!("SELECT {}", p.z_read_exprlist), &[])?;
+            let rows = p.query_allow_vtab(ctx, &format!("SELECT {}", p.z_read_exprlist), &[])?;
             let tokenizer = std::sync::Arc::clone(&p.tokenizer);
             for row in rows {
                 let docid = value_int64(&row[0]);

@@ -476,7 +476,7 @@ impl Fts3Vtab {
         rowid: &Value,
         a_sz: &mut [u32],
     ) -> Result<bool> {
-        let rows = p.query(ctx, &format!("SELECT {} WHERE rowid=?", p.z_read_exprlist), &[rowid.clone()])?;
+        let rows = p.query_allow_vtab(ctx, &format!("SELECT {} WHERE rowid=?", p.z_read_exprlist), &[rowid.clone()])?;
         let Some(row) = rows.first() else { return Ok(false) };
         let langid = if p.languageid.is_some() { value_int64(row.get(p.az_column.len() + 1).unwrap_or(&Value::Null)) as i32 } else { 0 };
         let docid = value_int64(&row[0]);
@@ -1082,7 +1082,7 @@ impl Fts3Csr {
     fn cursor_seek(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         if self.require_seek {
             let mut p = lock(&self.st);
-            let rows = p.query(ctx, &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist), &[Value::Integer(self.i_prev_id)])?;
+            let rows = p.query_allow_vtab(ctx, &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist), &[Value::Integer(self.i_prev_id)])?;
             self.require_seek = false;
             if let Some(r) = rows.into_iter().next() {
                 self.cur_row = Some(r);
@@ -1183,7 +1183,7 @@ impl Fts3Csr {
         if e_search == FTS3_FULLSCAN_SEARCH {
             let order = if self.b_desc { "DESC" } else { "ASC" };
             let rows = if p_docid_ge.is_some() || p_docid_le.is_some() {
-                p.query(
+                p.query_allow_vtab(
                     ctx,
                     &format!(
                         "SELECT {} WHERE rowid BETWEEN {} AND {} ORDER BY rowid {}",
@@ -1192,11 +1192,11 @@ impl Fts3Csr {
                     &[],
                 )?
             } else {
-                p.query(ctx, &format!("SELECT {} ORDER BY rowid {}", p.z_read_exprlist, order), &[])?
+                p.query_allow_vtab(ctx, &format!("SELECT {} ORDER BY rowid {}", p.z_read_exprlist, order), &[])?
             };
             self.rows = rows.into();
         } else if e_search == FTS3_DOCID_SEARCH {
-            let rows = p.query(
+            let rows = p.query_allow_vtab(
                 ctx,
                 &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist),
                 &[p_cons.cloned().unwrap_or(Value::Null)],
