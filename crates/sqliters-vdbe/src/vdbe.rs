@@ -2666,22 +2666,6 @@ fn unsupported(
             OP_CreateBtree if !matches!(op.p3, 1 | 2) => return Some("CreateBtree flags".to_owned()),
             OP_Transaction if op.p2 != 0 && !write => return Some("write transaction".to_owned()),
             OP_IdxInsert if op.p5 & OPFLAG_PREFORMAT != 0 => return Some("OPFLAG_PREFORMAT (index)".to_owned()),
-            OP_Function | OP_PureFunc => {
-                if let P4::FuncCtx(c) = &op.p4
-                    && c.p_func.func_flags & SQLITE_FUNC_NEEDCOLL != 0
-                    && !matches!(c.p_func.name.to_ascii_lowercase().as_str(), "min" | "max" | "nullif")
-                {
-                    return Some(format!("function {} needs a collation", c.p_func.name));
-                }
-            }
-            OP_AggStep | OP_AggInverse | OP_AggFinal | OP_AggValue => {
-                if let P4::FuncDef(f) = &op.p4
-                    && f.func_flags & SQLITE_FUNC_NEEDCOLL != 0
-                    && !matches!(f.name.to_ascii_lowercase().as_str(), "min" | "max")
-                {
-                    return Some(format!("aggregate {} needs a collation", f.name));
-                }
-            }
             _ => {}
         }
     }
