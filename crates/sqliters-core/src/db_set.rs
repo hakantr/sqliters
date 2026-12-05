@@ -322,6 +322,11 @@ pub struct OpenBlobState {
     pub started_slot_tx: bool,
     /// Set to `true` when the target row is modified/deleted or when the table/schema is invalidated.
     pub expired: bool,
+    /// The b-tree cursor of a read-only handle was saved by a ROLLBACK that did not change
+    /// the schema (`sqlite3BtreeTripAllCursors(.., writeOnly)` only saves cursors that
+    /// cannot write): the next read restores it, which gives `SQLITE_MOVED`, and the row is
+    /// looked up again (`blobReadWriteRetry`).
+    pub moved: bool,
     /// Set to `true` when the table or schema itself was dropped/altered/rolled-back/detached,
     /// preventing even [`crate::blob::Blob::reopen`] from succeeding.
     pub table_invalidated: bool,
@@ -738,6 +743,21 @@ impl DatabaseSet {
             if state.schema_instance_id == schema_instance_id {
                 state.expired = true;
                 state.table_invalidated = true;
+            }
+        }
+    }
+
+    /// `sqlite3BtreeTripAllCursors(pBtree, SQLITE_ABORT_ROLLBACK, writeOnly=1)` for the blob
+    /// handles after a ROLLBACK that did not change the schema: a cursor that can write is
+    /// tripped (its handle expires), the cursor of a read-only handle keeps its row, saved
+    /// until it is next used.
+    pub fn save_readonly_blobs_after_rollback(&mut self) {
+        for state in self.open_blobs.values_mut() {
+            if state.read_write {
+                state.expired = true;
+                state.table_invalidated = true;
+            } else if !state.expired {
+                state.moved = true;
             }
         }
     }

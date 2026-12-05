@@ -364,6 +364,7 @@ impl Blob {
                 read_write,
                 started_slot_tx,
                 expired: false,
+                moved: false,
                 table_invalidated: false,
                 write_error: None,
             },
@@ -463,6 +464,53 @@ impl Blob {
         };
         if end > state.byte_len {
             return Err(SqliteError::new(ErrorCode::Error, "blob read out of range"));
+        }
+        let mut state = state;
+        if state.moved {
+            // sqlite3BtreePayloadChecked() restored the saved cursor and returned SQLITE_MOVED
+            // (trunk b4b5ba2, btree.c:5391): blobReadWriteRetry() re-seeks the row with
+            // blobSeekToRow(), which recomputes the size of the value, and blobReadWrite()
+            // runs again with the new size. A row that is gone, or a column that no longer
+            // holds a text or blob value, ends the handle (trunk cb6a35b: with the error
+            // message of blobSeekToRow()).
+            let refreshed = match inner.db_set.find_db_id_by_instance(state.schema_instance_id) {
+                Some(db_id) => inner
+                    .db_set
+                    .slot_mut(db_id)
+                    .and_then(|slot| slot.btree.as_mut())
+                    .map(|bt| bt.inspect_table_row_column(state.root_pgno, state.rowid, state.col_idx)),
+                None => None,
+            };
+            match refreshed {
+                Some(Ok(Some((_, live_len)))) => {
+                    if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
+                        st.byte_len = live_len;
+                        st.moved = false;
+                    }
+                    state.byte_len = live_len;
+                    state.moved = false;
+                    if end > live_len {
+                        return Err(SqliteError::new(ErrorCode::Error, "blob read out of range"));
+                    }
+                }
+                other => {
+                    let err = match other {
+                        Some(Ok(None)) => SqliteError::new(
+                            ErrorCode::Error,
+                            format!("no such rowid: {}", state.rowid),
+                        ),
+                        Some(Err(e)) => e,
+                        _ => SqliteError::new(ErrorCode::Abort, "blob handle has expired"),
+                    };
+                    let _ = inner.finish_blob_activity(
+                        hid,
+                        self.schema_instance_id,
+                        self.read_write,
+                        &self.shared,
+                    );
+                    return Err(err);
+                }
+            }
         }
         if buf.is_empty() {
             return Ok(());

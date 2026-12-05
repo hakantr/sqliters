@@ -33,8 +33,14 @@ pub(crate) fn rollback_all_databases_trip(
 ) -> Result<()> {
     // main.c `sqlite3RollbackAll`: `db->flags &= ~(SQLITE_DeferFKs|SQLITE_CorruptRdOnly)`.
     ctx.db_set.set_corrupt_rdonly(false);
-    ctx.db_set.invalidate_all_blobs();
     let write_only = !*ctx.schema_changed_in_tx;
+    // sqlite3RollbackAll: "sqlite3BtreeRollback(p, tripCode, !schemaChange)"; with writeOnly
+    // only the cursors that can write are tripped and the others are saved
+    if write_only {
+        ctx.db_set.save_readonly_blobs_after_rollback();
+    } else {
+        ctx.db_set.invalidate_all_blobs();
+    }
     let mut first_err: Option<SqliteError> = None;
 
     for idx in 0..ctx.db_set.slot_count() {
