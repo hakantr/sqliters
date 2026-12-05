@@ -333,9 +333,9 @@ impl LookaheadReader {
         self.i_pos == FTS5_LOOKAHEAD_EOF
     }
     /// `fts5LookaheadReaderInit`.
-    fn init(a: &[u8]) -> Self {
+    fn init(a: &[u8], n: i32) -> Self {
         let mut r = Self {
-            n: a.len() as i32,
+            n,
             ..Self::default()
         };
         r.next(a);
@@ -401,8 +401,9 @@ impl ExprTerm {
     fn iter_n_data(&self) -> i32 {
         self.iter.as_ref().map_or(0, |i| i.n_data)
     }
+    /// `pIter->pData` (with what follows the `iter_n_data` bytes: see `MultiIter::data_ext`).
     fn iter_data(&self) -> &[u8] {
-        self.iter.as_ref().map_or(&[], MultiIter::data)
+        self.iter.as_ref().map_or(&[], MultiIter::data_ext)
     }
 }
 
@@ -426,6 +427,7 @@ fn expr_synonym_rowid(term: &ExprTerm, b_desc: bool) -> (i64, bool) {
 /// `fts5ExprSynonymList`: the merged position list of the synonyms of `term` at `i_rowid`.
 fn expr_synonym_list(term: &ExprTerm, i_rowid: i64) -> Vec<u8> {
     let mut srcs: Vec<&[u8]> = Vec::new();
+    let mut ns: Vec<usize> = Vec::new();
     let mut readers: Vec<PoslistReader> = Vec::new();
     for s in 0..term.syn_count() {
         let p = term.syn_get(s);
@@ -434,12 +436,13 @@ fn expr_synonym_list(term: &ExprTerm, i_rowid: i64) -> Vec<u8> {
                 continue;
             }
             let d = p.iter_data();
-            readers.push(PoslistReader::init(d, d.len() as i32));
+            readers.push(PoslistReader::init(d, p.iter_n_data()));
             srcs.push(d);
+            ns.push(p.iter_n_data().max(0) as usize);
         }
     }
     if readers.len() == 1 {
-        return srcs[0].to_vec();
+        return srcs[0][..ns[0].min(srcs[0].len())].to_vec();
     }
     let mut buf: Vec<u8> = Vec::new();
     let mut writer_prev: i64 = 0;
@@ -842,6 +845,17 @@ impl Fts5Expr {
         }
     }
 
+    /// `pPhrase->poslist.p` with what follows its `n_poslist` bytes (an aliased list lives in
+    /// the leaf page; its readers step over the end of a corrupt list).
+    fn phrase_poslist_ext(&self, k: usize) -> &[u8] {
+        let ph = &self.phrases[k];
+        if ph.alias {
+            ph.a_term.first().map_or(&[][..], ExprTerm::iter_data)
+        } else {
+            &ph.poslist
+        }
+    }
+
     fn set_phrase_poslist(&mut self, k: usize, buf: Vec<u8>) {
         let ph = &mut self.phrases[k];
         ph.n_poslist = buf.len() as i32;
@@ -867,7 +881,7 @@ impl Fts5Expr {
             let mut done = false;
             for (i, t) in ph.a_term.iter().enumerate() {
                 let a = t.iter_data();
-                a_iter[i] = PoslistReader::init(a, a.len() as i32);
+                a_iter[i] = PoslistReader::init(a, t.iter_n_data());
                 srcs[i] = a;
                 if a_iter[i].b_eof {
                     done = true;
@@ -915,12 +929,14 @@ impl Fts5Expr {
             let mut a_iter: Vec<PoslistReader> = Vec::with_capacity(n_term);
             let mut done = false;
             for t in &ph.a_term {
-                let a: std::borrow::Cow<'_, [u8]> = if !t.syn.is_empty() {
-                    std::borrow::Cow::Owned(expr_synonym_list(t, i_rowid))
+                let (a, n): (std::borrow::Cow<'_, [u8]>, i32) = if !t.syn.is_empty() {
+                    let l = expr_synonym_list(t, i_rowid);
+                    let n = l.len() as i32;
+                    (std::borrow::Cow::Owned(l), n)
                 } else {
-                    std::borrow::Cow::Borrowed(t.iter_data())
+                    (std::borrow::Cow::Borrowed(t.iter_data()), t.iter_n_data())
                 };
-                let r = PoslistReader::init(&a, a.len() as i32);
+                let r = PoslistReader::init(&a, n);
                 srcs.push(a);
                 a_iter.push(r);
                 if r.b_eof {
@@ -1011,9 +1027,9 @@ impl Fts5Expr {
                 &[i64],
             ) = if n_phrase <= 4 {
                 for (i, &k) in ap.iter().enumerate() {
-                    let a = self.phrase_poslist(k);
+                    let a = self.phrase_poslist_ext(k);
                     inputs_inline[i] = a;
-                    readers_inline[i] = LookaheadReader::init(a);
+                    readers_inline[i] = LookaheadReader::init(a, self.phrases[k].n_poslist);
                     n_terms_inline[i] = self.phrases[k].a_term.len() as i64;
                 }
                 (
@@ -1023,9 +1039,13 @@ impl Fts5Expr {
                     &n_terms_inline[..n_phrase],
                 )
             } else {
-                inputs_heap = ap.iter().map(|&k| self.phrase_poslist(k)).collect::<Vec<&[u8]>>();
+                inputs_heap = ap.iter().map(|&k| self.phrase_poslist_ext(k)).collect::<Vec<&[u8]>>();
                 readers_heap =
-                    inputs_heap.iter().map(|a| LookaheadReader::init(a)).collect::<Vec<_>>();
+                    inputs_heap
+                        .iter()
+                        .zip(ap.iter())
+                        .map(|(a, &k)| LookaheadReader::init(a, self.phrases[k].n_poslist))
+                        .collect::<Vec<_>>();
                 writers_heap = vec![0i64; n_phrase];
                 n_terms_heap =
                     ap.iter().map(|&k| self.phrases[k].a_term.len() as i64).collect::<Vec<_>>();
@@ -1138,7 +1158,8 @@ impl Fts5Expr {
                     let ph = &mut self.phrases[k];
                     let mut buf = std::mem::take(&mut ph.poslist);
                     buf.clear();
-                    buf.extend_from_slice(ph.a_term.first().map_or(&[][..], ExprTerm::iter_data));
+                    let d = ph.a_term.first().map_or(&[][..], ExprTerm::iter_data);
+                    buf.extend_from_slice(&d[..(ph.a_term[0].iter_n_data().max(0) as usize).min(d.len())]);
                     self.set_phrase_poslist(k, buf);
                 }
                 i += 1;
@@ -1747,6 +1768,17 @@ impl Fts5Expr {
     }
 
     /// `sqlite3Fts5ExprPoslist`: the current position list of phrase `i_phrase`.
+    pub(super) fn poslist_ext(&self, i_phrase: usize) -> &[u8] {
+        let k = self.ap_expr_phrase[i_phrase];
+        let node = &self.nodes[self.phrases[k].p_node];
+        if !node.b_eof && node.i_rowid == self.nodes[self.root].i_rowid {
+            self.phrase_poslist_ext(k)
+        } else {
+            &[]
+        }
+    }
+
+    /// `sqlite3Fts5ExprPoslist`: the current position list of phrase `i_phrase`.
     pub(super) fn poslist(&self, i_phrase: usize) -> &[u8] {
         let k = self.ap_expr_phrase[i_phrase];
         let node = &self.nodes[self.phrases[k].p_node];
@@ -1943,7 +1975,8 @@ impl Fts5Expr {
             if !t.syn.is_empty() {
                 std::borrow::Cow::Owned(expr_synonym_list(t, node.i_rowid))
             } else {
-                std::borrow::Cow::Borrowed(t.iter_data())
+                let d = t.iter_data();
+                std::borrow::Cow::Borrowed(&d[..(t.iter_n_data().max(0) as usize).min(d.len())])
             }
         } else {
             std::borrow::Cow::Borrowed(&[])

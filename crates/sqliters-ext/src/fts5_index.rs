@@ -1116,21 +1116,25 @@ impl MultiIter {
     /// current entry.
     pub(crate) fn data(&self) -> &[u8] {
         let n = self.n_data.max(0) as usize;
+        let d = self.data_ext();
+        &d[..n.min(d.len())]
+    }
+    /// `pData` as C hands it out: a pointer into the leaf page (or the poslist buffer), so
+    /// the `n_data` bytes are followed by whatever the buffer holds next. Readers such as
+    /// `sqlite3Fts5PoslistNext64` bound themselves by `nData` but read their last varints
+    /// unchecked, so a corrupt list is read through the following bytes
+    /// (fts5corrupt3-44.3). Beyond the slice every read yields 0, as the zero padding of an
+    /// `Fts5Data` does.
+    pub(crate) fn data_ext(&self) -> &[u8] {
         match self.data_src {
             DataSrc::Null => &[],
             DataSrc::Leaf(i, off) => match self.a_seg.get(i).and_then(|s| s.leaf.as_ref()) {
-                Some(l) => {
-                    let off = off.min(l.p.len());
-                    &l.p[off..(off + n).min(l.p.len())]
-                }
+                Some(l) => &l.p[off.min(l.p.len())..],
                 None => &[],
             },
-            DataSrc::Poslist(off) => {
-                let off = off.min(self.poslist.len());
-                &self.poslist[off..(off + n).min(self.poslist.len())]
-            }
+            DataSrc::Poslist(off) => &self.poslist[off.min(self.poslist.len())..],
             DataSrc::Sub(i) => match self.token_data.as_ref().and_then(|t| t.ap_iter.get(i)) {
-                Some(sub) => sub.data(),
+                Some(sub) => sub.data_ext(),
                 None => &[],
             },
         }
