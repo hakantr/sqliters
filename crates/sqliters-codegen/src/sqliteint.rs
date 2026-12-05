@@ -1220,20 +1220,6 @@ pub struct DbInfo {
     pub schema_loaded: bool,
 }
 
-/// Structural comparison eligible for the scoped partial-index binding.
-#[derive(Clone, Copy)]
-pub enum PartialIndexPredicate {
-    Equal,
-    GreaterOrEqual,
-}
-
-#[derive(Clone, Copy)]
-pub struct PartialIndexBinding<'a> {
-    pub predicate: PartialIndexPredicate,
-    pub slot: usize,
-    pub value: &'a sqliters_types::Value,
-}
-
 /// What the code generator asks of the engine: the schema adapter and the registries of
 /// application-defined functions and collations.
 pub trait Host {
@@ -1256,25 +1242,6 @@ pub trait Host {
     /// sqlite3VdbeGetBoundValue(pReprepare, iVar, SQLITE_AFF_BLOB).
     /// Initial preparation has no previous statement; NULL is returned as None.
     fn bound_value(&self, _i_var: usize) -> Option<sqliters_types::Value> { None }
-
-    /// A scoped generated UPDATE reprepare binding for this MAIN partial-index root.
-    fn partial_index_bound_value(&self, _root_pgno: u32) -> Option<&sqliters_types::Value> {
-        None
-    }
-
-    /// The actual bind slot and its value in a scoped partial-index reprepare.
-    fn partial_index_binding(&self, root_pgno: u32) -> Option<(usize, &sqliters_types::Value)> {
-        self.partial_index_bound_value(root_pgno).map(|value| (1, value))
-    }
-
-    /// The exact predicate allowed to consume this typed binding.
-    fn partial_index_predicate_binding(&self, root_pgno: u32) -> Option<PartialIndexBinding<'_>> {
-        self.partial_index_binding(root_pgno).map(|(slot, value)| PartialIndexBinding {
-            predicate: PartialIndexPredicate::Equal,
-            slot,
-            value,
-        })
-    }
 
     /// A connection/pager value read at prepare time by pragma.c. `None` means that
     /// the host does not represent this state; the generator must not approximate it.
@@ -1467,6 +1434,9 @@ pub struct Db<'a> {
     pub flags: u64,
     /// `mDbFlags`: `DBFLAG_*`
     pub m_db_flags: u32,
+    /// `init.iDb`: the database new objects go into when the name carries no schema
+    /// (vacuum.c forces CREATE statements into the vacuum database)
+    pub init_i_db: usize,
     /// `dbOptFlags`: disabled optimizations
     pub db_opt_flags: u64,
     /// `enc`: text encoding
@@ -1499,8 +1469,6 @@ pub struct Db<'a> {
     pub x_auth: bool,
     /// `nAnalysisLimit`: PRAGMA analysis_limit
     pub n_analysis_limit: i32,
-    /// MAIN table root whose secondary indexes are unavailable for this SELECT.
-    pub table_scan_root: Option<u32>,
     /// The engine side
     pub host: &'a dyn Host,
 }
@@ -1533,6 +1501,7 @@ impl<'a> Db<'a> {
             flags: SQLITE_ShortColNames | SQLITE_EnableTrigger | SQLITE_EnableView | SQLITE_CacheSpill
                 | SQLITE_TrustedSchema | SQLITE_DqsDML | SQLITE_DqsDDL | SQLITE_AutoIndex | SQLITE_Comments,
             m_db_flags: 0,
+            init_i_db: 0,
             db_opt_flags: 0,
             enc: sqliters_vdbe::vdbeaux::SQLITE_UTF8,
             a_limit,
@@ -1549,7 +1518,6 @@ impl<'a> Db<'a> {
             case_sensitive_like: false,
             x_auth: false,
             n_analysis_limit: 0,
-            table_scan_root: None,
             host,
         }
     }
@@ -1853,6 +1821,7 @@ pub struct Parse<'a> {
 impl<'a> Parse<'a> {
     pub fn new(db: Db<'a>, z_sql: &str) -> Parse<'a> {
         let err_byte_offset = db.err_byte_offset;
+        let init_i_db = db.init_i_db;
         sqliters_vdbe::vdbeaux::set_op_limit(db.a_limit[SQLITE_LIMIT_VDBE_OP as usize]);
         sqliters_vdbe::vdbeaux::set_length_limit(db.a_limit[SQLITE_LIMIT_LENGTH as usize]);
         Parse {
@@ -1938,7 +1907,7 @@ impl<'a> Parse<'a> {
             fix_name_tok: Token::EMPTY,
             i_pk_sort_order: 0,
             s_name_token: Token::EMPTY,
-            init_i_db: 0,
+            init_i_db,
             init_new_tnum: 0,
             init_imposter: false,
             init_imposter_readonly: false,

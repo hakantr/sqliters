@@ -579,24 +579,7 @@ impl Backup {
                         .as_mut()
                         .unwrap()
                         .pager_mut();
-                    if src_pager.db_kind() == DatabaseKind::NamedDisk
-                        && !src_pager.is_wal_mode()
-                        && matches!(
-                            src_pager.journal_mode(),
-                            JournalMode::Delete | JournalMode::Persist | JournalMode::Truncate
-                        )
-                    {
-                        // sqlite3PagerGet(PAGER_GET_READONLY), backupOnePage, sqlite3PagerUnref.
-                        let pinned = src_pager.pin_readonly_page(src_pgno)?;
-                        let copied_page = src_pager.pinned_page(src_pgno, pinned).and_then(|bytes| {
-                            dst_pager.backup_write_sequential_page(src_pgno, src_ps, bytes)
-                        });
-                        src_pager.unpin_page(src_pgno, pinned);
-                        copied_page?;
-                    } else {
-                        let bytes = src_pager.read_page_unchecked(src_pgno)?;
-                        dst_pager.backup_write_sequential_page(src_pgno, src_ps, bytes)?;
-                    }
+                    sqliters_btree::backup_one_page(src_pager, dst_pager, src_pgno, src_ps)?;
                 }
                 self.i_next += 1;
                 copied += 1;

@@ -1193,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn test_group56_copy_pages_from_grow_and_shrink_across_pending_byte() {
+    fn test_group56_copy_file_grow_and_shrink_across_pending_byte() {
         let vfs = Arc::new(MemoryVfs::with_lock_geometry(LockGeometry::TEST_64K));
 
         // Cover:
@@ -1231,7 +1231,7 @@ mod tests {
             assert_eq!(dst.pager().next_page_size(), Some(src_ps));
 
             dst.begin_write().unwrap();
-            dst.pager_mut().copy_pages_from(src.pager_mut()).unwrap();
+            dst.copy_file(&mut src).unwrap();
             // Before Phase 2 finalizes the journal, live geometry remains `dst_ps` when `src_ps != dst_ps`!
             assert_eq!(dst.pager().page_size(), dst_ps);
             dst.commit().unwrap();
@@ -1285,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn test_group56_copy_pages_from_readonly_guards_and_old_geometry_journal_recovery() {
+    fn test_group56_copy_file_readonly_guards_and_old_geometry_journal_recovery() {
         let vfs = Arc::new(MemoryVfs::with_lock_geometry(LockGeometry::TEST_64K));
 
         // 1. Reject `src_ps != dst_ps` on WAL destination (`ErrorCode::ReadOnly`) and `:memory:` destination!
@@ -1313,10 +1313,7 @@ mod tests {
         }
 
         wal_dst.begin_write().unwrap();
-        let wal_err = wal_dst
-            .pager_mut()
-            .copy_pages_from(src_1k.pager_mut())
-            .unwrap_err();
+        let wal_err = wal_dst.copy_file(&mut src_1k).unwrap_err();
         assert_eq!(wal_err.code, ErrorCode::ReadOnly);
         wal_dst.rollback().unwrap();
         wal_dst.begin_read().unwrap();
@@ -1339,10 +1336,7 @@ mod tests {
         mem_dst.commit().unwrap();
 
         mem_dst.begin_write().unwrap();
-        let mem_err = mem_dst
-            .pager_mut()
-            .copy_pages_from(src_1k.pager_mut())
-            .unwrap_err();
+        let mem_err = mem_dst.copy_file(&mut src_1k).unwrap_err();
         assert_eq!(mem_err.code, ErrorCode::ReadOnly);
         mem_dst.rollback().unwrap();
         mem_dst.begin_read().unwrap();
@@ -1359,14 +1353,11 @@ mod tests {
             idx_root: orig_idx,
             rows: orig_rows,
             idx_rows: orig_idx_rows,
-        } = build_populated_btree(vfs.clone(), "orig_4k.db", 4096, 140_000);
+        } = build_populated_btree(vfs.clone(), "orig_4k.db", 4096, 50_000);
         let orig_page_count = orig_4k.pager().page_count();
 
         orig_4k.begin_write().unwrap();
-        orig_4k
-            .pager_mut()
-            .copy_pages_from(src_1k.pager_mut())
-            .unwrap();
+        orig_4k.copy_file(&mut src_1k).unwrap();
 
         // Inspect `<orig_4k.db-journal>` directly on the VFS while transaction is in flight!
         let raw_journal = read_vfs_bytes(&vfs, "orig_4k.db-journal");

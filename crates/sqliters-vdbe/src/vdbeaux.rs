@@ -361,10 +361,6 @@ pub struct Vdbe {
     pub prep_flags: u8,
     /// `changeCntOn`: set by `sqlite3VdbeCountChanges()` for top-level DML.
     pub change_cnt_on: bool,
-    /// Compiler routing hint: LIKE was resolved, including an omitted range residual.
-    pub references_like: bool,
-    /// A simple GROUP BY completes its input scan before emitting sorter results.
-    pub group_sorter_owns_rows: bool,
     #[cfg(feature = "test-diagnostics")]
     pub window_input_sorters: Vec<i32>,
     /// `Parse.nTempReg` / `Parse.nRangeReg` are reset by [`Vdbe::end_coroutine`]; the code
@@ -867,8 +863,6 @@ impl Vdbe {
             smimask: self.smimask,
             prep_flags: self.prep_flags,
             change_cnt_on: self.change_cnt_on,
-            references_like: self.references_like,
-            group_sorter_owns_rows: self.group_sorter_owns_rows,
             #[cfg(feature = "test-diagnostics")]
             window_input_sorters: self.window_input_sorters,
         }
@@ -926,10 +920,6 @@ pub struct Program {
     pub b_is_reader: bool,
     /// `changeCntOn`: publish `nChange` when a reader halts, including EXPLAIN DML.
     pub change_cnt_on: bool,
-    /// Routing metadata from function resolution; not a C Vdbe field.
-    pub references_like: bool,
-    /// A simple GROUP BY completes its input scan before emitting sorter results.
-    pub group_sorter_owns_rows: bool,
     /// Sorters for ORDER BY clauses generated as input to a window stage.
     #[cfg(feature = "test-diagnostics")]
     pub window_input_sorters: Vec<i32>,

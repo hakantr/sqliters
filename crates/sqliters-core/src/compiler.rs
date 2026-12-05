@@ -1525,40 +1525,6 @@ pub(crate) fn ordered_extremum_index_scan(
     ordered.next().is_none().then_some(selected)
 }
 
-/// An indexed extremum whose equality prefix can use bound-value selectivity.
-pub(crate) fn small_int_bound_extremum_index(
-    stmt: Option<&Stmt>,
-    db_set: &DatabaseSet,
-    functions: &FunctionRegistry,
-    collations: &CollationRegistry,
-) -> bool {
-    let Some(Stmt::Select(select)) = stmt else { return false };
-    let SelectCore::Select {
-        distinct: false, projection, from: Some(from), selection: Some(selection), group_by,
-        having: None, windows,
-    } = &select.body.head else { return false };
-    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty()
-        || select.limit.is_some() || !from.joins.is_empty() || !group_by.is_empty() || !windows.is_empty()
-    {
-        return false;
-    }
-    let TableOrSubquery::Table { name, alias: None, indexed_by: None, table_args: None, .. } = &from.head
-    else { return false };
-    let Expr::Binary { left, op: BinaryOp::Eq, right } = selection else { return false };
-    if !matches!(left.as_ref(), Expr::Column(_)) || !matches!(right.as_ref(), Expr::Bind(BindParam::Numbered(1))) {
-        return false;
-    }
-    let Ok((DatabaseId::MAIN, table, schema_name)) = crate::engine::resolve_table_for_query_in_set(db_set, name)
-    else { return false };
-    let Some(slot) = db_set.slot(DatabaseId::MAIN) else { return false };
-    let Some((AccessPlan::IndexSeek { index, .. }, _)) = ordered_extremum_index_scan(
-        &table, &schema_name, None, Some(selection), projection, &slot.schema, functions, collations,
-    ) else { return false };
-    index.columns[0].col_idx.is_some_and(|column| {
-        matches!(table.columns[column].affinity, TypeAffinity::Integer | TypeAffinity::Text)
-    })
-}
-
 fn match_index_col_eq(
     conj: &Expr,
     ic: &IndexedColSchema,

@@ -254,6 +254,9 @@ struct PendingByteCopy {
     post_pending_tail: Option<(u64, Vec<u8>)>,
     new_header: DatabaseHeader,
     new_page_count: Pgno,
+    /// `pgszSrc<pgszDest` (backup.c:495-546): the file is cut back by `backupTruncateFile()` before the
+    /// commit; otherwise it shrinks only when the transaction ends (`pager_end_transaction`).
+    early_truncate: bool,
 }
 
 /// Leaf dirty-page and restart tracker attached to a source [`Pager`] while an online backup is
@@ -1110,7 +1113,7 @@ impl Pager {
             && !self.is_pager_memdb()
     }
 
-    /// Returns `true` when a raw [`Self::copy_pages_from`] image is staged in the active write tx.
+    /// Returns `true` when a raw backup image is staged in the active write tx.
     #[inline]
     pub const fn has_staged_raw_copy(&self) -> bool {
         self.staged_raw_copy
@@ -5393,246 +5396,6 @@ impl Pager {
         Ok(())
     }
 
-    /// Copies the complete byte image of `src` into `self` within an active write transaction
-    /// (`sqlite3_backup_step` / `backupOnePage`, `sqlite/src/backup.c:237-567`), supporting both
-    /// equal-page-size copies and page-size-changing raw byte copies while preserving rollback
-    /// journaling in `self`'s pre-transaction page geometry.
-    pub fn copy_pages_from(&mut self, src: &mut Pager) -> Result<()> {
-        self.cache.shadow.clear();
-        self.ensure_not_closed()?;
-        src.ensure_not_closed()?;
-        if self.state != TransactionState::Write {
-            return Err(SqliteError::misuse(
-                "copy_pages_from requires an active write transaction on destination",
-            ));
-        }
-        if self.readonly {
-            return Err(SqliteError::readonly(
-                "attempt to write a readonly database",
-            ));
-        }
-
-        let opened_src_read = if src.state == TransactionState::Open {
-            src.begin_read()?;
-            true
-        } else {
-            false
-        };
-
-        let copy_res: Result<()> = (|| {
-            let pgsz_src = src.page_size();
-            let pgsz_dest = self.tx_orig_header.page_size;
-            if pgsz_src != pgsz_dest && (self.is_wal_mode() || self.is_pager_memdb()) {
-                return Err(SqliteError::readonly(
-                    "cannot change page size of WAL or memory database",
-                ));
-            }
-
-            let raw_src_pages = src.page_count();
-            let n_src_pages = raw_src_pages.max(1);
-            let src_lock_pg = src.lock_byte_page();
-
-            let mut patched_hdr = src.header().clone();
-            if raw_src_pages == 0 {
-                match src.auto_vacuum_mode() {
-                    AutoVacuumMode::None => {
-                        patched_hdr.largest_root_btree_page = 0;
-                        patched_hdr.incremental_vacuum_mode = 0;
-                    }
-                    AutoVacuumMode::Full => {
-                        patched_hdr.largest_root_btree_page = 1;
-                        patched_hdr.incremental_vacuum_mode = 0;
-                    }
-                    AutoVacuumMode::Incremental => {
-                        patched_hdr.largest_root_btree_page = 1;
-                        patched_hdr.incremental_vacuum_mode = 1;
-                    }
-                }
-                if patched_hdr.text_encoding == 0 {
-                    patched_hdr.text_encoding = 1;
-                }
-            }
-            patched_hdr.page_size = pgsz_src;
-            let ver = if self.is_wal_mode() { 2 } else { 1 };
-            patched_hdr.write_version = ver;
-            patched_hdr.read_version = ver;
-            patched_hdr.database_size_pages = n_src_pages;
-
-            if !self.change_count_done || self.use_wal() {
-                let next_cc = self.db_file_vers_cc.wrapping_add(1);
-                patched_hdr.change_counter = next_cc;
-                patched_hdr.version_valid_for = next_cc;
-                patched_hdr.sqlite_version_number = SQLITE_VERSION_NUMBER;
-            }
-            if patched_hdr.schema_cookie <= self.tx_orig_header.schema_cookie {
-                patched_hdr.schema_cookie = self.tx_orig_header.schema_cookie.wrapping_add(1);
-            }
-
-            let mut cached_src_page: Option<(Pgno, Vec<u8>)> = None;
-            let mut get_src_page = |src_pager: &mut Pager, s_pgno: Pgno| -> Result<Vec<u8>> {
-                if let Some((cached_no, ref cached_bytes)) = cached_src_page
-                    && cached_no == s_pgno
-                {
-                    return Ok(cached_bytes.clone());
-                }
-                let page_bytes = if s_pgno == 1 {
-                    let mut p1 = vec![0u8; pgsz_src as usize];
-                    if raw_src_pages == 0 {
-                        p1[100] = 0x0d;
-                        let usable = patched_hdr.usable_size();
-                        let content_start: u16 = if usable == 65_536 { 0 } else { usable as u16 };
-                        p1[105..107].copy_from_slice(&content_start.to_be_bytes());
-                    } else {
-                        p1.copy_from_slice(src_pager.read_page(1)?);
-                    }
-                    patched_hdr.write_into(&mut p1[0..DB_HEADER_SIZE]);
-                    p1
-                } else if s_pgno == src_lock_pg || s_pgno > raw_src_pages {
-                    vec![0u8; pgsz_src as usize]
-                } else {
-                    src_pager.read_page(s_pgno)?.to_vec()
-                };
-                cached_src_page = Some((s_pgno, page_bytes.clone()));
-                Ok(page_bytes)
-            };
-
-            self.ensure_journal_started()?;
-
-            if pgsz_src == pgsz_dest {
-                let dest_lock_pg = self.lock_byte_page();
-                let old_count = self.page_count;
-                // backup.c `backupOnePage`, page by page: "sqlite3PagerGet(pDestPager, iDest,
-                // &pDestPg, 0); sqlite3PagerWrite(pDestPg); memcpy(zOut, zIn, nCopy);
-                // sqlite3PagerUnref(pDestPg)" — a page has its new content from the moment it
-                // is journalled (the cache may write it out before the copy is complete).
-                for s_pgno in 1..=n_src_pages {
-                    if s_pgno == dest_lock_pg {
-                        continue;
-                    }
-                    let page_bytes = get_src_page(src, s_pgno)?;
-                    if s_pgno > self.page_count {
-                        self.page_count = s_pgno;
-                    }
-                    self.page_ref(s_pgno)?;
-                    let res = self.mark_page_writable(s_pgno).map(|slot| {
-                        self.cache
-                            .entry_data_mut(slot)
-                            .copy_from_slice(&page_bytes);
-                    });
-                    self.page_unref(s_pgno);
-                    res?;
-                }
-                // (`sqlite3PagerTruncateImage`: pages of the old image past the new end are not
-                // journalled — the file is cut back only after the journal is finalized, and a
-                // rollback before that leaves them as they are.)
-                let _ = old_count;
-                self.cache.truncate(n_src_pages);
-                self.cache_drop(dest_lock_pg);
-                self.page_count = n_src_pages;
-                self.tx_journaled
-                    .grow_to(self.tx_orig_page_count.max(n_src_pages));
-                if patched_hdr.page_size != self.header.page_size {
-                    self.bump_data_version();
-                }
-                self.header = patched_hdr;
-                self.configured_auto_vacuum = AutoVacuumMode::from_header(&self.header);
-                self.change_counter_bumped = true;
-                self.cache_modified = true;
-                self.commit_phase_one_done = false;
-                self.pending_byte_copy = None;
-                self.staged_raw_copy = true;
-                self.next_page_size = None;
-                return Ok(());
-            }
-
-            // `pgsz_src != pgsz_dest`: keep `self.header.page_size == pgsz_dest` and journal all
-            // existing destination pages in `pgsz_dest` geometry before staging new byte slices.
-            let dest_lock_pg = self.lock_geometry.lock_byte_page(pgsz_dest);
-            for pgno in 1..=self.page_count {
-                if pgno != dest_lock_pg {
-                    self.mark_page_writable(pgno)?;
-                }
-            }
-
-            let total_bytes = u64::from(n_src_pages) * u64::from(pgsz_src);
-            let mut n_dest_pages = total_bytes.div_ceil(u64::from(pgsz_dest)) as Pgno;
-            if n_dest_pages == dest_lock_pg {
-                n_dest_pages = n_dest_pages.saturating_sub(1);
-            }
-
-            let mut new_cache: Vec<(Pgno, Vec<u8>)> = Vec::with_capacity(n_dest_pages as usize);
-            for d_pgno in 1..=n_dest_pages {
-                if d_pgno == dest_lock_pg {
-                    continue;
-                }
-                let d_off = u64::from(d_pgno - 1) * u64::from(pgsz_dest);
-                let mut d_buf = vec![0u8; pgsz_dest as usize];
-                if pgsz_src > pgsz_dest {
-                    let s_pgno = (d_off / u64::from(pgsz_src)) as Pgno + 1;
-                    let slice_off = (d_off % u64::from(pgsz_src)) as usize;
-                    let s_buf = get_src_page(src, s_pgno)?;
-                    d_buf.copy_from_slice(&s_buf[slice_off..slice_off + pgsz_dest as usize]);
-                } else {
-                    let ratio = pgsz_dest / pgsz_src;
-                    for k in 0..ratio {
-                        let sub_off = d_off + u64::from(k) * u64::from(pgsz_src);
-                        if sub_off >= total_bytes {
-                            break;
-                        }
-                        let s_pgno = (sub_off / u64::from(pgsz_src)) as Pgno + 1;
-                        let s_buf = get_src_page(src, s_pgno)?;
-                        let dst_start = (k * pgsz_src) as usize;
-                        d_buf[dst_start..dst_start + pgsz_src as usize].copy_from_slice(&s_buf);
-                    }
-                }
-                new_cache.push((d_pgno, d_buf));
-            }
-
-            let pb_off = self.lock_geometry.pending_byte_offset();
-            let tail_start = pb_off + u64::from(pgsz_src);
-            let tail_end = (pb_off + u64::from(pgsz_dest)).min(total_bytes);
-            let post_pending_tail = if pgsz_src < pgsz_dest && tail_start < tail_end {
-                let mut tail_bytes = Vec::with_capacity((tail_end - tail_start) as usize);
-                let mut off = tail_start;
-                while off < tail_end {
-                    let s_pgno = (off / u64::from(pgsz_src)) as Pgno + 1;
-                    let s_buf = get_src_page(src, s_pgno)?;
-                    tail_bytes.extend_from_slice(&s_buf);
-                    off += u64::from(pgsz_src);
-                }
-                Some((tail_start, tail_bytes))
-            } else {
-                None
-            };
-
-            self.pcache_reset();
-            for (pg, buf) in new_cache {
-                self.cache_put(pg, buf, true)?;
-            }
-            self.page_count = n_dest_pages;
-            self.tx_journaled
-                .grow_to(self.tx_orig_page_count.max(n_dest_pages));
-            self.pending_byte_copy = Some(PendingByteCopy {
-                raw_byte_size: total_bytes,
-                post_pending_tail,
-                new_header: patched_hdr,
-                new_page_count: n_src_pages,
-            });
-            self.staged_raw_copy = true;
-            self.cache_modified = true;
-            self.commit_phase_one_done = false;
-            Ok(())
-        })();
-
-        if opened_src_read {
-            let _ = src.end_read_if_unused();
-        }
-        if copy_res.is_ok() {
-            self.notify_backup_all_dirty();
-        }
-        copy_res
-    }
-
     /// Clears any staged cross-page-size backup pages when a backup restarts from Page 1.
     pub fn backup_reset_raw_staging(&mut self) {
         self.backup_raw_staging = None;
@@ -5904,16 +5667,22 @@ impl Pager {
         };
 
         let dest_lock_pg = self.lock_geometry.lock_byte_page(pgsz_dest);
-        for pgno in 1..=self.page_count {
-            if pgno != dest_lock_pg {
-                self.mark_page_writable(pgno)?;
-            }
-        }
-
         let total_bytes = u64::from(n_src_pages) * u64::from(pgsz_src);
         let mut n_dest_pages = total_bytes.div_ceil(u64::from(pgsz_dest)) as Pgno;
         if n_dest_pages == dest_lock_pg {
             n_dest_pages = n_dest_pages.saturating_sub(1);
+        }
+        // backup.c:backupOnePage(): "sqlite3PagerWrite(pDestPg)" journals the destination pages
+        // the copy overwrites, iDest = iOff/nDestPgsz+1 over the extent of the source; the pages
+        // of the old image past the new end are not journalled (the file is cut back by
+        // sqlite3PagerTruncateImage() once the journal is synced).
+        // `pgszSrc<pgszDest`: every page past nDestTruncate is journalled before the file is cut
+        // (backup.c:512-522).
+        let journal_upto = if pgsz_src < pgsz_dest { self.page_count } else { self.page_count.min(n_dest_pages) };
+        for pgno in 1..=journal_upto {
+            if pgno != dest_lock_pg {
+                self.mark_page_writable(pgno)?;
+            }
         }
 
         let mut new_cache: Vec<(Pgno, Vec<u8>)> = Vec::with_capacity(n_dest_pages as usize);
@@ -5973,6 +5742,7 @@ impl Pager {
             post_pending_tail,
             new_header: patched_hdr,
             new_page_count: n_src_pages,
+            early_truncate: pgsz_src < pgsz_dest,
         });
         self.staged_raw_copy = true;
         self.cache_modified = true;
@@ -6446,7 +6216,8 @@ impl Pager {
                     self.db_file()?.write_at(tail_bytes, tail_off)?;
                 }
                 let target_size = pending.raw_byte_size;
-                if self.db_file()?.file_size()? != target_size {
+                let cur = self.db_file()?.file_size()?;
+                if cur < target_size || (cur > target_size && pending.early_truncate) {
                     self.db_file()?.truncate(target_size)?;
                 }
             } else {
@@ -6809,6 +6580,12 @@ impl Pager {
             }
         }
         if let Some(pending) = self.pending_byte_copy.take() {
+            if !pending.early_truncate
+                && let Some(f) = self.file.as_deref()
+                && f.best_effort_file_size().is_ok_and(|sz| sz > pending.raw_byte_size)
+            {
+                f.truncate(pending.raw_byte_size)?;
+            }
             self.pcache_reset();
             if pending.new_header.page_size != self.header.page_size {
                 // The copy changed the page size of the cache

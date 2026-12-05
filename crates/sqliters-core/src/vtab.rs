@@ -3329,6 +3329,11 @@ pub fn vtab_savepoint_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
             .checkout_vtab_by_id(*id, table_name)
         {
             Ok(vt) => vt,
+            // The module is inside one of its own callbacks (xUpdate running "SAVEPOINT x"): C
+            // calls its xSavepoint/xRelease re-entrantly, and FTS3 answers that with
+            // bIgnoreSavepoint (fts3_write.c:4633, fts3.c:4012). A Rust module cannot be
+            // entered while it is borrowed, so the call is skipped.
+            Err(e) if e.code == ErrorCode::Locked => continue,
             Err(e) => {
                 result = Err(e);
                 break;
@@ -3366,6 +3371,11 @@ pub fn vtab_release_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
             .checkout_vtab_by_id(*id, table_name)
         {
             Ok(vt) => vt,
+            // The module is inside one of its own callbacks (xUpdate running "SAVEPOINT x"): C
+            // calls its xSavepoint/xRelease re-entrantly, and FTS3 answers that with
+            // bIgnoreSavepoint (fts3_write.c:4633, fts3.c:4012). A Rust module cannot be
+            // entered while it is borrowed, so the call is skipped.
+            Err(e) if e.code == ErrorCode::Locked => continue,
             Err(e) => {
                 result = Err(e);
                 break;
@@ -3391,10 +3401,16 @@ pub fn vtab_rollback_to_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()>
     let idx = idx.wrapping_sub(vtab_tx_savepoint_offset(ctx));
     let active = ctx.db_set.vtab_registry().active_tx_instances();
     for (id, db_name, table_name) in active {
-        let mut vt = ctx
+        let mut vt = match ctx
             .db_set
             .vtab_registry_mut()
-            .checkout_vtab_by_id(id, &table_name)?;
+            .checkout_vtab_by_id(id, &table_name)
+        {
+            Ok(vt) => vt,
+            // (as in vtab_savepoint_all: a module inside its own callback is not re-entered)
+            Err(e) if e.code == ErrorCode::Locked => continue,
+            Err(e) => return Err(e),
+        };
         let res = {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             catch_callback_panic("vtab xRollbackTo", || vt.rollback_to(&mut host_ctx, idx))

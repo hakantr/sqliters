@@ -123,6 +123,10 @@ pub struct DbSlot {
     pub btree: Option<Btree>,
     /// Parsed in-memory catalog for this database slot.
     pub schema: Schema,
+    /// `sqlite3ResetOneSchema()` cleared this database's schema while a statement failed
+    /// (`resetSchemaOnFault`, vdbe.c:9656): the catalogue is read again from the file once the
+    /// statement's rollback has restored it.
+    pub reset_on_fault: bool,
     /// Monotonic unique identity for this slot's schema lifetime.
     pub schema_instance_id: SchemaInstanceId,
     /// C's `Schema.iGeneration`: the number of times a loaded schema of this database was
@@ -366,6 +370,9 @@ pub struct DatabaseSet {
     /// db->init.newTnum)` - a CREATE TABLE then only builds the table object over b-tree
     /// `newTnum` (`db->init.busy`).
     pub(crate) imposter: Option<(DatabaseId, i32, u32)>,
+    /// What `sqlite3RunVacuum` changes of `db->flags`, `db->mDbFlags`, `db->init.iDb` and
+    /// `db->openFlags` while its SQL runs (vacuum.c:206-215, 249, 277-279).
+    pub(crate) vacuum: Option<VacuumState>,
     expr_depth_limit: usize,
     max_column_ceiling: usize,
     column_limit: usize,
@@ -483,6 +490,7 @@ impl DatabaseSet {
                 btree: Some(main_btree),
                 schema: main_schema,
                 schema_instance_id: SchemaInstanceId(1),
+                reset_on_fault: false,
                 c_generation: 0,
                 late_drop_tx_gen: 0,
                 c_loaded: false,
@@ -508,6 +516,7 @@ impl DatabaseSet {
                 btree: None,
                 schema: Schema::default(),
                 schema_instance_id: SchemaInstanceId(2),
+                reset_on_fault: false,
                 c_generation: 0,
                 late_drop_tx_gen: 0,
                 c_loaded: false,
@@ -541,6 +550,7 @@ impl DatabaseSet {
             open_nofollow: false,
             reset_database: false,
             imposter: None,
+            vacuum: None,
             c_schema_cache: std::sync::Mutex::new(None),
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
             max_column_ceiling: SQLITE_MAX_COLUMN,
@@ -2403,6 +2413,7 @@ impl DatabaseSet {
         self.next_schema_instance_id += 1;
         let db_id = DatabaseId(self.slots.len());
         self.slots.push(DbSlot {
+            reset_on_fault: false,
             name,
             btree: Some(btree),
             schema,
@@ -2980,3 +2991,18 @@ pub(crate) const SQLITE_LIMIT_HARD: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 8,
     2500, 10_000_000, 65_000, 50_000,
 ];
+
+/// The connection state `sqlite3RunVacuum` (vacuum.c) overrides while it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct VacuumState {
+    /// `db->flags |= ...` (SQLITE_WriteSchema | IgnoreChecks | Comments | AttachCreate | AttachWrite)
+    pub(crate) flags_set: u64,
+    /// `db->flags &= ~...` (ForeignKeys | ReverseOrder | Defensive | CountRows)
+    pub(crate) flags_clear: u64,
+    /// `db->mDbFlags |= ...` (DBFLAG_PreferBuiltin | DBFLAG_Vacuum | DBFLAG_VacuumInto)
+    pub(crate) m_db_flags: u32,
+    /// `db->init.iDb`
+    pub(crate) init_i_db: usize,
+    /// VACUUM INTO: `db->openFlags` gets CREATE|READWRITE and loses READONLY
+    pub(crate) open_rw: bool,
+}

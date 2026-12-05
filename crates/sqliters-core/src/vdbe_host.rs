@@ -16,7 +16,6 @@ use std::sync::{Arc, atomic::AtomicI32};
 
 use sqliters_btree::Btree;
 use sqliters_codegen::PrepareResult;
-use sqliters_codegen::sqliteint::PartialIndexBinding;
 use sqliters_pager::{LockingMode, PagerOpenOptions, TransactionState};
 use sqliters_types::DatabaseKind;
 use sqliters_syntax::Stmt;
@@ -30,6 +29,9 @@ use sqliters_vdbe::vdbe::{
 use sqliters_vdbe::vdbeaux::{COLNAME_NAME, FuncDef, KEYINFO_ORDER_DESC, Program, VdbeOp};
 use sqliters_vdbe::vdbemem::{CollRt, Mem};
 use sqliters_vdbe::vdbeaux::{P4, P4Vtab};
+
+mod vacuum;
+pub(crate) use vacuum::VacuumFail;
 
 use crate::ConnectionInner;
 use crate::engine::ExecContext;
@@ -554,7 +556,7 @@ pub(crate) fn machine_write_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
-    bound_partial: Option<(u32, PartialIndexBinding<'_>)>,
+    bound_values: Option<&[Value]>,
 ) -> (WriteRoute, bool) {
     if !matches!(
         stmt,
@@ -591,8 +593,10 @@ pub(crate) fn machine_write_program(
         trace("fallback: mixed index write snapshot", raw_sql);
         return (WriteRoute::Engine, false);
     }
-    let (r, _, loaded) = match bound_partial {
-        Some((root, binding)) => crate::cgen::c_prepare_bound_partial_index(inner, raw_sql, root, binding),
+    // (sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
+    // sqlite3VdbeGetBoundValue() returns while the statement is coded again)
+    let (r, _, loaded) = match bound_values {
+        Some(values) => crate::cgen::c_prepare_bound(inner, raw_sql, values),
         None => crate::cgen::c_prepare(inner, raw_sql),
     };
     let route = match r {
@@ -1826,7 +1830,12 @@ impl VdbeHost for WriteHost<'_, '_> {
             _ => VTabConflictMode::Abort,
         };
         let nochange_cols = if args.len() > 2 { nochange[2..].to_vec() } else { Vec::new() };
-        let r = crate::vtab::vtab_perform_update_with_nochange(self.ctx, &db, &vt.name, op, mode, &nochange_cols)?;
+        // (the statement that runs OP_VUpdate is a writer, db->nVdbeWrite, for the SQL the module
+        // runs from xUpdate: its SAVEPOINT is refused, its commit is deferred)
+        self.ctx.activity.other_writers += 1;
+        let r = crate::vtab::vtab_perform_update_with_nochange(self.ctx, &db, &vt.name, op, mode, &nochange_cols);
+        self.ctx.activity.other_writers -= 1;
+        let r = r?;
         Ok(r.unwrap_or(0))
     }
 
@@ -2290,9 +2299,8 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn vacuum(&mut self, i_db: usize, into: Option<Value>) -> Result<()> {
-        use crate::engine::{run_vacuum, VacuumFail, VacuumInto, VacuumTarget};
-        match run_vacuum(self.ctx, VacuumTarget::Index(i_db), into.map(VacuumInto::Value)) {
-            Ok(_) => Ok(()),
+        match self.run_vacuum(i_db, into) {
+            Ok(()) => Ok(()),
             Err(VacuumFail::Clean(e)) => Err(e),
             Err(VacuumFail::LockRecoveryPending(e)) => {
                 self.ctx.stmt_tx.vacuum_fail = Some(1);
@@ -2487,6 +2495,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         for i in [i_db, 1] {
             if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i)) {
                 slot.c_clear_schema();
+                slot.reset_on_fault = true;
             }
         }
     }
@@ -2919,8 +2928,7 @@ pub(crate) fn run_vacuum_program(
     prog: &Arc<Program>,
     params: BoundParams<'_>,
     sql: &str,
-) -> std::result::Result<crate::engine::QueryOutput, crate::engine::VacuumFail> {
-    use crate::engine::VacuumFail;
+) -> std::result::Result<crate::engine::QueryOutput, VacuumFail> {
     let encoding = ctx.encoding();
     let mut vm = Vdbe::new(Arc::clone(prog));
     vm.rewind();
@@ -3094,7 +3102,11 @@ fn run_module_statement_once(
             if prog.explain != 0 {
                 return Some(Ok((crate::c_list_rows(&prog, ctx.encoding()), 0)));
             }
-            let unsupported = if prog.read_only {
+            // (SAVEPOINT / RELEASE / ROLLBACK TO code no sqlite3BeginWriteOperation, but their
+            // opcodes change the connection's transaction state: the write machine runs them)
+            let transaction_control = prog.a_op.iter()
+                .any(|op| matches!(op.opcode, sqliters_vdbe::opcodes::OP_Savepoint));
+            let unsupported = if prog.read_only && !transaction_control {
                 sqliters_vdbe::vdbe::unsupported_reason(&prog)
             } else {
                 sqliters_vdbe::vdbe::unsupported_reason_write(&prog)

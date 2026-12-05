@@ -2051,28 +2051,10 @@ pub fn sqlite3_is_rowid(z: &str) -> bool {
 /// stands for a non-NULL pParse (bound parameters are then compared by value; on a first
 /// prepare there are no bound values, so a parameter only equals the same parameter).
 pub fn sqlite3_expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32) -> i32 {
-    expr_compare(p, use_parse, a, b, i_tab, None)
+    expr_compare(p, use_parse, a, b, i_tab)
 }
 
-pub(crate) fn sqlite3_partial_bound_matches(
-    p: &Parse, term: ExprId, partial: ExprId, i_tab: i32, binding: PartialIndexBinding<'_>,
-) -> bool {
-    let (term_expr, partial_expr) = (p.e(term), p.e(partial));
-    let operator = match binding.predicate {
-        PartialIndexPredicate::Equal => TK_EQ,
-        PartialIndexPredicate::GreaterOrEqual => TK_GE,
-    };
-    term_expr.op == operator
-        && partial_expr.op == operator
-        && [term_expr.p_left, partial_expr.p_left].iter().all(|&id| id.nn() && p.e(id).op == TK_COLUMN)
-        && term_expr.p_right.nn() && p.e(term_expr.p_right).op == TK_VARIABLE
-        && p.e(term_expr.p_right).i_column as usize == binding.slot
-        && partial_expr.p_right.nn() && p.e(partial_expr.p_right).op == TK_INTEGER
-        && p.e(partial_expr.p_right).has(EP_IntValue)
-        && expr_compare(p, true, term, partial, i_tab, Some((binding.slot, binding.value))) == 0
-}
-
-fn expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32, bound: Option<(usize, &Value)>) -> i32 {
+fn expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32) -> i32 {
     if a.is_null() || b.is_null() {
         return if a == b { 0 } else { 2 };
     }
@@ -2092,11 +2074,7 @@ fn expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32, bo
             let m: u32 = if i_var >= 32 { 0x8000_0000 } else { 1u32 << (i_var - 1) };
             p.pending_expmask.set(p.pending_expmask.get() | m);
             // pL = sqlite3VdbeGetBoundValue(pParse->pReprepare, iVar, SQLITE_AFF_BLOB)
-            let bound_value = match bound {
-                Some((slot, value)) if i_var as usize == slot => Some(value.clone()),
-                _ => p.db.host.bound_value(i_var as usize),
-            };
-            if let Some(value) = bound_value {
+            if let Some(value) = p.db.host.bound_value(i_var as usize) {
                 // "The bound value and the literal must be interchangeable, not just compare
                 // equal. For example, integer 1 and real 1.0 are equal according to
                 // MemCompare(), but are different if TEXT affinity is applied to them."
@@ -2121,10 +2099,10 @@ fn expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32, bo
         return 2;
     }
     if pa.op != pb.op || pa.op == TK_RAISE {
-        if pa.op == TK_COLLATE && expr_compare(p, use_parse, pa.p_left, b, i_tab, bound) < 2 {
+        if pa.op == TK_COLLATE && expr_compare(p, use_parse, pa.p_left, b, i_tab) < 2 {
             return 1;
         }
-        if pb.op == TK_COLLATE && expr_compare(p, use_parse, a, pb.p_left, i_tab, bound) < 2 {
+        if pb.op == TK_COLLATE && expr_compare(p, use_parse, a, pb.p_left, i_tab) < 2 {
             return 1;
         }
         if pa.op == TK_AGG_COLUMN && pb.op == TK_COLUMN && pb.i_table < 0 && pa.i_table == i_tab {
@@ -2161,10 +2139,10 @@ fn expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32, bo
         if combined_flags & EP_xIsSelect != 0 {
             return 2;
         }
-        if (combined_flags & EP_FixedCol) == 0 && expr_compare(p, use_parse, pa.p_left, pb.p_left, i_tab, bound) != 0 {
+        if (combined_flags & EP_FixedCol) == 0 && expr_compare(p, use_parse, pa.p_left, pb.p_left, i_tab) != 0 {
             return 2;
         }
-        if expr_compare(p, use_parse, pa.p_right, pb.p_right, i_tab, bound) != 0 {
+        if expr_compare(p, use_parse, pa.p_right, pb.p_right, i_tab) != 0 {
             return 2;
         }
         if sqlite3_expr_list_compare(p, pa.x_list(), pb.x_list(), i_tab) != 0 {

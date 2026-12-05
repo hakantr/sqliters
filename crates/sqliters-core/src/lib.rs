@@ -8,18 +8,23 @@ pub mod qrf;
 pub use cgen::{begin_best_index_memo, end_best_index_memo};
 pub mod backup;
 pub mod blob;
+pub(crate) mod attach;
+pub(crate) mod busy;
 pub(crate) mod cgen;
 pub(crate) mod compiler;
 pub mod db_set;
 mod dbpage;
 pub(crate) mod cscan;
 pub(crate) mod dml_c;
+pub(crate) mod exec_ctx;
 pub(crate) mod driver;
 pub(crate) mod engine;
 pub mod execution_context;
 pub mod misc_ext;
 pub mod schema;
 pub(crate) mod shadow_blob;
+pub(crate) mod txn;
+pub(crate) mod uri;
 pub mod trigger;
 mod truth_is;
 pub(crate) mod vdbe_host;
@@ -41,7 +46,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use sqliters_btree::{Btree, BtreeCursorState, CursorId};
 pub use sqliters_btree::AutoVacuumPagesCallback;
-use sqliters_codegen::sqliteint::PartialIndexBinding;
 pub use sqliters_ext::{
     ClosureModule, CsvModule, ExplainModule, Fts5AuxRegistry, PrefixesModule, Fts5Module, Fts5VocabModule, GenerateSeriesModule, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
@@ -3066,6 +3070,166 @@ impl ConnectionInner {
         snap: WriteAbortSnapshot,
         shared: &ConnectionShared,
     ) -> SqliteError {
+        let e = self.abort_write_statement_inner(hid, err, snap, shared);
+        // vdbe.c:9656 `resetSchemaOnFault`: the schema `sqlite3ResetOneSchema()` cleared while the
+        // statement failed (an OP_Destroy moved a root page) is read again, now that the
+        // statement's rollback has restored the file.
+        for slot in self.db_set.slots_mut() {
+            if std::mem::take(&mut slot.reset_on_fault)
+                && let Some(ref mut bt) = slot.btree
+                && let Ok(mut fresh) = Schema::load_for_schema(bt, Some(&slot.name))
+            {
+                fresh.rebind_collations(&self.collations);
+                slot.schema = fresh;
+                self.schema_generation += 1;
+                self.v1_expire_generation += 1;
+            }
+        }
+        e
+    }
+
+    /// `sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db);
+    /// db->autoCommit = 1;` of `sqlite3VdbeHalt` (vdbeaux.c:3425-3430, 3470-3546): the whole
+    /// transaction ends. `forced`: the statement's own rollback failed (vdbeaux.c:3535-3546).
+    fn abort_roll_back_all(
+        &mut self,
+        err: &SqliteError,
+        snap: &WriteAbortSnapshot,
+        summary: ActivitySummary,
+        shared: &ConnectionShared,
+        forced: bool,
+    ) -> SqliteError {
+        let was_autocommit = self.is_autocommit();
+        // sqlite3VdbeHalt(): a special error (IOERR, INTERRUPT; NOMEM / FULL without a
+        // statement journal) and OE_Rollback inside a transaction call
+        // sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); in autocommit mode, with this
+        // statement the only writer, the transaction ends with
+        // sqlite3RollbackAll(db, SQLITE_OK).
+        let special = forced || matches!(
+            err.code,
+            ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::NoMem | ErrorCode::Full | ErrorCode::TooBig
+        );
+        let trip_code = if !special && was_autocommit && summary.other_writers == 0 {
+            0
+        } else {
+            extended::SQLITE_ABORT_ROLLBACK
+        };
+        let schema_changed =
+            self.schema_changed_in_tx || self.schema_generation != snap.schema_gen_before;
+        let mut expire_self_unused = false;
+        let mut stmt_tx_unused = StmtTxTracker::default();
+        let rb_res = {
+            let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
+                shared.publish_mirrors(rt, exp, imp, rb);
+            };
+            let mut ctx = ExecContext {
+                db_set: &mut self.db_set,
+                connection_encoding: &mut self.connection_encoding,
+                uri_enabled: shared.open_options.uri,
+                is_connection_readonly: shared.is_readonly,
+                runtime: &mut self.runtime,
+                datetime_schema_location: None,
+                read_bindings: None,
+                interrupt_flag: &self.active_interrupt_flag,
+                functions: &self.functions,
+                current_functions: &self.functions,
+                authorizer: &mut self.authorizer,
+                collations: &self.collations,
+                progress: &mut self.progress,
+                commit_hooks: &mut self.commit_hooks,
+                mutation_pipeline: &mut self.mutation_pipeline,
+                strict_subtype: self.strict_subtype,
+                explicit_tx: &mut self.explicit_tx,
+                implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
+                in_user_btree_tx: &mut self.in_user_btree_tx,
+                savepoints: &mut self.savepoints,
+                schema_generation: &mut self.schema_generation,
+                v1_expire_generation: &mut self.v1_expire_generation,
+                expire_self_only: &mut expire_self_unused,
+                schema_changed_in_tx: &mut self.schema_changed_in_tx,
+                activity: summary,
+                stmt_tx: &mut stmt_tx_unused,
+                staged_scalar_projection: None,
+                foreign_keys: &mut self.foreign_keys,
+                recursive_triggers: &mut self.recursive_triggers,
+                legacy_alter_table: &mut self.legacy_alter_table,
+                count_changes: &mut self.count_changes,
+                wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
+                default_locking_mode: &mut self.default_locking_mode,
+                writable_schema: &mut self.writable_schema,
+                working_dir: &self.working_dir,
+                busy_policy: &mut self.busy_policy,
+                rollback_count: &mut self.rollback_count,
+                deferred_fk_suspects: &mut self.deferred_fk_suspects,
+                trace_hook: &mut self.trace_hook,
+                trace_v2: &mut self.trace_v2,
+                trace_legacy: self.trace_legacy,
+                trace_xprofile: self.trace_xprofile,
+                profile_hook: &mut self.profile_hook,
+                next_handle_id: &mut self.next_handle_id,
+                publish_mirrors: &mut publish_fn,
+            };
+            crate::engine::rollback_all_databases_trip(&mut ctx, false, trip_code)
+        };
+        // vdbeaux.c sqlite3VdbeHalt -> sqlite3RollbackAll(), which returns nothing: a
+        // rollback that fails leaves the pager in its error state, which the next
+        // unlock clears; the connection itself goes on
+        let _ = rb_res;
+        self.explicit_tx = false;
+        self.implicit_savepoint_tx = false;
+        self.in_user_btree_tx = false;
+        self.savepoints.clear();
+        self.deferred_fk_suspects.clear();
+        if !was_autocommit || err.conflict_effect == ConflictResolutionEffect::Rollback {
+            self.rollback_count += 1;
+        }
+        self.runtime.last_changes = if snap.is_dml {
+            0
+        } else {
+            snap.rt_before.last_changes
+        };
+        // vdbeaux.c `sqlite3VdbeHalt`: `db->lastRowid` and the `nTotalChange` added by
+        // completed trigger steps are not restored when a DML statement fails.
+        if !snap.is_dml {
+            self.runtime.last_insert_rowid = snap.rt_before.last_insert_rowid;
+        }
+        if was_autocommit {
+            if !snap.is_dml {
+                self.runtime.total_changes = snap.rt_before.total_changes;
+            }
+            self.mutation_pipeline.truncate(snap.mutation_len_before);
+        } else {
+            self.mutation_pipeline.clear();
+        }
+        if schema_changed {
+            self.schema_changed_in_tx = false;
+            self.restore_schemas_snapshot(&snap.schemas_before);
+            for slot in self.db_set.slots_mut() {
+                if let Some(ref mut bt) = slot.btree
+                    && let Ok(s) = Schema::load_for_schema(bt, Some(&slot.name))
+                {
+                    slot.schema = s;
+                }
+            }
+            self.db_set.rebind_all_collations(&self.collations);
+            let _ = self.db_set.reconcile_temp_triggers();
+            self.schema_generation += 1;
+            self.v1_expire_generation += 1;
+        }
+        self.publish(shared);
+        if let Err(hk_err) = self.commit_hooks.invoke_rollback_hook() {
+            return hk_err;
+        }
+        err.clone()
+    }
+
+    fn abort_write_statement_inner(
+        &mut self,
+        hid: HandleId,
+        err: &SqliteError,
+        snap: WriteAbortSnapshot,
+        shared: &ConnectionShared,
+    ) -> SqliteError {
         self.activity.remove(hid);
         if self.activity.leases.is_empty() {
             shared.interrupt_flag.store(false, Ordering::SeqCst);
@@ -3124,128 +3288,7 @@ impl ConnectionInner {
         }
         match effective_effect {
             ConflictResolutionEffect::Rollback => {
-                let was_autocommit = self.is_autocommit();
-                // sqlite3VdbeHalt(): a special error (IOERR, INTERRUPT; NOMEM / FULL without a
-                // statement journal) and OE_Rollback inside a transaction call
-                // sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); in autocommit mode, with this
-                // statement the only writer, the transaction ends with
-                // sqlite3RollbackAll(db, SQLITE_OK).
-                let special = matches!(
-                    err.code,
-                    ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::NoMem | ErrorCode::Full | ErrorCode::TooBig
-                );
-                let trip_code = if !special && was_autocommit && summary.other_writers == 0 {
-                    0
-                } else {
-                    extended::SQLITE_ABORT_ROLLBACK
-                };
-                let schema_changed =
-                    self.schema_changed_in_tx || self.schema_generation != snap.schema_gen_before;
-                let mut expire_self_unused = false;
-                let mut stmt_tx_unused = StmtTxTracker::default();
-                let rb_res = {
-                    let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-                        shared.publish_mirrors(rt, exp, imp, rb);
-                    };
-                    let mut ctx = ExecContext {
-                        db_set: &mut self.db_set,
-                        connection_encoding: &mut self.connection_encoding,
-                        uri_enabled: shared.open_options.uri,
-                        is_connection_readonly: shared.is_readonly,
-                        runtime: &mut self.runtime,
-                        datetime_schema_location: None,
-                        read_bindings: None,
-                        interrupt_flag: &self.active_interrupt_flag,
-                        functions: &self.functions,
-                        current_functions: &self.functions,
-                        authorizer: &mut self.authorizer,
-                        collations: &self.collations,
-                        progress: &mut self.progress,
-                        commit_hooks: &mut self.commit_hooks,
-                        mutation_pipeline: &mut self.mutation_pipeline,
-                        strict_subtype: self.strict_subtype,
-                        explicit_tx: &mut self.explicit_tx,
-                        implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-                        in_user_btree_tx: &mut self.in_user_btree_tx,
-                        savepoints: &mut self.savepoints,
-                        schema_generation: &mut self.schema_generation,
-                        v1_expire_generation: &mut self.v1_expire_generation,
-                        expire_self_only: &mut expire_self_unused,
-                        schema_changed_in_tx: &mut self.schema_changed_in_tx,
-                        activity: summary,
-                        stmt_tx: &mut stmt_tx_unused,
-                        staged_scalar_projection: None,
-                        foreign_keys: &mut self.foreign_keys,
-                        recursive_triggers: &mut self.recursive_triggers,
-                        legacy_alter_table: &mut self.legacy_alter_table,
-                        count_changes: &mut self.count_changes,
-                        wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-                        default_locking_mode: &mut self.default_locking_mode,
-                        writable_schema: &mut self.writable_schema,
-                        working_dir: &self.working_dir,
-                        busy_policy: &mut self.busy_policy,
-                        rollback_count: &mut self.rollback_count,
-                        deferred_fk_suspects: &mut self.deferred_fk_suspects,
-                        trace_hook: &mut self.trace_hook,
-                        trace_v2: &mut self.trace_v2,
-                        trace_legacy: self.trace_legacy,
-                        trace_xprofile: self.trace_xprofile,
-                        profile_hook: &mut self.profile_hook,
-                        next_handle_id: &mut self.next_handle_id,
-                        publish_mirrors: &mut publish_fn,
-                    };
-                    crate::engine::rollback_all_databases_trip(&mut ctx, false, trip_code)
-                };
-                // vdbeaux.c sqlite3VdbeHalt -> sqlite3RollbackAll(), which returns nothing: a
-                // rollback that fails leaves the pager in its error state, which the next
-                // unlock clears; the connection itself goes on
-                let _ = rb_res;
-                self.explicit_tx = false;
-                self.implicit_savepoint_tx = false;
-                self.in_user_btree_tx = false;
-                self.savepoints.clear();
-                self.deferred_fk_suspects.clear();
-                if !was_autocommit || err.conflict_effect == ConflictResolutionEffect::Rollback {
-                    self.rollback_count += 1;
-                }
-                self.runtime.last_changes = if snap.is_dml {
-                    0
-                } else {
-                    snap.rt_before.last_changes
-                };
-                // vdbeaux.c `sqlite3VdbeHalt`: `db->lastRowid` and the `nTotalChange` added by
-                // completed trigger steps are not restored when a DML statement fails.
-                if !snap.is_dml {
-                    self.runtime.last_insert_rowid = snap.rt_before.last_insert_rowid;
-                }
-                if was_autocommit {
-                    if !snap.is_dml {
-                        self.runtime.total_changes = snap.rt_before.total_changes;
-                    }
-                    self.mutation_pipeline.truncate(snap.mutation_len_before);
-                } else {
-                    self.mutation_pipeline.clear();
-                }
-                if schema_changed {
-                    self.schema_changed_in_tx = false;
-                    self.restore_schemas_snapshot(&snap.schemas_before);
-                    for slot in self.db_set.slots_mut() {
-                        if let Some(ref mut bt) = slot.btree
-                            && let Ok(s) = Schema::load_for_schema(bt, Some(&slot.name))
-                        {
-                            slot.schema = s;
-                        }
-                    }
-                    self.db_set.rebind_all_collations(&self.collations);
-                    let _ = self.db_set.reconcile_temp_triggers();
-                    self.schema_generation += 1;
-                    self.v1_expire_generation += 1;
-                }
-                self.publish(shared);
-                if let Err(hk_err) = self.commit_hooks.invoke_rollback_hook() {
-                    return hk_err;
-                }
-                err.clone()
+                self.abort_roll_back_all(err, &snap, summary, shared, false)
             }
 
             ConflictResolutionEffect::Fail => {
@@ -3260,7 +3303,9 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(sp_err) = bt.pager_mut().release_subsavepoint(sp_slot)
                             {
-                                return self.poison_with(sp_err);
+                                // vdbeaux.c:3535-3546, as for the ABORT case
+                                let e = if err.code == ErrorCode::Constraint { sp_err } else { err.clone() };
+                                return self.abort_roll_back_all(&e, &snap, summary, shared, true);
                             }
                         }
                         if self.db_set.vtab_registry().has_any_in_tx()
@@ -3434,12 +3479,13 @@ impl ConnectionInner {
                 if snap.stmt_sp_slot != Some(ELIDED_STMT_SP) {
                     // (`vdbeCloseStatement` restores `nDeferredCons` only when it rolls the
                     // statement back.)
-                    self.deferred_fk_suspects = snap.fk_before;
+                    self.deferred_fk_suspects = snap.fk_before.clone();
                 }
 
                 if let Some(sp_slot) = snap.stmt_sp_slot {
                     // Inside `BEGIN` / `SAVEPOINT` (or concurrent writer): roll back ONLY this
                     // statement's subsavepoint on databases written by this statement!
+                    let mut close_fail: Option<SqliteError> = None;
                     for &inst in &snap.touched_write_instances {
                         if let Some(slot) = self.db_set.slot_by_instance_mut(inst)
                             && let Some(ref mut bt) = slot.btree
@@ -3451,16 +3497,23 @@ impl ConnectionInner {
                             if sp_slot != ELIDED_STMT_SP
                                 && bt.transaction_state() == TransactionState::Write
                             {
-                                if let Err(rb_err) =
-                                    bt.rollback_to_subsavepoint(sp_slot)
+                                if let Err(rb_err) = bt
+                                    .rollback_to_subsavepoint(sp_slot)
+                                    .and_then(|()| bt.pager_mut().release_subsavepoint(sp_slot))
                                 {
-                                    return self.poison_with(rb_err);
-                                }
-                                if let Err(rel_err) = bt.pager_mut().release_subsavepoint(sp_slot) {
-                                    return self.poison_with(rel_err);
+                                    close_fail = Some(rb_err);
+                                    break;
                                 }
                             }
                         }
+                    }
+                    if let Some(close_err) = close_fail {
+                        // vdbeaux.c:3535-3546: "rc = sqlite3VdbeCloseStatementIfNeeded(p,
+                        // eStatementOp); if( rc ){ if( p->rc==SQLITE_OK || (p->rc&0xff)==
+                        // SQLITE_CONSTRAINT ){ p->rc = rc; } sqlite3RollbackAll(db,
+                        // SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db); db->autoCommit = 1;"
+                        let e = if err.code == ErrorCode::Constraint { close_err } else { err.clone() };
+                        return self.abort_roll_back_all(&e, &snap, summary, shared, true);
                     }
                     if sp_slot != ELIDED_STMT_SP && self.db_set.vtab_registry().has_any_in_tx() {
                         self.with_default_exec_ctx(shared, summary, |ctx| {
@@ -7472,7 +7525,6 @@ pub struct Statement {
     compiled_defer_fks: bool,
     category: Option<StmtCategory>,
     /// Parameter dependencies generated for an Engine LIKE/GLOB virtual-table scan.
-    c_vtab_pattern_bind_mask: u32,
     /// `EXPLAIN <stmt>` only: the program C's code generator builds for the statement, when
     /// the port of the generator supports it (its listing is what `EXPLAIN` returns).
     c_explain: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
@@ -7501,7 +7553,6 @@ pub struct Statement {
     compiled_function_generation: u64,
     compiled_schema_generation: u64,
     compiled_v1_expire_generation: u64,
-    c_sorter_owns_rows: bool,
     compiled_advisory_expire_generation: u64,
     compiled_c_expire_seq: u64,
     compiled_slot_cookies: Vec<(SchemaInstanceId, u32, bool)>,
@@ -7711,31 +7762,21 @@ fn select_schema_use_of(inner: &ConnectionInner, stmt: &Stmt, sql: &str) -> Opti
     matches!(body, Stmt::Select(_)).then(|| cgen::select_schema_use(inner, sql)).flatten()
 }
 
+/// `Vdbe.smimask` (vdbeInt.h:523): the bind slots whose change only matters when it moves a value
+/// into or out of integer 0/1 (sqlite3VdbeReprepareOnBind with bSmallint, vdbeapi.c:185,1767).
+/// It is the compiled program's own mask; no decision is made here.
 fn small_int_extremum_bind_mask(
-    inner: &ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, raw_sql: &str,
+    programs: [Option<&sqliters_vdbe::vdbeaux::Program>; 3], usage: Option<&cgen::SelectSchemaUse>,
 ) -> u32 {
-    let mask = usage.filter(|usage| usage.btree_mask.is_some()).map(|usage| usage.smimask & 1);
-    if mask == Some(0) || inner.authorizer.is_some()
-        || !(compiler::small_int_bound_extremum_index(stmt, &inner.db_set, &inner.functions, &inner.collations)
-            || engine::small_int_scalar_prefix_bound(stmt, &inner.db_set, &inner.functions, &inner.collations))
-    {
-        return 0;
-    }
-    if let Some(mask) = mask {
-        return mask;
-    }
-    // The schema-use probe can precede the initial catalog load on this connection.
-    match cgen::c_prepare_quiet(inner, raw_sql).0 {
-        sqliters_codegen::PrepareResult::Program(program) => program.smimask & 1,
-        _ => 0,
-    }
+    programs.into_iter().flatten().next().map(|p| p.smimask)
+        .or_else(|| usage.filter(|u| u.btree_mask.is_some()).map(|u| u.smimask))
+        .unwrap_or(0)
 }
 
 
 #[derive(Default)]
 struct VtabReadPrepare {
     machine: Option<Box<sqliters_vdbe::vdbeaux::Program>>,
-    pattern_bind_mask: u32,
 }
 
 /// Preserve C's missing-collation and function diagnostics that legacy validation
@@ -7798,14 +7839,6 @@ fn check_c_prepare_error(
     if !usage.is_some_and(|u| u.btree_mask.is_none()) {
         return Ok(VtabReadPrepare::default());
     }
-    // The selected executor prepares these call sites. A separate diagnostic compile
-    // would ask the same module to choose their implementations again.
-    if !inner.authorizer.is_some()
-        && !cgen::prepare_dump_requested(sql)
-        && engine::prepares_vtab_scalar_projections(stmt, &inner.db_set, &inner.functions)
-    {
-        return Ok(VtabReadPrepare::default());
-    }
     let (result, _, _) = match bound_pattern_values {
         Some(values) => cgen::c_prepare_bound(inner, sql, values),
         None => cgen::c_prepare_quiet(inner, sql),
@@ -7829,143 +7862,12 @@ fn check_c_prepare_error(
         }
         sqliters_codegen::PrepareResult::Program(prog)
             if inner.effective_encoding() == TextEncoding::Utf8
-                && !cgen::prepare_dump_requested(sql)
-                && is_single_vtab_scan_select(stmt, &prog) =>
+                && !cgen::prepare_dump_requested(sql) =>
         {
             Ok(VtabReadPrepare { machine: Some(prog), ..VtabReadPrepare::default() })
         }
         _ => Ok(VtabReadPrepare::default()),
     }
-}
-
-/// The error-checking prepare already generated the machine program for this
-/// scan of a connected virtual table. Reuse it within this prepare attempt
-/// so the module sees one set of planning callbacks.
-fn is_single_vtab_scan_select(
-    stmt: Option<&Stmt>,
-    prog: &sqliters_vdbe::vdbeaux::Program,
-) -> bool {
-    use sqliters_syntax::ast::{BinaryOp, Expr, LikeOp, ResultColumn, SelectCore, TableOrSubquery};
-    use sqliters_vdbe::opcodes::{OP_VFilter, OP_VInitIn, OP_VNext, OP_VOpen};
-    use sqliters_vdbe::vdbeaux::P4;
-
-    let Some(Stmt::Select(select)) = stmt else {
-        return false;
-    };
-    let SelectCore::Select {
-        distinct: false,
-        from: Some(from),
-        projection,
-        selection,
-        group_by,
-        having,
-        windows,
-    } = &select.body.head else {
-        return false;
-    };
-    fn operand(expr: &Expr) -> bool {
-        matches!(expr,
-            Expr::Column(_) | Expr::Bind(_) | Expr::Integer(_) | Expr::Float(_)
-            | Expr::String(_) | Expr::Blob(_) | Expr::Bool(_) | Expr::Null
-        )
-    }
-    fn simple_filter(expr: &Expr) -> bool {
-        match expr {
-            Expr::Binary { left, op: BinaryOp::And, right } => {
-                simple_filter(left) && simple_filter(right)
-            }
-            Expr::Binary {
-                left, op: op @ (BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
-                    | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Is | BinaryOp::IsNot),
-                right,
-            } => operand(left) && operand(right)
-                && !(matches!(op, BinaryOp::Is | BinaryOp::IsNot)
-                    && crate::compiler::truth_test_rhs(right).is_some()),
-            Expr::Between { expr, negated: false, low, high } => {
-                matches!(expr.as_ref(), Expr::Column(_)) && operand(low) && operand(high)
-            }
-            Expr::IsNull { expr, .. } => matches!(expr.as_ref(), Expr::Column(_)),
-            Expr::Like {
-                expr, op: LikeOp::Like | LikeOp::Glob, negated: false, pattern, escape: None,
-            } => matches!(expr.as_ref(), Expr::Column(_)) && operand(pattern),
-            _ => false,
-        }
-    }
-    let column_equals_integer = |expr: &Expr| {
-        matches!(expr, Expr::Binary { left, op: BinaryOp::Eq, right }
-            if matches!(&**left, Expr::Column(_)) && matches!(&**right, Expr::Integer(_)))
-    };
-    let max_scan_ops = match selection {
-        None => 1,
-        Some(expr) if simple_filter(expr) || engine::simple_vtab_match_filter(expr) => 1,
-        Some(Expr::Binary { left, op: BinaryOp::Or, right })
-            if column_equals_integer(left) && column_equals_integer(right) => 2,
-        Some(Expr::InList { expr, list, negated: false })
-            if matches!(&**expr, Expr::Column(_))
-                && matches!(&list[..], [Expr::Integer(_), Expr::Integer(_)]) => 1,
-        _ => return false,
-    };
-    prog.read_only
-        && prog.explain == 0
-        && prog.p_program.is_empty()
-        && select.ctes.is_empty()
-        && select.body.compounds.is_empty()
-        && select.limit.is_none()
-        && from.joins.is_empty()
-        && matches!(from.head, TableOrSubquery::Table { table_args: None, indexed_by: None, .. })
-        && group_by.is_empty()
-        && having.is_none()
-        && windows.is_empty()
-        && projection.iter().all(|rc| {
-            matches!(rc, ResultColumn::Star | ResultColumn::TableStar { .. })
-                || matches!(rc, ResultColumn::Expr { expr, .. } if operand(expr))
-        })
-        && select.order_by.iter().all(|term| {
-            term.nulls_last.is_none()
-                && (matches!(term.expr, Expr::Column(_))
-                    || matches!(&term.expr, Expr::Binary { left, op: BinaryOp::Concat, right }
-                        if operand(left) && operand(right)))
-        })
-        && {
-            let mut opens = prog.a_op.iter().filter(|op| op.opcode == OP_VOpen);
-            let Some(open) = opens.next() else { return false };
-            let P4::Vtab(vtab) = &open.p4 else { return false };
-            let mut filters = prog.a_op.iter().filter(|op| op.opcode == OP_VFilter);
-            // The two OR arms may emit VOpen for the same cursor and table.
-            // Both VDBEs reuse that cursor without a second xOpen call.
-            opens.next().is_none_or(|second| {
-                max_scan_ops == 2 && second.p1 == open.p1
-                    && matches!(&second.p4, P4::Vtab(other) if vtab == other)
-                    && opens.next().is_none()
-            })
-                && filters.clone().count() <= max_scan_ops
-                && filters.next().is_some_and(|filter| filter.p1 == open.p1)
-                && filters.all(|filter| filter.p1 == open.p1)
-                && !prog.a_op.iter().any(|op| {
-                    op.opcode == OP_VInitIn || (op.opcode == OP_VNext && op.p1 != open.p1)
-                })
-        }
-}
-
-fn vtab_pattern_bind_mask(stmt: Option<&Stmt>) -> u32 {
-    use sqliters_syntax::ast::{BinaryOp, BindParam, Expr, LikeOp, SelectCore};
-
-    fn filter_mask(expr: &Expr) -> u32 {
-        match expr {
-            Expr::Binary { left, op: BinaryOp::And, right } => filter_mask(left) | filter_mask(right),
-            Expr::Like { op: LikeOp::Like | LikeOp::Glob, pattern, .. } => match pattern.as_ref() {
-                Expr::Bind(BindParam::Anonymous(slot) | BindParam::Numbered(slot)
-                    | BindParam::Named(_, slot)) => Statement::c_bind_mask_bit(*slot),
-                _ => 0,
-            },
-            _ => 0,
-        }
-    }
-
-    let Some(Stmt::Select(select)) = stmt else { return 0 };
-    let SelectCore::Select { selection: Some(selection), .. } = &select.body.head
-    else { return 0 };
-    filter_mask(selection)
 }
 
 fn apply_select_schema_use(artifacts: &mut CompiledArtifacts, usage: Option<&cgen::SelectSchemaUse>) {
@@ -9876,7 +9778,7 @@ impl Statement {
     fn c_bind_expmask(&self) -> u32 {
         if self.mode == PrepareMode::V1 || self.c_machine_fixed { return 0; }
         self.c_machine.as_ref().or(self.c_explain.as_ref()).or(self.c_machine_write.as_ref())
-            .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask | self.c_vtab_pattern_bind_mask
+            .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask
     }
 
     fn c_bind_mask_bit(index_1_based: usize) -> u32 {
@@ -10337,7 +10239,7 @@ impl Statement {
         inner: &mut ConnectionInner,
         stmt: Option<&Stmt>,
         raw_sql: &str,
-        bound_partial: Option<(u32, PartialIndexBinding<'_>)>,
+        bound_values: Option<&[Value]>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
         if !matches!(
                 stmt,
@@ -10385,7 +10287,7 @@ impl Statement {
                     );
                 }
             }
-            vdbe_host::machine_write_program(inner, stmt, raw_sql, bound_partial)
+            vdbe_host::machine_write_program(inner, stmt, raw_sql, bound_values)
         };
         let (mut route, mut loaded) = compile(inner);
         // An error that sets Parse.checkSchema (a missing table or column, ...) makes
@@ -10435,21 +10337,10 @@ impl Statement {
         raw_sql: &str,
         bound_values: Option<&[Value]>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
-        let Some(Stmt::Explain { stmt: nested, .. }) = stmt else {
+        let Some(Stmt::Explain { .. }) = stmt else {
             return Ok(None);
         };
-        let explain = if !inner.authorizer.is_some()
-            && let Stmt::Select(select) = nested.as_ref()
-            && let Some((root, _)) = engine::mixed_collation_table_scan(select, &inner.db_set, &inner.collations)
-        {
-            match cgen::c_prepare_table_scan(inner, raw_sql, bound_values, root) {
-                sqliters_codegen::PrepareResult::Program(p) => cgen::CExplain::Program(Arc::new(*p)),
-                sqliters_codegen::PrepareResult::Error { code, message, offset } => cgen::CExplain::Error { code, message, offset },
-                sqliters_codegen::PrepareResult::Unsupported(_) => cgen::CExplain::Unsupported,
-            }
-        } else {
-            bound_values.map_or_else(|| cgen::c_explain(inner, raw_sql), |values| cgen::c_explain_bound(inner, raw_sql, values))
-        };
+        let explain = bound_values.map_or_else(|| cgen::c_explain(inner, raw_sql), |values| cgen::c_explain_bound(inner, raw_sql, values));
         match explain {
             cgen::CExplain::Program(p) => Ok(Some(p)),
             cgen::CExplain::Unsupported => Ok(None),
@@ -10936,7 +10827,7 @@ impl Statement {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
         }
 
-        let VtabReadPrepare { machine: prepared_vtab, pattern_bind_mask, .. } =
+        let VtabReadPrepare { machine: prepared_vtab } =
             check_c_prepare_error(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, None)?;
 
         if c_first_load {
@@ -11310,7 +11201,8 @@ impl Statement {
             .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
             .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
         let c_small_int_bind_mask = small_int_extremum_bind_mask(
-            inner, artifacts.stmt.as_ref(), select_schema_use.as_ref(), &raw_sql,
+            [c_explain.as_ref(), c_machine.as_ref(), c_write.as_ref()].map(|p| p.map(|b| &**b)),
+            select_schema_use.as_ref(),
         );
         let op_transaction_db_mask = compute_op_transaction_db_mask(
             &artifacts,
@@ -11330,7 +11222,6 @@ impl Statement {
             c_is_reader,
             compiled_defer_fks: inner.db_set.c_defer_foreign_keys(),
             category: artifacts.category,
-            c_vtab_pattern_bind_mask: pattern_bind_mask,
             c_explain,
             c_machine,
             c_machine_vm: None,
@@ -11344,7 +11235,6 @@ impl Statement {
             compiled_function_generation: inner.functions.function_generation(),
             compiled_schema_generation: inner.schema_generation,
             compiled_v1_expire_generation: inner.v1_expire_generation,
-            c_sorter_owns_rows: select_schema_use.as_ref().is_some_and(|usage| usage.sorter_owns_rows),
             compiled_advisory_expire_generation: inner.advisory_expire_generation,
             compiled_c_expire_seq: inner.db_set.c_expire_seq(),
             compiled_slot_cookies: inner.snapshot_slot_cookies(),
@@ -12355,19 +12245,13 @@ impl Statement {
             if parsed_stmt.as_ref().is_some_and(creates_temp_table) {
                 inner.db_set.c_mark_schemas_loaded();
             }
-            let pattern_slots = vtab_pattern_bind_mask(parsed_stmt.as_ref());
-            let engine_pattern = self.c_vtab_pattern_bind_mask & pattern_slots != 0
-                && engine::prepares_engine_vtab_pattern(parsed_stmt.as_ref(), &inner.db_set);
-            let machine_pattern = self.c_machine.as_ref().is_some_and(|program| {
-                is_single_vtab_scan_select(parsed_stmt.as_ref(), program)
-                    && program.expmask & pattern_slots != 0
-            });
+            // sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
+            // sqlite3VdbeGetBoundValue() returns while the statement is coded again.
             let bound_pattern_values = (self.mode == PrepareMode::V2
                 && !self.c_machine_fixed
-                && !cgen::prepare_dump_requested(&self.raw_sql)
-                && (engine_pattern || machine_pattern))
+                && !cgen::prepare_dump_requested(&self.raw_sql))
                 .then_some(self.params.as_slice());
-            let VtabReadPrepare { machine: prepared_vtab, pattern_bind_mask, .. }
+            let VtabReadPrepare { machine: prepared_vtab, .. }
                 = check_c_prepare_error(
                 inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
                 bound_pattern_values,
@@ -12424,39 +12308,12 @@ impl Statement {
             let c_write = if self.c_machine_fixed {
                 None
             } else {
-                let bound_partial = if self.c_write_expired_by_binding
-                    && self.mode == PrepareMode::V2
-                    && self.c_machine_write.is_some()
-                    && inner.explicit_tx
-                    && inner.db_set.main_btree().transaction_state() == TransactionState::Write
-                    && inner.effective_encoding() == TextEncoding::Utf8
-                    && self.compiled_schema_generation == inner.schema_generation
-                    && self.compiled_v1_expire_generation == inner.v1_expire_generation
-                    && self.compiled_advisory_expire_generation == inner.advisory_expire_generation
-                    && self.compiled_c_expire_seq == inner.db_set.c_expire_seq()
-                    && !self.params.is_empty()
-                {
-                    parsed_stmt.as_ref()
-                        .and_then(|stmt| {
-                            engine::bound_view_partial_index(stmt, &inner.db_set, &self.raw_sql, self.params.len())
-                        })
-                        .and_then(|(root, slot, predicate)| {
-                            let value = self.params.get(slot - 1)?;
-                            (self.c_bind_expmask() == Self::c_bind_mask_bit(slot)
-                                && matches!(value, Value::Integer(_) | Value::Real(_))
-                                && inner.collations.get_custom("BINARY").is_none()
-                                && !self.has_detached_slot(inner)
-                                && !self.slot_cookies_changed(inner))
-                            .then_some((root, PartialIndexBinding { predicate, slot, value }))
-                        })
-                } else {
-                    None
-                };
+                let bound_values = (self.mode == PrepareMode::V2).then_some(self.params.as_slice());
                 let _ = cgen::take_c_temp_opened();
                 let _ = cgen::take_c_rowest_clamped();
                 let res = match c_header_write {
                     Some(program) => Some(program),
-                    None => Self::c_write_of(&shared, inner, parsed_stmt.as_ref(), &self.raw_sql, bound_partial)?,
+                    None => Self::c_write_of(&shared, inner, parsed_stmt.as_ref(), &self.raw_sql, bound_values)?,
                 };
                 if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
                     let enc = inner.effective_encoding();
@@ -12561,7 +12418,6 @@ impl Statement {
                 Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), Some(&self.params), prepared_vtab)?
                     .or(schema_free_fallback)
             };
-            self.c_vtab_pattern_bind_mask = pattern_bind_mask;
             if let Some(prog) = &c_write
                 && artifacts.category != Some(StmtCategory::Control)
             {
@@ -12586,7 +12442,8 @@ impl Statement {
                 .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
                 .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
             self.c_small_int_bind_mask = small_int_extremum_bind_mask(
-                inner, artifacts.stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
+                [c_explain.as_ref(), c_machine.as_ref(), c_write.as_ref()].map(|p| p.map(|b| &**b)),
+                select_schema_use.as_ref(),
             );
             let op_tx_mask = compute_op_transaction_db_mask(
                 &artifacts,
@@ -12598,7 +12455,6 @@ impl Statement {
             self.stmt = artifacts.stmt;
             self.requires_schema = artifacts.requires_schema;
             self.category = artifacts.category;
-            self.c_sorter_owns_rows = select_schema_use.as_ref().is_some_and(|usage| usage.sorter_owns_rows);
             self.c_explain = c_explain;
             if self.c_machine_fixed {
                 // (a program handed in by `set_c_program` belongs to the schema it was
@@ -13040,6 +12896,21 @@ impl Statement {
                     // (a deferred foreign key violation: sqlite3_reset halts the statement,
                     // which then has nothing to commit or roll back)
                     inner.with_default_exec_ctx(shared, summary, |ctx| vdbe_host::halt_control(ctx, vm));
+                } else if vm.prog.b_is_reader
+                    && matches!(
+                        e.code,
+                        ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full | ErrorCode::TooBig
+                    )
+                    && (!vm.prog.read_only || !matches!(e.code, ErrorCode::Interrupt | ErrorCode::TooBig))
+                {
+                    // vdbeaux.c:3409-3436 `sqlite3VdbeHalt`, "special errors": the program has no
+                    // statement journal (`p->usesStmtJournal` is 0 for OP_Savepoint and
+                    // OP_AutoCommit), so "We are forced to roll back the active transaction":
+                    // sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db);
+                    // db->autoCommit = 1;
+                    let e = inner.abort_read_io_error(hid, &e, shared);
+                    self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
+                    return Err(e);
                 }
                 inner.activity.remove(hid);
                 inner.finish_deferred_fk_reader(vm.prog.b_is_reader, summary);
@@ -13453,7 +13324,7 @@ impl Statement {
                             (&self.params, &self.param_text_encodings, &self.param_zero),
                             &self.raw_sql,
                         ),
-                        None => Err(engine::VacuumFail::Clean(statement_not_run(self.stmt.as_ref()))),
+                        None => Err(vdbe_host::VacuumFail::Clean(statement_not_run(self.stmt.as_ref()))),
                     },
                 );
                 inner.activity.remove(hid);
@@ -13467,7 +13338,7 @@ impl Statement {
                 // before it starts. That expires no statement (unlike sqlite3RollbackAll).
                 let early = matches!(
                     &res,
-                    Err(engine::VacuumFail::Clean(e))
+                    Err(vdbe_host::VacuumFail::Clean(e))
                         if e.message.starts_with("cannot VACUUM") || e.message == "non-text filename"
                 );
                 if !early {
@@ -13493,13 +13364,13 @@ impl Statement {
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
                     }
-                    Err(engine::VacuumFail::Clean(e) | engine::VacuumFail::LockRecoveryPending(e)) => {
+                    Err(vdbe_host::VacuumFail::Clean(e) | vdbe_host::VacuumFail::LockRecoveryPending(e)) => {
                         self.lifecycle = StatementLifecycle::Halted {
                             last_error: Some(e.clone()),
                         };
                         Err(e)
                     }
-                    Err(engine::VacuumFail::Poison(e)) => {
+                    Err(vdbe_host::VacuumFail::Poison(e)) => {
                         let p_err = inner.poison_with(e);
                         self.lifecycle = StatementLifecycle::Halted {
                             last_error: Some(p_err.clone()),
@@ -13909,12 +13780,6 @@ impl Statement {
                         }
                         let mut iter = out.rows.into_iter();
                         if let Some(first_row) = iter.next() {
-                            // A row of a scan that streams from an r-tree is out: C's cursor
-                            // sits on it until the statement is stepped to its end or reset.
-                            let keys = engine::streaming_vtab_cursor_keys(stmt_ref, &inner.db_set);
-                            if !keys.is_empty() {
-                                inner.activity.set_vtab_cursors(hid, keys);
-                            }
                             self.lifecycle =
                                 StatementLifecycle::Running(RunningExec::MaterializedRead {
                                     rows: iter,
@@ -15131,12 +14996,6 @@ impl Statement {
                         continue;
                     };
                     if let Some(&BtreeCursorState::Fault(code)) = bt.cursor_state(cid) {
-                        // A fully fed C sorter advances without using this tripped Btree cursor.
-                        if code == extended::SQLITE_ABORT_ROLLBACK
-                            && self.c_sorter_owns_rows && self.deferred_error.is_none()
-                        {
-                            continue;
-                        }
                         let msg = if code == extended::SQLITE_ABORT_ROLLBACK {
                             "abort due to ROLLBACK"
                         } else {
