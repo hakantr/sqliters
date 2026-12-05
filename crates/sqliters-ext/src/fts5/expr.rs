@@ -673,11 +673,15 @@ impl Fts5Expr {
     }
 
     /// `sqlite3Fts5ExprAnd`: `*pp1 = p1 AND p2`; the phrases of `p2` come first.
-    pub(super) fn and(p1: Option<Self>, p2: Option<Self>) -> Option<Self> {
+    ///
+    /// An AND tree deeper than `SQLITE_FTS5_MAX_EXPR_DEPTH` fails with a bare SQLITE_ERROR
+    /// (fts5_expr.c:465 / 2465: the message `sqlite3Fts5ParseError()` makes is freed by
+    /// `sqlite3Fts5ExprAnd()` since C 8e878f8 and never reaches the caller).
+    pub(super) fn and(p1: Option<Self>, p2: Option<Self>) -> Result<Option<Self>> {
         let (mut p1, mut p2) = match (p1, p2) {
             (Some(a), Some(b)) => (a, b),
-            (None, b) => return b,
-            (a, None) => return a,
+            (None, b) => return Ok(b),
+            (a, None) => return Ok(a),
         };
         let node_off = p1.nodes.len();
         let phrase_off = p1.phrases.len();
@@ -703,11 +707,14 @@ impl Fts5Expr {
         let r1 = p1.root;
         p1.add_children(i_node, r1);
         p1.add_children(i_node, p2_root);
+        if p1.nodes[i_node].i_height > crate::fts5::FTS5_MAX_EXPR_DEPTH as i32 {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
         p1.root = i_node;
         let mut ap: Vec<usize> = p2.ap_expr_phrase.iter().map(|k| k + phrase_off).collect();
         ap.extend(p1.ap_expr_phrase.iter().copied());
         p1.ap_expr_phrase = ap;
-        Some(p1)
+        Ok(Some(p1))
     }
 
     /// `sqlite3Fts5ExprPattern` (trigram tokenizer): an expression that matches a superset
@@ -1225,6 +1232,22 @@ impl Fts5Expr {
         }
     }
 
+    /// `fts5ExprNodeZeroPoslistAt` (C 01f9950): zero the position lists of the phrases in the
+    /// sub-tree of `i_node` that are positioned at `i_rowid`; the others belong to rows the
+    /// parent node has not tested yet.
+    fn expr_node_zero_poslist_at(&mut self, i_node: usize, i_rowid: i64) {
+        if self.nodes[i_node].i_rowid != i_rowid {
+            return;
+        }
+        if matches!(self.nodes[i_node].e_type, NodeType::String | NodeType::Term) {
+            self.expr_node_zero_poslist(i_node);
+        } else {
+            for c in self.nodes[i_node].children.clone() {
+                self.expr_node_zero_poslist_at(c, i_rowid);
+            }
+        }
+    }
+
     /// `fts5NodeCompare`.
     fn node_compare(&self, p1: usize, p2: usize) -> i32 {
         if self.nodes[p2].b_eof {
@@ -1509,10 +1532,12 @@ impl Fts5Expr {
                 break;
             }
         }
-        if self.nodes[i_and].b_nomatch && i_and != self.root {
-            self.expr_node_zero_poslist(i_and);
-        }
+        // fts5_expr.c:1395 (C 01f9950): iRowid is set first, and only the phrases
+        // positioned at iLast are zeroed.
         self.nodes[i_and].i_rowid = i_last;
+        if self.nodes[i_and].b_nomatch && i_and != self.root {
+            self.expr_node_zero_poslist_at(i_and, i_last);
+        }
         Ok(())
     }
 
@@ -1635,6 +1660,10 @@ impl Fts5Expr {
                 }
                 _ => {
                     self.nodes[i_node].b_eof = self.nodes[children[0]].b_eof;
+                    // fts5_expr.c:1544 (C 01f9950)
+                    if self.nodes[i_node].b_eof {
+                        self.expr_node_zero_poslist(children[1]);
+                    }
                 }
             }
         }

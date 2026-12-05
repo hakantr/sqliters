@@ -34,6 +34,9 @@ fn series_numeric_float(v: &Value) -> Option<f64> {
     }
 }
 
+/// series.c seriesFilter (C a68922f): `(double)LARGEST_INT64` is 2**63, larger than any
+/// integer, while `(double)SMALLEST_INT64` is exactly -2**63 and is handled by the general
+/// case; the comparisons below are the strict/non-strict forms of that commit.
 /// `seriesRealToI64`.
 fn series_real_to_i64(r: f64) -> i64 {
     if r < -9_223_372_036_854_774_784.0 {
@@ -55,7 +58,7 @@ fn series_value_range(idx_num: i32, args: &[Value]) -> Option<(i64, i64)> {
     if idx_num & SERIES_VALUE_EQ != 0 {
         let v = it.next()?;
         if let Some(r) = series_numeric_float(v) {
-            if r == r.ceil() && r >= i64::MIN as f64 && r <= i64::MAX as f64 {
+            if r == r.ceil() && r >= i64::MIN as f64 && r < i64::MAX as f64 {
                 i_min = series_real_to_i64(r);
                 i_max = i_min;
             } else {
@@ -71,9 +74,9 @@ fn series_value_range(idx_num: i32, args: &[Value]) -> Option<(i64, i64)> {
         let v = it.next()?;
         let strict = idx_num & SERIES_VALUE_GT != 0;
         if let Some(r) = series_numeric_float(v) {
-            if r <= i64::MIN as f64 {
+            if r < i64::MIN as f64 {
                 i_min = i64::MIN;
-            } else if r > i64::MAX as f64 {
+            } else if r >= i64::MAX as f64 {
                 return None;
             } else {
                 i_min = series_real_to_i64(r.ceil());
@@ -100,7 +103,7 @@ fn series_value_range(idx_num: i32, args: &[Value]) -> Option<(i64, i64)> {
         if let Some(r) = series_numeric_float(v) {
             if r >= i64::MAX as f64 {
                 i_max = i64::MAX;
-            } else if r <= i64::MIN as f64 {
+            } else if r < i64::MIN as f64 {
                 return None;
             } else {
                 i_max = series_real_to_i64(r.floor());
@@ -554,7 +557,7 @@ impl SeriesC {
                 let v = arg(i_arg);
                 i_arg += 1;
                 if let Some(r) = series_numeric_float(&v) {
-                    if r == r.ceil() && r >= SMALLEST_INT64 as f64 && r <= LARGEST_INT64 as f64 {
+                    if r == r.ceil() && r >= SMALLEST_INT64 as f64 && r < LARGEST_INT64 as f64 {
                         i_min = series_real_to_i64(r);
                         i_max = i_min;
                     } else {
@@ -570,9 +573,9 @@ impl SeriesC {
                     let v = arg(i_arg);
                     i_arg += 1;
                     if let Some(r) = series_numeric_float(&v) {
-                        if r <= SMALLEST_INT64 as f64 {
+                        if r < SMALLEST_INT64 as f64 {
                             i_min = SMALLEST_INT64;
-                        } else if r > LARGEST_INT64 as f64 {
+                        } else if r >= LARGEST_INT64 as f64 {
                             return self.no_rows();
                         } else {
                             i_min = series_real_to_i64(r.ceil());
@@ -599,7 +602,7 @@ impl SeriesC {
                     if let Some(r) = series_numeric_float(&v) {
                         if r >= LARGEST_INT64 as f64 {
                             i_max = LARGEST_INT64;
-                        } else if r <= SMALLEST_INT64 as f64 {
+                        } else if r < SMALLEST_INT64 as f64 {
                             return self.no_rows();
                         } else {
                             i_max = series_real_to_i64(r.floor());

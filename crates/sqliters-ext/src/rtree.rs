@@ -1354,11 +1354,14 @@ impl Rtree {
             if let Some(i_node) = row {
                 // Before setting pChild->pParent, test that we are not creating a loop of
                 // references.
+                // rtree.c:2783 (C 7bc8f5b): also refuse chains longer than the tree is deep.
                 let mut test = leaf;
+                let mut n = 0;
                 while test != NIL && self.nodes[test].i_node != i_node {
                     test = self.nodes[test].parent;
+                    n += 1;
                 }
-                if test == NIL {
+                if test == NIL && n <= self.depth {
                     let parent = self.node_acquire(ctx, i_node, NIL)?;
                     self.nodes[child].parent = parent;
                 }
@@ -1636,6 +1639,7 @@ impl Rtree {
         &mut self,
         ctx: &mut dyn VTabHostContext,
         old: &Value,
+        new_rowid: &Value,
         values: Option<&[Value]>,
     ) -> Result<Option<i64>> {
         let mut cell = RtreeCell::zero();
@@ -1676,7 +1680,16 @@ impl Rtree {
 
             // If a rowid value was supplied, check if it is already present in the table.
             // If so, the constraint has failed.
+            // rtree.c:3234 (C f1196b5): the new rowid is normally the value of the first
+            // column, aData[2]; one assigned as "rowid"/"oid"/"_rowid_" arrives in aData[1].
+            // Use aData[1] if aData[2] is a "no-change" value, or if aData[2] is NULL in an
+            // INSERT.
             let id = vals.first().unwrap_or(&NULL);
+            let id = if ctx.vtab_nochange(0) || (old.is_null() && id.is_null()) {
+                new_rowid
+            } else {
+                id
+            };
             if !id.is_null() {
                 cell.rowid = value_to_i64(id);
                 if old.is_null() || value_to_i64(old) != cell.rowid {
@@ -2149,8 +2162,16 @@ impl Rtree {
         if idx_num == 1 {
             // Special case - lookup by rowid.
             let arg = argv.first().unwrap_or(&Value::Null);
-            let i_rowid = value_to_i64(arg);
-            let is_rowid = match value_numeric_type(arg) {
+            // rtreeRowidEqValue (rtree.c:1918, C 2082281): sqlite3_value_numeric_type() first,
+            // then the integer value of the (converted) argument, so '0.6e1' and '1e1' are
+            // 6.0 and 10.0, not 0 and 1.
+            let numeric = value_numeric_type(arg);
+            let i_rowid = match numeric {
+                NumericArg::Int(i) => i,
+                NumericArg::Float(f) => f as i64,
+                _ => value_to_i64(arg),
+            };
+            let is_rowid = match numeric {
                 NumericArg::Int(_) => true,
                 NumericArg::Float(f) => cmp_int_float(i_rowid, f).is_eq(),
                 _ => false,
@@ -2822,13 +2843,16 @@ impl VirtualTable for RTreeTable {
             return Err(locked_vtab());
         }
         let res = match &op {
-            VTabUpdateOperation::Delete { old_rowid } => rt.rtree_update(ctx, old_rowid, None),
-            VTabUpdateOperation::Insert { values, .. } => {
-                rt.rtree_update(ctx, &Value::Null, Some(values))
+            VTabUpdateOperation::Delete { old_rowid } => rt.rtree_update(ctx, old_rowid, &Value::Null, None),
+            VTabUpdateOperation::Insert { values, new_rowid } => {
+                let new_rowid = new_rowid.clone().unwrap_or(Value::Null);
+                rt.rtree_update(ctx, &Value::Null, &new_rowid, Some(values))
             }
             VTabUpdateOperation::Update {
-                old_rowid, values, ..
-            } => rt.rtree_update(ctx, old_rowid, Some(values)),
+                old_rowid,
+                new_rowid,
+                values,
+            } => rt.rtree_update(ctx, old_rowid, new_rowid, Some(values)),
         };
         if res.is_err() && rt.n_node_ref != 0 {
             rt.reset_nodes();

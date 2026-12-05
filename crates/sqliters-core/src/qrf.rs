@@ -874,6 +874,33 @@ impl Qrf<'_, '_> {
         at(z, i) != 0
     }
 
+    /// `qrfEncodeCsvBlob()` (C feab0b7): append the n-byte BLOB `a` as a CSV field. The quoting
+    /// rules are those of `encode_text`, except that zero bytes are kept rather than ending
+    /// the value.
+    fn encode_csv_blob(&self, out: &mut Vec<u8>, a: &[u8]) {
+        let i_start = out.len();
+        let sep = self.col_sep.as_slice();
+        let n = a.len();
+        let quote = (0..n).any(|i| {
+            QRF_CSV_QUOTE(a[i]) || (i + sep.len() <= n && &a[i..i + sep.len()] == sep)
+        });
+        if !quote {
+            out.extend_from_slice(a);
+        } else {
+            out.push(b'"');
+            for &c in a {
+                if c == b'"' {
+                    out.push(b'"');
+                }
+                out.push(c);
+            }
+            out.push(b'"');
+        }
+        if self.spec.e_esc != QRF_ESC_OFF {
+            qrf_escape(self.spec.e_esc, out, i_start);
+        }
+    }
+
     /// `qrfEncodeText()`: `z` is a C string (no NUL).
     fn encode_text(&self, out: &mut Vec<u8>, z: &[u8]) {
         let i_start = out.len();
@@ -1087,36 +1114,9 @@ impl Qrf<'_, '_> {
                                 self.encode_text(out, cstr(b));
                             }
                             _ if self.spec.e_text == QRF_TEXT_CSV => {
-                                // feab0b7 qrfEncodeCsvBlob(): unquoted CSV output of a BLOB
-                                // cannot always be read back; quote it like text with the same
-                                // bytes, but keep zero bytes.
-                                let i_start = out.len();
-                                let n = b.len();
-                                let sep = self.col_sep.clone();
-                                let n_sep = sep.len();
-                                let mut quote = false;
-                                let mut i = 0;
-                                while i < n && !quote {
-                                    if QRF_CSV_QUOTE(b[i]) || (i + n_sep <= n && b[i..i + n_sep] == sep[..]) {
-                                        quote = true;
-                                    }
-                                    i += 1;
-                                }
-                                if !quote {
-                                    out.extend_from_slice(b);
-                                } else {
-                                    out.push(b'"');
-                                    for &c in b {
-                                        if c == b'"' {
-                                            out.push(b'"');
-                                        }
-                                        out.push(c);
-                                    }
-                                    out.push(b'"');
-                                }
-                                if self.spec.e_esc != QRF_ESC_OFF {
-                                    qrf_escape(self.spec.e_esc, out, i_start);
-                                }
+                                // Unquoted CSV output of a BLOB cannot always be read back
+                                // (C feab0b7, qrf.c qrfRenderValue).
+                                self.encode_csv_blob(out, b);
                             }
                             _ => {
                                 // qrfWrite(p); then the blob either goes straight to the

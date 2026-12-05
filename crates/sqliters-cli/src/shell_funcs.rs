@@ -321,19 +321,19 @@ pub(crate) fn register_dualrep(db: &Connection) -> Result<()> {
 
 /// ext/misc/tryeval.c: `tryeval(SQL...)` and `expire(V[,N])`.
 pub(crate) fn register_tryeval(db: &Connection) -> Result<()> {
-    // 2cb96ee: the nesting depth of tryeval() is limited to 10 ("tryeval-extension-depth" client
-    // data of the connection in C).
-    let depth_cell = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+    // tryeval.c (C 2cb96ee): the nesting depth is kept per connection (the C code keeps it in
+    // the connection's client data "tryeval-extension-depth"); deeper than 10 is an error.
+    let depth = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     db.register_scoped_scalar_function("tryeval", -1, FunctionFlags::NONE, move |args, mut sql| {
-        let mut b_fail = false;
-        let Some(sql) = sql.as_mut() else { return Ok(RuntimeValue::null()) };
-        let prior = depth_cell.load(std::sync::atomic::Ordering::SeqCst);
-        let depth = prior + 1;
-        if depth > 10 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let prior = depth.load(Relaxed);
+        if prior + 1 > 10 {
             return Err(SqliteError::new(sqliters::ErrorCode::Error, "tryeval() nested too deep"));
         }
-        depth_cell.store(depth, std::sync::atomic::Ordering::SeqCst);
-        let result = (|| {
+        depth.store(prior + 1, Relaxed);
+        let res = (|| {
+        let mut b_fail = false;
+        let Some(sql) = sql.as_mut() else { return Ok(RuntimeValue::null()) };
         for a in args {
             if matches!(a.value, Value::Null) {
                 continue;
@@ -362,8 +362,8 @@ pub(crate) fn register_tryeval(db: &Connection) -> Result<()> {
         }
         Ok(RuntimeValue::null())
         })();
-        depth_cell.store(prior, std::sync::atomic::Ordering::SeqCst);
-        result
+        depth.store(prior, Relaxed);
+        res
     })?;
     // (SQLITE_TESTCTRL_EXPIRE_STMTS is not available: the argument is returned as is.)
     for n_arg in [1, 2] {
