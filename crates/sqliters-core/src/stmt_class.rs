@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 
-use sqliters_pager::AutoVacuumMode;
 use sqliters_syntax::{
     Expr, FunctionArgs, InsertStmt, PragmaValue, Stmt,
 };
@@ -109,15 +108,6 @@ pub(crate) fn stmt_requires_schema(stmt: &Stmt) -> bool {
             _ => false,
         },
         _ => true,
-    }
-}
-
-/// Parses `PRAGMA auto_vacuum = <val>` matching `getAutoVacuum` (`sqlite/src/pragma.c:125-132`).
-pub(crate) fn parse_auto_vacuum_pragma(pv: &PragmaValue) -> AutoVacuumMode {
-    match sqliters_codegen::pragma::get_auto_vacuum(&pragma_to_string(pv)) {
-        1 => AutoVacuumMode::Full,
-        2 => AutoVacuumMode::Incremental,
-        _ => AutoVacuumMode::None,
     }
 }
 

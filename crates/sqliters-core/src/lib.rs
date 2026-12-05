@@ -98,7 +98,7 @@ use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transact
 
 use crate::lease_roots::{LeaseCursorSpec, collect_select_referenced_roots};
 
-use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_auto_vacuum_pragma, parse_incremental_vacuum_limit, stmt_loads_schema_on_prepare, stmt_requires_schema};
+use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_incremental_vacuum_limit, stmt_loads_schema_on_prepare, stmt_requires_schema};
 
 use crate::uri::{parse_sqlite_uri};
 pub use db_set::{
@@ -9331,23 +9331,6 @@ fn apply_prepared_pragma(
     artifacts.column_names = out.column_names.clone();
 }
 
-fn apply_prepare_auto_vacuum_pragma(
-    inner: &mut ConnectionInner,
-    artifacts: &mut CompiledArtifacts,
-) {
-    // Authorizer contexts still use the core's compiler. Apply the same prepare decision.
-    if let Some(Stmt::Pragma { schema, name, value: Some(pv) }) = &artifacts.stmt
-        && name.eq_ignore_ascii_case("auto_vacuum")
-    {
-        let id = schema.as_deref().map_or(Some(DatabaseId::MAIN), |s| inner.db_set.find_db_id(s));
-        let mode = parse_auto_vacuum_pragma(pv);
-        inner.db_set.next_auto_vacuum = Some(mode);
-        let ok = id.and_then(|id| inner.db_set.slot_mut(id)).and_then(|s| s.btree.as_mut())
-            .is_some_and(|bt| bt.set_configured_auto_vacuum(mode));
-        artifacts.category = Some(if ok && mode != AutoVacuumMode::None { StmtCategory::Write } else { StmtCategory::NoLockPragma });
-    }
-}
-
 fn target_write_db_for_stmt(stmt: &Stmt, db_set: &DatabaseSet) -> Option<DatabaseId> {
     let resolve_qn_table = |qn: &QualifiedName| -> Option<DatabaseId> {
         if let Some(ref s) = qn.schema {
@@ -10995,9 +10978,6 @@ impl Statement {
             let temp = inner.db_set.ensure_temp_open(encoding, inner.writable_schema)?;
             temp.schema.loaded = true;
         }
-        if c_write.is_none() && c_header_data_free.is_none() {
-            apply_prepare_auto_vacuum_pragma(inner, &mut artifacts);
-        }
         if let Some(prog) = &c_explain {
             // sqlite3VdbeList lists instructions; it does not run their transactions.
             artifacts.category = Some(StmtCategory::NoLockPragma);
@@ -12203,9 +12183,6 @@ impl Statement {
                 }
                 Err(err) => recover_row_case(inner, err)?,
             };
-            if c_write.is_none() && c_header_data_free.is_none() {
-                apply_prepare_auto_vacuum_pragma(inner, &mut artifacts);
-            }
             apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, parsed_stmt.as_ref());
             self.c_prepared_pragma = c_prepared_pragma;
             if let Some(prog) = &c_explain {
