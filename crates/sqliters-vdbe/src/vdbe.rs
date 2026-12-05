@@ -3004,6 +3004,13 @@ impl Vdbe {
         }
     }
 
+    /// `sqlite3_bind_pointer`: `sqlite3VdbeMemSetPointer`
+    pub fn bind_pointer(&mut self, i: usize, pointer: &sqliters_types::RuntimePointer) {
+        if i >= 1 && i <= self.a_var.len() {
+            self.a_var[i - 1].set_from_runtime_value(&sqliters_types::RuntimeValue::from_pointer(pointer.clone()));
+        }
+    }
+
     /// `sqlite3_bind_zeroblob`: `sqlite3VdbeMemSetZeroBlob` (no buffer for the zeros).
     pub fn bind_zeroblob(&mut self, i: usize, n: i32) {
         if i >= 1 && i <= self.a_var.len() {

@@ -22,6 +22,10 @@ default = ["cli-ref"]
 cli-ref = ["sqliters/dbpage-vtab", "sqliters/fts5", "sqliters/rtree", "sqliters/dbstat-vtab", "sqliters/math-functions"]
 fts5 = ["sqliters/fts5"]
 rtree = ["sqliters/rtree"]
+# SQLITE_ENABLE_GEOPOLY (neither reference shell has it)
+geopoly = ["sqliters/geopoly"]
+# SQLITE_ENABLE_CARRAY (neither reference shell has it)
+carray = ["sqliters/carray"]
 dbstat-vtab = ["sqliters/dbstat-vtab"]
 math-functions = ["sqliters/math-functions"]
 dbpage-vtab = ["sqliters/dbpage-vtab"]

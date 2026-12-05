@@ -19,6 +19,10 @@ fts3-tokenizer = []
 # SQLITE_ENABLE_FTS5, SQLITE_ENABLE_RTREE, SQLITE_ENABLE_DBSTAT_VTAB, SQLITE_ENABLE_MATH_FUNCTIONS
 fts5 = []
 rtree = []
+# SQLITE_ENABLE_GEOPOLY (part of the R-Tree module; needs `rtree`)
+geopoly = []
+# SQLITE_ENABLE_CARRAY
+carray = []
 dbstat-vtab = []
 math-functions = []
 

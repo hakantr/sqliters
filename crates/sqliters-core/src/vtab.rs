@@ -373,6 +373,11 @@ impl VTabRegistry {
         if sqliters_types::rtree_enabled() {
             reg.register_module(Arc::new(RTreeModule::new_f32()));
             reg.register_module(Arc::new(RTreeModule::new_i32()));
+            // sqlite3_geopoly_init() runs last in sqlite3RtreeInit (rtree.c:4436)
+            #[cfg(feature = "geopoly")]
+            if sqliters_types::geopoly_enabled() {
+                reg.register_module(Arc::new(sqliters_ext::rtree::geopoly::GeopolyModule));
+            }
         }
         // sqlite3BuiltinExtensions: sqlite3DbpageRegister (SQLITE_ENABLE_DBPAGE_VTAB), then
         // sqlite3DbstatRegister
@@ -430,6 +435,9 @@ impl VTabRegistry {
             "json_tree" => Arc::new(JsonTreeModule),
             "jsonb_each" => Arc::new(JsonbEachModule),
             "jsonb_tree" => Arc::new(JsonbTreeModule),
+            // build.c:452: sqlite3CarrayRegister() when "carray" is looked up as a table
+            #[cfg(feature = "carray")]
+            "carray" if sqliters_types::carray_enabled() => Arc::new(sqliters_ext::CarrayModule),
             _ => {
                 let pragma = PragmaVTabModule::try_for_module_name(name)?;
                 return Some((name.to_owned(), Arc::new(pragma)));

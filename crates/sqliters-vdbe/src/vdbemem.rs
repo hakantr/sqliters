@@ -786,7 +786,7 @@ impl Mem {
         value
     }
 
-    pub(crate) fn set_from_runtime_value(&mut self, value: &RuntimeValue) {
+    pub fn set_from_runtime_value(&mut self, value: &RuntimeValue) {
         if let Some(bytes) = value.raw_utf8_text() {
             self.set_str(bytes);
         } else {

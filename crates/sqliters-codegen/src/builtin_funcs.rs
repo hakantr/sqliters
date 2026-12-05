@@ -1,4 +1,4 @@
-//! The SQL functions of the reference build of SQLite trunk 5af112c8: `sqlite3BuiltinFunctions` (kind `B`) and the
+//! The SQL functions of the reference build of SQLite bb144c77, built with SQLITE_ENABLE_GEOPOLY too: `sqlite3BuiltinFunctions` (kind `B`) and the
 //! functions every connection registers at open (`db->aFunc`: FTS5, R-Tree, the MATCH overload; kind `D`),
 //! in the order `sqlite3FindFunction()` walks them.
 //!
@@ -186,17 +186,30 @@ pub static BUILTIN_FUNCS: [BuiltinFunc; 175] = [
     ("sqlite_rename_quotefix", 2, 0x008c0801, 0, false, false),
 ];
 
-pub static CONNECTION_FUNCS: [BuiltinFunc; 12] = [
+pub static CONNECTION_FUNCS: [BuiltinFunc; 25] = [
+    ("geopoly_ccw", 1, 0x00000801, 0, false, false),
+    ("geopoly_bbox", 1, 0x00000801, 0, false, false),
+    ("geopoly_overlap", 2, 0x00000801, 0, false, false),
+    ("geopoly_contains_point", 3, 0x00000801, 0, false, false),
+    ("geopoly_regular", 4, 0x00000801, 0, false, false),
+    ("geopoly_json", 1, 0x00000801, 0, false, false),
     ("fts5_locale", 2, 0x01100001, -1, false, false),
     ("rtreecheck", -1, 0x00200001, 0, false, false),
     ("rtreenode", 2, 0x00200001, 0, false, false),
     ("fts5_source_id", 0, 0x00000801, -1, false, false),
+    ("geopoly_debug", 1, 0x00280001, 0, false, false),
+    ("geopoly_blob", 1, 0x00000801, 0, false, false),
+    ("geopoly_area", 1, 0x00000801, 0, false, false),
     ("fts5_insttoken", 1, 0x01000001, -1, false, false),
     ("fts5", 1, 0x00200001, -1, false, false),
     ("rtreedepth", 1, 0x00200001, 0, false, false),
     ("fts5_get_locale", -1, 0x00200001, -1, false, false),
+    ("geopoly_svg", -1, 0x00000801, 0, false, false),
     ("match", 2, 0x00200001, -1, false, false),
+    ("geopoly_group_bbox", 1, 0x00000801, 0, true, false),
     ("snippet", -1, 0x00200001, -1, false, false),
     ("highlight", -1, 0x00200001, -1, false, false),
+    ("geopoly_xform", 7, 0x00000801, 0, false, false),
+    ("geopoly_within", 2, 0x00000801, 0, false, false),
     ("bm25", -1, 0x00200001, -1, false, false),
 ];

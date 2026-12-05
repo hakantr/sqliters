@@ -131,24 +131,41 @@ pub fn fts3_tokenizer_option() -> bool {
 // `fts5`, `rtree`, `dbstat-vtab` and `math-functions` features; the reference shell
 // `sqlite3_ext` has all four, the bare `sqlite3` none). The Tcl test binaries switch them on
 // at start as testfixture has them, as the FTS3 options.
-const EXT_BITS: [(&str, u8); 4] = [
+const EXT_BITS: [(&str, u8); 6] = [
     ("ENABLE_FTS5", 1),
     ("ENABLE_RTREE", 2),
     ("ENABLE_DBSTAT_VTAB", 4),
     ("ENABLE_MATH_FUNCTIONS", 8),
+    // SQLITE_ENABLE_GEOPOLY (ext/rtree/geopoly.c, part of the R-Tree module)
+    ("ENABLE_GEOPOLY", 16),
+    // SQLITE_ENABLE_CARRAY (src/carray.c, part of the core in C)
+    ("ENABLE_CARRAY", 32),
 ];
 static EXT_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
     (cfg!(feature = "fts5") as u8)
         | ((cfg!(feature = "rtree") as u8) << 1)
         | ((cfg!(feature = "dbstat-vtab") as u8) << 2)
-        | ((cfg!(feature = "math-functions") as u8) << 3),
+        | ((cfg!(feature = "math-functions") as u8) << 3)
+        | ((cfg!(feature = "geopoly") as u8) << 4)
+        | ((cfg!(feature = "carray") as u8) << 5),
 );
 
 /// Sets the `ENABLE_FTS5`, `ENABLE_RTREE`, `ENABLE_DBSTAT_VTAB` and `ENABLE_MATH_FUNCTIONS`
 /// options of this build.
 pub fn set_ext_options(fts5: bool, rtree: bool, dbstat: bool, math: bool) {
     let v = u8::from(fts5) | (u8::from(rtree) << 1) | (u8::from(dbstat) << 2) | (u8::from(math) << 3);
-    EXT_OPTIONS.store(v, std::sync::atomic::Ordering::Relaxed);
+    // (the GEOPOLY bit is not one of the four: it keeps its value)
+    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+        Some((old & 48) | v)
+    });
+}
+
+/// Sets the `ENABLE_GEOPOLY` option of this build (the Tcl test binaries switch it on at
+/// start, as testfixture has it; it is only effective together with `ENABLE_RTREE`).
+pub fn set_geopoly_option(geopoly: bool) {
+    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+        Some((old & !16) | (u8::from(geopoly) << 4))
+    });
 }
 
 /// `SQLITE_ENABLE_FTS5`
@@ -159,6 +176,25 @@ pub fn fts5_enabled() -> bool {
 /// `SQLITE_ENABLE_RTREE`
 pub fn rtree_enabled() -> bool {
     EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+}
+
+/// Sets the `ENABLE_CARRAY` option of this build (the Tcl test binaries switch it on at start,
+/// as testfixture has it).
+pub fn set_carray_option(carray: bool) {
+    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+        Some((old & !32) | (u8::from(carray) << 5))
+    });
+}
+
+/// `SQLITE_ENABLE_CARRAY`
+pub fn carray_enabled() -> bool {
+    EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 32 != 0
+}
+
+/// `SQLITE_ENABLE_GEOPOLY` (rtree.c:4436: `sqlite3_geopoly_init()` runs inside the R-Tree
+/// initialisation, so it needs `SQLITE_ENABLE_RTREE` too)
+pub fn geopoly_enabled() -> bool {
+    EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 18 == 18
 }
 
 /// `SQLITE_ENABLE_DBSTAT_VTAB`

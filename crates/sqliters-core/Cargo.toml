@@ -19,6 +19,10 @@ fts3-parenthesis = ["sqliters-types/fts3-parenthesis"]
 fts3-tokenizer = ["sqliters-types/fts3-tokenizer"]
 fts5 = ["sqliters-types/fts5"]
 rtree = ["sqliters-types/rtree"]
+# SQLITE_ENABLE_GEOPOLY (ext/rtree/geopoly.c)
+geopoly = ["rtree", "sqliters-types/geopoly", "sqliters-ext/geopoly"]
+# SQLITE_ENABLE_CARRAY (src/carray.c)
+carray = ["sqliters-types/carray", "sqliters-ext/carray"]
 dbstat-vtab = ["sqliters-types/dbstat-vtab"]
 math-functions = ["sqliters-types/math-functions"]
 # SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION

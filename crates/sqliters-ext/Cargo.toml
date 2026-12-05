@@ -11,6 +11,10 @@ workspace = true
 
 [features]
 test-diagnostics = []
+# SQLITE_ENABLE_GEOPOLY: ext/rtree/geopoly.c (included into rtree.c in C)
+geopoly = []
+# SQLITE_ENABLE_CARRAY: src/carray.c
+carray = []
 # ext/misc extensions (docs/OZELLIKLER.md section 2.2): not part of the C library; the shell and the
 # testfixture register them, so the front-ends switch them on.
 ext-series = []

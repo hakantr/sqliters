@@ -67,6 +67,11 @@ struct RuntimePointerData {
 }
 
 impl RuntimePointer {
+    /// A pointer of type `tag` to `payload` (`sqlite3_bind_pointer()`).
+    pub fn new<T: Any + Send + Sync>(tag: &'static str, payload: T) -> Self {
+        Self(Arc::new(RuntimePointerData { tag, payload: Box::new(payload) }))
+    }
+
     pub fn downcast_ref<T: Any>(&self, tag: &str) -> Option<&T> {
         if self.0.tag == tag {
             self.0.payload.downcast_ref()

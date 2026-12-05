@@ -25,7 +25,10 @@ pub fn connection_func_enabled(name: &str) -> bool {
     ];
     const RTREE: [&str; 3] = ["rtreecheck", "rtreenode", "rtreedepth"];
     let is = |list: &[&str]| list.iter().any(|f| f.eq_ignore_ascii_case(name));
-    if is(&FTS5_ONLY) {
+    if name.len() > 8 && name[..8].eq_ignore_ascii_case("geopoly_") {
+        // sqlite3_geopoly_init() (SQLITE_ENABLE_GEOPOLY) runs inside sqlite3RtreeInit
+        sqliters_types::geopoly_enabled()
+    } else if is(&FTS5_ONLY) {
         sqliters_types::fts5_enabled()
     } else if name.eq_ignore_ascii_case("snippet") {
         sqliters_types::fts5_enabled() || sqliters_types::fts3_enabled()
