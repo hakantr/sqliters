@@ -176,6 +176,7 @@ pub(crate) fn execute_internal_vtab_sql_impl(
         )
     });
     let prepare = |ctx: &mut ExecContext<'_>, stmt: &Stmt, stmt_sql: &str| {
+        let _ = stmt;
         if ordinary_only {
             crate::vdbe_host::module_statement_prepare_check(ctx, stmt_sql).map_err(|e| {
                 // RTree's persistent shadow statements return the result of sqlite3_reset
@@ -187,7 +188,9 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                 }
             })
         } else {
-            crate::vtab::ensure_stmt_vtabs_connected(ctx, stmt)
+            // (C connects a virtual table while it codes the statement: the nested prepare
+            // of the statement that runs next)
+            Ok(())
         }
     };
     let res = (|| match ctx
@@ -339,7 +342,6 @@ pub fn query_internal_vtab_sql(
         {
             return Ok(rows);
         }
-        crate::vtab::ensure_stmt_vtabs_connected(ctx, &stmt_arc)?;
         let prev_last_changes = ctx.runtime.last_changes;
         let prev_total_changes = ctx.runtime.total_changes;
         let prev_last_rowid = ctx.runtime.last_insert_rowid;
