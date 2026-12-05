@@ -1385,7 +1385,7 @@ pub fn sqlite3_create_index(
         }
         have_name = true;
         // "if( !db->init.busy && !IN_RENAME_OBJECT && (db->mDbFlags & DBFLAG_Vacuum)==0 )"
-        if !p.db.init_busy && !p.in_rename_object() {
+        if !p.db.init_busy && !p.in_rename_object() && (p.db.m_db_flags & DBFLAG_Vacuum as u32) == 0 {
             let t = crate::delete::sqlite3_src_list_lookup(p, tbl_name);
             if p.unsupported.is_some() {
                 return;
@@ -2129,7 +2129,7 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
                     }
                 }
             }
-            p.init_i_db = 0;
+            p.init_i_db = p.db.init_i_db; // prepare.c:157 saved_iDb
             return;
         }
         // (an error of C's own - sqlite3_prepare of the row failed in C too, e.g. a generated
@@ -2149,7 +2149,7 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
                 p.a_schema[i_db].bad.insert(row.tbl_name.to_ascii_lowercase(), why);
             }
         }
-        p.init_i_db = 0;
+        p.init_i_db = p.db.init_i_db; // prepare.c:157 saved_iDb
     } else if row.sql.as_deref().is_some_and(|s| !s.is_empty()) {
         // corruptSchema(pData, argv, 0)
         if p.init_check.is_some() {

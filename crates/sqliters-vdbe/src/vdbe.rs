@@ -6629,49 +6629,66 @@ impl Vdbe {
 
                 OP_IdxInsert => {
                     let ci = op.p1 as usize;
-                    if op.p5 & OPFLAG_PREFORMAT != 0 {
-                        return Err(internal("OPFLAG_PREFORMAT is not ported"));
-                    }
                     if op.p5 & OPFLAG_NCHANGE != 0 {
                         self.n_change += 1;
                     }
                     self.a_mem[op.p2 as usize].expand_blob();
                     save_cursors!(ci);
                     let c = csr!(ci);
-                    let Some(ki) = c.key_info.clone() else {
-                        return Err(internal("index cursor without KeyInfo"));
-                    };
-                    let seek_result = if op.p5 & OPFLAG_USESEEKRESULT != 0 { c.seek_result } else { 0 };
-                    let flags = (op.p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION)) as u8;
-                    let bt = btree_of!(c);
-                    let n_mem = match op.p4 {
-                        P4::Int32(n) => n.max(0) as usize,
-                        _ => 0,
-                    };
-                    let p3 = op.p3 as usize;
-                    let sort_error = None;
-                    let rc = if n_mem > 0 {
-                        // "r.aMem = pX->aMem; r.nField = pX->nMem; r.default_rc = 0"
-                        let mut r = UnpackedRecord::new(&ki, &self.a_mem[p3..p3 + n_mem], n_mem as u16, 0);
-                        r.sort_error = sort_error;
-                        r.find_compare();
-                        bt.bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                    if op.p5 & OPFLAG_PREFORMAT != 0 {
+                        // "assert( (flags & BTREE_PREFORMAT)==0 || seekResult || pCur->pKeyInfo==0 )":
+                        // the cell sqlite3BtreeTransferRow prepared (OP_RowCell) goes in at the
+                        // position OP_SeekEnd found; no key comparison is needed.
+                        let seek_result = if op.p5 & OPFLAG_USESEEKRESULT != 0 { c.seek_result } else { 0 };
+                        let bt = btree_of!(c);
+                        bt.bc_set_preformat(true);
+                        let rc = bt.bc_insert(
+                            &mut c.cur,
+                            0,
+                            &self.preformat_cell,
+                            (op.p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION)) as u8,
+                            seek_result,
+                            None,
+                        );
+                        bt.bc_set_preformat(false);
+                        c.cache_status = CACHE_STALE;
+                        rc?;
                     } else {
-                        // btreeMoveto: sqlite3VdbeRecordUnpack of the key
-                        let mems = sqlite3_vdbe_record_unpack(&ki, &self.a_mem[op.p2 as usize].z, usize::from(ki.n_key_field) + 1);
-                        if seek_result == 0 && (mems.is_empty() || mems.len() > usize::from(ki.n_all_field)) {
-                            return Err(corrupt());
+                        let Some(ki) = c.key_info.clone() else {
+                            return Err(internal("index cursor without KeyInfo"));
+                        };
+                        let seek_result = if op.p5 & OPFLAG_USESEEKRESULT != 0 { c.seek_result } else { 0 };
+                        let flags = (op.p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION)) as u8;
+                        let bt = btree_of!(c);
+                        let n_mem = match op.p4 {
+                            P4::Int32(n) => n.max(0) as usize,
+                            _ => 0,
+                        };
+                        let p3 = op.p3 as usize;
+                        let sort_error = None;
+                        let rc = if n_mem > 0 {
+                            // "r.aMem = pX->aMem; r.nField = pX->nMem; r.default_rc = 0"
+                            let mut r = UnpackedRecord::new(&ki, &self.a_mem[p3..p3 + n_mem], n_mem as u16, 0);
+                            r.sort_error = sort_error;
+                            r.find_compare();
+                            bt.bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                        } else {
+                            // btreeMoveto: sqlite3VdbeRecordUnpack of the key
+                            let mems = sqlite3_vdbe_record_unpack(&ki, &self.a_mem[op.p2 as usize].z, usize::from(ki.n_key_field) + 1);
+                            if seek_result == 0 && (mems.is_empty() || mems.len() > usize::from(ki.n_all_field)) {
+                                return Err(corrupt());
+                            }
+                            let mut r = UnpackedRecord::new(&ki, &mems, mems.len() as u16, 0);
+                            r.sort_error = sort_error;
+                            r.find_compare();
+                            bt.bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                        };
+                        c.cache_status = CACHE_STALE;
+                        if let Some(error) = self.sort_callback_error() {
+                            return Err(error);
                         }
-                        let mut r = UnpackedRecord::new(&ki, &mems, mems.len() as u16, 0);
-                        r.sort_error = sort_error;
-                        r.find_compare();
-                        bt.bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
-                    };
-                    c.cache_status = CACHE_STALE;
-                    if let Some(error) = self.sort_callback_error() {
-                        return Err(error);
+                        rc?;
                     }
-                    rc?;
                 }
 
                 OP_IFindKey => {

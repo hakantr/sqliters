@@ -95,3 +95,65 @@ crash* ve dosya-bayt cargo testleri.
 1. B (yukarıdaki plan).
 2. Madde C/D (engine.rs altyapısını taşıma; yönlendirme taklitlerinin kaldırılması).
 3. İsteğe bağlı: modül deyimi performansını (yukarıdaki kalem listesi) iyileştirmek.
+
+
+## Oturum 3 (4d6a1294, sonraki commit)
+
+Yapilanlar:
+- B (VACUUM) TAMAM: `crates/sqliters-core/src/vdbe_host/vacuum.rs` = `sqlite3RunVacuum` (vacuum.c:143-429) + `execSql`
+  (CRE/INS satirlari, SQLITE_SCHEMA yeniden hazirlama). Ic ice SQL: `ATTACH %Q AS vacuum_%016x`, `BEGIN`, CREATE TABLE/INDEX
+  (init.iDb = nDb), INSERT..SELECT (codegen xfer, DBFLAG_Vacuum/VacuumInto), view/trigger/vtab satirlari, aCopy meta,
+  `copy_pages_from` + `commit_for_vacuum` (VacuumFail::{Clean,LockRecoveryPending,Poison} korundu; pager degismedi),
+  temp slotunu kapatma, `c_clear_all_schemas`.
+  Durum: `DatabaseSet.vacuum: Option<VacuumState>` (flags_set/clear, m_db_flags, init_i_db, open_rw); `cgen::make_db_from`
+  uygular, `nested_prepare_key` hash'ler; codegen `Db.init_i_db`; build_tab.rs InitOne `saved_iDb` (prepare.c:157);
+  build.c:1387 DBFLAG_Vacuum denetimi (CREATE INDEX); vdbe OP_IdxInsert OPFLAG_PREFORMAT (RowCell+SeekEnd).
+  Eski `engine::run_vacuum`, `build_vacuum_image`, `xfer_copy*`, Xfer* tipleri silindi (~1250 satir).
+- Dogrulama: VACUUM / VACUUM INTO dosya baytlari C ile ayni (tablo+index+view+trigger+autoincrement); "vacuum" gecen 106 test
+  dosyasi d19 ile karsilastirildi (ajan-f25-c-v4): gerileme yok (vacuum3 3043->3067 alt test, MEMDEBUG script hatasi eskiden
+  var; pager1/pagerfault/speed* script hatalari testvfs/ortam kaynakli, bu dal tabaninda; backup_ioerr zaten timeout).
+  cargo test -p sqliters-core --lib: d19'daki 9 basarisizlik, yeni yok.
+- Gozlem (eskiden de vardi): vacuum3-ioerr op sayisi C'den fazla (Rust ~280, C ~248): ana db'nin gunlugune copy_pages_from
+  161 yerine ~279 sayfa yaziyor (sayfa boyutu 1024->4096 kopyasinda). Pager/backup tarafi; bellek-butcesi ajaniyla cakismamak icin
+  dokunulmadi.
+
+Kalan (oncelik):
+1. Y-10 (walfault-9): NOMEM ROLLBACK TO sonrasi islem acik kaliyor; C'de sqlite3VdbeHalt NOMEM'de sqlite3RollbackAll yapar.
+   Baslanmadi. Entegrasyon agacinda (bellek-butcesi enjeksiyonu orada) dogrulanmali.
+2. C/D: engine.rs altyapisinin tasinmasi (ExecContext, StmtTxTracker, QueryOutput, BusyPolicy, FkSuspects, islem/savepoint
+   yardimcilari, vtab_call_create, attach_func/detach_func) ve yonlendirme taklitlerinin kaldirilmasi. Baslanmadi. Teknik:
+   `cargo build` -> `deldead.py` dongusu (kalan 8 olu alan uyarisi engine.rs'te: VtabReadScan vb.).
+3. VACUUM: `Pager::copy_pages_from` journal sayfa sayisi (yukaridaki gozlem) ve `begin_exclusive` (C: BeginTrans(pMain,2)) yerine
+   su an `begin_write` kullaniliyor; ikisi de testlerde sorun cikarmadi.
+Arka plan kosusu kalmadi.
+
+## Oturum 3 (Y-10, Y-14, altyapı taşıma)
+
+Commitler (dal `f25-kabuk`):
+- `0d3b0548` Y-14: VACUUM'un son kopyası `Btree::copy_file` (sqlite3BtreeCopyFile) + `backup_one_page` (backupOnePage), `main` için
+  `begin_exclusive`. `Pager::copy_pages_from` silindi. `backup_finalize`: yeni sonun ötesindeki eski sayfalar yalnız
+  `pgszSrc<pgszDest` iken journal'a yazılır (backup.c:512-522); aksi halde dosya işlem sonunda kısalır (`PendingByteCopy.early_truncate`).
+  `commit_for_vacuum`/`VacuumFail` commit-hata kategorileri için duruyor.
+- `26938e39` Y-10: sqlite3VdbeHalt "özel hata" yolu (vdbeaux.c:3409-3436): okuyucu programda NOMEM/IOERR/INTERRUPT/FULL/TOOBIG ->
+  RollbackAll; deyim-journal bırakma hatası zorunlu RollbackAll; `DbSlot.reset_on_fault` (vdbe.c:9656) ile hata sonrası şema yeniden yükleme.
+- `e805f235` Taşıma (davranış değişmedi): `txn.rs`, `attach.rs`, `uri.rs`, `busy.rs`, `exec_ctx.rs` (engine.rs 30.7k -> 29.8k satır).
+
+Doğrulama:
+- d-3 (Y-10 + Y-14'ün ilk hali, 249 dosya) d20'ye karşı: tek gerileme vacuum3 ioerr (4 alt test, "malformed") -> pager düzeltmesiyle kapandı.
+- d-4 (düzeltilmiş yapı): vacuum3 2962/2962 pass, vacuum, vacuum2, backup, backup2 eşit; tkt-9d68c883 pass (101/101, d20'de 99/101).
+- DİKKAT: vacuum3 alt test sayısı d20'ye göre 3043 -> 2962 (C: 5979). Journal yazımı backupOnePage'e yaklaştığı için ioerr döngüsü
+  daha az işlemle bitiyor; hepsi geçiyor. Koordinatör "alt test kaybı" kuralı açısından değerlendirsin.
+- `cargo test -p sqliters-btree -p sqliters-pager` geçiyor; `-p sqliters-core --lib`: 367 geçti, 9 düştü (hepsi d19-cargo-fails.txt'te).
+- d-3'te pager düzeltmesinden önceki ikili vardı; fault ailesinin (walfault, pagerfault, savepoint6, ioerr, malloc...) tam yeniden
+  koşusu yapılmadı, yalnız vacuum/backup grubu. Önerilen: d21'den sonra ilgili aileyi bir kez daha koş.
+
+Kalan (öncelik sırasıyla):
+1. Yönlendirme taklitleri (lib.rs'ten çağrılanlar): `small_int_scalar_prefix_bound`, `prepares_vtab_scalar_projections`,
+   `simple_vtab_match_filter`, `mixed_collation_table_scan`, `prepares_engine_vtab_pattern`, `bound_view_partial_index`,
+   `is_main_rowid_view_update`, `streaming_vtab_cursor_keys`, cgen.rs `c_sorter_owns_rows`. Her biri C'nin programıyla
+   değiştirilip ilgili testlerle doğrulanacak.
+2. Eski yürütücüye dış kökler: window.rs (`eval_expr_pub`...), dml_c.rs (`CteStore`, `scalar_self_join_cte_columns`), compiler.rs,
+   vtab.rs'in `execute_internal_vtab_sql*`/`query_internal_vtab_sql` çağrıları. Bunlar bitince engine.rs/compiler.rs silinir.
+3. engine.rs ölü kod uyarıları (`VtabReadScan`, `LiveVtabSelect`, `StagedScalar*`, `MixedIndexWritePlan`, `FastSingleVtabOutcome::LiveVtab`,
+   `VtabScanStart::Planned`).
+4. Kaynak sayfa okuma farkı: VACUUM senaryosunda Rust 1270 okuma, C 969 (~300 fazla); vacuum3 işlem sayısı Rust 4095 / C 3781.

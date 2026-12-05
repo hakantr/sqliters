@@ -1,0 +1,254 @@
+//! `attach.c`: `attachFunc()` and `detachFunc()`, the SQL functions `sqlite_attach` / `sqlite_detach`
+//! that the programs of ATTACH and DETACH call.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use sqliters_btree::{Btree};
+use sqliters_pager::{LockingMode, PagerOpenOptions, TransactionState};
+use sqliters_types::{DatabaseKind, ErrorCode, Result, SqliteError};
+use sqliters_vfs::{MemoryVfs, OpenFlags, Vfs};
+use crate::engine::*;
+use crate::schema::{Schema};
+
+/// `attachFunc(context, NotUsed, argv)` (attach.c): the SQL function `sqlite_attach(F, N, K)`
+/// that an ATTACH program calls: attach the database file `z_file` as `z_name`, then
+/// `sqlite3Init()` every schema of the connection.
+pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str) -> Result<()> {
+    let (z_file, z_name) = (z_file.to_owned(), z_name.to_owned());
+    if ctx.db_set.attached_count() >= ctx.db_set.max_attached() {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!(
+                "too many attached databases - max {}",
+                ctx.db_set.max_attached()
+            ),
+        ));
+    }
+    if ctx.db_set.find_db_id(&z_name).is_some() {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("database {z_name} is already in use"),
+        ));
+    }
+
+    let custom_vfs_name = Some(ctx.db_set.disk_vfs().name());
+    // attachFunc opens the file with db->openFlags: a main database that fell back to
+    // read-only (an unwritable file) does not make the attached one read-only
+    // (VACUUM INTO: "db->openFlags &= ~SQLITE_OPEN_READONLY; |= CREATE|READWRITE", vacuum.c:206)
+    let open_flags_readonly = ctx.db_set.main_btree().pager().readonly_requested()
+        && !ctx.db_set.vacuum.is_some_and(|v| v.open_rw);
+    let parsed = parse_sqlite_uri(
+        &z_file,
+        ctx.uri_enabled,
+        open_flags_readonly,
+        true,
+        custom_vfs_name,
+    )?;
+
+    if ctx.db_set.main_btree().pager().page_count() > 0 {
+        *ctx.connection_encoding = ctx.db_set.main_btree().encoding();
+    }
+    let expected_enc = *ctx.connection_encoding;
+
+    let open_res: Result<Btree> = if parsed.is_memory {
+        let mem_vfs: Arc<dyn Vfs> =
+            Arc::new(MemoryVfs::with_lock_geometry(ctx.db_set.lock_geometry()));
+        let opts = PagerOpenOptions {
+            default_page_size: ctx.db_set.attach_page_size(),
+            lock_geometry: Some(ctx.db_set.lock_geometry()),
+            db_kind: Some(DatabaseKind::Memory),
+            ..PagerOpenOptions::default()
+        };
+        Btree::open_with_options(
+            mem_vfs,
+            Some(Path::new(":memory:")),
+            OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY | OpenFlags::MAIN_DB,
+            opts,
+        )
+    } else if parsed.is_private_temp {
+        if parsed.readonly && !parsed.create_if_missing {
+            Err(SqliteError::new(
+                ErrorCode::CantOpen,
+                format!("unable to open database: {z_file}"),
+            ))
+        } else {
+            let opts = PagerOpenOptions {
+                default_page_size: ctx.db_set.attach_page_size(),
+                lock_geometry: Some(ctx.db_set.lock_geometry()),
+                db_kind: Some(DatabaseKind::PrivateTemporary),
+                temp_in_memory: ctx.db_set.temp_store().is_memory(),
+                ..PagerOpenOptions::default()
+            };
+            let mut bt = Btree::open_private_temporary(Arc::clone(ctx.db_set.disk_vfs()), opts)?;
+            let _ = bt.pager_mut().set_locking_mode(LockingMode::Exclusive);
+            Ok(bt)
+        }
+    } else {
+        let vfs = parsed.named_vfs(ctx.db_set.disk_vfs());
+        let full_path = if parsed.sqlite_memdb {
+            PathBuf::from(&parsed.path)
+        } else {
+            resolve_disk_path(ctx.working_dir, &parsed.path)
+        };
+        let opts = PagerOpenOptions {
+            default_page_size: ctx.db_set.attach_page_size(),
+            lock_geometry: Some(ctx.db_set.lock_geometry()),
+            db_kind: Some(DatabaseKind::NamedDisk),
+            ..PagerOpenOptions::default()
+        };
+        let nofollow = if ctx.db_set.open_nofollow { OpenFlags::NOFOLLOW } else { OpenFlags(0) };
+        if parsed.readonly {
+            parsed.open_named_btree(
+                vfs,
+                &full_path,
+                OpenFlags::READONLY | OpenFlags::MAIN_DB | nofollow,
+                opts,
+            )
+        } else {
+            let mut primary_flags = OpenFlags::READWRITE | OpenFlags::MAIN_DB | nofollow;
+            if parsed.create_if_missing {
+                primary_flags = primary_flags | OpenFlags::CREATE;
+            }
+            match parsed.open_named_btree(Arc::clone(&vfs), &full_path, primary_flags, opts) {
+                Ok(bt) => Ok(bt),
+                Err(e)
+                    if !parsed.explicit_mode
+                        && matches!(e.code, ErrorCode::CantOpen | ErrorCode::ReadOnly) =>
+                {
+                    parsed.open_named_btree(
+                        vfs,
+                        &full_path,
+                        OpenFlags::READONLY | OpenFlags::MAIN_DB | nofollow,
+                        opts,
+                    )
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    let mut new_bt = match open_res {
+        Ok(bt) => bt,
+        Err(e) if e.code == ErrorCode::CantOpen => {
+            return Err(SqliteError::new(
+                ErrorCode::CantOpen,
+                format!("unable to open database: {z_file}"),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+
+    new_bt.set_interrupt_flag(Some(Arc::clone(ctx.db_set.interrupt_flag())));
+    new_bt.set_writable_schema(*ctx.writable_schema);
+    // `attach.c:240`: a newly attached database inherits the secure-delete mode of `main`.
+    let main_secure_delete = ctx.db_set.main_btree_mut().secure_delete(None);
+    new_bt.secure_delete(Some(main_secure_delete));
+    new_bt.set_cell_size_check(ctx.db_set.cell_size_check());
+    new_bt.set_cache_spill(ctx.db_set.cache_spill);
+    new_bt.pager_mut().set_full_sync_flags(ctx.db_set.c_flags_toggled() & 8 != 0, ctx.db_set.c_flags_toggled() & 16 != 0);
+    if !parsed.is_private_temp && *ctx.default_locking_mode == LockingMode::Exclusive {
+        let _ = new_bt.set_locking_mode(LockingMode::Exclusive);
+    }
+
+    // Eagerly read and validate schema (`sqlite3InitOne` in `attach.c:226-240`).
+    let mut loaded_schema = match ctx
+        .busy_policy
+        .retry_btree(&mut new_bt, |b| Schema::load_for_schema(b, Some(&z_name)))
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = new_bt.close();
+            return Err(e);
+        }
+    };
+    loaded_schema.rebind_collations(ctx.collations);
+
+    if new_bt.pager().page_count() > 0 {
+        if new_bt.encoding() != expected_enc {
+            let _ = new_bt.close();
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "attached databases must use the same text encoding as main database",
+            ));
+        }
+    } else if let Err(e) = new_bt.pager_mut().set_encoding(expected_enc) {
+        let _ = new_bt.close();
+        return Err(e);
+    }
+
+    ctx.db_set
+        .attach_slot(z_name, new_bt, loaded_schema, parsed.enable_8_3_names)?;
+    // C's attachFunc() ends with sqlite3Init(): every schema of the connection, the new one
+    // included, is loaded (state of C's connection mirrored for the code generator port)
+    ctx.db_set.c_mark_schemas_loaded();
+    ctx.db_set.rebind_all_collations(ctx.collations);
+    // (sqlite3Init: the column CollSeq entries of every catalog, the new one included, are
+    // created; they survive a later DETACH. The caller records them in the registry.)
+    let n = ctx.db_set.slot_count();
+    for i in std::iter::once(0).chain((1..n).rev()) {
+        ctx.stmt_tx.c_collation_entries.extend(ctx.db_set.slots()[i].schema.c_collation_entries.iter().cloned());
+    }
+    // (the engine's compiled statements are built for the old set of databases)
+    *ctx.schema_generation += 1;
+    Ok(())
+}
+
+/// `detachFunc(context, NotUsed, argv)` (attach.c): the SQL function `sqlite_detach(D)` that a
+/// DETACH program calls.
+pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()> {
+    let z_name = z_name.to_owned();
+    let Some(db_id) = ctx.db_set.find_open_db_id_for_detach(&z_name) else {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("no such database: {z_name}"),
+        ));
+    };
+    if db_id.index() < 2 {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("cannot detach database {z_name}"),
+        ));
+    }
+
+    let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
+    let busy_by_lease =
+        ((ctx.activity.other_read_db_mask | ctx.activity.other_write_db_mask) & bit) != 0;
+    let active_backups = ctx.db_set.slot(db_id).map_or(0, |s| s.active_backups);
+    let in_tx = ctx
+        .db_set
+        .slot(db_id)
+        .and_then(|s| s.btree.as_ref())
+        .is_some_and(|bt| bt.transaction_state() != TransactionState::Open);
+
+    if active_backups > 0 {
+        return Err(SqliteError::new(
+            ErrorCode::Locked,
+            format!("database {z_name} is locked"),
+        ));
+    }
+    if in_tx || busy_by_lease {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("database {z_name} is locked"),
+        ));
+    }
+
+    let (detached_inst_id, _) = ctx.db_set.detach_slot(db_id)?;
+    ctx.db_set.invalidate_blobs_for_instance(detached_inst_id);
+    ctx.deferred_fk_suspects
+        .retain(|(inst, _, _, _)| *inst != detached_inst_id);
+    // (the engine's compiled statements are built for the old set of databases)
+    *ctx.schema_generation += 1;
+    Ok(())
+}
+
+fn resolve_disk_path(working_dir: &Option<PathBuf>, raw_path: &str) -> PathBuf {
+    let p = Path::new(raw_path);
+    if p.is_relative()
+        && let Some(dir) = working_dir
+    {
+        dir.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}

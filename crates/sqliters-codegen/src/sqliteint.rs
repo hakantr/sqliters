@@ -1467,6 +1467,9 @@ pub struct Db<'a> {
     pub flags: u64,
     /// `mDbFlags`: `DBFLAG_*`
     pub m_db_flags: u32,
+    /// `init.iDb`: the database new objects go into when the name carries no schema
+    /// (vacuum.c forces CREATE statements into the vacuum database)
+    pub init_i_db: usize,
     /// `dbOptFlags`: disabled optimizations
     pub db_opt_flags: u64,
     /// `enc`: text encoding
@@ -1533,6 +1536,7 @@ impl<'a> Db<'a> {
             flags: SQLITE_ShortColNames | SQLITE_EnableTrigger | SQLITE_EnableView | SQLITE_CacheSpill
                 | SQLITE_TrustedSchema | SQLITE_DqsDML | SQLITE_DqsDDL | SQLITE_AutoIndex | SQLITE_Comments,
             m_db_flags: 0,
+            init_i_db: 0,
             db_opt_flags: 0,
             enc: sqliters_vdbe::vdbeaux::SQLITE_UTF8,
             a_limit,
@@ -1853,6 +1857,7 @@ pub struct Parse<'a> {
 impl<'a> Parse<'a> {
     pub fn new(db: Db<'a>, z_sql: &str) -> Parse<'a> {
         let err_byte_offset = db.err_byte_offset;
+        let init_i_db = db.init_i_db;
         sqliters_vdbe::vdbeaux::set_op_limit(db.a_limit[SQLITE_LIMIT_VDBE_OP as usize]);
         sqliters_vdbe::vdbeaux::set_length_limit(db.a_limit[SQLITE_LIMIT_LENGTH as usize]);
         Parse {
@@ -1938,7 +1943,7 @@ impl<'a> Parse<'a> {
             fix_name_tok: Token::EMPTY,
             i_pk_sort_order: 0,
             s_name_token: Token::EMPTY,
-            init_i_db: 0,
+            init_i_db,
             init_new_tnum: 0,
             init_imposter: false,
             init_imposter_readonly: false,
