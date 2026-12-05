@@ -16,7 +16,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 - **Koşucu:** `tools/c-ref/` (tek hat).
 - **Koşan tam denetim:** d22 (`3bdde53`): motor 3.–4. tur (VACUUM portu, Y-10, Y-14, altyapı taşıma), testfixture 4. tur (quota, fuzzer, fileio, `-mxpathname`, `lastErrno`), FTS3 1.–2. tur birleşik.
 - **Son tam denetim:** d21 (`cde4ab7`): 898 dosya C ile tam eşit; iki kayıp gerileme değil (pcache2 kalıcı sapma, fts5aj yük altında zaman aşımı). `cargo test` 67 (d19: 69, yeni yok).
-- **Önceki tam denetim:** d19 (`9c4a881`, testfixture hattının ilk turu birleşik): 887 dosya C ile tam eşit (rd2: 878); gerileme yok (önceki script hataları ilerledi); CLI betikleri rd2 ile aynı; `cargo test` 69: iki yeni = Y-11 (crate grafiği), biri düzeldi. Süre toplamı 24728 sn (iki ajan aynı anda çalışıyordu). Ardından birleştirilenler: motor hattı 1. tur (e3f9b8f), bellek bütçesi 1. dilim (1631136), testfixture 2. tur (e027a73); doğrulama d20.
+- **Önceki tam denetim:** d20 (`d94f3cd`): 900 dosya C ile tam eşit; `cargo test` 102 (33'ü betikler arası bellek durumu sızıntısıydı, 3f5cd52 ile kapandı).
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
 - **Son tek yol denetimi:** d18 (`f43aeec`, motorun derleyicisi ve yürütücüsü silindikten sonra): 878 dosya C ile tam eşit; `cargo test` 55 başarısızlık (9 yeni, hepsi Y-01'in hata dönen collation'ı); CLI misc002'de pragma tablosu düzeltildi. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
@@ -87,7 +87,7 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 
 | Worktree | Dal | İş | Devir notu | Durum (2026-12-05) |
 |---|---|---|---|---|
-| `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d20 koşuyor |
+| `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d22 koşuyor |
 | `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: yönlendirme taklitlerinin C'nin programıyla değiştirilmesi, eski yürütücüye kalan dış kökler, engine.rs/compiler.rs'in silinmesi, Y-14 kalanı (kaynak sayfa okuma), Y-13 | `docs/devir/f25-kabuk.md` | Ajan A5 çalışıyor. Birleştirilmeyi bekleyen turlar: 3 (VACUUM 4d6a129; koordinatör doğruladı) ve 4 (Y-14 0d3b054, Y-10 26938e3, altyapı taşıma e805f23) |
 | `/home/hakan/github/sqliters-fts3` | `fts3` | FTS3/FTS4 portu (F4.4): artımlı birleştirme, test kancaları, fts3tokenize/fts4term, ertelenmiş belirteçler, kısmi dosyalar, gölge tablo bayt eşliği | `docs/devir/fts3.md` | Ajan F3 çalışıyor. 2. tur 172971f (yardımcı fonksiyonlar C'nin işaretçi yoluyla, porter/unicode61, ExprBalance, fts4aux, rebuild/integrity-check; 15 dosya tam geçiyor) |
 | (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: spellfix, unionvtab/swarmvtab, appendvfs/cksumvfs/carray, nolock, pager1-32.1 (`dbFileSize`), pager1-44.3 | `docs/devir/ajan-tcl.md` | 4. tur bitti (e18d7bd: Y-12 artığı, quota, fuzzer, fileio, `-mxpathname`); koordinatör doğrulamasında, d21'den sonra birleştirilecek |
