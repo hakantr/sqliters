@@ -1830,7 +1830,12 @@ impl VdbeHost for WriteHost<'_, '_> {
             _ => VTabConflictMode::Abort,
         };
         let nochange_cols = if args.len() > 2 { nochange[2..].to_vec() } else { Vec::new() };
-        let r = crate::vtab::vtab_perform_update_with_nochange(self.ctx, &db, &vt.name, op, mode, &nochange_cols)?;
+        // (the statement that runs OP_VUpdate is a writer, db->nVdbeWrite, for the SQL the module
+        // runs from xUpdate: its SAVEPOINT is refused, its commit is deferred)
+        self.ctx.activity.other_writers += 1;
+        let r = crate::vtab::vtab_perform_update_with_nochange(self.ctx, &db, &vt.name, op, mode, &nochange_cols);
+        self.ctx.activity.other_writers -= 1;
+        let r = r?;
         Ok(r.unwrap_or(0))
     }
 
@@ -3086,7 +3091,11 @@ fn run_module_statement_once(
             if prog.explain != 0 {
                 return Some(Ok((crate::c_list_rows(&prog, ctx.encoding()), 0)));
             }
-            let unsupported = if prog.read_only {
+            // (SAVEPOINT / RELEASE / ROLLBACK TO code no sqlite3BeginWriteOperation, but their
+            // opcodes change the connection's transaction state: the write machine runs them)
+            let transaction_control = prog.a_op.iter()
+                .any(|op| matches!(op.opcode, sqliters_vdbe::opcodes::OP_Savepoint));
+            let unsupported = if prog.read_only && !transaction_control {
                 sqliters_vdbe::vdbe::unsupported_reason(&prog)
             } else {
                 sqliters_vdbe::vdbe::unsupported_reason_write(&prog)

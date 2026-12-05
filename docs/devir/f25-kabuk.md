@@ -157,3 +157,49 @@ Kalan (öncelik sırasıyla):
 3. engine.rs ölü kod uyarıları (`VtabReadScan`, `LiveVtabSelect`, `StagedScalar*`, `MixedIndexWritePlan`, `FastSingleVtabOutcome::LiveVtab`,
    `VtabScanStart::Planned`).
 4. Kaynak sayfa okuma farkı: VACUUM senaryosunda Rust 1270 okuma, C 969 (~300 fazla); vacuum3 işlem sayısı Rust 4095 / C 3781.
+
+## Oturum 4 (e-serisi)
+
+Commitler (dal `f25-kabuk`):
+- `Take Vdbe.smimask from the compiled program ...`: `small_int_scalar_prefix_bound` / `small_int_bound_extremum_index` silindi;
+  hazırlanan deyim programın tam `smimask`'ını taşır (vdbeapi.c:185,1767; eskiden yalnız bağ 1).
+- `Remove routing imitations ...` (d77c2cc1): `prepares_vtab_scalar_projections`, `simple_vtab_match_filter`,
+  `prepares_engine_vtab_pattern` + `is_single_vtab_scan_select` (hata denetimi derlemesinin programı her deyimde yeniden kullanılır,
+  C bir kez hazırlar), `bound_view_partial_index` + `PartialIndexBinding`/`PartialIndexPredicate` (expr.c exprCompareVariable
+  Host::bound_value ile, yazma deyimleri de yeniden hazırlanırken bağlı değerleri alır: `machine_write_program(.., bound_values)`),
+  `mixed_collation_table_scan` + `Db.table_scan_root` (select.rs'te zorunlu NOT INDEXED), `streaming_vtab_cursor_keys`
+  (makine zaten `positioned_vtab_keys` kaydeder), `c_sorter_owns_rows`/`group_sorter_owns_rows`/`references_like` (C'de olmayan yönlendirme alanları).
+- Koordinatör isteği 1: modül deyimleri SAVEPOINT / RELEASE / ROLLBACK TO artık makinede çalışır (`is_module_dml_or_query`,
+  `run_module_statement_once`: salt-okunur görünen OP_Savepoint programı yazma makinesine verilir). C kuralları: OP_Savepoint BEGIN
+  `nVdbeWrite>0` iken BUSY ("cannot open savepoint - SQL statements in progress"); bunun için OP_VUpdate çalıştıran deyim xUpdate
+  süresince `activity.other_writers`'a sayılır (`WriteHost::vtab_update`). Kendi geri çağrısı içinde olan (Busy) bir sanal tablonun
+  xSavepoint/xRelease/xRollbackTo'su atlanır (`vtab_savepoint_all` vb.): C bunu yeniden girişle çağırır, FTS3 `bIgnoreSavepoint`
+  ile yok sayar (fts3_write.c:4633, fts3.c:4012); Rust'ta ödünç alınmış modüle girilemez. Not: FTS3 optimize `SELECT optimize(t)`
+  işlevinden gelir (okuyucu deyim, nVdbeWrite=0), `INSERT INTO t(t) VALUES('optimize')` yolu SAVEPOINT açmaz.
+  Pozitif yol (okuyucu dış deyim) için FTS3 dalı birleşince fts3d/fts4growth ile doğrulanmalı.
+- Koordinatör isteği 2 (`column_pointer` iletimi): engine.rs'teki `InLoopVtabCursor`/`BufferedVtabCursor` eski yürütücünün
+  (`eval_vtab_scan`, `try_exec_*_single_vtab_select`) parçası; makine yolu `OP_VColumn`'u kendi imleciyle çalıştırır. Bu sarmalayıcılar
+  C yolunda kullanılmaz; eski yürütücü silinince biter. Hâlâ derlenir; `fts3` birleştikten sonra gerekirse `column_pointer`'ı ileten
+  bir satır eklenir (bağımlılık: fts3 dalı 9d5f1651).
+
+Kalan işler:
+1. `is_main_rowid_view_update` (lib.rs, V1 hazırlanmış deyimin süresi dolunca hata ayrıntısı): C `sqlite3Step` SQLITE_SCHEMA sonrası
+   `sqlite3Reprepare` hatasını aynen döndürür; port V1 yolunda elle kurulmuş `legacy_c_step_error` kullanıyor. Kaldırmak için V1
+   süre dolumu yolunun (lib.rs ~12900-12990) C'nin `OP_Transaction` SQLITE_SCHEMA davranışıyla yeniden yazılması gerekir; başlanmadı.
+2. Dış kökler: window.rs (`eval_expr_pub`, `CteStore`, `EvalRow`...), dml_c.rs (`CteStore`, `scalar_self_join_cte_columns`),
+   compiler.rs, vtab.rs `execute_internal_vtab_sql*`/`query_internal_vtab_sql` (bunlar zaten `run_module_statement`'a gidiyor; yalnız
+   engine.rs'ten başka bir modüle taşınmaları kaldı). engine.rs hâlâ ~29k satır; canlı olanlar (ExecContext kullanıcıları,
+   `QueryOutput`, savepoint/commit yardımcıları) konu bazında taşınmalı, kalan ölü kod `dd.sh` döngüsüyle (derle, `deldead.py --kinds function`)
+   silinir. Bu oturumda yalnız yönlendirme taklitleri ve bağlı ölü kod silindi (~900 satır).
+3. Y-14: bu oturumda strace ile (C `sqlite3` ve `target/debug/sqliters`, `pread64/pwrite64` sayımı) VACUUM karşılaştırıldı: 1024 ve 4096 sayfa,
+   auto_vacuum, page_size değişimi 4096->4096/1024/512 ve 1024->4096/512: dosya baytları aynı, okuma sayıları aynı (833=833, 199=199);
+   sayfa boyutu küçülürken (4096->1024: C 1359 yazma, Rust 1315; 1024->512: 3306 / 3076) C yeni sonun ÖTESİNDEKİ eski sayfaları da
+   ana dosyaya yazar (backup.c `pgszSrc<pgszDest` olmayan dal: `sqlite3PagerTruncateImage` + `CommitPhaseOne`; ~44 sayfa), Rust yazmaz.
+   Devir notundaki 1270/969 okuma farkı bu senaryolarda yeniden üretilemedi: vacuum3'ün kendi PRAGMA dizisiyle (cache_size, WAL?) ölçülmeli.
+4. Y-13 (yeniden giriş) değerlendirmesi: "reentrant call" `ConnectionShared::enter` (lib.rs ~1560) içinde, aynı iş parçacığında etkin bağlantıya
+   giriş reddi. C'de iç içe deyim aynı `sqlite3*` üzerinde çalışır; Rust'ta çağıran yığın çerçeveleri `&mut ConnectionInner`'ı
+   tutar (pager -> VFS xWrite -> Tcl geri çağrısı -> `catchsql`), iç deyimin aynı duruma girmesi ödünç alma kuralını bozar. Yerel
+   çözüm yok. Modül ana bilgisayarı (`CoreVTabHostContext`/`ExecContext`) bağlamı geri çağrıya parametre olarak geçirdiği için
+   çalışıyor; VFS geri çağrıları için aynı model gerekir: pager'ın VFS çağrıları `&mut dyn Reenter` (bağlantı bağlamı) alacak
+   şekilde değişmeli (pager -> btree -> vdbe zincirinin tamamı bağlamı taşımalı) ya da çağrı sırasında bağlantı durumu
+   geçici olarak "askıya alınmalı" (tüm üst çerçevelerin durumu yapıda tutulmalı). Büyük yapısal iş: ayrı bir karar gerektirir.

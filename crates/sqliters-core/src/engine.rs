@@ -1511,7 +1511,8 @@ pub(crate) fn note_nested_statement_changes(ctx: &mut ExecContext<'_>, n: u64) {
 fn is_module_dml_or_query(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
         | Stmt::Explain { .. }
-        | Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable { .. })
+        | Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable { .. }
+        | Stmt::Savepoint(_) | Stmt::Release(_) | Stmt::Rollback { .. })
         || matches!(stmt, Stmt::Pragma { name, .. } if [
             "data_version", "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",
             "foreign_key_list", "database_list", "page_count", "table_list",
