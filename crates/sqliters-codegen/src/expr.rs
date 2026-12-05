@@ -1759,6 +1759,28 @@ fn expr_is_binary_group_by_term(p: &mut Parse, e: ExprId, group_by: ExprListId) 
     false
 }
 
+/// `sqlite3ExprTextMayBeNumeric(pExpr)` (107cbc8): `e` has TEXT affinity. True if its value might
+/// be a number anyway: the USING column of a FULL JOIN (coalesce(L.x, R.x) with the affinity of
+/// L.x), or a column of a subquery, view or CTE that returns such a value.
+pub fn sqlite3_expr_text_may_be_numeric(p: &Parse, e: ExprId) -> bool {
+    if sqlite3_expr_data_type(p, e) & 0x01 != 0 {
+        return true;
+    }
+    let e = sqlite3_expr_skip_collate(p, e);
+    if p.e(e).op == TK_COLUMN {
+        let ic = p.e(e).i_column;
+        // A rowid is numeric, so sqlite3ExprDataType() has already returned.
+        if ic >= 0
+            && p.e(e).use_y_tab()
+            && p.e(e).y_tab.nn()
+            && p.tab(p.e(e).y_tab).a_col[ic as usize].col_flags & (crate::consts::COLFLAG_NOTTEXT as u16) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Bits returned by `exprScanOperand()`.
 const GBOP_GROUPBY: i32 = 0x01; // The operand is a GROUP BY term
 const GBOP_INEXACT: i32 = 0x02; // That GROUP BY term might be a number
@@ -1777,6 +1799,11 @@ fn expr_scan_operand(p: &mut Parse, group_by: ExprListId, op: ExprId) -> i32 {
             }
             if aff != SQLITE_AFF_TEXT && p.e(op).op != TK_CONCAT {
                 m |= GBOP_INEXACT;
+            }
+            if aff == SQLITE_AFF_TEXT && sqlite3_expr_text_may_be_numeric(p, op) {
+                // TEXT affinity was not applied to the values of this term, so treat it as a
+                // term with no affinity that might be a number (107cbc8).
+                m |= GBOP_INEXACT | GBOP_NOAFF;
             }
         }
         if aff == SQLITE_AFF_TEXT {
@@ -1808,7 +1835,13 @@ fn expr_group_by_operand_unsafe(p: &mut Parse, group_by: ExprListId, e: ExprId) 
     if list.nn() {
         for i in 0..p.l(list).a.len() {
             let a = p.l(list).a[i].p_expr;
-            m |= expr_scan_operand(p, group_by, a);
+            let mut mx = expr_scan_operand(p, group_by, a);
+            // (b73de4d) The values in the list on the right of IN are compared as if they had
+            // no affinity, even if they are columns.
+            if p.e(e).op == TK_IN && (mx & GBOP_INEXACT) != 0 {
+                mx |= GBOP_NOAFF;
+            }
+            m |= mx;
         }
     }
     if m & GBOP_GROUPBY == 0 {
