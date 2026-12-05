@@ -3050,6 +3050,166 @@ impl ConnectionInner {
         snap: WriteAbortSnapshot,
         shared: &ConnectionShared,
     ) -> SqliteError {
+        let e = self.abort_write_statement_inner(hid, err, snap, shared);
+        // vdbe.c:9656 `resetSchemaOnFault`: the schema `sqlite3ResetOneSchema()` cleared while the
+        // statement failed (an OP_Destroy moved a root page) is read again, now that the
+        // statement's rollback has restored the file.
+        for slot in self.db_set.slots_mut() {
+            if std::mem::take(&mut slot.reset_on_fault)
+                && let Some(ref mut bt) = slot.btree
+                && let Ok(mut fresh) = Schema::load_for_schema(bt, Some(&slot.name))
+            {
+                fresh.rebind_collations(&self.collations);
+                slot.schema = fresh;
+                self.schema_generation += 1;
+                self.v1_expire_generation += 1;
+            }
+        }
+        e
+    }
+
+    /// `sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db);
+    /// db->autoCommit = 1;` of `sqlite3VdbeHalt` (vdbeaux.c:3425-3430, 3470-3546): the whole
+    /// transaction ends. `forced`: the statement's own rollback failed (vdbeaux.c:3535-3546).
+    fn abort_roll_back_all(
+        &mut self,
+        err: &SqliteError,
+        snap: &WriteAbortSnapshot,
+        summary: ActivitySummary,
+        shared: &ConnectionShared,
+        forced: bool,
+    ) -> SqliteError {
+        let was_autocommit = self.is_autocommit();
+        // sqlite3VdbeHalt(): a special error (IOERR, INTERRUPT; NOMEM / FULL without a
+        // statement journal) and OE_Rollback inside a transaction call
+        // sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); in autocommit mode, with this
+        // statement the only writer, the transaction ends with
+        // sqlite3RollbackAll(db, SQLITE_OK).
+        let special = forced || matches!(
+            err.code,
+            ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::NoMem | ErrorCode::Full | ErrorCode::TooBig
+        );
+        let trip_code = if !special && was_autocommit && summary.other_writers == 0 {
+            0
+        } else {
+            extended::SQLITE_ABORT_ROLLBACK
+        };
+        let schema_changed =
+            self.schema_changed_in_tx || self.schema_generation != snap.schema_gen_before;
+        let mut expire_self_unused = false;
+        let mut stmt_tx_unused = StmtTxTracker::default();
+        let rb_res = {
+            let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
+                shared.publish_mirrors(rt, exp, imp, rb);
+            };
+            let mut ctx = ExecContext {
+                db_set: &mut self.db_set,
+                connection_encoding: &mut self.connection_encoding,
+                uri_enabled: shared.open_options.uri,
+                is_connection_readonly: shared.is_readonly,
+                runtime: &mut self.runtime,
+                datetime_schema_location: None,
+                read_bindings: None,
+                interrupt_flag: &self.active_interrupt_flag,
+                functions: &self.functions,
+                current_functions: &self.functions,
+                authorizer: &mut self.authorizer,
+                collations: &self.collations,
+                progress: &mut self.progress,
+                commit_hooks: &mut self.commit_hooks,
+                mutation_pipeline: &mut self.mutation_pipeline,
+                strict_subtype: self.strict_subtype,
+                explicit_tx: &mut self.explicit_tx,
+                implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
+                in_user_btree_tx: &mut self.in_user_btree_tx,
+                savepoints: &mut self.savepoints,
+                schema_generation: &mut self.schema_generation,
+                v1_expire_generation: &mut self.v1_expire_generation,
+                expire_self_only: &mut expire_self_unused,
+                schema_changed_in_tx: &mut self.schema_changed_in_tx,
+                activity: summary,
+                stmt_tx: &mut stmt_tx_unused,
+                staged_scalar_projection: None,
+                foreign_keys: &mut self.foreign_keys,
+                recursive_triggers: &mut self.recursive_triggers,
+                legacy_alter_table: &mut self.legacy_alter_table,
+                count_changes: &mut self.count_changes,
+                wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
+                default_locking_mode: &mut self.default_locking_mode,
+                writable_schema: &mut self.writable_schema,
+                working_dir: &self.working_dir,
+                busy_policy: &mut self.busy_policy,
+                rollback_count: &mut self.rollback_count,
+                deferred_fk_suspects: &mut self.deferred_fk_suspects,
+                trace_hook: &mut self.trace_hook,
+                trace_v2: &mut self.trace_v2,
+                trace_legacy: self.trace_legacy,
+                trace_xprofile: self.trace_xprofile,
+                profile_hook: &mut self.profile_hook,
+                next_handle_id: &mut self.next_handle_id,
+                publish_mirrors: &mut publish_fn,
+            };
+            crate::engine::rollback_all_databases_trip(&mut ctx, false, trip_code)
+        };
+        // vdbeaux.c sqlite3VdbeHalt -> sqlite3RollbackAll(), which returns nothing: a
+        // rollback that fails leaves the pager in its error state, which the next
+        // unlock clears; the connection itself goes on
+        let _ = rb_res;
+        self.explicit_tx = false;
+        self.implicit_savepoint_tx = false;
+        self.in_user_btree_tx = false;
+        self.savepoints.clear();
+        self.deferred_fk_suspects.clear();
+        if !was_autocommit || err.conflict_effect == ConflictResolutionEffect::Rollback {
+            self.rollback_count += 1;
+        }
+        self.runtime.last_changes = if snap.is_dml {
+            0
+        } else {
+            snap.rt_before.last_changes
+        };
+        // vdbeaux.c `sqlite3VdbeHalt`: `db->lastRowid` and the `nTotalChange` added by
+        // completed trigger steps are not restored when a DML statement fails.
+        if !snap.is_dml {
+            self.runtime.last_insert_rowid = snap.rt_before.last_insert_rowid;
+        }
+        if was_autocommit {
+            if !snap.is_dml {
+                self.runtime.total_changes = snap.rt_before.total_changes;
+            }
+            self.mutation_pipeline.truncate(snap.mutation_len_before);
+        } else {
+            self.mutation_pipeline.clear();
+        }
+        if schema_changed {
+            self.schema_changed_in_tx = false;
+            self.restore_schemas_snapshot(&snap.schemas_before);
+            for slot in self.db_set.slots_mut() {
+                if let Some(ref mut bt) = slot.btree
+                    && let Ok(s) = Schema::load_for_schema(bt, Some(&slot.name))
+                {
+                    slot.schema = s;
+                }
+            }
+            self.db_set.rebind_all_collations(&self.collations);
+            let _ = self.db_set.reconcile_temp_triggers();
+            self.schema_generation += 1;
+            self.v1_expire_generation += 1;
+        }
+        self.publish(shared);
+        if let Err(hk_err) = self.commit_hooks.invoke_rollback_hook() {
+            return hk_err;
+        }
+        err.clone()
+    }
+
+    fn abort_write_statement_inner(
+        &mut self,
+        hid: HandleId,
+        err: &SqliteError,
+        snap: WriteAbortSnapshot,
+        shared: &ConnectionShared,
+    ) -> SqliteError {
         self.activity.remove(hid);
         if self.activity.leases.is_empty() {
             shared.interrupt_flag.store(false, Ordering::SeqCst);
@@ -3108,128 +3268,7 @@ impl ConnectionInner {
         }
         match effective_effect {
             ConflictResolutionEffect::Rollback => {
-                let was_autocommit = self.is_autocommit();
-                // sqlite3VdbeHalt(): a special error (IOERR, INTERRUPT; NOMEM / FULL without a
-                // statement journal) and OE_Rollback inside a transaction call
-                // sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); in autocommit mode, with this
-                // statement the only writer, the transaction ends with
-                // sqlite3RollbackAll(db, SQLITE_OK).
-                let special = matches!(
-                    err.code,
-                    ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::NoMem | ErrorCode::Full | ErrorCode::TooBig
-                );
-                let trip_code = if !special && was_autocommit && summary.other_writers == 0 {
-                    0
-                } else {
-                    extended::SQLITE_ABORT_ROLLBACK
-                };
-                let schema_changed =
-                    self.schema_changed_in_tx || self.schema_generation != snap.schema_gen_before;
-                let mut expire_self_unused = false;
-                let mut stmt_tx_unused = StmtTxTracker::default();
-                let rb_res = {
-                    let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-                        shared.publish_mirrors(rt, exp, imp, rb);
-                    };
-                    let mut ctx = ExecContext {
-                        db_set: &mut self.db_set,
-                        connection_encoding: &mut self.connection_encoding,
-                        uri_enabled: shared.open_options.uri,
-                        is_connection_readonly: shared.is_readonly,
-                        runtime: &mut self.runtime,
-                        datetime_schema_location: None,
-                        read_bindings: None,
-                        interrupt_flag: &self.active_interrupt_flag,
-                        functions: &self.functions,
-                        current_functions: &self.functions,
-                        authorizer: &mut self.authorizer,
-                        collations: &self.collations,
-                        progress: &mut self.progress,
-                        commit_hooks: &mut self.commit_hooks,
-                        mutation_pipeline: &mut self.mutation_pipeline,
-                        strict_subtype: self.strict_subtype,
-                        explicit_tx: &mut self.explicit_tx,
-                        implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-                        in_user_btree_tx: &mut self.in_user_btree_tx,
-                        savepoints: &mut self.savepoints,
-                        schema_generation: &mut self.schema_generation,
-                        v1_expire_generation: &mut self.v1_expire_generation,
-                        expire_self_only: &mut expire_self_unused,
-                        schema_changed_in_tx: &mut self.schema_changed_in_tx,
-                        activity: summary,
-                        stmt_tx: &mut stmt_tx_unused,
-                        staged_scalar_projection: None,
-                        foreign_keys: &mut self.foreign_keys,
-                        recursive_triggers: &mut self.recursive_triggers,
-                        legacy_alter_table: &mut self.legacy_alter_table,
-                        count_changes: &mut self.count_changes,
-                        wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-                        default_locking_mode: &mut self.default_locking_mode,
-                        writable_schema: &mut self.writable_schema,
-                        working_dir: &self.working_dir,
-                        busy_policy: &mut self.busy_policy,
-                        rollback_count: &mut self.rollback_count,
-                        deferred_fk_suspects: &mut self.deferred_fk_suspects,
-                        trace_hook: &mut self.trace_hook,
-                        trace_v2: &mut self.trace_v2,
-                        trace_legacy: self.trace_legacy,
-                        trace_xprofile: self.trace_xprofile,
-                        profile_hook: &mut self.profile_hook,
-                        next_handle_id: &mut self.next_handle_id,
-                        publish_mirrors: &mut publish_fn,
-                    };
-                    crate::engine::rollback_all_databases_trip(&mut ctx, false, trip_code)
-                };
-                // vdbeaux.c sqlite3VdbeHalt -> sqlite3RollbackAll(), which returns nothing: a
-                // rollback that fails leaves the pager in its error state, which the next
-                // unlock clears; the connection itself goes on
-                let _ = rb_res;
-                self.explicit_tx = false;
-                self.implicit_savepoint_tx = false;
-                self.in_user_btree_tx = false;
-                self.savepoints.clear();
-                self.deferred_fk_suspects.clear();
-                if !was_autocommit || err.conflict_effect == ConflictResolutionEffect::Rollback {
-                    self.rollback_count += 1;
-                }
-                self.runtime.last_changes = if snap.is_dml {
-                    0
-                } else {
-                    snap.rt_before.last_changes
-                };
-                // vdbeaux.c `sqlite3VdbeHalt`: `db->lastRowid` and the `nTotalChange` added by
-                // completed trigger steps are not restored when a DML statement fails.
-                if !snap.is_dml {
-                    self.runtime.last_insert_rowid = snap.rt_before.last_insert_rowid;
-                }
-                if was_autocommit {
-                    if !snap.is_dml {
-                        self.runtime.total_changes = snap.rt_before.total_changes;
-                    }
-                    self.mutation_pipeline.truncate(snap.mutation_len_before);
-                } else {
-                    self.mutation_pipeline.clear();
-                }
-                if schema_changed {
-                    self.schema_changed_in_tx = false;
-                    self.restore_schemas_snapshot(&snap.schemas_before);
-                    for slot in self.db_set.slots_mut() {
-                        if let Some(ref mut bt) = slot.btree
-                            && let Ok(s) = Schema::load_for_schema(bt, Some(&slot.name))
-                        {
-                            slot.schema = s;
-                        }
-                    }
-                    self.db_set.rebind_all_collations(&self.collations);
-                    let _ = self.db_set.reconcile_temp_triggers();
-                    self.schema_generation += 1;
-                    self.v1_expire_generation += 1;
-                }
-                self.publish(shared);
-                if let Err(hk_err) = self.commit_hooks.invoke_rollback_hook() {
-                    return hk_err;
-                }
-                err.clone()
+                self.abort_roll_back_all(err, &snap, summary, shared, false)
             }
 
             ConflictResolutionEffect::Fail => {
@@ -3244,7 +3283,9 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(sp_err) = bt.pager_mut().release_subsavepoint(sp_slot)
                             {
-                                return self.poison_with(sp_err);
+                                // vdbeaux.c:3535-3546, as for the ABORT case
+                                let e = if err.code == ErrorCode::Constraint { sp_err } else { err.clone() };
+                                return self.abort_roll_back_all(&e, &snap, summary, shared, true);
                             }
                         }
                         if self.db_set.vtab_registry().has_any_in_tx()
@@ -3418,12 +3459,13 @@ impl ConnectionInner {
                 if snap.stmt_sp_slot != Some(ELIDED_STMT_SP) {
                     // (`vdbeCloseStatement` restores `nDeferredCons` only when it rolls the
                     // statement back.)
-                    self.deferred_fk_suspects = snap.fk_before;
+                    self.deferred_fk_suspects = snap.fk_before.clone();
                 }
 
                 if let Some(sp_slot) = snap.stmt_sp_slot {
                     // Inside `BEGIN` / `SAVEPOINT` (or concurrent writer): roll back ONLY this
                     // statement's subsavepoint on databases written by this statement!
+                    let mut close_fail: Option<SqliteError> = None;
                     for &inst in &snap.touched_write_instances {
                         if let Some(slot) = self.db_set.slot_by_instance_mut(inst)
                             && let Some(ref mut bt) = slot.btree
@@ -3435,16 +3477,23 @@ impl ConnectionInner {
                             if sp_slot != ELIDED_STMT_SP
                                 && bt.transaction_state() == TransactionState::Write
                             {
-                                if let Err(rb_err) =
-                                    bt.rollback_to_subsavepoint(sp_slot)
+                                if let Err(rb_err) = bt
+                                    .rollback_to_subsavepoint(sp_slot)
+                                    .and_then(|()| bt.pager_mut().release_subsavepoint(sp_slot))
                                 {
-                                    return self.poison_with(rb_err);
-                                }
-                                if let Err(rel_err) = bt.pager_mut().release_subsavepoint(sp_slot) {
-                                    return self.poison_with(rel_err);
+                                    close_fail = Some(rb_err);
+                                    break;
                                 }
                             }
                         }
+                    }
+                    if let Some(close_err) = close_fail {
+                        // vdbeaux.c:3535-3546: "rc = sqlite3VdbeCloseStatementIfNeeded(p,
+                        // eStatementOp); if( rc ){ if( p->rc==SQLITE_OK || (p->rc&0xff)==
+                        // SQLITE_CONSTRAINT ){ p->rc = rc; } sqlite3RollbackAll(db,
+                        // SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db); db->autoCommit = 1;"
+                        let e = if err.code == ErrorCode::Constraint { close_err } else { err.clone() };
+                        return self.abort_roll_back_all(&e, &snap, summary, shared, true);
                     }
                     if sp_slot != ELIDED_STMT_SP && self.db_set.vtab_registry().has_any_in_tx() {
                         self.with_default_exec_ctx(shared, summary, |ctx| {
@@ -12992,6 +13041,21 @@ impl Statement {
                     // (a deferred foreign key violation: sqlite3_reset halts the statement,
                     // which then has nothing to commit or roll back)
                     inner.with_default_exec_ctx(shared, summary, |ctx| vdbe_host::halt_control(ctx, vm));
+                } else if vm.prog.b_is_reader
+                    && matches!(
+                        e.code,
+                        ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full | ErrorCode::TooBig
+                    )
+                    && (!vm.prog.read_only || !matches!(e.code, ErrorCode::Interrupt | ErrorCode::TooBig))
+                {
+                    // vdbeaux.c:3409-3436 `sqlite3VdbeHalt`, "special errors": the program has no
+                    // statement journal (`p->usesStmtJournal` is 0 for OP_Savepoint and
+                    // OP_AutoCommit), so "We are forced to roll back the active transaction":
+                    // sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db);
+                    // db->autoCommit = 1;
+                    let e = inner.abort_read_io_error(hid, &e, shared);
+                    self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
+                    return Err(e);
                 }
                 inner.activity.remove(hid);
                 inner.finish_deferred_fk_reader(vm.prog.b_is_reader, summary);

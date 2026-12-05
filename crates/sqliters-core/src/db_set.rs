@@ -123,6 +123,10 @@ pub struct DbSlot {
     pub btree: Option<Btree>,
     /// Parsed in-memory catalog for this database slot.
     pub schema: Schema,
+    /// `sqlite3ResetOneSchema()` cleared this database's schema while a statement failed
+    /// (`resetSchemaOnFault`, vdbe.c:9656): the catalogue is read again from the file once the
+    /// statement's rollback has restored it.
+    pub reset_on_fault: bool,
     /// Monotonic unique identity for this slot's schema lifetime.
     pub schema_instance_id: SchemaInstanceId,
     /// C's `Schema.iGeneration`: the number of times a loaded schema of this database was
@@ -486,6 +490,7 @@ impl DatabaseSet {
                 btree: Some(main_btree),
                 schema: main_schema,
                 schema_instance_id: SchemaInstanceId(1),
+                reset_on_fault: false,
                 c_generation: 0,
                 late_drop_tx_gen: 0,
                 c_loaded: false,
@@ -511,6 +516,7 @@ impl DatabaseSet {
                 btree: None,
                 schema: Schema::default(),
                 schema_instance_id: SchemaInstanceId(2),
+                reset_on_fault: false,
                 c_generation: 0,
                 late_drop_tx_gen: 0,
                 c_loaded: false,
@@ -2407,6 +2413,7 @@ impl DatabaseSet {
         self.next_schema_instance_id += 1;
         let db_id = DatabaseId(self.slots.len());
         self.slots.push(DbSlot {
+            reset_on_fault: false,
             name,
             btree: Some(btree),
             schema,

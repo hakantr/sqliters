@@ -2478,6 +2478,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         for i in [i_db, 1] {
             if let Some(slot) = self.ctx.db_set.slot_mut(DatabaseId(i)) {
                 slot.c_clear_schema();
+                slot.reset_on_fault = true;
             }
         }
     }
