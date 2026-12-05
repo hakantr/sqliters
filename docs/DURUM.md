@@ -14,7 +14,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Referans güncellendi (2026-12-05):** `5af112c8` → `9118365b` (GitHub `master`, 2026-12-05 11:40 UTC). C ikilileri yeniden derlendi (eskiler `target/sqlite-ref-5af112c8/`). C tabanı yeniden koşuluyor; eski taban `taban-c-5af112c8`, `c-sql-5af112c8` adıyla duruyor. Fark F2.10'da port ediliyor.
+- **Referans güncellendi (2026-12-05):** `5af112c8` → `9118365b` (GitHub `master`, 2026-12-05 11:40 UTC). C ikilileri yeniden derlendi (eskiler `target/sqlite-ref-5af112c8/`). Yeni C tabanı `taban-c` (1543 dosya, 641 sn) ve `c-sql`. Eski taban `taban-c-5af112c8` ve `c-sql-5af112c8` adıyla saklı. 39 dosyada alt test sayısı değişti (yeni testler). fts5corrupt3 artık C'de tamamen geçiyor. Fark F2.10'da port ediliyor.
 - **Son tam denetim:** d24 (`461d56e`): 999 dosya C ile tam eşit (+9); sınıflarda fark 306 → 297; `cargo test` 63 (d23: 69), yeni başarısızlık yok. Kötüleşen görünen fts5corrupt3 C ile aynı davranışa geçti, fts4merge yük kaynaklı zaman aşımı (tek başına 820/820). Ardından birleştirilen: A10 (689eb1f), P3 (2edd04b), S1 (2d89410) → `ef23562`. Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
 - **Önceki tam denetim:** d23 (`4f2b456`): 990 dosya C ile tam eşit; `cargo test` 69.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
