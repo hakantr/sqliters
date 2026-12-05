@@ -45,3 +45,8 @@ fn wal_frames_are_written_page_data_first() {
 fn serialize_returns_null_on_a_read_error() {
     run_script("serializeio.test");
 }
+
+#[test]
+fn modeof_uri_parameter_sets_the_mode_of_a_new_database() {
+    run_script("modeof.test");
+}

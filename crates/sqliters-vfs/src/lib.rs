@@ -4305,10 +4305,17 @@ impl Vfs for OsVfs {
         // the umask); a rollback journal or WAL file gets the mode and owner of its database
         // file, a delete-on-close file 0600. Every open carries `O_NOFOLLOW`.
         #[cfg(unix)]
+        let modeof: Option<String> = if flags.contains(OpenFlags::MAIN_DB) {
+            open_uri_params().into_iter().find(|(k, _)| k == "modeof").map(|(_, v)| v)
+        } else {
+            None
+        };
+        #[cfg(unix)]
         let created_mode: Option<(u32, Option<(u32, u32)>)> = sys::unix::find_create_file_mode(
             &target_path,
             flags.contains(OpenFlags::MAIN_JOURNAL) || flags.contains(OpenFlags::WAL),
             delete_on_close,
+            modeof.as_deref(),
         );
         #[cfg(unix)]
         if !delete_on_close {

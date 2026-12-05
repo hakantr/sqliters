@@ -174,11 +174,13 @@ pub(crate) const DEFAULT_FILE_PERMISSIONS: u32 = 0o644;
 /// `findCreateFileMode` (`os_unix.c`): the permission bits a file about to be created must
 /// get, and the owner it should get. A rollback journal or WAL file takes the mode and owner
 /// of its database file (found by cutting the name at its last `-`); a delete-on-close file
-/// gets 0600; any other file gets the default (`None`).
+/// gets 0600; a main database opened with a `modeof=` URI parameter takes the mode and owner of
+/// that file; any other file gets the default (`None`).
 pub(crate) fn find_create_file_mode(
     path: &Path,
     is_journal_or_wal: bool,
     delete_on_close: bool,
+    modeof: Option<&str>,
 ) -> Option<(u32, Option<(u32, u32)>)> {
     use std::os::unix::fs::MetadataExt;
     if is_journal_or_wal {
@@ -191,7 +193,12 @@ pub(crate) fn find_create_file_mode(
     if delete_on_close {
         return Some((0o600, None));
     }
-    None
+    // "else if( flags & SQLITE_OPEN_URI ){ ... z = sqlite3_uri_parameter(zPath, "modeof");
+    //  if( z ){ (void)getFileMode(z, pMode, pUid, pGid); } }": a main database opened by a URI
+    // takes the mode and owner of the file named by `modeof=`; a name that cannot be read is
+    // ignored, not an error (trunk a3d05a5).
+    let meta = fs::metadata(crate::rebase_relative(Path::new(modeof?))).ok()?;
+    Some((meta.mode() & 0o777, Some((meta.uid(), meta.gid()))))
 }
 
 /// The tail of `robust_open` plus `robustFchown`: a file that was just created empty with an
