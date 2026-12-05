@@ -520,6 +520,15 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("database_never_corrupt", "noop_zero"),
     ("database_may_be_corrupt", "noop_zero"),
     ("sqlite3_fts3_may_be_corrupt", "fts3_may_be_corrupt"),
+    ("fts3_test_varint", "fts3_test_varint"),
+    ("filc_build", "noop_zero"),
+    ("fts3_test_tokenizer", "fts3_test_tokenizer"),
+    ("sqlite3_drop_modules", "sqlite3_drop_modules"),
+    ("read_fts3varint", "read_fts3varint"),
+    ("make_fts3record", "make_fts3record"),
+    ("install_fts3_rank_function", "install_fts3_rank_function"),
+    ("fts3_near_match", "fts3_near_match"),
+    ("fts3_configure_incr_load", "fts3_configure_incr_load"),
     ("extra_schema_checks", "extra_schema_checks"),
     ("sqlite3_sleep", "sqlite3_sleep"),
     ("sqlite3_global_recover", "sqlite3_global_recover"),
@@ -1791,6 +1800,8 @@ impl SqliteTestHost {
         sqliters_vfs::prng::set_zero_entropy(true);
         // testfixture is compiled with SQLITE_ENABLE_DBPAGE_VTAB (the reference CLI is not).
         sqliters_core::set_dbpage_vtab_enabled(true);
+        // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
+        sqliters_types::set_fts3_options(true, false, false, true);
         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
         sqliters_core::set_extra_schema_checks(true);
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
@@ -4468,6 +4479,209 @@ fn dispatch_host_builtin(
             Ok("-1".to_string())
         }
         "noop_zero" => Ok("0".to_string()),
+        // test_hexio.c read_fts3varint BLOB VARNAME
+        "read_fts3varint" => {
+            let [blob, var] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} BLOB VARNAME\"")));
+            };
+            let bytes: Vec<u8> = blob.chars().map(|c| (c as u32 & 0xff) as u8).collect();
+            // getFts3Varint: at most 9 bytes of 7 bits; the ninth contributes all its bits
+            let mut v: u64 = 0;
+            let mut n = 0usize;
+            loop {
+                let c = bytes.get(n).copied().unwrap_or(0) as u64;
+                v |= (c & 0x7f) << (7 * n as u32);
+                n += 1;
+                if c & 0x80 == 0 || n >= 10 {
+                    break;
+                }
+            }
+            interp.set_var(var, (v as i64).to_string()).map_err(|e| TclControl::Error(e.to_string()))?;
+            Ok(n.to_string())
+        }
+        // test_hexio.c make_fts3record ARGLIST
+        "make_fts3record" => {
+            let [list] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} LIST\"")));
+            };
+            let mut out: Vec<u8> = Vec::new();
+            for el in crate::list::parse_list(list).map_err(TclControl::Error)? {
+                if let Some(w) = parse_tcl_int(el.trim()) {
+                    // putFts3Varint
+                    let mut vu = w as u64;
+                    loop {
+                        out.push((vu & 0x7f) as u8 | 0x80);
+                        vu >>= 7;
+                        if vu == 0 {
+                            break;
+                        }
+                    }
+                    let l = out.len();
+                    out[l - 1] &= 0x7f;
+                } else {
+                    out.extend_from_slice(el.as_bytes());
+                }
+            }
+            interp.last_result_is_bytearray = true;
+            Ok(out.into_iter().map(char::from).collect())
+        }
+        // test_func.c install_fts3_rank_function DB
+        "install_fts3_rank_function" => {
+            let [db] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            };
+            let conn = {
+                let h = host.borrow();
+                let Some(id) = h.resolve_db_id(db) else {
+                    return Err(TclControl::Error(format!("no such db: {db}")));
+                };
+                let Some(DbSlot::Present(d)) = h.dbs.get(&id) else {
+                    return Err(TclControl::Error(format!("no such db: {db}")));
+                };
+                Rc::clone(&d.conn)
+            };
+            conn.create_scalar_function("rank", -1, FunctionFlags::NONE, move |args| {
+                // rankfunc (test_func.c:859)
+                let wrong = || SqliteError::new(sqliters_types::ErrorCode::Error, "wrong number of arguments to function rank()");
+                if args.is_empty() {
+                    return Err(wrong());
+                }
+                let blob: Vec<u8> = match &args[0].value {
+                    Value::Blob(b) => b.clone(),
+                    Value::Null => Vec::new(),
+                    other => other.to_text_lossy().into_bytes(),
+                };
+                let a: Vec<i32> = blob.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let (mut n_phrase, mut n_col) = (0i64, 0i64);
+                if a.len() >= 2 {
+                    n_phrase = a[0] as i64;
+                    n_col = a[1] as i64;
+                }
+                if a.len() as i64 != 2 + 3 * n_col * n_phrase {
+                    return Err(SqliteError::new(
+                        sqliters_types::ErrorCode::Error,
+                        "invalid matchinfo blob passed to function rank()",
+                    ));
+                }
+                if args.len() as i64 != 1 + n_col {
+                    return Err(wrong());
+                }
+                let mut score = 0.0f64;
+                for i_phrase in 0..n_phrase {
+                    for i_col in 0..n_col {
+                        let base = (2 + i_phrase * n_col * 3 + 3 * i_col) as usize;
+                        let (hit, global) = (a[base], a[base + 1]);
+                        let weight = match &args[i_col as usize + 1].value {
+                            Value::Integer(i) => *i as f64,
+                            Value::Real(f) => *f,
+                            other => other.to_text_lossy().trim().parse::<f64>().unwrap_or(0.0),
+                        };
+                        if hit > 0 {
+                            score += (hit as f64 / global as f64) * weight;
+                        }
+                    }
+                }
+                Ok(Value::Real(score).into())
+            }).map_err(|e| TclControl::Error(e.to_string()))?;
+            Ok(String::new())
+        }
+        // test1.c test_drop_modules: sqlite3_drop_modules DB ?NAME ...?
+        "sqlite3_drop_modules" => {
+            if args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            let keep: Vec<String> = args[1..].to_vec();
+            conn.drop_modules(if args.len() > 1 { Some(&keep) } else { None })
+                .map_err(|e| TclControl::Error(e.to_string()))?;
+            Ok(String::new())
+        }
+        // fts3_test.c fts3_test_tokenizer_cmd: the pointer to the test tokenizer module as a
+        // byte array
+        "fts3_test_tokenizer" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} \"")));
+            }
+            interp.last_result_is_bytearray = true;
+            Ok(sqliters_core::fts3_test_tokenizer_blob().into_iter().map(char::from).collect())
+        }
+        // fts3_test.c fts3_test_varint_cmd
+        "fts3_test_varint" => {
+            let [arg] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} INTEGER\"")));
+            };
+            let w: i64 = arg.trim().parse().map_err(|_| {
+                TclControl::Error(format!("expected integer but got \"{arg}\""))
+            })?;
+            sqliters_core::fts3_test_varint(w).map_err(TclControl::Error)?;
+            Ok(String::new())
+        }
+        // fts3_test.c fts3_configure_incr_load_cmd: test_fts3_node_chunksize and
+        // test_fts3_node_chunk_threshold (FTS3_NODE_CHUNKSIZE, FTS3_NODE_CHUNK_THRESHOLD)
+        "fts3_configure_incr_load" => {
+            static CFG: std::sync::Mutex<(i64, i64)> = std::sync::Mutex::new((4096, 4 * 4096));
+            if args.len() != 0 && args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} ?CHUNKSIZE THRESHOLD?\""
+                )));
+            }
+            let mut cfg = CFG.lock().unwrap();
+            let ret = format!("{} {}", cfg.0, cfg.1);
+            if args.len() == 2 {
+                let a: i32 = args[0].trim().parse().map_err(|_| TclControl::Error(format!("expected integer but got \"{}\"", args[0])))?;
+                let b: i32 = args[1].trim().parse().map_err(|_| TclControl::Error(format!("expected integer but got \"{}\"", args[1])))?;
+                *cfg = (a as i64, b as i64);
+            }
+            Ok(ret)
+        }
+        // fts3_test.c fts3_near_match_cmd: fts3_near_match DOCUMENT EXPR ?OPTION VALUE?...
+        "fts3_near_match" => {
+            if args.len() < 2 || args.len() % 2 == 1 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DOCUMENT EXPR ?OPTION VALUE?...\""
+                )));
+            }
+            let mut phrasecount: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if !args[i].is_empty() && "-phrasecountvar".starts_with(args[i].as_str()) {
+                    phrasecount = Some(args[i + 1].clone());
+                } else {
+                    return Err(TclControl::Error(format!(
+                        "bad option \"{}\": must be -phrasecountvar", args[i]
+                    )));
+                }
+                i += 2;
+            }
+            let doc: Vec<Vec<u8>> = crate::list::parse_list(&args[0]).map_err(TclControl::Error)?
+                .into_iter().map(String::into_bytes).collect();
+            let expr = crate::list::parse_list(&args[1]).map_err(TclControl::Error)?;
+            let n_phrase = (expr.len() + 1) / 2;
+            let mut phrases = Vec::new();
+            for ii in 0..n_phrase {
+                let toks = crate::list::parse_list(&expr[ii * 2]).map_err(TclControl::Error)?;
+                if toks.len() > 12 {
+                    return Err(TclControl::Error("Too many tokens in phrase".to_owned()));
+                }
+                phrases.push(sqliters_core::Fts3NearPhrase {
+                    n_near: 0,
+                    tokens: toks.into_iter().map(String::into_bytes).collect(),
+                });
+            }
+            for ii in 1..n_phrase {
+                let z = &expr[2 * ii - 1];
+                phrases[ii].n_near = z.trim().parse().map_err(|_| {
+                    TclControl::Error(format!("expected integer but got \"{z}\""))
+                })?;
+            }
+            let counts = sqliters_core::fts3_near_match_counts(&doc, &phrases);
+            let total: i32 = counts.iter().sum();
+            if let Some(var) = phrasecount {
+                let list = counts.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+                interp.set_var(&var, list).map_err(|e| TclControl::Error(e.to_string()))?;
+            }
+            Ok(i32::from(total > 0).to_string())
+        }
         // fts3_test.c fts3_may_be_corrupt: sqlite3_fts3_may_be_corrupt ?BOOLEAN?
         "fts3_may_be_corrupt" => {
             static FTS3_MAY_BE_CORRUPT: AtomicBool = AtomicBool::new(true);
@@ -7884,6 +8098,19 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
             None => None,
         };
         return Ok(i32::from(conn.db_config_enable_qpsg(set)).to_string());
+    }
+    if opt == "ENABLE_FTS3_TOKENIZER" || opt == "FTS3_TOKENIZER" {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_enable_fts3_tokenizer(set)).to_string());
     }
     if opt == "LEGACY_FILE_FORMAT" {
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
@@ -12921,6 +13148,7 @@ proc do_faultsim_test {name args} {
     # -prep and an undisturbed -body leave them.
     # (a step that needs a fixture command this harness lacks does not stop the script)
     catch $opts(-install)
+    set iFail 1
     if {[catch $opts(-prep)]==0} {
       set rc [catch $opts(-body) result]
       proc fixture_faultsim_result {testrc testresult testnfail testerrlist} $opts(-test)
@@ -12936,15 +13164,17 @@ proc do_faultsim_test {name args} {
     proc fixture_faultsim_result {testrc testresult testnfail testerrlist} $opts(-test)
     eval $hook(-injectinstall)
     eval $opts(-install)
-    for {set trial $opts(-start)} {$opts(-end)==0 || $trial<=$opts(-end)} {incr trial} {
+    # (iFail: the loop variable of malloc_common.tcl's do_one_faultsim_test, visible to -prep)
+    for {set iFail $opts(-start)} {$opts(-end)==0 || $iFail<=$opts(-end)} {incr iFail} {
+      set trial $iFail
       eval $opts(-prep)
-      eval $hook(-injectstart) $trial
+      eval $hook(-injectstart) $iFail
       set rc [catch $opts(-body) result]
       set hits [eval $hook(-injectstop)]
       set check [list fixture_faultsim_result $rc $result $hits $hook(-injecterrlist)]
       set checkrc [catch $check message]
       if {$checkrc==0} { set message ok }
-      do_test $name-$method.$trial [list list $checkrc $message] {0 ok}
+      do_test $name-$method.$iFail [list list $checkrc $message] {0 ok}
       if {$hits==0} { break }
     }
     eval $opts(-uninstall)
@@ -12986,6 +13216,120 @@ proc oom_injectstop {} {
 # visible side effect is kept: every iteration starts from a fresh test.db (malloc_common.tcl
 # "Remove all traces of database files test.db and test2.db"), so later tests of the file see
 # an empty database.
+proc do_select_test {name sql result} {
+  uplevel [list doPassiveTest 0 $name $sql [list 0 [list {*}$result]]]
+}
+
+proc do_restart_select_test {name sql result} {
+  uplevel [list doPassiveTest 1 $name $sql [list 0 $result]]
+}
+
+proc do_error_test {name sql error} {
+  uplevel [list doPassiveTest 0 $name $sql [list 1 $error]]
+}
+
+proc doPassiveTest {isRestart name sql catchres} {
+  if {![info exists ::DO_MALLOC_TEST]} { set ::DO_MALLOC_TEST 1 }
+
+  if {[info exists ::testprefix] 
+   && [string is integer [string range $name 0 0]]
+  } {
+    set name $::testprefix.$name
+  }
+
+  switch $::DO_MALLOC_TEST {
+    0 { # No malloc failures.
+      do_test $name [list set {} [uplevel [list catchsql $sql]]] $catchres
+      return
+    }
+    1 { # Simulate transient failures.
+      set nRepeat 1
+      set zName "transient"
+      set nStartLimit 100000
+      set nBackup 1
+    }
+    2 { # Simulate persistent failures.
+      set nRepeat 1
+      set zName "persistent"
+      set nStartLimit 100000
+      set nBackup 1
+    }
+    3 { # Simulate transient failures with extra brute force.
+      set nRepeat 100000
+      set zName "ridiculous"
+      set nStartLimit 1
+      set nBackup 10
+    }
+  }
+
+  # The set of acceptable results from running [catchsql $sql].
+  #
+  set answers [list {1 {out of memory}} $catchres]
+  set str [join $answers " OR "]
+
+  set nFail 1
+  for {set iLimit $nStartLimit} {$nFail} {incr iLimit} {
+    for {set iFail 1} {$nFail && $iFail<=$iLimit} {incr iFail} {
+      for {set iTest 0} {$iTest<$nBackup && ($iFail-$iTest)>0} {incr iTest} {
+
+        if {$isRestart} { sqlite3 db test.db }
+
+        sqlite3_memdebug_fail [expr $iFail-$iTest] -repeat $nRepeat
+        set res [uplevel [list catchsql $sql]]
+        if {[lsearch -exact $answers $res]>=0} { set res $str }
+        set testname "$name.$zName.$iFail"
+        do_test "$name.$zName.$iLimit.$iFail" [list set {} $res] $str
+
+        set nFail [sqlite3_memdebug_fail -1 -benigncnt nBenign]
+      }
+    }
+  }
+}
+
+proc do_write_test {name tbl sql} {
+  if {![info exists ::DO_MALLOC_TEST]} { set ::DO_MALLOC_TEST 1 }
+
+  # Figure out an statement to get a checksum for table $tbl.
+  db eval "SELECT * FROM $tbl" V break
+  set cksumsql "SELECT md5sum([join [concat rowid $V(*)] ,]) FROM $tbl"
+
+  # Calculate the initial table checksum.
+  set cksum1 [db one $cksumsql]
+
+  if {$::DO_MALLOC_TEST } {
+    set answers [list {1 {out of memory}} {0 {}}]
+    if {$::DO_MALLOC_TEST==1} {
+      set modes {100000 persistent}
+    } else {
+      set modes {1 transient}
+    }
+  } else {
+    set answers [list {0 {}}]
+    set modes [list 0 nofail]
+  }
+  set str [join $answers " OR "]
+
+  foreach {nRepeat zName} $modes {
+    for {set iFail 1} 1 {incr iFail} {
+      if {$::DO_MALLOC_TEST} {sqlite3_memdebug_fail $iFail -repeat $nRepeat}
+
+      set res [uplevel [list catchsql $sql]]
+      set nFail [sqlite3_memdebug_fail -1 -benigncnt nBenign]
+      if {$nFail==0} {
+        do_test $name.$zName.$iFail [list set {} $res] {0 {}}
+        return
+      } else {
+        if {[lsearch $answers $res]>=0} {
+          set res $str
+        }
+        do_test $name.$zName.$iFail [list set {} $res] $str
+        set cksum2 [db one $cksumsql]
+        if {$cksum1 != $cksum2} return
+      }
+    }
+  }
+}
+
 proc do_malloc_test {args} {
   catch {db close}
   catch {db2 close}

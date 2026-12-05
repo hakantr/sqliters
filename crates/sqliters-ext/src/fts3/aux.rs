@@ -134,32 +134,34 @@ fn offsets_func(ctx: &mut dyn VTabHostContext, args: &[RuntimeValue]) -> Result<
     Ok(text_result(r))
 }
 
-/// `fts3OptimizeFunc` (fts3.c:3855)
+/// `fts3OptimizeFunc` (fts3.c:3855) with `sqlite3Fts3Optimize` (fts3_write.c:3866). The
+/// SAVEPOINT / RELEASE statements call back into the table's xSavepoint / xRelease (the
+/// table is re-entered, as in C), so its state is not locked while they run.
 fn optimize_func(ctx: &mut dyn VTabHostContext, args: &[RuntimeValue]) -> Result<RuntimeValue> {
     let csr_arc = function_arg("optimize", &args[0])?;
     let csr = lock_csr(&csr_arc);
     let st = Arc::clone(&csr.st);
     drop(csr);
-    let mut p = lock(&st);
-    match optimize(&mut p, ctx)? {
-        true => Ok(RuntimeValue::plain(Value::Text("Index already optimal".to_owned()))),
-        false => Ok(RuntimeValue::plain(Value::Text("Index optimized".to_owned()))),
-    }
-}
-
-/// `sqlite3Fts3Optimize` (fts3_write.c:3866). `Ok(true)` is `SQLITE_DONE`.
-pub(crate) fn optimize(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext) -> Result<bool> {
-    p.exec(ctx, "SAVEPOINT fts3", &[])?;
-    match super::segment::do_optimize(p, ctx) {
+    let exec = |ctx: &mut dyn VTabHostContext, sql: &str| ctx.execute_sql_counted(sql, &[]).map(|_| ()).map_err(super::table::bare_rc);
+    exec(ctx, "SAVEPOINT fts3")?;
+    let r = {
+        let mut p = lock(&st);
+        super::segment::do_optimize(&mut p, ctx)
+    };
+    let done = match r {
         Ok(done) => {
-            p.exec(ctx, "RELEASE fts3", &[])?;
-            Ok(done)
+            exec(ctx, "RELEASE fts3")?;
+            done
         }
         Err(e) => {
-            let _ = p.exec(ctx, "ROLLBACK TO fts3", &[]);
-            let _ = p.exec(ctx, "RELEASE fts3", &[]);
-            Err(e)
+            let _ = exec(ctx, "ROLLBACK TO fts3");
+            let _ = exec(ctx, "RELEASE fts3");
+            return Err(e);
         }
+    };
+    match done {
+        true => Ok(RuntimeValue::plain(Value::Text("Index already optimal".to_owned()))),
+        false => Ok(RuntimeValue::plain(Value::Text("Index optimized".to_owned()))),
     }
 }
 
@@ -282,7 +284,10 @@ fn eval_phrase_poslist(csr: &mut Fts3Csr, e: usize, i_col: usize) -> Result<Opti
         if !b_or {
             return Ok(None);
         }
-        let p_run = p_near;
+        let mut p_run = p_near;
+        while csr.tree.nodes[p_run].b_deferred {
+            p_run = csr.tree.nodes[p_run].parent.unwrap();
+        }
         if b_tree_eof {
             let ev = Eval { b_desc, b_desc_idx };
             while !csr.tree.nodes[p_run].b_eof {
@@ -414,7 +419,7 @@ fn eval_update_counts(tree: &mut ExprTree, e: Option<usize>, n_col: usize) {
 }
 
 /// `fts3EvalGatherStats` (fts3.c:6003)
-fn eval_gather_stats(csr: &mut Fts3Csr, e: usize) -> Result<()> {
+fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize) -> Result<()> {
     if csr.tree.nodes[e].a_mi.is_some() {
         return Ok(());
     }
@@ -427,7 +432,7 @@ fn eval_gather_stats(csr: &mut Fts3Csr, e: usize) -> Result<()> {
     // "Find the root of the NEAR expression"
     let mut p_root = e;
     while let Some(par) = csr.tree.nodes[p_root].parent {
-        if csr.tree.nodes[par].e_type == FTSQUERY_NEAR {
+        if csr.tree.nodes[par].e_type == FTSQUERY_NEAR || csr.tree.nodes[p_root].b_deferred {
             p_root = par;
         } else {
             break;
@@ -459,10 +464,10 @@ fn eval_gather_stats(csr: &mut Fts3Csr, e: usize) -> Result<()> {
             is_eof = csr.tree.nodes[p_root].b_eof;
             csr.require_seek = true;
             csr.i_prev_id = csr.tree.nodes[p_root].i_docid;
-            // sqlite3Fts3EvalTestDeferred: bMiss = !fts3EvalTestExpr(pCsr->pExpr)
+            // sqlite3Fts3EvalTestDeferred
             let again = !is_eof
                 && csr.tree.nodes[p_root].e_type == FTSQUERY_NEAR
-                && !ev.test_expr(&mut csr.tree, root, csr.i_prev_id);
+                && csr.eval_test_deferred(ctx)?;
             if !again {
                 break;
             }
@@ -975,7 +980,7 @@ fn matchinfo_size(n_col: usize, n_phrase: usize, c: u8) -> usize {
 }
 
 /// `sqlite3Fts3GetVarintBounded` (fts3.c:60)
-fn varint_bounded(a: &[u8], pos: usize, end: usize) -> (i64, usize) {
+pub(crate) fn varint_bounded(a: &[u8], pos: usize, end: usize) -> (i64, usize) {
     let mut v: u64 = 0;
     let mut i = 0usize;
     let mut shift = 0;
@@ -992,7 +997,7 @@ fn varint_bounded(a: &[u8], pos: usize, end: usize) -> (i64, usize) {
 }
 
 /// `sqlite3Fts3SelectDoctotal` (fts3_write.c:~3920): the `%_stat` row 0.
-fn select_doctotal(p: &Fts3Table, ctx: &mut dyn VTabHostContext) -> Result<Vec<u8>> {
+pub(crate) fn select_doctotal(p: &Fts3Table, ctx: &mut dyn VTabHostContext) -> Result<Vec<u8>> {
     let rows = p.query(
         ctx,
         &format!("SELECT value FROM {} WHERE id=?", p.tbl("stat")),
@@ -1255,9 +1260,26 @@ fn matchinfo_values(
                 // FTS3_MATCHINFO_HITS
                 let nodes = phrase_nodes(&csr.tree);
                 if b_global {
+                    if !csr.tree.deferred.is_empty() {
+                        // fts3MatchinfoSelectDoctotal(pTab, &pSelect, &pInfo->nDoc, 0, 0)
+                        let st = Arc::clone(&csr.st);
+                        let p = lock(&st);
+                        matchinfo_doctotal(&p, ctx, &mut doctotal)?;
+                    }
                     for (i_phrase, &e) in nodes.iter().enumerate() {
-                        // sqlite3Fts3EvalPhraseStats (deferred tokens are not supported)
-                        eval_gather_stats(csr, e)?;
+                        // sqlite3Fts3EvalPhraseStats (fts3.c:6103)
+                        let par_not_near = csr.tree.nodes[e]
+                            .parent
+                            .is_none_or(|q| csr.tree.nodes[q].e_type != FTSQUERY_NEAR);
+                        if csr.tree.nodes[e].b_deferred && par_not_near {
+                            let n = csr.tree.n_doc as u32;
+                            for i_col in 0..n_col {
+                                o[3 * i_phrase * n_col + i_col * 3 + 1] = n;
+                                o[3 * i_phrase * n_col + i_col * 3 + 2] = n;
+                            }
+                            continue;
+                        }
+                        eval_gather_stats(csr, ctx, e)?;
                         let mi = csr.tree.nodes[e].a_mi.as_ref().unwrap();
                         for i_col in 0..n_col {
                             o[3 * i_phrase * n_col + i_col * 3 + 1] = mi[i_col * 3 + 1];
@@ -1265,11 +1287,8 @@ fn matchinfo_values(
                         }
                     }
                     // sqlite3Fts3EvalTestDeferred(pCsr, &rc)
-                    let b_desc_idx = lock(&csr.st).b_desc_idx;
-                    let ev = Eval { b_desc: csr.b_desc, b_desc_idx };
-                    if let Some(root) = csr.tree.root {
-                        let id = csr.i_prev_id;
-                        ev.test_expr(&mut csr.tree, root, id);
+                    if csr.tree.root.is_some() {
+                        csr.eval_test_deferred(ctx)?;
                     }
                 }
                 // fts3ExprLocalHitsCb

@@ -1235,7 +1235,7 @@ impl WriteHost<'_, '_> {
         let mut rows = Vec::new();
         let r = (|| -> Result<()> {
             while vm.exec(self)? {
-                rows.push(vm.result_row().iter().map(Mem::to_value).collect());
+                rows.push(vm.result_row().iter().map(module_row_value).collect());
                 nested_trace_row(self.ctx, &trace, sql)?;
             }
             Ok(())
@@ -2792,7 +2792,7 @@ pub(crate) fn run_write(
                 }
             }
             match result {
-                Ok(true) => rows.push(vm.result_row().iter().map(Mem::to_value).collect()),
+                Ok(true) => rows.push(vm.result_row().iter().map(module_row_value).collect()),
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
             }
@@ -2900,7 +2900,7 @@ pub(crate) fn run_nolock_pragma_program(
     let mut rows = Vec::new();
     let r = loop {
         match vm.exec(&mut host) {
-            Ok(true) => rows.push(vm.result_row().iter().map(Mem::to_value).collect()),
+            Ok(true) => rows.push(vm.result_row().iter().map(module_row_value).collect()),
             Ok(false) => break Ok(()),
             Err(e) => break Err(e),
         }
@@ -3198,7 +3198,7 @@ fn run_module_program(
     let result = (|| -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
         while vm.exec(&mut host)? {
-            rows.push(vm.result_row().iter().map(Mem::to_value).collect());
+            rows.push(vm.result_row().iter().map(module_row_value).collect());
         }
         Ok(rows)
     })();
@@ -3248,7 +3248,7 @@ pub(crate) fn run_shadow_query(
     let result = (|| {
         let mut rows = Vec::new();
         while vm.exec(&mut host)? {
-            rows.push(vm.result_row().iter().map(Mem::to_value).collect());
+            rows.push(vm.result_row().iter().map(module_row_value).collect());
             if first_row_only {
                 break;
             }
@@ -3374,7 +3374,7 @@ pub(crate) fn step_parked_write(
         let r = vm.exec_defer_done_progress(host);
         host.ctx.progress.add_ops(vm.n_vm_step.wrapping_sub(previous));
         match r {
-            Ok(true) => Ok(Some(vm.result_row().iter().map(Mem::to_value).collect())),
+            Ok(true) => Ok(Some(vm.result_row().iter().map(module_row_value).collect())),
             terminal => finish_write_vm(host, vm, terminal.map(|_| ()), had_row, sql).map(|()| None),
         }
     });
@@ -3535,7 +3535,7 @@ pub(crate) fn step(
         inner.db_set.set_corrupt_rdonly(true);
     }
     let row = match res {
-        Ok(true) => Ok(Some(vm.result_row().iter().map(Mem::to_value).collect())),
+        Ok(true) => Ok(Some(vm.result_row().iter().map(module_row_value).collect())),
         Ok(false) => Ok(None),
         Err(e) => {
             if let Some(path) = std::env::var_os("SQLITERS_VDBE_ERRLOG") {
@@ -3948,4 +3948,15 @@ pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &
         catch_infallible_callback_panic("trace_v2", || cb(event))?;
     }
     Ok(())
+}
+
+/// A column of a module's own statement as the module reads it. `Value::Text` holds valid UTF-8
+/// only, while sqlite3_column_blob()/text() of C hand over the stored bytes (a blob built with
+/// `||` is TEXT of whatever bytes it holds; fts3 reads %_segdir.root so): text that is not valid
+/// UTF-8 therefore travels as the blob of the same bytes.
+fn module_row_value(m: &Mem) -> Value {
+    if m.enc == sqliters_types::TextEncoding::Utf8 as u8 && m.value_type() == 3 && std::str::from_utf8(&m.z).is_err() {
+        return Value::Blob(m.z.clone());
+    }
+    m.to_value()
 }

@@ -558,7 +558,7 @@ fn test_gate2_1_c_sqlite_3541_reference_and_phase2_manifest() {
             "Phase 7 capability {phase7_cap} must be enabled in Phase 7"
         );
     }
-    for out_of_scope_cap in ["stat4", "fts3", "fts4", "shared_cache"] {
+    for out_of_scope_cap in ["stat4", "shared_cache"] {
         assert_eq!(
             cap_map.get(out_of_scope_cap),
             Some(&false),

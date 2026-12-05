@@ -1,7 +1,7 @@
 //! Query evaluation of FTS3 (`ext/fts3/fts3.c`: `fts3EvalStart`, `fts3EvalNextRow`,
 //! `fts3EvalTestExpr`, `fts3EvalNext`). Phrases are loaded whole (`fts3EvalPhraseLoad`: the
 //! non-incremental path of `fts3EvalPhraseStart`); the deferred-token optimization of FTS4
-//! (`fts3EvalSelectDeferred`) is not ported.
+//! (`fts3EvalSelectDeferred`, `sqlite3Fts3DeferToken`) is ported.
 #![forbid(unsafe_code)]
 
 use sqliters_types::{Result, VTabHostContext};
@@ -147,22 +147,22 @@ fn eval_phrase_merge_token(desc_idx: bool, p: &mut Phrase, i_token: i32, list: O
     }
 }
 
-/// `fts3EvalPhraseLoad` (fts3.c:2700) for the phrase of node `idx`.
+/// `fts3EvalPhraseLoad` (fts3.c:4442) for the phrase of node `idx`: the tokens that still have a
+/// segment reader (`pSegcsr`) are loaded; deferred tokens have none.
 fn eval_phrase_load(
     tab: &mut Fts3Table,
     ctx: &mut dyn VTabHostContext,
-    langid: i32,
     tree: &mut ExprTree,
     idx: usize,
+    readers: &mut [Option<MultiSegReader>],
 ) -> Result<()> {
     let n_tok = tree.nodes[idx].phrase.as_ref().unwrap().tokens.len();
-    tree.nodes[idx].phrase.as_mut().unwrap().i_doclist_token = -1;
     for i_token in 0..n_tok {
+        let Some(csr) = readers[i_token].take() else { continue };
         let (tok, i_col) = {
             let p = tree.nodes[idx].phrase.as_ref().unwrap();
             (p.tokens[i_token].clone(), p.i_column)
         };
-        let csr = term_seg_reader_cursor(tab, ctx, langid, &tok.z, tok.is_prefix)?;
         let this = term_select(tab, ctx, csr, &tok, i_col)?;
         let desc_idx = tab.b_desc_idx;
         eval_phrase_merge_token(desc_idx, tree.nodes[idx].phrase.as_mut().unwrap(), i_token as i32, this);
@@ -170,16 +170,235 @@ fn eval_phrase_load(
     Ok(())
 }
 
-/// `fts3EvalStart` (fts3.c:3267)
+/// `Fts3TokenAndCost` (fts3.c:5041)
+struct TokenAndCost {
+    node: usize,
+    i_token: usize,
+    p_root: Option<usize>,
+    n_ovfl: i32,
+    i_col: i32,
+    /// `pToken` is not yet NULL
+    live: bool,
+}
+
+/// `sqlite3Fts3MsrOvfl` (fts3_write.c:1584)
+fn msr_ovfl(tab: &mut Fts3Table, ctx: &mut dyn VTabHostContext, msr: &MultiSegReader) -> Result<i32> {
+    let pgsz = tab.n_pgsz as i64;
+    let mut n_ovfl = 0i64;
+    for seg in &msr.segs {
+        if !seg.is_pending() && !seg.root_only {
+            for jj in seg.i_start_block..=seg.i_leaf_end_block {
+                let n_blob = tab.read_block(ctx, jj)?.len() as i64;
+                if n_blob + 35 > pgsz {
+                    n_ovfl += (n_blob + 34) / pgsz;
+                }
+            }
+        }
+    }
+    Ok(n_ovfl as i32)
+}
+
+/// `fts3EvalTokenCosts` (fts3.c:5061)
+#[allow(clippy::too_many_arguments)]
+fn eval_token_costs(
+    tab: &mut Fts3Table,
+    ctx: &mut dyn VTabHostContext,
+    tree: &ExprTree,
+    readers: &[Vec<Option<MultiSegReader>>],
+    p_root: Option<usize>,
+    e: usize,
+    tc: &mut Vec<TokenAndCost>,
+    ors: &mut Vec<usize>,
+) -> Result<()> {
+    let n = &tree.nodes[e];
+    if n.e_type == FTSQUERY_PHRASE {
+        let ph = n.phrase.as_ref().unwrap();
+        for i in 0..ph.tokens.len() {
+            let n_ovfl = msr_ovfl(tab, ctx, readers[e][i].as_ref().unwrap())?;
+            tc.push(TokenAndCost { node: e, i_token: i, p_root, n_ovfl, i_col: ph.i_column, live: true });
+        }
+    } else if n.e_type != FTSQUERY_NOT {
+        let (l, r) = (n.left.unwrap(), n.right.unwrap());
+        let mut root = p_root;
+        if n.e_type == FTSQUERY_OR {
+            root = Some(l);
+            ors.push(l);
+        }
+        eval_token_costs(tab, ctx, tree, readers, root, l, tc, ors)?;
+        if n.e_type == FTSQUERY_OR {
+            root = Some(r);
+            ors.push(r);
+        }
+        eval_token_costs(tab, ctx, tree, readers, root, r, tc, ors)?;
+    }
+    Ok(())
+}
+
+/// `fts3EvalAverageDocsize` (fts3.c:5127)
+fn eval_average_docsize(tab: &mut Fts3Table, ctx: &mut dyn VTabHostContext, tree: &mut ExprTree) -> Result<i32> {
+    if tree.n_row_avg == 0 {
+        let a = super::aux::select_doctotal(tab, ctx)?;
+        let end = a.len();
+        let mut n_doc = 0i64;
+        let mut n_byte = 0i64;
+        let mut p = 0usize;
+        if !a.is_empty() {
+            let (v, n) = super::aux::varint_bounded(&a, p, end);
+            n_doc = v;
+            p += n;
+            while p < end {
+                let (v, n) = super::aux::varint_bounded(&a, p, end);
+                n_byte = v;
+                p += n;
+            }
+        }
+        if n_doc == 0 || n_byte == 0 {
+            return Err(corrupt());
+        }
+        tree.n_doc = n_doc;
+        let pgsz = tab.n_pgsz as i64;
+        tree.n_row_avg = (((n_byte / n_doc) + pgsz) / pgsz) as i32;
+    }
+    Ok(tree.n_row_avg)
+}
+
+/// `fts3DoclistCountDocids` (fts3.c:3288)
+fn doclist_count_docids(a: &[u8]) -> i32 {
+    let mut n = 0;
+    let mut p = 0usize;
+    while p < a.len() {
+        n += 1;
+        while p < a.len() && a[p] & 0x80 != 0 {
+            p += 1;
+        }
+        p += 1;
+        poslist_copy(None, a, &mut p);
+    }
+    n
+}
+
+/// `fts3EvalSelectDeferred` (fts3.c:5170) with `sqlite3Fts3DeferToken` (fts3_write.c:5649)
+fn eval_select_deferred(
+    tab: &mut Fts3Table,
+    ctx: &mut dyn VTabHostContext,
+    tree: &mut ExprTree,
+    readers: &mut [Vec<Option<MultiSegReader>>],
+    p_root: Option<usize>,
+    tc: &mut [TokenAndCost],
+) -> Result<()> {
+    // Tokens are never deferred for content=xxx tables.
+    if tab.content_tbl.is_some() {
+        return Ok(());
+    }
+    let mut n_ovfl = 0i32;
+    let mut n_token = 0usize;
+    for t in tc.iter() {
+        if t.p_root == p_root {
+            n_ovfl += t.n_ovfl;
+            n_token += 1;
+        }
+    }
+    if n_ovfl == 0 || n_token < 2 {
+        return Ok(());
+    }
+    let n_doc_size = eval_average_docsize(tab, ctx, tree)?;
+    let mut n_min_est = 0i32;
+    let mut n_load4 = 1i32;
+    for ii in 0..n_token {
+        // the cheapest remaining token
+        let mut pi: Option<usize> = None;
+        for (i, t) in tc.iter().enumerate() {
+            if t.live && t.p_root == p_root && pi.is_none_or(|q| t.n_ovfl < tc[q].n_ovfl) {
+                pi = Some(i);
+            }
+        }
+        let pi = pi.unwrap();
+        let (node, i_token, t_ovfl, i_col) = (tc[pi].node, tc[pi].i_token, tc[pi].n_ovfl, tc[pi].i_col);
+        if ii > 0
+            && t_ovfl as i64
+                >= ((n_min_est as i64 + (n_load4 / 4) as i64 - 1) / (n_load4 / 4) as i64) * n_doc_size as i64
+        {
+            let id = tree.deferred.len();
+            tree.deferred.push(DeferredToken { node, tok: i_token, i_col, list: None });
+            tree.nodes[node].phrase.as_mut().unwrap().tokens[i_token].deferred = Some(id);
+            readers[node][i_token] = None;
+        } else {
+            if ii < 12 {
+                n_load4 = n_load4.wrapping_mul(4);
+            }
+            let n_tokens_in_phrase = tree.nodes[node].phrase.as_ref().unwrap().tokens.len();
+            if ii == 0 || (n_tokens_in_phrase > 1 && ii != n_token - 1) {
+                let csr = readers[node][i_token].take().unwrap();
+                let tok = tree.nodes[node].phrase.as_ref().unwrap().tokens[i_token].clone();
+                let list = term_select(tab, ctx, csr, &tok, i_col)?;
+                let desc_idx = tab.b_desc_idx;
+                eval_phrase_merge_token(desc_idx, tree.nodes[node].phrase.as_mut().unwrap(), i_token as i32, list);
+                let all = tree.nodes[node].phrase.as_ref().unwrap().doclist.a_all.as_deref().unwrap_or(&[]);
+                let n_count = doclist_count_docids(all);
+                if ii == 0 || n_count < n_min_est {
+                    n_min_est = n_count;
+                }
+            }
+        }
+        tc[pi].live = false;
+    }
+    Ok(())
+}
+
+/// The `bDeferred` part of `fts3EvalStartReaders` (fts3.c:4996)
+fn eval_mark_deferred(tree: &mut ExprTree, e: usize) {
+    if tree.nodes[e].e_type == FTSQUERY_PHRASE {
+        let ph = tree.nodes[e].phrase.as_ref().unwrap();
+        if !ph.tokens.is_empty() {
+            tree.nodes[e].b_deferred = ph.tokens.iter().all(|t| t.deferred.is_some());
+        }
+    } else {
+        let (l, r) = (tree.nodes[e].left.unwrap(), tree.nodes[e].right.unwrap());
+        eval_mark_deferred(tree, l);
+        eval_mark_deferred(tree, r);
+        tree.nodes[e].b_deferred = tree.nodes[l].b_deferred && tree.nodes[r].b_deferred;
+    }
+}
+
+/// `fts3EvalStart` (fts3.c:5301)
 pub(crate) fn eval_start(
     tab: &mut Fts3Table,
     ctx: &mut dyn VTabHostContext,
     langid: i32,
     tree: &mut ExprTree,
 ) -> Result<()> {
+    // fts3EvalAllocateReaders
+    let mut readers: Vec<Vec<Option<MultiSegReader>>> = Vec::with_capacity(tree.nodes.len());
+    let mut n_token = 0usize;
+    for idx in 0..tree.nodes.len() {
+        let mut v = Vec::new();
+        if tree.nodes[idx].e_type == FTSQUERY_PHRASE {
+            let toks = tree.nodes[idx].phrase.as_ref().unwrap().tokens.clone();
+            n_token += toks.len();
+            for t in &toks {
+                v.push(Some(term_seg_reader_cursor(tab, ctx, langid, &t.z, t.is_prefix)?));
+            }
+            tree.nodes[idx].phrase.as_mut().unwrap().i_doclist_token = -1;
+        }
+        readers.push(v);
+    }
+    // Determine which, if any, tokens in the expression should be deferred.
+    if n_token > 1 && tab.b_fts4 {
+        let mut tc: Vec<TokenAndCost> = Vec::new();
+        let mut ors: Vec<usize> = Vec::new();
+        let root = tree.root.unwrap();
+        eval_token_costs(tab, ctx, tree, &readers, None, root, &mut tc, &mut ors)?;
+        eval_select_deferred(tab, ctx, tree, &mut readers, None, &mut tc)?;
+        for o in ors {
+            eval_select_deferred(tab, ctx, tree, &mut readers, Some(o), &mut tc)?;
+        }
+    }
+    if let Some(root) = tree.root {
+        eval_mark_deferred(tree, root);
+    }
     for idx in 0..tree.nodes.len() {
         if tree.nodes[idx].e_type == FTSQUERY_PHRASE {
-            eval_phrase_load(tab, ctx, langid, tree, idx)?;
+            eval_phrase_load(tab, ctx, tree, idx, &mut readers[idx])?;
         }
     }
     Ok(())
@@ -266,8 +485,16 @@ impl Eval {
         let mut p1 = 0usize;
         let mut p2 = 0usize;
         let pl = std::mem::take(poslist);
-        let res = poslist_near_merge(&mut out, n_param1, n_param2, &pl, &mut p1, &phrase.poslist, &mut p2);
-        if res {
+        let (res, merged) = poslist_near_merge(&mut out, n_param1, n_param2, &pl, &mut p1, &phrase.poslist, &mut p2);
+        if res && !merged {
+            // fts3PoslistMerge returned FTS_CORRUPT_VTAB (ignored by fts3PoslistNearMerge) before
+            // "*pp = p": pOut did not move, so nNew = -1 and nList stays, but the bytes it had
+            // written went over the phrase's own list (fts3.c:5383, in-place output)
+            let n = out.len().min(phrase.poslist.len());
+            phrase.poslist[..n].copy_from_slice(&out[..n]);
+            *poslist = phrase.poslist.clone();
+            *n_token = phrase.tokens.len() as i32;
+        } else if res {
             // nNew = (pOut - pList) - 1 where the output starts at the phrase's own list
             let n_new = out.len().saturating_sub(1);
             out.truncate(n_new);
@@ -291,6 +518,16 @@ impl Eval {
             FTSQUERY_NEAR | FTSQUERY_AND => {
                 let l = t.nodes[e].left.unwrap();
                 let r = t.nodes[e].right.unwrap();
+                if t.nodes[l].b_deferred {
+                    // LHS is entirely deferred: assume it matches every row.
+                    self.next_row(t, r);
+                    t.nodes[e].i_docid = t.nodes[r].i_docid;
+                    t.nodes[e].b_eof = t.nodes[r].b_eof;
+                } else if t.nodes[r].b_deferred {
+                    self.next_row(t, l);
+                    t.nodes[e].i_docid = t.nodes[l].i_docid;
+                    t.nodes[e].b_eof = t.nodes[l].b_eof;
+                } else {
                 self.next_row(t, l);
                 self.next_row(t, r);
                 while !t.nodes[l].b_eof && !t.nodes[r].b_eof {
@@ -325,6 +562,7 @@ impl Eval {
                     }
                     t.nodes[r].b_eof = true;
                     t.nodes[l].b_eof = true;
+                }
                 }
             }
             FTSQUERY_OR => {
@@ -421,6 +659,67 @@ impl Eval {
         res
     }
 
+    /// `fts3EvalDeferredPhrase` (fts3.c:4473): update the current position list of the phrase of
+    /// node `e` to include only the positions that are really instances of the phrase once the
+    /// deferred tokens are considered.
+    fn deferred_phrase(t: &mut ExprTree, e: usize, i_prev_id: i64) {
+        let n_tok = t.nodes[e].phrase.as_ref().unwrap().tokens.len();
+        let mut aposlist: Option<Vec<u8>> = None;
+        let mut i_prev: i32 = -1;
+        for i_token in 0..n_tok {
+            let Some(d) = t.nodes[e].phrase.as_ref().unwrap().tokens[i_token].deferred else { continue };
+            // sqlite3Fts3DeferredTokenList (fts3_write.c:5619)
+            let list: Option<Vec<u8>> = t.deferred[d].list.as_ref().map(|pl| {
+                let (_, skip) = get_varint(&pl.data, 0);
+                pl.data[skip.min(pl.data.len())..].to_vec()
+            });
+            let Some(list) = list else {
+                Self::invalidate_poslist(t.nodes[e].phrase.as_mut().unwrap());
+                return;
+            };
+            match aposlist.take() {
+                None => aposlist = Some(list),
+                Some(prev) => {
+                    let mut out = Vec::new();
+                    let (mut p1, mut p2) = (0usize, 0usize);
+                    poslist_phrase_merge(&mut out, i_token as i32 - i_prev, false, true, &prev, &mut p1, &list, &mut p2);
+                    if out.is_empty() {
+                        Self::invalidate_poslist(t.nodes[e].phrase.as_mut().unwrap());
+                        return;
+                    }
+                    aposlist = Some(out);
+                }
+            }
+            i_prev = i_token as i32;
+        }
+        if i_prev >= 0 {
+            let apos = aposlist.unwrap_or_default();
+            let ph = t.nodes[e].phrase.as_mut().unwrap();
+            let n_max_undeferred = ph.i_doclist_token;
+            if n_max_undeferred < 0 {
+                ph.doclist.n_list = apos.len();
+                ph.poslist = apos;
+                ph.doclist.i_docid = i_prev_id;
+                ph.has_list = true;
+            } else {
+                let (a1, a2, dist) = if n_max_undeferred > i_prev {
+                    (apos, ph.poslist.clone(), n_max_undeferred - i_prev)
+                } else {
+                    (ph.poslist.clone(), apos, i_prev - n_max_undeferred)
+                };
+                let mut out = Vec::new();
+                let (mut p1, mut p2) = (0usize, 0usize);
+                if poslist_phrase_merge(&mut out, dist, false, true, &a1, &mut p1, &a2, &mut p2) {
+                    ph.doclist.n_list = out.len();
+                    ph.poslist = out;
+                    ph.has_list = true;
+                } else {
+                    Self::invalidate_poslist(ph);
+                }
+            }
+        }
+    }
+
     /// `fts3EvalTestExpr` (fts3.c:3495) without deferred tokens.
     pub(crate) fn test_expr(&self, t: &mut ExprTree, e: usize, i_prev_id: i64) -> bool {
         match t.nodes[e].e_type {
@@ -465,6 +764,19 @@ impl Eval {
                 self.test_expr(t, l, i_prev_id) && !self.test_expr(t, r, i_prev_id)
             }
             _ => {
+                if !t.deferred.is_empty()
+                    && (t.nodes[e].b_deferred
+                        || (t.nodes[e].i_docid == i_prev_id
+                            && t.nodes[e].phrase.as_ref().is_some_and(|p| p.has_list)))
+                {
+                    // fts3EvalDeferredPhrase
+                    if t.nodes[e].b_deferred {
+                        Self::invalidate_poslist(t.nodes[e].phrase.as_mut().unwrap());
+                    }
+                    Self::deferred_phrase(t, e, i_prev_id);
+                    t.nodes[e].i_docid = i_prev_id;
+                    return t.nodes[e].phrase.as_ref().unwrap().has_list;
+                }
                 let n = &t.nodes[e];
                 !n.b_eof
                     && n.i_docid == i_prev_id

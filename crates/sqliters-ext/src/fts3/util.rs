@@ -394,7 +394,9 @@ pub(crate) fn poslist_phrase_merge(
     true
 }
 
-/// `fts3PoslistNearMerge` (fts3.c:1431).
+/// `fts3PoslistNearMerge` (fts3.c:2516). The second value is false when `fts3PoslistMerge`
+/// found a corrupt list: C ignores that return value, so the bytes it wrote stay in the output
+/// buffer but `*pp` is not advanced (`out` holds them).
 pub(crate) fn poslist_near_merge(
     out: &mut Vec<u8>,
     n_right: i32,
@@ -403,7 +405,7 @@ pub(crate) fn poslist_near_merge(
     pp1: &mut usize,
     a2: &[u8],
     pp2: &mut usize,
-) -> bool {
+) -> (bool, bool) {
     let p1 = *pp1;
     let p2 = *pp2;
     let mut tmp1: Vec<u8> = Vec::new();
@@ -414,18 +416,18 @@ pub(crate) fn poslist_near_merge(
     poslist_phrase_merge(&mut tmp2, n_left, true, false, a2, pp2, a1, pp1);
     if !tmp1.is_empty() && !tmp2.is_empty() {
         let (mut x, mut y) = (0usize, 0usize);
-        let _ = poslist_merge(out, &tmp1, &mut x, &tmp2, &mut y);
-        true
+        let ok = poslist_merge(out, &tmp1, &mut x, &tmp2, &mut y).is_ok();
+        (true, ok)
     } else if !tmp1.is_empty() {
         let mut x = 0;
         poslist_copy(Some(out), &tmp1, &mut x);
-        true
+        (true, true)
     } else if !tmp2.is_empty() {
         let mut x = 0;
         poslist_copy(Some(out), &tmp2, &mut x);
-        true
+        (true, true)
     } else {
-        false
+        (false, true)
     }
 }
 

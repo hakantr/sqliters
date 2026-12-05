@@ -257,8 +257,6 @@ fn phase6_gate_1_capability_and_manifest_audit() {
     }
     for pending_cap in [
         "stat4",
-        "fts3",
-        "fts4",
         "load_ext",
         "shared_cache",
         "lock_proxy_pragmas",

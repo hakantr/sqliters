@@ -969,6 +969,8 @@ fn explicit_capability_table_and_zero_subtest_guard() {
     assert_eq!(phase1_capability("vtab"), Some(true));
     assert_eq!(phase1_capability("rtree"), Some(true));
     assert_eq!(phase1_capability("fts5"), Some(true));
+    // testfixture is built with SQLITE_ENABLE_FTS3 (test_config.c sets sqlite_options(fts3)=1)
+    assert_eq!(phase1_capability("fts3"), Some(true));
     assert_eq!(phase1_capability("json"), Some(true));
     assert_eq!(phase1_capability("json1"), Some(true));
     assert_eq!(phase1_capability("dbstat"), Some(true));
@@ -977,8 +979,6 @@ fn explicit_capability_table_and_zero_subtest_guard() {
     assert_eq!(phase1_capability("utf16"), Some(true));
     for disabled in [
         "stat4",
-        "fts3",
-        "fts4",
         "load_ext",
         "shared_cache",
         "lock_proxy_pragmas",
@@ -1031,7 +1031,7 @@ do_test 1.1 {
     [capable prefer_proxy_locking] \
     [capable nonexistent_xyz] \
     [capable !nonexistent_xyz]
-} {1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0 1 0 0 0 1}
+} {1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 0 0 1 0 0 0 1}
 
 finish_test
 "#;

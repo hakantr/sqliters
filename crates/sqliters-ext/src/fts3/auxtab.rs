@@ -61,7 +61,6 @@ impl Fts4AuxModule {
             az_column: Vec::new(),
             ab_notindexed: Vec::new(),
             tokenizer: init_tokenizer(&self.registry, "simple")?,
-            registry: Arc::clone(&self.registry),
             content_tbl: None,
             languageid: None,
             n_autoincrmerge: 0,

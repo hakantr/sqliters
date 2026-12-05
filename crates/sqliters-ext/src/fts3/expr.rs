@@ -30,6 +30,8 @@ pub(crate) struct PhraseToken {
     pub z: Vec<u8>,
     pub is_prefix: bool,
     pub b_first: bool,
+    /// `pDeferred`: index into `ExprTree::deferred`
+    pub deferred: Option<usize>,
 }
 
 /// `Fts3Doclist`
@@ -72,6 +74,8 @@ pub(crate) struct Fts3Expr {
     pub i_docid: i64,
     pub b_eof: bool,
     pub b_start: bool,
+    /// `bDeferred`: the expression is entirely deferred
+    pub b_deferred: bool,
     /// `aMI` (3 values per column), `iPhrase`
     pub a_mi: Option<Vec<u32>>,
     pub i_phrase: i32,
@@ -82,6 +86,23 @@ pub(crate) struct Fts3Expr {
 pub(crate) struct ExprTree {
     pub nodes: Vec<Fts3Expr>,
     pub root: Option<usize>,
+    /// `pCsr->pDeferred` (fts3_write.c `Fts3DeferredToken`)
+    pub deferred: Vec<DeferredToken>,
+    /// `pCsr->nRowAvg` and `pCsr->nDoc` (fts3EvalAverageDocsize)
+    pub n_row_avg: i32,
+    pub n_doc: i64,
+}
+
+/// `Fts3DeferredToken` (fts3_write.c:113)
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredToken {
+    /// the phrase node and the token of the phrase (`pToken`)
+    pub node: usize,
+    pub tok: usize,
+    /// the column the token must occur in
+    pub i_col: i32,
+    /// the doclist of the current row, assembled by `sqlite3Fts3CacheDeferredDoclists`
+    pub list: Option<super::table::PendingList>,
 }
 
 impl ExprTree {
@@ -551,9 +572,9 @@ pub(crate) fn expr_balance(t: &mut ExprTree, root: usize, n_max_depth: i32) -> R
             t.nodes[p].parent = None;
             if let Some(pp) = p_parent {
                 t.nodes[pp].left = None;
-            } else {
-                p_root = None;
             }
+            // (C also sets pRoot=0 here, fts3_expr.c:852; pRoot is only read on the error
+            // path, where the arena frees the nodes)
             let mut pn = Some(expr_balance(t, p, n_max_depth - 1)?);
             let mut i_lvl = 0usize;
             while pn.is_some() && (i_lvl as i32) < n_max_depth {
@@ -592,9 +613,8 @@ pub(crate) fn expr_balance(t: &mut ExprTree, root: usize, n_max_depth: i32) -> R
             t.nodes[pr].parent = t.nodes[pp].parent;
             if let Some(ppp) = t.nodes[pp].parent {
                 t.nodes[ppp].left = Some(pr);
-            } else {
-                p_root = Some(pr);
             }
+            // (C: pRoot = pParent->pRight when pParent is the root, fts3_expr.c:893; see above)
             // "Link pParent into the free node list."
             t.nodes[pp].parent = p_free;
             p_free = Some(pp);
