@@ -308,7 +308,8 @@ fn rename_column_join_check(p: &mut Parse, src: SrcListId) {
         let mut left = TableId::NULL;
         for j in 0..i {
             left = p.src(src).a[j].p_s_tab;
-            if left.nn() && crate::resolve::sqlite3_column_index(p, left, &z_old) >= 0 {
+            // (fd07996) a table with no columns comes from a CTE that failed to resolve
+            if left.nn() && !p.tab(left).a_col.is_empty() && crate::resolve::sqlite3_column_index(p, left, &z_old) >= 0 {
                 break;
             }
         }
