@@ -14,7 +14,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Koşan tam denetim:** yok. Sıradaki d23: d22'nin gerilemeleri (FTS3 feature bağlama, VACUUM INTO/DETACH) kapanınca.
+- **Koşan tam denetim:** d23 (`4f2b456`): motor 6. tur (engine.rs silindi), F2.3 depolama farkları, FTS3 3.–4. tur birleşik.
 - **Son tam denetim:** d22 (`3bdde53`): 948 dosya C ile tam eşit (+50), kayıp yok. `cargo test` 82 (15 yeni): FTS3'ün feature'sız kaydı ve VACUUM INTO sonrası DETACH kilidi; ilgili hatlara verildi. Ardından birleştirilen: `btree-esit` 1. tur (9fbb9ba: Y-15, secure_delete `rebuildPage`).
 - **Önceki tam denetim:** d21 (`cde4ab7`): 898 dosya C ile tam eşit; `cargo test` 67.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
@@ -90,7 +90,7 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör |
 | `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Faz 1 temizliği (F1.12): `truth_is.rs`/`cscan.rs`/`driver.rs`, sqliters-vdbe'deki eski VM, motora özgü API'ler ve testleri, eski "engine" adları; V1 sezgisel bayrakları; büyüyen imajda VACUUM çift yazımı; zaman kalırsa F1.11 | `docs/devir/f25-kabuk.md` | Ajan A7 çalışıyor. Y-13 kullanıcı kararını bekliyor |
 | (sqliters-wt, bekliyor) | `btree-esit` | Faz 2: F2.2 (vdbe.c/vdbeaux.c/vdbemem.c/vdbeblob.c/vdbesort.c commit tablosu ve portu); walroshm testvfs desteği; corruptI/N/L, pcacheleak-2.0, walcrash `crashsql` | `docs/devir/btree-esit.md` | 2. tur bitti ve birleştirildi (e96b343: F2.3 tamam) |
-| `/home/hakan/github/sqliters-fts3` | `fts3` | FTS3/FTS4: SAVEPOINT yolunun doğrulanması (optimize), ertelenmiş belirteçler, `fts3_tokenizer()`, `sqlite3_drop_modules`, artımlı doclist, kısmi dosyalar | `docs/devir/fts3.md` | Ajan F4 çalışıyor (dal `f25-kabuk` 5. turunu da içeriyor: 3a935c3) |
+| (sqliters-fts3, bekliyor) | `fts3` | FTS3/FTS4: Y-19 (geçersiz UTF-8 metin TEXT kalmalı), fts3corrupt4, fts3misc-7.1, `register_fs_module` (fts4content 10), artımlı doclist, fts3.test `slave_test_file` | `docs/devir/fts3.md` | 4. tur bitti ve birleştirildi (488c9e3, 4f2b456: Cargo feature'ları, ertelenmiş belirteçler, `fts3_tokenizer()`, `sqlite3_drop_modules`, iç içe deyim izi) |
 | (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: spellfix, unionvtab/swarmvtab, appendvfs/cksumvfs/carray, nolock, pager1-32.1 (`dbFileSize`), pager1-44.3 | `docs/devir/ajan-tcl.md` | 4. tur bitti (e18d7bd: Y-12 artığı, quota, fuzzer, fileio, `-mxpathname`); koordinatör doğrulamasında, d21'den sonra birleştirilecek |
 | (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): `bind_text`/`bind_blob` NOMEM'i, PmaReader kuyruğu, kullanıcı aggregate bağlamı, faultsim toplamlarının yeniden ölçümü | `docs/devir/bellek-butce.md` | 3. tur birleştirildi (3f5cd52); yuva boşalınca devam |
 
