@@ -40,6 +40,83 @@ use sqliters_types::{
 };
 use sqliters_vfs::{OpenFlags, Vfs};
 
+/// `backupOnePage()` (backup.c:237) for one page: `sqlite3PagerGet(PAGER_GET_READONLY)` of the
+/// source page, the copy into the destination page `sqlite3PagerWrite()` journals, and
+/// `sqlite3PagerUnref()`.
+pub fn backup_one_page(
+    src_pager: &mut Pager,
+    dst_pager: &mut Pager,
+    src_pgno: Pgno,
+    src_ps: u32,
+) -> Result<()> {
+    if src_pager.db_kind() == sqliters_types::DatabaseKind::NamedDisk
+        && !src_pager.is_wal_mode()
+        && matches!(
+            src_pager.journal_mode(),
+            JournalMode::Delete | JournalMode::Persist | JournalMode::Truncate
+        )
+    {
+        let pinned = src_pager.pin_readonly_page(src_pgno)?;
+        let copied_page = src_pager.pinned_page(src_pgno, pinned).and_then(|bytes| {
+            dst_pager.backup_write_sequential_page(src_pgno, src_ps, bytes)
+        });
+        src_pager.unpin_page(src_pgno, pinned);
+        copied_page
+    } else {
+        let bytes = src_pager.read_page_unchecked(src_pgno)?;
+        dst_pager.backup_write_sequential_page(src_pgno, src_ps, bytes)
+    }
+}
+
+impl Btree {
+    /// `sqlite3BtreeCopyFile(pTo, pFrom)` (backup.c:790) up to the commit of the destination
+    /// (`self` is `pTo`, in a write transaction): the local backup object `b` with `iNext = 1`,
+    /// one `sqlite3_backup_step(&b, 0x7FFFFFFF)` copying every page of the source
+    /// (`backupOnePage`) and then, at `SQLITE_DONE`, rewriting the destination's header and size
+    /// (`sqlite3BtreeUpdateMeta`, `sqlite3PagerTruncateImage`). The caller commits the
+    /// destination (`sqlite3BtreeCommitPhaseOne/Two`) and so keeps the failure kinds of the
+    /// commit.
+    pub fn copy_file(&mut self, from: &mut Btree) -> Result<()> {
+        // sqlite3BtreeBeginTrans(p->pSrc, 0, 0): "bCloseTrans"
+        let b_close_trans = from.transaction_state() == TransactionState::Open;
+        if b_close_trans {
+            from.begin_read()?;
+        }
+        let r = (|| -> Result<()> {
+            let src_ps = from.pager().page_size();
+            // backup.c:401-410: "if( nSrcPgsz!=nDestPgsz && (isWal || memdb) ) rc = SQLITE_READONLY"
+            let (dst_ps, dst_wal, dst_memdb) = {
+                let p = self.pager();
+                (p.tx_orig_page_size(), self.journal_mode() == JournalMode::Wal || p.is_wal_mode(), p.is_pager_memdb())
+            };
+            if src_ps != dst_ps && (dst_wal || dst_memdb) {
+                return Err(SqliteError::new(
+                    ErrorCode::ReadOnly,
+                    if dst_wal {
+                        "destination database is in WAL mode and page sizes differ"
+                    } else {
+                        "destination database is in-memory and page sizes differ"
+                    },
+                ));
+            }
+            let n_src_pages = from.pager().page_count();
+            let (src_hdr, src_av) = (from.pager().header().clone(), from.pager().auto_vacuum_mode());
+            let mut i_next: Pgno = 1;
+            while i_next <= n_src_pages {
+                if i_next != from.pager().lock_byte_page() {
+                    backup_one_page(from.pager_mut(), self.pager_mut(), i_next, src_ps)?;
+                }
+                i_next += 1;
+            }
+            self.pager_mut().backup_finalize(n_src_pages, &src_hdr, src_av)
+        })();
+        if b_close_trans {
+            let _ = from.end_read_if_unused();
+        }
+        r
+    }
+}
+
 pub use cursor::{
     BTCURSOR_MAX_DEPTH, BtreeCursorState, CursorId, CursorKind, CursorPagePos, CursorStack,
     SavedCursorKey, SkipNext,

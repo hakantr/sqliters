@@ -335,7 +335,7 @@ impl WriteHost<'_, '_> {
                     ctx.busy_policy.retry_btree(bt, |b| b.begin_read()).map_err(wrap)?;
                 }
             } else {
-                ctx.busy_policy.retry_btree(bt, |b| b.begin_write()).map_err(wrap)?;
+                ctx.busy_policy.retry_btree(bt, |b| b.begin_exclusive()).map_err(wrap)?;
                 *main_tx_open = true;
             }
         }
@@ -418,7 +418,7 @@ impl WriteHost<'_, '_> {
             *new_schema = Some(Schema::load_for_schema(tail[0].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?, Some(z_db_main)).map_err(wrap)?);
             let main_bt = head[main_id.index()].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             let temp_bt = tail[0].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
-            main_bt.pager_mut().copy_pages_from(temp_bt.pager_mut()).map_err(wrap)?;
+            main_bt.copy_file(temp_bt).map_err(wrap)?;
             let (commit, failure) = main_bt.commit_for_vacuum();
             *main_tx_open = false;
             if let Err(cm_err) = commit {
