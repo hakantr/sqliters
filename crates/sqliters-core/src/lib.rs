@@ -209,16 +209,18 @@ fn register_builtin_extension_functions(
     fts5_aux: Arc<Fts5AuxRegistry>,
     fts3_tokenizers: Arc<sqliters_ext::Fts3TokenizerRegistry>,
 ) {
-    // sqlite3Fts3InitHashTable (fts3_tokenizer.c:~220): fts3_tokenizer(name) and
-    // fts3_tokenizer(name, pointer), SQLITE_UTF8|SQLITE_DIRECTONLY
-    for n_arg in [1usize, 2] {
-        let reg = Arc::clone(&fts3_tokenizers);
-        functions.register_scalar_shared(
-            "fts3_tokenizer",
-            Some(n_arg),
-            FunctionFlags::DIRECTONLY,
-            Arc::new(move |args: &[RuntimeValue]| reg.tokenizer_function(args).map(RuntimeValue::plain)),
-        );
+    if sqliters_types::fts3_enabled() {
+        // sqlite3Fts3InitHashTable (fts3_tokenizer.c:~220): fts3_tokenizer(name) and
+        // fts3_tokenizer(name, pointer), SQLITE_UTF8|SQLITE_DIRECTONLY
+        for n_arg in [1usize, 2] {
+            let reg = Arc::clone(&fts3_tokenizers);
+            functions.register_scalar_shared(
+                "fts3_tokenizer",
+                Some(n_arg),
+                FunctionFlags::DIRECTONLY,
+                Arc::new(move |args: &[RuntimeValue]| reg.tokenizer_function(args).map(RuntimeValue::plain)),
+            );
+        }
     }
     // Register MATCH, FTS5 and R-Tree functions in openDatabase's order so
     // later application functions enter the same aFunc hash as in C.
@@ -236,16 +238,19 @@ fn register_builtin_extension_functions(
         }),
     );
 
-    // The auxiliary functions of FTS3 (sqlite3Fts3Init: `sqlite3_overload_function(db,
-    // "snippet", -1)`, "offsets" 1, "matchinfo" 1 and 2, "optimize" 1): called with a column of
-    // an FTS3 table as first argument `xFindFunction` of the table replaces them.
-    for (name, n_arg) in [("offsets", 1), ("matchinfo", 1), ("matchinfo", 2), ("optimize", 1)] {
-        functions.register_scalar(name, Some(n_arg), FunctionFlags::NONE, move |_args| {
-            Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("unable to use function {name} in the requested context"),
-            ))
-        });
+    if sqliters_types::fts3_enabled() {
+        // The auxiliary functions of FTS3 (sqlite3Fts3Init: `sqlite3_overload_function(db,
+        // "snippet", -1)`, "offsets" 1, "matchinfo" 1 and 2, "optimize" 1): called with a column of
+        // an FTS3 table as first argument `xFindFunction` of the table replaces them.
+        for (name, n_arg) in [("offsets", 1), ("matchinfo", 1), ("matchinfo", 2), ("optimize", 1)] {
+            functions.register_scalar(name, Some(n_arg), FunctionFlags::NONE, move |_args| {
+                Err(SqliteError::new(
+                    ErrorCode::Error,
+                    format!("unable to use function {name} in the requested context"),
+                ))
+            });
+        }
+
     }
 
     // The auxiliary functions of FTS5 (`sqlite3_overload_function`): called with a column

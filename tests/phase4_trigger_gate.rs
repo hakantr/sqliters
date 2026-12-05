@@ -287,7 +287,7 @@ fn phase4_gate_c_reference_and_manifest_audit() {
             "capability `{enabled_cap}` must be enabled in Phase 7"
         );
     }
-    for pending_cap in ["stat4", "fts3", "fts4", "shared_cache"] {
+    for pending_cap in ["stat4", "shared_cache"] {
         assert_eq!(
             cap_map.get(pending_cap),
             Some(&false),

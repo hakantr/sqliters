@@ -95,11 +95,63 @@ pub const SQLITE_REFERENCE_COMPILE_OPTIONS: &[&str] = &[
     "THREADSAFE=1",
 ];
 
+// SQLITE_ENABLE_FTS3 / _FTS4 / _FTS3_PARENTHESIS / _FTS3_TOKENIZER: compile-time options of C
+// (the `fts3`, `fts4`, `fts3-parenthesis` and `fts3-tokenizer` features). The Tcl test binaries
+// (testfixture is built with FTS3 and FTS4) switch them on at start, as dbpage; so a feature
+// unified in by a dev-dependency does not change the library's own build.
+const FTS3_BITS: [(&str, u8); 4] = [
+    ("ENABLE_FTS3", 1),
+    ("ENABLE_FTS3_PARENTHESIS", 2),
+    ("ENABLE_FTS3_TOKENIZER", 4),
+    ("ENABLE_FTS4", 8),
+];
+static FTS3_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
+    (cfg!(feature = "fts3") as u8)
+        | ((cfg!(feature = "fts3-parenthesis") as u8) << 1)
+        | ((cfg!(feature = "fts3-tokenizer") as u8) << 2)
+        | ((cfg!(feature = "fts4") as u8) << 3),
+);
+
+/// Sets the FTS3 options (`ENABLE_FTS3`, `ENABLE_FTS3_PARENTHESIS`, `ENABLE_FTS3_TOKENIZER`,
+/// `ENABLE_FTS4`) of this build.
+pub fn set_fts3_options(fts3: bool, parenthesis: bool, tokenizer: bool, fts4: bool) {
+    let v = u8::from(fts3) | (u8::from(parenthesis) << 1) | (u8::from(tokenizer) << 2) | (u8::from(fts4) << 3);
+    FTS3_OPTIONS.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// sqliteInt.h: "#if defined(SQLITE_ENABLE_FTS4) && !defined(SQLITE_ENABLE_FTS3)  #define
+/// SQLITE_ENABLE_FTS3 1": the FTS3 code is in the build when either option is.
+pub fn fts3_enabled() -> bool {
+    FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & (1 | 8) != 0
+}
+
+/// `SQLITE_ENABLE_FTS3_PARENTHESIS`
+pub fn fts3_parenthesis_option() -> bool {
+    FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+}
+
+/// `SQLITE_ENABLE_FTS3_TOKENIZER`
+pub fn fts3_tokenizer_option() -> bool {
+    FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 4 != 0
+}
+
+/// ctime.c: the options in the sorted order of `sqlite3azCompileOpt`.
+pub fn compile_options() -> Vec<&'static str> {
+    let bits = FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut v: Vec<&'static str> = SQLITE_REFERENCE_COMPILE_OPTIONS.to_vec();
+    for (name, bit) in FTS3_BITS {
+        if bits & bit != 0 {
+            // before ENABLE_FTS5 (the list is sorted)
+            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+            v.insert(at, name);
+        }
+    }
+    v
+}
+
 /// main.c:5264: NULL outside the compiled option array.
 pub fn sqlite_compileoption_get(index: i32) -> Option<&'static str> {
-    usize::try_from(index)
-        .ok()
-        .and_then(|i| SQLITE_REFERENCE_COMPILE_OPTIONS.get(i).copied())
+    usize::try_from(index).ok().and_then(|i| compile_options().get(i).copied())
 }
 
 /// main.c:5231: ASCII case-insensitive prefix, optional SQLITE_, identifier boundary.
@@ -111,7 +163,7 @@ pub fn sqlite_compileoption_used(name: &[u8]) -> bool {
     }
     // sqlite3Strlen30 masks the length after removing the optional prefix.
     name = &name[..name.len() & 0x3fff_ffff];
-    SQLITE_REFERENCE_COMPILE_OPTIONS.iter().any(|s| {
+    compile_options().iter().any(|s| {
         let b = s.as_bytes();
         b.len() >= name.len()
             && b[..name.len()].eq_ignore_ascii_case(name)

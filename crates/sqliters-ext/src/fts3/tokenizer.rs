@@ -63,6 +63,14 @@ pub struct TokenizerRegistry {
 impl TokenizerRegistry {
     pub fn new() -> Self {
         let r = Self::default();
+        // sqlite3_fts3_enable_parentheses starts at SQLITE_ENABLE_FTS3_PARENTHESIS (fts3_expr.c:78),
+        // and "db->flags |= SQLITE_FTS3Tokenizer" at SQLITE_ENABLE_FTS3_TOKENIZER (main.c openDatabase)
+        static PAREN_INIT: std::sync::Once = std::sync::Once::new();
+        PAREN_INIT.call_once(|| {
+            super::FTS3_ENABLE_PARENTHESES
+                .store(sqliters_types::fts3_parenthesis_option(), std::sync::atomic::Ordering::Relaxed);
+        });
+        r.enabled.store(sqliters_types::fts3_tokenizer_option(), std::sync::atomic::Ordering::Relaxed);
         r.register("simple", Arc::new(SimpleModule));
         r.register("porter", Arc::new(super::porter::PorterModule));
         r.register("unicode61", Arc::new(super::unicode::UnicodeModule));

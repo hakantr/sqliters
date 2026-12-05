@@ -95,7 +95,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `FTS5` (`ext/fts5`) | `fts5` | 6 | var | yazma/okuma yolu portları (H5/H7) |
 | `RTREE` (`ext/rtree`) | `rtree` | 8 | var | H4 portu |
 | `GEOPOLY` | `geopoly` | 5 | yok | yalnız ad listesinde geçiyor |
-| `FTS3`, `FTS4` (+`FTS3_PARENTHESIS`, `FTS3_TOKENIZER`; `fts3tokenize`, `fts4aux`) | `fts3`, `fts4`, `fts3-parenthesis`, `fts3-tokenizer` | 31 | yok | 2026-11-27'de "kapsam dışı büyük iş" olarak bırakılmıştı |
+| `FTS3`, `FTS4` (+`FTS3_PARENTHESIS`, `FTS3_TOKENIZER`; `fts3tokenize`, `fts4aux`) | `fts3`, `fts4`, `fts3-parenthesis`, `fts3-tokenizer` | 31 | var (Cargo feature; `default` ve `cli-ref` kapalı) | ext/fts3 portu (`sqliters-ext/src/fts3`): modül, segment yazıcı/okuyucu, ifade çözümleyici, matchinfo/snippet/offsets/optimize, fts3tokenize, fts4aux, ertelenmiş token'lar. `sqliters-types` özellikleri `PRAGMA compile_options`'a `ENABLE_FTS3`, `ENABLE_FTS3_PARENTHESIS`, `ENABLE_FTS3_TOKENIZER`, `ENABLE_FTS4` olarak yazar; modüller ve fonksiyonlar yalnız açıkken kaydedilir. Test ikilileri (tclsuite) testfixture gibi FTS3+FTS4 ile başlar (çalışma anında, `dbpage-vtab` gibi; böylece `cargo test --workspace` özellik birleşmesi kütüphaneyi değiştirmez). CLI: `cargo build -p sqliters-cli --features fts3,fts4` |
 | `SESSION` (`ext/session`) | `session` | 6 | yok | changeset/patchset, sqldiff |
 | `PREUPDATE_HOOK` | `preupdate-hook` | 35 | yok | `bind2/hook/hook2/incrblob4/tclsqlite` testlerinin parçaları |
 | `RBU` (`ext/rbu`) | `rbu` | 3 | yok | |
