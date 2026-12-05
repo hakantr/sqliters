@@ -1999,6 +1999,13 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         p.outs(&format!("{rc2}\n"));
         return 0;
     }
+    if name == "extra_schema_checks" {
+        // shell.c.in:13365 lists it, but the switch has no case for
+        // SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS: isOk stays 0, so every call (any argument, or
+        // none) prints the usage line and fails (shell.c.in:13811 `isOk==0 && iCtrl>=0`)
+        p.outs(&format!("Usage: .testctrl {name} {usage}\n"));
+        return 1;
+    }
     if name != "optimizations" {
         ceprintln!("Error: the \".testctrl {name}\" test-control is not supported by this shell");
         return 1;
