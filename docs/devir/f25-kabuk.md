@@ -242,3 +242,39 @@ Oturum 5 sonuçları: `ajan-f25-f-3` (369 dosya: select/where/window/vtab/rtree/
 walfault/savepoint/ioerr/tkt/schema/capi...) d21 ile karşılaştırıldı: gerileme yok. İyileşmeler: reprepare 35->42, tkt-9d68c883 95->101, walfault 338->359.
 vacuum3 alt test sayısı 3043 -> 2962 (oturum 3'te not edilen; hepsi geçiyor). `cargo test --workspace`: d22-cargo-fails'e göre yeni başarısızlık yok (75 vs 82;
 düzelenler: group51, phase4_end_to_end..., test_bulgu_y1..., ve PATH'e cbin konulunca düzelen manifest testleri). Arka plan işi kalmadı.
+
+## Oturum 6 (g-serisi)
+
+Commitler (dal `f25-kabuk`, 08e1812e sonrası):
+- `4f319809` Eski VM silindi: `sqliters-vdbe/src/lib.rs` içindeki `VdbeProgram`/`VdbeVm`/`P4`/`Instruction`/`Opcode`/nokta planları/`DefaultVmServices`
+  (~2,4k satır; yalnız `eval_cast*` + `utf` kaldı, codegen/schema kullanıyor), `truth_is.rs`, `cscan.rs`, `driver.rs`'in ölü
+  yetki-yeniden-yazma yürüyüşü (`LAST_AUTH_*`), `schema.rs` ölü varsayılan-değer yardımcıları. Eski VM'i süren testler silindi
+  (`phase1_btree_incremental_cursor` VM blokları, `group46_standalone_*`).
+- `5304fdd0` Motor yönlendirme kayıtları: `last_execution_path`, `engine_route_reason`, `ran_on_engine`, `SQLITERS_ROUTE_STATS`/`SQLITERS_NO_ENGINE`,
+  `route_stats`, `select_uses_temp_sort`/`select_temp_sort_count*`, `completed_sort_count`, `legacy_order_sort`, `engine_sort_operations`, `DRY_BEST_INDEX`.
+  `sqlite3_sort_count` artık C gibi `vdbe.rs` OP_Sort/OP_SorterSort'ta sayılır (`functions::note_sort`, vdbe.c:6586) ve harness `::sqlite_sort_count`'a
+  bağlar (search/found gibi); harness'in sıralama/VM-adımı tahminleri silindi (`publish_eval_status` yalnız `machine_stmt_status`). Testler `stmt_status(SORT)` kullanır.
+- `99f85055` `set_c_program` test kâhini, `c_machine_fixed`, `machine_runs()` sayacı silindi; m2 testlerinde `D` satırı `S` gibi koşar (dump'lar silindi).
+- `Remove the engine's VM-step/progress trackers...` `EngineVmTracker`, `estimate_engine_returning_step0`, `ReturningWrite.engine_tracker`, ölü sayaçlar.
+- `610c3436` Yeniden adlandırma: `WriteRoute::NoProgram`, `ReadStart`, `CgenHost`, yorumlarda "the engine's" -> "the core's".
+- VACUUM çift yazım (madde 3) KAPANDI: `Pager::backup_finalize` (pgsz_src != pgsz_dest dalı) eski sayfaları önce journal'layıp önbelleği atıyor, sonra yeni
+  sayfaları koyuyordu; taşan eski içerik ana dosyaya yazılıp commit'te tekrar yazılıyordu. Şimdi backupOnePage (backup.c:237-350) gibi sayfa başına
+  `mark_page_writable` + `cache_put` (araya giren spill yeni içeriği bir kez yazar). strace pwrite sayıları C ile eşit
+  (4096->1024: 7279=7279, 1024->4096, 1024->1024, 4096->4096, 512->8192 dahil; 4096->512'de temp dosyasında 1 yazma fark, eskiden de vardı), dosya baytları aynı, integrity_check ok.
+- btree `pins.rs`: `c_silent`/`VC_SILENT`/`cc_silent` (eski motorun ileri okuması) silindi.
+
+Doğrulama: bkz. aşağıdaki sonuç satırı. Ölçüm betiği: `scratchpad/ajan-f25/vac2/run2.sh <kaynak_ps> <hedef_ps> <satır>` (strace pwrite sayımı, C ve Rust).
+
+KALAN (öncelik sırasıyla):
+1. V1 süre dolumu sezgiselleri (`c_v1_*`, lib.rs `start_execution_in_session` ~12700-12790 ve `c_legacy_autoreset_transfers_diagnostic`):
+   BAŞLANMADI. C: vdbeapi.c:848-870 `sqlite3Step` - hazır `p->expired` ise `p->rc=SQLITE_SCHEMA`, `rc=SQLITE_ERROR`; yalnız
+   `SQLITE_PREPARE_SAVESQL` varsa `sqlite3VdbeTransferError`; `sqlite3_step` sarmalayıcısı yalnız rc==SQLITE_SCHEMA'da `sqlite3Reprepare` yapar (V1'de hiç).
+   Yapılacak: V1 için önceden `needs_reprepare` ile "OP_Transaction'dan önce" karar vermek yerine programı koşturup OP_Transaction'ın SQLITE_SCHEMA'sını
+   (machine_start_inner `Err(Schema)` kolu, şimdi mod ayırmadan yeniden hazırlıyor) V1'de reprepare etmeden halt'a bağlamak; db hata durumunu
+   `sqlite3VdbeHalt`/`sqlite3Step` end_of_step gibi bırakmak. Doğrulama: capi3*, tkt*, schema*, reprepare, e_* V1 testleri (`c_v1_expired_before_run` gibi
+   `#[doc(hidden)]` erişimcileri tcltest harness kullanıyor: `c_cleanup_transfers_diagnostic`, `c_legacy_autoreset_transfers_diagnostic`).
+2. F1.11: `CExplain::Unsupported` (cgen.rs) hâlâ var: `c_explain_of` `Ok(None)` döndürüp "not ported: Explain" üretiyor. Hata kodu doğrudan `Unsupported(why)` ile "not ported: EXPLAIN ..." olmalı.
+3. Kalan "engine" geçen yorum/kimlikler (~80; çoğu "storage engine" vb. meşru): `best_index_engine` (sqliters-types vtab_api.rs, fts3 ajanıyla çakışmasın), `EngineHost` -> `CgenHost` yapıldı;
+   lib.rs `Statement` içinde `machine_stmt_status` adı, `MachineStart::Fallback` (lease cursor emülasyonu: step_in_session `lease_cursors`/`LeaseCursorSpec` yolu eski motorun
+   okuma kiralamasıdır, `Fallback` kolu "statement_not_run" ile biter) ve `StmtTxTracker` içindeki eski motor alanları hâlâ ayıklanabilir (`cargo build` + `deldead` döngüsü; dd.sh).
+4. Y-13 karar bekliyor.
