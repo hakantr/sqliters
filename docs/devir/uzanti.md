@@ -187,3 +187,12 @@ Y-21 (WIP yama eski), fts5corrupt5-11.3/14.1 (kök neden Tur 4'te), Y-23 GEOPOLY
 
 ## Doğrulama
 Tek tek dosyalar C ile karşılaştırıldı (yukarıdaki sayılar). Tam `cargo test --workspace` ve aile koşusu bu turda KOŞULMADI.
+
+# Tur 6 (referans bb144c77; dal uzanti, başlangıç 170f6bf1)
+
+## Yapılanlar
+| Commit | İçerik |
+|---|---|
+| 4abc1b4a | **Y-30**: `ext/misc` ve `ext/recover` portları `ext-<C dosya adı>` Cargo feature'larının arkasında. `sqliters-core` `misc_ext/*` (decimal, ieee754, regexp, basexx, sha, stmtrand, intck, diskused, totype, optname, dbdata, recover, unionvtab, amatch, nextchar, spellfix, tryeval, remember, fileio) ve `sqliters-ext` (series=`GenerateSeriesModule`, csv, closure, explain, fuzzer, prefixes) yalnız feature açıkken derlenir; kök crate iletir. `sqliters-cli`, `shell.c.in`'in INCLUDE ettiklerini (sha, stmtrand, decimal, basexx, regexp, ieee754, series, diskused, tryeval, fileio, optname, intck, dbdata, recover) bağımlılık özelliği olarak açar; tclsuite hepsini açar. Çekirdeğin kendi testlerinden `GenerateSeriesModule` kullananlar (`c_align_5h/h7b/m3c_tests`) `cfg(feature="ext-series")` arkasında; kök crate'in dev-bağımlılığı `ext-series`'i açar. OZELLIKLER.md 2.2'ye tablo eklendi. Boyut: release CLI 8146592 B (önce) -> 8146560 B (sonra); fark yok denecek kadar küçük çünkü kabuk zaten bu uzantıları içerir, kullanılmayan unionvtab/spellfix/amatch/... bağlayıcıda atılıyordu. Kazanım yapısal: `cargo build -p sqliters` bu uzantıları hiç derlemez. |
+| 13283789 | **Y-29** spellfix-7.4.2.3.3 / 7.5.2.3.3: modülün kendi deyimi (spellfix'in `INSERT OR ROLLBACK INTO t4_vocab`) OE_Rollback ile durunca `sqlite3VdbeHalt` (vdbeaux.c, "else{ sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db); db->autoCommit = 1;") tüm işlemi geri alır. Karşılığı `vdbe_host::run_module_program` hata dalı (`rollback_all_databases` + explicit_tx/savepoints temizliği + rollback kancası). spellfix 100/100 (C 100). |
+| 14003742 | **fts5corrupt5-11.3**: kök neden Tur 4 notundaki tahmin yanlıştı. C testfixture gdb'de: 11.3'ün REPLACE'i hiçbir vtab geri çağrısına varmadan `OP_Transaction`'da `SQLITE_CorruptRdOnly` yüzünden CORRUPT alır; bu bayrağı 11.2'nin başarısız INSERT'i koyar (vdbe.c `abort_due_to_error`: `if( rc==SQLITE_CORRUPT && db->autoCommit==0 ) db->flags |= SQLITE_CorruptRdOnly`). Port'ta hata `begin_write_vm` içinde (OP_Transaction'ın xSavepoint çağrısı) `note_corrupt_in_transaction`'dan önce dönüyordu. fts5corrupt5 37/38; 14.1 (C `out of memory`: ayırma boyutu) kapsam dışı kaldı. |
