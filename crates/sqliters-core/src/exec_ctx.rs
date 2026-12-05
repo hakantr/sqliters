@@ -53,21 +53,6 @@ pub struct ActivitySummary {
     pub other_vtab_cursors: [u64; 4],
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct UpdateCaseVisits {
-    pub(crate) evaluations: usize,
-    pub(crate) taken: Vec<usize>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DmlScanCounts {
-    pub(crate) visited: usize,
-    pub(crate) matched: usize,
-}
-
-impl StmtTxTracker {
-
-}
 
 /// Per-statement tracking of `DatabaseId` slots locked or dirtied during a single execution.
 #[doc(hidden)]
@@ -87,16 +72,8 @@ pub struct StmtTxTracker {
     pub(crate) legacy_schema_reparse_offset: Option<usize>,
     /// The inner quick_check error from evaluating a STRICT virtual column.
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
-    /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
-    pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
     /// VM step increments at each row and at completion for a buffered SELECT.
     pub(crate) buffered_scan_vm_steps: Option<Vec<u32>>,
-    /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
-    pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
-    /// Rows from the full table scan and rows retained by its WHERE clause.
-    pub(crate) update_scan_counts: Option<DmlScanCounts>,
-    /// Rows visited and produced by a plain INSERT source SELECT.
-    pub(crate) insert_select_scan_counts: Option<DmlScanCounts>,
     /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
     pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.

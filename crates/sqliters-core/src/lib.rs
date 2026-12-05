@@ -1211,8 +1211,6 @@ pub(crate) enum RunningExec {
     ReturningWrite {
         rows: std::vec::IntoIter<Vec<Value>>,
         vm_steps: Option<vdbe_host::ReturningVmSteps>,
-        engine_tracker: Option<vdbe_host::EngineVmTracker>,
-        n_cols: usize,
         abort_snapshot: WriteAbortSnapshot,
         /// `p->nChange` while the statement is suspended at a result row.
         pending_changes: Option<i64>,
@@ -13001,8 +12999,6 @@ impl Statement {
                                 StatementLifecycle::Running(RunningExec::ReturningWrite {
                                     rows: iter,
                                     vm_steps: None,
-                                    engine_tracker: None,
-                                    n_cols: 0,
                                     abort_snapshot,
                                     pending_changes: None,
                                 })
@@ -14181,32 +14177,8 @@ impl Statement {
                 let mut vm_steps = (returning && machine_write_ref.is_some() && !step_live_vm)
                     .then(vdbe_host::ReturningVmSteps::default);
                 let prior_write_counters = self.write_vm_counters;
-                let prior_vm_step =
-                    prior_write_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                let is_create_index = matches!(stmt_ref, Stmt::CreateIndex(_));
-                if machine_write_ref.is_none() && is_create_index {
-                    stmt_tx.engine_vm_tracker =
-                        Some(vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval()));
-                }
-                let mut engine_returning_tracker = None;
-                let mut saved_returning_progress = None;
-                let mut early_returning_interrupt: Option<SqliteError> = None;
-                if machine_write_ref.is_none() && returning {
-                    let mut tracker =
-                        vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval());
-                    if let Err(int_err) = tracker.advance(&mut inner.progress, 4, true) {
-                        early_returning_interrupt = Some(int_err);
-                    } else {
-                        saved_returning_progress =
-                            Some(std::mem::replace(&mut inner.progress, execution_context::ProgressTracker::new()));
-                    }
-                    engine_returning_tracker = Some(tracker);
-                }
                 let mut parked_vm = None;
-                let mut engine_interrupted = early_returning_interrupt.is_some();
-                let exec_res = if let Some(int_err) = early_returning_interrupt {
-                    Err(int_err)
-                } else {
+                let exec_res = {
                     inner.with_exec_ctx(
                     shared,
                     summary,
@@ -14240,46 +14212,6 @@ impl Statement {
                     },
                 )
                 };
-                if let Some(restored) = saved_returning_progress {
-                    inner.progress = restored;
-                }
-                inner.runtime.stmt_timestamp_ms = prev_ts;
-
-                let mut exec_res = exec_res;
-                if machine_write_ref.is_none()
-                    && returning
-                    && !engine_interrupted
-                    && let Some(ref mut tracker) = engine_returning_tracker
-                {
-                    let n_rows = exec_res.as_ref().map_or(0, |o| o.rows.len());
-                    let aborted = exec_res.is_err();
-                    let step0_ops = vdbe_host::estimate_engine_returning_step0(
-                        inner,
-                        &self.raw_sql,
-                        n_rows,
-                        returning_cols,
-                        aborted,
-                        &stmt_tx,
-                    );
-                    let rem_ops = step0_ops.saturating_sub(4);
-                    if aborted {
-                        let _ = tracker.advance(&mut inner.progress, rem_ops, false);
-                    } else if n_rows > 0 {
-                        if let Err(int_err) = tracker.advance(&mut inner.progress, rem_ops, true) {
-                            engine_interrupted = true;
-                            exec_res = Err(int_err);
-                        }
-                    } else {
-                        if let Err(int_err) = tracker
-                            .advance(&mut inner.progress, rem_ops.saturating_sub(1), true)
-                            .and_then(|()| tracker.advance(&mut inner.progress, 1, false))
-                        {
-                            engine_interrupted = true;
-                            exec_res = Err(int_err);
-                        }
-                    }
-                }
-
                 if self.c_prepared_default_cache.is_some() || self.c_prepared_auto_vacuum.is_some() { self.expired = true; }
                 if expire_self_only {
                     // OP_Expire with P1 set ran in C's program (sqlite3VdbeRunOnlyOnce, ATTACH)
@@ -14397,35 +14329,21 @@ impl Statement {
                         let mut iter = out.rows.into_iter();
                         if let Some(first_row) = iter.next() {
                             // Keep write lease & transaction open while paused at `StepResult::Row`!
-                            if let Some(ref tracker) = engine_returning_tracker {
-                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                    tracker.total_counter();
-                            } else {
-                                let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
-                                let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                                *step_cnt = step_cnt.wrapping_add(delta);
-                            }
+                            let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
+                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                            *step_cnt = step_cnt.wrapping_add(delta);
                             self.lifecycle =
                                 StatementLifecycle::Running(RunningExec::ReturningWrite {
                                     rows: iter,
                                     vm_steps,
-                                    engine_tracker: engine_returning_tracker,
-                                    n_cols: returning_cols,
                                     abort_snapshot,
                                     pending_changes: stmt_tx.pending_changes.take(),
                                 });
                             Ok(StepResult::Row(Row::new(first_row)))
                         } else {
-                            let mut active_tracker =
-                                stmt_tx.engine_vm_tracker.take().or(engine_returning_tracker);
-                            if let Some(ref tracker) = active_tracker {
-                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                    tracker.total_counter();
-                            } else {
-                                let terminal = vm_steps.as_ref().map_or(0, |steps| steps.terminal);
-                                let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                                *step_cnt = step_cnt.wrapping_add(terminal);
-                            }
+                            let terminal = vm_steps.as_ref().map_or(0, |steps| steps.terminal);
+                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                            *step_cnt = step_cnt.wrapping_add(terminal);
                             let completion = inner.finish_activity(
                                 hid,
                                 ActivityFinish::WriteCompleted {
@@ -14434,18 +14352,6 @@ impl Statement {
                                 },
                                 shared,
                             );
-                            if let Some(ref mut tracker) = active_tracker {
-                                let progress_tail = tracker.finish_return(&mut inner.progress);
-                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                    tracker.total_counter();
-                                let interrupted = progress_tail
-                                    .as_ref()
-                                    .is_err_and(|e| e.code == ErrorCode::Interrupt);
-                                let combined = progress_tail.and(completion);
-                                return self.complete_parked_returning_step(
-                                    inner, shared, combined, interrupted,
-                                );
-                            }
                             match completion {
                                 Ok(()) => {
                                     self.lifecycle =
@@ -14467,21 +14373,13 @@ impl Statement {
                             // pragmaVtabNext returns sqlite3_finalize's masked code.
                             err.extended_code = err.code as i32;
                         }
-                        let mut active_tracker =
-                            stmt_tx.engine_vm_tracker.take().or(engine_returning_tracker);
                         let mut vm_interrupted = vm_steps.as_ref().is_some_and(|steps| steps.interrupted)
-                            || active_tracker.as_ref().is_some_and(|t| t.interrupted)
                             || (parked_vm.is_some() && err.code == ErrorCode::Interrupt);
-                        if let Some(ref tracker) = active_tracker {
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                tracker.total_counter();
-                        } else {
-                            let executed = vm_steps.map_or(0, |steps| {
-                                steps.rows.into_iter().fold(steps.terminal, u32::wrapping_add)
-                            });
-                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                            *step_cnt = step_cnt.wrapping_add(executed);
-                        }
+                        let executed = vm_steps.map_or(0, |steps| {
+                            steps.rows.into_iter().fold(steps.terminal, u32::wrapping_add)
+                        });
+                        let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                        *step_cnt = step_cnt.wrapping_add(executed);
                         // C's DROP COLUMN program failed after OP_ParseSchema loaded the table
                         // without the column: the late DROP COLUMN state of the engine's
                         // ALTER (see `DatabaseSet::set_late_drop_cookie_ahead`)
@@ -14540,15 +14438,6 @@ impl Statement {
                                 },
                             );
                         }
-                        if let Some(ref mut tracker) = active_tracker
-                            && err.code != ErrorCode::Interrupt
-                            && let Err(int_err) = tracker.finish_return(&mut inner.progress)
-                        {
-                            vm_interrupted = int_err.code == ErrorCode::Interrupt;
-                            final_err = SqliteError::new(int_err.code, &final_err.message);
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                tracker.total_counter();
-                        }
                         if let Some(mut vm) = parked_vm {
                             if err.code != ErrorCode::Interrupt
                                 && !vm.not_halted
@@ -14584,7 +14473,7 @@ impl Statement {
                             self.c_nested_write_diagnostic = true;
                         }
                         if self.mode == PrepareMode::V1
-                            && (vm_interrupted || engine_interrupted)
+                            && vm_interrupted
                             && final_err.code == ErrorCode::Interrupt
                             && inner.uses_default_interrupt_flag(shared)
                         {
@@ -14867,8 +14756,6 @@ impl Statement {
             RunningExec::ReturningWrite {
                 rows,
                 vm_steps,
-                engine_tracker,
-                n_cols,
                 abort_snapshot,
                 pending_changes,
             } => {
@@ -14889,100 +14776,14 @@ impl Statement {
                     return Err(final_err);
                 }
 
-                let n_cols_val = *n_cols;
                 if let Some(vals) = rows.next() {
-                    if let Some(tracker) = engine_tracker.as_mut() {
-                        // Sync with any intervening `machine_stmt_status(VM_STEP, true)` reset!
-                        let cur_cnt =
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                        if cur_cnt != tracker.total_counter() {
-                            *tracker = vdbe_host::EngineVmTracker::new(
-                                cur_cnt,
-                                inner.progress.interval(),
-                            );
-                        } else {
-                            tracker.begin_next_step_call(inner.progress.interval());
-                        }
-                        // `OP_Next` (1 op, jump check) + `n_cols` x `OP_Column` + `OP_ResultRow` (`vdbe_return:` check).
-                        let step_res = tracker
-                            .advance(&mut inner.progress, 1, true)
-                            .and_then(|()| {
-                                tracker.advance(&mut inner.progress, (n_cols_val as u64) + 1, true)
-                            });
-                        self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                            tracker.total_counter();
-                        if let Err(int_err) = step_res {
-                            let snap = abort_snapshot.clone();
-                            let final_err =
-                                inner.abort_write_statement(hid, &int_err, snap, shared);
-                            return self.complete_parked_returning_step(
-                                inner,
-                                shared,
-                                Err(final_err),
-                                true,
-                            );
-                        }
-                    } else {
-                        let delta =
-                            vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
-                        let step_cnt = &mut self.write_vm_counters
-                            [sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                        *step_cnt = step_cnt.wrapping_add(delta);
-                    }
+                    let delta =
+                        vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
+                    let step_cnt = &mut self.write_vm_counters
+                        [sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                    *step_cnt = step_cnt.wrapping_add(delta);
                     Ok(StepResult::Row(Row::new(vals)))
                 } else {
-                    if let Some(mut tracker) = engine_tracker.take() {
-                        let cur_cnt =
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                        if cur_cnt != tracker.total_counter() {
-                            tracker = vdbe_host::EngineVmTracker::new(
-                                cur_cnt,
-                                inner.progress.interval(),
-                            );
-                        } else {
-                            tracker.begin_next_step_call(inner.progress.interval());
-                        }
-                        // Step 1: `OP_Next` EOF (1 op, checks interrupt BEFORE commit -> rollback!).
-                        if let Err(int_err) = tracker.advance(&mut inner.progress, 1, true) {
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                tracker.total_counter();
-                            let snap = abort_snapshot.clone();
-                            let final_err =
-                                inner.abort_write_statement(hid, &int_err, snap, shared);
-                            return self.complete_parked_returning_step(
-                                inner,
-                                shared,
-                                Err(final_err),
-                                true,
-                            );
-                        }
-                        // Step 2: Commit (`WriteCompleted`)!
-                        let snap = abort_snapshot.clone();
-                        let completion = inner.finish_activity(
-                            hid,
-                            ActivityFinish::WriteCompleted {
-                                abort_snapshot: snap,
-                                pending_changes: pending_changes.take(),
-                            },
-                            shared,
-                        );
-                        // Step 3: `OP_Halt` (1 op) + `vdbe_return:` progress check AFTER commit!
-                        let progress_tail = tracker
-                            .advance(&mut inner.progress, 1, false)
-                            .and_then(|()| tracker.finish_return(&mut inner.progress));
-                        self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                            tracker.total_counter();
-                        let interrupted = progress_tail
-                            .as_ref()
-                            .is_err_and(|e| e.code == ErrorCode::Interrupt);
-                        let combined = progress_tail.and(completion);
-                        return self.complete_parked_returning_step(
-                            inner,
-                            shared,
-                            combined,
-                            interrupted,
-                        );
-                    }
                     let terminal = vm_steps.as_ref().map_or(0, |steps| {
                         debug_assert!(steps.rows.is_empty());
                         steps.terminal
