@@ -16,6 +16,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 - **Koşucu:** `tools/c-ref/` (tek hat).
 - **Referans güncellendi (2026-12-05):** `5af112c8` → `9118365b` (GitHub `master`, 2026-12-05 11:40 UTC). C ikilileri yeniden derlendi (eskiler `target/sqlite-ref-5af112c8/`). Yeni C tabanı `taban-c` (1543 dosya, 641 sn) ve `c-sql`. Eski taban `taban-c-5af112c8` ve `c-sql-5af112c8` adıyla saklı. 39 dosyada alt test sayısı değişti (yeni testler). fts5corrupt3 artık C'de tamamen geçiyor. Fark F2.10'da port ediliyor.
 - **Son birleştirme (koord-m5, `3f05f71`):** R1'in turu (Y-28 ve F2.10 çekirdek). `cargo test` 63 başarısızlık (koord-m4: 68), yeni yok; Y-28'in 5 testi geçiyor. 402 çekirdek Tcl dosyasında yeni C tabanına göre 340 eşit; d24'e göre kötüleşen iki dosya R1'den değil: intck1-8.1 (yeni test, R2'nin dalında port edildi), incrblob4-5.x (Y-28 kalanı, koord-m3'ten beri). Testlerin derlediği C ara ürünleri (`target/sqlite-ref/amalg`, `c_*_helper`) eski kaynaktandı; `target/sqlite-ref-5af112c8/test-artifacts/`'e taşındı, testler yeni kaynaktan yeniden derliyor.
+- **Son tam koşu (koord-m6, `170f6bf`):** 1014 dosya C ile tam eşit; sınıflarda fark 284; `cargo test` 70 (7'si sonraki dallarda düzeldi). Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
 - **Son tam denetim:** d25 (`9ad1d32`, referans `bb144c77`): 1002 dosya C ile tam eşit (d24: 999); sınıflarda fark 296, kapsam eksik 81. `cargo test` 75; fazla 12'si yeni referansın testleri, R3'ün dalında kapalı. Kötüleşen görünen 32 dosyanın 27'si artık koşan session dosyaları (Y-13). Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
 - **Önceki tam denetim:** d24 (`461d56e`): 999 dosya C ile tam eşit (+9); sınıflarda fark 306 → 297; `cargo test` 63 (d23: 69), yeni başarısızlık yok. Kötüleşen görünen fts5corrupt3 C ile aynı davranışa geçti, fts4merge yük kaynaklı zaman aşımı (tek başına 820/820). Ardından birleştirilen: A10 (689eb1f), P3 (2edd04b), S1 (2d89410) → `ef23562`. Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
@@ -110,6 +111,11 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
   - Hat, ilk boşalan ajan yuvasında başlar.
 
 ## Karar bekleyen konular
+
+- **Uzunluk sınırında ayırıcıya bağlı C davranışı (R10 bulgusu, 2026-12-05).** `SQLITE_LIMIT_LENGTH` sınırında C'nin `printf`/JSON sonucu, `sqlite3StrAccumEnlarge`'ın `nAlloc = sqlite3DbMallocSize(...)` değerine, yani ayırıcının gerçek blok boyutuna bağlı (lookaside yuvası 1200 bayt ya da `malloc_usable_size`). Örnek, `.limit length 1000`:
+  - tek 1000 baytlık ekleme C'de her durumda "string or blob too big";
+  - 500+500 lookaside açıkken geçiyor, kapalıyken reddediliyor.
+  Port'ta lookaside ve ayırıcı boyutu yok; bunu taklit etmek port'ta olmayan bayt saymak olur (hayalet bayt yasak). Port şu an C'den sıkı: 500+500'ü de reddediyor. Öneri: yeni sapma türü `limit-uzunluk-ayirici` (yalnız sınırın tam üstündeki birleştirmelerde, ayırıcı durumuna bağlı fark). Ayrıntı: `docs/devir/btree-esit.md` 7. tur.
 
 - **Sıradaki görüşme (Faz U):** Tam C eşliği sağlanınca SQLite hata, şikâyet ve istek listesi ile ön rapor hazırlanır ve kullanıcıyla görüşülmek üzere sıraya konur. Kullanıcı kararı 2026-12-02: o noktaya kadar iş durmadan sürer.
 

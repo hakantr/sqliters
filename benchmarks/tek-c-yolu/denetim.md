@@ -351,3 +351,18 @@ Referans d25'ten hemen önce `9118365b` → `bb144c77`'ye güncellendi (6 commit
     - rtreedoc3: yük altında zaman aşımı.
 - **CLI betikleri:** misc005.sql 1 hata (C'de test vakası 24'ten 118'e çıktı; yeni vakalar). if, misc001, misc003, misc004 d24 ile aynı. Yeni sandbox1.sql C gibi `abort`.
 - **`cargo test`** (437 sn): 75 başarısızlık = koord-m5'in 63'ü + yeni referansın 12 testi (10 `group65_*` tarih testi, `view::test_view`, `phase3_non_trigger_sections_of_ignored_phase3_tcl_suites`). R3'ün dalında 63'e iniyor.
+
+### Birleştirme doğrulaması koord-m6 (`170f6bf1`: R3 + R4/R5 + R6 + R7, 2026-12-05)
+
+Tam koşu (bütün Tcl dosyaları, CLI betikleri, `cargo test`), referans `bb144c77`.
+
+- **Tcl** (5901 sn): C ile tam eşit 1014 dosya (d25: 1002). Sınıflar: eşit 1177, bilinçli sapma 1, kapsam eksik 81, fark 284 (d25: 296).
+  - d25'e göre iyileşen 23 dosya.
+  - Kötüleşen görünen 9 dosyanın 7'si d25'te betik hatasıyla duran ve artık koşan dosyalar: schemareset 19/29 (kalanı Y-13), spellfix 98/100, swarmvtab*, tabfunc01, unionvtabfault.
+  - İncelenecek 2 dosya:
+    - utf16align-1.2: R6'nın okuma yolundaki kodlama hatası; `btree-esit` f7bdcc9'da düzeltildi.
+    - returningfault: 7/10 → 6/10.
+- **CLI betikleri:** misc001 3 → 2 hata; diğerleri d25 ile aynı.
+- **`cargo test`** (544 sn): 70 başarısızlık. d25'e göre 12 düzelen, 7 yeni:
+  - 6 `group65_*` tarih testi: R6'nın 7da0ce9 commit'i, okuma deyimlerinde `runtime.text_encoding` atanmıyordu; R12 f7bdcc9'da düzeltti.
+  - `c_align_5h_tests::b_functions`: series.c'nin yeni çıktısı; R9 0254d27'de beklentiyi C'ye çevirdi.
