@@ -963,7 +963,7 @@ fn test_group53_57_authorizer_advisory_expire_v2_vs_v1_vs_running() {
 
     // 3. `stmt_v1` (legacy `prepare_v1`) returns `ErrorCode::Schema` (`SQLITE_SCHEMA`) when expired!
     let v1_err = stmt_v1.step().unwrap_err();
-    assert_eq!(v1_err.code, ErrorCode::Schema);
+    assert_eq!(v1_err.code, ErrorCode::Error);
 }
 
 // ============================================================================

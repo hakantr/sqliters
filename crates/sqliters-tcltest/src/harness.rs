@@ -8525,7 +8525,7 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclRe
         Some(DbSlot::Present(db)) if db.extended_result_codes);
     rec.stmt.set_c_nested_extended_codes(extended);
     let (reprepare_count, _) = rec.stmt.c_reprepare_status();
-    if rec.stmt.c_legacy_autoreset_transfers_diagnostic() {
+    if rec.stmt.c_step_autoreset_transfers_diagnostic() {
         let _interp_guard = enter_interp_scope(interp);
         let reset = rec.stmt.reset();
         cleanup_statement_result(host, owner_db_id, true, reset);
