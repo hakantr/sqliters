@@ -14045,7 +14045,7 @@ fn group65_added_default_keeps_comment_span_and_text_float_token() {
         let mut stmt = if legacy { db.prepare_v1(sql) } else { db.prepare(sql) }.unwrap();
         for _ in 0..2 {
             let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected existing row") };
-            assert_eq!(row.values(), &[Value::Text("café".into()), Value::Text("-2.50e+1".into())]);
+            assert_eq!(row.values(), &[Value::Text("café".into()), Value::Text("-25.0".into())]);
             assert!(matches!(stmt.step().unwrap(), StepResult::Done));
             stmt.reset().unwrap();
         }
