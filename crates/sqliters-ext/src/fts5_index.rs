@@ -2867,11 +2867,14 @@ impl Fts5Index {
             let i_first = mi.first();
             let mut b_new_term = false;
             let seg = &mut mi.a_seg[i_first];
-            if b_use_from && seg.dlidx.is_some() {
-                self.seg_iter_next_from(ctx, seg, i_from)?;
+            // C (fts5_index.c:3454) does not stop at the error `xNext` leaves in p->rc: the code
+            // below runs on, a later FTS5_CORRUPT_* overwrites the message (fts5corruptC-8.1),
+            // and the `while( p->rc==SQLITE_OK )` loop ends afterwards.
+            let first_err = if b_use_from && seg.dlidx.is_some() {
+                self.seg_iter_next_from(ctx, seg, i_from).err()
             } else {
-                self.seg_iter_next(ctx, seg, Some(&mut b_new_term))?;
-            }
+                self.seg_iter_next(ctx, seg, Some(&mut b_new_term)).err()
+            };
             let at_eof = seg.leaf.is_none();
             let mut cur = i_first;
             let advanced = if at_eof || b_new_term {
@@ -2881,18 +2884,39 @@ impl Fts5Index {
                 cur = i_new;
                 coll
             };
+            let mut later: Result<()> = Ok(());
             if advanced {
-                self.multi_iter_advanced(ctx, mi, i_first, 1)?;
+                if let Err(e) = self.multi_iter_advanced(ctx, mi, i_first, 1) {
+                    if first_err.is_none() {
+                        return Err(e);
+                    }
+                    later = Err(e);
+                }
                 mi.set_eof();
                 cur = mi.first();
                 if mi.a_seg[cur].leaf.is_none() {
-                    return Ok(());
+                    return later.and(first_err.map_or(Ok(()), Err));
                 }
             }
-            if (!mi.b_skip_empty || mi.a_seg[cur].n_pos != 0)
-                && !self.multi_iter_is_deleted(ctx, mi)?
-            {
-                return self.set_outputs(ctx, mi, cur);
+            let deleted = match self.multi_iter_is_deleted(ctx, mi) {
+                Ok(d) => d,
+                Err(e) if first_err.is_none() => return Err(e),
+                Err(e) => {
+                    later = Err(e);
+                    true
+                }
+            };
+            if (!mi.b_skip_empty || mi.a_seg[cur].n_pos != 0) && !deleted {
+                let r = self.set_outputs(ctx, mi, cur);
+                return match (first_err, later, r) {
+                    (None, _, r) => r,
+                    (Some(_), _, Err(e)) => Err(e),
+                    (Some(_), Err(e), Ok(())) => Err(e),
+                    (Some(e), Ok(()), Ok(())) => Err(e),
+                };
+            }
+            if let Some(e) = first_err {
+                return Err(later.err().unwrap_or(e));
             }
             b_use_from = false;
         }

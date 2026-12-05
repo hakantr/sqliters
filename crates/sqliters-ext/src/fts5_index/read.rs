@@ -1278,7 +1278,8 @@ impl Fts5Index {
                 }
                 let n_tail = i64::from(a_merger[hh].iter.n_poslist) - i64::from(a_merger[hh].i_off);
                 // WRITEPOSLISTSIZE
-                if tmp.len() as i64 + n_tail > n_tmp - FTS5_DATA_ZERO_PADDING as i64 {
+                // (fts5_index.c:6554: `nTail<0` too; C sets the error unless rc is already set)
+                if n_tail < 0 || tmp.len() as i64 + n_tail > n_tmp - FTS5_DATA_ZERO_PADDING as i64 {
                     result = Err(self.corrupt_idx());
                     break 'outer;
                 }
