@@ -321,11 +321,11 @@ struct SqlJournalModeTransition {
 const MEMDB_DEFAULT_MAXSIZE: i64 = 1_073_741_824;
 
 pub struct Pager {
-    /// Budget shares of `Pager.pTmpSpace` (`sqlite3PagerSetPagesize()`: `sqlite3PageMalloc(
-    /// pageSize+8)`) and of `BtShared.pTmpSpace` (`lockBtree()`: `sqlite3PageMalloc(pageSize)`).
-    /// Both are page-size buffers the port does not keep as such; only the share is held. The
-    /// b-tree's is taken by the first write cursor (`allocateTempSpace()`, `btree.c:2903`).
-    tmp_guards: [sqliters_types::membudget::MemGuard; 2],
+    /// `Pager.pTmpSpace` (`sqlite3PagerSetPagesize()`: `sqlite3PageMalloc(pageSize+8)`,
+    /// `pager.c:3872`): the buffer `writeJournalHdr()` builds the journal header in.
+    /// `tmp_guard` is its budget share.
+    tmp_space: Vec<u8>,
+    tmp_guard: sqliters_types::membudget::MemGuard,
     vfs: Arc<dyn Vfs>,
     lock_geometry: LockGeometry,
     db_kind: DatabaseKind,
@@ -729,9 +729,10 @@ impl Pager {
         let mut candidate_header = DatabaseHeader::new_with_page_size(default_page_size);
         candidate_header.database_size_pages = 0;
 
-        let tmp_guards = [Self::charge_pager_tmp(candidate_header.page_size)?, Default::default()];
+        let tmp_guard = Self::charge_pager_tmp(candidate_header.page_size)?;
         Ok(Self {
-            tmp_guards,
+            tmp_space: vec![0u8; candidate_header.page_size as usize + 8],
+            tmp_guard,
             vfs,
             lock_geometry,
             db_kind,
@@ -1832,26 +1833,14 @@ impl Pager {
             .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))
     }
 
-    /// `allocateTempSpace()` (`btree.c:2903`): `BtShared.pTmpSpace`, taken by the first write
-    /// cursor; NOMEM when the allocation fails.
-    pub fn ensure_btree_tmp_space(&mut self) -> Result<()> {
-        use sqliters_types::membudget as mb;
-        if self.tmp_guards[1].bytes() == 0 {
-            self.tmp_guards[1] = mb::charge(self.header.page_size as usize, mb::Kind::Page)
-                .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?;
-        }
-        Ok(())
-    }
-
     fn pcache_sync_page_size(&mut self) {
         if self.cache.page_size() != self.header.page_size {
             // `sqlite3PagerSetPagesize()`: the new buffer is allocated before the old one is
             // freed; a failure keeps the old buffer (the pager reports NOMEM there).
             if let Ok(g) = Self::charge_pager_tmp(self.header.page_size) {
-                self.tmp_guards[0] = g;
+                self.tmp_space = vec![0u8; self.header.page_size as usize + 8];
+                self.tmp_guard = g;
             }
-            // (the b-tree's scratch buffer has the old size: the next write cursor takes one)
-            self.tmp_guards[1] = Default::default();
             self.release_mapped_pages();
             self.cache.set_page_size(self.header.page_size);
             self.transient_pin = 0;
@@ -2657,7 +2646,13 @@ impl Pager {
         }
         let page_size = self.header.page_size as usize;
         let n_header = page_size.min(hdr_sz);
-        let mut hdr = vec![0u8; n_header];
+        // `zHeader = pPager->pTmpSpace`; a buffer that failed to follow a page size change
+        // (NOMEM in sqlite3PagerSetPagesize) is replaced by a local one.
+        let mut hdr = std::mem::take(&mut self.tmp_space);
+        if hdr.len() < n_header {
+            hdr = vec![0u8; n_header];
+        }
+        hdr[..n_header].fill(0);
         if write_magic {
             hdr[0..8].copy_from_slice(&JOURNAL_MAGIC);
             hdr[8..12].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
@@ -2667,14 +2662,21 @@ impl Pager {
         hdr[20..24].copy_from_slice(&self.journal_sector_size.to_be_bytes());
         hdr[24..28].copy_from_slice(&self.header.page_size.to_be_bytes());
         let mut n_write = 0usize;
+        let mut rc = Ok(());
         while n_write < hdr_sz {
             if let Some(jfile) = self.journal_file.as_deref() {
-                jfile.write_at(&hdr, self.journal_off)?;
+                if let Err(e) = jfile.write_at(&hdr[..n_header], self.journal_off) {
+                    rc = Err(e);
+                    break;
+                }
             }
             self.journal_off += n_header as u64;
             n_write += n_header;
         }
-        Ok(())
+        if hdr.len() >= page_size + 8 {
+            self.tmp_space = hdr;
+        }
+        rc.map_err(Into::into)
     }
 
     /// `pager_write_pagelist`: writes the listed dirty pages (ascending page numbers) into the
@@ -5093,7 +5095,7 @@ impl Pager {
             let lock_pg = self.lock_byte_page();
             for gap_pg in (self.page_count + 1)..=pgno {
                 if gap_pg != lock_pg {
-                    self.cache_put(gap_pg, vec![0u8; ps], true);
+                    self.cache_put(gap_pg, vec![0u8; ps], true)?;
                 }
             }
             self.page_count = pgno;
@@ -5683,7 +5685,7 @@ impl Pager {
             let ps = pgsz_dest as usize;
             for gap_pg in (self.page_count + 1)..s_pgno {
                 if gap_pg != dest_lock_pg {
-                    self.cache_put(gap_pg, vec![0u8; ps], true);
+                    self.cache_put(gap_pg, vec![0u8; ps], true)?;
                 }
             }
             self.page_count = s_pgno;

@@ -189,7 +189,8 @@ fn value_text_register(arg: &crate::vdbemem::Mem) -> Option<Cow<'_, [u8]>> {
     }
     let mut input = arg.clone();
     if text_or_blob {
-        input.expand_blob();
+        // (a copy the port makes: C reads `n + nZero` of a zero blob without a buffer)
+        input.expand_blob_unbudgeted();
         input.flags |= MEM_STR;
         input.change_encoding(TextEncoding::Utf8 as u8);
     } else {
