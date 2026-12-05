@@ -1086,6 +1086,38 @@ impl Qrf<'_, '_> {
                                 // (sqlite3_column_text()) in the html encoding.
                                 self.encode_text(out, cstr(b));
                             }
+                            _ if self.spec.e_text == QRF_TEXT_CSV => {
+                                // feab0b7 qrfEncodeCsvBlob(): unquoted CSV output of a BLOB
+                                // cannot always be read back; quote it like text with the same
+                                // bytes, but keep zero bytes.
+                                let i_start = out.len();
+                                let n = b.len();
+                                let sep = self.col_sep.clone();
+                                let n_sep = sep.len();
+                                let mut quote = false;
+                                let mut i = 0;
+                                while i < n && !quote {
+                                    if QRF_CSV_QUOTE(b[i]) || (i + n_sep <= n && b[i..i + n_sep] == sep[..]) {
+                                        quote = true;
+                                    }
+                                    i += 1;
+                                }
+                                if !quote {
+                                    out.extend_from_slice(b);
+                                } else {
+                                    out.push(b'"');
+                                    for &c in b {
+                                        if c == b'"' {
+                                            out.push(b'"');
+                                        }
+                                        out.push(c);
+                                    }
+                                    out.push(b'"');
+                                }
+                                if self.spec.e_esc != QRF_ESC_OFF {
+                                    qrf_escape(self.spec.e_esc, out, i_start);
+                                }
+                            }
                             _ => {
                                 // qrfWrite(p); then the blob either goes straight to the
                                 // output (no escaping) or is appended and the whole buffer is
