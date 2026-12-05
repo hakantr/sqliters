@@ -1,6 +1,94 @@
 # Devir notu: btree-esit
 
-Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`).
+Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
+
+# 3. tur: F2.2 vdbe*.c commit denetimi (3.54.1 -> trunk, 60 commit) ve Y-26 btree kısmı
+
+Aralık `5752022..5af112c`, dosyalar `vdbe.c vdbeaux.c vdbemem.c vdbeblob.c vdbesort.c vdbeapi.c vdbevtab.c vdbeInt.h`, birleştirme dışı 60 commit. Yöntem: C farkı okunur; portta karşılığı aranır; davranış C CLI (`sqlite/bld/sqlite3`), C `testfixture` ve Rust CLI/`tclsuite` ile sınanır. Durum: `var` = portta zaten var, `port edildi` = bu turdaki commit, `özellik gelince` = C derleme seçeneği portta yok, `geçerli değil` = gerekçe, `kaldı` = neden.
+
+| C commit | Başlık | Durum |
+|---|---|---|
+| 617b873 | bytecode()/tables_used() kötüye kullanıma karşı sertleştirme | özellik gelince: `bytecode-vtab` (OZELLIKLER, F4.3); Rust CLI'de `bytecode`/`tables_used` yok |
+| 01c844d | Hazırlama sürerken DDL yok (`abort_due_to_schema_busy`, `db->pParse`) | kaldı: xBestIndex içinden iç içe `db eval` portta "reentrant call into active Connection" veriyor (bestindexH 17 alt test); önce iç içe yürütme (core, A10 alanı) gerek |
+| 91390e6 | `sqlite3VdbeSorterClose` veri yarışı | geçerli değil (Rust'ta paylaşımlı değişken yok, sahiplik) |
+| a950340 | EXPLAIN `OP_VCheck` P4_TABLEREF | var: `explain pragma integrity_check` VCheck satırı C ile aynı |
+| 2821eab | RETURNING'li UPDATE'lerde deyim işlemi sırası | var: returning1 98/98 |
+| 0345404 | TOOBIG yalnız deyim günlüğü yoksa tüm işlemi geri alır | var: core lib.rs "special errors" (`ErrorCode::TooBig`), table.test 96/96 |
+| ad110ce | `SQLITE_OmitStmtJrnl` testctrl biti | var: codegen consts.rs, vdbeaux.rs |
+| 52acf77 | STRICT satır hatasında deyimi geri al (`sqlite3MayAbort`) | var: codegen insert.rs |
+| a0fc633 | TOOBIG özel hata | var: 0345404 ile aynı yerde |
+| 84a04f9 | BUSY'de açık kalan deyim işlemi | var: busy.test 21/21 |
+| 581417a | OP_Affinity P5, IntReal | var: vdbe.rs; intreal.test 62/62 |
+| 795e28a | reprepare sonrası expmask/smimask | var: reprepare.test 42/42 (port programı bütünüyle değiştiriyor) |
+| 26419bd | yorum, VDBE coverage | geçerli değil |
+| 9b61dde | `vdbeProgramOpensWriter` koşul sırası | var (davranışsız); codegen ddl.rs OP_NoWriter |
+| b0d4fd0 | OP_NoWriter, `sqlite3VdbeOtherWriter` | port edildi (blob kısmı): `ad38c5c1`. OP_NoWriter/codegen vardı; açık incrblob yazma tutamağı "çalışan deyim" sayılmıyordu (incrblob3-10.x) |
+| 812ef7c | transient binding sonlandırma taşması | geçerli değil (C int taşması) |
+| 9e7e99e | OP_MakeRecord `serial_type` u64 | geçerli değil (varsayılan MAX_LENGTH 1e9: u32 taşmaz) |
+| 5f5624c | `Vdbe.expired` bit alanı -> u8 | geçerli değil |
+| 689ad79 | affinity'de "Inf" kabul edilmez | var: value.rs; probe C ile aynı |
+| 7c7c4ef | -0.0 REAL sütunda +0.0 olmaz | var: negzero.sql, nan.test 47/47 |
+| a837fbd | incrblob yazma: kısmi indeks WHERE sütunu | port edildi: `ad38c5c1` (blob.rs; incrblob3-9.x) |
+| ee31b82 | ON CONFLICT çok satırlı INSERT bozulması | var: vdbe.rs; misc003.sql |
+| 83a2765 | özyinelemeli tetikleyici/FK için deyim günlüğü | var: codegen trigger.rs, window.rs |
+| cb6a35b | ROLLBACK sonrası incrblob iletisi | var: 2. tur `0d3d1da6` |
+| b4b5ba2 | incrblob ROLLBACK sonrası kurtarma | var: 2. tur `0d3d1da6` |
+| 00658c7 | DEFAULT CAST önce `type`, sonra sütun affinity | var: build_tab.rs; misc002.sql |
+| e0b8a4a | aggregate/window/vtab için may-abort | var: codegen window.rs, wherecode.rs |
+| 695a96e | CAST(.. AS NUMERIC) ön ek | var: fp.rs; cast.test 136/136 |
+| bf331a4 | çift gösterimli değer (MEM_Int+MEM_Str) | var: misc001.sql 200.x geçer |
+| b1f0aa4 | OP_SeekRowid çift gösterimli değer | var: misc001.sql geçer |
+| b739568 | OP_IfNullRow `p3>0` | port edildi: `abb65e00` |
+| 578f753 | DROP COLUMN, başka okuyucu varken SQLITE_LOCKED | var: codegen alter.rs; alterdropcol3 12/12 |
+| 1e51465 | DISPOSAL_NOTIFIER'dan sqlite3_context | özellik gelince: `SQLITE_DISPOSAL_NOTIFIER` (wasm bağları için; OZELLIKLER'de yok) |
+| 3044c8b | tables_used(): DROP/truncate | özellik gelince: `bytecode-vtab` |
+| 9e2a308 | DISPOSAL_NOTIFIER sqlite3_context | özellik gelince (1e51465 ile aynı) |
+| 98ddcd3 | DISPOSAL_NOTIFIER kanıt-kavram | özellik gelince (aynı) |
+| 802f993 | RCE'de kendine başvuru tablosu dış birleşimin boş tarafında: OP_Stale, OP_NullRow sahte imleç | port edildi: `abb65e00` |
+| fdae0f5 | salt okunur veritabanında tetikleyici ayrıştırılmaz | port edildi: `406f680a` |
+| aa20b91 | şema temizlenince onu kullanan her deyimi sona erdir | kaldı: port şemaları `SchemaInstanceId` ile sayıyor, C'nin `bPendingSchemaReset`/`sqlite3ExpireStmtsUsingSchema` düzeneği yok; schemareset.test `tryeval` ister (iç içe yazma yok) |
+| 51dcf20 | etkin deyimlerde şema sıfırlama | kaldı (aa20b91 ile aynı küme) |
+| 06e89d6 | çerez uyuşmazlığında izin verici sıfırlama | kaldı (aynı küme) |
+| 37623e8 | sıfırlamayı denetleme | kaldı (aynı küme) |
+| 9b3f957 | kök sayfayı çerezden önce sil | kaldı (aynı küme; build.c tarafı F2.1) |
+| f7564c5 | bekleyen sıfırlamada reprepare sınırı | kaldı (aynı küme; `sqlite3_step` içi `bPendingSchemaReset` portta yok) |
+| 4303eaf | OP_MakeRecord int taşması | geçerli değil |
+| ac308db | `tSerial` geri alındı | geçerli değil |
+| 2692a56 | Insert `loc=0` (btree) + vdbeapi `bPendingSchemaReset` | btree parçası 2. tur `d92d2c4f`; vdbeapi parçası kaldı (aa20b91 kümesi) |
+| 005a586 | bekleyen şema sıfırlaması (`nVdbeActive==0`) | kaldı (aynı küme) |
+| 42c9401 | `tSerial` | geçerli değil |
+| 5285494 | `sqlite3_bind_value` BOM'u silmez | var: UTF-16 BOM probları C ile aynı (metin bayt+kodlama; ENC_KEEPBOM karşılığı gereksiz); API'de `bind_value` yok |
+| 0bb1247 | zeroblob UTF-16 metne çevrilince | var: zeroblob-14.2..14.12; 14.13/15.13 `sqlite3_bind_zeroblob64` Tcl komutu eksik (test düzeneği) |
+| de805a8 | preupdate_old güvenlik payı | geçerli değil (sınır denetimli okuma, taşma yok); preupdate dalı `session` |
+| 7f91834 | `sqlite3VdbeMemFromBtree` 8 bayt payı | var: sınır dışı okuma 0 döner |
+| ac429ff | indeks aramada -9223372036854775808.0 | var: tkt3922 8/8; probe C ile aynı |
+| 23b355f | `sqlite3_stmt_explain` reprepare hatası | kaldı: `sqlite3_stmt_explain` API'si portta yok |
+| 12b80e7 | TEXT sütuna REAL varsayılan | var: alter4-12.x geçer (alter4 63/63) |
+| 78793be | `sqlite3_clear_bindings` gereksiz reprepare yapmaz | port edildi: `33e0d6ec` (core lib.rs `clear_bindings_expires`) |
+| 7fd436e | UTF-16 BOM sütun önbelleği | var: probe C ile aynı |
+| ef3e33c | DEFAULT BLOB veritabanı kodlaması | var: enc-15.0 geçer |
+| 349d143 | ağaç izleyici (tree-tracker) optimizasyonu | var: codegen where_.rs, wherecode.rs |
+
+**Sayım (60):** var 30 · port edildi 6 (b0d4fd0 ve a837fbd `ad38c5c1`; 802f993 ve b739568 `abb65e00`; 78793be `33e0d6ec`; fdae0f5 `406f680a`) · özellik gelince 5 (617b873, 3044c8b bytecode-vtab; 1e51465, 9e2a308, 98ddcd3 DISPOSAL_NOTIFIER) · geçerli değil 9 · kaldı 10 (01c844d; şema sıfırlama kümesi aa20b91 51dcf20 06e89d6 37623e8 9b3f957 f7564c5 005a586; 2692a56 vdbeapi yarısı, btree yarısı 2. turda yapıldı; 23b355f). Tabloda 2692a56 tek satır; sayımda "kaldı" altında.
+
+Y-26 btree kısmı: `e2b1a3e8` (sqlite3BtreeInsert nFree + karşılaştırma kuyruğu; fts5corrupt3-77.1/82.2/82.3 C ile eşit). Test düzeneği: `eda2b03c` (`sqlite3_bind_zeroblob64`, `test_zeroblob`).
+
+**Doğrulama:** `btree-c-f22c` (146 dosya: corrupt*, btree*, insert*, index*, rowid*, without*, upsert*, delete*, update*, vacuum*, incrvacuum*, autovacuum*, e_*, fts5corrupt*, rtree) d23 ile karşılaştırıldı: hiçbir dosya kötüleşmedi; fts5corrupt5/7/9/B/C iyileşti. fts5corrupt3'te 35.1, 59.1, 70.x, 74.1, 75.1 d23'te geçiyordu ama bugünkü `tek-c-yolu` ikilisinde de düşüyor (bu işin değişikliği değil; d23'ten sonra gelen kayma, koordinatör bakmalı). Geniş aile koşusu `btree-c-f22d` (select/where/with/cte/trigger/bind/capi/schema/alter/misc/tkt/expr/func, 406 dosya) not yazılırken sürüyordu; sonuç `target/c-ref-runs/btree-c-f22d.tsv`, d23'e karşı bakılır.
+
+**Kalan (öncelik sırasıyla):**
+1. İç içe yürütme (xBestIndex/işlev içinden DDL ve yazma) + `bPendingSchemaReset`: 01c844d ve şema sıfırlama kümesi (bestindexH, schemareset, misc003/004 tryeval). Core (A10) alanı.
+2. corruptI-3.2: C, sayfa başlığı bozuk (`isInit`) tabloya INSERT'i kabul ediyor; Rust `bc_page_meta` (btcursor.rs) `corrupt()` veriyor. Sonra pcacheleak-2.0, corruptN-4.2/7.x, corruptL-14.2.
+3. incrblob3-7.2: blob açma yolunda xAccess (sıcak günlük) yoklaması yok; `Blob::open` C'deki gibi 50 kez değil 1 kez yeniden deniyor (core şema yükleme).
+4. `sqlite3_stmt_explain` API'si; `bytecode`/`tables_used` (F4.3).
+5. misc004 1211/1221: var olmayan super-journal'ı anan sıcak günlük PERSIST/TRUNCATE kipinde kesilmiyor (pager; incelenmedi). misc001-420: Rust " - incomplete input" ekliyor (prepare.c, F2.1/core). `.testctrl fp_digits` (shell). zeroblob.test: `sqlite3_max_blobsize` değişkeni. enc-11.2: Tcl geçersiz UTF-8 çözümü (düzenek).
+6. F2.1 (codegen trunk farkları) başlanmadı.
+
+Birleştirme notu: `33e0d6ec` core `lib.rs`'e (A10 dosyası) küçük bir parça ekler (`clear_bindings_expires`); `406f680a` `schema.rs` `load_inner`'a. `session` dalı OP_Insert/OP_Delete'a dokunur; bu turdaki vdbe.rs değişikliği yalnız OP_NullRow/OP_IfNullRow'da, çakışmaz.
+
+
+
+
+---
 
 # 2. tur: F2.3 depolama commit denetimi (3.54.1 -> trunk, 44 commit)
 

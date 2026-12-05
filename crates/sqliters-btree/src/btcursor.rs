@@ -81,6 +81,12 @@ pub trait IdxKeyCompare {
     /// `xRecordCompare(nKey1, pKey1, pIdxKey)`: <0, 0, >0 as the cell key is less than, equal
     /// to or greater than the search key.
     fn compare(&mut self, cell_key: &[u8]) -> i32;
+    /// [`compare`](Self::compare) for a cell key of `n_key` bytes that starts `page_tail`, the
+    /// rest of the b-tree page from the start of the key. C reads past the end of a corrupt
+    /// record into the page that follows it, so the result can depend on those bytes.
+    fn compare_on_page(&mut self, page_tail: &[u8], n_key: usize) -> i32 {
+        self.compare(&page_tail[..n_key])
+    }
     /// `sqlite3VdbeRecordCompare` (the general comparator, used for keys read from overflow
     /// pages).
     fn compare_general(&mut self, cell_key: &[u8]) -> i32 {
@@ -1042,11 +1048,11 @@ impl Btree {
             return Ok(99);
         }
         let mut n_cell = usize::from(d[cell]);
-        let payload = if n_cell <= usize::from(m.max1byte_payload) {
+        let (start, n_key) = if n_cell <= usize::from(m.max1byte_payload) {
             if cell + n_cell >= d.len() {
                 return Ok(99);
             }
-            &d[cell + 1..cell + 1 + n_cell]
+            (cell + 1, n_cell)
         } else if d[cell + 1] & 0x80 == 0 && {
             n_cell = ((n_cell & 0x7f) << 7) + usize::from(d[cell + 1]);
             n_cell <= usize::from(m.max_local)
@@ -1054,11 +1060,11 @@ impl Btree {
             if cell + n_cell >= d.len() {
                 return Ok(99);
             }
-            &d[cell + 2..cell + 2 + n_cell]
+            (cell + 2, n_cell)
         } else {
             return Ok(99);
         };
-        let order = key.compare(payload);
+        let order = key.compare_on_page(&d[start..], n_key);
         key.check_callback_error()?;
         Ok(order)
     }
@@ -1119,7 +1125,7 @@ impl Btree {
                             cur.info.n_size = 0;
                             return Err(corrupt());
                         }
-                        Some(key.compare(&d[cell + 1..cell + 1 + n_cell]))
+                        Some(key.compare_on_page(&d[cell + 1..], n_cell))
                     } else if d[cell + 1] & 0x80 == 0
                         && {
                             n_cell = ((n_cell & 0x7f) << 7) + usize::from(d[cell + 1]);
@@ -1127,7 +1133,7 @@ impl Btree {
                         }
                         && cell + n_cell < d.len()
                     {
-                        Some(key.compare(&d[cell + 2..cell + 2 + n_cell]))
+                        Some(key.compare_on_page(&d[cell + 2..], n_cell))
                     } else {
                         None
                     }

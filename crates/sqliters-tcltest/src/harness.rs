@@ -426,6 +426,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_bind_text", "sqlite3_bind_text"),
     ("sqlite3_bind_blob", "sqlite3_bind_blob"),
     ("sqlite3_bind_zeroblob", "sqlite3_bind_zeroblob"),
+    ("sqlite3_bind_zeroblob64", "sqlite3_bind_zeroblob64"),
     ("sqlite3_bind_value_from_select", "sqlite3_bind_value_from_select"),
     ("sqlite3_bind_text16", "sqlite3_bind_text16"),
     (
@@ -1691,6 +1692,12 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
             }
         });
     }
+    // test_func.c test_zeroblob(N): sqlite3_result_zeroblob(context, sqlite3_value_int(N)),
+    // which does not range-check N the way zeroblob() does (a negative N is an empty blob)
+    let _ = conn.create_scalar_function("test_zeroblob", 1, FunctionFlags::NONE, |args| {
+        let n = args[0].value.to_integer_lossy() as i32;
+        Ok(Value::Blob(vec![0u8; n.max(0) as usize]).into())
+    });
     // test_func.c test_getsubtype(V): sqlite3_result_int(context, sqlite3_value_subtype(V))
     let _ = conn.create_scalar_function("test_getsubtype", 1, FunctionFlags::NONE, |args| {
         Ok(Value::Integer(i64::from(args[0].subtype)).into())
@@ -3887,6 +3894,7 @@ fn dispatch_host_builtin(
         "sqlite3_bind_text" => cmd_bind_scalar(host, "text", args),
         "sqlite3_bind_blob" => cmd_bind_scalar(host, "blob", args),
         "sqlite3_bind_zeroblob" => cmd_bind_scalar(host, "zeroblob", args),
+        "sqlite3_bind_zeroblob64" => cmd_bind_scalar(host, "zeroblob64", args),
         "sqlite3_bind_value_from_select" => cmd_bind_value_from_select(host, args),
         "sqlite3_bind_text16" => cmd_bind_text16(host, args),
         "sqlite3_bind_parameter_count" => cmd_bind_param_count(host, args),
@@ -8962,6 +8970,17 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
             let len = n.max(0) as usize;
             Value::Blob(vec![0u8; len])
         }
+        "zeroblob64" => {
+            // test1.c test_bind_zeroblob64(): Tcl_GetWideIntFromObj(), then
+            // sqlite3_bind_zeroblob64() whose SQLITE_TOOBIG is the Tcl error message
+            let n = parse_tcl_int(args[2].trim()).ok_or_else(|| {
+                TclControl::Error(format!("expected integer but got \"{}\"", args[2]))
+            })?;
+            if n > sqliters_types::limits::SQLITE_MAX_LENGTH as i64 {
+                return Err(TclControl::Error("SQLITE_TOOBIG".to_string()));
+            }
+            Value::Blob(vec![0u8; n.max(0) as usize])
+        }
         _ => Value::Null,
     };
 
@@ -8991,7 +9010,7 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
             ErrorCode::Range,
             "column index out of range".to_string(),
         ))
-    } else if kind == "zeroblob" {
+    } else if kind == "zeroblob" || kind == "zeroblob64" {
         let n = val.as_bytes().map_or(0, <[u8]>::len);
         rec.stmt.bind_zeroblob(idx_raw as usize, n).map(|_| ())
     } else {

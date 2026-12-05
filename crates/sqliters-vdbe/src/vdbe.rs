@@ -4626,7 +4626,10 @@ impl Vdbe {
                     if let Some(c) = self.ap_csr[op.p1 as usize].as_deref()
                         && c.null_row
                     {
-                        self.a_mem[op.p3 as usize].set_null();
+                        // trunk b739568: "if( pOp->p3>0 ) sqlite3VdbeMemSetNull(aMem + pOp->p3);"
+                        if op.p3 > 0 {
+                            self.a_mem[op.p3 as usize].set_null();
+                        }
                         jump!(op.p2);
                     }
                 }
@@ -6513,6 +6516,12 @@ impl Vdbe {
                     c.cache_status = CACHE_STALE;
                     if c.e_cur_type == CURTYPE_BTREE {
                         c.cur.clear_cursor();
+                    } else if c.e_cur_type == CURTYPE_PSEUDO && c.seek_result > 0 {
+                        // trunk 802f993: the register that holds the pseudo-cursor's record
+                        // gets the record of one NULL column (static nullRecord[] = {2, 0})
+                        c.null_row = true;
+                        let reg = c.seek_result as usize;
+                        self.a_mem[reg].set_blob(&[0x02, 0x00]);
                     }
                 }
 

@@ -280,10 +280,17 @@ impl<'a> UnpackedRecord<'a> {
     /// `xRecordCompare(nKey1, pKey1, pPKey2)` with the selected comparator.
     #[inline]
     pub fn x_record_compare(&mut self, key1: &[u8]) -> i32 {
+        self.x_record_compare_n(key1, key1.len())
+    }
+
+    /// `xRecordCompare(nKey1, pKey1, pPKey2)` for a record of `n_key1` bytes in `key1`, which
+    /// may continue past it (a record that is on a b-tree page).
+    #[inline]
+    pub fn x_record_compare_n(&mut self, key1: &[u8], n_key1: usize) -> i32 {
         match self.x_compare {
-            RecordCompare::General => sqlite3_vdbe_record_compare_with_skip(key1, self, false),
-            RecordCompare::Int => vdbe_record_compare_int(key1, self),
-            RecordCompare::String => vdbe_record_compare_string(key1, self),
+            RecordCompare::General => sqlite3_vdbe_record_compare_with_skip_n(key1, n_key1, self, false),
+            RecordCompare::Int => vdbe_record_compare_int_n(key1, n_key1, self),
+            RecordCompare::String => vdbe_record_compare_string_n(key1, n_key1, self),
         }
     }
 }
@@ -292,6 +299,10 @@ impl IdxKeyCompare for UnpackedRecord<'_> {
     #[inline]
     fn compare(&mut self, cell_key: &[u8]) -> i32 {
         self.x_record_compare(cell_key)
+    }
+    #[inline]
+    fn compare_on_page(&mut self, page_tail: &[u8], n_key: usize) -> i32 {
+        self.x_record_compare_n(page_tail, n_key)
     }
     #[inline]
     fn compare_general(&mut self, cell_key: &[u8]) -> i32 {
@@ -346,7 +357,20 @@ pub fn sqlite3_vdbe_record_unpack(key_info: &KeyInfoRt, key: &[u8], max_field: u
 
 /// `sqlite3VdbeRecordCompareWithSkip(nKey1, pKey1, pPKey2, bSkip)`
 pub fn sqlite3_vdbe_record_compare_with_skip(a_key1: &[u8], p: &mut UnpackedRecord<'_>, b_skip: bool) -> i32 {
-    let n_key1 = a_key1.len() as u32;
+    sqlite3_vdbe_record_compare_with_skip_n(a_key1, a_key1.len(), p, b_skip)
+}
+
+/// [`sqlite3_vdbe_record_compare_with_skip`] for a record of `n_key1` bytes that lies in
+/// a longer buffer. C reads the bytes of a corrupt record that follow `nKey1` (the rest of
+/// the page for a record that is on a b-tree page) without a bounds check, so the result
+/// of comparing a corrupt record depends on them.
+pub fn sqlite3_vdbe_record_compare_with_skip_n(
+    a_key1: &[u8],
+    n_key1: usize,
+    p: &mut UnpackedRecord<'_>,
+    b_skip: bool,
+) -> i32 {
+    let n_key1 = n_key1 as u32;
     let mut d1: u32;
     let mut i: usize;
     let sz_hdr1: u32;
@@ -525,6 +549,11 @@ pub fn sqlite3_vdbe_record_compare_with_skip(a_key1: &[u8], p: &mut UnpackedReco
 
 /// `vdbeRecordCompareInt`
 pub fn vdbe_record_compare_int(key1: &[u8], p: &mut UnpackedRecord<'_>) -> i32 {
+    vdbe_record_compare_int_n(key1, key1.len(), p)
+}
+
+/// [`vdbe_record_compare_int`] for a record of `n_key1` bytes in a longer buffer.
+pub fn vdbe_record_compare_int_n(key1: &[u8], n_key1: usize, p: &mut UnpackedRecord<'_>) -> i32 {
     let a_key = usize::from(byte(key1, 0) & 0x3f);
     let serial_type = u32::from(byte(key1, 1));
     let lhs: i64 = match serial_type {
@@ -532,7 +561,7 @@ pub fn vdbe_record_compare_int(key1: &[u8], p: &mut UnpackedRecord<'_>) -> i32 {
         8 | 9 => i64::from(serial_type) - 8,
         // This case could be removed without changing the results of running this code.
         // Including it causes gcc to generate a faster switch statement.
-        _ => return sqlite3_vdbe_record_compare_with_skip(key1, p, false),
+        _ => return sqlite3_vdbe_record_compare_with_skip_n(key1, n_key1, p, false),
     };
     let v = p.u_i;
     if v > lhs {
@@ -541,7 +570,7 @@ pub fn vdbe_record_compare_int(key1: &[u8], p: &mut UnpackedRecord<'_>) -> i32 {
         i32::from(p.r2)
     } else if p.n_field > 1 {
         // The first fields of the two keys are equal. Compare the trailing fields.
-        sqlite3_vdbe_record_compare_with_skip(key1, p, true)
+        sqlite3_vdbe_record_compare_with_skip_n(key1, n_key1, p, true)
     } else {
         // The first fields of the two keys are equal and there are no trailing fields.
         // Return pPKey2->default_rc in this case.
@@ -552,7 +581,12 @@ pub fn vdbe_record_compare_int(key1: &[u8], p: &mut UnpackedRecord<'_>) -> i32 {
 
 /// `vdbeRecordCompareString`
 pub fn vdbe_record_compare_string(a_key1: &[u8], p: &mut UnpackedRecord<'_>) -> i32 {
-    let n_key1 = a_key1.len() as i32;
+    vdbe_record_compare_string_n(a_key1, a_key1.len(), p)
+}
+
+/// [`vdbe_record_compare_string`] for a record of `n_key1` bytes in a longer buffer.
+pub fn vdbe_record_compare_string_n(a_key1: &[u8], n_key1: usize, p: &mut UnpackedRecord<'_>) -> i32 {
+    let n_key1 = n_key1 as i32;
     let mut serial_type = i32::from(byte(a_key1, 1) as i8);
     loop {
         if serial_type < 12 {
@@ -586,7 +620,7 @@ pub fn vdbe_record_compare_string(a_key1: &[u8], p: &mut UnpackedRecord<'_>) -> 
             let res = n_str - pn;
             if res == 0 {
                 if p.n_field > 1 {
-                    sqlite3_vdbe_record_compare_with_skip(a_key1, p, true)
+                    sqlite3_vdbe_record_compare_with_skip_n(a_key1, n_key1 as usize, p, true)
                 } else {
                     p.eq_seen = true;
                     i32::from(p.default_rc)
