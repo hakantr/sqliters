@@ -35,11 +35,8 @@ enum PrepareBindings<'a> {
 
 struct CgenHost<'a> {
     bindings: PrepareBindings<'a>,
-    /// `db->xAuth`: the connection's authorizer, through the memo of the statement being
-    /// prepared (see [`AuthMemo`]) or, for a statement a running one prepares, directly
-    authorizer: Option<(&'a crate::driver::AuthorizerSlot, Option<Arc<AuthMemo>>)>,
-    /// the number of authorizer calls of this run of the generator
-    auth_seq: std::cell::Cell<usize>,
+    /// `db->xAuth`: the connection's authorizer
+    authorizer: Option<&'a crate::driver::AuthorizerSlot>,
     functions: &'a FunctionRegistry,
     collations: &'a CollationRegistry,
     db_set: &'a crate::db_set::DatabaseSet,
@@ -383,15 +380,10 @@ impl Host for CgenHost<'_> {
         z_arg3: Option<&str>,
         z_auth_context: Option<&str>,
     ) -> i32 {
-        let Some((slot, memo)) = &self.authorizer else {
+        let Some(slot) = &self.authorizer else {
             return 0;
         };
-        let k = self.auth_seq.get();
-        self.auth_seq.set(k + 1);
-        match memo {
-            Some(memo) => memo.call(slot, k, code, [z_arg1, z_arg2, z_arg3, z_auth_context]),
-            None => slot.call(code, z_arg1, z_arg2, z_arg3, z_auth_context),
-        }
+            slot.call(code, z_arg1, z_arg2, z_arg3, z_auth_context)
     }
 
     fn pragma_function_list(&self) -> Option<Vec<Vec<Value>>> {
@@ -1181,8 +1173,7 @@ pub(crate) fn prepare_nested(
     let quiet = C_QUIET.with(|c| c.replace(true));
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        authorizer: st.authorizer.map(|a| (a, None)),
-        auth_seq: std::cell::Cell::new(0),
+        authorizer: st.authorizer,
         functions,
         collations,
         db_set: st.db_set,
@@ -1231,8 +1222,7 @@ pub(crate) fn run_alter_function(
     use sqliters_vdbe::vdbemem::Mem;
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        authorizer: st.authorizer.map(|a| (a, None)),
-        auth_seq: std::cell::Cell::new(0),
+        authorizer: st.authorizer,
         functions,
         collations,
         db_set: st.db_set,
@@ -1340,8 +1330,7 @@ pub(crate) fn run_init_check(
 ) -> Option<(i32, Option<String>)> {
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        authorizer: st.authorizer.map(|a| (a, None)),
-        auth_seq: std::cell::Cell::new(0),
+        authorizer: st.authorizer,
         functions,
         collations,
         db_set: st.db_set,
@@ -1375,9 +1364,9 @@ fn c_prepare_probe(
     let temp = take_c_temp_opened();
     let rowest = take_c_rowest_clamped();
     let quiet = C_QUIET.with(|c| c.replace(true));
-    let (result, _, reads_schema) = c_prepare_impl(
+    let (result, _, reads_schema) = without_authorizer(|| c_prepare_impl(
         inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, functions,
-    );
+    ));
     C_QUIET.with(|c| c.set(quiet));
     C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
     C_TEMP_OPENED.with(|c| c.set(temp));
@@ -1401,8 +1390,7 @@ fn c_prepare_impl(
     let host = CgenHost {
         bindings,
         authorizer: (!C_NO_AUTHORIZER.with(std::cell::Cell::get))
-            .then(|| (&inner.authorizer, Some(Arc::clone(&inner.c_auth_memo)))),
-        auth_seq: std::cell::Cell::new(0),
+            .then_some(&inner.authorizer),
         functions,
         collations: &inner.collations,
         db_set: &inner.db_set,
@@ -1448,17 +1436,10 @@ fn c_prepare_impl(
     }
     let (mut r, tail) = sqliters_codegen::prepare_tail(db, sql);
     // (a panicking authorizer: the prepare fails with the panic, not "authorizer malfunction")
-    if let Some((slot, _)) = &host.authorizer
+    if let Some(slot) = &host.authorizer
         && let Some(e) = slot.panic_error()
     {
         r = PrepareResult::Error { code: e.extended_code, message: e.message, offset: -1 };
-    }
-    // (the generator decided the statement with the authorizer's answers: the core does not
-    // ask the authorizer again)
-    if let Some((_, Some(memo))) = &host.authorizer
-        && matches!(r, PrepareResult::Program(_) | PrepareResult::Error { .. })
-    {
-        memo.decided.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     (r, tail, host.schema_loaded.get())
 }
@@ -1469,7 +1450,6 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         authorizer: None,
-        auth_seq: std::cell::Cell::new(0),
         functions: ctx.current_functions,
         collations: ctx.collations,
         db_set: ctx.db_set,
@@ -1511,7 +1491,6 @@ pub(crate) fn prepare_nested_pragma_program_with(
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         authorizer: None,
-        auth_seq: std::cell::Cell::new(0),
         functions: ctx.current_functions,
         collations: ctx.collations,
         db_set: ctx.db_set,
@@ -1582,45 +1561,6 @@ pub(crate) fn prepare_nested_pragma_program_with(
     match result {
         PrepareResult::Program(program) => Some(program),
         _ => None,
-    }
-}
-
-/// The authorizer calls (`db->xAuth`) the generator made while one statement was prepared.
-/// C prepares a statement once; the port runs the generator for it more than once (error
-/// probes, pragma helpers, the program the machine runs - also at the first step). Each run
-/// counts its calls; a call that repeats the call made at the same position before gets the
-/// recorded answer, so the application sees each of C's calls once.
-#[derive(Default)]
-pub(crate) struct AuthMemo {
-    #[allow(clippy::type_complexity)]
-    calls: std::sync::Mutex<Vec<(i32, [Option<String>; 4], i32)>>,
-    /// A run of the generator for this statement ended with a program or a C error: the
-    /// engine's own authorizer walk does not run.
-    pub(crate) decided: std::sync::atomic::AtomicBool,
-}
-
-impl AuthMemo {
-    /// `db->xAuth(...)` through the memo: call number `k` of the current generator run.
-    fn call(
-        &self,
-        slot: &crate::driver::AuthorizerSlot,
-        k: usize,
-        code: i32,
-        args: [Option<&str>; 4],
-    ) -> i32 {
-        let key: [Option<String>; 4] = args.map(|a| a.map(str::to_owned));
-        let mut calls = self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((c, a, rc)) = calls.get(k)
-            && *c == code
-            && *a == key
-        {
-            return *rc;
-        }
-
-        let rc = slot.call(code, args[0], args[1], args[2], args[3]);
-        calls.truncate(k);
-        calls.push((code, key, rc));
-        rc
     }
 }
 
