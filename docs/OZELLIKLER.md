@@ -37,7 +37,7 @@ Her profil, aynı `-D` bayraklarıyla derlenmiş bir C referansıyla eşleşir. 
 | Profil | İçerik | C karşılığı |
 |---|---|---|
 | `default` | C kütüphanesinin bayraksız varsayılanı: bütün OMIT-feature'ları açık, ENABLE'lar kapalı | `gcc sqlite3.c` (bayraksız) → `target/sqlite-ref/sqlite3` |
-| `cli-ref` | `default` + `fts5 rtree dbstat-vtab math-functions` | `target/sqlite-ref/sqlite3_ext` |
+| `cli-ref` | `default` + `dbpage-vtab fts5 rtree dbstat-vtab math-functions` (`sqliters-cli`'nin varsayılan feature'ı; `--no-default-features` = `default`) | `target/sqlite-ref/sqlite3_ext` |
 | `configure-cli` | `./configure && make sqlite3` seçenekleri (FTS3/4, RTREE, DBPAGE/DBSTAT/STMT/BYTECODE vtab, EXPLAIN_COMMENTS, OFFSET_SQL_FUNC, PERCENTILE, UNKNOWN_SQL_FUNCTION, STRICT_SUBTYPE, DQS=0, HAVE_ZLIB) | `sqlite/bld/sqlite3` |
 | `testfixture` | `configure --all --debug --memsys5` seçenekleri | `target/sqlite-ref/testfixture` |
 | `full` | Taşınabilir bütün ENABLE'lar | eşleşen `-D` listesiyle elle derlenen C |
@@ -81,7 +81,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `OFFSET_SQL_FUNC` | `offset-sql-func` | 6 | doğrulanacak | `sqlite_offset()` |
 | `UNKNOWN_SQL_FUNCTION` | `unknown-sql-function` | 8 | yok | |
 | `NORMALIZE` | `normalize` | 14 | yok | `sqlite3_normalized_sql` |
-| `MATH_FUNCTIONS` | `math-functions` | 5 | var | |
+| `MATH_FUNCTIONS` | `math-functions` | 5 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | `ceil`…`pi` (func.c:3587): kapalıyken `BUILTIN_FUNCS` girdileri `sqliters-codegen/src/builtin_gate.rs` ile elenir (bağlama, `pragma_function_list`, `no such function`). `PRAGMA compile_options`'ta `ENABLE_MATH_FUNCTIONS` yalnız açıkken |
 | `PERCENTILE` | `percentile` | 4 | var | |
 | `COLUMN_METADATA` | `column-metadata` | 13 | kısmi | sanal tablolar eksik |
 | `EXPLAIN_COMMENTS` | `explain-comments` | 18 | yok | testfixture'da açık; `EXPLAIN` çıktısı değişir |
@@ -92,15 +92,15 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 
 | C seçeneği / modül | Cargo | C blok | Durum | Not |
 |---|---|---|---|---|
-| `FTS5` (`ext/fts5`) | `fts5` | 6 | var | yazma/okuma yolu portları (H5/H7) |
-| `RTREE` (`ext/rtree`) | `rtree` | 8 | var | H4 portu |
+| `FTS5` (`ext/fts5`) | `fts5` | 6 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | yazma/okuma yolu portları (H5/H7). Kapalıyken `fts5`/`fts5vocab` modülleri ve `fts5`, `fts5_source_id`, `fts5_locale`, `fts5_insttoken`, `fts5_get_locale`, `highlight`, `bm25` (`snippet` FTS3 açıksa yine) kaydedilmez (`sqlite3BuiltinExtensions`, main.c:50) |
+| `RTREE` (`ext/rtree`) | `rtree` | 8 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | H4 portu. Kapalıyken `rtree`/`rtree_i32` modülleri ve `rtreenode`/`rtreedepth`/`rtreecheck` kaydedilmez |
 | `GEOPOLY` | `geopoly` | 5 | yok | yalnız ad listesinde geçiyor |
 | `FTS3`, `FTS4` (+`FTS3_PARENTHESIS`, `FTS3_TOKENIZER`; `fts3tokenize`, `fts4aux`) | `fts3`, `fts4`, `fts3-parenthesis`, `fts3-tokenizer` | 31 | var (Cargo feature; `default` ve `cli-ref` kapalı) | ext/fts3 portu (`sqliters-ext/src/fts3`): modül, segment yazıcı/okuyucu, ifade çözümleyici, matchinfo/snippet/offsets/optimize, fts3tokenize, fts4aux, ertelenmiş token'lar. `sqliters-types` özellikleri `PRAGMA compile_options`'a `ENABLE_FTS3`, `ENABLE_FTS3_PARENTHESIS`, `ENABLE_FTS3_TOKENIZER`, `ENABLE_FTS4` olarak yazar; modüller ve fonksiyonlar yalnız açıkken kaydedilir. Test ikilileri (tclsuite) testfixture gibi FTS3+FTS4 ile başlar (çalışma anında, `dbpage-vtab` gibi; böylece `cargo test --workspace` özellik birleşmesi kütüphaneyi değiştirmez). CLI: `cargo build -p sqliters-cli --features fts3,fts4` |
 | `SESSION` (`ext/session`) | `session` | 6 | yok | changeset/patchset, sqldiff |
 | `PREUPDATE_HOOK` | `preupdate-hook` | 35 | yok | `bind2/hook/hook2/incrblob4/tclsqlite` testlerinin parçaları |
 | `RBU` (`ext/rbu`) | `rbu` | 3 | yok | |
 | `ICU`, `ICU_COLLATIONS` (`ext/icu`) | `icu` | 12 | karar | ICU bir C kütüphanesidir; harici bağımlılık politikası gereği saf Rust karşılığı ya da kapsam dışı kararı gerekir |
-| `DBSTAT_VTAB` | `dbstat-vtab` | 3 | var | statNext/statDecodePage portu |
+| `DBSTAT_VTAB` | `dbstat-vtab` | 3 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | statNext/statDecodePage portu. Test ikilileri `SQLITE_TEST` gereği açık başlar (dbstat.c:25) |
 | `DBPAGE_VTAB` | `dbpage-vtab` | 3 | var (Cargo feature; CLI açık) | `sqlite_dbpage`; `.recover` (ext/recover, `misc_ext/recover.rs`) bunu ister |
 | `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | doğrulanacak | |
 | `BYTECODE_VTAB` (`bytecode`, `tables_used`) | `bytecode-vtab` | 7 | yok | |

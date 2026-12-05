@@ -14,6 +14,17 @@ path = "src/main.rs"
 workspace = true
 
 [features]
+# The shell of the `cli-ref` profile (docs/OZELLIKLER.md): the options of the reference shell
+# target/sqlite-ref/sqlite3_ext, SQLITE_ENABLE_DBPAGE_VTAB (which also gives .recover,
+# SQLITE_SHELL_HAVE_RECOVER), _FTS5, _RTREE, _DBSTAT_VTAB and _MATH_FUNCTIONS. `--no-default-features`
+# is the bare C build (target/sqlite-ref/sqlite3).
+default = ["cli-ref"]
+cli-ref = ["sqliters/dbpage-vtab", "sqliters/fts5", "sqliters/rtree", "sqliters/dbstat-vtab", "sqliters/math-functions"]
+fts5 = ["sqliters/fts5"]
+rtree = ["sqliters/rtree"]
+dbstat-vtab = ["sqliters/dbstat-vtab"]
+math-functions = ["sqliters/math-functions"]
+dbpage-vtab = ["sqliters/dbpage-vtab"]
 # SQLITE_ENABLE_FTS3 / FTS4 / FTS3_PARENTHESIS / FTS3_TOKENIZER (the cli-ref shell has none of them)
 fts3 = ["sqliters/fts3"]
 fts4 = ["sqliters/fts4"]
@@ -21,6 +32,4 @@ fts3-parenthesis = ["sqliters/fts3-parenthesis"]
 fts3-tokenizer = ["sqliters/fts3-tokenizer"]
 
 [dependencies]
-# The shell's build options: SQLITE_ENABLE_DBPAGE_VTAB, which also gives .recover
-# (SQLITE_SHELL_HAVE_RECOVER); the reference shell target/sqlite-ref/sqlite3_ext has the same
-sqliters = { path = "../..", features = ["dbpage-vtab"] }
+sqliters = { path = "../.." }

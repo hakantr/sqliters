@@ -190,7 +190,7 @@ pub(crate) fn is_check_pragma(stmt: &Stmt) -> bool {
 
 pub(crate) fn pragma_function_list(functions: &FunctionRegistry) -> QueryOutput {
     let mut rows = Vec::with_capacity(crate::vtab::SQLITE_BUILTIN_FUNCTION_LIST.len());
-    for &(fname, ftype, narg, flags) in crate::vtab::SQLITE_BUILTIN_FUNCTION_LIST {
+    for &(fname, ftype, narg, flags) in crate::vtab::enabled_builtin_function_list() {
         rows.push(vec![
             Value::Text(fname.to_owned()),
             Value::Integer(1),

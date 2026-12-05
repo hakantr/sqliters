@@ -412,13 +412,13 @@ impl FunctionRegistry {
         if !self.scalar_mask_matches(name, Some(argc)) {
             return None;
         }
-        use sqliters_codegen::builtin_funcs::{BUILTIN_FUNCS, CONNECTION_FUNCS};
-        let has_connection_function = CONNECTION_FUNCS.iter().any(|entry| {
+        use sqliters_codegen::builtin_gate::{enabled_builtin_funcs, enabled_connection_funcs};
+        let has_connection_function = enabled_connection_funcs().any(|entry| {
             entry.0.eq_ignore_ascii_case(name)
                 && !self.deleted_scalar_arities(name).contains(&usize::try_from(entry.1).ok())
         });
         let has_live_name = self.has_scalar_name(name) || self.has_aggregate_name(name)
-            || has_connection_function || BUILTIN_FUNCS.iter().any(|entry| entry.0.eq_ignore_ascii_case(name));
+            || has_connection_function || enabled_builtin_funcs().any(|entry| entry.0.eq_ignore_ascii_case(name));
         let message = if has_live_name {
             format!("wrong number of arguments to function {name}()")
         } else {

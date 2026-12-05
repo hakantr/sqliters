@@ -367,16 +367,24 @@ impl VTabRegistry {
             reg.register_module(Arc::new(sqliters_ext::Fts3TokModule::new(Arc::clone(&fts3_tokenizers))));
             reg.register_module(Arc::new(sqliters_ext::Fts4TermModule::new(Arc::clone(&fts3_tokenizers))));
         }
-        reg.register_module(Arc::new(Fts5Module::new(Arc::clone(&fts5_aux))));
-        reg.register_module(Arc::new(Fts5VocabModule::new(fts5_aux)));
-        reg.register_module(Arc::new(RTreeModule::new_f32()));
-        reg.register_module(Arc::new(RTreeModule::new_i32()));
+        // sqlite3BuiltinExtensions (main.c:50): sqlite3Fts5Init (SQLITE_ENABLE_FTS5), then
+        // sqlite3RtreeInit (SQLITE_ENABLE_RTREE)
+        if sqliters_types::fts5_enabled() {
+            reg.register_module(Arc::new(Fts5Module::new(Arc::clone(&fts5_aux))));
+            reg.register_module(Arc::new(Fts5VocabModule::new(fts5_aux)));
+        }
+        if sqliters_types::rtree_enabled() {
+            reg.register_module(Arc::new(RTreeModule::new_f32()));
+            reg.register_module(Arc::new(RTreeModule::new_i32()));
+        }
         // sqlite3BuiltinExtensions: sqlite3DbpageRegister (SQLITE_ENABLE_DBPAGE_VTAB), then
         // sqlite3DbstatRegister
         if crate::dbpage::dbpage_vtab_enabled() {
             reg.register_module(Arc::new(crate::dbpage::DbpageModule));
         }
-        reg.register_module(Arc::new(DbStatModule));
+        if sqliters_types::dbstat_vtab_enabled() {
+            reg.register_module(Arc::new(DbStatModule));
+        }
         reg
     }
 
@@ -5040,6 +5048,14 @@ pub const SQLITE_PRAGMA_LIST: &[&str] = &[
 
 /// Built-in SQLite 3.54.1 functions reported by `PRAGMA function_list`: `(name, type, narg, flags)`.
 pub const SQLITE_BUILTIN_FUNCTION_LIST: &[(&str, &str, i64, i64)] = &builtin_function_list();
+
+/// `SQLITE_BUILTIN_FUNCTION_LIST` without the functions of the options this build does not have
+/// (the math functions of func.c:3587 are only there with `SQLITE_ENABLE_MATH_FUNCTIONS`).
+pub fn enabled_builtin_function_list() -> impl Iterator<Item = &'static (&'static str, &'static str, i64, i64)> {
+    SQLITE_BUILTIN_FUNCTION_LIST
+        .iter()
+        .filter(|f| sqliters_codegen::builtin_gate::builtin_func_enabled(f.0))
+}
 
 const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 161] {
     use sqliters_codegen::builtin_funcs::BUILTIN_FUNCS;

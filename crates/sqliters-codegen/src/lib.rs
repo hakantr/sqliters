@@ -17,6 +17,7 @@ pub mod analyze;
 pub mod build;
 pub mod build_tab;
 pub mod builtin_funcs;
+pub mod builtin_gate;
 pub mod callback;
 pub mod consts;
 pub mod ddl;
