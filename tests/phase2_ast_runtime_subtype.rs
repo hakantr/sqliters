@@ -1,8 +1,8 @@
 //! Phase 2 — Step 2-A (`Adım 2-A`) Integration & C SQLite 3.54.1 Differential Suite:
-//! - **Group 46**: `ExecutionServices` & `BtreeAccess` trait boundary, standalone `VdbeVm` execution
+//! - **Group 46**: `ExecutionServices` & `BtreeAccess` trait boundary, standalone
 //!   without `Connection`, disjoint borrow composition (`&mut Btree` + `ExecutionContext`), custom
 //!   scalar functions, custom collations, progress callbacks, and interrupt propagation across both
-//!   compiled `VdbeVm` and relational interpreter paths.
+//!   statement execution.
 //! - **Group 64**: Structural `QualifiedName` & `ColumnRef` AST nodes, `ATTACH`/`DETACH` parsing and
 //!   controlled runtime diagnostics, quoted identifiers containing `.`, 1/2/3-part column & wildcard
 //!   resolution, `IN [schema.]table`, `sqlite_schema.sql` normalization parity, and DML alias vs
@@ -13,24 +13,18 @@
 //!   non-persistence, and subquery/CTE/compound boundaries differentially verified against C SQLite 3.54.1.
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
-use sqliters::btree::Btree;
 use sqliters::syntax::{
     ColumnRef, Expr, QualifiedName, ResultColumn, SelectCore, Stmt, TableOrSubquery, parse_one,
 };
 use sqliters::types::{
-    DatabaseId, ErrorCode, ExecutionServices, FunctionFlags, MAX_DB_SLOTS, Result, RuntimeValue,
-    SQLITE_MAX_ATTACHED, SqliteError, Value, decode_record, encode_record,
-    enforce_result_subtype_contract, strip_unsubscribed_subtypes,
-};
-use sqliters::vdbe::{
-    BtreeAccess, Instruction, Opcode, P4, VdbeProgram, VdbeVm, VmRuntimeContext, VmStep,
+    DatabaseId, ErrorCode, FunctionFlags, Result, RuntimeValue,
+    SqliteError, Value, decode_record, encode_record,
 };
 use sqliters::{Connection, StepResult};
 
@@ -315,216 +309,6 @@ fn run_rust_script(conn: &Connection, sql: &str) -> std::result::Result<Vec<Stri
 // ============================================================================
 // Group 46: `ExecutionServices` & `BtreeAccess` Boundary Tests
 // ============================================================================
-
-struct StandaloneMockServices {
-    interrupted: bool,
-    interrupt_after_ticks: Option<usize>,
-    ticks: usize,
-    scalar_calls: Vec<String>,
-    collation_calls: usize,
-}
-
-impl StandaloneMockServices {
-    fn new() -> Self {
-        Self {
-            interrupted: false,
-            interrupt_after_ticks: None,
-            ticks: 0,
-            scalar_calls: Vec::new(),
-            collation_calls: 0,
-        }
-    }
-}
-
-impl ExecutionServices for StandaloneMockServices {
-    fn check_interrupted(&mut self) -> Result<()> {
-        if self.interrupted {
-            return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
-        }
-        Ok(())
-    }
-
-    fn tick_progress(&mut self) -> Result<()> {
-        self.ticks += 1;
-        if let Some(limit) = self.interrupt_after_ticks
-            && self.ticks >= limit
-        {
-            return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
-        }
-        Ok(())
-    }
-
-    fn call_scalar(&mut self, name: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
-        self.scalar_calls.push(name.to_owned());
-        match name {
-            "mock_tag" => {
-                let flags = FunctionFlags::DETERMINISTIC | FunctionFlags::RESULT_SUBTYPE;
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(flags, args, &mut scratch);
-                let out = RuntimeValue::with_subtype(filtered[0].value.clone(), 0x14A);
-                enforce_result_subtype_contract(name, flags, true, out)
-            }
-            "mock_inspect_sub" => {
-                let flags = FunctionFlags::DETERMINISTIC | FunctionFlags::SUBTYPE;
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(flags, args, &mut scratch);
-                let out = RuntimeValue::plain(Value::Integer(i64::from(filtered[0].subtype)));
-                enforce_result_subtype_contract(name, flags, true, out)
-            }
-            "mock_strip_sub" => {
-                let flags = FunctionFlags::DETERMINISTIC;
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(flags, args, &mut scratch);
-                let out = RuntimeValue::plain(Value::Integer(i64::from(filtered[0].subtype)));
-                enforce_result_subtype_contract(name, flags, true, out)
-            }
-            "mock_illegal_sub" => {
-                let flags = FunctionFlags::DETERMINISTIC;
-                let out = RuntimeValue::with_subtype(Value::Text("illegal".into()), 77);
-                enforce_result_subtype_contract(name, flags, true, out)
-            }
-            _ => Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("no such function: {name}"),
-            )),
-        }
-    }
-
-    fn compare_collated(
-        &mut self,
-        collation_name: &str,
-        left: &str,
-        right: &str,
-    ) -> Result<Ordering> {
-        self.collation_calls += 1;
-        if collation_name.eq_ignore_ascii_case("REV_ASCII") {
-            Ok(right.cmp(left))
-        } else {
-            Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("no such collation sequence: {collation_name}"),
-            ))
-        }
-    }
-}
-
-#[test]
-fn group46_standalone_execution_services_and_btree_access_without_connection() {
-    assert_eq!(DatabaseId::MAIN, DatabaseId(0));
-    assert_eq!(DatabaseId::TEMP, DatabaseId(1));
-    assert_eq!(SQLITE_MAX_ATTACHED, 10);
-    assert_eq!(MAX_DB_SLOTS, 12);
-
-    // 1. Standalone `BtreeAccess` routing on single `Btree`
-    let mut bt = Btree::open_in_memory().unwrap();
-    assert!(bt.btree_ref(DatabaseId::MAIN).is_ok());
-    assert!(bt.btree_mut(DatabaseId::MAIN).is_ok());
-    for slot in 1..MAX_DB_SLOTS {
-        assert!(bt.btree_ref(DatabaseId(slot)).is_err());
-        assert!(bt.btree_mut(DatabaseId(slot)).is_err());
-    }
-
-    // Seed a real table directly in `Btree` without `Connection`
-    bt.begin_write().unwrap();
-    let root = bt.create_table().unwrap();
-    bt.insert_table(root, 1, &encode_record(&[Value::Text("alpha".into())]))
-        .unwrap();
-    bt.insert_table(root, 2, &encode_record(&[Value::Text("zeta".into())]))
-        .unwrap();
-    bt.commit().unwrap();
-
-    // 2. Build a `VdbeProgram` using `DatabaseId::MAIN`, custom scalar calls, and custom collation
-    bt.begin_read().unwrap();
-    let mut prog = VdbeProgram::new();
-    prog.num_registers = 10;
-    prog.num_cursors = 1;
-    prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    prog.emit(Instruction::new(Opcode::OpenRead, 0, root as i32, 1).with_db(DatabaseId::MAIN));
-    let rew = prog.emit(Instruction::new(Opcode::Rewind, 0, 0, 0));
-    prog.emit(Instruction::new(Opcode::Column, 0, 0, 1));
-    // r2 = mock_tag(r1) -> subtype 0x4A (74)
-    prog.emit(
-        Instruction::new(Opcode::Function, 1, 0, 2).with_p4(P4::Func {
-            name: "mock_tag".into(),
-            argc: 1,
-        }),
-    );
-    // r3 = mock_inspect_sub(r2) -> 74, r4 = mock_strip_sub(r2) -> 0
-    prog.emit(
-        Instruction::new(Opcode::Function, 2, 0, 3).with_p4(P4::Func {
-            name: "mock_inspect_sub".into(),
-            argc: 1,
-        }),
-    );
-    prog.emit(
-        Instruction::new(Opcode::Function, 2, 0, 4).with_p4(P4::Func {
-            name: "mock_strip_sub".into(),
-            argc: 1,
-        }),
-    );
-    // r5 = 'beta', r6 = (r1 < r5 COLLATE REV_ASCII)
-    prog.emit(Instruction::new(Opcode::String8, 0, 5, 0).with_p4(P4::Str("beta".into())));
-    prog.emit(Instruction::new(Opcode::Lt, 1, 5, 6).with_p4(P4::Str("REV_ASCII".into())));
-    prog.emit(Instruction::new(Opcode::ResultRow, 3, 4, 0));
-    prog.emit(Instruction::new(Opcode::Next, 0, (rew + 1) as i32, 0));
-    let done_pc = prog.current_addr();
-    prog.patch_p2(rew, done_pc);
-    prog.emit(Instruction::new(Opcode::Close, 0, 0, 0));
-    prog.emit(Instruction::new(Opcode::Halt, 0, 0, 0));
-
-    let mut svc = StandaloneMockServices::new();
-    let mut vm = VdbeVm::new(prog.clone(), Vec::new(), VmRuntimeContext::default());
-    // Row 1 ("alpha"): REV_ASCII("alpha" < "beta") is false (0) because "beta" < "alpha" in reverse!
-    assert_eq!(
-        vm.step(&mut bt, &mut svc).unwrap(),
-        VmStep::Row(vec![
-            Value::Integer(74),
-            Value::Integer(0),
-            Value::Text("beta".into()),
-            Value::Integer(0),
-        ])
-    );
-    // Row 2 ("zeta"): REV_ASCII("zeta" < "beta") is true (1)!
-    assert_eq!(
-        vm.step(&mut bt, &mut svc).unwrap(),
-        VmStep::Row(vec![
-            Value::Integer(74),
-            Value::Integer(0),
-            Value::Text("beta".into()),
-            Value::Integer(1),
-        ])
-    );
-    assert_eq!(vm.step(&mut bt, &mut svc).unwrap(), VmStep::Done);
-    assert!(svc.ticks >= 12);
-    assert_eq!(svc.collation_calls, 2);
-
-    // 3. Progress-tick interrupt and strict `RESULT_SUBTYPE` rejection via `ExecutionServices`
-    let mut irq_svc = StandaloneMockServices::new();
-    irq_svc.interrupt_after_ticks = Some(3);
-    let mut irq_vm = VdbeVm::new(prog, Vec::new(), VmRuntimeContext::default());
-    let irq_err = irq_vm.step(&mut bt, &mut irq_svc).unwrap_err();
-    assert_eq!(irq_err.code, ErrorCode::Interrupt);
-
-    let mut bad_prog = VdbeProgram::new();
-    bad_prog.num_registers = 3;
-    bad_prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    bad_prog.emit(
-        Instruction::new(Opcode::Function, 0, 0, 1).with_p4(P4::Func {
-            name: "mock_illegal_sub".into(),
-            argc: 0,
-        }),
-    );
-    bad_prog.emit(Instruction::new(Opcode::Halt, 0, 0, 0));
-    let mut bad_vm = VdbeVm::new(bad_prog, Vec::new(), VmRuntimeContext::default());
-    let bad_err = bad_vm
-        .step(&mut bt, &mut StandaloneMockServices::new())
-        .unwrap_err();
-    assert_eq!(bad_err.code, ErrorCode::Error);
-    assert_eq!(
-        bad_err.message,
-        "misuse of sqlite3_result_subtype() by mock_illegal_sub()"
-    );
-}
 
 #[test]
 fn group46_connection_disjoint_borrows_custom_functions_collations_progress_and_interrupt() {

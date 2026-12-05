@@ -13,14 +13,13 @@ use sqliters_syntax::{
     ColumnConstraint, ColumnRef, CommonTableExpr, ConflictAction, CreateIndexStmt, CreateTableStmt,
     Expr, FromClause, IndexedColumn, JoinClause, JoinConstraint, LimitClause,
     OrderByTerm, QualifiedName, ResultColumn, SelectBody, SelectCore, SelectStmt, Stmt,
-    TableConstraint, TableOrSubquery, TokenKind, TriggerTiming, WindowFrame, WindowFrameBound,
-    WindowRef, WindowSpec, parse_one, tokenize,
+    TableConstraint, TableOrSubquery, TriggerTiming, WindowFrame, WindowFrameBound,
+    WindowRef, WindowSpec, parse_one,
 };
 use sqliters_types::{
-    Collation, CustomCollation, ErrorCode, ExecutionServices, KeySortOrder, Pgno, Result,
+    Collation, CustomCollation, ErrorCode, KeySortOrder, Pgno, Result,
     SqliteError, TypeAffinity, Value, decode_record_with_encoding, encode_record_with_encoding,
 };
-use sqliters_vdbe::P4;
 
 use crate::execution_context::CollationRegistry;
 
@@ -92,104 +91,6 @@ pub struct ColumnSchema {
     pub pk_order: usize,
 }
 
-/// `valueFromExpr` (`vdbemem.c:1795`): the constant a DEFAULT expression stands for when a
-/// row is shorter than the table (rows written before `ALTER TABLE ... ADD COLUMN`), with
-/// `affinity` applied; `None` when the expression is not one of the forms C can fold — a
-/// literal (number, string, blob, NULL, TRUE/FALSE) under any nesting of unary `+` / `-` and
-/// `CAST` — in which case such rows read NULL.
-fn default_value_from_expr(expr: &Expr, affinity: TypeAffinity) -> Option<Value> {
-    use sqliters_syntax::UnaryOp;
-    match expr {
-        Expr::Unary {
-            op: UnaryOp::Plus,
-            expr,
-        } => default_value_from_expr(expr, affinity),
-        Expr::Cast { expr, type_name } => {
-            let cast_affinity = TypeAffinity::from_declared_type(type_name);
-            let inner = default_value_from_expr(expr, cast_affinity)?;
-            Some(affinity.apply(sqliters_vdbe::eval_cast(inner, type_name)))
-        }
-        Expr::Unary {
-            op: UnaryOp::Negate,
-            expr: inner,
-        } => match inner.as_ref() {
-            // A negative numeric literal is folded in one step.
-            Expr::Integer(i) => Some(affinity.apply(Value::Integer(i.wrapping_neg()))),
-            Expr::Float(f) => Some(affinity.apply(Value::real(-*f))),
-            // `-(-5)`, `-'12'`, `-x'31'`: evaluate, `sqlite3VdbeMemNumerify`, negate.
-            _ => {
-                let v = default_value_from_expr(inner, affinity)?;
-                let negated = match sqliters_vdbe::eval_cast(v, "NUMERIC") {
-                    Value::Null => Value::Null,
-                    Value::Real(r) => Value::real(-r),
-                    Value::Integer(i64::MIN) => Value::real(-(i64::MIN as f64)),
-                    Value::Integer(i) => Value::Integer(-i),
-                    other => other,
-                };
-                Some(affinity.apply(negated))
-            }
-        },
-        Expr::Null => Some(Value::Null),
-        Expr::Bool(b) => Some(affinity.apply(Value::Integer(i64::from(*b)))),
-        Expr::Integer(i) => Some(affinity.apply(Value::Integer(*i))),
-        Expr::Float(f) => Some(affinity.apply(Value::real(*f))),
-        Expr::String(s) => Some(affinity.apply(Value::Text(s.clone()))),
-        Expr::Blob(b) => Some(Value::Blob(b.clone())),
-        _ => None,
-    }
-}
-
-/// `valueFromExpr` for a float literal default (optionally with one minus sign) of a
-/// TEXT-affinity column: C builds the value from the token text (`"%s%s", zNeg, zToken`) and
-/// TEXT affinity leaves that text alone, so a short row reads `'5.'` or `'1e3'` rather than the
-/// canonical rendering of the number.
-fn default_float_token_text(
-    expr: &Expr,
-    src: Option<&str>,
-    affinity: TypeAffinity,
-) -> Option<Value> {
-    use sqliters_syntax::UnaryOp;
-    if affinity != TypeAffinity::Text {
-        return None;
-    }
-    let mut e = expr;
-    while let Expr::Unary {
-        op: UnaryOp::Plus,
-        expr: inner,
-    } = e
-    {
-        e = inner;
-    }
-    let neg = match e {
-        Expr::Float(value) => value.is_sign_negative(),
-        Expr::Unary {
-            op: UnaryOp::Negate,
-            expr: inner,
-        } => match inner.as_ref() {
-            Expr::Float(value) => !value.is_sign_negative(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    // The stored span includes comments. The TEXT fallback uses the numeric token's spelling.
-    let tokens = tokenize(src?).ok()?;
-    if tokens.iter().filter(|token| token.kind == TokenKind::Minus).count() > 1 {
-        return None;
-    }
-    let mut literals = tokens.iter().filter(|token| {
-        !matches!(
-            token.kind,
-            TokenKind::Plus | TokenKind::Minus | TokenKind::Lp | TokenKind::Rp | TokenKind::Eof
-        )
-    });
-    let token = literals.next()?;
-    if token.kind != TokenKind::Float || literals.next().is_some() {
-        return None;
-    }
-    let tok: String = token.text.chars().filter(|&c| c != '_').collect();
-    Some(Value::Text(if neg { format!("-{tok}") } else { tok }))
-}
-
 impl ColumnSchema {
     pub fn collation_name(&self) -> &str {
         if let Some(ref cname) = self.custom_collation {
@@ -214,36 +115,6 @@ impl ColumnSchema {
                 .map(CustomCollation::unbound),
         }
     }
-    /// Extracts a constant `P4` fallback (with column affinity + `STRICT` `REAL` coercion) for
-    /// `OP_Column` when reading rows written prior to `ALTER TABLE ... ADD COLUMN`.
-    pub fn default_p4_for_table(&self, table_strict: bool) -> P4 {
-        // `sqlite3ColumnDefault` → `sqlite3ValueFromExpr(db, pDflt, enc, pCol->affinity, &v)`.
-        let Some(v) = self.default_expr.as_ref().and_then(|e| {
-            default_float_token_text(e, self.default_src.as_deref(), self.affinity)
-                .or_else(|| default_value_from_expr(e, self.affinity))
-        }) else {
-            return P4::None;
-        };
-        let mut coerced = v;
-        if table_strict
-            && self.type_name.trim().eq_ignore_ascii_case("REAL")
-            && let Value::Integer(iv) = coerced
-        {
-            coerced = Value::real(iv as f64);
-        }
-        match coerced {
-            Value::Null => P4::None,
-            Value::Integer(i) => P4::Int64(i),
-            Value::Real(r) => P4::Real(r),
-            Value::Text(s) => P4::Str(s),
-            Value::Blob(b) => P4::Blob(b),
-        }
-    }
-
-    pub fn default_p4(&self) -> P4 {
-        self.default_p4_for_table(false)
-    }
-
     /// Estimates column width (`pCol->szEst` in `sqlite/src/build.c:1559-1775`), where 1 unit = 4 bytes.
     pub fn estimated_width(&self) -> u32 {
         let trimmed = self.type_name.trim();

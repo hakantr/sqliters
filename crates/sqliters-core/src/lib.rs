@@ -14,7 +14,6 @@ pub(crate) mod cgen;
 pub(crate) mod ast_util;
 pub mod db_set;
 mod dbpage;
-pub(crate) mod cscan;
 pub(crate) mod ast_walk;
 pub(crate) mod exec_ctx;
 pub(crate) mod driver;
@@ -30,7 +29,6 @@ pub(crate) mod shadow_blob;
 pub(crate) mod txn;
 pub(crate) mod uri;
 pub mod trigger;
-mod truth_is;
 pub(crate) mod vdbe_host;
 pub use vdbe_host::route_stats;
 pub mod vtab;
@@ -8156,15 +8154,7 @@ fn apply_select_column_names(
     {
         return false;
     }
-    // (a read the authorizer ignored is a NULL now: C names that column by its span)
-    let changed = if inner.authorizer.is_some() && driver::last_authorization_rewrote() {
-        match artifacts.stmt.as_ref().and_then(driver::last_authorization_changed_columns) {
-            Some(c) => Some(c),
-            None => return false,
-        }
-    } else {
-        None
-    };
+    let changed: Option<Vec<bool>> = None;
     // (generateColumnNames: any SELECT, joins and FROM sub-queries included - the `*` of
     // several sources expands to "alias.column" names under full_column_names)
     let Some(Stmt::Select(_)) = artifacts.stmt.as_ref() else {
