@@ -1199,14 +1199,12 @@ impl ActivityTracker {
 
 const CONN_STATE_OPEN: u8 = 0;
 const CONN_STATE_CLOSED: u8 = 1;
-const CONN_STATE_POISONED: u8 = 2;
 const ELIDED_STMT_SP: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ConnectionState {
     Open,
     Closing,
-    Poisoned(SqliteError),
     Closed,
 }
 
@@ -1492,7 +1490,6 @@ impl ConnectionShared {
         let code = match state {
             ConnectionState::Open => CONN_STATE_OPEN,
             ConnectionState::Closing | ConnectionState::Closed => CONN_STATE_CLOSED,
-            ConnectionState::Poisoned(_) => CONN_STATE_POISONED,
         };
         if self.conn_state.load(Ordering::Relaxed) != code {
             self.conn_state.store(code, Ordering::Release);
@@ -2088,7 +2085,6 @@ impl ConnectionInner {
             ConnectionState::Closing | ConnectionState::Closed => {
                 Err(SqliteError::misuse("cannot use a closed connection"))
             }
-            ConnectionState::Poisoned(err) => Err(err.clone()),
         }
     }
 
@@ -2260,13 +2256,6 @@ impl ConnectionInner {
 
     pub(crate) fn take_simulated_cleanup_error(&mut self) -> Option<SqliteError> {
         self.simulated_cleanup_io_error.take()
-    }
-
-    pub(crate) fn poison_with(&mut self, err: SqliteError) -> SqliteError {
-        if !matches!(self.state, ConnectionState::Poisoned(_)) {
-            self.state = ConnectionState::Poisoned(err.clone());
-        }
-        err
     }
 
     pub(crate) fn snapshot_open_schemas(&self) -> Vec<(SchemaInstanceId, Schema)> {
@@ -2798,7 +2787,7 @@ impl ConnectionInner {
                 }
                 _ => {}
             }
-            return Err(self.poison_with(sim_err));
+            return Err(sim_err);
         }
 
         match outcome {
@@ -2836,7 +2825,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Read
                                 && let Err(e) = bt.end_read_if_unused()
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                     }
@@ -2853,7 +2842,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Read
                                 && let Err(e) = bt.end_read_if_unused()
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                     }
@@ -2873,7 +2862,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(e) = bt.pager_mut().release_subsavepoint(sp_slot)
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                         if self.db_set.vtab_registry().has_any_in_tx()
@@ -2881,7 +2870,7 @@ impl ConnectionInner {
                                 crate::vtab::vtab_release_all(ctx, sp_slot)
                             })
                         {
-                            return Err(self.poison_with(e));
+                            return Err(e);
                         }
                     }
                     if summary.other_writers == 0 && summary.other_readers == 0 {
@@ -2890,7 +2879,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(e) = bt.spill_if_over_cache_size()
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                     }
@@ -2909,7 +2898,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(e) = bt.pager_mut().release_subsavepoint(sp_slot)
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                         if self.db_set.vtab_registry().has_any_in_tx()
@@ -2917,7 +2906,7 @@ impl ConnectionInner {
                                 crate::vtab::vtab_release_all(ctx, sp_slot)
                             })
                         {
-                            return Err(self.poison_with(e));
+                            return Err(e);
                         }
                     }
                     if let Some(n) = pending_changes {
@@ -3016,7 +3005,7 @@ impl ConnectionInner {
                         self.deferred_fk_suspects.clear();
                         self.schema_changed_in_tx = false;
                         self.publish(shared);
-                        return Err(self.poison_with(root_err));
+                        return Err(root_err);
                     }
                     // `sqlite3VdbeHalt`, commit failed: `p->nChange = 0` (the statement's own
                     // changes are never added to `nTotalChange`); `lastRowid` and the changes of
@@ -3296,7 +3285,7 @@ impl ConnectionInner {
         }
 
         if let Some(sim_err) = self.take_simulated_cleanup_error() {
-            return self.poison_with(sim_err);
+            return sim_err;
         }
 
         // vdbeaux.c `sqlite3VdbeHalt`, "special errors": SQLITE_IOERR and SQLITE_INTERRUPT of a
@@ -3364,7 +3353,7 @@ impl ConnectionInner {
                                     crate::vtab::vtab_release_all(ctx, sp_slot)
                                 })
                         {
-                            return self.poison_with(sp_err);
+                            return sp_err;
                         }
                     }
                     if summary.other_writers == 0 && summary.other_readers == 0 {
@@ -3373,7 +3362,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(sp_err) = bt.spill_if_over_cache_size()
                             {
-                                return self.poison_with(sp_err);
+                                return sp_err;
                             }
                         }
                     }
@@ -3461,7 +3450,7 @@ impl ConnectionInner {
                             self.deferred_fk_suspects.clear();
                             self.schema_changed_in_tx = false;
                             self.publish(shared);
-                            return self.poison_with(root_err);
+                            return root_err;
                         }
                         if snap.is_dml {
                             self.runtime.total_changes = self
@@ -3591,7 +3580,7 @@ impl ConnectionInner {
                                 // autocommit, the only writer: "sqlite3RollbackAll(db, SQLITE_OK)"
                                 && let Err(rb_err) = bt.rollback_with_trip(0, write_only, retain_read)
                             {
-                                return self.poison_with(rb_err);
+                                return rb_err;
                             }
                         }
                     }
@@ -3605,7 +3594,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Read
                                 && let Err(end_err) = bt.end_read_if_unused()
                             {
-                                return self.poison_with(end_err);
+                                return end_err;
                             }
                         }
                     }
@@ -7514,7 +7503,7 @@ impl Connection {
     }
 
     /// Injects a one-shot simulated I/O error into the next `finish_activity` / `abort_write_statement`
-    /// cleanup path to deterministically test `ConnectionState::Poisoned(SqliteError)`.
+    /// cleanup path (C: an IO error of the pager's cleanup, `sqlite3VdbeHalt` / `pager_unlock`).
     #[doc(hidden)]
     pub fn set_simulated_cleanup_io_error_for_testing(
         &self,
@@ -11728,7 +11717,7 @@ impl Statement {
     ///
     /// Surfaces any error recorded on the prior `step()` or encountered while halting/committing
     /// active execution (`sqlite3VdbeReset`), while leaving the statement rewound to `Ready`
-    /// (unless cleanup I/O poisoned the connection).
+    /// .
     pub fn reset(&mut self) -> Result<()> {
         self.c_write_schema_retries = 0;
         self.deferred_error = None;
@@ -11764,14 +11753,6 @@ impl Statement {
         let unstarted = std::mem::take(&mut self.c_v1_expired_before_run);
         if let StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) = &self.lifecycle {
             self.write_vm_counters = state.vm.a_counter;
-        }
-        if let ConnectionState::Poisoned(ref p_err) = inner.state {
-            let p_err = p_err.clone();
-            let prev = std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready);
-            if let StatementLifecycle::Running(run) = prev {
-                let _ = inner.finish_running_exec(hid, run, shared);
-            }
-            return Err(p_err);
         }
         inner.ensure_usable()?;
 
@@ -11829,25 +11810,13 @@ impl Statement {
         let prev = std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready);
         let ran = !matches!(prev, StatementLifecycle::Ready);
         let res = match prev {
-            StatementLifecycle::Ready => {
-                if let ConnectionState::Poisoned(ref p_err) = inner.state {
-                    Err(p_err.clone())
-                } else {
-                    Ok(())
-                }
-            }
+            StatementLifecycle::Ready => Ok(()),
             StatementLifecycle::Halted { last_error } => match last_error {
                 Some(_) if self.c_v1_expired_before_run => Err(inner.legacy_c_error_with_diagnostic(
                     ErrorCode::Schema, inner.c_connection_diagnostic_code,
                 )),
                 Some(err) => Err(err),
-                None => {
-                    if let ConnectionState::Poisoned(ref p_err) = inner.state {
-                        Err(p_err.clone())
-                    } else {
-                        Ok(())
-                    }
-                }
+                None => Ok(()),
             },
             StatementLifecycle::Running(run) => inner.finish_running_exec(hid, run, shared),
         };
@@ -12888,8 +12857,7 @@ impl Statement {
                             }
                             let rollback = e.clone().with_conflict_effect(ConflictResolutionEffect::Rollback);
                             let aborted = inner.abort_write_statement(hid, &rollback, snapshot, shared);
-                            if let Some(cleanup) = stmt_tx.journal_mode_cleanup_error {
-                                inner.poison_with(cleanup);
+                            if stmt_tx.journal_mode_cleanup_error.is_some() {
                                 inner.publish(shared);
                             }
                             if aborted == rollback { e } else { aborted }
@@ -12968,7 +12936,7 @@ impl Statement {
                     inner.db_set.c_clear_all_schemas();
                 }
                 if let Some(sim_err) = inner.take_simulated_cleanup_error() {
-                    let p_err = inner.poison_with(sim_err);
+                    let p_err = sim_err;
                     self.lifecycle = StatementLifecycle::Halted {
                         last_error: Some(p_err.clone()),
                     };
@@ -12992,13 +12960,6 @@ impl Statement {
                             last_error: Some(e.clone()),
                         };
                         Err(e)
-                    }
-                    Err(vdbe_host::VacuumFail::Poison(e)) => {
-                        let p_err = inner.poison_with(e);
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(p_err.clone()),
-                        };
-                        Err(p_err)
                     }
                 }
             }
@@ -13317,7 +13278,7 @@ impl Statement {
                                 retain_read,
                             )
                         {
-                            let _ = inner.poison_with(rb_err);
+                            let _ = rb_err;
                         }
                     }
                 };
@@ -13538,7 +13499,7 @@ impl Statement {
                                     retain_read,
                                 )
                             {
-                                let _ = inner.poison_with(rb_err);
+                                let _ = rb_err;
                             }
                         }
                     };

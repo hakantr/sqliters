@@ -14,11 +14,10 @@ use crate::schema::Schema;
 use sqliters_pager::{JournalMode, VacuumErrorCleanup};
 
 /// How `sqlite3RunVacuum` failed: the kind decides what the statement's halt does with the
-/// databases (`VacuumFail::Poison` leaves the connection unusable, as a failed rollback does).
+/// databases.
 pub(crate) enum VacuumFail {
     Clean(SqliteError),
     LockRecoveryPending(SqliteError),
-    Poison(SqliteError),
 }
 
 /// vacuum.c:206-236 and :246: the page size VACUUM gives the new file - the page size of the
@@ -166,7 +165,7 @@ impl WriteHost<'_, '_> {
         z_out: &str,
         state: &mut VacuumState,
     ) -> std::result::Result<(), VacuumFail> {
-        use VacuumFail::{Clean, LockRecoveryPending, Poison};
+        use VacuumFail::{Clean, LockRecoveryPending};
         let main_id = DatabaseId(i_db);
         let (z_db_main, is_mem_db) = {
             let Some(slot) = self.ctx.db_set.slot(main_id) else {
@@ -228,12 +227,11 @@ impl WriteHost<'_, '_> {
                     && bt.transaction_state() != TransactionState::Open
                     && let Err(rb_err) = bt.rollback()
                 {
-                    return Err(Poison(rb_err));
+                    return Err(Clean(rb_err));
                 }
                 match e {
                     Clean(e) => Err(Clean(e)),
                     LockRecoveryPending(e) => Err(LockRecoveryPending(e)),
-                    Poison(e) => Err(Poison(e)),
                 }
             }
         }
@@ -253,7 +251,7 @@ impl WriteHost<'_, '_> {
         main_tx_open: &mut bool,
         new_schema: &mut Option<Schema>,
     ) -> std::result::Result<(), VacuumFail> {
-        use VacuumFail::{Clean, LockRecoveryPending, Poison};
+        use VacuumFail::{Clean, LockRecoveryPending};
         let wrap = |e: SqliteError| Clean(e);
 
         // "rc = execSqlF(db, pzErrMsg, "ATTACH %Q AS %s", zOut, zDbVacuum);"
@@ -455,7 +453,7 @@ impl WriteHost<'_, '_> {
                         return Err(LockRecoveryPending(cm_err));
                     }
                     let root = if cm_err.code == ErrorCode::Busy { rb_err } else { cm_err };
-                    return Err(Poison(root));
+                    return Err(Clean(root));
                 }
                 return Err(Clean(cm_err));
             }

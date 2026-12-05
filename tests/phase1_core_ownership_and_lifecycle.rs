@@ -972,7 +972,9 @@ fn test_group3_entry_gate_reentrancy_interrupt_mirrors_pending_drops_and_poison_
     drop(panic_survivor_stmt);
     conn_int.try_close().unwrap();
 
-    // 5. Simulated cleanup I/O error transitions connection to `Poisoned(SqliteError)` preserving root error!
+    // 5. A cleanup I/O error is the statement's error only. C has no unusable-connection state:
+    //    sqlite3VdbeHalt rolls back and returns the error, the pager's error state ends at its next
+    //    unlock (pager.c pager_unlock), and later statements run.
     let conn_poison = Connection::open_in_memory().unwrap();
     conn_poison
         .execute("CREATE TABLE p(x INT); INSERT INTO p VALUES (1), (2);")
@@ -990,10 +992,8 @@ fn test_group3_entry_gate_reentrancy_interrupt_mirrors_pending_drops_and_poison_
     assert_eq!(rst_err.code, ErrorCode::IoErr);
     assert!(rst_err.message.contains("simulated disk I/O error"));
 
-    // Subsequent SQL is rejected with the preserved root I/O error, while scalar mirrors stay readable!
-    let sub_err = conn_poison.execute("SELECT 1;").unwrap_err();
-    assert_eq!(sub_err.code, ErrorCode::IoErr);
-    assert!(sub_err.message.contains("simulated disk I/O error"));
+    // The next statement runs; scalar mirrors stay readable.
+    conn_poison.execute("SELECT 1;").unwrap();
     assert_eq!(conn_poison.total_changes(), 2);
     drop(poison_stmt);
 }

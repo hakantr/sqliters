@@ -2250,10 +2250,6 @@ impl VdbeHost for WriteHost<'_, '_> {
                 self.ctx.stmt_tx.vacuum_fail = Some(1);
                 Err(e)
             }
-            Err(VacuumFail::Poison(e)) => {
-                self.ctx.stmt_tx.vacuum_fail = Some(2);
-                Err(e)
-            }
         }
     }
 
@@ -2907,7 +2903,6 @@ pub(crate) fn run_vacuum_program(
         Ok(()) => Ok(crate::exec_ctx::QueryOutput::default()),
         Err(e) => Err(match host.ctx.stmt_tx.vacuum_fail.take() {
             Some(1) => VacuumFail::LockRecoveryPending(e),
-            Some(2) => VacuumFail::Poison(e),
             _ => VacuumFail::Clean(e),
         }),
     }
