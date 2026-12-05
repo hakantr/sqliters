@@ -2409,7 +2409,11 @@ fn analyze_aggregate(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                     if fe == e {
                         break;
                     }
-                    if sqlite3_expr_compare(p, false, fe, e, -1) == 0 {
+                    // 2b2b496: only reuse identical aggregate exprs, where the EP_SubtArg bit
+                    // is part of the meaning of "identical".
+                    if sqlite3_expr_compare(p, false, fe, e, -1) == 0
+                        && p.e(fe).has(EP_SubtArg) == p.e(e).has(EP_SubtArg)
+                    {
                         break;
                     }
                     i += 1;
@@ -2469,11 +2473,19 @@ fn analyze_aggregate(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
             if p.p_idx_epr.is_empty() {
                 return WRC_Continue;
             }
+            if w.walker_depth > 0 {
+                return WRC_Continue; // See bug report 2026-11-07T18:33:11Z
+            }
             // (C walks the list from its head: the entry added last comes first)
             let mut found: Option<IndexedExpr> = None;
             for k in (0..p.p_idx_epr.len()).rev() {
                 let i_data_cur = p.p_idx_epr[k].i_data_cur;
                 if i_data_cur < 0 {
+                    continue;
+                }
+                // 3d3ce25: "if( pIEpr->bMaybeNullRow ) continue;" (the index might be on the
+                // NULL row of an outer join)
+                if p.p_idx_epr[k].b_maybe_null_row {
                     continue;
                 }
                 // (trunk cd9c337) "if( indexedExprCompare(pIEpr, pExpr, iDataCur)==0 ) break;"
@@ -2494,6 +2506,11 @@ fn analyze_aggregate(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
             }
             if p.e(e).p_agg_info.nn() {
                 return WRC_Continue; // Resolved by outer context
+            }
+            // 37a6d8d: a function that might set a subtype is not replaced by the value from
+            // an expression index when it is itself an argument of another function.
+            if p.e(e).has(EP_SubtArg) && crate::exprcode::sqlite3_expr_can_return_subtype(p, e) {
+                return WRC_Continue;
             }
             if p.n_err != 0 {
                 return WRC_Abort;
