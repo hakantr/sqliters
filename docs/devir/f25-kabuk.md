@@ -327,3 +327,45 @@ Kalan (öncelik sırasıyla): (1) V1 sezgisellerinin geri kalanı (yukarıdaki l
 `validate_ordinary_sql`/`restrict_counted_sql_to_ordinary_tables` taklidinin NO_VTAB bayrağıyla değişmesi (uzantı ajanıyla çakışmamak için ona bırakıldı);
 (3) `reprepare_in_open_tx`'in `(Error|Unsupported) => (None, None)` kolu (lib.rs ~12230) EXPLAIN reprepare hatasını yutuyor: C'de sqlite3Reprepare hatası adımın hatasıdır;
 (4) Y-13 karar bekliyor.
+
+## Oturum 8 (i-serisi): F1.3-F1.10 envanteri ve kabuk taklitleri
+
+Durum satırı: [bitti] = C'nin mantığı doğru yerde çalışıyor, işaretlenebilir; [taklit] = C kararını başka yerde taklit eden kod var (C karşılığı yazılı);
+[Y-13] = aynı bağlantıda yeniden giriş gerekir, kullanıcı kararı bekliyor, BAŞLANMADI.
+
+F1.3 DDL makinede
+- [bitti] CREATE/DROP/VIEW/TRIGGER/AS/VIRTUAL TABLE, ANALYZE, REINDEX, ALTER (madde 5 dahil): `exec_alter_*`, `rename_*_internal_function`, `exec_create_imposter_table` kodda yok (grep boş). Imposter (C-30) kapalı.
+- [taklit] CREATE TRIGGER gövdesinde AST ayrıştırıcının hataları C'den önce çıkıyor: `altertab2-9.0/9.1` (`sqliters-syntax/parser.rs:2429` "all VALUES must have the same number of terms"; C'de bu hata select.c:3259 ile ancak gövde çözümlenirken). Kök neden F1.13 (ayrıştırıcı tekliği): hazırlama AST'yi `parse_one_for_prepare_limited` ile önce ayrıştırıyor.
+- [taklit] `check_c_prepare_error` (lib.rs ~7885) ve `check_create_generated_column_errors`: C'nin üretecini AST yönlendirmesiyle ek kez koşturup hata/ofset seçiyor (`prepare_name_error_offset`, `c_prepare_diagnostic`). C'de tek prepare var.
+
+F1.4 ATTACH/DETACH ve VACUUM
+- [bitti] ATTACH/DETACH: `sqlite_attach`/`sqlite_detach` (codeAttach yetkiyi kendisi soruyor). VACUUM: `vdbe_host/vacuum.rs` `sqlite3RunVacuum`'un portu, `vacuum_exec_sql` = vacuum.c:29-60 `execSql` (aynı bağlantıda hazırla+adımla, "CRE"/"INS" alt SQL'i, SQLITE_SCHEMA'da yeniden hazırla). Eski görüntü kurucusu yok. İşaretlenebilir.
+
+F1.5 PRAGMA
+- [bitti] integrity/quick_check, sabit satırlı pragmalar (satır programı makinede: `prepare_row_pragma`), okuyanlar, başlık yazanlar, wal_checkpoint, incremental_vacuum, journal_mode programı, bilinmeyen pragmalar.
+- [taklit] `prepare_constant_pragma` (lib.rs ~9300): programın `OP_Integer/OP_String8`'ini okuyup satırı çekirdekte kuruyor (`QueryOutput`); `row_program` Some iken erken dönüyor, yani yalnız makinenin reddettiği programlarda çalışır. `prepare_default_cache_pragma` / `prepare_auto_vacuum_pragma` SetCookie değerini programdan okuyor; `apply_prepare_auto_vacuum_pragma` "authorizer contexts still use the core's compiler" yedeği.
+- [taklit] C-32: `journal.rs` `apply_journal_mode_on_slot`, `can_coordinate_journal_mode`, pager `stage_*_sql_journal_mode*`, `StmtTxTracker.coordinated_journal_mode/staged_journal_modes/journal_mode_cleanup_error`. C: `sqlite3PagerOkToChangeJournalMode` -> `sqlite3PagerCloseWal` -> `sqlite3BtreeSetVersion` -> `sqlite3PagerSetJournalMode`, işlem deyimin `sqlite3VdbeHalt` commit'inde biter (vdbe.c OP_JournalMode). Pager/btree yapısı değişecek büyük iş; BAŞLANMADI.
+
+F1.6 Yetkilendirici
+- [bitti] auth.c portu, DML/DDL/okuma, ATTACH/DETACH (codeAttach), PRAGMA (sqlite3Pragma yetki sorusu üretecin içinde).
+- [taklit -> kaldırıldı bu turda] `FunctionListAuthorization` / `prepare_authorized_function_list` / `authorized_pragma`: codegen hiç okumuyordu (ölü), `driver.rs` yürüyüşü zaten silinmişti.
+- [taklit] hazırlama anında tekrar-prepare: `AuthMemo` (cgen.rs) tekrarlanan hazırlamalarda yetkilendiriciyi bir kez sorduruyor; C'de her prepare/reprepare yeniden sorar. `auth2-2.4` farkı: şema değişikliğinden sonra C ilk prepare'ı ESKİ şemayla yapıp OP_Transaction'da SQLITE_SCHEMA -> reprepare ile ikinci kez sorar (iki set çağrı); `ensure_schemas_loaded_for_prepare` (lib.rs 2410) prepare sırasında çerezi kendisi yoklayıp yeniden yüklüyor (C: yalnız `checkSchema` ile hata verirse, prepare.c:796-800, `schemaIsValid`). `auth2-3.2` (SQLITE_IGNORE ile INSERT..SELECT'te sütun NULL) ayrı bir fark.
+
+F1.7 UTF-16: [bitti] (genel kısıt ve anahtar kısıtı kalktı).
+
+F1.8 Uygulama fonksiyonları ve collation
+- [bitti] "rtreecheck", `sqlite_rename_*`, `OP_Offset` retleri yok: makinede çalışıyorlar (`vtab_calls.rs eval_rtreecheck`, `alter_c`, `vdbeaux.rs:999` yalnız `needs_connection` işareti).
+- [taklit] `vdbe.rs:2674` `unsupported()` içindeki "function X needs a collation" reddi: SQLITE_FUNC_NEEDCOLL'u min/max/nullif dışında taşıyan yerleşik fonksiyon yok; fiilen ölü. (silinebilir; makine dalları 7176/7467 min/max/nullif'i zaten işliyor.)
+- [karar bekliyor] C-23 / Y-01 `register_fallible_collation(_v2)` (lib.rs 6468, harness.rs 9798): C'de xCmp hata dönemez; AGENTS.md "karar bekliyor". Dokunulmadı.
+- [taklit] `unsupported()` (vdbe.rs:2447, ~240 satır): opcode beyaz listesi + `ReadKeyScope` ile program örüntüsü tanıma (`constant_values_set`, `fifo_duplicate_producer` ...). C'de makinenin reddettiği program yok; F1.12 işi.
+
+F1.9 Yaşam döngüsü
+- [taklit] C-14 `poison_with` (lib.rs 2260, 21 kullanım): `ConnectionState::Poisoned`; C: `sqlite3VdbeHalt` -> `sqlite3RollbackAll(SQLITE_ABORT_ROLLBACK)`, pager ERROR durumu sonraki unlock'ta temizlenir (ioerr2-6). BAŞLANMADI.
+- [taklit] V1: lib.rs ~12880-12960 `start_execution_in_session`: `c_v1_expired_before_run`, `late_drop_op_tx`/`late_drop_cookie_ahead` (db_set.rs 432..1338, txn.rs:80), `c_v1_late_drop_expired`, `c_v1_retained_expiry_diagnostic`, `c_v1_app_aggregate_diagnostic`, `c_v1_write_exec_diagnostic`, `c_legacy_autoreset_transfers_diagnostic` (11407), `c_cleanup_transfers_diagnostic` (11382), `expired_before_run` içindeki flag_pragma_expired/function_expired/builtin_collation_expired/header_write_expired/read_pragma_expired/ddl_rollback_expired. C: vdbeapi.c:848-870 sqlite3Step ve sqlite3VdbeTransferError; V1 sarmalayıcı yeniden hazırlamaz. tcltest harness (4 yer) ve `tests/phase2_ast_runtime_subtype.rs` (9 yer) okuyor. Bir önceki oturumdan beri değişmedi, BAŞLANMADI.
+- [taklit -> düzeltildi bu turda] `reprepare_in_open_tx` ile birlikte EXPLAIN yeniden hazırlama kolu hatayı `(None, None)` ile yutuyordu.
+
+F1.10 Sanal tablolar
+- [bitti] kurucu yeniden hazırlama, modül tek-deyim SELECT/DML/DDL makinede, SQLITE_SCHEMA yeniden hazırlama (`run_module_statement`).
+- [taklit -> düzeltildi bu turda] `validate_ordinary_sql` / `restrict_counted_sql_to_ordinary_tables` / `validate_ordinary_vtab_statement` (AST yürüyüşü `ordinary_only`): artık `SQLITE_PREPARE_NO_VTAB` bayrağıyla C'nin üreteci reddediyor (build.c:442,465); ext çağrı noktaları (fts5.rs:1563, fts5_index.rs:238/278, rtree.rs:2605/2608/2817) uzantı ajanının alanı olduğu için dokunulmadı: yöntem adları kaldı, gövdeleri bayrakla çalışıyor. İleride ext `execute_sql_flags(..., NO_VTAB)` kullanınca yöntemler silinir.
+- [taklit] `ensure_stmt_vtabs_connected` AST yürüyüşü (vtab.rs 2300+) hâlâ modül deyimlerinde ve `try_compile` içinde sanal tabloyu bağlıyor; C: üreteç sırasında `vtabCallConstructor` (üst düzey prepare için `connect_vtab_misses` var; modül/vtab_sql yolunda `run_module_statement_once` da kullanıyor), AST yürüyüşü silinebilir olmalı. Sonraki adım.
+- [Y-13] modüllerin gölge tablo G/Ç'si ve `shadow_*_direct`, `EngineScopedSql`, `eval`/`test_eval` (eval.test), `x_sqlite_exec` (misuse-1.4), hook-3.x, progress-1.5/1.7, vtab1-23.3.1, tkt3718: aynı bağlantıda yeniden giriş. BAŞLANMADI.
