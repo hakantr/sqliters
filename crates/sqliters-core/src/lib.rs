@@ -7070,6 +7070,21 @@ impl Connection {
         Ok(file.and_then(|f| f.has_moved().ok()))
     }
 
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_VFSNAME, &z)` (`None`: main): the stack of
+    /// VFS names of the database file ("quota/unix"), or `None` (SQLITE_NOTFOUND).
+    #[doc(hidden)]
+    pub fn file_control_vfsname(&self, db_name: Option<&str>) -> Result<Option<String>> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let file = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()).and_then(|bt| bt.pager().backing_file());
+        Ok(file.and_then(|f| f.vfs_name_stack()))
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_TEMPFILENAME, &z)` (`None`: main): a new
     /// temporary file name from the VFS of the database file, or `None` (SQLITE_NOTFOUND)
     pub fn file_control_tempfilename(&self, db_name: Option<&str>) -> Result<Option<String>> {

@@ -347,6 +347,12 @@ pub trait VfsFile: Send + Sync {
         Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
     }
 
+    /// SQLITE_FCNTL_VFSNAME: the names of the stack of VFSes the file was opened through
+    /// ("quota/unix"), or `None` (SQLITE_NOTFOUND) when the file does not answer it.
+    fn vfs_name_stack(&self) -> Option<String> {
+        None
+    }
+
     /// SQLITE_FCNTL_TEMPFILENAME: the name of a new temporary file of this file's VFS, or
     /// `None` (SQLITE_NOTFOUND) when the VFS does not answer the file control.
     fn temp_filename(&self) -> Option<String> {
@@ -2719,6 +2725,12 @@ impl VfsFile for OsFile {
             self.psow.store(*mode != 0, AtomicOrdering::Relaxed);
         }
         Some(Ok(()))
+    }
+
+    /// unixFileControl(SQLITE_FCNTL_VFSNAME): `sqlite3_mprintf("%s", pFile->pVfs->zName)`.
+    #[cfg(unix)]
+    fn vfs_name_stack(&self) -> Option<String> {
+        Some("unix".to_owned())
     }
 
     /// unixFileControl(SQLITE_FCNTL_TEMPFILENAME): "unixGetTempname(pFile->pVfs->mxPathname,

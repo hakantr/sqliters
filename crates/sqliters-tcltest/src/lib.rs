@@ -6,6 +6,7 @@ mod durability;
 pub mod expr;
 mod fs_metadata_fixture;
 mod multiplex;
+mod quota;
 mod fts5_fixture;
 pub mod harness;
 pub mod interp;

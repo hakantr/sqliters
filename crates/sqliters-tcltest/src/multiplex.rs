@@ -723,6 +723,11 @@ impl VfsFile for MultiplexFile {
         Ok(())
     }
 
+    /// multiplexFileControl SQLITE_FCNTL_VFSNAME: "multiplex/%z" over the chunk-0 file's name.
+    fn vfs_name_stack(&self) -> Option<String> {
+        self.with_sub0(|f| f.vfs_name_stack()).flatten().map(|n| format!("multiplex/{n}"))
+    }
+
     fn temp_filename(&self) -> Option<String> {
         self.with_sub0(|f| f.temp_filename()).flatten()
     }
