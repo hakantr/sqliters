@@ -1,7 +1,7 @@
 //! Helpers shared by the shell: error context, statement classification.
 
 /// `shell_error_context()`: the two extra lines of a parse error that show the SQL around the
-/// error offset with a caret, or nothing when the engine reported no offset.
+/// error offset with a caret, or nothing when the core reported no offset.
 pub fn shell_error_context(sql: &str, offset: Option<usize>) -> String {
     let Some(mut off) = offset else {
         return String::new();
@@ -48,7 +48,7 @@ pub fn shell_error_context(sql: &str, offset: Option<usize>) -> String {
 }
 
 /// Where the C library would report the error offset (`sqlite3_error_offset`) for the
-/// messages that name a token, when the engine reported none. The engine does not record the
+/// messages that name a token, when the core reported none. The core does not record the
 /// position of the offending identifier for these, so the first matching token of the
 /// statement is taken: the first use of the column / function, or the name in a CREATE
 /// statement. `None` for every other message (C has no offset for those either, e.g. "no such

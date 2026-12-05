@@ -16,7 +16,7 @@ use sqliters_vdbe::vdbeaux::FuncDef;
 use crate::build_tab::SchemaRow;
 use crate::{Db, DbInfo, Host, PrepareResult};
 
-/// The schema above as the engine hands it over: the rows of `sqlite_schema`.
+/// The schema above as the core hands it over: the rows of `sqlite_schema`.
 struct TestHost;
 
 impl Host for TestHost {

@@ -1,16 +1,9 @@
 //! The connection as the port of C's virtual machine sees it (`sqliters_vdbe::vdbe`).
 //!
-//! Every statement goes to C's path first: the program of `sqliters-codegen` runs on the port
-//! of C's virtual machine. A statement the generator or the machine cannot handle yet still
-//! falls back to the old engine executor; those fallbacks are being removed one by one
-//! (`docs/YOL_HARITASI.md`, phase 1).
-//! - `SQLITERS_VDBE_TRACE` prints `vm: machine :: <sql>` or `vm: fallback: <reason> :: <sql>` on
-//!   stderr for every prepared statement.
-//! - `SQLITERS_ROUTE_STATS` counts the statements that ran on the engine, by fallback reason
-//!   ([`route_stats`]); the Tcl test runner prints the counts at the end of a run.
-//! - `SQLITERS_NO_ENGINE` (a measurement switch for removing the engine, phase 1): a step that
-//!   ran on the engine fails with "engine fallback: <reason>", so every test that still needs
-//!   the engine shows up as a failure. Implies `SQLITERS_ROUTE_STATS`.
+//! Every statement runs on C's path: the program of `sqliters-codegen` runs on the port of
+//! C's virtual machine. A statement the generator cannot handle yet fails with
+//! "not ported: <kind>".
+//! - `SQLITERS_VDBE_TRACE` prints `vm: <what> :: <sql>` on stderr for every prepared statement.
 
 use std::sync::{Arc, atomic::AtomicI32};
 
@@ -39,98 +32,12 @@ use crate::db_set::DatabaseSet;
 use crate::execution_context::{CollationRegistry, ExecutionContext, FunctionRegistry, ProgressTracker};
 use crate::schema::TableSchema;
 
-thread_local! {
-    /// Number of statements the machine has run on this thread.
-    static RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Number of statements the machine has run on the calling thread (tests).
-#[cfg(test)]
-pub(crate) fn machine_runs() -> u64 {
-    RUNS.with(std::cell::Cell::get)
-}
-
 fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SQLITERS_VDBE_TRACE").is_some())
 }
 
-fn route_stats_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SQLITERS_ROUTE_STATS").is_some() || no_engine())
-}
-
-/// `SQLITERS_NO_ENGINE`: a step that ran on the engine fails (see the module documentation).
-pub(crate) fn no_engine() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SQLITERS_NO_ENGINE").is_some())
-}
-
-thread_local! {
-    /// The last fallback reason traced on this thread (only with `SQLITERS_ROUTE_STATS`).
-    static LAST_FALLBACK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Statements that ran on the engine, by fallback reason (only with `SQLITERS_ROUTE_STATS`).
-static ROUTE_STATS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// The fallback reason recorded since the last call (and clears it), when route statistics are
-/// on.
-pub(crate) fn take_fallback_reason() -> Option<String> {
-    if !route_stats_on() {
-        return None;
-    }
-    LAST_FALLBACK.with(|r| r.borrow_mut().take())
-}
-
-/// True when route statistics are collected (`SQLITERS_ROUTE_STATS`).
-pub(crate) fn route_stats_enabled() -> bool {
-    route_stats_on()
-}
-
-/// Counts one statement that ran on the engine for `reason`.
-pub(crate) fn note_engine_statement(reason: &str, sql: &str) {
-    if let Ok(mut stats) = ROUTE_STATS.lock() {
-        *stats.entry(reason.to_owned()).or_insert(0) += 1;
-    }
-    // (SQLITERS_ROUTE_SQL: each statement that ran on the engine, for finding the cause)
-    static SQL_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SQL_ON.get_or_init(|| std::env::var_os("SQLITERS_ROUTE_SQL").is_some()) {
-        let first: String = sql.chars().take(160).map(|c| if c == '\n' { ' ' } else { c }).collect();
-        eprintln!("route-sql\t{reason}\t{first}");
-    }
-}
-
-/// Statements that ran on the engine since the process started, by fallback reason, most
-/// frequent first (empty unless `SQLITERS_ROUTE_STATS` is set).
-pub fn route_stats() -> Vec<(String, u64)> {
-    let mut out: Vec<(String, u64)> = ROUTE_STATS
-        .lock()
-        .map(|s| s.iter().map(|(k, v)| (k.clone(), *v)).collect())
-        .unwrap_or_default();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    out
-}
-
-thread_local! {
-    /// (route statistics) C's code generator rejected the statement with an error since the
-    /// last `take_c_compile_error`: the statement fails with C's error, the engine runs nothing
-    static C_COMPILE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// See [`C_COMPILE_ERROR`].
-pub(crate) fn take_c_compile_error() -> bool {
-    C_COMPILE_ERROR.with(|c| c.replace(false))
-}
-
 fn trace(what: &str, sql: &str) {
-    if route_stats_on() && what.starts_with("fallback") {
-        LAST_FALLBACK.with(|r| *r.borrow_mut() = Some(what.to_owned()));
-    }
-    if route_stats_on() && what.starts_with("machine: C compile error") {
-        C_COMPILE_ERROR.with(|c| c.set(true));
-    }
     if trace_on() {
         let first: String = sql.chars().take(200).map(|c| if c == '\n' { ' ' } else { c }).collect();
         eprintln!("vm: {what} :: {first}");
@@ -316,7 +223,7 @@ pub(crate) fn schema_free_read_program(
     read_machine_program(inner, stmt, raw_sql, n_param, None, None)
 }
 
-/// A read the engine refuses with "row value misused" or a sub-select size error: whether the
+/// A read the core refuses with "row value misused" or a sub-select size error: whether the
 /// row values are misused is decided by C's code generator, which accepts a row-valued
 /// subquery as a CASE operand, and a WHERE term `(..) = (..)` / `(..) IS (..)` that
 /// exprAnalyze splits into one term per field (tag-20220128a) even when a field is a row
@@ -490,19 +397,19 @@ pub(crate) fn integer_program_path(program: &Program, rows: bool) -> bool {
 
 /// What C's compile result decides for a statement that writes, with the switch on.
 pub(crate) enum WriteRoute {
-    /// The engine prepares and runs the statement (switch off, a statement kind or a
+    /// No program: the statement fails with "not ported" (a statement kind or a
     /// connection state the generator / the machine does not support yet).
-    Engine,
-    /// C's program: the machine runs it inside the engine's write statement.
+    NoProgram,
+    /// C's program: the machine runs it inside the core's write statement.
     Program(Arc<Program>),
     /// C's compile error (`sqlite3_prepare` fails): message and byte offset (-1: none).
     Error { code: i32, message: String, offset: i32 },
 }
 
-/// An INSERT, UPDATE or DELETE the engine's validator refused: whether it is valid is decided
+/// An INSERT, UPDATE or DELETE the core's validator refused: whether it is valid is decided
 /// by C's code generator. A statement it compiles runs its program on the machine (UTF-8
 /// databases, programs the machine runs); one it refuses fails with C's error; `None` leaves
-/// the engine's error.
+/// the core's error.
 pub(crate) fn refused_write_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
@@ -543,7 +450,7 @@ pub(crate) fn refused_write_program(
 }
 
 /// The route of an INSERT / UPDATE / DELETE (also with a WITH prefix): C's compile result —
-/// the program or C's error — decides before the engine's own prepare (diagnostic switch
+/// the program or C's error — decides before the core's own prepare (diagnostic switch
 /// `SQLITERS_VDBE_EXEC`). The second value: C's `sqlite3Init()` loaded the schemas during the
 /// compilation.
 /// `PRAGMA optimize`: pragma.c codes an OP_SqlExec of "ANALYZE ..." for each table that needs
@@ -585,7 +492,7 @@ pub(crate) fn machine_write_program(
         )
     ) && !is_optimize_pragma(stmt)
     {
-        return (WriteRoute::Engine, false);
+        return (WriteRoute::NoProgram, false);
     }
     // (sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
     // sqlite3VdbeGetBoundValue() returns while the statement is coded again)
@@ -596,14 +503,14 @@ pub(crate) fn machine_write_program(
     let route = match r {
         PrepareResult::Program(p) => {
             if p.explain != 0 {
-                return (WriteRoute::Engine, loaded);
+                return (WriteRoute::NoProgram, loaded);
             }
             if let Some(why) = sqliters_vdbe::vdbe::unsupported_reason_write(&p) {
                 trace(&format!("fallback: {why}"), raw_sql);
-                return (WriteRoute::Engine, loaded);
+                return (WriteRoute::NoProgram, loaded);
             }
             // (a virtual table the program scans gets C's idxNum / idxStr / argv through
-            // VirtualCursor::filter_c: every module of the engine takes C's plan there, D35)
+            // VirtualCursor::filter_c: every module of the core takes C's plan there, D35)
             if p.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_RowCell) {
                 // insert.c xferOptimization: "#ifdef SQLITE_TEST sqlite3_xferopt_count++" (the
                 // transfer is coded)
@@ -613,22 +520,22 @@ pub(crate) fn machine_write_program(
             WriteRoute::Program(Arc::new(*p))
         }
         PrepareResult::Error { code, message, offset } => {
-            // A function the engine's library has and the generator's function table does not
-            // (testfixture functions of `enable_test_functions`): the engine runs the statement.
+            // A function the core's library has and the generator's function table does not
+            // (testfixture functions of `enable_test_functions`): the core runs the statement.
             if let Some(name) = message.strip_prefix("no such function: ")
                 && (inner.functions.has_scalar_name(name)
                     || inner.functions.has_aggregate_name(name)
                     || sqliters_vdbe::builtin_scalar_flags(name, inner.runtime.enable_test_functions).is_some())
             {
                 trace(&format!("fallback: generator error: {message}"), raw_sql);
-                return (WriteRoute::Engine, loaded);
+                return (WriteRoute::NoProgram, loaded);
             }
             trace(&format!("machine: C compile error: {message}"), raw_sql);
             WriteRoute::Error { code, message, offset }
         }
         PrepareResult::Unsupported(why) => {
             trace(&format!("fallback: generator: {why}"), raw_sql);
-            WriteRoute::Engine
+            WriteRoute::NoProgram
         }
     };
     (route, loaded)
@@ -1188,21 +1095,21 @@ impl VdbeHost for MachineHost<'_> {
     host_common!();
 }
 
-/// The connection as the machine sees it for a statement that writes: the engine's write
+/// The connection as the machine sees it for a statement that writes: the core's write
 /// statement context (`ExecContext`), whose transaction, statement-journal and commit logic
-/// the machine uses as the engine's own executor does.
+/// the machine uses as the core's own executor does.
 pub(crate) struct WriteHost<'a, 'c> {
     pub ctx: &'a mut ExecContext<'c>,
     pub encoding: TextEncoding,
     /// A transaction-control statement (`BEGIN`, `COMMIT`, `SAVEPOINT`, …): `OP_Transaction`
     /// skips a database whose b-tree is not open (`if( pBt )`: the TEMP database before its
-    /// first use; C's DML opens it while it prepares, the engine at `ensure_write_db`).
+    /// first use; C's DML opens it while it prepares, the core at `ensure_write_db`).
     pub control: bool,
     /// The place in `ExecContext::savepoints` of the savepoint the running `OP_Savepoint`
     /// operates on (set by `savepoint_close`, read by `vtab_savepoint`).
     pub sp_pos: usize,
     /// A statement that reads (a SELECT with virtual tables): `OP_Transaction` finds the read
-    /// transactions the engine's read step began, as [`MachineHost`] does.
+    /// transactions the core's read step began, as [`MachineHost`] does.
     pub read_stmt: bool,
 }
 
@@ -1377,10 +1284,10 @@ impl WriteHost<'_, '_> {
 
     /// rtreecheck(): `rtreeCheckTable` on the connection (rtree.c).
     fn call_rtreecheck(&mut self, args: &[RuntimeValue], _marker: SqliteError) -> Result<RuntimeValue> {
-        crate::vtab_calls::eval_rtreecheck_in_engine(self.ctx, args)
+        crate::vtab_calls::eval_rtreecheck(self.ctx, args)
     }
 
-    /// The bookkeeping of C's in-memory schema history that the engine's DDL keeps
+    /// The bookkeeping of C's in-memory schema history that the core's DDL keeps
     /// (`DatabaseSet::c_note_tbl_hash_change`, `c_note_created`), for a schema change made by
     /// OP_ParseSchema (`created`: the new tables of database `i_db` came from a CREATE
     /// statement) or OP_DropTable / OP_DropIndex / OP_DropTrigger. `before` is
@@ -1993,7 +1900,7 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn set_auto_commit(&mut self, v: bool) {
-        // db->autoCommit: the engine keeps it as two flags, `explicit_tx` (BEGIN) and
+        // db->autoCommit: the core keeps it as two flags, `explicit_tx` (BEGIN) and
         // `implicit_savepoint_tx` (the transaction a SAVEPOINT opened in autocommit mode).
         if v {
             *self.ctx.explicit_tx = false;
@@ -2017,7 +1924,7 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn fk_deferred_pending(&mut self) -> Result<bool> {
         // sqlite3VdbeCheckFkDeferred: "if( (db->nDeferredCons+db->nDeferredImmCons)==0 ) return
-        // SQLITE_OK;" — and the rows a statement of the engine's own executor left suspect
+        // SQLITE_OK;" — and the rows a statement of the core's own executor left suspect
         match crate::txn::check_deferred_fks(self.ctx) {
             Ok(()) => Ok(false),
             Err(e) if e.code == ErrorCode::Constraint => Ok(true),
@@ -2061,7 +1968,7 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn vtab_savepoint(&mut self, op: i32, _k: usize) -> Result<()> {
-        // sqlite3VtabSavepoint(db, op, iSavepoint): the engine's virtual-table layer numbers the
+        // sqlite3VtabSavepoint(db, op, iSavepoint): the core's virtual-table layer numbers the
         // levels by `ExecContext::savepoints` (it subtracts the transaction savepoint itself).
         match op {
             sqliters_vdbe::vdbe::SAVEPOINT_BEGIN => {
@@ -2114,7 +2021,7 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn savepoint_schema_change(&self, _k: usize) -> bool {
         // "isSchemaChange = (db->mDbFlags & DBFLAG_SchemaChange)!=0" (set by DDL of the
-        // transaction; the engine's schema generation also moves for other reasons)
+        // transaction; the core's schema generation also moves for other reasons)
         *self.ctx.schema_changed_in_tx
     }
 
@@ -2147,7 +2054,7 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn savepoint_schema_reset(&mut self, k: usize) -> Result<()> {
         // sqlite3ExpirePreparedStatements(db, 0); sqlite3ResetAllSchemasOfConnection(db);
-        // db->mDbFlags |= DBFLAG_SchemaChange; (the engine gives every database the schema it
+        // db->mDbFlags |= DBFLAG_SchemaChange; (the core gives every database the schema it
         // had when the savepoint was opened)
         let pos = self.ctx.savepoints.len() - 1 - k;
         let schema_changed_since_sp = *self.ctx.schema_generation != self.ctx.savepoints[pos].schema_gen_at_open;
@@ -2180,7 +2087,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         if release {
             self.ctx.savepoints.truncate(pos);
         } else {
-            // db->nDeferredCons = pSavepoint->nDeferredCons; (and the engine's suspects, its
+            // db->nDeferredCons = pSavepoint->nDeferredCons; (and the core's suspects, its
             // row-mutation log, the incremental blob handles that write)
             let sp = &self.ctx.savepoints[pos];
             *self.ctx.deferred_fk_suspects = sp.deferred_fk_suspects.clone();
@@ -2686,13 +2593,13 @@ pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Re
                 Err((e, CommitFailureDisposition::LeaveOpen)) => {
                     // An I/O error of the commit (two-phase commit): C rolls the transaction back
                     // ("sqlite3RollbackAll(db, SQLITE_OK)", autocommit 1; the pager is in its error
-                    // state and the journal stays hot until the next access). The engine's pager has
-                    // no error state: its transaction stays open as in the engine's own COMMIT
+                    // state and the journal stays hot until the next access). The core's pager has
+                    // no error state: its transaction stays open as in the core's own COMMIT
                     // (difference E28, `m3c/fault/fault.c`).
                     return Err(e);
                 }
                 Err((e, CommitFailureDisposition::RolledBack)) => {
-                    // (the engine's coordinator rolled back already and cleared the transaction
+                    // (the core's coordinator rolled back already and cleared the transaction
                     // state; C keeps the savepoints and db->autoCommit as they are)
                     *ctx.savepoints = saved;
                     ctx.publish();
@@ -2767,9 +2674,9 @@ impl ReturningVmSteps {
     }
 }
 
-/// A statement that writes, run by the machine to its end inside the engine's write
+/// A statement that writes, run by the machine to its end inside the core's write
 /// statement (`lib.rs`: the implicit transaction, the statement savepoint, the commit or
-/// the abort of the statement are the engine's, as for its own executor). `prog` is the
+/// the abort of the statement are the core's, as for its own executor). `prog` is the
 /// program C generates for the statement.
 ///
 /// What `sqlite3VdbeHalt` does with the counters: a statement that ends normally sets
@@ -2819,7 +2726,7 @@ pub(crate) fn begin_write_vm(
     sql: &str,
 ) -> Result<Vdbe> {
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
-    // statement transaction (see `crate::engine::apply_stmt_journal_policy`).
+    // statement transaction.
     sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(prog.uses_stmt_journal));
     if let Some(sp_slot) = ctx.stmt_tx.stmt_sp_slot {
         if prog.uses_stmt_journal {
@@ -2837,7 +2744,6 @@ pub(crate) fn begin_write_vm(
     vm.rewind();
     bind_machine_parameters(&mut vm, params, ctx.encoding());
     vm.trace_sql(sql);
-    RUNS.with(|r| r.set(r.get() + 1));
     ctx.stmt_tx.exec_depth += 1;
     Ok(vm)
 }
@@ -2880,7 +2786,7 @@ pub(crate) fn run_nolock_pragma_program(
     sql: &str,
 ) -> Result<crate::exec_ctx::QueryOutput> {
     use sqliters_vdbe::opcodes::OP_JournalMode;
-    // The engine's journal-mode change stages a change of several databases together
+    // The core's journal-mode change stages a change of several databases together
     // (`crate::journal::apply_journal_mode_on_slot`): how many the program changes decides it.
     let targets: Vec<i32> = prog.a_op.iter().filter(|op| op.opcode == OP_JournalMode).map(|op| op.p3).collect();
     ctx.stmt_tx.journal_mode_single_target = targets.len() == 1;
@@ -3277,7 +3183,7 @@ fn finish_write_vm(
     sql: &str,
 ) -> Result<()> {
     if r.is_err() && vm.not_halted {
-        // (the engine's write statement does not repeat a busy OP_Transaction: it ends here)
+        // (the core's write statement does not repeat a busy OP_Transaction: it ends here)
         vm.halt(host);
     }
     if vm.expired_on_reset || vm.expired {
@@ -3324,7 +3230,7 @@ fn finish_write_vm(
         // sqlite3VdbeHalt: a statement stopped by OE_Fail keeps what it did
         // ("eStatementOp = SAVEPOINT_RELEASE", `sqlite3VdbeSetChanges(db, p->nChange)`);
         // one that is rolled back — the statement or the transaction — counts nothing
-        // (the abort of the engine's write statement sets `changes()` to 0).
+        // (the abort of the core's write statement sets `changes()` to 0).
         if vm.prog.change_cnt_on
             && let Err(e) = &r
             && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
@@ -3404,7 +3310,7 @@ pub(crate) fn complete_parked_write_progress(inner: &mut ConnectionInner, vm: &m
 
 /// A transaction-control statement (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`,
 /// `RELEASE`, `ROLLBACK TO`) run by the machine: C's program (`OP_Transaction`,
-/// `OP_AutoCommit`, `OP_Savepoint`) decides, the engine's transaction state is what it acts
+/// `OP_AutoCommit`, `OP_Savepoint`) decides, the core's transaction state is what it acts
 /// on. `start`: the first step (`sqlite3VdbeRewind`); otherwise `vm` repeats the instruction
 /// that returned `SQLITE_BUSY`. After an error, `vm.not_halted` tells that the statement is
 /// still running (C's `goto vdbe_return`).
@@ -3412,7 +3318,6 @@ pub(crate) fn run_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe, start: bool,
     if start {
         vm.rewind();
         vm.trace_sql(sql);
-        RUNS.with(|r| r.set(r.get() + 1));
     }
     let encoding = ctx.encoding();
     let mut host = WriteHost { ctx, encoding, control: true, sp_pos: 0, read_stmt: false };
@@ -3474,7 +3379,6 @@ pub(crate) fn step(
         bind_machine_parameters(vm, params, inner.effective_encoding());
         vm.trace_sql(sql);
         vm.expire_seq = inner.db_set.c_expire_seq();
-        RUNS.with(|r| r.set(r.get() + 1));
     } else if vm.expire_seq != inner.db_set.c_expire_seq() {
         // sqlite3ExpirePreparedStatements(db, 0) ran since the execution started
         vm.expired = true;
@@ -3487,7 +3391,7 @@ pub(crate) fn step(
     let mut pragma_schema_error_offset = None;
     let res = if vm.prog.needs_connection() {
         // Virtual tables: their methods run SQL of their own and reach the connection through
-        // the engine's statement context (`ExecContext`), as in a statement that writes.
+        // the core's statement context (`ExecContext`), as in a statement that writes.
         let summary = inner.activity.summary_excluding(hid, &inner.db_set);
         let encoding = inner.effective_encoding();
         let mut stmt_tx = crate::exec_ctx::StmtTxTracker {
@@ -3521,7 +3425,7 @@ pub(crate) fn step(
             host.scoped_connection = Some(shared);
         }
         let r = vm.exec(&mut host);
-        // (the engine's tick counter, `Connection::progress_op_count`)
+        // (the core's tick counter, `Connection::progress_op_count`)
         host.prog().add_ops(vm.n_vm_step - steps_before);
         // the read transactions OP_Transaction began belong to this statement
         if !inner.machine_lazy_reads.is_empty() {
@@ -3575,318 +3479,6 @@ pub(crate) fn halt(inner: &mut ConnectionInner, vm: &mut Vdbe) {
 }
 
 
-
-/// Exact per-call `nVmStep` and `nProgressLimit` tracker matching `sqlite3VdbeExec`
-/// (`sqlite/src/vdbe.c:939-943, 1135-1155, 9532-9541`) for `Engine`-executed writes
-/// (`CREATE INDEX` and `Engine` fallback `RETURNING`).
-#[derive(Debug, Clone)]
-pub(crate) struct EngineVmTracker {
-    i_prior: u32,
-    call_steps: u64,
-    period: u64,
-    limit: u64,
-    pub interrupted: bool,
-}
-
-impl EngineVmTracker {
-    pub fn new(i_prior: u32, period: u64) -> Self {
-        let limit = if period == 0 {
-            u64::MAX
-        } else {
-            period - (u64::from(i_prior) % period)
-        };
-        Self {
-            i_prior,
-            call_steps: 0,
-            period,
-            limit,
-            interrupted: false,
-        }
-    }
-
-    /// Starts a subsequent `sqlite3_step` call on the same active execution (`VdbeExec` entry).
-    pub fn begin_next_step_call(&mut self, period: u64) {
-        self.i_prior = self.total_counter();
-        self.call_steps = 0;
-        self.period = period;
-        self.limit = if period == 0 {
-            u64::MAX
-        } else {
-            period - (u64::from(self.i_prior) % period)
-        };
-        self.interrupted = false;
-    }
-
-    #[inline]
-    pub fn total_counter(&self) -> u32 {
-        self.i_prior.wrapping_add(self.call_steps as u32)
-    }
-
-    pub fn advance(
-        &mut self,
-        progress: &mut ProgressTracker,
-        ops: u64,
-        check_interrupt: bool,
-    ) -> Result<()> {
-        self.call_steps = self.call_steps.saturating_add(ops);
-        progress.add_ops(ops);
-        if check_interrupt && self.period != 0 {
-            while self.call_steps >= self.limit {
-                self.limit = self.limit.saturating_add(self.period);
-                if progress.invoke()? {
-                    self.interrupted = true;
-                    return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Runs C's `vdbe_return:` tail progress check (`while (nVmStep >= nProgressLimit)`).
-    pub fn finish_return(&mut self, progress: &mut ProgressTracker) -> Result<()> {
-        if self.period != 0 {
-            while self.call_steps >= self.limit {
-                self.limit = self.limit.saturating_add(self.period);
-                if progress.invoke()? {
-                    self.interrupted = true;
-                    return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[allow(non_upper_case_globals)]
-fn is_straight_line_op(op: &VdbeOp) -> bool {
-    use sqliters_vdbe::opcodes::*;
-
-    OPCODE_PROPERTY[op.opcode as usize] & OPFLG_JUMP == 0
-        && !matches!(op.opcode, OP_Halt | OP_Return | OP_Program)
-}
-
-#[allow(non_upper_case_globals)]
-fn rejects_row_at(op: &VdbeOp, target: usize) -> bool {
-    use sqliters_vdbe::opcodes::*;
-
-    op.p2 == target as i32
-        && matches!(
-            op.opcode,
-            OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge | OP_If | OP_IfNot | OP_IsNull | OP_NotNull
-        )
-}
-
-#[derive(Clone, Copy)]
-enum ReturningScanSource {
-    Update,
-    InsertSelect,
-}
-
-/// Returns the instructions executed for every visit in a full scan with one reject jump.
-#[allow(non_upper_case_globals)]
-fn returning_filter_scan_ops(
-    ops: &[VdbeOp],
-    start: usize,
-    end: usize,
-    source: ReturningScanSource,
-) -> Option<usize> {
-    use sqliters_vdbe::opcodes::*;
-    use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP;
-
-    let [body @ .., next] = ops.get(start..=end)? else {
-        return None;
-    };
-    let rewind_at = start.checked_sub(1)?;
-    let rewind = &ops[rewind_at];
-    if next.opcode != OP_Next
-        || next.p5 != SQLITE_STMTSTATUS_FULLSCAN_STEP as u16
-        || rewind.opcode != OP_Rewind
-        || rewind.p1 != next.p1
-        || rewind.p2 != (end + 1) as i32
-    {
-        return None;
-    }
-    let rejects_row = |op: &VdbeOp| rejects_row_at(op, end);
-    let startup = ops.get(1..rewind_at)?;
-    let (startup, filter) = match source {
-        ReturningScanSource::Update => {
-            let [filter @ .., rowid, insert] = body else {
-                return None;
-            };
-            if rowid.opcode != OP_Rowid
-                || rowid.p1 != next.p1
-                || insert.opcode != OP_Insert
-                || insert.p1 == next.p1
-                || insert.p3 != rowid.p2
-            {
-                return None;
-            }
-            (startup, filter)
-        }
-        ReturningScanSource::InsertSelect => {
-            let [init, startup @ ..] = startup else {
-                return None;
-            };
-            let [projection @ .., output] = body else {
-                return None;
-            };
-            let [finish, open_temp, read] = ops.get(end + 1..=end + 3)? else {
-                return None;
-            };
-            // The INSERT first consumes the SELECT coroutine into a temporary table.
-            if init.opcode != OP_InitCoroutine
-                || init.p2 != (end + 2) as i32
-                || init.p3 != 2
-                || output.opcode != OP_Yield
-                || output.p1 != init.p1
-                || finish.opcode != OP_EndCoroutine
-                || finish.p1 != init.p1
-                || open_temp.opcode != OP_OpenEphemeral
-                || read.opcode != OP_Yield
-                || read.p1 != init.p1
-            {
-                return None;
-            }
-            let filter_end = projection.iter().position(rejects_row)? + 1;
-            if !projection[filter_end..].iter().all(is_straight_line_op) {
-                return None;
-            }
-            (startup, &projection[..filter_end])
-        }
-    };
-    let (reject, setup) = filter.split_last()?;
-    // Startup cannot bypass the scan, and only the final filter instruction can reject.
-    let visits_filter = rejects_row(reject) && startup.iter().chain(setup).all(is_straight_line_op);
-    visits_filter.then_some(filter.len() + 1)
-}
-
-/// Estimates the first-step (`ROW1`, empty `DONE`, or runtime abort) instruction count for an
-/// `Engine`-routed `RETURNING` DML statement (`authorizer`, custom collation, `mutation_trace`,
-/// or `open_blobs`), matching C's generated `Program` structure when available.
-pub(crate) fn estimate_engine_returning_step0(
-    inner: &ConnectionInner,
-    raw_sql: &str,
-    n_rows: usize,
-    n_cols: usize,
-    aborted: bool,
-    stmt_tx: &crate::exec_ctx::StmtTxTracker,
-) -> u64 {
-    use sqliters_vdbe::opcodes::*;
-    if let PrepareResult::Program(p) = crate::cgen::c_prepare_no_auth_quiet(inner, raw_sql)
-        && has_parkable_returning_tail(&p)
-    {
-        let row_op = p.a_op.iter().position(|op| op.opcode == OP_ResultRow).unwrap_or(0);
-        let rewind_at = row_op.saturating_sub(n_cols + 1);
-        let fk_at = rewind_at.saturating_sub(1);
-        let init_p2 = p.a_op.first().map_or(0, |op| op.p2.max(0) as usize);
-        let init_tail = p.a_op.len().saturating_sub(init_p2);
-
-        let is_skipped_in_loop = |ops: &[VdbeOp], idx: usize| {
-            let op = &ops[idx];
-            if (op.opcode == OP_Halt && op.p1 != 0) || (op.opcode == OP_FkCounter && op.p2 > 0) {
-                return true;
-            }
-            // Explicit PK rowid skips `NewRowid` after `NotNull r, pc+2`.
-            if op.opcode == OP_NewRowid
-                && idx > 0
-                && ops[idx - 1].opcode == OP_NotNull
-                && (ops[idx - 1].p2 as usize) > idx
-            {
-                return true;
-            }
-            false
-        };
-
-        // Collect all non-overlapping backward loops `(loop_start, loop_end)` inside `1..fk_at`.
-        let mut raw_loops: Vec<(usize, usize)> = Vec::new();
-        for (pc, op) in p.a_op.iter().enumerate().take(fk_at).skip(1) {
-            if op.opcode == OP_Goto || op.opcode == OP_Next {
-                let target = op.p2.max(0) as usize;
-                if target >= 1 && target < pc {
-                    raw_loops.push((target, pc));
-                }
-            }
-        }
-        raw_loops.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
-        let mut loops: Vec<(usize, usize)> = Vec::new();
-        for (s, e) in raw_loops {
-            if loops.last().is_none_or(|&(_, prev_e)| s > prev_e) {
-                loops.push((s, e));
-            }
-        }
-
-        let scan_counts = stmt_tx
-            .update_scan_counts
-            .map(|scan| (scan, ReturningScanSource::Update))
-            .or_else(|| {
-                stmt_tx.insert_select_scan_counts
-                    .map(|scan| (scan, ReturningScanSource::InsertSelect))
-            });
-        let mut pre_tail = 1 + init_tail; // `OP_Init` at 0 + `init_p2..len`
-        let mut cursor = 1usize;
-        for (ls, le) in loops {
-            for idx in cursor..ls {
-                if !is_skipped_in_loop(&p.a_op, idx) && p.a_op[idx].opcode != OP_Halt {
-                    pre_tail += 1;
-                }
-            }
-            let mut loop_active = 0usize;
-            for idx in ls..=le {
-                if !is_skipped_in_loop(&p.a_op, idx) {
-                    loop_active += 1;
-                }
-            }
-            let extra_eof = usize::from(p.a_op[ls].opcode == OP_Yield);
-            if !aborted
-                && let Some((scan, source)) = scan_counts
-                && loop_active == le - ls + 1
-                && let Some(scan_ops) = returning_filter_scan_ops(&p.a_op, ls, le, source)
-            {
-                pre_tail += scan.visited * scan_ops + scan.matched * (loop_active - scan_ops);
-            } else {
-                pre_tail += n_rows * loop_active + extra_eof;
-            }
-            if !aborted && let Some(visits) = stmt_tx.update_case_visits.as_ref() {
-                for block in &p.update_case_blocks {
-                    if block.ops.start < ls || block.ops.end > le + 1 {
-                        continue;
-                    }
-                    let Some(column) = visits.get(&block.column) else {
-                        continue;
-                    };
-                    // The existing estimate weights this loop by the returned row count.
-                    // Apply arm counts only when the recorded evaluations match that count.
-                    if column.evaluations == n_rows && let Some(&taken) = column.taken.get(block.arm) {
-                        let arm_ops = block.ops.clone()
-                            .filter(|&pc| !is_skipped_in_loop(&p.a_op, pc))
-                            .count();
-                        pre_tail -= (n_rows - taken) * arm_ops;
-                    }
-                }
-            }
-            cursor = le + 1;
-        }
-        for idx in cursor..fk_at {
-            if !is_skipped_in_loop(&p.a_op, idx) && p.a_op[idx].opcode != OP_Halt {
-                pre_tail += 1;
-            }
-        }
-
-        if aborted {
-            return pre_tail as u64;
-        }
-        let tail = if n_rows > 0 { 2 + n_cols + 1 } else { 3 };
-        return (pre_tail + tail) as u64;
-    }
-    let per_row = (16 + n_cols as u64).max(18);
-    if aborted {
-        18 + (n_rows.max(1) as u64) * per_row
-    } else if n_rows > 0 {
-        19 + (n_rows as u64) * per_row + (n_cols as u64) + 1
-    } else {
-        23
-    }
-}
 
 /// A statement that a running statement prepares and steps on the connection
 /// (`sqlite3_prepare` + `sqlite3_step`: the statements of OP_SqlExec, of alter.c's

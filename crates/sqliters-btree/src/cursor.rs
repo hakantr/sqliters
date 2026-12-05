@@ -437,7 +437,7 @@ impl Btree {
     /// after a seek the way `moveToRoot` + the descent do it, after a step the way
     /// `sqlite3BtreeNext` / `Previous` do, after a save by giving every page back.
     fn rc_sync(&mut self, id: CursorId, mv: RcMove) -> Result<()> {
-        if self.c_silent > 0 || self.pager.page_count() == 0 {
+        if self.pager.page_count() == 0 {
             // (an empty database file has no page a cursor could hold)
             return Ok(());
         }

@@ -1446,7 +1446,7 @@ pub fn validate_function_call(
 }
 
 // The date and time functions are date.rs (a port of date.c). The helpers below are used by
-// the engine's checks of clock-dependent defaults.
+// the core's checks of clock-dependent defaults.
 
 /// A date function called as `OP_PureFunc` (in a CHECK constraint, a generated column or an
 /// index): date.c's `sqlite3NotPureFunc()` checks make "now", "localtime" and "utc" an error
@@ -2886,6 +2886,22 @@ thread_local! {
 #[inline]
 pub fn note_search(delta: i64) {
     SEARCH_COUNT.with(|c| c.set(c.get() + delta));
+}
+
+thread_local! {
+    /// testfixture's `sqlite3_sort_count` (vdbe.c:79, 6586, SQLITE_TEST) since the harness last took it.
+    static SORT_COUNT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// `sqlite3_sort_count++`: each OP_Sort / OP_SorterSort the machine runs (vdbe.c:6586).
+#[inline]
+pub fn note_sort() {
+    SORT_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+/// The `sqlite3_sort_count` change since the last call.
+pub fn take_sort_count() -> i64 {
+    SORT_COUNT.with(|c| c.replace(0))
 }
 
 thread_local! {

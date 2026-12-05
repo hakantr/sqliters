@@ -3,7 +3,7 @@
 //! constructor call (`sqlite3VtabCallConnect()`, `vtabCallConstructor()`,
 //! `sqlite3_declare_vtab()`), eponymous tables (`sqlite3VtabEponymousTableInit()`),
 //! `sqlite3GetVTable()`, `sqlite3VtabOverloadFunction()`, `sqlite3VtabMakeWritable()`, and
-//! the shadow-table helpers of build.c. The module objects live on the engine side: the
+//! the shadow-table helpers of build.c. The module objects live on the core side: the
 //! generator reaches them through [`crate::Host`]; `sqlite3_index_info` is [`IndexInfo`].
 
 use sqliters_types::Value;
@@ -487,7 +487,7 @@ pub fn has_declare_vtab_prefix(sql: &str) -> bool {
 /// `sqlite3_declare_vtab(db, zCreateTable)`: this function is used to set the schema of a
 /// virtual table. It is only valid to call this function from within the xCreate() or
 /// xConnect() of a virtual table module. Returns false if the text does not declare a table
-/// the generator can load (C would fail the constructor; the engine's modules never do).
+/// the generator can load (C would fail the constructor; the core's modules never do).
 fn sqlite3_declare_vtab(p: &mut Parse, tab: TableId, z_create_table: &str) -> bool {
     if !has_declare_vtab_prefix(z_create_table) {
         return false;

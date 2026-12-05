@@ -267,3 +267,23 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
   - bulgu_y1: VACUUM'daki G/Ç hatasından sonra günlük durumu; C ile karşılaştırılacak.
 - **CLI betikleri:** misc005'in `.if capable('fts4')` bloğu FTS4 her derlemede açık olduğu için koşuyor; 810 ve 830 FTS3 bozuk kayıt farkları. misc002/misc004'te koşan test sayısı arttı, hata sayısı aynı.
 - **Süre:** Tcl 5279 sn, cargo 544 sn.
+
+## d23 (2026-12-05, `4f2b456`; motor 6. tur (engine.rs silindi), F2.3 depolama farkları (`btree-esit` 2. tur), FTS3 3.–4. tur birleşik)
+
+- **Tcl:** C ile tam eşit dosya 990 (d22: 948, +42). Durumu iyileşen 59 dosya.
+- **Kötüleşen görünen 5 dosya:**
+  - **like3, gerçek fark (gerileme değil, açığa çıkan hata):** 215/215 → 207/215 (like3-8.utf8.{3,4,7,8}.{5,7}).
+    - Tcl düzeneği artık geçersiz UTF-8 metni C gibi ham baytlarla geri bağlıyor: `hex($x)` = `FFBFBF25`, C ile aynı. d22'de U+FFFD'ye çeviriyordu ve LIKE tesadüfen eşleşiyordu.
+    - Port'un LIKE'ı geçersiz UTF-8'i C'nin `sqlite3Utf8Read`'inden farklı çözüyor: C `FF BF BF`'yi tek karakter (U+0FFF) okur.
+    - Uzantı hattına (U2) verildi.
+  - **fts5aj:** zaman aşımı. Yük altında; tek başına doğrulama aşağıda.
+  - **fts5corrupt3 ve corruptC:** başarısız alt test sayısı aynı (8 ve 1), toplam değişti.
+  - **fts4content:** sonuçsuzdan 127/136'ya çıktı.
+- **Sınıflar:** eşit 1155 (d22: 1113); bilinçli sapma 1; fark (kapsam eksik, geçici) 81; fark 306 (d22: 348).
+- **`cargo test`:** 69 (d22: 82). 14 düzeldi (FTS3 feature'ları, DETACH kilidi, group51, bulgu_y1 …).
+  - Tek yeni başarısızlık `blob_trigger_expiry_table_clear_vacuum_detach_and_drop_table`. Testin beklentisi C trunk'a aykırı. Testfixture ile doğrulandı: salt okunur blob ROLLBACK sonrası satırı yeniden bulup okur (b4b5ba2, vdbeblob.c `blobReadWriteRetry`); ABORT yalnız yazılabilir blobda çıkar. Test düzeltmesi motor hattına (A8) verildi.
+- **CLI betikleri:**
+  - misc005 artık hatasız (FTS3/FTS4 feature'a bağlandı; `.if capable('fts4')` bloğu C'deki gibi atlanıyor).
+  - misc004'te hata 12 → 11.
+  - misc002/misc004'te koşan test sayısı azaldı (233, 203).
+- **Süre:** Tcl 6420 sn (yük altında), cargo 550 sn.

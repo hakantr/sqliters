@@ -153,7 +153,7 @@ pub struct P4Index {
 }
 
 /// A virtual-table instance named by a `P4_VTAB` operand. `id` identifies the connected
-/// instance in the engine; `EXPLAIN` prints `vtab:<pointer>` for it.
+/// instance in the core; `EXPLAIN` prints `vtab:<pointer>` for it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct P4Vtab {
     pub id: u64,
@@ -1010,7 +1010,7 @@ impl Program {
     pub fn list(&self, explain: u8) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();
         for (i, op) in self.list_ops(explain) {
-            // C returns the P4 column as TEXT. The engine's TEXT value is a `String`, so a P4
+            // C returns the P4 column as TEXT. The core's TEXT value is a `String`, so a P4
             // text that is not valid UTF-8 (only the bytes of a blob literal, `OP_Blob`, can be)
             // is handed out as a BLOB holding the exact bytes: the shells print the same bytes
             // for it as C does, but `typeof()` / the API column type of that one cell is BLOB
@@ -1101,7 +1101,7 @@ impl Program {
 }
 
 /// `sqlite3VdbeDisplayP4(db, pOp)` as text: [`sqlite3_vdbe_display_p4_bytes`] with bytes that
-/// are not valid UTF-8 replaced by U+FFFD (the engine's TEXT value is a `String`).
+/// are not valid UTF-8 replaced by U+FFFD (the core's TEXT value is a `String`).
 pub fn sqlite3_vdbe_display_p4(op: &VdbeOp) -> Option<String> {
     sqlite3_vdbe_display_p4_bytes(op).map(|b| match String::from_utf8(b) {
         Ok(s) => s,

@@ -496,10 +496,10 @@ pub struct ShellState {
     /// What `expand_prompt()` reads, shared with the shell_prompt_test() SQL function.
     pub prompt_env: prompt::SharedPromptEnv,
     pub busy_timeout: i64,
-    /// Shell-side copies of `sqlite3_db_config` booleans the engine has no switch for (shown
+    /// Shell-side copies of `sqlite3_db_config` booleans the core has no switch for (shown
     /// by `.dbconfig`; index = position in the `.dbconfig` list).
     pub dbcfg_shadow: [i32; 21],
-    /// Shell-side copies of `sqlite3_limit` values the engine has no setting for.
+    /// Shell-side copies of `sqlite3_limit` values the core has no setting for.
     pub limits: [i32; 16],
     #[cfg(unix)]
     pub fsdir_max_length: std::sync::Arc<std::sync::atomic::AtomicI32>,
@@ -1852,7 +1852,7 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
         && p.m_stats == 0
         && p.mode.scanstats_on == 0
         && mode_info(p.mode.e_mode).e_style != qrf::QRF_STYLE_COUNT;
-    // Statements that produce no rows and take no parameters go through the engine's batch
+    // Statements that produce no rows and take no parameters go through the core's batch
     // executor: the observable behaviour is the same, error classification included.
     // (with `PRAGMA count_changes` on, INSERT / UPDATE / DELETE return a row: not a batch)
     if plain && util::is_pure_non_returning_batch_sql(z_sql) && !p.db().count_changes() {
@@ -2645,7 +2645,7 @@ fn main() -> ExitCode {
     let argv: Vec<String> = env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    // The engine recurses where C loops (nested triggers up to SQLITE_MAX_TRIGGER_DEPTH,
+    // The core recurses where C loops (nested triggers up to SQLITE_MAX_TRIGGER_DEPTH,
     // deep expressions), with larger frames: the shell runs on a thread with the stack the
     // test executables use.
     let rc = std::thread::Builder::new()
@@ -3201,7 +3201,7 @@ fn run_shell_subprocess(z_prog: &str, z_script: &str, n_err: &mut i64, n_test: &
     }
 }
 
-/// `sqlite3_sourceid()` as the C shell prints it: the engine's identifier without the
+/// `sqlite3_sourceid()` as the C shell prints it: the core's identifier without the
 /// " (sqliters)" marker that the port appends.
 /// `safeModeAuth()`: the message failIfSafeMode() prints for an operation safe mode forbids
 /// (ATTACH, and the functions that reach the file system or load code).

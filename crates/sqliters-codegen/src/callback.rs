@@ -54,7 +54,7 @@ pub fn sqlite3_find_coll_seq(p: &mut Parse, z_name: &str) -> Option<Arc<CollSeq>
 
 /// `sqlite3GetCollSeq(pParse, enc, pColl, zName)`: like `sqlite3FindCollSeq`, but an error
 /// message is left in the Parse if the collating sequence does not exist. (The
-/// collation-needed callback is the engine's business: its registry is consulted through
+/// collation-needed callback is the core's business: its registry is consulted through
 /// [`Host::find_collation`].)
 pub fn sqlite3_get_coll_seq(p: &mut Parse, z_name: &str) -> Option<Arc<CollSeq>> {
     let c = sqlite3_find_coll_seq(p, z_name);

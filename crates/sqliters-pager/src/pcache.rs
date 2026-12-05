@@ -156,7 +156,7 @@ pub(crate) enum Stage2 {
     Slot(u32),
 }
 
-/// Pages the engine looked at without C having a reference on them at that moment.
+/// Pages the core looked at without C having a reference on them at that moment.
 ///
 /// This engine evaluates statements with its own machinery (it materialises scans, looks rows
 /// up by key, walks trees by page number), so it reads pages at moments at which C's cursors

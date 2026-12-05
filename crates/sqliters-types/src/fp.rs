@@ -1,7 +1,7 @@
 //! Floating point <-> decimal text exactly as C SQLite 3.54.1 does it (util.c / printf.c /
 //! vdbemem.c): `sqlite3FpDecode`, `sqlite3Fp2Convert10`, `sqlite3Fp10Convert2`, `sqlite3AtoF`,
 //! `sqlite3Atoi64` and the `"%!.17g"` rendering of `vdbeMemRenderNum` that every REAL -> TEXT
-//! conversion of the engine goes through (CAST, `||`, TEXT affinity, `quote()`, JSON, FTS5
+//! conversion of the core goes through (CAST, `||`, TEXT affinity, `quote()`, JSON, FTS5
 //! tokens, CLI output).
 #![forbid(unsafe_code)]
 

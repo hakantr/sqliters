@@ -882,7 +882,7 @@ pub struct SchemaState {
 }
 
 /// `struct Table` as far as the V1 code generator reads it. Tables come from one adapter
-/// over the engine's schema (see [`Host`]); later steps add indexes, triggers, checks, ….
+/// over the core's schema (see [`Host`]); later steps add indexes, triggers, checks, ….
 #[derive(Debug, Clone, Default)]
 pub struct Table {
     pub z_name: String,
@@ -930,7 +930,7 @@ pub struct Table {
 }
 
 /// `struct VTable`, the part the code generator reads: the instance of a virtual table that
-/// the connection uses (`sqlite3GetVTable()`). The module object itself stays on the engine
+/// the connection uses (`sqlite3GetVTable()`). The module object itself stays on the core
 /// side; `id` names it.
 #[derive(Debug, Clone, Default)]
 pub struct VTable {
@@ -980,7 +980,7 @@ pub enum VtabConnect {
     Ok { vtab: VTable, declare: Option<String> },
     /// The constructor failed with this result code and message (C's `rc` and `*pzErr`)
     Err(i32, String),
-    /// The engine cannot connect the table for the generator
+    /// The core cannot connect the table for the generator
     Unsupported,
 }
 
@@ -1220,7 +1220,7 @@ pub struct DbInfo {
     pub schema_loaded: bool,
 }
 
-/// What the code generator asks of the engine: the schema adapter and the registries of
+/// What the code generator asks of the core: the schema adapter and the registries of
 /// application-defined functions and collations.
 pub trait Host {
     /// A TEMP trigger whose table's schema was closed by DETACH or replaced by
@@ -1281,13 +1281,13 @@ pub trait Host {
     /// pragma.c changes these values during prepare, including under EXPLAIN.
     fn note_pragma_effect(&self, _effect: crate::pragma::PrepareEffect) {}
     /// `sqlite3ReadSchema()` -> `sqlite3Init()` did work: C's connection has its schemas loaded
-    /// from now on, also when the statement fails afterwards (the engine mirrors that state).
+    /// from now on, also when the statement fails afterwards (the core mirrors that state).
     fn note_schema_loaded(&self) {}
     /// `sqlite3OpenTempDatabase()` opened the temp database (`db->aDb[1].pBt`) while the
     /// statement was prepared: C's connection has it open from now on.
     fn note_temp_opened(&self) {}
     /// The history of C's `Schema.tblHash` of database `i_db` since its last load when it is
-    /// not a fresh load of the current objects (see `DbSlot::c_tbl_hash` of the engine): the
+    /// not a fresh load of the current objects (see `DbSlot::c_tbl_hash` of the core): the
     /// names of that load in rowid order, then the names inserted (`true`) and removed.
     /// C's ALTER TABLE ran `renameTestSchema()` after its last load of the statistics of
     /// database `i_db`: the tables with a CREATE INDEX have `nRowLogEst` of at least 99.
@@ -1469,7 +1469,7 @@ pub struct Db<'a> {
     pub x_auth: bool,
     /// `nAnalysisLimit`: PRAGMA analysis_limit
     pub n_analysis_limit: i32,
-    /// The engine side
+    /// The core side
     pub host: &'a dyn Host,
 }
 
@@ -1752,7 +1752,7 @@ pub struct Parse<'a> {
     pub suppress_err: bool,
 
     /// Set when the statement needs a part of C that is not ported yet: the statement is then
-    /// handled by the engine's old code. The text names the first missing piece.
+    /// handled by the core's old code. The text names the first missing piece.
     pub unsupported: Option<&'static str>,
 
     /// `sArg`: complete text of a module argument (CREATE VIRTUAL TABLE)
@@ -2306,7 +2306,7 @@ impl<'a> Parse<'a> {
     }
 
     /// The statement needs something that is not ported yet. Code generation is abandoned and
-    /// the engine's old path handles the statement. (Counts as an error so that the C-style
+    /// the core's old path handles the statement. (Counts as an error so that the C-style
     /// `if( pParse->nErr ) return` checks unwind quickly; the caller looks at `unsupported`
     /// before it looks at the error.)
     pub fn not_supported(&mut self, what: &'static str) {

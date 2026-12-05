@@ -1735,7 +1735,7 @@ pub fn sqlite3_create_index(
     } else if p.db.init_busy {
         if tbl_name.nn() {
             p.idxm(ix).tnum = p.init_new_tnum;
-            // (sqlite3IndexHasDuplicateRootPage: the engine opened the file; a corrupt schema
+            // (sqlite3IndexHasDuplicateRootPage: the core opened the file; a corrupt schema
             // is not the generator's to detect)
         }
         p.a_schema[i_db]
@@ -2137,7 +2137,7 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         // stays, the load itself was accepted, PRAGMA writable_schema / SQLITE_NoSchemaError)
         let c_error = matches!(p.init_last_err.take(), Some((_, _, false)));
         if !parsed && !c_error {
-            // C loaded this row without error (the engine runs on the same file): what failed
+            // C loaded this row without error (the core runs on the same file): what failed
             // is a construct that is not ported. Statements that use the object, or the
             // table of the index, are reported as unsupported.
             let why = p.init_fail.take().unwrap_or("schema object whose SQL text the generator could not load");
@@ -2676,7 +2676,7 @@ fn analysis_loader(p: &mut Parse, i_db: usize, tbl: &str, idx: Option<&str>, sta
 /// is used for reading the query planner statistics.
 ///
 /// The schema objects are fresh here (C: on a schema load; the state C keeps across later
-/// ANALYZE statements is tracked by the engine, which reports the affected tables through
+/// ANALYZE statements is tracked by the core, which reports the affected tables through
 /// `Host::table_unsupported`).
 fn sqlite3_analysis_load(p: &mut Parse, i_db: usize) {
     // Load new statistics out of the sqlite_stat1 table

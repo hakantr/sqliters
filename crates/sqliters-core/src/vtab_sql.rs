@@ -21,10 +21,10 @@ use crate::exec_ctx::*;
 
 /// Executes internal sub-SQL on behalf of a [`crate::vtab::CoreVTabHostContext`] callback
 /// within the outer statement's active transaction and statement subsavepoint.
-/// The SQL access an application function gets while the engine runs a statement (a Tcl
+/// The SQL access an application function gets while the core runs a statement (a Tcl
 /// function that calls `db eval`): C runs the nested statement on the same connection,
 /// inside the transaction of the running one, so it sees what that statement wrote so far.
-/// A SELECT runs through the engine's nested query; other statements stay refused.
+/// A SELECT runs through the core's nested query; other statements stay refused.
 pub(crate) struct NestedScopedSql<'a, 'c> {
     pub(crate) ctx: &'a mut ExecContext<'c>,
 }
@@ -129,7 +129,7 @@ pub(crate) fn note_nested_statement_changes(ctx: &mut ExecContext<'_>, n: u64) {
 /// of xCreate / xDestroy / xRename (CREATE TABLE, DROP TABLE, ALTER TABLE), `PRAGMA
 /// data_version` (fts5's pDataVersion statement: OP_ReadCookie at run time) and the pragmas
 /// that read the schema (pragma.c codes their rows from it while it prepares them). The
-/// other pragmas stay on the engine's path: a nested prepare does not apply the effects
+/// other pragmas stay on the core's path: a nested prepare does not apply the effects
 /// their prepare has (cache_size, ...) yet.
 pub(crate) fn is_module_dml_or_query(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
@@ -145,8 +145,8 @@ pub(crate) fn is_module_dml_or_query(stmt: &Stmt) -> bool {
         || matches!(stmt, Stmt::Pragma { name, value: None, .. } if !name.eq_ignore_ascii_case("shrink_memory"))
 }
 
-/// SQLITERS_ROUTE_STATS: a module statement the engine runs ("module sql: <kind>").
-/// A module's statement C's generator made no program for (the engine ran these; its executor
+/// SQLITERS_ROUTE_STATS: a module statement the core runs ("module sql: <kind>").
+/// A module's statement C's generator made no program for (the core ran these; its executor
 /// is gone, F1.12).
 pub(crate) fn module_statement_not_run(stmt: &Stmt) -> SqliteError {
     let kind = format!("{stmt:?}");
@@ -155,14 +155,6 @@ pub(crate) fn module_statement_not_run(stmt: &Stmt) -> SqliteError {
         _ => kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned(),
     };
     SqliteError::new(ErrorCode::Error, format!("not ported: module sql: {kind}"))
-}
-
-pub(crate) fn note_module_sql_on_engine(stmt: &Stmt, sql: &str) {
-    if crate::vdbe_host::route_stats_enabled() {
-        let kind = format!("{stmt:?}");
-        let kind = kind.split(['(', ' ', '{']).next().unwrap_or("");
-        crate::vdbe_host::note_engine_statement(&format!("module sql: {kind}"), sql);
-    }
 }
 
 pub(crate) fn execute_internal_vtab_sql_impl(
@@ -213,7 +205,6 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                     QueryOutput::default()
                 }),
                 None => {
-                    note_module_sql_on_engine(&stmt_arc, sql);
                     Err(module_statement_not_run(&stmt_arc))
                 }
             };
@@ -263,7 +254,6 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                         QueryOutput::default()
                     }),
                     None => {
-                        note_module_sql_on_engine(&stmt, stmt_sql);
                         Err(module_statement_not_run(&stmt))
                     }
                 };
@@ -351,7 +341,6 @@ pub fn query_internal_vtab_sql(
             None
         };
         if machine.is_none() {
-            note_module_sql_on_engine(&stmt_arc, sql);
         }
         let run_res = match machine {
             Some(r) => r.map(|(rows, _)| QueryOutput { column_names: Vec::new(), rows }),

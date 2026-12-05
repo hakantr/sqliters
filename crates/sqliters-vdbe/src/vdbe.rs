@@ -13,7 +13,7 @@
 //! traversal finds the data and holds the page references C holds. Ephemeral tables and
 //! indexes are real b-trees on private pagers (`OP_OpenEphemeral`).
 //!
-//! What only the engine knows — the b-trees of the connection, the schema cookie, the
+//! What only the core knows — the b-trees of the connection, the schema cookie, the
 //! function and collation registries, interrupt and limits — comes through [`VdbeHost`].
 //!
 //! Scope of this step (M1): the opcodes of read statements. Opcodes that are not ported are
@@ -446,7 +446,7 @@ pub trait VdbeHost {
         0
     }
     /// `sqlite3VdbeCheckFkDeferred(p)` without its error: are deferred violations pending?
-    /// (`db->nDeferredCons+db->nDeferredImmCons`, and the rows the engine's own executor
+    /// (`db->nDeferredCons+db->nDeferredImmCons`, and the rows the core's own executor
     /// suspects)
     fn fk_deferred_pending(&mut self) -> Result<bool> {
         let (a, b) = self.deferred_cons();
@@ -713,7 +713,7 @@ struct EphemBt {
 enum AggCtx {
     /// `minmaxStep`: the best value so far
     MinMax { best: Option<Mem>, is_max: bool, coll: Option<Arc<CollRt>> },
-    /// An aggregate implemented by the engine
+    /// An aggregate implemented by the core
     Host(Option<usize>),
     /// A built-in window function of window.c (`struct CallCount`, `NtileCtx`, `LastValueCtx`,
     /// `NthValueCtx`; `alloc`: `sqlite3_aggregate_context(pCtx, nByte>0)` has allocated it)
@@ -3237,7 +3237,7 @@ impl Vdbe {
     }
 
     /// `closeAllCursors` (`sqlite3VdbeHalt`): the cursors are closed in the order of their
-    /// numbers. The end of the read transaction is the engine's (`sqlite3VdbeHalt` →
+    /// numbers. The end of the read transaction is the core's (`sqlite3VdbeHalt` →
     /// `vdbeCommit` for an autocommit statement).
     pub fn halt<H: VdbeHost>(&mut self, host: &mut H) {
         let mut later: Vec<Box<VdbeCursor>> = Vec::new();
@@ -6572,6 +6572,7 @@ impl Vdbe {
 
                 OP_SorterSort | OP_Sort | OP_Rewind => {
                     if op.opcode != OP_Rewind {
+                        crate::functions::note_sort();
                         crate::functions::note_search(-1);
                         self.a_counter[SQLITE_STMTSTATUS_SORT] += 1;
                     }
@@ -7603,7 +7604,7 @@ fn key_sort_orders(k: &KeyInfoRt) -> Vec<KeySortOrder> {
         .collect()
 }
 
-/// The primary result code as the engine's `ErrorCode`.
+/// The primary result code as the core's `ErrorCode`.
 fn error_code_of(code: u8) -> ErrorCode {
     match code {
         1 => ErrorCode::Error,

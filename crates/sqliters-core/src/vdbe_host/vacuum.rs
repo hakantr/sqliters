@@ -203,7 +203,7 @@ impl WriteHost<'_, '_> {
 
         match res {
             Ok(()) => {
-                // the schema of the engine's own catalogue is read again from the new file
+                // the schema of the core's own catalogue is read again from the new file
                 let ctx = &mut *self.ctx;
                 if let Some(schema) = new_schema
                     && let Some(slot) = ctx.db_set.slot_mut(main_id)
@@ -418,7 +418,7 @@ impl WriteHost<'_, '_> {
             // "rc = sqlite3BtreeCopyFile(pMain, pTemp);" (backup.c: the pages, then the commit
             // of the destination, whose failures keep their kind)
             let (head, tail) = self.ctx.db_set.slots_mut().split_at_mut(n_db);
-            // (the engine's own catalogue of the new file, read where the file is at hand)
+            // (the core's own catalogue of the new file, read where the file is at hand)
             *new_schema = Some(Schema::load_for_schema(tail[0].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?, Some(z_db_main)).map_err(wrap)?);
             let main_bt = head[main_id.index()].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             let temp_bt = tail[0].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;

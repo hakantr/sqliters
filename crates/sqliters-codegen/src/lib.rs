@@ -4,7 +4,7 @@
 //! statement shell (`build.c`). The output is a VDBE program
 //! ([`sqliters_vdbe::vdbeaux::Program`]) whose `EXPLAIN` listing is byte-identical to C's.
 //!
-//! The port is built step by step next to the engine's existing executor. Whatever a
+//! The port is built step by step next to the core's existing executor. Whatever a
 //! statement needs that is not ported yet makes [`prepare`] return
 //! [`PrepareResult::Unsupported`]; nothing is approximated.
 #![forbid(unsafe_code)]

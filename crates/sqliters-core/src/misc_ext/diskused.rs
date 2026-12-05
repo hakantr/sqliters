@@ -1,7 +1,7 @@
 //! `diskused(SCHEMA)` (ext/misc/diskused.c): a text report of how much space the tables and
 //! indexes of a database use, built from the dbstat virtual table through a temp table.
 //!
-//! The function runs its SQL on the calling connection, so it works where the engine lends
+//! The function runs its SQL on the calling connection, so it works where the core lends
 //! the connection to a function (a statement that reads no table, such as the shell's
 //! `SELECT diskused('main')`).
 

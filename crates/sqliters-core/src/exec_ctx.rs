@@ -53,21 +53,6 @@ pub struct ActivitySummary {
     pub other_vtab_cursors: [u64; 4],
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct UpdateCaseVisits {
-    pub(crate) evaluations: usize,
-    pub(crate) taken: Vec<usize>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DmlScanCounts {
-    pub(crate) visited: usize,
-    pub(crate) matched: usize,
-}
-
-impl StmtTxTracker {
-
-}
 
 /// Per-statement tracking of `DatabaseId` slots locked or dirtied during a single execution.
 #[doc(hidden)]
@@ -87,16 +72,8 @@ pub struct StmtTxTracker {
     pub(crate) legacy_schema_reparse_offset: Option<usize>,
     /// The inner quick_check error from evaluating a STRICT virtual column.
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
-    /// Instruction/progress tracker for `Engine`-executed writes (`CREATE INDEX`, fallback `RETURNING`).
-    pub(crate) engine_vm_tracker: Option<crate::vdbe_host::EngineVmTracker>,
     /// VM step increments at each row and at completion for a buffered SELECT.
     pub(crate) buffered_scan_vm_steps: Option<Vec<u32>>,
-    /// Evaluations and selected result arms of each scalar UPDATE SET CASE, by column.
-    pub(crate) update_case_visits: Option<HashMap<usize, UpdateCaseVisits>>,
-    /// Rows from the full table scan and rows retained by its WHERE clause.
-    pub(crate) update_scan_counts: Option<DmlScanCounts>,
-    /// Rows visited and produced by a plain INSERT source SELECT.
-    pub(crate) insert_select_scan_counts: Option<DmlScanCounts>,
     /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
     pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
@@ -121,8 +98,6 @@ pub struct StmtTxTracker {
     /// them), whether C rewrites its entry (`aRegIdx[i] != 0` in update.c). Entries of the
     /// other indexes are left untouched and the table row is overwritten in place.
     pub update_index_rewrite: Option<(Pgno, Vec<bool>)>,
-    /// Number of sort operations entered by this write statement's engine path.
-    pub(crate) sort_operations: u32,
     /// Set while an UPDATE writes a row: whether this statement stores integral values of
     /// REAL-affinity columns as integers (see `real_cols_stored_as_int_on_update`).
     pub update_real_as_int: Option<bool>,
@@ -195,7 +170,7 @@ pub struct StmtTxTracker {
     /// `OP_Once` for an uncorrelated scalar or EXISTS sub-select anywhere in the statement:
     /// its value in this run of the program frame (by sub-select address and frame), and
     /// whether each sub-select was found self-contained.
-    /// (Keyed by address: the engine evaluates transient copies of sub-selects too, so an
+    /// (Keyed by address: the core evaluates transient copies of sub-selects too, so an
     /// entry also keeps the sub-select it was made for and is used only for an equal one.)
     pub once_select_values: HashMap<(usize, u64), (Box<SelectStmt>, Value)>,
     pub once_select_contained: HashMap<usize, (Box<SelectStmt>, bool)>,
@@ -208,11 +183,11 @@ pub struct StmtTxTracker {
     pub once_functions: HashMap<usize, RuntimeValue>,
     /// Request to the next virtual-table scan that is opened: 1 = let the cursor step row
     /// by row (`VirtualCursor::set_lazy`), 2 = the same if the scan needs no sorting by
-    /// the engine. Cleared when the scan is opened; `vtab_lazy_on` says what it got.
+    /// the core. Cleared when the scan is opened; `vtab_lazy_on` says what it got.
     pub vtab_lazy_req: u8,
     pub vtab_lazy_on: bool,
     /// The plan of the virtual-table scan opened last delivers its rows in the order of
-    /// the statement's ORDER BY (`orderByConsumed`): no sorting by the engine.
+    /// the statement's ORDER BY (`orderByConsumed`): no sorting by the core.
     pub vtab_order_consumed: bool,
     /// The result expressions of an aggregate SELECT are being evaluated: its column
     /// references are TK_AGG_COLUMN in C, so `sqlite3VtabOverloadFunction` does not apply
@@ -223,8 +198,6 @@ pub struct StmtTxTracker {
     /// CTE), 0 otherwise: a row-by-row scan of it that fails part-way has delivered the rows
     /// before the failing one (`sqlite3_step` returned SQLITE_ROW for them).
     pub top_core: usize,
-    /// Completed ORDER BY count for the tracked legacy top-N execution.
-    pub(crate) legacy_order_sort: Option<u32>,
     /// Those rows (column names, rows), for the statement object to hand out before the error.
     pub partial_rows: Option<(Vec<String>, Vec<Vec<Value>>)>,
     /// `OP_Once` for the right-hand side of `x IN (SELECT ...)`: C fills the ephemeral index

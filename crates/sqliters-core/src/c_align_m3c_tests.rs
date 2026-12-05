@@ -40,7 +40,6 @@ fn run(conn: &Connection, sql: &[&str]) -> Vec<String> {
 #[test]
 fn m3c_transaction_statements_run_on_the_machine() {
     let conn = Connection::open_in_memory().unwrap();
-    let before = crate::vdbe_host::machine_runs();
     let out = run(
         &conn,
         &[
@@ -77,7 +76,6 @@ fn m3c_transaction_statements_run_on_the_machine() {
         ]
     );
     assert!(conn.is_autocommit());
-    assert!(crate::vdbe_host::machine_runs() - before >= 15);
 }
 
 /// Deferred foreign keys at COMMIT and at the RELEASE of the transaction savepoint: SQLITE_CONSTRAINT_FOREIGNKEY,
@@ -277,8 +275,8 @@ fn legacy_pragma_locking_mode_offset_is_reported_at_step() {
     }
 }
 
-/// D58: a SELECT the engine's own prepare rejects is decided by C's compile result on the switch-on path
-/// (`sqlite3` 3.54.1: `near "*": syntax error` at the `*`; the engine said `no such table: main.a.b`).
+/// D58: a SELECT the core's own prepare rejects is decided by C's compile result on the switch-on path
+/// (`sqlite3` 3.54.1: `near "*": syntax error` at the `*`; the core said `no such table: main.a.b`).
 #[test]
 fn d58_rejected_select_gets_c_compile_error() {
     let conn = Connection::open_in_memory().unwrap();

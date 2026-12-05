@@ -1,4 +1,4 @@
-//! Adapter between the engine and the port of C's code generator (`sqliters-codegen`).
+//! Adapter between the core and the port of C's code generator (`sqliters-codegen`).
 //!
 //! Step V1 uses the code generator for one thing only: `EXPLAIN <stmt>` prints C's listing
 //! when the generator supports the whole statement. Statements are still executed by the
@@ -34,7 +34,7 @@ enum PrepareBindings<'a> {
     Read(&'a [Value]),
 }
 
-struct EngineHost<'a> {
+struct CgenHost<'a> {
     bindings: PrepareBindings<'a>,
     function_list_authorization: Option<FunctionListAuthorization>,
     /// `db->xAuth`: the connection's authorizer, through the memo of the statement being
@@ -65,7 +65,7 @@ struct EngineHost<'a> {
     imposters: std::cell::OnceCell<Vec<(usize, String, u8)>>,
 }
 
-/// `SQLITE_INDEX_CONSTRAINT_*` -> the engine's operator.
+/// `SQLITE_INDEX_CONSTRAINT_*` -> the core's operator.
 fn vtab_op_from_c(op: u8) -> VTabConstraintOp {
     match op {
         2 => VTabConstraintOp::Eq,
@@ -133,24 +133,10 @@ struct BestIndexMemo {
 
 thread_local! {
     /// C prepares a statement once, so a module's xBestIndex runs once for each plan the
-    /// planner weighs. The engine can run C's code generator over the same statement more than
+    /// planner weighs. The core can run C's code generator over the same statement more than
     /// once (a probe, then the program): while a memo is open, the first pass calls the module
     /// and later passes asking the same in the same order get its recorded answers.
     static BEST_INDEX_MEMO: std::cell::RefCell<Option<BestIndexMemo>> = const { std::cell::RefCell::new(None) };
-}
-
-thread_local! {
-    /// A code generation pass whose program never runs (a diagnostic compile while the engine's
-    /// own executor plans and asks the modules itself): xBestIndex is not called.
-    static DRY_BEST_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` with the modules' xBestIndex left out of C's code generator (see [`DRY_BEST_INDEX`]).
-pub(crate) fn without_best_index_calls<R>(f: impl FnOnce() -> R) -> R {
-    let prev = DRY_BEST_INDEX.with(|c| c.replace(true));
-    let r = f();
-    DRY_BEST_INDEX.with(|c| c.set(prev));
-    r
 }
 
 thread_local! {
@@ -374,7 +360,7 @@ impl Host for FunctionHost<'_> {
     }
 }
 
-impl Host for EngineHost<'_> {
+impl Host for CgenHost<'_> {
     fn prepare_interrupt_pending(&self) -> bool {
         self.deferred_vtab_connect.is_some()
     }
@@ -710,7 +696,7 @@ impl Host for EngineHost<'_> {
         if self.suppress_vtab_callbacks { return VtabConnect::Unsupported; }
         let Some(slot) = self.db_set.slots().get(i_db) else { return VtabConnect::Unsupported };
         let reg = self.db_set.vtab_registry();
-        // (the engine connects the virtual tables a statement names before the generator runs,
+        // (the core connects the virtual tables a statement names before the generator runs,
         // see `prepare_in_session()`; a table it could not connect stays unsupported. An
         // eponymous table may be connected under the schema the statement named.)
         let entry = reg.get_connected(&slot.name, table).or_else(|| if eponymous { reg.get_connected_eponymous(table) } else { None });
@@ -748,8 +734,8 @@ impl Host for EngineHost<'_> {
                 module_name: entry.module_name.clone(),
                 b_constraint: d.constraint_support,
                 b_all_schemas: d.uses_all_schemas,
-                // (the engine's module-level risk flags stand in for sqlite3_vtab_config() calls
-                // a module would make in xConnect: the same flags the engine's own checks use)
+                // (the core's module-level risk flags stand in for sqlite3_vtab_config() calls
+                // a module would make in xConnect: the same flags the core's own checks use)
                 e_vtab_risk: match entry.effective_risk_flags() {
                     VTabRiskFlags::Innocuous => sqliters_codegen::sqliteint::SQLITE_VTABRISK_Low,
                     VTabRiskFlags::DirectOnly => sqliters_codegen::sqliteint::SQLITE_VTABRISK_High,
@@ -790,10 +776,6 @@ impl Host for EngineHost<'_> {
         v.estimated_rows = info.estimated_rows;
         v.idx_flags = info.idx_flags as u32;
         v.col_used = info.col_used;
-        if DRY_BEST_INDEX.with(std::cell::Cell::get) {
-            // (the plan of a program that never runs: the input as it is)
-            return (0, None);
-        }
         let memo_key = BEST_INDEX_MEMO.with(|m| m.borrow().is_some()).then(|| {
             let rhs: Vec<Option<Value>> = (0..info.a_constraint.len()).map(|i| hidden.rhs_value(i as i32).1).collect();
             (v.clone(), rhs, hidden.distinct())
@@ -909,7 +891,7 @@ pub(crate) fn take_c_pragma_effects() -> Vec<sqliters_codegen::pragma::PrepareEf
 }
 
 /// True (once) if a generator prepare since the last call opened C's temp database: the caller
-/// opens the engine's temp database too (C's `db->aDb[1].pBt` is set from then on).
+/// opens the core's temp database too (C's `db->aDb[1].pBt` is set from then on).
 pub(crate) fn take_c_temp_opened() -> bool {
     C_TEMP_OPENED.with(|c| c.replace(false))
 }
@@ -972,7 +954,7 @@ pub(crate) fn c_prepare(inner: &ConnectionInner, sql: &str) -> (PrepareResult, u
     c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, &inner.functions, None)
 }
 
-/// Compile only after the engine's direct PRAGMA authorization returned its decision.
+/// Compile only after the core's direct PRAGMA authorization returned its decision.
 pub(crate) fn c_prepare_authorized_function_list(
     inner: &ConnectionInner, sql: &str, authorization: FunctionListAuthorization,
 ) -> PrepareResult {
@@ -1060,48 +1042,6 @@ pub(crate) fn c_prepare_while_interrupted(inner: &ConnectionInner, sql: &str) ->
 /// Probe the current schema without running optimizer callbacks or publishing prepare effects.
 pub(crate) fn c_prepare_diagnostic(inner: &ConnectionInner, sql: &str) -> PrepareResult {
     c_prepare_probe(inner, sql, false, None, &inner.functions).0
-}
-
-/// Like [`c_prepare_diagnostic`], but ignores `inner.authorizer` so `Engine` fallback paths can
-/// inspect C's opcode layout when an authorizer is installed.
-pub(crate) fn c_prepare_no_auth_quiet(inner: &ConnectionInner, sql: &str) -> PrepareResult {
-    let effects = take_c_pragma_effects();
-    let temp = take_c_temp_opened();
-    let rowest = take_c_rowest_clamped();
-    let quiet = C_QUIET.with(|c| c.replace(true));
-    let host = EngineHost {
-        bindings: PrepareBindings::Unbound,
-        function_list_authorization: None,
-        authorizer: None,
-        auth_seq: std::cell::Cell::new(0),
-        functions: &inner.functions,
-        collations: &inner.collations,
-        db_set: &inner.db_set,
-        busy_timeout: match inner.busy_policy {
-            crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
-            _ => Some(0),
-        },
-        wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
-        default_locking_mode: i64::from(
-            inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive,
-        ),
-        explain_file_control: false,
-        schema_loaded: std::cell::Cell::new(false),
-        suppress_vtab_callbacks: true,
-        deferred_vtab_connect: None,
-        vtab_misses: None,
-        vtabs: std::cell::RefCell::new(Vec::new()),
-        imposters: std::cell::OnceCell::new(),
-    };
-    let mut db = make_db(inner, &host);
-    db.x_auth = false;
-    db.schema_not_loaded = false;
-    let (result, _) = sqliters_codegen::prepare_tail(db, sql);
-    C_QUIET.with(|c| c.set(quiet));
-    C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
-    C_TEMP_OPENED.with(|c| c.set(temp));
-    C_ROWEST.with(|c| *c.borrow_mut() = rowest);
-    result
 }
 
 /// `sqlite3_prepare()` of a statement that a running statement runs on the same connection
@@ -1199,7 +1139,7 @@ pub(crate) fn prepare_nested(
     let temp = take_c_temp_opened();
     let rowest = take_c_rowest_clamped();
     let quiet = C_QUIET.with(|c| c.replace(true));
-    let host = EngineHost {
+    let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
         authorizer: st.authorizer.map(|a| (a, None)),
@@ -1250,7 +1190,7 @@ pub(crate) fn run_alter_function(
 ) -> (sqliters_types::Result<sqliters_vdbe::vdbemem::Mem>, Vec<(usize, String)>) {
     use sqliters_codegen::rename::{FuncArg, FuncOutcome};
     use sqliters_vdbe::vdbemem::Mem;
-    let host = EngineHost {
+    let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
         authorizer: st.authorizer.map(|a| (a, None)),
@@ -1360,7 +1300,7 @@ pub(crate) fn run_init_check(
     m_init_flags: u16,
     mx_page: u32,
 ) -> Option<(i32, Option<String>)> {
-    let host = EngineHost {
+    let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
         authorizer: st.authorizer.map(|a| (a, None)),
@@ -1422,7 +1362,7 @@ fn c_prepare_impl(
     sqliters_types::test_diagnostics::new_codegen_log_pass();
     best_index_memo_new_pass();
     let interrupted = deferred_vtab_connect.is_some();
-    let host = EngineHost {
+    let host = CgenHost {
         bindings,
         function_list_authorization,
         authorizer: (!C_NO_AUTHORIZER.with(std::cell::Cell::get))
@@ -1478,7 +1418,7 @@ fn c_prepare_impl(
     {
         r = PrepareResult::Error { code: e.extended_code, message: e.message, offset: -1 };
     }
-    // (the generator decided the statement with the authorizer's answers: the engine does not
+    // (the generator decided the statement with the authorizer's answers: the core does not
     // ask the authorizer again)
     if let Some((_, Some(memo))) = &host.authorizer
         && matches!(r, PrepareResult::Program(_) | PrepareResult::Error { .. })
@@ -1491,7 +1431,7 @@ fn c_prepare_impl(
 /// Compile a nested statement over an ordinary shadow table. For writes the
 /// caller has also verified the storage shape, triggers, and foreign keys.
 pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
-    let host = EngineHost {
+    let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
         authorizer: None,
@@ -1534,7 +1474,7 @@ pub(crate) fn prepare_nested_pragma_program(ctx: &crate::exec_ctx::ExecContext<'
 pub(crate) fn prepare_nested_pragma_program_with(
     ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str, connect_vtabs: bool,
 ) -> Option<Box<Program>> {
-    let host = EngineHost {
+    let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         function_list_authorization: None,
         authorizer: None,
@@ -1710,11 +1650,11 @@ impl<'s> DbState<'s> {
     }
 }
 
-fn make_db<'a>(inner: &ConnectionInner, host: &'a EngineHost<'a>) -> Db<'a> {
+fn make_db<'a>(inner: &ConnectionInner, host: &'a CgenHost<'a>) -> Db<'a> {
     make_db_from(&DbState::of_inner(inner), host)
 }
 
-fn make_db_from<'a>(st: &DbState<'_>, host: &'a EngineHost<'a>) -> Db<'a> {
+fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'a>) -> Db<'a> {
     let mut db = Db::new(host);
     if host.functions.test_internal_functions {
         db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;
@@ -1739,7 +1679,7 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a EngineHost<'a>) -> Db<'a> {
     // The flag pragmas (automatic_index, reverse_unordered_selects, short_column_names,
     // full_column_names): the bits that differ from C's default.
     db.flags ^= st.db_set.c_flags_toggled();
-    // This flag also has a db_config API: the engine holds its absolute value.
+    // This flag also has a db_config API: the core holds its absolute value.
     if st.db_set.trusted_schema() {
         db.flags |= SQLITE_TrustedSchema;
     } else {
@@ -1792,7 +1732,7 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a EngineHost<'a>) -> Db<'a> {
             db.flags &= !SQLITE_Defensive;
         }
     }
-    // sqlite3_limit(): the limits the engine keeps per connection
+    // sqlite3_limit(): the limits the core keeps per connection
     {
         use sqliters_codegen::consts::{
             SQLITE_LIMIT_COLUMN, SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG,
@@ -1872,7 +1812,7 @@ pub(crate) enum CExplain {
     Program(Arc<Program>),
     /// The statement does not compile in C: Parse.rc, error message and byte offset.
     Error { code: i32, message: String, offset: i32 },
-    /// The generator does not support the statement yet: the engine's old output is kept.
+    /// The generator does not support the statement yet: the core's old output is kept.
     Unsupported,
 }
 

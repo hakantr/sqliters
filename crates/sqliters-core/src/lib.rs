@@ -14,7 +14,6 @@ pub(crate) mod cgen;
 pub(crate) mod ast_util;
 pub mod db_set;
 mod dbpage;
-pub(crate) mod cscan;
 pub(crate) mod ast_walk;
 pub(crate) mod exec_ctx;
 pub(crate) mod driver;
@@ -30,9 +29,7 @@ pub(crate) mod shadow_blob;
 pub(crate) mod txn;
 pub(crate) mod uri;
 pub mod trigger;
-mod truth_is;
 pub(crate) mod vdbe_host;
-pub use vdbe_host::route_stats;
 pub mod vtab;
 pub(crate) mod ast_window;
 
@@ -262,7 +259,7 @@ fn register_builtin_extension_functions(
     }
 
     // The auxiliary functions of FTS5 (`sqlite3_overload_function`): called with a column
-    // of an FTS5 table as first argument they run on that table's cursor (the engine
+    // of an FTS5 table as first argument they run on that table's cursor (the core
     // dispatches those calls, `fts5ApiCallback`); anywhere else they are not usable.
     // ("snippet" is also an overload of FTS3, sqlite3Fts3Init)
     for name in ["snippet", "highlight", "bm25", "fts5_get_locale"] {
@@ -573,7 +570,7 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         first_row_only: bool,
         binding: &mut dyn FnMut(&str) -> Option<Value>,
     ) -> Result<(usize, QueryResult)> {
-        // (any statement: the engine's own checks refuse what C refuses while another
+        // (any statement: the core's own checks refuse what C refuses while another
         // statement runs, such as DROP TABLE under an active reader)
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
@@ -1240,8 +1237,6 @@ pub(crate) enum RunningExec {
     ReturningWrite {
         rows: std::vec::IntoIter<Vec<Value>>,
         vm_steps: Option<vdbe_host::ReturningVmSteps>,
-        engine_tracker: Option<vdbe_host::EngineVmTracker>,
-        n_cols: usize,
         abort_snapshot: WriteAbortSnapshot,
         /// `p->nChange` while the statement is suspended at a result row.
         pending_changes: Option<i64>,
@@ -1265,7 +1260,7 @@ pub(crate) enum RunningExec {
     },
 }
 
-enum EngineReadStart {
+enum ReadStart {
     Materialized(QueryOutput),
 }
 
@@ -5955,36 +5950,6 @@ impl Connection {
         }
     }
 
-    /// Returns `true` if `sql` is a `SELECT` statement whose query plan uses a temporary B-tree
-    /// sorter for `ORDER BY` (`USE TEMP B-TREE FOR ORDER BY`).
-    pub fn select_uses_temp_sort(&self, sql: &str) -> bool {
-        self.select_temp_sort_count(sql) > 0
-    }
-
-    /// How much `sqlite3_sort_count` (testfixture) grows when `sql` runs: C counts each OP_Sort /
-    /// OP_SorterSort its program executes, so this is the number of them in C's program for the
-    /// statement (`sqlite3_sort_count` counts the sorter's `OP_Sort`/`OP_SorterSort` the same way).
-    #[doc(hidden)]
-    pub fn select_temp_sort_count(&self, sql: &str) -> u32 {
-        if let Ok(session) = self.shared.enter()
-            && let Ok((Some(Stmt::Select(_)), _)) = sqliters_syntax::parse_one(sql)
-            // (a measurement of the test harness: the application's authorizer is not asked)
-            && let cgen::CExplain::Program(program) =
-                cgen::without_authorizer(|| cgen::c_explain(session.inner(), sql))
-        {
-            use sqliters_vdbe::opcodes::{OP_Sort, OP_SorterSort};
-            return program.a_op.iter().filter(|op| op.opcode == OP_Sort || op.opcode == OP_SorterSort).count() as u32;
-        }
-        0
-    }
-
-    /// [`Self::select_temp_sort_count`] without asking virtual tables for their plans: for a
-    /// statement that will be prepared again when it next runs (its own prepare asks them).
-    #[doc(hidden)]
-    pub fn select_temp_sort_count_without_vtab_calls(&self, sql: &str) -> u32 {
-        cgen::without_best_index_calls(|| self.select_temp_sort_count(sql))
-    }
-
     /// Installs or clears the connection commit hook (`sqlite3_commit_hook`).
     /// Returning `true` (non-zero) aborts the commit with `SQLITE_CONSTRAINT_COMMITHOOK` and rolls back.
     pub fn commit_hook(&self, hook: Option<CommitHookCallback>) -> Result<()> {
@@ -7616,24 +7581,16 @@ pub struct Statement {
     /// the port of the generator supports it (its listing is what `EXPLAIN` returns).
     c_explain: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     /// Diagnostic switch `SQLITERS_VDBE_EXEC` only (see `vdbe_host.rs`): the program the port
-    /// of C's virtual machine runs for this statement instead of the engine's executor.
+    /// of C's virtual machine runs for this statement instead of the core's executor.
     c_machine: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     /// The `Vdbe` of the statement while it is not running: kept between executions
     /// (`sqlite3_reset` + `sqlite3_step` run the same `Vdbe` again, `sqlite3VdbeRewind`).
     c_machine_vm: Option<Box<sqliters_vdbe::vdbe::Vdbe>>,
-    engine_sort_operations: u32,
     /// `Vdbe.aCounter` preserved across generated write executions (`VM_STEP`, `REPREPARE`, `SORT`, ...).
     write_vm_counters: [u32; 9],
-    /// ORDER BY count recorded by the legacy executor for the current execution.
-    legacy_order_sort: Option<u32>,
-    /// The cached private sorter was bypassed for this execution's LIMIT binding.
-    bound_limit_sort_skipped: bool,
     /// Test oracle of the machine ([`Statement::set_c_program`]): the program C generated for
-    /// this INSERT / UPDATE / DELETE, run by the machine in place of the engine's executor.
+    /// this INSERT / UPDATE / DELETE, run by the machine in place of the core's executor.
     c_machine_write: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
-    /// The program was handed in by [`Statement::set_c_program`]: it is neither generated
-    /// again nor given up for the engine's executor.
-    c_machine_fixed: bool,
     /// SQLITE_SCHEMA retries of the machine's write program in this step
     /// (`sqlite3Step` -> `sqlite3Reprepare`, at most SQLITE_MAX_SCHEMA_RETRY).
     c_write_schema_retries: usize,
@@ -7647,11 +7604,6 @@ pub struct Statement {
     op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
     c_small_int_bind_mask: u32,
-    last_execution_path: &'static str,
-    /// Why the statement would run on the engine (only with `SQLITERS_ROUTE_STATS`).
-    engine_route_reason: Option<String>,
-    /// A step of the statement ran on the engine (only with `SQLITERS_ROUTE_STATS`).
-    ran_on_engine: bool,
     expired: bool,
     c_v1_expired_before_run: bool,
     c_v1_late_drop_expired: bool,
@@ -7750,7 +7702,7 @@ fn explain_column_names(explain: u8) -> Vec<String> {
 }
 
 /// The artifacts of an `EXPLAIN <stmt>` statement whose listing comes from C's code generator
-/// while the engine's own validation rejected the inner statement.
+/// while the core's own validation rejected the inner statement.
 fn explain_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     let mut max_param = 0usize;
     let mut named_params = HashMap::new();
@@ -7789,7 +7741,7 @@ fn c_program_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     }
 }
 
-/// The statement object of an INSERT / UPDATE / DELETE that C compiles and the engine's
+/// The statement object of an INSERT / UPDATE / DELETE that C compiles and the core's
 /// prepare rejects: the machine runs C's program ([`Statement::apply_c_write`] fills in the
 /// rest).
 fn write_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
@@ -7810,7 +7762,7 @@ fn write_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     }
 }
 
-/// The statement object of a SELECT that C compiles and the engine's prepare rejects
+/// The statement object of a SELECT that C compiles and the core's prepare rejects
 /// (diagnostic switch `SQLITERS_VDBE_EXEC`): the machine runs C's program
 /// ([`Statement::c_machine_of`] fills in the program).
 fn read_artifacts(stmt: Option<Stmt>, column_names: Vec<String>) -> CompiledArtifacts {
@@ -8225,15 +8177,7 @@ fn apply_select_column_names(
     {
         return false;
     }
-    // (a read the authorizer ignored is a NULL now: C names that column by its span)
-    let changed = if inner.authorizer.is_some() && driver::last_authorization_rewrote() {
-        match artifacts.stmt.as_ref().and_then(driver::last_authorization_changed_columns) {
-            Some(c) => Some(c),
-            None => return false,
-        }
-    } else {
-        None
-    };
+    let changed: Option<Vec<bool>> = None;
     // (generateColumnNames: any SELECT, joins and FROM sub-queries included - the `*` of
     // several sources expands to "alias.column" names under full_column_names)
     let Some(Stmt::Select(_)) = artifacts.stmt.as_ref() else {
@@ -8306,7 +8250,7 @@ fn refused_read_fallback(
         artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
         return Ok(Some((artifacts, program)));
     }
-    // (the engine's validator refused the SELECT: whether it is valid is decided by C's code
+    // (the core's validator refused the SELECT: whether it is valid is decided by C's code
     // generator, for row values, names and every other check of the prepare; a statement it
     // compiles runs its program, one it refuses keeps C's error)
     if error.code != ErrorCode::Error {
@@ -8328,7 +8272,7 @@ fn prepared_read_roots(stmt: &Stmt, requires_schema: bool, db_set: &DatabaseSet)
     }
 }
 
-/// A step of a statement that has no program of C's to run (the engine's executor ran these;
+/// A step of a statement that has no program of C's to run (the core's executor ran these;
 /// it is gone, F1.12): the step fails.
 fn statement_not_run(stmt: Option<&Stmt>) -> SqliteError {
     let kind = stmt.map_or_else(String::new, |st| {
@@ -8342,7 +8286,7 @@ fn statement_not_run(stmt: Option<&Stmt>) -> SqliteError {
 }
 
 /// A statement C's generator did not make a program for (the generator reported it as not
-/// supported - a part of C the port does not have yet): the prepare fails. (The engine's
+/// supported - a part of C the port does not have yet): the prepare fails. (The core's
 /// compiler prepared these statements; it is gone, F1.2.) An empty statement has no program.
 fn statement_not_prepared(stmt: Option<Stmt>) -> Result<CompiledArtifacts> {
     let Some(st) = &stmt else { return Ok(c_program_artifacts(stmt)) };
@@ -8846,7 +8790,7 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
 /// Reuse C's parser diagnostics when legacy preparation has already rejected a statement.
 /// An aggregate function in the ORDER BY of a SELECT: C's code generator fails with
 /// "misuse of aggregate: NAME()" when the query is not an aggregate (sqlite3ExprCodeTarget of a
-/// TK_AGG_FUNCTION without its AggInfo), where the engine would make it one. Only such
+/// TK_AGG_FUNCTION without its AggInfo), where the core would make it one. Only such
 /// statements ask the C code generator.
 fn c_rejects_aggregate_order_by(inner: &ConnectionInner, sel: &SelectStmt, sql: &str) -> Option<SqliteError> {
     if !sel.order_by.iter().any(|ob| crate::ast_util::expr_contains_aggregate_with_functions(&ob.expr, &inner.functions)) {
@@ -9145,7 +9089,7 @@ fn prepare_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Opti
 }
 
 /// [`prepare_pragma_program`] for a program the machine runs: the generator also makes
-/// sqlite3Pragma's file control call (the engine's prepare makes its own otherwise).
+/// sqlite3Pragma's file control call (the core's prepare makes its own otherwise).
 fn prepare_machine_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
     let (result, _, _) = cgen::c_prepare_with_file_control(inner, sql);
     finish_pragma_prepare(inner, result)
@@ -9251,7 +9195,7 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
     let attach = matches!(stmt, Some(Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }));
     // A pragma the build does not know: "No error messages are generated if an unknown pragma
     // is issued" (pragmaLocate() finds nothing; the program does nothing). lock_status is a
-    // known pragma only in a SQLITE_TEST build (the `test-diagnostics` feature); the engine
+    // known pragma only in a SQLITE_TEST build (the `test-diagnostics` feature); the core
     // still answers its own internal pragma.
     // PRAGMA table_info / table_xinfo without a table: the program only expires itself
     let table_info_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
@@ -9385,7 +9329,7 @@ fn prepare_constant_pragma(
     Ok(Some(Box::new(QueryOutput { column_names: columns, rows })))
 }
 
-/// Called only after the engine has authorized this direct PRAGMA. A denied
+/// Called only after the core has authorized this direct PRAGMA. A denied
 /// compilation returned its error already; an absent AST here is SQLITE_IGNORE.
 fn prepare_authorized_function_list(
     inner: &mut ConnectionInner,
@@ -9395,7 +9339,7 @@ fn prepare_authorized_function_list(
     prepared: &mut Option<Box<QueryOutput>>,
 ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
     use sqliters_codegen::pragma::FunctionListAuthorization;
-    // (only when the engine's walk decided the PRAGMA: C's generator did not)
+    // (only when the core's walk decided the PRAGMA: C's generator did not)
     if !inner.authorizer.is_some()
         || !is_function_list_pragma(original)
         || inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed)
@@ -9407,7 +9351,7 @@ fn prepare_authorized_function_list(
         None => FunctionListAuthorization::Ignore,
         Some(_) => return Ok(None),
     };
-    // (the engine's walk already asked the authorizer for this PRAGMA: the generator's own
+    // (the core's walk already asked the authorizer for this PRAGMA: the generator's own
     // sqlite3AuthCheck does not ask it again - until PRAGMA statements of a connection with an
     // authorizer take C's path, F1.6)
     let result = cgen::without_authorizer(|| cgen::c_prepare_authorized_function_list(inner, sql, decision));
@@ -9461,7 +9405,7 @@ fn apply_prepare_auto_vacuum_pragma(
         artifacts.category = Some(match p { PreparedAutoVacuum::NoOp => StmtCategory::NoLockPragma, PreparedAutoVacuum::SetCookie(_) => StmtCategory::Write });
         return;
     }
-    // Authorizer contexts still use the engine's compiler. Apply the same prepare decision.
+    // Authorizer contexts still use the core's compiler. Apply the same prepare decision.
     if let Some(Stmt::Pragma { schema, name, value: Some(pv) }) = &artifacts.stmt
         && name.eq_ignore_ascii_case("auto_vacuum")
     {
@@ -9840,14 +9784,14 @@ impl ConnectionInner {
 enum MachineStart {
     /// The machine ran the first step.
     Stepped(Result<StepResult>),
-    /// The statement goes to the engine's executor; the cursors and instances are handed back.
+    /// The statement goes to the core's executor; the cursors and instances are handed back.
     Fallback(Vec<(SchemaInstanceId, CursorId)>, SmallInstVec),
 }
 
 impl Statement {
     /// vdbeaux.c:73–75 clears the mask for the V1 prepare API.
     fn c_bind_expmask(&self) -> u32 {
-        if self.mode == PrepareMode::V1 || self.c_machine_fixed { return 0; }
+        if self.mode == PrepareMode::V1 { return 0; }
         self.c_machine.as_ref().or(self.c_explain.as_ref()).or(self.c_machine_write.as_ref())
             .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask
     }
@@ -9873,42 +9817,6 @@ impl Statement {
             self.c_write_expired_by_binding |= !self.expired && self.c_machine_write.is_some();
             self.expired = true;
         }
-    }
-
-    /// Test oracle of the port of C's virtual machine: `prog` is the program C SQLite
-    /// generated for this statement (`sqliters_vdbe::progdump`), and the machine runs it in
-    /// place of the engine's executor — a SELECT through the stepping read path, an INSERT /
-    /// UPDATE / DELETE inside the engine's write statement. `Err` names what the machine
-    /// does not support yet; the statement is then unchanged.
-    #[doc(hidden)]
-    pub fn set_c_program(&mut self, mut prog: sqliters_vdbe::vdbeaux::Program) -> std::result::Result<(), String> {
-        let write = match (self.category, self.stmt.as_ref()) {
-            (Some(StmtCategory::Read), Some(Stmt::Select(_))) => false,
-            (Some(StmtCategory::Write), Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))) => true,
-            _ => return Err("statement kind".to_owned()),
-        };
-        let why = if write {
-            sqliters_vdbe::vdbe::unsupported_reason_write(&prog)
-        } else {
-            sqliters_vdbe::vdbe::unsupported_reason(&prog)
-        };
-        if let Some(why) = why {
-            return Err(why);
-        }
-        if prog.n_var as usize > self.params.len() {
-            return Err("more parameters than the statement has".to_owned());
-        }
-        self.compiled_read_schemas = None;
-        self.c_machine_vm = None;
-        if write {
-            prog.change_cnt_on = true;
-            self.c_machine = None;
-            self.c_machine_write = Some(Arc::new(prog));
-        } else {
-            self.c_machine = Some(Arc::new(prog));
-        }
-        self.c_machine_fixed = true;
-        Ok(())
     }
 
     /// Current immutable generated program, for C program-equivalence probes.
@@ -9964,11 +9872,6 @@ impl Statement {
         Err(SqliteError::misuse("statement journal diagnostics unavailable for this statement"))
     }
 
-    /// Execution route actually used by the most recent `step()` (`"vdbe"`, `"engine"`, or `"none"`).
-    pub fn last_execution_path(&self) -> &'static str {
-        self.last_execution_path
-    }
-
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)` for the available execution counters.
     #[doc(hidden)]
     pub fn machine_stmt_status(&mut self, op: usize, reset: bool) -> u32 {
@@ -9976,14 +9879,6 @@ impl Statement {
             &mut self.lifecycle
         {
             let v = state.vm.stmt_status(op, reset);
-            if op == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT {
-                let extra = if reset {
-                    std::mem::take(&mut self.engine_sort_operations)
-                } else {
-                    self.engine_sort_operations
-                };
-                return v.wrapping_add(extra);
-            }
             return v;
         }
         let machine = if let StatementLifecycle::Running(RunningExec::Machine { vm, .. }) = &mut self.lifecycle {
@@ -9995,35 +9890,7 @@ impl Statement {
         } else {
             0
         };
-        if op == sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT {
-            let extra = if reset {
-                std::mem::take(&mut self.engine_sort_operations)
-            } else {
-                self.engine_sort_operations
-            };
-            return machine.wrapping_add(extra);
-        }
         machine
-    }
-
-    /// The last completed execution's SORT count, when the machine recorded it.
-    #[doc(hidden)]
-    pub fn completed_machine_sort_count(&mut self) -> Option<u32> {
-        if self.bound_limit_sort_skipped || !matches!(self.lifecycle, StatementLifecycle::Halted { .. }) {
-            return None;
-        }
-        self.c_machine_vm.as_mut().map(|vm| {
-            vm.stmt_status(sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT, false)
-        })
-    }
-
-    /// The SORT count of a completed execution when its executor recorded it.
-    #[doc(hidden)]
-    pub fn completed_sort_count(&mut self) -> Option<u32> {
-        if !matches!(self.lifecycle, StatementLifecycle::Halted { .. }) {
-            return None;
-        }
-        self.legacy_order_sort.or_else(|| self.completed_machine_sort_count())
     }
 
     fn reprepare_machine_vm(&mut self, counters: [u32; 9]) {
@@ -10078,7 +9945,6 @@ impl Statement {
 
         let no_lock = self.category == Some(StmtCategory::NoLockPragma);
         let function_generation = self.compiled_function_generation;
-        self.last_execution_path = "vdbe";
         let (result, pragma_schema_error_offset) =
             vdbe_host::step(inner, shared, hid, &mut vm, (&self.params, &self.param_text_encodings, &self.param_zero), true, &self.raw_sql, function_generation);
         // OP_Expire of this statement ("p->expired = pOp->p2+1"), or of every statement
@@ -10117,17 +9983,6 @@ impl Statement {
                 // one the program was generated for): sqlite3Reprepare, then run again — once.
                 let counters = vm.a_counter;
                 drop(vm);
-                if self.c_machine_fixed {
-                    let _ = inner.finish_activity(
-                        hid,
-                        ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
-                        shared,
-                    );
-                    self.lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(e.clone()),
-                    };
-                    return MachineStart::Stepped(Err(e));
-                }
                 // (sqlite3Reprepare(): C's program prepared again, with the values bound so far)
                 if !retried
                     && let Some(prog) = vdbe_host::machine_program_with_prepare(
@@ -10138,7 +9993,6 @@ impl Statement {
                     self.reprepare_machine_vm(counters);
                     return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, true);
                 }
-                self.last_execution_path = "engine";
                 MachineStart::Fallback(lease_cursors, read_instances)
             }
             Err(e) => {
@@ -10155,7 +10009,7 @@ impl Statement {
 
     fn legacy_app_aggregate_error(&self, vm: &sqliters_vdbe::vdbe::Vdbe, error: &SqliteError) -> bool {
         self.mode == PrepareMode::V1
-            && self.category == Some(StmtCategory::Read) && !self.c_machine_fixed
+            && self.category == Some(StmtCategory::Read)
             && matches!(error.code, ErrorCode::Error | ErrorCode::Busy | ErrorCode::Schema)
             && vm.has_app_aggregate_callback_error()
     }
@@ -10301,9 +10155,9 @@ impl Statement {
 
 
     /// Diagnostic switch `SQLITERS_VDBE_EXEC`: an INSERT / UPDATE / DELETE is compiled by the
-    /// port of C's code generator before the engine prepares it. C's program is returned (the
+    /// port of C's code generator before the core prepares it. C's program is returned (the
     /// machine runs it); C's compile error is the error of the prepare; `None` leaves the
-    /// statement to the engine (switch off, or something the generator / machine does not
+    /// statement to the core (switch off, or something the generator / machine does not
     /// support yet).
     fn c_write_of(
         shared: &Arc<ConnectionShared>,
@@ -10371,7 +10225,7 @@ impl Statement {
             (route, loaded) = compile(inner);
         }
         match route {
-            vdbe_host::WriteRoute::Engine => Ok(None),
+            vdbe_host::WriteRoute::NoProgram => Ok(None),
             vdbe_host::WriteRoute::Program(p) => Ok(Some(p)),
             vdbe_host::WriteRoute::Error { code, message, offset } => {
                 if loaded {
@@ -10384,11 +10238,11 @@ impl Statement {
         }
     }
 
-    /// The statement as the engine knows it once C's program decides it (see
+    /// The statement as the core knows it once C's program decides it (see
     /// [`Self::c_write_of`]): result column names (RETURNING) and parameters are C's, and the
     /// engine's compiled forms are dropped.
     fn apply_c_write(artifacts: &mut CompiledArtifacts, prog: &sqliters_vdbe::vdbeaux::Program) {
-        // (the engine's compiled program goes: its fast write paths run before the machine)
+        // (the core's compiled program goes: its fast write paths run before the machine)
         artifacts.category = Some(StmtCategory::Write);
         artifacts.column_names = vdbe_host::column_names(prog).unwrap_or_default();
         artifacts.max_param = artifacts.max_param.max(prog.n_var as usize);
@@ -10401,7 +10255,7 @@ impl Statement {
 
     /// `EXPLAIN <stmt>` (not `EXPLAIN QUERY PLAN`): the program C's code generator builds for
     /// the statement, `None` when the port of the generator does not support the statement
-    /// yet (the engine's own listing is then used), or C's compile error.
+    /// yet (the core's own listing is then used), or C's compile error.
     fn c_explain_of(
         inner: &ConnectionInner,
         stmt: Option<&Stmt>,
@@ -10437,13 +10291,9 @@ impl Statement {
         // (its `P4_VTAB` operands) are noted for it.
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
-        let stats = vdbe_host::route_stats_enabled();
-        if stats {
-            vdbe_host::take_fallback_reason();
-        }
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
         let mut tried = Vec::new();
-        let mut result = loop {
+        let result = loop {
             let outer = cgen::begin_vtab_miss_log();
             let result = {
                 Self::prepare_program_in_session(shared, inner, sql, mode)
@@ -10459,25 +10309,7 @@ impl Statement {
             }
             // (prepared again with the tables connected)
             drop(result);
-            if stats {
-                vdbe_host::take_fallback_reason();
-            }
         };
-        if stats && let Ok(stmt) = result.as_mut() {
-            stmt.engine_route_reason = Some(vdbe_host::take_fallback_reason().unwrap_or_else(|| {
-                match stmt.stmt.as_ref() {
-                    Some(Stmt::Pragma { name, .. }) => {
-                        format!("not routed: Pragma {}", name.to_ascii_lowercase())
-                    }
-                    Some(s) => {
-                        let kind = format!("{s:?}");
-                        let kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
-                        format!("not routed: {kind}")
-                    }
-                    None => "not routed: (no statement)".to_owned(),
-                }
-            }));
-        }
         let registry = inner.db_set.vtab_registry_mut();
         registry.enter_stmt(prev_stmt);
         match result.as_ref().ok().and_then(|stmt| stmt.handle_id) {
@@ -10705,7 +10537,7 @@ impl Statement {
         mode: PrepareMode,
         interrupted_constructor: bool,
     ) -> Result<Self> {
-        // `EXPLAIN <stmt>` that the engine's parser rejects, while C's parser and code
+        // `EXPLAIN <stmt>` that the core's parser rejects, while C's parser and code
         // generator (the port) handle it: the listing (or the error) is C's. The statement
         // object is then built around a stand-in parse tree; only C's program is listed.
         let mut c_explain_of_rejected: Option<Arc<sqliters_vdbe::vdbeaux::Program>> = None;
@@ -10734,7 +10566,7 @@ impl Statement {
                 // host parameters, the size of the program and the length of the SQL: near
                 // those limits the port of C's parser and code generator decides.
                 if inner.db_set.c_limits[13] != db_set::SQLITE_LIMIT_DEFAULTS[13] {
-                    // (C's sqlite3InitCallback() counts the rows the engine reads here)
+                    // (C's sqlite3InitCallback() counts the rows the core reads here)
                     inner.ensure_schemas_loaded_for_prepare(false)?;
                 }
                 if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
@@ -10757,7 +10589,7 @@ impl Statement {
             Ok(x) => x,
             Err(e) => {
                 if !cgen::is_explain(sql) {
-                    // A statement the engine's parser rejects: when C's parser (the port)
+                    // A statement the core's parser rejects: when C's parser (the port)
                     // rejects it too, the message and the byte offset are C's (e.g. the
                     // first `SELECT` of a connection loses the offset of an error that
                     // `sqlite3Init()` clears, see `Db.encoding_fixed`).
@@ -10837,7 +10669,7 @@ impl Statement {
         let needs_schema = !unopened_temp_pragma_explain && select_schema_use.as_ref().map_or_else(
             || stmt_opt.as_ref().is_some_and(stmt_loads_schema_on_prepare), |usage| usage.reads_schema,
         );
-        // A statement that writes sqlite_stat1: C's in-memory statistics and the engine's may
+        // A statement that writes sqlite_stat1: C's in-memory statistics and the core's may
         // differ until the next ANALYZE.
         {
             let target = match &stmt_opt {
@@ -10855,7 +10687,7 @@ impl Statement {
                 inner.db_set.c_mark_stat_dirty(i_db);
             }
         }
-        // C reads the schema at prepare for more statements than the engine loads it for
+        // C reads the schema at prepare for more statements than the core loads it for
         // (pragmas with PragFlg_NeedSchema, the query form of PRAGMA encoding).
         let journal_mode_schema = stmt_opt.as_ref()
             .is_some_and(|stmt| inner.journal_mode_needs_schema(stmt));
@@ -10916,9 +10748,9 @@ impl Statement {
             })?;
         }
 
-        // The port of C's code generator reaches the virtual tables through the engine's
+        // The port of C's code generator reaches the virtual tables through the core's
         // connected instances (C connects them while it prepares the statement): connect the
-        // ones an EXPLAIN names now. An error is the engine's to report (try_compile below).
+        // ones an EXPLAIN names now. An error is the core's to report (try_compile below).
         if !interrupted_constructor
             && let Some(ref st @ Stmt::Explain { .. }) = stmt_opt
         {
@@ -10928,7 +10760,7 @@ impl Statement {
         }
 
         // `EXPLAIN <stmt>`: C's listing (or C's compile error) when the port of C's code
-        // generator supports the statement; the engine's own output otherwise.
+        // generator supports the statement; the core's own output otherwise.
         let _ = cgen::take_c_temp_opened();
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
@@ -10944,7 +10776,7 @@ impl Statement {
         let mut c_prepared_pragma = prepare_constant_pragma(
             inner, stmt_opt.as_ref(), &raw_sql, c_row_pragma.is_some(),
         )?;
-        // (the engine's walk decided an authorized PRAGMA only when C's generator did not)
+        // (the core's walk decided an authorized PRAGMA only when C's generator did not)
         let authorized_pragma = if inner.authorizer.is_some()
             && !inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed)
             && (c_prepared_pragma.is_some() || is_function_list_pragma(stmt_opt.as_ref()))
@@ -10972,7 +10804,7 @@ impl Statement {
         // C's ALTER TABLE (RENAME TO, RENAME COLUMN, DROP COLUMN of a non-TEMP table) reads
         // `temp.sqlite_schema` in a nested statement, which opens the temp database while the
         // statement is prepared (`sqlite3OpenTempDatabase()`, also under EXPLAIN: the nested
-        // parse clears `explain`). The port of C's code generator decides; the engine's temp
+        // parse clears `explain`). The port of C's code generator decides; the core's temp
         // database follows.
         // The prepare of C's CREATE INDEX raises the row estimate of C's live table (also under
         // EXPLAIN; `sqlite3DefaultRowEst()`): recorded for the generator's later statements.
@@ -10994,7 +10826,7 @@ impl Statement {
         }
 
         // Diagnostic switch SQLITERS_VDBE_EXEC: C's compile result of an INSERT / UPDATE /
-        // DELETE / CREATE INDEX decides before the engine's prepare (C's error is the error of the prepare).
+        // DELETE / CREATE INDEX decides before the core's prepare (C's error is the error of the prepare).
         let c_write = Self::c_write_of(shared, inner, stmt_opt.as_ref(), &raw_sql, None)?;
         if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
             let enc = inner.effective_encoding();
@@ -11010,7 +10842,7 @@ impl Statement {
         // engine's compile of it is not needed - F1.2)
         let c_compiled_write = c_write.is_some();
         // (sqlite3Pragma / sqlite3Attach / sqlite3Detach / sqlite3Vacuum and an EXPLAIN that
-        // C lists: the machine runs C's program, the engine's compile is not needed either)
+        // C lists: the machine runs C's program, the core's compile is not needed either)
         let c_compiled_other = match &stmt_opt {
             Some(Stmt::Explain { .. }) => c_explain.is_some(),
             Some(Stmt::Pragma { .. } | Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. } | Stmt::Vacuum { .. }) => true,
@@ -11057,10 +10889,10 @@ impl Statement {
                 );
             }
         };
-        // Diagnostic switch SQLITERS_VDBE_EXEC: a SELECT the engine's prepare rejects is
+        // Diagnostic switch SQLITERS_VDBE_EXEC: a SELECT the core's prepare rejects is
         // decided by C's compile result, as an INSERT / UPDATE / DELETE is (c_write_of): C's
         // error is the error of the prepare; a statement C compiles runs C's program on the
-        // machine. `err` stays when the generator leaves the statement to the engine.
+        // machine. `err` stays when the generator leaves the statement to the core.
         let schema_free_fallback = std::cell::RefCell::new(None);
         let row_case_fallback = std::cell::RefCell::new(None);
         let refused_write = std::cell::RefCell::new(None);
@@ -11097,7 +10929,7 @@ impl Statement {
         };
         let is_create_vtab = matches!(stmt_opt, Some(Stmt::CreateVirtualTable { .. }));
         // (a parenthesized FROM list of several terms is C's SF_NestedFrom subquery: C's
-        // program runs it in either lane)
+        // program runs it)
         let nested_from_artifacts = match &stmt_opt {
             Some(st @ Stmt::Select(sel))
                 if select_has_right_join_using(sel)
@@ -11136,7 +10968,7 @@ impl Statement {
             }
             // CREATE VIRTUAL TABLE with an unknown module: C compiles the statement and fails
             // at OP_VCreate, after OP_ParseSchema changed the schema; in autocommit mode
-            // sqlite3RollbackAll() then resets all schemas (the engine fails at prepare).
+            // sqlite3RollbackAll() then resets all schemas (the core fails at prepare).
             Err(err)
                 if is_create_vtab
                     && (err.message.starts_with("no such module:")
@@ -11160,12 +10992,12 @@ impl Statement {
                 tr_failed(inner);
                 return Err(err);
             }
-            // (C compiles the statement: an error of the engine's own validation is the
+            // (C compiles the statement: an error of the core's own validation is the
             // engine's defect, not a reason for EXPLAIN to fail)
             Err(err) if c_explain.is_some() && err.code == ErrorCode::Error => {
                 explain_artifacts(stmt_opt.clone())
             }
-            // (C compiled the statement and the machine runs C's program: the engine's own
+            // (C compiled the statement and the machine runs C's program: the core's own
             // rejection does not count)
             Err(_) if c_write.is_some() => write_artifacts(stmt_opt.clone()),
             Err(err)
@@ -11209,7 +11041,7 @@ impl Statement {
             },
         };
 
-        // (an INSERT / UPDATE / DELETE the engine refused and C's generator compiled)
+        // (an INSERT / UPDATE / DELETE the core refused and C's generator compiled)
         let c_write = c_write.or_else(|| refused_write.into_inner()).or(c_header_write);
         if !inner.db_set.is_temp_open()
             && artifacts.stmt.as_ref().is_some_and(creates_temp_table)
@@ -11295,12 +11127,8 @@ impl Statement {
             c_explain,
             c_machine,
             c_machine_vm: None,
-            engine_sort_operations: 0,
             write_vm_counters: [0; 9],
-            legacy_order_sort: None,
-            bound_limit_sort_skipped: false,
             c_machine_write: c_write,
-            c_machine_fixed: false,
             c_write_schema_retries: 0,
             compiled_function_generation: inner.functions.function_generation(),
             compiled_schema_generation: inner.schema_generation,
@@ -11312,9 +11140,6 @@ impl Statement {
             op_transaction_db_mask,
             compiled_read_schemas,
             c_small_int_bind_mask,
-            last_execution_path: "none",
-            engine_route_reason: None,
-            ran_on_engine: false,
             expired: false,
             c_v1_expired_before_run: false,
             c_v1_late_drop_expired: false,
@@ -12279,7 +12104,6 @@ impl Statement {
         if result.is_err() {
             // (sqlite3_step: sqlite3Reprepare failed, the step returns its error without
             // running a program)
-            self.last_execution_path = "pre-vm";
         }
         result
     }
@@ -12318,7 +12142,6 @@ impl Statement {
             // sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
             // sqlite3VdbeGetBoundValue() returns while the statement is coded again.
             let bound_pattern_values = (self.mode == PrepareMode::V2
-                && !self.c_machine_fixed
                 && !cgen::prepare_dump_requested(&self.raw_sql))
                 .then_some(self.params.as_slice());
             let VtabReadPrepare { machine: prepared_vtab, .. }
@@ -12346,11 +12169,7 @@ impl Statement {
             let c_integer_collation = prepare_integer_collation_select(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
             self.c_vacuum = prepare_vacuum_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
             self.c_nolock_program = prepare_nolock_pragma_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-            let c_header_write = if self.c_machine_fixed {
-                None
-            } else {
-                prepare_header_write_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?
-            };
+            let c_header_write = prepare_header_write_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
             let c_prepared_auto_vacuum = if c_header_write.is_some() {
                 self.c_prepared_default_cache = None;
                 None
@@ -12375,9 +12194,7 @@ impl Statement {
                 }
                 statement_not_prepared(parsed_stmt.clone())
             };
-            let c_write = if self.c_machine_fixed {
-                None
-            } else {
+            let c_write = {
                 let bound_values = (self.mode == PrepareMode::V2).then_some(self.params.as_slice());
                 let _ = cgen::take_c_temp_opened();
                 let _ = cgen::take_c_rowest_clamped();
@@ -12497,13 +12314,9 @@ impl Statement {
             apply_select_schema_use(&mut artifacts, select_schema_use.as_ref());
             self.preserve_prepared_column_names =
                 apply_select_column_names(inner, &mut artifacts, &self.raw_sql, c_machine.as_deref());
-            self.compiled_read_schemas = if self.c_machine_fixed {
-                None
-            } else {
-                PreparedReadSchema::prepare_read(
-                    &mut artifacts, select_schema_use.as_ref(), c_machine.as_deref(), &inner.db_set,
-                )
-            };
+            self.compiled_read_schemas = PreparedReadSchema::prepare_read(
+                &mut artifacts, select_schema_use.as_ref(), c_machine.as_deref(), &inner.db_set,
+            );
             let copy_len = self.params.len().min(artifacts.max_param);
             transferred[..copy_len].clone_from_slice(&self.params[..copy_len]);
 
@@ -12526,14 +12339,9 @@ impl Statement {
             self.requires_schema = artifacts.requires_schema;
             self.category = artifacts.category;
             self.c_explain = c_explain;
-            if self.c_machine_fixed {
-                // (a program handed in by `set_c_program` belongs to the schema it was
-                // generated for: the statement stays on it)
-            } else {
-                self.c_machine = c_machine;
-                self.c_machine_write = c_write;
-                self.op_transaction_db_mask = op_tx_mask;
-            }
+            self.c_machine = c_machine;
+            self.c_machine_write = c_write;
+            self.op_transaction_db_mask = op_tx_mask;
             let counters = self
                 .c_machine_vm
                 .take()
@@ -12571,34 +12379,7 @@ impl Statement {
     /// on a statement in `Halted` (`Done` or post-error) automatically rewinds under the held
     /// connection lease, preserves bound parameters, and starts a fresh execution.
     pub fn step(&mut self) -> Result<StepResult> {
-        if self.engine_route_reason.is_some() {
-            vdbe_host::take_c_compile_error();
-        }
         let res = self.step_inner();
-        // (SQLITERS_ROUTE_STATS: a step that ran neither C's program nor the engine's executor
-        // but the core's own code for the statement's category, F1.2/F1.12)
-        if self.last_execution_path == "engine"
-            && self.engine_route_reason.is_none()
-            && vdbe_host::route_stats_enabled()
-            && let Some(st) = &self.stmt
-        {
-            let kind = format!("{st:?}");
-            let mut kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
-            if let Stmt::Pragma { name, .. } = st {
-                kind = format!("Pragma {}", name.to_ascii_lowercase());
-            }
-            vdbe_host::note_engine_statement(&format!("core step: {kind}"), self.sql());
-        }
-        if self.last_execution_path == "engine" && self.engine_route_reason.is_some()
-            // (a re-prepare that C's generator rejected: the step fails with C's error)
-            && !(res.is_err() && vdbe_host::take_c_compile_error())
-        {
-            self.ran_on_engine = true;
-            if vdbe_host::no_engine() {
-                let reason = self.engine_route_reason.clone().unwrap_or_default();
-                return Err(SqliteError::new(ErrorCode::Error, format!("engine fallback: {reason}")));
-            }
-        }
         self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
         res.map_err(|e| self.shared.c_errmsg(e))
     }
@@ -12879,8 +12660,6 @@ impl Statement {
         }
 
         if matches!(self.lifecycle, StatementLifecycle::Ready) {
-            self.legacy_order_sort = None;
-            self.bound_limit_sort_skipped = false;
             // vdbeapi.c:865–867: a fresh VM can discard an idle interrupt.
             inner.clear_idle_interrupt(shared);
             let traced = if inner.trace_hook.is_some() && inner.trace_legacy {
@@ -12997,7 +12776,6 @@ impl Statement {
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
-        self.last_execution_path = "engine";
         // (C's program as prepared: the sorter decides at run time, vdbesort.c)
         let mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>> = None;
         let is_advisory_expired = self.expired
@@ -13031,7 +12809,6 @@ impl Statement {
             if self.mode == PrepareMode::V1 {
                 // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
                 // SQLITE_SCHEMA, no statement runs)
-                self.last_execution_path = "pre-vm";
                 self.c_v1_expired_before_run = expired_before_run;
                 // A slot-cookie mismatch reaches OP_Transaction, which sets expired
                 // for subsequent steps. The first step transfers an execution error.
@@ -13097,7 +12874,6 @@ impl Statement {
         match category {
             StmtCategory::Control if self.c_machine_write.is_some() => {
                 // Diagnostic switch SQLITERS_VDBE_EXEC: C's program on the machine
-                self.last_execution_path = "vdbe";
                 let prog = Arc::clone(self.c_machine_write.as_ref().expect("checked"));
                 let mut vm = Box::new(sqliters_vdbe::vdbe::Vdbe::new(prog));
                 // Preserve the machine's handling of a caller-supplied Rust interrupt flag.
@@ -13175,7 +12951,6 @@ impl Statement {
                 if self.c_explain.is_some() || self.c_nolock_program.is_some() {
                     // sqlite3Step -> sqlite3VdbeList: the rows are the listing of C's program
                     // (or C's program runs)
-                    self.last_execution_path = "vdbe";
                 }
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
                 let expires_all = self.c_prepared_pragma.is_some()
@@ -13293,8 +13068,6 @@ impl Statement {
                                 StatementLifecycle::Running(RunningExec::ReturningWrite {
                                     rows: iter,
                                     vm_steps: None,
-                                    engine_tracker: None,
-                                    n_cols: 0,
                                     abort_snapshot,
                                     pending_changes: None,
                                 })
@@ -13365,7 +13138,6 @@ impl Statement {
                 };
                 inner.activity.start(hid, true, true);
                 if self.c_vacuum.is_some() {
-                    self.last_execution_path = "vdbe";
                 }
                 let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let mut expire_self_only = false;
@@ -13457,8 +13229,7 @@ impl Statement {
 
             StmtCategory::Read => {
                 // (see the Write branch: the read transaction work before a program runs is not
-                // the engine's execution)
-                self.last_execution_path = "pre-vm";
+                // the core's execution)
                 let mut started_here = SmallInstVec::new();
                 let mut read_instances = SmallInstVec::new();
 
@@ -13742,13 +13513,13 @@ impl Statement {
 
                 // Diagnostic switch SQLITERS_VDBE_EXEC: the statement runs on the port of C's
                 // virtual machine, one row per step.
-                // (the engine's executor is gone: C's program runs, whatever sorter policy it
+                // (the core's executor is gone: C's program runs, whatever sorter policy it
                 // was prepared for)
                 if !point_read && (self.c_machine.is_some() || mapped_program.is_some()) {
                     match self.machine_start(hid, shared, inner, lease_cursors, read_instances, mapped_program) {
                         MachineStart::Stepped(r) => return r,
                         // (the program is of another schema version, or names a database the
-                        // engine did not put in a transaction: the engine's executor)
+                        // engine did not put in a transaction: the core's executor)
                         MachineStart::Fallback(lc, ri) => {
                             lease_cursors = lc;
                             read_instances = ri;
@@ -13779,7 +13550,6 @@ impl Statement {
                     prepared_function_generation: Some(self.compiled_function_generation),
                     ..StmtTxTracker::default()
                 };
-                self.last_execution_path = "engine";
                 let exec_res = inner.with_exec_ctx(
                     shared,
                     summary,
@@ -13787,11 +13557,10 @@ impl Statement {
                     &mut expire_self_only,
                     |_ctx| Err(statement_not_run(Some(stmt_ref))),
                 );
-                self.legacy_order_sort = stmt_tx.legacy_order_sort;
                 // `EXPLAIN <stmt>` of a statement C's code generator (the port) supports: the
                 // rows are C's listing.
                 let exec_res = match &self.c_explain {
-                    Some(prog) => Ok(EngineReadStart::Materialized(crate::exec_ctx::QueryOutput {
+                    Some(prog) => Ok(ReadStart::Materialized(crate::exec_ctx::QueryOutput {
                         column_names: explain_column_names(prog.explain),
                         rows: c_list_rows(prog, inner.effective_encoding()),
                     })),
@@ -13809,11 +13578,11 @@ impl Statement {
                 }
 
                 let exec_res = match exec_res {
-                    Ok(EngineReadStart::Materialized(out)) => Ok(out),
+                    Ok(ReadStart::Materialized(out)) => Ok(out),
                     Err(e) => Err(e),
                 };
 
-                // A scan the engine stepped row by row failed after it had produced rows:
+                // A scan the core stepped row by row failed after it had produced rows:
                 // they come out first (`sqlite3_step` returned SQLITE_ROW for each of
                 // them), the error when they are used up.
                 let exec_res = match exec_res {
@@ -14115,9 +13884,8 @@ impl Statement {
             }
 
             StmtCategory::Write => {
-                // (the transaction and lock work before the program runs is not the engine's
+                // (the transaction and lock work before the program runs is not the core's
                 // execution: an error there is not counted as a statement that ran on it)
-                self.last_execution_path = "pre-vm";
                 let pre_summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let base_sp_depth = inner.savepoints.len();
                 let (target_db, skip_prelock) = {
@@ -14273,7 +14041,7 @@ impl Statement {
                     }
 
                     // (For INSERT / UPDATE / DELETE the statement savepoint is opened by
-                    // `ExecContext::ensure_write_db`, after `crate::engine::apply_stmt_journal_policy`
+                    // `ExecContext::ensure_write_db`, after `the statement-journal policy of the write start`
                     // has decided whether C would open a statement journal at all.)
                     let stmt_is_dml = matches!(
                         self.stmt.as_ref(),
@@ -14354,7 +14122,6 @@ impl Statement {
 
                 let machine_write_ref = self.c_machine_write.as_ref();
                 let machine_write_used = machine_write_ref.is_some();
-                self.last_execution_path = if machine_write_used { "vdbe" } else { "engine" };
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
                 let stmt_sp_slot = (!inner.is_autocommit() || pre_summary.other_writers > 0)
                     .then_some(inner.savepoints.len());
@@ -14469,8 +14236,7 @@ impl Statement {
                     _ => 0,
                 };
                 let returning = returning_cols > 0;
-                let step_live_vm = !self.c_machine_fixed
-                    && machine_write_ref.is_some_and(|program| {
+                let step_live_vm = machine_write_ref.is_some_and(|program| {
                         if returning {
                             vdbe_host::has_parkable_returning_tail(program)
                         } else {
@@ -14480,32 +14246,8 @@ impl Statement {
                 let mut vm_steps = (returning && machine_write_ref.is_some() && !step_live_vm)
                     .then(vdbe_host::ReturningVmSteps::default);
                 let prior_write_counters = self.write_vm_counters;
-                let prior_vm_step =
-                    prior_write_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                let is_create_index = matches!(stmt_ref, Stmt::CreateIndex(_));
-                if machine_write_ref.is_none() && is_create_index {
-                    stmt_tx.engine_vm_tracker =
-                        Some(vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval()));
-                }
-                let mut engine_returning_tracker = None;
-                let mut saved_returning_progress = None;
-                let mut early_returning_interrupt: Option<SqliteError> = None;
-                if machine_write_ref.is_none() && returning {
-                    let mut tracker =
-                        vdbe_host::EngineVmTracker::new(prior_vm_step, inner.progress.interval());
-                    if let Err(int_err) = tracker.advance(&mut inner.progress, 4, true) {
-                        early_returning_interrupt = Some(int_err);
-                    } else {
-                        saved_returning_progress =
-                            Some(std::mem::replace(&mut inner.progress, execution_context::ProgressTracker::new()));
-                    }
-                    engine_returning_tracker = Some(tracker);
-                }
                 let mut parked_vm = None;
-                let mut engine_interrupted = early_returning_interrupt.is_some();
-                let exec_res = if let Some(int_err) = early_returning_interrupt {
-                    Err(int_err)
-                } else {
+                let exec_res = {
                     inner.with_exec_ctx(
                     shared,
                     summary,
@@ -14539,48 +14281,6 @@ impl Statement {
                     },
                 )
                 };
-                if let Some(restored) = saved_returning_progress {
-                    inner.progress = restored;
-                }
-                inner.runtime.stmt_timestamp_ms = prev_ts;
-                self.engine_sort_operations =
-                    self.engine_sort_operations.wrapping_add(stmt_tx.sort_operations);
-
-                let mut exec_res = exec_res;
-                if machine_write_ref.is_none()
-                    && returning
-                    && !engine_interrupted
-                    && let Some(ref mut tracker) = engine_returning_tracker
-                {
-                    let n_rows = exec_res.as_ref().map_or(0, |o| o.rows.len());
-                    let aborted = exec_res.is_err();
-                    let step0_ops = vdbe_host::estimate_engine_returning_step0(
-                        inner,
-                        &self.raw_sql,
-                        n_rows,
-                        returning_cols,
-                        aborted,
-                        &stmt_tx,
-                    );
-                    let rem_ops = step0_ops.saturating_sub(4);
-                    if aborted {
-                        let _ = tracker.advance(&mut inner.progress, rem_ops, false);
-                    } else if n_rows > 0 {
-                        if let Err(int_err) = tracker.advance(&mut inner.progress, rem_ops, true) {
-                            engine_interrupted = true;
-                            exec_res = Err(int_err);
-                        }
-                    } else {
-                        if let Err(int_err) = tracker
-                            .advance(&mut inner.progress, rem_ops.saturating_sub(1), true)
-                            .and_then(|()| tracker.advance(&mut inner.progress, 1, false))
-                        {
-                            engine_interrupted = true;
-                            exec_res = Err(int_err);
-                        }
-                    }
-                }
-
                 if self.c_prepared_default_cache.is_some() || self.c_prepared_auto_vacuum.is_some() { self.expired = true; }
                 if expire_self_only {
                     // OP_Expire with P1 set ran in C's program (sqlite3VdbeRunOnlyOnce, ATTACH)
@@ -14626,7 +14326,7 @@ impl Statement {
                 }
 
                 // (C generated this statement's code without a statement journal: see
-                // `crate::engine::apply_stmt_journal_policy`.)
+                // `the statement-journal policy of the write start`.)
                 let stmt_sp_slot = if stmt_tx.no_stmt_journal {
                     Some(ELIDED_STMT_SP)
                 } else {
@@ -14698,35 +14398,21 @@ impl Statement {
                         let mut iter = out.rows.into_iter();
                         if let Some(first_row) = iter.next() {
                             // Keep write lease & transaction open while paused at `StepResult::Row`!
-                            if let Some(ref tracker) = engine_returning_tracker {
-                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                    tracker.total_counter();
-                            } else {
-                                let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
-                                let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                                *step_cnt = step_cnt.wrapping_add(delta);
-                            }
+                            let delta = vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
+                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                            *step_cnt = step_cnt.wrapping_add(delta);
                             self.lifecycle =
                                 StatementLifecycle::Running(RunningExec::ReturningWrite {
                                     rows: iter,
                                     vm_steps,
-                                    engine_tracker: engine_returning_tracker,
-                                    n_cols: returning_cols,
                                     abort_snapshot,
                                     pending_changes: stmt_tx.pending_changes.take(),
                                 });
                             Ok(StepResult::Row(Row::new(first_row)))
                         } else {
-                            let mut active_tracker =
-                                stmt_tx.engine_vm_tracker.take().or(engine_returning_tracker);
-                            if let Some(ref tracker) = active_tracker {
-                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                    tracker.total_counter();
-                            } else {
-                                let terminal = vm_steps.as_ref().map_or(0, |steps| steps.terminal);
-                                let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                                *step_cnt = step_cnt.wrapping_add(terminal);
-                            }
+                            let terminal = vm_steps.as_ref().map_or(0, |steps| steps.terminal);
+                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                            *step_cnt = step_cnt.wrapping_add(terminal);
                             let completion = inner.finish_activity(
                                 hid,
                                 ActivityFinish::WriteCompleted {
@@ -14735,18 +14421,6 @@ impl Statement {
                                 },
                                 shared,
                             );
-                            if let Some(ref mut tracker) = active_tracker {
-                                let progress_tail = tracker.finish_return(&mut inner.progress);
-                                self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                    tracker.total_counter();
-                                let interrupted = progress_tail
-                                    .as_ref()
-                                    .is_err_and(|e| e.code == ErrorCode::Interrupt);
-                                let combined = progress_tail.and(completion);
-                                return self.complete_parked_returning_step(
-                                    inner, shared, combined, interrupted,
-                                );
-                            }
                             match completion {
                                 Ok(()) => {
                                     self.lifecycle =
@@ -14768,23 +14442,15 @@ impl Statement {
                             // pragmaVtabNext returns sqlite3_finalize's masked code.
                             err.extended_code = err.code as i32;
                         }
-                        let mut active_tracker =
-                            stmt_tx.engine_vm_tracker.take().or(engine_returning_tracker);
                         let mut vm_interrupted = vm_steps.as_ref().is_some_and(|steps| steps.interrupted)
-                            || active_tracker.as_ref().is_some_and(|t| t.interrupted)
                             || (parked_vm.is_some() && err.code == ErrorCode::Interrupt);
-                        if let Some(ref tracker) = active_tracker {
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                tracker.total_counter();
-                        } else {
-                            let executed = vm_steps.map_or(0, |steps| {
-                                steps.rows.into_iter().fold(steps.terminal, u32::wrapping_add)
-                            });
-                            let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                            *step_cnt = step_cnt.wrapping_add(executed);
-                        }
+                        let executed = vm_steps.map_or(0, |steps| {
+                            steps.rows.into_iter().fold(steps.terminal, u32::wrapping_add)
+                        });
+                        let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                        *step_cnt = step_cnt.wrapping_add(executed);
                         // C's DROP COLUMN program failed after OP_ParseSchema loaded the table
-                        // without the column: the late DROP COLUMN state of the engine's
+                        // without the column: the late DROP COLUMN state of the core's
                         // ALTER (see `DatabaseSet::set_late_drop_cookie_ahead`)
                         if machine_write_used
                             && stmt_tx.late_drop_failed.is_none()
@@ -14841,15 +14507,6 @@ impl Statement {
                                 },
                             );
                         }
-                        if let Some(ref mut tracker) = active_tracker
-                            && err.code != ErrorCode::Interrupt
-                            && let Err(int_err) = tracker.finish_return(&mut inner.progress)
-                        {
-                            vm_interrupted = int_err.code == ErrorCode::Interrupt;
-                            final_err = SqliteError::new(int_err.code, &final_err.message);
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                tracker.total_counter();
-                        }
                         if let Some(mut vm) = parked_vm {
                             if err.code != ErrorCode::Interrupt
                                 && !vm.not_halted
@@ -14885,7 +14542,7 @@ impl Statement {
                             self.c_nested_write_diagnostic = true;
                         }
                         if self.mode == PrepareMode::V1
-                            && (vm_interrupted || engine_interrupted)
+                            && vm_interrupted
                             && final_err.code == ErrorCode::Interrupt
                             && inner.uses_default_interrupt_flag(shared)
                         {
@@ -14909,7 +14566,6 @@ impl Statement {
                         // again (sqlite3Reprepare) and runs it once more
                         if machine_write_used
                             && self.mode == PrepareMode::V2
-                            && !self.c_machine_fixed
                             && err.code == ErrorCode::Schema
                             && final_err.code == ErrorCode::Schema
                             && self.c_write_schema_retries < SQLITE_MAX_SCHEMA_RETRY
@@ -15169,8 +14825,6 @@ impl Statement {
             RunningExec::ReturningWrite {
                 rows,
                 vm_steps,
-                engine_tracker,
-                n_cols,
                 abort_snapshot,
                 pending_changes,
             } => {
@@ -15191,100 +14845,14 @@ impl Statement {
                     return Err(final_err);
                 }
 
-                let n_cols_val = *n_cols;
                 if let Some(vals) = rows.next() {
-                    if let Some(tracker) = engine_tracker.as_mut() {
-                        // Sync with any intervening `machine_stmt_status(VM_STEP, true)` reset!
-                        let cur_cnt =
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                        if cur_cnt != tracker.total_counter() {
-                            *tracker = vdbe_host::EngineVmTracker::new(
-                                cur_cnt,
-                                inner.progress.interval(),
-                            );
-                        } else {
-                            tracker.begin_next_step_call(inner.progress.interval());
-                        }
-                        // `OP_Next` (1 op, jump check) + `n_cols` x `OP_Column` + `OP_ResultRow` (`vdbe_return:` check).
-                        let step_res = tracker
-                            .advance(&mut inner.progress, 1, true)
-                            .and_then(|()| {
-                                tracker.advance(&mut inner.progress, (n_cols_val as u64) + 1, true)
-                            });
-                        self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                            tracker.total_counter();
-                        if let Err(int_err) = step_res {
-                            let snap = abort_snapshot.clone();
-                            let final_err =
-                                inner.abort_write_statement(hid, &int_err, snap, shared);
-                            return self.complete_parked_returning_step(
-                                inner,
-                                shared,
-                                Err(final_err),
-                                true,
-                            );
-                        }
-                    } else {
-                        let delta =
-                            vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
-                        let step_cnt = &mut self.write_vm_counters
-                            [sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                        *step_cnt = step_cnt.wrapping_add(delta);
-                    }
+                    let delta =
+                        vm_steps.as_mut().map_or(0, vdbe_host::ReturningVmSteps::next_row);
+                    let step_cnt = &mut self.write_vm_counters
+                        [sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
+                    *step_cnt = step_cnt.wrapping_add(delta);
                     Ok(StepResult::Row(Row::new(vals)))
                 } else {
-                    if let Some(mut tracker) = engine_tracker.take() {
-                        let cur_cnt =
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
-                        if cur_cnt != tracker.total_counter() {
-                            tracker = vdbe_host::EngineVmTracker::new(
-                                cur_cnt,
-                                inner.progress.interval(),
-                            );
-                        } else {
-                            tracker.begin_next_step_call(inner.progress.interval());
-                        }
-                        // Step 1: `OP_Next` EOF (1 op, checks interrupt BEFORE commit -> rollback!).
-                        if let Err(int_err) = tracker.advance(&mut inner.progress, 1, true) {
-                            self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                                tracker.total_counter();
-                            let snap = abort_snapshot.clone();
-                            let final_err =
-                                inner.abort_write_statement(hid, &int_err, snap, shared);
-                            return self.complete_parked_returning_step(
-                                inner,
-                                shared,
-                                Err(final_err),
-                                true,
-                            );
-                        }
-                        // Step 2: Commit (`WriteCompleted`)!
-                        let snap = abort_snapshot.clone();
-                        let completion = inner.finish_activity(
-                            hid,
-                            ActivityFinish::WriteCompleted {
-                                abort_snapshot: snap,
-                                pending_changes: pending_changes.take(),
-                            },
-                            shared,
-                        );
-                        // Step 3: `OP_Halt` (1 op) + `vdbe_return:` progress check AFTER commit!
-                        let progress_tail = tracker
-                            .advance(&mut inner.progress, 1, false)
-                            .and_then(|()| tracker.finish_return(&mut inner.progress));
-                        self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] =
-                            tracker.total_counter();
-                        let interrupted = progress_tail
-                            .as_ref()
-                            .is_err_and(|e| e.code == ErrorCode::Interrupt);
-                        let combined = progress_tail.and(completion);
-                        return self.complete_parked_returning_step(
-                            inner,
-                            shared,
-                            combined,
-                            interrupted,
-                        );
-                    }
                     let terminal = vm_steps.as_ref().map_or(0, |steps| {
                         debug_assert!(steps.rows.is_empty());
                         steps.terminal
@@ -15570,11 +15138,6 @@ thread_local! {
 
 impl Drop for Statement {
     fn drop(&mut self) {
-        if self.ran_on_engine
-            && let Some(reason) = &self.engine_route_reason
-        {
-            vdbe_host::note_engine_statement(reason, &self.raw_sql);
-        }
         let Some(hid) = self.handle_id.take() else {
             return;
         };
@@ -15932,7 +15495,7 @@ mod tests {
     fn write_returning_v1_cancellation_keeps_reset_error() {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
 
-        for force_engine in [false, true] {
+        for with_authorizer in [false, true] {
             for mode in [PrepareMode::V1, PrepareMode::V2] {
                 for custom_interrupt in [false, true] {
                     let db = Connection::open_in_memory().unwrap();
@@ -15943,7 +15506,7 @@ mod tests {
                          CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);",
                     )
                     .unwrap();
-                    if force_engine {
+                    if with_authorizer {
                         db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
                             .unwrap();
                     }
@@ -15957,7 +15520,7 @@ mod tests {
                             mode,
                         )
                         .unwrap();
-                    // (an authorizer no longer sends the statement to the engine: C's generator asks it, F1.6)
+                    // (an authorizer no longer sends the statement to the core: C's generator asks it, F1.6)
                     assert!(stmt.c_program_for_testing().is_some());
                     db.progress_handler(1, Some(Box::new(|| true))).unwrap();
                     let error = stmt.step().unwrap_err();
@@ -15984,10 +15547,6 @@ mod tests {
                     assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
                     assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
                     assert_eq!(stmt.step().unwrap(), StepResult::Done);
-                    assert_eq!(
-                        stmt.last_execution_path(),
-                        "vdbe"
-                    );
                     assert!(db.query("PRAGMA foreign_key_check", &[]).unwrap().rows.is_empty());
                 }
             }
@@ -16001,9 +15560,8 @@ mod tests {
 
         // The matching SQLite 3.54.1 program returns rows at steps 57 and 60.
         // Step 61 is the final Next, and step 62 halts and commits.
-        // Verify BOTH the live VDBE path ("vdbe", in OFF and ON) AND the Engine fallback
-        // path ("engine", forced via an active authorizer callback).
-        for force_engine in [false, true] {
+        // (with and without an authorizer: C's generator asks it, the program is the same)
+        for with_authorizer in [false, true] {
             for (cancel_at, terminal_steps, expected_rows) in [(0, 62, 2), (61, 61, 0), (62, 62, 2)]
             {
                 let db = Connection::open_in_memory().unwrap();
@@ -16012,7 +15570,7 @@ mod tests {
                      CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);",
                 )
                 .unwrap();
-                if force_engine {
+                if with_authorizer {
                     db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
                         .unwrap();
                 }
@@ -16031,10 +15589,6 @@ mod tests {
                 .unwrap();
                 for (id, steps) in [(10, 57), (20, 60)] {
                     assert!(matches!(stmt.step().unwrap(), StepResult::Row(row) if row.get_i64(0) == Some(id)));
-                    assert_eq!(
-                        stmt.last_execution_path(),
-                        "vdbe"
-                    );
                     assert!(stmt.is_busy());
                     assert_eq!(stmt.machine_stmt_status(VM_STEP, false), steps);
                     assert_eq!(calls.load(Ordering::Relaxed), steps);
@@ -16062,7 +15616,7 @@ mod tests {
     fn write_returning_vm_steps_follow_public_boundaries() {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
 
-        for force_engine in [false, true] {
+        for with_authorizer in [false, true] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(
                 "PRAGMA foreign_keys=ON;
@@ -16073,7 +15627,7 @@ mod tests {
                                         (4,1,'start'),(5,1,'start'),(6,1,'start');",
             )
             .unwrap();
-            if force_engine {
+            if with_authorizer {
                 db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
                     .unwrap();
             }
@@ -16083,16 +15637,12 @@ mod tests {
                      RETURNING id AS written,owner;",
                 )
                 .unwrap();
-            // (an authorizer no longer sends the statement to the engine: C's generator asks it, F1.6)
+            // (an authorizer no longer sends the statement to the core: C's generator asks it, F1.6)
                     assert!(stmt.c_program_for_testing().is_some());
 
             stmt.bind(1, Value::Integer(10)).unwrap();
             stmt.bind(2, Value::Integer(11)).unwrap();
             assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
-            assert_eq!(
-                stmt.last_execution_path(),
-                "vdbe"
-            );
             assert_eq!(stmt.machine_stmt_status(VM_STEP, true), 78);
             assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 0);
             assert!(matches!(stmt.step().unwrap(), StepResult::Row(_)));
