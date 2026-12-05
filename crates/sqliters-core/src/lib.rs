@@ -13224,6 +13224,23 @@ impl Statement {
                     },
                 );
                 inner.activity.remove(hid);
+                // sqlite3VdbeHalt (vdbeaux.c): with autoCommit set, the halt of the statement ends
+                // the transactions it left open on the databases it touched (the read transaction
+                // VACUUM INTO keeps on its source: DETACH would refuse it, attach.c detachFunc).
+                if !inner.in_user_btree_tx && inner.is_autocommit() {
+                    let sum = inner.activity.summary_excluding(hid, &inner.db_set);
+                    let active = sum.other_read_db_mask | sum.other_write_db_mask;
+                    for (i, slot) in inner.db_set.slots_mut().iter_mut().enumerate() {
+                        let bit = 1u16.checked_shl(i as u32).unwrap_or(0);
+                        if (active & bit) == 0
+                            && sum.other_writers == 0
+                            && let Some(bt) = slot.btree.as_mut()
+                            && bt.transaction_state() == TransactionState::Read
+                        {
+                            let _ = bt.end_read_if_unused();
+                        }
+                    }
+                }
                 // The CREATE INDEX statements of the rebuild expired every prepared statement
                 // (OP_Expire 0 1), whatever happened after them.
                 if stmt_tx.advisory_expired_all {
