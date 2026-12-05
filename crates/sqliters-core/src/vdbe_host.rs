@@ -2734,6 +2734,20 @@ pub(crate) fn begin_write_vm(
     params: BoundParams<'_>,
     sql: &str,
 ) -> Result<Vdbe> {
+    // vdbe.c OP_Transaction (xSavepoint of a module) fails inside sqlite3VdbeExec, so its
+    // SQLITE_CORRUPT reaches "abort_due_to_error: if( rc==SQLITE_CORRUPT && db->autoCommit==0 )
+    // db->flags |= SQLITE_CorruptRdOnly" like any other error of the statement.
+    let res = begin_write_vm_inner(ctx, prog, params, sql);
+    crate::txn::note_corrupt_in_transaction(ctx, &res);
+    res
+}
+
+fn begin_write_vm_inner(
+    ctx: &mut ExecContext<'_>,
+    prog: &Arc<Program>,
+    params: BoundParams<'_>,
+    sql: &str,
+) -> Result<Vdbe> {
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
     // statement transaction.
     sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(prog.uses_stmt_journal));
