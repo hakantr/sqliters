@@ -216,3 +216,35 @@ fn fp_digits_test_control_sets_the_real_to_text_digits() {
     assert_eq!(text("SELECT CAST(1e20/3 AS TEXT)"), "3.3333e+19");
     assert_eq!(conn.test_control_fp_digits(17), 17);
 }
+
+/// parse.y:1563 `expr in_op nm dbnm paren_exprlist`: the right side of IN may be a
+/// table-valued function (tabfunc01.test 600 with generate_series; here the one-column
+/// pragma_user_version). The C CLI gives the same rows,
+/// also from a view.
+#[test]
+fn in_operator_takes_a_table_valued_function_on_the_right() {
+    let conn = Connection::open_in_memory().unwrap();
+    for sql in [
+        "PRAGMA user_version = 2",
+        "CREATE TABLE u(x)",
+        "INSERT INTO u VALUES(0),(1),(2),(3)",
+        "CREATE VIEW v AS SELECT x FROM u WHERE x IN pragma_user_version",
+    ] {
+        conn.execute_batch(sql).unwrap();
+    }
+    let ints = |sql: &str| -> Vec<i64> {
+        conn.query(sql, &[])
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| match r.values()[0] {
+                Value::Integer(n) => n,
+                ref o => panic!("{o:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(ints("SELECT x FROM u WHERE x IN pragma_user_version"), [2]);
+    assert_eq!(ints("SELECT x FROM u WHERE x IN pragma_user_version"), [2]);
+    assert_eq!(ints("SELECT x FROM u WHERE x NOT IN main.pragma_user_version"), [0, 1, 3]);
+    assert_eq!(ints("SELECT x FROM v"), [2]);
+}

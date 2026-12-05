@@ -4065,6 +4065,7 @@ fn fix_expr_with_ctes(
         Expr::InTable {
             expr: e,
             table,
+            args,
             negated,
         } => Ok(Expr::InTable {
             expr: Box::new(fix_expr_with_ctes(
@@ -4074,6 +4075,10 @@ fn fix_expr_with_ctes(
                 in_scope_ctes,
             )?),
             table: fix_qualified_relation(view_name, db_schema_name, table, in_scope_ctes)?,
+            args: args
+                .iter()
+                .map(|a| fix_expr_with_ctes(view_name, db_schema_name, a, in_scope_ctes))
+                .collect::<Result<Vec<_>>>()?,
             negated: *negated,
         }),
         Expr::Like {
