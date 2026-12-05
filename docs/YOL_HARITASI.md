@@ -219,6 +219,14 @@ Değişen satır sayısıyla `src/` dosyaları:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
 - [ ] F2.2 VDBE: `vdbe.c` 216, `vdbeaux.c` 176, `vdbeblob.c` 104, `vdbemem.c` 96, `vdbeapi.c`, `vdbesort.c`, `vdbevtab.c`, `vdbeInt.h`
+  - Durum (P3, `btree-esit`, 2026-12-05): 60 C commit'i tabloya döküldü (`docs/devir/btree-esit.md`).
+    - 30'u port'ta vardı, 6'sı port edildi (ad38c5c … 406f680), 9'u geçerli değil.
+    - Özellik gelince alınacak 5 commit: 617b873 ve 3044c8b `bytecode-vtab` (F4.3); 1e51465, 9e2a308 ve 98ddcd3 DISPOSAL_NOTIFIER.
+    - Kalan 10 commit:
+      - 01c844d ve şema sıfırlama kümesi: aa20b91, 51dcf20, 06e89d6, 37623e8, 9b3f957, f7564c5, 005a586;
+      - 2692a56'nın `vdbeapi.c` yarısı (`bPendingSchemaReset`);
+      - 23b355f (`sqlite3_stmt_explain` yok).
+    - Kalanlar iç içe yürütmeye bağlı (Y-13 ile ilişkili): bestindexH, schemareset, misc003, misc004.
 - [x] F2.3 Depolama: `btree.c` 116, `wal.c` 88, `pager.c`, `pcache1.c`, `memdb.c`, `os_unix.c`, `backup.c`, `btmutex.c`, `vacuum.c`. 44 C commit'i tek tek tabloya döküldü (`docs/devir/btree-esit.md`): 15'i portta zaten vardı, 10'u port edildi (83475b9 … 62f6d8b, e96b343), 19'u geçerli değil. Rastgele bayt fark testleri C ile aynı: ATTACH, TEMP, WAL ve 4 checkpoint kipi, iki bağlantı. Açık kalanlar:
   - Özellik gelince alınacaklar: e485cae (SNAPSHOT), 4460306 (MEMORY_MANAGEMENT), ef1ce9f (API_ARMOR), 1a4affa (BATCH_ATOMIC_WRITE), fe0b2bc (`SQLITE_FCNTL_NULL_IO` dosya kontrolü portlanınca).
   - 2692a56'nın `vdbeapi.c` yarısı (`bPendingSchemaReset`, F2.2/F2.4).

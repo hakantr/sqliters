@@ -201,7 +201,7 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 - [x] **Y-24 FTS5 `fts5MergePrefixLists` `nTail<0` denetimi (fts5_index.c:6554) port edilemedi.** Geçerli veride tetikleniyor: Rust'ta `i_off` C'den farklı bir değere varıyor (kök neden bulunmalı). fts5corrupt3-35.1/59.1/70.x/74.1/75.1. Kapandı: d254f47 (uzanti, U2): `nTail<0` denetimi port edildi. fts5corrupt3-35.1/59.1/70.x/74.1/75.1 artık C referansıyla aynı çıktıyı veriyor; C de bu 6 alt testte aynı metinlerle düşüyor (taban-c, koordinatör doğruladı).
 - [x] **Y-25 FTS5'te hata sonrası devam.** fts5corruptC-8.1: C bozulmadan sonra çalışmayı sürdürüp hata metnini sonradan ezer ("corruption in table"), port ilk hatada döner ("corruption on page …"). C'nin `p->rc` deseni (hata yapıda tutulur, çağrılar `if( p->rc==SQLITE_OK )` ile atlanır) port edilmeli. Kapandı: d254f47 (uzanti, U2): `fts5MultiIterNext` xNext hatasından sonra C gibi devam ediyor (fts5_index.c:3438-3476); fts5corruptC 26/26.
 - [ ] **Y-26 fts5corrupt3'te yalnız port'ta düşen 6 alt test (U2 bulgusu).**
-  - 77.1, 82.2: btree'nin tembel `nFree<0` denetimi. C `sqlite3BtreeInsert`'te SQLITE_CORRUPT_PAGE verir, port vermez. Depolama hattına aittir.
+  - [x] 77.1, 82.2, 82.3: btree'nin tembel `nFree<0` denetimi. C `sqlite3BtreeInsert`'te SQLITE_CORRUPT_PAGE verir, port vermiyordu. e2b1a3e (btree-esit, P3) ile C ile aynı; 220 bozuk başlıklı indeks denemesinde C ile fark 0 (önce 29).
   - 82.3: rtree "Too few columns" yerine C "malformed" verir.
   - 44.3: `ORDER BY rank` eşit sıra, sıralayıcı kararlılığı.
   - 32.1, 83.1: hata metni farkı.
