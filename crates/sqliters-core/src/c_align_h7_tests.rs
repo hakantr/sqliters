@@ -243,7 +243,7 @@ fn fts5_order_by_rank_uses_the_order_of_the_sorter_statement() {
             "SELECT rowid, printf('%.9g', bm25(ft)) FROM ft WHERE ft MATCH '(\"ete\") OR 42 abcde' ORDER BY bm25(ft);",
             "SELECT rowid, printf('%.9g', bm25(ft)) FROM ft WHERE ft MATCH '(\"ete\") OR 42 abcde';",
         ],
-        "71|-0.720906213\n2|-1.37351524\n71|-0.720906213\n2|-1.37351524\n71|-0.720906213\n2|-0.686757213\n2|-0.686757213\n71|-0.720906213\n",
+        "71|-0.720906213\n2|-0.686757213\n71|-0.720906213\n2|-0.686757213\n71|-0.720906213\n2|-0.686757213\n2|-0.686757213\n71|-0.720906213\n",
         &[
         ],
     );

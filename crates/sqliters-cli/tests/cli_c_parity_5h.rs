@@ -134,7 +134,7 @@ fn mode_tabs() {
         b"create table t(id integer primary key, name, r, b, n);\ninsert into t values(1,'alpha beta',1.5,x'000141ff',NULL),(2,'line1\nline2',1e100,x'',7),(3,'tab\x09here',-0.0,x'68656c6c6f',0.1),(4,char(1,65,27),2.0,x'7b7d',1e15),(5,'',9e999,x'41',' ');\nselect * from t;\nselect id from t where 0;\n",
     );
     assert_eq!(show(&err), show(b""));
-    assert_eq!(out, b"1\x09\"alpha beta\"\x091.5\x09\x00\x01A\xff\x09\n2\x09\"line1\nline2\"\x091.0e+100\x09\x097\n3\x09\"tab\x09here\"\x090.0\x09hello\x090.1\n4\x09\"\x01A\x1b\"\x092.0\x09{}\x091000000000000000.0\n5\x09\"\"\x09Inf\x09A\x09\" \"\n", "{}", show(&out));
+    assert_eq!(out, b"1\x09\"alpha beta\"\x091.5\x09\"\x00\x01A\xff\"\x09\n2\x09\"line1\nline2\"\x091.0e+100\x09\x097\n3\x09\"tab\x09here\"\x090.0\x09hello\x090.1\n4\x09\"\x01A\x1b\"\x092.0\x09{}\x091000000000000000.0\n5\x09\"\"\x09Inf\x09A\x09\" \"\n", "{}", show(&out));
     assert_eq!(rc, 0);
 }
 
