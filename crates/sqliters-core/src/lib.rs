@@ -9969,7 +9969,7 @@ impl Statement {
         read_instances: SmallInstVec,
         mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     ) -> MachineStart {
-        self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, mapped_program, false)
+        self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, mapped_program, 0)
     }
 
     fn machine_start_inner(
@@ -9980,7 +9980,8 @@ impl Statement {
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
         mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
-        retried: bool,
+        // sqlite3_step: "while( (rc = sqlite3Step(v))==SQLITE_SCHEMA && cnt++ < SQLITE_MAX_SCHEMA_RETRY )"
+        schema_retries: usize,
     ) -> MachineStart {
         let Some(prog) = mapped_program.or_else(|| self.c_machine.clone()) else {
             return MachineStart::Fallback(lease_cursors, read_instances);
@@ -10032,6 +10033,9 @@ impl Statement {
                 // vdbeapi.c:848-870, 978-980): the step fails, reset returns SQLITE_SCHEMA.
                 self.expired = true;
                 self.c_machine_vm = Some(vm);
+                // OP_Transaction: "sqlite3ResetOneSchema(db, pOp->p1)": the next prepare reads the
+                // schema again (while the read transaction is still open)
+                let _ = inner.refresh_open_tx_schemas();
                 let _ = inner.finish_activity(
                     hid,
                     ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
@@ -10046,16 +10050,26 @@ impl Statement {
                 // one the program was generated for): sqlite3Reprepare, then run again — once.
                 let counters = vm.a_counter;
                 drop(vm);
-                let _prep_flags = cgen::PrepFlagsScope::enter(self.prep_flags);
-                // (sqlite3Reprepare(): C's program prepared again, with the values bound so far)
-                if !retried
-                    && let Some(prog) = vdbe_host::machine_program_with_prepare(
-                        inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(), Some(&self.params), None,
-                    ).ok().flatten()
-                {
-                    self.c_machine = Some(prog);
-                    self.reprepare_machine_vm(counters);
-                    return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, true);
+                // vdbe.c OP_Transaction: "sqlite3ResetOneSchema(db, pOp->p1)": the schema whose
+                // cookie changed is read again; sqlite3_step then calls sqlite3Reprepare(), which
+                // prepares the statement on the new schema (`reprepare_in_open_tx`), and runs it
+                // again, at most SQLITE_MAX_SCHEMA_RETRY times (vdbeapi.c sqlite3_step)
+                if schema_retries < SQLITE_MAX_SCHEMA_RETRY {
+                    if let Err(e) = self.reprepare_in_open_tx(inner) {
+                        // "rc = sqlite3Reprepare(v); if( rc!=SQLITE_OK ){": the error of the
+                        // compiler is the result of the step
+                        let _ = inner.finish_activity(
+                            hid,
+                            ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                            shared,
+                        );
+                        self.read_io_during_prepare = true;
+                        return MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, None)));
+                    }
+                    if self.c_machine.is_some() {
+                        self.reprepare_machine_vm(counters);
+                        return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, schema_retries + 1);
+                    }
                 }
                 MachineStart::Fallback(lease_cursors, read_instances)
             }
@@ -13184,11 +13198,18 @@ impl Statement {
                     }
                 }
 
-                let mut specs = prepared_read_roots(
-                    self.stmt.as_ref().expect("non-empty statement"),
-                    self.requires_schema,
-                    &inner.db_set,
-                );
+                // vdbe.c OP_Transaction begins the read transactions of the program
+                // (`MachineHost::begin_read_trans`); a program the machine does not run has no
+                // transaction to begin.
+                let mut specs = if self.c_machine.is_some() {
+                    Vec::new()
+                } else {
+                    prepared_read_roots(
+                        self.stmt.as_ref().expect("non-empty statement"),
+                        self.requires_schema,
+                        &inner.db_set,
+                    )
+                };
                 for spec in &specs {
                     let db_id = spec.db_id();
                     let Some(inst) = inner
@@ -13260,11 +13281,15 @@ impl Statement {
                             cleanup_started_reads(inner, &started_here);
                             return self.start_execution_in_session(hid, shared, inner);
                         }
-                        specs = prepared_read_roots(
-                            self.stmt.as_ref().expect("non-empty statement"),
-                            self.requires_schema,
-                            &inner.db_set,
-                        );
+                        specs = if self.c_machine.is_some() {
+                            Vec::new()
+                        } else {
+                            prepared_read_roots(
+                                self.stmt.as_ref().expect("non-empty statement"),
+                                self.requires_schema,
+                                &inner.db_set,
+                            )
+                        };
                         for spec in &specs {
                             let db_id = spec.db_id();
                             let Some(inst) = inner

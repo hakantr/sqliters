@@ -1084,12 +1084,19 @@ impl VdbeHost for MachineHost<'_> {
         // when the b-tree is already in a transaction); one it did not begin is begun here,
         // and iMeta is then read from the file, so a schema another connection changed fails
         // the program's cookie check (SQLITE_SCHEMA).
+        // (the database belongs to the statement's lock mask whatever state its transaction was in:
+        // `p->btreeMask`, sqlite3VdbeUsesBtree; a COMMIT in the middle of the scan must keep it)
+        if slot.btree.is_some() {
+            let inst = slot.schema_instance_id;
+            if !self.inner.machine_lazy_reads.contains(&inst) {
+                self.inner.machine_lazy_reads.push(inst);
+            }
+        }
         if slot.btree.as_ref().is_some_and(|bt| bt.transaction_state() == TransactionState::Open) {
             let inst = slot.schema_instance_id;
             let inner = &mut *self.inner;
             let bt = inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()).expect("checked");
             inner.busy_policy.retry_btree(bt, |b| b.begin_read())?;
-            inner.machine_lazy_reads.push(inst);
             let slot = inner.db_set.slot(DatabaseId(i_db)).expect("checked");
             let meta = slot.schema.schema_cookie + u32::from(ahead == Some(i_db));
             let file_cookie = slot.btree.as_ref()
