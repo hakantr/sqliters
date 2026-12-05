@@ -1,5 +1,90 @@
 # Devir notu: btree-esit
 
+Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`).
+
+# 2. tur: F2.3 depolama commit denetimi (3.54.1 -> trunk, 44 commit)
+
+Aralık `5752022..5af112c`, dosyalar `btree.c btreeInt.h wal.c wal.h pager.c pager.h pcache.c pcache1.c memdb.c os_unix.c backup.c btmutex.c vacuum.c`, birleştirme dışı 44 commit. Durum: `var` = portta zaten var (yer belirtilir), `port edildi` = bu turdaki commit, `geçerli değil` = gerekçe, `kaldı` = neden.
+
+| C commit | Başlık | Durum |
+|---|---|---|
+| b712057 | WAL'a yazarken önce sayfa verisi, sonra çerçeve başlığı | port edildi: `83475b9d` (wal.rs `wal_write_one_frame`; test `tests/tcl/walorder.test`, C testfixture ile aynı yazma sırası) |
+| e485cae | `sqlite3_snapshot_cmp` salt bayt sarılması | geçerli değil: SNAPSHOT özelliği portta yok (`docs/OZELLIKLER.md` "doğrulanacak"), snapshot2.test iki tarafta boş. Özellik gelince bu fark alınacak (wal.c:4679 işaretli fark) |
+| 8d36587 | btreeOverwriteCell iki bozulma denetimi | var: insert.rs `overwrite_cell` (`pay + n_local + 4 > d.len()`, `ovfl_pgno > page_count`); corruptN-8.x geçer |
+| f282fbf | süper-günlük sağlama toplamı işaretli/işaretsiz | var: super_journal.rs:166 |
+| fbb1eee | `get2byteNotZero` | var: `96482b9e` |
+| bbe31d3 | secure_delete veri sızıntıları | var: lib.rs `allocate_btree_page` (sıfırlama) ve balance.rs `edit_page` (`nCell -= nShift` sonra memmove); securedel2.test 23/23 |
+| 63f025a | `PRAGMA mmap_size=0` kullanımdayken | var: `beb4fc6f` |
+| 4460306 | pcache1 `MEMORY_MANAGEMENT` koşulu | geçerli değil: `memory-management` özelliği yok (OZELLIKLER) |
+| 949d63c | VACUUM `reserve=` taşması | var: vdbe_host/vacuum.rs:294 (`i64` ayrıştırma, 0..=255 aralığı) |
+| cb31e9d | salt okunur WAL: çerçeve sağlama zinciri başlığın sağlamasından başlar | var: wal.rs `scan_wal_file_for_recovery` (`running_cksum`/`last_commit_cksum = file_hdr.cksum`) |
+| 117c6e5 | rebuildPage secure_delete boşluk | var: 1. tur `779c4132` |
+| d8ab154 | kayıp süper-günlükte günlüğü kes/sıfırla | var: pager lib.rs:7951; mjournal.test 94/94 |
+| 19093c0 | integrity_check'te OOM bozulma sayılmasın (checkList) | port edildi: integrity.rs `check_oom` (aşağıda commit) |
+| fe0b2bc | FCNTL_NULL_IO sonrası fd çift kapama | geçerli değil: NULL_IO dosya kontrolü portta yok; fd'ler Rust `File` ile bir kez kapanır |
+| 476e16e | vxworks yazım hatası | geçerli değil (OS_VXWORKS) |
+| ef1ce9f | deserialize `API_ARMOR` MISUSE | geçerli değil: `api-armor` özelliği yok |
+| ac7a959 | backup: `BtShared.nPage` yenileme | geçerli değil: portta `BtShared.nPage` yok (btree sayfa sayısını pager'dan okur); backupnpage.test 4/4 |
+| a3d05a5 | `modeof=` URI parametresi | port edildi: `8d8e8acc` (portta `modeof` hiç yoktu; test `tests/tcl/modeof.test`) |
+| 1855865 | unixShmPurge munmap boyutu | geçerli değil (Rust shm eşlemeleri Drop ile bırakılır) |
+| 3d0c703 | integrity_check aşırı köşe OOM (`checkOom(pCheck, rc)`) | port edildi: 19093c0 ile aynı commit |
+| b4b5ba2 | incrblob ROLLBACK sonrası kurtarma (`SQLITE_MOVED`) | port edildi: `0d3d1da6` (incrblob.test 114/114) |
+| 3d26d25 | incrblob satır boyutu değişimi | port edildi: `0d3d1da6` |
+| 1a4affa | batch-atomic-write geri düşüşte günlüğü eşzamanla | geçerli değil: `batch-atomic-write` yok (OZELLIKLER) |
+| 936f407 | geçici dosya DB: sıfır sayfalık commit | var: pager lib.rs:6153 (`!cache_modified` iken kirli sayfalar kalır); tempdb.test 19/19 |
+| 2692a56 | Insert: REQUIRESEEK sonrası `loc = 0` (+ vdbeapi `bPendingSchemaReset`) | port edildi (btree kısmı): btcursor.rs `bc_insert_inner`. kaldı: `vdbeapi.c` `sqlite3_step` içindeki `db->bPendingSchemaReset && cnt>2` sınırı (portta `bPendingSchemaReset` yok; F2.2/F2.4) |
+| 3ba6a65 | vxworks | geçerli değil |
+| 5a7949b | vxworks | geçerli değil |
+| e5672e2 | clearCellOverflow `u64` taşma | var: `div_ceil` taşmaz (lib.rs `free_overflow_chain_n` çağrıları); corruptI-6.1 geçer |
+| 834c87f | `unixShmNode.nRegion` 32 bit | geçerli değil (Rust `usize`) |
+| 9626d89 | unixSleep saniye taşması | geçerli değil (sleep `std`) |
+| 0a4a0aa | cell_size_check başarısız sayfa `isInit=0` | var, farklı mekanizmayla: pager `page_ref_btree` başarısız sayfayı önbellekten atar (`cache_drop`); corruptL-20.x geçer |
+| 30be364 | O_TMPFILE `*pOutFlags` | var: tempdb2.test 3.* (`vfs_open_tempfile`) iki tarafta geçer |
+| 9410bfb | unixSleep 64 bit | geçerli değil |
+| 98fced6 | PgHdr1 alan sırası | geçerli değil (Rust'ta PgHdr1 yok); ama pcacheleak-2.0 düşüyor, bkz. "Kalan" |
+| 31b1a10 | PgHdr1 alan sırası (ikinci) | geçerli değil, aynı |
+| 9a9446f | salt okunur -shm: yazıcıyla yarış, `READONLY_RECOVERY` | port edildi: aşağıdaki commit (`ReadonlyHeaderProbe::HeaderNowValid`); Tcl testi walroshm.test için test düzeneği eksik, bkz. "Kalan" |
+| 196f6a9 | salt okunur -shm: `READONLY_CANTINIT` yarışı | port edildi: aynı commit (wal.rs `mx_i == 0` dalı); aynı test eksiği |
+| ac1dd97 | -shm'e kopyalanan içerik sıfırlanır | geçerli değil (Rust tamponları sıfırlanarak ayrılır) |
+| 02225da | aynı | geçerli değil |
+| 3e97799 | `sqlite3_serialize` okuma hatasında NULL | port edildi: `d548ea2b` (test `tests/tcl/serializeio.test`) |
+| 5a1da0a | Delete: `info.nSize = 0` | var: btcursor.rs `bc_delete` (tüm dallarda `cur.info.n_size = 0`); delete4.test 40/40 |
+| 739ac50 | uzunluk 0 memmove | geçerli değil (saf güvenlik, davranış yok) |
+| aa39569 | THREADSAFE=0 noSharedCache hızlı yolu | geçerli değil |
+| 77e097e | balance_nonroot hücre işaretçisi derlemesi | geçerli değil (davranışsız performans düzenlemesi) |
+
+Sayım (44): var 15, port edildi 11 satır (6 commit: b712057, 3e97799, a3d05a5, b4b5ba2+3d26d25, 19093c0+3d0c703, 2692a56, 9a9446f+196f6a9 toplam 10 C commit), geçerli değil 19, kaldı 0 (iki kısmi: 2692a56 vdbeapi parçası ve walroshm test düzeneği).
+
+## Bu turun commit'leri
+- `83475b9d` WAL: sayfa verisi başlıktan önce (b712057)
+- `d548ea2b` serialize: okuma hatasında NULL (3e97799)
+- `8d8e8acc` `modeof=` (a3d05a5)
+- `0d3d1da6` incrblob ROLLBACK/`SQLITE_MOVED` yeniden deneme (b4b5ba2, 3d26d25, cb6a35b iletisi): ayrıca tclsuite incrblob kanalı 4096'lık tampon okuması (tclsqlite.c `incrblobInput`)
+- `cb626861` pager crash-atomic testleri yeni yazma sırasına uyduruldu (b712057 sonrası)
+- `d92d2c4f` Insert `loc = 0` (2692a56)
+- `429189ed` integrity_check OOM (19093c0, 3d0c703)
+- `62f6d8bf` salt okunur -shm yarışları (9a9446f, 196f6a9)
+
+Doğrulama: 349 depolama dosyası Rust koşusu (`btree-b-3`) d22 ile karşılaştırıldı: yalnız backup_ioerr (d22'de timeout, şimdi fail; C ile aynı sınıf) ve vacuum3 (alt test sayısı 2962->3002) değişti, gerileme yok. `cargo test -p sqliters-btree -p sqliters-pager -p sqliters-vfs` geçer. `cargo test --workspace` koşulmadı.
+
+Yeni test düzeneği: `crates/sqliters-tcltest/tests/f23_storage.rs` + `tests/tcl/*.test`. Betikler hem C testfixture'da (`SQLITE_TESTDIR=sqlite/test`) hem tclsuite'te çalışır; beklenen değerler C'den alındı.
+
+## Rastgele bayt farkı testi (3. madde)
+Betikler scratchpad `btree/w/`: `gen3.py` + `run3.sh <ilk> <son>` (ATTACH, TEMP tablo+indeks, WAL, `wal_checkpoint` PASSIVE/FULL/RESTART/TRUNCATE, `journal_size_limit`, `mmap_size`, `auto_vacuum`, `secure_delete`, VACUUM/VACUUM aux, `incremental_vacuum`); `drive2.py <tohum>` (iki ayrı kabuk süreci, aynı dosya, `.timeout 0`, sıralı sorgular; çıktı ve `t.db`/`t.db-wal` bayt bayt). Sonuçlar: gen3 tohum 1–300 bayt bayt AYNI (db, aux.db, wal, çıktı). drive2 tohum 1–260: ilk koşuda 4 tohumda fark göründü (8, 15, 68, 116), hepsi test düzeneğinin yarışıydı (iki kabuk aynı anda açılırken `database is locked`); her kabuğun açılışını eşitleyince (`SELECT 1` + `.print @@READY@@`) fark kalmadı. Rust ile C arasında gerçek bir sapma bulunmadı.
+
+## Kalan
+1. walroshm.test (4 alt test, 1.x ve 2.x): test düzeneğinde `testvfs` `xShmMap` betiğinin `SQLITE_READONLY` dönmesi `WAL_SHM_RDONLY` kurmuyor (harness.rs `observe_wal_index` yalnız izliyor), `xFileControl(LOCK_TIMEOUT)` çağrıları yok (testvfs filter + say). Bunlar yapılınca 9a9446f/196f6a9 mantığı Tcl'le sınanır. Mantık commit'te.
+2. pcacheleak-2.0, corruptI-3.2, corruptN-4.2/7.x, corruptL-14.2: C-12/C-13 (`docs/ACIK_MADDELER.md`); corruptI-3.2/pcacheleak: `bc_page_meta` her seferinde sayfadan yeniden hesaplıyor, C'de `MemPage.isInit` önbellekte kalıyor (sayfa yükleme sırasında bir kez denetlenir); corruptL-14.2 ALTER mesajı (F2.1); corruptN-7.x PRAGMA schema_version/ROLLBACK (F2.4).
+3. incrblob3-7.2/9.1/9.5/10.1/10.2/10.4: vdbeblob.c'nin diğer commit'leri (a837fbd "cannot open indexed column for writing", şema değişimi ve kilit denetimleri); F2.2.
+4. walcrash.test (792/2970): `crashsql` komutu yok (F2.7 test kodu).
+5. F2.2 (vdbe*.c) commit denetimi başlamadı: aynı yöntem, `git log --no-merges 5752022..5af112c -- src/vdbe.c src/vdbeaux.c src/vdbemem.c src/vdbeblob.c src/vdbesort.c`.
+
+
+---
+
+# 1. tur
+
+
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, taban `5f7ce207` (`tek-c-yolu`). Yerel commit'ler, push yok.
 
 ## 1. Bulgu 1: başka bağlantı şemayı değiştirince eski şemayla çalışma (düzeldi)
