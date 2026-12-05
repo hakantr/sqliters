@@ -2,6 +2,44 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 5. tur: F2.11 (referans 9118365b -> bb144c77), F2.10 kalanı, fts5corrupt3
+
+Taban `9ad1d320` (`tek-c-yolu`). Yöntem aynı: her C değişikliği için C CLI/testfixture ile Rust karşılaştırıldı (C ikilisi bb144c77: `target/sqlite-ref/cbin/sqlite3`, `testfixture`). Test koşusu için scratchpad `ft/rr.sh c|rs <dosya>` (geçici dizinde, `--verbose`).
+
+## F2.11 tablosu (6 C commit'i)
+| C commit | Başlık | Durum |
+|---|---|---|
+| cd8fdd9 | date.c "end of month" basitleştirme (D=daysOfMonth, nFloor=0) | port edildi: `date.rs` parse_modifier (date.c:823) |
+| 00f330b | date.c uç durumlar: aralık dışı tarihte localtime yok; utc döngüsünde `new.isError`; isDate'de `isError` | port edildi: `to_localtime`, utc döngüsü, `is_date` (date.c:650, 930, 1237). 15 group65 testi eski referansı kodluyordu; C CLI çıktısına çevrildi (Rust CLI C ile aynı) |
+| bb144c7 | selectExpander FROM alt sorgusu `nNestSel` sayar | port edildi: `select.rs` (select.c:6431); test `view_chain_with_from_subqueries_hits_the_nesting_depth_limit` (düzeltmesiz düşer); C: v900 çalışır, v950 "nested too deep", Rust aynı |
+| 1a9b057 | json.c SQLITE_LIMIT_LENGTH: sonlandırıcı payı, "too big" | geçerli değil / kısmen: portta `JsonString` yok; sonuç uzunluğu genel sınır denetiminden geçer. Sınırda 1000+ sorgu C ile karşılaştırıldı; fark yalnız (a) `printf` sonucu tam sınırda (C `sqlite3StrAccumEnlarge` malloc boyut sınıfına bağlı: 500+500 geçer, tek 1000 geçmez; Rust `printf.rs` sınırı 1e9 sabit, sonra genel denetim `> limit` yerine `>=`?), (b) `json_group_object` sonucu sınırda: C NULL (eski bağlam yazılıyor), Rust "too big". Düşük öncelik; bkz. Kalan |
+| 258e9f7 | CLI heredoc `shell_fgets` taşması | geçerli değil: Rust `.read <<EOF` betiği dizge olarak işliyor, tampon parçalama yok; 90..5000 baytlık satırlar C ile aynı çıktı |
+| 033e67e | kvvfs | `uzanti` dalı |
+
+## F2.10 kalanı
+- misc003-1990, misc004-211: `tryeval()` yazma deyimi içinden aynı bağlantıda yürütür: Y-13 (yeniden giriş), karar bekliyor. misc004-2100: rtree paylaşımlı önbellek (uzantı). misc8-1.x: `load_static_extension db eval` = SQL işlevinden `db eval` (Y-13).
+- altertab2-9.0/9.1: kapandı. Neden: `sqliters-syntax` ayrıştırıcısı (`parse_values_rows`) "all VALUES must have the same number of terms" hatasını her uyuşmazlıkta ayrıştırma sırasında veriyordu. C yalnız `sqlite3MultiValues` (insert.c:697) ortak yordam yolunu seçtiğinde (sabit satırlar) ayrıştırmada, aksi hâlde UNION ALL'a düşüp çözümlemede (resolve.c:2204) verir. Eager denetim kaldırıldı; 24 deyim C CLI ile aynı.
+- decimal.test: C 599, Rust 85: fark `do_faultsim_test 8400` (316 OOM alt testi): decimal uzantısında bütçeli ayırma noktası yok (bellek-sayi, kapsam eksik; uzantı `uzanti` alanı).
+- shellB-fpdigits: `.testctrl fp_digits` için `db->nFpDigit` (main.c:4905, vdbemem.c:131 `%!.*g` basamak) bağlantı durumu ve `Mem::stringify`'a taşınmalı; `Mem` db işaretçisi taşımıyor (stringify/format_sqlite_real 32 çağrı yeri). Yapılmadı. misc001-110/120 ve fpconv1 (C 10, Rust 6) buna bağlı.
+- crash.test: boş; incelenmedi.
+
+## fts5corrupt3-32.1 / 83.1 (btree)
+- Kök neden 1 (C karar eşliği): `page.rs` ikili aramaları orta noktayı `lo+(hi-lo)/2` (hi dışlayan) alıyordu; C `idx=(lwr+upr)>>1` (upr=hi-1, btree.c:5846 `sqlite3BtreeTableMoveto`, `upr>>1` ilk). Sıralı sayfada sonuç aynı, bozuk (sıralanmamış) sayfada farklı hücreler yoklanır. 9 yer `(lo+hi-1)/2` yapıldı.
+- Kök neden 2: `with_table_row_payload` (FTS5/rtree gölge tablo okuması, `shadow_blob.rs`) C'nin imleç yolunu izlemiyordu: hücre ofsetini `off<ptr_end||off>=usable` ile doğruluyor, C ise `findCellPastPtr` ile `maskPage` uyguluyor ve yalnız anahtarı okuyor. Şimdi `bc_cursor` + `bc_table_moveto` + `bc_payload_fetch`/`bc_payload` (C'nin blobSeekToRow/accessPayload yolu); `emu_seek_rowid_pos` bu yoldan çıktı.
+- Doğrulama: yeni c32/c83 betikleri (scratchpad `ft/`) C ile aynı iletiler. fts5corrupt3 2020/2021 (kalan: 44.3, sıralama; uzantı alanı). Aile koşusu `ref-c-v4` (82 dosya: fts5corrupt*, fts5aa-ad, rtree*, incrblob*, corrupt*, btree*, rowid*, e_delete/insert/update) koord-m5/d24 Rust tabanına göre hiçbir dosya kötüleşmedi: fts5corrupt3 2009->2020, fts5corruptC 26->31, rtree1 352->378 (geçer), rtreeA 54->57, rowid 247->248; fts5ac tabanda da timeout (kendim durdurdum).
+
+## Son doğrulama (5. tur)
+- Tam `cargo test --workspace --no-fail-fast -j 4` (PATH: ana ağaç cbin): 1661 geçti / 63 başarısız; başarısız küme `koord-m5-cargo-fails.txt` (63) ile birebir aynı, yeni düşen yok. Önceden düşen 10 date testi (group65_*) artık geçiyor.
+- Tcl: `ref-c-v1` (47 dosya select/insert/trigger/with/misc/values): altertab2 49/49, diğerleri koord-m5 ile aynı (e_select 630/631, misc7, misc8 değişmedi); `ref-c-v4` (82 dosya) yukarıda.
+
+## Kalan (öncelik sırasıyla)
+1. Y-13 (aynı bağlantıda yeniden giriş) kararı: misc003-1990, misc004-211, misc8-1.x, bestindexH, schemareset.
+2. `.testctrl fp_digits` / `db->nFpDigit` (Mem stringify bağlantı basamağı): shellB-fpdigits, misc001-110/120, fpconv1 (C 10 / Rust 6).
+3. JSON sınır köşeleri: `json_group_object` sonucu tam sınırda C NULL döner (eski bağlama yazılan "too big", jsonObjectCompute `jsonAppendRawNZ` önce `pCtx` atanmadan); `printf` sonucu tam `SQLITE_LIMIT_LENGTH` uzunluğunda C geçer (malloc boyut sınıfı), Rust "too big". Bu iki fark yalnız `.limit length` küçükken görülür.
+4. fts5corrupt3-44.3 (sıralama), rtree4/rtreedoc3 çok uzun (800-1400 sn), decimal 8400 OOM alt testleri (uzantı).
+5. F2.2 artığı (YOL_HARITASI F2.2): şema sıfırlama kümesi, `bPendingSchemaReset`, `sqlite3_stmt_explain`, corruptI-3.2 (bc_page_meta isInit), pcacheleak-2.0, corruptN/L, incrblob3-7.2 (bu tur başlanmadı). Not: `ref-c-v4` koşusunda corruptH 6/9, corruptI 22/23, corruptL 62/63, corruptN 34/38, incrblob3 72/73, incrblob4 22/25 tabanla aynı (yeni gerileme yok).
+6. Not: `page.rs` dışındaki ikili aramalarda (lib.rs 4196.., cursor.rs 2903/2956: yazma/silme hızlı yolları) hâlâ `lo+(hi-lo)/2` var; bozuk sayfada yazma yolunda farklı hücre yoklayabilir. C'nin yazma yolu da `sqlite3BtreeTableMoveto`/`IndexMoveto`; ikinci yol olarak kaldırılması Faz 1 işi.
+
 # 4. tur: Y-28 ve F2.10 (çekirdek yarısı), referans 5af112c -> 9118365b
 
 Taban `ada76719` (`tek-c-yolu`, yeni referans). Yöntem: `git -C sqlite log --no-merges 5af112c..9118365b -- src tool` (39) ve yalnız `test/` değiştirenler (11). Her C değişikliği için C CLI/testfixture ve Rust karşılaştırıldı; değişen test dosyaları (misc003/004/005.sql, modeA.sql, date, intreal, join, mjournal, vacuum2, alterdropcol, backup5 ...) yeni C sonucuyla karşılaştırıldı. CLI betik koşucusu: scratchpad `ref-a/sqlrun.sh c|rs <ad>...` (sqlite/test/<ad>.sql). Durum: `var`, `port edildi`, `özellik gelince`, `geçerli değil`, `kaldı`.

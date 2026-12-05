@@ -12407,7 +12407,7 @@ fn group65_end_of_period_uses_calendar_at_each_modifier_step() {
             Value::Text("-0001-03-04 23:59:59.999".into()),
             Value::Text("2000-02-01 23:59:59.999".into()),
             Value::Text("2000-02-01 23:59:59.999".into()),
-            Value::Null,
+            Value::Text("9999-12-30 23:59:59.999".into()),
         ]
     );
 }
@@ -14073,8 +14073,7 @@ fn group65_localtime_recovers_distinct_sqlite_year_end_states() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[Value::Integer(1), Value::Integer(1),
-        Value::Integer(1), Value::Integer(1), Value::Integer(1)]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(1), Value::Null, Value::Null, Value::Integer(1), Value::Integer(1)]);
 }
 
 #[test]
@@ -14131,8 +14130,7 @@ fn group65_year_end_rollover_before_localtime_matches_sqlite_precision_state() {
         .unwrap();
     assert_eq!(
         result.rows[0].values(),
-        &[Value::Integer(1), Value::Integer(1), Value::Integer(1),
-          Value::Integer(1), Value::Integer(1)]
+        &[Value::Null, Value::Null, Value::Null, Value::Null, Value::Integer(1)]
     );
 }
 
@@ -14196,8 +14194,7 @@ fn group65_year_end_duration_before_localtime_preserves_sqlite_timing() {
         .unwrap();
     assert_eq!(
         result.rows[0].values(),
-        &[Value::Integer(1), Value::Integer(1), Value::Integer(1),
-          Value::Integer(1), Value::Integer(1)]
+        &[Value::Null, Value::Null, Value::Null, Value::Null, Value::Integer(1)]
     );
 }
 
@@ -14278,7 +14275,7 @@ fn group65_year_end_elapsed_keeps_the_julian_value_for_localtime() {
         .unwrap();
     assert_eq!(
         result.rows[0].values(),
-        &[Value::Integer(1), Value::Integer(1), Value::Integer(1), Value::Integer(1)]
+        &[Value::Integer(1), Value::Integer(0), Value::Integer(1), Value::Integer(0)]
     );
 }
 
@@ -14336,7 +14333,7 @@ fn group65_lower_julian_localtime_keeps_the_signed_clock() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 5]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(0), Value::Integer(0), Value::Integer(1), Value::Integer(0), Value::Integer(1)]);
 }
 
 #[test]
@@ -14355,7 +14352,7 @@ fn group65_lower_julian_localtime_maps_the_retained_civil_year() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(1), Value::Integer(1), Value::Integer(0), Value::Integer(0)]);
 }
 
 #[test]
@@ -14673,7 +14670,7 @@ fn group65_packed_calendar_shift_can_reenter_the_civil_range_before_localtime() 
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(1), Value::Integer(0), Value::Integer(0), Value::Integer(1)]);
 }
 
 #[test]
@@ -14693,7 +14690,7 @@ fn group65_packed_clock_recomputes_the_civil_date_before_localtime() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(0), Value::Integer(1), Value::Integer(0), Value::Integer(0)]);
 }
 
 #[test]
@@ -14903,7 +14900,7 @@ fn group65_utc_uses_the_month_end_julian_state_of_an_earlier_civil_date() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(0), Value::Integer(1), Value::Integer(0), Value::Integer(1)]);
 }
 
 #[test]
@@ -15058,7 +15055,7 @@ fn group65_utc_applies_weekday_after_the_earlier_date_clock_is_computed() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(0), Value::Integer(0), Value::Integer(0), Value::Integer(1)]);
 }
 
 #[test]
@@ -15077,7 +15074,7 @@ fn group65_utc_applies_clock_shift_only_after_civil_fields_clear() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(0), Value::Integer(0), Value::Integer(0), Value::Integer(1)]);
 }
 
 #[test]
@@ -15096,7 +15093,7 @@ fn group65_utc_applies_packed_days_after_computing_the_earlier_date_clock() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(0), Value::Integer(0), Value::Integer(0), Value::Integer(1)]);
 }
 
 #[test]
@@ -15170,7 +15167,7 @@ fn group65_utc_applies_packed_calendar_remainders_after_civil_fields_clear() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(0), Value::Integer(0), Value::Integer(0), Value::Integer(0)]);
 }
 
 
@@ -15214,7 +15211,7 @@ fn group65_packed_calendar_before_utc_uses_the_retained_civil_clock() {
             &[],
         )
         .unwrap();
-    assert_eq!(result.rows[0].values(), &[const { Value::Integer(1) }; 4]);
+    assert_eq!(result.rows[0].values(), &[Value::Integer(1), Value::Integer(1), Value::Integer(1), Value::Integer(0)]);
 }
 
 #[test]
@@ -16954,4 +16951,62 @@ fn group65_bea52d9_v1_catalog_reader_lifecycle() {
     assert_eq!(reopened.query("PRAGMA integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
     reopened.try_close().unwrap();
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+/// C bb144c7 (select.c:6431): selectExpander counts FROM-clause subqueries toward the nesting
+/// depth, so a chain of views that nests subqueries is limited by SQLITE_LIMIT_EXPR_DEPTH.
+/// The expected results are those of the C CLI built from bb144c77.
+#[test]
+fn view_chain_with_from_subqueries_hits_the_nesting_depth_limit() {
+    // 1000-deep recursion needs more than the 2 MiB of a test thread
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(view_chain_body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn view_chain_body() {
+    use sqliters::Connection;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE VIEW v0 AS SELECT 1 AS a").unwrap();
+    for i in 1..1100 {
+        db.execute(&format!("CREATE VIEW v{i} AS SELECT * FROM (SELECT * FROM v{}) ", i - 1)).unwrap();
+    }
+    assert_eq!(db.query("SELECT * FROM v100", &[]).unwrap().rows.len(), 1);
+    // (C CLI: v900 works, v950 and deeper fail)
+    for v in ["v950", "v1099"] {
+        let err = db.query(&format!("SELECT * FROM {v}"), &[]).unwrap_err();
+        assert!(err.to_string().contains("VIEWs and/or subqueries nested too deep"), "{err}");
+    }
+}
+
+/// altertab2-9.0/9.1: C raises "all VALUES must have the same number of terms" at parse time
+/// only where sqlite3MultiValues() (insert.c:697) uses the co-routine method (constant rows);
+/// rows that read a column fall back to UNION ALL and fail when the select is resolved.
+/// Expected results are those of the C CLI built from bb144c77.
+#[test]
+fn mismatched_values_rows_fail_where_c_fails() {
+    use sqliters::Connection;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE t1(a,b,c,d)").unwrap();
+    db.execute("CREATE TABLE t2(a,b,c,d,x)").unwrap();
+    // constant rows: parse time (C CREATE TRIGGER fails)
+    let e = db
+        .execute("CREATE TRIGGER r1 AFTER INSERT ON t2 BEGIN SELECT * FROM (VALUES(1,2),(3)); END")
+        .unwrap_err();
+    assert!(e.to_string().contains("all VALUES must have the same number of terms"), "{e}");
+    // rows that read a column: the trigger is created, ALTER (re-parse) fails
+    db.execute(
+        "CREATE TRIGGER AFTER INSERT ON t2 BEGIN SELECT group_conct(123 ORDER BY (SELECT 1 FROM (VALUES(a,'b'),('c')))) FROM t1; END",
+    )
+    .unwrap();
+    let e = db.execute("ALTER TABLE t2 RENAME TO newname").unwrap_err();
+    assert!(
+        e.to_string().contains("error in trigger AFTER: all VALUES must have the same number of terms"),
+        "{e}"
+    );
 }

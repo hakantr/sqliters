@@ -1120,9 +1120,17 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
         if p.src(tab_list).a[i].z_name.is_none() {
             // A sub-query in the FROM clause of a SELECT
             let sub = p.src(tab_list).a[i].p_subq.as_ref().map(|q| q.p_select).unwrap_or(SelectId::NULL);
+            // Count the nesting here too, as a chain of views can nest subqueries more
+            // deeply than a single statement can (trunk bb144c7, select.c:6431).
+            p.n_nest_sel += 1;
+            if check_subquery_nesting_depth(p) {
+                return WRC_Abort;
+            }
             if sqlite3_walk_select(p, w, sub) != 0 {
                 return WRC_Abort;
             }
+            p.n_nest_sel -= 1;
+            debug_assert!(p.n_nest_sel >= 0);
             if sqlite3_expand_subquery(p, tab_list, i) != 0 {
                 return WRC_Abort;
             }
