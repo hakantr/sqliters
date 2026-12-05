@@ -567,7 +567,8 @@ impl Fts3Vtab {
         let sql = format!("INSERT INTO {} VALUES({})", p.tbl("content"), p.z_write_exprlist);
         // fts3SqlStmt/sqlite3_reset: only the result code is handed on, the message of the
         // inner statement is not (the outer statement reports sqlite3ErrStr(rc))
-        ctx.execute_sql_counted(&sql, &params).map_err(bare_rc)?;
+        // SQL_CONTENT_INSERT: sqlite3Fts3PrepareStmt(FROM_DDL|NO_VTAB), fts3_write.c:419-432
+        p.exec(ctx, &sql, &params)?;
         Ok(ctx.last_insert_rowid())
     }
 
