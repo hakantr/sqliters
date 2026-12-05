@@ -7524,9 +7524,6 @@ pub struct Statement {
     /// Test oracle of the machine ([`Statement::set_c_program`]): the program C generated for
     /// this INSERT / UPDATE / DELETE, run by the machine in place of the engine's executor.
     c_machine_write: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
-    /// The program was handed in by [`Statement::set_c_program`]: it is neither generated
-    /// again nor given up for the engine's executor.
-    c_machine_fixed: bool,
     /// SQLITE_SCHEMA retries of the machine's write program in this step
     /// (`sqlite3Step` -> `sqlite3Reprepare`, at most SQLITE_MAX_SCHEMA_RETRY).
     c_write_schema_retries: usize,
@@ -9727,7 +9724,7 @@ enum MachineStart {
 impl Statement {
     /// vdbeaux.c:73–75 clears the mask for the V1 prepare API.
     fn c_bind_expmask(&self) -> u32 {
-        if self.mode == PrepareMode::V1 || self.c_machine_fixed { return 0; }
+        if self.mode == PrepareMode::V1 { return 0; }
         self.c_machine.as_ref().or(self.c_explain.as_ref()).or(self.c_machine_write.as_ref())
             .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask
     }
@@ -9753,42 +9750,6 @@ impl Statement {
             self.c_write_expired_by_binding |= !self.expired && self.c_machine_write.is_some();
             self.expired = true;
         }
-    }
-
-    /// Test oracle of the port of C's virtual machine: `prog` is the program C SQLite
-    /// generated for this statement (`sqliters_vdbe::progdump`), and the machine runs it in
-    /// place of the engine's executor — a SELECT through the stepping read path, an INSERT /
-    /// UPDATE / DELETE inside the engine's write statement. `Err` names what the machine
-    /// does not support yet; the statement is then unchanged.
-    #[doc(hidden)]
-    pub fn set_c_program(&mut self, mut prog: sqliters_vdbe::vdbeaux::Program) -> std::result::Result<(), String> {
-        let write = match (self.category, self.stmt.as_ref()) {
-            (Some(StmtCategory::Read), Some(Stmt::Select(_))) => false,
-            (Some(StmtCategory::Write), Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))) => true,
-            _ => return Err("statement kind".to_owned()),
-        };
-        let why = if write {
-            sqliters_vdbe::vdbe::unsupported_reason_write(&prog)
-        } else {
-            sqliters_vdbe::vdbe::unsupported_reason(&prog)
-        };
-        if let Some(why) = why {
-            return Err(why);
-        }
-        if prog.n_var as usize > self.params.len() {
-            return Err("more parameters than the statement has".to_owned());
-        }
-        self.compiled_read_schemas = None;
-        self.c_machine_vm = None;
-        if write {
-            prog.change_cnt_on = true;
-            self.c_machine = None;
-            self.c_machine_write = Some(Arc::new(prog));
-        } else {
-            self.c_machine = Some(Arc::new(prog));
-        }
-        self.c_machine_fixed = true;
-        Ok(())
     }
 
     /// Current immutable generated program, for C program-equivalence probes.
@@ -9955,17 +9916,6 @@ impl Statement {
                 // one the program was generated for): sqlite3Reprepare, then run again — once.
                 let counters = vm.a_counter;
                 drop(vm);
-                if self.c_machine_fixed {
-                    let _ = inner.finish_activity(
-                        hid,
-                        ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
-                        shared,
-                    );
-                    self.lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(e.clone()),
-                    };
-                    return MachineStart::Stepped(Err(e));
-                }
                 // (sqlite3Reprepare(): C's program prepared again, with the values bound so far)
                 if !retried
                     && let Some(prog) = vdbe_host::machine_program_with_prepare(
@@ -9992,7 +9942,7 @@ impl Statement {
 
     fn legacy_app_aggregate_error(&self, vm: &sqliters_vdbe::vdbe::Vdbe, error: &SqliteError) -> bool {
         self.mode == PrepareMode::V1
-            && self.category == Some(StmtCategory::Read) && !self.c_machine_fixed
+            && self.category == Some(StmtCategory::Read)
             && matches!(error.code, ErrorCode::Error | ErrorCode::Busy | ErrorCode::Schema)
             && vm.has_app_aggregate_callback_error()
     }
@@ -11112,7 +11062,6 @@ impl Statement {
             c_machine_vm: None,
             write_vm_counters: [0; 9],
             c_machine_write: c_write,
-            c_machine_fixed: false,
             c_write_schema_retries: 0,
             compiled_function_generation: inner.functions.function_generation(),
             compiled_schema_generation: inner.schema_generation,
@@ -12126,7 +12075,6 @@ impl Statement {
             // sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
             // sqlite3VdbeGetBoundValue() returns while the statement is coded again.
             let bound_pattern_values = (self.mode == PrepareMode::V2
-                && !self.c_machine_fixed
                 && !cgen::prepare_dump_requested(&self.raw_sql))
                 .then_some(self.params.as_slice());
             let VtabReadPrepare { machine: prepared_vtab, .. }
@@ -12154,11 +12102,7 @@ impl Statement {
             let c_integer_collation = prepare_integer_collation_select(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
             self.c_vacuum = prepare_vacuum_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
             self.c_nolock_program = prepare_nolock_pragma_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-            let c_header_write = if self.c_machine_fixed {
-                None
-            } else {
-                prepare_header_write_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?
-            };
+            let c_header_write = prepare_header_write_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
             let c_prepared_auto_vacuum = if c_header_write.is_some() {
                 self.c_prepared_default_cache = None;
                 None
@@ -12183,9 +12127,7 @@ impl Statement {
                 }
                 statement_not_prepared(parsed_stmt.clone())
             };
-            let c_write = if self.c_machine_fixed {
-                None
-            } else {
+            let c_write = {
                 let bound_values = (self.mode == PrepareMode::V2).then_some(self.params.as_slice());
                 let _ = cgen::take_c_temp_opened();
                 let _ = cgen::take_c_rowest_clamped();
@@ -12305,13 +12247,9 @@ impl Statement {
             apply_select_schema_use(&mut artifacts, select_schema_use.as_ref());
             self.preserve_prepared_column_names =
                 apply_select_column_names(inner, &mut artifacts, &self.raw_sql, c_machine.as_deref());
-            self.compiled_read_schemas = if self.c_machine_fixed {
-                None
-            } else {
-                PreparedReadSchema::prepare_read(
-                    &mut artifacts, select_schema_use.as_ref(), c_machine.as_deref(), &inner.db_set,
-                )
-            };
+            self.compiled_read_schemas = PreparedReadSchema::prepare_read(
+                &mut artifacts, select_schema_use.as_ref(), c_machine.as_deref(), &inner.db_set,
+            );
             let copy_len = self.params.len().min(artifacts.max_param);
             transferred[..copy_len].clone_from_slice(&self.params[..copy_len]);
 
@@ -12334,14 +12272,9 @@ impl Statement {
             self.requires_schema = artifacts.requires_schema;
             self.category = artifacts.category;
             self.c_explain = c_explain;
-            if self.c_machine_fixed {
-                // (a program handed in by `set_c_program` belongs to the schema it was
-                // generated for: the statement stays on it)
-            } else {
-                self.c_machine = c_machine;
-                self.c_machine_write = c_write;
-                self.op_transaction_db_mask = op_tx_mask;
-            }
+            self.c_machine = c_machine;
+            self.c_machine_write = c_write;
+            self.op_transaction_db_mask = op_tx_mask;
             let counters = self
                 .c_machine_vm
                 .take()
@@ -14238,8 +14171,7 @@ impl Statement {
                     _ => 0,
                 };
                 let returning = returning_cols > 0;
-                let step_live_vm = !self.c_machine_fixed
-                    && machine_write_ref.is_some_and(|program| {
+                let step_live_vm = machine_write_ref.is_some_and(|program| {
                         if returning {
                             vdbe_host::has_parkable_returning_tail(program)
                         } else {
@@ -14676,7 +14608,6 @@ impl Statement {
                         // again (sqlite3Reprepare) and runs it once more
                         if machine_write_used
                             && self.mode == PrepareMode::V2
-                            && !self.c_machine_fixed
                             && err.code == ErrorCode::Schema
                             && final_err.code == ErrorCode::Schema
                             && self.c_write_schema_retries < SQLITE_MAX_SCHEMA_RETRY

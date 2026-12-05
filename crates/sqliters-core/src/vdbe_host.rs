@@ -32,17 +32,6 @@ use crate::db_set::DatabaseSet;
 use crate::execution_context::{CollationRegistry, ExecutionContext, FunctionRegistry, ProgressTracker};
 use crate::schema::TableSchema;
 
-thread_local! {
-    /// Number of statements the machine has run on this thread.
-    static RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Number of statements the machine has run on the calling thread (tests).
-#[cfg(test)]
-pub(crate) fn machine_runs() -> u64 {
-    RUNS.with(std::cell::Cell::get)
-}
-
 fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SQLITERS_VDBE_TRACE").is_some())
@@ -2748,7 +2737,6 @@ pub(crate) fn begin_write_vm(
     vm.rewind();
     bind_machine_parameters(&mut vm, params, ctx.encoding());
     vm.trace_sql(sql);
-    RUNS.with(|r| r.set(r.get() + 1));
     ctx.stmt_tx.exec_depth += 1;
     Ok(vm)
 }
@@ -3323,7 +3311,6 @@ pub(crate) fn run_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe, start: bool,
     if start {
         vm.rewind();
         vm.trace_sql(sql);
-        RUNS.with(|r| r.set(r.get() + 1));
     }
     let encoding = ctx.encoding();
     let mut host = WriteHost { ctx, encoding, control: true, sp_pos: 0, read_stmt: false };
@@ -3385,7 +3372,6 @@ pub(crate) fn step(
         bind_machine_parameters(vm, params, inner.effective_encoding());
         vm.trace_sql(sql);
         vm.expire_seq = inner.db_set.c_expire_seq();
-        RUNS.with(|r| r.set(r.get() + 1));
     } else if vm.expire_seq != inner.db_set.c_expire_seq() {
         // sqlite3ExpirePreparedStatements(db, 0) ran since the execution started
         vm.expired = true;

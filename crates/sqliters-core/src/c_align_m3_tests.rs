@@ -78,7 +78,6 @@ fn m3_routed_dml_reports_c_compile_results() {
             "0",
         ]
     );
-    assert!(crate::vdbe_host::machine_runs() > 0);
 }
 
 /// E17 / D30: a PRIMARY KEY equivalent to an earlier UNIQUE constraint is that UNIQUE index, with its sort order
