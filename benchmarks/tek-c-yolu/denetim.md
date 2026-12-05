@@ -287,3 +287,13 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
   - misc004'te hata 12 → 11.
   - misc002/misc004'te koşan test sayısı azaldı (233, 203).
 - **Süre:** Tcl 6420 sn (yük altında), cargo 550 sn.
+
+### d23 sonrası birleştirme doğrulamaları (2026-12-05)
+
+- **koord-m1** (`e2cf44e`: A7 `f25-kabuk` 6. tur + U1 `uzanti` 1. tur), 381 dosya:
+  - Kapsam: vacuum, backup, fts3/4/5, rtree, select, sort, orderby, window, capi3, schema, like, func, dbstat, incrblob, reprepare, pager1, savepoint, trans.
+  - d23'e göre kötüleşen yok, 7 iyileşme. Eşitlenenler: fts5corrupt7, fts5corrupt9, fts5corruptB, fts5secure, fts5secure8. fts5corrupt5 36/38, fts5corruptC 25/26.
+- **koord-m2** (`7b21ddc`: + A8), 106 dosya:
+  - Kapsam: capi2/3, reprepare, schema, misuse, e_createtable, expr, e_expr, date, explain, eqp, tkt-*, trigger, fts3comp1, fts4content.
+  - Kötüleşen yok. fts3comp1 34/34 (C ile eşit), fts4content 129/136.
+  - `cargo test --test prepare_v3_flags --test phase6_backup_and_blob` yeşil.
