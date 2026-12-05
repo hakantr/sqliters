@@ -16952,3 +16952,33 @@ fn group65_bea52d9_v1_catalog_reader_lifecycle() {
     reopened.try_close().unwrap();
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+/// C bb144c7 (select.c:6431): selectExpander counts FROM-clause subqueries toward the nesting
+/// depth, so a chain of views that nests subqueries is limited by SQLITE_LIMIT_EXPR_DEPTH.
+/// The expected results are those of the C CLI built from bb144c77.
+#[test]
+fn view_chain_with_from_subqueries_hits_the_nesting_depth_limit() {
+    // 1000-deep recursion needs more than the 2 MiB of a test thread
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(view_chain_body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn view_chain_body() {
+    use sqliters::Connection;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE VIEW v0 AS SELECT 1 AS a").unwrap();
+    for i in 1..1100 {
+        db.execute(&format!("CREATE VIEW v{i} AS SELECT * FROM (SELECT * FROM v{}) ", i - 1)).unwrap();
+    }
+    assert_eq!(db.query("SELECT * FROM v100", &[]).unwrap().rows.len(), 1);
+    // (C CLI: v900 works, v950 and deeper fail)
+    for v in ["v950", "v1099"] {
+        let err = db.query(&format!("SELECT * FROM {v}"), &[]).unwrap_err();
+        assert!(err.to_string().contains("VIEWs and/or subqueries nested too deep"), "{err}");
+    }
+}
