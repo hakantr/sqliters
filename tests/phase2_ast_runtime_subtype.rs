@@ -10297,7 +10297,9 @@ fn group65_stock_minmax_reprepares_on_small_integer_class_changes() {
                 (Some(Value::Null), false, 2, None),
                 (Some(Value::Integer(0)), false, 3, Some(3.0)),
                 (None, true, 4, None),
-                (None, true, 5, None),
+                // C trunk (9118365b, sqlite3_stmt_status REPREPARE): a second clear on all-NULL
+                // bindings does not expire again (vdbeapi.c:185).
+                (None, true, 4, None),
             ];
             for (binding, clear, count, expected) in phases {
                 if let Some(binding) = binding {
@@ -13413,7 +13415,7 @@ fn group65_stock_scalar_minmax_reprepares_for_small_integer_prefix_class_changes
             let StepResult::Row(row) = stmt.step().unwrap() else { panic!("expected empty scalar aggregate row") };
             assert_eq!(row.values(), &[Value::Null, Value::Null, Value::Null]);
             assert!(matches!(stmt.step().unwrap(), StepResult::Done));
-            assert_eq!(stmt.c_reprepare_status().0, if legacy { 0 } else { 5 });
+            assert_eq!(stmt.c_reprepare_status().0, if legacy { 0 } else { 4 }); // C 9118365b
             stmt.finalize().unwrap();
         }
     }

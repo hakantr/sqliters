@@ -9727,7 +9727,8 @@ impl Statement {
     /// that hold the integer 0 or 1 before they are cleared.
     fn clear_bindings_expires(&self) -> bool {
         let expmask = self.c_bind_expmask();
-        let smimask = self.c_small_int_bind_mask;
+        // vdbeaux.c:73-75: the V1 prepare API clears both masks.
+        let smimask = if self.mode == PrepareMode::V1 { 0 } else { self.c_small_int_bind_mask };
         let mut mask_small_int = 0u32;
         for (i, v) in self.params.iter().enumerate() {
             if matches!(v, Value::Integer(0 | 1)) {
