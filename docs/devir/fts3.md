@@ -24,7 +24,11 @@ Dal `fts3`, worktree `/home/hakan/github/sqliters-fts3`. Ölçümler: etiketler 
 18. `6cbfd91d` misc005 810/830: fts3PoslistNearMerge bozuk listede sonucu yok sayar, yazılan baytlar yerinde kalır (`near_trim`); modülün kendi deyimlerinde UTF-8 olmayan metin aynı baytların blob'u olarak gider (`module_row_value`).
 19. `1f3f4c41` Modül deyimleri iç içe deyim olarak izlenir ("-- <sql>", vdbe.c OP_Init nVdbeExec>1): trace2 13/13. (rtree/fts5/dbstat'ın modül deyimleri de artık izleniyor, C'deki gibi.)
 
+20. (son) optimize() işlevi SAVEPOINT/RELEASE'i tablo durumu kilitsiz çalıştırır (xSavepoint yeniden girişi işlem içinde kilitlenmeye yol açıyordu; fts3f 4/4).
+
 ## 2. Durum
+Gerileme kontrolü (fts3-d-5, tclsuite-d10; d22 ile): fts3/fts4/vtab/rtree/fts5/trace dosyalarında kötüleşen yok; fts4content, fts3prefix, fts3misc, fts3ao, fts4unicode, fts5savepoint iyileşti. Notlar: fts5multiclient yalnız ikili yolu nedeniyle düşer (testfixture kardeş ikilisi aranıyor; ikili `target/c-ref-runs/bin/<etiket>/` içinde değilse), fts5corrupt7/C aynı panikle (fts5_index.rs:932 taşma; d22'de de var, FTS3 dışı), fts3f d10'da kilitleniyordu, tclsuite-d11'de düzeldi (4/4).
+fts3rnd.test: srand düzeltmesinden sonra gerçekten çalışıyor; C 2 dk 20 sn, Rust debug 15 dk'da bitmiyor (performans, Faz 7 / hata ayıklama derlemesi).
 fts3-d-5 etiketi: fts3*/fts4*/vtab*/e_fts3*/rtree*/trace* + fts5 + rtree ext testleri, tclsuite-d10 ile. Sonuç aşağıda "Gerileme kontrolü".
 Bu turda tam geçenler: fts3d, fts3defer*, fts3auto, fts3matchinfo, fts3cov, fts4langid, fts3atoken/2, fts3dropmod, fts3first, fts4noti, fts4opt, fts4growth, fts3sort, fts3snippet2, trace2.
 
