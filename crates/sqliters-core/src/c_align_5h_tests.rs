@@ -9,7 +9,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => s.split('\0').next().unwrap_or("").to_owned(),
-        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
         Value::Real(r) => sqliters_types::real_to_text(*r),
     }
 }

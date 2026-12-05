@@ -754,6 +754,19 @@ impl Mem {
         }
     }
 
+    /// The value as a virtual-table module gets it (`sqlite3_value` of xUpdate/xFilter, a column of
+    /// the module's own statement): `sqlite3_value_text()`/`_blob()` of C hand over the stored
+    /// bytes, so TEXT that is not valid UTF-8 keeps them as `Value::RawText`.
+    pub fn to_module_value(&self) -> Value {
+        if self.enc == sqliters_types::TextEncoding::Utf8 as u8
+            && self.value_type() == 3
+            && std::str::from_utf8(&self.z).is_err()
+        {
+            return Value::RawText(self.z.clone());
+        }
+        self.to_value()
+    }
+
     /// The value as a function argument (`sqlite3_value` with its subtype).
     pub fn to_runtime_value(&self) -> RuntimeValue {
         let mut value = if let Some(pointer) = self.typed_pointer() {
@@ -799,6 +812,7 @@ impl Mem {
             Value::Integer(i) => self.set_int64(*i),
             Value::Real(r) => self.set_double(*r),
             Value::Text(s) => self.set_str(s.as_bytes()),
+            Value::RawText(b) => self.set_str(b),
             Value::Blob(b) => self.set_blob(b),
         }
     }

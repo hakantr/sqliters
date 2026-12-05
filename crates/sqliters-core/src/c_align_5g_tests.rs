@@ -37,7 +37,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => s.clone(),
-        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
         Value::Real(r) if r.fract() == 0.0 && r.abs() < 1e15 => format!("{r:.1}"),
         Value::Real(r) => format!("{r}"),
     }

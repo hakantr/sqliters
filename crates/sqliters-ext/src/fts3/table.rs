@@ -103,7 +103,7 @@ pub(crate) fn value_int64(v: &Value) -> i64 {
             }
         }
         Value::Text(s) => atoi64_prefix(s.as_bytes()),
-        Value::Blob(b) => atoi64_prefix(b),
+        Value::Blob(b) | Value::RawText(b) => atoi64_prefix(b),
         Value::Null => 0,
     }
 }
@@ -131,7 +131,7 @@ pub(crate) fn value_text_bytes(v: &Value) -> Option<Vec<u8>> {
     match v {
         Value::Null => None,
         Value::Text(s) => Some(s.as_bytes().to_vec()),
-        Value::Blob(b) => Some(b.clone()),
+        Value::Blob(b) | Value::RawText(b) => Some(b.clone()),
         Value::Integer(i) => Some(i.to_string().into_bytes()),
         Value::Real(f) => {
             Some(sqliters_types::real_to_text(*f).into_bytes())

@@ -32,7 +32,7 @@ fn show(v: &Value) -> String {
         Value::Integer(i) => i.to_string(),
         Value::Real(r) => format!("r{:016x}", r.to_bits()),
         Value::Text(t) => format!("'{t}'"),
-        Value::Blob(b) => format!("x'{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        Value::Blob(b) | Value::RawText(b) => format!("x'{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
     }
 }
 

@@ -11,7 +11,7 @@ fn show(v: &Value) -> String {
         Value::Integer(i) => i.to_string(),
         Value::Real(r) => format!("{r:?}"),
         Value::Text(t) => t.to_string(),
-        Value::Blob(b) => format!(
+        Value::Blob(b) | Value::RawText(b) => format!(
             "x'{}'",
             b.iter().map(|x| format!("{x:02x}")).collect::<String>()
         ),

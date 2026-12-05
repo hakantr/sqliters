@@ -19248,6 +19248,11 @@ pub(crate) fn expand_sql_z(raw: &str, params: &[Value], zero: &[i32], named: &Ha
             Some(Value::Blob(_)) if idx.checked_sub(1).and_then(|k| zero.get(k)).is_some_and(|&z| z > 0) => {
                 out.push_str(&format!("zeroblob({})", zero[idx - 1]));
             }
+            Some(Value::RawText(b)) => {
+                out.push('\'');
+                out.push_str(&String::from_utf8_lossy(b.split(|&c| c == 0).next().unwrap_or(&[])).replace('\'', "''"));
+                out.push('\'');
+            }
             Some(Value::Blob(b)) => {
                 out.push_str("x'");
                 for byte in b {

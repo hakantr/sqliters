@@ -448,7 +448,7 @@ impl CsrCore {
         for r in rows {
             let rowid = r.first().map_or(0, Value::to_integer_lossy);
             let blob = match r.into_iter().nth(1) {
-                Some(Value::Blob(b)) => b,
+                Some(Value::Blob(b) | Value::RawText(b)) => b,
                 Some(Value::Text(t)) => t.into_bytes(),
                 _ => Vec::new(),
             };

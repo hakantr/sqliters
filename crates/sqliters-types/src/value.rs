@@ -74,7 +74,7 @@ impl TypeAffinity {
         match self {
             Self::Blob => val,
             Self::Text => match val {
-                Value::Null | Value::Blob(_) | Value::Text(_) => val,
+                Value::Null | Value::Blob(_) | Value::Text(_) | Value::RawText(_) => val,
                 Value::Integer(i) => Value::Text(i.to_string()),
                 Value::Real(r) => Value::Text(format_sqlite_real(r)),
             },
@@ -371,6 +371,9 @@ pub enum Value {
     Real(f64),
     Text(String),
     Blob(Vec<u8>),
+    /// TEXT storage class whose bytes are not valid UTF-8 (`sqlite3_value` text is raw bytes in C).
+    /// Produced only at the virtual-table module boundary.
+    RawText(Vec<u8>),
 }
 
 impl Value {
@@ -401,7 +404,7 @@ impl Value {
             Self::Null => StorageClass::Null,
             Self::Integer(_) => StorageClass::Integer,
             Self::Real(_) => StorageClass::Float,
-            Self::Text(_) => StorageClass::Text,
+            Self::Text(_) | Self::RawText(_) => StorageClass::Text,
             Self::Blob(_) => StorageClass::Blob,
         }
     }
@@ -449,6 +452,7 @@ impl Value {
         match self {
             Self::Blob(b) => Some(b.as_slice()),
             Self::Text(s) => Some(s.as_bytes()),
+            Self::RawText(b) => Some(b.as_slice()),
             _ => None,
         }
     }
@@ -468,7 +472,7 @@ impl Value {
                 }
             }
             Self::Text(s) => parse_leading_i64(s),
-            Self::Blob(b) => parse_leading_i64(&String::from_utf8_lossy(b)),
+            Self::Blob(b) | Self::RawText(b) => parse_leading_i64(&String::from_utf8_lossy(b)),
         }
     }
 
@@ -479,7 +483,7 @@ impl Value {
             Self::Integer(i) => *i as f64,
             Self::Real(r) => *r,
             Self::Text(s) => parse_leading_f64(s),
-            Self::Blob(b) => parse_leading_f64(&String::from_utf8_lossy(b)),
+            Self::Blob(b) | Self::RawText(b) => parse_leading_f64(&String::from_utf8_lossy(b)),
         }
     }
 
@@ -497,7 +501,7 @@ impl Value {
                 Self::Real(r) => real_to_exact_int(r),
                 _ => None,
             },
-            Self::Null | Self::Blob(_) => None,
+            Self::Null | Self::Blob(_) | Self::RawText(_) => None,
         }
     }
 
@@ -508,7 +512,7 @@ impl Value {
             Self::Integer(i) => i.to_string(),
             Self::Real(r) => format_sqlite_real(*r),
             Self::Text(s) => s.clone(),
-            Self::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+            Self::Blob(b) | Self::RawText(b) => String::from_utf8_lossy(b).into_owned(),
         }
     }
 
@@ -528,6 +532,7 @@ impl Value {
                 }
             }
             Self::Blob(_) => Some(false),
+            Self::RawText(b) => Some(parse_leading_f64(&String::from_utf8_lossy(b)) != 0.0),
         }
     }
 
@@ -571,12 +576,20 @@ impl Value {
             (Self::Integer(i), Self::Real(r)) => cmp_int_float(*i, *r),
             (Self::Real(r), Self::Integer(i)) => cmp_int_float(*i, *r).reverse(),
 
-            (Self::Integer(_) | Self::Real(_), Self::Text(_) | Self::Blob(_)) => Ordering::Less,
-            (Self::Text(_) | Self::Blob(_), Self::Integer(_) | Self::Real(_)) => Ordering::Greater,
+            (Self::Integer(_) | Self::Real(_), Self::Text(_) | Self::RawText(_) | Self::Blob(_)) => Ordering::Less,
+            (Self::Text(_) | Self::RawText(_) | Self::Blob(_), Self::Integer(_) | Self::Real(_)) => Ordering::Greater,
 
             (Self::Text(a), Self::Text(b)) => collation.compare_str_with_encoding(a, b, enc),
-            (Self::Text(_), Self::Blob(_)) => Ordering::Less,
-            (Self::Blob(_), Self::Text(_)) => Ordering::Greater,
+            (Self::Text(_) | Self::RawText(_), Self::RawText(_)) | (Self::RawText(_), Self::Text(_)) => {
+                let (a, b) = (self.as_bytes().unwrap_or_default(), other.as_bytes().unwrap_or_default());
+                if matches!(collation, Collation::Binary) {
+                    a.cmp(b)
+                } else {
+                    collation.compare_str_with_encoding(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b), enc)
+                }
+            }
+            (Self::Text(_) | Self::RawText(_), Self::Blob(_)) => Ordering::Less,
+            (Self::Blob(_), Self::Text(_) | Self::RawText(_)) => Ordering::Greater,
 
             (Self::Blob(a), Self::Blob(b)) => a.cmp(b),
         }
@@ -626,6 +639,7 @@ impl fmt::Display for Value {
             Self::Integer(i) => write!(f, "{i}"),
             Self::Real(r) => write!(f, "{}", format_sqlite_real(*r)),
             Self::Text(s) => write!(f, "{s}"),
+            Self::RawText(b) => write!(f, "{}", String::from_utf8_lossy(b)),
             Self::Blob(b) => {
                 write!(f, "X'")?;
                 for byte in b {

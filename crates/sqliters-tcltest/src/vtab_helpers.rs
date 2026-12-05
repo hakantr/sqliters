@@ -66,7 +66,7 @@ fn value_as_tcl_text(v: &Value) -> String {
         Value::Integer(n) => n.to_string(),
         Value::Real(r) => format_sqlite_real(*r),
         Value::Text(s) => s.clone(),
-        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
     }
 }
 
@@ -149,6 +149,11 @@ fn qpvtab_append_rhs(plan: &mut String, rhs: Value) -> Result<()> {
             let text = sqliters_vdbe::printf::sqlite_printf(b"%!f", &[rhs])
                 .map_err(|_| SqliteError::new(ErrorCode::TooBig, "string or blob too big"))?;
             plan.push_str(&String::from_utf8_lossy(&text));
+        }
+        Value::RawText(raw) => {
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let text = text.split('\0').next().unwrap_or_default().replace('\n', " ");
+            plan.push_str(&quote_sql_str(&text));
         }
         Value::Text(text) => {
             let text = text.split('\0').next().unwrap_or_default().replace('\n', " ");

@@ -322,7 +322,7 @@ fn tointeger(v: &Value) -> Value {
             }
             Value::Null
         }
-        Value::Null => Value::Null,
+        Value::Null | Value::RawText(_) => Value::Null,
     }
 }
 
@@ -354,7 +354,7 @@ fn toreal(v: &Value) -> Value {
             }
             Value::Null
         }
-        Value::Null => Value::Null,
+        Value::Null | Value::RawText(_) => Value::Null,
     }
 }
 

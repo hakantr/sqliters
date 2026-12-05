@@ -300,7 +300,7 @@ fn append_wire_row(values: &[Value], prefix_arity: bool, dst: &mut Vec<u8>) {
                 dst.extend_from_slice(b"T:");
                 encode_hex_lower(s.as_bytes(), dst);
             }
-            Value::Blob(b) => {
+            Value::Blob(b) | Value::RawText(b) => {
                 dst.extend_from_slice(b"B:");
                 encode_hex_lower(b, dst);
             }

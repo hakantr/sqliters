@@ -20,6 +20,7 @@ fn value_text<'a>(v: &'a Value, enc: TextEncoding) -> Option<Cow<'a, [u8]>> {
         Value::Integer(i) => Some(Cow::Owned(i.to_string().into_bytes())),
         Value::Real(r) => Some(Cow::Owned(sqliters_types::real_to_text(*r).into_bytes())),
         Value::Text(s) => Some(Cow::Borrowed(s.as_bytes())),
+        Value::RawText(b) => Some(Cow::Borrowed(b.as_slice())),
         Value::Blob(b) => {
             if enc == TextEncoding::Utf8 {
                 Some(Cow::Borrowed(b.as_slice()))
@@ -535,6 +536,11 @@ fn numeric_double(v: &Value) -> Option<f64> {
             Value::Real(r) => Some(r),
             _ => None,
         },
+        Value::RawText(b) => match sqliters_types::parse_numeric_text(&String::from_utf8_lossy(b))? {
+            Value::Integer(i) => Some(i as f64),
+            Value::Real(r) => Some(r),
+            _ => None,
+        },
         Value::Null | Value::Blob(_) => None,
     }
 }
@@ -564,7 +570,7 @@ fn quote_value(v: &Value, escape: bool, enc: TextEncoding) -> Result<Vec<u8>> {
             out.push(b'\'');
             out
         }
-        Value::Text(_) => {
+        Value::Text(_) | Value::RawText(_) => {
             let fmt: &[u8] = if escape { b"%#Q" } else { b"%Q" };
             let _ = enc;
             crate::printf::sqlite_printf(fmt, std::slice::from_ref(v)).map_err(|_| too_big())?

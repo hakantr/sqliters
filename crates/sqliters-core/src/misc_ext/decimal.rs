@@ -167,7 +167,7 @@ fn decimal_new(v: &RuntimeValue, text_only: bool) -> Result<NewDecimal> {
         Value::Null => 5,
         Value::Integer(_) => 1,
         Value::Real(_) => 2,
-        Value::Text(_) => 3,
+        Value::Text(_) | Value::RawText(_) => 3,
         Value::Blob(_) => 4,
     };
     if text_only && (e_type == 2 || e_type == 4) {

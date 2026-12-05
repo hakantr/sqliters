@@ -636,7 +636,7 @@ pub(crate) fn seg_reader_cursor(
             let mut leaves_end = value_int64(&row[2]);
             let end_block = value_int64(&row[3]);
             let root: Vec<u8> = match &row[4] {
-                Value::Blob(b) => b.clone(),
+                Value::Blob(b) | Value::RawText(b) => b.clone(),
                 Value::Text(s) => s.as_bytes().to_vec(),
                 _ => Vec::new(),
             };
@@ -1184,7 +1184,7 @@ pub(crate) fn read_end_block_field(v: &Value) -> Option<(i64, i64)> {
     let z: Vec<u8> = match v {
         Value::Text(s) => s.as_bytes().to_vec(),
         Value::Integer(i) => i.to_string().into_bytes(),
-        Value::Blob(b) => b.clone(),
+        Value::Blob(b) | Value::RawText(b) => b.clone(),
         Value::Real(f) => f.to_string().into_bytes(),
         Value::Null => return None,
     };

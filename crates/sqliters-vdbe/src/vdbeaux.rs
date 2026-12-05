@@ -1160,6 +1160,7 @@ pub fn sqlite3_vdbe_display_p4_bytes(op: &VdbeOp) -> Option<Vec<u8>> {
             }
             Value::Null => text("NULL".to_owned()),
             Value::Blob(_) => text("(blob)".to_owned()),
+            Value::RawText(b) => text(String::from_utf8_lossy(b).into_owned()),
         },
         P4::Vtab(v) => text(format!("vtab:{:X}", v.id)), // (C: "vtab:%p")
         P4::IntArray(ai) => {

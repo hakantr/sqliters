@@ -288,7 +288,7 @@ fn format_rust_val_like_c(v: &Value) -> String {
         Value::Integer(i) => i.to_string(),
         Value::Real(r) => format!("{r}"),
         Value::Text(s) => s.clone(),
-        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
     }
 }
 

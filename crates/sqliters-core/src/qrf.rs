@@ -1027,6 +1027,10 @@ impl Qrf<'_, '_> {
                     let z = cstr(t.as_bytes());
                     self.encode_text(out, z);
                 }
+                Value::RawText(t) => {
+                    let z = cstr(t);
+                    self.encode_text(out, z);
+                }
                 Value::Blob(b) => {
                     let mut done = false;
                     if self.spec.b_text_jsonb == QRF_YES
@@ -2060,7 +2064,7 @@ pub fn value_text(v: &Value) -> Vec<u8> {
         Value::Integer(i) => i.to_string().into_bytes(),
         Value::Real(r) => format_sqlite_real(*r).into_bytes(),
         Value::Text(s) => cstr(s.as_bytes()).to_vec(),
-        Value::Blob(b) => cstr(b).to_vec(),
+        Value::Blob(b) | Value::RawText(b) => cstr(b).to_vec(),
     }
 }
 

@@ -2330,7 +2330,7 @@ impl Fts5Table {
         if let Some(row) = ctx.shadow_get_rowid(&state.shadows.docsize, rowid).map_err(rc_only)? {
             let n_cols = self.cfg.columns.len();
             let blob: &[u8] = match row.get(1) {
-                Some(Value::Blob(b)) => b,
+                Some(Value::Blob(b) | Value::RawText(b)) => b,
                 Some(Value::Text(s)) => s.as_bytes(),
                 _ => &[],
             };
@@ -2595,7 +2595,7 @@ impl Fts5Table {
                     let stored =
                         ctx.shadow_get_rowid(&state.shadows.docsize, i_rowid).map_err(rc_only)?;
                     let blob: Option<Vec<u8>> = stored.and_then(|r| match r.into_iter().nth(1) {
-                        Some(Value::Blob(b)) => Some(b),
+                        Some(Value::Blob(b) | Value::RawText(b)) => Some(b),
                         Some(Value::Text(t)) => Some(t.into_bytes()),
                         Some(_) => Some(Vec::new()),
                         None => None,
@@ -2732,7 +2732,7 @@ fn fts5_value_bytes(v: &Value) -> Option<std::borrow::Cow<'_, [u8]>> {
     match v {
         Value::Null => None,
         Value::Text(s) => Some(Cow::Borrowed(s.as_bytes())),
-        Value::Blob(b) => Some(Cow::Borrowed(b.as_slice())),
+        Value::Blob(b) | Value::RawText(b) => Some(Cow::Borrowed(b.as_slice())),
         Value::Integer(i) => Some(Cow::Owned(i.to_string().into_bytes())),
         other => Some(Cow::Owned(real_to_text(other.to_real_lossy()).into_bytes())),
     }
@@ -2744,7 +2744,7 @@ fn fts5_value_text(v: &Value) -> Option<std::borrow::Cow<'_, str>> {
     match v {
         Value::Null => None,
         Value::Text(s) => Some(Cow::Borrowed(s.as_str())),
-        Value::Blob(b) => Some(String::from_utf8_lossy(b)),
+        Value::Blob(b) | Value::RawText(b) => Some(String::from_utf8_lossy(b)),
         Value::Integer(i) => Some(Cow::Owned(i.to_string())),
         other => Some(Cow::Owned(real_to_text(other.to_real_lossy()))),
     }
@@ -2777,6 +2777,7 @@ fn content_rowid_from_value(v: Option<&Value>) -> Result<Option<i64>> {
             }
         }
         Some(Value::Blob(_)) => Err(mismatch()),
+        Some(Value::RawText(_)) => Err(mismatch()),
         Some(other) => {
             let r = other.to_real_lossy();
             if r.fract() == 0.0 && r.abs() < 9.2e18 {

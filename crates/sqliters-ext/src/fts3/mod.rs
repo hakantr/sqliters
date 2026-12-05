@@ -610,7 +610,7 @@ impl Fts3Vtab {
         let mut a = vec![0u32; n_stat];
         let rows = p.query(ctx, &format!("SELECT value FROM {} WHERE id=?", p.tbl("stat")), &[Value::Integer(FTS_STAT_DOCTOTAL)])?;
         if let Some(r) = rows.first() {
-            if let Value::Blob(b) = &r[0] {
+            if let Value::Blob(b) | Value::RawText(b) = &r[0] {
                 // fts3DecodeIntArray
                 let mut i = 0;
                 if let Some(&last) = b.last() {

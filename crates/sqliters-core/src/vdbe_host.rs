@@ -3950,13 +3950,7 @@ pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &
     Ok(())
 }
 
-/// A column of a module's own statement as the module reads it. `Value::Text` holds valid UTF-8
-/// only, while sqlite3_column_blob()/text() of C hand over the stored bytes (a blob built with
-/// `||` is TEXT of whatever bytes it holds; fts3 reads %_segdir.root so): text that is not valid
-/// UTF-8 therefore travels as the blob of the same bytes.
+/// A column of a module's own statement as the module reads it (`sqlite3_column_value`).
 fn module_row_value(m: &Mem) -> Value {
-    if m.enc == sqliters_types::TextEncoding::Utf8 as u8 && m.value_type() == 3 && std::str::from_utf8(&m.z).is_err() {
-        return Value::Blob(m.z.clone());
-    }
-    m.to_value()
+    m.to_module_value()
 }

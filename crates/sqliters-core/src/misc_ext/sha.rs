@@ -144,7 +144,7 @@ impl Sha3 {
 /// The bytes `sqlite3_value_text()` / `sqlite3_value_blob()` give, and their count.
 fn value_bytes(v: &RuntimeValue) -> Vec<u8> {
     match &v.value {
-        Value::Blob(b) => b.clone(),
+        Value::Blob(b) | Value::RawText(b) => b.clone(),
         Value::Text(s) => v.raw_utf8_text().map_or_else(|| s.as_bytes().to_vec(), <[u8]>::to_vec),
         Value::Null => Vec::new(),
         other => other.to_text_lossy().into_bytes(),
@@ -163,7 +163,7 @@ fn sha3_update_from_value(p: &mut Sha3, v: &RuntimeValue) {
             p.update(b"F");
             p.update(&r.to_bits().to_be_bytes());
         }
-        Value::Text(_) => {
+        Value::Text(_) | Value::RawText(_) => {
             let z = value_bytes(v);
             p.update(format!("T{}:", z.len()).as_bytes());
             p.update(&z);
@@ -266,7 +266,7 @@ fn feed_value(v: &RuntimeValue, feed: &mut dyn FnMut(&[u8])) {
             feed(b"F");
             feed(&r.to_bits().to_be_bytes());
         }
-        Value::Text(_) => {
+        Value::Text(_) | Value::RawText(_) => {
             let z = value_bytes(v);
             feed(format!("T{}:", z.len()).as_bytes());
             feed(&z);

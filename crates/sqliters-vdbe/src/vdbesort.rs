@@ -119,7 +119,7 @@ pub fn file_sort_fits_default_pma<'a>(
                         .saturating_add(usize::from(enc != TextEncoding::Utf8))
                         .max(text.len())
                 }
-                Value::Blob(blob) => blob.len(),
+                Value::Blob(blob) | Value::RawText(blob) => blob.len(),
                 Value::Null | Value::Integer(_) | Value::Real(_) => 8,
             };
             packed = packed.saturating_add(9).saturating_add(bytes);

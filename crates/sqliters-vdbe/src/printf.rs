@@ -70,7 +70,7 @@ fn c_text(v: &Value) -> Option<std::borrow::Cow<'_, [u8]>> {
             sqliters_types::real_to_text(*r).into_bytes(),
         )),
         Value::Text(s) => Some(std::borrow::Cow::Borrowed(cut(s.as_bytes()))),
-        Value::Blob(b) => Some(std::borrow::Cow::Borrowed(cut(b))),
+        Value::Blob(b) | Value::RawText(b) => Some(std::borrow::Cow::Borrowed(cut(b))),
     }
 }
 

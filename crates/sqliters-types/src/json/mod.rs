@@ -811,7 +811,7 @@ impl JsonString {
             Value::Null => self.append_raw_nz(b"null"),
             Value::Real(r) => self.append_real(*r),
             Value::Integer(i) => self.append_raw(i.to_string().as_bytes()),
-            Value::Text(_) => {
+            Value::Text(_) | Value::RawText(_) => {
                 let z = value_text(v).unwrap_or(Cow::Borrowed(&[]));
                 if u32::from(v.subtype) == JSON_SUBTYPE {
                     self.append_raw(&z);
@@ -854,7 +854,7 @@ pub(crate) fn value_text(v: &RuntimeValue) -> Option<Cow<'_, [u8]>> {
     match &v.value {
         Value::Null => None,
         Value::Text(s) => Some(Cow::Borrowed(v.raw_utf8_text().unwrap_or(s.as_bytes()))),
-        Value::Blob(b) => Some(Cow::Borrowed(b)),
+        Value::Blob(b) | Value::RawText(b) => Some(Cow::Borrowed(b)),
         Value::Integer(i) => Some(Cow::Owned(i.to_string().into_bytes())),
         Value::Real(r) => Some(Cow::Owned(real_to_text(*r).into_bytes())),
     }

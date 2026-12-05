@@ -161,7 +161,7 @@ fn function_arg_to_blob<'a>(arg: &'a RuntimeValue) -> Result<JsonParse<'a>> {
                 return Err(err("JSON cannot hold BLOB values"));
             }
         }
-        Value::Text(_) => {
+        Value::Text(_) | Value::RawText(_) => {
             let z = value_text(arg).unwrap_or(Cow::Borrowed(&[]));
             if u32::from(arg.subtype) == JSON_SUBTYPE {
                 p.n_json = z.len() as u32;

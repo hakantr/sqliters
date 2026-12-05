@@ -58,7 +58,7 @@ fn format_val_for_diff(v: &Value) -> String {
             }
         }
         Value::Text(s) => s.clone(),
-        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
     }
 }
 

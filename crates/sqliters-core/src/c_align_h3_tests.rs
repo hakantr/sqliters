@@ -87,7 +87,7 @@ fn assert_rows_and_errors_are_what_c_returns(
                             sqliters_types::Value::Integer(i) => i.to_string(),
                             sqliters_types::Value::Real(r) => format!("{r:?}"),
                             sqliters_types::Value::Text(s) => s.to_string(),
-                            sqliters_types::Value::Blob(b) => {
+                            sqliters_types::Value::Blob(b) | sqliters_types::Value::RawText(b) => {
                                 String::from_utf8_lossy(&b[..]).into_owned()
                             }
                         })

@@ -1285,7 +1285,7 @@ pub(crate) fn run_alter_function(
                 Value::Null => 5,
                 Value::Integer(_) => 1,
                 Value::Real(_) => 2,
-                Value::Text(_) => 3,
+                Value::Text(_) | Value::RawText(_) => 3,
                 Value::Blob(_) => 4,
             },
         })

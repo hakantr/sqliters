@@ -67,6 +67,11 @@ pub fn serial_type_for_with_encoding(value: &Value, enc: TextEncoding) -> (u64, 
             let n = enc.encoded_byte_len(s);
             ((n as u64) * 2 + 13, n)
         }
+        Value::RawText(b) if enc == TextEncoding::Utf8 => ((b.len() as u64) * 2 + 13, b.len()),
+        Value::RawText(b) => {
+            let n = enc.encoded_byte_len(&String::from_utf8_lossy(b));
+            ((n as u64) * 2 + 13, n)
+        }
     }
 }
 
@@ -454,6 +459,8 @@ fn write_serial_value(out: &mut Vec<u8>, value: &Value, serial_type: u64, enc: T
         (Value::Real(r), 7) => out.extend_from_slice(&r.to_bits().to_be_bytes()),
         (Value::Blob(b), _) => out.extend_from_slice(b),
         (Value::Text(s), _) => enc.encode_into(s, out),
+        (Value::RawText(b), _) if enc == TextEncoding::Utf8 => out.extend_from_slice(b),
+        (Value::RawText(b), _) => enc.encode_into(&String::from_utf8_lossy(b), out),
         _ => unreachable!("serial_type matched value in encode_record"),
     }
 }
@@ -750,7 +757,14 @@ pub fn compare_records_with_encoding(
         let end = body_pos
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
-        let b = &rhs_values[col_idx];
+        let lossy_rhs;
+        let b = match &rhs_values[col_idx] {
+            Value::RawText(raw) => {
+                lossy_rhs = Value::Text(String::from_utf8_lossy(raw).into_owned());
+                &lossy_rhs
+            }
+            other => other,
+        };
         // A number past the end of the record is read without a bound (the zeroed tail of
         // the buffer); a string or blob past the end is corruption when its content is
         // compared, and otherwise stands for its class.
@@ -818,6 +832,7 @@ pub fn compare_records_with_encoding(
                 let raw = match b {
                     Value::Integer(_) | Value::Real(_) => Ordering::Greater,
                     Value::Blob(_) => Ordering::Less,
+                    Value::RawText(_) => unreachable!("RawText is replaced by its lossy text above"),
                     Value::Text(rs) => {
                         if enc == TextEncoding::Utf8
                             && let Ok(lhs_s) = std::str::from_utf8(buf)
@@ -948,6 +963,10 @@ impl<'a> RawField<'a> {
         spec: &KeySortOrder,
         enc: TextEncoding,
     ) -> Result<Ordering> {
+        if let Value::RawText(raw) = rhs {
+            let lossy = Value::Text(String::from_utf8_lossy(raw).into_owned());
+            return self.compare_sql_to_nonnull_value(&lossy, spec, enc);
+        }
         match (self, rhs) {
             (Self::Null, Value::Null) => Ok(Ordering::Equal),
             (Self::Null, _) => Ok(Ordering::Less),
@@ -971,6 +990,7 @@ impl<'a> RawField<'a> {
                 }
             }
             (Self::Float(r), Value::Integer(i)) => Ok(cmp_int_float(*i, r).reverse()),
+            (_, Value::RawText(_)) => unreachable!("RawText rhs is replaced by its lossy text above"),
             (Self::Int(_) | Self::Float(_), Value::Text(_) | Value::Blob(_)) => Ok(Ordering::Less),
             (Self::Text(_), Value::Integer(_) | Value::Real(_)) => Ok(Ordering::Greater),
             (Self::Text(_), Value::Blob(_)) => Ok(Ordering::Less),
@@ -1119,7 +1139,7 @@ fn stored_field_unbounded<'a>(
     if st >= 12 {
         let is_text = st & 1 == 1;
         if against.iter().flatten().any(|v| match v {
-            Value::Text(_) => is_text,
+            Value::Text(_) | Value::RawText(_) => is_text,
             Value::Blob(_) => !is_text,
             _ => false,
         }) {

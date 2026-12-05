@@ -1594,7 +1594,7 @@ impl WindowAggregateInstance for Md5SumAcc {
                     Some(std::borrow::Cow::Owned(format_sqlite_real(*r).into_bytes()))
                 }
                 Value::Text(s) => Some(std::borrow::Cow::Borrowed(s.as_bytes())),
-                Value::Blob(b) => Some(std::borrow::Cow::Borrowed(b.as_slice())),
+                Value::Blob(b) | Value::RawText(b) => Some(std::borrow::Cow::Borrowed(b.as_slice())),
             };
             if let Some(b) = bytes {
                 let slice = match b.iter().position(|&c| c == 0) {
@@ -8764,7 +8764,7 @@ fn cmd_col_type(host: &SharedHost, args: &[String]) -> TclResult<String> {
         match v {
             Some(Value::Integer(_)) => "INTEGER",
             Some(Value::Real(_)) => "FLOAT",
-            Some(Value::Text(_)) => "TEXT",
+            Some(Value::Text(_) | Value::RawText(_)) => "TEXT",
             Some(Value::Blob(_)) => "BLOB",
             Some(Value::Null) | None => "NULL",
         }
@@ -8819,6 +8819,7 @@ fn cmd_col_blob(host: &SharedHost, args: &[String]) -> TclResult<String> {
     with_current_col_value(host, args, "sqlite3_column_blob", |v| match v {
         Some(Value::Blob(b)) => b.iter().map(|&byte| byte as char).collect(),
         Some(Value::Text(s)) => s.clone(),
+        Some(Value::RawText(b)) => b.iter().map(|&byte| byte as char).collect(),
         Some(Value::Integer(_) | Value::Real(_)) => value_to_tcl_str(v.unwrap(), ""),
         Some(Value::Null) | None => String::new(),
     })
@@ -9473,7 +9474,7 @@ pub(crate) fn value_to_tcl_arg_str(v: &Value) -> String {
         Value::Integer(i) => i.to_string(),
         Value::Real(r) => format_tcl_double(*r),
         Value::Text(s) => s.clone(),
-        Value::Blob(b) => b.iter().map(|&byte| byte as char).collect(),
+        Value::Blob(b) | Value::RawText(b) => b.iter().map(|&byte| byte as char).collect(),
     }
 }
 
@@ -11523,7 +11524,7 @@ fn cmd_get_table_printf(host: &SharedHost, interp: &mut TclInterp, builtin: &str
             Value::Integer(i) => Some(i.to_string()),
             Value::Real(r) => Some(sqliters_types::format_sqlite_real(*r)),
             Value::Text(t) => Some(t.clone()),
-            Value::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            Value::Blob(b) | Value::RawText(b) => Some(String::from_utf8_lossy(b).into_owned()),
         }
     };
     // sqlite3_get_table_cb: the column names come before the first row; every statement
@@ -12122,7 +12123,7 @@ fn value_to_tcl_str(v: &Value, nullvalue: &str) -> String {
         Value::Integer(i) => i.to_string(),
         Value::Real(r) => format_tcl_double(*r),
         Value::Text(s) => s.split('\0').next().unwrap_or("").to_string(),
-        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
     }
 }
 

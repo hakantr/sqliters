@@ -136,7 +136,7 @@ fn format_rows_pipe(rows: &[Row]) -> String {
                 Value::Integer(i) => i.to_string(),
                 Value::Real(f) => format_sqlite_real(*f),
                 Value::Text(s) => s.clone(),
-                Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
             })
             .collect();
         out.push_str(&cols.join("|"));

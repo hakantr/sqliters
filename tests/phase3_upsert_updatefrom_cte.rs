@@ -177,7 +177,7 @@ fn format_val_pipe(v: &Value) -> String {
             }
         }
         Value::Text(s) => s.clone(),
-        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
     }
 }
 

@@ -1004,7 +1004,7 @@ pub(crate) fn select_doctotal(p: &Fts3Table, ctx: &mut dyn VTabHostContext) -> R
         &[Value::Integer(FTS_STAT_DOCTOTAL)],
     )?;
     match rows.into_iter().next().and_then(|r| r.into_iter().next()) {
-        Some(Value::Blob(b)) => Ok(b),
+        Some(Value::Blob(b) | Value::RawText(b)) => Ok(b),
         _ => Err(corrupt()),
     }
 }
@@ -1017,7 +1017,7 @@ fn select_docsize(p: &Fts3Table, ctx: &mut dyn VTabHostContext, docid: i64) -> R
         &[Value::Integer(docid)],
     )?;
     match rows.into_iter().next().and_then(|r| r.into_iter().next()) {
-        Some(Value::Blob(b)) => Ok(b),
+        Some(Value::Blob(b) | Value::RawText(b)) => Ok(b),
         _ => Err(corrupt()),
     }
 }

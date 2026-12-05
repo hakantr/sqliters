@@ -1145,7 +1145,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                             p4 = match dflt {
                                 sqliters_types::Value::Integer(_) => StorageClass::Integer,
                                 sqliters_types::Value::Real(_) => StorageClass::Float,
-                                sqliters_types::Value::Text(_) => StorageClass::Text,
+                                sqliters_types::Value::Text(_) | sqliters_types::Value::RawText(_) => StorageClass::Text,
                                 sqliters_types::Value::Blob(_) => StorageClass::Blob,
                                 sqliters_types::Value::Null => StorageClass::Null,
                             } as i32;

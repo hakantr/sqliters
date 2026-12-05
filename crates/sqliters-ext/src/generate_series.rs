@@ -741,7 +741,7 @@ fn value_to_i64(val: &Value) -> i64 {
                 trimmed[..end].parse::<i64>().unwrap_or(0)
             }
         },
-        Value::Blob(b) => {
+        Value::Blob(b) | Value::RawText(b) => {
             let s = String::from_utf8_lossy(b);
             value_to_i64(&Value::Text(s.into_owned()))
         }

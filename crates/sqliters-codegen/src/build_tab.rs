@@ -2941,6 +2941,7 @@ pub fn schema_dump(p: &mut Parse) -> Vec<String> {
                     Some(Value::Integer(x)) => line.push_str(&format!("1:{x}")),
                     Some(v @ Value::Real(_)) => line.push_str(&format!("2:{}", sqliters_types::TypeAffinity::Text.apply(v).to_text_lossy())),
                     Some(Value::Text(x)) => line.push_str(&format!("3:{x}")),
+                    Some(Value::RawText(x)) => line.push_str(&format!("3:{}", String::from_utf8_lossy(&x))),
                     Some(Value::Blob(b)) => {
                         line.push_str("4:");
                         for x in b {

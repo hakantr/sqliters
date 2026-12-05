@@ -322,6 +322,10 @@ fn op_text(o: &VdbeOp, sub_index: &mut dyn FnMut(&Arc<SubProgram>) -> usize) -> 
                     s.push('T');
                     s.push_str(&hexs(t.as_bytes()));
                 }
+                Value::RawText(b) => {
+                    s.push('T');
+                    s.push_str(&hexs(b));
+                }
                 Value::Blob(b) => {
                     s.push('B');
                     s.push_str(&hexs(b));

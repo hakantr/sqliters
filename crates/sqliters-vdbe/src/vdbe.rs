@@ -6226,7 +6226,7 @@ impl Vdbe {
                     let p3 = op.p3 as usize;
                     let i_query = self.a_mem[p3].i as i32;
                     let n_arg = self.a_mem[p3 + 1].i.max(0) as usize;
-                    let args: Vec<Value> = self.a_mem[p3 + 2..p3 + 2 + n_arg].iter().map(Mem::to_value).collect();
+                    let args: Vec<Value> = self.a_mem[p3 + 2..p3 + 2 + n_arg].iter().map(Mem::to_module_value).collect();
                     let mut pointers = Vec::new();
                     for (i, mem) in self.a_mem[p3 + 2..p3 + 2 + n_arg].iter().enumerate() {
                         if let Some(pointer) = mem.typed_pointer() {
@@ -6355,7 +6355,7 @@ impl Vdbe {
                     };
                     let n_arg = op.p2 as usize;
                     let p3 = op.p3 as usize;
-                    let args: Vec<Value> = self.a_mem[p3..p3 + n_arg].iter().map(Mem::to_value).collect();
+                    let args: Vec<Value> = self.a_mem[p3..p3 + n_arg].iter().map(Mem::to_module_value).collect();
                     // sqlite3_value_nochange(): "(p->flags&(MEM_Null|MEM_Zero))==(MEM_Null|MEM_Zero)"
                     let nochange: Vec<bool> = self.a_mem[p3..p3 + n_arg]
                         .iter()

@@ -977,6 +977,10 @@ impl VdbePool {
                     self.recycle_value(old.value);
                 }
             }
+            Value::RawText(_) => {
+                let old = std::mem::replace(dst, RuntimeValue::with_subtype(src.clone(), u32::from(subtype)));
+                self.recycle_value(old.value);
+            }
         }
     }
 
@@ -1026,6 +1030,7 @@ impl VdbePool {
                             Value::Null => Value::Null,
                             Value::Integer(n) => Value::Integer(*n),
                             Value::Real(r) => Value::Real(*r),
+                            Value::RawText(b) => Value::RawText(b.clone()),
                         };
                         let old = std::mem::replace(slot, next_val);
                         self.recycle_value(old);
@@ -1048,6 +1053,7 @@ impl VdbePool {
                     Value::Null => Value::Null,
                     Value::Integer(n) => Value::Integer(*n),
                     Value::Real(r) => Value::Real(*r),
+                    Value::RawText(b) => Value::RawText(b.clone()),
                 };
                 dst.push(next_val);
             }
@@ -2567,7 +2573,7 @@ pub fn eval_unary_negate(v: &Value) -> Value {
 fn coerce_numeric_for_arith(v: &Value) -> Value {
     match v {
         Value::Integer(_) | Value::Real(_) | Value::Null => v.clone(),
-        Value::Text(_) | Value::Blob(_) => {
+        Value::Text(_) | Value::RawText(_) | Value::Blob(_) => {
             let mut mem = vdbemem::Mem::from_value(v);
             if mem.numeric_type() & vdbemem::MEM_INT != 0 {
                 Value::Integer(mem.i)

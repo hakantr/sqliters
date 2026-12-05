@@ -580,7 +580,7 @@ fn eval_scalar_function_plain(
                         Ok(Value::Null)
                     }
                 }
-                Value::Blob(_) => Ok(Value::Null),
+                Value::Blob(_) | Value::RawText(_) => Ok(Value::Null),
             }
         }
         "COALESCE" | "IFNULL" => {
@@ -824,6 +824,11 @@ fn eval_scalar_function_plain(
                 }
                 Value::Real(r) => format_sqlite_real(*r),
                 Value::Text(s) => {
+                    let before_nul = s.split('\0').next().unwrap_or("");
+                    format!("'{}'", before_nul.replace('\'', "''"))
+                }
+                Value::RawText(b) => {
+                    let s = String::from_utf8_lossy(b);
                     let before_nul = s.split('\0').next().unwrap_or("");
                     format!("'{}'", before_nul.replace('\'', "''"))
                 }
@@ -1947,6 +1952,7 @@ fn math_numeric_value(v: &Value) -> Option<Value> {
         Value::Integer(i) => Some(Value::Integer(*i)),
         Value::Real(r) => Some(Value::Real(*r)),
         Value::Text(s) => sqliters_types::parse_numeric_text(s),
+        Value::RawText(b) => sqliters_types::parse_numeric_text(&String::from_utf8_lossy(b)),
         Value::Null | Value::Blob(_) => None,
     }
 }
@@ -2076,6 +2082,7 @@ impl SumCtx {
             Value::Null => None,
             Value::Integer(i) => Some(SumNumeric::Int(*i)),
             Value::Real(r) => Some(SumNumeric::Float(*r)),
+            Value::RawText(_) => Some(SumNumeric::Float(v.to_real_lossy())),
             Value::Text(s) => match sqliters_types::parse_numeric_text(s) {
                 Some(Value::Integer(i)) => Some(SumNumeric::Int(i)),
                 Some(Value::Real(r)) => Some(SumNumeric::Float(r)),

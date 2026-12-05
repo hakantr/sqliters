@@ -3102,7 +3102,7 @@ pub fn eval_rtreenode(
         return Ok(Value::Null);
     }
     let bytes: &[u8] = match blob_arg {
-        Value::Blob(b) => b.as_slice(),
+        Value::Blob(b) | Value::RawText(b) => b.as_slice(),
         Value::Text(s) => s.as_bytes(),
         _ => return Ok(Value::Null),
     };
@@ -3334,7 +3334,7 @@ impl<'a> RTreeCheckState<'a> {
             return Ok(());
         };
         let bytes: &[u8] = match val {
-            Value::Blob(b) => b.as_slice(),
+            Value::Blob(b) | Value::RawText(b) => b.as_slice(),
             Value::Text(s) => s.as_bytes(),
             _ => &[],
         };
@@ -3451,7 +3451,7 @@ fn value_to_f64(v: &Value) -> f64 {
             }
         }
         Value::Text(s) => parse_numeric_prefix_f64(s),
-        Value::Blob(b) => parse_numeric_prefix_f64(&String::from_utf8_lossy(b)),
+        Value::Blob(b) | Value::RawText(b) => parse_numeric_prefix_f64(&String::from_utf8_lossy(b)),
     }
 }
 
@@ -3471,7 +3471,7 @@ fn value_to_i64(v: &Value) -> i64 {
             }
         }
         Value::Text(s) => parse_numeric_prefix_i64(s),
-        Value::Blob(b) => parse_numeric_prefix_i64(&String::from_utf8_lossy(b)),
+        Value::Blob(b) | Value::RawText(b) => parse_numeric_prefix_i64(&String::from_utf8_lossy(b)),
     }
 }
 
@@ -3523,7 +3523,7 @@ fn value_numeric_type(v: &Value) -> NumericArg {
             Some(Value::Real(f)) => NumericArg::Float(f),
             _ => NumericArg::TextOrBlob,
         },
-        Value::Blob(_) => NumericArg::TextOrBlob,
+        Value::Blob(_) | Value::RawText(_) => NumericArg::TextOrBlob,
     }
 }
 

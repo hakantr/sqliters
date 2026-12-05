@@ -2607,7 +2607,7 @@ impl Fts5Index {
                 }
                 let pg = r[1].to_integer_lossy();
                 match r.swap_remove(0) {
-                    Value::Blob(b) => v.push((b, pg)),
+                    Value::Blob(b) | Value::RawText(b) => v.push((b, pg)),
                     _ => all_blobs = false,
                 }
             }
@@ -5133,7 +5133,7 @@ impl Fts5Index {
         // than the cookie — is not checked.
         let blob_opens = ctx
             .shadow_get_rowid(&self.data_tbl, FTS5_STRUCTURE_ROWID)?
-            .is_some_and(|row| matches!(row.get(1), Some(Value::Blob(_) | Value::Text(_))));
+            .is_some_and(|row| matches!(row.get(1), Some(Value::Blob(_) | Value::Text(_) | Value::RawText(_))));
         if blob_opens {
             Ok(())
         } else {
@@ -5406,7 +5406,7 @@ impl Fts5Index {
         // Iterate through the b-tree hierarchy.
         for r in rows {
             let idx_term: Vec<u8> = match r.get(1) {
-                Some(Value::Blob(b)) => b.clone(),
+                Some(Value::Blob(b) | Value::RawText(b)) => b.clone(),
                 Some(Value::Text(t)) => t.as_bytes().to_vec(),
                 _ => Vec::new(),
             };
