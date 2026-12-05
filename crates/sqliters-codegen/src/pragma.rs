@@ -584,7 +584,7 @@ pub fn sqlite3_pragma(
         10 => {
             // pragma.c:2379–2387: this constant list is explicitly reusable.
             p.n_mem = 1;
-            for &option in sqliters_types::SQLITE_REFERENCE_COMPILE_OPTIONS {
+            for option in sqliters_types::compile_options() {
                 row(p, vec![option.into()]);
             }
             p.v.reusable();

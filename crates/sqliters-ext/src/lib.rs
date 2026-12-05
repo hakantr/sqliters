@@ -31,7 +31,7 @@ pub use fts5_unicode::{fts5_fold_for_testing, fts5_isalnum_for_testing};
 
 /// `FTS5_INSTTOKEN_SUBTYPE`: the subtype `fts5_insttoken()` gives its result.
 pub const FTS5_INSTTOKEN_SUBTYPE: u8 = 73;
-pub use fts3::{Fts4AuxModule, FTS3_ENABLE_PARENTHESES, Fts3Module, Fts3TokenizerRegistry, fts3_exprtest, fts3_tokenizer_test_tokens};
+pub use fts3::{fts3_test_tokenizer_blob, NearPhrase, fts3_near_match_counts, fts3_test_varint, Fts4AuxModule, Fts3TokModule, Fts4TermModule, FTS3_ENABLE_PARENTHESES, Fts3Module, Fts3TokenizerRegistry, fts3_exprtest, fts3_tokenizer_test_tokens};
 pub use closure::ClosureModule;
 pub use csv::CsvModule;
 pub use explain::ExplainModule;

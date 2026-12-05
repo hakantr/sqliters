@@ -41,6 +41,13 @@ pub(crate) trait TokenizerModule: Send + Sync {
     fn create(&self, args: &[String]) -> Result<Arc<dyn Tokenizer>>;
 }
 
+/// The modules a `fts3_tokenizer()` blob can name, process wide like a C pointer: the blob
+/// holds the index.
+fn handles() -> &'static Mutex<Vec<Arc<dyn TokenizerModule>>> {
+    static H: std::sync::OnceLock<Mutex<Vec<Arc<dyn TokenizerModule>>>> = std::sync::OnceLock::new();
+    H.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 /// The hash of tokenizers of a connection (`Fts3HashWrapper.hash`).
 #[derive(Default)]
 pub struct TokenizerRegistry {
@@ -49,11 +56,21 @@ pub struct TokenizerRegistry {
     /// `(id, schema, name, bDescIdx)`.
     tabs: Mutex<Vec<(u64, String, String, bool)>>,
     next_tab_id: std::sync::atomic::AtomicU64,
+    /// `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER`
+    enabled: std::sync::atomic::AtomicBool,
 }
 
 impl TokenizerRegistry {
     pub fn new() -> Self {
         let r = Self::default();
+        // sqlite3_fts3_enable_parentheses starts at SQLITE_ENABLE_FTS3_PARENTHESIS (fts3_expr.c:78),
+        // and "db->flags |= SQLITE_FTS3Tokenizer" at SQLITE_ENABLE_FTS3_TOKENIZER (main.c openDatabase)
+        static PAREN_INIT: std::sync::Once = std::sync::Once::new();
+        PAREN_INIT.call_once(|| {
+            super::FTS3_ENABLE_PARENTHESES
+                .store(sqliters_types::fts3_parenthesis_option(), std::sync::atomic::Ordering::Relaxed);
+        });
+        r.enabled.store(sqliters_types::fts3_tokenizer_option(), std::sync::atomic::Ordering::Relaxed);
         r.register("simple", Arc::new(SimpleModule));
         r.register("porter", Arc::new(super::porter::PorterModule));
         r.register("unicode61", Arc::new(super::unicode::UnicodeModule));
@@ -80,6 +97,89 @@ impl TokenizerRegistry {
     pub(crate) fn tab_desc_idx(&self, db: &str, name: &str) -> Option<bool> {
         let g = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
         g.iter().find(|t| t.2.eq_ignore_ascii_case(name) && t.1.eq_ignore_ascii_case(db)).map(|t| t.3)
+    }
+
+    /// `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER` (main.c, `SQLITE_FTS3Tokenizer`): queries or sets it.
+    pub fn db_config_enable_fts3_tokenizer(&self, set: Option<bool>) -> bool {
+        if let Some(v) = set {
+            self.enabled.store(v, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.enabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The 8 bytes of a module pointer (`&pPtr`, `sizeof(pPtr)`).
+    pub(crate) fn module_handle(m: &Arc<dyn TokenizerModule>) -> [u8; 8] {
+        let mut h = handles().lock().unwrap_or_else(|e| e.into_inner());
+        let i = match h.iter().position(|x| Arc::ptr_eq(x, m)) {
+            Some(i) => i,
+            None => {
+                h.push(Arc::clone(m));
+                h.len() - 1
+            }
+        };
+        (0x5555_0000_1000u64 + (i as u64) * 0x40).to_le_bytes()
+    }
+
+    fn module_of_handle(b: &[u8]) -> Option<Arc<dyn TokenizerModule>> {
+        let v = u64::from_le_bytes(b.try_into().ok()?);
+        let i = v.checked_sub(0x5555_0000_1000)?;
+        if i % 0x40 != 0 {
+            return None;
+        }
+        handles().lock().unwrap_or_else(|e| e.into_inner()).get((i / 0x40) as usize).cloned()
+    }
+
+    /// `intTestFunc` (fts3_tokenizer.c:419), SQLITE_TEST: registers "nosuchtokenizer" as the
+    /// simple tokenizer when the tokenizer is enabled.
+    pub fn internal_test(&self) -> &'static str {
+        if self.db_config_enable_fts3_tokenizer(None) {
+            if let Some(m) = self.find("simple") {
+                self.register("nosuchtokenizer", m);
+            }
+        }
+        "ok"
+    }
+
+    /// `fts3TokenizerFunc` (fts3_tokenizer.c:64): `fts3_tokenizer(name)` and
+    /// `fts3_tokenizer(name, pointer)`.
+    pub fn tokenizer_function(&self, args: &[sqliters_types::RuntimeValue]) -> Result<sqliters_types::Value> {
+        use sqliters_types::Value;
+        let enabled = self.db_config_enable_fts3_tokenizer(None);
+        let err = |m: &str| SqliteError::new(ErrorCode::Error, m);
+        let name: Option<Vec<u8>> = super::table::value_text_bytes(&args[0].value);
+        let mut ptr: Option<Arc<dyn TokenizerModule>> = None;
+        if args.len() == 2 {
+            if enabled || args[1].is_from_bind() {
+                let blob = super::table::value_text_bytes(&args[1].value).unwrap_or_default();
+                let module = if name.is_some() && blob.len() == 8 { Self::module_of_handle(&blob) } else { None };
+                let (Some(name), Some(module)) = (name.as_ref(), module) else {
+                    return Err(err("argument type mismatch"));
+                };
+                let key = String::from_utf8_lossy(name).into_owned();
+                let old = self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::clone(&module));
+                // sqlite3Fts3HashInsert returns the previous data: the same pointer is
+                // taken for an allocation failure
+                if old.is_some_and(|o| Arc::ptr_eq(&o, &module)) {
+                    return Err(err("out of memory"));
+                }
+                ptr = Some(module);
+            } else {
+                return Err(err("fts3tokenize disabled"));
+            }
+        } else {
+            if let Some(n) = name.as_ref() {
+                ptr = self.find(&String::from_utf8_lossy(n));
+            }
+            if ptr.is_none() {
+                let n = name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+                return Err(err(&format!("unknown tokenizer: {n}")));
+            }
+        }
+        if enabled || args[0].is_from_bind() {
+            Ok(Value::Blob(Self::module_handle(&ptr.unwrap()).to_vec()))
+        } else {
+            Ok(Value::Null)
+        }
     }
 
     pub(crate) fn find(&self, name: &str) -> Option<Arc<dyn TokenizerModule>> {
@@ -229,13 +329,6 @@ impl TokenizerModule for SimpleModule {
     }
 }
 
-struct SimpleCursor<'a> {
-    t: &'a Simple,
-    input: &'a [u8],
-    offset: usize,
-    token: i32,
-}
-
 impl Simple {
     /// `simpleDelim`
     fn is_delim(&self, ch: u8) -> bool {
@@ -280,5 +373,3 @@ impl TokenizerCursor for OwnedSimpleCursor<'_> {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: SimpleCursor<'_>) {}

@@ -249,6 +249,10 @@ pub trait VTabHostContext {
     fn execute_sql_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<usize> {
         self.execute_sql(sql, params)
     }
+    /// [`VTabHostContext::execute_sql_counted`] with `sqlite3_prepare_v3()` flags.
+    fn execute_sql_counted_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<usize> {
+        self.execute_sql_counted(sql, params)
+    }
     /// [`VTabHostContext::query_sql`] with `sqlite3_prepare_v3()` flags, see [`Self::execute_sql_flags`].
     fn query_sql_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
         self.query_sql(sql, params)

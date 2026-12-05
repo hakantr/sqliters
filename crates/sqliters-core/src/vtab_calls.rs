@@ -229,7 +229,8 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
             ));
         }
     };
-    let (vt, declared) = {
+    ctx.db_set.vtab_registry_mut().begin_construct(&db_name, table)?;
+    let built = (|| {
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, table);
         host_ctx.module_has_update = !module.is_read_only();
         let vt = crate::vtab::catch_callback_panic("virtual table create", || {
@@ -237,8 +238,10 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
         })
         .map_err(|e| crate::vtab::constructor_failed(e, table))?;
         let declared = Arc::new(host_ctx.take_declared_schema()?);
-        (vt, declared)
-    };
+        Ok::<_, SqliteError>((vt, declared))
+    })();
+    ctx.db_set.vtab_registry_mut().end_construct();
+    let (vt, declared) = built?;
     // (the catalogue now holds the table and whatever xCreate added)
     if db_id == DatabaseId::TEMP {
         ctx.db_set.reload_temp_schema_preserving_bindings()?;

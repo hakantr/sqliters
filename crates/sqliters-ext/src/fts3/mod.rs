@@ -10,12 +10,14 @@ mod aux;
 mod auxtab;
 mod eval;
 mod expr;
+mod incrmerge;
 mod porter;
 mod unicode;
 mod test;
 mod segment;
 mod special;
 mod table;
+mod tokterm;
 mod tokenizer;
 mod util;
 
@@ -36,7 +38,8 @@ use self::tokenizer::{TokenizerRegistry, dequote, init_tokenizer, is_id_char, ne
 pub use self::expr::ENABLE_PARENTHESES as FTS3_ENABLE_PARENTHESES;
 pub use self::tokenizer::TokenizerRegistry as Fts3TokenizerRegistry;
 pub use self::auxtab::Fts4AuxModule;
-pub use self::test::{fts3_exprtest, fts3_tokenizer_test_tokens};
+pub use self::tokterm::{Fts3TokModule, Fts4TermModule};
+pub use self::test::{fts3_test_tokenizer_blob, NearPhrase, fts3_exprtest, fts3_near_match_counts, fts3_test_varint, fts3_tokenizer_test_tokens};
 
 const FTS3_FULLSCAN_SEARCH: i32 = 0;
 const FTS3_DOCID_SEARCH: i32 = 1;
@@ -71,6 +74,17 @@ impl Fts3Module {
     }
 }
 
+/// The lock of a table entered from the callback of the same table (a statement of the
+/// content table running inside xFilter, xNext, xUpdate): C finds `bLock` set and returns
+/// SQLITE_ERROR; here the guard is held by that callback.
+fn lock_unless_locked(st: &Mutex<Fts3Table>) -> Result<MutexGuard<'_, Fts3Table>> {
+    match st.try_lock() {
+        Ok(g) => Ok(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(err("SQL logic error")),
+    }
+}
+
 fn lock(st: &Mutex<Fts3Table>) -> MutexGuard<'_, Fts3Table> {
     st.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -97,16 +111,24 @@ fn prefix_parameter(param: Option<&str>) -> std::result::Result<Vec<Fts3Index>, 
         let mut n = n_index;
         let mut i = 1;
         while i < n {
-            // fts3GobbleInt
+            // fts3GobbleInt (fts3.c:1006): sqlite3Fts3ReadInt returns -1 for a value above
+            // 0x7FFFFFFF; nInt stays 0 and `*pp += nByte` steps back one byte
             let mut v: u64 = 0;
-            let mut nbyte = 0;
-            while pos + nbyte < pb.len() && pb[pos + nbyte].is_ascii_digit() {
-                v = v * 10 + (pb[pos + nbyte] - b'0') as u64;
+            let mut nbyte: i64 = 0;
+            let mut overflow = false;
+            while pos as i64 + nbyte < pb.len() as i64 && pb[(pos as i64 + nbyte) as usize].is_ascii_digit() {
+                v = v * 10 + (pb[(pos as i64 + nbyte) as usize] - b'0') as u64;
                 if v > 0x7FFFFFFF {
-                    return Err(());
+                    overflow = true;
+                    break;
                 }
                 nbyte += 1;
             }
+            if overflow {
+                nbyte = -1;
+                v = 0;
+            }
+            let step = if nbyte < 0 { 0 } else { nbyte as usize + 1 };
             if nbyte == 0 {
                 return Err(());
             }
@@ -114,14 +136,13 @@ fn prefix_parameter(param: Option<&str>) -> std::result::Result<Vec<Fts3Index>, 
             if n_prefix > 10_000_000 {
                 n_prefix = 0;
             }
-            pos += nbyte;
             if n_prefix == 0 {
                 n -= 1;
                 i -= 1;
             } else {
                 idx[i].n_prefix = n_prefix;
             }
-            pos += 1;
+            pos += step; // `*pp += nByte` then `p++`
             i += 1;
         }
         idx.truncate(n);
@@ -259,7 +280,6 @@ impl Fts3Module {
             az_column,
             ab_notindexed,
             tokenizer,
-            registry: Arc::clone(&self.registry),
             content_tbl: z_content,
             languageid: z_languageid,
             n_autoincrmerge: 0xff,
@@ -545,7 +565,9 @@ impl Fts3Vtab {
             params[0] = ap_val[3 + n].clone();
         }
         let sql = format!("INSERT INTO {} VALUES({})", p.tbl("content"), p.z_write_exprlist);
-        ctx.execute_sql_counted(&sql, &params)?;
+        // fts3SqlStmt/sqlite3_reset: only the result code is handed on, the message of the
+        // inner statement is not (the outer statement reports sqlite3ErrStr(rc))
+        ctx.execute_sql_counted(&sql, &params).map_err(bare_rc)?;
         Ok(ctx.last_insert_rowid())
     }
 
@@ -630,13 +652,18 @@ impl Fts3Vtab {
         let zs = String::from_utf8_lossy(&z).into_owned();
         let lower = zs.to_ascii_lowercase();
         if lower == "optimize" {
-            aux::optimize(p, ctx).map(|_| ())
+            // fts3DoOptimize(p, 0): no SAVEPOINT (only sqlite3Fts3Optimize, behind optimize(), opens one)
+            segment::do_optimize(p, ctx).map(|_| ())
         } else if lower == "rebuild" {
             special::do_rebuild(p, ctx)
         } else if lower == "integrity-check" {
             special::do_integrity_check(p, ctx)
         } else if lower == "flush" {
             p.pending_terms_flush(ctx)
+        } else if z.len() > 6 && lower.starts_with("merge=") {
+            incrmerge::do_incrmerge(p, ctx, &z[6..])
+        } else if z.len() > 10 && lower.starts_with("automerge=") {
+            incrmerge::do_autoincrmerge(p, ctx, &z[10..])
         } else {
             // "nodesize=" and the other test-only commands
             if let Some(v) = lower.strip_prefix("nodesize=") {
@@ -688,7 +715,7 @@ fn atoi(s: &str) -> i32 {
 impl VirtualTable for Fts3Vtab {
     /// `fts3BestIndexMethod` (fts3.c:900)
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
-        let p = lock(&self.st);
+        let p = lock_unless_locked(&self.st)?;
         let n_col = p.az_column.len() as i32;
         let mut i_cons: Option<usize> = None;
         let mut i_langid_cons: Option<usize> = None;
@@ -799,7 +826,7 @@ impl VirtualTable for Fts3Vtab {
 
     /// `sqlite3Fts3UpdateMethod` (fts3_write.c:3822)
     fn update(&mut self, ctx: &mut dyn VTabHostContext, op: VTabUpdateOperation) -> Result<Option<i64>> {
-        let mut p = lock(&self.st);
+        let mut p = lock_unless_locked(&self.st)?;
         let n = p.az_column.len();
         // apVal[]
         let (ap_val, n_arg_gt1): (Vec<Value>, bool) = match op {
@@ -887,8 +914,7 @@ impl VirtualTable for Fts3Vtab {
     fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let mut p = lock(&self.st);
         let last = ctx.last_insert_rowid();
-        let rc = p.pending_terms_flush(ctx);
-        // TODO(fts3): automerge (sqlite3Fts3Incrmerge) when nAutoincrmerge is set
+        let rc = p.pending_terms_flush(ctx).and_then(|_| incrmerge::sync_automerge(&mut p, ctx));
         ctx.set_last_insert_rowid(last);
         rc
     }
@@ -990,6 +1016,27 @@ impl VirtualTable for Fts3Vtab {
         Ok(())
     }
 
+    /// `fts3IntegrityMethod` (fts3.c:4082)
+    fn integrity(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        schema: &str,
+        table: &str,
+        _is_quick: bool,
+    ) -> Result<Option<String>> {
+        let mut p = lock(&self.st);
+        let n = if p.b_fts4 { 4 } else { 3 };
+        match special::integrity_check(&mut p, ctx) {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(format!("malformed inverted index for FTS{n} table {schema}.{table}"))),
+            Err(e) if e.code == ErrorCode::Error || e.code == ErrorCode::Corrupt => Ok(Some(format!(
+                "unable to validate the inverted index for FTS{n} table {schema}.{table}: {}",
+                e.code.as_str()
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
     fn disconnect(&mut self) -> Result<()> {
         Ok(())
     }
@@ -1053,7 +1100,10 @@ impl VirtualCursor for Fts3CsrHandle {
         self.g().filter(ctx, idx_num, idx_str, args)
     }
     fn next(&mut self) -> Result<()> {
-        self.g().next()
+        self.g().next(None)
+    }
+    fn next_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.g().next(Some(ctx))
     }
     fn eof(&self) -> bool {
         self.g().eof()
@@ -1082,7 +1132,11 @@ impl Fts3Csr {
     fn cursor_seek(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         if self.require_seek {
             let mut p = lock(&self.st);
-            let rows = p.query_allow_vtab(ctx, &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist), &[Value::Integer(self.i_prev_id)])?;
+            // fts3CursorSeekStmt / fts3CursorSeek: bLock++ around the content statement
+            p.b_lock += 1;
+            let rows = p.query_allow_vtab(ctx, &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist), &[Value::Integer(self.i_prev_id)]);
+            p.b_lock -= 1;
+            let rows = rows?;
             self.require_seek = false;
             if let Some(r) = rows.into_iter().next() {
                 self.cur_row = Some(r);
@@ -1101,7 +1155,7 @@ impl Fts3Csr {
 impl Fts3Csr {
     /// `fts3FilterMethod` (fts3.c:1975)
     fn filter(&mut self, ctx: &mut dyn VTabHostContext, idx_num: i32, idx_str: Option<&str>, args: &[Value]) -> Result<()> {
-        let mut p = lock(&self.st);
+        let mut p = lock_unless_locked(&self.st)?;
         if p.b_lock != 0 {
             return Err(err("SQL logic error"));
         }
@@ -1159,7 +1213,13 @@ impl Fts3Csr {
         self.e_search = e_search;
         if e_search != FTS3_DOCID_SEARCH && e_search != FTS3_FULLSCAN_SEARCH {
             let i_col = e_search - FTS3_FULLTEXT_SEARCH;
-            let q = value_text_bytes(p_cons.unwrap_or(&Value::Null));
+            // sqlite3_value_text() then a length of -1: the query ends at the first NUL
+            let q = value_text_bytes(p_cons.unwrap_or(&Value::Null)).map(|mut q| {
+                if let Some(i) = q.iter().position(|&c| c == 0) {
+                    q.truncate(i);
+                }
+                q
+            });
             self.lang = p_langid.map(|v| value_int64(v) as i32).unwrap_or(0);
             let tok = Arc::clone(&p.tokenizer);
             let n_col = p.az_column.len();
@@ -1180,35 +1240,112 @@ impl Fts3Csr {
             }
             self.i_prev_id = 0;
         }
-        if e_search == FTS3_FULLSCAN_SEARCH {
-            let order = if self.b_desc { "DESC" } else { "ASC" };
-            let rows = if p_docid_ge.is_some() || p_docid_le.is_some() {
-                p.query_allow_vtab(
-                    ctx,
-                    &format!(
-                        "SELECT {} WHERE rowid BETWEEN {} AND {} ORDER BY rowid {}",
-                        p.z_read_exprlist, self.i_min_docid, self.i_max_docid, order
-                    ),
-                    &[],
-                )?
-            } else {
-                p.query_allow_vtab(ctx, &format!("SELECT {} ORDER BY rowid {}", p.z_read_exprlist, order), &[])?
-            };
-            self.rows = rows.into();
-        } else if e_search == FTS3_DOCID_SEARCH {
-            let rows = p.query_allow_vtab(
-                ctx,
-                &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist),
-                &[p_cons.cloned().unwrap_or(Value::Null)],
-            )?;
-            self.rows = rows.into();
-        }
+        // the content statement runs with bLock set (fts3NextMethod, fts3CursorSeekStmt)
+        p.b_lock += 1;
+        let loaded: Result<()> = (|| {
+            if e_search == FTS3_FULLSCAN_SEARCH {
+                let order = if self.b_desc { "DESC" } else { "ASC" };
+                let rows = if p_docid_ge.is_some() || p_docid_le.is_some() {
+                    p.query_allow_vtab(ctx,
+                        &format!(
+                            "SELECT {} WHERE rowid BETWEEN {} AND {} ORDER BY rowid {}",
+                            p.z_read_exprlist, self.i_min_docid, self.i_max_docid, order
+                        ),
+                        &[],
+                    )?
+                } else {
+                    p.query_allow_vtab(ctx, &format!("SELECT {} ORDER BY rowid {}", p.z_read_exprlist, order), &[])?
+                };
+                self.rows = rows.into();
+            } else if e_search == FTS3_DOCID_SEARCH {
+                let rows = p.query_allow_vtab(ctx,
+                    &format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist),
+                    &[p_cons.cloned().unwrap_or(Value::Null)],
+                )?;
+                self.rows = rows.into();
+            }
+            Ok(())
+        })();
+        p.b_lock -= 1;
+        loaded?;
         drop(p);
-        self.next()
+        self.next(Some(ctx))
     }
 
-    /// `fts3NextMethod` (fts3.c:1946)
-    fn next(&mut self) -> Result<()> {
+    /// `sqlite3Fts3CacheDeferredDoclists` (fts3_write.c:5566): the doclist of every deferred
+    /// token for the row the cursor points to.
+    fn cache_deferred_doclists(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        if self.tree.deferred.is_empty() {
+            return Ok(());
+        }
+        let (tokenizer, n_col, not_indexed) = {
+            let p = lock(&self.st);
+            (Arc::clone(&p.tokenizer), p.az_column.len(), p.ab_notindexed.clone())
+        };
+        let docid = self.i_prev_id;
+        let row = self.cur_row.clone();
+        for i in 0..n_col {
+            if not_indexed.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let text = row.as_ref().and_then(|r| r.get(i + 1)).and_then(value_text_bytes);
+            let Some(text) = text else { continue };
+            // sqlite3Fts3OpenTokenizer(pT, iLangid, zText, -1, &pTC): strlen
+            let text = text.split(|&c| c == 0).next().unwrap_or(&[]).to_vec();
+            let mut cur = tokenizer.open(&text)?;
+            if tokenizer.version() >= 1 {
+                cur.set_languageid(self.lang)?;
+            }
+            while let Some(tok) = cur.next()? {
+                for d in 0..self.tree.deferred.len() {
+                    let (node, ti, i_col) = {
+                        let dt = &self.tree.deferred[d];
+                        (dt.node, dt.tok, dt.i_col)
+                    };
+                    let pt = &self.tree.nodes[node].phrase.as_ref().unwrap().tokens[ti];
+                    if (i_col as usize >= n_col || i_col as usize == i)
+                        && (!pt.b_first || tok.position == 0)
+                        && (pt.z.len() == tok.text.len() || (pt.is_prefix && pt.z.len() < tok.text.len()))
+                        && tok.text[..pt.z.len()] == pt.z[..]
+                    {
+                        Fts3Table::pending_list_append(
+                            &mut self.tree.deferred[d].list,
+                            docid,
+                            i as i64,
+                            tok.position as i64,
+                        );
+                    }
+                }
+            }
+        }
+        for d in self.tree.deferred.iter_mut() {
+            if let Some(l) = d.list.as_mut() {
+                l.data.push(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// `sqlite3Fts3EvalTestDeferred` (fts3.c:5796): true when the row the cursor points to is
+    /// not a match after the deferred tokens and NEAR operators are considered (`bMiss`).
+    pub(crate) fn eval_test_deferred(&mut self, ctx: &mut dyn VTabHostContext) -> Result<bool> {
+        let b_desc_idx = lock(&self.st).b_desc_idx;
+        let ev = Eval { b_desc: self.b_desc, b_desc_idx };
+        let root = self.tree.root.unwrap();
+        if !self.tree.deferred.is_empty() {
+            self.cursor_seek(ctx)?;
+            self.cache_deferred_doclists(ctx)?;
+        }
+        let id = self.i_prev_id;
+        let hit = ev.test_expr(&mut self.tree, root, id);
+        for d in self.tree.deferred.iter_mut() {
+            d.list = None;
+        }
+        Ok(!hit)
+    }
+
+    /// `fts3NextMethod` (fts3.c:1946). `ctx` is needed only for deferred tokens.
+    fn next(&mut self, ctx: Option<&mut dyn VTabHostContext>) -> Result<()> {
         if self.e_search == FTS3_DOCID_SEARCH || self.e_search == FTS3_FULLSCAN_SEARCH {
             match self.rows.pop_front() {
                 None => {
@@ -1228,10 +1365,32 @@ impl Fts3Csr {
                 (p.b_desc_idx, self.b_desc)
             };
             let ev = Eval { b_desc: desc, b_desc_idx };
-            let (eof, docid) = ev.eval_next(&mut self.tree);
-            self.is_eof = eof;
-            self.require_seek = true;
-            self.i_prev_id = docid;
+            let root = self.tree.root.unwrap();
+            let mut ctx = ctx;
+            // fts3EvalNext (fts3.c:5834)
+            loop {
+                ev.next_row(&mut self.tree, root);
+                self.is_eof = self.tree.nodes[root].b_eof;
+                self.require_seek = true;
+                self.i_prev_id = self.tree.nodes[root].i_docid;
+                if self.is_eof {
+                    break;
+                }
+                let Some(c) = ctx.as_deref_mut() else {
+                    if !self.tree.deferred.is_empty() {
+                        return Err(err("SQL logic error"));
+                    }
+                    let id = self.i_prev_id;
+                    if ev.test_expr(&mut self.tree, root, id) {
+                        break;
+                    }
+                    continue;
+                };
+                let hit = !self.eval_test_deferred(c)?;
+                if hit {
+                    break;
+                }
+            }
             if (!self.b_desc && self.i_prev_id > self.i_max_docid)
                 || (self.b_desc && self.i_prev_id < self.i_min_docid)
             {

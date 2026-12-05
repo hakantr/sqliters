@@ -89,7 +89,6 @@ pub(crate) struct MultiSegReader {
     pub b_lookup: bool,
     pub z_term: Vec<u8>,
     pub a_doclist: Vec<u8>,
-    pub i_col_filter: i32,
 }
 
 /// `sqlite3Fts3SegReaderNew` (fts3_write.c:1041)
@@ -783,21 +782,26 @@ pub(crate) fn seg_reader_step(
                 let i_docid = csr.segs[0].i_docid;
                 let ret = csr.segs[0].next_docid(desc, true);
                 let (ls, ln) = ret.unwrap_or((0, 0));
-                let mut list: Vec<u8> = csr.segs[0].node()[ls.min(csr.segs[0].node().len())..(ls + ln).min(csr.segs[0].node().len())].to_vec();
+                // (the bytes after the list stay visible: fts3ColumnFilter on a malformed list reads
+                // into the following bytes and the zeroed node padding)
+                let mut list: Vec<u8> = csr.segs[0].node()[ls.min(csr.segs[0].node().len())..].to_vec();
+                list.truncate(ln.max(list.len().min(ln + 64)));
                 // (the list is read before nextDocid moved on; copied above)
                 let mut j = 1;
                 while j < n_merge && csr.segs[j].p_offset_list.is_some() && csr.segs[j].i_docid == i_docid {
                     csr.segs[j].next_docid(desc, false);
                     j += 1;
                 }
-                let mut n_list = list.len();
+                let mut n_list = ln;
                 let mut lstart = 0usize;
                 if is_col_filter {
                     let (s, l) = column_filter(csr.filter.i_col, false, &mut list, 0, n_list);
                     lstart = s;
                     n_list = l;
                 }
-                let list = &list[lstart..lstart + n_list];
+                let Some(list) = list.get(lstart..lstart + n_list) else {
+                    return Err(corrupt());
+                };
                 if !is_ignore_empty || n_list > 0 {
                     let delta;
                     if desc && !doclist.is_empty() {
@@ -866,7 +870,7 @@ pub(crate) struct SegmentWriter {
 }
 
 /// `fts3PrefixCompress` (fts3_write.c:1233)
-fn prefix_compress(prev: &[u8], next: &[u8]) -> usize {
+pub(crate) fn prefix_compress(prev: &[u8], next: &[u8]) -> usize {
     let mut n = 0;
     while n < prev.len() && n < next.len() && prev[n] == next[n] {
         n += 1;
@@ -875,7 +879,7 @@ fn prefix_compress(prev: &[u8], next: &[u8]) -> usize {
 }
 
 /// `fts3WriteSegment` (fts3_write.c:1259)
-fn write_segment(tab: &Fts3Table, ctx: &mut dyn VTabHostContext, block: i64, z: &[u8]) -> Result<()> {
+pub(crate) fn write_segment(tab: &Fts3Table, ctx: &mut dyn VTabHostContext, block: i64, z: &[u8]) -> Result<()> {
     tab.exec(
         ctx,
         &format!("REPLACE INTO {}(blockid, block) VALUES(?, ?)", tab.tbl("segments")),
@@ -1043,7 +1047,7 @@ pub(crate) fn seg_writer_add(
 
 /// `fts3WriteSegdir` (fts3_write.c:1290)
 #[allow(clippy::too_many_arguments)]
-fn write_segdir(
+pub(crate) fn write_segdir(
     tab: &Fts3Table,
     ctx: &mut dyn VTabHostContext,
     level: i64,
@@ -1121,7 +1125,7 @@ fn allocate_segdir_idx(
 }
 
 /// `fts3DeleteSegment` (fts3_write.c:1810)
-fn delete_segment(tab: &Fts3Table, ctx: &mut dyn VTabHostContext, seg: &SegReader) -> Result<()> {
+pub(crate) fn delete_segment(tab: &Fts3Table, ctx: &mut dyn VTabHostContext, seg: &SegReader) -> Result<()> {
     if seg.i_start_block != 0 {
         tab.exec(
             ctx,
@@ -1176,7 +1180,7 @@ fn segment_max_level(tab: &Fts3Table, ctx: &mut dyn VTabHostContext, langid: i32
 }
 
 /// `fts3ReadEndBlockField` (fts3_write.c:1970)
-fn read_end_block_field(v: &Value) -> Option<(i64, i64)> {
+pub(crate) fn read_end_block_field(v: &Value) -> Option<(i64, i64)> {
     let z: Vec<u8> = match v {
         Value::Text(s) => s.as_bytes().to_vec(),
         Value::Integer(i) => i.to_string().into_bytes(),
@@ -1211,7 +1215,7 @@ fn read_end_block_field(v: &Value) -> Option<(i64, i64)> {
 }
 
 /// `fts3PromoteSegments` (fts3_write.c:2010)
-fn promote_segments(tab: &mut Fts3Table, ctx: &mut dyn VTabHostContext, abs_level: i64, n_byte: i64) -> Result<()> {
+pub(crate) fn promote_segments(tab: &mut Fts3Table, ctx: &mut dyn VTabHostContext, abs_level: i64, n_byte: i64) -> Result<()> {
     let i_last = (abs_level / FTS3_SEGDIR_MAXLEVEL + 1) * FTS3_SEGDIR_MAXLEVEL - 1;
     let n_limit = (n_byte * 3) / 2;
     let sel = format!(
@@ -1229,7 +1233,7 @@ fn promote_segments(tab: &mut Fts3Table, ctx: &mut dyn VTabHostContext, abs_leve
         ok = true;
     }
     if ok {
-        let rows = tab.query(ctx, &sel, &[Value::Integer(abs_level), Value::Integer(abs_level)])?;
+        let rows = tab.query(ctx, &sel, &[Value::Integer(abs_level), Value::Integer(i_last)])?; // (parameter 2 keeps iLast: fts3_write.c:2057)
         let mut i_idx = 0;
         for r in &rows {
             tab.exec(

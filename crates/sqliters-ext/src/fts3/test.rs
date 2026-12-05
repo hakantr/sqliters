@@ -7,7 +7,9 @@ use sqliters_types::{ErrorCode, Result, RuntimeValue, SqliteError, Value};
 
 use super::expr::*;
 use super::table::value_text_bytes;
-use super::tokenizer::{TokenizerRegistry, init_tokenizer};
+use std::sync::Arc;
+
+use super::tokenizer::{Token, Tokenizer, TokenizerCursor, TokenizerModule, TokenizerRegistry, init_tokenizer};
 
 fn err(msg: &str) -> SqliteError {
     SqliteError::new(ErrorCode::Error, msg)
@@ -108,4 +110,167 @@ pub fn fts3_tokenizer_test_tokens(
         out.push((t.position, t.text, orig));
     }
     Ok(out)
+}
+
+/// `fts3_test_varint_cmd` (fts3_test.c:524): the error text, if the round trip fails.
+pub fn fts3_test_varint(w: i64) -> std::result::Result<(), String> {
+    let mut buf = Vec::new();
+    let n = super::util::put_varint(&mut buf, w);
+    let (w2, n2) = super::util::get_varint(&buf, 0);
+    if w != w2 || n != n2 {
+        return Err(format!("error testing {w}"));
+    }
+    if (0..=2147483647).contains(&w) {
+        let (i, n2) = super::util::get_varint32(&buf, 0);
+        if w as i32 != i || n != n2 {
+            return Err(format!("error testing {w} (32-bit)"));
+        }
+    }
+    Ok(())
+}
+
+/// A phrase of `fts3_near_match` (`NearPhrase`): the NEAR distance that precedes it and
+/// its tokens.
+pub struct NearPhrase {
+    pub n_near: i32,
+    pub tokens: Vec<Vec<u8>>,
+}
+
+/// `nm_phrase_match` (fts3_test.c:53)
+fn nm_phrase_match(p: &NearPhrase, doc: &[Vec<u8>], at: usize) -> bool {
+    for (ii, tok) in p.tokens.iter().enumerate() {
+        let d = &doc[at + ii];
+        if tok.last() == Some(&b'*') {
+            if d.len() < tok.len() - 1 || d[..tok.len() - 1] != tok[..tok.len() - 1] {
+                return false;
+            }
+        } else if d != tok {
+            return false;
+        }
+    }
+    true
+}
+
+/// `nm_near_chain` (fts3_test.c:73)
+fn nm_near_chain(dir: i32, doc: &[Vec<u8>], pos: i64, phrases: &[NearPhrase], i_phrase: usize) -> bool {
+    let n_near;
+    if dir == 1 {
+        if i_phrase + 1 == phrases.len() {
+            return true;
+        }
+        n_near = phrases[i_phrase + 1].n_near as i64;
+    } else {
+        if i_phrase == 0 {
+            return true;
+        }
+        n_near = phrases[i_phrase].n_near as i64;
+    }
+    let prev = &phrases[i_phrase];
+    let i2 = (i_phrase as i64 + dir as i64) as usize;
+    let p = &phrases[i2];
+    let mut start = pos - n_near - p.tokens.len() as i64;
+    let mut stop = pos + n_near + prev.tokens.len() as i64;
+    if start < 0 {
+        start = 0;
+    }
+    if stop > doc.len() as i64 - p.tokens.len() as i64 {
+        stop = doc.len() as i64 - p.tokens.len() as i64;
+    }
+    let mut ii = start;
+    while ii <= stop {
+        if nm_phrase_match(p, doc, ii as usize) && nm_near_chain(dir, doc, ii, phrases, i2) {
+            return true;
+        }
+        ii += 1;
+    }
+    false
+}
+
+/// `nm_match_count` (fts3_test.c:117)
+fn nm_match_count(doc: &[Vec<u8>], phrases: &[NearPhrase], i_phrase: usize) -> i32 {
+    let p = &phrases[i_phrase];
+    let mut n_occ = 0;
+    let mut ii = 0i64;
+    while ii < doc.len() as i64 + 1 - p.tokens.len() as i64 {
+        if nm_phrase_match(p, doc, ii as usize)
+            && nm_near_chain(1, doc, ii, phrases, i_phrase)
+            && nm_near_chain(-1, doc, ii, phrases, i_phrase)
+        {
+            n_occ += 1;
+        }
+        ii += 1;
+    }
+    n_occ
+}
+
+/// The counting of `fts3_near_match_cmd` (fts3_test.c:146): per-phrase match counts.
+pub fn fts3_near_match_counts(doc: &[Vec<u8>], phrases: &[NearPhrase]) -> Vec<i32> {
+    (0..phrases.len()).map(|i| nm_match_count(doc, phrases, i)).collect()
+}
+
+/// `testTokenizerModule` (fts3_test.c:340-480): ASCII letters only, lower-cased unless the
+/// language id is odd; a language id of 100 or more is an error.
+struct TestTokenizerModule;
+struct TestTokenizer;
+struct TestTokenizerCursor {
+    input: Vec<u8>,
+    i_input: usize,
+    i_token: i32,
+    i_langid: i32,
+}
+
+impl TokenizerModule for TestTokenizerModule {
+    fn create(&self, _args: &[String]) -> Result<Arc<dyn Tokenizer>> {
+        Ok(Arc::new(TestTokenizer))
+    }
+}
+
+impl Tokenizer for TestTokenizer {
+    fn open(&self, input: &[u8]) -> Result<Box<dyn TokenizerCursor + '_>> {
+        Ok(Box::new(TestTokenizerCursor { input: input.to_vec(), i_input: 0, i_token: 0, i_langid: 0 }))
+    }
+    fn version(&self) -> i32 {
+        1
+    }
+}
+
+impl TokenizerCursor for TestTokenizerCursor {
+    /// `testTokenizerNext`
+    fn next(&mut self) -> Result<Option<Token>> {
+        let n = self.input.len();
+        let mut p = self.i_input;
+        while p < n && !self.input[p].is_ascii_alphabetic() {
+            p += 1;
+        }
+        if p == n {
+            return Ok(None);
+        }
+        let start = p;
+        while p < n && self.input[p].is_ascii_alphabetic() {
+            p += 1;
+        }
+        let text: Vec<u8> = if self.i_langid & 1 != 0 {
+            self.input[start..p].to_vec()
+        } else {
+            self.input[start..p].iter().map(|c| c.to_ascii_lowercase()).collect()
+        };
+        self.i_token += 1;
+        self.i_input = p;
+        Ok(Some(Token { text, start, end: p, position: self.i_token }))
+    }
+    /// `testTokenizerLanguage`
+    fn set_languageid(&mut self, langid: i32) -> Result<()> {
+        self.i_langid = langid;
+        if langid >= 100 {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        }
+        Ok(())
+    }
+}
+
+/// `fts3_test_tokenizer_cmd` (fts3_test.c:495): the blob of the pointer to the test module.
+pub fn fts3_test_tokenizer_blob() -> Vec<u8> {
+    static MODULE: std::sync::OnceLock<Arc<dyn TokenizerModule>> = std::sync::OnceLock::new();
+    let m = MODULE.get_or_init(|| Arc::new(TestTokenizerModule));
+    TokenizerRegistry::module_handle(m).to_vec()
 }

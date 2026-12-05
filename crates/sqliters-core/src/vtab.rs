@@ -257,6 +257,9 @@ pub struct VTabRegistry {
     retired: Vec<ConnectedVTabEntry>,
     /// Last [`ConnectedVTabEntry::instance_id`] handed out.
     next_instance_id: u64,
+    /// `db->pVtabCtx`: the virtual tables whose constructor (`xCreate`/`xConnect`) is running,
+    /// as `(database, table)`.
+    constructing: Vec<(String, String)>,
     /// The statement whose execution is running, by handle, or the program a prepare is
     /// building (see `note_stmt_ref`, `begin_program`).
     current_stmt: Option<u64>,
@@ -344,6 +347,7 @@ impl VTabRegistry {
             next_tx_seq: 0,
             retired: Vec::new(),
             next_instance_id: 0,
+            constructing: Vec::new(),
             current_stmt: None,
             next_program_token: 0,
             stmt_instances: HashMap::new(),
@@ -353,11 +357,16 @@ impl VTabRegistry {
             internal_sql_depth: 0,
             shadow_scratch: Vec::new(),
         };
-        // sqlite3BuiltinExtensions: sqlite3Fts3Init comes before sqlite3Fts5Init
-        let (fts3, fts4) = sqliters_ext::Fts3Module::pair_with(Arc::clone(&fts3_tokenizers));
-        reg.register_module(Arc::new(fts3));
-        reg.register_module(Arc::new(fts4));
-        reg.register_module(Arc::new(sqliters_ext::Fts4AuxModule::new(Arc::clone(&fts3_tokenizers))));
+        if sqliters_types::fts3_enabled() {
+            // sqlite3BuiltinExtensions: sqlite3Fts3Init comes before sqlite3Fts5Init
+            let (fts3, fts4) = sqliters_ext::Fts3Module::pair_with(Arc::clone(&fts3_tokenizers));
+            reg.register_module(Arc::new(fts3));
+            reg.register_module(Arc::new(fts4));
+            reg.register_module(Arc::new(sqliters_ext::Fts4AuxModule::new(Arc::clone(&fts3_tokenizers))));
+            // sqlite3Fts3Init: fts4term (SQLITE_TEST) comes first, fts3tokenize before fts4aux
+            reg.register_module(Arc::new(sqliters_ext::Fts3TokModule::new(Arc::clone(&fts3_tokenizers))));
+            reg.register_module(Arc::new(sqliters_ext::Fts4TermModule::new(Arc::clone(&fts3_tokenizers))));
+        }
         reg.register_module(Arc::new(Fts5Module::new(Arc::clone(&fts5_aux))));
         reg.register_module(Arc::new(Fts5VocabModule::new(fts5_aux)));
         reg.register_module(Arc::new(RTreeModule::new_f32()));
@@ -447,6 +456,24 @@ impl VTabRegistry {
     }
 
     /// Looks up an already-registered module without lazy `pragma_*` registration.
+    /// `vtabCallConstructor` (vtab.c:741): "Check that the virtual-table is not already being
+    /// initialized"; otherwise the table joins `db->pVtabCtx` until [`Self::end_construct`].
+    pub(crate) fn begin_construct(&mut self, db: &str, table: &str) -> Result<()> {
+        if self.constructing.iter().any(|(d, t)| d.eq_ignore_ascii_case(db) && t.eq_ignore_ascii_case(table)) {
+            return Err(SqliteError::new(
+                ErrorCode::Locked,
+                format!("vtable constructor called recursively: {table}"),
+            ));
+        }
+        self.constructing.push((db.to_owned(), table.to_owned()));
+        Ok(())
+    }
+
+    /// Leaves `db->pVtabCtx` (`db->pVtabCtx = sCtx.pPrior`).
+    pub(crate) fn end_construct(&mut self) {
+        self.constructing.pop();
+    }
+
     pub fn get_module(&self, name: &str) -> Option<Arc<dyn VirtualTableModule>> {
         if !name.bytes().any(|b| b.is_ascii_uppercase()) {
             return self.modules.get(name).map(|module| Arc::clone(&module.implementation));
@@ -1475,7 +1502,11 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
+        // (a module's statement is stepped inside the calling statement: OP_Init traces it as
+        // "-- <sql>", vdbe.c "db->nVdbeExec>1")
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let r = crate::vtab_sql::execute_internal_vtab_sql(self.ctx, sql, params);
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
         self.nested(r)
     }
 
@@ -1593,13 +1624,25 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.execute_sql(sql, params)
     }
 
+    fn execute_sql_counted_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<usize> {
+        let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
+        self.execute_sql_counted(sql, params)
+    }
+
     fn query_sql_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
         let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
         self.query_sql(sql, params)
     }
 
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let result = crate::vtab_sql::query_internal_vtab_sql(self.ctx, sql, params);
+        if let Ok(rows) = &result {
+            for _ in rows {
+                crate::vdbe_host::nested_trace_row(self.ctx, &trace, sql)?;
+            }
+        }
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
         if let Err(error) = &result {
             self.note_pragma_schema_error(sql, error, PRAGMA_SQL_PREFIX.len());
         }
@@ -1747,12 +1790,14 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql_counted(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let r = crate::vtab_sql::execute_internal_vtab_sql_counted_mode(
             self.ctx,
             sql,
             params,
             self.ordinary_counted_sql,
         );
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
         self.nested(r)
     }
 
@@ -1892,7 +1937,8 @@ pub fn ensure_vtab_connected(
                     format!("no such module: {}", vt_def.module_name),
                 )
             })?;
-        let (vt_box, declared) = {
+        ctx.db_set.vtab_registry_mut().begin_construct(&db_name, &vt_def.name)?;
+        let built = (|| {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &vt_def.name);
             host_ctx.module_has_update = !module.is_read_only();
             let vt_box = catch_callback_panic("vtab xConnect", || {
@@ -1903,8 +1949,10 @@ pub fn ensure_vtab_connected(
                 constructor_failed(e, &vt_def.name)
             })?;
             let declared = Arc::new(host_ctx.take_declared_schema()?);
-            (vt_box, declared)
-        };
+            Ok::<_, SqliteError>((vt_box, declared))
+        })();
+        ctx.db_set.vtab_registry_mut().end_construct();
+        let (vt_box, declared) = built?;
         let effective_risk = declared
             .config_risk_flags
             .unwrap_or_else(|| module.risk_flags());
