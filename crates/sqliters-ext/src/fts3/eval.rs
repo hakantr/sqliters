@@ -252,12 +252,19 @@ fn eval_average_docsize(tab: &mut Fts3Table, ctx: &mut dyn VTabHostContext, tree
                 p += n;
             }
         }
-        if n_doc == 0 || n_byte == 0 {
+        // fts3.c:5146 (C d0c118d): non-positive totals are corruption (a corrupt %_stat
+        // record may hold negative varints), and the average is computed in u64.
+        if n_doc <= 0 || n_byte <= 0 {
             return Err(corrupt());
         }
         tree.n_doc = n_doc;
-        let pgsz = tab.n_pgsz as i64;
-        tree.n_row_avg = (((n_byte / n_doc) + pgsz) / pgsz) as i32;
+        let pgsz = tab.n_pgsz as u64;
+        let avg = (n_byte as u64 / n_doc as u64).wrapping_add(pgsz) / pgsz;
+        let avg = avg as i32;
+        if avg <= 0 {
+            return Err(corrupt());
+        }
+        tree.n_row_avg = avg;
     }
     Ok(tree.n_row_avg)
 }
