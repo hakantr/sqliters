@@ -50,3 +50,8 @@ fn serialize_returns_null_on_a_read_error() {
 fn modeof_uri_parameter_sets_the_mode_of_a_new_database() {
     run_script("modeof.test");
 }
+
+#[test]
+fn incrblob_write_handles_respect_partial_index_columns_and_no_writer() {
+    run_script("incrblobwrite.test");
+}

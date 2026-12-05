@@ -221,7 +221,25 @@ impl Blob {
                         .any(|ic| ic.col_idx == Some(col_idx) || ic.expr.is_some())
                 })
             });
-            if is_indexed {
+            // vdbeblob.c (a837fbd): a column read by a partial index WHERE clause decides which
+            // rows belong in the index, so it cannot be changed either (blobColumnRef walk).
+            let in_partial_where = inner.db_set.slot(db_id).is_some_and(|slot| {
+                slot.schema.indexes_for_table(&tbl.name).iter().any(|idx| {
+                    idx.where_clause.as_ref().is_some_and(|w| {
+                        let mut hit = false;
+                        crate::ast_walk::walk_expr(w, &mut |e| {
+                            if let sqliters_syntax::ast::Expr::Column(c) = e {
+                                if c.column.eq_ignore_ascii_case(&canonical_col_name) {
+                                    hit = true;
+                                }
+                            }
+                            crate::ast_walk::Walk::Shallow
+                        });
+                        hit
+                    })
+                })
+            });
+            if is_indexed || in_partial_where {
                 z_fault = Some("indexed");
             }
 
@@ -343,6 +361,9 @@ impl Blob {
             inner
                 .activity
                 .start_with_instances(hid, true, true, vec![inst_id], vec![inst_id]);
+            // The blob's own program holds OP_OpenWrite P2=root P3=iDb and stays in
+            // VDBE_RUN_STATE: sqlite3VdbeOtherWriter() (OP_NoWriter, b0d4fd0) sees it.
+            inner.activity.set_write_roots(hid, vec![(db_id.index(), root_pgno)]);
         } else {
             inner
                 .activity
