@@ -125,6 +125,9 @@ struct TclIncrblobChannel {
     owner_db_id: DbId,
     pos: usize,
     eof: bool,
+    /// Bytes the channel layer has fetched from the blob beyond `pos` (Tcl reads whole
+    /// buffers through `incrblobInput()`); dropped by a seek or a write.
+    rbuf: Vec<u8>,
     /// Created with TCL_WRITABLE (DB_INCRBLOB without -readonly)
     writable: bool,
 }
@@ -2214,13 +2217,24 @@ pub(crate) fn incrblob_read(
         ch.eof = true;
         avail
     };
-    let mut buf = vec![0u8; to_read];
-    if to_read > 0 {
+    // Tcl's channel layer asks the driver for a whole buffer at a time: tclsqlite.c
+    // incrblobInput() reads min(bufSize, sqlite3_blob_bytes() - iSeek) bytes, so a request
+    // can fail on bytes that lie beyond the ones asked for.
+    while ch.rbuf.len() < to_read {
+        let fetch_at = ch.pos + ch.rbuf.len();
+        let n_read = 4096.min(ch.blob.len().saturating_sub(fetch_at));
+        if n_read == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; n_read];
         ch.blob
-            .read_at(&mut buf, ch.pos)
+            .read_at(&mut chunk, fetch_at)
             .map_err(|e| incrblob_read_error(chan_id, &e))?;
-        ch.pos += to_read;
+        ch.rbuf.extend_from_slice(&chunk);
     }
+    let take = to_read.min(ch.rbuf.len());
+    let buf: Vec<u8> = ch.rbuf.drain(..take).collect();
+    ch.pos += take;
     let mut s: String = buf.into_iter().map(char::from).collect();
     if nonewline && s.ends_with('\n') {
         s.pop();
@@ -2285,6 +2299,7 @@ pub(crate) fn incrblob_gets(host: &SharedHost, chan_id: &str) -> TclResult<(Stri
     };
     let text: String = line.iter().copied().map(char::from).collect();
     ch.pos += consumed;
+    ch.rbuf.clear();
     if at_eof {
         ch.eof = true;
     }
@@ -2315,6 +2330,7 @@ pub(crate) fn incrblob_puts(
         .write_at(&raw, ch.pos)
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     ch.pos += raw.len();
+    ch.rbuf.clear();
     Ok(String::new())
 }
 
@@ -2352,6 +2368,7 @@ pub(crate) fn incrblob_seek(
         new_pos = blob_len;
     }
     ch.pos = new_pos as usize;
+    ch.rbuf.clear();
     ch.eof = false;
     Ok(String::new())
 }
@@ -10189,6 +10206,7 @@ fn db_incrblob_cmd(
             owner_db_id: db_id,
             pos: 0,
             eof: false,
+            rbuf: Vec::new(),
             writable: !readonly,
         },
     );
@@ -14293,6 +14311,7 @@ fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
             if let Some(ch) = host.borrow_mut().incrblobs.get_mut(handle.as_str()) {
                 // (Tcl_Flush + Tcl_Seek(channel, 0, SEEK_SET) on the channel first)
                 ch.pos = 0;
+                ch.rbuf.clear();
                 ch.eof = false;
                 let db = ch.owner_db_id;
                 return TestBlobCall::Done(f(&mut ch.blob), Some(db));
@@ -14385,7 +14404,11 @@ fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
                     }
                     TestBlobCall::Done(Err(e), db) => {
                         if let Some(db) = db {
-                            let msg = if cmd == "sqlite3_blob_reopen" { e.message.clone() } else { e.code.as_str().to_string() };
+                            // (blobReadWriteRetry: sqlite3ErrorWithMsg(db, rc, zErr) with the text of
+                            // blobSeekToRow(); every other failure is sqlite3Error(db, rc))
+                            let seek_msg = e.message.starts_with("no such rowid: ")
+                                || e.message.starts_with("cannot open value of type ");
+                            let msg = if cmd == "sqlite3_blob_reopen" || seek_msg { e.message.clone() } else { e.code.as_str().to_string() };
                             host.borrow_mut().set_db_error(db, e.code as i32, e.extended_code, msg);
                         }
                         Err(TclControl::Error(err_name(&host.borrow(), db, &e)))

@@ -4673,13 +4673,23 @@ impl Connection {
         };
         bt.begin_read()?;
         let sz_page = bt.pager().page_size() as usize;
+        let lock_byte_page = bt.pager().lock_byte_page();
         let mut out = vec![0u8; sz_page * usize::try_from(n_page).unwrap_or(0)];
         for pgno in 1..=n_page {
             let at = sz_page * (pgno as usize - 1);
-            // (a page that cannot be read is left as zeros)
-            if let Ok(page) = bt.pager_mut().read_page(pgno as u32) {
-                let n = page.len().min(sz_page);
-                out[at..at + n].copy_from_slice(&page[..n]);
+            match bt.pager_mut().read_page(pgno as u32) {
+                Ok(page) => {
+                    let n = page.len().min(sz_page);
+                    out[at..at + n].copy_from_slice(&page[..n]);
+                }
+                // "else if( pgno==PENDING_BYTE/szPage+1 ){ memset(pTo, 0, szPage); }" (trunk
+                // 3e97799): only the lock-byte page may be left as zeros
+                Err(_) if pgno as u32 == lock_byte_page => {}
+                // "else{ sqlite3_free(pOut); pOut = 0; nPage = 0; }": an I/O error gives NULL
+                Err(_) => {
+                    let _ = bt.end_read_if_unused();
+                    return Ok(None);
+                }
             }
         }
         let _ = bt.end_read_if_unused();

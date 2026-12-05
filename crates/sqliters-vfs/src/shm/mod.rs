@@ -908,9 +908,16 @@ impl WalShm {
             .lock_slot(conn_id, WAL_WRITE_LOCK, ShmLockKind::Shared)
         {
             Ok(()) => {
+                // trunk 9a9446f (wal.c:2788): "Retry the header now that the WRITE_LOCK is
+                // held. If it still fails, the header really is corrupt and recovery is
+                // required. Otherwise, continue with the now valid header."
+                let retry = self.try_read_header_and_ckpt_info_internal();
                 self.backend
                     .unlock_slot(conn_id, WAL_WRITE_LOCK, ShmLockKind::Shared)?;
-                Ok(ReadonlyHeaderProbe::ReadonlyRecovery)
+                match retry? {
+                    Some((hdr, ckpt)) => Ok(ReadonlyHeaderProbe::HeaderNowValid(hdr, ckpt)),
+                    None => Ok(ReadonlyHeaderProbe::ReadonlyRecovery),
+                }
             }
             Err(e) if e.code == ErrorCode::Busy => self.probe_recover_lock_internal(conn_id),
             Err(other) => Err(other),

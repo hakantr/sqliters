@@ -1,0 +1,64 @@
+# Trunk 3e97799 (memdb.c sqlite3_serialize): "Or return NULL if there is an OOM or I/O
+# error" - a page of a file-backed database that cannot be read gives no serialization
+# instead of a zero-filled page.  Checked against the C testfixture built from trunk.
+if {[info exists ::env(SQLITE_TESTDIR)]} {
+  set testdir $::env(SQLITE_TESTDIR)
+} else {
+  set testdir [file dirname $argv0]
+}
+source $testdir/tester.tcl
+set testprefix serializeio
+ifcapable !deserialize { finish_test ; return }
+db close
+forcedelete test.db
+sqlite3 db test.db
+db eval {
+  PRAGMA page_size=1024;
+  CREATE TABLE t(a);
+  INSERT INTO t VALUES(zeroblob(5000));
+}
+db close
+
+sqlite3 db test.db
+do_test 1.0 { db eval {PRAGMA page_count} } {6}
+do_test 1.1 { string length [db serialize main] } {6144}
+db close
+sqlite3 db test.db
+db eval {PRAGMA mmap_size=0; SELECT count(*) FROM sqlite_schema}
+set ::sqlite_io_error_pending 5
+do_test 1.2 { string length [db serialize main] } {0}
+set ::sqlite_io_error_pending 0
+set ::sqlite_io_error_persist 0
+set ::sqlite_io_error_hit 0
+db close
+finish_test ; return }
+db close
+forcedelete test.db
+sqlite3 db test.db
+db eval {
+  PRAGMA page_size=1024;
+  CREATE TABLE t(a);
+  INSERT INTO t VALUES(zeroblob(5000));
+}
+db close
+
+testvfs tvfs
+tvfs filter xRead
+set ::failat -1
+proc rcb {method file args} {
+  if {$::failat>0 && [incr ::failat -1]==0} { return SQLITE_IOERR }
+  return SQLITE_OK
+}
+tvfs script rcb
+sqlite3 db test.db -vfs tvfs
+do_test 1.0 { db eval {PRAGMA page_count} } {6}
+do_test 1.1 { string length [db serialize main] } {6144}
+db close
+sqlite3 db test.db -vfs tvfs
+db eval {PRAGMA mmap_size=0; SELECT count(*) FROM sqlite_schema}
+set ::failat 3
+do_test 1.2 { string length [db serialize main] } {0}
+set ::failat -1
+db close
+tvfs delete
+finish_test

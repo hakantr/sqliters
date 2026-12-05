@@ -4,7 +4,7 @@
 //! the same order, reporting with the message texts of C SQLite so that both engines flag the
 //! same files with the same words.
 
-use sqliters_types::{Pgno, Result, get_varint};
+use sqliters_types::{ErrorCode, Pgno, Result, SqliteError, extended, get_varint};
 
 use crate::{BTCURSOR_MAX_DEPTH, Btree, PtrmapType, ptrmap_pageno};
 
@@ -73,6 +73,8 @@ struct IntegrityCk<'a> {
     pg_ref: Vec<u8>,
     /// Errors that may still be reported (`mxErr`); the analysis stops at zero.
     mx_err: usize,
+    /// `pCheck->rc==SQLITE_NOMEM`, recorded by `checkOom()`.
+    oom: bool,
     messages: Vec<String>,
     pfx: Prefix,
     v0: u32,
@@ -280,6 +282,16 @@ impl IntegrityCk<'_> {
         self.messages.push(msg);
     }
 
+    /// `checkOom(pCheck, rc)` (btree.c:10646, trunk 3d0c703 and 19093c0): "Record an OOM error
+    /// during integrity_check if rc is SQLITE_NOMEM or SQLITE_IOERR_NOMEM", so that the
+    /// failed page read is not reported as corruption. It stops the analysis.
+    fn check_oom(&mut self, err: &SqliteError) {
+        if err.code == ErrorCode::NoMem || err.extended_code == extended::SQLITE_IOERR_NOMEM {
+            self.oom = true;
+            self.mx_err = 0;
+        }
+    }
+
     fn is_referenced(&self, pg: Pgno) -> bool {
         self.pg_ref[(pg / 8) as usize] & (1 << (pg & 7)) != 0
     }
@@ -320,7 +332,10 @@ impl IntegrityCk<'_> {
                     ));
                 }
             }
-            Err(_) => self.append_msg(format_args!("Failed to read ptrmap key={child}")),
+            Err(e) => {
+                self.check_oom(&e);
+                self.append_msg(format_args!("Failed to read ptrmap key={child}"));
+            }
         }
     }
 
@@ -341,8 +356,9 @@ impl IntegrityCk<'_> {
                 buf.clear();
                 match self.counted_page_into(i_page, &mut buf) {
                     Ok(()) => {}
-                    Err(_) => {
+                    Err(e) => {
                         self.list_buf = buf;
+                        self.check_oom(&e);
                         self.append_msg(format_args!("failed to get page {i_page}"));
                         break;
                     }
@@ -372,7 +388,8 @@ impl IntegrityCk<'_> {
                 let mut one = Vec::new();
                 let next = match self.counted_page_into(i_page, &mut one) {
                     Ok(()) => get4(&one, 0),
-                    Err(_) => {
+                    Err(e) => {
+                        self.check_oom(&e);
                         self.append_msg(format_args!("failed to get page {i_page}"));
                         break;
                     }
@@ -470,6 +487,7 @@ impl IntegrityCk<'_> {
                 data.resize(len.max(usable as usize) + PAGE_PAD, 0);
             }
             Err(e) => {
+                self.check_oom(&e);
                 self.append_msg(format_args!(
                     "unable to get the page. error code={}",
                     e.extended_code
@@ -734,6 +752,7 @@ impl Btree {
             n_ck_page,
             pg_ref: vec![0u8; (n_ck_page / 8) as usize + 1],
             mx_err,
+            oom: false,
             messages: Vec::new(),
             pfx: Prefix::None,
             v0: 0,
@@ -819,6 +838,10 @@ impl Btree {
             }
         }
 
+        // "return sCheck.rc;" (checkOom set it to SQLITE_NOMEM)
+        if ck.oom {
+            return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()));
+        }
         Ok(IntegrityReport {
             messages: ck.messages,
             row_counts,
