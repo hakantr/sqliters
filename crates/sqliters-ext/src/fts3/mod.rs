@@ -547,7 +547,9 @@ impl Fts3Vtab {
             params[0] = ap_val[3 + n].clone();
         }
         let sql = format!("INSERT INTO {} VALUES({})", p.tbl("content"), p.z_write_exprlist);
-        ctx.execute_sql_counted(&sql, &params)?;
+        // fts3SqlStmt/sqlite3_reset: only the result code is handed on, the message of the
+        // inner statement is not (the outer statement reports sqlite3ErrStr(rc))
+        ctx.execute_sql_counted(&sql, &params).map_err(bare_rc)?;
         Ok(ctx.last_insert_rowid())
     }
 
