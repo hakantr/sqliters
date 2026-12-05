@@ -1868,6 +1868,8 @@ impl VdbeHost for WriteHost<'_, '_> {
         match e.module_name.to_ascii_lowercase().as_str() {
             "fts5" => !e.declared.hidden_cols.get(i_col).copied().unwrap_or(true),
             "geopoly" => i_col == 0,
+            // rtreeColumn (rtree.c:1812, C f1196b5): "if( sqlite3_vtab_nochange(ctx) ) return"
+            "rtree" | "rtree_i32" => i_col == 0,
             _ => false,
         }
     }
