@@ -66,26 +66,7 @@ struct DbpageTable {
 }
 
 impl DbpageTable {
-    fn fail(&mut self, z_err: &str) -> SqliteError {
-        // update_fail: "pTab->pgnoTrunc = 0; ... return SQLITE_ERROR"
-        self.pgno_trunc = 0;
-        SqliteError::new(ErrorCode::Error, z_err)
-    }
-}
-
-/// `sqlite3_value_type(v)==SQLITE_NULL`
-fn is_null(v: Option<&Value>) -> bool {
-    v.is_none_or(Value::is_null)
-}
-
-/// `sqlite3_value_int64(v)`
-fn int64(v: Option<&Value>) -> i64 {
-    v.map_or(0, Value::to_integer_lossy)
-}
-
-impl VirtualTable for DbpageTable {
-    /// `dbpageBestIndex()`
-    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+    fn best_index_impl(&self, info: &mut VTabIndexInfo, mut calls: Option<&mut dyn sqliters_types::VTabIndexInfoCalls>) -> Result<()> {
         let mut i_plan = 0i32;
         // "If there is a schema= constraint, it must be honored. Report a ridiculously large
         // estimated cost if the schema= constraint is unavailable"
@@ -95,6 +76,13 @@ impl VirtualTable for DbpageTable {
                 continue;
             }
             if p.op != VTabConstraintOp::Eq {
+                continue;
+            }
+            // 11f44a0: schema names are matched without regard to case, so the constraint can
+            // only be used if its collation is BINARY or NOCASE; otherwise it is left for
+            // SQLite to evaluate.
+            let z_coll = calls.as_mut().map_or_else(|| "BINARY".to_owned(), |c| c.collation(i));
+            if !z_coll.eq_ignore_ascii_case("BINARY") && !z_coll.eq_ignore_ascii_case("NOCASE") {
                 continue;
             }
             if !p.usable {
@@ -128,6 +116,34 @@ impl VirtualTable for DbpageTable {
             info.order_by_consumed = true;
         }
         Ok(())
+    }
+
+
+    fn fail(&mut self, z_err: &str) -> SqliteError {
+        // update_fail: "pTab->pgnoTrunc = 0; ... return SQLITE_ERROR"
+        self.pgno_trunc = 0;
+        SqliteError::new(ErrorCode::Error, z_err)
+    }
+}
+
+/// `sqlite3_value_type(v)==SQLITE_NULL`
+fn is_null(v: Option<&Value>) -> bool {
+    v.is_none_or(Value::is_null)
+}
+
+/// `sqlite3_value_int64(v)`
+fn int64(v: Option<&Value>) -> i64 {
+    v.map_or(0, Value::to_integer_lossy)
+}
+
+impl VirtualTable for DbpageTable {
+    /// `dbpageBestIndex()`
+    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        self.best_index_impl(info, None)
+    }
+
+    fn best_index_calls(&self, info: &mut VTabIndexInfo, calls: &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()> {
+        self.best_index_impl(info, Some(calls))
     }
 
     /// `dbpageOpen()`

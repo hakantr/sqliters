@@ -2153,6 +2153,13 @@ pub fn sqlite3_where_right_join_loop(p: &mut Parse, w: &mut WhereInfo, i_level: 
     let tab = p.src(tab_list).a[i_from].p_s_tab;
     let mut m_all: Bitmask = 0;
 
+    if p.within_rj_subrtn >= 100 {
+        // This limit --------------^^^ is based on an historical assert(). It is not
+        // compile-time or run-time configurable. (5fcc3da: checked before anything is
+        // allocated, so that nothing leaks.)
+        p.error_msg("too many RIGHT JOINs");
+        return;
+    }
     let name = p.tab(tab).z_name.clone();
     sqlite3_vdbe_explain(p, true, format!("RIGHT-JOIN {name}"));
     // (sqlite3VdbeNoJumpsOutsideSubrtn(): a SQLITE_DEBUG check)
@@ -2206,12 +2213,6 @@ pub fn sqlite3_where_right_join_loop(p: &mut Parse, w: &mut WhereInfo, i_level: 
     let mut item = p.src(tab_list).a[i_from].clone();
     item.jointype = 0;
     let from = p.new_src(SrcList { a: vec![item] });
-    if p.within_rj_subrtn >= 100 {
-        // This limit --------------^^^ is somewhat arbitrary. Its purpose is to prevent
-        // runaway code generation.
-        p.error_msg("too many RIGHT JOINs");
-        return;
-    }
     p.within_rj_subrtn += 1;
     let sub = sqlite3_where_begin(p, from, sub_where, ExprListId::NULL, ExprListId::NULL, SelectId::NULL, WHERE_RIGHT_JOIN as u16, 0);
     if let Some(sub_w) = sub {
