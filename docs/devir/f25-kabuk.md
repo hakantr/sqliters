@@ -209,3 +209,31 @@ select/trigger/alter...) ve `ajan-f25-e-4` (314 dosya: vtab*/fts5*/rtree*, SAVEP
 749 başarısız aynı; rtree.test, reprepare, altermalloc*, vtab_err, rtree3 taban çizgiyle aynı). `cargo test -p sqliters-core -p sqliters-codegen
 -p sqliters-vdbe`: d20-cargo-fails'teki 9 başarısızlık, yeni yok. Tam `cargo test --workspace` koşulmadı. fts5ac ve rtreedoc3 (tabanda timeout) koşulmadı.
 Arka plan işi kalmadı. Yardımcı betik: scratchpad/ajan-f25/dd.sh (derle + ölü fonksiyon silme döngüsü).
+
+## Oturum 5 (f-serisi)
+
+Commitler (dal `f25-kabuk`, 5e1cbd54 sonrası):
+- `245a8ebc` V1 süre dolumunda `is_main_rowid_view_update` özel durumu silindi (C `sqlite3Step` vdbeapi.c:848-870 tür ayırmaz; kol yalnız
+  makine programı olmayan UPDATE içindi, böyle UPDATE kalmadı). V1 süre dolumunun öteki sezgisel bayrakları (`c_v1_*`, lib.rs ~12900) duruyor;
+  C'ye göre yeniden yazımı yapılmadı.
+- `671dbb5b` Eski yürütücü ve `engine.rs`/`compiler.rs`/`window.rs`/`dml_c.rs` çözüldü (~31k satır silindi): rustc'nin ulaşılamaz saydığı her şey
+  (deldead döngüsü), statik canlı ama dinamik ölü kökler elle (`FkSuspects.list` + `verify_fk_suspects`, `select_uses_temp_sort_by_plan` /
+  EQP-AST, `OptMaskGuard`, `MixedIndexWrite` yönlendirmesi, ölü alanlar). Canlı yardımcılar rolle adlanan modüllere: `stmt_class.rs`,
+  `lease_roots.rs`, `vtab_sql.rs` (modül içi SQL, `NestedScopedSql`), `vtab_calls.rs`, `journal.rs`, `txn.rs` (+fk_constraint_err, trace_subprogram),
+  `ast_util.rs`/`ast_walk.rs`/`ast_window.rs` (eski compiler/dml_c/window). **engine.rs ve compiler.rs artık yok.** `docs/tasarim/y13-yeniden-giris.md` eklendi.
+  DİKKAT: `db_set.rs::take_window_sort_reserve_fault` `test-diagnostics` özelliğinde kullanılıyor; `#[cfg_attr(..allow(dead_code))]` ile korunuyor
+  (deldead özellik kapalı derlemede siler; her döngüden sonra `cargo build --workspace --all-targets` ile doğrulayın).
+- `a67ed39c` Koordinatör önceliği 1: VACUUM INTO sonrası kaynak okuma işlemi açık kalıyordu (DETACH "locked"); `sqlite3VdbeHalt` gibi
+  deyim sonunda otomatik işlem bitirme (lib.rs Vacuum kolu).
+- `9204dcca` Öncelik 2: `group51` testi C'nin metnine ("file is not a database"; geçerli dolu db için "output file already exists").
+- `2ebfa913` Öncelik 3: VACUUM `end_of_vacuum` `mDbFlags` geri yükleme (`schema_changed_in_tx`); başarısız VACUUM sonrası RollbackAll şemayı
+  hemen yeniden yüklüyor, sıcak günlük erken kurtarılıyordu.
+- Y-14 kalanı: backup.c:512-522 (`pgszSrc<pgszDest`) yeni sonun ötesindeki eski sayfalar commit'te yazılıyor (`commit_phase_one`, pending_byte_copy).
+  Kalan fark: büyüyen imajda (4096->1024, çok veri) ana dosyaya 2..139. sayfalar iki kez yazılıyor (önbellek taşması + commit; C 1061, Rust 1199).
+  vacuum3'ün kendi PRAGMA dizisiyle okuma farkı (1270/969) yeniden ölçülmedi.
+
+Doğrulama: `cargo test --test phase4_trigger_gate --test phase1_autovacuum_ptrmap --test bulgular_regressions` (PATH'e target/sqlite-ref/cbin) geçiyor;
+`cargo test -p sqliters-pager` geçiyor; `cargo build --workspace --all-targets` temiz. Tcl: bkz. aşağıdaki sonuç satırı.
+
+Kalan: (1) Tcl geniş koşu sonucu ve `cargo test --workspace` d22 tabanıyla; (2) lib.rs içindeki V1 sezgisel bayrakları; (3) büyüyen imaj çift yazım;
+(4) Y-13 uygulaması karar bekliyor (tasarım notu); (5) lib.rs'te "engine" geçen eski yorumlar/alan adları (`engine_tracker`, `ran_on_engine`, ...).
