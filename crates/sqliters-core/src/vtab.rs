@@ -240,6 +240,9 @@ pub struct VTabRegistry {
     /// and keeps, e.g. fts5's and rtree's), with the key of the connection state they were
     /// coded in ([`crate::cgen::nested_prepare_key`]).
     module_programs: HashMap<String, (u64, Arc<sqliters_vdbe::vdbeaux::Program>)>,
+    /// The machine of each kept program, reset and reused by the next call (C: the kept
+    /// statement's `Vdbe`, `sqlite3_reset()` then `sqlite3_step()`).
+    module_vms: HashMap<String, sqliters_vdbe::vdbe::Vdbe>,
     fts5_aux: Arc<Fts5AuxRegistry>,
     /// Recycled name buffer for [`Self::take_active_tx_vtabs`] (carries no state).
     tx_names_scratch: Vec<(u64, u64, String, String)>,
@@ -290,14 +293,28 @@ impl VTabRegistry {
     /// Forgets the kept program of module statement `sql`.
     pub(crate) fn forget_module_program(&mut self, sql: &str) {
         self.module_programs.remove(sql);
+        self.module_vms.remove(sql);
     }
 
     /// Keeps the program of module statement `sql`.
     pub(crate) fn keep_module_program(&mut self, sql: &str, key: u64, program: Arc<sqliters_vdbe::vdbeaux::Program>) {
         if self.module_programs.len() >= 256 && !self.module_programs.contains_key(sql) {
             self.module_programs.clear();
+            self.module_vms.clear();
         }
+        self.module_vms.remove(sql);
         self.module_programs.insert(sql.to_owned(), (key, program));
+    }
+
+    /// The kept machine of module statement `sql` (taken; [`Self::put_module_vm`] returns it).
+    pub(crate) fn take_module_vm(&mut self, sql: &str) -> Option<sqliters_vdbe::vdbe::Vdbe> {
+        self.module_vms.remove(sql)
+    }
+
+    pub(crate) fn put_module_vm(&mut self, sql: &str, vm: sqliters_vdbe::vdbe::Vdbe) {
+        if self.module_programs.contains_key(sql) {
+            self.module_vms.insert(sql.to_owned(), vm);
+        }
     }
 }
 
@@ -317,6 +334,7 @@ impl VTabRegistry {
             connected: HashMap::new(),
             sub_sql_cache: HashMap::new(),
             module_programs: HashMap::new(),
+            module_vms: HashMap::new(),
             fts5_aux: Arc::clone(&fts5_aux),
             tx_names_scratch: Vec::new(),
             next_tx_seq: 0,
@@ -1689,7 +1707,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         col_idx: usize,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        crate::engine::shadow_blob_get_direct(
+        crate::shadow_blob::shadow_blob_get(
             self.ctx,
             self.db_name,
             shadow_table,
@@ -1746,7 +1764,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         col_idx: usize,
         out: &mut [u8],
     ) -> Result<sqliters_types::ShadowBlobRead> {
-        crate::engine::shadow_blob_read_direct(
+        crate::shadow_blob::shadow_blob_read(
             self.ctx,
             self.db_name,
             shadow_table,
@@ -1767,7 +1785,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         data: &[u8],
     ) -> Result<bool> {
         self.refuse_write_after_corruption(false)?;
-        let r = crate::engine::shadow_blob_write_direct(
+        let r = crate::shadow_blob::shadow_blob_write(
             self.ctx,
             self.db_name,
             shadow_table,

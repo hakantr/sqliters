@@ -19,6 +19,7 @@ pub(crate) mod engine;
 pub mod execution_context;
 pub mod misc_ext;
 pub mod schema;
+pub(crate) mod shadow_blob;
 pub mod trigger;
 mod truth_is;
 pub(crate) mod vdbe_host;

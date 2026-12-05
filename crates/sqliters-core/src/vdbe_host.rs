@@ -3090,6 +3090,39 @@ fn run_module_statement_once(
             prog
         }
     };
+    run_module_program(ctx, prog, sql, params)
+}
+
+/// The module statement `sql` as the module kept it: its program is run again when nothing
+/// that would expire C's statement changed (no parse, no prepare). `None`: nothing is kept
+/// for the current state, the caller prepares it.
+pub(crate) fn run_kept_module_statement(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
+    let key = {
+        let ctx = &*ctx;
+        crate::cgen::nested_prepare_key(
+            &crate::cgen::DbState::of_ctx(ctx), ctx.current_functions, ctx.collations, *ctx.schema_generation,
+        )
+    };
+    let prog = ctx.db_set.vtab_registry().module_program(sql, key)?;
+    for _ in 0..crate::SQLITE_MAX_SCHEMA_RETRY {
+        match run_module_program(ctx, Arc::clone(&prog), sql, params) {
+            Some(Err(e)) if e.code == ErrorCode::Schema => return None,
+            r => return r,
+        }
+    }
+    None
+}
+
+fn run_module_program(
+    ctx: &mut ExecContext<'_>,
+    prog: Arc<Program>,
+    sql: &str,
+    params: &[Value],
+) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
     let encoding = ctx.encoding();
     // sqlite3CodeVerifySchema(pParse, 1): a statement that verifies the TEMP schema (its
     // OP_Transaction on database 1) opens the TEMP database while it is prepared
@@ -3130,7 +3163,10 @@ fn run_module_statement_once(
             }
         }
     }
-    let mut vm = Vdbe::new(prog);
+    let mut vm = match ctx.db_set.vtab_registry_mut().take_module_vm(sql) {
+        Some(vm) => vm,
+        None => Vdbe::new(prog),
+    };
     vm.rewind();
     for (index, value) in params.iter().enumerate() {
         vm.bind(index + 1, value);
@@ -3154,7 +3190,11 @@ fn run_module_statement_once(
     {
         host.ctx.db_set.vtab_registry_mut().forget_module_program(sql);
     }
-    Some(result.map(|rows| (rows, vm.n_change as u64)))
+    let n_change = vm.n_change as u64;
+    if result.is_ok() {
+        host.ctx.db_set.vtab_registry_mut().put_module_vm(sql, vm);
+    }
+    Some(result.map(|rows| (rows, n_change)))
 }
 
 /// Ends the statement transactions [`run_module_statement`] opened.
