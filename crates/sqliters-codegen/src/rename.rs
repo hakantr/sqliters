@@ -1078,7 +1078,6 @@ pub fn sqlite_rename_test(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
         p.db.flags &= !(SQLITE_DqsDML | SQLITE_DqsDDL);
     }
     let mut rc = rename_parse_sql(&mut p, z_db, b_temp);
-    p.db.flags = flags;
     if rc == SQLITE_OK {
         if !is_legacy && p.p_new_table.nn() && p.tab(p.p_new_table).is_view() {
             let nc = p.new_nc(NameContext::default());
@@ -1101,6 +1100,8 @@ pub fn sqlite_rename_test(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
             }
         }
     }
+    // 49ddb71: the flags (DQS) stay off while the view and trigger are resolved above.
+    p.db.flags = flags;
     if let Some(why) = p.unsupported {
         return FuncOutcome::Unsupported(why);
     }
