@@ -238,6 +238,18 @@ pub trait VTabHostContext {
         table_name: &str,
         f: &mut dyn FnMut(&mut dyn VTabHostContext) -> Result<()>,
     ) -> Result<()>;
+    /// `sqlite3_table_column_metadata(db, zDb, zTable, zColumn, &zType, 0, 0, &bPk, 0)`: the
+    /// declared type and PRIMARY KEY flag of a column of an ordinary table or virtual table
+    /// (`db` `None`: every schema, in the usual order). A missing table or column (or a view)
+    /// is SQLITE_ERROR.
+    fn table_column_metadata(
+        &mut self,
+        _db: Option<&str>,
+        _table: &str,
+        _column: &str,
+    ) -> Result<(Option<String>, bool)> {
+        Err(SqliteError::new(ErrorCode::Error, "table_column_metadata is not available"))
+    }
     /// Executes an internal SQL statement within the active connection/transaction context.
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize>;
     /// Executes an internal SQL query within the active connection/transaction context and returns all rows.

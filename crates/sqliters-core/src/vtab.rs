@@ -1643,6 +1643,16 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.query_sql(sql, params)
     }
 
+    fn table_column_metadata(
+        &mut self,
+        db: Option<&str>,
+        table: &str,
+        column: &str,
+    ) -> Result<(Option<String>, bool)> {
+        let m = crate::table_column_metadata_in(&self.ctx.db_set, db, table, Some(column))?;
+        Ok((m.data_type, m.primary_key))
+    }
+
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let result = crate::vtab_sql::query_internal_vtab_sql(self.ctx, sql, params);

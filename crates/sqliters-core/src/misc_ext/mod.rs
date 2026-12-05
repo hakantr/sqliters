@@ -15,3 +15,4 @@ pub mod totype;
 pub mod optname;
 pub mod dbdata;
 pub mod recover;
+pub mod unionvtab;
