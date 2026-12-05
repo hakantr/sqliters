@@ -595,14 +595,52 @@ pub fn find_table_interior_child(
     Ok((lo, child))
 }
 
-/// Like [`find_table_interior_child`], but checks the rightmost divider key first in O(1)
-/// so monotonic right-edge `INSERT`s descend without O(log N) binary search, returning `(idx, child_pgno, n_cell)`.
+/// The binary search of `sqlite3BtreeTableMoveto` on one page (btree.c: `lwr = 0; upr = nCell-1;
+/// idx = upr>>(1-biasRight)`, then `idx = (lwr+upr)>>1` after each probe): returns `(lwr, found)`,
+/// the cell holding `rowid` or the slot where the search ends (the child of an interior page,
+/// the place of a new cell on a leaf). `key_at(idx)` reads the key of cell `idx`; only the cells
+/// C probes are read, so a damaged page fails at the same cell.
+pub(crate) fn c_table_probe(
+    n_cell: usize,
+    bias_right: bool,
+    rowid: i64,
+    mut key_at: impl FnMut(usize) -> Result<i64>,
+) -> Result<(usize, bool)> {
+    if n_cell == 0 {
+        return Ok((0, false));
+    }
+    let mut lwr = 0isize;
+    let mut upr = n_cell as isize - 1;
+    let mut idx = if bias_right { upr } else { upr >> 1 };
+    loop {
+        let k = key_at(idx as usize)?;
+        if k < rowid {
+            lwr = idx + 1;
+            if lwr > upr {
+                return Ok((lwr as usize, false));
+            }
+        } else if k > rowid {
+            upr = idx - 1;
+            if lwr > upr {
+                return Ok((lwr as usize, false));
+            }
+        } else {
+            return Ok((idx as usize, true));
+        }
+        idx = (lwr + upr) >> 1;
+    }
+}
+
+/// Like [`find_table_interior_child`] but searching as `sqlite3BtreeTableMoveto` does
+/// (`bias_right`: its `biasRight`, the last divider first, for `OPFLAG_APPEND`), returning
+/// `(idx, child_pgno, n_cell)`.
 #[inline]
 pub fn find_table_interior_child_append_hint(
     pgno: Pgno,
     usable_size: u32,
     raw: &[u8],
     rowid: i64,
+    bias_right: bool,
 ) -> Result<(usize, Pgno, usize)> {
     let usable = usable_size as usize;
     let hdr_off = if pgno == 1 { DB_HEADER_SIZE } else { 0 };
@@ -626,35 +664,20 @@ pub fn find_table_interior_child_append_hint(
         return Ok((0, right_child, 0));
     }
 
-    let lp = ptr_base + 2 * (n_cell - 1);
-    let loff = u16::from_be_bytes([raw[lp], raw[lp + 1]]) as usize;
-    if loff < ptr_end || loff + 5 > usable {
-        return Err(crate::corrupt_bkpt(format!(
-            "invalid table interior cell offset {loff} on page {pgno}"
-        )));
-    }
-    let (last_key, _) = get_varint_i64(&raw[loff + 4..usable])?;
-    if last_key < rowid {
-        return Ok((n_cell, right_child, n_cell));
-    }
-
-    let mut lo = 0usize;
-    let mut hi = n_cell - 1;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let p = ptr_base + 2 * mid;
+    // sqlite3BtreeTableMoveto (btree.c): probe the last cell first when `biasRight`, else the
+    // middle one; then `idx = (lwr+upr)>>1` after every miss.
+    let (lo, _) = c_table_probe(n_cell, bias_right, rowid, |idx| {
+        let p = ptr_base + 2 * idx;
         let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
         if off < ptr_end || off + 5 > usable {
             return Err(crate::corrupt_bkpt(format!(
                 "invalid table interior cell offset {off} on page {pgno}"
             )));
         }
-        let (key, _) = get_varint_i64(&raw[off + 4..usable])?;
-        if key < rowid {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+        Ok(get_varint_i64(&raw[off + 4..usable])?.0)
+    })?;
+    if lo == n_cell {
+        return Ok((n_cell, right_child, n_cell));
     }
 
     let p = ptr_base + 2 * lo;

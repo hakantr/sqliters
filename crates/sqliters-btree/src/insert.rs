@@ -85,7 +85,7 @@ fn local_len(k: &PgKind, usable: u32, n_payload: u32) -> u32 {
 }
 
 /// `sqlite3BtreeTableMoveto` on one leaf: `(idx, found)` — the cell holding `rowid`, or the
-/// index a new cell for `rowid` gets. The last cell is looked at first (appends).
+/// index a new cell for `rowid` gets. `bias_right` is `biasRight` of the C call (`OPFLAG_APPEND`).
 #[inline]
 fn table_leaf_search(
     d: &[u8],
@@ -93,6 +93,7 @@ fn table_leaf_search(
     usable: usize,
     n_cell: usize,
     rowid: i64,
+    bias_right: bool,
 ) -> Result<(usize, bool)> {
     if n_cell == 0 {
         return Ok((0, false));
@@ -119,25 +120,7 @@ fn table_leaf_search(
         };
         Ok(get_varint_i64(rest)?.0)
     };
-    let last = key_at(n_cell - 1)?;
-    if rowid > last {
-        return Ok((n_cell, false));
-    }
-    if rowid == last {
-        return Ok((n_cell - 1, true));
-    }
-    let mut lo = 0usize;
-    let mut hi = n_cell - 1;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let k = key_at(mid)?;
-        match k.cmp(&rowid) {
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-            Ordering::Equal => return Ok((mid, true)),
-        }
-    }
-    Ok((lo, false))
+    crate::page::c_table_probe(n_cell, bias_right, rowid, key_at)
 }
 
 /// `sqlite3BtreeIndexMoveto` on one index page, comparing on the raw page: `(idx, found)` —
@@ -904,13 +887,13 @@ impl Btree {
             match d[hdr] {
                 0x05 => {
                     let (i, child, _) =
-                        find_table_interior_child_append_hint(pgno, usable as u32, d, rowid)?;
+                        find_table_interior_child_append_hint(pgno, usable as u32, d, rowid, false)?;
                     cur.descend(i, child)?;
                     self.vc_move_to_child_at(vc, child, i)?;
                 }
                 0x0d => {
                     let n_cell = get2(d, hdr + 3);
-                    let (idx, found) = table_leaf_search(d, hdr, usable, n_cell, rowid)?;
+                    let (idx, found) = table_leaf_search(d, hdr, usable, n_cell, rowid, false)?;
                     // insertCell when the page has no freeblock and the gap takes the cell:
                     // `allocateSpace` answers `top - sz`.
                     let mut gap_top = 0usize;
@@ -1057,7 +1040,7 @@ impl Btree {
             if hdr + 8 + 2 * n_cell + 2 + sz > top || top > usable {
                 return Ok(false);
             }
-            let (idx, found) = table_leaf_search(d, hdr, usable, n_cell, rowid)?;
+            let (idx, found) = table_leaf_search(d, hdr, usable, n_cell, rowid, false)?;
             if found {
                 return Ok(false);
             }
@@ -2029,12 +2012,12 @@ impl Btree {
             match d[hdr] {
                 0x05 => {
                     let (i, child, _) =
-                        find_table_interior_child_append_hint(pgno, usable as u32, d, rowid)?;
+                        find_table_interior_child_append_hint(pgno, usable as u32, d, rowid, true)?;
                     cur.descend(i, child)?;
                 }
                 0x0d => {
                     let n_cell = get2(d, hdr + 3);
-                    let (idx, found) = table_leaf_search(d, hdr, usable, n_cell, rowid)?;
+                    let (idx, found) = table_leaf_search(d, hdr, usable, n_cell, rowid, true)?;
                     if found {
                         return Err(corrupt("transferred row already exists"));
                     }
