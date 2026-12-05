@@ -74,8 +74,6 @@ pub struct StmtTxTracker {
     pub(crate) add_column_virtual_type_error: Option<SqliteError>,
     /// VM step increments at each row and at completion for a buffered SELECT.
     pub(crate) buffered_scan_vm_steps: Option<Vec<u32>>,
-    /// Late `ALTER TABLE ... DROP COLUMN` failure after `bump_schema_cookie` + `reload_schema`.
-    pub(crate) late_drop_failed: Option<(SchemaInstanceId, usize, String, String, String)>,
     /// Compile-time DeferFKs for legacy FK code decisions; counters use the live flag.
     pub prepared_defer_fks: Option<bool>,
     pub(crate) prepared_function_generation: Option<u64>,

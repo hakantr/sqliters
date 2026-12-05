@@ -100,18 +100,6 @@ pub struct TempTriggerBinding {
     pub target_table_name: String,
 }
 
-/// Stale in-memory schema state left on a slot when `ALTER TABLE ... DROP COLUMN` fails
-/// inside an open transaction after `OP_ParseSchema` bumped the schema cookie and reloaded
-/// the modified table definition, followed by statement-journal rollback (`vdbeCloseStatement`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LateDropCookieAhead {
-    pub inst_id: SchemaInstanceId,
-    pub db_idx: usize,
-    pub table_name: String,
-    pub col_name: String,
-    pub post_drop_sql: String,
-}
-
 /// Default maximum page count per database (`SQLITE_MAX_PAGE_COUNT` in `sqliteLimit.h`).
 pub const SQLITE_MAX_PAGE_COUNT: u32 = 0xffff_fffe;
 
@@ -132,9 +120,6 @@ pub struct DbSlot {
     /// C's `Schema.iGeneration`: the number of times a loaded schema of this database was
     /// cleared (`sqlite3SchemaClear`); operand P4 of `OP_Transaction` in C's programs.
     pub c_generation: i32,
-    /// Monotonic counter incremented when a rolled-back late `DROP COLUMN` mutated this slot's
-    /// in-memory `Schema.iGeneration` without changing the surviving B-tree cookie.
-    pub late_drop_tx_gen: u64,
     /// C's `DB_SchemaLoaded` of this database as far as the core can tell: a statement that
     /// reads the schema was prepared since the schema was last cleared.
     pub c_loaded: bool,
@@ -429,7 +414,6 @@ pub struct DatabaseSet {
     c_case_sensitive_like: bool,
     c_prepare_unloaded: bool,
     c_cookie_ahead: Option<usize>,
-    late_drop_cookie_ahead: Option<LateDropCookieAhead>,
     /// The ALTER TABLE statement being run has rewritten the catalogue and read it again
     /// (C's `OP_ParseSchema` with P4==0, before the after-rename checks).
     pub c_alter_reparsed: bool,
@@ -493,7 +477,6 @@ impl DatabaseSet {
                 schema_instance_id: SchemaInstanceId(1),
                 reset_on_fault: false,
                 c_generation: 0,
-                late_drop_tx_gen: 0,
                 c_loaded: false,
                 c_schema_log: Vec::new(),
                 c_clear_seq: 0,
@@ -519,7 +502,6 @@ impl DatabaseSet {
                 schema_instance_id: SchemaInstanceId(2),
                 reset_on_fault: false,
                 c_generation: 0,
-                late_drop_tx_gen: 0,
                 c_loaded: false,
                 c_schema_log: Vec::new(),
                 c_clear_seq: 0,
@@ -580,7 +562,6 @@ impl DatabaseSet {
             c_case_sensitive_like: false,
             c_prepare_unloaded: false,
             c_cookie_ahead: None,
-            late_drop_cookie_ahead: None,
             c_alter_reparsed: false,
             c_alter_db: None,
             c_schema_load_failed: false,
@@ -1234,7 +1215,23 @@ impl DatabaseSet {
     /// SQLITE_SCHEMA, which resets that schema and the temp schema (`sqlite3ResetOneSchema`)
     /// before the statement is prepared again.
     pub fn c_note_cookie_ahead(&mut self, i_db: usize) {
+        // (the statement's OP_ParseSchema cleared the database's schema, `iGeneration++`: a
+        // program prepared before it fails OP_Transaction's generation check)
+        if let Some(slot) = self.slots.get_mut(i_db) {
+            slot.c_generation += 1;
+        }
         self.c_cookie_ahead = Some(i_db);
+    }
+
+    /// vdbe.c OP_Transaction, a failed cookie check: "if( db->aDb[pOp->p1].pSchema->schema_cookie
+    /// !=iMeta ){ sqlite3ResetOneSchema(db, pOp->p1); }". The in-memory cookie of the database
+    /// C has ahead of the file is one more than the file's.
+    pub fn c_op_transaction_schema_mismatch(&mut self, i_db: usize, i_meta: u32) {
+        if self.c_cookie_ahead == Some(i_db)
+            && self.slots.get(i_db).is_some_and(|s| s.schema.schema_cookie.wrapping_add(1) != i_meta)
+        {
+            self.c_apply_cookie_ahead();
+        }
     }
 
     /// The database whose in-memory schema cookie C has one ahead of the file, if any.
@@ -1280,7 +1277,6 @@ impl DatabaseSet {
     /// build.c:652–673: clearing schemas alone does not expire active VDBEs.
     pub fn c_clear_all_schemas(&mut self) {
         self.c_cookie_ahead = None;
-        self.late_drop_cookie_ahead = None;
         for slot in &mut self.slots {
             slot.c_clear_schema();
         }
@@ -1305,39 +1301,6 @@ impl DatabaseSet {
                 slot.c_clear_schema();
             }
         }
-    }
-
-    /// Records stale in-memory schema state left on `state.db_idx` after a late `DROP COLUMN`
-    /// statement-journal rollback inside an open transaction.
-    pub fn set_late_drop_cookie_ahead(&mut self, state: LateDropCookieAhead) {
-        if let Some(slot) = self.slots.get_mut(state.db_idx)
-            && slot.schema_instance_id == state.inst_id
-        {
-            slot.late_drop_tx_gen = slot.late_drop_tx_gen.wrapping_add(1);
-            slot.c_generation += 1;
-        }
-        self.late_drop_cookie_ahead = Some(state);
-    }
-
-    /// Active stale late-`DROP COLUMN` state, if its database slot is still attached and open.
-    pub fn late_drop_cookie_ahead(&self) -> Option<&LateDropCookieAhead> {
-        let state = self.late_drop_cookie_ahead.as_ref()?;
-        self.slots
-            .get(state.db_idx)
-            .filter(|s| s.schema_instance_id == state.inst_id && s.btree.is_some())
-            .map(|_| state)
-    }
-
-    /// Clears stale late-`DROP COLUMN` state (`sqlite3ResetOneSchema` on cookie mismatch).
-    pub fn clear_late_drop_cookie_ahead(&mut self) -> Option<LateDropCookieAhead> {
-        let state = self.late_drop_cookie_ahead.take()?;
-        if let Some(slot) = self.slots.get_mut(state.db_idx)
-            && slot.schema_instance_id == state.inst_id
-        {
-            slot.late_drop_tx_gen = slot.late_drop_tx_gen.wrapping_add(1);
-        }
-        self.c_reparse_schema(state.db_idx);
-        Some(state)
     }
 
     /// The running ALTER TABLE has reached its `OP_ParseSchema` (P4==0, `renameReloadSchema`):
@@ -2437,7 +2400,6 @@ impl DatabaseSet {
             schema,
             schema_instance_id: instance_id,
             c_generation: 0,
-            late_drop_tx_gen: 0,
             c_loaded: false,
             c_schema_log: Vec::new(),
             c_clear_seq: 0,

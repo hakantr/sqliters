@@ -2368,15 +2368,6 @@ impl ConnectionInner {
             .collect()
     }
 
-    fn snapshot_late_drop_gens(&self) -> Vec<(SchemaInstanceId, u64)> {
-        self.db_set
-            .slots()
-            .iter()
-            .filter(|s| s.btree.is_some())
-            .map(|s| (s.schema_instance_id, s.late_drop_tx_gen))
-            .collect()
-    }
-
     fn restore_schemas_snapshot(&mut self, prev: &[(SchemaInstanceId, Schema)]) {
         for slot in self.db_set.slots_mut() {
             if let Some((_, saved)) = prev
@@ -2441,17 +2432,10 @@ impl ConnectionInner {
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
         let mut any_changed = false;
         let slot_cnt = self.db_set.slot_count();
-        let late_ahead_slot = self
-            .db_set
-            .late_drop_cookie_ahead()
-            .map(|ld| (ld.db_idx, ld.inst_id));
         // prepare.c:459–478: main first, attached databases in reverse order,
         // then TEMP. This also determines which schema error is reported first.
         for idx in std::iter::once(0).chain((1..slot_cnt).rev()) {
             let inst_id = self.db_set.slots()[idx].schema_instance_id;
-            if late_ahead_slot == Some((idx, inst_id)) {
-                continue;
-            }
             let already_loaded = self.db_set.slots()[idx].schema.loaded;
             // prepare.c:325–330 -> callback.c:181–188: initializing main's
             // recorded encoding expires pending statements even if the encoding
@@ -2594,14 +2578,7 @@ impl ConnectionInner {
         let mut temp_cookie_changed = false;
         // The same sqlite3Init order applies when transactions are already open.
         let slot_cnt = self.db_set.slot_count();
-        let late_ahead_slot = self
-            .db_set
-            .late_drop_cookie_ahead()
-            .map(|ld| (ld.db_idx, ld.inst_id));
         for idx in std::iter::once(0).chain((1..slot_cnt).rev()) {
-            if late_ahead_slot == Some((idx, self.db_set.slots()[idx].schema_instance_id)) {
-                continue;
-            }
             // prepare.c sqlite3InitOne(): main sets ENC(db) until it is fixed; any other
             // database (and main once DBFLAG_EncodingFixed is set) must use ENC(db)
             let enc_fixed = idx != 0 || self.db_set.c_encoding_fixed();
@@ -7717,7 +7694,6 @@ pub struct Statement {
     compiled_advisory_expire_generation: u64,
     compiled_c_expire_seq: u64,
     compiled_slot_cookies: Vec<(SchemaInstanceId, u32)>,
-    compiled_late_drop_gens: Vec<(SchemaInstanceId, u64)>,
     op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
     c_small_int_bind_mask: u32,
@@ -10462,67 +10438,6 @@ impl Statement {
         let result = if inner.default_interrupt_pending(shared) {
             cgen::c_prepare_while_interrupted(inner, sql)
                 .and_then(|_deferred_connect| Self::compile_in_session(shared, inner, sql, mode))
-        } else if let Some(ld) = inner.db_set.late_drop_cookie_ahead().cloned() {
-            // Temporarily expose C's stale post-reload `pSchema` (`schema_cookie = C + 1` and
-            // dropped column absent) for prepare, then restore the B-tree-consistent schema.
-            let mut saved: Option<(usize, schema::ColumnSchema, String, u32)> = None;
-            if let Some(slot) = inner.db_set.slots_mut().get_mut(ld.db_idx)
-                && slot.schema_instance_id == ld.inst_id
-            {
-                let old_cookie = slot.schema.schema_cookie;
-                slot.schema.schema_cookie = old_cookie.wrapping_add(1);
-                if let Some(tbl) = slot
-                    .schema
-                    .tables
-                    .iter_mut()
-                    .find(|t| t.name.eq_ignore_ascii_case(&ld.table_name))
-                    && let Some(cidx) = tbl
-                        .columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(&ld.col_name))
-                {
-                    let removed = tbl.columns.remove(cidx);
-                    let old_sql = std::mem::replace(&mut tbl.raw_sql, ld.post_drop_sql.clone());
-                    saved = Some((cidx, removed, old_sql, old_cookie));
-                } else {
-                    saved = None;
-                }
-            }
-            let first = Self::compile_in_session(shared, inner, sql, mode);
-            if let Some(slot) = inner.db_set.slots_mut().get_mut(ld.db_idx)
-                && slot.schema_instance_id == ld.inst_id
-            {
-                if let Some((cidx, removed, old_sql, old_cookie)) = saved {
-                    slot.schema.schema_cookie = old_cookie;
-                    if let Some(tbl) = slot
-                        .schema
-                        .tables
-                        .iter_mut()
-                        .find(|t| t.name.eq_ignore_ascii_case(&ld.table_name))
-                    {
-                        tbl.raw_sql = old_sql;
-                        if cidx <= tbl.columns.len()
-                            && !tbl
-                                .columns
-                                .iter()
-                                .any(|c| c.name.eq_ignore_ascii_case(&removed.name))
-                        {
-                            tbl.columns.insert(cidx, removed);
-                        }
-                    }
-                } else {
-                    slot.schema.schema_cookie = slot.schema.schema_cookie.wrapping_sub(1);
-                }
-            }
-            match first {
-                Err(e) if e.code == ErrorCode::Error && !cgen::is_explain(sql) => {
-                    // prepare.c `schemaIsValid` + `sqlite3LockAndPrepare`: on prepare error when
-                    // the in-memory cookie differs from B-tree cookie, reset the stale schema and retry.
-                    inner.db_set.clear_late_drop_cookie_ahead();
-                    Self::compile_in_session(shared, inner, sql, mode)
-                }
-                other => other,
-            }
         } else {
             match Self::compile_in_session(shared, inner, sql, mode) {
                 // sqlite3Prepare(): "if( pParse->checkSchema && db->init.busy==0 ){
@@ -10822,13 +10737,6 @@ impl Statement {
         let c_reads_schema = needs_schema || journal_mode_schema
             || stmt_opt.as_ref().is_some_and(crate::stmt_class::c_pragma_reads_schema);
         let c_first_load = c_reads_schema && inner.db_set.c_any_schema_unloaded();
-        if needs_schema
-            && !matches!(stmt_opt, Some(Stmt::Explain { .. } | Stmt::AttachDatabase { .. }))
-        {
-            // ATTACH prepares against the schema without an OP_Transaction cookie check.
-            // EXPLAIN only lists the program and leaves the cookie state pending.
-            inner.db_set.c_apply_cookie_ahead();
-        }
         if c_reads_schema {
             // sqlite3Pragma opens an explicitly named TEMP Btree before
             // sqlite3ReadSchema initializes the TEMP schema's cache setting.
@@ -11197,7 +11105,6 @@ impl Statement {
             compiled_advisory_expire_generation: inner.advisory_expire_generation,
             compiled_c_expire_seq: inner.db_set.c_expire_seq(),
             compiled_slot_cookies: inner.snapshot_slot_cookies(),
-            compiled_late_drop_gens: inner.snapshot_late_drop_gens(),
             op_transaction_db_mask,
             compiled_read_schemas,
             c_small_int_bind_mask,
@@ -11980,48 +11887,8 @@ impl Statement {
         })
     }
 
-    fn late_drop_gen_changed(&self, inner: &ConnectionInner) -> bool {
-        if self.compiled_late_drop_gens.is_empty() {
-            return false;
-        }
-        for &(inst, compiled_gen) in &self.compiled_late_drop_gens {
-            let Some((idx, slot)) = inner
-                .db_set
-                .slots()
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.schema_instance_id == inst && s.btree.is_some())
-            else {
-                continue;
-            };
-            if let Some(mask) = self.op_transaction_db_mask
-                && (mask & (1u32.checked_shl(idx as u32).unwrap_or(0))) == 0
-            {
-                continue;
-            }
-            if slot.late_drop_tx_gen != compiled_gen {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn touches_late_drop_ahead(&self, inner: &ConnectionInner) -> bool {
-        let Some(ld) = inner.db_set.late_drop_cookie_ahead() else {
-            return false;
-        };
-        let bit = 1u32.checked_shl(ld.db_idx as u32).unwrap_or(0);
-        match self.op_transaction_db_mask {
-            Some(mask) => (mask & bit) != 0,
-            None => self.requires_schema,
-        }
-    }
-
     #[inline]
     fn slot_cookies_changed(&self, inner: &ConnectionInner) -> bool {
-        if self.late_drop_gen_changed(inner) {
-            return true;
-        }
         if let Some(schemas) = self.compiled_read_schemas {
             return schemas.changed(&inner.db_set);
         }
@@ -12339,7 +12206,6 @@ impl Statement {
             self.compiled_advisory_expire_generation = inner.advisory_expire_generation;
             self.compiled_c_expire_seq = inner.db_set.c_expire_seq();
             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
-            self.compiled_late_drop_gens = inner.snapshot_late_drop_gens();
             self.expired = false;
             self.c_write_expired_by_binding = false;
             if !self.needs_reprepare(inner) {
@@ -12759,17 +12625,10 @@ impl Statement {
         if is_advisory_expired
             || (self.category != Some(StmtCategory::Control) && self.needs_reprepare(inner))
         {
-            let late_drop_op_tx = !is_advisory_expired
-                && self.compiled_c_expire_seq == inner.db_set.c_expire_seq()
-                && (self.touches_late_drop_ahead(inner) || self.late_drop_gen_changed(inner));
-            if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
-                // `OP_Transaction` detected `C + 1 != C` and called `sqlite3ResetOneSchema`.
-                inner.db_set.clear_late_drop_cookie_ahead();
-            }
             let expired_before_run = is_advisory_expired
                 || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
-                || !self.slot_cookies_changed(inner) && !late_drop_op_tx;
-            if self.mode == PrepareMode::V1 && (expired_before_run || late_drop_op_tx) {
+                || !self.slot_cookies_changed(inner);
+            if self.mode == PrepareMode::V1 && expired_before_run {
                 // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
                 // SQLITE_SCHEMA, no statement runs)
                 self.c_v1_expired_before_run = expired_before_run;
@@ -12782,10 +12641,6 @@ impl Statement {
                 self.lifecycle = StatementLifecycle::Halted {
                     last_error: Some(err.clone()),
                 };
-                if late_drop_op_tx {
-                    // OP_Transaction ran (`pc>=0`): the step reports the generic error
-                    return Err(err);
-                }
                 // vdbeapi.c:795-810: an expired statement returns before it ran (`p->pc` -1)
                 // and leaves the connection's error alone; sqlite3_reset and sqlite3_finalize
                 // return `p->rc` (SQLITE_SCHEMA) without moving anything to the connection.
@@ -13945,11 +13800,6 @@ impl Statement {
                     };
 
                     if self.needs_reprepare(inner) {
-                        let late_drop_op_tx = self.touches_late_drop_ahead(inner)
-                            || self.late_drop_gen_changed(inner);
-                        if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
-                            inner.db_set.clear_late_drop_cookie_ahead();
-                        }
                         if self.mode == PrepareMode::V1 {
                             cleanup_unstarted_write(inner);
                             let err =
@@ -13957,11 +13807,6 @@ impl Statement {
                             self.lifecycle = StatementLifecycle::Halted {
                                 last_error: Some(err.clone()),
                             };
-                            if late_drop_op_tx {
-                                self.expired = true;
-                                inner.c_connection_diagnostic_code = ErrorCode::Error;
-                                return Err(inner.legacy_c_step_error());
-                            }
                             if temp_cookie_changed && db_id == DatabaseId::TEMP
                                 && self.stmt.as_ref().is_some_and(creates_temp_table)
                             {
@@ -14032,22 +13877,12 @@ impl Statement {
                         return Err(e);
                     }
                     if self.needs_reprepare(inner) {
-                        let late_drop_op_tx = self.touches_late_drop_ahead(inner)
-                            || self.late_drop_gen_changed(inner);
-                        if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
-                            inner.db_set.clear_late_drop_cookie_ahead();
-                        }
                         if self.mode == PrepareMode::V1 {
                             let err =
                                 SqliteError::new(ErrorCode::Schema, "database schema has changed");
                             self.lifecycle = StatementLifecycle::Halted {
                                 last_error: Some(err.clone()),
                             };
-                            if late_drop_op_tx {
-                                self.expired = true;
-                                inner.c_connection_diagnostic_code = ErrorCode::Error;
-                                return Err(inner.legacy_c_step_error());
-                            }
                             return Err(err);
                         }
                         if let Err(e) = self.reprepare_in_open_tx(inner) {
@@ -14309,7 +14144,6 @@ impl Statement {
                             self.compiled_schema_generation = inner.schema_generation;
                             self.compiled_v1_expire_generation = inner.v1_expire_generation;
                             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
-                            self.compiled_late_drop_gens = inner.snapshot_late_drop_gens();
                         }
 
                         if let Some(mut vm) = parked_vm {
@@ -14393,28 +14227,6 @@ impl Statement {
                         });
                         let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                         *step_cnt = step_cnt.wrapping_add(executed);
-                        // C's DROP COLUMN program failed after OP_ParseSchema loaded the table
-                        // without the column: the late DROP COLUMN state of the core's
-                        // ALTER (see `DatabaseSet::set_late_drop_cookie_ahead`)
-                        if machine_write_used
-                            && stmt_tx.late_drop_failed.is_none()
-                            && let Some(Stmt::AlterTable {
-                                table,
-                                action: sqliters_syntax::AlterTableAction::DropColumn(col),
-                            }) = self.stmt.as_ref()
-                            && let Some(&i_db) = stmt_tx.c_parsed_schema_dbs.iter().find(|&&i| i != 1)
-                                .or(stmt_tx.c_parsed_schema_dbs.first())
-                            && let Some(post_sql) = stmt_tx
-                                .c_reloaded_rows
-                                .iter()
-                                .find(|(d, n, _)| *d == i_db && n.eq_ignore_ascii_case(&table.name))
-                                .and_then(|(_, _, sql)| sql.clone())
-                            && let Some(inst_id) = inner.db_set.slot(DatabaseId(i_db)).map(|s| s.schema_instance_id)
-                        {
-                            stmt_tx.late_drop_failed =
-                                Some((inst_id, i_db, table.name.clone(), col.clone(), post_sql));
-                        }
-                        let late_drop = stmt_tx.late_drop_failed.is_some();
                         let had_stmt_sp = abort_snapshot.stmt_sp_slot.is_some();
                         let mut final_err =
                             inner.abort_write_statement(hid, &err, abort_snapshot, shared);
@@ -14423,7 +14235,6 @@ impl Statement {
                         // the file until the next cookie check (vdbeCloseStatement restores
                         // no schema)
                         if machine_write_used
-                            && !late_drop
                             && had_stmt_sp
                             && !inner.is_autocommit()
                             && final_err.conflict_effect == ConflictResolutionEffect::Abort
@@ -14431,25 +14242,6 @@ impl Statement {
                                 .or(stmt_tx.c_parsed_schema_dbs.first())
                         {
                             inner.db_set.c_note_cookie_ahead(i_db);
-                        }
-                        if let Some((inst_id, db_idx, table_name, col_name, post_drop_sql)) =
-                            stmt_tx.late_drop_failed.take()
-                            && had_stmt_sp
-                            && final_err.conflict_effect == ConflictResolutionEffect::Abort
-                        {
-                            // Keep unrelated databases unaffected; scope cookie-ahead + generation
-                            // strictly to `db_idx` (`vdbeCloseStatement` rollback).
-                            inner.schema_generation = schema_gen_before;
-                            inner.v1_expire_generation = v1_expire_gen_before;
-                            inner.db_set.set_late_drop_cookie_ahead(
-                                db_set::LateDropCookieAhead {
-                                    inst_id,
-                                    db_idx,
-                                    table_name,
-                                    col_name,
-                                    post_drop_sql,
-                                },
-                            );
                         }
                         if let Some(mut vm) = parked_vm {
                             if err.code != ErrorCode::Interrupt
