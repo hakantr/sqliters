@@ -819,7 +819,6 @@ pub struct SchemaData {
     pub triggers: Vec<TriggerSchema>,
     pub schema_cookie: u32,
     pub loaded: bool,
-    pub had_pages: bool,
     /// The rows of `sqlite_stat1` (tbl, idx, stat) in the order `sqlite3AnalysisLoad()` reads
     /// them, as last read by [`Schema::reload_stat1`]: C's code generator (the port) loads
     /// its statistics from them with C's `analysisLoader()`.
@@ -1046,9 +1045,8 @@ impl Schema {
 
     /// Ensures `self` matches the on-disk `schema_cookie` and page presence inside an active read/write transaction.
     pub fn ensure_fresh_in_tx(&mut self, btree: &mut Btree) -> Result<()> {
-        let has_pages = btree.pager().page_count() > 0;
         let cur_cookie = btree.pager().header().schema_cookie;
-        if !self.loaded || self.had_pages != has_pages || self.schema_cookie != cur_cookie {
+        if !self.loaded || self.schema_cookie != cur_cookie {
             *self = Self::load(btree)?;
         }
         Ok(())
@@ -1061,9 +1059,8 @@ impl Schema {
         btree: &mut Btree,
         db_schema_name: &str,
     ) -> Result<()> {
-        let has_pages = btree.pager().page_count() > 0;
         let cur_cookie = btree.pager().header().schema_cookie;
-        if !self.loaded || self.had_pages != has_pages || self.schema_cookie != cur_cookie {
+        if !self.loaded || self.schema_cookie != cur_cookie {
             *self = Self::load_for_schema(btree, Some(db_schema_name))?;
         }
         Ok(())
@@ -1102,7 +1099,6 @@ impl Schema {
                 triggers: Vec::new(),
                 schema_cookie: btree.pager().header().schema_cookie,
                 loaded: true,
-                had_pages: false,
                 stat1_rows: Vec::new(),
                 c_collation_entries: Vec::new(),
             }))
@@ -1197,7 +1193,6 @@ impl Schema {
         // (what a full load of the schema records: the cookie, and that the file has pages -
         // a first table may have been created in an empty database)
         self.schema_cookie = btree.pager().header().schema_cookie;
-        self.had_pages = btree.pager().page_count() > 0;
         self.loaded = true;
         Ok(true)
     }
@@ -1883,7 +1878,6 @@ impl Schema {
             triggers,
             schema_cookie: btree.pager().header().schema_cookie,
             loaded: true,
-            had_pages: true,
             stat1_rows: Vec::new(),
             c_collation_entries,
         });
