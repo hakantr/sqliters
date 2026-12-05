@@ -237,6 +237,18 @@ pub fn memdebug_fail(delay: i64, repeat: i64) -> (i64, i64) {
     seen
 }
 
+/// The process-wide configuration back to the start-up state: no armed fault, no heap limits,
+/// no `SQLITE_CONFIG_PAGECACHE` slots, memory statistics on (what a fresh testfixture process
+/// has; `sqlite3_shutdown()` + `sqlite3_initialize()` of a script that changed it).
+pub fn reset_config() {
+    memdebug_fail(-1, 0);
+    HARD_LIMIT.store(0, Ordering::Relaxed);
+    SOFT_LIMIT.store(0, Ordering::Relaxed);
+    NEARLY_FULL.store(false, Ordering::Relaxed);
+    MEMSTATUS.store(true, Ordering::Relaxed);
+    config_pagecache(0, 0);
+}
+
 /// `faultsimPending()`: successes before the next failure, -1 when none is scheduled.
 pub fn memdebug_pending() -> i64 {
     let f = FAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

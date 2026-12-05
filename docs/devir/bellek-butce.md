@@ -34,6 +34,41 @@ Madde 4 (testfixture): `cargo build -p sqliters-tcltest --bins` ile `testfixture
 
 Performans (debug ikilileri, aynı zaman penceresinde sıralı çiftler, 3 tekrar): select4 0.40-0.49 s ↔ 0.40-0.46 s; index 1.65-1.72 ↔ 1.69-1.73; orderby1 3.26-3.31 ↔ 3.28-3.44. Fark gürültü içinde (<3%). Release ölçümü yapılmadı (benchmarks/ yazma izni yok): MakeRecord/Concat/Copy'de her çağrıda kapasite değişince 2-3 atomik işlem eklendi; insert yoğun iş yükünde release'te ölçülmeli.
 
+## 3. oturum (bellek-butce, üçüncü ajan)
+
+| Commit | İş | Etki |
+|---|---|---|
+| f43f3700 | `sqlite3_bind_zeroblob` artık `MEM_Zero` + `nZero` tutuyor: `Statement.param_zero` (params yuvası boş blob), `Vdbe::bind_zeroblob` (`sqlite3VdbeMemSetZeroBlob`), `expand_sql` "zeroblob(N)" yazıyor (vdbetrace.c); eski yürütücü hâlâ açılmış bayt alıyor | zeroblob-7.5 geçti |
+| e56b414a | `OP_Insert` `nZero`'yu b-tree'ye veriyor (`Btree::bc_set_zero` → `fill_in_cell`, `fill_overflow_chain`, `replace_cell`, `overwrite_cell` sıfır kuyruğunu doğrudan sayfaya yazıyor); `expand_blob_unbudgeted` OP_Insert'ten kalktı. `zeroblob.test` kalıcı kaydı silindi (geriye kalan 12 başarısızlık eksik test komutları: `sqlite3_bind_zeroblob64`, `test_zeroblob`, incrblob) | 14 deyimlik zeroblob betiği C ile bayt bayt aynı veritabanı |
+| 098de538 | Sıralayıcı: `list.aMemory` (init: pgsz, büyüme: 2x .. mxPmaSize, NOMEM) ve `PmaDiskReader` tamponu (pgsz) bütçede; `VdbeSorter::alloc_a_memory` OP_SorterOpen'dan çağrılıyor; aMemory kipinde kayıt başına pay yok | |
+| d9f0ceff | `sqlite3_db_status(CACHE_USED)` C formülü (pager.c:6939 `sqlite3PagerMemUsed`) | dbstatus-1.1/1.2 geçiyor (dosya sonrası script-error: lookaside/schema bayt sayaçları, bellek dışı) |
+| 7c035528 | OP_Column değer kopyası `account()` (C `sqlite3VdbeMemGrow(pDest,len+2)`), taşma önbelleği `VdbeTxtBlbCache` payı (`sqlite3RCStrNew(len+3)`, NOMEM), OP_AggStep bağlamı (`sqlite3VdbeMemClearAndResize`, en az 32 bayt) | |
+| 64a587e6 | `c_write_of`: sanal tablo kurucusunun NOMEM'i artık hazırlama hatası (önce yutuluyordu → adım anında "not ported: AlterTable") | rtree3 3745/3745 |
+| 5ba19acc | sıralayıcıda aMemory kipinde boş `MemGuard` itilmiyor (RSS +9 MB / 600k kayıt) | |
+
+Alt test toplamı (201 dosya): C 769583; bellek-c2-d 51126; bellek-c3-a (bu oturumun ilk 4 adımı) 62386.
+`bellek-c3-a` karşılaştırması (`cmp2.py bellek-c2-d bellek-c3-a`): geçen sayı düşen dosya yalnızca `tkt-9d68c883` (99 → 95) ve `rtree3` (yeni enjeksiyon noktaları; sonra düzeltildi, c3-b: 3745/3745).
+
+### walvfs (madde 2): neden kötüleşti
+walvfs d19'da 32/34 idi; şimdi script-error 10/13. Neden bizim değişikliğimiz değil, Y-13 (aynı bağlantıda yeniden giren deyim): `walvfs-3.2` VFS `xWrite` geri çağrısı içinde `catchsql { SELECT hex(randomblob(4000)) }` çalıştırıyor, bu `sqlite3_memdebug_fail 1 -repeat 0` kurduktan sonra. Rust'ta deyim "reentrant call into active Connection" ile hiç koşmadığından armlı enjeksiyon tüketilmiyor; kalan ilk malloc 4.0'daki `sqlite3 db test.db`'yi düşürüyor (`TCL Error: out of memory`) ve sonraki `db` yok. d19'da `sqlite3_memdebug_fail` hiçbir şey yapmıyordu (bu yüzden 3.2 "ok" döndü). Y-13 kapanınca (yeniden giren deyim) walvfs düzelir; ayrıca bir şey yapılmadı.
+
+### tkt-9d68c883 (açık, bu işin dışında ama dosya "kötüleşmiş" görünür)
+`BEGIN; DELETE FROM t5; INSERT ...; <memdebug_fail N>; DROP TABLE t7; ROLLBACK; PRAGMA integrity_check` (auto_vacuum=2): bazı N'lerde "max rootpage (6) disagrees with header (7) / 2nd reference to page 6 / Page 7: never used". c2-d'de N=0,3; c3-a'da N=1,4..8 (enjeksiyon noktaları kaydı için dosya 99 → 95). Önceden de var: nedeni bellekten bağımsız bir deyim-geri-alma hatası (NOMEM + `uses_stmt_journal=1` (C de 1) → `SAVEPOINT_ROLLBACK` sonra tx `ROLLBACK`; autovacuum'da DROP TABLE'ın taşıdığı kök sayfa/pointer-map durumu geri alınmıyor). C'de aynı betik N>=5'te tx'i tümden geri alıyor (deyim geri alma sırasında ikinci malloc hatası: `sqlite3RollbackAll`), Rust'ta tx açık kalıyor. Yineleme: `scratchpad/bellek/t/zz_drop.test` (tclsuite ile). Önerilen: deyim savepoint'inin geri alımı sırasında NOMEM/IOERR → `sqlite3RollbackAll` (vdbeaux.c:3535-3547) ve autovacuum'da DROP TABLE'ın deyim geri alımı.
+
+### Performans (madde 4; release, fat LTO, aynı zaman penceresi, A = 774d7103 (bütçe öncesi), B = bu dal; makine yükü yüksekti: load 20-50)
+| İş yükü (3 tekrar, sırayla A/B) | A süre (s) | B süre (s) | A en yüksek RSS | B en yüksek RSS |
+|---|---|---|---|---|
+| insert: 1M satır, `INTEGER PRIMARY KEY` + `TEXT` indeksi + `randomblob(60)`, tek tx (`perf/ins.sql`) | 16.11 / 16.73 / 16.10 | 15.73 / 15.40 / 15.79 | 11.3-12.2 MB | 12.2 MB |
+| sort: 600k satırda 3 ORDER BY (`perf/sort2.sql`) | 9.14 / 9.15 / 9.19 | 9.30 / 9.34 / 9.29 | 16.6-17.1 MB | 16.8-17.6 MB |
+İlk (yük 50) paralel ölçümde insert 10.3/9.8/10.3 ↔ 10.2/9.8/9.8 idi. Fark gürültü içinde: insert B biraz hızlı, sort B ~1.5% yavaş (yük 60 altında). Bir ara sıralayıcıda aMemory kipinde kayıt başına boş `MemGuard` itildiği için sort RSS'i 16 → 27 MB çıkmıştı (düzeltildi). Betikler: `scratchpad/bellek/perf/` (ölçüm dosyaları yerelde; `benchmarks/` yazma izni yok).
+
+### Kalan kapsam (sıralı)
+- bind_text/bind_blob NOMEM'i bind anında: `Statement.params` (host) bütçesiz ve `Vdbe.a_var` kopyası adım başında bağlanıyor; C `sqlite3VdbeMemSetStr` bind anında malloc eder. Tasarım: `params` payını `MemGuard` ile tutup `a_var` kopyasını bütçesiz bağlamak (aksi halde çift sayım; OP_Variable'ın `v.clone()` kopyası da C'de `MEM_Ephem`, yani sayılmamalı). core/lib.rs'e dokunur (f25 ile çakışır): engine kaldırıldıktan sonra.
+- OP_Variable kopyası, p_cache'den dest kopyası C'de paylaşımlı (`sqlite3RCStrNew` ref sayımı), bizde kopya: bütçe C'den büyük.
+- PmaReader `records` kuyruğu ve worker `aMemory` devri (vdbesort.c:1927) bütçesiz.
+- Bağlantı düzeyi sayaç: atlandı (C'de de yok: `sqlite3_db_status` alt toplamları ayrı: LOOKASIDE/SCHEMA/STMT_USED bayt sayaçları dbstatus.test script-error'ünün nedeni).
+- User-defined aggregate bağlamı (`agg_open` core tarafı) bütçesiz; yalnız yerleşiklerin 32/40/56 baytı.
+
 ### Bir sonraki ajan için
 - Kapsam: sıralayıcı okuyucu tamponları (`PmaReader` kaydı), `vdbeSorterWrite` aMemory kipi, OP_Column taşma yükü kopyaları (C `sqlite3VdbeMemFromBtree`), OP_AggStep bağlamı (`sqlite3_aggregate_context`), bind_text/bind_blob (C: transient kopya; bugün `Vdbe::bind` hesaplıyor ama hata bildiremiyor, bayrak `exec` girişinde siliniyor), `sqlite3_db_status` (CACHE_USED), bağlantı düzeyi sayaç.
 - Eksik: `BindParam` sıfır-blob açılması ve OP_Insert'in sıfır-blob açması (btree API `nZero` almıyor): bayt farkı, kalıcı kayıt gerekçesi.
