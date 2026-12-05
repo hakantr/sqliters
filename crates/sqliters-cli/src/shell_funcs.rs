@@ -314,7 +314,7 @@ pub(crate) fn register_capable(db: &Connection, state: std::sync::Arc<std::sync:
 }
 
 /// `dualrep(X)` (shell.c.in:5426): returns X.  C returns a value that is both numeric and
-/// text at the same time; the engine's value type cannot hold both, so X is returned as is.
+/// text at the same time; the core's value type cannot hold both, so X is returned as is.
 pub(crate) fn register_dualrep(db: &Connection) -> Result<()> {
     db.create_scalar_function("dualrep", 1, FunctionFlags::NONE, |args| Ok(args[0].clone()))
 }

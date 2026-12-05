@@ -26,9 +26,6 @@ use sqliters::types::{
     Collation, ErrorCode, KeySortOrder, LockGeometry, Pgno, Result, Value, decode_record,
     encode_record, extended,
 };
-use sqliters::vdbe::{
-    DefaultVmServices, Instruction, Opcode, P4, VdbeProgram, VdbeVm, VmRuntimeContext, VmStep,
-};
 use sqliters::vfs::{LockLevel, MemoryVfs, OpenFlags, SyncFlags, Vfs, VfsFile};
 use sqliters::{Connection, StepResult};
 
@@ -1347,25 +1344,6 @@ fn test_rollback_trip_cursors_full_and_write_only_abort_rollback() {
         assert!(bt.cursor_first(ro_cur).unwrap());
         assert_eq!(bt.cursor_rowid(ro_cur).unwrap(), 1);
 
-        // Also open a `VdbeVm` paused mid-scan at `VmStep::Row`!
-        let mut prog = VdbeProgram::new();
-        prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-        prog.emit(Instruction::new(Opcode::OpenRead, 0, tbl_root as i32, 2));
-        let rew = prog.emit(Instruction::new(Opcode::Rewind, 0, 0, 0));
-        prog.emit(Instruction::new(Opcode::Rowid, 0, 1, 0));
-        prog.emit(Instruction::new(Opcode::ResultRow, 1, 1, 0));
-        prog.emit(Instruction::new(Opcode::Next, 0, (rew + 1) as i32, 0));
-        let end = prog.current_addr();
-        prog.patch_p2(rew, end);
-        prog.emit(Instruction::new(Opcode::Close, 0, 0, 0));
-        prog.emit(Instruction::new(Opcode::Halt, 0, 0, 0));
-
-        let mut vm = VdbeVm::new(prog, Vec::new(), VmRuntimeContext::default());
-        assert_eq!(
-            vm.step(&mut bt, &mut DefaultVmServices::default()).unwrap(),
-            VmStep::Row(vec![Value::Integer(1)])
-        );
-
         let ins_rec = encode_record(&[Value::Integer(999), Value::Text("uncommitted".into())]);
         bt.insert_table(tbl_root, 999, &ins_rec).unwrap();
 
@@ -1390,13 +1368,6 @@ fn test_rollback_trip_cursors_full_and_write_only_abort_rollback() {
         assert_abort_rollback(bt.cursor_is_eof(ro_cur), "cursor_is_eof");
         assert_abort_rollback(bt.cursor_first(ro_cur), "cursor_first");
         assert_abort_rollback(bt.cursor_seek_rowid(ro_cur, 1), "cursor_seek_rowid");
-
-        // Stepping the paused VM must ALSO fail with `SQLITE_ABORT_ROLLBACK` (516) and clean up its cursor!
-        let vm_err = vm
-            .step(&mut bt, &mut DefaultVmServices::default())
-            .unwrap_err();
-        assert_eq!(vm_err.code, ErrorCode::Abort);
-        assert_eq!(vm_err.extended_code, extended::SQLITE_ABORT_ROLLBACK);
 
         bt.close_cursor(ro_cur);
         assert_eq!(bt.open_cursor_count(), 0);
@@ -1466,7 +1437,7 @@ fn test_rollback_trip_cursors_full_and_write_only_abort_rollback() {
 }
 
 // ============================================================================
-// 5. Atomic `Interrupt` Hook (`Arc<AtomicBool>`) on `BtreeCursor` & `VdbeVm::step`
+// 5. Atomic `Interrupt` Hook (`Arc<AtomicBool>`) on `BtreeCursor` & `Statement::step`
 // ============================================================================
 
 #[test]
@@ -1544,7 +1515,7 @@ fn test_atomic_interrupt_hook_aborts_btree_cursor_overflow_and_vdbe_step() {
         bt.commit().unwrap();
     }
 
-    // 2. Interrupt `VdbeVm::step` / `Statement::step` mid-table-scan (e.g. `WHERE id = 999999` scanning rows)
+    // 2. Interrupt `Statement::step` mid-table-scan (e.g. `WHERE id = 999999` scanning rows)
     {
         let flag = Arc::new(AtomicBool::new(false));
         let conn = Connection::open_with_vfs(
@@ -1567,7 +1538,7 @@ fn test_atomic_interrupt_hook_aborts_btree_cursor_overflow_and_vdbe_step() {
         assert_eq!(err.code, ErrorCode::Interrupt);
         drop(stmt);
 
-        // Zero leaked cursors after interrupted `VdbeVm::step`!
+        // Zero leaked cursors after interrupted `Statement::step`!
         assert_eq!(conn.open_cursor_count_for_testing().unwrap(), 0);
 
         // Reset flag and confirm subsequent query succeeds
@@ -1591,112 +1562,6 @@ fn test_atomic_interrupt_hook_aborts_btree_cursor_overflow_and_vdbe_step() {
 
 #[test]
 fn test_zero_cursor_leak_across_done_reset_halt_error_and_statement_drop() {
-    let mut bt = Btree::open_in_memory().unwrap();
-    bt.begin_write().unwrap();
-    let tbl_root = bt.create_table().unwrap();
-    let idx_root = bt.create_index().unwrap();
-    let orders = vec![KeySortOrder::default(), KeySortOrder::default()];
-
-    for i in 1..=10i64 {
-        let rec = encode_record(&[Value::Integer(i), Value::Text(format!("u-{i}"))]);
-        bt.insert_table(tbl_root, i, &rec).unwrap();
-        let irec = encode_record(&[Value::Text(format!("u-{i}")), Value::Integer(i)]);
-        bt.insert_index(idx_root, &irec, &orders).unwrap();
-    }
-    bt.commit().unwrap();
-
-    // Build a program that opens BOTH a Table cursor (slot 0, re-opened twice to test slot replacement!)
-    // and an Index cursor (slot 1), then yields rows.
-    let mut scan_prog = VdbeProgram::new();
-    scan_prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    scan_prog.emit(Instruction::new(Opcode::OpenRead, 0, tbl_root as i32, 2));
-    // Reopen on slot 0: must close the previous CursorId!
-    scan_prog.emit(Instruction::new(Opcode::OpenRead, 0, tbl_root as i32, 2));
-    scan_prog.emit(
-        Instruction::new(Opcode::OpenReadIndex, 1, idx_root as i32, 0)
-            .with_p4(P4::key_info(orders.clone())),
-    );
-    let rew = scan_prog.emit(Instruction::new(Opcode::Rewind, 0, 0, 0));
-    scan_prog.emit(Instruction::new(Opcode::Rowid, 0, 1, 0));
-    scan_prog.emit(Instruction::new(Opcode::ResultRow, 1, 1, 0));
-    scan_prog.emit(Instruction::new(Opcode::Next, 0, (rew + 1) as i32, 0));
-    let end = scan_prog.current_addr();
-    scan_prog.patch_p2(rew, end);
-    scan_prog.emit(Instruction::new(Opcode::Halt, 0, 0, 0)); // intentionally omit explicit OP_Close to verify Halt closes cursors!
-
-    bt.begin_read().unwrap();
-    let mut vm = VdbeVm::new(scan_prog, Vec::new(), VmRuntimeContext::default());
-
-    // Case 1: Paused at `Row` -> exactly 2 cursors open (slot 0 reopen did NOT leak); early `reset_with_btree` -> 0 cursors!
-    assert_eq!(
-        vm.step(&mut bt, &mut DefaultVmServices::default()).unwrap(),
-        VmStep::Row(vec![Value::Integer(1)])
-    );
-    assert_eq!(bt.open_cursor_count(), 2);
-    vm.reset_with_btree(&mut bt);
-    assert_eq!(bt.open_cursor_count(), 0);
-
-    // Case 2: Run all the way to `VmStep::Done` -> `Halt` closes all cursors (`open_cursor_count() == 0`)!
-    let mut count = 0usize;
-    while let VmStep::Row(_) = vm.step(&mut bt, &mut DefaultVmServices::default()).unwrap() {
-        count += 1;
-    }
-    assert_eq!(count, 10);
-    assert_eq!(bt.open_cursor_count(), 0);
-    bt.commit().unwrap();
-
-    // Case 3: `Opcode::Halt` with non-zero error code (`ins.p1 != 0`) while cursors are open!
-    let mut err_prog = VdbeProgram::new();
-    err_prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    err_prog.emit(Instruction::new(Opcode::OpenRead, 0, tbl_root as i32, 2));
-    err_prog.emit(
-        Instruction::new(Opcode::OpenReadIndex, 1, idx_root as i32, 0)
-            .with_p4(P4::key_info(orders.clone())),
-    );
-    err_prog.emit(
-        Instruction::new(Opcode::Halt, extended::SQLITE_CONSTRAINT_CHECK, 0, 0)
-            .with_p4(P4::Str("CHECK constraint failed".to_owned())),
-    );
-
-    bt.begin_read().unwrap();
-    let mut err_vm = VdbeVm::new(err_prog, Vec::new(), VmRuntimeContext::default());
-    let halt_err = err_vm
-        .step(&mut bt, &mut DefaultVmServices::default())
-        .unwrap_err();
-    assert_eq!(halt_err.code, ErrorCode::Constraint);
-    assert_eq!(halt_err.extended_code, extended::SQLITE_CONSTRAINT_CHECK);
-    assert_eq!(bt.open_cursor_count(), 0);
-    bt.commit().unwrap();
-
-    // Case 4: `Opcode::IdxInsert` incremental `UNIQUE` check failure closes both temporary probe cursor AND VM cursors!
-    let mut uniq_prog = VdbeProgram::new();
-    uniq_prog.read_only = false;
-    uniq_prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    uniq_prog.emit(Instruction::new(Opcode::OpenWrite, 0, tbl_root as i32, 2));
-    uniq_prog.emit(
-        Instruction::new(Opcode::OpenWriteIndex, 1, idx_root as i32, 0)
-            .with_p4(P4::key_info(orders.clone())),
-    );
-    uniq_prog.emit(Instruction::new(Opcode::String8, 0, 1, 0).with_p4(P4::Str("u-5".to_owned())));
-    uniq_prog.emit(Instruction::new(Opcode::Integer, 999, 2, 0)); // conflicting rowid 999 != existing rowid 5!
-    uniq_prog.emit(Instruction::new(Opcode::MakeRecord, 1, 2, 3));
-    uniq_prog.emit(
-        Instruction::new(Opcode::IdxInsert, 1, 3, 0)
-            .with_p5(1)
-            .with_p4(P4::Str("UNIQUE constraint failed: idx".to_owned())),
-    );
-    uniq_prog.emit(Instruction::new(Opcode::Halt, 0, 0, 0));
-
-    bt.begin_write().unwrap();
-    let mut uniq_vm = VdbeVm::new(uniq_prog, Vec::new(), VmRuntimeContext::default());
-    let uerr = uniq_vm
-        .step(&mut bt, &mut DefaultVmServices::default())
-        .unwrap_err();
-    assert_eq!(uerr.code, ErrorCode::Constraint);
-    assert_eq!(uerr.extended_code, extended::SQLITE_CONSTRAINT_UNIQUE);
-    assert_eq!(bt.open_cursor_count(), 0);
-    bt.rollback().unwrap();
-
     // Case 5: High-level `Connection` / `Statement` early `reset()` and `drop()` mid-scan!
     let conn = Connection::open_in_memory().unwrap();
     conn.execute(
@@ -1756,33 +1621,6 @@ fn test_vdbe_delete_under_scan_cursor_and_activity_query_helpers() {
     bt.close_cursor(c1);
     bt.close_cursor(c2);
     assert!(!bt.has_open_cursors());
-
-    // Execute a `VdbeVm` program that scans `r1` and deletes EVERY row via `Opcode::Delete` (`p2 = 0`) + `Opcode::Next`!
-    // Without `SkipForward`, deleting row 1 would cause `OP_Next` to skip row 2, leaving half the rows behind!
-    let mut del_prog = VdbeProgram::new();
-    del_prog.read_only = false;
-    del_prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    del_prog.emit(Instruction::new(Opcode::OpenWrite, 0, r1 as i32, 2));
-    let rew = del_prog.emit(Instruction::new(Opcode::Rewind, 0, 0, 0));
-    del_prog.emit(Instruction::new(Opcode::Delete, 0, 0, 0).with_p5(0x02));
-    del_prog.emit(Instruction::new(Opcode::Next, 0, (rew + 1) as i32, 0));
-    let after = del_prog.current_addr();
-    del_prog.patch_p2(rew, after);
-    del_prog.emit(Instruction::new(Opcode::Close, 0, 0, 0));
-    del_prog.emit(Instruction::new(Opcode::Halt, 0, 0, 0));
-
-    let mut vm = VdbeVm::new(del_prog, Vec::new(), VmRuntimeContext::default());
-    assert_eq!(
-        vm.step(&mut bt, &mut DefaultVmServices::default()).unwrap(),
-        VmStep::Done
-    );
-    assert_eq!(vm.runtime_ctx.last_changes, 50);
-    assert_eq!(bt.scan_table(r1).unwrap().len(), 0);
-    assert_eq!(
-        bt.integrity_check(&[1, r1, r2]).unwrap(),
-        Vec::<String>::new()
-    );
-    bt.commit().unwrap();
 
     // Verify `Btree::close` clears any open cursor registrations
     bt.begin_read().unwrap();
@@ -1968,7 +1806,7 @@ fn test_index_empty_orders_insert_and_mid_scan_mutation_reseek() {
         assert_eq!(ptype, BtreePageType::IndexInterior);
     }
 
-    // Open an index cursor with `orders = Vec::new()` (matching `VdbeVm` `OpenReadIndex` with `P4::None`)
+    // Open an index cursor with `orders = Vec::new()` 
     // and mutate the index on EVERY step (deleting even `i` and inserting high keys `1000 + i`)!
     let cur = bt.open_index_cursor(idx_root, Vec::new(), false);
     let mut visited = Vec::new();
@@ -2022,31 +1860,6 @@ fn test_index_empty_orders_insert_and_mid_scan_mutation_reseek() {
     }
     assert_eq!(visited, expected);
 
-    // Also verify `VdbeVm` `OpenWriteIndex` + `OpenReadIndex` with `P4::None` (`orders = Vec::new()`)
-    let v_idx = bt.create_index().unwrap();
-    let mut wprog = VdbeProgram::new();
-    wprog.read_only = false;
-    wprog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    wprog.emit(Instruction::new(Opcode::OpenWriteIndex, 0, v_idx as i32, 0));
-    for id in 1..=5i64 {
-        wprog.emit(Instruction::new(Opcode::Integer, 42, 1, 0));
-        wprog.emit(Instruction::new(Opcode::Integer, id as i32, 2, 0));
-        wprog.emit(Instruction::new(Opcode::MakeRecord, 1, 2, 3));
-        wprog.emit(Instruction::new(Opcode::IdxInsert, 0, 3, 0));
-    }
-    wprog.emit(Instruction::new(Opcode::Close, 0, 0, 0));
-    wprog.emit(Instruction::new(Opcode::Halt, 0, 0, 0));
-    let mut wvm = VdbeVm::new(wprog, Vec::new(), VmRuntimeContext::default());
-    assert_eq!(
-        wvm.step(&mut bt, &mut DefaultVmServices::default())
-            .unwrap(),
-        VmStep::Done
-    );
-    assert_eq!(bt.scan_index(v_idx).unwrap().len(), 5);
-    assert_eq!(
-        bt.integrity_check(&[1, idx_root, v_idx]).unwrap(),
-        Vec::<String>::new()
-    );
     bt.commit().unwrap();
 }
 

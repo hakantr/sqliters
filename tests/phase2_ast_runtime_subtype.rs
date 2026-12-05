@@ -1,8 +1,8 @@
 //! Phase 2 — Step 2-A (`Adım 2-A`) Integration & C SQLite 3.54.1 Differential Suite:
-//! - **Group 46**: `ExecutionServices` & `BtreeAccess` trait boundary, standalone `VdbeVm` execution
+//! - **Group 46**: `ExecutionServices` & `BtreeAccess` trait boundary, standalone
 //!   without `Connection`, disjoint borrow composition (`&mut Btree` + `ExecutionContext`), custom
 //!   scalar functions, custom collations, progress callbacks, and interrupt propagation across both
-//!   compiled `VdbeVm` and relational interpreter paths.
+//!   statement execution.
 //! - **Group 64**: Structural `QualifiedName` & `ColumnRef` AST nodes, `ATTACH`/`DETACH` parsing and
 //!   controlled runtime diagnostics, quoted identifiers containing `.`, 1/2/3-part column & wildcard
 //!   resolution, `IN [schema.]table`, `sqlite_schema.sql` normalization parity, and DML alias vs
@@ -13,26 +13,28 @@
 //!   non-persistence, and subquery/CTE/compound boundaries differentially verified against C SQLite 3.54.1.
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
-use sqliters::btree::Btree;
 use sqliters::syntax::{
     ColumnRef, Expr, QualifiedName, ResultColumn, SelectCore, Stmt, TableOrSubquery, parse_one,
 };
 use sqliters::types::{
-    DatabaseId, ErrorCode, ExecutionServices, FunctionFlags, MAX_DB_SLOTS, Result, RuntimeValue,
-    SQLITE_MAX_ATTACHED, SqliteError, Value, decode_record, encode_record,
-    enforce_result_subtype_contract, strip_unsubscribed_subtypes,
-};
-use sqliters::vdbe::{
-    BtreeAccess, Instruction, Opcode, P4, VdbeProgram, VdbeVm, VmRuntimeContext, VmStep,
+    DatabaseId, ErrorCode, FunctionFlags, Result, RuntimeValue,
+    SqliteError, Value, decode_record, encode_record,
 };
 use sqliters::{Connection, StepResult};
+
+/// Whether `sql` ran an OP_Sort / OP_SorterSort: `sqlite3_stmt_status(SQLITE_STMTSTATUS_SORT)`
+/// of the statement after it ran to completion.
+fn uses_temp_sort(conn: &Connection, sql: &str) -> bool {
+    let mut stmt = conn.prepare(sql).unwrap();
+    while matches!(stmt.step(), Ok(StepResult::Row(_))) {}
+    stmt.stmt_status(2, false) > 0
+}
 
 /// Asserts that the single query `sql` gives the same rows on `db` as on the C shell
 /// (`sqlite3` on PATH, `target/sqlite-ref/cbin`, a fresh in-memory database). Both run
@@ -315,216 +317,6 @@ fn run_rust_script(conn: &Connection, sql: &str) -> std::result::Result<Vec<Stri
 // ============================================================================
 // Group 46: `ExecutionServices` & `BtreeAccess` Boundary Tests
 // ============================================================================
-
-struct StandaloneMockServices {
-    interrupted: bool,
-    interrupt_after_ticks: Option<usize>,
-    ticks: usize,
-    scalar_calls: Vec<String>,
-    collation_calls: usize,
-}
-
-impl StandaloneMockServices {
-    fn new() -> Self {
-        Self {
-            interrupted: false,
-            interrupt_after_ticks: None,
-            ticks: 0,
-            scalar_calls: Vec::new(),
-            collation_calls: 0,
-        }
-    }
-}
-
-impl ExecutionServices for StandaloneMockServices {
-    fn check_interrupted(&mut self) -> Result<()> {
-        if self.interrupted {
-            return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
-        }
-        Ok(())
-    }
-
-    fn tick_progress(&mut self) -> Result<()> {
-        self.ticks += 1;
-        if let Some(limit) = self.interrupt_after_ticks
-            && self.ticks >= limit
-        {
-            return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
-        }
-        Ok(())
-    }
-
-    fn call_scalar(&mut self, name: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
-        self.scalar_calls.push(name.to_owned());
-        match name {
-            "mock_tag" => {
-                let flags = FunctionFlags::DETERMINISTIC | FunctionFlags::RESULT_SUBTYPE;
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(flags, args, &mut scratch);
-                let out = RuntimeValue::with_subtype(filtered[0].value.clone(), 0x14A);
-                enforce_result_subtype_contract(name, flags, true, out)
-            }
-            "mock_inspect_sub" => {
-                let flags = FunctionFlags::DETERMINISTIC | FunctionFlags::SUBTYPE;
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(flags, args, &mut scratch);
-                let out = RuntimeValue::plain(Value::Integer(i64::from(filtered[0].subtype)));
-                enforce_result_subtype_contract(name, flags, true, out)
-            }
-            "mock_strip_sub" => {
-                let flags = FunctionFlags::DETERMINISTIC;
-                let mut scratch = Vec::new();
-                let filtered = strip_unsubscribed_subtypes(flags, args, &mut scratch);
-                let out = RuntimeValue::plain(Value::Integer(i64::from(filtered[0].subtype)));
-                enforce_result_subtype_contract(name, flags, true, out)
-            }
-            "mock_illegal_sub" => {
-                let flags = FunctionFlags::DETERMINISTIC;
-                let out = RuntimeValue::with_subtype(Value::Text("illegal".into()), 77);
-                enforce_result_subtype_contract(name, flags, true, out)
-            }
-            _ => Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("no such function: {name}"),
-            )),
-        }
-    }
-
-    fn compare_collated(
-        &mut self,
-        collation_name: &str,
-        left: &str,
-        right: &str,
-    ) -> Result<Ordering> {
-        self.collation_calls += 1;
-        if collation_name.eq_ignore_ascii_case("REV_ASCII") {
-            Ok(right.cmp(left))
-        } else {
-            Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("no such collation sequence: {collation_name}"),
-            ))
-        }
-    }
-}
-
-#[test]
-fn group46_standalone_execution_services_and_btree_access_without_connection() {
-    assert_eq!(DatabaseId::MAIN, DatabaseId(0));
-    assert_eq!(DatabaseId::TEMP, DatabaseId(1));
-    assert_eq!(SQLITE_MAX_ATTACHED, 10);
-    assert_eq!(MAX_DB_SLOTS, 12);
-
-    // 1. Standalone `BtreeAccess` routing on single `Btree`
-    let mut bt = Btree::open_in_memory().unwrap();
-    assert!(bt.btree_ref(DatabaseId::MAIN).is_ok());
-    assert!(bt.btree_mut(DatabaseId::MAIN).is_ok());
-    for slot in 1..MAX_DB_SLOTS {
-        assert!(bt.btree_ref(DatabaseId(slot)).is_err());
-        assert!(bt.btree_mut(DatabaseId(slot)).is_err());
-    }
-
-    // Seed a real table directly in `Btree` without `Connection`
-    bt.begin_write().unwrap();
-    let root = bt.create_table().unwrap();
-    bt.insert_table(root, 1, &encode_record(&[Value::Text("alpha".into())]))
-        .unwrap();
-    bt.insert_table(root, 2, &encode_record(&[Value::Text("zeta".into())]))
-        .unwrap();
-    bt.commit().unwrap();
-
-    // 2. Build a `VdbeProgram` using `DatabaseId::MAIN`, custom scalar calls, and custom collation
-    bt.begin_read().unwrap();
-    let mut prog = VdbeProgram::new();
-    prog.num_registers = 10;
-    prog.num_cursors = 1;
-    prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    prog.emit(Instruction::new(Opcode::OpenRead, 0, root as i32, 1).with_db(DatabaseId::MAIN));
-    let rew = prog.emit(Instruction::new(Opcode::Rewind, 0, 0, 0));
-    prog.emit(Instruction::new(Opcode::Column, 0, 0, 1));
-    // r2 = mock_tag(r1) -> subtype 0x4A (74)
-    prog.emit(
-        Instruction::new(Opcode::Function, 1, 0, 2).with_p4(P4::Func {
-            name: "mock_tag".into(),
-            argc: 1,
-        }),
-    );
-    // r3 = mock_inspect_sub(r2) -> 74, r4 = mock_strip_sub(r2) -> 0
-    prog.emit(
-        Instruction::new(Opcode::Function, 2, 0, 3).with_p4(P4::Func {
-            name: "mock_inspect_sub".into(),
-            argc: 1,
-        }),
-    );
-    prog.emit(
-        Instruction::new(Opcode::Function, 2, 0, 4).with_p4(P4::Func {
-            name: "mock_strip_sub".into(),
-            argc: 1,
-        }),
-    );
-    // r5 = 'beta', r6 = (r1 < r5 COLLATE REV_ASCII)
-    prog.emit(Instruction::new(Opcode::String8, 0, 5, 0).with_p4(P4::Str("beta".into())));
-    prog.emit(Instruction::new(Opcode::Lt, 1, 5, 6).with_p4(P4::Str("REV_ASCII".into())));
-    prog.emit(Instruction::new(Opcode::ResultRow, 3, 4, 0));
-    prog.emit(Instruction::new(Opcode::Next, 0, (rew + 1) as i32, 0));
-    let done_pc = prog.current_addr();
-    prog.patch_p2(rew, done_pc);
-    prog.emit(Instruction::new(Opcode::Close, 0, 0, 0));
-    prog.emit(Instruction::new(Opcode::Halt, 0, 0, 0));
-
-    let mut svc = StandaloneMockServices::new();
-    let mut vm = VdbeVm::new(prog.clone(), Vec::new(), VmRuntimeContext::default());
-    // Row 1 ("alpha"): REV_ASCII("alpha" < "beta") is false (0) because "beta" < "alpha" in reverse!
-    assert_eq!(
-        vm.step(&mut bt, &mut svc).unwrap(),
-        VmStep::Row(vec![
-            Value::Integer(74),
-            Value::Integer(0),
-            Value::Text("beta".into()),
-            Value::Integer(0),
-        ])
-    );
-    // Row 2 ("zeta"): REV_ASCII("zeta" < "beta") is true (1)!
-    assert_eq!(
-        vm.step(&mut bt, &mut svc).unwrap(),
-        VmStep::Row(vec![
-            Value::Integer(74),
-            Value::Integer(0),
-            Value::Text("beta".into()),
-            Value::Integer(1),
-        ])
-    );
-    assert_eq!(vm.step(&mut bt, &mut svc).unwrap(), VmStep::Done);
-    assert!(svc.ticks >= 12);
-    assert_eq!(svc.collation_calls, 2);
-
-    // 3. Progress-tick interrupt and strict `RESULT_SUBTYPE` rejection via `ExecutionServices`
-    let mut irq_svc = StandaloneMockServices::new();
-    irq_svc.interrupt_after_ticks = Some(3);
-    let mut irq_vm = VdbeVm::new(prog, Vec::new(), VmRuntimeContext::default());
-    let irq_err = irq_vm.step(&mut bt, &mut irq_svc).unwrap_err();
-    assert_eq!(irq_err.code, ErrorCode::Interrupt);
-
-    let mut bad_prog = VdbeProgram::new();
-    bad_prog.num_registers = 3;
-    bad_prog.emit(Instruction::new(Opcode::Init, 0, 1, 0));
-    bad_prog.emit(
-        Instruction::new(Opcode::Function, 0, 0, 1).with_p4(P4::Func {
-            name: "mock_illegal_sub".into(),
-            argc: 0,
-        }),
-    );
-    bad_prog.emit(Instruction::new(Opcode::Halt, 0, 0, 0));
-    let mut bad_vm = VdbeVm::new(bad_prog, Vec::new(), VmRuntimeContext::default());
-    let bad_err = bad_vm
-        .step(&mut bt, &mut StandaloneMockServices::new())
-        .unwrap_err();
-    assert_eq!(bad_err.code, ErrorCode::Error);
-    assert_eq!(
-        bad_err.message,
-        "misuse of sqlite3_result_subtype() by mock_illegal_sub()"
-    );
-}
 
 #[test]
 fn group46_connection_disjoint_borrows_custom_functions_collations_progress_and_interrupt() {
@@ -8314,7 +8106,7 @@ fn group64_named_collation_alias_streams_covering_index_without_callbacks() {
             "PRAGMA encoding='{encoding}'; CREATE TABLE xy(y);
              INSERT INTO xy VALUES ('one'), ('two'), ('three');"
         )).unwrap();
-        assert!(connection.select_uses_temp_sort(sql));
+        assert!(uses_temp_sort(&connection, sql));
         let collected = || connection.query(sql, &[]).unwrap().rows.iter()
             .map(|row| row.get_str(0).unwrap().to_owned()).collect::<Vec<_>>();
         assert_eq!(collected(), ["two", "three", "one"]);
@@ -8322,10 +8114,10 @@ fn group64_named_collation_alias_streams_covering_index_without_callbacks() {
 
         connection.execute(r#"CREATE INDEX xy_i2 ON xy(y COLLATE "reverse sort")"#).unwrap();
         calls.store(0, Ordering::Relaxed);
-        assert!(!connection.select_uses_temp_sort(sql));
+        assert!(!uses_temp_sort(&connection, sql));
         assert_eq!(collected(), ["two", "three", "one"]);
         assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
-        assert!(connection.select_uses_temp_sort("SELECT y AS label FROM xy ORDER BY label"));
+        assert!(uses_temp_sort(&connection, "SELECT y AS label FROM xy ORDER BY label"));
     }
 }
 
@@ -8490,13 +8282,13 @@ fn group64_inherited_application_collation_streams_forward_covering_index() {
         let read = |sql| db.query(sql, &[]).unwrap().rows.iter()
             .map(|row| row.get_str(0).unwrap().to_owned()).collect::<Vec<_>>();
 
-        assert!(db.select_uses_temp_sort(sql));
+        assert!(uses_temp_sort(&db, sql));
         assert_eq!(read(sql), ["two", "three", "one"]);
         assert!(calls.load(Ordering::Relaxed) > 0);
 
         db.execute("CREATE INDEX xy_i ON xy(x)").unwrap();
         calls.store(0, Ordering::Relaxed);
-        assert!(!db.select_uses_temp_sort(sql));
+        assert!(!uses_temp_sort(&db, sql));
         assert_eq!(read(sql), ["two", "three", "one"]);
         assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
         assert_eq!(read("SELECT x FROM xy ORDER BY x DESC"), ["one", "three", "two"]);
@@ -8534,16 +8326,16 @@ fn group64_explicit_order_application_collation_streams_forward_covering_index()
         let read = |sql| db.query(sql, &[]).unwrap().rows.iter()
             .map(|row| row.get_str(0).unwrap().to_owned()).collect::<Vec<_>>();
 
-        assert!(db.select_uses_temp_sort(sql));
+        assert!(uses_temp_sort(&db, sql));
         assert_eq!(read(sql), ["two", "three", "one"]);
         assert!(calls.load(Ordering::Relaxed) > 0);
 
         db.execute(r#"CREATE INDEX xy_i ON xy(x COLLATE "reverse sort")"#).unwrap();
         calls.store(0, Ordering::Relaxed);
-        assert!(!db.select_uses_temp_sort(sql));
+        assert!(!uses_temp_sort(&db, sql));
         assert_eq!(read(sql), ["two", "three", "one"]);
         assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
-        assert!(db.select_uses_temp_sort("SELECT x FROM xy ORDER BY x COLLATE BINARY ASC"));
+        assert!(uses_temp_sort(&db, "SELECT x FROM xy ORDER BY x COLLATE BINARY ASC"));
         assert_eq!(read("SELECT x FROM xy ORDER BY x COLLATE BINARY ASC"), ["one", "three", "two"]);
 
         let observed = Arc::clone(&calls);
@@ -8553,7 +8345,7 @@ fn group64_explicit_order_application_collation_streams_forward_covering_index()
         }).unwrap();
         db.execute(r#"REINDEX "reverse sort""#).unwrap();
         calls.store(0, Ordering::Relaxed);
-        assert!(!db.select_uses_temp_sort(sql));
+        assert!(!uses_temp_sort(&db, sql));
         assert_eq!(read(sql), ["one", "three", "two"]);
         assert_eq!(calls.load(Ordering::Relaxed), 0, "{encoding}");
         assert!(db.remove_collation("reverse sort").unwrap());
@@ -9292,7 +9084,7 @@ fn assert_temp_alias_sort_reads_covering_index_before_sorting(projection: &str, 
                             r#"SELECT {projection} COLLATE "reverse sort" AS shifted
                                FROM {source} ORDER BY {sort_key} {direction}"#
                         );
-                        assert!(db.select_uses_temp_sort(&sql));
+                        assert!(uses_temp_sort(&db, &sql));
                         let mut statement = db.prepare(&sql).unwrap();
                         for _ in 0..2 {
                             pairs.lock().unwrap().clear();
@@ -16339,7 +16131,6 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
             let mut st = db.prepare(sql).unwrap();
             for step_i in 0..3 {
                 let res = st.step().unwrap();
-                assert_eq!(st.last_execution_path(), "vdbe", "form={name} enc={enc_pragma}");
                 let rc = match res {
                     StepResult::Row(_) => 100,
                     StepResult::Done => 101,
@@ -16363,7 +16154,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
 
-    for force_engine in [false, true] {
+    for with_authorizer in [false, true] {
         for storage in ["MEMORY", "DELETE", "WAL"] {
             for (cancel_at, use_v1, outer_begin, expected_rows) in [
                 (1u32, false, false, 0i64),
@@ -16373,7 +16164,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
                 (62, false, false, 2),
                 (62, true, false, 2),
             ] {
-                let path = tmp_dir.join(format!("ret_{force_engine}_{storage}_{cancel_at}_{use_v1}_{outer_begin}.db"));
+                let path = tmp_dir.join(format!("ret_{with_authorizer}_{storage}_{cancel_at}_{use_v1}_{outer_begin}.db"));
                 let db = if storage == "MEMORY" {
                     Connection::open_in_memory().unwrap()
                 } else {
@@ -16383,7 +16174,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
                     db.execute_batch(&format!("PRAGMA journal_mode={storage};")).unwrap();
                 }
                 db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);").unwrap();
-                if force_engine {
+                if with_authorizer {
                     db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
                 }
                 if outer_begin {
@@ -16401,14 +16192,12 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
                     )
                     .unwrap();
                 }
-                let exp_path = if force_engine { "vdbe" } else { "vdbe" };
                 let mut terminal_err = None;
                 for _ in 0..3 {
                     match st.step() {
-                        Ok(StepResult::Row(_)) => assert_eq!(st.last_execution_path(), exp_path),
+                        Ok(StepResult::Row(_)) => {}
                         Ok(StepResult::Done) => panic!("expected interrupt at {cancel_at}"),
                         Err(e) => {
-                            assert_eq!(st.last_execution_path(), exp_path);
                             terminal_err = Some(e);
                             break;
                         }
@@ -16422,7 +16211,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
                 // SQLITE_INTERRUPT on a write statement rolls back any open outer transaction too.
                 assert!(db.is_autocommit());
                 let live_cnt = db.query("SELECT count(*) FROM item", &[]).unwrap().rows[0].get_i64(0).unwrap();
-                assert_eq!(live_cnt, expected_rows, "storage={storage} force_engine={force_engine} cancel={cancel_at}");
+                assert_eq!(live_cnt, expected_rows, "storage={storage} with_authorizer={with_authorizer} cancel={cancel_at}");
 
                 if storage != "MEMORY" {
                     db.try_close().unwrap();
@@ -16440,7 +16229,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
         // V2 REPREPARE counter across schema change on both `"vdbe"` and `"vdbe"`.
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);").unwrap();
-        if force_engine {
+        if with_authorizer {
             db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
         }
         let mut st = db.prepare("INSERT INTO t VALUES(?1, 'x') RETURNING id;").unwrap();
@@ -16452,7 +16241,6 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
         db.execute_batch("CREATE INDEX idx_t_v ON t(v);").unwrap();
         st.bind(1, Value::Integer(2)).unwrap();
         assert!(matches!(st.step().unwrap(), StepResult::Row(_)));
-        assert_eq!(st.last_execution_path(), if force_engine { "vdbe" } else { "vdbe" });
         assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, true), 1);
         assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_REPREPARE, false), 0);
         assert_eq!(st.step().unwrap(), StepResult::Done);
@@ -16496,7 +16284,6 @@ fn group65_engine_create_index_counts_generated_setup() {
                 assert_eq!(stmt.step().unwrap(), StepResult::Done);
                 c_at_done
             };
-            assert_eq!(stmt.last_execution_path(), "vdbe");
             let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
             assert_eq!(steps, expected, "condition={condition:?} cancel={cancel}");
             assert_eq!(callbacks.load(AtomicOrdering::SeqCst), usize::from(cancel));
@@ -16543,7 +16330,6 @@ fn group65_engine_create_index_counts_partial_scan_rows() {
                 }))).unwrap();
             }
             assert_eq!(stmt.step().unwrap(), StepResult::Done);
-            assert_eq!(stmt.last_execution_path(), "vdbe");
             let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
             assert_eq!(steps, c_steps, "filter={filter} input={input} period={period}");
             assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
@@ -16597,7 +16383,6 @@ fn group65_engine_create_index_partial_scan_cancels_at_first_next() {
         }))).unwrap();
 
         assert_eq!(stmt.step().unwrap_err().code, ErrorCode::Interrupt);
-        assert_eq!(stmt.last_execution_path(), "vdbe");
         assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), c_steps);
         assert_eq!(callbacks.load(AtomicOrdering::SeqCst), 2);
         db.progress_handler(0, None).unwrap();
@@ -16655,7 +16440,6 @@ fn group65_engine_create_index_counts_expression_scan_rows() {
                 }))).unwrap();
             }
             assert_eq!(stmt.step().unwrap(), StepResult::Done);
-            assert_eq!(stmt.last_execution_path(), "vdbe");
             let steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
             assert_eq!(steps, c_steps, "keys={index_keys} condition={condition:?} period={period}");
             assert_eq!(stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
@@ -16680,15 +16464,13 @@ fn group65_engine_create_index_counts_expression_scan_rows() {
 }
 
 #[test]
-fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
+fn group65_bea52d9_create_index_utf16_and_authorizer_parity() {
     use sqliters::AuthorizerResult;
     use sqliters::vdbe::vdbe::{SQLITE_STMTSTATUS_REPREPARE, SQLITE_STMTSTATUS_SORT, SQLITE_STMTSTATUS_VM_STEP};
 
-    let is_on = true;
-
     // 1. Verify 10 / 6 / 2 row profiles (35 / 26 / 17 callbacks, 117 / 81 / 45 VM_STEP, SORT=1;
     //    trunk C, release build)
-    //    across UTF-8, UTF-16le, and forced Engine (`authorizer`), recording actual execution path.
+    //    across UTF-8, UTF-16le, and with an authorizer.
     for (enc_pragma, force_auth) in [("", false), ("PRAGMA encoding='UTF-16le';", false), ("", true)] {
         for (rows, exp_vm, exp_cb) in [(10usize, 117u32, 35usize), (6, 81, 26), (2, 45, 17)] {
             let db = Connection::open_in_memory().unwrap();
@@ -16715,8 +16497,6 @@ fn group65_bea52d9_create_index_off_on_utf16_and_engine_parity() {
             let mut st = db.prepare("CREATE INDEX item_value ON item(value);").unwrap();
             assert_eq!(st.step().unwrap(), StepResult::Done);
             // (UTF-16 databases run on the machine too; only the authorizer keeps the engine)
-            let exp_path = if is_on && !force_auth { "vdbe" } else { "vdbe" };
-            assert_eq!(st.last_execution_path(), exp_path);
             assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false), exp_vm);
             assert_eq!(st.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
             assert_eq!(cb.load(AtomicOrdering::SeqCst), exp_cb);
@@ -16848,7 +16628,6 @@ fn group65_engine_update_returning_counts_only_selected_case_then() {
             while let StepResult::Row(row) = stmt.step().unwrap() {
                 values.push(row.get_i64(1).unwrap());
             }
-            assert_eq!(stmt.last_execution_path(), "vdbe");
             assert_eq!(values, expected);
             stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false)
         };
@@ -16883,7 +16662,6 @@ fn group65_engine_update_returning_counts_else_only_on_fallthrough() {
     while let StepResult::Row(row) = stmt.step().unwrap() {
         returned.push((row.get_i64(0).unwrap(), row.get_i64(1).unwrap()));
     }
-    assert_eq!(stmt.last_execution_path(), "vdbe");
     assert_eq!(returned, expected);
 
     // All rows pass WHERE, so only CASE result-arm counts differ from a flat loop.
@@ -16937,7 +16715,6 @@ fn group65_engine_update_returning_counts_filtered_scan_rows() {
                 StepResult::Done => break,
             }
         }
-        assert_eq!(stmt.last_execution_path(), "vdbe");
         assert_eq!(returned, expected_rows, "{sql}");
         assert_eq!(steps, expected_steps, "{sql}");
         stmt.finalize().unwrap();
@@ -16994,7 +16771,6 @@ fn group65_engine_update_returning_matches_c_over_scan_counts() {
         while let StepResult::Row(row) = stmt.step().unwrap() {
             returned.push((row.get_i64(0).unwrap(), row.get_i64(1).unwrap()));
         }
-        assert_eq!(stmt.last_execution_path(), "vdbe");
         assert_eq!(returned.len(), matched as usize);
         assert_eq!(returned, expected_returned);
         let vm_steps = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, false);
@@ -17060,7 +16836,6 @@ fn group65_engine_insert_select_returning_counts_source_scan_rows() {
                 StepResult::Done => break,
             }
         }
-        assert_eq!(stmt.last_execution_path(), "vdbe");
         assert_eq!(returned, expected_returned);
         let vm_steps = *steps.last().unwrap();
         assert_eq!(vm_steps, c_vm_steps, "visited={visited} selected={selected}");

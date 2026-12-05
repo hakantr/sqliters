@@ -579,7 +579,7 @@ impl VTabRegistry {
             .find(|e| name_eq_ignore_case(&e.db_name, db_name))
     }
 
-    /// The connected eponymous table `table_name` of any database (the engine connects an
+    /// The connected eponymous table `table_name` of any database (the core connects an
     /// eponymous table under the schema a statement names, `temp.pragma_table_info(...)`; C
     /// keeps one eponymous table per module, in main).
     pub fn get_connected_eponymous(&self, table_name: &str) -> Option<&ConnectedVTabEntry> {
@@ -1377,7 +1377,7 @@ impl CoreVTabHostContext<'_, '_, '_> {
             && self.table_name.eq_ignore_ascii_case("pragma_locking_mode")
             && self.ctx.db_set.vtab_registry().has_automatic_pragma_module(self.table_name)
             && let Some(schema) = error.message.strip_prefix("unknown database ")
-            // (C's message carries the qualifier token as written; the engine's the name)
+            // (C's message carries the qualifier token as written; the core's the name)
             && (sql == format!("{PRAGMA_SQL_PREFIX}{schema}.locking_mode")
                 || sql == format!("{PRAGMA_SQL_PREFIX}{}.locking_mode", quote_string_literal(schema)))
         {
@@ -1640,7 +1640,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     /// the nested message; a step error is the code sqlite3_finalize() returns, and the
     /// statement's message is sqlite3ErrStr() of it (the nested error stays the connection's,
     /// `StmtTxTracker::add_column_virtual_type_error`). A program the machine cannot run
-    /// yet goes to the engine.
+    /// yet goes to the core.
     fn query_pragma(&mut self, sql: &str) -> Result<Vec<Vec<Value>>> {
         let (res, _) = {
             let ctx = &*self.ctx;
@@ -1680,7 +1680,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             Ok(rows) => Ok(rows),
             // (OP_Transaction found the schema changed by another connection: C's
             // sqlite3_step() prepares the PRAGMA again on the reloaded schema. Reloading it
-            // from here is not ported (C-01): the engine runs the PRAGMA, as before.)
+            // from here is not ported (C-01): the core runs the PRAGMA, as before.)
             Err(e) if e.code == ErrorCode::Schema => self.query_sql(sql, &[]),
             Err(e) => {
                 self.ctx.stmt_tx.add_column_virtual_type_error = Some(e.clone());
@@ -3611,7 +3611,7 @@ impl VirtualTable for DbStatTable {
         stat_best_index(info, Some(calls))
     }
 
-    /// The engine's executor plans with C's statBestIndex too.
+    /// The core's executor plans with C's statBestIndex too.
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
         stat_best_index(info, None)
     }
@@ -3718,7 +3718,7 @@ impl DbStatCursor {
 impl VirtualCursor for DbStatCursor {
     /// `statFilter()` of dbstat.c with the plan of `statBestIndex()` (idxNum 0x01 schema=,
     /// 0x02 name=, 0x04 aggregate=, 0x08 ORDER BY name; the arguments in that order), then
-    /// `statNext()` over each b-tree its query lists (the engine walks one b-tree per call).
+    /// `statNext()` over each b-tree its query lists (the core walks one b-tree per call).
     fn filter_c(
         &mut self,
         ctx: &mut dyn VTabHostContext,
@@ -4716,7 +4716,7 @@ struct PragmaVTabTable {
 
 impl VirtualTable for PragmaVTabTable {
     /// `pragmaVtabBestIndex()` of pragma.c (3.54.1), used by the port of C's code generator;
-    /// the engine's executor plans with [`Self::best_index`].
+    /// the core's executor plans with [`Self::best_index`].
     fn best_index_calls(&self, info: &mut VTabIndexInfo, _calls: &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()> {
         // PragmaVtab.iHidden: index of the first hidden column; nHidden: number of hidden
         // columns (the argument, then the schema)

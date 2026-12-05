@@ -215,7 +215,7 @@ pub(crate) enum TableInsertMode {
     /// parsed (`BTCF_ValidNKey`, `info.nSize != 0`), so a record of the same size is written
     /// over the old one (`btreeOverwriteCell`).
     Upsert { overwrite: bool },
-    /// Insert only when the rowid is absent (the engine's `OP_NotExists` + `OP_Insert` pair).
+    /// Insert only when the rowid is absent (the core's `OP_NotExists` + `OP_Insert` pair).
     Unique,
 }
 

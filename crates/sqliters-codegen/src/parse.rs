@@ -7,7 +7,7 @@
 //!
 //! Step V1 ports the actions of the expression, SELECT / VALUES, WITH and transaction rules.
 //! The actions of the other rules (FROM clause terms, DML, DDL, triggers,
-//! PRAGMA, …) set [`Parse::unsupported`]; the statement is then handled by the engine's old
+//! PRAGMA, …) set [`Parse::unsupported`]; the statement is then handled by the core's old
 //! code. Rules without an action in `parse.y` need none here either.
 
 use crate::build::*;

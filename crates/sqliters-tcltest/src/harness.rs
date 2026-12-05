@@ -5900,11 +5900,6 @@ fn take_eval_statement(host: &SharedHost, db_id: DbId, sql: &str) -> Option<(Sta
     Some((stmt, tail_len))
 }
 
-thread_local! {
-    /// The `sqlite_sort_count` growth computed for a statement text when it was prepared.
-    static EVAL_SORT_COUNTS: RefCell<HashMap<(u64, String), u32>> = RefCell::new(HashMap::new());
-}
-
 /// Closes the xBestIndex memo it opened.
 struct BestIndexMemoGuard(bool);
 
@@ -5914,22 +5909,6 @@ impl Drop for BestIndexMemoGuard {
             sqliters_core::end_best_index_memo();
         }
     }
-}
-
-/// Whether [`take_eval_statement`] would find `sql` in the statement cache: `Some(true)` for a
-/// statement prepared against the current state, `Some(false)` for an expired one (prepared
-/// again before it runs, as in C), `None` when it is not cached.
-fn eval_statement_cached(host: &SharedHost, db_id: DbId, sql: &str) -> Option<bool> {
-    let sql = cache_sql(sql);
-    let h = host.borrow();
-    let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else { return None };
-    db.eval_statements
-        .iter()
-        .find(|stmt| {
-            let key = cache_sql(stmt.sql());
-            !key.is_empty() && sql.starts_with(key) && (sql.len() == key.len() || key.ends_with(';'))
-        })
-        .map(|stmt| !stmt.c_reprepare_pending())
 }
 
 /// `stmt_text` is the statement at the start of `sql`: it is what gets prepared, the rest of the
@@ -5965,23 +5944,12 @@ fn eval_statement_error(host: &SharedHost, db_id: DbId, error: &SqliteError) -> 
     TclControl::Error(message)
 }
 
-fn publish_eval_status(
-    host: &SharedHost, db_id: DbId, stmt: &mut Statement,
-    sort_estimate: Option<u32>, vmstep_estimate: Option<u64>,
-) {
-    let completed_sort = stmt.completed_sort_count();
-    let machine_sort = stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true);
-    let sort_count = completed_sort.or(sort_estimate).unwrap_or(machine_sort);
+fn publish_eval_status(host: &SharedHost, db_id: DbId, stmt: &mut Statement) {
     // tclsqlite.c dbReleaseStmt(): FULLSCAN_STEP, SORT, AUTOINDEX and VM_STEP, each reset
+    let sort_count = stmt.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true);
     let step_count = stmt.machine_stmt_status(sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP, true);
     let autoindex_count = stmt.machine_stmt_status(3, true);
-    let machine_vmstep = stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, true);
-    let vmstep_count = if machine_vmstep != 0 || stmt.last_execution_path() == "vdbe" {
-        u64::from(machine_vmstep)
-    } else {
-        // Some Engine routes do not record VM steps yet.
-        vmstep_estimate.unwrap_or(0)
-    };
+    let vmstep_count = u64::from(stmt.machine_stmt_status(SQLITE_STMTSTATUS_VM_STEP, true));
     if let Some(DbSlot::Present(db)) = host.borrow_mut().dbs.get_mut(&db_id) {
         db.last_sort = sort_count;
         db.last_step = step_count;
@@ -6114,39 +6082,6 @@ fn db_eval(
             Ok((Some(_), tail)) if tail.len() < rem.len() => &rem[..rem.len() - tail.len()],
             _ => rem,
         };
-        let sort_key = (db_id.0, cache_sql(stmt_text).to_owned());
-        let cached = eval_statement_cached(host, db_id, rem);
-        let sort_count = match EVAL_SORT_COUNTS.with(|m| m.borrow().get(&sort_key).copied()) {
-            Some(n) if cached == Some(true) => n,
-            // (an expired cached statement is prepared again when it runs: that prepare asks
-            // the virtual tables, the probe does not)
-            _ if cached == Some(false) => {
-                let n = conn.select_temp_sort_count_without_vtab_calls(stmt_text);
-                EVAL_SORT_COUNTS.with(|m| m.borrow_mut().insert(sort_key, n));
-                n
-            }
-            _ => {
-                let n = {
-                    let _interp_guard = enter_interp_scope(interp);
-                    conn.select_temp_sort_count(stmt_text)
-                };
-                EVAL_SORT_COUNTS.with(|m| m.borrow_mut().insert(sort_key, n));
-                n
-            }
-        };
-        let used_sort = sort_count > 0;
-        let is_count_query = stmt_text.to_ascii_lowercase().contains("count(");
-        let mut vmstep_estimate = 20u64;
-        if used_sort {
-            for var in ["sqlite_sort_count", "::sqlite_sort_count"] {
-                let prev = interp
-                    .get_var(var)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .unwrap_or(0);
-                let _ = interp.set_var(var, (prev + i64::from(sort_count)).to_string());
-            }
-        }
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem, stmt_text)?;
         drop(memo_guard);
         let cur_rem_len = rem.len();
@@ -6156,20 +6091,10 @@ fn db_eval(
             let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt);
             // Tcl publishes statement status when stepping reaches a terminal result.
             if !matches!(&step_res, Ok(StepResult::Row(_))) {
-                // A datatype mismatch can halt before the planned sort runs.
-                let estimate = match &step_res {
-                    Err(error) if error.code == ErrorCode::Mismatch => None,
-                    _ => Some(u32::from(used_sort)),
-                };
-                publish_eval_status(host, db_id, &mut stmt, estimate, Some(vmstep_estimate));
+                publish_eval_status(host, db_id, &mut stmt);
             }
             match step_res {
                 Ok(StepResult::Row(row)) => {
-                    if is_count_query && let Some(Value::Integer(n)) = row.values().first() {
-                        vmstep_estimate = (*n).max(0) as u64 * 4 + 20;
-                    } else {
-                        vmstep_estimate += 4;
-                    }
                     let nv = current_db_nullvalue(host, db_id, &initial_nullvalue);
                     let cols = stmt.column_names();
                     if let Some((arr_opt, body)) = body_spec {
@@ -6327,12 +6252,12 @@ fn db_eval_first(
                 return Ok(result.text);
             }
             Ok(StepResult::Done) => {
-                publish_eval_status(host, db_id, &mut stmt, None, None);
+                publish_eval_status(host, db_id, &mut stmt);
                 release_eval_statement(host, interp, db_id, stmt)
                     .map_err(|error| eval_statement_error(host, db_id, &error))?;
             }
             Err(error) => {
-                publish_eval_status(host, db_id, &mut stmt, None, None);
+                publish_eval_status(host, db_id, &mut stmt);
                 {
                     let _interp_guard = enter_interp_scope(interp);
                     let _ = stmt.finalize();
@@ -14773,6 +14698,13 @@ pub(crate) fn flush_like_count(interp: &mut TclInterp) {
         let var = "::sqlite_search_count";
         let prev = interp.get_var(var).ok().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
         let _ = interp.set_var(var, (prev + s).to_string());
+    }
+    // vdbe.c sqlite3_sort_count (Tcl_LinkVar sqlite_sort_count)
+    let t = sqliters_vdbe::functions::take_sort_count();
+    if t != 0 {
+        let var = "::sqlite_sort_count";
+        let prev = interp.get_var(var).ok().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+        let _ = interp.set_var(var, (prev + t).to_string());
     }
     // vdbe.c sqlite3_found_count (Tcl_LinkVar sqlite_found_count)
     let f = sqliters_vdbe::functions::take_found_count();

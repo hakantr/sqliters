@@ -405,9 +405,7 @@ pub struct Btree {
     /// Index roots in `pTab->pIndex` order, for the tables the statement writes.
     pub(crate) idx_order: Vec<Pgno>,
     /// Per nested program frame: what `vc_frame_pop` puts back.
-    pub(crate) frame_saved: Vec<(u32, Option<Pgno>, usize)>,
-    /// The engine is reading rows ahead of C's program (see `pins::VC_SILENT`).
-    pub(crate) c_silent: u32,
+    pub(crate) frame_saved: Vec<(Option<Pgno>, usize)>,
     /// Roots of the b-trees whose scans are delivering rows right now (innermost last).
     pub(crate) read_scans: Vec<Pgno>,
     /// The cursor (index into `vcursors`) the write that is starting goes through: it keeps
@@ -460,7 +458,6 @@ impl Btree {
             wr_roots: Vec::new(),
             idx_order: Vec::new(),
             frame_saved: Vec::new(),
-            c_silent: 0,
             read_scans: Vec::new(),
             vc_keep: usize::MAX,
             cursor_slots: Vec::new(),
@@ -2284,7 +2281,7 @@ impl Btree {
         }
         let usable = self.pager.usable_size();
         let mut cur_pgno = root_pgno;
-        // (No cursor is modelled for this lookup: the engine uses it both where C seeks a
+        // (No cursor is modelled for this lookup: the core uses it both where C seeks a
         // read cursor and where C positions the write cursor with `OP_NotExists`.)
         loop {
             self.check_interrupted()?;
@@ -5930,7 +5927,7 @@ impl Btree {
         Ok(hits)
     }
 
-    /// [`Self::seek_index_equal`] for a check of the engine that has no counterpart in C's
+    /// [`Self::seek_index_equal`] for a check of the core that has no counterpart in C's
     /// program (no cursor moves).
     pub fn seek_index_equal_quiet(
         &mut self,

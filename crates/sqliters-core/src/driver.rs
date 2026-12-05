@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 
-use sqliters_syntax::Stmt;
 use sqliters_types::{ErrorCode, Result, SqliteError};
 
 use crate::execution_context::catch_infallible_callback_panic;
@@ -301,49 +300,3 @@ impl AuthorizerSlot {
         Ok(res)
     }
 }
-
-
-
-thread_local! {
-    /// Whether the last authorization changed the statement (an ignored read became NULL,
-    /// an ignored function call or subquery was dropped).
-    static LAST_AUTH_REWROTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-thread_local! {
-    /// The statement before the last authorization that changed it.
-    static LAST_AUTH_ORIGINAL: std::cell::RefCell<Option<Stmt>> = const { std::cell::RefCell::new(None) };
-}
-
-/// See [`LAST_AUTH_REWROTE`].
-pub(crate) fn last_authorization_rewrote() -> bool {
-    LAST_AUTH_REWROTE.with(std::cell::Cell::get)
-}
-
-/// For each result column of the last authorized SELECT, whether authorization changed its
-/// expression (`None` when it changed nothing, or the columns cannot be paired).
-pub(crate) fn last_authorization_changed_columns(rewritten: &Stmt) -> Option<Vec<bool>> {
-    use sqliters_syntax::{ResultColumn, SelectCore};
-    LAST_AUTH_ORIGINAL.with(|c| {
-        let orig = c.borrow();
-        let (Some(Stmt::Select(o)), Stmt::Select(r)) = (orig.as_ref(), rewritten) else {
-            return None;
-        };
-        let (SelectCore::Select { projection: po, .. }, SelectCore::Select { projection: pr, .. }) =
-            (&o.body.head, &r.body.head)
-        else {
-            return None;
-        };
-        if po.len() != pr.len() {
-            return None;
-        }
-        po.iter()
-            .zip(pr)
-            .map(|(a, b)| match (a, b) {
-                (ResultColumn::Expr { expr: ea, .. }, ResultColumn::Expr { expr: eb, .. }) => Some(ea != eb),
-                _ => None,
-            })
-            .collect()
-    })
-}
-

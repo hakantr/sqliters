@@ -554,7 +554,7 @@ fn fts5vocab_in_the_temp_schema_and_error_text() {
     );
 }
 
-/// an auxiliary function other than bm25 as the rank function (the sorter statement computes it row by row) and in a scan the engine sorts (`ORDER BY bm25(ft)`, detail=column: the live cursor's position lists).
+/// an auxiliary function other than bm25 as the rank function (the sorter statement computes it row by row) and in a scan the core sorts (`ORDER BY bm25(ft)`, detail=column: the live cursor's position lists).
 #[test]
 fn fts5_auxiliary_function_as_rank_and_in_engine_sorted_scans() {
     assert_rows_and_errors_are_what_c_returns(

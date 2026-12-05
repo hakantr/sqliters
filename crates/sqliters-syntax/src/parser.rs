@@ -4011,7 +4011,7 @@ impl<'a> Parser<'a> {
                     } else if self.eat(TokenKind::Star) {
                         self.expect(TokenKind::Rp)?;
                         // parse.y `idj LP STAR RP`: sqlite3ExprFunction(pParse, 0, ..) — a call
-                        // without arguments (the engine keeps count(*) apart)
+                        // without arguments (the core keeps count(*) apart)
                         if first.eq_ignore_ascii_case("count") {
                             FunctionArgs::Star
                         } else {

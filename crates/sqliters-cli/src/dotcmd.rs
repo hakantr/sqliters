@@ -821,7 +821,7 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
 
 /// `.sha3sum ?OPTIONS? ?LIKE-PATTERN?`: a SHA3 hash of the database content, per table with a
 /// pattern. shell.c.in runs sha3_query() over the queries it builds; that function runs SQL
-/// from inside a statement, which the engine cannot, so the queries are hashed here as
+/// from inside a statement, which the core cannot, so the queries are hashed here as
 /// sha3QueryFunc() hashes them and the result rows are produced by an equivalent SELECT
 /// (shell_exec() without an error message, as in C).
 fn dot_cmd_sha3sum(p: &mut ShellState, az: &[String]) -> i32 {
@@ -1912,7 +1912,7 @@ fn dot_cmd_filectrl(p: &mut ShellState) -> i32 {
 
 use sqliters::core::misc_ext::optname::{optimization_mask, optimization_name};
 
-/// `.testctrl` (shell.c.in:13345): `sqlite3_test_control()` operations. The engine behind this
+/// `.testctrl` (shell.c.in:13345): `sqlite3_test_control()` operations. The core behind this
 /// shell has the optimizations control; the others are reported as not supported.
 fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     // (name, unSafe, usage); the control codes of C are not needed here
@@ -2033,7 +2033,7 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
             }
         }
     }
-    // (the engine keeps the optimizations 1..32 only)
+    // (the core keeps the optimizations 1..32 only)
     if cur_opt != new_opt {
         let _ = p.db().set_test_optimization_mask(new_opt);
     }
@@ -2150,7 +2150,7 @@ fn display_linux_io_stats(p: &mut ShellState) {
     }
 }
 
-/// `displayStatLine()`: one sqlite3_status64() line. The engine keeps no process-wide
+/// `displayStatLine()`: one sqlite3_status64() line. The core keeps no process-wide
 /// allocator counters (SQLITE_STATUS_*), so the values are zero.
 fn display_stat_line(p: &mut ShellState, z_label: &str, z_format: &str) {
     let (i_cur, i_hiwtr) = (0i64, 0i64);
@@ -4057,7 +4057,7 @@ fn meta_command_body(
                 let ro = p.db().is_readonly();
                 let in_txn = !p.db().is_autocommit();
                 for (i, (name, file)) in list.iter().enumerate() {
-                    // (Transaction state per schema is not exposed by the engine: a write
+                    // (Transaction state per schema is not exposed by the core: a write
                     // transaction is reported for main while a BEGIN is open.)
                     let txn = if in_txn && i == 0 { " write-txn" } else { "" };
                     let rdonly = ro && i == 0;
@@ -5194,8 +5194,8 @@ fn meta_command_body(
 }
 
 /// `sqlite3_db_config()` for the `.dbconfig` option at index `ii`: sets it when `set` is
-/// given and returns the current value. Options the engine has no switch for are kept as
-/// shell-side copies (they do not change the engine's behaviour).
+/// given and returns the current value. Options the core has no switch for are kept as
+/// shell-side copies (they do not change the core's behaviour).
 fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
     let b = set.map(|v| v != 0);
     match A_DBCONFIG[ii] {

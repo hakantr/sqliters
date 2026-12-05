@@ -1,5 +1,5 @@
 //! The schema adapter: C's `Table` / `Column` / `Index` objects built from the declarations
-//! the engine hands over ([`TableDef`]), with the logic of `build.c` that shapes them
+//! the core hands over ([`TableDef`]), with the logic of `build.c` that shapes them
 //! (`sqlite3AddColumn`, `sqlite3AddPrimaryKey`, `sqlite3CreateIndex`,
 //! `convertToWithoutRowidTable`, `sqlite3EndTable`, `sqlite3DefaultRowEst`,
 //! `estimateTableWidth` / `estimateIndexWidth`, `recomputeColumnsNotIndexed`) and the lookup
@@ -8,7 +8,7 @@
 //!
 //! C builds these objects once, when the schema is read (`sqlite3InitOne`), by running its
 //! parser over the `CREATE` statements of `sqlite_schema` and then loading `sqlite_stat1`
-//! (`sqlite3AnalysisLoad`). The engine has its own parsed schema; one adapter in the engine
+//! (`sqlite3AnalysisLoad`). The core has its own parsed schema; one adapter in the core
 //! (`sqliters-core/src/cgen.rs`) turns it into [`TableDef`]s, and this module derives
 //! everything else exactly as `build.c` does, so that the query planner sees C's numbers.
 
@@ -299,7 +299,7 @@ fn hash_find(p: &mut Parse, i_db: usize, z_name: &str) -> TableId {
 /// `sqlite3ReadSchema(pParse)`: this routine is a no-op if the database schema is already
 /// initialized. Otherwise, the schema is loaded (`sqlite3Init()`). C's `sqlite3Init()` runs
 /// nested statements that read `sqlite_schema`, which reset `db->errByteOffset`: that happens
-/// when C's connection had a schema to load (`Db.schema_not_loaded`, the engine's record of
+/// when C's connection had a schema to load (`Db.schema_not_loaded`, the core's record of
 /// C's DB_SchemaLoaded).
 /// The length of "CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)".
 const SCHEMA_TABLE_SQL_LEN: i32 = 72;
@@ -377,7 +377,7 @@ pub fn sqlite3_locate_table(p: &mut Parse, flags: u32, z_name: &str, z_dbase: Op
         t = TableId::NULL;
     }
     if t.nn() && !p.db.init_busy {
-        // An object the generator could not load, or state of C's connection that the engine
+        // An object the generator could not load, or state of C's connection that the core
         // knows to differ: the statement is reported as unsupported.
         let (i_db, key) = (p.tab(t).i_db as usize, p.tab(t).z_name.to_ascii_lowercase());
         let why = p.a_schema.get(i_db).and_then(|s| s.bad.get(&key).copied()).or_else(|| {
@@ -451,7 +451,7 @@ pub fn sqlite3_vdbe_set_p4_key_info(p: &mut Parse, idx: IndexId) {
 }
 
 /// `sqlite3TableLock(pParse, iDb, iTab, isWriteLock, zName)`: record the fact that we want to
-/// lock a table at run-time. Shared-cache mode only: no btree of the engine is sharable, so
+/// lock a table at run-time. Shared-cache mode only: no btree of the core is sharable, so
 /// nothing is recorded (`if( !sqlite3BtreeSharable(pBtree) ) return`).
 pub fn sqlite3_table_lock(_p: &mut Parse, _i_db: i32, _i_tab: u32, _is_write_lock: u8, _z_name: &str) {}
 

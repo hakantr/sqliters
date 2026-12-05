@@ -9,7 +9,7 @@
 //!    `DatabaseSet::detach_temp_triggers` `SchemaInstanceId` isolation, URI/memory/temporary opens,
 //!    `resolveAttachExpr` (bare identifier + bound parameter + `NULL`), and UTF-16 encoding mismatch.
 //! 3. Unqualified name resolution (`temp -> main -> attached`), 3-way differential parity across
-//!    `VdbeVm`, `engine.rs` relational interpreter, and C SQLite 3.54.1 CLI, normalized catalog SQL
+//!    the C pipeline and C SQLite 3.54.1 CLI, normalized catalog SQL
 //!    portability across `ATTACH` aliases, and `AutoVacuumMode::Full` root-page moves in attached DBs.
 //! 4. Strictly intra-`DatabaseId` immediate & deferred foreign keys, `PRAGMA aux.foreign_key_check`,
 //!    and connection-level `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` across `main`, `temp`, and `aux`
@@ -1205,7 +1205,7 @@ fn test_gate2_3_name_resolution_vdbe_vs_interpreter_c_parity_and_autovacuum() {
         conn.try_close().unwrap();
     }
 
-    // --- 3B. 3-Way Differential Parity: `VdbeVm` vs `engine.rs` Interpreter vs C SQLite 3.54.1 CLI ---
+    // --- 3B. 3-Way Differential Parity: plain vs CTE-wrapped query vs C SQLite 3.54.1 CLI ---
     {
         let setup_sql = "
             ATTACH 'diff_aux.db' AS aux;
@@ -1228,7 +1228,7 @@ fn test_gate2_3_name_resolution_vdbe_vs_interpreter_c_parity_and_autovacuum() {
             .execute(&setup_sql.replace("diff_aux.db", r_dir.join("diff_aux.db").to_str().unwrap()))
             .unwrap();
 
-        // Confirm `EXPLAIN` for single-table `aux` query emits `VdbeVm` `Transaction` with `P1 == 2`
+        // Confirm `EXPLAIN` for single-table `aux` query emits `Transaction` with `P1 == 2`
         // (`DatabaseId(2)` = `aux`) plus `OpenRead` + `OpenReadIdx`.
         let explain = r_conn
             .query(
@@ -1241,7 +1241,7 @@ fn test_gate2_3_name_resolution_vdbe_vs_interpreter_c_parity_and_autovacuum() {
                 .rows
                 .iter()
                 .any(|r| r.get_str(1) == Some("Transaction") && r.get_i64(2) == Some(2)),
-            "expected VdbeVm Transaction with P1=2 (aux) for aux.items scan: {:?}",
+            "expected Transaction with P1=2 (aux) for aux.items scan: {:?}",
             explain.rows
         );
         assert!(
@@ -1249,7 +1249,7 @@ fn test_gate2_3_name_resolution_vdbe_vs_interpreter_c_parity_and_autovacuum() {
                 .rows
                 .iter()
                 .any(|r| r.get_str(1) == Some("OpenRead")),
-            "expected VdbeVm OpenRead instruction: {:?}",
+            "expected OpenRead instruction: {:?}",
             explain.rows
         );
 
@@ -1288,7 +1288,7 @@ fn test_gate2_3_name_resolution_vdbe_vs_interpreter_c_parity_and_autovacuum() {
             let interp_out = format_rows_pipe(&r_conn.query(&interp_sql, &[]).unwrap().rows);
             assert_eq!(
                 vdbe_out, interp_out,
-                "VdbeVm vs engine.rs interpreter mismatch on query: {q}"
+                "plain vs CTE-wrapped mismatch on query: {q}"
             );
 
             let c_script = format!("{setup_sql}\n{q}");

@@ -301,7 +301,7 @@ pub(crate) fn commit_all_databases(
 /// Checks all outstanding deferred foreign key suspects (`sqlite3VdbeCheckFkDeferred`).
 pub(crate) fn check_deferred_fks(ctx: &mut ExecContext<'_>) -> Result<()> {
     // "if( (db->nDeferredCons+db->nDeferredImmCons)==0 ) return SQLITE_OK;" (the counters of
-    // the machine; `> 0`: a statement of the engine's executor does not count, so a machine
+    // the machine; `> 0`: a statement of the core's executor does not count, so a machine
     // statement that resolves its violation can take the sum below zero)
     if ctx.deferred_fk_suspects.n_deferred_cons + ctx.deferred_fk_suspects.n_deferred_imm_cons > 0 {
         return Err(fk_constraint_err());
@@ -498,7 +498,7 @@ pub(crate) fn c_statement_halt(ctx: &mut ExecContext<'_>) {
     }
 }
 
-/// The deferred foreign key state of the connection: the rows the engine's executor
+/// The deferred foreign key state of the connection: the rows the core's executor
 /// suspects (checked again at commit) and C's counters `db->nDeferredCons` /
 /// `db->nDeferredImmCons`, which the machine's `OP_FkCounter` keeps. Saved and restored
 /// with the suspects (statement rollback, `SAVEPOINT` / `ROLLBACK TO`), reset with them at

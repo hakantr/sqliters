@@ -135,7 +135,7 @@ pub struct DbSlot {
     /// Monotonic counter incremented when a rolled-back late `DROP COLUMN` mutated this slot's
     /// in-memory `Schema.iGeneration` without changing the surviving B-tree cookie.
     pub late_drop_tx_gen: u64,
-    /// C's `DB_SchemaLoaded` of this database as far as the engine can tell: a statement that
+    /// C's `DB_SchemaLoaded` of this database as far as the core can tell: a statement that
     /// reads the schema was prepared since the schema was last cleared.
     pub c_loaded: bool,
     /// The changes C made to its loaded schema of this database since it was loaded
@@ -148,7 +148,7 @@ pub struct DbSlot {
     /// again after each.
     pub(crate) c_clear_seq: u64,
     /// `sqlite_stat1` of this database was written by a statement and not read back by ANALYZE
-    /// since: C's in-memory statistics may differ from the engine's (which may have re-read
+    /// since: C's in-memory statistics may differ from the core's (which may have re-read
     /// them). C's code generator (the port) then reports the tables of this database as
     /// unsupported.
     pub c_stat_dirty: bool,
@@ -1100,7 +1100,7 @@ impl DatabaseSet {
     pub fn c_note_encoding_fixed(&mut self) {
         if !self.c_encoding_fixed
             && self.slots.iter().any(|s| {
-                // (C read this schema: c_loaded; the engine's copy tells whether it has rows)
+                // (C read this schema: c_loaded; the core's copy tells whether it has rows)
                 s.c_loaded
                     && s.schema.loaded
                     && (!s.schema.tables.is_empty()
@@ -2975,7 +2975,7 @@ fn c_stat_owner(entry: &str) -> &str {
 
 /// The tables and indexes (lower case; an index as "<table>\u{1}<index>", the PRIMARY KEY of a
 /// WITHOUT ROWID table as "<table>\u{1}") of a database that have `sqlite_stat1` statistics
-/// in the engine's copy of the schema.
+/// in the core's copy of the schema.
 fn c_stat_names(slot: &DbSlot) -> std::collections::HashSet<String> {
     let mut cur = std::collections::HashSet::new();
     for t in &slot.schema.tables {
