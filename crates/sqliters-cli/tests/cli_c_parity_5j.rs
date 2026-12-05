@@ -51,7 +51,7 @@ fn optmode_csv_header_m1() {
         &["-csv", "-header", ":memory:"],
         b"create table t(id integer primary key, name, r, b, n);\ninsert into t values(1,'alpha beta',1.5,x'000141ff',NULL),(2,'it''s \"q\", x',1e100,x'',NULL),(3,'line1\nline2',-0.0,x'68656c6c6f',7),(4,'tab\there',123456789.125,zeroblob(2),0.1),(5,char(1,2,65,27,13,10,66),2.0,x'7b7d',1e15),(6,'\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e',9e999,jsonb('[1,2]'),-9e999),(7,'',0,x'0d0a',''),(8,' lead',5,x'41',' ');\nselect * from t;\nselect id from t where 0;\nselect 1 as 'a b', 2 as \"c,d\", NULL as n, 'x' as [e];\npragma auto_vacuum;\n",
         &[],
-        b"id,name,r,b,n\r\n1,\"alpha beta\",1.5,\x00\x01A\xff,\r\n2,\"it's \"\"q\"\", x\",1.0e+100,,\r\n3,\"line1\nline2\",0.0,hello,7\r\n4,\"tab\there\",123456789.125,\x00\x00,0.1\r\n5,\"\x01\x02A\x1b\r\nB\",2.0,{},1000000000000000.0\r\n6,\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\",Inf,K\x131\x132,-Inf\r\n7,\"\",0,\r\n,\"\"\r\n8,\" lead\",5,A,\" \"\r\nid\r\n\"a b\",\"c,d\",n,e\r\n1,2,,x\r\nauto_vacuum\r\n0\r\n",
+        b"id,name,r,b,n\r\n1,\"alpha beta\",1.5,\"\x00\x01A\xff\",\r\n2,\"it's \"\"q\"\", x\",1.0e+100,,\r\n3,\"line1\nline2\",0.0,hello,7\r\n4,\"tab\there\",123456789.125,\"\x00\x00\",0.1\r\n5,\"\x01\x02A\x1b\r\nB\",2.0,{},1000000000000000.0\r\n6,\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\",Inf,\"K\x131\x132\",-Inf\r\n7,\"\",0,\"\r\n\",\"\"\r\n8,\" lead\",5,A,\" \"\r\nid\r\n\"a b\",\"c,d\",n,e\r\n1,2,,x\r\nauto_vacuum\r\n0\r\n",
         b"",
         0,
     );
@@ -159,7 +159,7 @@ fn optmode_tabs_m1() {
         &["-tabs", ":memory:"],
         b"create table t(id integer primary key, name, r, b, n);\ninsert into t values(1,'alpha beta',1.5,x'000141ff',NULL),(2,'it''s \"q\", x',1e100,x'',NULL),(3,'line1\nline2',-0.0,x'68656c6c6f',7),(4,'tab\there',123456789.125,zeroblob(2),0.1),(5,char(1,2,65,27,13,10,66),2.0,x'7b7d',1e15),(6,'\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e',9e999,jsonb('[1,2]'),-9e999),(7,'',0,x'0d0a',''),(8,' lead',5,x'41',' ');\nselect * from t;\nselect id from t where 0;\nselect 1 as 'a b', 2 as \"c,d\", NULL as n, 'x' as [e];\npragma auto_vacuum;\n",
         &[],
-        b"1\t\"alpha beta\"\t1.5\t\x00\x01A\xff\t\n2\t\"it's \"\"q\"\", x\"\t1.0e+100\t\t\n3\t\"line1\nline2\"\t0.0\thello\t7\n4\t\"tab\there\"\t123456789.125\t\x00\x00\t0.1\n5\t\"\x01\x02A\x1b\r\nB\"\t2.0\t{}\t1000000000000000.0\n6\t\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\"\tInf\tK\x131\x132\t-Inf\n7\t\"\"\t0\t\r\n\t\"\"\n8\t\" lead\"\t5\tA\t\" \"\n1\t2\t\tx\n0\n",
+        b"1\t\"alpha beta\"\t1.5\t\"\x00\x01A\xff\"\t\n2\t\"it's \"\"q\"\", x\"\t1.0e+100\t\t\n3\t\"line1\nline2\"\t0.0\thello\t7\n4\t\"tab\there\"\t123456789.125\t\"\x00\x00\"\t0.1\n5\t\"\x01\x02A\x1b\r\nB\"\t2.0\t{}\t1000000000000000.0\n6\t\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\"\tInf\t\"K\x131\x132\"\t-Inf\n7\t\"\"\t0\t\"\r\n\"\t\"\"\n8\t\" lead\"\t5\tA\t\" \"\n1\t2\t\tx\n0\n",
         b"",
         0,
     );

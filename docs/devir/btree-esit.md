@@ -252,3 +252,11 @@ Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, taban `5f7ce207` (`
 ## 6. Kalan / sonraki adımlar
 - Bilinen kalan fark yok. Fark testini daha uzun/farklı üreteçlerle (ATTACH, temp tablolar, WAL + checkpoint sonrası dosya, çok bağlantılı) sürdürmek değerli.
 - d22 çıktısı geldiğinde `cargo test --workspace` karşılaştırması: bu dalda 98 başarısız (taban d21: 67); yeni olanların çoğu birleştirilen dalların (işlev listesi, kapasite denetimleri, vtab2-5.3) etkisi; phase4_trigger_gate ve group51 tek başına geçiyor, test_bulgu_y1 tabanda da düşüyor.
+
+## Son doğrulama (4. tur)
+
+- Tam `cargo test --workspace --no-fail-fast -j 4` (PATH: ana ağacın cbin'i): d24/m4 taban listesine göre yeni düşen testler yalnız şunlardı ve düzeltildi/açıklandı:
+  - `mode_tabs`, `optmode_csv_header_m1`, `optmode_tabs_m1`: beklenen çıktı C ile eşitlendi (C CLI'si boş olmayan/yazdırılamaz blob'u CSV/tabs'ta tırnaklıyor; port C ile aynı).
+  - `phase7_gate_1`: `tests/sqlite_test_manifest.json` yeni referansın sha256 değerleriyle yeniden üretildi.
+  - Kaynak-kimliği testleri (`c_reference_*`, `group46_65_*`, `test_*lock*`/`unix_suite::*`, `phase1_pager_journal_modes`): ana ağaçtaki `target/sqlite-ref/cbin` ikilileri eski referanstan (2026-12-01) derlendiği için düşüyor; kod değil ortam. Koordinatör cbin'i 9118365b'den yeniden derleyince geçer.
+- Y-28'in 5 testi artık geçiyor.
