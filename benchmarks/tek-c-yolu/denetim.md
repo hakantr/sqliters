@@ -336,3 +336,18 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **Tcl, 402 çekirdek dosya** (select, where, expr, join, with, in, rowvalue, upsert, vacuum, alter, date, like, misc, trigger, view, insert/update/delete, func, collate, e_*, tkt-*, journal, pager, attach, window, json …): yeni C tabanına göre 340 eşit, 23 kapsam eksik (bellek-sayi geçici), 39 fark.
   - d24'e göre iyileşen 12: alterdropcol 108/108, date 1804/1804, intreal 68/68, join 199/199, mjournal 98/98, rowvalueA 49/49, sorterref 8/8, vacuum2 37/37 (yeni testler), indexexpr1 132 → 141, incrblob3 72/73, misc8, tkt-f777251dc7a.
   - Kötüleşen 2, ikisi de R1'den değil: intck1-8.1 (yeni referansın testi; port'u `uzanti`'de), incrblob4-5.x (koord-m3'ten beri, Y-28).
+
+### d25 (`9ad1d320`, referans `bb144c77`, 2026-12-05)
+
+Referans d25'ten hemen önce `9118365b` → `bb144c77`'ye güncellendi (6 commit, F2.11). C tabanı `taban-c` yeniden koşuldu: 1543 dosya, 632 sn; C'de geçen 1366 dosya. Ağaç: R1 (Y-28, F2.10 çekirdek) ve R2 (F2.10 uzantı) birleşik.
+
+- **Tcl** (5344 sn, JOBS=6, makinede başka projenin ~47 çekirdeklik yükü): C ile tam eşit 1002 dosya (d24: 999; C tabanı da değişti). Sınıflar: C ile eşit 1165, bilinçli sapma 1, kapsam eksik (geçici) 81, fark 296.
+  - d24'e göre iyileşen 50 dosya.
+  - Kötüleşen 32 dosyanın nedeni belli:
+    - 27 session dosyası d24'te `empty`. Harness artık `ifcapable session` için doğru dönüyor; dosyalar koşup port edilmemiş ilk komutta düşüyor (`sqlite3session`, `sqlite3changeset_apply`, `sqlite3changegroup` …). Gerileme değil, kayıt Y-13'ü bekliyor.
+    - date-6.33..35/22.8..10 ve view-33.2/33.3: yeni referansın testleri, `btree-esit`'te (R3) port edildi.
+    - incrblob4-5.x: `uzanti`'de (R4) düzeldi.
+    - bind2-1.2: Y-13.
+    - rtreedoc3: yük altında zaman aşımı.
+- **CLI betikleri:** misc005.sql 1 hata (C'de test vakası 24'ten 118'e çıktı; yeni vakalar). if, misc001, misc003, misc004 d24 ile aynı. Yeni sandbox1.sql C gibi `abort`.
+- **`cargo test`** (437 sn): 75 başarısızlık = koord-m5'in 63'ü + yeni referansın 12 testi (10 `group65_*` tarih testi, `view::test_view`, `phase3_non_trigger_sections_of_ignored_phase3_tcl_suites`). R3'ün dalında 63'e iniyor.
