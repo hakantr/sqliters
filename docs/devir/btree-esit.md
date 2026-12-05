@@ -2,6 +2,26 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 8. tur: group65 gerilemesi, had_pages sezgisinin silinmesi, schemareset, `.testctrl extra_schema_checks`
+
+Taban `48c7929d` (7. tur) = `tek-c-yolu` 170f6bf1 + 7. tur.
+
+## Gerileme: 6 group65 testi (UTF-16 DB'de blob girdili date/strftime)
+- Neden: `7da0ce92` (f25-kabuk birleşimi, "OP_Transaction begins the read transaction itself") okuma deyimlerini `MachineHost`ta koşturur. `with_exec_ctx`in `runtime.text_encoding = effective_encoding()` atamasını atlıyordu; date.c `isDate`/`strftimeFunc` blob argümanı `sqlite3_value_text` ile veritabanı kodlamasında okur (port: `date.rs value_text(v, ctx.rt.text_encoding)`), kodlama UTF-8 kaldığından UTF-16 blob NUL'da kesiliyordu. date.rs'e (R3 cd8fdd9/00f330b) ya da fp_digits'e bağlı değildi.
+- Düzeltme: `vdbe_host.rs step()` (C'nin `sqlite3VdbeExec`inin giriş noktası) deyim zamanı atamasının yanında `inner.runtime.text_encoding = inner.effective_encoding()`. C CLI ile karşılaştırıldı (`PRAGMA encoding='UTF-16le'; strftime(CAST('öl %l/%U/%W' AS BLOB), ...)` = `öl  1/05/05`); tests/phase2_ast_runtime_subtype.rs group65_* 251/251 (PATH'e C cbin eklenmeli, yoksa 20 test "sqlite3 on PATH" ile düşer).
+
+## `DBFLAG_SchemaChange` / tazelik sezgisi (`had_pages`) silindi
+- C'de "dosyada sayfa var mı" karşılaştırması yoktur: karar `mDbFlags & DBFLAG_SchemaChange` (main.c:1534 `sqlite3RollbackAll`; build.c:687 RESET siler) ve OP_Transaction çerez karşılaştırmasıdır (vdbe.c). Portun bayrağı `ConnectionInner.schema_changed_in_tx` zaten DBFLAG_SchemaChange karşılığıdır (vdbe_host.rs OP_ParseSchema / SetCookie / DDL, txn.rs rollback/commit temizler).
+- `Schema.had_pages` alanı, `ensure_fresh_in_tx*` ve `lib.rs` tazelik/`compiled_slot_cookies` karşılaştırmaları (üçlü -> ikili `(SchemaInstanceId, cookie)`), ve 7. turda eklenen `txn.rs` yaması silindi; çerez karşılaştırması kaldı. `rollback_all_databases` yalnız `schema_changed_in_tx || late_drop` ise şemayı sıfırlar (main.c:1534).
+- Doğrulama: bkz. aşağıdaki Tcl/cargo sonuçları.
+
+## schemareset.test (F2.2 bPendingSchemaReset)
+- 19/29: kalan 10 alt test (1.1, 1.2, 1.4.2, 1.4.3, 1.5.2, 1.5.3, 1.6.2, 1.6.3, 1.7.2, 1.7.4) hepsi `tryeval()` ile bir UPDATE (yazma deyimi) İÇİNDE iç içe DDL/SELECT çalıştırır. Rust: yazma deyimi `WriteHost`ta, `NestedScopedSql` (vtab_sql.rs) yalnız `execute_one` ile SELECT çalıştırır; `run_statement`/`run_one` (tryeval'in kullandığı) yok -> "no SQL access here" (misuse), tryeval NULL döner, `b+1` yolu. Ayrıca iç içe DDL için deyim günlüğü gerekir (Y-13). C: aynı UPDATE'te `tryeval('FAIL','SELECT sum(a) FROM t1')` 3 döner; `DROP INDEX` bir kez dışarıdan açıkken "database table is locked".
+- bPendingSchemaReset düzeneğinin parçaları: `DB_ResetWanted` (build.c:640-663), `nSchemaLock`, `sqlite3VdbeSchemaInUse`, `sqlite3ExpireStmtsUsingSchema`, vdbeaux.c:3586 (`sqlite3VdbeHalt` sonunda `nVdbeActive==0` ise `sqlite3ResetOneSchema(db,-1,0)`). Bunlar için iç içe deyim koşturulabilmesi (NestedScopedSql::run_statement + yazma) gerekir; bu olmadan sınanamaz, bu yüzden kodlanmadı. 2.x alt testleri (EXPLAIN, ikinci bağlantı) zaten geçiyor.
+
+## `.testctrl extra_schema_checks`
+- C: shell.c.in:13365 tabloda var ama `switch`te case'i yok (13811 `isOk==0 && iCtrl>=0`): her çağrı (BOOLEAN verilse de, "on"/"off"/"0"/"1"/boş) `Usage: .testctrl extra_schema_checks BOOLEAN` basar, rc=1. Rust CLI da aynısını yapar (dotcmd.rs). Bayrağı gerçekten kuran tek yol testfixture `sqlite3_test_control` (tclsuite'te var).
+
 # 7. tur: corruptN-4.2/7.x, corruptL-14.2, corruptI-3.2, incrblob3-7.2 (kapandı), printf/JSON sınırı çözümlemesi
 
 Taban `170f6bf1` (`tek-c-yolu`). Commit'ler (en eskiden yeniye): c08d78d5 (corruptN-4.2), 3d581ee5 (corruptN-7.x), bebe752c (corruptL-14.2), a675982d (corruptI-3.2), 65ae431e (incrblob3-7.2), ardından devir notu.
