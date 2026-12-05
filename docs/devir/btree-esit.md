@@ -46,7 +46,7 @@ Taban `ada76719` (`tek-c-yolu`, yeni referans). Yöntem: `git -C sqlite log --no
 | e44b26c, 691c35d, 18213f9, 4656dbc, cddd666, 1e3f584, fd07996 (uyarı), d53b48a, f9c94ba, 821bed3, 8f22cb5, 07ea4cd, ea893ee, bba0334, 1739514, 68b8d1b | uyarı/belge/yalnız test uyarlaması | geçerli değil (test dosyaları yeni C sonucuyla koşuldu; mjournal, misc004 ve shellB C ile aynı sınıf, aşağı bkz.) |
 
 ## Kalan (bu turun açıkları)
-- misc005 1990 değil, misc003 testcase 1990: `tryeval('CREATE INDEX ...')` çalışan bir yazma deyimi (CREATE TABLE AS) içinden; `NestedScopedSql` yazma deyimlerini çalıştırmıyor ("no SQL access here"). Aynı küme: misc004 211/2100, misc8-1.x, bestindexH (01c844d). Çözüm: çalışan yazma deyimi içinden iç içe yürütme (core, A10).
+- misc003.sql testcase 1990: `tryeval('CREATE INDEX ...')` çalışan bir yazma deyimi (CREATE TABLE AS) içinden; `NestedScopedSql` yazma deyimlerini çalıştırmıyor ("no SQL access here"). Aynı küme: misc004 211/2100, misc8-1.x, bestindexH (01c844d). Çözüm: çalışan yazma deyimi içinden iç içe yürütme (core, A10).
 - shellB-fpdigits: `.testctrl fp_digits` kabukta yok (57cf19c, önceki referans).
 - crash.test (empty), altertab2-9.0/9.1 ("all VALUES must have the same number of terms"), misc004 percentile/rtree: önceden var.
 - shared-cache (backup5-4.x) ve SORTER_REFERENCES, bytecode, sandbox: özellikler.
