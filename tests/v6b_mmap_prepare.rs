@@ -58,7 +58,7 @@ fn disk_mmap_prepare_effect_and_result_snapshot_follow_c() {
         .unwrap();
     assert_eq!(
         setting(&db, "PRAGMA mmap_size"),
-        vec![vec![Value::Integer(0x7fff0000)]]
+        vec![vec![Value::Integer(0x10_0000_0000)]]
     );
     db.execute_batch("PRAGMA mmap_size=-1;").unwrap();
     assert_eq!(
