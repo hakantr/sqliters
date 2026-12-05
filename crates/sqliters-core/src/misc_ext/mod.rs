@@ -16,6 +16,7 @@ pub mod optname;
 pub mod dbdata;
 pub mod recover;
 pub mod unionvtab;
+pub mod amatch;
 pub mod nextchar;
 pub mod spellfix;
 pub mod tryeval;
