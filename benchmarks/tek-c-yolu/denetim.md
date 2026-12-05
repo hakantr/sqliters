@@ -297,3 +297,21 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
   - Kapsam: capi2/3, reprepare, schema, misuse, e_createtable, expr, e_expr, date, explain, eqp, tkt-*, trigger, fts3comp1, fts4content.
   - Kötüleşen yok. fts3comp1 34/34 (C ile eşit), fts4content 129/136.
   - `cargo test --test prepare_v3_flags --test phase6_backup_and_blob` yeşil.
+
+## d24 (2026-12-05, `461d56e`; A7, U1, A8, U2, A9 birleşik)
+
+- **Tcl:** C ile tam eşit dosya 999 (d23: 990, +9).
+  - Yeni eşitler: fts5corrupt7, fts5corrupt9, fts5corruptB, fts5corruptC, fts5secure, fts5secure8, alter4, fts3comp1, like3, fts5aj.
+  - İyileşen: fts5corrupt5 36/38, fts4content 129/136.
+- **Kötüleşen görünen 2 dosya, ikisi de gerileme değil:**
+  - **fts5corrupt3:** 2013 → 2009/2021.
+    - Yeni düşen 6 alt test (35.1, 59.1, 70.1, 70.2, 74.1, 75.1) C referansında da aynı hata metinleriyle düşüyor (taban-c). Port artık C'nin kodu gibi davranıyor (Y-24).
+    - Kalan port'a özgü farklar Y-26'da.
+  - **fts4merge:** zaman aşımı. Yükten: d24 ikilisiyle tek başına 820/820, 184 sn.
+    - Koşu sırasında başka bir projenin (`cebir`) süreci 56 çekirdeğin ~47'sini kullanıyordu (yük ~49).
+- **Sınıflar:** eşit 1164 (d23: 1155); bilinçli sapma 1; fark (kapsam eksik, geçici) 81; fark 297 (d23: 306).
+- **`cargo test`:** 63 (d23: 69).
+  - Yeni başarısızlık yok. `src/lib.rs - libversion` aynı doctest; satır numarası 90'dan 91'e kaydı.
+- **CLI betikleri:** d23 ile aynı.
+- **Süre:** Tcl 6235 sn, cargo 641 sn.
+- **Not:** bu denetim C referansı `5af112c` (2026-12-01) ile yapıldı. GitHub `master`'da 85 yeni commit var. Bundan sonra referans her tam denetimden önce güncellenecek (AGENTS.md, 2026-12-05).
