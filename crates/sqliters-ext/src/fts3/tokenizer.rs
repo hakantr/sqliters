@@ -43,12 +43,12 @@ pub(crate) trait TokenizerModule: Send + Sync {
 
 /// The hash of tokenizers of a connection (`Fts3HashWrapper.hash`).
 #[derive(Default)]
-pub(crate) struct TokenizerRegistry {
+pub struct TokenizerRegistry {
     map: Mutex<HashMap<String, Arc<dyn TokenizerModule>>>,
 }
 
 impl TokenizerRegistry {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let r = Self::default();
         r.register("simple", Arc::new(SimpleModule));
         r.register("porter", Arc::new(super::porter::PorterModule));

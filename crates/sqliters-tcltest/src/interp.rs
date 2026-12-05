@@ -857,6 +857,18 @@ impl<'scope> TclInterp<'scope> {
                 if matches!(self.frames[fidx].vars.get(&bname), Some(VarSlot::Array(_))) {
                     return Err(format!("can't set \"{raw_name}\": variable is array"));
                 }
+                // test1.c Tcl_LinkVar(sqlite_fts3_enable_parentheses, TCL_LINK_INT)
+                if fidx == 0 && bname == "sqlite_fts3_enable_parentheses" {
+                    match crate::expr::parse_tcl_int(val.text.trim()) {
+                        Some(v) => sqliters_core::FTS3_ENABLE_PARENTHESES
+                            .store(v != 0, std::sync::atomic::Ordering::Relaxed),
+                        None => {
+                            return Err(format!(
+                                "can't set \"{raw_name}\": variable must have integer value"
+                            ));
+                        }
+                    }
+                }
                 if fidx == 0
                     && bname == "sqlite_current_time"
                     && let Some(host) = &self.host

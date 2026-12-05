@@ -11,6 +11,7 @@ mod eval;
 mod expr;
 mod porter;
 mod unicode;
+mod test;
 mod segment;
 mod table;
 mod tokenizer;
@@ -31,6 +32,8 @@ use self::table::*;
 use self::tokenizer::{TokenizerRegistry, dequote, init_tokenizer, is_id_char, next_token};
 
 pub use self::expr::ENABLE_PARENTHESES as FTS3_ENABLE_PARENTHESES;
+pub use self::tokenizer::TokenizerRegistry as Fts3TokenizerRegistry;
+pub use self::test::{fts3_exprtest, fts3_tokenizer_test_tokens};
 
 const FTS3_FULLSCAN_SEARCH: i32 = 0;
 const FTS3_DOCID_SEARCH: i32 = 1;
@@ -53,7 +56,11 @@ pub struct Fts3Module {
 impl Fts3Module {
     /// `sqlite3Fts3Init`: the `fts3` and `fts4` modules of one connection.
     pub fn pair() -> (Self, Self) {
-        let registry = Arc::new(TokenizerRegistry::new());
+        Self::pair_with(Arc::new(TokenizerRegistry::new()))
+    }
+
+    /// [`Self::pair`] over the tokenizer registry of the connection.
+    pub fn pair_with(registry: Arc<TokenizerRegistry>) -> (Self, Self) {
         (
             Self { fts4: false, registry: Arc::clone(&registry) },
             Self { fts4: true, registry },

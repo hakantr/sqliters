@@ -446,9 +446,9 @@ fn op_precedence(p: &Fts3Expr) -> i32 {
     }
 }
 
-/// `sqlite3Fts3ExprParse` (fts3_expr.c:~860) without the balancing step. `Err` is the
-/// error message C stores in `*pzErr` (`malformed MATCH expression: [%s]`).
-pub(crate) fn expr_parse(
+/// `fts3ExprParseUnbalanced` (fts3_expr.c:1000): the parse without rebalancing and without
+/// the depth check. `Err` carries the tree built so far (C: `*ppExpr` may be set).
+pub(crate) fn expr_parse_unbalanced(
     tokenizer: &dyn Tokenizer,
     langid: i32,
     az_col: &[String],
@@ -456,7 +456,7 @@ pub(crate) fn expr_parse(
     n_col: usize,
     i_default_col: i32,
     z: &[u8],
-) -> Result<ExprTree, String> {
+) -> Result<ExprTree, ExprTree> {
     let mut ctx = ParseContext {
         tokenizer,
         az_col,
@@ -473,38 +473,167 @@ pub(crate) fn expr_parse(
     if rc == Rc::Ok && ctx.n_nest != 0 {
         rc = Rc::Error;
     }
-    if rc != Rc::Ok {
-        return Err(format!("malformed MATCH expression: [{}]", String::from_utf8_lossy(z)));
-    }
     t.root = e;
-    if let Some(r) = e {
-        // fts3ExprBalance + fts3ExprCheckDepth
-        match balance_and_check(&mut t, r) {
+    if rc != Rc::Ok { Err(t) } else { Ok(t) }
+}
+
+/// `sqlite3Fts3ExprParse` (fts3_expr.c:1052). `Err` is the error message C stores in
+/// `*pzErr` (`malformed MATCH expression: [%s]` or the depth message).
+pub(crate) fn expr_parse(
+    tokenizer: &dyn Tokenizer,
+    langid: i32,
+    az_col: &[String],
+    b_fts4: bool,
+    n_col: usize,
+    i_default_col: i32,
+    z: &[u8],
+) -> Result<ExprTree, String> {
+    let malformed = || format!("malformed MATCH expression: [{}]", String::from_utf8_lossy(z));
+    let mut t = expr_parse_unbalanced(tokenizer, langid, az_col, b_fts4, n_col, i_default_col, z)
+        .map_err(|_| malformed())?;
+    if let Some(r) = t.root {
+        // "Rebalance the expression. And check that its depth does not exceed
+        // SQLITE_FTS3_MAX_EXPR_DEPTH."
+        let rc = expr_balance(&mut t, r, SQLITE_FTS3_MAX_EXPR_DEPTH).and_then(|nr| {
+            t.root = Some(nr);
+            expr_check_depth(&t, Some(nr), SQLITE_FTS3_MAX_EXPR_DEPTH)
+        });
+        match rc {
             Ok(()) => {}
-            Err(msg) => return Err(msg),
+            Err(Bal::TooBig) => {
+                return Err(format!(
+                    "FTS expression tree is too large (maximum depth {SQLITE_FTS3_MAX_EXPR_DEPTH})"
+                ));
+            }
+            Err(Bal::Error) => return Err(malformed()),
         }
     }
     Ok(t)
 }
 
-fn balance_and_check(t: &mut ExprTree, root: usize) -> Result<(), String> {
-    // TODO(fts3): fts3ExprBalance (fts3_expr.c:~560) restructures chains of AND/OR into
-    // balanced trees; the depth check below is fts3ExprCheckDepth.
-    fn depth_ok(t: &ExprTree, p: Option<usize>, max: i32) -> bool {
-        match p {
-            None => true,
-            Some(i) => {
-                if max < 0 {
-                    return false;
-                }
-                depth_ok(t, t.nodes[i].left, max - 1) && depth_ok(t, t.nodes[i].right, max - 1)
-            }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Bal {
+    Error,
+    TooBig,
+}
+
+/// `fts3ExprCheckDepth` (fts3_expr.c:775)
+pub(crate) fn expr_check_depth(t: &ExprTree, p: Option<usize>, n_max_depth: i32) -> Result<(), Bal> {
+    if let Some(i) = p {
+        if n_max_depth < 0 {
+            return Err(Bal::TooBig);
         }
-    }
-    if !depth_ok(t, Some(root), SQLITE_FTS3_MAX_EXPR_DEPTH) {
-        return Err(format!(
-            "FTS expression tree is too large (maximum depth {SQLITE_FTS3_MAX_EXPR_DEPTH})"
-        ));
+        expr_check_depth(t, t.nodes[i].left, n_max_depth - 1)?;
+        expr_check_depth(t, t.nodes[i].right, n_max_depth - 1)?;
     }
     Ok(())
+}
+
+/// `fts3ExprBalance` (fts3_expr.c:812): transforms the tree below `root` to an equivalent but
+/// more balanced form; returns the new root.
+pub(crate) fn expr_balance(t: &mut ExprTree, root: usize, n_max_depth: i32) -> Result<usize, Bal> {
+    let e_type = t.nodes[root].e_type;
+    if n_max_depth == 0 {
+        return Err(Bal::Error);
+    }
+    let mut p_root = Some(root);
+    if e_type == FTSQUERY_AND || e_type == FTSQUERY_OR {
+        let mut ap_leaf: Vec<Option<usize>> = vec![None; n_max_depth as usize];
+        let mut p_free: Option<usize> = None;
+        // "Set $p to point to the left-most leaf in the tree of eType nodes."
+        let mut p = root;
+        while t.nodes[p].e_type == e_type {
+            p = t.nodes[p].left.unwrap();
+        }
+        // "This loop runs once for each leaf in the tree of eType nodes."
+        loop {
+            let p_parent = t.nodes[p].parent;
+            t.nodes[p].parent = None;
+            if let Some(pp) = p_parent {
+                t.nodes[pp].left = None;
+            } else {
+                p_root = None;
+            }
+            let mut pn = Some(expr_balance(t, p, n_max_depth - 1)?);
+            let mut i_lvl = 0usize;
+            while pn.is_some() && (i_lvl as i32) < n_max_depth {
+                match ap_leaf[i_lvl] {
+                    None => {
+                        ap_leaf[i_lvl] = pn;
+                        pn = None;
+                    }
+                    Some(l) => {
+                        let f = p_free.unwrap();
+                        let r = pn.unwrap();
+                        t.nodes[f].left = Some(l);
+                        t.nodes[f].right = Some(r);
+                        t.nodes[l].parent = Some(f);
+                        t.nodes[r].parent = Some(f);
+                        pn = Some(f);
+                        p_free = t.nodes[f].parent;
+                        t.nodes[f].parent = None;
+                        ap_leaf[i_lvl] = None;
+                    }
+                }
+                i_lvl += 1;
+            }
+            if pn.is_some() {
+                return Err(Bal::TooBig);
+            }
+            // "If that was the last leaf node, break out of the loop"
+            let Some(pp) = p_parent else { break };
+            // "Set $p to point to the next leaf in the tree of eType nodes"
+            p = t.nodes[pp].right.unwrap();
+            while t.nodes[p].e_type == e_type {
+                p = t.nodes[p].left.unwrap();
+            }
+            // "Remove pParent from the original tree."
+            let pr = t.nodes[pp].right.unwrap();
+            t.nodes[pr].parent = t.nodes[pp].parent;
+            if let Some(ppp) = t.nodes[pp].parent {
+                t.nodes[ppp].left = Some(pr);
+            } else {
+                p_root = Some(pr);
+            }
+            // "Link pParent into the free node list."
+            t.nodes[pp].parent = p_free;
+            p_free = Some(pp);
+        }
+        let mut p: Option<usize> = None;
+        for leaf in ap_leaf.iter().take(n_max_depth as usize) {
+            if let Some(l) = *leaf {
+                match p {
+                    None => {
+                        p = Some(l);
+                        t.nodes[l].parent = None;
+                    }
+                    Some(cur) => {
+                        let f = p_free.unwrap();
+                        t.nodes[f].right = Some(cur);
+                        t.nodes[f].left = Some(l);
+                        t.nodes[l].parent = Some(f);
+                        t.nodes[cur].parent = Some(f);
+                        p = Some(f);
+                        p_free = t.nodes[f].parent;
+                        t.nodes[f].parent = None;
+                    }
+                }
+            }
+        }
+        p_root = p;
+    } else if e_type == FTSQUERY_NOT {
+        let l = t.nodes[root].left.unwrap();
+        let r = t.nodes[root].right.unwrap();
+        t.nodes[root].left = None;
+        t.nodes[root].right = None;
+        t.nodes[l].parent = None;
+        t.nodes[r].parent = None;
+        let nl = expr_balance(t, l, n_max_depth - 1)?;
+        let nr = expr_balance(t, r, n_max_depth - 1)?;
+        t.nodes[root].left = Some(nl);
+        t.nodes[nl].parent = Some(root);
+        t.nodes[root].right = Some(nr);
+        t.nodes[nr].parent = Some(root);
+    }
+    Ok(p_root.unwrap())
 }

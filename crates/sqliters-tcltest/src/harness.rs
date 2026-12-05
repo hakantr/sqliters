@@ -1579,6 +1579,7 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
         || Box::new(Md5SumAcc(Vec::new())),
     );
     let _ = conn.register_test_fts5_sql_functions();
+    let _ = conn.register_test_fts3_sql_functions(crate::list::format_list_elem);
     let _ = conn.register_test_fts5_structure();
     // test_func.c randStr(): randstr(MIN, MAX) returns a random string of MIN..=MAX characters
     // (registered with SQLITE_UTF8 only, like every function of registerTestFunctions()).
@@ -2567,6 +2568,7 @@ pub fn bootstrap_tester(
     let _ = interp.set_var("sqlite_sync_count", "0".to_string());
     let _ = interp.set_var("sqlite_fullsync_count", "0".to_string());
     let _ = interp.set_var("sqlite_search_count", "0".to_string());
+    let _ = interp.set_var("sqlite_fts3_enable_parentheses", "0".to_string());
     let _ = interp.set_var("sqlite_found_count", "0".to_string());
     let _ = interp.set_var("sqlite_like_count", "0".to_string());
     let _ = interp.set_var("sqlite_sort_count", "0".to_string());
@@ -12704,7 +12706,17 @@ proc oom_injectstop {} {
   set nFail
 }
 
-proc do_malloc_test {args} {}
+# The fault loop of do_malloc_test is not run (no allocation point fails here), but its
+# visible side effect is kept: every iteration starts from a fresh test.db (malloc_common.tcl
+# "Remove all traces of database files test.db and test2.db"), so later tests of the file see
+# an empty database.
+proc do_malloc_test {args} {
+  catch {db close}
+  catch {db2 close}
+  forcedelete test.db test.db-journal test.db-wal test2.db test2.db-journal test2.db-wal
+  catch { sqlite3 db test.db }
+  if {[info commands db] ne ""} { sqlite3_extended_result_codes db 1 }
+}
 # Sweep the supported native VFS operations for ordinary SQL. Only a hit at
 # an actual fault boundary earns a case. A clean no-hit attempt stops the sweep.
 proc fixture_ioerr_disarm {} {
