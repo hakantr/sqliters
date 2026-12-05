@@ -276,7 +276,7 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
     - Tcl düzeneği artık geçersiz UTF-8 metni C gibi ham baytlarla geri bağlıyor: `hex($x)` = `FFBFBF25`, C ile aynı. d22'de U+FFFD'ye çeviriyordu ve LIKE tesadüfen eşleşiyordu.
     - Port'un LIKE'ı geçersiz UTF-8'i C'nin `sqlite3Utf8Read`'inden farklı çözüyor: C `FF BF BF`'yi tek karakter (U+0FFF) okur.
     - Uzantı hattına (U2) verildi.
-  - **fts5aj:** zaman aşımı. Yük altında; tek başına doğrulama aşağıda.
+  - **fts5aj:** zaman aşımı. Yükten: d23 ikilisiyle tek başına 52/52, 290 sn (yük ~14; d21'de 279 sn). Debug ikilide sınıra yakın; modül deyimlerinin maliyeti F7.5'te.
   - **fts5corrupt3 ve corruptC:** başarısız alt test sayısı aynı (8 ve 1), toplam değişti.
   - **fts4content:** sonuçsuzdan 127/136'ya çıktı.
 - **Sınıflar:** eşit 1155 (d22: 1113); bilinçli sapma 1; fark (kapsam eksik, geçici) 81; fark 306 (d22: 348).
