@@ -250,3 +250,20 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **`cargo test`:** 67 (d19: 69). Yeni başarısızlık yok; d20'deki 33 betik sızıntısı 3f5cd52 ile gitti. Y-11 ile iki kapı testi düzeldi.
 - **CLI betikleri:** d20 ile aynı.
 - **Süre:** Tcl 5354 sn, cargo 560 sn. İki ajan aynı anda derleme ve koşu yaptı.
+
+## d22 (2026-12-05, `3bdde53`; motor 3.–4. tur, testfixture 4. tur, FTS3 1.–2. tur birleşik)
+
+- **Tcl:** C ile tam eşit dosya 948 (d21: 898, +50; 37'si FTS3/FTS4), kayıp yok. Diğer yeni eşitler: fts5aj, fts5vocab2, altertab, extension01, fuzzer1/2, quota2, insert2, orderby7, schema4, shadowname, tkt-9d68c883 (Y-10), values, vtabdrop.
+- **Alt testi azalan 3 dosya:**
+  - vacuum3 3043 → 2962: C'ye yaklaşma. G/Ç hatası döngüsü 58 fazladan 23 eksiğe indi (Y-14).
+  - vtab2: FTS3 ile açılan 5.x testleri.
+  - trace2: FTS3 iç deyim izi.
+  Mevcut alt testlerde kayıp yok.
+- **Sınıflar:** eşit 1113; bilinçli sapma 1; fark (kapsam eksik, geçici) 81; fark 348.
+- **`cargo test`:** 82 (d21: 67). 15 yeni:
+  - FTS3 hiçbir Cargo feature'ına bağlı değil, her derlemede kayıtlı. `pragma function_list`/`module_list` C'nin FTS3'süz derlemelerinden (`default`, `cli-ref`) farklı; yetenek ve manifest kapıları da bu yüzden düşüyor. FTS3 hattına verildi.
+  - `VACUUM aux INTO` sonrası `DETACH aux` "database aux is locked" veriyor (C'de çalışıyor). Gerçek gerileme; motor hattına verildi.
+  - group51'in beklediği "output file already exists" C'nin iletisi değil; C "file is not a database" veriyor, test düzeltilecek.
+  - bulgu_y1: VACUUM'daki G/Ç hatasından sonra günlük durumu; C ile karşılaştırılacak.
+- **CLI betikleri:** misc005'in `.if capable('fts4')` bloğu FTS4 her derlemede açık olduğu için koşuyor; 810 ve 830 FTS3 bozuk kayıt farkları. misc002/misc004'te koşan test sayısı arttı, hata sayısı aynı.
+- **Süre:** Tcl 5279 sn, cargo 544 sn.

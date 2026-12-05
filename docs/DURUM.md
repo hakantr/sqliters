@@ -14,9 +14,9 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Koşan tam denetim:** d22 (`3bdde53`): motor 3.–4. tur (VACUUM portu, Y-10, Y-14, altyapı taşıma), testfixture 4. tur (quota, fuzzer, fileio, `-mxpathname`, `lastErrno`), FTS3 1.–2. tur birleşik.
-- **Son tam denetim:** d21 (`cde4ab7`): 898 dosya C ile tam eşit; iki kayıp gerileme değil (pcache2 kalıcı sapma, fts5aj yük altında zaman aşımı). `cargo test` 67 (d19: 69, yeni yok).
-- **Önceki tam denetim:** d20 (`d94f3cd`): 900 dosya C ile tam eşit; `cargo test` 102 (33'ü betikler arası bellek durumu sızıntısıydı, 3f5cd52 ile kapandı).
+- **Koşan tam denetim:** yok. Sıradaki d23: d22'nin gerilemeleri (FTS3 feature bağlama, VACUUM INTO/DETACH) kapanınca.
+- **Son tam denetim:** d22 (`3bdde53`): 948 dosya C ile tam eşit (+50), kayıp yok. `cargo test` 82 (15 yeni): FTS3'ün feature'sız kaydı ve VACUUM INTO sonrası DETACH kilidi; ilgili hatlara verildi. Ardından birleştirilen: `btree-esit` 1. tur (9fbb9ba: Y-15, secure_delete `rebuildPage`).
+- **Önceki tam denetim:** d21 (`cde4ab7`): 898 dosya C ile tam eşit; `cargo test` 67.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
 - **Son tek yol denetimi:** d18 (`f43aeec`, motorun derleyicisi ve yürütücüsü silindikten sonra): 878 dosya C ile tam eşit; `cargo test` 55 başarısızlık (9 yeni, hepsi Y-01'in hata dönen collation'ı); CLI misc002'de pragma tablosu düzeltildi. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
@@ -87,9 +87,9 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 
 | Worktree | Dal | İş | Devir notu | Durum (2026-12-05) |
 |---|---|---|---|---|
-| `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d22 koşuyor |
+| `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör |
 | `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: `is_main_rowid_view_update`, eski yürütücüye dış kökler ve engine.rs/compiler.rs'in silinmesi, Y-14 kalanı, Y-13 tasarım notu (`docs/tasarim/y13-yeniden-giris.md`) | `docs/devir/f25-kabuk.md` | Ajan A6 çalışıyor |
-| (sqliters-wt, bekliyor) | `btree-esit` | Faz 2 depolama (F2.3) için aday: btree.c/wal.c/pager.c'nin 3.54.1 → trunk farkları; rastgele bayt fark testinin ATTACH/temp/WAL checkpoint/çok bağlantıyla genişletilmesi | `docs/devir/btree-esit.md` | 1. tur bitti (9fbb9ba: Y-15 kapandı, Y-16 geçersiz, secure_delete `rebuildPage` farkı kapandı); d22'den sonra birleştirilecek |
+| (sqliters-wt, bekliyor) | `btree-esit` | Faz 2 depolama (F2.3) için aday: btree.c/wal.c/pager.c'nin 3.54.1 → trunk farkları; rastgele bayt fark testinin ATTACH/temp/WAL checkpoint/çok bağlantıyla genişletilmesi | `docs/devir/btree-esit.md` | 1. tur bitti ve birleştirildi (9fbb9ba: Y-15 kapandı, Y-16 geçersiz, secure_delete `rebuildPage` farkı kapandı) |
 | `/home/hakan/github/sqliters-fts3` | `fts3` | FTS3/FTS4: SAVEPOINT yolunun doğrulanması (optimize), ertelenmiş belirteçler, `fts3_tokenizer()`, `sqlite3_drop_modules`, artımlı doclist, kısmi dosyalar | `docs/devir/fts3.md` | Ajan F4 çalışıyor (dal `f25-kabuk` 5. turunu da içeriyor: 3a935c3) |
 | (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: spellfix, unionvtab/swarmvtab, appendvfs/cksumvfs/carray, nolock, pager1-32.1 (`dbFileSize`), pager1-44.3 | `docs/devir/ajan-tcl.md` | 4. tur bitti (e18d7bd: Y-12 artığı, quota, fuzzer, fileio, `-mxpathname`); koordinatör doğrulamasında, d21'den sonra birleştirilecek |
 | (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): `bind_text`/`bind_blob` NOMEM'i, PmaReader kuyruğu, kullanıcı aggregate bağlamı, faultsim toplamlarının yeniden ölçümü | `docs/devir/bellek-butce.md` | 3. tur birleştirildi (3f5cd52); yuva boşalınca devam |
