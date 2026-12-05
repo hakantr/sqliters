@@ -237,3 +237,8 @@ Doğrulama: `cargo test --test phase4_trigger_gate --test phase1_autovacuum_ptrm
 
 Kalan: (1) Tcl geniş koşu sonucu ve `cargo test --workspace` d22 tabanıyla; (2) lib.rs içindeki V1 sezgisel bayrakları; (3) büyüyen imaj çift yazım;
 (4) Y-13 uygulaması karar bekliyor (tasarım notu); (5) lib.rs'te "engine" geçen eski yorumlar/alan adları (`engine_tracker`, `ran_on_engine`, ...).
+
+Oturum 5 sonuçları: `ajan-f25-f-3` (369 dosya: select/where/window/vtab/rtree/fts5/fts3/trigger/view/insert/update/delete/alter/e_*/vacuum/backup/attach/
+walfault/savepoint/ioerr/tkt/schema/capi...) d21 ile karşılaştırıldı: gerileme yok. İyileşmeler: reprepare 35->42, tkt-9d68c883 95->101, walfault 338->359.
+vacuum3 alt test sayısı 3043 -> 2962 (oturum 3'te not edilen; hepsi geçiyor). `cargo test --workspace`: d22-cargo-fails'e göre yeni başarısızlık yok (75 vs 82;
+düzelenler: group51, phase4_end_to_end..., test_bulgu_y1..., ve PATH'e cbin konulunca düzelen manifest testleri). Arka plan işi kalmadı.
