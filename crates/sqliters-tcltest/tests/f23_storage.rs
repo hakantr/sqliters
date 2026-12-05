@@ -40,3 +40,8 @@ fn run_script(name: &str) {
 fn wal_frames_are_written_page_data_first() {
     run_script("walorder.test");
 }
+
+#[test]
+fn serialize_returns_null_on_a_read_error() {
+    run_script("serializeio.test");
+}
