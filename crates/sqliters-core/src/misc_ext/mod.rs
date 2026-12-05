@@ -2,6 +2,8 @@
 //! and testfixture loads with `load_static_extension`.
 
 pub mod decimal;
+#[cfg(unix)]
+pub mod fileio;
 pub mod ieee754;
 pub mod regexp;
 pub mod basexx;

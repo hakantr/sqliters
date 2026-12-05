@@ -1,11 +1,13 @@
-//! The scalar functions of the SQLite shell's fileio extension (ext/misc/fileio.c, 3.54.1):
-//! readfile(X), writefile(X,Y[,MODE[,MTIME]]), lsmode(M) and realpath(X). The fsdir table is
-//! in `fsdir.rs`.
+//! The scalar functions of the fileio extension (ext/misc/fileio.c): readfile(X),
+//! writefile(X,Y[,MODE[,MTIME]]), lsmode(M) and realpath(X). The shell's fsdir table is in
+//! `sqliters-cli/src/fsdir.rs`.
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-use sqliters::{Connection, ErrorCode, FunctionFlags, Result, RuntimeValue, SqliteError, Value};
+use sqliters_types::{ErrorCode, FunctionFlags, Result, SqliteError, Value};
+
+use crate::{Connection, RuntimeValue};
 
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
@@ -25,20 +27,55 @@ fn c_path(s: &str) -> &str {
     s.split('\0').next().unwrap_or("")
 }
 
-/// `readFileContents()`
+/// A relative name is relative to the working directory of the host (the test harness keeps
+/// one per thread; `fopen()` of C uses the process one).
+fn host_path(name: &str) -> std::path::PathBuf {
+    sqliters_vfs::rebase_relative(std::path::Path::new(name)).into_owned()
+}
+
+/// `readFileContents()`: the size ftell() reports is only a hint (-1 for a pipe or FIFO, 0 for
+/// many files under /proc); the file is read until EOF.
 fn read_file(name: &str) -> Result<RuntimeValue> {
-    let Ok(mut f) = fs::File::open(name) else { return Ok(RuntimeValue::null()) };
-    let Ok(meta) = f.metadata() else { return Ok(RuntimeValue::null()) };
-    let n_in = meta.len() as i64;
-    let mx_blob = i64::from(sqliters::vdbe::functions::current_length_limit());
+    let Ok(mut f) = fs::File::open(host_path(name)) else { return Ok(RuntimeValue::null()) };
+    // fseek(in, 0, SEEK_END); nIn = ftell(in); rewind(in); if( nIn<0 ) nIn = 0;
+    let n_in = std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)).map_or(0, |p| p as i64);
+    let _ = std::io::Seek::rewind(&mut f);
+    let mx_blob = i64::from(sqliters_types::limits::current_length_limit());
     if n_in > mx_blob {
         return Err(SqliteError::new(ErrorCode::TooBig, ErrorCode::TooBig.as_str()));
     }
-    let mut buf = Vec::with_capacity(n_in as usize);
-    match std::io::Read::read_to_end(&mut f, &mut buf) {
-        Ok(n) if n as i64 == n_in => Ok(RuntimeValue::plain(Value::Blob(buf))),
-        _ => Err(SqliteError::new(ErrorCode::IoErr, ErrorCode::IoErr.as_str())),
+    let mut buf: Vec<u8> = Vec::with_capacity((n_in + 1) as usize);
+    let mut chunk = vec![0u8; (n_in + 1).max(1) as usize];
+    loop {
+        // (one fread of the room left: a short read is EOF or an error)
+        let want = chunk.len();
+        let mut got = 0;
+        let mut failed = false;
+        while got < want {
+            match std::io::Read::read(&mut f, &mut chunk[got..want]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        buf.extend_from_slice(&chunk[..got]);
+        if buf.len() as i64 > mx_blob {
+            return Err(SqliteError::new(ErrorCode::TooBig, ErrorCode::TooBig.as_str()));
+        }
+        if failed {
+            return Err(SqliteError::new(ErrorCode::IoErr, ErrorCode::IoErr.as_str()));
+        }
+        if got < want {
+            break;
+        }
+        let next = (buf.len() as i64 * 2).min(mx_blob + 1) - buf.len() as i64;
+        chunk = vec![0u8; next.max(1) as usize];
     }
+    Ok(RuntimeValue::plain(Value::Blob(buf)))
 }
 
 /// `writeFile()`: 0 on success, 1 or 2 on failure (with the result left as it is on
@@ -127,12 +164,14 @@ fn writefile(args: &[RuntimeValue]) -> Result<RuntimeValue> {
     }
     let Some(file) = value_text(&args[0]) else { return Ok(RuntimeValue::null()) };
     let file = c_path(&file).to_owned();
+    // (the host's working directory applies to the operations, not to the messages)
+    let real_file = host_path(&file).to_string_lossy().into_owned();
     let mode = if args.len() >= 3 { args[2].value.to_integer_lossy() as i32 as u32 } else { 0 };
     let mtime = if args.len() == 4 { args[3].value.to_integer_lossy() } else { -1 };
     let mut written = None;
-    let (mut res, mut enoent) = write_file(&file, &args[1], mode, mtime, &mut written);
-    if res == 1 && enoent && make_directory(&file) {
-        (res, enoent) = write_file(&file, &args[1], mode, mtime, &mut written);
+    let (mut res, mut enoent) = write_file(&real_file, &args[1], mode, mtime, &mut written);
+    if res == 1 && enoent && make_directory(&real_file) {
+        (res, enoent) = write_file(&real_file, &args[1], mode, mtime, &mut written);
     }
     let _ = enoent;
     if args.len() > 2 && res != 0 {
@@ -233,7 +272,7 @@ fn realpath(args: &[RuntimeValue]) -> Option<String> {
 }
 
 /// `sqlite3_fileio_init()` without the fsdir table
-pub(crate) fn register_fileio(db: &Connection) -> Result<()> {
+pub fn register_fileio(db: &Connection) -> Result<()> {
     db.create_scalar_function("readfile", 1, FunctionFlags::DIRECTONLY, |args| match value_text(&args[0]) {
         None => Ok(RuntimeValue::null()),
         Some(name) => read_file(c_path(&name)),

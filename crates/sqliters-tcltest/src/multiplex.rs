@@ -317,6 +317,10 @@ impl Vfs for MultiplexVfs {
         self.shared.orig.lock_geometry()
     }
 
+    fn max_pathname(&self) -> usize {
+        self.shared.orig.max_pathname()
+    }
+
     fn temporary_directory_writable(&self, path: &Path) -> bool {
         self.shared.orig.temporary_directory_writable(path)
     }
@@ -721,6 +725,11 @@ impl VfsFile for MultiplexFile {
     /// SQLITE_FCNTL_SIZE_HINT: "no-op these".
     fn size_hint(&self, _size: u64) -> Result<()> {
         Ok(())
+    }
+
+    /// multiplexFileControl SQLITE_FCNTL_VFSNAME: "multiplex/%z" over the chunk-0 file's name.
+    fn vfs_name_stack(&self) -> Option<String> {
+        self.with_sub0(|f| f.vfs_name_stack()).flatten().map(|n| format!("multiplex/{n}"))
     }
 
     fn temp_filename(&self) -> Option<String> {

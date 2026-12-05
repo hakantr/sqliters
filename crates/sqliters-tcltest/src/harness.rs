@@ -328,6 +328,26 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("btree_varint_test", "btree_varint_test"),
     ("sqlite3_expanded_sql", "sqlite3_expanded_sql"),
     ("sqlite3_quota_glob", "sqlite3_quota_glob"),
+    ("sqlite3_quota_initialize", "sqlite3_quota_initialize"),
+    ("sqlite3_quota_shutdown", "sqlite3_quota_shutdown"),
+    ("sqlite3_quota_set", "sqlite3_quota_set"),
+    ("sqlite3_quota_file", "sqlite3_quota_file"),
+    ("sqlite3_quota_dump", "sqlite3_quota_dump"),
+    ("sqlite3_quota_fopen", "sqlite3_quota_fopen"),
+    ("sqlite3_quota_fread", "sqlite3_quota_fread"),
+    ("sqlite3_quota_fwrite", "sqlite3_quota_fwrite"),
+    ("sqlite3_quota_fclose", "sqlite3_quota_fclose"),
+    ("sqlite3_quota_fflush", "sqlite3_quota_fflush"),
+    ("sqlite3_quota_fseek", "sqlite3_quota_fseek"),
+    ("sqlite3_quota_rewind", "sqlite3_quota_rewind"),
+    ("sqlite3_quota_ftell", "sqlite3_quota_ftell"),
+    ("sqlite3_quota_ftruncate", "sqlite3_quota_ftruncate"),
+    ("sqlite3_quota_file_size", "sqlite3_quota_file_size"),
+    ("sqlite3_quota_file_truesize", "sqlite3_quota_file_truesize"),
+    ("sqlite3_quota_file_mtime", "sqlite3_quota_file_mtime"),
+    ("sqlite3_quota_remove", "sqlite3_quota_remove"),
+    ("sqlite3_quota_file_available", "sqlite3_quota_file_available"),
+    ("sqlite3_quota_ferror", "sqlite3_quota_ferror"),
     ("sqlite3_mprintf_int", "sqlite3_mprintf_int"),
     ("sqlite3_mprintf_int64", "sqlite3_mprintf_int64"),
     ("sqlite3_mprintf_long", "sqlite3_mprintf_long"),
@@ -363,6 +383,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_multiplex_control", "sqlite3_multiplex_control"),
     ("vfs_open_tempfile", "vfs_open_tempfile"),
     ("file_control_tempfilename", "file_control_tempfilename"),
+    ("file_control_vfsname", "file_control_vfsname"),
     ("sqlite3_exec_printf", "sqlite3_exec_printf"),
     ("sqlite3_get_table_printf", "sqlite3_get_table_printf"),
     ("sqlite3_exec_hex", "sqlite3_exec_hex"),
@@ -429,6 +450,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("file_control_external_reader", "file_control_external_reader"),
     ("file_control_data_version", "file_control_data_version"),
     ("file_control_chunksize_test", "file_control_chunksize_test"),
+    ("file_control_sizehint_test", "file_control_sizehint_test"),
     ("file_control_reservebytes", "file_control_reservebytes"),
     ("sqlite3_delete_database", "sqlite3_delete_database"),
     ("unregister_devsim", "unregister_devsim"),
@@ -813,6 +835,8 @@ struct HarnessVfs {
     script: Option<Arc<Mutex<TestVfsScript>>>,
     wal_index_vfs: Option<Arc<MemoryVfs>>,
     device: Option<Arc<TestDevice>>,
+    /// `sqlite3_vfs.mxPathname` (testvfs -mxpathname)
+    max_pathname: usize,
 }
 
 struct HarnessVfsFile {
@@ -1083,6 +1107,11 @@ impl Drop for HarnessVfsFile {
 }
 
 impl VfsFile for HarnessVfsFile {
+    /// SQLITE_FCNTL_VFSNAME goes on to the real file.
+    fn vfs_name_stack(&self) -> Option<String> {
+        self.inner.vfs_name_stack()
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> sqliters_types::Result<usize> {
         if let Some(script) = &self.script {
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
@@ -1350,6 +1379,10 @@ impl Vfs for HarnessVfs {
         self.inner.lock_geometry()
     }
 
+    fn max_pathname(&self) -> usize {
+        self.max_pathname
+    }
+
     fn temporary_directory_writable(&self, path: &Path) -> bool {
         // unixAccess(): SimulateIOError( return SQLITE_IOERR_ACCESS; ) - the PRAGMA reports a
         // failing xAccess as "not a writable directory"
@@ -1514,6 +1547,8 @@ pub struct SqliteTestHost {
     default_test_vfs: Option<String>,
     /// test_multiplex.c: the "multiplex" VFS (`crate::multiplex::current()`) is the default VFS.
     multiplex_default: bool,
+    /// test_quota.c: the "quota" VFS (`crate::quota::current()`) is the default VFS.
+    quota_default: bool,
     /// The registered VFS names in `sqlite3_vfs_find(0)->pNext` order (the default first).
     vfs_order: Vec<String>,
     /// `sqlite3_memdebug_vfs_oom_test` (os.c:65), initially 1.
@@ -1772,6 +1807,7 @@ impl SqliteTestHost {
             script: None,
             wal_index_vfs: None,
             device: None,
+            max_pathname: 512,
         });
 
         Rc::new(RefCell::new(Self {
@@ -1798,6 +1834,7 @@ impl SqliteTestHost {
             named_vfs: HashMap::new(),
             default_test_vfs: None,
             multiplex_default: false,
+            quota_default: false,
             vfs_order: ["unix", "memdb", "unix-excl", "unix-dotfile", "unix-none"]
                 .map(str::to_owned)
                 .to_vec(),
@@ -1866,6 +1903,11 @@ impl SqliteTestHost {
     }
 
     fn disk_vfs(&self) -> Arc<dyn Vfs> {
+        if self.quota_default
+            && let Some(vfs) = crate::quota::current()
+        {
+            return vfs as Arc<dyn Vfs>;
+        }
         if self.multiplex_default
             && let Some(vfs) = crate::multiplex::current()
         {
@@ -2444,6 +2486,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         script: None,
         wal_index_vfs: None,
         device: None,
+        max_pathname: 512,
     });
     Ok(old)
 }
@@ -3633,6 +3676,17 @@ fn dispatch_host_builtin(
             }
         }
         // test1.c file_control_tempfilename DB ?AUXDB?
+        // test1.c file_control_vfsname DB ?AUXDB?: the stack of VFS names
+        "file_control_vfsname" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB ?AUXDB?")));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            let name = args.get(1).map(String::as_str).unwrap_or("main");
+            let name = (name != "main").then_some(name);
+            let n = conn.file_control_vfsname(name).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            Ok(n.unwrap_or_default())
+        }
         "file_control_tempfilename" => {
             if args.is_empty() || args.len() > 2 {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB ?AUXDB?")));
@@ -3806,6 +3860,11 @@ fn dispatch_host_builtin(
         "sqlite3_wal_checkpoint_v2" => cmd_wal_checkpoint_v2(host, interp, args),
         "sqlite3_wal_autocheckpoint" => cmd_wal_autocheckpoint(host, args),
         "sqlite3_multiplex_initialize" => cmd_multiplex_initialize(host, invoked_name, args),
+        name if name.starts_with("sqlite3_quota_") && name != "sqlite3_quota_glob" => {
+            // (the over-quota callback of an fwrite runs a script in this interpreter)
+            let _interp = enter_interp_scope(interp);
+            cmd_quota(host, invoked_name, name, args)
+        }
         "sqlite3_multiplex_shutdown" => cmd_multiplex_shutdown(host, invoked_name, args),
         "sqlite3_multiplex_control" => cmd_multiplex_control(host, invoked_name, args),
         "file_control_persist_wal" => cmd_file_control_persist_wal(host, invoked_name, args),
@@ -3835,6 +3894,22 @@ fn dispatch_host_builtin(
                 Ok(_) => "SQLITE_OK".to_owned(),
                 Err(e) => sqlite_err_name(e.extended_code).to_owned(),
             })
+        }
+        "file_control_sizehint_test" => {
+            // test1.c file_control_sizehint_test DB DBNAME SIZE ("" names main)
+            let [db, db_name, size] = args else {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"file_control_sizehint_test DB DBNAME SIZE\"".to_owned(),
+                ));
+            };
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+            let n = parse_tcl_int(size.trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{size}\"")))?;
+            let name = (!db_name.is_empty()).then_some(db_name.as_str());
+            match conn.file_control_size_hint(name, n) {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
         }
         "file_control_chunksize_test" => {
             // test1.c file_control_chunksize_test DB DBNAME SIZE ("" names main)
@@ -4448,6 +4523,9 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             None | Some("") => h.disk_vfs(),
             Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
+            Some("quota") if crate::quota::current().is_some() => {
+                crate::quota::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
+            }
             Some("multiplex") if crate::multiplex::current().is_some() => {
                 crate::multiplex::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
             }
@@ -4595,6 +4673,7 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
             script: None,
             wal_index_vfs: None,
             device: Some(Arc::new(TestDevice::new(sector_size, characteristics))),
+            max_pathname: 512,
         });
         host.named_vfs.insert("devsym".to_owned(), vfs);
         host.register_vfs_name("devsym", false);
@@ -4633,6 +4712,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         ));
     };
     let mut io_version = 3;
+    let mut max_pathname = 512usize;
     let mut make_default = false;
     let mut no_shm = false;
     let mut full_shm = false;
@@ -4658,7 +4738,9 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             }
         } else if is("-default") {
             make_default = parse_tcl_bool(value).map_err(TclControl::Error)?;
-        } else if is("-szosfile") || is("-mxpathname") {
+        } else if is("-mxpathname") {
+            max_pathname = int_arg(value)?.max(0) as usize;
+        } else if is("-szosfile") {
             int_arg(value)?;
         } else if is("-iversion") {
             io_version = int_arg(value)?;
@@ -4692,6 +4774,7 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         wal_index_vfs: (!full_shm && !no_shm && io_version >= 2)
             .then(|| Arc::new(MemoryVfs::with_lock_geometry(h.lock_geometry))),
         device: Some(Arc::new(TestDevice::new(-1, -1))),
+        max_pathname,
     });
     h.named_vfs.insert(name.clone(), vfs);
     h.register_vfs_name(name, make_default);
@@ -6360,6 +6443,179 @@ fn cmd_wal_autocheckpoint(host: &SharedHost, args: &[String]) -> TclResult<Strin
             Ok(sqlite_err_name(eff).to_string())
         }
     }
+}
+
+/// test_quota.c Tcl commands (`sqlite3_quota_*`).
+fn cmd_quota(host: &SharedHost, cmd_name: &str, builtin: &str, args: &[String]) -> TclResult<String> {
+    use crate::quota;
+    let usage = |u: &str| {
+        Err(TclControl::Error(format!("wrong # args: should be \"{cmd_name}{}{u}\"", if u.is_empty() { "" } else { " " })))
+    };
+    let int_arg = |s: &str| {
+        parse_tcl_int(s.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{s}\"")))
+    };
+    let handle_err = |e: String| TclControl::Error(e);
+    let name = builtin.trim_start_matches("sqlite3_quota_");
+    let want = |n: usize, u: &str| -> Option<TclResult<String>> { (args.len() != n).then(|| usage(u)) };
+    let r = match name {
+        "initialize" => {
+            if let Some(e) = want(2, "NAME MAKEDEFAULT") {
+                return e;
+            }
+            let make_default = parse_tcl_bool(&args[1])
+                .map_err(|_| TclControl::Error(format!("expected boolean value but got \"{}\"", args[1])))?;
+            let mut h = host.borrow_mut();
+            let rc = if quota::current().is_some() {
+                ErrorCode::Misuse as i32
+            } else {
+                let orig: Option<Arc<dyn Vfs>> = match args[0].as_str() {
+                    "" => Some(h.disk_vfs()),
+                    n => match h.named_vfs.get(n) {
+                        Some(vfs) => Some(Arc::clone(vfs) as Arc<dyn Vfs>),
+                        None if n == "multiplex" => crate::multiplex::current().map(|v| v as Arc<dyn Vfs>),
+                        None if h.vfs_order.iter().any(|x| x == n) => Some(Arc::clone(&h.disk_vfs)),
+                        None => None,
+                    },
+                };
+                match orig {
+                    None => ErrorCode::Error as i32,
+                    Some(orig) => match quota::initialize(orig) {
+                        Ok(_) => {
+                            h.register_vfs_name("quota", make_default);
+                            if make_default {
+                                h.quota_default = true;
+                            }
+                            0
+                        }
+                        Err(e) => e.extended_code,
+                    },
+                }
+            };
+            sqlite_err_name(rc).to_owned()
+        }
+        "shutdown" => {
+            if let Some(e) = want(0, "") {
+                return e;
+            }
+            let rc = quota::shutdown();
+            if rc == 0 {
+                let mut h = host.borrow_mut();
+                h.vfs_order.retain(|n| n != "quota");
+                h.quota_default = false;
+            }
+            sqlite_err_name(rc).to_owned()
+        }
+        "set" => {
+            if let Some(e) = want(3, "PATTERN LIMIT SCRIPT") {
+                return e;
+            }
+            let limit = int_arg(&args[1])?;
+            let script = (!args[2].is_empty()).then(|| args[2].clone());
+            sqlite_err_name(quota::set(&args[0], limit, script)).to_owned()
+        }
+        "file" => {
+            if let Some(e) = want(1, "FILENAME") {
+                return e;
+            }
+            sqlite_err_name(quota::file(&args[0])).to_owned()
+        }
+        "dump" => {
+            if let Some(e) = want(0, "") {
+                return e;
+            }
+            quota::dump()
+        }
+        "fopen" => {
+            if let Some(e) = want(2, "FILENAME MODE") {
+                return e;
+            }
+            quota::fopen(&args[0], &args[1])
+        }
+        "fread" => {
+            if let Some(e) = want(3, "HANDLE SIZE NELEM") {
+                return e;
+            }
+            let (sz, n) = (int_arg(&args[1])?, int_arg(&args[2])?);
+            let bytes = quota::fread(&args[0], sz, n).map_err(handle_err)?;
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        "fwrite" => {
+            if let Some(e) = want(4, "HANDLE SIZE NELEM CONTENT") {
+                return e;
+            }
+            let (sz, n) = (int_arg(&args[1])?, int_arg(&args[2])?);
+            quota::fwrite(&args[0], sz, n, args[3].as_bytes()).map_err(handle_err)?.to_string()
+        }
+        "fclose" => {
+            if let Some(e) = want(1, "HANDLE") {
+                return e;
+            }
+            quota::fclose(&args[0]).map_err(handle_err)?.to_string()
+        }
+        "fflush" => {
+            if args.is_empty() || args.len() > 2 {
+                return usage("HANDLE ?HARDSYNC?");
+            }
+            let sync = match args.get(1) {
+                Some(v) => parse_tcl_bool(v)
+                    .map_err(|_| TclControl::Error(format!("expected boolean value but got \"{v}\"")))?,
+                None => false,
+            };
+            quota::fflush(&args[0], sync).map_err(handle_err)?.to_string()
+        }
+        "fseek" => {
+            if let Some(e) = want(3, "HANDLE OFFSET WHENCE") {
+                return e;
+            }
+            let ofst = int_arg(&args[1])?;
+            if !matches!(args[2].as_str(), "SEEK_SET" | "SEEK_CUR" | "SEEK_END") {
+                return Err(TclControl::Error("WHENCE should be SEEK_SET, SEEK_CUR, or SEEK_END".to_owned()));
+            }
+            quota::fseek(&args[0], ofst, &args[2]).map_err(handle_err)?.to_string()
+        }
+        "rewind" => {
+            if let Some(e) = want(1, "HANDLE") {
+                return e;
+            }
+            quota::rewind(&args[0]).map_err(handle_err)?;
+            String::new()
+        }
+        "ftell" => {
+            if let Some(e) = want(1, "HANDLE") {
+                return e;
+            }
+            quota::ftell(&args[0]).map_err(handle_err)?.to_string()
+        }
+        "ftruncate" => {
+            if let Some(e) = want(2, "HANDLE SIZE") {
+                return e;
+            }
+            let n = int_arg(&args[1])?;
+            quota::ftruncate(&args[0], n).map_err(handle_err)?.to_string()
+        }
+        "file_size" | "file_truesize" | "file_mtime" | "file_available" | "ferror" => {
+            if let Some(e) = want(1, "HANDLE") {
+                return e;
+            }
+            match name {
+                "file_size" => quota::file_size(&args[0]),
+                "file_truesize" => quota::file_truesize(&args[0]),
+                "file_mtime" => quota::file_mtime(&args[0]),
+                "file_available" => quota::file_available(&args[0]),
+                _ => quota::ferror(&args[0]).map(i64::from),
+            }
+            .map_err(handle_err)?
+            .to_string()
+        }
+        "remove" => {
+            if let Some(e) = want(1, "FILENAME") {
+                return e;
+            }
+            quota::remove(&args[0]).to_string()
+        }
+        _ => return Err(TclControl::Error(format!("invalid command name \"{builtin}\""))),
+    };
+    Ok(r)
 }
 
 /// test_multiplex.c `sqlite3_multiplex_initialize NAME MAKEDEFAULT`.
@@ -11138,6 +11394,8 @@ fn cmd_load_static_extension(
                 })
             }),
             "closure" => conn.register_module(Arc::new(sqliters_core::ClosureModule)),
+            "fuzzer" => conn.register_module(Arc::new(sqliters_core::FuzzerModule)),
+            "fileio" => sqliters_core::misc_ext::fileio::register_fileio(&conn),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
             "stmtrand" => sqliters_core::misc_ext::stmtrand::register_stmtrand(&conn),
@@ -14149,7 +14407,7 @@ fn test_hex_to_int(h: u8) -> u8 {
 
 /// test_quota.c quotaStrglob: `*`, `?`, `[...]` / `[^...]` with ranges, and `/` matching
 /// either slash. Bytes compare as C's (signed) `char`; the end of a slice is C's NUL.
-fn quota_strglob(glob: &[u8], z: &[u8]) -> bool {
+pub(crate) fn quota_strglob(glob: &[u8], z: &[u8]) -> bool {
     let ch = |s: &[u8], i: usize| -> i32 { i32::from(s.get(i).copied().unwrap_or(0) as i8) };
     let (mut gi, mut zi) = (0usize, 0usize);
     loop {

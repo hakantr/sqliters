@@ -77,8 +77,6 @@ mod completion;
 mod prompt;
 mod shell_funcs;
 #[cfg(unix)]
-mod fileio_funcs;
-#[cfg(unix)]
 mod fsdir;
 mod collations;
 mod dotcmd;
@@ -1177,7 +1175,7 @@ impl ShellState {
                 }
                 #[cfg(unix)]
                 if !self.b_safe_mode {
-                    let _ = fileio_funcs::register_fileio(db);
+                    let _ = sqliters::core::misc_ext::fileio::register_fileio(db);
                     let _ = db.register_module(std::sync::Arc::new(fsdir::FsDirModule::new(std::sync::Arc::clone(&self.fsdir_max_length))));
                 }
                 let _ = db.register_module(std::sync::Arc::new(completion::CompletionModule));

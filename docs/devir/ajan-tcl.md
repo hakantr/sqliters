@@ -29,6 +29,19 @@ d18'e göre hiçbir dosya kötüleşmedi (ayrıntı: `target/c-ref-runs/ajan-tcl
 - 720c31d2 Y-12: `sys/{unix,macos,windows}.rs`, `fetch.rs`, `lib.rs` IOERR iletileri artık `ErrorCode::IoErr.as_str()` ("disk I/O error"), OS metni yok. 43 dosyalık testvfs/pager kümesi (label ajan-tcl-c-1) d19'a göre kötüleşmedi (ioerr3 162->177, multiplex2 8/8). walvfs (10/13 script-error: 3.2 memdebug, 4.0 "out of memory") bu değişiklik olmadan da aynı: entegrasyon tabanında var, memdebug ailesi. walfault 16 -> 221/227 (daha çok alt test koşuyor, C 6369).
 - Yapılmadı: quota (test_quota.c, 1965 satır; Tcl komutları quota_initialize/shutdown/set/file/fopen..., quota_callback/list/check; multiplex.rs gibi sarmalayıcı VFS olarak yazılmalı; quota.test + quota2.test), ext/misc statik uzantılar, `-mxpathname`, nolock/immutable. Sıra bu.
 
+## Tur 4 (4f69b03e, 1fda09e3, c23ffbef, 3fdf2a47, d937804a)
+- 4f69b03e Y-12 devamı: `sqliters_vfs::{store_last_errno, last_errno, unix_log_error}` (os_unix.c:1384 unixLogErrorAtLine, 1464 storeLastErrno). unlink (6863), open (6721), mmap (5212) `sqlite3_log` ile "os_unix.c:LINE: (errno) func(path) - strerror" yazar; fstat/read/shm hataları errno'yu saklar. errno iş parçacığı başınadır (C: `unixFile.lastErrno`, dosya başına). `sqlite3_system_errno()` harness'te hâlâ yalnız başarısız `sqlite3_open` için (API_OPEN_ERRNO); dosya başına errno'ya bağlamak yapılmadı. sqliters-vfs uyarısız derlenir.
+- 1fda09e3 quota: `crates/sqliters-tcltest/src/quota.rs` (test_quota.c; `gQuota` = tek mutex'li `Quota`, gruplar/dosyalar C sırasıyla en yeni başta; `QuotaVfs`/`QuotaConn`; quota_FILE = `QuotaStdio` + `HANDLES` tablosu, tutamaç metni `ptr:0x...`). Tcl komutları harness `cmd_quota` (+ `quota_default` bayrağı, `disk_vfs()` ve `Some("quota")` seçimi multiplex gibi). Aşırı kota geri çağrısı `tcl_quota_callback` (`::piLimit_N` değişkeni, `eval_global_in_active_interp`; fwrite için `enter_interp_scope`). `file_control_vfsname` (test1.c): yeni `VfsFile::vfs_name_stack` (unix "unix", quota/multiplex önek ekler, `HarnessVfsFile` gerçek dosyaya iletir) ve `Connection::file_control_vfsname`. **C-eşit:** quota2 (59/59), quota-glob (108/108). quota.test 100/100 geçiyor ama C 1432 (kalan: do_faultsim_test = bellek ailesi). multiplex.test 804 (önceki 784).
+- c23ffbef fuzzer: `crates/sqliters-ext/src/fuzzer.rs` (fuzzer.c; kural/gövde listeleri indeks arenası, birleştirme sırası C ile aynı). **C-eşit:** fuzzer1 85/85, fuzzer2 5/5. (fuzzerfault malloc ailesi.) Boş veri tablosunda sütun sayısı `pragma_table_info` ile sorulur (`query_sql` sütun sayısı vermez).
+- 3fdf2a47 fileio: CLI'daki `fileio_funcs.rs` `sqliters-core/src/misc_ext/fileio.rs` oldu (CLI oradan kaydeder; fsdir CLI'da kaldı). readfile trunk gibi EOF'a kadar okur (FIFO, /proc). Göreli adlar `rebase_relative` ile harness çalışma dizinine göre. **C-eşit:** extension01 12/12. CLI ve C kabuğu `readfile/writefile/lsmode` çıktısı aynı.
+- d937804a `Vfs::max_pathname()` (varsayılan 512), pager.c:4887 denetimi (`sqlite3PagerOpen`), `testvfs -mxpathname`, `file_control_sizehint_test` (`Connection::file_control_size_hint`). pager1 1357 -> 1370/1372 (16.1.* hepsi geçer).
+
+### Tur 4'te bakılıp bırakılanlar
+- pager1-32.1 (SIZE_HINT): komut artık var ve dosyayı 20 MiB'a çıkarır, ama Rust pager commit sonunda dosyayı fiili boyuta göre kırpar (`commit_phase_two` içindeki `best_effort_file_size() > target_size` → `truncate`, lib.rs ~6800). C `pager_end_transaction` (pager.c:2209) `pPager->dbFileSize>pPager->dbSize` ile **pager'ın kendi izlediği** `dbFileSize`'a bakar; kullanıcı SIZE_HINT'i doğrudan dosyaya gittiği için dbFileSize büyümez, kırpma olmaz. Çözüm: pager'da `db_file_size` alanı (pagerPagecount'ta, pager_write_pagelist'te `pgno>dbFileSize`, pager_truncate'te, playback'te güncellenir) ve kırpmanın ona göre kararı. Karar eşliği riski var, pager çekirdeği; ayrı iş.
+- pager1-44.3: `:memory:` + auto_vacuum + `PRAGMA max_page_count=2` sonra ROLLBACK: C `pager_playback` (pager.c:2986) `mxPgno<mxPg` ise yükseltir. Rust'ta `rollback_inner`'a koyulan `mx_pgno = max(mx_pgno, page_count)` etkisiz kaldı (bellek veritabanı başka bir yoldan geri alıyor; denemede geri alındı). `PRAGMA max_page_count` motor tarafında (engine.rs, pager.set_mx_pgno) uygulanıyor olabilir; engine ajanıyla çakışabilir.
+- nolock (17/25), pendingrace, walroshm, incrblob3, uri 5.1.1: değişmedi. nolock için C yolu: pager.c:5072 `noLock = sqlite3_uri_boolean(zFilename,"nolock",0)`, 5073 IOCAP_IMMUTABLE → `act_like_temp_file`; pagerLockDb/pagerUnlockDb `noLock` iken Os çağrısı yapmaz; Rust: `lock_db_file`/`unlock_db_file`/`acquire_exclusive_lock_or_restore` (lib.rs ~909) `uses_temp_file_semantics()`'e bakıyor; URI parametreleri `sqliters_vfs::open_uri_params()` ile okunabilir (pager açılışında ayarlı olup olmadığı doğrulanmadı). nolock-1.0/1.1'deki "xLock 7" ≠ 11 farkı ayrı (Rust pager fazladan xLock çağırır: pagerLockDb yalnız `eLock<level` iken çağırır).
+- walfault: 338/359 (21 OOM/NOMEM geri alma hatası) ana ağaç ikilisiyle de aynı (Y-10, motor), bu turdan bağımsız.
+
 ## Yarım iş
 Yok. Çalışma ağacı temiz, her şey commit'li.
 
@@ -107,14 +120,12 @@ Yok. Çalışma ağacı temiz, her şey commit'li.
    döngüsü ve `sqlite3_config(SQLITE_CONFIG_...)` sarmalayıcıları (test_init.c) çekirdekte yok.
 
 ## Sıradaki adımlar (öncelik sırası)
-1. (yapıldı: speed1/2/4, csv01, multiplex/delete_db)
-2. quota (quota.test 1432, quota2 59): test_quota.c 1965 satır; `MultiplexVfs` ile aynı kalıp (grup + global durum),
-   ek olarak glob eşleme (quotaStrglob), sınır aşımında Tcl geri çağrısı (`quota_check filename limitvar size`; `upvar` ile
-   limit değişkeni yazılır), `quota_FILE` (fopen/fread/fwrite/fseek/ftell/ftruncate/...) Tcl komutları ve `quota_dump`.
-   Geri çağrı VFS yazma yolundan interp'e girer: testvfs'in `TestVfsScript` kalıbına bakın.
-4. unionvtab/swarmvtab (4 dosya), spellfix (4), fuzzer (2), fileio (1), appendvfs (1).
-5. nolock/immutable URI'si (pager) ⇒ nolock + e_uri vb.
-6. Bellek muhasebesi kararı (yukarıda madde 1): kullanıcıyla konuşulacak.
+1. (yapıldı: speed1/2/4, csv01, multiplex/delete_db, quota, quota2, fuzzer, extension01, -mxpathname)
+2. spellfix (spellfix, 2, 3, 4 = 4 dosya, 139 alt test): spellfix.c 3097 satır; saf algoritmalar (editdist1/editDist3Core/phoneticHash/translit tablosu ~400 satır) + vtab (spellfix1Update gölge tablo yazar: `ctx.execute_sql`/`query_sql`). `sqliters-ext/src/spellfix.rs`, fuzzer.rs şablon.
+3. unionvtab/swarmvtab (unionvtab 117, swarmvtab 39+7+24 alt test, 4 dosya): unionvtab.c 1383 satır. swarmvtab kendi bağlantılarını açar ⇒ `sqliters-core/src/misc_ext/` altında yazılmalı (ext çekirdeğe bağlı olamaz); unionvtab ana bağlantıda `ctx.query_sql`.
+4. appendvfs (avfs.test 16), cksumvfs (10/12), remember/tabfunc01 (carray, işaretçi bağlama), zipfile/zipfile2 (fileio + zlib portu).
+5. nolock/immutable URI'si (pager; yukarıdaki not), pager1-32.1 `db_file_size`, pager1-44.3.
+6. Bellek muhasebesi kararı (yukarıdaki madde 1): ayrı iz.
 
 ## Notlar
 - `tclsuite` `puts` çıktısını göstermez; hata ayıklarken `do_test x {...} X` ile beklenen/çıkan değeri görün
