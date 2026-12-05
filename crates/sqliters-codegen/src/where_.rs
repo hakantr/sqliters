@@ -1995,14 +1995,14 @@ fn index_might_help_with_order_by(p: &mut Parse, w: &WhereInfo, index: IndexId, 
 /// with pPartIndexWhere can be used in the current query. Return true if it can be and false
 /// if not.
 fn where_usable_partial_index(
-    p: &mut Parse, w: &WhereInfo, i_tab: i32, jointype: u8, wc: WcId, mut p_where: ExprId, bound: Option<PartialIndexBinding<'_>>,
+    p: &mut Parse, w: &WhereInfo, i_tab: i32, jointype: u8, wc: WcId, mut p_where: ExprId,
 ) -> bool {
     if jointype as i32 & JT_LTORJ != 0 {
         return false;
     }
     while p.e(p_where).op == TK_AND {
         let l = p.e(p_where).p_left;
-        if !where_usable_partial_index(p, w, i_tab, jointype, wc, l, bound) {
+        if !where_usable_partial_index(p, w, i_tab, jointype, wc, l) {
             return false;
         }
         p_where = p.e(p_where).p_right;
@@ -2012,10 +2012,7 @@ fn where_usable_partial_index(
             let t = &w.a_wc[wc].a[i];
             (t.p_expr, t.wt_flags)
         };
-        let implies = |p: &mut Parse, tab| {
-            sqlite3_expr_implies_expr(p, e, p_where, tab)
-                || bound.is_some_and(|binding| sqlite3_partial_bound_matches(p, e, p_where, tab, binding))
-        };
+        let implies = |p: &mut Parse, tab| sqlite3_expr_implies_expr(p, e, p_where, tab);
         if (!p.e(e).has(EP_OuterON) || p.e(e).w == i_tab)
             && ((jointype as i32 & JT_OUTER) == 0 || p.e(e).has(EP_OuterON))
             && implies(p, i_tab)
@@ -2397,12 +2394,7 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
         i_sort_idx += 1;
         let part = p.idx(probe).p_part_idx_where;
         if part.nn() {
-            let bound = if p.is_toplevel() && p.tab(tab).i_db == 0 {
-                p.db.host.partial_index_predicate_binding(p.idx(probe).tnum)
-            } else {
-                None
-            };
-            if !where_usable_partial_index(p, w, src.i_cursor, src.jointype, wc, part, bound) {
+            if !where_usable_partial_index(p, w, src.i_cursor, src.jointype, wc, part) {
                 continue; // Partial index inappropriate for this query
             }
         }

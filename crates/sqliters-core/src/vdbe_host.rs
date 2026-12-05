@@ -16,7 +16,6 @@ use std::sync::{Arc, atomic::AtomicI32};
 
 use sqliters_btree::Btree;
 use sqliters_codegen::PrepareResult;
-use sqliters_codegen::sqliteint::PartialIndexBinding;
 use sqliters_pager::{LockingMode, PagerOpenOptions, TransactionState};
 use sqliters_types::DatabaseKind;
 use sqliters_syntax::Stmt;
@@ -557,7 +556,7 @@ pub(crate) fn machine_write_program(
     inner: &ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
-    bound_partial: Option<(u32, PartialIndexBinding<'_>)>,
+    bound_values: Option<&[Value]>,
 ) -> (WriteRoute, bool) {
     if !matches!(
         stmt,
@@ -594,8 +593,10 @@ pub(crate) fn machine_write_program(
         trace("fallback: mixed index write snapshot", raw_sql);
         return (WriteRoute::Engine, false);
     }
-    let (r, _, loaded) = match bound_partial {
-        Some((root, binding)) => crate::cgen::c_prepare_bound_partial_index(inner, raw_sql, root, binding),
+    // (sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
+    // sqlite3VdbeGetBoundValue() returns while the statement is coded again)
+    let (r, _, loaded) = match bound_values {
+        Some(values) => crate::cgen::c_prepare_bound(inner, raw_sql, values),
         None => crate::cgen::c_prepare(inner, raw_sql),
     };
     let route = match r {
