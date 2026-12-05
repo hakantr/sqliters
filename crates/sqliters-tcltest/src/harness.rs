@@ -2706,6 +2706,8 @@ pub fn bootstrap_tester(
     let _ = conn.register_percentile_functions();
 
     let (_, ptr_token) = host.borrow_mut().register_new_db("db".to_string(), conn);
+    // (tester.tcl opens `db` through its sqlite3 proc: "db cache size 3")
+    set_tester_eval_cache(host, "db");
     let _ = interp.set_var("DB", ptr_token);
 
     interp.eval(TESTER_TCL_PRELUDE)?;
@@ -2799,7 +2801,14 @@ fn dispatch_host_builtin(
             if let Some(usage) = tclsqlite_open_usage(shown, args)? {
                 return Ok(usage);
             }
-            open_db_cmd(host, interp, args)
+            let opened = open_db_cmd(host, interp, args)?;
+            // tester.tcl's sqlite3 proc: after a new connection opens it runs
+            // "[lindex $args 0] cache size 3" (the proc is not used when the command is
+            // invoked as sqlite_orig)
+            if invoked_name == "sqlite3" && args.len() >= 2 && !args[0].starts_with('-') {
+                set_tester_eval_cache(host, &args[0]);
+            }
+            Ok(opened)
         }
         "sqlite3_open" | "sqlite3_open16" => cmd_api_open(host, interp, builtin == "sqlite3_open16", args),
         "sqlite3_open_v2" => cmd_api_open_v2(host, interp, args),
@@ -4726,6 +4735,19 @@ fn cmd_pending_byte(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclRe
         _ => Err(TclControl::Error(format!(
             "wrong # args: should be \"{cmd_name} ?PENDING-BYTE?\""
         ))),
+    }
+}
+
+/// tester.tcl's sqlite3 proc: `[lindex $args 0] cache size 3` on every connection it opens.
+const TESTER_EVAL_CACHE_LIMIT: usize = 3;
+
+fn set_tester_eval_cache(host: &SharedHost, cmd_name: &str) {
+    let name = cmd_name.strip_prefix("::").unwrap_or(cmd_name);
+    let mut h = host.borrow_mut();
+    if let Some(HostCmdTarget::Db(db_id)) = h.cmd_table.get(name).cloned()
+        && let Some(DbSlot::Present(db)) = h.dbs.get_mut(&db_id)
+    {
+        db.eval_cache_limit = TESTER_EVAL_CACHE_LIMIT;
     }
 }
 

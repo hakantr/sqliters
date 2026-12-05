@@ -7671,8 +7671,6 @@ pub struct Statement {
     /// Constants frozen by pragma.c at prepare time (flag pragmas and analysis_limit).
     c_prepared_pragma: Option<Box<QueryOutput>>,
     /// default_cache_size changes the cache at prepare; only this cookie is written on step.
-    c_prepared_default_cache: Option<i32>,
-    c_prepared_auto_vacuum: Option<PreparedAutoVacuum>,
     /// C's VACUUM program (`sqlite3Vacuum`), run by the VACUUM lease
     c_vacuum: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     /// C's program of a PRAGMA the no-lock lease runs (journal_mode)
@@ -9200,14 +9198,6 @@ fn finish_pragma_prepare(
     Ok(Some(program))
 }
 
-fn prepare_default_cache_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str) -> Result<Option<i32>> {
-    if !matches!(stmt, Some(Stmt::Pragma { name, value: Some(_), .. }) if name.eq_ignore_ascii_case("default_cache_size")) {
-        return Ok(None);
-    }
-    Ok(prepare_pragma_program(inner, sql)?.and_then(|p| p.a_op.iter()
-        .find(|op| op.opcode == sqliters_vdbe::opcodes::OP_SetCookie && op.p2 == 3).map(|op| op.p3)))
-}
-
 fn is_function_list_pragma(stmt: Option<&Stmt>) -> bool {
     matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("function_list"))
 }
@@ -9284,23 +9274,10 @@ fn prepare_integer_collation_select(
     Ok(None)
 }
 
-#[derive(Clone, Copy)]
-enum PreparedAutoVacuum { NoOp, SetCookie(i32) }
-
-fn prepare_auto_vacuum_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str) -> Result<Option<PreparedAutoVacuum>> {
-    if !matches!(stmt, Some(Stmt::Pragma { name, value: Some(_), .. }) if name.eq_ignore_ascii_case("auto_vacuum")) {
-        return Ok(None);
-    }
-    Ok(prepare_pragma_program(inner, sql)?.map(|p| p.a_op.iter()
-        .find(|op| op.opcode == sqliters_vdbe::opcodes::OP_SetCookie && op.p2 == 7)
-        .map_or(PreparedAutoVacuum::NoOp, |op| PreparedAutoVacuum::SetCookie(op.p3))))
-}
-
 #[allow(non_upper_case_globals)]
 fn prepare_constant_pragma(
     inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str, row_program: bool,
 ) -> Result<Option<Box<QueryOutput>>> {
-    use sqliters_vdbe::opcodes::{OP_Int64, OP_Integer, OP_String8};
     let Some(Stmt::Pragma { schema, name, value }) = stmt else { return Ok(None); };
     if row_program {
         // (the machine runs C's program; sqlite3Pragma already ran its file control)
@@ -9339,32 +9316,8 @@ fn prepare_constant_pragma(
         // pragmaFunclistLine emits literal rows as the direct statement is prepared.
         return Ok(Some(Box::new(crate::stmt_class::pragma_function_list(&inner.functions))));
     }
-    if name.eq_ignore_ascii_case("auto_vacuum") && value.is_some() { return Ok(None); }
-    if !sqliters_codegen::pragma::prepare_constant(name) {
-        return Ok(None);
-    }
-    let Some(program) = prepare_pragma_program(inner, sql)? else { return Ok(None); };
-    let columns = program.a_col_name.iter().take(program.n_res_column as usize).map(|s| s.clone().unwrap_or_default()).collect();
-    let mut rows = Vec::new();
-    if program.n_res_column != 0 {
-        let Some(op) = program.a_op.iter().find(|op| matches!(op.opcode, OP_Integer | OP_Int64 | OP_String8) && op.p2 == 1) else { return Ok(None); };
-        let value = match op.opcode {
-            OP_Integer => Value::Integer(i64::from(op.p1)),
-            OP_Int64 => Value::Integer(sqliters_vdbe::vdbeaux::int32_to_64(op.p1, op.p3)),
-            OP_String8 => {
-                use sqliters_vdbe::vdbeaux::P4;
-                let s = match &op.p4 {
-                    P4::Static(s) => (*s).to_owned(),
-                    P4::Dynamic(s) => { let Ok(s) = String::from_utf8(s.clone()) else { return Ok(None); }; s },
-                    _ => return Ok(None),
-                };
-                Value::Text(s)
-            }
-            _ => unreachable!(),
-        };
-        rows.push(vec![value]);
-    }
-    Ok(Some(Box::new(QueryOutput { column_names: columns, rows })))
+    // (the other constant PRAGMAs: the machine runs pragma.c's program, see prepare_row_pragma)
+    Ok(None)
 }
 
 fn apply_prepared_pragma(
@@ -9385,12 +9338,7 @@ fn apply_prepared_pragma(
 fn apply_prepare_auto_vacuum_pragma(
     inner: &mut ConnectionInner,
     artifacts: &mut CompiledArtifacts,
-    prepared: Option<PreparedAutoVacuum>,
 ) {
-    if let Some(p) = prepared {
-        artifacts.category = Some(match p { PreparedAutoVacuum::NoOp => StmtCategory::NoLockPragma, PreparedAutoVacuum::SetCookie(_) => StmtCategory::Write });
-        return;
-    }
     // Authorizer contexts still use the core's compiler. Apply the same prepare decision.
     if let Some(Stmt::Pragma { schema, name, value: Some(pv) }) = &artifacts.stmt
         && name.eq_ignore_ascii_case("auto_vacuum")
@@ -10811,14 +10759,6 @@ impl Statement {
         let c_vacuum = prepare_vacuum_program(inner, stmt_opt.as_ref(), &raw_sql)?;
         let c_nolock_program = prepare_nolock_pragma_program(inner, stmt_opt.as_ref(), &raw_sql)?;
         let c_header_write = prepare_header_write_pragma(inner, stmt_opt.as_ref(), &raw_sql)?;
-        let (c_prepared_default_cache, c_prepared_auto_vacuum) = if c_header_write.is_some() {
-            (None, None)
-        } else {
-            (
-                prepare_default_cache_pragma(inner, stmt_opt.as_ref(), &raw_sql)?,
-                prepare_auto_vacuum_pragma(inner, stmt_opt.as_ref(), &raw_sql)?,
-            )
-        };
         let (c_header_write, c_header_data_free) = match c_header_write {
             Some(program) if program.read_only => (None, Some(program)),
             program => (program, None),
@@ -11075,7 +11015,7 @@ impl Statement {
             temp.schema.loaded = true;
         }
         if c_write.is_none() && c_header_data_free.is_none() {
-            apply_prepare_auto_vacuum_pragma(inner, &mut artifacts, c_prepared_auto_vacuum);
+            apply_prepare_auto_vacuum_pragma(inner, &mut artifacts);
         }
         if let Some(prog) = &c_explain {
             // sqlite3VdbeList lists instructions; it does not run their transactions.
@@ -11182,8 +11122,6 @@ impl Statement {
             lifecycle: StatementLifecycle::Ready,
             deferred_error: None,
             c_prepared_pragma,
-            c_prepared_default_cache,
-            c_prepared_auto_vacuum,
             c_vacuum,
             c_nolock_program,
         })
@@ -12083,6 +12021,10 @@ impl Statement {
         if self.expired
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
             || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+            // OP_Transaction found the schema cookie changed: SQLITE_SCHEMA, and
+            // sqlite3Reprepare() prepares the statement afresh (vdbeapi.c sqlite3_step), which
+            // asks the authorizer again
+            || (self.requires_schema && self.slot_cookies_changed(inner))
         {
             self.c_auth_memo = Arc::default();
             inner.c_auth_memo = Arc::clone(&self.c_auth_memo);
@@ -12194,14 +12136,6 @@ impl Statement {
             self.c_vacuum = prepare_vacuum_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
             self.c_nolock_program = prepare_nolock_pragma_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
             let c_header_write = prepare_header_write_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-            let c_prepared_auto_vacuum = if c_header_write.is_some() {
-                self.c_prepared_default_cache = None;
-                None
-            } else {
-                self.c_prepared_default_cache = prepare_default_cache_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-                prepare_auto_vacuum_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?
-            };
-            self.c_prepared_auto_vacuum = c_prepared_auto_vacuum;
             let (c_header_write, c_header_data_free) = match c_header_write {
                 Some(program) if program.read_only => (None, Some(program)),
                 program => (program, None),
@@ -12304,7 +12238,7 @@ impl Statement {
                 Err(err) => recover_row_case(inner, err)?,
             };
             if c_write.is_none() && c_header_data_free.is_none() {
-                apply_prepare_auto_vacuum_pragma(inner, &mut artifacts, c_prepared_auto_vacuum);
+                apply_prepare_auto_vacuum_pragma(inner, &mut artifacts);
             }
             apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, parsed_stmt.as_ref());
             self.c_prepared_pragma = c_prepared_pragma;
@@ -14167,8 +14101,6 @@ impl Statement {
                         .is_some()
                         .then(|| (self.raw_sql.clone(), self.trace_expanded_sql().into_owned())),
                     ignored_fk_parent_tables: self.ignored_fk_parent_tables.clone(),
-                    prepared_default_cache_size: self.c_prepared_default_cache,
-                    prepared_incremental_vacuum: match self.c_prepared_auto_vacuum { Some(PreparedAutoVacuum::SetCookie(n)) => Some(n), _ => None },
                     ..StmtTxTracker::default()
                 };
                 let initial_insts = match prelocked_write {
@@ -14305,7 +14237,6 @@ impl Statement {
                 )
                 };
                 inner.runtime.stmt_timestamp_ms = prev_ts;
-                if self.c_prepared_default_cache.is_some() || self.c_prepared_auto_vacuum.is_some() { self.expired = true; }
                 if expire_self_only {
                     // OP_Expire with P1 set ran in C's program (sqlite3VdbeRunOnlyOnce, ATTACH)
                     self.expired = true;

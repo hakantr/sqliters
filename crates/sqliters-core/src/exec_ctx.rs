@@ -247,9 +247,6 @@ pub struct StmtTxTracker {
     pub trace_stmt_text: Option<(String, String)>,
     /// Parent tables whose `SQLITE_READ` returned `SQLITE_IGNORE` during compile-time FK check (`fkey.c:984-985`).
     pub ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
-    /// default_cache_size's OP_SetCookie operand, frozen by the producer at prepare.
-    pub prepared_default_cache_size: Option<i32>,
-    pub prepared_incremental_vacuum: Option<i32>,
     /// `OP_Expire 0, 1`: advisory expiration requested for all prepared statements on the connection.
     pub advisory_expired_all: bool,
     /// (attachFunc -> sqlite3Init) the column collating-sequence names of every catalog, for
