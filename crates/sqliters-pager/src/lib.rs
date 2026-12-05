@@ -9015,7 +9015,7 @@ mod tests {
         assert_eq!(
             writes.len(),
             10,
-            "2 in-place + 2 header/page pairs + 4 header rewrites"
+            "2 in-place + 2 page/header pairs + 4 header rewrites"
         );
         // 1-2: page images of pages 3 and 4 over frames m+2 and m+3 (frame headers untouched).
         for (i, frame_no) in [m + 2, m + 3].into_iter().enumerate() {
@@ -9028,8 +9028,9 @@ mod tests {
         // walRewriteChecksums re-chains them.
         for (i, (pgno, n_truncate)) in [(6u32, 0u32), (8, 8)].into_iter().enumerate() {
             let frame_offset = run.frame_offset(m + 4 + i as u32);
-            let (offset, header) = writes[2 + 2 * i];
-            let (page_offset, page) = writes[3 + 2 * i];
+            // (trunk b712057, walWriteOneFrame: page data first, then the frame header)
+            let (page_offset, page) = writes[2 + 2 * i];
+            let (offset, header) = writes[3 + 2 * i];
             assert_eq!(offset, frame_offset);
             assert_eq!(header.len(), WAL_FRAME_HDRSIZE);
             assert_eq!(page_offset, frame_offset + WAL_FRAME_HDRSIZE as u64);
@@ -9104,8 +9105,14 @@ mod tests {
             };
             assert_eq!(*off, run.frame_offset(m + 2) + WAL_FRAME_HDRSIZE as u64);
             assert_eq!(data.len(), run.page_size);
+            // (page data first, then the header: trunk b712057)
             let WalOp::Write { off, data } = &run.ops[7] else {
-                panic!("appended spill frame expected")
+                panic!("appended spill page expected")
+            };
+            assert_eq!(*off, run.frame_offset(m + 4) + WAL_FRAME_HDRSIZE as u64);
+            assert_eq!(data.len(), run.page_size);
+            let WalOp::Write { off, data } = &run.ops[8] else {
+                panic!("appended spill frame header expected")
             };
             assert_eq!(*off, run.frame_offset(m + 4));
             assert_eq!(&data[0..4], &6u32.to_be_bytes());
@@ -9114,10 +9121,11 @@ mod tests {
             // COMMIT: page 8 appended as an unchained commit frame, then 4 header rewrites.
             let writes = run.commit_writes();
             assert_eq!(writes.len(), 6);
-            assert_eq!(writes[0].0, run.frame_offset(m + 5));
-            assert_eq!(&writes[0].1[0..4], &8u32.to_be_bytes());
-            assert_eq!(&writes[0].1[4..8], &8u32.to_be_bytes());
-            assert_eq!(&writes[0].1[8..24], &[0u8; 16]);
+            assert_eq!(writes[0].0, run.frame_offset(m + 5) + WAL_FRAME_HDRSIZE as u64);
+            assert_eq!(writes[1].0, run.frame_offset(m + 5));
+            assert_eq!(&writes[1].1[0..4], &8u32.to_be_bytes());
+            assert_eq!(&writes[1].1[4..8], &8u32.to_be_bytes());
+            assert_eq!(&writes[1].1[8..24], &[0u8; 16]);
             let pre_rewrite = run.image_after(run.commit_start + 2);
             assert_eq!(run.valid_chain(&pre_rewrite), (m + 1, 0));
             assert_eq!(run.valid_chain(&run.final_wal), (m + 5, 8));
@@ -9153,19 +9161,26 @@ mod tests {
         };
         assert_eq!(*off, run.frame_offset(1) + WAL_FRAME_HDRSIZE as u64);
         assert_eq!(data.len(), run.page_size);
+        // (page data first, then the header: trunk b712057)
         let WalOp::Write { off, data } = &run.ops[7] else {
-            panic!("appended spill frame expected")
+            panic!("appended spill page expected")
+        };
+        assert_eq!(*off, run.frame_offset(3) + WAL_FRAME_HDRSIZE as u64);
+        assert_eq!(data.len(), run.page_size);
+        let WalOp::Write { off, data } = &run.ops[8] else {
+            panic!("appended spill frame header expected")
         };
         assert_eq!(*off, run.frame_offset(3));
         assert_eq!(&data[4..24], &[0u8; 20]);
         assert_eq!(run.commit_start, 9);
         // COMMIT appends page 8 as an unchained commit frame at frame 4 ...
         let writes = run.commit_writes();
-        assert_eq!(writes[0].0, run.frame_offset(4));
-        assert_eq!(writes[0].1.len(), WAL_FRAME_HDRSIZE);
-        assert_eq!(&writes[0].1[0..4], &8u32.to_be_bytes());
-        assert_eq!(&writes[0].1[4..8], &8u32.to_be_bytes());
-        assert_eq!(&writes[0].1[8..24], &[0u8; 16]);
+        assert_eq!(writes[0].0, run.frame_offset(4) + WAL_FRAME_HDRSIZE as u64);
+        assert_eq!(writes[1].0, run.frame_offset(4));
+        assert_eq!(writes[1].1.len(), WAL_FRAME_HDRSIZE);
+        assert_eq!(&writes[1].1[0..4], &8u32.to_be_bytes());
+        assert_eq!(&writes[1].1[4..8], &8u32.to_be_bytes());
+        assert_eq!(&writes[1].1[8..24], &[0u8; 16]);
         let pre_rewrite = run.image_after(run.commit_start + 2);
         assert_eq!(run.valid_chain(&pre_rewrite), (0, 0));
         // ... rewrites the headers of frames 1..=4 starting from the WAL-header checksum ...
@@ -9213,7 +9228,8 @@ mod tests {
         // Spills: m+1 (page 2), m+2 (page 3); page 3 in place over m+2, m+3 (page 6) unchained;
         // under the savepoint m+4 (page 4) and m+5 (page 7), both unchained.
         assert_eq!(run.commit_start, 11);
-        for (op, frame_no) in [(5usize, m + 3), (7, m + 4), (9, m + 5)] {
+        // (every appended frame is its page data, then its header: trunk b712057)
+        for (op, frame_no) in [(6usize, m + 3), (8, m + 4), (10, m + 5)] {
             let WalOp::Write { off, data } = &run.ops[op] else {
                 panic!("appended spill frame expected")
             };
@@ -9230,13 +9246,13 @@ mod tests {
         let n_appended = writes.chunks_exact(2).enumerate()
             .take_while(|(index, pair)| {
                 let offset = run.frame_offset(m + 4 + *index as u32);
-                pair[0].0 == offset && pair[1].0 == offset + WAL_FRAME_HDRSIZE as u64
+                pair[1].0 == offset && pair[0].0 == offset + WAL_FRAME_HDRSIZE as u64
             }).count();
         assert!(n_appended > 0);
         for (i, pair) in writes[..2 * n_appended].chunks_exact(2).enumerate() {
-            let fhdr = pair[0].1;
+            let fhdr = pair[1].1;
             assert_eq!(fhdr.len(), WAL_FRAME_HDRSIZE);
-            assert_eq!(pair[1].1.len(), run.page_size);
+            assert_eq!(pair[0].1.len(), run.page_size);
             let n_truncate = if i + 1 == n_appended { 8u32 } else { 0 };
             assert_eq!(&fhdr[4..8], &n_truncate.to_be_bytes());
             assert_eq!(&fhdr[8..24], &[0u8; 16]);
