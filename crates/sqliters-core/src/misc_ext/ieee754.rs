@@ -61,12 +61,26 @@ fn ieee754_compose(m: i64, e: i64) -> RuntimeValue {
         }
         is_neg = true;
         m = -m;
-    } else if m == 0 && e > -1000 && e < 1000 {
+    } else if m == 0 {
+        // ieee754.c:184 (C 25ba73b): a zero mantissa gives 0.0 whatever the exponent.
         return RuntimeValue::plain(Value::real(0.0));
     }
+    // ieee754.c:171 (C 0835c54): round to nearest, ties to even, as CAST(m AS REAL) does,
+    // when a mantissa wider than 53 bits is shifted down.
+    let mut rnd = 0i64;
+    let mut sticky = 0i64;
     while ((m >> 32) & 0xffe0_0000) != 0 {
+        sticky |= rnd;
+        rnd = m & 1;
         m >>= 1;
         e += 1;
+    }
+    if rnd != 0 && (sticky != 0 || (m & 1) != 0) {
+        m += 1;
+        if (m >> 53) != 0 {
+            m >>= 1;
+            e += 1;
+        }
     }
     while m != 0 && ((m >> 32) & 0xfff0_0000) == 0 {
         m <<= 1;
