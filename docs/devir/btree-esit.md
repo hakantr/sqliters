@@ -22,6 +22,14 @@ Taban `48c7929d` (7. tur) = `tek-c-yolu` 170f6bf1 + 7. tur.
 ## `.testctrl extra_schema_checks`
 - C: shell.c.in:13365 tabloda var ama `switch`te case'i yok (13811 `isOk==0 && iCtrl>=0`): her çağrı (BOOLEAN verilse de, "on"/"off"/"0"/"1"/boş) `Usage: .testctrl extra_schema_checks BOOLEAN` basar, rc=1. Rust CLI da aynısını yapar (dotcmd.rs). Bayrağı gerçekten kuran tek yol testfixture `sqlite3_test_control` (tclsuite'te var).
 
+## Doğrulama (8. tur)
+- Tcl `ref-l-1` (314 dosya, 7. turun `ref-j-1` listesi; index5, incrblob_err, vacuummem hariç): `ref-j-1` ile durum ve alt test sayıları dosya dosya AYNI (hiçbir dosya iyileşmedi/kötüleşmedi; had_pages silinmesi davranışı değiştirmedi). Bitmeyen/kalan tabloda: corruptC, corruptH 6/9, schemareset 19/29, misc7/misc8, uri, tkt*.
+- `cargo test --workspace --no-fail-fast` (PATH: ana ağaç cbin): 64 benzersiz başarısız ad. 6 group65 testi düzeldi. d25-cargo-fails ile karşılaştırma: yeni yalnız `c_align_5h_tests::b_functions` (özelliksiz tek başına derleme, 7. turdan beri bilinen); d25'te düşen 11 test geçiyor. `koord-m6-cargo-test.log` yarım kalmış (33 sonuç satırı) olduğundan onunla tam karşılaştırma yapılamadı.
+
+## Kalan (8. tur sonrası)
+1. schemareset 1.x: önce `NestedScopedSql::run_statement` (yazma deyimi içinde tryeval SELECT/DDL, Y-13: iç içe deyim günlüğü), sonra `bPendingSchemaReset` düzeneği (build.c:640-663, vdbeaux.c:3586).
+2. UTF-16 dışındaki 7. tur kalanları: printf/JSON sınırı kararı, fpdecode/parseuri/oom debug işlevleri, spellfix iç içe ROLLBACK.
+
 # 7. tur: corruptN-4.2/7.x, corruptL-14.2, corruptI-3.2, incrblob3-7.2 (kapandı), printf/JSON sınırı çözümlemesi
 
 Taban `170f6bf1` (`tek-c-yolu`). Commit'ler (en eskiden yeniye): c08d78d5 (corruptN-4.2), 3d581ee5 (corruptN-7.x), bebe752c (corruptL-14.2), a675982d (corruptI-3.2), 65ae431e (incrblob3-7.2), ardından devir notu.
