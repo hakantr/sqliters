@@ -11,14 +11,18 @@ pub mod blob;
 pub(crate) mod attach;
 pub(crate) mod busy;
 pub(crate) mod cgen;
-pub(crate) mod compiler;
+pub(crate) mod ast_util;
 pub mod db_set;
 mod dbpage;
 pub(crate) mod cscan;
-pub(crate) mod dml_c;
+pub(crate) mod ast_walk;
 pub(crate) mod exec_ctx;
 pub(crate) mod driver;
-pub(crate) mod engine;
+pub(crate) mod journal;
+pub(crate) mod lease_roots;
+pub(crate) mod stmt_class;
+pub(crate) mod vtab_calls;
+pub(crate) mod vtab_sql;
 pub mod execution_context;
 pub mod misc_ext;
 pub mod schema;
@@ -30,7 +34,7 @@ mod truth_is;
 pub(crate) mod vdbe_host;
 pub use vdbe_host::route_stats;
 pub mod vtab;
-pub(crate) mod window;
+pub(crate) mod ast_window;
 
 pub use backup::{Backup, BackupStepResult};
 pub use blob::Blob;
@@ -85,14 +89,17 @@ pub use sqliters_vdbe::BtreeAccess;
 use sqliters_vdbe::VmRuntimeContext;
 use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
 
-use crate::engine::{
-    ActivitySummary, BusyPolicy, CommitFailureDisposition, ExecContext, LeaseCursorSpec,
-    SqlSavepoint, StmtCategory, StmtTxTracker, classify_stmt_category,
-    collect_select_referenced_roots, commit_all_databases, commit_transaction,
-    parse_auto_vacuum_pragma, parse_incremental_vacuum_limit, parse_sqlite_uri,
-    release_savepoint_op, rollback_all_databases, stmt_loads_schema_on_prepare,
-    stmt_requires_schema,
-};
+use crate::exec_ctx::{ActivitySummary, ExecContext, SqlSavepoint, StmtTxTracker};
+
+use crate::busy::{BusyPolicy};
+
+use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transaction, release_savepoint_op, rollback_all_databases};
+
+use crate::lease_roots::{LeaseCursorSpec, collect_select_referenced_roots};
+
+use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_auto_vacuum_pragma, parse_incremental_vacuum_limit, stmt_loads_schema_on_prepare, stmt_requires_schema};
+
+use crate::uri::{parse_sqlite_uri};
 pub use db_set::{
     DatabaseSet, DbSlot, ResolvedRelation, SQLITE_MAX_PAGE_COUNT, SchemaInstanceId, TempStoreMode,
     TempTriggerBinding,
@@ -109,7 +116,8 @@ pub fn set_global_covering_index_scan(on: bool) {
 pub fn global_covering_index_scan() -> bool {
     sqliters_codegen::consts::global_use_cis()
 }
-pub use engine::{QueryOutput, SQLITE_DEFAULT_WAL_AUTOCHECKPOINT};
+pub use busy::SQLITE_DEFAULT_WAL_AUTOCHECKPOINT;
+pub use exec_ctx::QueryOutput;
 pub use execution_context::{
     CollationCallback, CollationRegistry, CommitCoordinatorHooks, CommitHookCallback,
     ExecutionContext, FallibleCollationCallback, FunctionRegistry, MutationContext, MutationOrigin,
@@ -902,7 +910,7 @@ pub(crate) struct ActiveLease {
     pub(crate) is_writer: bool,
     pub(crate) read_instances: SmallInstVec,
     pub(crate) write_instances: SmallInstVec,
-    /// Keys (`engine::vtab_cursor_key`) of the virtual tables this statement has a cursor
+    /// Keys (`crate::vtab_calls::vtab_cursor_key`) of the virtual tables this statement has a cursor
     /// positioned on a row of: it is a SELECT that streams its rows from them and has
     /// returned a row without having finished.
     pub(crate) vtab_cursors: Vec<u64>,
@@ -1157,7 +1165,7 @@ pub(crate) struct WriteAbortSnapshot {
     pub(crate) stmt_sp_slot: Option<usize>,
     pub(crate) touched_write_instances: SmallInstVec,
     pub(crate) started_read_instances: SmallInstVec,
-    pub(crate) fk_before: engine::FkSuspects,
+    pub(crate) fk_before: crate::txn::FkSuspects,
     pub(crate) rt_before: VmRuntimeContext,
     pub(crate) is_dml: bool,
     pub(crate) mutation_len_before: usize,
@@ -1354,7 +1362,7 @@ pub(crate) struct ConnectionInner {
     /// on); `vdbe_host::step` adds them to the statement's activity.
     pub(crate) machine_lazy_reads: Vec<SchemaInstanceId>,
     pub(crate) rollback_count: u64,
-    pub(crate) deferred_fk_suspects: engine::FkSuspects,
+    pub(crate) deferred_fk_suspects: crate::txn::FkSuspects,
     pub(crate) schema_generation: u64,
     pub(crate) v1_expire_generation: u64,
     pub(crate) advisory_expire_generation: u64,
@@ -2590,7 +2598,7 @@ impl ConnectionInner {
         };
 
         let mut final_res = WalCheckpointResult::not_wal();
-        let mut busy = engine::CheckpointBusy::new();
+        let mut busy = crate::busy::CheckpointBusy::new();
         for db_id in targets {
             if db_id == DatabaseId::TEMP {
                 continue;
@@ -2868,8 +2876,6 @@ impl ConnectionInner {
                         uri_enabled: shared.open_options.uri,
                         is_connection_readonly: shared.is_readonly,
                         runtime: &mut self.runtime,
-                        datetime_schema_location: None,
-                        read_bindings: None,
                         interrupt_flag: &self.active_interrupt_flag,
                         functions: &self.functions,
                         current_functions: &self.functions,
@@ -2889,7 +2895,6 @@ impl ConnectionInner {
                         schema_changed_in_tx: &mut self.schema_changed_in_tx,
                         activity: summary,
                         stmt_tx: &mut stmt_tx_unused,
-                        staged_scalar_projection: None,
                         foreign_keys: &mut self.foreign_keys,
                         recursive_triggers: &mut self.recursive_triggers,
                         legacy_alter_table: &mut self.legacy_alter_table,
@@ -3112,8 +3117,6 @@ impl ConnectionInner {
                 uri_enabled: shared.open_options.uri,
                 is_connection_readonly: shared.is_readonly,
                 runtime: &mut self.runtime,
-                datetime_schema_location: None,
-                read_bindings: None,
                 interrupt_flag: &self.active_interrupt_flag,
                 functions: &self.functions,
                 current_functions: &self.functions,
@@ -3133,7 +3136,6 @@ impl ConnectionInner {
                 schema_changed_in_tx: &mut self.schema_changed_in_tx,
                 activity: summary,
                 stmt_tx: &mut stmt_tx_unused,
-                staged_scalar_projection: None,
                 foreign_keys: &mut self.foreign_keys,
                 recursive_triggers: &mut self.recursive_triggers,
                 legacy_alter_table: &mut self.legacy_alter_table,
@@ -3153,7 +3155,7 @@ impl ConnectionInner {
                 next_handle_id: &mut self.next_handle_id,
                 publish_mirrors: &mut publish_fn,
             };
-            crate::engine::rollback_all_databases_trip(&mut ctx, false, trip_code)
+            crate::txn::rollback_all_databases_trip(&mut ctx, false, trip_code)
         };
         // vdbeaux.c sqlite3VdbeHalt -> sqlite3RollbackAll(), which returns nothing: a
         // rollback that fails leaves the pager in its error state, which the next
@@ -3325,8 +3327,6 @@ impl ConnectionInner {
                             uri_enabled: shared.open_options.uri,
                             is_connection_readonly: shared.is_readonly,
                             runtime: &mut self.runtime,
-                            datetime_schema_location: None,
-                            read_bindings: None,
                             interrupt_flag: &self.active_interrupt_flag,
                             functions: &self.functions,
                             current_functions: &self.functions,
@@ -3346,7 +3346,6 @@ impl ConnectionInner {
                             schema_changed_in_tx: &mut self.schema_changed_in_tx,
                             activity: summary,
                             stmt_tx: &mut stmt_tx_unused,
-                            staged_scalar_projection: None,
                             foreign_keys: &mut self.foreign_keys,
                             recursive_triggers: &mut self.recursive_triggers,
                             legacy_alter_table: &mut self.legacy_alter_table,
@@ -3380,7 +3379,7 @@ impl ConnectionInner {
                                 }
                                 let rb_res = if disp == CommitFailureDisposition::LeaveOpen {
                                     // vdbeCommit() failed: "sqlite3RollbackAll(db, SQLITE_OK)"
-                                    crate::engine::rollback_all_databases_trip(&mut ctx, false, 0)
+                                    crate::txn::rollback_all_databases_trip(&mut ctx, false, 0)
                                 } else {
                                     Ok(())
                                 };
@@ -3809,7 +3808,7 @@ impl Connection {
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
     pub fn uri_selected_vfs_name(uri: &str) -> Option<String> {
-        engine::uri_selected_vfs_name(uri)
+        crate::uri::uri_selected_vfs_name(uri)
     }
 
     /// Opens or creates a SQLite Format 3 database (`":memory:"` -> [`DatabaseKind::Memory`],
@@ -4206,7 +4205,7 @@ impl Connection {
             busy_policy: BusyPolicy::default(),
             machine_lazy_reads: Vec::new(),
             rollback_count: 0,
-            deferred_fk_suspects: engine::FkSuspects::default(),
+            deferred_fk_suspects: crate::txn::FkSuspects::default(),
             schema_generation: 0,
             v1_expire_generation: 0,
             advisory_expire_generation: 0,
@@ -4364,7 +4363,7 @@ impl Connection {
             let needs_schema = schema_use.as_ref().map_or_else(
                 || stmt_loads_schema_on_prepare(&st), |usage| usage.reads_schema,
             );
-            if needs_schema || crate::engine::c_pragma_reads_schema(&st) {
+            if needs_schema || crate::stmt_class::c_pragma_reads_schema(&st) {
                 let inner = session.inner_mut();
                 let unloaded = inner.db_set.c_any_schema_unloaded();
                 inner.db_set.set_c_prepare_unloaded(unloaded);
@@ -4973,7 +4972,7 @@ impl Connection {
         let mut expire_self_only = false;
         let mut stmt_tx = StmtTxTracker::default();
         let res = inner.with_exec_ctx(&self.shared, summary, &mut stmt_tx, &mut expire_self_only, |ctx| {
-            engine::check_deferred_fks(ctx)
+            crate::txn::check_deferred_fks(ctx)
         });
         match res {
             Ok(()) => Ok(false),
@@ -5876,8 +5875,7 @@ impl Connection {
 
     /// How much `sqlite3_sort_count` (testfixture) grows when `sql` runs: C counts each OP_Sort /
     /// OP_SorterSort its program executes, so this is the number of them in C's program for the
-    /// statement; a statement the generator does not cover yet uses the query plan's
-    /// "USE TEMP B-TREE FOR ORDER BY".
+    /// statement (`sqlite3_sort_count` counts the sorter's `OP_Sort`/`OP_SorterSort` the same way).
     #[doc(hidden)]
     pub fn select_temp_sort_count(&self, sql: &str) -> u32 {
         if let Ok(session) = self.shared.enter()
@@ -5889,7 +5887,7 @@ impl Connection {
             use sqliters_vdbe::opcodes::{OP_Sort, OP_SorterSort};
             return program.a_op.iter().filter(|op| op.opcode == OP_Sort || op.opcode == OP_SorterSort).count() as u32;
         }
-        u32::from(self.select_uses_temp_sort_by_plan(sql))
+        0
     }
 
     /// [`Self::select_temp_sort_count`] without asking virtual tables for their plans: for a
@@ -5897,31 +5895,6 @@ impl Connection {
     #[doc(hidden)]
     pub fn select_temp_sort_count_without_vtab_calls(&self, sql: &str) -> u32 {
         cgen::without_best_index_calls(|| self.select_temp_sort_count(sql))
-    }
-
-    fn select_uses_temp_sort_by_plan(&self, sql: &str) -> bool {
-        if !sql.to_ascii_uppercase().contains("ORDER") {
-            return false;
-        }
-        let Ok((Some(stmt), _)) = sqliters_syntax::parse_one(sql) else {
-            return false;
-        };
-        if !matches!(stmt, Stmt::Select(_)) {
-            return false;
-        }
-        let Ok(session) = self.shared.enter() else {
-            return false;
-        };
-        let Ok(rows) = compiler::explain_query_plan_in_db_set(&stmt, &session.inner().db_set)
-        else {
-            return false;
-        };
-        rows.iter().any(|r| {
-            matches!(
-                r.get(3),
-                Some(Value::Text(s)) if s.contains("USE TEMP B-TREE FOR ORDER BY")
-            )
-        })
     }
 
     /// Installs or clears the connection commit hook (`sqlite3_commit_hook`).
@@ -8066,11 +8039,11 @@ impl PreparedReadSchema {
             return false;
         }
         let mut single_source = true;
-        dml_c::walk_select_level(select, &mut |expr| {
+        ast_walk::walk_select_level(select, &mut |expr| {
             single_source &= !matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }
                 | Expr::InSubquery { .. } | Expr::InTable { .. }
                 | Expr::FunctionCall { over: Some(_), .. });
-            dml_c::Walk::Shallow
+            ast_walk::Walk::Shallow
         });
         single_source
     }
@@ -8714,7 +8687,7 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
 /// TK_AGG_FUNCTION without its AggInfo), where the engine would make it one. Only such
 /// statements ask the C code generator.
 fn c_rejects_aggregate_order_by(inner: &ConnectionInner, sel: &SelectStmt, sql: &str) -> Option<SqliteError> {
-    if !sel.order_by.iter().any(|ob| crate::compiler::expr_contains_aggregate_with_functions(&ob.expr, &inner.functions)) {
+    if !sel.order_by.iter().any(|ob| crate::ast_util::expr_contains_aggregate_with_functions(&ob.expr, &inner.functions)) {
         return None;
     }
     let sqliters_codegen::PrepareResult::Error { code, message, offset } = cgen::c_prepare_diagnostic(inner, sql)
@@ -8971,10 +8944,10 @@ fn check_create_generated_column_errors(
     // subquery, reported with its byte offset while the statement is prepared)
     let bad_check = table.columns.iter().flat_map(|column| column.constraints.iter()).any(|c| {
         matches!(c, ColumnConstraint::Check { expr, .. }
-            if crate::engine::check_constraint_not_valid(expr).is_some())
+            if crate::stmt_class::check_constraint_not_valid(expr).is_some())
     }) || table.constraints.iter().any(|c| {
         matches!(c, sqliters_syntax::TableConstraint::Check { expr, .. }
-            if crate::engine::check_constraint_not_valid(expr).is_some())
+            if crate::stmt_class::check_constraint_not_valid(expr).is_some())
     });
     if inner.authorizer.is_some()
         || !(bad_check
@@ -9206,7 +9179,7 @@ fn prepare_constant_pragma(
                 return Err(error);
             }
         };
-        let value = value.as_ref().map(engine::pragma_to_string);
+        let value = value.as_ref().map(crate::stmt_class::pragma_to_string);
         if let Some(result) = inner.db_set.pragma_file_control(db, name, value.as_deref())? {
             return Ok(Some(Box::new(QueryOutput {
                 column_names: vec![result.clone()],
@@ -9220,7 +9193,7 @@ fn prepare_constant_pragma(
             let _ = prepare_pragma_program(inner, sql)?;
         }
         // pragmaFunclistLine emits literal rows as the direct statement is prepared.
-        return Ok(Some(Box::new(engine::pragma_function_list(&inner.functions))));
+        return Ok(Some(Box::new(crate::stmt_class::pragma_function_list(&inner.functions))));
     }
     if name.eq_ignore_ascii_case("auto_vacuum") && value.is_some() { return Ok(None); }
     if !sqliters_codegen::pragma::prepare_constant(name) {
@@ -9296,7 +9269,7 @@ fn prepare_authorized_function_list(
         return Ok(Some(Arc::new(*program)));
     }
     *prepared = Some(Box::new(match decision {
-        FunctionListAuthorization::Allow => engine::pragma_function_list(&inner.functions),
+        FunctionListAuthorization::Allow => crate::stmt_class::pragma_function_list(&inner.functions),
         FunctionListAuthorization::Ignore => QueryOutput::default(),
     }));
     Ok(None)
@@ -9602,20 +9575,7 @@ impl ConnectionInner {
         expire_self_only: &mut bool,
         f: impl FnOnce(&mut ExecContext<'_>) -> R,
     ) -> R {
-        self.with_exec_ctx_and_bindings(shared, summary, stmt_tx, expire_self_only, None, f)
-    }
-
-    fn with_exec_ctx_and_bindings<R>(
-        &mut self,
-        shared: &ConnectionShared,
-        summary: ActivitySummary,
-        stmt_tx: &mut StmtTxTracker,
-        expire_self_only: &mut bool,
-        read_bindings: Option<engine::ReadBindings<'_>>,
-        f: impl FnOnce(&mut ExecContext<'_>) -> R,
-    ) -> R {
         self.runtime.text_encoding = self.effective_encoding();
-        let _opt_mask = compiler::OptMaskGuard::set(self.c_test_optimization_disable_mask);
         let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
             shared.publish_mirrors(rt, exp, imp, rb);
         };
@@ -9627,8 +9587,6 @@ impl ConnectionInner {
             uri_enabled: shared.open_options.uri,
             is_connection_readonly: shared.is_readonly,
             runtime: &mut self.runtime,
-            datetime_schema_location: None,
-            read_bindings,
             interrupt_flag: &self.active_interrupt_flag,
             functions: prepared_functions.as_ref().unwrap_or(&self.functions),
             current_functions: &self.functions,
@@ -9648,7 +9606,6 @@ impl ConnectionInner {
             schema_changed_in_tx: &mut self.schema_changed_in_tx,
             activity: summary,
             stmt_tx,
-            staged_scalar_projection: None,
             foreign_keys: &mut self.foreign_keys,
             recursive_triggers: &mut self.recursive_triggers,
             legacy_alter_table: &mut self.legacy_alter_table,
@@ -10327,7 +10284,6 @@ impl Statement {
         let mut result = loop {
             let outer = cgen::begin_vtab_miss_log();
             let result = {
-                let _opt_mask = compiler::OptMaskGuard::set(inner.c_test_optimization_disable_mask);
                 Self::prepare_program_in_session(shared, inner, sql, mode)
             };
             let misses = cgen::end_vtab_miss_log(outer);
@@ -10742,7 +10698,7 @@ impl Statement {
         let journal_mode_schema = stmt_opt.as_ref()
             .is_some_and(|stmt| inner.journal_mode_needs_schema(stmt));
         let c_reads_schema = needs_schema || journal_mode_schema
-            || stmt_opt.as_ref().is_some_and(crate::engine::c_pragma_reads_schema);
+            || stmt_opt.as_ref().is_some_and(crate::stmt_class::c_pragma_reads_schema);
         let c_first_load = c_reads_schema && inner.db_set.c_any_schema_unloaded();
         if needs_schema
             && !matches!(stmt_opt, Some(Stmt::Explain { .. } | Stmt::AttachDatabase { .. }))
@@ -10931,7 +10887,7 @@ impl Statement {
             if !DTRACE_IN_BATCH.with(std::cell::Cell::get)
                 && let Some(Stmt::Insert(ins)) = &tr_stmt
             {
-                engine::dtrace_xfer_decision_of_failed_compile(
+                crate::stmt_class::dtrace_xfer_decision_of_failed_compile(
                     ins,
                     &inner.db_set,
                     inner.foreign_keys,
@@ -12642,7 +12598,7 @@ impl Statement {
     }
 
     fn is_integrity_or_quick_check_pragma(&self) -> bool {
-        self.stmt.as_ref().is_some_and(engine::is_check_pragma)
+        self.stmt.as_ref().is_some_and(crate::stmt_class::is_check_pragma)
     }
 
     fn is_table_info_pragma(&self) -> bool {
@@ -12660,7 +12616,7 @@ impl Statement {
         let Some(stmt @ Stmt::Pragma { schema, value, .. }) = self.stmt.as_ref() else {
             return false;
         };
-        if !engine::is_check_pragma(stmt) {
+        if !crate::stmt_class::is_check_pragma(stmt) {
             return false;
         }
         match value {
@@ -13645,31 +13601,18 @@ impl Statement {
                     ..StmtTxTracker::default()
                 };
                 self.last_execution_path = "engine";
-                // (the legacy executor reads whole values: a zero blob is expanded for it)
-                let any_zero = self.param_zero.iter().any(|&z| z > 0);
-                let engine_values: Vec<Value> = if any_zero {
-                    self.params.iter().zip(&self.param_zero)
-                        .map(|(v, &z)| if z > 0 { Value::Blob(vec![0u8; z as usize]) } else { v.clone() })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let exec_res = inner.with_exec_ctx_and_bindings(
+                let exec_res = inner.with_exec_ctx(
                     shared,
                     summary,
                     &mut stmt_tx,
                     &mut expire_self_only,
-                    Some(engine::ReadBindings {
-                        values: if any_zero { &engine_values } else { &self.params },
-                        text_encodings: &self.param_text_encodings,
-                    }),
                     |_ctx| Err(statement_not_run(Some(stmt_ref))),
                 );
                 self.legacy_order_sort = stmt_tx.legacy_order_sort;
                 // `EXPLAIN <stmt>` of a statement C's code generator (the port) supports: the
                 // rows are C's listing.
                 let exec_res = match &self.c_explain {
-                    Some(prog) => Ok(EngineReadStart::Materialized(engine::QueryOutput {
+                    Some(prog) => Ok(EngineReadStart::Materialized(crate::exec_ctx::QueryOutput {
                         column_names: explain_column_names(prog.explain),
                         rows: c_list_rows(prog, inner.effective_encoding()),
                     })),
@@ -14151,7 +14094,7 @@ impl Statement {
                     }
 
                     // (For INSERT / UPDATE / DELETE the statement savepoint is opened by
-                    // `ExecContext::ensure_write_db`, after `engine::apply_stmt_journal_policy`
+                    // `ExecContext::ensure_write_db`, after `crate::engine::apply_stmt_journal_policy`
                     // has decided whether C would open a statement journal at all.)
                     let stmt_is_dml = matches!(
                         self.stmt.as_ref(),
@@ -14403,7 +14346,7 @@ impl Statement {
                                 vm.a_counter = prior_write_counters;
                                 let step = vdbe_host::step_parked_write(ctx, &mut vm, false, raw_sql_ref);
                                 parked_vm = Some(vm);
-                                return step.map(|row| engine::QueryOutput {
+                                return step.map(|row| crate::exec_ctx::QueryOutput {
                                     rows: row.into_iter().collect(),
                                     column_names: Vec::new(),
                                 });
@@ -14504,7 +14447,7 @@ impl Statement {
                 }
 
                 // (C generated this statement's code without a statement journal: see
-                // `engine::apply_stmt_journal_policy`.)
+                // `crate::engine::apply_stmt_journal_policy`.)
                 let stmt_sp_slot = if stmt_tx.no_stmt_journal {
                     Some(ELIDED_STMT_SP)
                 } else {
@@ -15793,7 +15736,7 @@ fn collect_window_spec_params(
     if let Some(ref wf) = ws.frame {
         for b in [&wf.start, &wf.end] {
             if let WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) = b
-                && window::is_window_bound_constant(e)
+                && ast_window::is_window_bound_constant(e)
             {
                 collect_expr_params(e, max_idx, named);
             }

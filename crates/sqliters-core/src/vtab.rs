@@ -21,7 +21,7 @@ use sqliters_types::{
 };
 
 use crate::db_set::{DatabaseSet, RelationRef};
-use crate::engine::{ExecContext, StmtTxTracker};
+use crate::exec_ctx::{ExecContext, StmtTxTracker};
 pub use crate::execution_context::catch_callback_panic;
 use crate::schema::{ColumnSchema, TableSchema, build_table_schema_from_ast};
 use crate::trigger::TriggerEventKind;
@@ -1285,7 +1285,7 @@ impl CoreVTabHostContext<'_, '_, '_> {
         let deferred = ctx.deferred_fk_suspects.clone();
         let mutation_count = ctx.mutation_pipeline.len();
         let schema_generation = *ctx.schema_generation;
-        let res = crate::engine::execute_internal_vtab_sql_counted(ctx, sql, params);
+        let res = crate::vtab_sql::execute_internal_vtab_sql_counted(ctx, sql, params);
         let nested = std::mem::replace(ctx.stmt_tx, parent);
         ctx.stmt_tx.started_read_mask |= nested.started_read_mask;
         ctx.stmt_tx.read_db_mask |= nested.read_db_mask;
@@ -1460,7 +1460,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
-        let r = crate::engine::execute_internal_vtab_sql(self.ctx, sql, params);
+        let r = crate::vtab_sql::execute_internal_vtab_sql(self.ctx, sql, params);
         self.nested(r)
     }
 
@@ -1574,7 +1574,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
-        let result = crate::engine::query_internal_vtab_sql(self.ctx, sql, params);
+        let result = crate::vtab_sql::query_internal_vtab_sql(self.ctx, sql, params);
         if let Err(error) = &result {
             self.note_pragma_schema_error(sql, error, PRAGMA_SQL_PREFIX.len());
         }
@@ -1722,7 +1722,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn execute_sql_counted(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
-        let r = crate::engine::execute_internal_vtab_sql_counted_mode(
+        let r = crate::vtab_sql::execute_internal_vtab_sql_counted_mode(
             self.ctx,
             sql,
             params,
@@ -1755,7 +1755,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         if slots[0] == 0 {
             return false;
         }
-        let key = crate::engine::vtab_cursor_key(self.db_name, self.table_name);
+        let key = crate::vtab_calls::vtab_cursor_key(self.db_name, self.table_name);
         slots.iter().any(|&k| k == key || k == 1)
     }
 

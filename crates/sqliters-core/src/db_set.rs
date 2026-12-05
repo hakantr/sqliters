@@ -1476,6 +1476,7 @@ impl DatabaseSet {
         self.share_sorter_mmap_limit().store(limit, Ordering::Relaxed);
     }
 
+    #[cfg_attr(not(feature = "test-diagnostics"), allow(dead_code))]
     pub(crate) fn take_window_sort_reserve_fault(&mut self) -> bool {
         #[cfg(feature = "test-diagnostics")]
         { std::mem::take(&mut self.fail_next_window_sort_reserve) }

@@ -206,11 +206,6 @@ impl FunctionRegistry {
         Self::default()
     }
 
-    pub(crate) fn uses_test_affinity(&self, name: &str) -> bool {
-        self.test_internal_functions && name.eq_ignore_ascii_case("affinity")
-            && self.find_scalar(name, 1).is_none() && self.find_aggregate(name, 1).is_none()
-    }
-
     /// Marks the aggregates of `name` as built-ins of the build (see `builtin_tier`).
     pub(crate) fn mark_builtin_tier(&mut self, name: &str) {
         self.builtin_tier.insert(name.to_ascii_uppercase());
@@ -464,10 +459,6 @@ impl FunctionRegistry {
             .iter()
             .find(|entry| entry.definition.arity == Some(argc))
             .or_else(|| overloads.iter().find(|entry| entry.definition.arity.is_none()))
-    }
-
-    pub(crate) fn scalar_uses_auxiliary_data(&self, name: &str, argc: usize) -> bool {
-        self.find_scalar_entry(name, argc).is_some_and(|entry| entry.auxiliary_callback.is_some())
     }
 
     /// The (arity, flags) of every scalar function registered under `name` (any arity).

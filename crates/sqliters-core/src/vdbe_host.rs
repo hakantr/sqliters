@@ -34,7 +34,7 @@ mod vacuum;
 pub(crate) use vacuum::VacuumFail;
 
 use crate::ConnectionInner;
-use crate::engine::ExecContext;
+use crate::exec_ctx::ExecContext;
 use crate::db_set::DatabaseSet;
 use crate::execution_context::{CollationRegistry, ExecutionContext, FunctionRegistry, ProgressTracker};
 use crate::schema::TableSchema;
@@ -375,7 +375,7 @@ pub(crate) fn scalar_when_row_subquery_error(
     sql: &str,
     legacy_message: &str,
 ) -> Option<SqliteError> {
-    use crate::dml_c::{Walk, walk_select};
+    use crate::ast_walk::{Walk, walk_select};
     use sqliters_syntax::{Expr, ResultColumn, SelectCore};
 
     let width = legacy_message.strip_prefix("sub-select returns ")?
@@ -435,7 +435,7 @@ fn read_machine_program(
     match stmt {
         Some(Stmt::Select(_)) => {}
         Some(stmt @ Stmt::Pragma { .. })
-            if crate::engine::classify_stmt_category(stmt) == crate::engine::StmtCategory::Read => {}
+            if crate::stmt_class::classify_stmt_category(stmt) == crate::stmt_class::StmtCategory::Read => {}
         _ => return Ok(None),
     }
     // (sqlite3_prepare: the program of C's code generator is the statement's, or its error is
@@ -585,12 +585,6 @@ pub(crate) fn machine_write_program(
         )
     ) && !is_optimize_pragma(stmt)
     {
-        return (WriteRoute::Engine, false);
-    }
-    if stmt.and_then(|stmt| crate::engine::MixedIndexWrite::from_stmt(stmt, true)).is_some_and(|write| {
-        crate::engine::mixed_index_write(write, &inner.db_set, &inner.collations)
-    }) {
-        trace("fallback: mixed index write snapshot", raw_sql);
         return (WriteRoute::Engine, false);
     }
     // (sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
@@ -1376,7 +1370,7 @@ impl WriteHost<'_, '_> {
 
     /// rtreecheck(): `rtreeCheckTable` on the connection (rtree.c).
     fn call_rtreecheck(&mut self, args: &[RuntimeValue], _marker: SqliteError) -> Result<RuntimeValue> {
-        crate::engine::eval_rtreecheck_in_engine(self.ctx, args)
+        crate::vtab_calls::eval_rtreecheck_in_engine(self.ctx, args)
     }
 
     /// The bookkeeping of C's in-memory schema history that the engine's DDL keeps
@@ -1431,7 +1425,7 @@ impl WriteHost<'_, '_> {
         let invocation = self.ctx.functions.scoped_scalar(&func.name, args.len())?;
         self.ctx.publish();
         let strict = self.ctx.strict_subtype;
-        Some(invocation.call(args, strict, &mut crate::engine::EngineScopedSql { ctx: self.ctx }))
+        Some(invocation.call(args, strict, &mut crate::vtab_sql::NestedScopedSql { ctx: self.ctx }))
     }
 
     fn svc(&mut self) -> ExecutionContext<'_> {
@@ -1448,7 +1442,7 @@ impl WriteHost<'_, '_> {
 
     fn fts5_aux(&mut self, name: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
         let vals: Vec<Value> = args.iter().map(|a| a.value.clone()).collect();
-        crate::engine::call_fts5_aux(self.ctx, name, &vals).map(RuntimeValue::plain)
+        crate::vtab_calls::call_fts5_aux(self.ctx, name, &vals).map(RuntimeValue::plain)
     }
 
     /// The database of the connected virtual table a `P4_VTAB` operand names.
@@ -1665,7 +1659,7 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn trace_subprogram(&mut self, text: Option<&str>) -> Result<()> {
-        crate::engine::trace_subprogram(self.ctx, text)
+        crate::txn::trace_subprogram(self.ctx, text)
     }
 
     fn text_encoding(&self) -> TextEncoding { self.encoding }
@@ -2006,7 +2000,7 @@ impl VdbeHost for WriteHost<'_, '_> {
     fn fk_deferred_pending(&mut self) -> Result<bool> {
         // sqlite3VdbeCheckFkDeferred: "if( (db->nDeferredCons+db->nDeferredImmCons)==0 ) return
         // SQLITE_OK;" — and the rows a statement of the engine's own executor left suspect
-        match crate::engine::check_deferred_fks(self.ctx) {
+        match crate::txn::check_deferred_fks(self.ctx) {
             Ok(()) => Ok(false),
             Err(e) if e.code == ErrorCode::Constraint => Ok(true),
             Err(e) => Err(e),
@@ -2014,7 +2008,7 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn rollback_all(&mut self) -> Result<()> {
-        crate::engine::rollback_before_autocommit(self.ctx)
+        crate::txn::rollback_before_autocommit(self.ctx)
     }
 
     fn halt_transaction(&mut self, read_only: bool) -> Result<Option<SqliteError>> {
@@ -2081,7 +2075,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         }
         let schemas_at_open =
             self.ctx.db_set.slots().iter().filter(|s| s.btree.is_some()).map(|s| (s.schema_instance_id, s.schema.clone())).collect();
-        self.ctx.savepoints.push(crate::engine::SqlSavepoint {
+        self.ctx.savepoints.push(crate::exec_ctx::SqlSavepoint {
             name: name.to_owned(),
             subsavepoint_depth: slot_idx,
             is_transaction_savepoint: transaction,
@@ -2264,11 +2258,11 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn attach(&mut self, z_file: &str, z_name: &str) -> Result<()> {
-        crate::engine::attach_func(self.ctx, z_file, z_name)
+        crate::attach::attach_func(self.ctx, z_file, z_name)
     }
 
     fn detach(&mut self, z_name: &str) -> Result<()> {
-        crate::engine::detach_func(self.ctx, z_name)
+        crate::attach::detach_func(self.ctx, z_name)
     }
 
     fn set_journal_mode(&mut self, i_db: usize, e_new: i32) -> Result<&'static str> {
@@ -2283,7 +2277,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             _ => JournalMode::Wal,
         };
         let single_target = self.ctx.stmt_tx.journal_mode_single_target;
-        crate::engine::apply_journal_mode_on_slot(self.ctx, DatabaseId(i_db), Some(target), single_target)
+        crate::journal::apply_journal_mode_on_slot(self.ctx, DatabaseId(i_db), Some(target), single_target)
             .map(|mode| mode.as_str())
     }
 
@@ -2320,7 +2314,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         };
         // (iDb SQLITE_MAX_DB: every database)
         let i_db = (i_db < 12).then_some(DatabaseId(i_db));
-        let res = crate::engine::sqlite3_checkpoint(self.ctx, i_db, mode)?;
+        let res = crate::journal::sqlite3_checkpoint(self.ctx, i_db, mode)?;
         Ok((i64::from(res.busy), i64::from(res.n_log), i64::from(res.n_ckpt)))
     }
 
@@ -2408,14 +2402,14 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn vtab_create(&mut self, i_db: usize, name: &str) -> Result<()> {
         let tbl_before = self.ctx.db_set.c_tbl_names();
-        crate::engine::vtab_call_create(self.ctx, DatabaseId(i_db), name)?;
+        crate::vtab_calls::vtab_call_create(self.ctx, DatabaseId(i_db), name)?;
         self.note_c_schema_change(i_db, &tbl_before, false);
         Ok(())
     }
 
     fn vtab_destroy(&mut self, i_db: usize, name: &str) -> Result<()> {
         let tbl_before = self.ctx.db_set.c_tbl_names();
-        crate::engine::vtab_call_destroy(self.ctx, DatabaseId(i_db), name)?;
+        crate::vtab_calls::vtab_call_destroy(self.ctx, DatabaseId(i_db), name)?;
         self.note_c_schema_change(i_db, &tbl_before, false);
         Ok(())
     }
@@ -2640,7 +2634,7 @@ impl VdbeHost for WriteHost<'_, '_> {
 /// without error and changes no row itself (`OP_AutoCommit`, `OP_Savepoint` RELEASE of the
 /// transaction savepoint). See [`VdbeHost::halt_transaction`].
 pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Result<Option<SqliteError>> {
-    use crate::engine::CommitFailureDisposition;
+    use crate::txn::CommitFailureDisposition;
     let auto_commit = !*ctx.explicit_tx && !*ctx.implicit_savepoint_tx;
     // "if( !sqlite3VtabInSync(db) && db->autoCommit && db->nVdbeWrite==(p->readOnly==0) )"
     // (this statement is the writer when it is not read-only; no statement of the connection
@@ -2651,7 +2645,7 @@ pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Re
         return Ok(None);
     }
     // "if( p->rc==SQLITE_OK || (p->errorAction==OE_Fail && !isSpecialError) )"
-    let rc: Result<()> = match crate::engine::check_deferred_fks(ctx) {
+    let rc: Result<()> = match crate::txn::check_deferred_fks(ctx) {
         // ("if( NEVER(p->readOnly) ) return SQLITE_ERROR": OP_AutoCommit / OP_Savepoint checked)
         Err(e) if e.code == ErrorCode::Constraint => Err(sqliters_vdbe::vdbe::fk_error()),
         Err(e) => Err(e),
@@ -2663,7 +2657,7 @@ pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Re
         Ok(()) => {
             // rc = vdbeCommit(db, p)
             let saved = ctx.savepoints.clone();
-            match crate::engine::commit_all_databases(ctx) {
+            match crate::txn::commit_all_databases(ctx) {
                 Ok(()) => Ok(()),
                 Err((e, CommitFailureDisposition::LeaveOpen)) if e.code == ErrorCode::Busy && read_only => {
                     // "if( rc==SQLITE_BUSY && p->readOnly ){ sqlite3VdbeLeave(p); return SQLITE_BUSY; }"
@@ -2694,7 +2688,7 @@ pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Re
             // "sqlite3SystemError(db, rc); p->rc = rc; sqlite3RollbackAll(db, SQLITE_OK);
             //  p->nChange = 0;"
             let had_write_tx = ctx.db_set.any_in_write_transaction();
-            let _ = crate::engine::rollback_all_databases_trip(ctx, true, 0);
+            let _ = crate::txn::rollback_all_databases_trip(ctx, true, 0);
             *ctx.rollback_count += 1;
             *ctx.in_user_btree_tx = false;
             *ctx.schema_changed_in_tx = false;
@@ -2768,7 +2762,7 @@ pub(crate) fn run_write(
     params: BoundParams<'_>,
     sql: &str,
     mut returning_steps: Option<&mut ReturningVmSteps>,
-) -> Result<crate::engine::QueryOutput> {
+) -> Result<crate::exec_ctx::QueryOutput> {
     let mut vm = begin_write_vm(ctx, prog, params, sql)?;
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let res = with_write_host(ctx, |host| {
@@ -2795,9 +2789,9 @@ pub(crate) fn run_write(
         host.ctx.progress.add_ops(vm.n_vm_step);
         finish_write_vm(host, &mut vm, r, !rows.is_empty(), sql)
     });
-    crate::engine::c_statement_halt(ctx);
-    crate::engine::note_corrupt_in_transaction(ctx, &res);
-    res.map(|()| crate::engine::QueryOutput { column_names: Vec::new(), rows })
+    crate::txn::c_statement_halt(ctx);
+    crate::txn::note_corrupt_in_transaction(ctx, &res);
+    res.map(|()| crate::exec_ctx::QueryOutput { column_names: Vec::new(), rows })
 }
 
 pub(crate) fn begin_write_vm(
@@ -2807,14 +2801,14 @@ pub(crate) fn begin_write_vm(
     sql: &str,
 ) -> Result<Vdbe> {
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
-    // statement transaction (see `engine::apply_stmt_journal_policy`).
+    // statement transaction (see `crate::engine::apply_stmt_journal_policy`).
     sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(prog.uses_stmt_journal));
     if let Some(sp_slot) = ctx.stmt_tx.stmt_sp_slot {
         if prog.uses_stmt_journal {
             sqliters_types::dtrace!("TR|stmt|journal|open");
             // OP_Transaction: "rc = sqlite3VtabSavepoint(db, SAVEPOINT_BEGIN, p->iStatement-1)"
             if ctx.db_set.vtab_registry().has_any_in_tx() {
-                crate::engine::vtab_savepoint_before_stmt(ctx, sp_slot)?;
+                crate::vtab_calls::vtab_savepoint_before_stmt(ctx, sp_slot)?;
             }
         } else {
             ctx.stmt_tx.stmt_sp_slot = None;
@@ -2866,10 +2860,10 @@ pub(crate) fn run_nolock_pragma_program(
     prog: &Arc<Program>,
     params: BoundParams<'_>,
     sql: &str,
-) -> Result<crate::engine::QueryOutput> {
+) -> Result<crate::exec_ctx::QueryOutput> {
     use sqliters_vdbe::opcodes::OP_JournalMode;
     // The engine's journal-mode change stages a change of several databases together
-    // (`engine::apply_journal_mode_on_slot`): how many the program changes decides it.
+    // (`crate::journal::apply_journal_mode_on_slot`): how many the program changes decides it.
     let targets: Vec<i32> = prog.a_op.iter().filter(|op| op.opcode == OP_JournalMode).map(|op| op.p3).collect();
     ctx.stmt_tx.journal_mode_single_target = targets.len() == 1;
     if targets.len() > 1
@@ -2884,7 +2878,7 @@ pub(crate) fn run_nolock_pragma_program(
             4 => sqliters_pager::JournalMode::Memory,
             _ => sqliters_pager::JournalMode::Wal,
         };
-        ctx.stmt_tx.coordinated_journal_mode = crate::engine::can_coordinate_journal_mode(ctx, target);
+        ctx.stmt_tx.coordinated_journal_mode = crate::journal::can_coordinate_journal_mode(ctx, target);
     }
     let encoding = ctx.encoding();
     let mut vm = Vdbe::new(Arc::clone(prog));
@@ -2907,7 +2901,7 @@ pub(crate) fn run_nolock_pragma_program(
     if vm.expired_on_reset || vm.expired {
         *host.ctx.expire_self_only = true;
     }
-    r.map(|()| crate::engine::QueryOutput { column_names: column_names(prog).unwrap_or_default(), rows })
+    r.map(|()| crate::exec_ctx::QueryOutput { column_names: column_names(prog).unwrap_or_default(), rows })
 }
 
 /// Runs C's VACUUM program (sqlite3Vacuum: the INTO expression, then OP_Vacuum). The failure
@@ -2917,7 +2911,7 @@ pub(crate) fn run_vacuum_program(
     prog: &Arc<Program>,
     params: BoundParams<'_>,
     sql: &str,
-) -> std::result::Result<crate::engine::QueryOutput, VacuumFail> {
+) -> std::result::Result<crate::exec_ctx::QueryOutput, VacuumFail> {
     let encoding = ctx.encoding();
     let mut vm = Vdbe::new(Arc::clone(prog));
     vm.rewind();
@@ -2936,7 +2930,7 @@ pub(crate) fn run_vacuum_program(
     }
     host.ctx.progress.add_ops(vm.n_vm_step);
     match r {
-        Ok(()) => Ok(crate::engine::QueryOutput::default()),
+        Ok(()) => Ok(crate::exec_ctx::QueryOutput::default()),
         Err(e) => Err(match host.ctx.stmt_tx.vacuum_fail.take() {
             Some(1) => VacuumFail::LockRecoveryPending(e),
             Some(2) => VacuumFail::Poison(e),
@@ -3374,8 +3368,8 @@ pub(crate) fn step_parked_write(
         }
     });
     if !matches!(&res, Ok(Some(_))) {
-        crate::engine::c_statement_halt(ctx);
-        crate::engine::note_corrupt_in_transaction(ctx, &res);
+        crate::txn::c_statement_halt(ctx);
+        crate::txn::note_corrupt_in_transaction(ctx, &res);
     }
     res
 }
@@ -3383,7 +3377,7 @@ pub(crate) fn step_parked_write(
 pub(crate) fn halt_parked_write(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
     let encoding = ctx.encoding();
     vm.halt(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false });
-    crate::engine::c_statement_halt(ctx);
+    crate::txn::c_statement_halt(ctx);
 }
 
 pub(crate) fn complete_parked_write_progress(inner: &mut ConnectionInner, vm: &mut Vdbe) -> Result<()> {
@@ -3433,7 +3427,7 @@ pub(crate) fn halt_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
     let auto_commit = !*ctx.explicit_tx && !*ctx.implicit_savepoint_tx;
     if !read_only && auto_commit && ctx.activity.other_writers == 0 && ctx.db_set.any_in_write_transaction() {
         let had_write_tx = ctx.db_set.any_in_write_transaction();
-        let _ = crate::engine::rollback_all_databases_trip(ctx, true, 0);
+        let _ = crate::txn::rollback_all_databases_trip(ctx, true, 0);
         *ctx.rollback_count += 1;
         *ctx.in_user_btree_tx = false;
         ctx.deferred_fk_suspects.clear();
@@ -3478,7 +3472,7 @@ pub(crate) fn step(
         // the engine's statement context (`ExecContext`), as in a statement that writes.
         let summary = inner.activity.summary_excluding(hid, &inner.db_set);
         let encoding = inner.effective_encoding();
-        let mut stmt_tx = crate::engine::StmtTxTracker {
+        let mut stmt_tx = crate::exec_ctx::StmtTxTracker {
             prepared_function_generation: Some(function_generation), ..Default::default()
         };
         let mut expire_self_only = false;
@@ -3546,11 +3540,11 @@ pub(crate) fn step(
     (row, pragma_schema_error_offset)
 }
 
-/// The keys (`engine::vtab_cursor_key`) of positioned cursors that need the host's write guard.
+/// The keys (`crate::vtab_calls::vtab_cursor_key`) of positioned cursors that need the host's write guard.
 pub(crate) fn positioned_vtab_keys(inner: &ConnectionInner, vm: &Vdbe) -> Vec<u64> {
     let reg = inner.db_set.vtab_registry();
     vm.positioned_vtabs_needing_write_guard()
-        .filter_map(|vt| reg.get_connected_by_id(&vt.name, vt.id).map(|e| crate::engine::vtab_cursor_key(&e.db_name, &vt.name)))
+        .filter_map(|vt| reg.get_connected_by_id(&vt.name, vt.id).map(|e| crate::vtab_calls::vtab_cursor_key(&e.db_name, &vt.name)))
         .collect()
 }
 
@@ -3562,52 +3556,7 @@ pub(crate) fn halt(inner: &mut ConnectionInner, vm: &mut Vdbe) {
     vm.halt(&mut host);
 }
 
-/// Instruction costs of a generated single-cursor scan with one optional rejection branch.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ReadScanVmSteps {
-    pub(crate) virtual_table: bool,
-    start: u32,
-    test: u32,
-    emit: u32,
-    advance: u32,
-    halt: u32,
-}
 
-impl ReadScanVmSteps {
-}
-
-/// Operations visited since the previous result of a SELECT scan.
-#[derive(Debug, Clone)]
-pub(crate) struct ReadScanVm {
-    steps: ReadScanVmSteps,
-    pending: u32,
-}
-
-impl ReadScanVm {
-    pub(crate) fn new(steps: ReadScanVmSteps) -> Self {
-        Self { steps, pending: steps.start }
-    }
-
-    pub(crate) fn tested(&mut self) {
-        self.pending = self.pending.wrapping_add(self.steps.test);
-    }
-
-    pub(crate) fn emitted(&mut self) {
-        self.pending = self.pending.wrapping_add(self.steps.emit);
-    }
-
-    pub(crate) fn advanced(&mut self) {
-        self.pending = self.pending.wrapping_add(self.steps.advance);
-    }
-
-    pub(crate) fn halted(&mut self) {
-        self.pending = self.pending.wrapping_add(self.steps.halt);
-    }
-
-    pub(crate) fn take(&mut self) -> u32 {
-        std::mem::take(&mut self.pending)
-    }
-}
 
 /// Exact per-call `nVmStep` and `nProgressLimit` tracker matching `sqlite3VdbeExec`
 /// (`sqlite/src/vdbe.c:939-943, 1135-1155, 9532-9541`) for `Engine`-executed writes
@@ -3802,7 +3751,7 @@ pub(crate) fn estimate_engine_returning_step0(
     n_rows: usize,
     n_cols: usize,
     aborted: bool,
-    stmt_tx: &crate::engine::StmtTxTracker,
+    stmt_tx: &crate::exec_ctx::StmtTxTracker,
 ) -> u64 {
     use sqliters_vdbe::opcodes::*;
     if let PrepareResult::Program(p) = crate::cgen::c_prepare_no_auth_quiet(inner, raw_sql)

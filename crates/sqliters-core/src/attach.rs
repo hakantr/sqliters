@@ -7,7 +7,8 @@ use sqliters_btree::{Btree};
 use sqliters_pager::{LockingMode, PagerOpenOptions, TransactionState};
 use sqliters_types::{DatabaseKind, ErrorCode, Result, SqliteError};
 use sqliters_vfs::{MemoryVfs, OpenFlags, Vfs};
-use crate::engine::*;
+use crate::exec_ctx::*;
+use crate::uri::*;
 use crate::schema::{Schema};
 
 /// `attachFunc(context, NotUsed, argv)` (attach.c): the SQL function `sqlite_attach(F, N, K)`
@@ -235,8 +236,6 @@ pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()>
 
     let (detached_inst_id, _) = ctx.db_set.detach_slot(db_id)?;
     ctx.db_set.invalidate_blobs_for_instance(detached_inst_id);
-    ctx.deferred_fk_suspects
-        .retain(|(inst, _, _, _)| *inst != detached_inst_id);
     // (the engine's compiled statements are built for the old set of databases)
     *ctx.schema_generation += 1;
     Ok(())
