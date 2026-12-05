@@ -872,6 +872,17 @@ pub(crate) fn c_schema_limit_error(n_objects: usize, limit: i32) -> Option<Sqlit
     Some(SqliteError::new(code, "too many schema objects"))
 }
 
+thread_local! {
+    /// A schema load called `sqlite3InitCallback()` for at least one `sqlite_schema` row.
+    static INIT_CALLBACK_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True when the last schema load of this thread reached the row callback (C sets
+/// `DBFLAG_EncodingFixed` there, so a load that fails later still fixes the encoding).
+pub(crate) fn init_callback_ran() -> bool {
+    INIT_CALLBACK_RAN.with(std::cell::Cell::get)
+}
+
 impl Schema {
     #[inline]
     pub fn from_data(data: SchemaData) -> Self {
@@ -1191,6 +1202,7 @@ impl Schema {
     }
 
     fn load_inner(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
+        INIT_CALLBACK_RAN.with(|c| c.set(false));
         // sqlite3InitOne() first builds the schema table from its CREATE statement, which
         // sqlite3RunParser() rejects above SQLITE_LIMIT_SQL_LENGTH
         if SCHEMA_TABLE_SQL.len() as i64 > i64::from(schema_sql_length_limit()) {
@@ -1249,6 +1261,9 @@ impl Schema {
         // comparison leaves out too) is skipped.
         let skip_triggers = btree.pager().is_readonly();
         for (rowid, payload) in raw_rows {
+            // sqlite3InitCallback (prepare.c:104): "db->mDbFlags |= DBFLAG_EncodingFixed" on
+            // entry, whatever becomes of the row
+            INIT_CALLBACK_RAN.with(|c| c.set(true));
             let cols = decode_record_with_encoding(&payload, enc)?;
             if skip_triggers
                 && match cols.first() {
@@ -4065,6 +4080,7 @@ fn fix_expr_with_ctes(
         Expr::InTable {
             expr: e,
             table,
+            args,
             negated,
         } => Ok(Expr::InTable {
             expr: Box::new(fix_expr_with_ctes(
@@ -4074,6 +4090,10 @@ fn fix_expr_with_ctes(
                 in_scope_ctes,
             )?),
             table: fix_qualified_relation(view_name, db_schema_name, table, in_scope_ctes)?,
+            args: args
+                .iter()
+                .map(|a| fix_expr_with_ctes(view_name, db_schema_name, a, in_scope_ctes))
+                .collect::<Result<Vec<_>>>()?,
             negated: *negated,
         }),
         Expr::Like {

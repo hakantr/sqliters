@@ -3613,9 +3613,21 @@ impl<'a> Parser<'a> {
                         } else {
                             // SQLite `expr [NOT] IN [schema.]table_name`
                             let table = self.parse_qualified_name()?;
+                            // parse.y:1563 `expr in_op nm dbnm paren_exprlist`
+                            let mut args = Vec::new();
+                            if self.eat(TokenKind::Lp) {
+                                loop {
+                                    args.push(self.parse_expr()?);
+                                    if !self.eat(TokenKind::Comma) {
+                                        break;
+                                    }
+                                }
+                                self.expect(TokenKind::Rp)?;
+                            }
                             lhs = Expr::InTable {
                                 expr: Box::new(lhs),
                                 table,
+                                args,
                                 negated,
                             };
                         }

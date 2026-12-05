@@ -358,6 +358,26 @@ pub fn fp_decode(mut r: f64, mut i_round: i32, mx_round: i32) -> FpDecode {
     out
 }
 
+thread_local! {
+    /// `db->nFpDigit` (main.c:3480, default 17) of the connection whose values are being
+    /// converted: C's `vdbeMemRenderNum()` reads `p->db->nFpDigit` through `Mem.db`; a `Mem`
+    /// here has no connection, so the connection installs its setting on every entry
+    /// (`set_fp_digits`) and the conversion reads it.
+    static FP_DIGITS: std::cell::Cell<u8> = const { std::cell::Cell::new(17) };
+}
+
+/// Installs `db->nFpDigit` for the conversions that follow on this thread.
+#[inline]
+pub fn set_fp_digits(n: u8) {
+    FP_DIGITS.with(|c| c.set(n));
+}
+
+/// The `db->nFpDigit` in force (`p->db ? p->db->nFpDigit : 17`).
+#[inline]
+pub fn fp_digits() -> u8 {
+    FP_DIGITS.with(std::cell::Cell::get)
+}
+
 /// Longest text [`write_real_text`] produces (sign, 17 digits, point, `e+308`), rounded up.
 pub const REAL_TEXT_MAX: usize = 32;
 
@@ -366,7 +386,8 @@ pub const REAL_TEXT_MAX: usize = 32;
 /// `1000000000000000.0`, `-2.5e-07`, `Inf`, `-Inf`, `NaN`.
 #[must_use]
 pub fn write_real_text(r: f64, out: &mut [u8; REAL_TEXT_MAX]) -> usize {
-    let s = fp_decode(r, 17, 20);
+    let digits_n = fp_digits();
+    let s = fp_decode(r, i32::from(digits_n), 20);
     let mut w = 0usize;
     if s.special != 0 {
         let t: &[u8] = if s.special == 2 {
@@ -386,8 +407,9 @@ pub fn write_real_text(r: f64, out: &mut [u8; REAL_TEXT_MAX]) -> usize {
     let digits = s.digits();
     let n = digits.len();
     let exp = s.dp - 1;
-    // etGENERIC with precision 17 and the '!' flag: exponent form outside 1e-4 .. 1e17.
-    if !(-4..=16).contains(&exp) {
+    // etGENERIC (printf.c:641 "exp<-4 || exp>precision" after "precision--") with the '!' flag:
+    // exponent form outside 1e-4 .. 1e(nFpDigit).
+    if exp < -4 || exp > i32::from(digits_n) - 1 {
         out[w] = digits[0];
         out[w + 1] = b'.';
         w += 2;

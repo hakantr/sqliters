@@ -946,6 +946,8 @@ pub enum Expr {
     InTable {
         expr: Box<Expr>,
         table: QualifiedName,
+        /// parse.y:1563 `paren_exprlist`: arguments of a table-valued function on the right.
+        args: Vec<Expr>,
         negated: bool,
     },
     Like {

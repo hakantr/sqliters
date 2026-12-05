@@ -400,8 +400,11 @@ pub(crate) fn collect_expr_roots_rec(
             collect_expr_roots_rec(e, db_set, cte_stack, view_stack, seen, out);
             collect_select_roots_rec(subquery, db_set, cte_stack, view_stack, seen, out);
         }
-        Expr::InTable { expr: e, table, .. } => {
+        Expr::InTable { expr: e, table, args, .. } => {
             collect_expr_roots_rec(e, db_set, cte_stack, view_stack, seen, out);
+            for a in args {
+                collect_expr_roots_rec(a, db_set, cte_stack, view_stack, seen, out);
+            }
             collect_table_root_spec(table, db_set, cte_stack, view_stack, seen, out);
         }
         Expr::Like {

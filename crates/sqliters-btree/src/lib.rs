@@ -3369,7 +3369,7 @@ impl Btree {
             match peek_page_type(cur_pgno, usable, raw)? {
                 BtreePageType::TableInterior => {
                     let (_, child, _) =
-                        find_table_interior_child_append_hint(cur_pgno, usable, raw, rowid)?;
+                        find_table_interior_child_append_hint(cur_pgno, usable, raw, rowid, false)?;
                     cur_pgno = child;
                 }
                 BtreePageType::TableLeaf => {

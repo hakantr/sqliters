@@ -1585,6 +1585,7 @@ fn fix_trig_expr(
         Expr::InTable {
             expr: e,
             table,
+            args,
             negated,
         } => Ok(Expr::InTable {
             expr: Box::new(fix_trig_expr(
@@ -1594,6 +1595,10 @@ fn fix_trig_expr(
                 in_scope_ctes,
             )?),
             table: fix_trig_qualified_relation(trigger_name, db_schema_name, table, in_scope_ctes)?,
+            args: args
+                .iter()
+                .map(|a| fix_trig_expr(trigger_name, db_schema_name, a, in_scope_ctes))
+                .collect::<Result<Vec<_>>>()?,
             negated: *negated,
         }),
         Expr::Like {

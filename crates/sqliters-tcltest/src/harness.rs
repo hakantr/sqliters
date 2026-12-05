@@ -426,6 +426,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_blob_write", "sqlite3_blob_write"),
     ("sqlite3_blob_reopen", "sqlite3_blob_reopen"),
     ("sqlite3_stmt_isexplain", "sqlite3_stmt_isexplain"),
+    ("sqlite3_stmt_explain", "sqlite3_stmt_explain"),
     ("uses_stmt_journal", "uses_stmt_journal"),
     ("sqlite3_bind_int", "sqlite3_bind_int"),
     ("sqlite3_bind_int64", "sqlite3_bind_int64"),
@@ -3936,6 +3937,7 @@ fn dispatch_host_builtin(
             }
         }
         "sqlite3_stmt_readonly" | "sqlite3_stmt_isexplain" => cmd_stmt_readonly_isexplain(host, builtin, args),
+        "sqlite3_stmt_explain" => cmd_stmt_explain(host, builtin, args),
         // test1.c save_prng_state / restore_prng_state / reset_prng_state
         "save_prng_state" => {
             sqliters_vfs::prng::save_state();
@@ -4331,6 +4333,22 @@ fn dispatch_host_builtin(
                     .test_control_imposter(db_name, on as i32, tnum)
                     .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
                 return Ok(String::new());
+            }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_FP_DIGITS") {
+                // test1.c:8205: "sqlite3_test_control SQLITE_TESTCTRL_FP_DIGITS DB ?NDIGIT?"
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_FP_DIGITS DB ?NDIGIT?\"".to_owned(),
+                    ));
+                }
+                let n_in = match args.get(2) {
+                    Some(v) => parse_tcl_int(v.trim())
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))?,
+                    None => 0,
+                };
+                let (_, connection, _) = resolve_db_conn_and_cmd_name(host, &args[1])?;
+                return Ok(connection.test_control_fp_digits(n_in).to_string());
             }
             if args.first().is_none_or(|op| op != "SQLITE_TESTCTRL_LOCALTIME_FAULT") {
                 return Ok("0".to_string());
@@ -8928,6 +8946,21 @@ fn cmd_stmt_readonly_isexplain(host: &SharedHost, name: &str, args: &[String]) -
     } else {
         rec.stmt.c_stmt_isexplain().to_string()
     })
+}
+
+/// test1.c test_stmt_explain: `sqlite3_stmt_explain STMT INT` returns the result code.
+fn cmd_stmt_explain(host: &SharedHost, name: &str, args: &[String]) -> TclResult<String> {
+    let [id, mode] = args else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{name} STMT INT")));
+    };
+    let mode = parse_tcl_int(mode.trim())
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{mode}\"")))?;
+    let mut h = host.borrow_mut();
+    let Some(StmtSlot::Present(rec)) = h.stmts.get_mut(id.as_str()) else {
+        return Err(TclControl::Error(format!("no such statement: {id}")));
+    };
+    Ok(rec.stmt.c_stmt_explain(mode).to_string())
 }
 
 fn cmd_uses_stmt_journal(host: &SharedHost, args: &[String]) -> TclResult<String> {

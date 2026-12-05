@@ -180,10 +180,13 @@ pub struct BcParked {
     generation: u32,
 }
 
-/// `getVarint32` at `off`: `(value, bytes)`. `None` when the varint runs off the page.
+/// `getVarint32` at `off`: `(value, bytes)`. The bytes past the end of the page read as zero:
+/// C's `btreeParseCellPtr` has no end check and reads what follows the page buffer, which the
+/// pager keeps free of data of the process (pcacheleak.test 2.0: the third cell of that file
+/// reads rowid 0).
 #[inline]
 fn varint32(d: &[u8], off: usize) -> Option<(u32, usize)> {
-    let b0 = *d.get(off)?;
+    let b0 = d.get(off).copied().unwrap_or(0);
     if b0 < 0x80 {
         return Some((u32::from(b0), 1));
     }
@@ -191,12 +194,12 @@ fn varint32(d: &[u8], off: usize) -> Option<(u32, usize)> {
     Some((if v > u64::from(u32::MAX) { u32::MAX } else { v as u32 }, n))
 }
 
-/// `sqlite3GetVarint` at `off`.
+/// `sqlite3GetVarint` at `off` (see [`varint32`] for the bytes past the page).
 #[inline]
 fn varint64(d: &[u8], off: usize) -> Option<(u64, usize)> {
     let mut v: u64 = 0;
     for i in 0..9 {
-        let b = *d.get(off + i)?;
+        let b = d.get(off + i).copied().unwrap_or(0);
         if i == 8 {
             return Some(((v << 8) | u64::from(b), 9));
         }

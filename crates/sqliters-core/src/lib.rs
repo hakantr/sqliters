@@ -1451,6 +1451,8 @@ pub(crate) struct ConnectionShared {
     pub(crate) mirror_last_insert_rowid: AtomicI64,
     pub(crate) mirror_changes: AtomicU64,
     pub(crate) mirror_total_changes: AtomicU64,
+    /// `db->nFpDigit` (main.c:3480): digits of REAL -> text (`vdbeMemRenderNum`, vdbemem.c:131).
+    pub(crate) fp_digits: AtomicU8,
     pub(crate) mirror_autocommit: AtomicBool,
     pub(crate) mirror_rollback_count: AtomicU64,
     pub(crate) mirror_attached_limit: AtomicUsize,
@@ -1635,6 +1637,7 @@ impl ConnectionShared {
             guard: Some(inner_guard),
             _stack_guard: stack_guard,
         };
+        sqliters_types::fp::set_fp_digits(self.fp_digits.load(Ordering::Relaxed));
         crate::schema::set_schema_sql_length_limit(session.inner().db_set.c_limits[1]);
         execution_context::set_current_text_encoding(session.inner().effective_encoding());
         sqliters_vdbe::functions::set_current_length_limit(session.inner().runtime.effective_length_limit());
@@ -2458,10 +2461,18 @@ impl ConnectionInner {
                 if bt.pager().page_count() > 0 {
                     if !enc_fixed {
                         self.connection_encoding = bt.encoding();
-                    } else if idx != 1 && load_res.is_ok() && bt.encoding() != self.connection_encoding {
-                        enc_mismatch = true;
+                    } else if idx != 1 {
+                        // prepare.c:337: "if( (meta[BTREE_TEXT_ENCODING-1] & 3)!=ENC(db) )", read
+                        // before the first row of the schema: it wins over a failing row, and
+                        // it compares the raw two bits (an encoding field of 4 is 0, not UTF-8)
+                        let hdr = bt.pager().header();
+                        let raw = if hdr.text_encoding_stored != 0 { hdr.text_encoding_stored & 3 } else { hdr.text_encoding };
+                        if !hdr.text_encoding_unset && raw != self.connection_encoding as u32 {
+                            enc_mismatch = true;
+                        }
                     }
                 }
+                let callback_ran = load_res.is_err() && crate::schema::init_callback_ran();
                 let end_res = if can_end {
                     bt.end_read_if_unused()
                 } else {
@@ -2483,8 +2494,9 @@ impl ConnectionInner {
                     self.db_set.set_c_pragma_flags_at_prepare(0, sqliters_codegen::consts::SQLITE_DeferFKs);
                     self.deferred_fk_suspects.clear();
                 }
-                load_res?;
-                end_res?;
+                if callback_ran {
+                    self.db_set.c_set_encoding_fixed();
+                }
                 if enc_mismatch {
                     // (initone_error_out: the schema is left unloaded)
                     self.db_set.slots_mut()[idx].schema = Schema::default();
@@ -2493,6 +2505,8 @@ impl ConnectionInner {
                         "attached databases must use the same text encoding as main database",
                     ));
                 }
+                load_res?;
+                end_res?;
                 if cookie_changed {
                     self.db_set.c_vtab_schema_clear(idx);
                 }
@@ -4327,6 +4341,7 @@ impl Connection {
             mirror_last_insert_rowid: AtomicI64::new(0),
             mirror_changes: AtomicU64::new(0),
             mirror_total_changes: AtomicU64::new(0),
+            fp_digits: AtomicU8::new(17),
             mirror_autocommit: AtomicBool::new(true),
             mirror_rollback_count: AtomicU64::new(0),
             mirror_attached_limit: AtomicUsize::new(SQLITE_MAX_ATTACHED),
@@ -6735,6 +6750,18 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_test_control(SQLITE_TESTCTRL_FP_DIGITS, db, nIn, &nOut)` (main.c:4905): "nIn" in
+    /// 4..=23 changes `db->nFpDigit`; returns the value after the call.
+    #[doc(hidden)]
+    pub fn test_control_fp_digits(&self, n_in: i32) -> i32 {
+        if n_in > 3 && n_in < 24 {
+            self.shared.fp_digits.store(n_in as u8, Ordering::Relaxed);
+        }
+        let n = self.shared.fp_digits.load(Ordering::Relaxed);
+        sqliters_types::fp::set_fp_digits(n);
+        i32::from(n)
+    }
+
     /// `sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER, db, zDbName, onOff, tnum)`.
     #[doc(hidden)]
     pub fn test_control_imposter(&self, db_name: &str, on: i32, tnum: i64) -> Result<()> {
@@ -8840,6 +8867,10 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
                     }
                     inner.schema_generation += 1;
                     inner.v1_expire_generation += 1;
+                    // sqlite3ResetAllSchemasOfConnection (build.c:687): "db->mDbFlags &=
+                    // ~(DBFLAG_SchemaChange|DBFLAG_SchemaKnownOk)": the schema loaded again
+                    // is not rolled back with the transaction (corruptN-7.1 .. 7.3)
+                    inner.schema_changed_in_tx = false;
                 }
             }
         }
@@ -9818,6 +9849,68 @@ impl Statement {
             Some(Stmt::Explain { .. }) => 1,
             _ => 0,
         }
+    }
+
+    /// `sqlite3_stmt_explain(pStmt, eMode)` (vdbeapi.c:2160): 0 = normal, 1 = EXPLAIN,
+    /// 2 = EXPLAIN QUERY PLAN. Returns the result code: 0, SQLITE_ERROR (1: mode outside 0..2, or
+    /// the statement was not prepared with SQLITE_PREPARE_SAVESQL) or SQLITE_BUSY (5: running).
+    /// C prepares the statement again with `explain` set (`sqlite3Reprepare`, whose parser
+    /// ignores the EXPLAIN keywords of the SQL text: parse.y:173); the parameters stay bound and
+    /// `sqlite3_sql()` stays the original text. A failed prepare leaves the statement as it was.
+    #[doc(hidden)]
+    pub fn c_stmt_explain(&mut self, e_mode: i32) -> i32 {
+        if self.c_stmt_isexplain() == e_mode {
+            return 0;
+        }
+        if !(0..=2).contains(&e_mode) {
+            return 1;
+        }
+        if i32::from(self.prep_flags) & sqliters_codegen::consts::SQLITE_PREPARE_SAVESQL == 0 {
+            return 1;
+        }
+        if self.is_busy() {
+            return 5;
+        }
+        // the SQL without the EXPLAIN [QUERY PLAN] of the statement text
+        let mut start = 0;
+        if let Ok(tokens) = sqliters_syntax::tokenize(&self.raw_sql) {
+            let mut it = tokens.iter().peekable();
+            if it.peek().is_some_and(|t| t.kind == sqliters_syntax::TokenKind::Explain) {
+                start = it.next().map_or(0, |t| t.offset + t.text.len());
+                if it.peek().is_some_and(|t| t.kind == sqliters_syntax::TokenKind::Query) {
+                    start = it.next().map_or(start, |t| t.offset + t.text.len());
+                    if it.peek().is_some_and(|t| t.kind == sqliters_syntax::TokenKind::Plan) {
+                        start = it.next().map_or(start, |t| t.offset + t.text.len());
+                    }
+                }
+            }
+        }
+        let prefix = match e_mode {
+            1 => "EXPLAIN ",
+            2 => "EXPLAIN QUERY PLAN ",
+            _ => "",
+        };
+        let sql = format!("{prefix}{}", &self.raw_sql[start..]);
+        let shared = Arc::clone(&self.shared);
+        let prepared = (|| {
+            let mut session = shared.enter()?;
+            session.inner().ensure_usable()?;
+            Statement::prepare_in_session_flags(&shared, session.inner_mut(), &sql, self.mode, self.prep_flags)
+        })();
+        let mut new = match prepared {
+            Ok(new) => new,
+            Err(e) => return e.code as i32,
+        };
+        new.raw_sql = self.raw_sql.clone();
+        for (i, v) in self.params.iter().enumerate() {
+            if i < new.params.len() {
+                new.params[i] = v.clone();
+                new.param_text_encodings[i] = self.param_text_encodings[i];
+                new.param_zero[i] = self.param_zero[i];
+            }
+        }
+        drop(std::mem::replace(self, new));
+        0
     }
 
     /// Statement-journal flag for DML, exposed to the SQLite test fixture.
