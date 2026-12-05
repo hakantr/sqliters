@@ -7845,9 +7845,8 @@ mod tests {
             }
             hits
         }
-        /// Markers outside the unallocated gap of b-tree pages (the gap is the one place where
-        /// C keeps stale cell copies even with `secure_delete=ON`: `rebuildPage` — a page
-        /// split — does not clear it, see the note at the assertion below).
+        /// Markers outside the unallocated gap of b-tree pages (`rebuildPage` zeroes the gap
+        /// under `secure_delete`, btree.c:7753, so no marker may survive in it either).
         fn count_marker_outside_gaps(bt: &mut Btree) -> usize {
             let n = bt.pager().page_count();
             let mut hits = 0;
@@ -8004,17 +8003,14 @@ mod tests {
                     hits > 0,
                     "mode 0, page {page_size}: deleted cells are expected to stay in place"
                 ),
-                // ON: everything freed is zeroed (`freeSpace`, `freePage2`, `zeroPage`). What C
-                // does not clear is the unallocated gap of a page rebuilt by a split
-                // (`rebuildPage`): a copy of a cell that moved to a sibling stays there and
-                // survives the later delete of the row. Verified against C SQLite 3.54.1 with
-                // the same workload in SQL (`PRAGMA secure_delete=ON`, page sizes 512 and
-                // 4096): C's file keeps one marker and is byte-identical to this engine's.
+                // ON: everything freed is zeroed (`freeSpace`, `freePage2`, `zeroPage`, and the
+                // gap of a rebuilt page, `rebuildPage`).
                 1 => {
                     assert_eq!(
                         hits_outside_gaps, 0,
                         "mode {mode}, page {page_size}: deleted content left outside page gaps"
                     );
+                    assert_eq!(hits, 0, "mode {mode}, page {page_size}: stale cell copies in a gap");
                     assert!(
                         hits * 20 < off_hits(page_size),
                         "mode {mode}, page {page_size}: {hits} markers (OFF leaves {})",

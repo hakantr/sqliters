@@ -132,3 +132,65 @@ fn temp_table_does_not_hide_a_virtual_table_from_the_shadow_name_check() {
     let e = conn.execute("CREATE TABLE main.v_idx(a)").unwrap_err();
     assert_eq!(e.message, "object name reserved for internal use: v_idx");
 }
+
+/// sqlite3ResetOneSchema() (vdbe.c OP_Transaction, prepare.c schemaIsValid): when another
+/// connection changed the schema, C loads it again, so the next statements see the table hash
+/// as a fresh load of the file. `PRAGMA integrity_check` (pragma.c, aRoot from `pSchema->tblHash`)
+/// kept the hash order of the old load and missed the new table's root page ("Page 5: never
+/// used"; C gives "ok").
+#[test]
+fn schema_changed_by_another_connection_is_seen_by_table_hash_users() {
+    let path = std::env::temp_dir().join(format!("sqliters-stale-schema-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Connection::open(&path).unwrap();
+        for sql in [
+            "CREATE TABLE t1(x)",
+            "CREATE TABLE t2(x PRIMARY KEY)",
+            "INSERT INTO t2 VALUES(1)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        let db2 = Connection::open(&path).unwrap();
+        db2.execute("CREATE TABLE t3(x, y)").unwrap();
+        assert_eq!(rows_of(&db, "PRAGMA integrity_check"), "ok");
+        assert_eq!(rows_of(&db, "SELECT count(*) FROM pragma_table_list WHERE name='t3'"), "Integer(1)");
+        db2.execute("CREATE TABLE t4(x, y)").unwrap();
+        assert_eq!(rows_of(&db, "PRAGMA integrity_check"), "ok");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// btree.c:7753 (trunk 3.55.0, rebuildPage): with `secure_delete` on, the unallocated gap
+/// between the cell-pointer array and the cell content of a rebuilt page is zeroed, so the
+/// stale pointer left behind by a balance does not survive in it. The file below is the one
+/// the C shell writes for these statements (FNV-1a 64 of all 18944 bytes).
+#[test]
+fn secure_delete_zeroes_the_gap_of_a_rebuilt_page_as_c_does() {
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    }
+    let path = std::env::temp_dir().join(format!("sqliters-secure-gap-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Connection::open(&path).unwrap();
+        for sql in [
+            "PRAGMA page_size=512",
+            "PRAGMA secure_delete=1",
+            "CREATE TABLE seg(id INTEGER PRIMARY KEY, b BLOB)",
+            "REPLACE INTO seg VALUES(271,zeroblob(100))",
+            "REPLACE INTO seg VALUES(272,zeroblob(1100))",
+            "REPLACE INTO seg VALUES(273,zeroblob(100))",
+            "REPLACE INTO seg VALUES(274,zeroblob(12000))",
+            "REPLACE INTO seg VALUES(285,zeroblob(2500))",
+            "REPLACE INTO seg VALUES(294,zeroblob(1100))",
+            "DELETE FROM seg WHERE id BETWEEN 265 AND 280",
+        ] {
+            db.execute(sql).unwrap();
+        }
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(bytes.len(), 18944);
+    assert_eq!(fnv1a(&bytes), 0xccf1_c7a3_ea61_b1a0);
+}
