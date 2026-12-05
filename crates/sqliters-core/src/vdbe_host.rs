@@ -2942,6 +2942,25 @@ pub(crate) fn module_statement_column_count(ctx: &ExecContext<'_>, sql: &str) ->
     }
 }
 
+/// A module's `sqlite3_prepare_v3()` without running the statement (flags of
+/// `ModulePrepFlagsScope`): C's error when the generator refuses it.
+pub(crate) fn module_statement_prepare_check(ctx: &mut ExecContext<'_>, sql: &str) -> Result<()> {
+    let flags = crate::cgen::module_prep_flags();
+    let _prep_flags = (flags != 0).then(|| crate::cgen::PrepFlagsScope::enter(flags));
+    let (res, _) = crate::cgen::prepare_nested(
+        &crate::cgen::DbState::of_ctx(ctx),
+        ctx.current_functions,
+        ctx.collations,
+        sql,
+        true,
+        None,
+    );
+    match res {
+        PrepareResult::Error { code, message, .. } => Err(SqliteError::with_extended(code, message)),
+        _ => Ok(()),
+    }
+}
+
 fn run_module_statement_once(
     ctx: &mut ExecContext<'_>,
     sql: &str,

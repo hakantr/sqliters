@@ -1616,11 +1616,12 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn validate_ordinary_sql(&mut self, sql: &str) -> Result<()> {
-        let (stmt, _) = parse_one(sql)?;
-        match stmt {
-            Some(stmt) => validate_ordinary_vtab_statement(self.ctx, &stmt),
-            None => Ok(()),
-        }
+        // sqlite3_prepare_v3(..., SQLITE_PREPARE_NO_VTAB): C's generator refuses a virtual table
+        // (build.c:442, 465) and gives the statement's own error
+        let _flags = crate::cgen::ModulePrepFlagsScope::enter(
+            u32::from(crate::cgen::module_prep_flags()) | sqliters_codegen::consts::SQLITE_PREPARE_NO_VTAB as u32,
+        );
+        crate::vdbe_host::module_statement_prepare_check(self.ctx, sql)
     }
 
     fn restrict_counted_sql_to_ordinary_tables(&mut self) {
@@ -1767,7 +1768,11 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         if write_target.is_some_and(|target| self.ctx.db_set.find_virtual_table_in_set(target).is_some()) {
             return Err(locked());
         }
-        validate_ordinary_vtab_statement(self.ctx, &stmt)?;
+        // (the module prepares it with SQLITE_PREPARE_NO_VTAB: C's generator refuses a virtual table)
+        let _no_vtab = crate::cgen::ModulePrepFlagsScope::enter(
+            u32::from(crate::cgen::module_prep_flags()) | sqliters_codegen::consts::SQLITE_PREPARE_NO_VTAB as u32,
+        );
+        crate::vdbe_host::module_statement_prepare_check(self.ctx, sql)?;
         if matches!(stmt, Stmt::Select(_)) {
             self.query_sql(sql, params)
         } else {
@@ -2298,7 +2303,6 @@ pub fn ensure_stmt_vtabs_connected(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Re
 #[derive(Default)]
 struct VTabReferenceWalk {
     visited: Vec<(DatabaseId, String)>,
-    ordinary_only: bool,
     /// Resolving one stored view or trigger (`renameTestSchema`): the triggers of a DML step's
     /// target are not part of it.
     schema_object: bool,
@@ -2326,14 +2330,6 @@ pub(crate) fn without_stmt_refs<R>(
     let result = f(ctx);
     ctx.db_set.vtab_registry_mut().enter_stmt(prev);
     result
-}
-
-pub(crate) fn validate_ordinary_vtab_statement(ctx: &mut ExecContext<'_>, stmt: &Stmt) -> Result<()> {
-    let mut visited_views = VTabReferenceWalk {
-        ordinary_only: true,
-        ..VTabReferenceWalk::default()
-    };
-    ensure_stmt_vtabs_connected_inner(ctx, stmt, None, false, &mut visited_views)
 }
 
 struct CteScope<'a> {
@@ -2454,18 +2450,6 @@ fn ensure_stmt_vtabs_connected_inner(
                             visited_views,
                         )?;
                     }
-                    if visited_views.ordinary_only {
-                        let modified_cols: Vec<&str> = assignments.iter()
-                            .flat_map(|assignment| assignment.columns.iter().map(String::as_str))
-                            .collect();
-                        ensure_dml_triggers_vtabs_connected(
-                            ctx,
-                            &ins.table,
-                            TriggerEventKind::Update,
-                            Some(&modified_cols),
-                            visited_views,
-                        )?;
-                    }
                 }
             }
             for rc in &ins.returning {
@@ -2537,16 +2521,11 @@ fn ensure_stmt_vtabs_connected_inner(
                     )?;
                 }
             }
-            let modified_cols = visited_views.ordinary_only.then(|| {
-                upd.assignments.iter()
-                    .flat_map(|assignment| assignment.columns.iter().map(String::as_str))
-                    .collect::<Vec<_>>()
-            });
             ensure_dml_triggers_vtabs_connected(
                 ctx,
                 &upd.table,
                 TriggerEventKind::Update,
-                modified_cols.as_deref(),
+                None,
                 visited_views,
             )?;
             Ok(())
@@ -2715,18 +2694,11 @@ fn ensure_qname_vtab_connected(
             }
         }
     }
-    let missing_table = || SqliteError::new(
-        ErrorCode::Error,
-        format!("no such table: {}", qname.display_name()),
-    );
-    if visited_views.ordinary_only && ctx.db_set.find_virtual_table_in_set(qname).is_some() {
-        return Err(missing_table());
-    }
     if let Ok(Some((db_id, rel))) = ctx.db_set.find_relation_ref_in_set(qname) {
         match rel {
             RelationRef::CatalogTable => return Ok(()),
             RelationRef::Table(tbl) => {
-                if !visited_views.ordinary_only && ctx.db_set.vtab_registry().internal_sql_depth == 0
+                if ctx.db_set.vtab_registry().internal_sql_depth == 0
                     && ctx.db_set.is_shadow_table_metadata(db_id, &tbl.name)
                 {
                     vtab_on_user_shadow_access(ctx)?;
@@ -2750,9 +2722,6 @@ fn ensure_qname_vtab_connected(
                 return Ok(());
             }
         }
-    }
-    if visited_views.ordinary_only {
-        return Err(missing_table());
     }
     if let Some((db_id, vt_name, vt_mod, vt_args)) = ctx
         .db_set

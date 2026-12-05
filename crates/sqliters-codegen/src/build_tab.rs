@@ -2802,16 +2802,18 @@ fn value_from_expr(p: &Parse, mut e: ExprId, affinity: u8) -> Option<Value> {
                 v = Value::Text(format!("{z_neg}{tok}"));
             }
         }
+        if op == TK_FLOAT && !p.e(e).has(EP_IntValue) {
+            // vdbemem.c:1916-1920: sqlite3AtoF(pVal->z, &pVal->u.r); pVal->flags = MEM_Real
+            // (before any affinity: TEXT affinity then renders the real, "1e2" -> "100.0")
+            let neg = matches!(&v, Value::Text(t) if t.starts_with('-'));
+            v = type_affinity(SQLITE_AFF_REAL).apply(v);
+            if neg && matches!(v, Value::Real(r) if r == 0.0) {
+                // (sqlite3AtoF keeps the sign of a negative zero)
+                v = Value::Real(-0.0);
+            }
+        }
         if affinity == SQLITE_AFF_BLOB {
-            if op == TK_FLOAT {
-                // sqlite3AtoF(pVal->z, &pVal->u.r); pVal->flags = MEM_Real
-                let neg = matches!(&v, Value::Text(t) if t.starts_with('-'));
-                v = type_affinity(SQLITE_AFF_REAL).apply(v);
-                if neg && matches!(v, Value::Real(r) if r == 0.0) {
-                    // (sqlite3AtoF keeps the sign of a negative zero)
-                    v = Value::Real(-0.0);
-                }
-            } else if op == TK_INTEGER {
+            if op == TK_INTEGER {
                 // This case is required by -9223372036854775808 and other strings that look
                 // like integers but have values too large for i64.
                 v = apply_affinity(v, SQLITE_AFF_NUMERIC);

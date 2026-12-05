@@ -12,7 +12,6 @@ use sqliters_codegen::builtin_funcs::BuiltinFunc;
 use sqliters_codegen::builtin_gate::{enabled_builtin_funcs, enabled_connection_funcs};
 use sqliters_codegen::build_tab::SchemaRow;
 use sqliters_codegen::consts::{SQLITE_DqsDML, SQLITE_LegacyFileFmt, SQLITE_TrustedSchema};
-use sqliters_codegen::pragma::FunctionListAuthorization;
 use sqliters_codegen::sqliteint::{VTable, VtabConnect, VtabModule};
 use sqliters_codegen::vtab::{IndexInfo, IndexInfoHidden};
 use sqliters_codegen::{Db, DbInfo, Host, PrepareResult};
@@ -36,7 +35,6 @@ enum PrepareBindings<'a> {
 
 struct CgenHost<'a> {
     bindings: PrepareBindings<'a>,
-    function_list_authorization: Option<FunctionListAuthorization>,
     /// `db->xAuth`: the connection's authorizer, through the memo of the statement being
     /// prepared (see [`AuthMemo`]) or, for a statement a running one prepares, directly
     authorizer: Option<(&'a crate::driver::AuthorizerSlot, Option<Arc<AuthMemo>>)>,
@@ -396,9 +394,6 @@ impl Host for CgenHost<'_> {
         }
     }
 
-    fn pragma_function_list_authorization(&self) -> Option<FunctionListAuthorization> {
-        self.function_list_authorization
-    }
     fn pragma_function_list(&self) -> Option<Vec<Vec<Value>>> {
         Some(crate::stmt_class::pragma_function_list(self.functions).rows)
     }
@@ -1008,25 +1003,12 @@ pub(crate) fn c_prepare_with_file_control(inner: &ConnectionInner, sql: &str) ->
 /// Run C's parser and code generator over one statement (`sqlite3Prepare`).
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
 pub(crate) fn c_prepare(inner: &ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, &inner.functions, None)
-}
-
-/// Compile only after the core's direct PRAGMA authorization returned its decision.
-pub(crate) fn c_prepare_authorized_function_list(
-    inner: &ConnectionInner, sql: &str, authorization: FunctionListAuthorization,
-) -> PrepareResult {
-    let quiet = C_QUIET.with(|c| c.replace(true));
-    let result = c_prepare_impl(
-        inner, sql, false, PrepareBindings::Unbound, None, false, &inner.functions,
-        Some(authorization),
-    ).0;
-    C_QUIET.with(|c| c.set(quiet));
-    result
+    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, &inner.functions)
 }
 
 /// Recompile with the old statement's parameter values (pParse->pReprepare).
 pub(crate) fn c_prepare_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, &inner.functions, None)
+    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, &inner.functions)
 }
 
 pub(crate) fn c_explain_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> CExplain {
@@ -1199,7 +1181,6 @@ pub(crate) fn prepare_nested(
     let quiet = C_QUIET.with(|c| c.replace(true));
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        function_list_authorization: None,
         authorizer: st.authorizer.map(|a| (a, None)),
         auth_seq: std::cell::Cell::new(0),
         functions,
@@ -1250,7 +1231,6 @@ pub(crate) fn run_alter_function(
     use sqliters_vdbe::vdbemem::Mem;
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        function_list_authorization: None,
         authorizer: st.authorizer.map(|a| (a, None)),
         auth_seq: std::cell::Cell::new(0),
         functions,
@@ -1360,7 +1340,6 @@ pub(crate) fn run_init_check(
 ) -> Option<(i32, Option<String>)> {
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        function_list_authorization: None,
         authorizer: st.authorizer.map(|a| (a, None)),
         auth_seq: std::cell::Cell::new(0),
         functions,
@@ -1397,7 +1376,7 @@ fn c_prepare_probe(
     let rowest = take_c_rowest_clamped();
     let quiet = C_QUIET.with(|c| c.replace(true));
     let (result, _, reads_schema) = c_prepare_impl(
-        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, functions, None,
+        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, functions,
     );
     C_QUIET.with(|c| c.set(quiet));
     C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
@@ -1414,7 +1393,6 @@ fn c_prepare_impl(
     deferred_vtab_connect: Option<&std::cell::Cell<bool>>,
     suppress_vtab_callbacks: bool,
     functions: &FunctionRegistry,
-    function_list_authorization: Option<FunctionListAuthorization>,
 ) -> (PrepareResult, usize, bool) {
     #[cfg(feature = "test-diagnostics")]
     sqliters_types::test_diagnostics::new_codegen_log_pass();
@@ -1422,7 +1400,6 @@ fn c_prepare_impl(
     let interrupted = deferred_vtab_connect.is_some();
     let host = CgenHost {
         bindings,
-        function_list_authorization,
         authorizer: (!C_NO_AUTHORIZER.with(std::cell::Cell::get))
             .then(|| (&inner.authorizer, Some(Arc::clone(&inner.c_auth_memo)))),
         auth_seq: std::cell::Cell::new(0),
@@ -1491,7 +1468,6 @@ fn c_prepare_impl(
 pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        function_list_authorization: None,
         authorizer: None,
         auth_seq: std::cell::Cell::new(0),
         functions: ctx.current_functions,
@@ -1534,7 +1510,6 @@ pub(crate) fn prepare_nested_pragma_program_with(
 ) -> Option<Box<Program>> {
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        function_list_authorization: None,
         authorizer: None,
         auth_seq: std::cell::Cell::new(0),
         functions: ctx.current_functions,
