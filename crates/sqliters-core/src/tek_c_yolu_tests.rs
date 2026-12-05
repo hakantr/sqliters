@@ -194,3 +194,25 @@ fn secure_delete_zeroes_the_gap_of_a_rebuilt_page_as_c_does() {
     assert_eq!(bytes.len(), 18944);
     assert_eq!(fnv1a(&bytes), 0xccf1_c7a3_ea61_b1a0);
 }
+
+/// `sqlite3_test_control(SQLITE_TESTCTRL_FP_DIGITS)` (main.c:4905) changes `db->nFpDigit`, the
+/// digits `vdbeMemRenderNum()` (vdbemem.c:131) keeps for REAL -> TEXT; out of range changes
+/// nothing. C (fpconv1.test 1.0-1.3): 17 digits give -1.1099999999999999, 15 give -1.11.
+#[test]
+fn fp_digits_test_control_sets_the_real_to_text_digits() {
+    let conn = Connection::open_in_memory().unwrap();
+    let text = |sql: &str| match conn.query(sql, &[]).unwrap().rows[0].values()[0].clone() {
+        Value::Text(s) => s,
+        other => panic!("{sql}: {other:?}"),
+    };
+    assert_eq!(text("SELECT CAST(1.23-2.34 AS TEXT)"), "-1.1099999999999999");
+    assert_eq!(conn.test_control_fp_digits(15), 15);
+    assert_eq!(text("SELECT CAST(1.23-2.34 AS TEXT)"), "-1.11");
+    assert_eq!(text("SELECT CAST(1.23*2.34 AS TEXT)"), "2.8782");
+    assert_eq!(conn.test_control_fp_digits(3), 15);
+    assert_eq!(conn.test_control_fp_digits(24), 15);
+    assert_eq!(conn.test_control_fp_digits(5), 5);
+    assert_eq!(text("SELECT CAST(100000.0/3 AS TEXT)"), "33333.0");
+    assert_eq!(text("SELECT CAST(1e20/3 AS TEXT)"), "3.3333e+19");
+    assert_eq!(conn.test_control_fp_digits(17), 17);
+}

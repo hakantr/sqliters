@@ -1985,6 +1985,20 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         return 0;
     };
     let (name, _, usage) = ctrls[i_ctrl];
+    if name == "fp_digits" {
+        // shell.c.in:13714 SQLITE_TESTCTRL_FP_DIGITS
+        let mut n_in = 0;
+        if n_arg == 3 {
+            if !p.has_flag(crate::SHFLG_TESTING_MODE) {
+                p.dot_cmd_error(2, Some("fp_digits is read-only in this shell"), None);
+                return 0;
+            }
+            n_in = crate::integer_value(&az[2]) as i32;
+        }
+        let rc2 = p.db().test_control_fp_digits(n_in);
+        p.outs(&format!("{rc2}\n"));
+        return 0;
+    }
     if name != "optimizations" {
         ceprintln!("Error: the \".testctrl {name}\" test-control is not supported by this shell");
         return 1;

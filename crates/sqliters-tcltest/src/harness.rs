@@ -4273,6 +4273,22 @@ fn dispatch_host_builtin(
                     .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
                 return Ok(String::new());
             }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_FP_DIGITS") {
+                // test1.c:8205: "sqlite3_test_control SQLITE_TESTCTRL_FP_DIGITS DB ?NDIGIT?"
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_FP_DIGITS DB ?NDIGIT?\"".to_owned(),
+                    ));
+                }
+                let n_in = match args.get(2) {
+                    Some(v) => parse_tcl_int(v.trim())
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))?,
+                    None => 0,
+                };
+                let (_, connection, _) = resolve_db_conn_and_cmd_name(host, &args[1])?;
+                return Ok(connection.test_control_fp_digits(n_in).to_string());
+            }
             if args.first().is_none_or(|op| op != "SQLITE_TESTCTRL_LOCALTIME_FAULT") {
                 return Ok("0".to_string());
             }

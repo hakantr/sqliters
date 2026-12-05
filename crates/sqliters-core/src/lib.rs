@@ -1451,6 +1451,8 @@ pub(crate) struct ConnectionShared {
     pub(crate) mirror_last_insert_rowid: AtomicI64,
     pub(crate) mirror_changes: AtomicU64,
     pub(crate) mirror_total_changes: AtomicU64,
+    /// `db->nFpDigit` (main.c:3480): digits of REAL -> text (`vdbeMemRenderNum`, vdbemem.c:131).
+    pub(crate) fp_digits: AtomicU8,
     pub(crate) mirror_autocommit: AtomicBool,
     pub(crate) mirror_rollback_count: AtomicU64,
     pub(crate) mirror_attached_limit: AtomicUsize,
@@ -1635,6 +1637,7 @@ impl ConnectionShared {
             guard: Some(inner_guard),
             _stack_guard: stack_guard,
         };
+        sqliters_types::fp::set_fp_digits(self.fp_digits.load(Ordering::Relaxed));
         crate::schema::set_schema_sql_length_limit(session.inner().db_set.c_limits[1]);
         execution_context::set_current_text_encoding(session.inner().effective_encoding());
         sqliters_vdbe::functions::set_current_length_limit(session.inner().runtime.effective_length_limit());
@@ -4270,6 +4273,7 @@ impl Connection {
             mirror_last_insert_rowid: AtomicI64::new(0),
             mirror_changes: AtomicU64::new(0),
             mirror_total_changes: AtomicU64::new(0),
+            fp_digits: AtomicU8::new(17),
             mirror_autocommit: AtomicBool::new(true),
             mirror_rollback_count: AtomicU64::new(0),
             mirror_attached_limit: AtomicUsize::new(SQLITE_MAX_ATTACHED),
@@ -6720,6 +6724,18 @@ impl Connection {
             }
             _ => cur,
         }
+    }
+
+    /// `sqlite3_test_control(SQLITE_TESTCTRL_FP_DIGITS, db, nIn, &nOut)` (main.c:4905): "nIn" in
+    /// 4..=23 changes `db->nFpDigit`; returns the value after the call.
+    #[doc(hidden)]
+    pub fn test_control_fp_digits(&self, n_in: i32) -> i32 {
+        if n_in > 3 && n_in < 24 {
+            self.shared.fp_digits.store(n_in as u8, Ordering::Relaxed);
+        }
+        let n = self.shared.fp_digits.load(Ordering::Relaxed);
+        sqliters_types::fp::set_fp_digits(n);
+        i32::from(n)
     }
 
     /// `sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER, db, zDbName, onOff, tnum)`.
