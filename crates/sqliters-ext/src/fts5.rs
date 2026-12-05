@@ -35,7 +35,7 @@ use sqliters_types::{
 
 const FTS5_MAX_EXPR_DEPTH: usize = 256;
 const FTS5_SOURCE_ID: &str =
-    "fts5: 2026-12-01 22:23:33 f39db0687e78bd8bf5c45f197ea89fa7cf14ab840676db64e4d0f5dcf2715452";
+    "fts5: 2026-12-05 11:40:16 4d42fad0d16d12d399117923a32d83e8b17893defb7c0d6862c36b5d73f8e114";
 
 const SHADOW_SUFFIXES: &[&str] = &["data", "idx", "content", "docsize", "config"];
 

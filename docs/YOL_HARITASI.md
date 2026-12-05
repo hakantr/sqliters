@@ -215,6 +215,9 @@ Değişen satır sayısıyla `src/` dosyaları:
   - [x] btree.c fbb1eee (96482b9); pager.c d8ab154 (67f6a31), 63f025a (beb4fc6), f282fbf (b02d3ca); 936f407 ve 1a4affa için C-48
   - [x] ext/fts5 fe3fb0a (b8287b0), 248b8a3 + e7dfb3c fts5vocab (98dc2d0); 7581db8'in testi (fts5misc 32.x) Rust'ta zaten geçiyor, `pzErrmsg` durumu modellenmediği için koruma taşınmadı
   - [x] json.c'nin tamamı satır satır port edildi (C-45; 2892a88, 434e5be, 30633fa; 573013f, 7c4aa13, 6db2ad8, a41dafb dahil). JSON Tcl dosyalarında kötüleşen yok, json502 12/12.
+- [ ] **F2.10 Referans güncellemesi `5af112c8` → `9118365b` (2026-12-05):** 85 birleştirme dışı commit; değişen 112 dosyanın 29'u `src/`. Her commit tabloya dökülür (var / port edildi / özellik gelince / geçerli değil / kaldı) ve eksikler port edilir.
+  - Çekirdek kısmı: `src/` (39 commit) ve yalnız test değiştirenler (11).
+  - Uzantı kısmı: `ext/` (~35 commit).
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
