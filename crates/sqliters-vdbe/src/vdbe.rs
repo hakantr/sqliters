@@ -5046,7 +5046,7 @@ impl Vdbe {
                                         // type to MEM_IntReal so that we keep the
                                         // high-resolution integer value but know that the
                                         // type really wants to be REAL.
-                                        if m.i <= 140_737_488_355_327 && m.i >= -140_737_488_355_328 {
+                                        if m.i <= 140_737_488_355_327 && m.i >= -140_737_488_355_328 && op.p3 < 2 {
                                             m.flags |= MEM_INT_REAL;
                                             m.flags &= !MEM_INT;
                                         } else {
