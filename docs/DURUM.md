@@ -14,9 +14,8 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Koşan tam denetim:** d23 (`4f2b456`): motor 6. tur (engine.rs silindi), F2.3 depolama farkları, FTS3 3.–4. tur birleşik.
-- **Son tam denetim:** d22 (`3bdde53`): 948 dosya C ile tam eşit (+50), kayıp yok. `cargo test` 82 (15 yeni): FTS3'ün feature'sız kaydı ve VACUUM INTO sonrası DETACH kilidi; ilgili hatlara verildi. Ardından birleştirilen: `btree-esit` 1. tur (9fbb9ba: Y-15, secure_delete `rebuildPage`).
-- **Önceki tam denetim:** d21 (`cde4ab7`): 898 dosya C ile tam eşit; `cargo test` 67.
+- **Son tam denetim:** d23 (`4f2b456`): 990 dosya C ile tam eşit (+42); sınıflarda fark 348 → 306. `cargo test` 69 (d22: 82). Tek yeni başarısızlık C trunk'a aykırı bir test beklentisi (blob, ROLLBACK sonrası; A8'e verildi). like3'teki 8 vaka, düzeneğin artık ham baytları C gibi bağlamasıyla açığa çıkan bir LIKE farkı (U2'ye verildi). Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
+- **Önceki tam denetim:** d22 (`3bdde53`): 948 dosya C ile tam eşit; `cargo test` 82.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
 - **Son tek yol denetimi:** d18 (`f43aeec`, motorun derleyicisi ve yürütücüsü silindikten sonra): 878 dosya C ile tam eşit; `cargo test` 55 başarısızlık (9 yeni, hepsi Y-01'in hata dönen collation'ı); CLI misc002'de pragma tablosu düzeltildi. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
