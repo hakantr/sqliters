@@ -3871,7 +3871,11 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
         // OFFSET clause. In this case the OFFSET must be applied after duplicates are
         // discarded, so the DISTINCT is required.
         let limit = p.s(sel).p_limit;
-        if dest.e_dest as i32 != SRT_Exists || (limit.nn() && p.e(limit).p_right.is_null()) {
+        // (4a3d077) Likewise a trigger step (SRT_Discard) with a LIMIT keeps its DISTINCT: it
+        // determines which rows are computed, and computing a row can RAISE().
+        if (dest.e_dest as i32 != SRT_Exists || (limit.nn() && p.e(limit).p_right.is_null()))
+            && (dest.e_dest as i32 != SRT_Discard || limit.is_null())
+        {
             p.sm(sel).sel_flags &= !SF_Distinct;
         }
     }
