@@ -1441,7 +1441,7 @@ pub fn validate_function_call(
 }
 
 // The date and time functions are date.rs (a port of date.c). The helpers below are used by
-// the engine's checks of clock-dependent defaults.
+// the core's checks of clock-dependent defaults.
 
 /// A date function called as `OP_PureFunc` (in a CHECK constraint, a generated column or an
 /// index): date.c's `sqlite3NotPureFunc()` checks make "now", "localtime" and "utc" an error

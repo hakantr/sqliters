@@ -241,7 +241,7 @@ fn register_builtin_extension_functions(
     }
 
     // The auxiliary functions of FTS5 (`sqlite3_overload_function`): called with a column
-    // of an FTS5 table as first argument they run on that table's cursor (the engine
+    // of an FTS5 table as first argument they run on that table's cursor (the core
     // dispatches those calls, `fts5ApiCallback`); anywhere else they are not usable.
     for name in ["snippet", "highlight", "bm25", "fts5_get_locale"] {
         functions.register_scalar(name, None, FunctionFlags::NONE, move |_args| {
@@ -544,7 +544,7 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         first_row_only: bool,
         binding: &mut dyn FnMut(&str) -> Option<Value>,
     ) -> Result<(usize, QueryResult)> {
-        // (any statement: the engine's own checks refuse what C refuses while another
+        // (any statement: the core's own checks refuse what C refuses while another
         // statement runs, such as DROP TABLE under an active reader)
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
@@ -1234,7 +1234,7 @@ pub(crate) enum RunningExec {
     },
 }
 
-enum EngineReadStart {
+enum ReadStart {
     Materialized(QueryOutput),
 }
 
@@ -7512,7 +7512,7 @@ pub struct Statement {
     /// the port of the generator supports it (its listing is what `EXPLAIN` returns).
     c_explain: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     /// Diagnostic switch `SQLITERS_VDBE_EXEC` only (see `vdbe_host.rs`): the program the port
-    /// of C's virtual machine runs for this statement instead of the engine's executor.
+    /// of C's virtual machine runs for this statement instead of the core's executor.
     c_machine: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     /// The `Vdbe` of the statement while it is not running: kept between executions
     /// (`sqlite3_reset` + `sqlite3_step` run the same `Vdbe` again, `sqlite3VdbeRewind`).
@@ -7520,7 +7520,7 @@ pub struct Statement {
     /// `Vdbe.aCounter` preserved across generated write executions (`VM_STEP`, `REPREPARE`, `SORT`, ...).
     write_vm_counters: [u32; 9],
     /// Test oracle of the machine ([`Statement::set_c_program`]): the program C generated for
-    /// this INSERT / UPDATE / DELETE, run by the machine in place of the engine's executor.
+    /// this INSERT / UPDATE / DELETE, run by the machine in place of the core's executor.
     c_machine_write: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     /// SQLITE_SCHEMA retries of the machine's write program in this step
     /// (`sqlite3Step` -> `sqlite3Reprepare`, at most SQLITE_MAX_SCHEMA_RETRY).
@@ -7633,7 +7633,7 @@ fn explain_column_names(explain: u8) -> Vec<String> {
 }
 
 /// The artifacts of an `EXPLAIN <stmt>` statement whose listing comes from C's code generator
-/// while the engine's own validation rejected the inner statement.
+/// while the core's own validation rejected the inner statement.
 fn explain_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     let mut max_param = 0usize;
     let mut named_params = HashMap::new();
@@ -7672,7 +7672,7 @@ fn c_program_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     }
 }
 
-/// The statement object of an INSERT / UPDATE / DELETE that C compiles and the engine's
+/// The statement object of an INSERT / UPDATE / DELETE that C compiles and the core's
 /// prepare rejects: the machine runs C's program ([`Statement::apply_c_write`] fills in the
 /// rest).
 fn write_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
@@ -7693,7 +7693,7 @@ fn write_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     }
 }
 
-/// The statement object of a SELECT that C compiles and the engine's prepare rejects
+/// The statement object of a SELECT that C compiles and the core's prepare rejects
 /// (diagnostic switch `SQLITERS_VDBE_EXEC`): the machine runs C's program
 /// ([`Statement::c_machine_of`] fills in the program).
 fn read_artifacts(stmt: Option<Stmt>, column_names: Vec<String>) -> CompiledArtifacts {
@@ -8181,7 +8181,7 @@ fn refused_read_fallback(
         artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
         return Ok(Some((artifacts, program)));
     }
-    // (the engine's validator refused the SELECT: whether it is valid is decided by C's code
+    // (the core's validator refused the SELECT: whether it is valid is decided by C's code
     // generator, for row values, names and every other check of the prepare; a statement it
     // compiles runs its program, one it refuses keeps C's error)
     if error.code != ErrorCode::Error {
@@ -8203,7 +8203,7 @@ fn prepared_read_roots(stmt: &Stmt, requires_schema: bool, db_set: &DatabaseSet)
     }
 }
 
-/// A step of a statement that has no program of C's to run (the engine's executor ran these;
+/// A step of a statement that has no program of C's to run (the core's executor ran these;
 /// it is gone, F1.12): the step fails.
 fn statement_not_run(stmt: Option<&Stmt>) -> SqliteError {
     let kind = stmt.map_or_else(String::new, |st| {
@@ -8217,7 +8217,7 @@ fn statement_not_run(stmt: Option<&Stmt>) -> SqliteError {
 }
 
 /// A statement C's generator did not make a program for (the generator reported it as not
-/// supported - a part of C the port does not have yet): the prepare fails. (The engine's
+/// supported - a part of C the port does not have yet): the prepare fails. (The core's
 /// compiler prepared these statements; it is gone, F1.2.) An empty statement has no program.
 fn statement_not_prepared(stmt: Option<Stmt>) -> Result<CompiledArtifacts> {
     let Some(st) = &stmt else { return Ok(c_program_artifacts(stmt)) };
@@ -8721,7 +8721,7 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
 /// Reuse C's parser diagnostics when legacy preparation has already rejected a statement.
 /// An aggregate function in the ORDER BY of a SELECT: C's code generator fails with
 /// "misuse of aggregate: NAME()" when the query is not an aggregate (sqlite3ExprCodeTarget of a
-/// TK_AGG_FUNCTION without its AggInfo), where the engine would make it one. Only such
+/// TK_AGG_FUNCTION without its AggInfo), where the core would make it one. Only such
 /// statements ask the C code generator.
 fn c_rejects_aggregate_order_by(inner: &ConnectionInner, sel: &SelectStmt, sql: &str) -> Option<SqliteError> {
     if !sel.order_by.iter().any(|ob| crate::ast_util::expr_contains_aggregate_with_functions(&ob.expr, &inner.functions)) {
@@ -9020,7 +9020,7 @@ fn prepare_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Opti
 }
 
 /// [`prepare_pragma_program`] for a program the machine runs: the generator also makes
-/// sqlite3Pragma's file control call (the engine's prepare makes its own otherwise).
+/// sqlite3Pragma's file control call (the core's prepare makes its own otherwise).
 fn prepare_machine_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
     let (result, _, _) = cgen::c_prepare_with_file_control(inner, sql);
     finish_pragma_prepare(inner, result)
@@ -9126,7 +9126,7 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
     let attach = matches!(stmt, Some(Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }));
     // A pragma the build does not know: "No error messages are generated if an unknown pragma
     // is issued" (pragmaLocate() finds nothing; the program does nothing). lock_status is a
-    // known pragma only in a SQLITE_TEST build (the `test-diagnostics` feature); the engine
+    // known pragma only in a SQLITE_TEST build (the `test-diagnostics` feature); the core
     // still answers its own internal pragma.
     // PRAGMA table_info / table_xinfo without a table: the program only expires itself
     let table_info_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
@@ -9260,7 +9260,7 @@ fn prepare_constant_pragma(
     Ok(Some(Box::new(QueryOutput { column_names: columns, rows })))
 }
 
-/// Called only after the engine has authorized this direct PRAGMA. A denied
+/// Called only after the core has authorized this direct PRAGMA. A denied
 /// compilation returned its error already; an absent AST here is SQLITE_IGNORE.
 fn prepare_authorized_function_list(
     inner: &mut ConnectionInner,
@@ -9270,7 +9270,7 @@ fn prepare_authorized_function_list(
     prepared: &mut Option<Box<QueryOutput>>,
 ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
     use sqliters_codegen::pragma::FunctionListAuthorization;
-    // (only when the engine's walk decided the PRAGMA: C's generator did not)
+    // (only when the core's walk decided the PRAGMA: C's generator did not)
     if !inner.authorizer.is_some()
         || !is_function_list_pragma(original)
         || inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed)
@@ -9282,7 +9282,7 @@ fn prepare_authorized_function_list(
         None => FunctionListAuthorization::Ignore,
         Some(_) => return Ok(None),
     };
-    // (the engine's walk already asked the authorizer for this PRAGMA: the generator's own
+    // (the core's walk already asked the authorizer for this PRAGMA: the generator's own
     // sqlite3AuthCheck does not ask it again - until PRAGMA statements of a connection with an
     // authorizer take C's path, F1.6)
     let result = cgen::without_authorizer(|| cgen::c_prepare_authorized_function_list(inner, sql, decision));
@@ -9336,7 +9336,7 @@ fn apply_prepare_auto_vacuum_pragma(
         artifacts.category = Some(match p { PreparedAutoVacuum::NoOp => StmtCategory::NoLockPragma, PreparedAutoVacuum::SetCookie(_) => StmtCategory::Write });
         return;
     }
-    // Authorizer contexts still use the engine's compiler. Apply the same prepare decision.
+    // Authorizer contexts still use the core's compiler. Apply the same prepare decision.
     if let Some(Stmt::Pragma { schema, name, value: Some(pv) }) = &artifacts.stmt
         && name.eq_ignore_ascii_case("auto_vacuum")
     {
@@ -9715,7 +9715,7 @@ impl ConnectionInner {
 enum MachineStart {
     /// The machine ran the first step.
     Stepped(Result<StepResult>),
-    /// The statement goes to the engine's executor; the cursors and instances are handed back.
+    /// The statement goes to the core's executor; the cursors and instances are handed back.
     Fallback(Vec<(SchemaInstanceId, CursorId)>, SmallInstVec),
 }
 
@@ -10086,9 +10086,9 @@ impl Statement {
 
 
     /// Diagnostic switch `SQLITERS_VDBE_EXEC`: an INSERT / UPDATE / DELETE is compiled by the
-    /// port of C's code generator before the engine prepares it. C's program is returned (the
+    /// port of C's code generator before the core prepares it. C's program is returned (the
     /// machine runs it); C's compile error is the error of the prepare; `None` leaves the
-    /// statement to the engine (switch off, or something the generator / machine does not
+    /// statement to the core (switch off, or something the generator / machine does not
     /// support yet).
     fn c_write_of(
         shared: &Arc<ConnectionShared>,
@@ -10156,7 +10156,7 @@ impl Statement {
             (route, loaded) = compile(inner);
         }
         match route {
-            vdbe_host::WriteRoute::Engine => Ok(None),
+            vdbe_host::WriteRoute::NoProgram => Ok(None),
             vdbe_host::WriteRoute::Program(p) => Ok(Some(p)),
             vdbe_host::WriteRoute::Error { code, message, offset } => {
                 if loaded {
@@ -10169,11 +10169,11 @@ impl Statement {
         }
     }
 
-    /// The statement as the engine knows it once C's program decides it (see
+    /// The statement as the core knows it once C's program decides it (see
     /// [`Self::c_write_of`]): result column names (RETURNING) and parameters are C's, and the
     /// engine's compiled forms are dropped.
     fn apply_c_write(artifacts: &mut CompiledArtifacts, prog: &sqliters_vdbe::vdbeaux::Program) {
-        // (the engine's compiled program goes: its fast write paths run before the machine)
+        // (the core's compiled program goes: its fast write paths run before the machine)
         artifacts.category = Some(StmtCategory::Write);
         artifacts.column_names = vdbe_host::column_names(prog).unwrap_or_default();
         artifacts.max_param = artifacts.max_param.max(prog.n_var as usize);
@@ -10186,7 +10186,7 @@ impl Statement {
 
     /// `EXPLAIN <stmt>` (not `EXPLAIN QUERY PLAN`): the program C's code generator builds for
     /// the statement, `None` when the port of the generator does not support the statement
-    /// yet (the engine's own listing is then used), or C's compile error.
+    /// yet (the core's own listing is then used), or C's compile error.
     fn c_explain_of(
         inner: &ConnectionInner,
         stmt: Option<&Stmt>,
@@ -10468,7 +10468,7 @@ impl Statement {
         mode: PrepareMode,
         interrupted_constructor: bool,
     ) -> Result<Self> {
-        // `EXPLAIN <stmt>` that the engine's parser rejects, while C's parser and code
+        // `EXPLAIN <stmt>` that the core's parser rejects, while C's parser and code
         // generator (the port) handle it: the listing (or the error) is C's. The statement
         // object is then built around a stand-in parse tree; only C's program is listed.
         let mut c_explain_of_rejected: Option<Arc<sqliters_vdbe::vdbeaux::Program>> = None;
@@ -10497,7 +10497,7 @@ impl Statement {
                 // host parameters, the size of the program and the length of the SQL: near
                 // those limits the port of C's parser and code generator decides.
                 if inner.db_set.c_limits[13] != db_set::SQLITE_LIMIT_DEFAULTS[13] {
-                    // (C's sqlite3InitCallback() counts the rows the engine reads here)
+                    // (C's sqlite3InitCallback() counts the rows the core reads here)
                     inner.ensure_schemas_loaded_for_prepare(false)?;
                 }
                 if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
@@ -10520,7 +10520,7 @@ impl Statement {
             Ok(x) => x,
             Err(e) => {
                 if !cgen::is_explain(sql) {
-                    // A statement the engine's parser rejects: when C's parser (the port)
+                    // A statement the core's parser rejects: when C's parser (the port)
                     // rejects it too, the message and the byte offset are C's (e.g. the
                     // first `SELECT` of a connection loses the offset of an error that
                     // `sqlite3Init()` clears, see `Db.encoding_fixed`).
@@ -10600,7 +10600,7 @@ impl Statement {
         let needs_schema = !unopened_temp_pragma_explain && select_schema_use.as_ref().map_or_else(
             || stmt_opt.as_ref().is_some_and(stmt_loads_schema_on_prepare), |usage| usage.reads_schema,
         );
-        // A statement that writes sqlite_stat1: C's in-memory statistics and the engine's may
+        // A statement that writes sqlite_stat1: C's in-memory statistics and the core's may
         // differ until the next ANALYZE.
         {
             let target = match &stmt_opt {
@@ -10618,7 +10618,7 @@ impl Statement {
                 inner.db_set.c_mark_stat_dirty(i_db);
             }
         }
-        // C reads the schema at prepare for more statements than the engine loads it for
+        // C reads the schema at prepare for more statements than the core loads it for
         // (pragmas with PragFlg_NeedSchema, the query form of PRAGMA encoding).
         let journal_mode_schema = stmt_opt.as_ref()
             .is_some_and(|stmt| inner.journal_mode_needs_schema(stmt));
@@ -10679,9 +10679,9 @@ impl Statement {
             })?;
         }
 
-        // The port of C's code generator reaches the virtual tables through the engine's
+        // The port of C's code generator reaches the virtual tables through the core's
         // connected instances (C connects them while it prepares the statement): connect the
-        // ones an EXPLAIN names now. An error is the engine's to report (try_compile below).
+        // ones an EXPLAIN names now. An error is the core's to report (try_compile below).
         if !interrupted_constructor
             && let Some(ref st @ Stmt::Explain { .. }) = stmt_opt
         {
@@ -10691,7 +10691,7 @@ impl Statement {
         }
 
         // `EXPLAIN <stmt>`: C's listing (or C's compile error) when the port of C's code
-        // generator supports the statement; the engine's own output otherwise.
+        // generator supports the statement; the core's own output otherwise.
         let _ = cgen::take_c_temp_opened();
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
@@ -10707,7 +10707,7 @@ impl Statement {
         let mut c_prepared_pragma = prepare_constant_pragma(
             inner, stmt_opt.as_ref(), &raw_sql, c_row_pragma.is_some(),
         )?;
-        // (the engine's walk decided an authorized PRAGMA only when C's generator did not)
+        // (the core's walk decided an authorized PRAGMA only when C's generator did not)
         let authorized_pragma = if inner.authorizer.is_some()
             && !inner.c_auth_memo.decided.load(std::sync::atomic::Ordering::Relaxed)
             && (c_prepared_pragma.is_some() || is_function_list_pragma(stmt_opt.as_ref()))
@@ -10735,7 +10735,7 @@ impl Statement {
         // C's ALTER TABLE (RENAME TO, RENAME COLUMN, DROP COLUMN of a non-TEMP table) reads
         // `temp.sqlite_schema` in a nested statement, which opens the temp database while the
         // statement is prepared (`sqlite3OpenTempDatabase()`, also under EXPLAIN: the nested
-        // parse clears `explain`). The port of C's code generator decides; the engine's temp
+        // parse clears `explain`). The port of C's code generator decides; the core's temp
         // database follows.
         // The prepare of C's CREATE INDEX raises the row estimate of C's live table (also under
         // EXPLAIN; `sqlite3DefaultRowEst()`): recorded for the generator's later statements.
@@ -10757,7 +10757,7 @@ impl Statement {
         }
 
         // Diagnostic switch SQLITERS_VDBE_EXEC: C's compile result of an INSERT / UPDATE /
-        // DELETE / CREATE INDEX decides before the engine's prepare (C's error is the error of the prepare).
+        // DELETE / CREATE INDEX decides before the core's prepare (C's error is the error of the prepare).
         let c_write = Self::c_write_of(shared, inner, stmt_opt.as_ref(), &raw_sql, None)?;
         if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
             let enc = inner.effective_encoding();
@@ -10773,7 +10773,7 @@ impl Statement {
         // engine's compile of it is not needed - F1.2)
         let c_compiled_write = c_write.is_some();
         // (sqlite3Pragma / sqlite3Attach / sqlite3Detach / sqlite3Vacuum and an EXPLAIN that
-        // C lists: the machine runs C's program, the engine's compile is not needed either)
+        // C lists: the machine runs C's program, the core's compile is not needed either)
         let c_compiled_other = match &stmt_opt {
             Some(Stmt::Explain { .. }) => c_explain.is_some(),
             Some(Stmt::Pragma { .. } | Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. } | Stmt::Vacuum { .. }) => true,
@@ -10820,10 +10820,10 @@ impl Statement {
                 );
             }
         };
-        // Diagnostic switch SQLITERS_VDBE_EXEC: a SELECT the engine's prepare rejects is
+        // Diagnostic switch SQLITERS_VDBE_EXEC: a SELECT the core's prepare rejects is
         // decided by C's compile result, as an INSERT / UPDATE / DELETE is (c_write_of): C's
         // error is the error of the prepare; a statement C compiles runs C's program on the
-        // machine. `err` stays when the generator leaves the statement to the engine.
+        // machine. `err` stays when the generator leaves the statement to the core.
         let schema_free_fallback = std::cell::RefCell::new(None);
         let row_case_fallback = std::cell::RefCell::new(None);
         let refused_write = std::cell::RefCell::new(None);
@@ -10860,7 +10860,7 @@ impl Statement {
         };
         let is_create_vtab = matches!(stmt_opt, Some(Stmt::CreateVirtualTable { .. }));
         // (a parenthesized FROM list of several terms is C's SF_NestedFrom subquery: C's
-        // program runs it in either lane)
+        // program runs it)
         let nested_from_artifacts = match &stmt_opt {
             Some(st @ Stmt::Select(sel))
                 if select_has_right_join_using(sel)
@@ -10899,7 +10899,7 @@ impl Statement {
             }
             // CREATE VIRTUAL TABLE with an unknown module: C compiles the statement and fails
             // at OP_VCreate, after OP_ParseSchema changed the schema; in autocommit mode
-            // sqlite3RollbackAll() then resets all schemas (the engine fails at prepare).
+            // sqlite3RollbackAll() then resets all schemas (the core fails at prepare).
             Err(err)
                 if is_create_vtab
                     && (err.message.starts_with("no such module:")
@@ -10923,12 +10923,12 @@ impl Statement {
                 tr_failed(inner);
                 return Err(err);
             }
-            // (C compiles the statement: an error of the engine's own validation is the
+            // (C compiles the statement: an error of the core's own validation is the
             // engine's defect, not a reason for EXPLAIN to fail)
             Err(err) if c_explain.is_some() && err.code == ErrorCode::Error => {
                 explain_artifacts(stmt_opt.clone())
             }
-            // (C compiled the statement and the machine runs C's program: the engine's own
+            // (C compiled the statement and the machine runs C's program: the core's own
             // rejection does not count)
             Err(_) if c_write.is_some() => write_artifacts(stmt_opt.clone()),
             Err(err)
@@ -10972,7 +10972,7 @@ impl Statement {
             },
         };
 
-        // (an INSERT / UPDATE / DELETE the engine refused and C's generator compiled)
+        // (an INSERT / UPDATE / DELETE the core refused and C's generator compiled)
         let c_write = c_write.or_else(|| refused_write.into_inner()).or(c_header_write);
         if !inner.db_set.is_temp_open()
             && artifacts.stmt.as_ref().is_some_and(creates_temp_table)
@@ -13160,7 +13160,7 @@ impl Statement {
 
             StmtCategory::Read => {
                 // (see the Write branch: the read transaction work before a program runs is not
-                // the engine's execution)
+                // the core's execution)
                 let mut started_here = SmallInstVec::new();
                 let mut read_instances = SmallInstVec::new();
 
@@ -13444,13 +13444,13 @@ impl Statement {
 
                 // Diagnostic switch SQLITERS_VDBE_EXEC: the statement runs on the port of C's
                 // virtual machine, one row per step.
-                // (the engine's executor is gone: C's program runs, whatever sorter policy it
+                // (the core's executor is gone: C's program runs, whatever sorter policy it
                 // was prepared for)
                 if !point_read && (self.c_machine.is_some() || mapped_program.is_some()) {
                     match self.machine_start(hid, shared, inner, lease_cursors, read_instances, mapped_program) {
                         MachineStart::Stepped(r) => return r,
                         // (the program is of another schema version, or names a database the
-                        // engine did not put in a transaction: the engine's executor)
+                        // engine did not put in a transaction: the core's executor)
                         MachineStart::Fallback(lc, ri) => {
                             lease_cursors = lc;
                             read_instances = ri;
@@ -13491,7 +13491,7 @@ impl Statement {
                 // `EXPLAIN <stmt>` of a statement C's code generator (the port) supports: the
                 // rows are C's listing.
                 let exec_res = match &self.c_explain {
-                    Some(prog) => Ok(EngineReadStart::Materialized(crate::exec_ctx::QueryOutput {
+                    Some(prog) => Ok(ReadStart::Materialized(crate::exec_ctx::QueryOutput {
                         column_names: explain_column_names(prog.explain),
                         rows: c_list_rows(prog, inner.effective_encoding()),
                     })),
@@ -13509,11 +13509,11 @@ impl Statement {
                 }
 
                 let exec_res = match exec_res {
-                    Ok(EngineReadStart::Materialized(out)) => Ok(out),
+                    Ok(ReadStart::Materialized(out)) => Ok(out),
                     Err(e) => Err(e),
                 };
 
-                // A scan the engine stepped row by row failed after it had produced rows:
+                // A scan the core stepped row by row failed after it had produced rows:
                 // they come out first (`sqlite3_step` returned SQLITE_ROW for each of
                 // them), the error when they are used up.
                 let exec_res = match exec_res {
@@ -13815,7 +13815,7 @@ impl Statement {
             }
 
             StmtCategory::Write => {
-                // (the transaction and lock work before the program runs is not the engine's
+                // (the transaction and lock work before the program runs is not the core's
                 // execution: an error there is not counted as a statement that ran on it)
                 let pre_summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let base_sp_depth = inner.savepoints.len();
@@ -13972,7 +13972,7 @@ impl Statement {
                     }
 
                     // (For INSERT / UPDATE / DELETE the statement savepoint is opened by
-                    // `ExecContext::ensure_write_db`, after `crate::engine::apply_stmt_journal_policy`
+                    // `ExecContext::ensure_write_db`, after `the statement-journal policy of the write start`
                     // has decided whether C would open a statement journal at all.)
                     let stmt_is_dml = matches!(
                         self.stmt.as_ref(),
@@ -14257,7 +14257,7 @@ impl Statement {
                 }
 
                 // (C generated this statement's code without a statement journal: see
-                // `crate::engine::apply_stmt_journal_policy`.)
+                // `the statement-journal policy of the write start`.)
                 let stmt_sp_slot = if stmt_tx.no_stmt_journal {
                     Some(ELIDED_STMT_SP)
                 } else {
@@ -14381,7 +14381,7 @@ impl Statement {
                         let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                         *step_cnt = step_cnt.wrapping_add(executed);
                         // C's DROP COLUMN program failed after OP_ParseSchema loaded the table
-                        // without the column: the late DROP COLUMN state of the engine's
+                        // without the column: the late DROP COLUMN state of the core's
                         // ALTER (see `DatabaseSet::set_late_drop_cookie_ahead`)
                         if machine_write_used
                             && stmt_tx.late_drop_failed.is_none()
@@ -15426,7 +15426,7 @@ mod tests {
     fn write_returning_v1_cancellation_keeps_reset_error() {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
 
-        for force_engine in [false, true] {
+        for with_authorizer in [false, true] {
             for mode in [PrepareMode::V1, PrepareMode::V2] {
                 for custom_interrupt in [false, true] {
                     let db = Connection::open_in_memory().unwrap();
@@ -15437,7 +15437,7 @@ mod tests {
                          CREATE TABLE item(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES parent(id), value TEXT);",
                     )
                     .unwrap();
-                    if force_engine {
+                    if with_authorizer {
                         db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
                             .unwrap();
                     }
@@ -15451,7 +15451,7 @@ mod tests {
                             mode,
                         )
                         .unwrap();
-                    // (an authorizer no longer sends the statement to the engine: C's generator asks it, F1.6)
+                    // (an authorizer no longer sends the statement to the core: C's generator asks it, F1.6)
                     assert!(stmt.c_program_for_testing().is_some());
                     db.progress_handler(1, Some(Box::new(|| true))).unwrap();
                     let error = stmt.step().unwrap_err();
@@ -15491,9 +15491,8 @@ mod tests {
 
         // The matching SQLite 3.54.1 program returns rows at steps 57 and 60.
         // Step 61 is the final Next, and step 62 halts and commits.
-        // Verify BOTH the live VDBE path ("vdbe", in OFF and ON) AND the Engine fallback
-        // path ("engine", forced via an active authorizer callback).
-        for force_engine in [false, true] {
+        // (with and without an authorizer: C's generator asks it, the program is the same)
+        for with_authorizer in [false, true] {
             for (cancel_at, terminal_steps, expected_rows) in [(0, 62, 2), (61, 61, 0), (62, 62, 2)]
             {
                 let db = Connection::open_in_memory().unwrap();
@@ -15502,7 +15501,7 @@ mod tests {
                      CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);",
                 )
                 .unwrap();
-                if force_engine {
+                if with_authorizer {
                     db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
                         .unwrap();
                 }
@@ -15548,7 +15547,7 @@ mod tests {
     fn write_returning_vm_steps_follow_public_boundaries() {
         use sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP as VM_STEP;
 
-        for force_engine in [false, true] {
+        for with_authorizer in [false, true] {
             let db = Connection::open_in_memory().unwrap();
             db.execute_batch(
                 "PRAGMA foreign_keys=ON;
@@ -15559,7 +15558,7 @@ mod tests {
                                         (4,1,'start'),(5,1,'start'),(6,1,'start');",
             )
             .unwrap();
-            if force_engine {
+            if with_authorizer {
                 db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok)))
                     .unwrap();
             }
@@ -15569,7 +15568,7 @@ mod tests {
                      RETURNING id AS written,owner;",
                 )
                 .unwrap();
-            // (an authorizer no longer sends the statement to the engine: C's generator asks it, F1.6)
+            // (an authorizer no longer sends the statement to the core: C's generator asks it, F1.6)
                     assert!(stmt.c_program_for_testing().is_some());
 
             stmt.bind(1, Value::Integer(10)).unwrap();

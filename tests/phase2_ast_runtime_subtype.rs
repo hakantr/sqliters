@@ -16154,7 +16154,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
 
-    for force_engine in [false, true] {
+    for with_authorizer in [false, true] {
         for storage in ["MEMORY", "DELETE", "WAL"] {
             for (cancel_at, use_v1, outer_begin, expected_rows) in [
                 (1u32, false, false, 0i64),
@@ -16164,7 +16164,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
                 (62, false, false, 2),
                 (62, true, false, 2),
             ] {
-                let path = tmp_dir.join(format!("ret_{force_engine}_{storage}_{cancel_at}_{use_v1}_{outer_begin}.db"));
+                let path = tmp_dir.join(format!("ret_{with_authorizer}_{storage}_{cancel_at}_{use_v1}_{outer_begin}.db"));
                 let db = if storage == "MEMORY" {
                     Connection::open_in_memory().unwrap()
                 } else {
@@ -16174,7 +16174,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
                     db.execute_batch(&format!("PRAGMA journal_mode={storage};")).unwrap();
                 }
                 db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE item(k INTEGER PRIMARY KEY, label TEXT);").unwrap();
-                if force_engine {
+                if with_authorizer {
                     db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
                 }
                 if outer_begin {
@@ -16211,7 +16211,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
                 // SQLITE_INTERRUPT on a write statement rolls back any open outer transaction too.
                 assert!(db.is_autocommit());
                 let live_cnt = db.query("SELECT count(*) FROM item", &[]).unwrap().rows[0].get_i64(0).unwrap();
-                assert_eq!(live_cnt, expected_rows, "storage={storage} force_engine={force_engine} cancel={cancel_at}");
+                assert_eq!(live_cnt, expected_rows, "storage={storage} with_authorizer={with_authorizer} cancel={cancel_at}");
 
                 if storage != "MEMORY" {
                     db.try_close().unwrap();
@@ -16229,7 +16229,7 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
         // V2 REPREPARE counter across schema change on both `"vdbe"` and `"vdbe"`.
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);").unwrap();
-        if force_engine {
+        if with_authorizer {
             db.set_authorizer(Some(Box::new(|_, _, _, _, _| AuthorizerResult::Ok))).unwrap();
         }
         let mut st = db.prepare("INSERT INTO t VALUES(?1, 'x') RETURNING id;").unwrap();

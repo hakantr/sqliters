@@ -721,7 +721,7 @@ impl Mem {
         }
     }
 
-    /// The value as the engine's `Value` (what `sqlite3_column_value` hands to a caller that
+    /// The value as the core's `Value` (what `sqlite3_column_value` hands to a caller that
     /// then asks for the column in its own type).
     pub fn to_value(&self) -> Value {
         match self.value_type() {

@@ -75,7 +75,7 @@ pub(crate) fn call_fts5_aux(ctx: &mut ExecContext<'_>, name: &str, args: &[Value
 // Table Record <-> Logical Row Helpers & Constraints / Indexes
 // ============================================================================
 
-pub(crate) fn eval_rtreecheck_in_engine(
+pub(crate) fn eval_rtreecheck(
     ctx: &mut ExecContext<'_>,
     args: &[RuntimeValue],
 ) -> Result<RuntimeValue> {

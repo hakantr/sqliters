@@ -515,7 +515,7 @@ pub struct Pager {
     backup_trackers: Vec<BackupAttachment>,
     backup_raw_staging: Option<BTreeMap<Pgno, Vec<u8>>>,
     /// `mxPgno`: a page beyond it is not fetched (`getPageNormal`: SQLITE_FULL). Set by the
-    /// port of C's VDBE for the statements it runs (`PRAGMA max_page_count`); the engine's
+    /// port of C's VDBE for the statements it runs (`PRAGMA max_page_count`); the core's
     /// executor checks the page count after its writes instead.
     mx_pgno: Pgno,
     /// PAGER_FULLFSYNC / PAGER_CKPT_FULLFSYNC, independent of the safety level.
@@ -2228,7 +2228,7 @@ impl Pager {
             self.cache.shadow.forget(pgno);
             self.cache.entry_data_mut(slot).fill(0);
         } else if !self.cache.shadow.is_empty() && pgno != 1 && {
-            // (the engine looked at the page before C's cursor got there: the image it read
+            // (the core looked at the page before C's cursor got there: the image it read
             // from the file is the one `readDbPage` would read now)
             let pcache::PageCache { entries, shadow, .. } = &mut self.cache;
             shadow.take_into(pgno, entries[slot as usize].data.as_mut_slice())

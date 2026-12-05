@@ -38,7 +38,7 @@ fn explain_equals_c() {
         }
     }
     assert!(bad.is_empty(), "{} of {} statements differ from C:\n{}", bad.len(), cases.len(), bad.join("\n"));
-    // The statements that fall back to the engine's old EXPLAIN are a small minority.
+    // The statements that fall back to the core's old EXPLAIN are a small minority.
     assert!(unsupported * 10 < cases.len(), "unsupported: {unsupported} of {}", cases.len());
 }
 

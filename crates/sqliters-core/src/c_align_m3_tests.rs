@@ -46,7 +46,7 @@ fn run_on(sql: &[&str]) -> Vec<String> {
     run(&conn, sql)
 }
 
-/// D43 / D44 / D48: C's compile result decides (the engine's prepare would reject the DELETE, accept the
+/// D43 / D44 / D48: C's compile result decides (the core's prepare would reject the DELETE, accept the
 /// generated-column loop, and report its own texts).
 #[test]
 fn m3_routed_dml_reports_c_compile_results() {
@@ -142,7 +142,7 @@ fn m3_xfer_insert_select_on_the_machine() {
 }
 
 /// E16: OP_IdxDelete of an entry whose stored key differs from the recomputed one in an expression / virtual
-/// column field (here: stored by the engine, which keeps invalid UTF-8 text lossily) is found among its neighbours
+/// column field (here: stored by the core, which keeps invalid UTF-8 text lossily) is found among its neighbours
 /// (sqlite3VdbeFindIndexKey) instead of reporting SQLITE_CORRUPT_INDEX.
 #[test]
 fn m3_idxdelete_searches_an_expression_index() {

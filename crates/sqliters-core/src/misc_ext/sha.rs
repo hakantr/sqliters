@@ -2,7 +2,7 @@
 //! `sha1b(X)`, `sha3(X[,SIZE])` and the `sha3_agg(Y[,SIZE])` aggregate, which the SQLite shell
 //! registers on every connection (`sqlite3_sha_init` / `sqlite3_shathree_init` in `open_db()`).
 //! `sha1_query()` / `sha3_query()` run SQL on the calling connection from inside a function:
-//! [`register_sha_query`] registers them where the engine can lend the connection.
+//! [`register_sha_query`] registers them where the core can lend the connection.
 
 use sqliters_types::{ErrorCode, FunctionFlags, Result, RuntimeValue, SqliteError, Value};
 
@@ -279,7 +279,7 @@ fn feed_value(v: &RuntimeValue, feed: &mut dyn FnMut(&[u8])) {
 }
 
 /// sha1_query(SQL) and sha3_query(SQL[,SIZE]) (`sqlite3_sha_init` / `sqlite3_shathree_init`):
-/// they run the SQL on the calling connection, which works where the engine can lend the
+/// they run the SQL on the calling connection, which works where the core can lend the
 /// connection to a function (a statement that reads no table).
 pub fn register_sha_query(conn: &Connection) -> Result<()> {
     conn.register_scoped_scalar_function("sha1_query", 1, FunctionFlags::DIRECTONLY, |args, sql| {

@@ -87,7 +87,7 @@ pub fn sqlite3_finish_coding(p: &mut Parse) {
         p.v.add_op4(OP_VBegin, 0, 0, 0, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name })));
     }
     p.ap_vtab_lock.clear();
-    // (codeTableLocks: shared-cache table locks are not used by the engine)
+    // (codeTableLocks: shared-cache table locks are not used by the core)
 
     // Initialize any AUTOINCREMENT data structures required.
     if p.uses_ainc {
@@ -209,7 +209,7 @@ pub fn sqlite3_savepoint(p: &mut Parse, op: i32, name: &Token) {
 /// coded only once at the end of the program by `sqlite3FinishCoding()`.
 ///
 /// (`sqlite3OpenTempDatabase()` for the temp database: with `pParse->explain` set C does not
-/// open it; for a normal prepare the engine opens the temp database when the program runs.)
+/// open it; for a normal prepare the core opens the temp database when the program runs.)
 pub fn sqlite3_code_verify_schema(p: &mut Parse, i_db: i32) {
     // sqlite3CodeVerifySchemaAtToplevel(sqlite3ParseToplevel(pParse), iDb)
     if (p.cookie_mask & (1u32 << i_db)) == 0 {
@@ -222,7 +222,7 @@ pub fn sqlite3_code_verify_schema(p: &mut Parse, i_db: i32) {
 
 /// `sqlite3OpenTempDatabase(pParse)`: make sure the TEMP database is open and available for
 /// use. C opens the btree while the statement is prepared (not under EXPLAIN; a nested parse
-/// clears `explain`); the engine is told so that it opens its temp database as well.
+/// clears `explain`); the core is told so that it opens its temp database as well.
 pub fn sqlite3_open_temp_database(p: &mut Parse) {
     if p.db.a_db.len() > 1 && !p.db.a_db[1].has_bt && p.explain == 0 && !p.is_nested_trigger {
         p.db.a_db[1].has_bt = true;

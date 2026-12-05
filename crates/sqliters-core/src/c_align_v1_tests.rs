@@ -1,5 +1,5 @@
 //! C-alignment regression tests (step V1: `EXPLAIN <stmt>` lists the program C's code generator builds, when the port
-//! of the generator (`sqliters-codegen`) supports the whole statement; otherwise the engine's previous output is kept).
+//! of the generator (`sqliters-codegen`) supports the whole statement; otherwise the core's previous output is kept).
 //! Every expected listing / error is what the C library SQLite 3.54.1 returns for the same statement (produced by
 //! target/perf-work/v1/cdump/cexplain). Nothing here depends on files outside the repository.
 use crate::Connection;
@@ -213,7 +213,7 @@ fn explain_savepoint_quoted_name() {
     assert_eq!(got, want);
 }
 
-/// A statement the port of the generator does not support yet keeps the engine's previous `EXPLAIN` output
+/// A statement the port of the generator does not support yet keeps the core's previous `EXPLAIN` output
 /// (whatever it is): the query runs and returns the eight EXPLAIN columns.
 #[test]
 fn explain_of_unsupported_statement_falls_back() {
@@ -233,7 +233,7 @@ fn execution_is_not_affected() {
     assert_eq!(res.rows[0].values()[0], Value::Integer(5));
 }
 
-/// `EXPLAIN` of a statement with parameters prepares with C's parameter count, also when the engine's own parser
+/// `EXPLAIN` of a statement with parameters prepares with C's parameter count, also when the core's own parser
 /// does not accept the statement (aggregate ORDER BY inside a FROM-less SELECT).
 #[test]
 fn explain_of_statement_the_old_parser_rejects() {
@@ -243,7 +243,7 @@ fn explain_of_statement_the_old_parser_rejects() {
     assert!(got.iter().any(|l| l.contains("|AggStep|")), "{got:?}");
 }
 
-/// The P4 text of `OP_Blob` is the blob's bytes. Bytes that are not valid UTF-8 are listed exactly: the engine's TEXT
+/// The P4 text of `OP_Blob` is the blob's bytes. Bytes that are not valid UTF-8 are listed exactly: the core's TEXT
 /// value cannot hold them, so that one cell is a BLOB (C: TEXT with the same bytes; both shells print the same bytes).
 #[test]
 fn explain_blob_literal_keeps_its_bytes() {

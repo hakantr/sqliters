@@ -1003,7 +1003,7 @@ pub trait VirtualCursor: Send + Sync {
     /// `xFilter` as the port of C's VDBE calls it (`OP_VFilter`): `idx_num` / `idx_str` and the
     /// order of `args` are those of the plan of [`VirtualTable::best_index_calls`] (C's
     /// xBestIndex), which can differ from the plan of [`VirtualTable::best_index`] that
-    /// [`Self::filter`] receives from the engine's executor. `in_lists[i]` holds the values of
+    /// [`Self::filter`] receives from the core's executor. `in_lists[i]` holds the values of
     /// argument `i` when it is the `ValueList` of an IN operator the module took whole
     /// (`sqlite3_vtab_in(.., 1)`, `sqlite3_vtab_in_first` / `_next`). The default is
     /// [`Self::filter`] (modules whose two plans are the same).

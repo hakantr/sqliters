@@ -69,7 +69,7 @@ pub(crate) struct VCursor {
     pub(crate) is_index: bool,
 }
 
-/// Role bit of a cursor whose movements are not C's: the engine is reading rows ahead of the
+/// Role bit of a cursor whose movements are not C's: the core is reading rows ahead of the
 /// point at which C's program visits them (the scan of a DELETE / UPDATE is replayed later,
 /// see `cscan.rs` of the core). Such a cursor moves over the pages without referencing them.
 pub(crate) const VC_SILENT: u8 = 0x80;
@@ -616,7 +616,7 @@ impl Btree {
         &c.pages[..c.n as usize]
     }
     // ------------------------------------------------------------------------------------
-    // Cursor movement as `btree.c` does it, on the real pages. The engine evaluates
+    // Cursor movement as `btree.c` does it, on the real pages. The core evaluates
     // statements with its own machinery (see `sqliters_pager`'s side store for reads without
     // a reference); these operations are what moves C's cursors, and so what takes and
     // gives back page references, at the points at which C's VDBE program runs `OP_Rewind`,
@@ -1313,7 +1313,7 @@ impl Btree {
         }
     }
 
-    /// The engine reads rows ahead of C's program (`true`: until the matching `false`; the
+    /// The core reads rows ahead of C's program (`true`: until the matching `false`; the
     /// statement end resets it): the read functions of this layer do not move C's cursors.
     pub fn cc_silent(&mut self, on: bool) {
         if on {

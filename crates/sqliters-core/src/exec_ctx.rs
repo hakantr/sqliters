@@ -170,7 +170,7 @@ pub struct StmtTxTracker {
     /// `OP_Once` for an uncorrelated scalar or EXISTS sub-select anywhere in the statement:
     /// its value in this run of the program frame (by sub-select address and frame), and
     /// whether each sub-select was found self-contained.
-    /// (Keyed by address: the engine evaluates transient copies of sub-selects too, so an
+    /// (Keyed by address: the core evaluates transient copies of sub-selects too, so an
     /// entry also keeps the sub-select it was made for and is used only for an equal one.)
     pub once_select_values: HashMap<(usize, u64), (Box<SelectStmt>, Value)>,
     pub once_select_contained: HashMap<usize, (Box<SelectStmt>, bool)>,
@@ -183,11 +183,11 @@ pub struct StmtTxTracker {
     pub once_functions: HashMap<usize, RuntimeValue>,
     /// Request to the next virtual-table scan that is opened: 1 = let the cursor step row
     /// by row (`VirtualCursor::set_lazy`), 2 = the same if the scan needs no sorting by
-    /// the engine. Cleared when the scan is opened; `vtab_lazy_on` says what it got.
+    /// the core. Cleared when the scan is opened; `vtab_lazy_on` says what it got.
     pub vtab_lazy_req: u8,
     pub vtab_lazy_on: bool,
     /// The plan of the virtual-table scan opened last delivers its rows in the order of
-    /// the statement's ORDER BY (`orderByConsumed`): no sorting by the engine.
+    /// the statement's ORDER BY (`orderByConsumed`): no sorting by the core.
     pub vtab_order_consumed: bool,
     /// The result expressions of an aggregate SELECT are being evaluated: its column
     /// references are TK_AGG_COLUMN in C, so `sqlite3VtabOverloadFunction` does not apply
