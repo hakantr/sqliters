@@ -33,7 +33,7 @@ use sqliters_types::{
     VirtualTable, VirtualTableModule,
 };
 
-const FTS5_MAX_EXPR_DEPTH: usize = 256;
+pub(crate) const FTS5_MAX_EXPR_DEPTH: usize = 256;
 const FTS5_SOURCE_ID: &str =
     "fts5: 2026-12-05 11:40:16 4d42fad0d16d12d399117923a32d83e8b17893defb7c0d6862c36b5d73f8e114";
 
@@ -674,7 +674,7 @@ impl Fts5Config {
             }
             sql.push_str(&quote_ident(c));
         }
-        sql.push_str(&format!(", {} HIDDEN, rank HIDDEN)", quote_ident(table_name)));
+        sql.push_str(&format!(", {} BLOB HIDDEN, rank HIDDEN)", quote_ident(table_name)));
         sql
     }
 

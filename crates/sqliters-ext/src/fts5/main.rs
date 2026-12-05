@@ -971,13 +971,13 @@ impl CsrCore {
                         }
                         let text = String::from_utf8_lossy(z_text).into_owned();
                         let e = Fts5Expr::new(&cfg, false, i_col, &text, locale)?;
-                        p_expr = Fts5Expr::and(p_expr, Some(e));
+                        p_expr = Fts5Expr::and(p_expr, Some(e))?;
                     } else {
                         let b_glob = c == b'G';
                         if let Some(z_text) = fts5_value_bytes(val) {
                             let zt = &z_text[..z_text.iter().position(|&b| b == 0).unwrap_or(z_text.len())];
                             let e = Fts5Expr::pattern(&cfg, b_glob, i_col, zt)?;
-                            p_expr = Fts5Expr::and(p_expr, e);
+                            p_expr = Fts5Expr::and(p_expr, e)?;
                         }
                     }
                 }
@@ -1361,6 +1361,10 @@ impl CsrCore {
                 if res.is_ok() {
                     let cfg = Arc::clone(&self.cfg);
                     for i in 0..cfg.columns.len() {
+                        // fts5_main.c:2341 (C 4f6dc90): no position lists for UNINDEXED columns
+                        if cfg.unindexed[i] {
+                            continue;
+                        }
                         let z = self.text_from_stmt(i).unwrap_or_default();
                         let locale = self.api_column_locale(ctx, i as i32)?;
                         self.with_expr(|e, ix| {
