@@ -1189,8 +1189,22 @@ impl Schema {
         let mut auto_index_names: HashSet<String> = HashSet::new();
         let mut explicit_index_pos: HashMap<String, usize> = HashMap::new();
 
+        // sqlite3InitOne (trunk fdae0f5): the schema of a read-only database is read with
+        // "SELECT*FROM\"%w\".%s %sORDER BY rowid" and "WHERE type<>'trigger'": triggers are
+        // never parsed there, so a row of type 'trigger' (or one with no type, which the
+        // comparison leaves out too) is skipped.
+        let skip_triggers = btree.pager().is_readonly();
         for (rowid, payload) in raw_rows {
             let cols = decode_record_with_encoding(&payload, enc)?;
+            if skip_triggers
+                && match cols.first() {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Text(t)) => t == "trigger",
+                    _ => false,
+                }
+            {
+                continue;
+            }
             // sqlite3InitCallback (prepare.c:114): the SQL query supplies
             // NULL for a missing rootpage, and a NULL rootpage is a corrupt
             // schema row even when every record column is absent.
