@@ -3434,6 +3434,9 @@ pub(crate) fn step(
         // sqlite3ExpirePreparedStatements(db, 0) ran since the execution started
         vm.expired = true;
     }
+    // sqlite3_value_text() of a BLOB argument (date.c isDate/strftimeFunc) reads it in the
+    // database encoding, as `with_exec_ctx` sets for the statements that run on WriteHost
+    inner.runtime.text_encoding = inner.effective_encoding();
     // 'now' is the same within one step (`p->iCurrentTime = 0` at every sqlite3VdbeExec)
     let prev_ts = inner.runtime.stmt_timestamp_ms;
     if prev_ts.is_none() {
