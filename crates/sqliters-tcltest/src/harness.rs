@@ -516,6 +516,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("install_malloc_faultsim", "noop_zero"),
     ("database_never_corrupt", "noop_zero"),
     ("database_may_be_corrupt", "noop_zero"),
+    ("sqlite3_fts3_may_be_corrupt", "fts3_may_be_corrupt"),
     ("extra_schema_checks", "extra_schema_checks"),
     ("sqlite3_sleep", "sqlite3_sleep"),
     ("sqlite3_global_recover", "sqlite3_global_recover"),
@@ -630,6 +631,9 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("expr_depth", true),
     ("floatingpoint", true),
     ("foreignkey", true),
+    ("fts3", true),
+    ("fts3_unicode", true),
+    ("fts4_deferred", true),
     ("fts5", true),
     ("generated", true),
     ("incr_vacuum", true),
@@ -686,8 +690,6 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("deprecated", false),
     ("deserialize", true),
     ("empty_result_callbacks", false),
-    ("fts3", false),
-    ("fts4", false),
     ("geopoly", false),
     ("get_table", false),
     ("icu", false),
@@ -1612,6 +1614,7 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
         || Box::new(Md5SumAcc(Vec::new())),
     );
     let _ = conn.register_test_fts5_sql_functions();
+    let _ = conn.register_test_fts3_sql_functions(crate::list::format_list_elem);
     let _ = conn.register_test_fts5_structure();
     // test_func.c randStr(): randstr(MIN, MAX) returns a random string of MIN..=MAX characters
     // (registered with SQLITE_UTF8 only, like every function of registerTestFunctions()).
@@ -2608,6 +2611,7 @@ pub fn bootstrap_tester(
     let _ = interp.set_var("sqlite_sync_count", "0".to_string());
     let _ = interp.set_var("sqlite_fullsync_count", "0".to_string());
     let _ = interp.set_var("sqlite_search_count", "0".to_string());
+    let _ = interp.set_var("sqlite_fts3_enable_parentheses", "0".to_string());
     let _ = interp.set_var("sqlite_found_count", "0".to_string());
     let _ = interp.set_var("sqlite_like_count", "0".to_string());
     let _ = interp.set_var("sqlite_sort_count", "0".to_string());
@@ -4447,6 +4451,20 @@ fn dispatch_host_builtin(
             Ok("-1".to_string())
         }
         "noop_zero" => Ok("0".to_string()),
+        // fts3_test.c fts3_may_be_corrupt: sqlite3_fts3_may_be_corrupt ?BOOLEAN?
+        "fts3_may_be_corrupt" => {
+            static FTS3_MAY_BE_CORRUPT: AtomicBool = AtomicBool::new(true);
+            match args {
+                [] => {}
+                [value] => {
+                    let new = parse_tcl_bool(value).map_err(TclControl::Error)?;
+                    let old = FTS3_MAY_BE_CORRUPT.swap(new, Ordering::SeqCst);
+                    return Ok(i32::from(old).to_string());
+                }
+                _ => return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?BOOLEAN?\""))),
+            }
+            Ok(i32::from(FTS3_MAY_BE_CORRUPT.load(Ordering::SeqCst)).to_string())
+        }
         _ => Err(TclControl::Error(format!(
             "invalid command name \"{invoked_name}\""
         ))),
@@ -12946,7 +12964,17 @@ proc oom_injectstop {} {
   set nFail
 }
 
-proc do_malloc_test {args} {}
+# The fault loop of do_malloc_test is not run (no allocation point fails here), but its
+# visible side effect is kept: every iteration starts from a fresh test.db (malloc_common.tcl
+# "Remove all traces of database files test.db and test2.db"), so later tests of the file see
+# an empty database.
+proc do_malloc_test {args} {
+  catch {db close}
+  catch {db2 close}
+  forcedelete test.db test.db-journal test.db-wal test2.db test2.db-journal test2.db-wal
+  catch { sqlite3 db test.db }
+  if {[info commands db] ne ""} { sqlite3_extended_result_codes db 1 }
+}
 # Sweep the supported native VFS operations for ordinary SQL. Only a hit at
 # an actual fault boundary earns a case. A clean no-hit attempt stops the sweep.
 proc fixture_ioerr_disarm {} {

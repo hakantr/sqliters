@@ -390,6 +390,12 @@ pub trait VdbeHost {
     /// The module's `xColumn` returns without a result for column `i_col` when
     /// `sqlite3_vtab_nochange()` is true (fts5: a column that is not hidden; geopoly: column
     /// 0): the register keeps `MEM_Null|MEM_Zero`. Other modules (rtree) ignore the flag.
+    /// Calls the function `xFindFunction` chose (a function made with a host context gets the
+    /// context of its table).
+    fn vtab_scalar_call(&mut self, callback: &sqliters_types::VTabScalarFunction, args: &[RuntimeValue]) -> Result<RuntimeValue> {
+        callback.call(args)
+    }
+
     fn vtab_column_skips_nochange(&self, _vt: &P4Vtab, _i_col: usize) -> bool {
         false
     }
@@ -6311,6 +6317,10 @@ impl Vdbe {
                                 m.flags |= MEM_SUBTYPE;
                                 m.e_subtype = st;
                             }
+                            // (sqlite3_result_pointer of xColumn: sqlite3VdbeMemSetPointer)
+                            if let Some(ptr) = vc.cur.column_pointer(op.p2 as usize) {
+                                *m = mem_from_runtime(RuntimeValue::from_pointer(ptr));
+                            }
                         }
                     }
                 }
@@ -7161,7 +7171,7 @@ impl Vdbe {
                     } else if let Some(callback) = &func.vtab_scalar {
                         let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc]
                             .iter().map(Mem::to_runtime_value).collect();
-                        out = mem_from_runtime(callback.call(&args)?);
+                        out = mem_from_runtime(host.vtab_scalar_call(callback, &args)?);
                     } else if func.func_flags & SQLITE_FUNC_NEEDCOLL != 0 {
                         let coll = self.func_coll_seq(pc);
                         let argv = &self.a_mem[p2..p2 + argc];

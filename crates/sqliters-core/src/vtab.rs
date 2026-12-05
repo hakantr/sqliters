@@ -244,6 +244,8 @@ pub struct VTabRegistry {
     /// statement's `Vdbe`, `sqlite3_reset()` then `sqlite3_step()`).
     module_vms: HashMap<String, sqliters_vdbe::vdbe::Vdbe>,
     fts5_aux: Arc<Fts5AuxRegistry>,
+    /// the tokenizers of FTS3 (`Fts3HashWrapper`), shared by fts3, fts4, fts4aux, fts3tokenize
+    fts3_tokenizers: Arc<sqliters_ext::Fts3TokenizerRegistry>,
     /// Recycled name buffer for [`Self::take_active_tx_vtabs`] (carries no state).
     tx_names_scratch: Vec<(u64, u64, String, String)>,
     /// Next [`ConnectedVTabEntry::tx_seq`] to hand out.
@@ -328,6 +330,7 @@ impl VTabRegistry {
     /// Registers the virtual tables from SQLite's built-in extension initializers.
     pub fn new() -> Self {
         let fts5_aux = Arc::new(Fts5AuxRegistry::new());
+        let fts3_tokenizers = Arc::new(sqliters_ext::Fts3TokenizerRegistry::new());
         let mut reg = Self {
             modules: BTreeMap::new(),
             module_order: Default::default(),
@@ -336,6 +339,7 @@ impl VTabRegistry {
             module_programs: HashMap::new(),
             module_vms: HashMap::new(),
             fts5_aux: Arc::clone(&fts5_aux),
+            fts3_tokenizers: Arc::clone(&fts3_tokenizers),
             tx_names_scratch: Vec::new(),
             next_tx_seq: 0,
             retired: Vec::new(),
@@ -349,6 +353,11 @@ impl VTabRegistry {
             internal_sql_depth: 0,
             shadow_scratch: Vec::new(),
         };
+        // sqlite3BuiltinExtensions: sqlite3Fts3Init comes before sqlite3Fts5Init
+        let (fts3, fts4) = sqliters_ext::Fts3Module::pair_with(Arc::clone(&fts3_tokenizers));
+        reg.register_module(Arc::new(fts3));
+        reg.register_module(Arc::new(fts4));
+        reg.register_module(Arc::new(sqliters_ext::Fts4AuxModule::new(Arc::clone(&fts3_tokenizers))));
         reg.register_module(Arc::new(Fts5Module::new(Arc::clone(&fts5_aux))));
         reg.register_module(Arc::new(Fts5VocabModule::new(fts5_aux)));
         reg.register_module(Arc::new(RTreeModule::new_f32()));
@@ -360,6 +369,12 @@ impl VTabRegistry {
         }
         reg.register_module(Arc::new(DbStatModule));
         reg
+    }
+
+    /// The tokenizer registry of the connection's FTS3 modules.
+    #[inline]
+    pub fn fts3_tokenizer_registry(&self) -> Arc<sqliters_ext::Fts3TokenizerRegistry> {
+        Arc::clone(&self.fts3_tokenizers)
     }
 
     /// Returns the connection-scoped FTS5 auxiliary function registry (`bm25`, `highlight`, `snippet`).

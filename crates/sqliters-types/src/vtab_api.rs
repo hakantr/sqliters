@@ -780,12 +780,18 @@ pub trait VTabIndexInfoCalls {
 }
 
 type VTabScalarCallback = dyn Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync;
+type VTabScalarHostCallback =
+    dyn Fn(&mut dyn VTabHostContext, &[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync;
 
 /// A scalar implementation selected by `xFindFunction` for a prepared call site.
 #[derive(Clone)]
 pub struct VTabScalarFunction {
     result_code: i32,
     callback: Arc<VTabScalarCallback>,
+    /// A function that reads the module's tables as it runs (C: the function runs on the
+    /// connection `sqlite3_context` belongs to and the module's cursor reaches `db`): the
+    /// schema and name of the table whose host context it is given, and the function.
+    host: Option<(String, String, Arc<VTabScalarHostCallback>)>,
 }
 
 impl VTabScalarFunction {
@@ -795,15 +801,45 @@ impl VTabScalarFunction {
         result_code: i32,
         callback: impl Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync + 'static,
     ) -> Self {
-        Self { result_code, callback: Arc::new(callback) }
+        Self { result_code, callback: Arc::new(callback), host: None }
+    }
+
+    /// Like [`Self::new`] for a function that needs the host context of table `table` of
+    /// schema `db` (the function of FTS3 reads the content, docsize and index tables).
+    pub fn new_with_host(
+        result_code: i32,
+        db: &str,
+        table: &str,
+        callback: impl Fn(&mut dyn VTabHostContext, &[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            result_code,
+            callback: Arc::new(|_| {
+                Err(SqliteError::new(ErrorCode::Internal, "virtual table function called without its host"))
+            }),
+            host: Some((db.to_owned(), table.to_owned(), Arc::new(callback))),
+        }
     }
 
     pub fn result_code(&self) -> i32 {
         self.result_code
     }
 
+    /// The schema and table name whose host context [`Self::call_with_host`] needs, if any.
+    pub fn host_target(&self) -> Option<(&str, &str)> {
+        self.host.as_ref().map(|(d, t, _)| (d.as_str(), t.as_str()))
+    }
+
     pub fn call(&self, args: &[RuntimeValue]) -> Result<RuntimeValue> {
         crate::error::catch_callback_panic("vtab xFindFunction scalar", || (self.callback)(args))
+    }
+
+    /// Calls a function made by [`Self::new_with_host`] with the host context of its table.
+    pub fn call_with_host(&self, ctx: &mut dyn VTabHostContext, args: &[RuntimeValue]) -> Result<RuntimeValue> {
+        match &self.host {
+            Some((_, _, f)) => crate::error::catch_callback_panic("vtab xFindFunction scalar", || f(ctx, args)),
+            None => self.call(args),
+        }
     }
 }
 
@@ -1048,6 +1084,14 @@ pub trait VirtualCursor: Send + Sync {
     /// any bytes), when [`Self::column`] returned the lossy text of them. `None` when the
     /// value is exactly what `column` returned.
     fn column_raw_text(&self, _col_idx: usize) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// The typed pointer `xColumn` returns for column `col_idx` of the current row
+    /// (`sqlite3_result_pointer()`, which the VDBE stores as `sqlite3VdbeMemSetPointer()`):
+    /// when `Some`, it replaces the value [`Self::column`] returned (NULL). FTS3 returns its
+    /// cursor so its auxiliary functions find it again (`sqlite3_value_pointer(.., "fts3cursor")`).
+    fn column_pointer(&self, _col_idx: usize) -> Option<crate::RuntimePointer> {
         None
     }
 

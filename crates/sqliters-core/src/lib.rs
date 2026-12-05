@@ -52,6 +52,9 @@ pub use sqliters_ext::{
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeCoordMode, RTreeModule,
 };
 pub use sqliters_ext::prefixes::prefix_length;
+#[doc(hidden)]
+#[cfg(feature = "test-diagnostics")]
+pub use sqliters_ext::FTS3_ENABLE_PARENTHESES;
 pub use sqliters_ext::rtree::{
     RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo, RTreeWithin,
     rtree_geometry_argument, rtree_query_argument,
@@ -220,6 +223,18 @@ fn register_builtin_extension_functions(
             ))
         }),
     );
+
+    // The auxiliary functions of FTS3 (sqlite3Fts3Init: `sqlite3_overload_function(db,
+    // "snippet", -1)`, "offsets" 1, "matchinfo" 1 and 2, "optimize" 1): called with a column of
+    // an FTS3 table as first argument `xFindFunction` of the table replaces them.
+    for (name, n_arg) in [("offsets", 1), ("matchinfo", 1), ("matchinfo", 2), ("optimize", 1)] {
+        functions.register_scalar(name, Some(n_arg), FunctionFlags::NONE, move |_args| {
+            Err(SqliteError::new(
+                ErrorCode::Error,
+                format!("unable to use function {name} in the requested context"),
+            ))
+        });
+    }
 
     // The auxiliary functions of FTS5 (`sqlite3_overload_function`): called with a column
     // of an FTS5 table as first argument they run on that table's cursor (the engine
@@ -4822,6 +4837,38 @@ impl Connection {
         // (C registers no application function: SQLITE_TESTCTRL_INTERNAL_FUNCTIONS only sets
         // DBFLAG_InternalFunc, which lets ordinary SQL resolve the internal FuncDefs, alter.c's
         // among them)
+        Ok(())
+    }
+
+    /// Register the FTS3 test functions of SQLite's test build (`SQLITE_TEST`):
+    /// `fts3_exprtest()`, `fts3_exprtest_rebalance()` (fts3_expr.c) and `fts3_tokenizer_test()`
+    /// (fts3_tokenizer.c). `quote` makes one element of a Tcl list.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn register_test_fts3_sql_functions(&self, quote: fn(&str) -> String) -> Result<()> {
+        let registry = {
+            let session = self.shared.enter()?;
+            session.inner().db_set.vtab_registry().fts3_tokenizer_registry()
+        };
+        for (name, rebalance) in [("fts3_exprtest", false), ("fts3_exprtest_rebalance", true)] {
+            let registry = Arc::clone(&registry);
+            self.create_scalar_function(name, -1, FunctionFlags::NONE, move |args| {
+                sqliters_ext::fts3_exprtest(&registry, rebalance, args)
+            })?;
+        }
+        self.create_scalar_function("fts3_tokenizer_test", -1, FunctionFlags::NONE, move |args| {
+            let toks = sqliters_ext::fts3_tokenizer_test_tokens(&registry, args)?;
+            let mut out = String::new();
+            for (pos, text, orig) in toks {
+                for item in [pos.to_string(), String::from_utf8_lossy(&text).into_owned(), String::from_utf8_lossy(&orig).into_owned()] {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&quote(&item));
+                }
+            }
+            Ok(RuntimeValue::plain(Value::Text(out)))
+        })?;
         Ok(())
     }
 
