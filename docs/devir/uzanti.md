@@ -234,3 +234,6 @@ Tek tek dosyalar C ile karşılaştırıldı (yukarıdaki sayılar). Tam `cargo 
 2. fts5corrupt5-14.1 (OOM sınıfı) yapılmadı.
 3. carrayfault: C'nin 181 alt testine ulaşmak için carray ayırma noktalarının bütçeye bağlanması (sqlite3_carray_bind malloc, metin kopyası) gerekir.
 4. `-static`/`-malloc` carray bağlamalarında veri her zaman kopyalanır (güvenli Rust'ta Tcl ile paylaşılan bellek yok); seçenek denetimleri C'deki gibi.
+
+## Tam cargo testi (tur 7)
+`cargo test --workspace --no-fail-fast -j 4` (cbin PATH'te): koord-m6-cargo-fails.txt (70) ile karşılaştırma: tek yeni gerçek fark, Cargo feature birleşmesiyle geopoly/carray'ın çalışma anında varsayılan açık olmasıydı (5 test: compile_options, module_list, 3 group65 function_list). Düzeltme: ENABLE_GEOPOLY / ENABLE_CARRAY bitleri Cargo feature'ından değil yalnız `set_geopoly_option` / `set_carray_option` çağrısından açılır (Tcl harness çağırır). Bu 5 test düzeltmeden sonra ayrı koşuldu ve geçti; ardından tam koşu yinelenmedi. `c_align_5h_tests::b_functions` artık geçiyor. (`src/lib.rs - libversion` doctest satır numarası 91 -> 93 kaydı, aynı başarısızlık.)

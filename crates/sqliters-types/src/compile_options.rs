@@ -145,10 +145,11 @@ static EXT_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
     (cfg!(feature = "fts5") as u8)
         | ((cfg!(feature = "rtree") as u8) << 1)
         | ((cfg!(feature = "dbstat-vtab") as u8) << 2)
-        | ((cfg!(feature = "math-functions") as u8) << 3)
-        | ((cfg!(feature = "geopoly") as u8) << 4)
-        | ((cfg!(feature = "carray") as u8) << 5),
+        | ((cfg!(feature = "math-functions") as u8) << 3),
 );
+// (GEOPOLY and CARRAY are not set by their Cargo features: a workspace build unifies the
+// features the Tcl binaries need into every crate. The embedder switches them on with
+// `set_geopoly_option` / `set_carray_option`, as the Tcl harness does.)
 
 /// Sets the `ENABLE_FTS5`, `ENABLE_RTREE`, `ENABLE_DBSTAT_VTAB` and `ENABLE_MATH_FUNCTIONS`
 /// options of this build.
