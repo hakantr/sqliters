@@ -676,6 +676,13 @@ pub enum StepResult {
     Done,
 }
 
+/// `sqlite3_prepare_v3()` flags (sqlite3.h).
+pub const SQLITE_PREPARE_PERSISTENT: u32 = 0x01;
+pub const SQLITE_PREPARE_NORMALIZE: u32 = 0x02;
+pub const SQLITE_PREPARE_NO_VTAB: u32 = 0x04;
+pub const SQLITE_PREPARE_DONT_LOG: u32 = 0x10;
+pub const SQLITE_PREPARE_FROM_DDL: u32 = 0x20;
+
 /// Statement preparation mode (`sqlite3_prepare_v2` vs legacy `sqlite3_prepare`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrepareMode {
@@ -4463,12 +4470,34 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_prepare_v3()`: [`Connection::prepare`] with `SQLITE_PREPARE_*` flags (prepare.c:994-1011:
+    /// `SQLITE_PREPARE_SAVESQL|(prepFlags&SQLITE_PREPARE_MASK)`). `PERSISTENT` only chooses the
+    /// lookaside allocator in C (prepare.c:753), which the port does not have; `NO_VTAB`
+    /// (build.c:442,465), `FROM_DDL` (expr.c:1310, select.c:6430, delete.c:89) and `DONT_LOG`
+    /// (tokenize.c:739) change the code generator's decisions.
+    pub fn prepare_v3(&self, sql: &str, flags: u32) -> Result<Statement> {
+        self.prepare_with_flags(sql, PrepareMode::V2, flags)
+    }
+
     pub fn prepare_with_mode(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
+        self.prepare_with_flags(sql, mode, 0)
+    }
+
+    /// `prepFlags` of `sqlite3Prepare()` for an interface: v2/v3 add `SQLITE_PREPARE_SAVESQL`.
+    fn prepare_with_flags(&self, sql: &str, mode: PrepareMode, flags: u32) -> Result<Statement> {
+        let mut prep = (flags & sqliters_codegen::consts::SQLITE_PREPARE_MASK as u32) as u8;
+        if mode == PrepareMode::V2 {
+            prep |= sqliters_codegen::consts::SQLITE_PREPARE_SAVESQL as u8;
+        }
+        self.prepare_with_flags_logged(sql, mode, prep)
+    }
+
+    fn prepare_with_flags_logged(&self, sql: &str, mode: PrepareMode, prep: u8) -> Result<Statement> {
         // (one sqlite3_prepare: the code generator's sqlite3_log calls of one pass only)
         #[cfg(feature = "test-diagnostics")]
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
         let memo = cgen::begin_best_index_memo();
-        let res = self.prepare_with_mode_logged(sql, mode);
+        let res = self.prepare_with_mode_logged(sql, mode, prep);
         if memo {
             cgen::end_best_index_memo();
         }
@@ -4479,12 +4508,12 @@ impl Connection {
         res
     }
 
-    fn prepare_with_mode_logged(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
+    fn prepare_with_mode_logged(&self, sql: &str, mode: PrepareMode, prep: u8) -> Result<Statement> {
         // sqlite3LocateCollSeq() -> callCollNeeded(): the callback runs when the statement
         // needs an undefined collation, and the statement is prepared again with what it
         // defined (once per collation name and prepare)
         let mut tried: Vec<String> = Vec::new();
-        let mut res = self.prepare_with_mode_inner(sql, mode);
+        let mut res = self.prepare_with_mode_inner(sql, mode, prep);
         loop {
             let Err(ref e) = res else { break };
             let Some(name) = e.message.strip_prefix("no such collation sequence: ") else { break };
@@ -4496,7 +4525,7 @@ impl Connection {
             let name = name.to_string();
             callback(&name);
             tried.push(name);
-            res = self.prepare_with_mode_inner(sql, mode);
+            res = self.prepare_with_mode_inner(sql, mode, prep);
         }
         // (sqlite3ErrorWithMsg / sqlite3Error: the offset of a parse error, -1 after anything else)
         let offset = match &res {
@@ -4516,10 +4545,10 @@ impl Connection {
         })
     }
 
-    fn prepare_with_mode_inner(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
+    fn prepare_with_mode_inner(&self, sql: &str, mode: PrepareMode, prep: u8) -> Result<Statement> {
         let mut session = self.shared.enter()?;
         session.inner().ensure_usable()?;
-        Statement::prepare_in_session(&self.shared, session.inner_mut(), sql, mode)
+        Statement::prepare_in_session_flags(&self.shared, session.inner_mut(), sql, mode, prep)
     }
 
     /// Executes one or more semicolon-separated SQL statements (`sqlite3_exec`) and returns `self.changes()`.
@@ -7610,6 +7639,9 @@ pub struct Statement {
     c_v1_retained_expiry_diagnostic: bool,
     c_v1_app_aggregate_diagnostic: bool,
     c_v1_write_exec_diagnostic: bool,
+    /// `Vdbe.prepFlags`: the `SQLITE_PREPARE_*` flags the statement was prepared with (also used
+    /// when it is prepared again, sqlite3Reprepare: prepare.c:926-934).
+    prep_flags: u8,
     c_nested_write_diagnostic: bool,
     c_nested_extended_codes: bool,
     /// The authorizer calls of the generator for this statement (see `cgen::AuthMemo`): the
@@ -8283,6 +8315,12 @@ fn statement_not_run(stmt: Option<&Stmt>) -> SqliteError {
         }
     });
     SqliteError::new(ErrorCode::Error, format!("not ported: {kind}"))
+}
+
+/// `EXPLAIN` of a statement C's generator does not support yet: it fails visibly, the way a
+/// statement without a program of C's does (F1.11, F1.12).
+fn explain_not_ported(why: &str) -> SqliteError {
+    SqliteError::new(ErrorCode::Error, format!("not ported: EXPLAIN {why}"))
 }
 
 /// A statement C's generator did not make a program for (the generator reported it as not
@@ -9976,6 +10014,22 @@ impl Statement {
                 };
                 MachineStart::Stepped(fin_res.map(|()| StepResult::Done))
             }
+            Err(e) if self.mode == PrepareMode::V1 && !no_lock && e.code == ErrorCode::Schema
+                && !vm.has_sort_callback_error() && !self.legacy_app_aggregate_error(&vm, &e) =>
+            {
+                // vdbe.c OP_Transaction: "p->expired = 1; rc = SQLITE_SCHEMA". A statement of
+                // sqlite3_prepare() is not prepared again (sqlite3_step reprepares only for
+                // SQLITE_SCHEMA, which sqlite3Step returns as SQLITE_ERROR without SAVESQL,
+                // vdbeapi.c:848-870, 978-980): the step fails, reset returns SQLITE_SCHEMA.
+                self.expired = true;
+                self.c_machine_vm = Some(vm);
+                let _ = inner.finish_activity(
+                    hid,
+                    ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                    shared,
+                );
+                MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, pragma_schema_error_offset)))
+            }
             Err(e) if !no_lock && e.code == ErrorCode::Schema && !vm.has_sort_callback_error()
                 && !self.legacy_app_aggregate_error(&vm, &e) =>
             {
@@ -9983,6 +10037,7 @@ impl Statement {
                 // one the program was generated for): sqlite3Reprepare, then run again — once.
                 let counters = vm.a_counter;
                 drop(vm);
+                let _prep_flags = cgen::PrepFlagsScope::enter(self.prep_flags);
                 // (sqlite3Reprepare(): C's program prepared again, with the values bound so far)
                 if !retried
                     && let Some(prog) = vdbe_host::machine_program_with_prepare(
@@ -10268,7 +10323,7 @@ impl Statement {
         let explain = bound_values.map_or_else(|| cgen::c_explain(inner, raw_sql), |values| cgen::c_explain_bound(inner, raw_sql, values));
         match explain {
             cgen::CExplain::Program(p) => Ok(Some(p)),
-            cgen::CExplain::Unsupported => Ok(None),
+            cgen::CExplain::Unsupported(why) => Err(explain_not_ported(why)),
             cgen::CExplain::Error { code, message, offset } => {
                 let e = SqliteError::with_extended(code, message);
                 Err(e.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }))
@@ -10277,6 +10332,32 @@ impl Statement {
     }
 
     fn prepare_in_session(
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+        sql: &str,
+        mode: PrepareMode,
+    ) -> Result<Self> {
+        let prep = if mode == PrepareMode::V2 { sqliters_codegen::consts::SQLITE_PREPARE_SAVESQL as u8 } else { 0 };
+        Self::prepare_in_session_flags(shared, inner, sql, mode, prep)
+    }
+
+    /// sqlite3LockAndPrepare() with `prepFlags` (prepare.c:871-896).
+    fn prepare_in_session_flags(
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+        sql: &str,
+        mode: PrepareMode,
+        prep: u8,
+    ) -> Result<Self> {
+        let _prep_flags = cgen::PrepFlagsScope::enter(prep);
+        let mut result = Self::prepare_in_session_scoped(shared, inner, sql, mode);
+        if let Ok(stmt) = &mut result {
+            stmt.prep_flags = prep;
+        }
+        result
+    }
+
+    fn prepare_in_session_scoped(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
         sql: &str,
@@ -10318,7 +10399,9 @@ impl Statement {
         }
         // sqlite3RunParser(): a failed prepare is logged, with the SQL from the start of the
         // statement ("%s in \"%s\"", pParse->zErrMsg, pParse->zTail)
-        if let Err(e) = &result {
+        if let Err(e) = &result
+            && cgen::prep_flags() as i32 & sqliters_codegen::consts::SQLITE_PREPARE_DONT_LOG == 0
+        {
             sqliters_types::log::log(e.extended_code, || format!("{} in \"{sql}\"", e.message));
         }
         result
@@ -10626,7 +10709,7 @@ impl Statement {
                         let (stand_in, _) = parse_one("EXPLAIN SELECT 1")?;
                         (stand_in, &sql[tail_ofs.min(sql.len())..])
                     }
-                    (cgen::CExplain::Unsupported, _, _) => return Err(e),
+                    (cgen::CExplain::Unsupported(why), _, _) => return Err(explain_not_ported(why)),
                 }
             }
         };
@@ -10760,7 +10843,7 @@ impl Statement {
         }
 
         // `EXPLAIN <stmt>`: C's listing (or C's compile error) when the port of C's code
-        // generator supports the statement; the core's own output otherwise.
+        // generator supports the statement; "not ported: EXPLAIN ..." otherwise (F1.11).
         let _ = cgen::take_c_temp_opened();
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
@@ -11146,6 +11229,7 @@ impl Statement {
             c_v1_retained_expiry_diagnostic: false,
             c_v1_app_aggregate_diagnostic: false,
             c_v1_write_exec_diagnostic: false,
+            prep_flags: 0,
             c_nested_write_diagnostic: false,
             c_nested_extended_codes: true,
             c_auth_memo: Arc::clone(&inner.c_auth_memo),
@@ -12072,6 +12156,7 @@ impl Statement {
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
+        let _prep_flags = cgen::PrepFlagsScope::enter(self.prep_flags);
         let mut tried = Vec::new();
         let shared = Arc::clone(&self.shared);
         let result = loop {
@@ -12806,7 +12891,7 @@ impl Statement {
             let expired_before_run = is_advisory_expired
                 || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
                 || !self.slot_cookies_changed(inner) && !late_drop_op_tx;
-            if self.mode == PrepareMode::V1 {
+            if self.mode == PrepareMode::V1 && (expired_before_run || late_drop_op_tx) {
                 // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
                 // SQLITE_SCHEMA, no statement runs)
                 self.c_v1_expired_before_run = expired_before_run;
@@ -12854,7 +12939,11 @@ impl Statement {
                 }
                 return Err(err);
             }
-            if let Err(e) = self.reprepare_in_open_tx(inner) {
+            // (a V1 statement that gets here met a changed schema cookie only: OP_Transaction
+            // returns SQLITE_SCHEMA when the program runs, it is not prepared again)
+            if self.mode != PrepareMode::V1
+                && let Err(e) = self.reprepare_in_open_tx(inner)
+            {
                 self.read_io_during_prepare = true;
                 self.lifecycle = StatementLifecycle::Halted {
                     last_error: Some(e.clone()),
@@ -14281,6 +14370,7 @@ impl Statement {
                     },
                 )
                 };
+                inner.runtime.stmt_timestamp_ms = prev_ts;
                 if self.c_prepared_default_cache.is_some() || self.c_prepared_auto_vacuum.is_some() { self.expired = true; }
                 if expire_self_only {
                     // OP_Expire with P1 set ran in C's program (sqlite3VdbeRunOnlyOnce, ATTACH)

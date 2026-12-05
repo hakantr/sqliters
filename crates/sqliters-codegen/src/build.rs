@@ -134,7 +134,9 @@ pub fn sqlite3_vdbe_make_ready(p: &mut Parse) -> Program {
     let unconditional = p.pending_expmask.take();
     p.v.expmask |= unconditional;
     p.v.smimask &= !unconditional;
-    let v = std::mem::take(&mut p.v);
+    let mut v = std::mem::take(&mut p.v);
+    // sqlite3VdbeSetSql(): p->prepFlags
+    v.prep_flags = p.prep_flags;
     v.make_ready(MakeReady {
         n_var: p.n_var,
         n_mem: p.n_mem,

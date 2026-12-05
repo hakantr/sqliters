@@ -1045,11 +1045,15 @@ fn blob_trigger_expiry_table_clear_vacuum_detach_and_drop_table() {
     blob_1.close().unwrap();
     blob_2.close().unwrap();
 
-    // 3. While `blob_drop` is actively open on `drop_me`, `DROP TABLE drop_me;` returns `ErrorCode::Locked`,
-    // and `ROLLBACK` invalidates open blobs permanently (`read_at` and `reopen` both return `Abort`).
+    // 3. While a blob handle is open on `drop_me`, `DROP TABLE drop_me;` returns `ErrorCode::Locked`.
+    // ROLLBACK without a schema change trips only WRITE cursors (btree.c:4504-4520
+    // sqlite3BtreeTripAllCursors(..., writeOnly)). A read-only handle's cursor is merely saved;
+    // sqlite3BtreePayloadChecked restores it and returns SQLITE_MOVED, and blobReadWriteRetry
+    // (vdbeblob.c:424-460) re-seeks the row, so the read succeeds. A writable handle's cursor is
+    // tripped and the read fails with SQLITE_ABORT.
     conn.execute("CREATE TABLE drop_me(id INTEGER PRIMARY KEY, b BLOB); INSERT INTO drop_me VALUES (1, X'11');")
         .unwrap();
-    let mut blob_drop = conn.blob_open("main", "drop_me", "b", 1, false).unwrap();
+    let blob_drop = conn.blob_open("main", "drop_me", "b", 1, false).unwrap();
     assert_eq!(
         conn.execute("DROP TABLE drop_me;").unwrap_err().code,
         ErrorCode::Locked
@@ -1058,14 +1062,24 @@ fn blob_trigger_expiry_table_clear_vacuum_detach_and_drop_table() {
     conn.execute("BEGIN; INSERT INTO drop_me VALUES (2, X'22'); ROLLBACK;")
         .unwrap();
     let mut buf1 = [0u8; 1];
+    blob_drop.read_at(&mut buf1, 0).unwrap();
+    assert_eq!(buf1, [0x11]);
     assert_eq!(
-        blob_drop.read_at(&mut buf1, 0).unwrap_err().code,
+        conn.execute("DROP TABLE drop_me;").unwrap_err().code,
+        ErrorCode::Locked
+    );
+    blob_drop.close().unwrap();
+
+    // Writable handle: the rollback trips its write cursor, the read aborts.
+    let blob_rw = conn.blob_open("main", "drop_me", "b", 1, true).unwrap();
+    conn.execute("BEGIN; INSERT INTO drop_me VALUES (3, X'33'); ROLLBACK;")
+        .unwrap();
+    assert_eq!(
+        blob_rw.read_at(&mut buf1, 0).unwrap_err().code,
         ErrorCode::Abort
     );
-    assert_eq!(blob_drop.reopen(1).unwrap_err().code, ErrorCode::Abort);
-    // Now that `blob_drop` has been invalidated and released its lease, `DROP TABLE drop_me;` succeeds!
+    blob_rw.close().unwrap();
     conn.execute("DROP TABLE drop_me;").unwrap();
-    blob_drop.close().unwrap();
 }
 
 #[test]

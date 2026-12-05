@@ -928,6 +928,63 @@ thread_local! {
     /// The prepare is the one whose program runs: sqlite3Pragma's file control
     /// (SQLITE_FCNTL_PRAGMA) belongs to it.
     static C_FILE_CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `prepFlags` of the sqlite3Prepare() in progress (`SQLITE_PREPARE_*`, with SAVESQL for
+    /// the v2/v3 interfaces): `make_db_from` hands them to the generator's `Db`.
+    static C_PREP_FLAGS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// `SQLITE_PREPARE_*` flags a virtual table module prepares its statements with
+    /// (`sqlite3_prepare_v3`), while one of its statements runs; 0: none given.
+    static C_MODULE_PREP_FLAGS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, the module statements run on this thread are prepared with `flags`.
+pub(crate) struct ModulePrepFlagsScope(u8);
+
+impl ModulePrepFlagsScope {
+    pub(crate) fn enter(flags: u32) -> Self {
+        let f = (flags & SQLITE_PREPARE_MASK_U32) as u8;
+        ModulePrepFlagsScope(C_MODULE_PREP_FLAGS.with(|c| c.replace(f)))
+    }
+}
+
+impl Drop for ModulePrepFlagsScope {
+    fn drop(&mut self) {
+        C_MODULE_PREP_FLAGS.with(|c| c.set(self.0));
+    }
+}
+
+const SQLITE_PREPARE_MASK_U32: u32 = sqliters_codegen::consts::SQLITE_PREPARE_MASK as u32;
+
+/// The `prepFlags` a module statement is prepared with: `SQLITE_PREPARE_SAVESQL` (v3) and the
+/// module's flags; 0 when the module gave none (the flags of the surrounding prepare apply).
+pub(crate) fn module_prep_flags() -> u8 {
+    match C_MODULE_PREP_FLAGS.with(std::cell::Cell::get) {
+        0 => 0,
+        f => f | sqliters_codegen::consts::SQLITE_PREPARE_SAVESQL as u8,
+    }
+}
+
+/// The `prepFlags` of the statement being prepared (or prepared again) on this thread.
+pub(crate) fn prep_flags() -> u8 {
+    C_PREP_FLAGS.with(std::cell::Cell::get)
+}
+
+/// While alive, every prepare on this thread runs with these `prepFlags` (prepare.c:757
+/// `sParse.prepFlags = prepFlags & 0xff`); restores the previous value.
+pub(crate) struct PrepFlagsScope(u8);
+
+impl PrepFlagsScope {
+    pub(crate) fn enter(flags: u8) -> Self {
+        PrepFlagsScope(C_PREP_FLAGS.with(|c| c.replace(flags)))
+    }
+}
+
+impl Drop for PrepFlagsScope {
+    fn drop(&mut self) {
+        C_PREP_FLAGS.with(|c| c.set(self.0));
+    }
 }
 
 /// [`c_prepare`] for a side effect of C's prepare only (the program is not used): the
@@ -976,7 +1033,7 @@ pub(crate) fn c_explain_bound(inner: &ConnectionInner, sql: &str, values: &[Valu
     match c_prepare_bound(inner, sql, values).0 {
         PrepareResult::Program(p) => CExplain::Program(Arc::new(*p)),
         PrepareResult::Error { code, message, offset } => CExplain::Error { code, message, offset },
-        PrepareResult::Unsupported(_) => CExplain::Unsupported,
+        PrepareResult::Unsupported(why) => CExplain::Unsupported(why),
     }
 }
 
@@ -1096,6 +1153,7 @@ pub(crate) fn nested_prepare_key(
     let ds = st.db_set;
     let mut h = KeyHasher(0);
     schema_generation.hash(&mut h);
+    module_prep_flags().hash(&mut h);
     ds.c_expire_seq().hash(&mut h);
     functions.function_generation().hash(&mut h);
     functions.test_internal_functions.hash(&mut h);
@@ -1656,6 +1714,7 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a CgenHost<'a>) -> Db<'a> {
 
 fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'a>) -> Db<'a> {
     let mut db = Db::new(host);
+    db.prep_flags = prep_flags();
     if host.functions.test_internal_functions {
         db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;
     }
@@ -1812,8 +1871,9 @@ pub(crate) enum CExplain {
     Program(Arc<Program>),
     /// The statement does not compile in C: Parse.rc, error message and byte offset.
     Error { code: i32, message: String, offset: i32 },
-    /// The generator does not support the statement yet: the core's old output is kept.
-    Unsupported,
+    /// The generator does not support the statement yet (the text names the first missing
+    /// piece): the statement fails with "not ported: EXPLAIN ...".
+    Unsupported(&'static str),
 }
 
 /// `EXPLAIN <stmt>`: C's program, C's compile error, or "not supported yet".
@@ -1836,7 +1896,7 @@ pub(crate) fn c_explain_tail(inner: &ConnectionInner, sql: &str) -> (CExplain, u
     let r = match r {
         PrepareResult::Program(p) => CExplain::Program(Arc::new(*p)),
         PrepareResult::Error { code, message, offset } => CExplain::Error { code, message, offset },
-        PrepareResult::Unsupported(_) => CExplain::Unsupported,
+        PrepareResult::Unsupported(why) => CExplain::Unsupported(why),
     };
     (r, tail, loaded)
 }
