@@ -2,6 +2,34 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 6. tur: C-46 (nFpDigit), Y-29 kalemleri, F2.2 artığı (kısmi)
+
+Taban `d9091937` (`tek-c-yolu`). Commit'ler: b3532349, 051597c3, abc481fb, 93a7b01f.
+
+## Yapılanlar
+- **C-46 kapandı** (b3532349): `db->nFpDigit` (main.c:3480/4905, vdbemem.c:131, printf.c:641). Port'ta `Mem`te db yok: bağlantı `enter()`'da `fp::set_fp_digits` ile kurar (metin kodlaması/uzunluk sınırı gibi), `fp::write_real_text` okur (üstel biçim eşiği `exp>digits-1`). `Connection::test_control_fp_digits`, tclsuite `sqlite3_test_control SQLITE_TESTCTRL_FP_DIGITS`, CLI `.testctrl fp_digits`. misc001.sql 110/120 geçti (misc001 3 hata -> 1: kalan testcase 420, "- incomplete input" eki, ayrı iş). fpconv1: 6 -> 6 çünkü 4.1-4.4 `ifcapable debug` + SQL işlevi `fpdecode()` (func.c:3348, SQLITE_DEBUG) ister; portta debug işlevleri (fpdecode, parseuri, oom) yok: sıradaki iş.
+- **tabfunc01-600** (051597c3): `Expr::InTable` `args` taşıyor (parse.y:1563); C CLI ile aynı (view, trigger, RENAME dahil). tabfunc01.test `remember` eklentisi (uzanti dalı) yüzünden burada koşmaz.
+- **btree ikili arama** (abc481fb): `page::c_table_probe` (idx=upr>>(1-biasRight), sonra (lwr+upr)>>1); insert.rs table_leaf_search ve find_table_interior_child_append_hint buna bağlandı (biasRight yalnız APPEND/preformat yolunda). Index tarafındaki okuma yolları (lib.rs 4199.., cursor.rs 2903/2956 lower-bound) dokunulmadı (ikinci yol, Faz 1'de silinecek). `btcursor::varint32/64` sayfa sonunu aşan baytları 0 okur (btreeParseCellPtr'de bitiş denetimi yok): pcacheleak-2.0 geçti.
+- **sqlite3_stmt_explain** (93a7b01f): `Statement::c_stmt_explain` + tclsuite komutu; C testfixture çıktısıyla aynı.
+- Tam `cargo test --workspace` BU TURDA KOŞULMADI (başlatıldı, yük altında bitmedi, durduruldu); koordinatör koşmalı. `-p sqliters-btree` 23/23 geçti; sqliters-core --lib yalnız ext özelliksiz derlemede fts5/rtree testleri düşüyor (tek başına anlamsız).
+- Doğrulama: `ref-g-2` (262 dosya: corrupt*, btree*, rowid*, insert*, incrblob*, fts5corrupt*, rtree*) d25'e göre hiçbir dosya kötüleşmedi; bitmeyenler (yük altında yavaş, kendim durdurdum): index5, tkt2686, vacuum3-6, vacuummem, fts5corrupt3 (tekrar koşulmalı).
+
+## Denendi, kapanmadı
+- corruptN-7.1..7.3: `PRAGMA writable_schema=RESET` yeni yüklemeden sonra ROLLBACK şemayı sıfırlamamalı (DBFLAG_SchemaChange RESET'te silinir, build.c:687). `schema_changed_in_tx=false` eklendi ama 7.x hâlâ düşüyor ("no such table: p1"): RESET'in sıfırladığı şema ROLLBACK'ten sonra yeniden yüklenmeli ama tx içi yükleme DDL'siz kopyayı tutmuyor; `txn.rs rollback_before_autocommit`/`c_note_explicit_ddl_rollback` yolunu izle.
+- corruptL-14.2: `ensure_schemas_loaded_for_prepare` düzeltmesi (EncodingFixed, kodlama denetimi satırlardan önce) yetmedi; `PRAGMA integrity_check`in şema yüklemesi başka yolda (ikinci dal, tx_state!=Open) olabilir; orada kodlama denetimi yok.
+- corruptN-4.2: iki indeks aynı kök sayfayı paylaşınca `REPLACE`: Rust `OP_Delete` (cursor 2, pc 39) `bc_delete` içinde CORRUPT veriyor; C IdxDelete sonrası öbür imleç kaydedilir (saveAllCursors), BtreeDelete CURSOR_SKIPNEXT/geri yükleme sonrası VALID değilse OK döner. Çoğaltma: scratch `n42.sql` (`.dbconfig defensive off`). C çıktısı 3|3|4 4|5|6 5|2|3.
+- corruptI-3.2 (bozuk yaprak nCell=84, INSERT): probe sırası değişikliği yetmedi.
+- incrblob3-7.2: tvfs xAccess her çağrıda şema çerezini artırır; C blob_open SQLITE_SCHEMA'yı yeniden dener ve sonunda "database schema has changed" verir; port blob açışı xAccess'e ve çerez denetimine gitmiyor.
+- spellfix-7.4.2.3.3/7.5.2.3.3: spellfix `uzanti` dalında; burada çoğaltılamadı. Çözüm yeri: `vdbe_host::run_module_program` hata dönüşünde `conflict_effect==Rollback` ise C'nin `sqlite3VdbeHalt` (RollbackAll + autoCommit=1) yapılmalı; `vtab.rs execute_sync_write` `sync_error` ile dış deyime taşıyor, sınanmadı.
+- JSON/printf LIMIT_LENGTH: kural bulundu. `sqlite3StrAccumEnlarge` (printf.c:1221): szNew=nChar+N+1 (+nChar ise ikiye katlanır), `>mxAlloc` ise TOOBIG; nAlloc = `sqlite3DbMallocSize` = lookaside yuvası (varsayılan 1200 bayt) olduğundan `.limit length 1000` iken 500+500 geçer, tek 1000 geçmez. Portta `printf.rs` MX_ALLOC sabit 1e9 ve sınır sonradan genel denetimle; C'yi taklit etmek için db sınırı + lookaside boyutu modellenmeli (lookaside sayacı gerekir). Düşük öncelik.
+- F2.2 kümesi (bPendingSchemaReset, aa20b91.. , 01c844d): yapılmadı; port şemaları SchemaInstanceId ile sayıyor, `sqlite3ResetOneSchema` ertelemesi (vdbeaux.c:3586, build.c:640) için "etkin deyim şemayı kullanıyor" bilgisi gerekiyor; schemareset.test ayrıca tryeval (Y-13) ister. `ensure_stmt_vtabs_connected` alanı f25-kabuk ile çakışır.
+- tabfunc01-1370, misc8 dbconfig_maindbname_icecube, decimal 8400: bakılmadı.
+
+## Kalan (öncelik)
+1. corruptN-4.2/7.x, corruptL-14.2, corruptI-3.2, incrblob3-7.2 (yukarıdaki ipuçları).
+2. `fpdecode()`/parseuri/oom debug işlevleri (fpconv1-4.x).
+3. spellfix nested ROLLBACK (uzanti birleşince), printf/json sınırı, F2.2 şema sıfırlama kümesi.
+
 # 5. tur: F2.11 (referans 9118365b -> bb144c77), F2.10 kalanı, fts5corrupt3
 
 Taban `9ad1d320` (`tek-c-yolu`). Yöntem aynı: her C değişikliği için C CLI/testfixture ile Rust karşılaştırıldı (C ikilisi bb144c77: `target/sqlite-ref/cbin/sqlite3`, `testfixture`). Test koşusu için scratchpad `ft/rr.sh c|rs <dosya>` (geçici dizinde, `--verbose`).
