@@ -1119,9 +1119,6 @@ pub(crate) struct WriteHost<'a, 'c> {
     /// The place in `ExecContext::savepoints` of the savepoint the running `OP_Savepoint`
     /// operates on (set by `savepoint_close`, read by `vtab_savepoint`).
     pub sp_pos: usize,
-    /// A statement that reads (a SELECT with virtual tables): `OP_Transaction` finds the read
-    /// transactions the core's read step began, as [`MachineHost`] does.
-    pub read_stmt: bool,
 }
 
 impl WriteHost<'_, '_> {
@@ -1593,19 +1590,6 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn begin_read_trans(&mut self, i_db: usize) -> Result<(u32, i32)> {
-        if self.read_stmt {
-            // (see MachineHost::begin_read_trans)
-            let open = self
-                .ctx
-                .db_set
-                .slot(DatabaseId(i_db))
-                .and_then(|s| s.btree.as_ref())
-                .is_some_and(|bt| bt.transaction_state() == TransactionState::Open);
-            if open {
-                return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
-            }
-            return self.meta_and_generation(i_db);
-        }
         // sqlite3BtreeBeginTrans(pBt, 0, &iMeta)
         self.ctx.ensure_read_db(DatabaseId(i_db), false)?;
         self.meta_and_generation(i_db)
@@ -2793,7 +2777,7 @@ fn with_write_host<R>(
             bt.pager_mut().set_mx_pgno(m);
         }
     }
-    let result = run(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false });
+    let result = run(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0 });
     for slot in ctx.db_set.slots_mut() {
         if let Some(bt) = slot.btree.as_mut() {
             bt.pager_mut().set_mx_pgno(u32::MAX);
@@ -2834,7 +2818,7 @@ pub(crate) fn run_nolock_pragma_program(
     vm.rewind();
     bind_machine_parameters(&mut vm, params, encoding);
     vm.trace_sql(sql);
-    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let mut rows = Vec::new();
     let r = loop {
         match vm.exec(&mut host) {
@@ -2866,7 +2850,7 @@ pub(crate) fn run_vacuum_program(
     vm.rewind();
     bind_machine_parameters(&mut vm, params, encoding);
     vm.trace_sql(sql);
-    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let r = loop {
         match vm.exec(&mut host) {
             Ok(true) => {}
@@ -3154,7 +3138,7 @@ fn run_module_program(
     for (index, value) in params.iter().enumerate() {
         vm.bind(index + 1, value);
     }
-    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
         while vm.exec(&mut host)? {
@@ -3204,7 +3188,7 @@ pub(crate) fn run_shadow_query(
     for (index, value) in params.iter().enumerate() {
         vm.bind(index + 1, value);
     }
-    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false };
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| {
         let mut rows = Vec::new();
         while vm.exec(&mut host)? {
@@ -3347,7 +3331,7 @@ pub(crate) fn step_parked_write(
 
 pub(crate) fn halt_parked_write(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
     let encoding = ctx.encoding();
-    vm.halt(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: false });
+    vm.halt(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0 });
     crate::txn::c_statement_halt(ctx);
 }
 
@@ -3367,7 +3351,7 @@ pub(crate) fn run_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe, start: bool,
         vm.trace_sql(sql);
     }
     let encoding = ctx.encoding();
-    let mut host = WriteHost { ctx, encoding, control: true, sp_pos: 0, read_stmt: false };
+    let mut host = WriteHost { ctx, encoding, control: true, sp_pos: 0 };
     let steps_before = vm.n_vm_step;
     let r = vm.exec(&mut host);
     host.ctx.progress.add_ops(vm.n_vm_step - steps_before);
@@ -3391,7 +3375,7 @@ pub(crate) fn halt_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
     let encoding = ctx.encoding();
     let read_only = vm.prog.read_only;
     {
-        let mut host = WriteHost { ctx, encoding, control: true, sp_pos: 0, read_stmt: false };
+        let mut host = WriteHost { ctx, encoding, control: true, sp_pos: 0 };
         vm.halt(&mut host);
     }
     let auto_commit = !*ctx.explicit_tx && !*ctx.implicit_savepoint_tx;
@@ -3447,7 +3431,7 @@ pub(crate) fn step(
         let mut expire_self_only = false;
         let result = inner.with_exec_ctx(shared, summary, &mut stmt_tx, &mut expire_self_only, |ctx| {
             let steps_before = vm.n_vm_step;
-            let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0, read_stmt: true };
+            let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
             let r = vm.exec(&mut host);
             host.ctx.progress.add_ops(vm.n_vm_step - steps_before);
             r

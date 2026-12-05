@@ -4414,15 +4414,6 @@ impl Connection {
                 inner.db_set.c_note_encoding_fixed();
                 if unloaded { inner.db_set.c_note_stats(false); }
             }
-            // C calls xConnect while compiling SELECT and ALTER's nested checks.
-            if matches!(st, Stmt::Select(_) | Stmt::AlterTable { .. }) {
-                let shared = &self.shared;
-                let _ = session.inner_mut().with_default_exec_ctx(
-                    shared,
-                    ActivitySummary::default(),
-                    |ctx| crate::vtab::ensure_stmt_vtabs_connected(ctx, &st),
-                );
-            }
         }
         let (r, _, _) = cgen::c_prepare(session.inner(), sql);
         // The preview's top-level PRAGMA effects must not leak
@@ -7874,7 +7865,10 @@ fn connect_vtab_misses(
         if tried.contains(&(i_db, table.clone())) || cgen::vtab_constructor_failed(i_db, &table) {
             continue;
         }
+        // (sqlite3_declare_vtab() runs the parser, which stops at a pending interrupt)
+        let interrupted = inner.default_interrupt_pending(shared);
         let res = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+            ctx.stmt_tx.interrupt_vtab_declaration = interrupted;
             crate::vtab::ensure_vtab_connected(ctx, DatabaseId(i_db), &table, true).map(|_| ())
         });
         if let Err(e) = res {
@@ -10119,7 +10113,6 @@ impl Statement {
     /// statement to the core (switch off, or something the generator / machine does not
     /// support yet).
     fn c_write_of(
-        shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
         stmt: Option<&Stmt>,
         raw_sql: &str,
@@ -10155,22 +10148,6 @@ impl Statement {
             return Ok(None);
         }
         let compile = |inner: &mut ConnectionInner| {
-            // C connects the virtual tables named by the statement during preparation.
-            if let Some(st) = stmt {
-                let connected = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
-                    crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
-                });
-                // (an allocation failure in a constructor is the prepare's error: the
-                // generator would find the table not connected and give up on the statement)
-                if let Err(e) = connected
-                    && e.code == ErrorCode::NoMem
-                {
-                    return (
-                        vdbe_host::WriteRoute::Error { code: ErrorCode::NoMem as i32, message: e.message, offset: -1 },
-                        false,
-                    );
-                }
-            }
             vdbe_host::machine_write_program(inner, stmt, raw_sql, bound_values)
         };
         let (mut route, mut loaded) = compile(inner);
@@ -10317,7 +10294,7 @@ impl Statement {
     ) -> Result<Self> {
         let result = if inner.default_interrupt_pending(shared) {
             cgen::c_prepare_while_interrupted(inner, sql)
-                .and_then(|connect| Self::compile_in_session(shared, inner, sql, mode, connect))
+                .and_then(|_deferred_connect| Self::compile_in_session(shared, inner, sql, mode))
         } else if let Some(ld) = inner.db_set.late_drop_cookie_ahead().cloned() {
             // Temporarily expose C's stale post-reload `pSchema` (`schema_cookie = C + 1` and
             // dropped column absent) for prepare, then restore the B-tree-consistent schema.
@@ -10344,7 +10321,7 @@ impl Statement {
                     saved = None;
                 }
             }
-            let first = Self::compile_in_session(shared, inner, sql, mode, false);
+            let first = Self::compile_in_session(shared, inner, sql, mode);
             if let Some(slot) = inner.db_set.slots_mut().get_mut(ld.db_idx)
                 && slot.schema_instance_id == ld.inst_id
             {
@@ -10375,12 +10352,12 @@ impl Statement {
                     // prepare.c `schemaIsValid` + `sqlite3LockAndPrepare`: on prepare error when
                     // the in-memory cookie differs from B-tree cookie, reset the stale schema and retry.
                     inner.db_set.clear_late_drop_cookie_ahead();
-                    Self::compile_in_session(shared, inner, sql, mode, false)
+                    Self::compile_in_session(shared, inner, sql, mode)
                 }
                 other => other,
             }
         } else {
-            match Self::compile_in_session(shared, inner, sql, mode, false) {
+            match Self::compile_in_session(shared, inner, sql, mode) {
                 // sqlite3Prepare(): "if( pParse->checkSchema && db->init.busy==0 ){
                 // schemaIsValid(pParse); }" - a schema another connection changed is reset
                 // (SQLITE_SCHEMA) and sqlite3LockAndPrepare() prepares the statement again
@@ -10388,7 +10365,7 @@ impl Statement {
                     && c_sets_check_schema(&e.message)
                     && inner.ensure_schemas_loaded_for_prepare(true)? =>
                 {
-                    Self::compile_in_session(shared, inner, sql, mode, false)
+                    Self::compile_in_session(shared, inner, sql, mode)
                 }
                 r => r,
             }
@@ -10520,7 +10497,6 @@ impl Statement {
         inner: &mut ConnectionInner,
         sql: &str,
         mode: PrepareMode,
-        interrupted_constructor: bool,
     ) -> Result<Self> {
         // `EXPLAIN <stmt>` that the core's parser rejects, while C's parser and code
         // generator (the port) handle it: the listing (or the error) is C's. The statement
@@ -10722,28 +10698,6 @@ impl Statement {
             inner.db_set.c_note_stats(false);
         }
 
-        // The parser probe reached a virtual table constructor. Connect it once here
-        // so declare_vtab sees the pending interrupt and errors bypass schema retry.
-        if interrupted_constructor
-            && let Some(ref st) = stmt_opt
-        {
-            inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
-                ctx.stmt_tx.interrupt_vtab_declaration = true;
-                crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
-            })?;
-        }
-
-        // The port of C's code generator reaches the virtual tables through the core's
-        // connected instances (C connects them while it prepares the statement): connect the
-        // ones an EXPLAIN names now. An error is the core's to report (try_compile below).
-        if !interrupted_constructor
-            && let Some(ref st @ Stmt::Explain { .. }) = stmt_opt
-        {
-            let _ = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
-                crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
-            });
-        }
-
         // `EXPLAIN <stmt>`: C's listing (or C's compile error) when the port of C's code
         // generator supports the statement; "not ported: EXPLAIN ..." otherwise (F1.11).
         let _ = cgen::take_c_temp_opened();
@@ -10781,7 +10735,7 @@ impl Statement {
 
         // Diagnostic switch SQLITERS_VDBE_EXEC: C's compile result of an INSERT / UPDATE /
         // DELETE / CREATE INDEX decides before the core's prepare (C's error is the error of the prepare).
-        let c_write = Self::c_write_of(shared, inner, stmt_opt.as_ref(), &raw_sql, None);
+        let c_write = Self::c_write_of(inner, stmt_opt.as_ref(), &raw_sql, None);
         if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
             let enc = inner.effective_encoding();
             inner.db_set.ensure_temp_open(enc, inner.writable_schema)?;
@@ -10806,13 +10760,6 @@ impl Statement {
         let try_compile =
             |inner: &mut ConnectionInner, stmt_opt: Option<Stmt>| -> Result<CompiledArtifacts> {
                 check_create_generated_column_errors(inner, stmt_opt.as_ref(), &raw_sql)?;
-                if !interrupted_constructor
-                    && let Some(ref st) = stmt_opt
-                {
-                    inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
-                        crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
-                    })?;
-                }
                 if c_compiled_write || c_compiled_other || matches!(stmt_opt, Some(Stmt::Select(_))) {
                     return Ok(c_program_artifacts(stmt_opt));
                 }
@@ -12115,16 +12062,10 @@ impl Statement {
                 Some(program) if program.read_only => (None, Some(program)),
                 program => (program, None),
             };
-            let shared = Arc::clone(&self.shared);
             let try_compile = |inner: &mut ConnectionInner,
                                parsed_stmt: &Option<Stmt>|
              -> Result<CompiledArtifacts> {
                 check_create_generated_column_errors(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-                if let Some(st) = parsed_stmt {
-                    inner.with_default_exec_ctx(&shared, ActivitySummary::default(), |ctx| {
-                        crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
-                    })?;
-                }
                 statement_not_prepared(parsed_stmt.clone())
             };
             let c_write = {
@@ -12133,7 +12074,7 @@ impl Statement {
                 let _ = cgen::take_c_rowest_clamped();
                 let res = match c_header_write {
                     Some(program) => Some(program),
-                    None => Self::c_write_of(&shared, inner, parsed_stmt.as_ref(), &self.raw_sql, bound_values)?,
+                    None => Self::c_write_of(inner, parsed_stmt.as_ref(), &self.raw_sql, bound_values)?,
                 };
                 if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
                     let enc = inner.effective_encoding();
@@ -12169,11 +12110,6 @@ impl Statement {
                 };
             let compiled = if c_compiled {
                 check_create_generated_column_errors(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-                if let Some(st) = &parsed_stmt {
-                    inner.with_default_exec_ctx(&shared, ActivitySummary::default(), |ctx| {
-                        crate::vtab::ensure_stmt_vtabs_connected(ctx, st)
-                    })?;
-                }
                 Ok(c_program_artifacts(parsed_stmt.clone()))
             } else {
                 try_compile(inner, &parsed_stmt)
