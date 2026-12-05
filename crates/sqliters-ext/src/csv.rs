@@ -70,11 +70,11 @@ impl CsvReader {
     }
 
     /// `csv_reader_open()`: returns whether it failed (the error is in `self.err`).
-    fn open(&mut self, filename: Option<&str>, data: Option<&str>) -> bool {
-        if let Some(name) = filename {
-            // (fopen() resolves a relative name against the working directory; the test
-            // harness keeps its own, see sqliters_vfs::set_thread_relative_base)
-            match std::fs::read(sqliters_vfs::rebase_relative(std::path::Path::new(name))) {
+    fn open(&mut self, filename: Option<&str>, path: Option<&std::path::Path>, data: Option<&str>) -> bool {
+        if let (Some(name), Some(path)) = (filename, path) {
+            // (fopen() resolves a relative name against the working directory; the host
+            // resolves it, see VTabHostContext::resolve_path)
+            match std::fs::read(path) {
                 Ok(bytes) => self.input = Some(bytes),
                 Err(_) => {
                     self.reset();
@@ -350,7 +350,8 @@ impl CsvModule {
             rdr.errmsg("must specify either filename= or data= but not both".to_owned());
             return fail(&rdr);
         }
-        if (n_col <= 0 || b_header == 1) && rdr.open(filename.as_deref(), data.as_deref()) {
+        let path = filename.as_deref().map(|f| ctx.resolve_path(std::path::Path::new(f)));
+        if (n_col <= 0 || b_header == 1) && rdr.open(filename.as_deref(), path.as_deref(), data.as_deref()) {
             return fail(&rdr);
         }
         let mut tab_cols = 0i64;
@@ -434,6 +435,7 @@ impl CsvModule {
         // use this vtab to exfiltrate sensitive data from other files in the filesystem.
         ctx.set_vtab_config(VTabConfigOption::DirectOnly)?;
         Ok(Box::new(CsvTable {
+            path,
             filename,
             data,
             i_start,
@@ -471,6 +473,8 @@ impl VirtualTableModule for CsvModule {
 /// `struct CsvTable`
 struct CsvTable {
     filename: Option<String>,
+    /// `filename` as resolved by the host
+    path: Option<std::path::PathBuf>,
     data: Option<String>,
     /// `iStart`: the offset of the data after the header line
     i_start: usize,
@@ -504,7 +508,7 @@ impl VirtualTable for CsvTable {
     /// `csvtabOpen()`
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
         let mut rdr = CsvReader::new();
-        if rdr.open(self.filename.as_deref(), self.data.as_deref()) {
+        if rdr.open(self.filename.as_deref(), self.path.as_deref(), self.data.as_deref()) {
             return Err(SqliteError::new(ErrorCode::Error, rdr.err));
         }
         Ok(Box::new(CsvCursor {

@@ -60,7 +60,6 @@ name = "sqliters-ext"
 version = "0.1.0"
 dependencies = [
  "sqliters-types",
- "sqliters-vfs",
 ]
 
 [[package]]

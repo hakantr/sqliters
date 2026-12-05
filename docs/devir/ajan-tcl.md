@@ -24,6 +24,11 @@ Yardımcı: `sqliters_vfs::rebase_relative` artık `pub` (uzantılar göreli dos
 Doğrulama: `tools/c-ref/run-all.sh rs ajan-tcl-N <liste>` ile testvfs kullanan 47 dosya + vtab/fts5 dosyaları koşuldu;
 d18'e göre hiçbir dosya kötüleşmedi (ayrıntı: `target/c-ref-runs/ajan-tcl-{1,2,4,5}/`, ana ağaçta).
 
+## Tur 3 (caa82160, 720c31d2)
+- caa82160 Y-11: `VTabHostContext::resolve_path` (types; core `rebase_relative` ile uygular), csv bunu kullanır; `sqliters-ext` artık `sqliters-vfs`'e bağlı değil. phase7_gate_1 ve test_acyclic_workspace_crate_dependency_graph geçiyor; csv01 469/469. (phase7_gate_2 fts5limits sayım farkı d19'dan beri var, bu işten bağımsız.)
+- 720c31d2 Y-12: `sys/{unix,macos,windows}.rs`, `fetch.rs`, `lib.rs` IOERR iletileri artık `ErrorCode::IoErr.as_str()` ("disk I/O error"), OS metni yok. 43 dosyalık testvfs/pager kümesi (label ajan-tcl-c-1) d19'a göre kötüleşmedi (ioerr3 162->177, multiplex2 8/8). walvfs (10/13 script-error: 3.2 memdebug, 4.0 "out of memory") bu değişiklik olmadan da aynı: entegrasyon tabanında var, memdebug ailesi. walfault 16 -> 221/227 (daha çok alt test koşuyor, C 6369).
+- Yapılmadı: quota (test_quota.c, 1965 satır; Tcl komutları quota_initialize/shutdown/set/file/fopen..., quota_callback/list/check; multiplex.rs gibi sarmalayıcı VFS olarak yazılmalı; quota.test + quota2.test), ext/misc statik uzantılar, `-mxpathname`, nolock/immutable. Sıra bu.
+
 ## Yarım iş
 Yok. Çalışma ağacı temiz, her şey commit'li.
 

@@ -14,4 +14,3 @@ test-diagnostics = []
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }
-sqliters-vfs = { path = "../sqliters-vfs" }

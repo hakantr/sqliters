@@ -354,7 +354,7 @@ pub(crate) fn set_posix_lock(
                 return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
             }
             _ => {
-                return Err(SqliteError::with_extended(fallback_ioerr, err.to_string()));
+                return Err(SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()));
             }
         }
     }
@@ -388,7 +388,7 @@ pub(crate) fn get_posix_lock_type(
         if err.raw_os_error() == Some(EINTR) {
             continue;
         }
-        return Err(SqliteError::with_extended(fallback_ioerr, err.to_string()));
+        return Err(SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()));
     }
 }
 
@@ -415,7 +415,7 @@ pub(crate) fn pread_until_eof(file: &File, buf: &mut [u8], offset: u64) -> Resul
             Err(e) => {
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_IOERR_READ,
-                    e.to_string(),
+                    ErrorCode::IoErr.as_str(),
                 ));
             }
         }
@@ -448,7 +448,7 @@ pub(crate) fn pwrite_all(file: &File, buf: &[u8], offset: u64, ioerr_code: i32) 
                 if e.raw_os_error() == Some(ENOSPC) {
                     return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
                 }
-                return Err(SqliteError::with_extended(ioerr_code, e.to_string()));
+                return Err(SqliteError::with_extended(ioerr_code, ErrorCode::IoErr.as_str()));
             }
         }
     }
@@ -473,7 +473,7 @@ pub(crate) fn ftruncate_fd(fd: RawFd, size: u64, ioerr_code: i32) -> Result<()> 
             Some(e) if e == ENOSPC => {
                 return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
             }
-            _ => return Err(SqliteError::with_extended(ioerr_code, err.to_string())),
+            _ => return Err(SqliteError::with_extended(ioerr_code, ErrorCode::IoErr.as_str())),
         }
     }
 }
@@ -502,7 +502,7 @@ pub(crate) fn sync_fd(file: &File, full: bool, data_only: bool) -> Result<()> {
             }
             return Err(SqliteError::with_extended(
                 extended::SQLITE_IOERR_FSYNC,
-                err.to_string(),
+                ErrorCode::IoErr.as_str(),
             ));
         }
     }
@@ -532,7 +532,7 @@ pub(crate) fn sync_directory(dir_path: &Path) -> Result<()> {
         }
         break Err(SqliteError::with_extended(
             extended::SQLITE_IOERR_DIR_FSYNC,
-            err.to_string(),
+            ErrorCode::IoErr.as_str(),
         ));
     };
     let close_res = close_file_fd(dir);
@@ -564,7 +564,7 @@ pub(crate) fn close_file_fd(file: File) -> Result<()> {
     }
     Err(SqliteError::with_extended(
         extended::SQLITE_IOERR_CLOSE,
-        err.to_string(),
+        ErrorCode::IoErr.as_str(),
     ))
 }
 
@@ -609,7 +609,7 @@ pub(crate) fn verify_local_filesystem_for_shm(fd: RawFd) -> Result<()> {
             }
             return Err(SqliteError::with_extended(
                 extended::SQLITE_IOERR_SHMOPEN,
-                err.to_string(),
+                ErrorCode::IoErr.as_str(),
             ));
         }
 
@@ -894,7 +894,7 @@ impl SysShmBacking {
             {
                 first_err = Some(SqliteError::with_extended(
                     extended::SQLITE_IOERR_DELETE,
-                    e.to_string(),
+                    ErrorCode::IoErr.as_str(),
                 ));
             }
 
@@ -949,7 +949,7 @@ fn copy_self_bytes(mut from: *const u8, mut output: &mut [u8]) -> Result<()> {
             if error.kind() == ErrorKind::Interrupted {
                 continue;
             }
-            return Err(SqliteError::with_extended(extended::SQLITE_IOERR_READ, error.to_string()));
+            return Err(SqliteError::with_extended(extended::SQLITE_IOERR_READ, ErrorCode::IoErr.as_str()));
         }
         let read = read as usize;
         if read == 0 || read > output.len() {
@@ -1114,7 +1114,7 @@ impl SysMapView {
 
         let ptr = backing.with_file(|file| {
             let meta = file.metadata().map_err(|e| {
-                SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, e.to_string())
+                SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, ErrorCode::IoErr.as_str())
             })?;
             if meta.len() < end_offset {
                 return Err(SqliteError::with_extended(
@@ -1148,7 +1148,7 @@ impl SysMapView {
                 let err = std::io::Error::last_os_error();
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_IOERR_SHMMAP,
-                    err.to_string(),
+                    ErrorCode::IoErr.as_str(),
                 ));
             }
             let nn = NonNull::new(raw.cast::<u8>()).ok_or_else(|| {
