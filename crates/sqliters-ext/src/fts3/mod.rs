@@ -1213,7 +1213,13 @@ impl Fts3Csr {
         self.e_search = e_search;
         if e_search != FTS3_DOCID_SEARCH && e_search != FTS3_FULLSCAN_SEARCH {
             let i_col = e_search - FTS3_FULLTEXT_SEARCH;
-            let q = value_text_bytes(p_cons.unwrap_or(&Value::Null));
+            // sqlite3_value_text() then a length of -1: the query ends at the first NUL
+            let q = value_text_bytes(p_cons.unwrap_or(&Value::Null)).map(|mut q| {
+                if let Some(i) = q.iter().position(|&c| c == 0) {
+                    q.truncate(i);
+                }
+                q
+            });
             self.lang = p_langid.map(|v| value_int64(v) as i32).unwrap_or(0);
             let tok = Arc::clone(&p.tokenizer);
             let n_col = p.az_column.len();
@@ -1286,6 +1292,8 @@ impl Fts3Csr {
             }
             let text = row.as_ref().and_then(|r| r.get(i + 1)).and_then(value_text_bytes);
             let Some(text) = text else { continue };
+            // sqlite3Fts3OpenTokenizer(pT, iLangid, zText, -1, &pTC): strlen
+            let text = text.split(|&c| c == 0).next().unwrap_or(&[]).to_vec();
             let mut cur = tokenizer.open(&text)?;
             if tokenizer.version() >= 1 {
                 cur.set_languageid(self.lang)?;
