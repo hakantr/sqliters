@@ -236,6 +236,7 @@ impl ColumnSchema {
             Value::Integer(i) => P4::Int64(i),
             Value::Real(r) => P4::Real(r),
             Value::Text(s) => P4::Str(s),
+            Value::RawText(b) => P4::Str(String::from_utf8_lossy(&b).into_owned()),
             Value::Blob(b) => P4::Blob(b),
         }
     }
@@ -1349,6 +1350,13 @@ impl Schema {
                 Some(Value::Blob(b)) => Some(String::from_utf8_lossy(b).into_owned()),
                 _ => None,
             };
+            // (sqlite3InitCallback gets argv[4] as a C string: the statement ends at a NUL)
+            let sql_opt = sql_opt.map(|mut t| {
+                if let Some(n) = t.find('\0') {
+                    t.truncate(n);
+                }
+                t
+            });
             // sqlite3GetUInt32(argv[3]): decimal digits only
             let root_valid = match &cols[3] {
                 Value::Integer(i) => u32::try_from(*i).is_ok(),
@@ -2036,7 +2044,7 @@ impl Schema {
                 Value::Text(s) => Some(s.clone()),
                 Value::Integer(i) => Some(i.to_string()),
                 Value::Real(f) => Some(Value::Real(*f).to_text_lossy()),
-                Value::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                Value::Blob(b) | Value::RawText(b) => Some(String::from_utf8_lossy(b).into_owned()),
             }
         };
         for [tbl_val, idx_val, stat_val] in rows {

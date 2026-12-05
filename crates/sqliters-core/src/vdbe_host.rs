@@ -1349,10 +1349,17 @@ impl WriteHost<'_, '_> {
         let step_res = (|| -> Result<()> {
             while inner_vm.exec(self)? {
                 let row = inner_vm.result_row();
-                let text = |i: usize| match row.get(i).map(Mem::to_value) {
-                    Some(Value::Null) | None => None,
-                    Some(Value::Text(t)) => Some(t),
-                    Some(v) => Some(v.to_text_lossy()),
+                // (sqlite3_exec hands the columns over as C strings: azVal[] ends at the first NUL)
+                let text = |i: usize| {
+                    let mut t = match row.get(i).map(Mem::to_value) {
+                        Some(Value::Null) | None => return None,
+                        Some(Value::Text(t)) => t,
+                        Some(v) => v.to_text_lossy(),
+                    };
+                    if let Some(n) = t.find('\0') {
+                        t.truncate(n);
+                    }
+                    Some(t)
                 };
                 rows.push(sqliters_codegen::build_tab::SchemaRow {
                     ty: text(0).unwrap_or_default(),
