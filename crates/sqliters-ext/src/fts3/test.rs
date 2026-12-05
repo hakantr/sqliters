@@ -7,7 +7,9 @@ use sqliters_types::{ErrorCode, Result, RuntimeValue, SqliteError, Value};
 
 use super::expr::*;
 use super::table::value_text_bytes;
-use super::tokenizer::{TokenizerRegistry, init_tokenizer};
+use std::sync::Arc;
+
+use super::tokenizer::{Token, Tokenizer, TokenizerCursor, TokenizerModule, TokenizerRegistry, init_tokenizer};
 
 fn err(msg: &str) -> SqliteError {
     SqliteError::new(ErrorCode::Error, msg)
@@ -204,4 +206,71 @@ fn nm_match_count(doc: &[Vec<u8>], phrases: &[NearPhrase], i_phrase: usize) -> i
 /// The counting of `fts3_near_match_cmd` (fts3_test.c:146): per-phrase match counts.
 pub fn fts3_near_match_counts(doc: &[Vec<u8>], phrases: &[NearPhrase]) -> Vec<i32> {
     (0..phrases.len()).map(|i| nm_match_count(doc, phrases, i)).collect()
+}
+
+/// `testTokenizerModule` (fts3_test.c:340-480): ASCII letters only, lower-cased unless the
+/// language id is odd; a language id of 100 or more is an error.
+struct TestTokenizerModule;
+struct TestTokenizer;
+struct TestTokenizerCursor {
+    input: Vec<u8>,
+    i_input: usize,
+    i_token: i32,
+    i_langid: i32,
+}
+
+impl TokenizerModule for TestTokenizerModule {
+    fn create(&self, _args: &[String]) -> Result<Arc<dyn Tokenizer>> {
+        Ok(Arc::new(TestTokenizer))
+    }
+}
+
+impl Tokenizer for TestTokenizer {
+    fn open(&self, input: &[u8]) -> Result<Box<dyn TokenizerCursor + '_>> {
+        Ok(Box::new(TestTokenizerCursor { input: input.to_vec(), i_input: 0, i_token: 0, i_langid: 0 }))
+    }
+    fn version(&self) -> i32 {
+        1
+    }
+}
+
+impl TokenizerCursor for TestTokenizerCursor {
+    /// `testTokenizerNext`
+    fn next(&mut self) -> Result<Option<Token>> {
+        let n = self.input.len();
+        let mut p = self.i_input;
+        while p < n && !self.input[p].is_ascii_alphabetic() {
+            p += 1;
+        }
+        if p == n {
+            return Ok(None);
+        }
+        let start = p;
+        while p < n && self.input[p].is_ascii_alphabetic() {
+            p += 1;
+        }
+        let text: Vec<u8> = if self.i_langid & 1 != 0 {
+            self.input[start..p].to_vec()
+        } else {
+            self.input[start..p].iter().map(|c| c.to_ascii_lowercase()).collect()
+        };
+        self.i_token += 1;
+        self.i_input = p;
+        Ok(Some(Token { text, start, end: p, position: self.i_token }))
+    }
+    /// `testTokenizerLanguage`
+    fn set_languageid(&mut self, langid: i32) -> Result<()> {
+        self.i_langid = langid;
+        if langid >= 100 {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        }
+        Ok(())
+    }
+}
+
+/// `fts3_test_tokenizer_cmd` (fts3_test.c:495): the blob of the pointer to the test module.
+pub fn fts3_test_tokenizer_blob() -> Vec<u8> {
+    static MODULE: std::sync::OnceLock<Arc<dyn TokenizerModule>> = std::sync::OnceLock::new();
+    let m = MODULE.get_or_init(|| Arc::new(TestTokenizerModule));
+    TokenizerRegistry::module_handle(m).to_vec()
 }

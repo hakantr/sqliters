@@ -496,6 +496,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("database_may_be_corrupt", "noop_zero"),
     ("sqlite3_fts3_may_be_corrupt", "fts3_may_be_corrupt"),
     ("fts3_test_varint", "fts3_test_varint"),
+    ("fts3_test_tokenizer", "fts3_test_tokenizer"),
+    ("sqlite3_drop_modules", "sqlite3_drop_modules"),
     ("read_fts3varint", "read_fts3varint"),
     ("make_fts3record", "make_fts3record"),
     ("install_fts3_rank_function", "install_fts3_rank_function"),
@@ -4488,6 +4490,26 @@ fn dispatch_host_builtin(
             }).map_err(|e| TclControl::Error(e.to_string()))?;
             Ok(String::new())
         }
+        // test1.c test_drop_modules: sqlite3_drop_modules DB ?NAME ...?
+        "sqlite3_drop_modules" => {
+            if args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            let keep: Vec<String> = args[1..].to_vec();
+            conn.drop_modules(if args.len() > 1 { Some(&keep) } else { None })
+                .map_err(|e| TclControl::Error(e.to_string()))?;
+            Ok(String::new())
+        }
+        // fts3_test.c fts3_test_tokenizer_cmd: the pointer to the test tokenizer module as a
+        // byte array
+        "fts3_test_tokenizer" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} \"")));
+            }
+            interp.last_result_is_bytearray = true;
+            Ok(sqliters_core::fts3_test_tokenizer_blob().into_iter().map(char::from).collect())
+        }
         // fts3_test.c fts3_test_varint_cmd
         "fts3_test_varint" => {
             let [arg] = args else {
@@ -7800,6 +7822,19 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
             None => None,
         };
         return Ok(i32::from(conn.db_config_enable_qpsg(set)).to_string());
+    }
+    if opt == "ENABLE_FTS3_TOKENIZER" || opt == "FTS3_TOKENIZER" {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_enable_fts3_tokenizer(set)).to_string());
     }
     if opt == "LEGACY_FILE_FORMAT" {
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;

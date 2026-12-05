@@ -54,7 +54,7 @@ pub use sqliters_ext::prefixes::prefix_length;
 #[doc(hidden)]
 #[cfg(feature = "test-diagnostics")]
 pub use sqliters_ext::FTS3_ENABLE_PARENTHESES;
-pub use sqliters_ext::{NearPhrase as Fts3NearPhrase, fts3_near_match_counts, fts3_test_varint};
+pub use sqliters_ext::{NearPhrase as Fts3NearPhrase, fts3_near_match_counts, fts3_test_tokenizer_blob, fts3_test_varint};
 pub use sqliters_ext::rtree::{
     RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo, RTreeWithin,
     rtree_geometry_argument, rtree_query_argument,
@@ -207,7 +207,19 @@ impl Drop for ActiveConnStackGuard {
 fn register_builtin_extension_functions(
     functions: &mut FunctionRegistry,
     fts5_aux: Arc<Fts5AuxRegistry>,
+    fts3_tokenizers: Arc<sqliters_ext::Fts3TokenizerRegistry>,
 ) {
+    // sqlite3Fts3InitHashTable (fts3_tokenizer.c:~220): fts3_tokenizer(name) and
+    // fts3_tokenizer(name, pointer), SQLITE_UTF8|SQLITE_DIRECTONLY
+    for n_arg in [1usize, 2] {
+        let reg = Arc::clone(&fts3_tokenizers);
+        functions.register_scalar_shared(
+            "fts3_tokenizer",
+            Some(n_arg),
+            FunctionFlags::DIRECTONLY,
+            Arc::new(move |args: &[RuntimeValue]| reg.tokenizer_function(args).map(RuntimeValue::plain)),
+        );
+    }
     // Register MATCH, FTS5 and R-Tree functions in openDatabase's order so
     // later application functions enter the same aFunc hash as in C.
     // `sqlite3_overload_function(db, "MATCH", 2)`: the MATCH operator on anything but a
@@ -4173,7 +4185,8 @@ impl Connection {
 
         let fts5_aux = db_set.vtab_registry().fts5_aux_registry();
         let mut functions = FunctionRegistry::default();
-        register_builtin_extension_functions(&mut functions, fts5_aux);
+        let fts3_tokenizers = db_set.vtab_registry().fts3_tokenizer_registry();
+        register_builtin_extension_functions(&mut functions, fts5_aux, fts3_tokenizers);
         functions.mark_builtin_init_complete();
 
         let inner = ConnectionInner {
@@ -4856,6 +4869,10 @@ impl Connection {
                 sqliters_ext::fts3_exprtest(&registry, rebalance, args)
             })?;
         }
+        let internal = Arc::clone(&registry);
+        self.create_scalar_function("fts3_tokenizer_internal_test", 0, FunctionFlags::DIRECTONLY, move |_args| {
+            Ok(RuntimeValue::plain(Value::Text(internal.internal_test().to_owned())))
+        })?;
         self.create_scalar_function("fts3_tokenizer_test", -1, FunctionFlags::NONE, move |args| {
             let toks = sqliters_ext::fts3_tokenizer_test_tokens(&registry, args)?;
             let mut out = String::new();
@@ -6583,6 +6600,25 @@ impl Connection {
         Ok(removed)
     }
 
+    /// `sqlite3_drop_modules(db, azNames)` (vtab.c:140): drops all virtual table modules except
+    /// those named in `keep` (compared case-sensitively, `strcmp`); `None` drops all.
+    pub fn drop_modules(&self, keep: Option<&[String]>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let names = inner.db_set.vtab_registry().module_names_in_hash_order();
+        for name in names {
+            if keep.is_some_and(|k| k.iter().any(|n| *n == name)) {
+                continue;
+            }
+            if inner.db_set.vtab_registry_mut().unregister_module(&name) {
+                inner.schema_generation += 1;
+                inner.v1_expire_generation += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Idiomatic alias for [`Connection::unregister_module`].
     pub fn remove_module(&self, name: &str) -> Result<bool> {
         self.unregister_module(name)
@@ -6666,6 +6702,25 @@ impl Connection {
             inner.db_set.c_expire_all();
         }
         inner.db_set.c_flags_toggled() & bit != 0
+    }
+
+    /// Queries (`None`) or sets `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER`; returns the new value.
+    pub fn db_config_enable_fts3_tokenizer(&self, enabled: Option<bool>) -> bool {
+        let Ok(mut session) = self.shared.enter() else {
+            return false;
+        };
+        let inner = session.inner_mut();
+        let reg = inner.db_set.vtab_registry().fts3_tokenizer_registry();
+        let cur = reg.db_config_enable_fts3_tokenizer(None);
+        match enabled {
+            // (sqlite3_db_config flag ops: "if( oldFlags!=db->flags ) sqlite3ExpirePreparedStatements(db, 0)")
+            Some(v) if v != cur => {
+                reg.db_config_enable_fts3_tokenizer(Some(v));
+                inner.db_set.c_expire_all();
+                v
+            }
+            _ => cur,
+        }
     }
 
     /// `sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER, db, zDbName, onOff, tnum)`.

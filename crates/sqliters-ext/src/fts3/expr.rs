@@ -30,6 +30,8 @@ pub(crate) struct PhraseToken {
     pub z: Vec<u8>,
     pub is_prefix: bool,
     pub b_first: bool,
+    /// `pDeferred`: index into `ExprTree::deferred`
+    pub deferred: Option<usize>,
 }
 
 /// `Fts3Doclist`
@@ -72,6 +74,8 @@ pub(crate) struct Fts3Expr {
     pub i_docid: i64,
     pub b_eof: bool,
     pub b_start: bool,
+    /// `bDeferred`: the expression is entirely deferred
+    pub b_deferred: bool,
     /// `aMI` (3 values per column), `iPhrase`
     pub a_mi: Option<Vec<u32>>,
     pub i_phrase: i32,
@@ -82,6 +86,23 @@ pub(crate) struct Fts3Expr {
 pub(crate) struct ExprTree {
     pub nodes: Vec<Fts3Expr>,
     pub root: Option<usize>,
+    /// `pCsr->pDeferred` (fts3_write.c `Fts3DeferredToken`)
+    pub deferred: Vec<DeferredToken>,
+    /// `pCsr->nRowAvg` and `pCsr->nDoc` (fts3EvalAverageDocsize)
+    pub n_row_avg: i32,
+    pub n_doc: i64,
+}
+
+/// `Fts3DeferredToken` (fts3_write.c:113)
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredToken {
+    /// the phrase node and the token of the phrase (`pToken`)
+    pub node: usize,
+    pub tok: usize,
+    /// the column the token must occur in
+    pub i_col: i32,
+    /// the doclist of the current row, assembled by `sqlite3Fts3CacheDeferredDoclists`
+    pub list: Option<super::table::PendingList>,
 }
 
 impl ExprTree {
