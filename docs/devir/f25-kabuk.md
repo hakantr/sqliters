@@ -95,3 +95,34 @@ crash* ve dosya-bayt cargo testleri.
 1. B (yukarıdaki plan).
 2. Madde C/D (engine.rs altyapısını taşıma; yönlendirme taklitlerinin kaldırılması).
 3. İsteğe bağlı: modül deyimi performansını (yukarıdaki kalem listesi) iyileştirmek.
+
+
+## Oturum 3 (4d6a1294, sonraki commit)
+
+Yapilanlar:
+- B (VACUUM) TAMAM: `crates/sqliters-core/src/vdbe_host/vacuum.rs` = `sqlite3RunVacuum` (vacuum.c:143-429) + `execSql`
+  (CRE/INS satirlari, SQLITE_SCHEMA yeniden hazirlama). Ic ice SQL: `ATTACH %Q AS vacuum_%016x`, `BEGIN`, CREATE TABLE/INDEX
+  (init.iDb = nDb), INSERT..SELECT (codegen xfer, DBFLAG_Vacuum/VacuumInto), view/trigger/vtab satirlari, aCopy meta,
+  `copy_pages_from` + `commit_for_vacuum` (VacuumFail::{Clean,LockRecoveryPending,Poison} korundu; pager degismedi),
+  temp slotunu kapatma, `c_clear_all_schemas`.
+  Durum: `DatabaseSet.vacuum: Option<VacuumState>` (flags_set/clear, m_db_flags, init_i_db, open_rw); `cgen::make_db_from`
+  uygular, `nested_prepare_key` hash'ler; codegen `Db.init_i_db`; build_tab.rs InitOne `saved_iDb` (prepare.c:157);
+  build.c:1387 DBFLAG_Vacuum denetimi (CREATE INDEX); vdbe OP_IdxInsert OPFLAG_PREFORMAT (RowCell+SeekEnd).
+  Eski `engine::run_vacuum`, `build_vacuum_image`, `xfer_copy*`, Xfer* tipleri silindi (~1250 satir).
+- Dogrulama: VACUUM / VACUUM INTO dosya baytlari C ile ayni (tablo+index+view+trigger+autoincrement); "vacuum" gecen 106 test
+  dosyasi d19 ile karsilastirildi (ajan-f25-c-v4): gerileme yok (vacuum3 3043->3067 alt test, MEMDEBUG script hatasi eskiden
+  var; pager1/pagerfault/speed* script hatalari testvfs/ortam kaynakli, bu dal tabaninda; backup_ioerr zaten timeout).
+  cargo test -p sqliters-core --lib: d19'daki 9 basarisizlik, yeni yok.
+- Gozlem (eskiden de vardi): vacuum3-ioerr op sayisi C'den fazla (Rust ~280, C ~248): ana db'nin gunlugune copy_pages_from
+  161 yerine ~279 sayfa yaziyor (sayfa boyutu 1024->4096 kopyasinda). Pager/backup tarafi; bellek-butcesi ajaniyla cakismamak icin
+  dokunulmadi.
+
+Kalan (oncelik):
+1. Y-10 (walfault-9): NOMEM ROLLBACK TO sonrasi islem acik kaliyor; C'de sqlite3VdbeHalt NOMEM'de sqlite3RollbackAll yapar.
+   Baslanmadi. Entegrasyon agacinda (bellek-butcesi enjeksiyonu orada) dogrulanmali.
+2. C/D: engine.rs altyapisinin tasinmasi (ExecContext, StmtTxTracker, QueryOutput, BusyPolicy, FkSuspects, islem/savepoint
+   yardimcilari, vtab_call_create, attach_func/detach_func) ve yonlendirme taklitlerinin kaldirilmasi. Baslanmadi. Teknik:
+   `cargo build` -> `deldead.py` dongusu (kalan 8 olu alan uyarisi engine.rs'te: VtabReadScan vb.).
+3. VACUUM: `Pager::copy_pages_from` journal sayfa sayisi (yukaridaki gozlem) ve `begin_exclusive` (C: BeginTrans(pMain,2)) yerine
+   su an `begin_write` kullaniliyor; ikisi de testlerde sorun cikarmadi.
+Arka plan kosusu kalmadi.
