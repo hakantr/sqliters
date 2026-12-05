@@ -1199,7 +1199,10 @@ impl VdbeSorter {
             self.i_memory += (n_req + 7) & !7;
         }
         self.list.push(record);
-        self.list_guards.push(guard);
+        if guard.bytes() != 0 {
+            // (aMemory mode: the records are part of `list.aMemory`, no share per record)
+            self.list_guards.push(guard);
+        }
         Ok(())
     }
 
