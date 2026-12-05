@@ -1285,7 +1285,9 @@ impl DatabaseSet {
         // generator's kept objects of both are loaded again
         for i in [i_db, 1] {
             if let Some(slot) = self.slots.get_mut(i) {
-                slot.note_c_schema_reset();
+                // (sqlite3ResetOneSchema(): the next sqlite3Init() reads the schema anew, so
+                // what C's tblHash and the loaded objects accumulated since is gone)
+                slot.c_clear_schema();
             }
         }
     }

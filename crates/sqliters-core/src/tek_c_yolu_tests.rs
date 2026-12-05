@@ -132,3 +132,31 @@ fn temp_table_does_not_hide_a_virtual_table_from_the_shadow_name_check() {
     let e = conn.execute("CREATE TABLE main.v_idx(a)").unwrap_err();
     assert_eq!(e.message, "object name reserved for internal use: v_idx");
 }
+
+/// sqlite3ResetOneSchema() (vdbe.c OP_Transaction, prepare.c schemaIsValid): when another
+/// connection changed the schema, C loads it again, so the next statements see the table hash
+/// as a fresh load of the file. `PRAGMA integrity_check` (pragma.c, aRoot from `pSchema->tblHash`)
+/// kept the hash order of the old load and missed the new table's root page ("Page 5: never
+/// used"; C gives "ok").
+#[test]
+fn schema_changed_by_another_connection_is_seen_by_table_hash_users() {
+    let path = std::env::temp_dir().join(format!("sqliters-stale-schema-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Connection::open(&path).unwrap();
+        for sql in [
+            "CREATE TABLE t1(x)",
+            "CREATE TABLE t2(x PRIMARY KEY)",
+            "INSERT INTO t2 VALUES(1)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        let db2 = Connection::open(&path).unwrap();
+        db2.execute("CREATE TABLE t3(x, y)").unwrap();
+        assert_eq!(rows_of(&db, "PRAGMA integrity_check"), "ok");
+        assert_eq!(rows_of(&db, "SELECT count(*) FROM pragma_table_list WHERE name='t3'"), "Integer(1)");
+        db2.execute("CREATE TABLE t4(x, y)").unwrap();
+        assert_eq!(rows_of(&db, "PRAGMA integrity_check"), "ok");
+    }
+    let _ = std::fs::remove_file(&path);
+}
