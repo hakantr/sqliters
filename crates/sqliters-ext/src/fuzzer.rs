@@ -46,7 +46,7 @@ enum RuleRef {
 fn merge_rules(rules: &mut [Rule], mut a: Option<usize>, mut b: Option<usize>) -> Option<usize> {
     let mut head: Option<usize> = None;
     let mut tail: Option<usize> = None;
-    let mut push = |rules: &mut [Rule], i: usize, head: &mut Option<usize>, tail: &mut Option<usize>| {
+    let push = |rules: &mut [Rule], i: usize, head: &mut Option<usize>, tail: &mut Option<usize>| {
         match *tail {
             Some(t) => rules[t].next = Some(i),
             None => *head = Some(i),
