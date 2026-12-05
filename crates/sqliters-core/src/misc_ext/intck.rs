@@ -299,8 +299,32 @@ impl Intck {
         let mut p_xinfo = self.prepare(
             db,
             &mprintf(
-                "SELECT group_concat(desc, '') FROM %Q.sqlite_schema s, pragma_index_xinfo(%Q, %Q) WHERE s.type='index' AND s.name=%Q",
+                // sqlite3intck.c:182 (C 247022b): one '0'/'1' (DESC) per key value: the indexed
+                // columns, then the rowid or every column of a WITHOUT ROWID primary key.
+                concat!(
+                    "WITH x AS (SELECT * FROM pragma_index_xinfo(%Q, %Q)) ",
+                    "SELECT group_concat(d, '') FROM (",
+                    "  SELECT x.desc AS d, 0 AS g, x.seqno AS o FROM x WHERE x.key",
+                    "  UNION ALL",
+                    "  SELECT '0', 1, 0 FROM x WHERE x.cid=-1",
+                    "  UNION ALL",
+                    "  SELECT k.desc, 1, k.seqno",
+                    "    FROM %Q.sqlite_schema s, pragma_index_list(s.tbl_name, %Q) l,",
+                    "         pragma_index_xinfo(l.name, %Q) k",
+                    "   WHERE s.type='table' AND s.name=(SELECT tbl_name FROM",
+                    "           %Q.sqlite_schema WHERE type='index' AND name=%Q)",
+                    "     AND l.origin='pk' AND k.key",
+                    "     AND NOT EXISTS(SELECT 1 FROM x WHERE x.cid=-1)",
+                    "  ORDER BY 2, 3",
+                    ") WHERE EXISTS(SELECT 1 FROM %Q.sqlite_schema",
+                    "               WHERE type='index' AND name=%Q)"
+                ),
                 &[
+                    Arg::Q(self.z_obj.as_deref()),
+                    Arg::Q(Some(&self.z_db)),
+                    Arg::Q(Some(&self.z_db)),
+                    Arg::Q(Some(&self.z_db)),
+                    Arg::Q(Some(&self.z_db)),
                     Arg::Q(Some(&self.z_db)),
                     Arg::Q(self.z_obj.as_deref()),
                     Arg::Q(Some(&self.z_db)),

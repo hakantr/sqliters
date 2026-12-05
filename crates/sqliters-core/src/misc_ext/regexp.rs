@@ -53,7 +53,13 @@ struct ReCompiled {
     mx_alloc: usize,
     n_alloc: usize,
     err: Option<&'static str>,
+    /// Current nesting depth of "(...)" (regexp.c `nDepth`, C 54728c3).
+    n_depth: u32,
 }
+
+/// regexp.c `RE_MAX_DEPTH`: maximum nesting depth of "(...)" in a pattern; bounds the
+/// recursion in `re_subcompile_re()` / `re_subcompile_string()`.
+const RE_MAX_DEPTH: u32 = 1000;
 
 /// `re_next_char()`: UTF-8 to code point; malformed sequences are U+FFFD.
 fn re_next_char(p: &mut ReInput<'_>) -> u32 {
@@ -408,7 +414,13 @@ impl Compiler<'_> {
                 }
                 0x28 => {
                     // '('
-                    if let Some(e) = self.subcompile_re() {
+                    if self.re.n_depth >= RE_MAX_DEPTH {
+                        return Some("REGEXP pattern nested too deep");
+                    }
+                    self.re.n_depth += 1;
+                    let z_err = self.subcompile_re();
+                    self.re.n_depth -= 1;
+                    if let Some(e) = z_err {
                         return Some(e);
                     }
                     if self.peek() != b')' {
@@ -611,6 +623,7 @@ fn re_compile(z_in: &[u8], mx_re: usize, no_case: bool) -> std::result::Result<R
         no_case,
         z_init: Vec::new(),
         mx_alloc: mx_re,
+        n_depth: 0,
         n_alloc: 0,
         err: None,
     };
