@@ -533,13 +533,42 @@ pub fn sqlite3_index_column_affinity(p: &mut Parse, idx: IndexId, i_col: i32) ->
 /// `P4_TABLE`; kept for completeness of the operand kinds.
 #[allow(dead_code)]
 fn p4_table(name: &str) -> P4 {
-    P4::Table(Arc::new(P4Table { name: name.to_owned() }))
+    P4::Table(Arc::new(P4Table { name: name.to_owned(), no_cols: false, pre: None }))
 }
 
 
 /// The P4_TABLE operand for a table (`OP_TypeCheck`).
 pub fn p4_table_of(p: &Parse, tab: TableId) -> P4 {
-    p4_table(&p.tab(tab).z_name)
+    let P4::Table(t) = p4_table(&p.tab(tab).z_name) else { unreachable!() };
+    if !sqliters_types::preupdate_hook_enabled() {
+        return P4::Table(t);
+    }
+    // SQLITE_ENABLE_PREUPDATE_HOOK: the pre-update functions read the columns of the Table.
+    let tb = p.tab(tab);
+    let pk = sqlite3_primary_key_index(p, tab);
+    let pk_cols = (!tb.has_rowid() && !pk.is_null())
+        .then(|| p.idx(pk).ai_column.iter().take(p.idx(pk).n_column as usize).map(|&c| i32::from(c)).collect());
+    let n_col = tb.a_col.len();
+    let mut defaults = Vec::with_capacity(n_col);
+    for i in 0..n_col {
+        let c = &tb.a_col[i];
+        defaults.push((c.i_dflt > 0 && tb.is_ordinary()).then(|| {
+            let e = crate::build_tab::sqlite3_column_expr(p, tab, i);
+            crate::build_tab::sqlite3_value_from_expr(p, e, c.affinity)
+        }));
+    }
+    P4::Table(Arc::new(P4Table {
+        name: t.name.clone(),
+        no_cols: false,
+        pre: Some(Arc::new(sqliters_types::PreUpdateTable {
+            n_col: n_col as i32,
+            i_pkey: i32::from(tb.i_p_key),
+            affinity: tb.a_col.iter().map(|c| c.affinity).collect(),
+            storage: (0..n_col as i32).map(|i| sqlite3_table_column_to_storage(tb, i)).collect(),
+            pk_cols,
+            defaults,
+        })),
+    }))
 }
 
 /// The P4_INDEX operand for an index (`OP_IdxDelete`).

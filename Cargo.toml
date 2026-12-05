@@ -52,6 +52,9 @@ fts5 = ["sqliters-core/fts5"]
 rtree = ["sqliters-core/rtree"]
 dbstat-vtab = ["sqliters-core/dbstat-vtab"]
 math-functions = ["sqliters-core/math-functions"]
+# SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION
+preupdate-hook = ["sqliters-core/preupdate-hook"]
+session = ["sqliters-core/session"]
 
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types" }

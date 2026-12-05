@@ -109,6 +109,8 @@ fn p4(f: &[&str], subs: &[Arc<SubProgram>], tokens: &[u64], cur: usize) -> Resul
         }
         "T" => P4::Table(Arc::new(P4Table {
             name: text(a.first().ok_or("missing table")?)?,
+            no_cols: false,
+            pre: None,
         })),
         "X" => P4::Index(Arc::new(P4Index {
             name: text(a.first().ok_or("missing index")?)?,

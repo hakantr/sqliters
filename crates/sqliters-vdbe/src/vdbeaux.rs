@@ -137,10 +137,17 @@ pub struct SubrtnSig {
 /// What a program needs to know about a table named by a `P4_TABLE` operand
 /// (`OP_Insert`, `OP_Delete`, `OP_TypeCheck`, `OP_VCheck`, …). Later code-generator steps
 /// extend this as the machine needs more of C's `Table`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct P4Table {
     /// `zName`
     pub name: String,
+    /// `aCol==0`: the stand-in `Table` analyze.c builds for `sqlite_stat1` under
+    /// SQLITE_ENABLE_PREUPDATE_HOOK (`nCol = 3`, no columns); the post-update hook does not
+    /// run for it (vdbe.c OP_Insert: "pTab->aCol==0")
+    pub no_cols: bool,
+    /// The columns of the `Table` the pre-update functions read (SQLITE_ENABLE_PREUPDATE_HOOK);
+    /// `None` when the feature is off.
+    pub pre: Option<Arc<sqliters_types::PreUpdateTable>>,
 }
 
 /// What a program needs to know about an index named by a `P4_INDEX` operand.

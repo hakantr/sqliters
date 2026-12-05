@@ -22,5 +22,9 @@ rtree = []
 dbstat-vtab = []
 math-functions = []
 
+# SQLITE_ENABLE_PREUPDATE_HOOK, SQLITE_ENABLE_SESSION (needs the pre-update hook)
+preupdate-hook = []
+session = ["preupdate-hook"]
+
 [lints]
 workspace = true

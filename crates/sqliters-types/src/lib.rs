@@ -43,6 +43,8 @@ pub mod limits;
 pub mod membudget;
 pub mod prng;
 pub mod record;
+pub mod preupdate;
+pub use preupdate::{PreUpdate, PreUpdateCallback, PreUpdateTable};
 pub mod log;
 pub mod runtime_api;
 #[cfg(feature = "test-diagnostics")]
@@ -53,7 +55,7 @@ pub mod vtab_api;
 
 pub use bitvec::Bitvec;
 pub use compile_options::{
-    SQLITE_REFERENCE_COMPILE_OPTIONS, compile_options, dbstat_vtab_enabled, fts3_enabled, fts3_parenthesis_option, fts3_tokenizer_option, fts5_enabled, math_functions_enabled, rtree_enabled, set_ext_options, set_fts3_options,
+    SQLITE_REFERENCE_COMPILE_OPTIONS, compile_options, dbstat_vtab_enabled, fts3_enabled, fts3_parenthesis_option, fts3_tokenizer_option, fts5_enabled, math_functions_enabled, rtree_enabled, set_ext_options, set_fts3_options, set_session_options, preupdate_hook_enabled, session_enabled,
     sqlite_compileoption_get, sqlite_compileoption_used,
 };
 pub use error::{ConflictResolutionEffect, ErrorCode, Result, SqliteError, extended};

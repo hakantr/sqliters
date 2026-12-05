@@ -1314,6 +1314,16 @@ pub fn sqlite3_generate_constraint_checks(
                     p.v.add_op2(OP_AddImm, reg_trig_cnt, 1); // incr trigger cnt
                     n_replace_trig += 1;
                 } else {
+                    if sqliters_types::preupdate_hook_enabled() {
+                        // This OP_Delete opcode fires the pre-update-hook only. It does not
+                        // modify the b-tree. It is more efficient to let the coming OP_Insert
+                        // replace the existing entry than it is to delete the existing entry
+                        // and then insert a new one.
+                        debug_assert!(p.tab(tab).has_rowid());
+                        p.v.add_op2(OP_Delete, i_data_cur, OPFLAG_ISNOOP);
+                        let p4 = p4_table_of(p, tab);
+                        p.v.append_p4(p4);
+                    }
                     if !all_idx.is_empty() {
                         sqlite3_multi_write(p);
                         sqlite3_generate_row_index_delete(p, tab, i_data_cur, i_idx_cur, None, -1);
@@ -1437,7 +1447,10 @@ pub fn sqlite3_generate_constraint_checks(
         // be fired if there is a conflict (5) No FK constraint counters need to be updated
         // if a conflict occurs.
         let is_first_and_only = ix == 0 && all_idx.len() == 1;
-        if is_first_and_only
+        // (not possible for ENABLE_PREUPDATE_HOOK builds, as the row must be explicitly
+        // deleted in order to ensure any pre-update hook is invoked)
+        if !sqliters_types::preupdate_hook_enabled()
+            && is_first_and_only
             && pk == idx
             && on_error == OE_Replace
             && ((p.db.flags & SQLITE_RecTriggers) == 0 || crate::trigger::sqlite3_triggers_exist(p, tab, TK_DELETE, ExprListId::NULL, None).is_empty())
@@ -1646,8 +1659,9 @@ pub fn sqlite3_complete_insertion(
         if p.idx(ix).is_primary_key() && !has_rowid {
             pik_flags |= OPFLAG_NCHANGE;
             pik_flags |= update_flags & OPFLAG_SAVEPOSITION;
-            // (codeWithoutRowidPreupdate: SQLITE_ENABLE_PREUPDATE_HOOK is not part of the
-            // build)
+            if update_flags == 0 {
+                code_without_rowid_preupdate(p, tab, i_idx_cur + i as i32, a_reg_idx[i]);
+            }
         }
         let n = if p.idx(ix).uniq_not_null { p.idx(ix).n_key_col } else { p.idx(ix).n_column } as i32;
         p.v.add_op4_int(OP_IdxInsert, i_idx_cur + i as i32, a_reg_idx[i], a_reg_idx[i] + 1, n);
@@ -1676,6 +1690,23 @@ pub fn sqlite3_complete_insertion(
         p.v.append_p4(p4);
     }
     p.v.change_p5(pik_flags as u16);
+}
+
+/// `codeWithoutRowidPreupdate()` (insert.c:2814): table pTab is a WITHOUT ROWID table that is
+/// being written to. The cursor number is iCur, and register regData contains the new record
+/// for the PK index. Adds code to invoke the pre-update hook, if one is registered.
+fn code_without_rowid_preupdate(p: &mut Parse, tab: TableId, i_cur: i32, reg_data: i32) {
+    if !sqliters_types::preupdate_hook_enabled() {
+        return;
+    }
+    let r = sqlite3_get_temp_reg(p);
+    debug_assert!(!p.tab(tab).has_rowid());
+    p.v.add_op2(OP_Integer, 0, r);
+    p.v.add_op3(OP_Insert, i_cur, reg_data, r);
+    let p4 = p4_table_of(p, tab);
+    p.v.change_p4(-1, p4);
+    p.v.change_p5(OPFLAG_ISNOOP as u16);
+    sqlite3_release_temp_reg(p, r);
 }
 
 /// `xferCompatibleIndex(pDest, pSrc)`: check to see if index pSrc is compatible as a source
@@ -1991,8 +2022,13 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
         } else {
             OPFLAG_NCHANGE | OPFLAG_LASTROWID | OPFLAG_APPEND | OPFLAG_PREFORMAT
         };
-        // (SQLITE_ENABLE_PREUPDATE_HOOK is not part of the build)
-        p.v.add_op3(OP_RowCell, i_dest, i_src, reg_rowid);
+        let mut ins_flags = ins_flags;
+        if sqliters_types::preupdate_hook_enabled() && !vacuum {
+            p.v.add_op3(OP_RowData, i_src, reg_data, 1);
+            ins_flags &= !OPFLAG_PREFORMAT;
+        } else {
+            p.v.add_op3(OP_RowCell, i_dest, i_src, reg_rowid);
+        }
         p.v.add_op3(OP_Insert, i_dest, reg_data, reg_rowid);
         if !vacuum {
             let p4 = p4_table_of(p, dest);
@@ -2034,7 +2070,9 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
         }
         if idx_ins_flags != (OPFLAG_USESEEKRESULT | OPFLAG_PREFORMAT) {
             p.v.add_op3(OP_RowData, i_src, reg_data, 1);
-            // (codeWithoutRowidPreupdate: not part of the build)
+            if !vacuum && !p.tab(dest).has_rowid() && p.idx(di).is_primary_key() {
+                code_without_rowid_preupdate(p, dest, i_dest, reg_data);
+            }
         }
         p.v.add_op2(OP_IdxInsert, i_dest, reg_data);
         p.v.change_p5((idx_ins_flags | OPFLAG_APPEND) as u16);

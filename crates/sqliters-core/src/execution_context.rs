@@ -1990,6 +1990,8 @@ pub struct MutationPipeline {
     trace_enabled: bool,
     events: Vec<MutationContext>,
     update_hook: Option<UpdateHookCallback>,
+    /// `db->xPreUpdateCallback` (SQLITE_ENABLE_PREUPDATE_HOOK)
+    preupdate_hook: Option<sqliters_types::PreUpdateCallback>,
 }
 
 impl std::fmt::Debug for MutationPipeline {
@@ -2012,6 +2014,25 @@ impl MutationPipeline {
     /// Sets or clears the connection `update_hook` (`sqlite3_update_hook`).
     pub fn set_update_hook(&mut self, hook: Option<UpdateHookCallback>) {
         self.update_hook = hook;
+    }
+
+    /// `sqlite3_preupdate_hook()` (main.c:2447): sets or clears the pre-update callback.
+    pub fn set_preupdate_hook(&mut self, hook: Option<sqliters_types::PreUpdateCallback>) {
+        self.preupdate_hook = hook;
+    }
+
+    /// `db->xPreUpdateCallback!=0`
+    #[inline]
+    pub fn has_preupdate_hook(&self) -> bool {
+        self.preupdate_hook.is_some()
+    }
+
+    /// `db->xPreUpdateCallback(db->pPreUpdateArg, db, op, zDb, zTbl, iKey1, iKey2)`
+    pub fn invoke_preupdate_hook(&mut self, db_name: &str, table: &str, pu: &sqliters_types::PreUpdate) -> Result<()> {
+        if let Some(cb) = self.preupdate_hook.as_mut() {
+            catch_infallible_callback_panic("preupdate_hook", || cb(pu, pu.op, db_name, table, pu.key1, pu.key2))?;
+        }
+        Ok(())
     }
 
     /// Returns `true` if a connection `update_hook` is currently registered.

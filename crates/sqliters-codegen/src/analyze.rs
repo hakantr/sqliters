@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
-use sqliters_vdbe::vdbeaux::{FuncDef, P4};
+use sqliters_vdbe::vdbeaux::{FuncDef, P4, P4Table};
 
 use crate::build::*;
 use crate::consts::*;
@@ -93,6 +93,8 @@ fn open_stat_table(
                         pf_big_q(Some(w))
                     ),
                 );
+            } else if sqliters_types::preupdate_hook_enabled() && p.db.x_preupdate_callback {
+                sqlite3_nested_parse(p, format!("DELETE FROM {}.{z_tab}", pf_big_q(Some(&z_db))));
             } else {
                 // The sqlite_stat[134] table already exists. Delete all rows.
                 p.v.add_op2(OP_Clear, a_root[i], i_db);
@@ -171,6 +173,22 @@ fn analyze_one_table(
             return;
         }
     }
+
+    // SQLITE_ENABLE_PREUPDATE_HOOK: "pStat1 = sqlite3DbMallocZero(...); zName = sqlite_stat1;
+    // nCol = 3; iPKey = -1" is the Table the OP_Inserts into sqlite_stat1 carry as P4_TABLE.
+    let stat1_p4: Option<P4> = (sqliters_types::preupdate_hook_enabled() && p.db.x_preupdate_callback)
+        .then(|| P4::Table(Arc::new(P4Table {
+            name: "sqlite_stat1".to_owned(),
+            no_cols: true,
+            pre: Some(Arc::new(sqliters_types::PreUpdateTable {
+                n_col: 3,
+                i_pkey: -1,
+                affinity: vec![0; 3],
+                storage: vec![0, 1, 2],
+                pk_cols: None,
+                defaults: vec![None; 3],
+            })),
+        })));
 
     // Establish a read-lock on the table at the shared-cache level. Open a read-only cursor
     // on the table. Also allocate a cursor number to use for scanning indexes (iIdxCur). No
@@ -358,6 +376,9 @@ fn analyze_one_table(
         p.v.add_op4(OP_MakeRecord, reg_tabname, 3, reg_temp, P4::Static("BBB"));
         p.v.add_op2(OP_NewRowid, i_stat_cur, reg_new_rowid);
         p.v.add_op3(OP_Insert, i_stat_cur, reg_temp, reg_new_rowid);
+        if let Some(p4) = stat1_p4.clone() {
+            p.v.change_p4(-1, p4);
+        }
         p.v.change_p5(OPFLAG_APPEND as u16);
 
         // End of analysis
@@ -375,6 +396,9 @@ fn analyze_one_table(
         p.v.add_op4(OP_MakeRecord, reg_tabname, 3, reg_temp, P4::Static("BBB"));
         p.v.add_op2(OP_NewRowid, i_stat_cur, reg_new_rowid);
         p.v.add_op3(OP_Insert, i_stat_cur, reg_temp, reg_new_rowid);
+        if let Some(p4) = stat1_p4.clone() {
+            p.v.change_p4(-1, p4);
+        }
         p.v.change_p5(OPFLAG_APPEND as u16);
         p.v.jump_here(j_zero_rows);
     }

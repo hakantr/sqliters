@@ -21,6 +21,9 @@ fts5 = ["sqliters-types/fts5"]
 rtree = ["sqliters-types/rtree"]
 dbstat-vtab = ["sqliters-types/dbstat-vtab"]
 math-functions = ["sqliters-types/math-functions"]
+# SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION
+preupdate-hook = ["sqliters-types/preupdate-hook"]
+session = ["sqliters-types/session"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

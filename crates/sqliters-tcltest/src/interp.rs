@@ -4424,10 +4424,12 @@ impl<'scope> TclInterp<'scope> {
             }
             return Ok(String::new());
         }
-        if let Some(ref host_rc) = self.host
-            && crate::harness::has_incrblob_channel(host_rc, chan)
+        if let Some(host_rc) = self.host.clone()
+            && crate::harness::has_incrblob_channel(&host_rc, chan)
         {
-            return crate::harness::incrblob_puts(host_rc, chan, msg, nonewline);
+            // (a blob write runs the pre-update hook, a Tcl script)
+            let _scope = crate::harness::enter_interp_scope(self);
+            return crate::harness::incrblob_puts(&host_rc, chan, msg, nonewline);
         }
         if let Some(ch) = self.channels.get_mut(chan) {
             let is_bin = ch.is_binary();

@@ -8,6 +8,7 @@ pub mod qrf;
 pub use cgen::{begin_best_index_memo, end_best_index_memo};
 pub mod backup;
 pub mod blob;
+pub mod session;
 pub(crate) mod attach;
 pub(crate) mod busy;
 pub(crate) mod cgen;
@@ -6024,6 +6025,18 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.mutation_pipeline.set_update_hook(hook);
+        Ok(())
+    }
+
+    /// `sqlite3_preupdate_hook()` (main.c:2447, SQLITE_ENABLE_PREUPDATE_HOOK): installs or clears
+    /// the pre-update callback. The callback receives the [`sqliters_types::PreUpdate`] whose
+    /// methods are `sqlite3_preupdate_old/new/count/depth/blobwrite()`, the operation, the
+    /// database and table names and the two keys.
+    pub fn preupdate_hook(&self, hook: Option<sqliters_types::PreUpdateCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.mutation_pipeline.set_preupdate_hook(hook);
         Ok(())
     }
 

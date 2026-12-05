@@ -111,6 +111,7 @@ struct DbCallbackMeta {
     disable_auth: usize,
     progress: String,
     update_hook: String,
+    preupdate_hook: String,
     commit_hook: String,
     rollback_hook: String,
     trace: String,
@@ -427,6 +428,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_bind_blob", "sqlite3_bind_blob"),
     ("sqlite3_bind_zeroblob", "sqlite3_bind_zeroblob"),
     ("sqlite3_bind_value_from_select", "sqlite3_bind_value_from_select"),
+    ("sqlite3_bind_value_from_preupdate", "sqlite3_bind_value_from_preupdate"),
     ("sqlite3_bind_text16", "sqlite3_bind_text16"),
     (
         "sqlite3_bind_parameter_count",
@@ -663,6 +665,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("or_opt", true),
     ("pager_pragmas", true),
     ("pragma", true),
+    ("preupdate", true),
     ("printf", true),
     ("progress", true),
     ("reindex", true),
@@ -670,6 +673,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("rowvalue", true),
     ("rtree", true),
     ("savepoint", true),
+    ("session", true),
     ("schema_pragmas", true),
     ("schema_version", true),
     ("subquery", true),
@@ -1802,7 +1806,9 @@ impl SqliteTestHost {
         sqliters_core::set_dbpage_vtab_enabled(true);
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
         sqliters_types::set_fts3_options(true, false, false, true);
-    sqliters_types::set_ext_options(true, true, true, true);
+        sqliters_types::set_ext_options(true, true, true, true);
+        // ... and with SQLITE_ENABLE_PREUPDATE_HOOK and SQLITE_ENABLE_SESSION.
+        sqliters_types::set_session_options(true, true);
         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
         sqliters_core::set_extra_schema_checks(true);
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
@@ -2324,25 +2330,32 @@ pub(crate) fn incrblob_puts(
     msg: &str,
     nonewline: bool,
 ) -> TclResult<String> {
-    let mut h = host.borrow_mut();
-    let Some(ch) = h.incrblobs.get_mut(chan_id) else {
-        return Err(TclControl::Error(format!(
-            "can not find channel named \"{chan_id}\""
-        )));
+    // (the channel is taken out of the table while the blob is written: the pre-update hook
+    // the write invokes runs a Tcl script that needs the host)
+    let mut ch = {
+        let mut h = host.borrow_mut();
+        let Some(ch) = h.incrblobs.get(chan_id) else {
+            return Err(TclControl::Error(format!(
+                "can not find channel named \"{chan_id}\""
+            )));
+        };
+        if !ch.writable {
+            // Tcl_WriteChars() on a channel created without TCL_WRITABLE
+            return Err(TclControl::Error(format!("channel \"{chan_id}\" wasn't opened for writing")));
+        }
+        h.incrblobs.remove(chan_id).expect("channel present")
     };
-    if !ch.writable {
-        // Tcl_WriteChars() on a channel created without TCL_WRITABLE
-        return Err(TclControl::Error(format!("channel \"{chan_id}\" wasn't opened for writing")));
-    }
     let mut raw: Vec<u8> = msg.chars().map(|c| (c as u32 & 0xff) as u8).collect();
     if !nonewline {
         raw.push(b'\n');
     }
-    ch.blob
-        .write_at(&raw, ch.pos)
-        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
-    ch.pos += raw.len();
-    ch.rbuf.clear();
+    let r = ch.blob.write_at(&raw, ch.pos);
+    if r.is_ok() {
+        ch.pos += raw.len();
+        ch.rbuf.clear();
+    }
+    host.borrow_mut().incrblobs.insert(chan_id.to_owned(), ch);
+    r.map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     Ok(String::new())
 }
 
@@ -3879,6 +3892,7 @@ fn dispatch_host_builtin(
         "sqlite3_bind_blob" => cmd_bind_scalar(host, "blob", args),
         "sqlite3_bind_zeroblob" => cmd_bind_scalar(host, "zeroblob", args),
         "sqlite3_bind_value_from_select" => cmd_bind_value_from_select(host, args),
+        "sqlite3_bind_value_from_preupdate" => cmd_bind_value_from_preupdate(host, args),
         "sqlite3_bind_text16" => cmd_bind_text16(host, args),
         "sqlite3_bind_parameter_count" => cmd_bind_param_count(host, args),
         "sqlite3_bind_parameter_name" => cmd_bind_param_name(host, args),
@@ -5377,6 +5391,7 @@ fn dispatch_db_method(
         "progress" => db_progress_cmd(host, db_name, db_id, &args[1..]),
         "authorizer" | "auth" => db_authorizer_cmd(host, db_name, db_id, &args[1..]),
         "update_hook" => db_update_hook_cmd(host, db_name, db_id, &args[1..]),
+        "preupdate" => db_preupdate_cmd(host, db_name, db_id, &args[1..]),
         "commit_hook" => db_commit_hook_cmd(host, db_name, db_id, &args[1..]),
         "rollback_hook" => db_rollback_hook_cmd(host, db_name, db_id, &args[1..]),
         "trace" => db_trace_cmd(host, db_name, db_id, &args[1..]),
@@ -9047,6 +9062,43 @@ fn cmd_bind_value_from_select(host: &SharedHost, args: &[String]) -> TclResult<S
     Ok(String::new())
 }
 
+/// test1.c test_bind_value_from_preupdate(): `sqlite3_bind_value_from_preupdate STMT N NEW|OLD
+/// IDX` binds the value sqlite3_preupdate_new()/_old() hands out to parameter N
+/// (sqlite3_bind_value()).
+fn cmd_bind_value_from_preupdate(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [id, n, which, bidx] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_bind_value_from_preupdate STMT N NEW|OLD IDX\"".to_owned(),
+        ));
+    };
+    if !matches!(host.borrow().stmts.get(id.as_str()), Some(StmtSlot::Present(_))) {
+        return Err(TclControl::Error(format!("invalid statement handle: {id}")));
+    }
+    let idx = parse_tcl_int(n.trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{n}\"")))?;
+    let bidx = parse_tcl_int(bidx.trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{bidx}\"")))?;
+    let r = CURRENT_PREUPDATE.with(|c| {
+        c.borrow().as_ref().map(|p| match which.as_bytes().first() {
+            Some(b'n') => p.new_value(bidx as i32),
+            _ => p.old(bidx as i32),
+        })
+    });
+    if !matches!(which.as_bytes().first(), Some(b'n' | b'o')) {
+        return Err(TclControl::Error(format!("expected new or old, got: {which}")));
+    }
+    let value = match r {
+        Some(Ok(v)) => v,
+        _ => Value::Null,
+    };
+    if idx > 0
+        && let Some(StmtSlot::Present(rec)) = host.borrow_mut().stmts.get_mut(id.as_str())
+    {
+        let _ = rec.stmt.bind(idx as usize, value);
+    }
+    Ok(String::new())
+}
+
 fn cmd_bind_param_count(host: &SharedHost, args: &[String]) -> TclResult<String> {
     if args.len() != 1 {
         return Err(TclControl::Error(
@@ -10035,6 +10087,96 @@ fn db_update_hook_cmd(
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
     Ok(prev)
+}
+
+thread_local! {
+    /// `db->pPreUpdate`: the context of the pre-update callback being run (tclsqlite.c
+    /// `preupdate old|new|count|depth` call `sqlite3_preupdate_*()` on it).
+    static CURRENT_PREUPDATE: RefCell<Option<sqliters_types::PreUpdate>> = const { RefCell::new(None) };
+}
+
+/// tclsqlite.c `$db preupdate hook|count|depth|new|old`
+fn db_preupdate_cmd(host: &SharedHost, db_name: &str, db_id: DbId, args: &[String]) -> TclResult<String> {
+    use sqliters_types::preupdate::{PREUPDATE_DELETE, PREUPDATE_INSERT};
+    let Some(sub) = args.first() else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{db_name} preupdate SUB-COMMAND ?ARGS?\"")));
+    };
+    let wrong = |m: &str| TclControl::Error(format!("wrong # args: should be \"{m}\""));
+    match sub.as_str() {
+        "count" => Ok(CURRENT_PREUPDATE.with(|c| c.borrow().as_ref().map_or(0, |p| p.count())).to_string()),
+        "depth" => {
+            if args.len() != 1 {
+                return Err(wrong(&format!("{db_name} preupdate depth")));
+            }
+            Ok(CURRENT_PREUPDATE.with(|c| c.borrow().as_ref().map_or(0, |p| p.depth())).to_string())
+        }
+        "hook" => {
+            if args.len() > 2 {
+                return Err(wrong(&format!("{db_name} preupdate hook ?SCRIPT?")));
+            }
+            let (conn, cb_meta) = {
+                let h = host.borrow();
+                let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
+                    return Err(TclControl::Error(format!("unknown db {db_name}")));
+                };
+                (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+            };
+            let prev = cb_meta.borrow().preupdate_hook.clone();
+            let Some(proc_arg) = args.get(1) else {
+                return Ok(prev);
+            };
+            if proc_arg.is_empty() {
+                cb_meta.borrow_mut().preupdate_hook.clear();
+                conn.preupdate_hook(None).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            } else {
+                cb_meta.borrow_mut().preupdate_hook = proc_arg.clone();
+                let proc_str = proc_arg.clone();
+                conn.preupdate_hook(Some(Box::new(move |pu, op, db_schema, tbl, key1, key2| {
+                    // DbPreUpdateHandler: azStr[(op-1)/9] = {"DELETE", "INSERT", "UPDATE"}
+                    let op_str = match op {
+                        PREUPDATE_DELETE => "DELETE",
+                        PREUPDATE_INSERT => "INSERT",
+                        _ => "UPDATE",
+                    };
+                    let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
+                    words.push(op_str.to_string());
+                    words.push(db_schema.to_string());
+                    words.push(tbl.to_string());
+                    words.push(key1.to_string());
+                    words.push(key2.to_string());
+                    let call_line = format_list(&words);
+                    let prev = CURRENT_PREUPDATE.with(|c| c.borrow_mut().replace(pu.clone()));
+                    let _ = eval_global_in_active_interp(&call_line);
+                    CURRENT_PREUPDATE.with(|c| *c.borrow_mut() = prev);
+                })))
+                .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            }
+            Ok(prev)
+        }
+        "new" | "old" => {
+            if args.len() != 2 {
+                return Err(wrong(&format!("{db_name} preupdate {} INDEX", sub)));
+            }
+            let Ok(idx) = args[1].trim().parse::<i32>() else {
+                return Err(TclControl::Error(format!("expected integer but got \"{}\"", args[1])));
+            };
+            let r = CURRENT_PREUPDATE.with(|c| match c.borrow().as_ref() {
+                None => Err(sqliters_types::SqliteError::new(
+                    sqliters_types::ErrorCode::Misuse,
+                    "bad parameter or other API misuse",
+                )),
+                Some(p) if sub == "old" => p.old(idx),
+                Some(p) => p.new_value(idx),
+            });
+            match r {
+                Ok(v) => Ok(value_to_tcl_str(&v, "")),
+                Err(e) => Err(TclControl::Error(e.message)),
+            }
+        }
+        _ => Err(TclControl::Error(format!(
+            "bad sub-command \"{sub}\": must be count, depth, hook, new, or old"
+        ))),
+    }
 }
 
 fn db_commit_hook_cmd(

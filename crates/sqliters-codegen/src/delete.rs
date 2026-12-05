@@ -250,7 +250,14 @@ fn delete_from_body(
     // "rcauth==SQLITE_OK": R-17228-37124, if the callback returns SQLITE_IGNORE for
     // SQLITE_DELETE the DELETE proceeds, but the truncate optimization is disabled and all
     // rows are deleted individually
-    if rcauth == SQLITE_OK && where_.is_null() && !b_complex && !p.tab(tab).is_virtual() {
+    // "&& db->xPreUpdateCallback==0" (SQLITE_ENABLE_PREUPDATE_HOOK): with a pre-update hook the
+    // rows are deleted one by one
+    if rcauth == SQLITE_OK
+        && where_.is_null()
+        && !b_complex
+        && !p.tab(tab).is_virtual()
+        && !(sqliters_types::preupdate_hook_enabled() && p.db.x_preupdate_callback)
+    {
         debug_assert!(!is_view);
         let (tnum, z_name, has_rowid) = {
             let t = p.tab(tab);
