@@ -9782,6 +9782,21 @@ impl Statement {
             .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask
     }
 
+    /// sqlite3_clear_bindings (vdbeapi.c, trunk 78793be): "if( (p->expmask&~p->smimask)!=0
+    /// || (p->smimask&maskSmallInt)!=0 ) p->expired = 1", `maskSmallInt` being the bindings
+    /// that hold the integer 0 or 1 before they are cleared.
+    fn clear_bindings_expires(&self) -> bool {
+        let expmask = self.c_bind_expmask();
+        let smimask = self.c_small_int_bind_mask;
+        let mut mask_small_int = 0u32;
+        for (i, v) in self.params.iter().enumerate() {
+            if matches!(v, Value::Integer(0 | 1)) {
+                mask_small_int |= Self::c_bind_mask_bit(i + 1);
+            }
+        }
+        (expmask & !smimask) != 0 || (smimask & mask_small_int) != 0
+    }
+
     fn c_bind_mask_bit(index_1_based: usize) -> u32 {
         if index_1_based >= 32 { 0x8000_0000 } else { 1 << (index_1_based - 1) }
     }
@@ -11785,7 +11800,7 @@ impl Statement {
     /// reset execution position, close cursors, or end active `ActivityTracker` leases.
     pub fn clear_bindings(&mut self) -> Result<()> {
         if self.can_fast_bind() {
-            if self.c_bind_expmask() != 0 { self.expired = true; }
+            if self.clear_bindings_expires() { self.expired = true; }
             self.params.fill(Value::Null);
             self.param_text_encodings.fill(None);
             self.param_zero.fill(0);
@@ -11794,7 +11809,7 @@ impl Statement {
         let shared = Arc::clone(&self.shared);
         let session = shared.enter()?;
         session.inner().ensure_usable()?;
-        if self.c_bind_expmask() != 0 { self.expired = true; }
+        if self.clear_bindings_expires() { self.expired = true; }
         self.params.fill(Value::Null);
         self.param_text_encodings.fill(None);
         self.param_zero.fill(0);
