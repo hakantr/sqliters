@@ -56,7 +56,7 @@ pub use sqliters_core::{
     CloseError, CollationCallback, CollationRegistry, ColumnSchema, CommitHookCallback, Connection,
     ConnectionOpenOptions, DbStatModule, DeclaredVTabSchema, ExecutionContext,
     FallibleCollationCallback, ForeignKeySchema, Fts5AuxRegistry, Fts5Module, Fts5VocabModule,
-    FunctionRegistry, GenerateSeriesModule, IndexSchema, InterruptHandle, JsonEachModule,
+    FunctionRegistry, IndexSchema, InterruptHandle, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, MutationContext, MutationOrigin,
     MutationPipeline, MutationRow, PragmaVTabModule, PrepareMode, ProgressCallback,
     SQLITE_PREPARE_DONT_LOG, SQLITE_PREPARE_FROM_DDL, SQLITE_PREPARE_NORMALIZE, SQLITE_PREPARE_NO_VTAB,
@@ -66,6 +66,8 @@ pub use sqliters_core::{
     TraceHookCallback, TriggerEventKind, TriggerSchema, UpdateHookCallback, UpdateHookEvent,
     VTabInstanceKey, VTabRegistry, VirtualTableDef, WindowAggregateInstance, WindowFunctionDef,
 };
+#[cfg(feature = "ext-series")]
+pub use sqliters_core::GenerateSeriesModule;
 pub use sqliters_pager::{
     AutoVacuumMode, DatabaseHeader, JournalMode, LockingMode, WalCheckpointMode,
     WalCheckpointResult,

@@ -5955,6 +5955,8 @@ pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<
         Ok(value) if value.bytearray || name.starts_with('@') => {
             Value::Blob(value.text.chars().map(|ch| ch as u8).collect())
         }
+        // (a pure string object, see `TclScalar::pure_str`, is bound as TEXT)
+        Ok(value) if value.pure_str => Value::Text(value.text),
         Ok(value) => tcl_string_to_sqlite_value(&value.text),
         Err(_) => Value::Null,
     })
@@ -11432,7 +11434,7 @@ impl Drop for TclFunctionDestructor {
             if let Ok(text) = interp.eval(&self.0) {
                 FUNCTION_DESTRUCTOR_RESULTS.with(|stack| {
                     if let Some(slot) = stack.borrow_mut().last_mut() {
-                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false });
+                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false, pure_str: false });
                     }
                 });
             }
@@ -12365,6 +12367,7 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
             text: bytes.iter().copied().map(char::from).collect(),
             bytearray: true,
             canonical_list: false,
+            pure_str: false,
         }
     } else if let Value::RawText(bytes) = value {
         // A TEXT value whose bytes are not valid UTF-8: Tcl keeps them in a string object, and
@@ -12372,7 +12375,7 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
         // for them, as for a byte array; the text is remembered so that binding it gives TEXT.
         let text: String = bytes.iter().copied().map(char::from).collect();
         RAW_TEXT_REPS.with(|r| r.borrow_mut().insert(text.clone()));
-        TclScalar { text, bytearray: true, canonical_list: false }
+        TclScalar { text, bytearray: true, canonical_list: false, pure_str: false }
     } else {
         value_to_tcl_str(value, nullvalue).into()
     }

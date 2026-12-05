@@ -11,6 +11,14 @@ workspace = true
 
 [features]
 test-diagnostics = []
+# ext/misc extensions (docs/OZELLIKLER.md section 2.2): not part of the C library; the shell and the
+# testfixture register them, so the front-ends switch them on.
+ext-series = []
+ext-csv = []
+ext-closure = []
+ext-explain = []
+ext-fuzzer = []
+ext-prefixes = []
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

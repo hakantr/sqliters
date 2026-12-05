@@ -55,6 +55,32 @@ math-functions = ["sqliters-core/math-functions"]
 # SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION
 preupdate-hook = ["sqliters-core/preupdate-hook"]
 session = ["sqliters-core/session"]
+# ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
+ext-decimal = ["sqliters-core/ext-decimal"]
+ext-ieee754 = ["sqliters-core/ext-ieee754"]
+ext-regexp = ["sqliters-core/ext-regexp"]
+ext-basexx = ["sqliters-core/ext-basexx"]
+ext-sha = ["sqliters-core/ext-sha"]
+ext-stmtrand = ["sqliters-core/ext-stmtrand"]
+ext-intck = ["sqliters-core/ext-intck"]
+ext-diskused = ["sqliters-core/ext-diskused"]
+ext-totype = ["sqliters-core/ext-totype"]
+ext-optname = ["sqliters-core/ext-optname"]
+ext-dbdata = ["sqliters-core/ext-dbdata"]
+ext-recover = ["sqliters-core/ext-recover"]
+ext-unionvtab = ["sqliters-core/ext-unionvtab"]
+ext-amatch = ["sqliters-core/ext-amatch"]
+ext-nextchar = ["sqliters-core/ext-nextchar"]
+ext-spellfix = ["sqliters-core/ext-spellfix"]
+ext-tryeval = ["sqliters-core/ext-tryeval"]
+ext-remember = ["sqliters-core/ext-remember"]
+ext-fileio = ["sqliters-core/ext-fileio"]
+ext-series = ["sqliters-core/ext-series"]
+ext-csv = ["sqliters-core/ext-csv"]
+ext-closure = ["sqliters-core/ext-closure"]
+ext-explain = ["sqliters-core/ext-explain"]
+ext-fuzzer = ["sqliters-core/ext-fuzzer"]
+ext-prefixes = ["sqliters-core/ext-prefixes"]
 
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types" }
@@ -70,7 +96,7 @@ sqliters-core = { path = "crates/sqliters-core" }
 sqliters-tcltest = { path = "crates/sqliters-tcltest" }
 # The integration tests run against the library with the options of the reference test fixture
 # that this crate has (docs/OZELLIKLER.md): FTS5, R-Tree, DBSTAT and the math functions.
-sqliters-core = { path = "crates/sqliters-core", features = ["fts5", "rtree", "dbstat-vtab", "math-functions"] }
+sqliters-core = { path = "crates/sqliters-core", features = ["fts5", "rtree", "dbstat-vtab", "math-functions", "ext-series"] }
 
 [profile.test]
 opt-level = 2

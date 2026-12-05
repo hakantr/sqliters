@@ -326,6 +326,7 @@ impl ScopedTclCommand for AuxiliaryCommand<'_, '_> {
                     text: text.clone(),
                     bytearray: types.get(1).copied().unwrap_or(false),
                     canonical_list: false,
+                    pure_str: false,
                 };
                 self.context.set_auxdata(Box::new(value));
                 Ok(String::new())

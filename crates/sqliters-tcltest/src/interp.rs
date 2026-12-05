@@ -49,11 +49,15 @@ pub(crate) struct TclScalar {
     /// `text` is a canonical list that `lappend` built (`format_list` of its own elements):
     /// appending to it does not need the list parsed again.
     pub(crate) canonical_list: bool,
+    /// The value is a string object that a string command built (`[string range ...]`): it has
+    /// no numeric internal representation, so dbPrepareAndBind (tclsqlite.c:1498-1545) binds a
+    /// `$var` holding it as TEXT even when it looks like a number.
+    pub(crate) pure_str: bool,
 }
 
 impl From<String> for TclScalar {
     fn from(text: String) -> Self {
-        Self { text, bytearray: false, canonical_list: false }
+        Self { text, bytearray: false, canonical_list: false, pure_str: false }
     }
 }
 
@@ -497,6 +501,9 @@ pub struct TclInterp<'scope> {
     /// in C Tcl (results of `expr` / `incr`, numeric SQL arguments), with `true` for a double.
     /// tclSqlFunc types the result by that representation, so other strings are TEXT.
     pub numeric_reps: Option<std::collections::HashMap<String, bool>>,
+    /// The value of the `set VAR [string ...]` being dispatched is a pure string object
+    /// (`TclScalar::pure_str`).
+    next_set_pure: bool,
     /// Variables whose value is still the literal object of a `set VAR LITERAL` command, by
     /// (frame, name): Tcl shares literal objects, so reading such a value as an integer
     /// (`incr`) gives every later use of that literal an integer representation.
@@ -560,6 +567,7 @@ impl<'scope> TclInterp<'scope> {
             discard_next_eval: false,
             discard_result: false,
             numeric_reps: None,
+            next_set_pure: false,
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
             result_literal: None,
@@ -678,6 +686,7 @@ impl<'scope> TclInterp<'scope> {
             discard_next_eval: false,
             discard_result: false,
             numeric_reps: None,
+            next_set_pure: false,
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
             result_literal: None,
@@ -1111,6 +1120,7 @@ impl<'scope> TclInterp<'scope> {
             let mut words: Vec<String> = Vec::new();
             let mut bytearrays = Vec::new();
             let mut last_word_literal = false;
+            let mut last_word_pure_string = false;
             while i < len {
                 // Skip horizontal whitespace (and backslash-newline)
                 while i < len {
@@ -1153,6 +1163,8 @@ impl<'scope> TclInterp<'scope> {
                     bytearrays.push(bytearray);
                 }
                 last_word_literal = literal_word && !expand;
+                last_word_pure_string = !expand
+                    && script.get(word_start..next_i).is_some_and(is_string_command_substitution);
             }
 
             if !words.is_empty() {
@@ -1172,7 +1184,9 @@ impl<'scope> TclInterp<'scope> {
                 // (the result of a command that is not the last of the script, or of the last
                 // one of a loop body, is dropped: `append` need not build it)
                 self.discard_result = body_discards || script_has_more_commands(bytes, i);
+                self.next_set_pure = words.len() == 3 && words[0] == "set" && last_word_pure_string;
                 let dispatched = self.dispatch_command_with_types(&words, &bytearrays);
+                self.next_set_pure = false;
                 self.discard_result = false;
                 last_result = dispatched?;
                 // (these commands return a new string object: a numeric representation another
@@ -1694,6 +1708,7 @@ impl<'scope> TclInterp<'scope> {
                 text: val,
                 bytearray: bytearrays.get(i).copied().unwrap_or(false),
                 canonical_list: false,
+                pure_str: false,
             }));
         }
 
@@ -1739,12 +1754,14 @@ impl<'scope> TclInterp<'scope> {
     // -------------------------------------------------------------------------
 
     fn cmd_set(&mut self, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
+        let pure_str = std::mem::take(&mut self.next_set_pure);
         let value = match args {
             [name] => self.get_scalar(name),
             [name, text] => self.set_scalar(name, TclScalar {
                 text: text.clone(),
                 bytearray: bytearrays.get(1).copied().unwrap_or(false),
                 canonical_list: false,
+                pure_str,
             }),
             _ => return Err(TclControl::Error(
                 "wrong # args: should be \"set varName ?newValue?\"".to_string(),
@@ -1867,7 +1884,7 @@ impl<'scope> TclInterp<'scope> {
             }
             Err(_) => format_list(&args[1..]),
         };
-        self.set_scalar(&args[0], TclScalar { text: formatted, bytearray: false, canonical_list: true })
+        self.set_scalar(&args[0], TclScalar { text: formatted, bytearray: false, canonical_list: true, pure_str: false })
             .map(|value| value.text)
             .map_err(TclControl::Error)
     }
@@ -2382,7 +2399,7 @@ impl<'scope> TclInterp<'scope> {
             && !var_name.is_empty()
         {
             let bytearray = matches!(code, 0 | 2) && self.last_result_is_bytearray;
-            self.set_scalar(var_name, TclScalar { text: val, bytearray, canonical_list: false })
+            self.set_scalar(var_name, TclScalar { text: val, bytearray, canonical_list: false, pure_str: false })
                 .map_err(TclControl::Error)?;
         }
         self.last_result_is_bytearray = false;
@@ -6237,4 +6254,30 @@ fn script_has_more_commands(bytes: &[u8], mut i: usize) -> bool {
         }
         return i < len;
     }
+}
+
+/// `raw` is exactly one `[string SUBCOMMAND ...]` substitution whose result is a new string
+/// object (a string command that returns a number, such as `string length`, is not).
+fn is_string_command_substitution(raw: &str) -> bool {
+    let Some(inner) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else { return false };
+    let mut depth = 0i32;
+    for b in inner.bytes() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    let mut words = inner.split_whitespace();
+    words.next() == Some("string")
+        && words.next().is_some_and(|sub| matches!(sub, "range" | "index" | "tolower" | "toupper"
+            | "totitle" | "trim" | "trimleft" | "trimright" | "map" | "repeat" | "reverse" | "replace" | "cat"))
 }
