@@ -261,11 +261,13 @@ fn is_like_or_glob(p: &mut Parse, e: ExprId, pp_prefix: &mut ExprId, pis_complet
     // using a different encoding.
     let mut cnt: usize = 0;
     let mut c;
+    let mut i_last: usize = 0; // Offset of the last character in the prefix (34975cd)
     loop {
         c = at(cnt);
         if c == 0 || c == wc[0] || c == wc[1] || c == wc[2] {
             break;
         }
+        let i_this = cnt;
         cnt += 1;
         if c == wc[3] && at(cnt) > 0 && at(cnt) < 0x80 {
             cnt += 1;
@@ -285,6 +287,15 @@ fn is_like_or_glob(p: &mut Parse, e: ExprId, pp_prefix: &mut ExprId, pis_complet
                 cnt = next;
             }
         }
+        i_last = i_this;
+    }
+
+    // In UTF16BE, do not let the prefix end with U+007F, escaped or not. Incrementing it for the
+    // upper bound yields a 0x80 byte, which the conversion to UTF16BE merges into any preceding
+    // multi-byte character, giving an upper bound that is far too large (34975cd).
+    if cnt > 0 && at(cnt - 1) == 0x7f && p.enc() == sqliters_vdbe::vdbeaux::SQLITE_UTF16BE {
+        cnt = i_last;
+        c = at(cnt);
     }
 
     // The optimization is possible only if (1) the pattern does not begin with a wildcard
