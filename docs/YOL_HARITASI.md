@@ -218,7 +218,10 @@ Değişen satır sayısıyla `src/` dosyaları:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
 - [ ] F2.2 VDBE: `vdbe.c` 216, `vdbeaux.c` 176, `vdbeblob.c` 104, `vdbemem.c` 96, `vdbeapi.c`, `vdbesort.c`, `vdbevtab.c`, `vdbeInt.h`
-- [ ] F2.3 Depolama: `btree.c` 116, `wal.c` 88, `pager.c`, `pcache1.c`, `memdb.c`, `os_unix.c`, `backup.c`, `btmutex.c`, `vacuum.c`
+- [x] F2.3 Depolama: `btree.c` 116, `wal.c` 88, `pager.c`, `pcache1.c`, `memdb.c`, `os_unix.c`, `backup.c`, `btmutex.c`, `vacuum.c`. 44 C commit'i tek tek tabloya döküldü (`docs/devir/btree-esit.md`): 15'i portta zaten vardı, 10'u port edildi (83475b9 … 62f6d8b, e96b343), 19'u geçerli değil. Rastgele bayt fark testleri C ile aynı: ATTACH, TEMP, WAL ve 4 checkpoint kipi, iki bağlantı. Açık kalanlar:
+  - Özellik gelince alınacaklar: e485cae (SNAPSHOT), 4460306 (MEMORY_MANAGEMENT), ef1ce9f (API_ARMOR), 1a4affa (BATCH_ATOMIC_WRITE), fe0b2bc (`SQLITE_FCNTL_NULL_IO` dosya kontrolü portlanınca).
+  - 2692a56'nın `vdbeapi.c` yarısı (`bPendingSchemaReset`, F2.2/F2.4).
+  - walroshm.test için testvfs `xShmMap` READONLY ve `LOCK_TIMEOUT` (F2.7).
 - [ ] F2.4 Fonksiyonlar ve çekirdek: `json.c` 289, `func.c` 121, `main.c` 117, `date.c`, `printf.c`, `util.c`, `hash.c`, `global.c`, `mutex.c`, `loadext.c`, `carray.c`, `dbpage.c`, `dbstat.c`, `vtab.c`
 - [ ] F2.5 Kabuk: `shell.c.in` 2140 (`.safe`, `.check -v`, `.if`, `dualrep()`, `capable()`, tryeval, QRF düzeltmeleri). Ölçüt: `tools/c-ref/run-sql.sh` ile `sqlite/test/*.sql` (K-06).
   - [x] Büyük kısmı port edildi (f25-kabuk → c01-ic-ice: 1cd2dad…3374f95): `.if` ailesi, `capable()`, heredoc `.read`, yeni `.check`, `.safe`, tryeval, `-v`, QRF düzeltmeleri, `.dump`/`.fullschema` sertleştirmesi, `.mode` sınırları, `--runtests`, `.clone`, `.lint`, `.dbtotxt`, `.parameter`, `.testctrl optimizations`. shell2, shell5, shellA C ile aynı.
