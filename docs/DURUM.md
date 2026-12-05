@@ -89,8 +89,9 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör; d20 koşuyor |
 | `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Motor sökümü: Y-10 (NOMEM'de işlemin tamamen geri alınması), Y-14 (VACUUM'un son kopyası backup.c yoluyla, dışlayıcı BEGIN), altyapının engine.rs'ten taşınması | `docs/devir/f25-kabuk.md` | Ajan A4 çalışıyor. 3. tur (VACUUM portu 4d6a129, eski VACUUM kodunun silinmesi 343f732) koordinatör doğrulamasında, d21'den sonra birleştirilecek |
-| `/home/hakan/github/sqliters-wt` | `ajan-tcl` | testfixture: Y-12 artığı (G/Ç hatasında `lastErrno`, uyarılar), quota, ext/misc uzantıları, `-mxpathname`, nolock/immutable URI | `docs/devir/ajan-tcl.md` | Ajan B4 çalışıyor |
-| (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): `bind_text`/`bind_blob` NOMEM'i, PmaReader kuyruğu, kullanıcı aggregate bağlamı, faultsim toplamlarının yeniden ölçümü | `docs/devir/bellek-butce.md` | 3. tur bitti, birleştirildi (3f5cd52); yuva boşalınca devam |
+| `/home/hakan/github/sqliters-fts3` | `fts3` | FTS3/FTS4 portu (F4.4): `ext/fts3/*.c` dosya dosya; gölge tablolar makinede, C'nin kalıcı deyimleriyle | `docs/devir/fts3.md` | Ajan F1 çalışıyor (yeni hat) |
+| (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: spellfix, unionvtab/swarmvtab, appendvfs/cksumvfs/carray, nolock, pager1-32.1 (`dbFileSize`), pager1-44.3 | `docs/devir/ajan-tcl.md` | 4. tur bitti (e18d7bd: Y-12 artığı, quota, fuzzer, fileio, `-mxpathname`); koordinatör doğrulamasında, d21'den sonra birleştirilecek |
+| (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): `bind_text`/`bind_blob` NOMEM'i, PmaReader kuyruğu, kullanıcı aggregate bağlamı, faultsim toplamlarının yeniden ölçümü | `docs/devir/bellek-butce.md` | 3. tur birleştirildi (3f5cd52); yuva boşalınca devam |
 
 ## Verilen kararlar (son)
 
