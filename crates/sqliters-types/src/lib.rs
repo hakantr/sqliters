@@ -33,6 +33,8 @@ pub fn dtrace_enabled() -> bool {
 }
 
 pub mod bitvec;
+pub mod carray_mem;
+pub use carray_mem::{CarrayBlock, CarrayMemory};
 pub mod compile_options;
 pub mod error;
 pub mod fp;

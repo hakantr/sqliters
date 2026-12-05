@@ -123,6 +123,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `URI_00_ERROR` | `uri-00-error` | 2 | yok | |
 | `MULTIPLEX` (test VFS) | `multiplex` | – | yok | `multiplex.test` |
 | `VFSTRACE` | `vfstrace` | – | yok | CLI `.vfstrace` |
+| `os_kv.c` (kvvfs, `SQLITE_ENABLE_...` yok: her zaman derlenir, `sqlite3_vfs_find("kvvfs")`) | `kvvfs` | – | yok | bb144c77/033e67e (bozuk sayfalarda bellek taşması) bu özellik gelince portlanır; testfixture'da kvvfs testi yok, CLI `--vfs kvvfs` ve `kvvfs*.test` ister |
 | `FILESTAT`, `WALSTAT` | `filestat`, `walstat` | 13 | yok | |
 | `SORTER_MMAP` | `sorter-mmap` | 1 | yok | |
 | `CORRUPT_PGNO` | `corrupt-pgno` | 2 | yok | |

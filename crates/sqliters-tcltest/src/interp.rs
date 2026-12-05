@@ -4376,6 +4376,12 @@ impl<'scope> TclInterp<'scope> {
                         || (opt == "-encoding" && val.eq_ignore_ascii_case("iso8859-1")),
                 );
             }
+            if opt == "-buffering"
+                && let Some(host_rc) = self.host.clone()
+                && crate::harness::has_incrblob_channel(&host_rc, chan_id)
+            {
+                { let _scope = crate::harness::enter_interp_scope(self); crate::harness::incrblob_set_buffering(&host_rc, chan_id, val) }?;
+            }
             if opt == "-blocking"
                 && let Some(OpenChannel::Pipe { blocking, stdout, .. }) = self.channels.get_mut(chan_id)
             {
@@ -4479,6 +4485,12 @@ impl<'scope> TclInterp<'scope> {
             }
             return Ok(String::new());
         }
+        if let Some(host_rc) = self.host.clone()
+            && crate::harness::has_incrblob_channel(&host_rc, chan)
+        {
+            { let _scope = crate::harness::enter_interp_scope(self); crate::harness::incrblob_flush(&host_rc, chan) }?;
+            return Ok(String::new());
+        }
         if let Some(ch) = self.channels.get_mut(chan) {
             match ch {
                 OpenChannel::File { file, .. } => {
@@ -4500,10 +4512,10 @@ impl<'scope> TclInterp<'scope> {
             return Err(TclControl::Error("wrong # args to gets".to_string()));
         }
         let chan = args[0].as_str();
-        if let Some(ref host_rc) = self.host
-            && crate::harness::has_incrblob_channel(host_rc, chan)
+        if let Some(host_rc) = self.host.clone()
+            && crate::harness::has_incrblob_channel(&host_rc, chan)
         {
-            let (line, at_eof) = crate::harness::incrblob_gets(host_rc, chan)?;
+            let (line, at_eof) = { let _scope = crate::harness::enter_interp_scope(self); crate::harness::incrblob_gets(&host_rc, chan) }?;
             return match args.get(1) {
                 Some(var) => {
                     let n = if at_eof && line.is_empty() { -1 } else { line.chars().count() as i64 };
@@ -4632,15 +4644,15 @@ impl<'scope> TclInterp<'scope> {
         let Some(chan_id) = args.get(i) else {
             return Err(TclControl::Error("wrong # args to read".to_string()));
         };
-        if let Some(ref host_rc) = self.host
-            && crate::harness::has_incrblob_channel(host_rc, chan_id)
+        if let Some(host_rc) = self.host.clone()
+            && crate::harness::has_incrblob_channel(&host_rc, chan_id)
         {
-            return crate::harness::incrblob_read(
-                host_rc,
+            return { let _scope = crate::harness::enter_interp_scope(self); crate::harness::incrblob_read(
+                &host_rc,
                 chan_id,
                 args.get(i + 1).map(String::as_str),
                 nonewline,
-            );
+            ) };
         }
         let mut buf = Vec::new();
         let mut is_binary = false;
@@ -4690,10 +4702,10 @@ impl<'scope> TclInterp<'scope> {
 
     fn cmd_close(&mut self, args: &[String]) -> TclResult<String> {
         if let Some(id) = args.first() {
-            if let Some(ref host_rc) = self.host
-                && crate::harness::has_incrblob_channel(host_rc, id)
+            if let Some(host_rc) = self.host.clone()
+                && crate::harness::has_incrblob_channel(&host_rc, id)
             {
-                return crate::harness::incrblob_close(host_rc, id);
+                return { let _scope = crate::harness::enter_interp_scope(self); crate::harness::incrblob_close(&host_rc, id) };
             }
             if let Some(mut ch) = self.channels.remove(id) {
                 self.readable_events.retain(|(channel, _)| channel != id);
@@ -4709,10 +4721,10 @@ impl<'scope> TclInterp<'scope> {
 
     fn cmd_seek(&mut self, args: &[String]) -> TclResult<String> {
         if args.len() >= 2 {
-            if let Some(ref host_rc) = self.host
-                && crate::harness::has_incrblob_channel(host_rc, &args[0])
+            if let Some(host_rc) = self.host.clone()
+                && crate::harness::has_incrblob_channel(&host_rc, &args[0])
             {
-                return crate::harness::incrblob_seek(host_rc, &args[0], &args[1..]);
+                return { let _scope = crate::harness::enter_interp_scope(self); crate::harness::incrblob_seek(&host_rc, &args[0], &args[1..]) };
             }
             if let Some(OpenChannel::File { file, eof, .. }) = self.channels.get_mut(&args[0]) {
                 let off = parse_tcl_int(&args[1]).unwrap_or(0);

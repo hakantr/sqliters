@@ -355,28 +355,44 @@ impl VirtualCursor for AuxCsr {
         }
         self.i_langid = lang;
         let mut tab = lock(&self.st);
-        // fts3auxConfigureTable (fts3_aux.c:359)
-        let _ = ctx.query_sql(&format!("PRAGMA {}.table_info({})", sq(&tab.db), sq(&tab.name)), &[]);
-        tab.b_desc_idx = self.registry.tab_desc_idx(&tab.db, &tab.name).unwrap_or(false);
-        let mut csr = MultiSegReader::default();
-        seg_reader_cursor(&mut tab, ctx, lang, 0, FTS3_SEGCURSOR_ALL, z_term.as_deref(), false, is_scan, &mut csr)?;
-        seg_reader_start_filter(
-            &mut tab,
-            ctx,
-            &mut csr,
-            SegFilter { z_term: z_term.clone(), flags, i_col: 0 },
-        )?;
-        // Every step of the scan up front; an error ends the rows (C returns it from the
-        // xNext that makes it).
-        loop {
-            match Self::step(&mut tab, ctx, &mut csr, &z_stop, &mut self.rows) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    self.pending_err = Some(e);
-                    break;
+        // (the aux table may be in another schema than the FTS table it reads, as the
+        // TEMP table of `CREATE VIRTUAL TABLE temp.x USING fts4aux(main, t1)` is: the
+        // shadow tables are read through a context of the FTS table)
+        let target_db = tab.db.clone();
+        let target_tbl = tab.name.clone();
+        let registry = &self.registry;
+        let rows = &mut self.rows;
+        let pending_err = &mut self.pending_err;
+        let mut work = |ctx: &mut dyn VTabHostContext| -> Result<()> {
+            // fts3auxConfigureTable (fts3_aux.c:359)
+            let _ = ctx.query_sql(&format!("PRAGMA {}.table_info({})", sq(&tab.db), sq(&tab.name)), &[]);
+            tab.b_desc_idx = registry.tab_desc_idx(&tab.db, &tab.name).unwrap_or(false);
+            let mut csr = MultiSegReader::default();
+            seg_reader_cursor(&mut tab, ctx, lang, 0, FTS3_SEGCURSOR_ALL, z_term.as_deref(), false, is_scan, &mut csr)?;
+            seg_reader_start_filter(
+                &mut tab,
+                ctx,
+                &mut csr,
+                SegFilter { z_term: z_term.clone(), flags, i_col: 0 },
+            )?;
+            // Every step of the scan up front; an error ends the rows (C returns it from the
+            // xNext that makes it).
+            loop {
+                match Self::step(&mut tab, ctx, &mut csr, &z_stop, rows) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        *pending_err = Some(e);
+                        break;
+                    }
                 }
             }
+            Ok(())
+        };
+        if target_db.eq_ignore_ascii_case(ctx.db_name()) {
+            work(ctx)?;
+        } else {
+            ctx.with_table(&target_db, &target_tbl, &mut |c| work(c))?;
         }
         drop(tab);
         self.advance()

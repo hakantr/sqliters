@@ -135,6 +135,8 @@ pub(crate) fn is_module_dml_or_query(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
         | Stmt::Explain { .. }
         | Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable { .. }
+        // (spellfix1's xCreate: sqlite3_exec("CREATE INDEX IF NOT EXISTS ..."))
+        | Stmt::CreateIndex(_)
         | Stmt::Savepoint(_) | Stmt::Release(_) | Stmt::Rollback { .. })
         || matches!(stmt, Stmt::Pragma { name, .. } if [
             "data_version", "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",

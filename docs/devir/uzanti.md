@@ -137,3 +137,53 @@ Ek (önceki referans noktalarından kalan açıklar, bu turda kapandı): rtree f
 - **rtreefuzz001-500**: `db deserialize` sonrası "no such column: nodeno" (C: boş döner). CLI `.open --hexdb` hatasız; hata Tcl harness yolunda (deserialize sonrası şema/rtree bağlantısı); `t1_rowid` tablosu bozuk adlı olduğundan C tembel.
 - fts5corrupt3-32.1/83.1: yukarıdaki btree `with_table_row_payload` bulgusu (core/btree alanı).
 - Öncelik sırası: (1) core/btree: `shadow_blob_get`'i C'nin blob_open yoluna al (32.1, 83.1); (2) 44.3; (3) rtreefuzz001-500; (4) Y-21 ve incrblob4-5.* (dokunulmadı); (5) F4.11 testfixture uzantıları: unionvtab(11 test dosyası kullanımı), amatch, spellfix, tryeval(Tcl; `register_tryeval` CLI'dan core'a taşınmalı), remember (carray işaretçisi ister), zipfile (zlib).
+
+
+# Tur 4 (referans bb144c77; dal uzanti, 9ad1d320 üzerine)
+
+## Görev 1: F2.11 ext, 033e67e (kvvfs)
+Port'ta kvvfs yok (`os_kv.c` karşılığı arandı: crates ve tests içinde "kvvfs" geçmiyor; yol haritasında da maddesi yok). Durum: `özellik gelince`; satır `docs/OZELLIKLER.md` §2.3'e eklendi (feature `kvvfs`). Koordinatör YOL_HARITASI'na bir F4.x maddesi açmalı.
+
+## Görev 2: session* durumu
+d24'te `empty`, şimdi script-error/fail: gerileme değil. Harness `ifcapable session` için artık true döndürüyor (`set_session_options(true,true)`), dosyalar koşuyor ve ilk bilinmeyen komutta düşüyor: `sqlite3session` (76), `sqlite3changeset_apply` (58), `sql_exec_changeset` (11), `sqlite3changegroup`, `sqlite3rebaser_create`, ayrıca harness yardımcıları `test_find_sqldiff`, `test_find_binary`, `slave_test_file` (session.test, sessiondiff). Hepsi kaydın/changeset üretiminin portlanmamış olmasından (Y-13 kararı bekliyor). Taklit edilmedi.
+
+## Görev 3: Y-26 kalanı
+| Commit | İçerik |
+|---|---|
+| 8c9a62b7 | fts5corrupt3-44.3: `MultiIter::data_ext` / `Fts5Expr::poslist_ext`. C `pData` sayfa içine işaret eder; `sqlite3Fts5PoslistNext64` son varintlerini sınırsız okur, bozuk liste (44.1'de rowid 1 'h': bDel, nPos=2 `01 02`, ardından `03`) sayfanın sonraki baytlarıyla tamamlanır (`1.2.1`). Rust nData'ya kırpıyordu; rank -1e-6 çıkıyordu (C -2e-6). Okuyucular (cache_inst_array, phrase/NEAR eşleşmesi, eş anlamlı birleştirme) uzun dilimi n ile birlikte alır. fts5_test_poslist ile C'ye karşı doğrulandı; kalan fark: `NEAR(g h) ORDER BY rowid DESC` satır 1 (C `{0.2.0 1.2.0}`, port satırı atlıyor; ters yönde poslist tamponunun eski baytlarına bağlı). |
+| ec4936e1 | rtreefuzz001-500: rtreeSqlInit (rtree.c:3561-3606) ilk hazırlanamayan deyimde döngüyü bırakır, ama nAux>0 ise write-aux deyimi yine hazırlanır ve rc'yi ezer; NULL deyimler sessizce hiçbir şey yapmaz. Port: `first_bad_stmt` + `stmt_ok` kapıları (rowid okuma/yazma/silme, parent okuma/yazma/silme, node silme). node yazma (index 0) kapılanmadı. C'nin prepare dizisi gdb ile çıkarıldı. |
+- **fts5corrupt5-11.3: çözülmedi, kök neden belirlendi.** Test `do_catchsql_test 11.2` içindeki betik hata verince ROLLBACK çalışmaz; 11.3 açık işlemde koşar. 11.2: BEGIN; REPLACE (ok, bekleyen hash'te kalır); `PRAGMA writable_schema=RESET` (şemayı sıfırlar, eski vtab örneği aVTrans'te kalır); INSERT ... (xSync'te flush: CORRUPT). C'de 11.3'teki REPLACE, deyim başında eski (retired) örneğe `xSavepoint` gidip FlushToDisk'in hatasıyla malformed döner (gdb: 11.3'te fts5IndexFlush/BeginWrite/StructureRead hiç çağrılmıyor, hata savepoint'ten geliyor). Port'ta 11.3 `0 {}`: ya retired örneğe savepoint gitmiyor ya da hata yutuluyor ya da bekleyen veri sync başarısızlığında kayboluyor. Bakılacak: `vtab_savepoint_all`'a retired + in_tx örneğin girişi, `Fts5SharedState.storage_sync` başarısızlıkta hash'i temizliyor mu (C temizlemez: fts5FlushOneHash hata sonrası hash durur). Tek başına yeniden üretim: scratch'te `zc11b.test` mantığı (BEGIN; REPLACE; PRAGMA writable_schema=RESET; INSERT INTO t1(t1) SELECT x FROM t2 [malformed]; REPLACE [C: malformed, port: ok]).
+- **fts5corrupt5-14.1**: dokunulmadı (C `out of memory`: ayırma boyutu, kapsam dışı).
+
+## Görev 4: harness
+| Commit | İçerik |
+|---|---|
+| 480541e5 | incrblob kanalı Tcl'in çıktı tamponunu taklit eder (puts tampona yazar; flush/seek/read/gets/close/`fconfigure -buffering`/sqlite3_blob_* test komutları boşaltır; `-buffering none` her puts'ta, `line` satır sonunda). Başarısız yazma: `error flushing "<kanal>": input/output error`. Ön-güncelleme kancası Tcl betiği çalıştırdığı için çağrılar `enter_interp_scope` içinde. incrblob4 25/25; incrblob/2/3/_err/fault, tclsqlite değişmedi. |
+- **Y-21: yapılmadı.** `docs/devir/uzanti-y21-wip.patch` hâlâ eski; yeni kod tabanına uygulanmadı (expr.rs/harness.rs değişti).
+
+## Görev 5 (F4.11): yapılmadı (bağlam bitti)
+Sıra önerisi aynı: unionvtab (11 test), amatch/spellfix, tryeval (Tcl; `register_tryeval` CLI'dan core'a), remember, zipfile.
+
+## Doğrulama (tur 4)
+- Tcl (taban-c.tsv, bb144c77): aile koşusu `ref-d-fam` (75 dosya: rtree*, fts5corrupt*, fts5 aux/misc/config/...): hiçbir dosya koord-m5'ten kötü değil; rtreefuzz001 8/8 (C 10: geopoly), fts5corrupt3 2019/2021 (32.1, 83.1: btree, diğer ajan), fts5corrupt5 36/38 (11.3, 14.1). `ref-d-inc3/4` incrblob ailesi + incrblob geçen 27 dosya. session: `ref-d-sess`.
+- cargo test --workspace: koord-m5-cargo-fails.txt (63) + 10 group65 tarih testi dışında yeni başarısızlık yok, tek ek: `view::test_view` + `phase3_non_trigger_sections_of_ignored_phase3_tcl_suites` (view-33.2/33.3 "nested too deep": C bb144c7, core/diğer ajan alanı, bu turda değişmedi).
+
+# Tur 5 (referans bb144c77; dal uzanti)
+
+## Görev 1: F4.11, ext/misc (testfixture'ın statik yüklediği eklentiler)
+| Commit | İçerik |
+|---|---|
+| (git log: "unionvtab: port ...") | unionvtab (unionvtab.test 117/117, C 117); `VTabHostContext::table_column_metadata` |
+| (git log: "tryeval ... remember ...") | tryeval (`register_tryeval` CLI'dan core'a taşındı, CLI devreder), remember, `CarrayMemory` (sqliters-types), series TEXT/BLOB işlenenleri (series.c 2026-10-26; tabfunc01-1540..1550) |
+| (git log: "spellfix1 ... next_char") | spellfix1 + nextchar (spellfix 98/100, spellfix2 9/9, spellfix3 10/10, spellfix4 23/23) |
+| cebdeca6 | amatch (amatch1 34/34) + fts4aux'un TEMP şemadan (`CREATE VIRTUAL TABLE temp.x USING fts4aux(main,t1)`) shadow tabloları FTS tablosunun şeması üzerinden okuması (`with_table`) |
+
+Çekirdeğe dokunan küçük kancalar: `vtab_sql.rs` `is_module_dml_or_query` listesine `Stmt::CreateIndex` (spellfix xCreate); `VTabHostContext::table_column_metadata` + `table_column_metadata_in`.
+
+Kalanlar: swarmvtab (ana db tutacağı + kapanışta UDF yok), carray (src/carray.c, çekirdek yerleşik) ve `intarray_addr/inttoptr/...` Tcl yardımcıları (tabfunc01-700..751), `a IN generate_series(...)` sözdizimi hatası (tabfunc01-600, çekirdek), `generate_series(0,0,0)` (tabfunc01-1370), spellfix 7.4.2.3.3/7.5.2.3.3 (iç içe `INSERT OR ROLLBACK` dış işlemi geri almalı, çekirdek), appendvfs (avfs.test 18), zipfile (zlib, atlandı), misc8 (`dbconfig_maindbname_icecube`, çekirdek).
+
+## Görev 2-4: yapılmadı (bağlam)
+Y-21 (WIP yama eski), fts5corrupt5-11.3/14.1 (kök neden Tur 4'te), Y-23 GEOPOLY.
+
+## Doğrulama
+Tek tek dosyalar C ile karşılaştırıldı (yukarıdaki sayılar). Tam `cargo test --workspace` ve aile koşusu bu turda KOŞULMADI.

@@ -129,6 +129,13 @@ struct TclIncrblobChannel {
     /// Bytes the channel layer has fetched from the blob beyond `pos` (Tcl reads whole
     /// buffers through `incrblobInput()`); dropped by a seek or a write.
     rbuf: Vec<u8>,
+    /// Bytes `puts` has put in the channel's output buffer: Tcl hands them to
+    /// `incrblobOutput()` (tclsqlite.c) only at flush/seek/read/close; they start at
+    /// `wstart`.
+    wbuf: Vec<u8>,
+    wstart: usize,
+    /// `fconfigure -buffering`: 0 full (the default), 1 line, 2 none.
+    buffering: u8,
     /// Created with TCL_WRITABLE (DB_INCRBLOB without -readonly)
     writable: bool,
 }
@@ -2224,6 +2231,7 @@ pub(crate) fn incrblob_read(
     n_arg: Option<&str>,
     nonewline: bool,
 ) -> TclResult<String> {
+    incrblob_flush(host, chan_id)?;
     let mut h = host.borrow_mut();
     let Some(ch) = h.incrblobs.get_mut(chan_id) else {
         return Err(TclControl::Error(format!(
@@ -2309,6 +2317,7 @@ fn incrblob_read_error(chan_id: &str, e: &SqliteError) -> TclControl {
 /// Tcl `gets` on an incrblob channel: the bytes up to the next newline (dropped), or to the end
 /// of the blob, which then sets the channel's EOF.
 pub(crate) fn incrblob_gets(host: &SharedHost, chan_id: &str) -> TclResult<(String, bool)> {
+    incrblob_flush(host, chan_id)?;
     let mut h = host.borrow_mut();
     let Some(ch) = h.incrblobs.get_mut(chan_id) else {
         return Err(TclControl::Error(format!("can not find channel named \"{chan_id}\"")));
@@ -2329,6 +2338,50 @@ pub(crate) fn incrblob_gets(host: &SharedHost, chan_id: &str) -> TclResult<(Stri
         ch.eof = true;
     }
     Ok((text, at_eof))
+}
+
+/// `Tcl_Flush` on an incrblob channel: the buffered output goes to `incrblobOutput()`
+/// (sqlite3_blob_write). A failed write reports EIO ("error flushing ...").
+pub(crate) fn incrblob_flush(host: &SharedHost, chan_id: &str) -> TclResult<()> {
+    incrblob_flush_as(host, chan_id, "flushing")
+}
+
+/// `fconfigure CHAN -buffering MODE` on an incrblob channel.
+pub(crate) fn incrblob_set_buffering(host: &SharedHost, chan_id: &str, mode: &str) -> TclResult<()> {
+    let b = match mode {
+        "full" => 0,
+        "line" => 1,
+        "none" => 2,
+        _ => {
+            return Err(TclControl::Error(format!(
+                "bad value for -buffering: must be one of full, line, or none"
+            )));
+        }
+    };
+    incrblob_flush(host, chan_id)?;
+    if let Some(ch) = host.borrow_mut().incrblobs.get_mut(chan_id) {
+        ch.buffering = b;
+    }
+    Ok(())
+}
+
+fn incrblob_flush_as(host: &SharedHost, chan_id: &str, verb: &str) -> TclResult<()> {
+    let mut ch = {
+        let mut h = host.borrow_mut();
+        let Some(ch) = h.incrblobs.get(chan_id) else {
+            return Ok(());
+        };
+        if ch.wbuf.is_empty() {
+            return Ok(());
+        }
+        h.incrblobs.remove(chan_id).expect("channel present")
+    };
+    let data = std::mem::take(&mut ch.wbuf);
+    let r = ch.blob.write_at(&data, ch.wstart);
+    host.borrow_mut().incrblobs.insert(chan_id.to_owned(), ch);
+    r.map_err(|_| {
+        TclControl::Error(format!("error {verb} \"{chan_id}\": input/output error"))
+    })
 }
 
 pub(crate) fn incrblob_puts(
@@ -2356,13 +2409,17 @@ pub(crate) fn incrblob_puts(
     if !nonewline {
         raw.push(b'\n');
     }
-    let r = ch.blob.write_at(&raw, ch.pos);
-    if r.is_ok() {
-        ch.pos += raw.len();
-        ch.rbuf.clear();
+    if ch.wbuf.is_empty() {
+        ch.wstart = ch.pos;
     }
+    ch.wbuf.extend_from_slice(&raw);
+    ch.pos += raw.len();
+    ch.rbuf.clear();
+    let autoflush = ch.buffering == 2 || (ch.buffering == 1 && raw.contains(&b'\n'));
     host.borrow_mut().incrblobs.insert(chan_id.to_owned(), ch);
-    r.map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    if autoflush {
+        incrblob_flush_as(host, chan_id, "writing")?;
+    }
     Ok(String::new())
 }
 
@@ -2371,6 +2428,7 @@ pub(crate) fn incrblob_seek(
     chan_id: &str,
     args: &[String],
 ) -> TclResult<String> {
+    incrblob_flush(host, chan_id)?;
     let mut h = host.borrow_mut();
     let Some(ch) = h.incrblobs.get_mut(chan_id) else {
         return Err(TclControl::Error(format!(
@@ -2414,13 +2472,14 @@ pub(crate) fn incrblob_tell(host: &SharedHost, chan_id: &str) -> TclResult<Strin
 }
 
 pub(crate) fn incrblob_close(host: &SharedHost, chan_id: &str) -> TclResult<String> {
+    let flushed = incrblob_flush(host, chan_id);
     let ch_opt = host.borrow_mut().incrblobs.remove(chan_id);
     if let Some(ch) = ch_opt {
         ch.blob
             .close()
             .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
-    Ok(String::new())
+    flushed.map(|()| String::new())
 }
 
 /// Equivalent of `DbDeleteCmd` / `delDatabaseRef` in `tclsqlite.c`:
@@ -10562,6 +10621,9 @@ fn db_incrblob_cmd(
             pos: 0,
             eof: false,
             rbuf: Vec::new(),
+            wbuf: Vec::new(),
+            wstart: 0,
+            buffering: 0,
             writable: !readonly,
         },
     );
@@ -11786,6 +11848,12 @@ fn cmd_load_static_extension(
             }),
             "closure" => conn.register_module(Arc::new(sqliters_core::ClosureModule)),
             "fuzzer" => conn.register_module(Arc::new(sqliters_core::FuzzerModule)),
+            "unionvtab" => sqliters_core::misc_ext::unionvtab::register_unionvtab(&conn),
+            "tryeval" => sqliters_core::misc_ext::tryeval::register_tryeval(&conn),
+            "remember" => sqliters_core::misc_ext::remember::register_remember(&conn),
+            "spellfix" | "spellfix1" => sqliters_core::misc_ext::spellfix::register_spellfix(&conn),
+            "nextchar" => sqliters_core::misc_ext::nextchar::register_nextchar(&conn),
+            "amatch" => sqliters_core::misc_ext::amatch::register_amatch(&conn),
             "fileio" => sqliters_core::misc_ext::fileio::register_fileio(&conn),
             "decimal" => sqliters_core::misc_ext::decimal::register_decimal(&conn),
             "ieee754" => sqliters_core::misc_ext::ieee754::register_ieee754(&conn),
@@ -14791,6 +14859,11 @@ fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
         }
     } else {
         let handle = args.first().ok_or_else(|| usage("HANDLE"))?;
+        // (Tcl_Flush(pChan), its result ignored)
+        {
+            let _scope = enter_interp_scope(interp);
+            let _ = incrblob_flush(host, handle);
+        }
         let run = |f: &mut dyn FnMut(&mut Blob) -> Result<String, SqliteError>| -> TestBlobCall {
             if let Some(ch) = host.borrow_mut().incrblobs.get_mut(handle.as_str()) {
                 // (Tcl_Flush + Tcl_Seek(channel, 0, SEEK_SET) on the channel first)

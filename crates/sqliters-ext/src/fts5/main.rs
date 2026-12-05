@@ -1417,8 +1417,8 @@ impl CsrCore {
             let mut run = |e: &Fts5Expr| {
             let n_iter = e.phrase_count();
             for i in 0..n_iter {
-                let a = e.poslist(i);
-                a_iter.push(PoslistReader::init(a, a.len() as i32));
+                let n = e.poslist(i).len() as i32;
+                a_iter.push(PoslistReader::init(e.poslist_ext(i), n));
             }
             loop {
                 let mut i_best: i32 = -1;
@@ -1442,7 +1442,7 @@ impl CsrCore {
                     res = Err(corrupt_err());
                     break;
                 }
-                a_iter[i_best as usize].next(e.poslist(i_best as usize));
+                a_iter[i_best as usize].next(e.poslist_ext(i_best as usize));
             }
             };
             match &self.expr {

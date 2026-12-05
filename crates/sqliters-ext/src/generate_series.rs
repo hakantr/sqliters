@@ -21,6 +21,12 @@ const SERIES_VALUE_GT: i32 = 0x0200;
 const SERIES_VALUE_LE: i32 = 0x1000;
 const SERIES_VALUE_LT: i32 = 0x2000;
 
+/// `seriesIsTextOrBlob()` (series.c, 2026-10-26: the "value" column has no affinity, so a
+/// TEXT or BLOB operand is not converted into a number).
+fn series_is_text_or_blob(v: &Value) -> bool {
+    matches!(v, Value::Text(_) | Value::Blob(_))
+}
+
 /// `sqlite3_value_numeric_type(v)==SQLITE_FLOAT`: the value as a double when it is a REAL or
 /// text that converts to one.
 fn series_numeric_float(v: &Value) -> Option<f64> {
@@ -556,7 +562,9 @@ impl SeriesC {
                 // value=X
                 let v = arg(i_arg);
                 i_arg += 1;
-                if let Some(r) = series_numeric_float(&v) {
+                if series_is_text_or_blob(&v) {
+                    return self.no_rows();
+                } else if let Some(r) = series_numeric_float(&v) {
                     if r == r.ceil() && r >= SMALLEST_INT64 as f64 && r < LARGEST_INT64 as f64 {
                         i_min = series_real_to_i64(r);
                         i_max = i_min;
@@ -572,7 +580,9 @@ impl SeriesC {
                     // value>X (0x200) or value>=X (0x100)
                     let v = arg(i_arg);
                     i_arg += 1;
-                    if let Some(r) = series_numeric_float(&v) {
+                    if series_is_text_or_blob(&v) {
+                        return self.no_rows();
+                    } else if let Some(r) = series_numeric_float(&v) {
                         if r < SMALLEST_INT64 as f64 {
                             i_min = SMALLEST_INT64;
                         } else if r >= LARGEST_INT64 as f64 {
@@ -599,7 +609,10 @@ impl SeriesC {
                 if idx_num & 0x3000 != 0 {
                     // value<X (0x2000) or value<=X (0x1000)
                     let v = arg(i_arg);
-                    if let Some(r) = series_numeric_float(&v) {
+                    i_arg += 1;
+                    if series_is_text_or_blob(&v) {
+                        // No upper bound
+                    } else if let Some(r) = series_numeric_float(&v) {
                         if r >= LARGEST_INT64 as f64 {
                             i_max = LARGEST_INT64;
                         } else if r < SMALLEST_INT64 as f64 {
