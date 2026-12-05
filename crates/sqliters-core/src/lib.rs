@@ -7717,24 +7717,15 @@ fn select_schema_use_of(inner: &ConnectionInner, stmt: &Stmt, sql: &str) -> Opti
     matches!(body, Stmt::Select(_)).then(|| cgen::select_schema_use(inner, sql)).flatten()
 }
 
+/// `Vdbe.smimask` (vdbeInt.h:523): the bind slots whose change only matters when it moves a value
+/// into or out of integer 0/1 (sqlite3VdbeReprepareOnBind with bSmallint, vdbeapi.c:185,1767).
+/// It is the compiled program's own mask; no decision is made here.
 fn small_int_extremum_bind_mask(
-    inner: &ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, raw_sql: &str,
+    programs: [Option<&sqliters_vdbe::vdbeaux::Program>; 3], usage: Option<&cgen::SelectSchemaUse>,
 ) -> u32 {
-    let mask = usage.filter(|usage| usage.btree_mask.is_some()).map(|usage| usage.smimask & 1);
-    if mask == Some(0) || inner.authorizer.is_some()
-        || !(compiler::small_int_bound_extremum_index(stmt, &inner.db_set, &inner.functions, &inner.collations)
-            || engine::small_int_scalar_prefix_bound(stmt, &inner.db_set, &inner.functions, &inner.collations))
-    {
-        return 0;
-    }
-    if let Some(mask) = mask {
-        return mask;
-    }
-    // The schema-use probe can precede the initial catalog load on this connection.
-    match cgen::c_prepare_quiet(inner, raw_sql).0 {
-        sqliters_codegen::PrepareResult::Program(program) => program.smimask & 1,
-        _ => 0,
-    }
+    programs.into_iter().flatten().next().map(|p| p.smimask)
+        .or_else(|| usage.filter(|u| u.btree_mask.is_some()).map(|u| u.smimask))
+        .unwrap_or(0)
 }
 
 
@@ -11316,7 +11307,8 @@ impl Statement {
             .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
             .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
         let c_small_int_bind_mask = small_int_extremum_bind_mask(
-            inner, artifacts.stmt.as_ref(), select_schema_use.as_ref(), &raw_sql,
+            [c_explain.as_ref(), c_machine.as_ref(), c_write.as_ref()].map(|p| p.map(|b| &**b)),
+            select_schema_use.as_ref(),
         );
         let op_transaction_db_mask = compute_op_transaction_db_mask(
             &artifacts,
@@ -12592,7 +12584,8 @@ impl Statement {
                 .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
                 .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
             self.c_small_int_bind_mask = small_int_extremum_bind_mask(
-                inner, artifacts.stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
+                [c_explain.as_ref(), c_machine.as_ref(), c_write.as_ref()].map(|p| p.map(|b| &**b)),
+                select_schema_use.as_ref(),
             );
             let op_tx_mask = compute_op_transaction_db_mask(
                 &artifacts,

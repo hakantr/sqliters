@@ -5214,31 +5214,6 @@ fn group_extremum_input(
     })
 }
 
-/// Selects the same scalar equality-prefix extremum during prepare and execution.
-pub(crate) fn small_int_scalar_prefix_bound(
-    stmt: Option<&Stmt>,
-    db_set: &DatabaseSet,
-    functions: &FunctionRegistry,
-    collations: &CollationRegistry,
-) -> bool {
-    let Some(Stmt::Select(select)) = stmt else { return false };
-    let SelectCore::Select {
-        distinct: false, projection, from, selection: Some(selection), group_by, having: None, windows,
-    } = &select.body.head else { return false };
-    if !select.ctes.is_empty() || !select.body.compounds.is_empty() || !select.order_by.is_empty()
-        || select.limit.is_some() || !group_by.is_empty() || !windows.is_empty()
-        || !matches!(selection, Expr::Binary { op: BinaryOp::Eq, right, .. }
-            if matches!(right.as_ref(), Expr::Bind(BindParam::Anonymous(1) | BindParam::Numbered(1))))
-    {
-        return false;
-    }
-    group_extremum_input(
-        db_set, functions, collations, from.as_ref(), Some(selection),
-        QueryPlanContext { projection: Some(projection), ..Default::default() }, true,
-    )
-    .is_some_and(|input| input.index.is_some())
-}
-
 fn collect_minmax_aggregates(
     expr: &Expr,
     sample_cols: &[ScopedColumn],
