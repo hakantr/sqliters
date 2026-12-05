@@ -239,3 +239,14 @@ Kullanıcı önerisi: eski motor kalkarsa C portundaki her eksik ilk denemede ha
 - **`cargo test`:** 102 (d19: 69). 33 yeni, hepsi gömülü `sqlite_test_suite` betikleri, "out of memory": bellek bütçesinin süreç düzeyi durumu (hata enjeksiyonu, heap sınırı) aynı süreçte paralel koşan betiklere sızıyor. Bellek hattına öncelikli iş olarak verildi.
 - **CLI betikleri:** d19 ile aynı.
 - **Ham sonuçlar:** `target/c-ref-runs/d20/`, `d20.tsv`, `d20-classes.txt`, `d20-cargo-test.log`; ikililer `target/c-ref-runs/bin/d20/`.
+
+## d21 (2026-12-05, `cde4ab7`; motor 2. tur, bellek 2.–3. tur, testfixture 3. tur birleşik)
+
+- **Tcl:** C ile tam eşit dosya 898 (d20: 900). İki kayıp gerçek gerileme değil:
+  - pcache2: 1.4, kalıcı `bellek-bayt` kaydı (BtShared.pTmpSpace yuvası; FG.4'te yeniden değerlendirilecek). Sınıf raporunda "bilinçli sapma (tanıma uyuyor)" olarak görünüyor.
+  - fts5aj: zaman aşımı (1500 sn). Tek başına d20 ikilisiyle 296 sn, d21 ikilisiyle 279 sn; denetimdeki makine yüküyle sınırı aşıyor. C 48 sn: F7.5 (modül deyimlerinin maliyeti).
+- 58 dosyada alt test sayısı arttı. tkt-9d68c883 99 → 95: Y-10, 26938e3 ile kapandı (101/101; d22'de görünecek).
+- **Sınıflar:** eşit 1064; bilinçli sapma (tanıma uyuyor) 1; fark (kapsam eksik, geçici kayıt) 81; fark 397.
+- **`cargo test`:** 67 (d19: 69). Yeni başarısızlık yok; d20'deki 33 betik sızıntısı 3f5cd52 ile gitti. Y-11 ile iki kapı testi düzeldi.
+- **CLI betikleri:** d20 ile aynı.
+- **Süre:** Tcl 5354 sn, cargo 560 sn. İki ajan aynı anda derleme ve koşu yaptı.

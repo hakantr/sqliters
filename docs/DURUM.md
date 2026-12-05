@@ -14,8 +14,8 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - Faz 2'den 7 trunk düzeltmesi port edildi.
 - **C referansı:** trunk `5af112c8` / 3.55.0 (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Koşan tam denetim:** d21 (`cde4ab7`): motor 2. tur, bellek 2.–3. tur, testfixture 3. tur birleşik.
-- **Son tam denetim:** d20 (`d94f3cd`): 900 dosya C ile tam eşit (d19: 887), kayıp yok; `cargo test` 102 (33 yeni: bellek bütçesi durumunun paralel betiklere sızması, bellek hattında). Ardından birleştirilenler: motor 2. tur (d255760), bellek 2. dilim (29ffa53), testfixture 3. tur (f8ebc01); doğrulama d21. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`.
+- **Koşan tam denetim:** d22 (`3bdde53`): motor 3.–4. tur (VACUUM portu, Y-10, Y-14, altyapı taşıma), testfixture 4. tur (quota, fuzzer, fileio, `-mxpathname`, `lastErrno`), FTS3 1.–2. tur birleşik.
+- **Son tam denetim:** d21 (`cde4ab7`): 898 dosya C ile tam eşit; iki kayıp gerileme değil (pcache2 kalıcı sapma, fts5aj yük altında zaman aşımı). `cargo test` 67 (d19: 69, yeni yok).
 - **Önceki tam denetim:** d19 (`9c4a881`, testfixture hattının ilk turu birleşik): 887 dosya C ile tam eşit (rd2: 878); gerileme yok (önceki script hataları ilerledi); CLI betikleri rd2 ile aynı; `cargo test` 69: iki yeni = Y-11 (crate grafiği), biri düzeldi. Süre toplamı 24728 sn (iki ajan aynı anda çalışıyordu). Ardından birleştirilenler: motor hattı 1. tur (e3f9b8f), bellek bütçesi 1. dilim (1631136), testfixture 2. tur (e027a73); doğrulama d20.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
 - **Son tek yol denetimi:** d18 (`f43aeec`, motorun derleyicisi ve yürütücüsü silindikten sonra): 878 dosya C ile tam eşit; `cargo test` 55 başarısızlık (9 yeni, hepsi Y-01'in hata dönen collation'ı); CLI misc002'de pragma tablosu düzeltildi. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
