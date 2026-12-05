@@ -302,6 +302,8 @@ const IDX_STMT_IDX_DELETER: usize = 2; // pIdxDeleter
 const IDX_STMT_IDX_SELECT: usize = 3; // pIdxSelect
 const IDX_STMT_IDX_WRITER: usize = 4; // pIdxWriter
 const IDX_STMT_DELETE_FROM_IDX: usize = 5; // pDeleteFromIdx
+const IDX_STMT_IDX_KEY_UPDATE: usize = 6; // pIdxKeyUpdate
+const IDX_STMT_IDX_CLEAR_DLIDX: usize = 7; // pIdxClearDlidx
 
 fn corrupt() -> SqliteError {
     SqliteError::with_extended(FTS5_CORRUPT, "database disk image is malformed")
@@ -905,6 +907,12 @@ struct DlidxIter {
     a_lvl: Vec<DlidxLvl>,
 }
 
+/// `fts5AddPgno` (fts5_index.c:1617).
+fn add_pgno(i_pgno: i32, n_delta: i32) -> i32 {
+    let i_ret = i64::from(i_pgno) + i64::from(n_delta);
+    (if i_ret > FTS5_MAX_PGNO { FTS5_MAX_PGNO + 1 } else { i_ret }) as i32
+}
+
 /// `fts5DlidxLvlNext`.
 fn dlidx_lvl_next(lvl: &mut DlidxLvl) -> bool {
     let Some(data) = lvl.data.as_ref() else {
@@ -929,7 +937,7 @@ fn dlidx_lvl_next(lvl: &mut DlidxLvl) -> bool {
             i_off += 1;
         }
         if i_off < data.nn {
-            lvl.i_leaf_pgno += (i_off - lvl.i_off) + 1;
+            lvl.i_leaf_pgno = add_pgno(lvl.i_leaf_pgno, (i_off - lvl.i_off) + 1);
             let (v, n) = get_varint(&data.p, i_off as usize);
             i_off += n as i32;
             lvl.i_rowid = lvl.i_rowid.wrapping_add(v as i64);
@@ -966,7 +974,7 @@ fn dlidx_lvl_prev(lvl: &mut DlidxLvl) -> bool {
             if ii >= i_off {
                 break;
             }
-            lvl.i_leaf_pgno += n_zero + 1;
+            lvl.i_leaf_pgno = add_pgno(lvl.i_leaf_pgno, n_zero + 1);
             lvl.i_rowid = lvl.i_rowid.wrapping_add(delta as i64);
             lvl.i_off = ii;
         }
@@ -1004,6 +1012,8 @@ struct SegIter {
     i_rowid: i64,
     n_pos: i32,
     b_del: bool,
+    /// True if the current entry shadows an entry that has the delete flag set.
+    b_del_dup: bool,
     /// `pSeg==0`: the iterator reads the pending-terms hash (`fts5SegIterHashInit` with a
     /// scan); the entries of the scan in key order and the position of the current one.
     hash_entries: Option<Vec<(Vec<u8>, Vec<u8>)>>,
@@ -1153,6 +1163,12 @@ impl MultiIter {
             if res == std::cmp::Ordering::Equal {
                 self.a_first[i_out].b_term_eq = true;
                 if p1.i_rowid == p2.i_rowid {
+                    // p2 is about to be advanced past this entry. If it, or an entry it
+                    // shadowed, has the delete flag set, record this on p1
+                    // (fts5MultiIterDoCompare, fts5_index.c:3141).
+                    let dup = p2.b_del || p2.b_del_dup;
+                    self.a_seg[i1].b_del_dup |= dup;
+                    self.a_seg[i2].b_del_dup = false;
                     return i2;
                 }
                 res = if (p1.i_rowid > p2.i_rowid) == self.b_rev {
@@ -1370,6 +1386,8 @@ pub(crate) struct Fts5Index {
     pub(crate) n_read: i64,
     struct_gen: u64,
     sql_idx_secure_delete: String,
+    sql_idx_key_update: String,
+    sql_idx_clear_dlidx: String,
     sql_config_version: String,
     sql_config_select: String,
     /// `pWriter`: `REPLACE INTO %_data(id, block) VALUES(?,?)`.
@@ -1416,6 +1434,8 @@ impl Fts5Index {
             n_read: 0,
             struct_gen: 0,
             sql_idx_secure_delete: String::new(),
+            sql_idx_key_update: String::new(),
+            sql_idx_clear_dlidx: String::new(),
             sql_config_version: String::new(),
             sql_config_select: String::new(),
             sql_data_write: String::new(),
@@ -1454,6 +1474,10 @@ impl Fts5Index {
         self.idx_cache.clear();
         self.sql_idx_secure_delete =
             format!("DELETE FROM {db_q}.{idx_q} WHERE (segid, (pgno/2)) = (?1, ?2)");
+        self.sql_idx_key_update =
+            format!("UPDATE OR FAIL {db_q}.{idx_q} SET term=?1 WHERE (segid, (pgno/2)) = (?2, ?3)");
+        self.sql_idx_clear_dlidx =
+            format!("UPDATE {db_q}.{idx_q} SET pgno=(pgno & ~1) WHERE (segid, (pgno/2)) = (?1, ?2)");
         self.sql_config_version = format!(
             "REPLACE INTO {db_q}.{config_q} VALUES ('version', {FTS5_CURRENT_VERSION_SECUREDELETE})"
         );
@@ -2255,7 +2279,10 @@ impl Fts5Index {
                     it.i_endof_doclist = i_off2;
                     b_new_term = true;
                 }
-                if i_off2 > leaf.sz_leaf {
+                if i_off2 >= leaf.sz_leaf {
+                    // If iOff==szLeaf then the first rowid offset in the page header (or the
+                    // first term offset) points at the page footer, and pIter->iLeafOffset
+                    // still has its value from the previous page (fts5_index.c:2410).
                     return Err(self.corrupt_iter(it));
                 }
             }
@@ -2697,6 +2724,12 @@ impl Fts5Index {
                 i_off += nb as i32;
                 it.i_leaf_offset = i64::from(i_off);
                 self.seg_iter_load_npos(it);
+                break;
+            } else if !leaf.is_termless() {
+                // There are no rowids on this page, but there is another term. Since there
+                // are no more rowids for the current term, set the iterator to EOF
+                // (fts5_index.c:3194).
+                it.leaf = None;
                 break;
             }
         }
@@ -3505,6 +3538,15 @@ impl Fts5Index {
         let mut mi = self.multi_iter_new_level(ctx, st, i_lvl, n_input)?;
         while !mi.b_eof {
             let i_first = mi.first();
+            // If this entry has the delete flag set, or shadows an entry with the delete
+            // flag set, set the delete flag on the output. Unless the output will be the
+            // oldest segment in the table - in that case the delete flag may be discarded.
+            let (n_pos, b_del, i_rowid) = {
+                let s = &mut mi.a_seg[i_first];
+                let b_del = if b_oldest { false } else { s.b_del || s.b_del_dup };
+                s.b_del_dup = false;
+                (s.n_pos, b_del, s.i_rowid)
+            };
             {
                 let seg_iter = &mi.a_seg[i_first];
                 if seg_iter.term.as_slice() != term.as_slice() {
@@ -3517,10 +3559,6 @@ impl Fts5Index {
                 }
             }
             // Check for key annihilation.
-            let (n_pos, b_del, i_rowid) = {
-                let s = &mi.a_seg[i_first];
-                (s.n_pos, s.b_del, s.i_rowid)
-            };
             if !(n_pos == 0 && (b_oldest || !b_del)) {
                 if !b_term_written {
                     // This is a new term. Append a term to the output segment.
@@ -3837,7 +3875,51 @@ impl Fts5Index {
         Ok(b_last_in_doclist)
     }
 
-    /// `fts5DoSecureDelete`.
+    /// `fts5SecureUpdateIdxEntry` (fts5_index.c:5256): `UPDATE %_idx SET term=$pKey WHERE
+    /// (segid, (pgno/2)) = ($iSegid, $iPgno)`.
+    fn secure_update_idx_entry(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        i_segid: i32,
+        i_pgno: i32,
+        key: &[u8],
+    ) -> Result<()> {
+        debug_assert!(i_pgno != 1);
+        sqliters_types::dtrace!("TR|f5|u|tbl=idx segid={} pgno={}", i_segid, i_pgno);
+        self.stmts.prepare(IDX_STMT_IDX_KEY_UPDATE, ctx, &self.sql_idx_key_update)?;
+        self.idx_cache.remove(&i_segid);
+        ctx.execute_sql_counted(
+            &self.sql_idx_key_update,
+            &[
+                Value::Blob(key.to_vec()),
+                Value::Integer(i64::from(i_segid)),
+                Value::Integer(i64::from(i_pgno)),
+            ],
+        )
+        .map_err(rc_only)?;
+        Ok(())
+    }
+
+    /// `fts5SecureClearDlidxFlag` (fts5_index.c:5285): `UPDATE %_idx SET pgno=(pgno & ~1)
+    /// WHERE (segid, (pgno/2)) = ($iSegid, $iPgno)`.
+    fn secure_clear_dlidx_flag(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        i_segid: i32,
+        i_pgno: i32,
+    ) -> Result<()> {
+        sqliters_types::dtrace!("TR|f5|u|tbl=idx-dlidx segid={} pgno={}", i_segid, i_pgno);
+        self.stmts.prepare(IDX_STMT_IDX_CLEAR_DLIDX, ctx, &self.sql_idx_clear_dlidx)?;
+        self.idx_cache.remove(&i_segid);
+        ctx.execute_sql_counted(
+            &self.sql_idx_clear_dlidx,
+            &[Value::Integer(i64::from(i_segid)), Value::Integer(i64::from(i_pgno))],
+        )
+        .map_err(rc_only)?;
+        Ok(())
+    }
+
+    /// `fts5DoSecureDelete` (fts5_index.c:5403).
     #[allow(clippy::too_many_lines)]
     fn do_secure_delete(&mut self, ctx: &mut dyn VTabHostContext, seg: &mut SegIter) -> Result<()> {
         let b_detail_none = self.config.detail == Detail::None;
@@ -3873,14 +3955,20 @@ impl Fts5Index {
             } else {
                 i_start = get_u16(&a_pg, 0);
             }
-            if i_start > n_pg {
+            if i_start >= i_pg_idx || seg.i_leaf_offset > i64::from(i_pg_idx) {
+                // The rowid of the entry being removed, and the start of its position
+                // list, must be within the leaf content, which ends at szLeaf (iPgIdx).
                 return Err(self.corrupt_idx());
             }
             let (d, nb) = get_varint(&a_pg, i_start as usize);
             i_delta = d;
             let mut i_sop = i_start + nb as i32;
             if b_detail_none {
-                while i64::from(i_sop) < seg.i_leaf_offset {
+                let i_end = seg.i_leaf_offset - if seg.b_del { 1 + i64::from(seg.n_pos) } else { 0 };
+                if i_end > i64::from(i_pg_idx) {
+                    return Err(self.corrupt_idx());
+                }
+                while i64::from(i_sop) < i_end {
                     if byte_at(&a_pg, i_sop as usize) == 0x00 {
                         i_sop += 1;
                     }
@@ -3903,6 +3991,12 @@ impl Fts5Index {
                 let (mut n_pos, nb) = get_varint32(&a_pg, i_sop as usize);
                 i_sop += nb as i32;
                 while i64::from(i_sop) < seg.i_leaf_offset {
+                    // nPos is the size of a position-list in bytes, times 2, plus the delete
+                    // flag. The rowid of the next entry follows it, and must come before the
+                    // position-list of the entry being removed.
+                    if n_pos < 0 || i64::from(n_pos / 2) >= seg.i_leaf_offset - i64::from(i_sop) {
+                        return Err(self.corrupt_idx());
+                    }
                     i_start = i_sop + (n_pos / 2);
                     let (d, nb) = get_varint(&a_pg, i_start as usize);
                     i_delta = d;
@@ -3911,7 +4005,12 @@ impl Fts5Index {
                     n_pos = np;
                     i_sop += nb as i32;
                 }
-                i_next_off = i_sop + seg.n_pos;
+                if i64::from(i_sop) != seg.i_leaf_offset || seg.n_pos < 0 {
+                    return Err(self.corrupt_idx());
+                }
+                // The position list may extend past the end of this page, but take care
+                // that iSOP + nPos cannot overflow.
+                i_next_off = if seg.n_pos >= i_pg_idx - i_sop { i_pg_idx } else { i_sop + seg.n_pos };
             }
         }
 
@@ -3967,15 +4066,23 @@ impl Fts5Index {
         );
 
         if seg.b_del {
+            // The position-list has the delete flag set: instead of the entry being
+            // entirely removed, it is replaced with an entry with the delete-flag set but
+            // no positions.
             i_off += put_varint_at(&mut a_pg, i_off as usize, i_delta) as i32;
             if (i_off as usize) < a_pg.len() {
-                a_pg[i_off as usize] = 0x01;
+                a_pg[i_off as usize] = if b_detail_none { 0x00 } else { 0x01 };
             }
             i_off += 1;
         } else if !b_last_in_doclist {
+            // This position list is not the final one in its doclist. So it will simply be
+            // removed.
             if i_next_off != i_pg_idx {
                 let (i_next_delta, nb) = get_varint(&a_pg, i_next_off as usize);
                 i_next_off += nb as i32;
+                if i_next_off > i_pg_idx {
+                    return Err(self.corrupt_idx());
+                }
                 i_off += put_varint_at(
                     &mut a_pg,
                     i_off as usize,
@@ -3983,13 +4090,14 @@ impl Fts5Index {
                 ) as i32;
             }
         } else if seg.i_leaf_pgno == seg.i_term_leaf_pgno && i_start == seg.i_term_leaf_offset {
-            // The entry being removed was the only position list in its doclist.
-            // Therefore the term needs to be removed as well.
+            // This happens when this is the last entry in the doclist, and also the first -
+            // since the position list is on the same page as the term and immediately
+            // follows it. The term will be removed entirely.
             let mut i_key = 0;
             let mut i_key_off: i32 = 0;
 
-            // Set iKeyOff to the offset of the term that will be removed - the last
-            // offset in the footer that is not greater than iStart.
+            // Set iKeyOff to the offset of the term that will be removed - the last offset
+            // in the footer that is not greater than iStart.
             let mut i_idx = 0;
             while i_idx < n_idx {
                 let (i_val, nb) = get_varint32(&a_idx, i_idx as usize);
@@ -4000,6 +4108,18 @@ impl Fts5Index {
                 i_key_off = i_key_off.wrapping_add(i_val);
                 i_key += 1;
             }
+            if i_key < 1 || i_key_off < 4 || i_key_off >= i_start {
+                // There must be a term before the doclist. Terms start after the 4-byte
+                // page header.
+                return Err(self.corrupt_idx());
+            }
+
+            // If the term being removed has a doclist-index, it is the last term on the
+            // page. Clear the doclist-index flag in the %_idx entry so that the
+            // doclist-index is not used for the new last term.
+            if seg.dlidx.is_some() {
+                self.secure_clear_dlidx_flag(ctx, i_segid, seg.i_term_leaf_pgno)?;
+            }
 
             // Set iDelKeyOff to the value of the footer entry to remove from the page.
             i_del_key_off = i_key_off;
@@ -4007,9 +4127,8 @@ impl Fts5Index {
 
             if i_next_off != i_pg_idx {
                 // This is the only position-list associated with the term, and there is
-                // another term following it on this page. So the following term needs
-                // to be moved to replace the term associated with the entry being
-                // removed.
+                // another term following it on this page. So the subsequent term needs to
+                // be moved to replace the term associated with the entry being removed.
                 i_del_key_off = i_next_off;
                 let (n_prefix2, nb) = get_varint(&a_pg, i_next_off as usize);
                 i_next_off += nb as i32;
@@ -4021,45 +4140,69 @@ impl Fts5Index {
                     n_prefix = v;
                     i_key_off += nb as i32;
                 }
-                let (n_suffix_old, nb) = get_varint(&a_pg, i_key_off as usize);
+                let (_n_suffix_old, nb) = get_varint(&a_pg, i_key_off as usize);
                 i_key_off += nb as i32;
 
                 n_prefix = n_prefix.min(n_prefix2);
                 let n_suffix = n_prefix2.wrapping_add(n_suffix2).wrapping_sub(n_prefix);
 
-                if (i_key_off as u64).wrapping_add(n_suffix) > i_pg_idx as u64
-                    || (i_next_off as u64).wrapping_add(n_suffix2) > i_pg_idx as u64
+                // Compare by subtraction, not addition, since the varints above can be any
+                // 64-bit value and a sum could wrap around.
+                if i_next_off > i_pg_idx
+                    || n_suffix2 > (i_pg_idx - i_next_off) as u64
+                    || n_prefix2 > seg.term.len() as u64
+                    || (i64::from(i_key_off) as u64).wrapping_add(n_suffix) > i_pg_idx as u64
                 {
-                    let _ = n_suffix_old;
+                    return Err(self.corrupt_idx());
+                }
+                if i_key == 1 && seg.i_leaf_pgno != 1 && n_suffix2 > 0 {
+                    // The term being removed is the first on the page, so the %_idx key for
+                    // the page is a prefix of it. Replace the key with a prefix of the new
+                    // first term that is one byte longer than the prefix it shares with the
+                    // removed term.
+                    let mut a_new = seg.term[..n_prefix2 as usize].to_vec();
+                    a_new.push(byte_at(&a_pg, i_next_off as usize));
+                    self.secure_update_idx_entry(ctx, i_segid, seg.i_leaf_pgno, &a_new)?;
+                }
+                // Make sure the replacement for the removed term fits in the space between
+                // iOff and the start of the next term's suffix.
+                let vlen = |v: u64| {
+                    let mut t = Vec::with_capacity(9);
+                    put_varint(&mut t, v);
+                    t.len() as i64
+                };
+                let n_need = vlen(n_suffix)
+                    + if i_key != 1 { vlen(n_prefix) } else { 0 }
+                    + if n_prefix2 > n_prefix { (n_prefix2 - n_prefix) as i64 } else { 0 };
+                if i64::from(i_off) + n_need > i64::from(i_next_off) {
                     return Err(self.corrupt_idx());
                 }
                 if i_key != 1 {
                     i_off += put_varint_at(&mut a_pg, i_off as usize, n_prefix) as i32;
                 }
                 i_off += put_varint_at(&mut a_pg, i_off as usize, n_suffix) as i32;
-                if n_prefix2 > seg.term.len() as u64 {
-                    return Err(self.corrupt_idx());
-                } else if n_prefix2 > n_prefix {
+                if n_prefix2 > n_prefix {
                     let src = &seg.term[n_prefix as usize..n_prefix2 as usize];
                     let dst = i_off as usize;
                     a_pg[dst..dst + src.len()].copy_from_slice(src);
                     i_off += (n_prefix2 - n_prefix) as i32;
                 }
                 a_pg.copy_within(
-                    i_next_off as usize..(i_next_off as u64 + n_suffix2) as usize,
+                    i_next_off as usize..i_next_off as usize + n_suffix2 as usize,
                     i_off as usize,
                 );
                 i_off += n_suffix2 as i32;
                 i_next_off += n_suffix2 as i32;
             }
         } else if i_start == 4 {
+            // This branch is taken when the entry being removed is the final one in its
+            // doclist, and also the first thing on its leaf page. So it is possible that a
+            // term on the previous leaf page needs to be removed as well.
+            //
             // The entry being removed may be the only position list in its doclist.
             let mut i_pgno = seg.i_leaf_pgno - 1;
             while i_pgno > seg.i_term_leaf_pgno {
-                let b_empty = match self.leaf_read(ctx, segment_rowid(i_segid, i_pgno)) {
-                    Ok(pg) => pg.nn == 4,
-                    Err(e) => return Err(e),
-                };
+                let b_empty = self.leaf_read(ctx, segment_rowid(i_segid, i_pgno))?.nn == 4;
                 if !b_empty {
                     break;
                 }
@@ -4074,6 +4217,11 @@ impl Fts5Index {
                     let mut n_term_idx = p_term.nn - p_term.sz_leaf;
                     let mut i_term_idx: i32 = 0;
                     let mut i_term_off: i64 = 0;
+
+                    // The page holds a term, so it has a footer.
+                    if n_term_idx <= 0 {
+                        return Err(self.corrupt_idx());
+                    }
                     loop {
                         let (i_val, n_byte) = get_varint32(&p_term.p, base + i_term_idx as usize);
                         i_term_off += i64::from(i_val as u32);
@@ -4084,7 +4232,7 @@ impl Fts5Index {
                     }
                     n_term_idx = i_term_idx;
 
-                    if i_term_off > i64::from(p_term.sz_leaf) {
+                    if i_term_off > i64::from(p_term.sz_leaf) || i_term_off < 4 {
                         return Err(self.corrupt_idx());
                     }
                     p_term
@@ -4099,6 +4247,12 @@ impl Fts5Index {
                         n_term_idx
                     );
                     self.data_write(ctx, i_id, &page)?;
+                    if seg.dlidx.is_some() {
+                        // The term just removed owned a doclist-index. Clear the
+                        // doclist-index flag so that it is not used for whatever term is now
+                        // the last on page iTermLeafPgno.
+                        self.secure_clear_dlidx_flag(ctx, i_segid, seg.i_term_leaf_pgno)?;
+                    }
                     if n_term_idx == 0 {
                         self.secure_delete_idx_entry(ctx, i_segid, seg.i_term_leaf_pgno)?;
                     }
@@ -4120,6 +4274,10 @@ impl Fts5Index {
             let mut i_prev_key_out: i32 = 0;
             let mut i_key_in: i64 = 0;
 
+            if n_shift < 0 {
+                // Removing an entry cannot make the page larger.
+                return Err(self.corrupt_idx());
+            }
             if n_move > 0 {
                 a_pg.copy_within(
                     i_next_off as usize..(i_next_off + n_move) as usize,
@@ -4145,6 +4303,10 @@ impl Fts5Index {
                         } else {
                             0
                         }) as i32;
+                    if i_key_out < i_prev_key_out {
+                        // Footer entries must be in ascending order.
+                        return Err(self.corrupt_idx());
+                    }
                     n_new_pg += put_varint_at(
                         &mut a_pg,
                         n_new_pg as usize,
