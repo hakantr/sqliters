@@ -927,6 +927,30 @@ thread_local! {
     /// The prepare is the one whose program runs: sqlite3Pragma's file control
     /// (SQLITE_FCNTL_PRAGMA) belongs to it.
     static C_FILE_CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `prepFlags` of the sqlite3Prepare() in progress (`SQLITE_PREPARE_*`, with SAVESQL for
+    /// the v2/v3 interfaces): `make_db_from` hands them to the generator's `Db`.
+    static C_PREP_FLAGS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// The `prepFlags` of the statement being prepared (or prepared again) on this thread.
+pub(crate) fn prep_flags() -> u8 {
+    C_PREP_FLAGS.with(std::cell::Cell::get)
+}
+
+/// While alive, every prepare on this thread runs with these `prepFlags` (prepare.c:757
+/// `sParse.prepFlags = prepFlags & 0xff`); restores the previous value.
+pub(crate) struct PrepFlagsScope(u8);
+
+impl PrepFlagsScope {
+    pub(crate) fn enter(flags: u8) -> Self {
+        PrepFlagsScope(C_PREP_FLAGS.with(|c| c.replace(flags)))
+    }
+}
+
+impl Drop for PrepFlagsScope {
+    fn drop(&mut self) {
+        C_PREP_FLAGS.with(|c| c.set(self.0));
+    }
 }
 
 /// [`c_prepare`] for a side effect of C's prepare only (the program is not used): the
@@ -1655,6 +1679,7 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a CgenHost<'a>) -> Db<'a> {
 
 fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'a>) -> Db<'a> {
     let mut db = Db::new(host);
+    db.prep_flags = prep_flags();
     if host.functions.test_internal_functions {
         db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;
     }
