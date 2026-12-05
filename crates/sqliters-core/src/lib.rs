@@ -99,7 +99,7 @@ use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transact
 
 use crate::lease_roots::{LeaseCursorSpec, collect_select_referenced_roots};
 
-use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_auto_vacuum_pragma, parse_incremental_vacuum_limit, stmt_loads_schema_on_prepare, stmt_requires_schema};
+use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_incremental_vacuum_limit, stmt_loads_schema_on_prepare, stmt_requires_schema};
 
 use crate::uri::{parse_sqlite_uri};
 pub use db_set::{
@@ -1365,9 +1365,6 @@ pub(crate) struct ConnectionInner {
     pub(crate) commit_hooks: CommitCoordinatorHooks,
     pub(crate) mutation_pipeline: MutationPipeline,
     pub(crate) authorizer: AuthorizerSlot,
-    /// The authorizer calls of the generator for the statement prepared last (see
-    /// `cgen::AuthMemo`)
-    pub(crate) c_auth_memo: Arc<cgen::AuthMemo>,
     pub(crate) trace_hook: Option<TraceHookCallback>,
     /// The trace hook is the legacy `sqlite3_trace` one (expanded SQL text).
     pub(crate) trace_legacy: bool,
@@ -4221,7 +4218,6 @@ impl Connection {
             commit_hooks: CommitCoordinatorHooks::default(),
             mutation_pipeline: MutationPipeline::default(),
             authorizer: AuthorizerSlot::default(),
-            c_auth_memo: Arc::default(),
             trace_hook: None,
             trace_legacy: false,
             trace_v2: None,
@@ -7657,9 +7653,6 @@ pub struct Statement {
     prep_flags: u8,
     c_nested_write_diagnostic: bool,
     c_nested_extended_codes: bool,
-    /// The authorizer calls of the generator for this statement (see `cgen::AuthMemo`): the
-    /// generator runs of its first step and of its recompiles give the same answers.
-    c_auth_memo: Arc<cgen::AuthMemo>,
     // A bind-triggered generated reprepare may consider a scoped partial-index value.
     c_write_expired_by_binding: bool,
     c_reprepare_count: u32,
@@ -7918,7 +7911,10 @@ fn check_c_prepare_error(
         return Err(SqliteError::with_extended(code, message)
             .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
     }
-    if !usage.is_some_and(|u| u.btree_mask.is_none()) {
+    // (this prepare is a run of the generator that is not the statement's: with an authorizer
+    // it would be asked a second time, which C does not do - the program run that follows
+    // decides the statement and asks it once)
+    if !usage.is_some_and(|u| u.btree_mask.is_none()) || inner.authorizer.is_some() {
         return Ok(VtabReadPrepare::default());
     }
     let (result, _, _) = match bound_pattern_values {
@@ -9348,23 +9344,6 @@ fn apply_prepared_pragma(
     artifacts.column_names = out.column_names.clone();
 }
 
-fn apply_prepare_auto_vacuum_pragma(
-    inner: &mut ConnectionInner,
-    artifacts: &mut CompiledArtifacts,
-) {
-    // Authorizer contexts still use the core's compiler. Apply the same prepare decision.
-    if let Some(Stmt::Pragma { schema, name, value: Some(pv) }) = &artifacts.stmt
-        && name.eq_ignore_ascii_case("auto_vacuum")
-    {
-        let id = schema.as_deref().map_or(Some(DatabaseId::MAIN), |s| inner.db_set.find_db_id(s));
-        let mode = parse_auto_vacuum_pragma(pv);
-        inner.db_set.next_auto_vacuum = Some(mode);
-        let ok = id.and_then(|id| inner.db_set.slot_mut(id)).and_then(|s| s.btree.as_mut())
-            .is_some_and(|bt| bt.set_configured_auto_vacuum(mode));
-        artifacts.category = Some(if ok && mode != AutoVacuumMode::None { StmtCategory::Write } else { StmtCategory::NoLockPragma });
-    }
-}
-
 fn target_write_db_for_stmt(stmt: &Stmt, db_set: &DatabaseSet) -> Option<DatabaseId> {
     let resolve_qn_table = |qn: &QualifiedName| -> Option<DatabaseId> {
         if let Some(ref s) = qn.schema {
@@ -10289,8 +10268,6 @@ impl Statement {
     ) -> Result<Self> {
         // tokenize.c:616–617 clears interruptions only when no VM is active.
         inner.clear_idle_interrupt(shared);
-        // (a new prepare: C calls the authorizer for it afresh)
-        inner.c_auth_memo = Arc::default();
         inner.authorizer.clear_panic();
         // (sqlite3Prepare: sqlite3VtabUnlockList) The virtual tables the new program uses
         // (its `P4_VTAB` operands) are noted for it.
@@ -10791,20 +10768,6 @@ impl Statement {
             Some(program) if program.read_only => (None, Some(program)),
             program => (program, None),
         };
-        // C's ALTER TABLE (RENAME TO, RENAME COLUMN, DROP COLUMN of a non-TEMP table) reads
-        // `temp.sqlite_schema` in a nested statement, which opens the temp database while the
-        // statement is prepared (`sqlite3OpenTempDatabase()`, also under EXPLAIN: the nested
-        // parse clears `explain`). The port of C's code generator decides; the core's temp
-        // database follows.
-        // The prepare of C's CREATE INDEX raises the row estimate of C's live table (also under
-        // EXPLAIN; `sqlite3DefaultRowEst()`): recorded for the generator's later statements.
-        // (CREATE INDEX only raises an estimate below 99, which only statistics give: without
-        // any, C's prepare has no side effect to mirror and is not run)
-        if matches!(stmt_opt, Some(Stmt::AlterTable { .. })) {
-            let (r, _, _) = cgen::c_prepare_quiet(inner, &raw_sql);
-            inner.db_set.c_alter_compiled =
-                matches!(r, sqliters_codegen::PrepareResult::Program(_));
-        }
         if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
             let enc = inner.effective_encoding();
             inner.db_set.ensure_temp_open(enc, inner.writable_schema)?;
@@ -10817,7 +10780,7 @@ impl Statement {
 
         // Diagnostic switch SQLITERS_VDBE_EXEC: C's compile result of an INSERT / UPDATE /
         // DELETE / CREATE INDEX decides before the core's prepare (C's error is the error of the prepare).
-        let c_write = Self::c_write_of(shared, inner, stmt_opt.as_ref(), &raw_sql, None)?;
+        let c_write = Self::c_write_of(shared, inner, stmt_opt.as_ref(), &raw_sql, None);
         if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
             let enc = inner.effective_encoding();
             inner.db_set.ensure_temp_open(enc, inner.writable_schema)?;
@@ -10827,6 +10790,7 @@ impl Statement {
                 slot.c_rowest_tables.insert(t);
             }
         }
+        let c_write = c_write?;
 
         // (C's generator compiled the statement and the machine runs its program: the
         // engine's compile of it is not needed - F1.2)
@@ -11042,9 +11006,6 @@ impl Statement {
             let temp = inner.db_set.ensure_temp_open(encoding, inner.writable_schema)?;
             temp.schema.loaded = true;
         }
-        if c_write.is_none() && c_header_data_free.is_none() {
-            apply_prepare_auto_vacuum_pragma(inner, &mut artifacts);
-        }
         if let Some(prog) = &c_explain {
             // sqlite3VdbeList lists instructions; it does not run their transactions.
             artifacts.category = Some(StmtCategory::NoLockPragma);
@@ -11134,7 +11095,6 @@ impl Statement {
             prep_flags: 0,
             c_nested_write_diagnostic: false,
             c_nested_extended_codes: true,
-            c_auth_memo: Arc::clone(&inner.c_auth_memo),
             c_write_expired_by_binding: false,
             c_reprepare_count: 0,
             profile_start: None,
@@ -12043,20 +12003,6 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
-        // sqlite3Reprepare of an expired statement (sqlite3ExpirePreparedStatements, a new
-        // authorizer) prepares it afresh: C asks the authorizer again. (The port also prepares
-        // again for changes of its own schema state, where C does not.)
-        if self.expired
-            || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
-            || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
-            // OP_Transaction found the schema cookie changed: SQLITE_SCHEMA, and
-            // sqlite3Reprepare() prepares the statement afresh (vdbeapi.c sqlite3_step), which
-            // asks the authorizer again
-            || (self.requires_schema && self.slot_cookies_changed(inner))
-        {
-            self.c_auth_memo = Arc::default();
-            inner.c_auth_memo = Arc::clone(&self.c_auth_memo);
-        }
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
@@ -12265,9 +12211,6 @@ impl Statement {
                 }
                 Err(err) => recover_row_case(inner, err)?,
             };
-            if c_write.is_none() && c_header_data_free.is_none() {
-                apply_prepare_auto_vacuum_pragma(inner, &mut artifacts);
-            }
             apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, parsed_stmt.as_ref());
             self.c_prepared_pragma = c_prepared_pragma;
             if let Some(prog) = &c_explain {
@@ -12610,8 +12553,6 @@ impl Statement {
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
         inner.ensure_usable()?;
-        // (the generator runs this step makes answer the authorizer as its prepare did)
-        inner.c_auth_memo = Arc::clone(&self.c_auth_memo);
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };

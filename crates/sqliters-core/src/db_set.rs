@@ -430,10 +430,6 @@ pub struct DatabaseSet {
     c_prepare_unloaded: bool,
     c_cookie_ahead: Option<usize>,
     late_drop_cookie_ahead: Option<LateDropCookieAhead>,
-    /// The ALTER TABLE statement being run compiled in C (the port of C's code generator gave
-    /// a program): C's program then runs `renameTestSchema()` (see
-    /// [`DbSlot::c_rowest_clamped`]) even when it fails later.
-    pub c_alter_compiled: bool,
     /// The ALTER TABLE statement being run has rewritten the catalogue and read it again
     /// (C's `OP_ParseSchema` with P4==0, before the after-rename checks).
     pub c_alter_reparsed: bool,
@@ -585,7 +581,6 @@ impl DatabaseSet {
             c_prepare_unloaded: false,
             c_cookie_ahead: None,
             late_drop_cookie_ahead: None,
-            c_alter_compiled: false,
             c_alter_reparsed: false,
             c_alter_db: None,
             c_schema_load_failed: false,
