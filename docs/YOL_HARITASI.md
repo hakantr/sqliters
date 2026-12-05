@@ -276,6 +276,7 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [ ] F4.9 Tanı: `debug` (`vdbe_trace`, `parser_trace`, iddialar), `api-armor`, `treetrace`/`wheretrace`/`iotrace`/`sqllog`.
 - [ ] F4.10 `vec1` (trunk'taki vektör uzantısı).
 - [ ] F4.11 testfixture'a gömülü `ext/misc` uzantıları; sıra, onları kullanan test dosyası sayısına göre. `cksumvfs` öncelikli (C açığı).
+- [ ] F4.13 `kvvfs` (`SQLITE_OS_KV`, ext/wasm dışında `os_kv.c`): port'ta yok. Trunk 033e67e (bozuk sayfalarda bellek taşması) bu madde gelince ele alınır.
 - [ ] F4.12 "Karar" maddeleri (`icu`, `memsys3/5`, `load-extension`), kullanıcı kararına göre.
 
 ## Faz 5 — CLI ve araçlar

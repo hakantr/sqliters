@@ -227,6 +227,16 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
     - incrblob4-5.2.2/5.3.2/5.4.4: preupdate hook'la koşmaya başlayan alt testler. Tcl incrblob kanalında yazma tamponu yok (tclsqlite.c `incrblobOutput`); düzenek işi.
     - bind2-1.2: Y-13.
 - [ ] **Y-07 `tests/sqlite_test/*.rs` gömülü test kopyaları 3.54.1'den.** `sqlite_test_suite` 562 `.test` dosyasının uyarlanmış eski metnini gömüyor (`run_test_script(name, r#"..."#)`). Trunk'ta değişen testler (ör. date2-330 artık `COVERING INDEX t3b1`, with1 "too many FROM clause terms") bu kopyalarda eski beklentiyle kalıyor: tclsuite C ile eşitken cargo test başarısız oluyor (d13: date2, index6, with1). Yapılacak: kopyaları trunk `sqlite/test`'ten yeniden üretmek ya da bu düzeneği `tools/c-ref` koşucusuna bırakmak (F2.9).
+- [ ] **Y-29 Yeni referans turlarında bulunan küçük çekirdek açıkları (R3, R5; 2026-12-05).**
+  - JSON/printf `SQLITE_LIMIT_LENGTH` sınırı (C 1a9b057 sonrası): tam sınırda `json_group_object` C'de NULL, port "too big"; `printf` sonucu tam `LIMIT_LENGTH` uzunluğundayken C geçiriyor (sqlite3_str büyüme adımına bağlı), port "too big". Yalnız küçük `.limit length`'te görünür.
+  - spellfix-7.4.2.3.3 / 7.5.2.3.3: sanal tablonun içinden çalışan `INSERT OR ROLLBACK` dış işlemi geri almalı.
+  - tabfunc01-600: `a IN generate_series(...)` (IN'in sağında tablo değerli fonksiyon) port'ta sözdizimi hatası.
+  - tabfunc01-1370: `generate_series(0,0,0)` testfixture'da `{}`, port 0 dönüyor; nedeni bulunmadı.
+  - misc8: `dbconfig_maindbname_icecube` (Tcl komutu) yok.
+  - btree yazma/silme yollarında (`lib.rs`, `cursor.rs`) ikili arama hâlâ C'nin `(lwr+upr)>>1` yoklamasıyla değil; `sqlite3BtreeTableMoveto`'nun `biasRight` ilk yoklaması da yok. Bozuk sayfada C'den farklı hücre yoklanabilir.
+  - decimal.test (C 599, port 85): `do_faultsim_test 8400`'ün 316 OOM alt testi; decimal'da bütçeli ayırma noktası yok (kapsam eksiği, bellek-sayi).
+- [ ] **Y-30 `ext/misc` portları Cargo feature'ına bağlı değil.** unionvtab, spellfix, amatch, tryeval, remember, next_char ve önceki misc_ext modülleri (`crates/sqliters-core/src/misc_ext/`) her derlemede kütüphanede. C'de bunlar kütüphanenin parçası değil; testfixture ve kabuk kendileri kaydeder. İkili boyutu hedefi (≤ C) ve OZELLIKLER.md ilkesi için her biri bir feature'a alınmalı; testfixture ve CLI profilleri C'deki gibi açar.
+
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
 - [ ] **M-01** VM sayaçları: `stmt_status` VM_STEP/SORT/AUTOINDEX, `sqlite_search_count`, `sqlite_found_count`, FULLSCAN_STEP. Testler: where, where9, autoindex1, fkey2-15, interrupt, notnull2, nulls1, pushdown, incrblob-2.x.9, rowid-4.5, like-9.2/10.x.
