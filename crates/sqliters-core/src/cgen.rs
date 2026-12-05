@@ -1032,7 +1032,7 @@ pub(crate) fn c_explain_bound(inner: &ConnectionInner, sql: &str, values: &[Valu
     match c_prepare_bound(inner, sql, values).0 {
         PrepareResult::Program(p) => CExplain::Program(Arc::new(*p)),
         PrepareResult::Error { code, message, offset } => CExplain::Error { code, message, offset },
-        PrepareResult::Unsupported(_) => CExplain::Unsupported,
+        PrepareResult::Unsupported(why) => CExplain::Unsupported(why),
     }
 }
 
@@ -1870,8 +1870,9 @@ pub(crate) enum CExplain {
     Program(Arc<Program>),
     /// The statement does not compile in C: Parse.rc, error message and byte offset.
     Error { code: i32, message: String, offset: i32 },
-    /// The generator does not support the statement yet: the core's old output is kept.
-    Unsupported,
+    /// The generator does not support the statement yet (the text names the first missing
+    /// piece): the statement fails with "not ported: EXPLAIN ...".
+    Unsupported(&'static str),
 }
 
 /// `EXPLAIN <stmt>`: C's program, C's compile error, or "not supported yet".
@@ -1894,7 +1895,7 @@ pub(crate) fn c_explain_tail(inner: &ConnectionInner, sql: &str) -> (CExplain, u
     let r = match r {
         PrepareResult::Program(p) => CExplain::Program(Arc::new(*p)),
         PrepareResult::Error { code, message, offset } => CExplain::Error { code, message, offset },
-        PrepareResult::Unsupported(_) => CExplain::Unsupported,
+        PrepareResult::Unsupported(why) => CExplain::Unsupported(why),
     };
     (r, tail, loaded)
 }

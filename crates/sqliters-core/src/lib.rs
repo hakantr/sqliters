@@ -8309,6 +8309,12 @@ fn statement_not_run(stmt: Option<&Stmt>) -> SqliteError {
     SqliteError::new(ErrorCode::Error, format!("not ported: {kind}"))
 }
 
+/// `EXPLAIN` of a statement C's generator does not support yet: it fails visibly, the way a
+/// statement without a program of C's does (F1.11, F1.12).
+fn explain_not_ported(why: &str) -> SqliteError {
+    SqliteError::new(ErrorCode::Error, format!("not ported: EXPLAIN {why}"))
+}
+
 /// A statement C's generator did not make a program for (the generator reported it as not
 /// supported - a part of C the port does not have yet): the prepare fails. (The core's
 /// compiler prepared these statements; it is gone, F1.2.) An empty statement has no program.
@@ -10309,7 +10315,7 @@ impl Statement {
         let explain = bound_values.map_or_else(|| cgen::c_explain(inner, raw_sql), |values| cgen::c_explain_bound(inner, raw_sql, values));
         match explain {
             cgen::CExplain::Program(p) => Ok(Some(p)),
-            cgen::CExplain::Unsupported => Ok(None),
+            cgen::CExplain::Unsupported(why) => Err(explain_not_ported(why)),
             cgen::CExplain::Error { code, message, offset } => {
                 let e = SqliteError::with_extended(code, message);
                 Err(e.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }))
@@ -10695,7 +10701,7 @@ impl Statement {
                         let (stand_in, _) = parse_one("EXPLAIN SELECT 1")?;
                         (stand_in, &sql[tail_ofs.min(sql.len())..])
                     }
-                    (cgen::CExplain::Unsupported, _, _) => return Err(e),
+                    (cgen::CExplain::Unsupported(why), _, _) => return Err(explain_not_ported(why)),
                 }
             }
         };
@@ -10829,7 +10835,7 @@ impl Statement {
         }
 
         // `EXPLAIN <stmt>`: C's listing (or C's compile error) when the port of C's code
-        // generator supports the statement; the core's own output otherwise.
+        // generator supports the statement; "not ported: EXPLAIN ..." otherwise (F1.11).
         let _ = cgen::take_c_temp_opened();
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
