@@ -677,7 +677,7 @@ fn recursive_cte_listing() {
             "6|NewRowid|2|5|0||0|",
             "7|Insert|2|4|5||8|",
             "8|Rewind|2|22|0||0|",
-            "9|NullRow|1|0|0||0|",
+            "9|Stale|1|0|0||0|",
             "10|RowData|2|2|0||0|",
             "11|Delete|2|0|0||0|",
             "12|Column|1|0|6||0|",
