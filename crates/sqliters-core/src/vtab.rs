@@ -358,6 +358,9 @@ impl VTabRegistry {
         reg.register_module(Arc::new(fts3));
         reg.register_module(Arc::new(fts4));
         reg.register_module(Arc::new(sqliters_ext::Fts4AuxModule::new(Arc::clone(&fts3_tokenizers))));
+        // sqlite3Fts3Init: fts4term (SQLITE_TEST) comes first, fts3tokenize before fts4aux
+        reg.register_module(Arc::new(sqliters_ext::Fts3TokModule::new(Arc::clone(&fts3_tokenizers))));
+        reg.register_module(Arc::new(sqliters_ext::Fts4TermModule::new(Arc::clone(&fts3_tokenizers))));
         reg.register_module(Arc::new(Fts5Module::new(Arc::clone(&fts5_aux))));
         reg.register_module(Arc::new(Fts5VocabModule::new(fts5_aux)));
         reg.register_module(Arc::new(RTreeModule::new_f32()));

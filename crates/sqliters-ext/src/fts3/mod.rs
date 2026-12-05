@@ -17,6 +17,7 @@ mod test;
 mod segment;
 mod special;
 mod table;
+mod tokterm;
 mod tokenizer;
 mod util;
 
@@ -37,6 +38,7 @@ use self::tokenizer::{TokenizerRegistry, dequote, init_tokenizer, is_id_char, ne
 pub use self::expr::ENABLE_PARENTHESES as FTS3_ENABLE_PARENTHESES;
 pub use self::tokenizer::TokenizerRegistry as Fts3TokenizerRegistry;
 pub use self::auxtab::Fts4AuxModule;
+pub use self::tokterm::{Fts3TokModule, Fts4TermModule};
 pub use self::test::{NearPhrase, fts3_exprtest, fts3_near_match_counts, fts3_test_varint, fts3_tokenizer_test_tokens};
 
 const FTS3_FULLSCAN_SEARCH: i32 = 0;
