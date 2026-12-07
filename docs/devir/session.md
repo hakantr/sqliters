@@ -98,3 +98,47 @@ Rust sütunu: bu oturumun sonunda `session-a-5` koşusundan (hepsi Tcl komut eks
 | sessionsize.test | pass 23/23 | 1 geçti, 0 düştü, betik hatası |
 | sessionstat1.test | pass 34/34 | 1 geçti, 0 düştü, betik hatası |
 | sessionwor.test | pass 30/30 | 1 geçti, 0 düştü, betik hatası |
+
+## 5. 2. tur (kayıt, uygulama, changegroup, rebaser, Tcl komutları) — yapılanlar
+
+Dal `session`, taban 4004aef5. Her commit derlenir, yeni uyarı yok. Dosya/satır başvuruları kodda yorum olarak durur.
+
+### 5.1 Commit'ler
+| Commit | İçerik |
+|---|---|
+| 9369d727 | Kayıt: `Session::create/attach/enable/indirect/isempty/object_config/table_filter/delete/changeset/patchset[_strm]/diff/memory_used/changeset_size`, hash tablosu, `session_preupdate_one_change`; Tcl: `sqlite3session`, session nesne komutları, `sqlite3changeset_start` + `csiterN`, `sqlite3session_foreach`, `sqlite3changeset_invert`, `sql_exec_changeset`, `sqlite3session_config` |
+| 51443c81 | `changeset_apply[_v2/_v3][_strm]` (apply.rs), changegroup add/output/add_change/config, `changeset_concat[_strm]`, Tcl apply/concat/changegroup komutları |
+| deb5547f | Rebaser (rebaser.rs), apply'da şema uyuşmazlığı `sqlite3_log` iletileri, `sessionReadRecord` varint taşması, `test_changeset`, `sqlite3rebaser_create` |
+| a6f459d2 | changegroup `schema` ve `change_begin/int64/null/double/text/blob/finish`, `sessionChangesetExtendRecord` (varsayılan değerlerle genişletme) |
+| 990660ac | apply sonunda `sqlite3_set_errmsg` (tcltest `set_db_error_by_conn`), `sql_exec_changeset`'te Tcl SQL işlevleri |
+| 8a9a7d91 | `SQLITE_CHANGESETAPPLY_FKNOACTION`: `Connection::session_fk_no_action` (`SQLITE_FkNoAction` biti, ifadeleri süresini doldurur) |
+| e26dece8 | INSERT kaydında tanımsız değer = CORRUPT (3956); `retry_constraints`'te ROLLBACK için önceki tamponun saklanması (C'de `cons` takma adı) |
+| b96fcda3 | tcltest: `reset_db` artık `db cache size 3` uygular (tester.tcl:135); C'nin LRU çıkarması olmadan "DELETE FROM t1" truncate programı önbellekte kalıyordu |
+| (sonraki) | preupdate: kayıtlar veritabanı metin kodlamasında çözülür (`PreUpdate::with_encoding`), UTF-16 veritabanında oturum boş kalıyordu |
+| (sonraki) | tcltest: `faultsim_test_result_strict` |
+
+### 5.2 C -> Rust eşlemesi (özet)
+- `crates/sqliters-core/src/session/record.rs`: sqlite3session.c 42-2470 (sessionTableInfo 1063, hash 567-1000, sessionInitTable 1230, UpdateOneChange 1335, PreupdateOneChange 1744, xPreUpdate 1967, attach 2455, generateChangeset 3111, diff 2250+, append update/delete 2700/2799, select SQL 2905).
+- `session/apply.rs`: 4399-6125 (SessionApplyCtx 4455, update find 4468, delete/select/insert/stat1 4612-4730, bind 4752-4806, seek 4806, rebase add 4900, conflict handler 4957, apply one op 5053, with retry 5180, retry buffer 5240-5300, unique columns 5330, update-to-update 5370, retry constraints 5524, changeset apply 5758, V23 5990).
+- `session/changegroup.rs`: 764-900 (merge record/value/update), 6249 (change merge), 6362-6700 (extend record, find table, one change to hash), 6720 output, 6800-7040 API, 7399-7740 change_* API.
+- `session/rebaser.rs`: 7025-7380.
+- Tcl: `crates/sqliters-tcltest/src/session_cmds.rs` (test_session.c 60-1540: komutlar `DEFAULT_HOST_BUILTINS`'te `session_cmd` olarak kayıtlı; nesne komutları `HostCmdTarget::{Session,SessionIter,Changegroup,Rebaser}`).
+
+### 5.3 Hook paylaşımı (tasarım)
+C'de `sqlite3session_create` tek preupdate yuvasını kullanır, oturumlar `pNext` zinciriyle paylaşır. Rust: `static CHAINS: Mutex<HashMap<conn_id, Arc<SessionChain>>>` (`Connection::conn_id()`), zincir yeni oturum önde. `install_hook` `Connection::preupdate_hook_scoped` ile tek kapanış kurar; kapanış zinciri dolaşıp `x_pre_update` çağırır. `session_delete` oturumu çıkarır, kancayı `sqlite3_preupdate_hook(db,0,0)` gibi kaldırır, oturum kalmışsa yeniden kurar. Tcl `db preupdate hook` ile oturum birbirini ezer (C gibi). Kanca içinde SQL (PRAGMA table_xinfo) `ScopedScalarSql` ile ödünç bağlantı üstünden (Y-13); `SessionSql` iki gerçekleme: `ConnSql` (bağlantı) ve `ScopedSql` (kanca).
+
+### 5.4 Kapsam bulguları
+- `sqlite3_log` iletileri yalnız apply'daki üç şema uyuşmazlığı için var; başka `sqlite3_log` yok.
+- Geri çağırmalar (table_filter, conflict) oturum `Mutex`'i tutulurken Tcl çalıştırır; aynı oturumu geri çağırma içinde kullanmak kilitlenir (C'de serbest).
+- `nMalloc` (memory_used) yaklaşık: boyutlar 8'e yuvarlanır; sessionmem yalnız tek yönlü ilişkileri sınar.
+- `SESSION_MAX_BUFFER_SZ` (1434) sınırı yok. sessionbig.test (15 x 100 MB zeroblob) debug ikilide zaman aşımına uğruyor; performans fazında (Faz 7) yeniden bakılmalı.
+- OOM: session kodunda bütçeli ayırma noktası yok; sessionfault 1649/11893, sessionfault2 273/5167, sessionfault3 158/1453 alt test (hepsi geçiyor, sayı farkı `bellek-sayi` türünde ama kapsam eksik olduğu için "geçici (kapsam eksik)" olmalı; SAPMALAR'a koordinatör işler).
+- `changesetfuzz1.test`, `sessiondiff.test`: `test_find_binary`/`test_find_sqldiff` tcltest'te tanımlı değil (koord-m12'de de script-error; C'de "empty"). tester.tcl yordamları `host.sqlite_test_dir` ile yükleniyor; ext/session'dan çalışınca bulunamıyor, nedeni incelenmedi.
+- `blob.rs` incrblob yazması `PreUpdate`'e kodlama vermiyor (UTF-16 veritabanında metin sütunu için yanlış olur).
+- Tcl `sqlite3changeset_apply` bayrakları (`-nosavepoint`, `-noaction`, `-invert`, `-ignorenoop`, `-noupdateloop`) C'deki önek kuralıyla.
+
+### 5.5 Kalan işler
+1. Session koduna R+ bütçe noktaları (sessionfault* sayı eşliği), `SESSION_MAX_BUFFER_SZ`.
+2. sessionbig performansı.
+3. `test_find_binary` sorunu (changesetfuzz1, sessiondiff, sqldiff1) ve `blob.rs` kodlama.
+4. Geri çağırma sırasında Mutex tutmama.
