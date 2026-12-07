@@ -87,15 +87,17 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölümündedir. Her satır bir alt ajanın worktree'sini, dalını, işini ve devir notunu gösterir. Koordinatör ajan başlatınca ya da birleştirince günceller.
 
+Worktree temizliği (kullanıcı isteği, 2026-12-07): dalı `tek-c-yolu`'na tamamen birleşmiş, boştaki `sqliters-f25`, `sqliters-fts3`, `sqliters-json` (`c45-json`), `sqliters-recover` (`k01-recover`) kaldırıldı (~246G). Dallar duruyor; iş verilince worktree `git worktree add` ile yeniden açılır ve `sqlite`, `target/sqlite-ref` ana ağaca bağlanır.
+
 | Worktree | Dal | İş | Devir notu | Durum (2026-12-07 akşam) |
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör |
-| (sqliters-f25, bekliyor) | `f25-kabuk` | Ertelenen: `c_v1_expired_before_run`, journal_mode V1 bloğu, C-32. Y-13 işi `y13` dalında sürüyor | `docs/devir/f25-kabuk.md` | R19'un S1/S2 commit'leri `y13` üzerinden birleşti (`61d370e`) |
+| (worktree kaldırıldı, bekliyor) | `f25-kabuk` | Ertelenen: `c_v1_expired_before_run`, journal_mode V1 bloğu, C-32. Y-13 işi `y13` dalında sürüyor | `docs/devir/f25-kabuk.md` | R19'un S1/S2 commit'leri `y13` üzerinden birleşti (`61d370e`) |
 | `/home/hakan/github/sqliters-y13` | `y13` | R31: btree'deki kalan harmanlama karşılaştırmaları, yeniden oynatmanın hata kodu ve maliyeti, S4 (VFS), Y-44 | `docs/devir/y13.md` | R29 birleşti (`59eb65b`); matris 19 fark |
 | `/home/hakan/github/sqliters-wt` | `btree-esit` | R30: Y-46 rastgelelik akışı | `docs/devir/btree-esit.md` | R28 birleşti (`8c33b18`) |
 | (bekliyor) | `session` | Session: apply ve çakışma, changegroup/concat, rebaser, `test_session.c` Tcl komutları. Kayıt Y-13'ü bekliyor | `docs/devir/session.md` | 1. tur bitti ve birleştirildi (2d89410 → ef23562: preupdate hook, changeset yineleyicisi ve invert) |
-| `/home/hakan/github/sqliters-fts3` | `uzanti` | Kalan: swarmvtab, Y-34 sonrası avfs 3.x, FTS3 kuyruğu | `docs/devir/uzanti.md` | R11, R14, R16 birleştirildi (`5854b7d`): GEOPOLY, carray ve bütçe noktaları, Y-31, fts5corrupt5-14.1, Y-21, appendvfs. Bütün Tcl dosyalarıyla doğrulama koord-m8'de |
-| (sqliters-fts3, bekliyor) | `fts3` | FTS3/FTS4: fts3corrupt4, fts3misc-7.1, `register_fs_module` (fts4content 10), artımlı doclist, fts3.test `slave_test_file` | `docs/devir/fts3.md` | 4. tur bitti ve birleştirildi (488c9e3, 4f2b456: Cargo feature'ları, ertelenmiş belirteçler, `fts3_tokenizer()`, `sqlite3_drop_modules`, iç içe deyim izi) |
+| (worktree kaldırıldı, bekliyor) | `uzanti` | Kalan: swarmvtab, Y-34 sonrası avfs 3.x, FTS3 kuyruğu | `docs/devir/uzanti.md` | R11, R14, R16 birleştirildi (`5854b7d`): GEOPOLY, carray ve bütçe noktaları, Y-31, fts5corrupt5-14.1, Y-21, appendvfs. Bütün Tcl dosyalarıyla doğrulama koord-m8'de |
+| (bekliyor) | `fts3` | FTS3/FTS4: fts3corrupt4, fts3misc-7.1, `register_fs_module` (fts4content 10), artımlı doclist, fts3.test `slave_test_file` | `docs/devir/fts3.md` | 4. tur bitti ve birleştirildi (488c9e3, 4f2b456: Cargo feature'ları, ertelenmiş belirteçler, `fts3_tokenizer()`, `sqlite3_drop_modules`, iç içe deyim izi) |
 | (sqliters-wt, bekliyor) | `ajan-tcl` | testfixture: spellfix, unionvtab/swarmvtab, appendvfs/cksumvfs/carray, nolock, pager1-32.1 (`dbFileSize`), pager1-44.3 | `docs/devir/ajan-tcl.md` | 4. tur bitti (e18d7bd: Y-12 artığı, quota, fuzzer, fileio, `-mxpathname`); koordinatör doğrulamasında, d21'den sonra birleştirilecek |
 | (sqliters-wt, bekliyor) | `bellek-butce` | Bellek bütçesi (R+): `bind_text`/`bind_blob` NOMEM'i, PmaReader kuyruğu, kullanıcı aggregate bağlamı, faultsim toplamlarının yeniden ölçümü | `docs/devir/bellek-butce.md` | 3. tur birleştirildi (3f5cd52); yuva boşalınca devam |
 
