@@ -483,4 +483,7 @@ Ayrıntı: `docs/tasarim/uzunluk-siniri.md` §9.2 (kapalı tablo) ve §9.5 (aile
 - ATTACH: "database %s is already in use" + TOOBIG'de C hiç hata kurmaz (rc==0); Rust aynı (attach.rs).
 
 ### 12. tur doğrulama
-(aşağıda doldurulacak)
+- Tcl (271 dosya listesi, son ikili, etiket ref-x-full): d26'ya göre yalnız iyileşme: insert4 (99/104 -> 104/104), tkt-fc62af4523 (4/6 -> 6/6); koord-m8'e göre ek olarak vtab_err 159 -> 147 (bellek-sayi, iki tarafta pass). Kötüleşen yok.
+- CLI betikleri (`run-sql.sh`, etiket ref-x-sql): d26-sql.tsv ve koord-m8-sql.tsv ile aynı.
+- `cargo test --workspace --no-fail-fast -j 4` (son kod commit'inden sonra): 1666 geçti / 63 başarısız; sıralı tekil başarısız isimler d26-cargo-fails.txt ile aynı.
+
