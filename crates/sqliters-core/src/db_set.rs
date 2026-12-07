@@ -1668,8 +1668,6 @@ impl DatabaseSet {
         self.ddl_cookie_depth != 0
     }
 
-    /// Immutable slice of all slots (`0..nDb`).
-    #[inline]
     /// The most subsavepoints any open database's pager holds (the SQL savepoints plus the
     /// statement journals of the statements running).
     pub(crate) fn c_parse_active(&self) -> bool {
@@ -1693,6 +1691,8 @@ impl DatabaseSet {
             .unwrap_or(0)
     }
 
+    /// Immutable slice of all slots (`0..nDb`).
+    #[inline]
     pub fn slots(&self) -> &[DbSlot] {
         &self.slots
     }

@@ -13553,6 +13553,8 @@ impl Statement {
                 };
 
                 let mut prelocked_write: Option<(DatabaseId, SchemaInstanceId)> = None;
+                // slot of the statement journal the prelock opened (the pager depth it created)
+                let mut prelock_sp: Option<usize> = None;
                 if !skip_prelock
                     && let Some(db_id) = target_db
                     && let Some(inst) = inner
@@ -13692,7 +13694,8 @@ impl Statement {
                     // would return to it.
                     let stmt_journal = self.c_machine_write.as_ref().is_none_or(|p| p.uses_stmt_journal);
                     if !stmt_is_dml && stmt_journal && (!inner.is_autocommit() || pre_summary.other_writers > 0) {
-                        let sp_idx = inner.savepoints.len();
+                        let sp_idx = inner.stmt_journal_slot();
+                        prelock_sp = Some(sp_idx);
                         let ensure_res = inner
                             .db_set
                             .slot_mut(db_id)
@@ -13750,7 +13753,7 @@ impl Statement {
                 let machine_write_used = machine_write_ref.is_some();
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
                 let stmt_sp_slot = (!inner.is_autocommit() || pre_summary.other_writers > 0)
-                    .then(|| inner.stmt_journal_slot());
+                    .then(|| prelock_sp.unwrap_or_else(|| inner.stmt_journal_slot()));
                 // vdbe.c OP_Init of a sub-program without P4 traces p->zSql: expanded for the
                 // legacy trace (sqlite3VdbeExpandSql), as written for SQLITE_TRACE_STMT
                 let top_level_sql = if inner.trace_hook.is_some() && inner.trace_legacy {
