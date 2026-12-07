@@ -77,8 +77,7 @@ pub(crate) fn rollback_all_databases_trip(
         }
     }
 
-    let had_late_drop = ctx.db_set.clear_late_drop_cookie_ahead().is_some();
-    if reload_schemas_if_changed && (*ctx.schema_changed_in_tx || had_late_drop) {
+    if reload_schemas_if_changed && *ctx.schema_changed_in_tx {
         // sqlite3RollbackAll(): schemaChange -> sqlite3ResetAllSchemasOfConnection()
         ctx.db_set.c_reset_all_schemas();
         for slot in ctx.db_set.slots_mut() {

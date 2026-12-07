@@ -19,7 +19,6 @@ pub(crate) mod ast_walk;
 pub(crate) mod exec_ctx;
 pub(crate) mod driver;
 pub(crate) mod journal;
-pub(crate) mod lease_roots;
 pub(crate) mod stmt_class;
 pub(crate) mod vtab_calls;
 pub(crate) mod vtab_sql;
@@ -108,7 +107,6 @@ use crate::busy::{BusyPolicy};
 
 use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transaction, release_savepoint_op, rollback_all_databases};
 
-use crate::lease_roots::{LeaseCursorSpec, collect_select_referenced_roots};
 
 use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_incremental_vacuum_limit, stmt_loads_schema_on_prepare, stmt_requires_schema};
 
@@ -978,11 +976,6 @@ pub(crate) struct ActiveLease {
 }
 
 #[inline]
-fn push_unique_instance(dst: &mut SmallInstVec, id: SchemaInstanceId) {
-    dst.push_unique(id);
-}
-
-#[inline]
 fn merge_instances(dst: &mut SmallInstVec, src: &[SchemaInstanceId]) {
     dst.merge_slice(src);
 }
@@ -1206,14 +1199,12 @@ impl ActivityTracker {
 
 const CONN_STATE_OPEN: u8 = 0;
 const CONN_STATE_CLOSED: u8 = 1;
-const CONN_STATE_POISONED: u8 = 2;
 const ELIDED_STMT_SP: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ConnectionState {
     Open,
     Closing,
-    Poisoned(SqliteError),
     Closed,
 }
 
@@ -1499,7 +1490,6 @@ impl ConnectionShared {
         let code = match state {
             ConnectionState::Open => CONN_STATE_OPEN,
             ConnectionState::Closing | ConnectionState::Closed => CONN_STATE_CLOSED,
-            ConnectionState::Poisoned(_) => CONN_STATE_POISONED,
         };
         if self.conn_state.load(Ordering::Relaxed) != code {
             self.conn_state.store(code, Ordering::Release);
@@ -2095,7 +2085,6 @@ impl ConnectionInner {
             ConnectionState::Closing | ConnectionState::Closed => {
                 Err(SqliteError::misuse("cannot use a closed connection"))
             }
-            ConnectionState::Poisoned(err) => Err(err.clone()),
         }
     }
 
@@ -2269,13 +2258,6 @@ impl ConnectionInner {
         self.simulated_cleanup_io_error.take()
     }
 
-    pub(crate) fn poison_with(&mut self, err: SqliteError) -> SqliteError {
-        if !matches!(self.state, ConnectionState::Poisoned(_)) {
-            self.state = ConnectionState::Poisoned(err.clone());
-        }
-        err
-    }
-
     pub(crate) fn snapshot_open_schemas(&self) -> Vec<(SchemaInstanceId, Schema)> {
         self.db_set
             .slots()
@@ -2368,15 +2350,6 @@ impl ConnectionInner {
             .collect()
     }
 
-    fn snapshot_late_drop_gens(&self) -> Vec<(SchemaInstanceId, u64)> {
-        self.db_set
-            .slots()
-            .iter()
-            .filter(|s| s.btree.is_some())
-            .map(|s| (s.schema_instance_id, s.late_drop_tx_gen))
-            .collect()
-    }
-
     fn restore_schemas_snapshot(&mut self, prev: &[(SchemaInstanceId, Schema)]) {
         for slot in self.db_set.slots_mut() {
             if let Some((_, saved)) = prev
@@ -2441,17 +2414,10 @@ impl ConnectionInner {
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
         let mut any_changed = false;
         let slot_cnt = self.db_set.slot_count();
-        let late_ahead_slot = self
-            .db_set
-            .late_drop_cookie_ahead()
-            .map(|ld| (ld.db_idx, ld.inst_id));
         // prepare.c:459–478: main first, attached databases in reverse order,
         // then TEMP. This also determines which schema error is reported first.
         for idx in std::iter::once(0).chain((1..slot_cnt).rev()) {
             let inst_id = self.db_set.slots()[idx].schema_instance_id;
-            if late_ahead_slot == Some((idx, inst_id)) {
-                continue;
-            }
             let already_loaded = self.db_set.slots()[idx].schema.loaded;
             // prepare.c:325–330 -> callback.c:181–188: initializing main's
             // recorded encoding expires pending statements even if the encoding
@@ -2594,14 +2560,7 @@ impl ConnectionInner {
         let mut temp_cookie_changed = false;
         // The same sqlite3Init order applies when transactions are already open.
         let slot_cnt = self.db_set.slot_count();
-        let late_ahead_slot = self
-            .db_set
-            .late_drop_cookie_ahead()
-            .map(|ld| (ld.db_idx, ld.inst_id));
         for idx in std::iter::once(0).chain((1..slot_cnt).rev()) {
-            if late_ahead_slot == Some((idx, self.db_set.slots()[idx].schema_instance_id)) {
-                continue;
-            }
             // prepare.c sqlite3InitOne(): main sets ENC(db) until it is fixed; any other
             // database (and main once DBFLAG_EncodingFixed is set) must use ENC(db)
             let enc_fixed = idx != 0 || self.db_set.c_encoding_fixed();
@@ -2828,7 +2787,7 @@ impl ConnectionInner {
                 }
                 _ => {}
             }
-            return Err(self.poison_with(sim_err));
+            return Err(sim_err);
         }
 
         match outcome {
@@ -2866,7 +2825,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Read
                                 && let Err(e) = bt.end_read_if_unused()
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                     }
@@ -2883,7 +2842,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Read
                                 && let Err(e) = bt.end_read_if_unused()
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                     }
@@ -2903,7 +2862,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(e) = bt.pager_mut().release_subsavepoint(sp_slot)
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                         if self.db_set.vtab_registry().has_any_in_tx()
@@ -2911,7 +2870,7 @@ impl ConnectionInner {
                                 crate::vtab::vtab_release_all(ctx, sp_slot)
                             })
                         {
-                            return Err(self.poison_with(e));
+                            return Err(e);
                         }
                     }
                     if summary.other_writers == 0 && summary.other_readers == 0 {
@@ -2920,7 +2879,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(e) = bt.spill_if_over_cache_size()
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                     }
@@ -2939,7 +2898,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(e) = bt.pager_mut().release_subsavepoint(sp_slot)
                             {
-                                return Err(self.poison_with(e));
+                                return Err(e);
                             }
                         }
                         if self.db_set.vtab_registry().has_any_in_tx()
@@ -2947,7 +2906,7 @@ impl ConnectionInner {
                                 crate::vtab::vtab_release_all(ctx, sp_slot)
                             })
                         {
-                            return Err(self.poison_with(e));
+                            return Err(e);
                         }
                     }
                     if let Some(n) = pending_changes {
@@ -3046,7 +3005,7 @@ impl ConnectionInner {
                         self.deferred_fk_suspects.clear();
                         self.schema_changed_in_tx = false;
                         self.publish(shared);
-                        return Err(self.poison_with(root_err));
+                        return Err(root_err);
                     }
                     // `sqlite3VdbeHalt`, commit failed: `p->nChange = 0` (the statement's own
                     // changes are never added to `nTotalChange`); `lastRowid` and the changes of
@@ -3326,7 +3285,7 @@ impl ConnectionInner {
         }
 
         if let Some(sim_err) = self.take_simulated_cleanup_error() {
-            return self.poison_with(sim_err);
+            return sim_err;
         }
 
         // vdbeaux.c `sqlite3VdbeHalt`, "special errors": SQLITE_IOERR and SQLITE_INTERRUPT of a
@@ -3394,7 +3353,7 @@ impl ConnectionInner {
                                     crate::vtab::vtab_release_all(ctx, sp_slot)
                                 })
                         {
-                            return self.poison_with(sp_err);
+                            return sp_err;
                         }
                     }
                     if summary.other_writers == 0 && summary.other_readers == 0 {
@@ -3403,7 +3362,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(sp_err) = bt.spill_if_over_cache_size()
                             {
-                                return self.poison_with(sp_err);
+                                return sp_err;
                             }
                         }
                     }
@@ -3491,7 +3450,7 @@ impl ConnectionInner {
                             self.deferred_fk_suspects.clear();
                             self.schema_changed_in_tx = false;
                             self.publish(shared);
-                            return self.poison_with(root_err);
+                            return root_err;
                         }
                         if snap.is_dml {
                             self.runtime.total_changes = self
@@ -3621,7 +3580,7 @@ impl ConnectionInner {
                                 // autocommit, the only writer: "sqlite3RollbackAll(db, SQLITE_OK)"
                                 && let Err(rb_err) = bt.rollback_with_trip(0, write_only, retain_read)
                             {
-                                return self.poison_with(rb_err);
+                                return rb_err;
                             }
                         }
                     }
@@ -3635,7 +3594,7 @@ impl ConnectionInner {
                                 && bt.transaction_state() == TransactionState::Read
                                 && let Err(end_err) = bt.end_read_if_unused()
                             {
-                                return self.poison_with(end_err);
+                                return end_err;
                             }
                         }
                     }
@@ -7544,7 +7503,7 @@ impl Connection {
     }
 
     /// Injects a one-shot simulated I/O error into the next `finish_activity` / `abort_write_statement`
-    /// cleanup path to deterministically test `ConnectionState::Poisoned(SqliteError)`.
+    /// cleanup path (C: an IO error of the pager's cleanup, `sqlite3VdbeHalt` / `pager_unlock`).
     #[doc(hidden)]
     pub fn set_simulated_cleanup_io_error_for_testing(
         &self,
@@ -7717,7 +7676,6 @@ pub struct Statement {
     compiled_advisory_expire_generation: u64,
     compiled_c_expire_seq: u64,
     compiled_slot_cookies: Vec<(SchemaInstanceId, u32)>,
-    compiled_late_drop_gens: Vec<(SchemaInstanceId, u64)>,
     op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
     c_small_int_bind_mask: u32,
@@ -8072,7 +8030,7 @@ impl PreparedReadSchemas {
     ) -> Option<Self> {
         use sqliters_syntax::{JoinConstraint, JoinType};
 
-        let stmt @ Stmt::Select(select) = artifacts.stmt.as_ref()? else {
+        let Stmt::Select(select) = artifacts.stmt.as_ref()? else {
             return None;
         };
         let SelectCore::Select { from: Some(from), .. } = &select.body.head else {
@@ -8138,12 +8096,7 @@ impl PreparedReadSchemas {
             return None;
         }
         // An interpreter join uses these same cursor roots when it starts the reads.
-        let execution_mask = artifacts.read_db_mask(machine).unwrap_or_else(|| {
-            prepared_read_roots(stmt, artifacts.requires_schema, db_set).iter().fold(0, |mask, spec| {
-                let db = spec.db_id();
-                mask | (1 << db.index())
-            })
-        });
+        let execution_mask = artifacts.read_db_mask(machine)?;
         if execution_mask != mask {
             return None;
         }
@@ -8379,14 +8332,6 @@ fn refused_read_fallback(
     };
     artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
     Ok(Some((artifacts, program)))
-}
-
-fn prepared_read_roots(stmt: &Stmt, requires_schema: bool, db_set: &DatabaseSet) -> Vec<LeaseCursorSpec> {
-    if !requires_schema && matches!(stmt, Stmt::Select(_)) {
-        Vec::new()
-    } else {
-        collect_select_referenced_roots(stmt, db_set)
-    }
 }
 
 /// A step of a statement that has no program of C's to run (the core's executor ran these;
@@ -10462,67 +10407,6 @@ impl Statement {
         let result = if inner.default_interrupt_pending(shared) {
             cgen::c_prepare_while_interrupted(inner, sql)
                 .and_then(|_deferred_connect| Self::compile_in_session(shared, inner, sql, mode))
-        } else if let Some(ld) = inner.db_set.late_drop_cookie_ahead().cloned() {
-            // Temporarily expose C's stale post-reload `pSchema` (`schema_cookie = C + 1` and
-            // dropped column absent) for prepare, then restore the B-tree-consistent schema.
-            let mut saved: Option<(usize, schema::ColumnSchema, String, u32)> = None;
-            if let Some(slot) = inner.db_set.slots_mut().get_mut(ld.db_idx)
-                && slot.schema_instance_id == ld.inst_id
-            {
-                let old_cookie = slot.schema.schema_cookie;
-                slot.schema.schema_cookie = old_cookie.wrapping_add(1);
-                if let Some(tbl) = slot
-                    .schema
-                    .tables
-                    .iter_mut()
-                    .find(|t| t.name.eq_ignore_ascii_case(&ld.table_name))
-                    && let Some(cidx) = tbl
-                        .columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(&ld.col_name))
-                {
-                    let removed = tbl.columns.remove(cidx);
-                    let old_sql = std::mem::replace(&mut tbl.raw_sql, ld.post_drop_sql.clone());
-                    saved = Some((cidx, removed, old_sql, old_cookie));
-                } else {
-                    saved = None;
-                }
-            }
-            let first = Self::compile_in_session(shared, inner, sql, mode);
-            if let Some(slot) = inner.db_set.slots_mut().get_mut(ld.db_idx)
-                && slot.schema_instance_id == ld.inst_id
-            {
-                if let Some((cidx, removed, old_sql, old_cookie)) = saved {
-                    slot.schema.schema_cookie = old_cookie;
-                    if let Some(tbl) = slot
-                        .schema
-                        .tables
-                        .iter_mut()
-                        .find(|t| t.name.eq_ignore_ascii_case(&ld.table_name))
-                    {
-                        tbl.raw_sql = old_sql;
-                        if cidx <= tbl.columns.len()
-                            && !tbl
-                                .columns
-                                .iter()
-                                .any(|c| c.name.eq_ignore_ascii_case(&removed.name))
-                        {
-                            tbl.columns.insert(cidx, removed);
-                        }
-                    }
-                } else {
-                    slot.schema.schema_cookie = slot.schema.schema_cookie.wrapping_sub(1);
-                }
-            }
-            match first {
-                Err(e) if e.code == ErrorCode::Error && !cgen::is_explain(sql) => {
-                    // prepare.c `schemaIsValid` + `sqlite3LockAndPrepare`: on prepare error when
-                    // the in-memory cookie differs from B-tree cookie, reset the stale schema and retry.
-                    inner.db_set.clear_late_drop_cookie_ahead();
-                    Self::compile_in_session(shared, inner, sql, mode)
-                }
-                other => other,
-            }
         } else {
             match Self::compile_in_session(shared, inner, sql, mode) {
                 // sqlite3Prepare(): "if( pParse->checkSchema && db->init.busy==0 ){
@@ -10822,13 +10706,6 @@ impl Statement {
         let c_reads_schema = needs_schema || journal_mode_schema
             || stmt_opt.as_ref().is_some_and(crate::stmt_class::c_pragma_reads_schema);
         let c_first_load = c_reads_schema && inner.db_set.c_any_schema_unloaded();
-        if needs_schema
-            && !matches!(stmt_opt, Some(Stmt::Explain { .. } | Stmt::AttachDatabase { .. }))
-        {
-            // ATTACH prepares against the schema without an OP_Transaction cookie check.
-            // EXPLAIN only lists the program and leaves the cookie state pending.
-            inner.db_set.c_apply_cookie_ahead();
-        }
         if c_reads_schema {
             // sqlite3Pragma opens an explicitly named TEMP Btree before
             // sqlite3ReadSchema initializes the TEMP schema's cache setting.
@@ -11197,7 +11074,6 @@ impl Statement {
             compiled_advisory_expire_generation: inner.advisory_expire_generation,
             compiled_c_expire_seq: inner.db_set.c_expire_seq(),
             compiled_slot_cookies: inner.snapshot_slot_cookies(),
-            compiled_late_drop_gens: inner.snapshot_late_drop_gens(),
             op_transaction_db_mask,
             compiled_read_schemas,
             c_small_int_bind_mask,
@@ -11841,7 +11717,7 @@ impl Statement {
     ///
     /// Surfaces any error recorded on the prior `step()` or encountered while halting/committing
     /// active execution (`sqlite3VdbeReset`), while leaving the statement rewound to `Ready`
-    /// (unless cleanup I/O poisoned the connection).
+    /// .
     pub fn reset(&mut self) -> Result<()> {
         self.c_write_schema_retries = 0;
         self.deferred_error = None;
@@ -11877,14 +11753,6 @@ impl Statement {
         let unstarted = std::mem::take(&mut self.c_v1_expired_before_run);
         if let StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) = &self.lifecycle {
             self.write_vm_counters = state.vm.a_counter;
-        }
-        if let ConnectionState::Poisoned(ref p_err) = inner.state {
-            let p_err = p_err.clone();
-            let prev = std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready);
-            if let StatementLifecycle::Running(run) = prev {
-                let _ = inner.finish_running_exec(hid, run, shared);
-            }
-            return Err(p_err);
         }
         inner.ensure_usable()?;
 
@@ -11942,25 +11810,13 @@ impl Statement {
         let prev = std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready);
         let ran = !matches!(prev, StatementLifecycle::Ready);
         let res = match prev {
-            StatementLifecycle::Ready => {
-                if let ConnectionState::Poisoned(ref p_err) = inner.state {
-                    Err(p_err.clone())
-                } else {
-                    Ok(())
-                }
-            }
+            StatementLifecycle::Ready => Ok(()),
             StatementLifecycle::Halted { last_error } => match last_error {
                 Some(_) if self.c_v1_expired_before_run => Err(inner.legacy_c_error_with_diagnostic(
                     ErrorCode::Schema, inner.c_connection_diagnostic_code,
                 )),
                 Some(err) => Err(err),
-                None => {
-                    if let ConnectionState::Poisoned(ref p_err) = inner.state {
-                        Err(p_err.clone())
-                    } else {
-                        Ok(())
-                    }
-                }
+                None => Ok(()),
             },
             StatementLifecycle::Running(run) => inner.finish_running_exec(hid, run, shared),
         };
@@ -11980,48 +11836,8 @@ impl Statement {
         })
     }
 
-    fn late_drop_gen_changed(&self, inner: &ConnectionInner) -> bool {
-        if self.compiled_late_drop_gens.is_empty() {
-            return false;
-        }
-        for &(inst, compiled_gen) in &self.compiled_late_drop_gens {
-            let Some((idx, slot)) = inner
-                .db_set
-                .slots()
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.schema_instance_id == inst && s.btree.is_some())
-            else {
-                continue;
-            };
-            if let Some(mask) = self.op_transaction_db_mask
-                && (mask & (1u32.checked_shl(idx as u32).unwrap_or(0))) == 0
-            {
-                continue;
-            }
-            if slot.late_drop_tx_gen != compiled_gen {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn touches_late_drop_ahead(&self, inner: &ConnectionInner) -> bool {
-        let Some(ld) = inner.db_set.late_drop_cookie_ahead() else {
-            return false;
-        };
-        let bit = 1u32.checked_shl(ld.db_idx as u32).unwrap_or(0);
-        match self.op_transaction_db_mask {
-            Some(mask) => (mask & bit) != 0,
-            None => self.requires_schema,
-        }
-    }
-
     #[inline]
     fn slot_cookies_changed(&self, inner: &ConnectionInner) -> bool {
-        if self.late_drop_gen_changed(inner) {
-            return true;
-        }
         if let Some(schemas) = self.compiled_read_schemas {
             return schemas.changed(&inner.db_set);
         }
@@ -12339,7 +12155,6 @@ impl Statement {
             self.compiled_advisory_expire_generation = inner.advisory_expire_generation;
             self.compiled_c_expire_seq = inner.db_set.c_expire_seq();
             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
-            self.compiled_late_drop_gens = inner.snapshot_late_drop_gens();
             self.expired = false;
             self.c_write_expired_by_binding = false;
             if !self.needs_reprepare(inner) {
@@ -12759,17 +12574,10 @@ impl Statement {
         if is_advisory_expired
             || (self.category != Some(StmtCategory::Control) && self.needs_reprepare(inner))
         {
-            let late_drop_op_tx = !is_advisory_expired
-                && self.compiled_c_expire_seq == inner.db_set.c_expire_seq()
-                && (self.touches_late_drop_ahead(inner) || self.late_drop_gen_changed(inner));
-            if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
-                // `OP_Transaction` detected `C + 1 != C` and called `sqlite3ResetOneSchema`.
-                inner.db_set.clear_late_drop_cookie_ahead();
-            }
             let expired_before_run = is_advisory_expired
                 || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
-                || !self.slot_cookies_changed(inner) && !late_drop_op_tx;
-            if self.mode == PrepareMode::V1 && (expired_before_run || late_drop_op_tx) {
+                || !self.slot_cookies_changed(inner);
+            if self.mode == PrepareMode::V1 && expired_before_run {
                 // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
                 // SQLITE_SCHEMA, no statement runs)
                 self.c_v1_expired_before_run = expired_before_run;
@@ -12782,10 +12590,6 @@ impl Statement {
                 self.lifecycle = StatementLifecycle::Halted {
                     last_error: Some(err.clone()),
                 };
-                if late_drop_op_tx {
-                    // OP_Transaction ran (`pc>=0`): the step reports the generic error
-                    return Err(err);
-                }
                 // vdbeapi.c:795-810: an expired statement returns before it ran (`p->pc` -1)
                 // and leaves the connection's error alone; sqlite3_reset and sqlite3_finalize
                 // return `p->rc` (SQLITE_SCHEMA) without moving anything to the connection.
@@ -13053,8 +12857,7 @@ impl Statement {
                             }
                             let rollback = e.clone().with_conflict_effect(ConflictResolutionEffect::Rollback);
                             let aborted = inner.abort_write_statement(hid, &rollback, snapshot, shared);
-                            if let Some(cleanup) = stmt_tx.journal_mode_cleanup_error {
-                                inner.poison_with(cleanup);
+                            if stmt_tx.journal_mode_cleanup_error.is_some() {
                                 inner.publish(shared);
                             }
                             if aborted == rollback { e } else { aborted }
@@ -13133,7 +12936,7 @@ impl Statement {
                     inner.db_set.c_clear_all_schemas();
                 }
                 if let Some(sim_err) = inner.take_simulated_cleanup_error() {
-                    let p_err = inner.poison_with(sim_err);
+                    let p_err = sim_err;
                     self.lifecycle = StatementLifecycle::Halted {
                         last_error: Some(p_err.clone()),
                     };
@@ -13158,42 +12961,19 @@ impl Statement {
                         };
                         Err(e)
                     }
-                    Err(vdbe_host::VacuumFail::Poison(e)) => {
-                        let p_err = inner.poison_with(e);
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(p_err.clone()),
-                        };
-                        Err(p_err)
-                    }
                 }
             }
 
             StmtCategory::Read => {
                 // (see the Write branch: the read transaction work before a program runs is not
                 // the core's execution)
-                let mut started_here = SmallInstVec::new();
-                let mut read_instances = SmallInstVec::new();
-
-                let cleanup_started_reads =
-                    |inner: &mut ConnectionInner, started: &[SchemaInstanceId]| {
-                        if !inner.in_user_btree_tx && inner.is_autocommit() {
-                            let sum = inner.activity.summary_excluding(hid, &inner.db_set);
-                            let active = sum.other_read_db_mask | sum.other_write_db_mask;
-                            for &inst in started {
-                                if let Some(db_id) = inner.db_set.find_db_id_by_instance(inst) {
-                                    let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
-                                    if (active & bit) == 0
-                                        && sum.other_writers == 0
-                                        && let Some(slot) = inner.db_set.slot_mut(db_id)
-                                        && let Some(ref mut bt) = slot.btree
-                                        && bt.transaction_state() == TransactionState::Read
-                                    {
-                                        let _ = bt.end_read_if_unused();
-                                    }
-                                }
-                            }
-                        }
-                    };
+                // sqlite3Step: "if( p->bIsReader ) db->nVdbeRead++" before the program runs, and
+                // `p->btreeMask` (sqlite3VdbeUsesBtree) names the databases it reads: the
+                // statement is a reader of them from its first step, so a statement a function of
+                // it runs (sqlite3_exec from an xFunc) that commits only downgrades their
+                // transactions (btree.c btreeEndTransaction: "db->nVdbeRead>1").
+                let mut read_instances = self.c_machine.as_ref()
+                    .map_or_else(SmallInstVec::new, |prog| mask_to_instances(&inner.db_set, prog.btree_mask as u16));
 
                 // If any virtual table has buffered in-tx writes, flush them before a `Read`
                 // statement executes so direct shadow-table queries or VDBE reads see fresh rows.
@@ -13213,7 +12993,6 @@ impl Statement {
                 // Check both mapped and interpreted reads. Only the connection's default
                 // interrupt flag can be cleared when starting an idle statement.
                 if let Err(e) = inner.check_any_interrupted() {
-                    cleanup_started_reads(inner, &started_here);
                     self.lifecycle = StatementLifecycle::Halted {
                         last_error: Some(e.clone()),
                     };
@@ -13228,8 +13007,7 @@ impl Statement {
                 {
                     let enc = inner.effective_encoding();
                     if let Err(e) = inner.db_set.ensure_temp_open(enc, inner.writable_schema) {
-                        cleanup_started_reads(inner, &started_here);
-                        self.lifecycle = StatementLifecycle::Halted {
+                            self.lifecycle = StatementLifecycle::Halted {
                             last_error: Some(e.clone()),
                         };
                         return Err(e);
@@ -13239,139 +13017,6 @@ impl Statement {
                 // vdbe.c OP_Transaction begins the read transactions of the program
                 // (`MachineHost::begin_read_trans`); a program the machine does not run has no
                 // transaction to begin.
-                let mut specs = if self.c_machine.is_some() {
-                    Vec::new()
-                } else {
-                    prepared_read_roots(
-                        self.stmt.as_ref().expect("non-empty statement"),
-                        self.requires_schema,
-                        &inner.db_set,
-                    )
-                };
-                for spec in &specs {
-                    let db_id = spec.db_id();
-                    let Some(inst) = inner
-                        .db_set
-                        .slot(db_id)
-                        .filter(|s| s.btree.is_some())
-                        .map(|s| s.schema_instance_id)
-                    else {
-                        continue;
-                    };
-                    let is_open = inner
-                        .db_set
-                        .slot(db_id)
-                        .unwrap()
-                        .btree
-                        .as_ref()
-                        .unwrap()
-                        .transaction_state()
-                        == TransactionState::Open;
-                    if is_open {
-                        let res = {
-                            let bt = inner
-                                .db_set
-                                .slot_mut(db_id)
-                                .unwrap()
-                                .btree
-                                .as_mut()
-                                .unwrap();
-                            inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-                        };
-                        if let Err(e) = res {
-                            cleanup_started_reads(inner, &started_here);
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            };
-                            return Err(e);
-                        }
-                        push_unique_instance(&mut started_here, inst);
-                    }
-                    push_unique_instance(&mut read_instances, inst);
-                }
-
-                if !read_instances.is_empty() && self.requires_schema {
-                    if let Err(e) = inner.refresh_open_tx_schemas() {
-                        cleanup_started_reads(inner, &started_here);
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
-                    if self.needs_reprepare(inner) {
-                        if self.mode == PrepareMode::V1 {
-                            cleanup_started_reads(inner, &started_here);
-                            let err =
-                                SqliteError::new(ErrorCode::Schema, "database schema has changed");
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(err.clone()),
-                            };
-                            return Err(err);
-                        }
-                        if let Err(e) = self.reprepare_in_open_tx(inner) {
-                            cleanup_started_reads(inner, &started_here);
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            };
-                            return Err(e);
-                        }
-                        if self.category != Some(StmtCategory::Read) {
-                            cleanup_started_reads(inner, &started_here);
-                            return self.start_execution_in_session(hid, shared, inner);
-                        }
-                        specs = if self.c_machine.is_some() {
-                            Vec::new()
-                        } else {
-                            prepared_read_roots(
-                                self.stmt.as_ref().expect("non-empty statement"),
-                                self.requires_schema,
-                                &inner.db_set,
-                            )
-                        };
-                        for spec in &specs {
-                            let db_id = spec.db_id();
-                            let Some(inst) = inner
-                                .db_set
-                                .slot(db_id)
-                                .filter(|s| s.btree.is_some())
-                                .map(|s| s.schema_instance_id)
-                            else {
-                                continue;
-                            };
-                            let is_open = inner
-                                .db_set
-                                .slot(db_id)
-                                .unwrap()
-                                .btree
-                                .as_ref()
-                                .unwrap()
-                                .transaction_state()
-                                == TransactionState::Open;
-                            if is_open {
-                                let res = {
-                                    let bt = inner
-                                        .db_set
-                                        .slot_mut(db_id)
-                                        .unwrap()
-                                        .btree
-                                        .as_mut()
-                                        .unwrap();
-                                    inner.busy_policy.retry_btree(bt, |b| b.begin_read())
-                                };
-                                if let Err(e) = res {
-                                    cleanup_started_reads(inner, &started_here);
-                                    self.lifecycle = StatementLifecycle::Halted {
-                                        last_error: Some(e.clone()),
-                                    };
-                                    return Err(e);
-                                }
-                                push_unique_instance(&mut started_here, inst);
-                            }
-                            push_unique_instance(&mut read_instances, inst);
-                        }
-                    }
-                }
-
                 if !inner.is_autocommit()
                     && (!read_instances.is_empty() || inner.db_set.any_in_transaction())
                 {
@@ -13397,71 +13042,7 @@ impl Statement {
                     }
                 }
 
-                let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> =
-                    Vec::with_capacity(specs.len());
-                for spec in specs {
-                    match spec {
-                        LeaseCursorSpec::ReadTransaction(_) => {}
-                        LeaseCursorSpec::Table(db_id, root) => {
-                            let Some(slot) = inner.db_set.slot_mut(db_id) else {
-                                continue;
-                            };
-                            let inst = slot.schema_instance_id;
-                            let Some(ref mut bt) = slot.btree else {
-                                continue;
-                            };
-                            let page_cnt = bt.pager().page_count();
-                            let cid = bt.open_table_cursor(root, false);
-                            if page_cnt >= root
-                                && let Err(e) = bt.cursor_first(cid)
-                            {
-                                lease_cursors.push((inst, cid));
-                                let _ = inner.finish_activity(
-                                    hid,
-                                    ActivityFinish::ReadAborted {
-                                        lease_cursors,
-                                        read_instances,
-                                    },
-                                    shared,
-                                );
-                                self.lifecycle = StatementLifecycle::Halted {
-                                    last_error: Some(e.clone()),
-                                };
-                                return Err(e);
-                            }
-                            lease_cursors.push((inst, cid));
-                        }
-                        LeaseCursorSpec::Index(db_id, root, orders) => {
-                            let Some(slot) = inner.db_set.slot_mut(db_id) else {
-                                continue;
-                            };
-                            let inst = slot.schema_instance_id;
-                            let Some(ref mut bt) = slot.btree else {
-                                continue;
-                            };
-                            let page_cnt = bt.pager().page_count();
-                            let cid = bt.open_index_cursor(root, orders, false);
-                            if page_cnt >= root
-                                && let Err(e) = bt.cursor_first(cid)
-                            {
-                                lease_cursors.push((inst, cid));
-                                let _ = inner.finish_activity(
-                                    hid,
-                                    ActivityFinish::ReadAborted {
-                                        lease_cursors,
-                                        read_instances,
-                                    },
-                                    shared,
-                                );
-                                self.lifecycle = StatementLifecycle::Halted {
-                                    last_error: Some(e.clone()),
-                                };
-                                return Err(e);
-                            }
-                            lease_cursors.push((inst, cid));
-                        }
-                    }
-                }
+                let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> = Vec::new();
 
                 // Diagnostic switch SQLITERS_VDBE_EXEC: the statement runs on the port of C's
                 // virtual machine, one row per step.
@@ -13703,7 +13284,7 @@ impl Statement {
                                 retain_read,
                             )
                         {
-                            let _ = inner.poison_with(rb_err);
+                            let _ = rb_err;
                         }
                     }
                 };
@@ -13924,7 +13505,7 @@ impl Statement {
                                     retain_read,
                                 )
                             {
-                                let _ = inner.poison_with(rb_err);
+                                let _ = rb_err;
                             }
                         }
                     };
@@ -13945,11 +13526,6 @@ impl Statement {
                     };
 
                     if self.needs_reprepare(inner) {
-                        let late_drop_op_tx = self.touches_late_drop_ahead(inner)
-                            || self.late_drop_gen_changed(inner);
-                        if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
-                            inner.db_set.clear_late_drop_cookie_ahead();
-                        }
                         if self.mode == PrepareMode::V1 {
                             cleanup_unstarted_write(inner);
                             let err =
@@ -13957,11 +13533,6 @@ impl Statement {
                             self.lifecycle = StatementLifecycle::Halted {
                                 last_error: Some(err.clone()),
                             };
-                            if late_drop_op_tx {
-                                self.expired = true;
-                                inner.c_connection_diagnostic_code = ErrorCode::Error;
-                                return Err(inner.legacy_c_step_error());
-                            }
                             if temp_cookie_changed && db_id == DatabaseId::TEMP
                                 && self.stmt.as_ref().is_some_and(creates_temp_table)
                             {
@@ -14032,22 +13603,12 @@ impl Statement {
                         return Err(e);
                     }
                     if self.needs_reprepare(inner) {
-                        let late_drop_op_tx = self.touches_late_drop_ahead(inner)
-                            || self.late_drop_gen_changed(inner);
-                        if late_drop_op_tx && self.touches_late_drop_ahead(inner) {
-                            inner.db_set.clear_late_drop_cookie_ahead();
-                        }
                         if self.mode == PrepareMode::V1 {
                             let err =
                                 SqliteError::new(ErrorCode::Schema, "database schema has changed");
                             self.lifecycle = StatementLifecycle::Halted {
                                 last_error: Some(err.clone()),
                             };
-                            if late_drop_op_tx {
-                                self.expired = true;
-                                inner.c_connection_diagnostic_code = ErrorCode::Error;
-                                return Err(inner.legacy_c_step_error());
-                            }
                             return Err(err);
                         }
                         if let Err(e) = self.reprepare_in_open_tx(inner) {
@@ -14309,7 +13870,6 @@ impl Statement {
                             self.compiled_schema_generation = inner.schema_generation;
                             self.compiled_v1_expire_generation = inner.v1_expire_generation;
                             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
-                            self.compiled_late_drop_gens = inner.snapshot_late_drop_gens();
                         }
 
                         if let Some(mut vm) = parked_vm {
@@ -14393,28 +13953,6 @@ impl Statement {
                         });
                         let step_cnt = &mut self.write_vm_counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP];
                         *step_cnt = step_cnt.wrapping_add(executed);
-                        // C's DROP COLUMN program failed after OP_ParseSchema loaded the table
-                        // without the column: the late DROP COLUMN state of the core's
-                        // ALTER (see `DatabaseSet::set_late_drop_cookie_ahead`)
-                        if machine_write_used
-                            && stmt_tx.late_drop_failed.is_none()
-                            && let Some(Stmt::AlterTable {
-                                table,
-                                action: sqliters_syntax::AlterTableAction::DropColumn(col),
-                            }) = self.stmt.as_ref()
-                            && let Some(&i_db) = stmt_tx.c_parsed_schema_dbs.iter().find(|&&i| i != 1)
-                                .or(stmt_tx.c_parsed_schema_dbs.first())
-                            && let Some(post_sql) = stmt_tx
-                                .c_reloaded_rows
-                                .iter()
-                                .find(|(d, n, _)| *d == i_db && n.eq_ignore_ascii_case(&table.name))
-                                .and_then(|(_, _, sql)| sql.clone())
-                            && let Some(inst_id) = inner.db_set.slot(DatabaseId(i_db)).map(|s| s.schema_instance_id)
-                        {
-                            stmt_tx.late_drop_failed =
-                                Some((inst_id, i_db, table.name.clone(), col.clone(), post_sql));
-                        }
-                        let late_drop = stmt_tx.late_drop_failed.is_some();
                         let had_stmt_sp = abort_snapshot.stmt_sp_slot.is_some();
                         let mut final_err =
                             inner.abort_write_statement(hid, &err, abort_snapshot, shared);
@@ -14423,7 +13961,6 @@ impl Statement {
                         // the file until the next cookie check (vdbeCloseStatement restores
                         // no schema)
                         if machine_write_used
-                            && !late_drop
                             && had_stmt_sp
                             && !inner.is_autocommit()
                             && final_err.conflict_effect == ConflictResolutionEffect::Abort
@@ -14431,25 +13968,6 @@ impl Statement {
                                 .or(stmt_tx.c_parsed_schema_dbs.first())
                         {
                             inner.db_set.c_note_cookie_ahead(i_db);
-                        }
-                        if let Some((inst_id, db_idx, table_name, col_name, post_drop_sql)) =
-                            stmt_tx.late_drop_failed.take()
-                            && had_stmt_sp
-                            && final_err.conflict_effect == ConflictResolutionEffect::Abort
-                        {
-                            // Keep unrelated databases unaffected; scope cookie-ahead + generation
-                            // strictly to `db_idx` (`vdbeCloseStatement` rollback).
-                            inner.schema_generation = schema_gen_before;
-                            inner.v1_expire_generation = v1_expire_gen_before;
-                            inner.db_set.set_late_drop_cookie_ahead(
-                                db_set::LateDropCookieAhead {
-                                    inst_id,
-                                    db_idx,
-                                    table_name,
-                                    col_name,
-                                    post_drop_sql,
-                                },
-                            );
                         }
                         if let Some(mut vm) = parked_vm {
                             if err.code != ErrorCode::Interrupt

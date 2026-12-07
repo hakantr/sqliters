@@ -571,6 +571,9 @@ pub trait VdbeHost {
     /// `sqlite3ResetOneSchema(db, iDb, p)` after an error in a statement whose `OP_Destroy`
     /// moved a root page (`resetSchemaOnFault`).
     fn reset_one_schema(&mut self, _i_db: usize) {}
+    /// `OP_Transaction`'s cookie check failed: "if( db->aDb[pOp->p1].pSchema->schema_cookie!=iMeta ){
+    /// sqlite3ResetOneSchema(db, pOp->p1); }" (vdbe.c, before `p->expired = 1; rc = SQLITE_SCHEMA`).
+    fn schema_mismatch(&mut self, _i_db: usize, _i_meta: u32) {}
     /// `OP_JournalMode` with `p3 == -1` (`PAGER_JOURNALMODE_QUERY`): current journal mode name.
     fn journal_mode_name(&mut self, _i_db: usize) -> &'static str {
         "delete"
@@ -5273,6 +5276,7 @@ impl Vdbe {
                         _ => 0,
                     };
                     if op.p5 != 0 && (i_meta as i32 != op.p3 || i_gen != p4) {
+                        host.schema_mismatch(op.p1 as usize, i_meta);
                         return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
                     }
                 }

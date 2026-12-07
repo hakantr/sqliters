@@ -1075,7 +1075,6 @@ impl VdbeHost for MachineHost<'_> {
     }
 
     fn begin_read_trans(&mut self, i_db: usize) -> Result<(u32, i32)> {
-        let ahead = self.inner.db_set.c_cookie_ahead();
         let Some(slot) = self.inner.db_set.slot(DatabaseId(i_db)) else {
             return Err(SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")));
         };
@@ -1093,21 +1092,22 @@ impl VdbeHost for MachineHost<'_> {
             }
         }
         if slot.btree.as_ref().is_some_and(|bt| bt.transaction_state() == TransactionState::Open) {
-            let inst = slot.schema_instance_id;
             let inner = &mut *self.inner;
             let bt = inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()).expect("checked");
             inner.busy_policy.retry_btree(bt, |b| b.begin_read())?;
             let slot = inner.db_set.slot(DatabaseId(i_db)).expect("checked");
-            let meta = slot.schema.schema_cookie + u32::from(ahead == Some(i_db));
+            // iMeta is read from the file ("sqlite3BtreeGetMeta(BTREE_SCHEMA_VERSION)"), the
+            // in-memory cookie of a schema C has ahead of the file is not part of it
             let file_cookie = slot.btree.as_ref()
                 .filter(|_| slot.schema.loaded)
                 .map(|bt| bt.pager().header().schema_cookie);
-            return Ok(match file_cookie {
-                Some(cookie) if ahead != Some(i_db) && cookie != meta => (cookie, slot.c_generation),
-                _ => (meta, slot.c_generation),
-            });
+            return Ok((file_cookie.unwrap_or(slot.schema.schema_cookie), slot.c_generation));
         }
-        Ok((slot.schema.schema_cookie + u32::from(ahead == Some(i_db)), slot.c_generation))
+        Ok((slot.schema.schema_cookie, slot.c_generation))
+    }
+
+    fn schema_mismatch(&mut self, i_db: usize, i_meta: u32) {
+        self.inner.db_set.c_op_transaction_schema_mismatch(i_db, i_meta);
     }
 
     host_common!();
@@ -1405,21 +1405,17 @@ impl WriteHost<'_, '_> {
 
     /// `(iMeta, pSchema->iGeneration)` of database `i_db` once its transaction has begun.
     fn meta_and_generation(&mut self, i_db: usize) -> Result<(u32, i32)> {
-        let ahead = self.ctx.db_set.c_cookie_ahead();
         let Some(slot) = self.ctx.db_set.slot(DatabaseId(i_db)) else {
             return Err(SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")));
         };
-        let meta = slot.schema.schema_cookie + u32::from(ahead == Some(i_db));
+        let meta = slot.schema.schema_cookie;
         // iMeta is read from the file once the b-tree is in a transaction: a schema another
         // connection changed since this one loaded it fails the program's cookie check
         // (SQLITE_SCHEMA, and the statement is prepared again)
         let file_cookie = slot.btree.as_ref()
             .filter(|bt| slot.schema.loaded && bt.transaction_state() != TransactionState::Open)
             .map(|bt| bt.pager().header().schema_cookie);
-        Ok(match file_cookie {
-            Some(cookie) if ahead != Some(i_db) && cookie != meta => (cookie, slot.c_generation),
-            _ => (meta, slot.c_generation),
-        })
+        Ok((file_cookie.unwrap_or(meta), slot.c_generation))
     }
 }
 
@@ -1620,6 +1616,10 @@ impl VdbeHost for WriteHost<'_, '_> {
         // sqlite3BtreeBeginTrans(pBt, 0, &iMeta)
         self.ctx.ensure_read_db(DatabaseId(i_db), false)?;
         self.meta_and_generation(i_db)
+    }
+
+    fn schema_mismatch(&mut self, i_db: usize, i_meta: u32) {
+        self.ctx.db_set.c_op_transaction_schema_mismatch(i_db, i_meta);
     }
 
     fn begin_write_trans(&mut self, i_db: usize, p2: i32) -> Result<(u32, i32)> {
@@ -2248,10 +2248,6 @@ impl VdbeHost for WriteHost<'_, '_> {
             Err(VacuumFail::Clean(e)) => Err(e),
             Err(VacuumFail::LockRecoveryPending(e)) => {
                 self.ctx.stmt_tx.vacuum_fail = Some(1);
-                Err(e)
-            }
-            Err(VacuumFail::Poison(e)) => {
-                self.ctx.stmt_tx.vacuum_fail = Some(2);
                 Err(e)
             }
         }
@@ -2907,7 +2903,6 @@ pub(crate) fn run_vacuum_program(
         Ok(()) => Ok(crate::exec_ctx::QueryOutput::default()),
         Err(e) => Err(match host.ctx.stmt_tx.vacuum_fail.take() {
             Some(1) => VacuumFail::LockRecoveryPending(e),
-            Some(2) => VacuumFail::Poison(e),
             _ => VacuumFail::Clean(e),
         }),
     }
