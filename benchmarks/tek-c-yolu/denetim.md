@@ -429,3 +429,14 @@ Tam koşu, referans `b5cfd9aa`.
 
 - **R25:** Tcl `ref-y-1` (339 dosya) d26'ya göre 0 kötü, 19 iyi (bestindex6/B/E/H, returningfault, hook, schemareset, tkt3718, eval, progress, e_blobclose, fts5aa …). Tam `cargo test`'te 63 tekil ad, koord-m10 ile aynı; ham "FAILED" satır sayısı 71, yinelenen adlarla. Birleştirildi: `9f16ee2`.
 - **R27:** 339 dosya ve 48 WAL dosyası R25 ile aynı; `cargo test` 63; CLI'de misc003 0 hata, misc004 11 → 9. Birleştirildi: `50b88ec`.
+
+### Birleştirme doğrulaması koord-m11 (`d9460d3`: koord-m10 + `y13` R25 + `btree-esit` R26, 2026-12-07)
+
+Tam koşu, referans `b5cfd9aa`.
+
+- **`cargo test`** (533 sn): 63, koord-m10 ile aynı tekil adlar.
+- **Tcl** (3983 sn, JOBS=8): C ile tam eşit 1043 dosya (koord-m10: 1035). Sınıflar: eşit 1207, bilinçli sapma 2, kapsam eksik 81, fark 254 (koord-m10: 262). koord-m10'a göre 12 dosya iyileşti, kötüleşen yok:
+  - zaman aşımından geçişe: fts5ac, fts5aj, rtreedoc3, fuzz (35035 alt test);
+  - bestindex6/B/E/H ve returningfault geçiyor (R25 S3b);
+  - interrupt, fts5interrupt, ctime: alt test sayısı C'ye yaklaştı (DEBUG kod üretimi; C 3098/438/89, port 3087/379/78).
+- **CLI betikleri:** koord-m10 ile aynı (misc003 düzeltmesi R27'de, koord-m11'in dondurulmasından sonra birleşti).
