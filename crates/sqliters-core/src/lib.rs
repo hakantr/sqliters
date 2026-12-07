@@ -4693,7 +4693,15 @@ impl Connection {
                 break;
             }
             let name = name.to_string();
+            // (callCollNeeded() runs inside sqlite3Prepare(): `db->pParse` is set while the
+            // callback does, so a statement that changes the schema is refused, vdbe.c:7193 ...)
+            if let Ok(mut session) = self.shared.enter() {
+                session.inner_mut().db_set.c_parse_enter();
+            }
             callback(&name);
+            if let Ok(mut session) = self.shared.enter() {
+                session.inner_mut().db_set.c_parse_leave();
+            }
             tried.push(name);
             res = self.prepare_with_mode_inner(sql, mode, prep);
         }
@@ -10418,7 +10426,22 @@ impl Statement {
         result
     }
 
+    /// sqlite3Prepare(): `db->pParse` is set for the whole preparation (prepare.c:733-734) and
+    /// restored when the parse object is reset (prepare.c:627-628); the callbacks of the prepare
+    /// (authorizer, collation_needed, xBestIndex, xConnect) run in between.
     fn prepare_in_session_scoped(
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+        sql: &str,
+        mode: PrepareMode,
+    ) -> Result<Self> {
+        inner.db_set.c_parse_enter();
+        let result = Self::prepare_in_session_parsing(shared, inner, sql, mode);
+        inner.db_set.c_parse_leave();
+        result
+    }
+
+    fn prepare_in_session_parsing(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
         sql: &str,

@@ -427,6 +427,9 @@ pub struct DatabaseSet {
     pub c_extended_result_codes: bool,
     c_analyzed: Vec<usize>,
     c_encoding_fixed: bool,
+    /// `db->pParse != 0` (prepare.c:733-734, 627-628): a statement is being prepared; the
+    /// nesting depth, since a callback of the prepare can prepare another statement.
+    c_parse_depth: u32,
     /// Number of times C would have run `sqlite3ExpirePreparedStatements(db, 0)` (`OP_Expire`
     /// with P1=0: ANALYZE, DETACH, a flag pragma): a statement of the port of C's virtual
     /// machine that is running then fails with SQLITE_ABORT_ROLLBACK at its next
@@ -568,6 +571,7 @@ impl DatabaseSet {
             c_extended_result_codes: false,
             c_analyzed: Vec::new(),
             c_encoding_fixed: false,
+            c_parse_depth: 0,
             c_expire_seq: 0,
             c_ddl_rollback_expire_seq: None,
             next_page_size: 0,
@@ -1668,6 +1672,18 @@ impl DatabaseSet {
     #[inline]
     /// The most subsavepoints any open database's pager holds (the SQL savepoints plus the
     /// statement journals of the statements running).
+    pub(crate) fn c_parse_active(&self) -> bool {
+        self.c_parse_depth > 0
+    }
+
+    pub(crate) fn c_parse_enter(&mut self) {
+        self.c_parse_depth += 1;
+    }
+
+    pub(crate) fn c_parse_leave(&mut self) {
+        self.c_parse_depth = self.c_parse_depth.saturating_sub(1);
+    }
+
     pub(crate) fn max_subsavepoint_depth(&self) -> usize {
         self.slots()
             .iter()

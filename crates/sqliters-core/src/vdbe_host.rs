@@ -1106,6 +1106,11 @@ impl VdbeHost for MachineHost<'_> {
         Ok((slot.schema.schema_cookie, slot.c_generation))
     }
 
+    /// `db->pParse`
+    fn parse_active(&self) -> bool {
+        self.inner.db_set.c_parse_active()
+    }
+
     fn schema_mismatch(&mut self, i_db: usize, i_meta: u32) {
         self.inner.db_set.c_op_transaction_schema_mismatch(i_db, i_meta);
     }
@@ -1560,6 +1565,11 @@ impl VdbeHost for WriteHost<'_, '_> {
     /// `db->nVdbeRead>1`
     fn other_statement_reading(&self) -> bool {
         self.ctx.activity.other_readers > 0
+    }
+
+    /// `db->pParse`
+    fn parse_active(&self) -> bool {
+        self.ctx.inner.db_set.c_parse_active()
     }
 
     /// `sqlite3VdbeOtherWriter(db, p, iRoot, iDb)`

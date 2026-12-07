@@ -133,6 +133,12 @@ pub trait VdbeHost {
     fn other_statement_reading(&self) -> bool {
         false
     }
+    /// `db->pParse` (vdbe.c:4436, 7193, 7428, 7511, 7527, 7543, 7559, 8664): a statement is being
+    /// prepared (a callback of the prepare - authorizer, collation_needed, xBestIndex, xConnect -
+    /// runs this one).
+    fn parse_active(&self) -> bool {
+        false
+    }
     /// `sqlite3VdbeOtherWriter(db, p, iRoot, iDb)` (OP_NoWriter): another running statement
     /// of the connection that is not read-only opens, or can open, a write cursor on the table
     /// at root page `i_root` of database `i_db` (its program or a trigger sub-program has an
@@ -1162,6 +1168,15 @@ fn internal(msg: &str) -> SqliteError {
 /// `rc = SQLITE_LOCKED; p->errorAction = OE_Abort; goto abort_due_to_error;`: the message is
 /// sqlite3ErrStr(SQLITE_LOCKED).
 #[cold]
+/// `abort_due_to_schema_busy` (vdbe.c:9735-9740).
+#[cold]
+fn schema_busy() -> SqliteError {
+    SqliteError::new(
+        ErrorCode::Error,
+        "cannot change the schema while another statement is being prepared",
+    )
+}
+
 fn locked_abort() -> SqliteError {
     let mut e = SqliteError::new(ErrorCode::Locked, ErrorCode::Locked.as_str());
     e.conflict_effect = ConflictResolutionEffect::Abort;
@@ -5505,6 +5520,10 @@ impl Vdbe {
                 }
 
                 OP_SetCookie => {
+                    // "if( pOp->p2==BTREE_SCHEMA_VERSION && db->pParse )" (vdbe.c:4436)
+                    if op.p2 == 1 && host.parse_active() {
+                        return Err(schema_busy());
+                    }
                     host.set_cookie(op.p1 as usize, op.p2, op.p3, op.p5)?;
                     if op.p1 == 1 {
                         // Ticket #1644: TEMP schema change expires other VMs, but not self.
@@ -5537,6 +5556,9 @@ impl Vdbe {
                 }
 
                 OP_Destroy => {
+                    if host.parse_active() {
+                        return Err(schema_busy()); // vdbe.c:7193
+                    }
                     // (out2Prerelease: pOut->flags = MEM_Null)
                     self.a_mem[op.p2 as usize].set_null();
                     let i_db = op.p3 as usize;
@@ -5560,6 +5582,9 @@ impl Vdbe {
                 }
 
                 OP_VDestroy => {
+                    if host.parse_active() {
+                        return Err(schema_busy()); // vdbe.c:8664
+                    }
                     // db->nVDestroy++; rc = sqlite3VtabCallDestroy(db, pOp->p1, pOp->p4.z);
                     // db->nVDestroy--;
                     let name = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
@@ -5584,10 +5609,16 @@ impl Vdbe {
                 }
 
                 OP_LoadAnalysis => {
+                    if host.parse_active() {
+                        return Err(schema_busy()); // vdbe.c:7511
+                    }
                     host.load_analysis(op.p1 as usize)?;
                 }
 
                 OP_DropTable | OP_DropIndex | OP_DropTrigger => {
+                    if host.parse_active() {
+                        return Err(schema_busy()); // vdbe.c:7527, 7543, 7559
+                    }
                     let name = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
                     host.unlink_schema_object(op.opcode, op.p1 as usize, &name)?;
                 }
@@ -5600,6 +5631,9 @@ impl Vdbe {
                 }
 
                 OP_ParseSchema => {
+                    if host.parse_active() {
+                        return Err(schema_busy()); // vdbe.c:7428
+                    }
                     let z_where = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned());
                     self.park_cursors(host);
                     let res = host.parse_schema(op.p1 as usize, z_where.as_deref(), op.p5);
