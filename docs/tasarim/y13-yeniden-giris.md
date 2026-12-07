@@ -256,3 +256,9 @@ Sıra: S1 küçük ve bağımsızdır; S2 en büyük ve S3'ün önkoşuludur. S3
 ### Adim durumu (oturum 16, `f25-kabuk`)
 - **S1 tamam** (5dc07597): `enter` ve el birakma bekler; modlar kaydedilir; testler `tests/y35_thread_entry.rs`, `tests/phase1_core_ownership_and_lifecycle.rs` group3, `backup_locking_tests`.
 - **S2 kismi:** `ExecContext::split()` (uc ayrik odunc gorunumu) eklendi; tam bolunme icin devir notundaki "Kapsam bulgulari" 1-4 (iki ic-ice SQL mekanizmasi, kanca saklama, xCmp btree icinde) karar bekliyor.
+
+### Koordinator kararlari (oturum 16, kapsam bulgularina yanit)
+- **U4 (busy handler) tanimsiz sinifa girer:** sqlite.h.in:3089-3092 "The busy callback should not take any actions which modify the database connection ... not reentrant. Any such actions result in undefined behavior"; testi yok; pager kilit dongusunden cagrilir (U3 gibi). Port: tanimli hata. (Onceki U4 "ayni stmt'yi yeniden adimlamak" notu U5 olarak yeniden numaralanacak.)
+- **Collation xCmp kapsam icinde:** sqlite.h.in:6755-6795 yeniden giris yasagi yok, R18 C matrisi 12 islemin hepsi icin tanimli sonuc veriyor. Yalniz uygulama collation yolu degisir (BINARY/NOCASE/RTRIM hizli yol ayni); indeks aramasi xCmp cagrisi etrafinda Btree oduncunu birakir, sayfa sabit kalir (C sayfa referansini tutar); ic ice deyim (yazma dahil) C gibi calisir (saveAllCursors vb.). Alt durumu tanimsiz saymadan once C'de kanitlanir (ornek: autovacuum'da ic ice yazma dis agacin sayfalarini tasir). S3'te planlanir.
+- **Tek ic ice SQL mekanizmasi:** `ScopedScalarSession` ve `NestedScopedSql` birlestirilecek; RefCell/calisma zamani odunc denetimi sicak yolda yok; btree-esit'in dosyalarina (codegen insert/expr, CLI, uzantilar, preupdate_new) buyuk dokunus yok; ~900 `ctx.` mekanik yeniden adlandirmasi tek commit'te kabul.
+- **Kanca degisimi:** kanca kendi icinden degistirilir/kaldirilirsa calisan cagri eski kancayla biter (C eski isaretciyi tutar); C'de dogrulanacak; Arc klonu ya da take/geri koy.
