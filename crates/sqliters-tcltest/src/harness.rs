@@ -3960,7 +3960,7 @@ fn dispatch_host_builtin(
             let mut v2_args: Vec<String> = args[..3].to_vec();
             v2_args.extend(args.get(4).cloned());
             // (the flags are `unsigned int`: sqlite3_prepare_v3(..., (unsigned int)flags, ...))
-            cmd_prepare_flags(host, interp, invoked_name, PrepareMode::V2, &v2_args, Some(flags as u32))
+            cmd_prepare_flags(host, interp, invoked_name, PrepareMode::V2, &v2_args, Some(flags as u32), None)
         }
         "sqlite3_step" => cmd_step(host, interp, args),
         "sqlite3_column_count" => cmd_col_count(host, false, args),
@@ -4069,7 +4069,7 @@ fn dispatch_host_builtin(
         "sqlite3_bind_parameter_index" => cmd_bind_param_index(host, args),
         "sqlite3_clear_bindings" => cmd_clear_bindings(host, args),
         "sqlite3_reset" => cmd_stmt_reset(host, interp, args),
-        "sqlite3_finalize" => cmd_stmt_finalize(host, interp, args),
+        "sqlite3_finalize" => cmd_stmt_finalize(host, interp, args, None),
         "sqlite3_test_control_pending_byte" | "test_control_pending_byte" => {
             cmd_pending_byte(host, invoked_name, args)
         }
@@ -8468,7 +8468,7 @@ fn cmd_prepare(
     mode: PrepareMode,
     args: &[String],
 ) -> TclResult<String> {
-    cmd_prepare_flags(host, interp, cmd_name, mode, args, None)
+    cmd_prepare_flags(host, interp, cmd_name, mode, args, None, None)
 }
 
 /// `cmd_prepare`; `flags` is the `sqlite3_prepare_v3` flags argument (`None`: v1/v2).
@@ -8479,6 +8479,7 @@ fn cmd_prepare_flags(
     mode: PrepareMode,
     args: &[String],
     flags: Option<u32>,
+    scope: Option<&mut dyn ScopedScalarSql>,
 ) -> TclResult<String> {
     if args.len() != 3 && args.len() != 4 {
         return Err(TclControl::Error(format!(
@@ -8525,9 +8526,11 @@ fn cmd_prepare_flags(
         Err(SqliteError::new(ErrorCode::TooBig, "statement too long"))
     } else {
         let _interp_guard = enter_interp_scope(interp);
-        match flags {
-            Some(flags) => conn.prepare_v3(slice_sql, flags),
-            None => conn.prepare_with_mode(slice_sql, mode),
+        match (scope, flags) {
+            // (a prepare from inside a callback: the connection is lent by the running statement)
+            (Some(scope), flags) => scope.prepare_stmt(slice_sql, if flags.is_some() { PrepareMode::V2 } else { mode }, flags.unwrap_or(0)),
+            (None, Some(flags)) => conn.prepare_v3(slice_sql, flags),
+            (None, None) => conn.prepare_with_mode(slice_sql, mode),
         }
     };
     drop(conn);
@@ -8814,6 +8817,7 @@ fn cmd_stmt_finalize(
     host: &SharedHost,
     interp: &mut TclInterp,
     args: &[String],
+    scope: Option<&mut dyn ScopedScalarSql>,
 ) -> TclResult<String> {
     if args.len() != 1 {
         return Err(TclControl::Error(
@@ -8843,7 +8847,10 @@ fn cmd_stmt_finalize(
     let transfer = rec.stmt.c_cleanup_transfers_diagnostic();
     let fin_res = {
         let _interp_guard = enter_interp_scope(interp);
-        rec.stmt.finalize()
+        match scope {
+            Some(scope) => scope.finalize_stmt(rec.stmt),
+            None => rec.stmt.finalize(),
+        }
     };
     Ok(cleanup_statement_result(host, owner_db_id, transfer, fin_res).to_owned())
 }
@@ -10034,7 +10041,9 @@ struct ScopedScalarDb<'a> {
 
 impl ScopedTclCommand for ScopedScalarDb<'_> {
     fn accepts(&self, name: &str) -> bool {
-        self.host.borrow().cmd_table.get(name) == Some(&HostCmdTarget::Db(self.db_id))
+        // (the statements a callback prepares and finalizes on the connection it runs on)
+        matches!(name, "sqlite3_prepare" | "sqlite3_prepare_v2" | "sqlite3_finalize")
+            || self.host.borrow().cmd_table.get(name) == Some(&HostCmdTarget::Db(self.db_id))
     }
 
     fn shadows_script_command(&self) -> bool { false }
@@ -10049,6 +10058,21 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
         let denied = || TclControl::Error(
             "reentrant call into active Connection on the same thread".to_owned(),
         );
+        match name {
+            "sqlite3_prepare" | "sqlite3_prepare_v2" => {
+                let mode = if name == "sqlite3_prepare" { PrepareMode::V1 } else { PrepareMode::V2 };
+                let mine = args.first().is_some_and(|db| self.host.borrow().resolve_db_id(db) == Some(self.db_id));
+                return cmd_prepare_flags(&self.host, interp, name, mode, args, None, mine.then_some(&mut *self.sql));
+            }
+            "sqlite3_finalize" => {
+                let mine = args.first().is_some_and(|id| {
+                    matches!(self.host.borrow().stmts.get(id.as_str()),
+                        Some(StmtSlot::Present(rec)) if rec.owner_db_id == self.db_id)
+                });
+                return cmd_stmt_finalize(&self.host, interp, args, mine.then_some(&mut *self.sql));
+            }
+            _ => {}
+        }
         let [method, sql] = args else {
             if let [method] = args
                 && matches!(method.as_str(), "changes" | "total_changes" | "last_insert_rowid" | "errorcode" | "nullvalue" | "close")

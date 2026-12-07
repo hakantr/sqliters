@@ -576,6 +576,17 @@ pub trait ScopedScalarSql {
         self.run_statement(sql, false)
     }
 
+    /// `sqlite3_prepare()`/`_v2()`/`_v3()` on the connection (`flags`: `SQLITE_PREPARE_*`); the
+    /// statement outlives the callback and is stepped and finalized like any other.
+    fn prepare_stmt(&mut self, _sql: &str, _mode: PrepareMode, _flags: u32) -> Result<Statement> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_finalize()` of a statement from inside a callback.
+    fn finalize_stmt(&mut self, _stmt: Statement) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
     /// Prepare the first statement of `sql`, step it ONCE and finalize it: the statement of
     /// test_func.c `test_eval()` (the first row's columns, or the error of the step/finalize).
     fn step_first(&mut self, _sql: &str) -> Result<ScopedQuery> {
@@ -634,6 +645,20 @@ impl ScopedScalarSession<'_> {
 }
 
 impl ScopedScalarSql for ScopedScalarSession<'_> {
+    fn prepare_stmt(&mut self, sql: &str, mode: PrepareMode, flags: u32) -> Result<Statement> {
+        // (Connection::prepare_with_flags: v2/v3 add SQLITE_PREPARE_SAVESQL)
+        let mut prep = (flags & sqliters_codegen::consts::SQLITE_PREPARE_MASK as u32) as u8;
+        if mode == PrepareMode::V2 {
+            prep |= sqliters_codegen::consts::SQLITE_PREPARE_SAVESQL as u8;
+        }
+        self.inner.ensure_usable()?;
+        Statement::prepare_in_session_flags(self.shared, self.inner, sql, mode, prep)
+    }
+
+    fn finalize_stmt(&mut self, mut stmt: Statement) -> Result<()> {
+        stmt.finalize_in_session(self.shared, self.inner)
+    }
+
     fn step_first(&mut self, sql: &str) -> Result<ScopedQuery> {
         self.run_statement_limit(sql, false, true)
     }
