@@ -11186,14 +11186,14 @@ impl Statement {
         if self.params.is_empty() {
             std::borrow::Cow::Borrowed(self.raw_sql.as_str())
         } else {
-            std::borrow::Cow::Owned(expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, false))
+            std::borrow::Cow::Owned(self.expanded_sql().unwrap_or_default())
         }
     }
 
     /// `sqlite3_expanded_sql(pStmt)`: the statement text with each host parameter replaced by
     /// a literal of its bound value (sqlite3VdbeExpandSql).
-    pub fn expanded_sql(&self) -> String {
-        expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, false)
+    pub fn expanded_sql(&self) -> Option<String> {
+        expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, false, self.connection_length_limit())
     }
 
     /// `db->aLimit[SQLITE_LIMIT_LENGTH]` of the statement's connection: the largest string an
@@ -12505,7 +12505,7 @@ impl Statement {
             inner.clear_idle_interrupt(shared);
             let traced = if inner.trace_hook.is_some() && inner.trace_legacy {
                 let nested = shared.steps_active.load(Ordering::Acquire) > 1;
-                std::borrow::Cow::Owned(expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, nested))
+                std::borrow::Cow::Owned(expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, nested, self.connection_length_limit()).unwrap_or_default())
             } else {
                 std::borrow::Cow::Borrowed(self.raw_sql.as_str())
             };
@@ -13701,7 +13701,7 @@ impl Statement {
                 // legacy trace (sqlite3VdbeExpandSql), as written for SQLITE_TRACE_STMT
                 let top_level_sql = if inner.trace_hook.is_some() && inner.trace_legacy {
                     let nested = shared.steps_active.load(Ordering::Acquire) > 1;
-                    Some(expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, nested))
+                    Some(expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, nested, self.connection_length_limit()).unwrap_or_default())
                 } else {
                     (inner.trace_hook.is_some() || inner.trace_v2.is_some()).then(|| self.raw_sql.clone())
                 };
@@ -18212,37 +18212,40 @@ mod c_parity_tests {
     }
 }
 
-
-
-
-
-
-/// sqlite3VdbeExpandSql: inside a nested execution (`db->nVdbeExec>1`) every line is shown
-/// as an SQL comment ("-- "); otherwise each host parameter (findNextHostParameter) is replaced
+/// sqlite3VdbeExpandSql (vdbetrace.c:70-185): inside a nested execution (`db->nVdbeExec>1`) every line is
+/// shown as an SQL comment ("-- "); otherwise each host parameter (findNextHostParameter) is replaced
 /// by its value: NULL, an integer, a real ("%!.15g"), a quoted string ("'%q'"), zeroblob(N)
-/// or a blob literal.
-pub(crate) fn expand_sql(raw: &str, params: &[Value], named: &HashMap<String, usize>, nested: bool) -> String {
-    expand_sql_z(raw, params, &[], named, nested)
-}
-
-/// `expand_sql` with the zero-blob lengths of `Statement::param_zero` ("zeroblob(%d)":
+/// or a blob literal. The text is built in a `StrAccum` limited to `limit` (`aLimit[SQLITE_LIMIT_LENGTH]`);
+/// `None` is C's NULL (TOOBIG). Also the zero-blob lengths of `Statement::param_zero` ("zeroblob(%d)":
 /// vdbetrace.c, `pVar->flags & MEM_Zero`).
-pub(crate) fn expand_sql_z(raw: &str, params: &[Value], zero: &[i32], named: &HashMap<String, usize>, nested: bool) -> String {
+pub(crate) fn expand_sql_z(
+    raw: &str,
+    params: &[Value],
+    zero: &[i32],
+    named: &HashMap<String, usize>,
+    nested: bool,
+    limit: usize,
+) -> Option<String> {
     use sqliters_codegen::tk::TK_VARIABLE;
     use sqliters_codegen::tokenize::sqlite3_get_token;
-    let mut out = String::with_capacity(raw.len() + 16);
+    use sqliters_vdbe::printf::{StrAccum, str_vappendf};
+    // vdbetrace.c:89 `sqlite3StrAccumInit(&out, 0, 0, 0, db->aLimit[SQLITE_LIMIT_LENGTH])`: every piece is
+    // appended through the accumulator, whose `mxAlloc` is the length limit; a TOOBIG result is NULL.
+    let mut out = StrAccum::new(0, limit);
+    let finish = |out: StrAccum| out.finish().ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     if nested {
         let mut rest = raw;
         while !rest.is_empty() {
             let end = rest.find('\n').map_or(rest.len(), |i| i + 1);
-            out.push_str("-- ");
-            out.push_str(&rest[..end]);
+            out.append(b"-- ");
+            out.append(rest[..end].as_bytes());
             rest = &rest[end..];
         }
-        return out;
+        return finish(out);
     }
     if params.is_empty() {
-        return raw.to_owned();
+        out.append(raw.as_bytes());
+        return finish(out);
     }
     let z = raw.as_bytes();
     let mut i = 0usize;
@@ -18263,7 +18266,7 @@ pub(crate) fn expand_sql_z(raw: &str, params: &[Value], zero: &[i32], named: &Ha
             }
             n += len;
         }
-        out.push_str(&raw[i..i + n]);
+        out.append(&z[i..i + n]);
         i += n;
         if ntoken == 0 || i >= z.len() {
             break;
@@ -18277,37 +18280,29 @@ pub(crate) fn expand_sql_z(raw: &str, params: &[Value], zero: &[i32], named: &Ha
         i += ntoken;
         next_index = next_index.max(idx + 1);
         match idx.checked_sub(1).and_then(|k| params.get(k)) {
-            None | Some(Value::Null) => out.push_str("NULL"),
-            Some(Value::Integer(v)) => out.push_str(&v.to_string()),
-            Some(Value::Real(r)) => {
-                let b = sqliters_vdbe::printf::sqlite_printf(b"%!.15g", &[Value::Real(*r)]).unwrap_or_default();
-                out.push_str(&String::from_utf8_lossy(&b));
-            }
+            None | Some(Value::Null) => out.append(b"NULL"),
+            Some(Value::Integer(v)) => str_vappendf(&mut out, b"%lld", &[Value::Integer(*v)]),
+            Some(Value::Real(r)) => str_vappendf(&mut out, b"%!.15g", &[Value::Real(*r)]),
             Some(Value::Text(t)) => {
                 // ("'%.*q'": the text ends at a NUL)
-                let t = t.split('\0').next().unwrap_or("");
-                out.push('\'');
-                out.push_str(&t.replace('\'', "''"));
-                out.push('\'');
+                str_vappendf(&mut out, b"'%.*q'", &[Value::Integer(t.len() as i64), Value::RawText(t.as_bytes().to_vec())]);
             }
             Some(Value::Blob(_)) if idx.checked_sub(1).and_then(|k| zero.get(k)).is_some_and(|&z| z > 0) => {
-                out.push_str(&format!("zeroblob({})", zero[idx - 1]));
+                str_vappendf(&mut out, b"zeroblob(%d)", &[Value::Integer(i64::from(zero[idx - 1]))]);
             }
             Some(Value::RawText(b)) => {
-                out.push('\'');
-                out.push_str(&String::from_utf8_lossy(b.split(|&c| c == 0).next().unwrap_or(&[])).replace('\'', "''"));
-                out.push('\'');
+                str_vappendf(&mut out, b"'%.*q'", &[Value::Integer(b.len() as i64), Value::RawText(b.clone())]);
             }
             Some(Value::Blob(b)) => {
-                out.push_str("x'");
+                out.append(b"x'");
                 for byte in b {
-                    out.push_str(&format!("{byte:02x}"));
+                    str_vappendf(&mut out, b"%02x", &[Value::Integer(i64::from(*byte))]);
                 }
-                out.push('\'');
+                out.append(b"'");
             }
         }
     }
-    out
+    finish(out)
 }
 
 /// A RIGHT or FULL JOIN with USING / NATURAL in any FROM clause of the SELECT (its CTEs,

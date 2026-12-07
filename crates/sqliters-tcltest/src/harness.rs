@@ -3941,7 +3941,7 @@ fn dispatch_host_builtin(
             };
             let h = host.borrow();
             match h.stmts.get(id.as_str()) {
-                Some(StmtSlot::Present(rec)) => Ok(rec.stmt.expanded_sql()),
+                Some(StmtSlot::Present(rec)) => Ok(rec.stmt.expanded_sql().unwrap_or_default()),
                 _ => Ok(String::new()),
             }
         }
