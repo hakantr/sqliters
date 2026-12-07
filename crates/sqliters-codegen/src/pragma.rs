@@ -280,7 +280,11 @@ pub fn sqlite3_pragma(
     }
     let name = sqlite3_name_from_token(p, Some(&name_token)).unwrap_or_default();
     let right = if minus {
-        value.map(|t| format!("-{}", p.tok_str(t)))
+        // pragma.c:478 zRight = sqlite3MPrintf(db, "-%T", pValue); a TOOBIG result is NULL (no value)
+        value.and_then(|t| {
+            let tok = p.tok_str(t);
+            p.vmprintf("-%T", &pf![tok]).map(|b| String::from_utf8_lossy(&b).into_owned())
+        })
     } else {
         sqlite3_name_from_token(p, value)
     };
@@ -1566,11 +1570,14 @@ fn optimize(p: &mut Parse, first_db: i32, right: Option<&str>, z_db: Option<&str
             } else {
                 p.v.add_op2(OP_Rewind, cursor, dest);
             }
-            let sql = format!(
-                "ANALYZE \"{}\".\"{}\"",
-                p.db.a_db[i_db].z_db_s_name.replace('"', "\"\""),
-                table.z_name.replace('"', "\"\"")
-            );
+            // pragma.c:2663 zSubSql = sqlite3MPrintf(db, "ANALYZE \"%w\".\"%w\"", zDbSName, zName); NULL (TOOBIG) is
+            // coded as P4_DYNAMIC NULL, which OP_SqlExec runs as sqlite3_exec(db, NULL) = no statement
+            let z_db_name = p.db.a_db[i_db].z_db_s_name.clone();
+            let z_tab_name = table.z_name.clone();
+            let sql = p
+                .vmprintf("ANALYZE \"%w\".\"%w\"", &pf![z_db_name, z_tab_name])
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
             if mask & 1 != 0 {
                 let reg = crate::expr::sqlite3_get_temp_reg(p);
                 p.v.load_string(reg, &sql);
