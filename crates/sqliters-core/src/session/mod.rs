@@ -267,7 +267,7 @@ pub fn session_read_record(
 /// table header; make sure the whole header (`nCol` varint, PK flags, NUL-terminated name) is
 /// buffered and return its size.
 pub fn session_changeset_buffer_tblhdr(p_in: &mut SessionInput, pn_byte: &mut usize) -> i32 {
-    let mut n_col = 0i32;
+    let n_col;
     let mut n_read = 0usize;
     let mut rc = p_in.input_buffer(9);
     if rc == SQLITE_OK {

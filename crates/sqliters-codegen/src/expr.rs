@@ -7,7 +7,6 @@ use sqliters_vdbe::printf::pfmsg;
 use sqliters_vdbe::pf;
 use std::sync::Arc;
 
-use sqliters_types::Value;
 use sqliters_vdbe::vdbeaux::{CollSeq, FuncDef};
 use sqliters_vdbe::vdbemem::{Mem, sqlite3_mem_compare};
 
@@ -2614,9 +2613,12 @@ pub fn sqlite3_get_temp_reg(p: &mut Parse) -> i32 {
 /// `sqlite3ReleaseTempReg(pParse, iReg)`: deallocate a register, making it available for reuse
 /// for some other purpose.
 pub fn sqlite3_release_temp_reg(p: &mut Parse, i_reg: i32) {
-    if i_reg != 0 && (p.n_temp_reg as usize) < p.a_temp_reg.len() {
-        p.a_temp_reg[p.n_temp_reg as usize] = i_reg;
-        p.n_temp_reg += 1;
+    if i_reg != 0 {
+        crate::build::sqlite3_vdbe_release_registers(p, i_reg, 1, 0, false); // expr.c:8093
+        if (p.n_temp_reg as usize) < p.a_temp_reg.len() {
+            p.a_temp_reg[p.n_temp_reg as usize] = i_reg;
+            p.n_temp_reg += 1;
+        }
     }
 }
 
@@ -2643,6 +2645,7 @@ pub fn sqlite3_release_temp_range(p: &mut Parse, i_reg: i32, n_reg: i32) {
         sqlite3_release_temp_reg(p, i_reg);
         return;
     }
+    crate::build::sqlite3_vdbe_release_registers(p, i_reg, n_reg, 0, false); // expr.c:8122
     if n_reg > p.n_range_reg {
         p.n_range_reg = n_reg;
         p.i_range_reg = i_reg;
