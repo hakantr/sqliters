@@ -671,6 +671,15 @@ impl<'a> MachineHost<'a> {
             .scoped_scalar(&func.name, args.len())?;
         crate::call_scoped_scalar_in_session(shared, self.inner, invocation, args)
     }
+
+    fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+        if let Some(shared) = self.scoped_connection
+            && let Some(callback) = self.inner.collations.get_scoped(&coll.name)
+        {
+            return crate::call_scoped_collation_in_session(shared, self.inner, &callback, a, b);
+        }
+        (coll.cmp)(a, b)
+    }
 }
 
 fn pure_datetime_location(context: u16) -> &'static str {
@@ -1015,6 +1024,10 @@ macro_rules! host_common {
 }
 
 impl VdbeHost for MachineHost<'_> {
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+        self.custom_collation_impl(coll, a, b)
+    }
+
     /// alter.c's SQL functions on the connection's schema
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
         let inner = &*self.inner;
@@ -1436,6 +1449,15 @@ impl WriteHost<'_, '_> {
         }))
     }
 
+    fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+        let Some(callback) = self.ctx.inner.collations.get_scoped(&coll.name) else {
+            return (coll.cmp)(a, b);
+        };
+        self.ctx.publish();
+        let shared = self.ctx.shared.arc();
+        crate::call_scoped_collation_in_session(&shared, &mut *self.ctx.inner, &callback, a, b)
+    }
+
     fn svc(&mut self) -> ExecutionContext<'_> {
         ExecutionContext {
             interrupt_flag: &self.ctx.inner.active_interrupt_flag,
@@ -1597,6 +1619,10 @@ impl WriteHost<'_, '_> {
 }
 
 impl VdbeHost for WriteHost<'_, '_> {
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+        self.custom_collation_impl(coll, a, b)
+    }
+
     /// `pSchema->file_format`: the schema format number of the file (offset 44), as
     /// sqlite3InitOne() read it and OP_SetCookie changed it
     fn schema_file_format(&self, i_db: usize) -> u8 {

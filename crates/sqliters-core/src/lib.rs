@@ -668,7 +668,7 @@ pub enum LentHook {
     /// `sqlite3_create_collation_v2()` of a collation the callback registers
     Collation {
         name: String,
-        cmp: Box<dyn Fn(&str, &str) -> Result<std::cmp::Ordering> + Send + Sync>,
+        cmp: execution_context::ScopedCollationCallback,
         destroy: Option<Arc<execution_context::CollationDestroy>>,
     },
 }
@@ -694,7 +694,9 @@ impl ConnectionInner {
             }
             LentHook::Collation { name, cmp, destroy } => {
                 self.prepare_collation_change(&name)?;
-                self.collations.register_fallible_collation_v2(&name, cmp, destroy);
+                let plain = Arc::clone(&cmp);
+                self.collations.register_fallible_collation_v2(&name, move |a, b| plain(None, a, b), destroy);
+                self.collations.attach_scoped(&name, cmp);
                 self.db_set.rebind_all_collations(&self.collations);
                 self.schema_generation += 1;
                 self.v1_expire_generation += 1;
@@ -935,6 +937,24 @@ pub(crate) fn call_scoped_scalar_in_session(
         inner,
     });
     Some(result)
+}
+
+/// `pColl->xCmp` of an application collation that runs SQL: the callback gets the session
+/// of the statement that is comparing (C: the callback runs under the recursive `db->mutex`).
+pub(crate) fn call_scoped_collation_in_session(
+    shared: &Arc<ConnectionShared>,
+    inner: &mut ConnectionInner,
+    callback: &execution_context::ScopedCollationCallback,
+    a: &[u8],
+    b: &[u8],
+) -> i32 {
+    inner.publish(shared);
+    let (sa, sb) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    match callback(Some(&mut ScopedScalarSession { shared, inner }), &sa, &sb) {
+        Ok(std::cmp::Ordering::Less) => -1,
+        Ok(std::cmp::Ordering::Greater) => 1,
+        _ => 0,
+    }
 }
 
 /// An automatic extension (`sqlite3_auto_extension`): run on each new connection; an error
@@ -7028,6 +7048,31 @@ impl Connection {
         inner.ensure_usable()?;
         inner.prepare_collation_change(name)?;
         inner.collations.register_fallible_collation_v2(name, cmp, destroy);
+        inner.db_set.rebind_all_collations(&inner.collations);
+        inner.schema_generation += 1;
+        inner.v1_expire_generation += 1;
+        let destroys = inner.collations.take_pending_destroy();
+        drop(session);
+        destroys.iter().for_each(|d| d.fire());
+        Ok(())
+    }
+
+    /// [`Self::register_fallible_collation_v2`] for a collating function that may run SQL on the
+    /// connection that is comparing (C allows it: `xCmp` runs under the recursive `db->mutex`).
+    /// Where no connection can be lent the callback gets `None`.
+    pub fn register_scoped_collation_v2(
+        &self,
+        name: &str,
+        cmp: execution_context::ScopedCollationCallback,
+        destroy: Option<Arc<execution_context::CollationDestroy>>,
+    ) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.prepare_collation_change(name)?;
+        let plain = Arc::clone(&cmp);
+        inner.collations.register_fallible_collation_v2(name, move |a, b| plain(None, a, b), destroy);
+        inner.collations.attach_scoped(name, cmp);
         inner.db_set.rebind_all_collations(&inner.collations);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;

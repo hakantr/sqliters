@@ -91,6 +91,13 @@ pub const SQLITE_STMTSTATUS_RUN: usize = 6;
 pub const SQLITE_STMTSTATUS_FILTER_MISS: usize = 7;
 pub const SQLITE_STMTSTATUS_FILTER_HIT: usize = 8;
 
+impl<H: VdbeHost> crate::vdbemem::CollHost for H {
+    #[inline]
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+        VdbeHost::call_custom_collation(self, coll, a, b)
+    }
+}
+
 /// What the machine needs of the connection (`sqlite3 *db`).
 pub trait VdbeHost {
     /// `ENC(db)` used by OP_String8's conversion before its length check.
@@ -177,6 +184,13 @@ pub trait VdbeHost {
     fn find_collation(&mut self, name: &str) -> Option<CollRt>;
     fn find_worker_sort_collation(&mut self, name: &str) -> Option<CollRt> {
         self.find_collation(name)
+    }
+    /// `pColl->xCmp(pColl->pUser, ...)` of an application collation with the connection lent
+    /// to the callback (vdbeaux.c:4872 `vdbeCompareMemString`; a collation may run SQL, which
+    /// C allows under the recursive `db->mutex`). A host with no connection to lend runs the
+    /// plain callback.
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+        (coll.cmp)(a, b)
     }
     #[cfg(feature = "test-diagnostics")]
     #[doc(hidden)]
@@ -4522,7 +4536,7 @@ impl Vdbe {
                             OpRt::Coll(c) => Some(&**c),
                             _ => None,
                         };
-                        res = sqlite3_mem_compare(&self.a_mem[p3], &self.a_mem[p1], coll);
+                        res = sqlite3_mem_compare_h(Some(&mut *host), &self.a_mem[p3], &self.a_mem[p1], coll);
                     }
                     let res2 = if res < 0 {
                         lt
@@ -4567,7 +4581,7 @@ impl Vdbe {
                         let coll = key_info.a_coll.get(i).and_then(|c| c.as_deref());
                         let sf = key_info.a_sort_flags.get(i).copied().unwrap_or(0);
                         let b_rev = sf & KEYINFO_ORDER_DESC != 0;
-                        i_compare = sqlite3_mem_compare(&self.a_mem[p1 + idx], &self.a_mem[p2 + idx], coll);
+                        i_compare = sqlite3_mem_compare_h(Some(&mut *host), &self.a_mem[p1 + idx], &self.a_mem[p2 + idx], coll);
                         if i_compare != 0 {
                             if sf & KEYINFO_ORDER_BIGNULL != 0
                                 && (self.a_mem[p1 + idx].flags & MEM_NULL != 0 || self.a_mem[p2 + idx].flags & MEM_NULL != 0)
@@ -6686,7 +6700,7 @@ impl Vdbe {
                     let (Some(s), Some(ki)) = (c.sorter.as_ref(), c.key_info.as_ref()) else {
                         return Err(internal("not a sorter"));
                     };
-                    let res = s.compare_with(ki, &self.a_mem[op.p3 as usize].z, n_key_col);
+                    let res = s.compare_with_h(ki, &self.a_mem[op.p3 as usize].z, n_key_col, Some(&mut *host));
                     if res != 0 {
                         jump!(op.p2);
                     }
@@ -6831,7 +6845,7 @@ impl Vdbe {
                             return Err(internal("not a sorter"));
                         };
                         s.set_mmap_limit(host.sorter_mmap_limit());
-                        res = s.rewind_checked()?;
+                        res = s.rewind_checked_h(Some(&mut *host))?;
                     } else {
                         let bt = btree_of!(pc_);
                         let r = bt.bc_first(&mut pc_.cur);
@@ -6861,7 +6875,7 @@ impl Vdbe {
                             return Err(internal("not a sorter"));
                         };
                         s.set_mmap_limit(host.sorter_mmap_limit());
-                        ok = s.next_checked()?;
+                        ok = s.next_checked_h(Some(&mut *host))?;
                     } else {
                         let bt = btree_of!(pc_);
                         if pc_.cur.e_state >= CURSOR_REQUIRESEEK {
@@ -7074,9 +7088,9 @@ impl Vdbe {
                     s.write_checked_with_reserve_fault(&self.a_mem[op.p2 as usize].z, || {
                         self.frames.is_empty() && prog.window_input_sorters.contains(&op.p1)
                             && host.take_window_sort_reserve_fault()
-                    })?;
+                    }, None)?;
                     #[cfg(not(feature = "test-diagnostics"))]
-                    s.write_checked(&self.a_mem[op.p2 as usize].z)?;
+                    s.write_checked_h(&self.a_mem[op.p2 as usize].z, Some(&mut *host))?;
                 }
 
                 OP_DeferredSeek | OP_IdxRowid => {
@@ -7302,7 +7316,7 @@ impl Vdbe {
                                     skip = true;
                                 }
                             } else if let Some(b) = best {
-                                let cmp = sqlite3_mem_compare(b, arg, coll.as_deref());
+                                let cmp = sqlite3_mem_compare_h(Some(&mut *host), b, arg, coll.as_deref());
                                 if (*is_max && cmp < 0) || (!*is_max && cmp > 0) {
                                     *b = arg.clone();
                                 } else {
@@ -7421,7 +7435,7 @@ impl Vdbe {
                         let argv = &self.a_mem[p2..p2 + argc];
                         if func.name.eq_ignore_ascii_case("nullif") {
                             // nullifFunc
-                            out = if argc == 2 && sqlite3_mem_compare(&argv[0], &argv[1], coll.as_deref()) != 0 {
+                            out = if argc == 2 && sqlite3_mem_compare_h(Some(&mut *host), &argv[0], &argv[1], coll.as_deref()) != 0 {
                                 argv[0].clone()
                             } else {
                                 Mem::null()
@@ -7437,7 +7451,7 @@ impl Vdbe {
                                         null = true;
                                         break;
                                     }
-                                    if (sqlite3_mem_compare(&argv[i_best], &argv[i], coll.as_deref()) ^ mask) >= 0 {
+                                    if (sqlite3_mem_compare_h(Some(&mut *host), &argv[i_best], &argv[i], coll.as_deref()) ^ mask) >= 0 {
                                         i_best = i;
                                     }
                                 }

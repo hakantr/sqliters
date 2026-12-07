@@ -924,17 +924,45 @@ pub fn sqlite3_int_float_compare(i: i64, r: f64) -> i32 {
     }
 }
 
+/// Where an application collation's `xCmp` runs with the connection lent to it: C calls
+/// `pColl->xCmp` (vdbeaux.c:4872 `vdbeCompareMemString`) with the connection mutex held by the
+/// calling thread, so the callback may run SQL (`sqlite3_prepare`/`sqlite3_step`). Built-in
+/// collations (`BINARY`, `NOCASE`, `RTRIM`) never go through it.
+pub trait CollHost {
+    /// `coll.custom` is `Some`; `a`/`b` are in `coll.enc`. Returns `xCmp`'s result.
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32;
+}
+
+/// A collation host that may be absent (comparisons made where no connection is at hand).
+pub type CollHostRef<'a, 'b> = Option<&'a mut (dyn CollHost + 'b)>;
+
 /// vdbeCompareMemStringWithEncodingChange: compare data in CollSeq.enc.
 pub fn compare_text_bytes(a: &[u8], a_enc: u8, b: &[u8], b_enc: u8, coll: &CollRt) -> i32 {
+    compare_text_bytes_h(None, a, a_enc, b, b_enc, coll)
+}
+
+/// [`compare_text_bytes`] where an application collation runs through `host` (when given).
+#[inline]
+pub fn compare_text_bytes_h(host: CollHostRef<'_, '_>, a: &[u8], a_enc: u8, b: &[u8], b_enc: u8, coll: &CollRt) -> i32 {
     let a = if a_enc == coll.enc { std::borrow::Cow::Borrowed(a) }
         else { std::borrow::Cow::Owned(crate::utf::translate_bytes(a, a_enc, coll.enc)) };
     let b = if b_enc == coll.enc { std::borrow::Cow::Borrowed(b) }
         else { std::borrow::Cow::Owned(crate::utf::translate_bytes(b, b_enc, coll.enc)) };
+    if coll.custom.is_some()
+        && let Some(host) = host
+    {
+        return host.call_custom_collation(coll, &a, &b);
+    }
     (coll.cmp)(&a, &b)
 }
 
 /// `sqlite3MemCompare(pMem1, pMem2, pColl)`
 pub fn sqlite3_mem_compare(m1: &Mem, m2: &Mem, coll: Option<&CollRt>) -> i32 {
+    sqlite3_mem_compare_h(None, m1, m2, coll)
+}
+
+/// [`sqlite3_mem_compare`] where an application collation runs through `host` (when given).
+pub fn sqlite3_mem_compare_h(host: CollHostRef<'_, '_>, m1: &Mem, m2: &Mem, coll: Option<&CollRt>) -> i32 {
     let f1 = m1.flags;
     let f2 = m2.flags;
     let combined = f1 | f2;
@@ -974,7 +1002,7 @@ pub fn sqlite3_mem_compare(m1: &Mem, m2: &Mem, coll: Option<&CollRt>) -> i32 {
             return -1;
         }
         if let Some(c) = coll {
-            return compare_text_bytes(&m1.z, m1.enc, &m2.z, m2.enc, c);
+            return compare_text_bytes_h(host, &m1.z, m1.enc, &m2.z, m2.enc, c);
         }
     }
     sqlite3_blob_compare(m1, m2)

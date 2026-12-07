@@ -220,6 +220,9 @@ pub struct UnpackedRecord<'a> {
     /// The comparator `sqlite3VdbeFindCompare` selected.
     pub x_compare: RecordCompare,
     pub(crate) sort_error: Option<&'a SortCallbackError>,
+    /// Where an application collation's `xCmp` runs with the connection lent to it (`None`:
+    /// the plain callback runs, as at a place with no connection at hand).
+    pub host: Option<&'a mut (dyn crate::vdbemem::CollHost + 'a)>,
 }
 
 impl<'a> UnpackedRecord<'a> {
@@ -236,7 +239,14 @@ impl<'a> UnpackedRecord<'a> {
             u_i: 0,
             x_compare: RecordCompare::General,
             sort_error: None,
+            host: None,
         }
+    }
+
+    /// The record compares application collations through `host`.
+    pub fn with_host<'h: 'a>(mut self, host: Option<&'a mut (dyn crate::vdbemem::CollHost + 'h)>) -> Self {
+        self.host = host.map(|h| h as &'a mut (dyn crate::vdbemem::CollHost + 'a));
+        self
     }
 
     #[doc(hidden)]
@@ -470,7 +480,7 @@ pub fn sqlite3_vdbe_record_compare_with_skip_n(
                     p.err_code = 11;
                     return 0; // Corruption
                 } else if let Some(coll) = key_info.a_coll.get(i).and_then(|c| c.as_ref()) {
-                    rc = crate::vdbemem::compare_text_bytes(&a_key1[d..d + n as usize], key_info.enc, &rhs.z, rhs.enc, coll);
+                    rc = crate::vdbemem::compare_text_bytes_h(p.host.as_deref_mut(), &a_key1[d..d + n as usize], key_info.enc, &rhs.z, rhs.enc, coll);
                 } else {
                     let probe = if rhs.enc == key_info.enc {
                         Cow::Borrowed(rhs.z.as_slice())
