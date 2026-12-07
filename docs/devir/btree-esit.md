@@ -799,3 +799,40 @@ sonra `(nextPagesize)` olmak üzere iki çağrı yapar; her `sqlite3PcacheSetPag
 bir anon yazma yeri farklı (`ref-p/y45/c|r` karşılaştırmaları). Çökme VFS'li 48/46 senaryosu bu ağaçta yeniden üretilemedi
 (testvfs ile sync sayıları eşit); `backup_write_page`/`backup_finalize` yeniden yazımı gerekmedi, ama `backup_finalize` hâlâ kaynak sayfaları
 bellekte birleştiriyor (kapsam bulgusu 2).
+
+## 5. R36'dan kalan gerileme: savepoint4 zaman aşımı (commit e17130a6)
+
+R36'nın 3d7adb17'si savepoint4'ü (d27/koord-m13: 3566 geçti, 195 sn) 1500 sn zaman aşımına düşürüyordu (ref-p8-a1/f1/b2/sv4: `timeout`);
+R36 bunu görmemişti (`ref-p7-q1` 3d7adb17 öncesi). Neden: alt sürecin sub-journal'ı artık 64 KB'ı aşınca gerçek geçici dosyaya taşıyor;
+`sqliters-vfs` `open_internal` adsız geçici dosyada O_TMPFILE'ı yalnız `TEMP_JOURNAL|TRANSIENT_DB` bayraklarında deniyordu (C: `!zName`
+dalı, os_unix.c:6649-6669, her dosya türü için). SUBJOURNAL adlandırılmış `etilqs_*` yedeğine düşüyor; çökme VFS testlerinde her çocuk
+süreç PRNG'yi aynı tohumla başlatır, çökmüş çocukların bıraktığı dosyalar (`/var/tmp` 146, `/tmp` 683 adet `etilqs_*` birikmişti) aynı adlarla
+çakışır, `unixGetTempname` 11 denemeden sonra "SQL logic error" döner (C ile aynı sınır), her çocuk hata ile çıkar, test döngüsü bitmez.
+Düzeltme: bayrak koşulu kaldırıldı (`READWRITE|CREATE|EXCLUSIVE|DELETEONCLOSE` + ad yok). savepoint4 tek başına 123 sn, 3440/3440 (C 3402).
+**Kapsam bulgusu 6 (aşağıda): adlandırılmış geçici dosya yedeği** hâlâ C'den ayrılıyor (C unlink'i açıştan hemen sonra yapar,
+os_unix.c:6769; port kapanışta siler); O_TMPFILE desteklenmeyen dosya sistemlerinde çökme sonrası sızıntı olur.
+
+## 17. tur: doğrulama sonuçları
+
+- `cargo test --workspace` (ref-p/cargo18.log, son kod): 64 başarısız ad; koord-m13 listesine göre yeni ad yalnız
+  `c_align_h2_tests::file_without_rowid_update_and_replace_in_place_512`: tabanda (73391132, R36 birleşimi) da düşüyor (2/2 koşuda), tek başına geçiyor,
+  `--workspace --lib` ve çok iş parçacıklı koşuda düşüyor, `--test-threads=1`'de geçiyor: sıraya/zamanlamaya bağlı, önceden var olan kararsızlık, bu turun işi değil.
+  `tests/phase1_pager_journal_modes.rs` OFF + ROLLBACK TO beklentisi C'ye (pager.c:7160) çevrildi (f75cf243).
+- Tcl: ref-p8-g1 (1033 dosya, son ikili), koord-m13'e göre yalnız sayı farkları, geçen/düşen dosya yok: interrupt 3087->3090 (C 3098), mmapfault 26->33 (C 200),
+  pagerfault 2819->2816 (C 31079), savepoint4 3566->3440 (C 3402), tempfault 2007->2006 (C 16312), walfault eşit. ioerr3 171->165 = C (165).
+  ref-p8-s2 (ioerr*, backup_ioerr): ioerr*, ioerr2..6 eşit; backup_ioerr zaman aşımı yerine bitti: fail 59503/69421 (C 81376 geçti), 9918 alt test düşüyor
+  (`backup_ioerr-2.x.y`), ilk kez ölçülebildi: sonraki tur incelemeli.
+- CLI betikleri (ref-p8-sql2): koord-m13-sql ile özdeş (27 betik).
+- Koşturulmadı: ioerr/backup_ioerr dışında listF'in dışındaki ~200 dosya (listB'nin tamamı), `d<N>` tam denetimi.
+
+## Kapsam bulguları (17. tur)
+
+1. (tekrar) Ana günlük görüntüleri `tx_preimages`'ta: canlı rollback, savepoint playback ana günlük kısmı ve backup erken kesme yazımı bu haritadan okuyor; C'de `jfd`den
+   `pager_playback_one_page` ile. Kaldırmak için canlı rollback ortak bir `pager_playback`a taşınmalı (bkz. 3. bölüm).
+2. `backup_finalize` farklı sayfa boyutunda kaynak sayfaları bellekte (`backup_raw_staging`) birleştiriyor; C `backupOnePage`'de hedef sayfaları tek tek yazar. Y-45'in sayısal
+   hedefi (sync) bu ağaçta zaten eşit çıktı, ama yapı C'nin yolu değil.
+3. `pagerWriteLargeSector`, `sqlite3_stmtjrnl_spill` yapılandırması test paketince kullanılmıyor (R36 bulgusu 3).
+4. Y-45 kalan: 4096'ya büyütmede (`cache_size=10`, VACUUM) test.db yazma 195/194 ve bir anon yazma yeri; 512'ye küçültmede tek anon sayfa (176128) yeri.
+5. `file_without_rowid_update_and_replace_in_place_512` sıraya bağlı kararsız (yukarıda).
+6. Adlandırılmış geçici dosya yedeği (yukarıda), `/tmp` ve `/var/tmp`'de eski `etilqs_*` sızıntıları (kullanıcı ortamı, silinmedi).
+7. backup_ioerr: 9918 düşen alt test (bkz. doğrulama).
