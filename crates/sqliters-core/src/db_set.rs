@@ -260,6 +260,16 @@ impl DbSlot {
         Ok(())
     }
 
+    /// `reload_schema` for `OP_ParseSchema` with a WHERE clause: see `Schema::load_for_parse_schema`.
+    pub fn reload_schema_for_parse(&mut self) -> Result<()> {
+        let bt = self
+            .btree
+            .as_mut()
+            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+        self.schema = Schema::load_for_parse_schema(bt, Some(&self.name))?;
+        Ok(())
+    }
+
     /// Attaches a leaf backup tracker to this slot and its underlying pager (if open).
     pub fn attach_backup_tracker(
         &mut self,
