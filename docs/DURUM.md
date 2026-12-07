@@ -112,6 +112,8 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 
 ## Karar bekleyen konular
 
+- **utf16align-1.2: bellek adresine bağlı test (R13 bulgusu, 2026-12-06).** Test, `SQLITE_UTF16` harmanlama işlevine sayfadaki kaydın hizasız (tek adresli) işaretçisinin geçtiğini `unaligned_string_counter` ile sayıyor (test1.c:3588 `1&PTR`). Port harmanlama işlevine çözülmüş metin verir; güvenli Rust'ta adres kavramı yok. Sayacı taklit etmek C'de olmayan bir şeyi uydurmak olur. Seçenekler: yeni sapma türü (ör. `adres`) ya da testin "uygulanamaz" diye işaretlenmesi.
+
 - **Uzunluk sınırında ayırıcıya bağlı C davranışı (R10 bulgusu, 2026-12-05).** `SQLITE_LIMIT_LENGTH` sınırında C'nin `printf`/JSON sonucu, `sqlite3StrAccumEnlarge`'ın `nAlloc = sqlite3DbMallocSize(...)` değerine, yani ayırıcının gerçek blok boyutuna bağlı (lookaside yuvası 1200 bayt ya da `malloc_usable_size`). Örnek, `.limit length 1000`:
   - tek 1000 baytlık ekleme C'de her durumda "string or blob too big";
   - 500+500 lookaside açıkken geçiyor, kapalıyken reddediliyor.
