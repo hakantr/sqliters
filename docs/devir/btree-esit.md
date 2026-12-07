@@ -2,6 +2,32 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 9. tur (Y-13 envanteri, uzunluk sınırı, adres bağımlı testler)
+
+Bu bölümü koordinatör R18'in raporundan yazdı: ajanın yazma araçları sınıflandırıcı hatasıyla düştü.
+
+- **Yapılanlar:**
+  - `79e70a2a`: Y-13 kapalı envanteri. `docs/tasarim/y13-yeniden-giris.md` yeniden yazıldı; `docs/tasarim/y13-testler.tsv` eklendi.
+    - 26 C geri çağrı ailesi; C ve Rust testfixture'la 192 durumluk matris (128'inde fark var); 53 test satırı.
+    - Kancalar kapsam içi. İş parçacığı girişi C gibi bekler.
+    - Tanımsız durumlar U1-U3.
+    - Adım planı S1-S6.
+  - `f40a68ba`: printf/format StrAccum modeli (`%0Nd`, `%N.1f`, `%0Nx`; printf.c:171, 508-514, 659-669) ve `quote(blob)` kuralı (func.c:1174).
+  - `1f2787b8`: `json_group_*` için `jsonStringGrow` sınırı ve `}`/`]` iki bayt eklemesi (json.c:586-604, 5144-5145, 5278-5286). Ayrıca `docs/tasarim/uzunluk-siniri.md`: 32 karar noktası, D/D+A/A sınıfları, bant tanımı.
+  - Adres envanteri: `docs/tasarim/adres-bagimli-testler.md`.
+- **Doğrulama:**
+  - C CLI taramaları: 168 durum ve 59 işlev ailesi, L ∈ {100…3000}, lookaside açık ve `0 0`.
+  - Tcl, koord-m7 ile aynı: printf*, quote, func*, sqllimits1, limit, json*, jsonb01, window*, e_expr, e_select, misc1.
+  - `cargo test -p sqliters-vdbe --lib` 15/15. Tam `cargo test --workspace`'i koordinatör koşuyor.
+- **Kalan:**
+  - Uzunluk sınırı:
+    - nested-parse'ın D kısmı (parçalı biçimleme gerekir);
+    - `sqlite3UniqueConstraint` iletisi (build.c:5636);
+    - vdbe.c:6347 ve uzantılar ölçülmedi.
+  - `add_alignment_test_collations` hata durumu (adres dışı fark).
+  - Y-13 uygulaması: S1 iş parçacığı girişi, S2 bağlam bölünmesi, S3 VDBE kancaları, S4 VFS, S5 modül `xSavepoint`, S6 session.
+- **Notlar:** Rust Tcl'de `apply` yok. Deney betikleri scratch'te: `ref-r/` (`bat1.tcl`, `bat2.tcl`, `limgen.py`, `limrun.py`, `limscan.py`, `thr/t.c`).
+
 # 8. tur: group65 gerilemesi, had_pages sezgisinin silinmesi, schemareset, `.testctrl extra_schema_checks`
 
 Taban `48c7929d` (7. tur) = `tek-c-yolu` 170f6bf1 + 7. tur.
