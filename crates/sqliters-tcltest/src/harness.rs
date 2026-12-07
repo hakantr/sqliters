@@ -2235,6 +2235,18 @@ pub(crate) fn register_session_cmd(host: &SharedHost, name: &str, id: u64) {
     host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::Session(id));
 }
 
+/// `sqlite3_set_errmsg(db, rc, zMsg)` for the connection behind the Tcl handle `name`
+pub(crate) fn set_db_error_by_conn(host: &SharedHost, name: &str, rc: i32, z_msg: Option<String>) {
+    let mut h = host.borrow_mut();
+    let Some(id) = h.resolve_db_id(name) else { return };
+    if rc == 0 {
+        h.clear_db_error(id);
+    } else {
+        let msg = z_msg.unwrap_or_else(|| ErrorCode::from_raw_primary(rc).as_str().to_owned());
+        h.set_db_error(id, rc, rc, msg);
+    }
+}
+
 pub(crate) fn register_rebaser_cmd(host: &SharedHost, name: &str, id: u64) {
     host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::Rebaser(id));
 }

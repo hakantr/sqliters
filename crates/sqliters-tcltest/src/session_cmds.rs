@@ -569,6 +569,8 @@ fn cmd_sql_exec_changeset(host: &SharedHost, interp: &mut TclInterp, cmd: &str, 
     session.object_config(SQLITE_SESSION_OBJCONFIG_ROWID, &mut val);
     let mut rc = session.attach(None);
     if rc == SQLITE_OK {
+        // (SQL functions may be Tcl procedures of this interpreter)
+        let _scope = crate::harness::enter_interp_scope(interp);
         rc = match conn.execute_batch(z_sql) {
             Ok(()) => SQLITE_OK,
             Err(e) => e.extended_code & 0xff,
@@ -758,7 +760,7 @@ fn cmd_changeset_apply(
         }
         (None, _) => (None, None),
     };
-    let (rc, rebase) = {
+    let (rc, rebase, z_err) = {
         // (the conflict and filter scripts run in this interpreter)
         let _scope = crate::harness::enter_interp_scope(interp);
         changeset_apply_v23(
@@ -771,6 +773,8 @@ fn cmd_changeset_apply(
             flags,
         )
     };
+    // sqlite3_set_errmsg(db, rc, sApply.zErr) (sqlite3session.c 5947)
+    crate::harness::set_db_error_by_conn(host, &args[0], rc, z_err.clone());
     if rc != SQLITE_OK {
         return test_session_error(rc, None);
     }
@@ -792,7 +796,7 @@ fn cmd_apply_replace_all(host: &SharedHost, cmd: &str, args: &[String]) -> TclRe
     let mut x_conflict = |e: i32, _it: &ChangesetIter| {
         if e == SQLITE_CHANGESET_DATA { SQLITE_CHANGESET_REPLACE } else { SQLITE_CHANGESET_OMIT }
     };
-    let (rc, _) = changeset_apply_v23(
+    let (rc, _, z_err) = changeset_apply_v23(
         &conn,
         SessionInput::from_bytes(&bytes_of(cs)),
         None,
@@ -801,6 +805,7 @@ fn cmd_apply_replace_all(host: &SharedHost, cmd: &str, args: &[String]) -> TclRe
         false,
         0,
     );
+    crate::harness::set_db_error_by_conn(host, db, rc, z_err);
     if rc != SQLITE_OK {
         return test_session_error(rc, None);
     }

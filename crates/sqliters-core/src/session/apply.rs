@@ -856,7 +856,7 @@ pub fn changeset_apply(
     x_conflict: XConflict<'_>,
     want_rebase: bool,
     flags: i32,
-) -> (i32, Option<Vec<u8>>) {
+) -> (i32, Option<Vec<u8>>, Option<String>) {
     let mut rc = SQLITE_OK;
     let mut z_tab: Option<String> = None;
     let mut b_new = false;
@@ -1037,7 +1037,8 @@ pub fn changeset_apply(
     if rc == SQLITE_OK && !b_patchset && s.b_rebase {
         rebase = Some(std::mem::take(&mut s.rebase));
     }
-    (rc, rebase)
+    // (the caller does the `sqlite3_set_errmsg(db, rc, sApply.zErr)` of line 5947)
+    (rc, rebase, s.z_err.take())
 }
 
 /// `sessionChangesetApplyV23()` (line 5990): the iterator over `input` (inverted with
@@ -1051,7 +1052,7 @@ pub fn changeset_apply_v23(
     x_conflict: XConflict<'_>,
     want_rebase: bool,
     flags: i32,
-) -> (i32, Option<Vec<u8>>) {
+) -> (i32, Option<Vec<u8>>, Option<String>) {
     let b_inverse = flags & SQLITE_CHANGESETAPPLY_INVERT != 0;
     let it = ChangesetIter::start(input, b_inverse, true);
     changeset_apply(db, it, x_filter, x_filter_iter, x_conflict, want_rebase, flags)
