@@ -922,6 +922,10 @@ impl CsrCore {
         idx_str: Option<&str>,
         ap_val: &[Value],
     ) -> Result<()> {
+        // fts5CheckTokenizeError(pTab) (fts5_main.c:1499)
+        if self.lock_state().b_tokenize_error {
+            return Err(SqliteError::new(ErrorCode::Error, "fts5 tokenizer error"));
+        }
         if self.e_plan != 0 {
             self.free_cursor_components();
         }

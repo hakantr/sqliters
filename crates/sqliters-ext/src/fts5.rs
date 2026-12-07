@@ -687,6 +687,13 @@ impl Fts5Config {
         self.content_mode == ContentMode::Normal || self.unindexed_content
     }
 
+    /// `pConfig->bLocale && pConfig->eContent==FTS5_CONTENT_NORMAL`: the `%_content` table
+    /// has `l<N>` locale columns (fts5_storage.c:168, 387, 1142; fts5_config.c:541). A
+    /// contentless_unindexed=1 table stores only its UNINDEXED columns, no locales.
+    fn content_has_locale(&self) -> bool {
+        self.locale && self.content_mode == ContentMode::Normal
+    }
+
     /// Column definitions of `%_content` (`sqlite3Fts5StorageOpen`).
     fn content_table_defn(&self) -> String {
         let mut defn = String::from("id INTEGER PRIMARY KEY");
@@ -695,7 +702,7 @@ impl Fts5Config {
                 defn.push_str(&format!(", c{i}"));
             }
         }
-        if self.locale {
+        if self.content_has_locale() {
             for i in 0..self.columns.len() {
                 if !self.unindexed[i] {
                     defn.push_str(&format!(", l{i}"));
@@ -711,7 +718,7 @@ impl Fts5Config {
         let n = self.columns.len();
         let mut columns = vec!["T.id".to_owned()];
         columns.extend((0..n).map(|i| format!("T.c{i}")));
-        if self.locale {
+        if self.content_has_locale() {
             columns.extend((0..n).map(|i| {
                 if self.unindexed[i] { "NULL".to_owned() } else { format!("T.l{i}") }
             }));
@@ -744,7 +751,7 @@ impl Fts5Config {
                 }
             }
         }
-        if self.locale {
+        if self.content_has_locale() {
             for (i, l) in row_locs.into_iter().enumerate() {
                 if !self.unindexed[i] {
                     row.push(l);
@@ -1521,6 +1528,12 @@ struct Fts5SharedState {
     a_total_size: Vec<i64>,
     /// `Fts5FullTable.iSavepoint`.
     i_savepoint: i64,
+    /// `Fts5FullTable.bTokenizeError`: a tokenizer error left the table partially modified;
+    /// xUpdate, xFilter and xSync fail until the transaction is rolled back.
+    b_tokenize_error: bool,
+    /// `Fts5Storage.bTokenizeError`: a tokenizer failed since `sqlite3Fts5StorageTokenizeError`
+    /// was last called.
+    b_storage_tokenize_error: bool,
     docsize_hint: ShadowHint,
     /// What parameter 3 (`origin`) of the module's cached `REPLACE INTO %_docsize VALUES(?,?,?)`
     /// statement is bound to. `fts5StorageInsertDocsize` binds it, `fts5StorageNewRowid` binds
@@ -1596,6 +1609,8 @@ impl Fts5SharedState {
             shadows: Fts5ShadowNames::new(tbl_name),
             index: Fts5Index::new(db_name, tbl_name, icfg),
             b_totals_valid: false,
+            b_tokenize_error: false,
+            b_storage_tokenize_error: false,
             n_total_row: 0,
             a_total_size: vec![0; cfg.columns.len()],
             i_savepoint: 0,
@@ -1687,6 +1702,11 @@ impl Fts5SharedState {
         }
         ctx.set_last_insert_rowid(i_last_rowid);
         res
+    }
+
+    /// `sqlite3Fts5StorageTokenizeError` (fts5_storage.c:648): the flag, which is cleared.
+    fn storage_tokenize_error(&mut self) -> bool {
+        std::mem::take(&mut self.b_storage_tokenize_error)
     }
 
     /// `sqlite3Fts5StorageRollback`.
@@ -2050,16 +2070,6 @@ impl Fts5Table {
             }
             return self.storage_new_rowid(state, ctx);
         }
-        if self.cfg.unindexed_content && self.cfg.locale {
-            // C prepares `INSERT INTO %_content VALUES(...)` without the l<N> columns for a
-            // contentless_unindexed=1 + locale=1 table; fts5StorageGetStmt turns the failed
-            // prepare into a plain SQLITE_CORRUPT. No row can be written to such a table by
-            // either engine, so the statement is never prepared successfully.
-            return Err(SqliteError::new(
-                ErrorCode::Corrupt,
-                "database disk image is malformed",
-            ));
-        }
         // The rowid is bound as it was given (`sqlite3_bind_value(pInsert, 1, apVal[1])`):
         // NULL lets the INSERT choose one.
         let rid = content_rowid_from_value(new_rowid)?;
@@ -2172,6 +2182,8 @@ impl Fts5Table {
                         index.write(col_arg, sz_col - 1, tok);
                     });
                     if res.is_err() {
+                        // fts5_storage.c:604, 967, 1164: if( rc!=SQLITE_OK ) p->bTokenizeError = 1
+                        state.b_storage_tokenize_error = true;
                         break;
                     }
                 }
@@ -2376,6 +2388,16 @@ impl Fts5Table {
     }
 
     /// `sqlite3Fts5FlushToDisk` marks open MATCH cursors before changing storage.
+    /// `fts5CheckTokenizeError` (fts5_main.c:1328): SQLITE_ERROR with the message
+    /// "fts5 tokenizer error" while a tokenizer error has left the table partially modified.
+    fn check_tokenize_error(&self) -> Result<()> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.b_tokenize_error {
+            return Err(SqliteError::new(ErrorCode::Error, "fts5 tokenizer error"));
+        }
+        Ok(())
+    }
+
     fn flush_to_disk(&self, state: &mut Fts5SharedState, ctx: &mut dyn VTabHostContext) -> Result<()> {
         self.aux_registry.trip_cursors(&self.state);
         state.storage_sync(ctx)
@@ -3078,6 +3100,7 @@ impl VirtualTable for Fts5Table {
     }
 
     fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.check_tokenize_error()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.flush_to_disk(&mut st, ctx)
     }
@@ -3094,6 +3117,7 @@ impl VirtualTable for Fts5Table {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.storage_rollback();
         st.index.config.pgsz = 0;
+        st.b_tokenize_error = false;
         st.i_savepoint = 0;
         Ok(())
     }
@@ -3191,182 +3215,195 @@ impl VirtualTable for Fts5Table {
         ctx: &mut dyn VTabHostContext,
         op: VTabUpdateOperation,
     ) -> Result<Option<i64>> {
-        // fts5TripCursors(pTab)
-        self.aux_registry.trip_cursors(&self.state);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.index.config.pgsz == 0 {
-            let cookie = st.index.config.i_cookie;
-            st.index.config_load(ctx, cookie)?;
-        }
-        let n_cols = self.cfg.columns.len();
-        let name = st.shadows.table_name.clone();
-        // fts5IsContentless(pTab, 1)
-        let contentless = self.cfg.content_mode == ContentMode::Contentless;
-        // The conflict mode only matters where a rowid conflict can be detected.
-        let conflict =
-            if self.cfg.content_mode == ContentMode::Normal || self.cfg.contentless_delete {
-                ctx.vtab_on_conflict()
-            } else {
-                VTabConflictMode::Abort
-            };
-        // It is an error to write an fts5_locale() value to a table without the locale=1
-        // option.
-        // (a "special" INSERT — a value in the table-name column — is not checked)
-        let special = matches!(&op, VTabUpdateOperation::Insert { values, .. }
-            if values.get(n_cols).is_some_and(|v| !v.is_null()));
-        if !self.cfg.locale
-            && !special
-            && let VTabUpdateOperation::Insert { values, .. }
-            | VTabUpdateOperation::Update { values, .. } = &op
-            && values.iter().take(n_cols).any(|v| self.cfg.is_locale_value(v))
-        {
-            return Err(SqliteError::new(ErrorCode::Mismatch, "fts5_locale() requires locale=1"));
-        }
-        match op {
-            VTabUpdateOperation::Insert { new_rowid, values } => {
-                // A "special" INSERT: any non-NULL value in the table-name column.
-                if let Some(cmd_val) = values.get(n_cols)
-                    && !cmd_val.is_null()
-                {
-                    let cmd = fts5_value_text(cmd_val).unwrap_or_default().into_owned();
-                    self.execute_special_command(&mut st, ctx, &cmd, new_rowid, &values)?;
-                    // (xUpdate leaves *pRowid at 0: OP_VUpdate stores it in db->lastRowid)
-                    return Ok(Some(0));
-                }
-                let new_rowid = new_rowid.filter(|v| !v.is_null());
-                if conflict == VTabConflictMode::Replace
-                    && let Some(rid) = numeric_integer_value(new_rowid.as_ref())
-                {
-                    self.storage_delete(&mut st, ctx, rid, None)?;
-                }
-                let rid =
-                    self.storage_insert(&mut st, ctx, new_rowid.as_ref(), &values[..n_cols], &[])?;
-                Ok(Some(rid))
+        // fts5CheckTokenizeError(pTab) (fts5_main.c:1987), before anything else
+        self.check_tokenize_error()?;
+        let res = (|| -> Result<Option<i64>> {
+            // fts5TripCursors(pTab)
+            self.aux_registry.trip_cursors(&self.state);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.index.config.pgsz == 0 {
+                let cookie = st.index.config.i_cookie;
+                st.index.config_load(ctx, cookie)?;
             }
-            VTabUpdateOperation::Delete { old_rowid } => {
-                // It is only possible to DELETE from a contentless table if the
-                // contentless_delete=1 flag is set.
-                if contentless && !self.cfg.contentless_delete {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        format!("cannot DELETE from contentless fts5 table: {name}"),
-                    ));
-                }
-                let rid = old_rowid.to_integer_lossy();
-                self.storage_delete(&mut st, ctx, rid, None)?;
-                Ok(None)
-            }
-            VTabUpdateOperation::Update {
-                old_rowid,
-                new_rowid,
-                values,
-            } => {
-                let old_rid = old_rowid.to_integer_lossy();
-                let new_rid_opt = match &new_rowid {
-                    Value::Null => Some(old_rid),
-                    other => numeric_integer_value(Some(other)),
+            let n_cols = self.cfg.columns.len();
+            let name = st.shadows.table_name.clone();
+            // fts5IsContentless(pTab, 1)
+            let contentless = self.cfg.content_mode == ContentMode::Contentless;
+            // The conflict mode only matters where a rowid conflict can be detected.
+            let conflict =
+                if self.cfg.content_mode == ContentMode::Normal || self.cfg.contentless_delete {
+                    ctx.vtab_on_conflict()
+                } else {
+                    VTabConflictMode::Abort
                 };
-                let new_rid = new_rid_opt.unwrap_or(old_rid);
-                let col_vals = &values[..n_cols];
-
-                // `fts5ContentlessUpdate`
-                let mut content_only = false;
-                if contentless {
-                    let mut seen_index = false;
-                    let mut seen_index_nc = false;
-                    for i in 0..n_cols {
-                        if !self.cfg.unindexed[i] {
-                            if ctx.vtab_nochange(i) {
-                                seen_index_nc = true;
-                            } else {
-                                seen_index = true;
-                            }
-                        }
+            // It is an error to write an fts5_locale() value to a table without the locale=1
+            // option.
+            // (a "special" INSERT — a value in the table-name column — is not checked)
+            let special = matches!(&op, VTabUpdateOperation::Insert { values, .. }
+                if values.get(n_cols).is_some_and(|v| !v.is_null()));
+            if !self.cfg.locale
+                && !special
+                && let VTabUpdateOperation::Insert { values, .. }
+                | VTabUpdateOperation::Update { values, .. } = &op
+                && values.iter().take(n_cols).any(|v| self.cfg.is_locale_value(v))
+            {
+                return Err(SqliteError::new(ErrorCode::Mismatch, "fts5_locale() requires locale=1"));
+            }
+            match op {
+                VTabUpdateOperation::Insert { new_rowid, values } => {
+                    // A "special" INSERT: any non-NULL value in the table-name column.
+                    if let Some(cmd_val) = values.get(n_cols)
+                        && !cmd_val.is_null()
+                    {
+                        let cmd = fts5_value_text(cmd_val).unwrap_or_default().into_owned();
+                        self.execute_special_command(&mut st, ctx, &cmd, new_rowid, &values)?;
+                        // (xUpdate leaves *pRowid at 0: OP_VUpdate stores it in db->lastRowid)
+                        return Ok(Some(0));
                     }
-                    if !seen_index && old_rid == new_rid {
-                        content_only = true;
-                    } else if seen_index_nc || !self.cfg.contentless_delete {
+                    let new_rowid = new_rowid.filter(|v| !v.is_null());
+                    if conflict == VTabConflictMode::Replace
+                        && let Some(rid) = numeric_integer_value(new_rowid.as_ref())
+                    {
+                        self.storage_delete(&mut st, ctx, rid, None)?;
+                    }
+                    let rid =
+                        self.storage_insert(&mut st, ctx, new_rowid.as_ref(), &values[..n_cols], &[])?;
+                    Ok(Some(rid))
+                }
+                VTabUpdateOperation::Delete { old_rowid } => {
+                    // It is only possible to DELETE from a contentless table if the
+                    // contentless_delete=1 flag is set.
+                    if contentless && !self.cfg.contentless_delete {
                         return Err(SqliteError::new(
                             ErrorCode::Error,
-                            if self.cfg.contentless_delete {
-                                format!(
-                                    "cannot UPDATE a subset of columns on fts5 contentless-delete table: {name}"
-                                )
-                            } else {
-                                format!("cannot UPDATE contentless fts5 table: {name}")
-                            },
+                            format!("cannot DELETE from contentless fts5 table: {name}"),
                         ));
                     }
+                    let rid = old_rowid.to_integer_lossy();
+                    self.storage_delete(&mut st, ctx, rid, None)?;
+                    Ok(None)
                 }
+                VTabUpdateOperation::Update {
+                    old_rowid,
+                    new_rowid,
+                    values,
+                } => {
+                    let old_rid = old_rowid.to_integer_lossy();
+                    let new_rid_opt = match &new_rowid {
+                        Value::Null => Some(old_rid),
+                        other => numeric_integer_value(Some(other)),
+                    };
+                    let new_rid = new_rid_opt.unwrap_or(old_rid);
+                    let col_vals = &values[..n_cols];
 
-                if new_rid_opt.is_none() {
-                    return Err(SqliteError::new(ErrorCode::Mismatch, "datatype mismatch"));
-                }
-                let new_val = Value::Integer(new_rid);
-                // `Fts5Storage.pSavedRow`: once the old row was looked up with "save", the
-                // columns the UPDATE does not assign (`sqlite3_value_nochange`) are taken
-                // from it, with their `l<N>` values; without a saved row they are NULL.
-                let nochange: Vec<bool> = (0..n_cols).map(|i| ctx.vtab_nochange(i)).collect();
-                let resolve = |st: &Fts5SharedState| -> (Vec<Value>, Vec<Value>) {
-                    let mut cols = Vec::with_capacity(n_cols);
-                    let mut locs = vec![Value::Null; n_cols];
-                    for i in 0..n_cols {
-                        if nochange[i] {
-                            match st.saved_row.as_ref() {
-                                Some(saved) => {
-                                    cols.push(saved.cols.get(i).cloned().unwrap_or(Value::Null));
-                                    locs[i] = saved.locs.get(i).cloned().unwrap_or(Value::Null);
+                    // `fts5ContentlessUpdate`
+                    let mut content_only = false;
+                    if contentless {
+                        let mut seen_index = false;
+                        let mut seen_index_nc = false;
+                        for i in 0..n_cols {
+                            if !self.cfg.unindexed[i] {
+                                if ctx.vtab_nochange(i) {
+                                    seen_index_nc = true;
+                                } else {
+                                    seen_index = true;
                                 }
-                                None => cols.push(Value::Null),
                             }
-                        } else {
-                            cols.push(col_vals[i].clone());
+                        }
+                        if !seen_index && old_rid == new_rid {
+                            content_only = true;
+                        } else if seen_index_nc || !self.cfg.contentless_delete {
+                            return Err(SqliteError::new(
+                                ErrorCode::Error,
+                                if self.cfg.contentless_delete {
+                                    format!(
+                                        "cannot UPDATE a subset of columns on fts5 contentless-delete table: {name}"
+                                    )
+                                } else {
+                                    format!("cannot UPDATE contentless fts5 table: {name}")
+                                },
+                            ));
                         }
                     }
-                    (cols, locs)
-                };
-                let res = (|| -> Result<()> {
-                    if old_rid != new_rid {
-                        if conflict == VTabConflictMode::Replace {
+
+                    if new_rid_opt.is_none() {
+                        return Err(SqliteError::new(ErrorCode::Mismatch, "datatype mismatch"));
+                    }
+                    let new_val = Value::Integer(new_rid);
+                    // `Fts5Storage.pSavedRow`: once the old row was looked up with "save", the
+                    // columns the UPDATE does not assign (`sqlite3_value_nochange`) are taken
+                    // from it, with their `l<N>` values; without a saved row they are NULL.
+                    let nochange: Vec<bool> = (0..n_cols).map(|i| ctx.vtab_nochange(i)).collect();
+                    let resolve = |st: &Fts5SharedState| -> (Vec<Value>, Vec<Value>) {
+                        let mut cols = Vec::with_capacity(n_cols);
+                        let mut locs = vec![Value::Null; n_cols];
+                        for i in 0..n_cols {
+                            if nochange[i] {
+                                match st.saved_row.as_ref() {
+                                    Some(saved) => {
+                                        cols.push(saved.cols.get(i).cloned().unwrap_or(Value::Null));
+                                        locs[i] = saved.locs.get(i).cloned().unwrap_or(Value::Null);
+                                    }
+                                    None => cols.push(Value::Null),
+                                }
+                            } else {
+                                cols.push(col_vals[i].clone());
+                            }
+                        }
+                        (cols, locs)
+                    };
+                    let res = (|| -> Result<()> {
+                        if old_rid != new_rid {
+                            if conflict == VTabConflictMode::Replace {
+                                st.want_saved_row = true;
+                                self.storage_delete(&mut st, ctx, old_rid, None)?;
+                                self.storage_delete(&mut st, ctx, new_rid, None)?;
+                                let (cols, locs) = resolve(&st);
+                                self.storage_insert(&mut st, ctx, Some(&new_val), &cols, &locs)?;
+                            } else {
+                                // sqlite3Fts5StorageFindDeleteRow, then: a conflict on the new
+                                // rowid is detected before the index is touched.
+                                st.saved_row = self.read_saved_row(&st, ctx, old_rid)?;
+                                let (cols, locs) = resolve(&st);
+                                self.content_insert(&mut st, ctx, false, Some(&new_val), &cols, &locs)?;
+                                self.storage_delete(&mut st, ctx, old_rid, None)?;
+                                self.index_insert(&mut st, ctx, new_rid, &cols, &locs)?;
+                            }
+                        } else if content_only {
+                            // Only UNINDEXED columns of a contentless table change: a write to
+                            // %_content for contentless_unindexed=1 tables, a no-op otherwise.
+                            if self.cfg.unindexed_content {
+                                st.saved_row = self.read_saved_row(&st, ctx, old_rid)?;
+                                if st.saved_row.is_some() {
+                                    let (cols, locs) = resolve(&st);
+                                    self.content_insert(&mut st, ctx, true, Some(&new_val), &cols, &locs)?;
+                                }
+                            }
+                        } else {
                             st.want_saved_row = true;
                             self.storage_delete(&mut st, ctx, old_rid, None)?;
-                            self.storage_delete(&mut st, ctx, new_rid, None)?;
                             let (cols, locs) = resolve(&st);
                             self.storage_insert(&mut st, ctx, Some(&new_val), &cols, &locs)?;
-                        } else {
-                            // sqlite3Fts5StorageFindDeleteRow, then: a conflict on the new
-                            // rowid is detected before the index is touched.
-                            st.saved_row = self.read_saved_row(&st, ctx, old_rid)?;
-                            let (cols, locs) = resolve(&st);
-                            self.content_insert(&mut st, ctx, false, Some(&new_val), &cols, &locs)?;
-                            self.storage_delete(&mut st, ctx, old_rid, None)?;
-                            self.index_insert(&mut st, ctx, new_rid, &cols, &locs)?;
                         }
-                    } else if content_only {
-                        // Only UNINDEXED columns of a contentless table change: a write to
-                        // %_content for contentless_unindexed=1 tables, a no-op otherwise.
-                        if self.cfg.unindexed_content {
-                            st.saved_row = self.read_saved_row(&st, ctx, old_rid)?;
-                            if st.saved_row.is_some() {
-                                let (cols, locs) = resolve(&st);
-                                self.content_insert(&mut st, ctx, true, Some(&new_val), &cols, &locs)?;
-                            }
-                        }
-                    } else {
-                        st.want_saved_row = true;
-                        self.storage_delete(&mut st, ctx, old_rid, None)?;
-                        let (cols, locs) = resolve(&st);
-                        self.storage_insert(&mut st, ctx, Some(&new_val), &cols, &locs)?;
-                    }
-                    Ok(())
-                })();
-                // sqlite3Fts5StorageReleaseDeleteRow
-                st.saved_row = None;
-                st.want_saved_row = false;
-                res?;
-                Ok(Some(new_rid))
+                        Ok(())
+                    })();
+                    // sqlite3Fts5StorageReleaseDeleteRow
+                    st.saved_row = None;
+                    st.want_saved_row = false;
+                    res?;
+                    Ok(Some(new_rid))
+                }
+            }
+        })();
+        // update_out (fts5_main.c:2135): if the tokenizer failed the table may have been left
+        // partially modified; all later xUpdate, xFilter and xSync calls fail until rollback.
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.storage_tokenize_error() && res.is_err() {
+                st.b_tokenize_error = true;
             }
         }
+        res
     }
 
     fn has_rename(&self) -> bool {
