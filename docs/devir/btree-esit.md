@@ -440,3 +440,26 @@ Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, taban `5f7ce207` (`
   - `phase7_gate_1`: `tests/sqlite_test_manifest.json` yeni referansın sha256 değerleriyle yeniden üretildi.
   - Kaynak-kimliği testleri (`c_reference_*`, `group46_65_*`, `test_*lock*`/`unix_suite::*`, `phase1_pager_journal_modes`): ana ağaçtaki `target/sqlite-ref/cbin` ikilileri eski referanstan (2026-12-01) derlendiği için düşüyor; kod değil ortam. Koordinatör cbin'i 9118365b'den yeniden derleyince geçer.
 - Y-28'in 5 testi artık geçiyor.
+
+## 11. tur: StrAccum portu, kapalı envanter, biçim denetimi, bant
+
+Ayrıntı ve tablolar: `docs/tasarim/uzunluk-siniri.md` §9.
+
+- Commit'ler: bcae43c8 (StrAccum portu; UNIQUE/rowid/NOT NULL/OP_Halt), 054dbbeb (NestedParse + ErrorMsg, %q/%w düzeltmeleri), a4935efd (kalan MPrintf yerleri), 6e1aa800 (OP_Halt NULL ileti = sqlite3ErrStr), docs commit, CREATE TABLE/INDEX metni (build.c:3026,4605).
+- `printf.rs`: `StrAccum` (zBase 70, nAlloc, mxAlloc, accError, printfFlags), Enlarge'ın üstel `szNew += nChar` kuralı, SetError+ErrorToParser, `%z` yeniden kullanımı, `%T`, `%c` döngüsü, printfTempBuf. Tek ayırıcı noktası: `enlarge` içinde `n_alloc = sz_new` (ve `%z` len+1). `str_accum_first_append_too_big` silindi.
+- Envanter: ErrorMsg 221, MPrintf 75, VMPrintf 10, VdbeError 24, NestedParse 39 (35 çağrı), StrAccumInit 29, str_new 61. Codegen'de hepsi dönüştürüldü; ErrorMsg+TOOBIG kullanıcıya "SQL logic error" gösterir (C ile doğrulandı).
+- Biçim denetimi: yalnız gerçek fark rtree.c:3684 `%q` ikilemesi (düzeltildi). Diğerleri C ile aynı.
+- Bant: allocator modeli (lookaside 128/1200 yuvası + malloc yuvarlama) geçici yamayla Rust'a takıldığında rowid/rowid2/unique2/notnull/nosuch*/dup/alter/drop/star aileleri C ile bire bir; kalanlar yalnız CREATE metni (build.c:3026/4605) idi, bu turda dönüştürüldü. Modelsiz ikiliyle kalan farklar (ör. CREATE UNIQUE INDEX L=180/181: C geçer, Rust TOOBIG) yalnız nAlloc'ın ayırma sonrası değerine bağlı; Rust nAlloc'ı en küçük (szNew) tuttuğundan Rust C'den ya eşit ya daha erken reddeder.
+- Performans (opt-level 2 mikro ölçüm): vmprintf("%s constraint failed") 111 ns/op vs format! 39 ns; SQL printf döngüsü 8.38 s vs 8.51 s (gürültü içinde); başarısız INSERT döngüsü dev derlemede +%4.
+
+### Kapsam bulguları
+- Dönüştürülmedi: sqliters-core (txn.rs savepoint iletileri, blob.rs vdbeblob.c iletileri, attach), vdbe.c işlev/vtab hata iletileri, ext (fts3/fts5/rtree/dbstat) iletileri, `sqlite3_expanded_sql`, rename.rs `renameEditSql` zQuot/`%.*s` MPrintf'leri (alter.c:347,1393,2451,2930,3338), analyze.c:1780,1842,1974 (sqlite_stat SQL metinleri).
+- `%S`/`%T` hata ofseti kayıtları `%s` + ayrı Token ile yapılıyor.
+- Where-explain metinleri (SQLITE_MAX_LENGTH StrAccum'ları) L'ye bağlı değil.
+- Model yaması (ZZMODEL) geri alındı; scratchpad `ref-v/bin6-sqliters-model` ve `u3.py` (MODEL=1) yeniden üretir.
+
+### 11. tur doğrulama
+- `cargo test --workspace --no-fail-fast -j 4` (son kod commit'inden sonra, PATH cbin): 1666 geçti / 63 başarısız; başarısız isimler d26-cargo-fails.txt ile (sıralı tekil) aynı, yeni düşen ve düzelen yok.
+- Tcl (271 dosya listesi, koord-m8'e göre): insert4 95 -> 104 (C ile aynı), vtab_err 159 -> 147 (bellek-sayi, iki tarafta pass; C 3227). Başka fark yok (schema3/tkt-5d863f876e/tkt-fc62af4523 ilk koşuda "No such file" verdi: bin dizinine `testfixture` kopyalanmamıştı, düzenek hatası; kopyalanınca taban ile aynı). Ek: func*, printf*, quote, limit, e_expr/e_select/e_resolve son ikiliyle taban ile aynı.
+- CLI betikleri (`run-sql.sh`): taban ikiliyle aynı tsv (C'den eksik olanlar önceden de vardı: fkey08/09, if, misc00x).
+- Performans: bkz. yukarıda; ölçümler `benchmarks/`'a yazılmadı (yasak alan), ham sayılar bu notta.

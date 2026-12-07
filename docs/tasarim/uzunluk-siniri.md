@@ -251,3 +251,21 @@ C kaynağındaki dönüşüm sayıları (`grep` src/*.c, test/shell hariç): `%q
 
 C CLI gösterimleri (`i'q` indeksi, tırnaklı/Unicode adlar, ALTER RENAME/ADD/DROP COLUMN/CONSTRAINT, AUTOINCREMENT): `q1.sql`, C ve Rust çıktısı aynı
 (21 satır). `UNIQUE constraint failed: index 'u''x'` ikilemeyi korur.
+
+### 9.5 Bandın yeniden ölçümü (11. tur)
+
+Betikler: `u3.py` (16 senaryo ailesi, ad uzunlukları 20/35/40/60/80, L=30..200, lookaside varsayılan ve `-lookaside 0 0`, ~83 000 durum), `limscan.py` (59 işlev ailesi,
+çok-ek durumları dahil: `printf-s2/s3`, `gc-3/many/window`, `quote`), `q1.sql`/`ord2.sql` (biçim denetimi).
+
+**Yöntem.** `printf.rs`'e geçici bir C ayırıcı modeli yamandı (yalnız sınıflandırma için, geri alındı): ilk `Enlarge` lookaside yuvası (`nAlloc` 128, sonra 1200),
+sonrası `malloc` yuvarlaması; `-lookaside 0 0` için yalnız yuvarlama. Model açıkken `u3.py` sonucu:
+
+| Aile | Modelsiz fark | Modelli fark |
+|---|---|---|
+| rowid, rowid2, unique2, notnull, wrowid, nosuchtab/col/fn, dupcol, alter, drop, star | çok L'de (lookaside bandı) | **0** (C ile bire bir; bant yalnız `nAlloc`'ın ayırma sonrası değeri) |
+| trig, ddl, idx, view | 3895 durum | CREATE metni `format!` idi (build.c:3026, 4605 `sqlite3MPrintf`); dönüştürüldü: trig/view/dupcol modelsiz **0**; ddl/idx modelsiz 2-3 L (C'nin `nAlloc` payı) |
+| `limscan.py` L=100/300/1000 | `printf-pad/-padl/-c`, `gc-3/-many/-window` tek n=L | belgeli §3 band kayıtları (sonuç tam L; C `nAlloc` payı L'yi aşıyor) |
+
+Bu turda kapanan gerçek farklar (band değil): (1) `sqlite3NestedParse`/`ErrorMsg` TOOBIG'de "SQL logic error"; (2) `OP_Halt` NULL ileti; (3) `quote()`/`unistr_quote()`
+metni `%Q` + `mxAlloc` ile (eskiden yalnız sonuç uzunluğu bakılıyordu: `quote(hex(zeroblob(49)))` L=100'de C reddeder, Rust geçiyordu); (4) CREATE TABLE/INDEX metni
+(build.c:3026, 4605). Deterministik repro (`r20chk/t1.sql`: ayrıştırma hatası "string or blob too big (18)" ve `index 'i''q'`) C ile bayt bayt aynı.
