@@ -3932,7 +3932,7 @@ impl Vdbe {
                         // `sqlite3ErrorToParser()` has nothing to do.
                         let lim = usize::try_from(limit_length).unwrap_or(0);
                         let vm = |fmt: &[u8], args: &[Value]| -> Option<Vec<u8>> { crate::printf::sqlite3_vmprintf(fmt, args, lim).ok() };
-                        let msg: Vec<u8> = if op.p3 > 0 && !op.p4.is_used() {
+                        let msg: Option<Vec<u8>> = if op.p3 > 0 && !op.p4.is_used() {
                             let m = &self.a_mem[op.p3 as usize];
                             let mut t = m.clone();
                             if t.flags & (MEM_STR | MEM_BLOB) == 0 && t.flags & MEM_NULL == 0 {
@@ -3940,20 +3940,23 @@ impl Vdbe {
                             }
                             // sqlite3ValueText requests UTF-8 before reporting the error.
                             t.change_encoding(sqliters_types::TextEncoding::Utf8 as u8);
-                            vm(b"%s", &[Value::RawText(t.z.to_vec())]).unwrap_or_default()
+                            vm(b"%s", &[Value::RawText(t.z.to_vec())])
                         } else if op.p5 != 0 {
                             const AZ: [&str; 4] = ["NOT NULL", "UNIQUE", "CHECK", "FOREIGN KEY"];
                             let first = vm(b"%s constraint failed", &[Value::Text(AZ[(op.p5 as usize - 1).min(3)].to_owned())]);
                             if let Some(z) = p4_text(&op.p4) {
                                 // p->zErrMsg = sqlite3MPrintf(db, "%z: %s", p->zErrMsg, pOp->p4.z)
                                 let zf = first.map_or(Value::Null, |f| Value::RawText(f));
-                                vm(b"%z: %s", &[zf, Value::RawText(z.to_vec())]).unwrap_or_default()
+                                vm(b"%z: %s", &[zf, Value::RawText(z.to_vec())])
                             } else {
-                                first.unwrap_or_default()
+                                first
                             }
                         } else {
-                            p4_text(&op.p4).and_then(|z| vm(b"%s", &[Value::RawText(z.to_vec())])).unwrap_or_default()
+                            vm(b"%s", &[Value::RawText(p4_text(&op.p4).unwrap_or(&[]).to_vec())])
                         };
+                        // TOOBIG leaves p->zErrMsg NULL: sqlite3_errmsg() is then sqlite3ErrStr(rc)
+                        // (vdbeaux.c sqlite3VdbeTransferError -> sqlite3Error(db, rc); main.c sqlite3_errmsg)
+                        let msg = msg.unwrap_or_else(|| error_code_of((op.p1 & 0xff) as u8).as_str().as_bytes().to_vec());
                         let msg = String::from_utf8_lossy(&msg).into_owned();
                         let code = (op.p1 & 0xff) as u8;
                         let ec = error_code_of(code);
