@@ -633,3 +633,28 @@ Kötüleştirdikleri için `832fd247` ve `820e4cca` geri alındı (`81fec993`, `
 - `820e4cca` (vacuum geçici veritabanı günlük kipi): vacuum5-3.2 düştü. Beklenen açılış sırası `test.db test.db-journal test.db-journal {} test.db-journal`, port `... {} {}`: C'de geçici sayfalayıcının günlüğü bellekte (`sqlite3JournalOpen` nSpill = `sqlite3Config.nStmtSpill`, 64 KB'ye kadar bellek) tutuluyor; port'ta geçici sayfalayıcı günlüğü gerçek dosya açıyor. Port'ta bellek+taşma günlüğü (TEMP_JOURNAL) yok; önce o yazılmalı, sonra vacuum'daki zorlama kaldırılıp akış (8+4+4 bayt) C'ye eşitlenir. Bu yüzden vacuum'da akış farkı (port 8+4) AÇIK.
 - `832fd247` (SIZE_HINT `db_size`): pager1 "database disk image is malformed" (411. alt testte betik hatası; önce 1371/1372). Kök neden incelenmedi; bu değişiklik savepoint4'ün veritabanı baytlarını C'ye eşitliyordu, sonra tekrar denenmeli (pager1 ile birlikte).
 Kalan commit'ler (select.c, geçici ad, WAL RESTART, randstr/quota, testfixture çıkışı) bu iki dosyada gerileme yapmadı. Cargo: 63 benzersiz hata = koord-m11 (aynı küme; bu sayım geri almadan ÖNCEKİ kodla).
+
+# 16. tur (Y-47 memjournal, Y-46 SIZE_HINT ve savepoint4, Y-45)
+
+Ajan: `btree-esit` dalı, worktree `/home/hakan/github/sqliters-y13`. Betikler ve ham çıktılar:
+`scratchpad/ref-p/` (kendi alt dizinim). Koşu etiketleri `ref-p7-*`.
+
+## Y-47: memjournal.c (commit b89f39a0)
+
+C çağrı yerleri (kapalı envanter: `grep -n "sqlite3JournalOpen\|sqlite3MemJournalOpen\|sqlite3JournalCreate\|sqlite3JournalIsInMemory\|nStmtSpill" sqlite/src/*.c`):
+
+| C yeri | koşul | nSpill | port |
+|---|---|---|---|
+| pager.c:5944 `pager_open_journal` | `journalMode==MEMORY` | -1 (`sqlite3MemJournalOpen`) | port günlük dosyası açmaz, kayıtlar `tx_preimages`'ta (gözlenemez fark; kapsam bulgusu 1) |
+| pager.c:5952 | `tempFile` (özel geçici veritabanı) | `nStmtSpill` (64 KB; `SQLITE_CONFIG_STMTJRNL_SPILL` main.c:734) | `ensure_journal_started` PrivateTemporary dalı: `memjournal::journal_open(.., stmt_spill())` |
+| pager.c:5956 | adlı dosya | `jrnlBufferSize` = 0 (`SQLITE_ENABLE_ATOMIC_WRITE` yok) | `vfs.open` (nSpill 0 = doğrudan gerçek dosya, memjournal.c:370-372) |
+| pager.c:4613 `openSubJournal` | her zaman; `journalMode==MEMORY \|\| subjInMemory` ise -1, değilse `nStmtSpill` | | Pager.sjfd (`subjournal_write`), aşağıya bak |
+| pager.c:1856, 7147 | `sqlite3JournalIsInMemory(sjfd)` | | `release_all_savepoints`, `release` truncate |
+| pager.c:4738, 6638-6728 | `sqlite3JournalCreate` yalnız `SQLITE_ENABLE_ATOMIC_WRITE`/`BATCH_ATOMIC_WRITE` derlemelerinde | | özellik yok (derleme seçeneği) |
+| pager.c:4846 `sqlite3JournalSize` | struct boyutu | | geçerli değil |
+
+`crates/sqliters-pager/src/memjournal.rs`: `journal_open` / `journal_open_handle` (sqlite3JournalOpen), `mem_journal_open`
+(sqlite3MemJournalOpen), `MemJournal` (VfsFile: memjrnlRead/Write/Truncate/Sync/FileSize/Close, `create_file` =
+memjrnlCreateFile), `is_in_memory` (sqlite3JournalIsInMemory), `stmt_spill`/`set_stmt_spill`.
+vacuum.rs'te geçici veritabanına zorlanan `journal_mode=memory` kaldırıldı (820e4cca'nın niyeti): vacuum5-3.2 geçer,
+VACUUM akışı 8+4+4 bayt (`prngchk/v.tcl` çıktısı C testfixture ile özdeş).
