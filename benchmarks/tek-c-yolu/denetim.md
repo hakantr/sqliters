@@ -366,3 +366,12 @@ Tam koşu (bütün Tcl dosyaları, CLI betikleri, `cargo test`), referans `bb144
 - **`cargo test`** (544 sn): 70 başarısızlık. d25'e göre 12 düzelen, 7 yeni:
   - 6 `group65_*` tarih testi: R6'nın 7da0ce9 commit'i, okuma deyimlerinde `runtime.text_encoding` atanmıyordu; R12 f7bdcc9'da düzeltti.
   - `c_align_5h_tests::b_functions`: series.c'nin yeni çıktısı; R9 0254d27'de beklentiyi C'ye çevirdi.
+
+### Birleştirme doğrulaması koord-m7 (`38aaae9`: koord-m6 + R8 + R9 + R10/R12, 2026-12-06)
+
+Tam koşu, referans `bb144c77`.
+
+- **Tcl** (5585 sn): C ile tam eşit 1021 dosya (koord-m6: 1014). Sınıflar: eşit 1184, bilinçli sapma 1, kapsam eksik 81, fark 277 (koord-m6: 284). koord-m6'ya göre 11 dosya iyileşti, 1 dosya kötüleşti:
+  - misc8 5/16 → 4/16. misc8-2.1 artık düşüyor: SELECT içinde `eval()` ile aynı bağlantıda DELETE; 10 satır yerine 4 satır dönüyor. Birleşen dallardan birinden gelen gerçek gerileme, incelenecek.
+- **CLI betikleri:** koord-m6 ile aynı.
+- **`cargo test`** (554 sn): 63 başarısızlık (koord-m6: 70). 8 test düzeldi. Tek "yeni" ad libversion doctest'i: aynı başarısızlık, yalnız satır numarası 91'den 93'e kaydı.
