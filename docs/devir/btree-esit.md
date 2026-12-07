@@ -620,3 +620,9 @@ Taban `b9f375e8`. Envanter ve eşleme tablosu: `docs/tasarim/prng-akisi.md`.
 - `schema.rs:3134,3264` sqlite_schema ekleri `Btree::next_rowid` (btree lib.rs:3311) ile rowid alır; C'de OP_NewRowid. Aynı bayt sayısı, ayrı yol.
 - recover.rs:676 `n_byte >= 100`; C sqlite3recover.c:2435 `nByte>=108` (akıştan bağımsız, düzeltilmedi).
 - `explain_tests::explain_equals_c` `-p sqliters-codegen` tek başına koşulunca "no such function" ile düşer (özellik birleşimi; çalışma alanı koşusunda geçer): bu turun değişikliğiyle ilgisi yok.
+
+## 15. tur: son durum (devir)
+
+- Ek commit'ler: `232ea7f6` (testfixture çıkışta bağlantı kapatmaz), `832fd247` (SIZE_HINT `Pager.dbSize`; crashsql çocuğu sonrası veritabanı C ile bayt bayt aynı: md5 eşit).
+- savepoint4 hâlâ 3566 (C 3402). Kalan kök neden: crash VFS yazma listesinde taşma yazmalarının **sırası** (crashsql gecikme 16/19/20..., doğrudan `db0` üzerinde: C ve port yazma listesi aynı girişleri aynı bayt sayısıyla içeriyor, yalnız iki taşma yazması yer değiştiriyor: C 130048 sonra 138240, port tersi). Taşma kurbanı seçimi `sqlite3PcacheFetchStress` / `pSynced` / kirli liste sırası (pcache.rs 797-1064, 1032/1049 `p_synced`) ile ya da sayfa bırakmada kirli listenin önüne alma (`PCACHE_DIRTYLIST_FRONT`) sırasıyla ilgili olmalı; sonraki adım: C'de gdb ile `sqlite3PcacheFetchStress` kurban sırası ve port'ta aynı iz. Betikler: scratchpad `ref-n/sp/` (`csl_*.test` gecikme listesi, `gdbw` yazma listesi dökümü, `w16.c/w16.r`).
+- Çalışan doğrulama (bitmemiş olabilir; ikililer `scratchpad/ref-n/bin4/`): Tcl `ref-n-f1` (488 dosya, `listF.txt`), `cargo test --workspace` günlüğü `scratchpad/ref-n/cargo-final.log`. CLI betikleri `ref-n-sql1`: koord-m11-sql'e göre misc003 fail -> ok, başka fark yok.
