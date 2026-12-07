@@ -6,8 +6,8 @@ use super::record::{SQLITE_ERROR, SQLITE_SCHEMA, session_change_equal, session_c
 use super::*;
 
 /// `sessionAppendRecordMerge()` (line 7036)
-fn append_record_merge(out: &mut Vec<u8>, n_col: usize, a1: &[u8], a2: &[u8], rc: &mut i32) {
-    if buffer_grow(out.len(), (a1.len() + a2.len()) as i64, rc) {
+fn append_record_merge(out: &mut SessionBuffer, n_col: usize, a1: &[u8], a2: &[u8], rc: &mut i32) {
+    if out.grow((a1.len() + a2.len()) as i64, rc) {
         return;
     }
     let (mut p1, mut p2) = (0usize, 0usize);
@@ -25,8 +25,8 @@ fn append_record_merge(out: &mut Vec<u8>, n_col: usize, a1: &[u8], a2: &[u8], rc
 }
 
 /// `sessionAppendPartialUpdate()` (line 7076)
-fn append_partial_update(out: &mut Vec<u8>, it: &ChangesetIter, a_rec: &[u8], a_change: &[u8], rc: &mut i32) {
-    if buffer_grow(out.len(), (2 + a_rec.len() + a_change.len()) as i64, rc) {
+fn append_partial_update(out: &mut SessionBuffer, it: &ChangesetIter, a_rec: &[u8], a_change: &[u8], rc: &mut i32) {
+    if out.grow((2 + a_rec.len() + a_change.len()) as i64, rc) {
         return;
     }
     let start = out.len();
@@ -93,7 +93,7 @@ impl Rebaser {
     /// `sessionRebase()` (line 7148)
     fn rebase(&self, it: &mut ChangesetIter, mut x_output: Option<XOutput<'_>>) -> (i32, Vec<u8>) {
         let mut rc = SQLITE_OK;
-        let mut s_out: Vec<u8> = Vec::new();
+        let mut s_out = SessionBuffer::new();
         let mut p_tab: Option<usize> = None;
         loop {
             let mut one = NextOne::default();
@@ -192,7 +192,7 @@ impl Rebaser {
                         rc = out(&s_out);
                     }
                 }
-                None => ret = std::mem::take(&mut s_out),
+                None => ret = s_out.into_vec(),
             }
         }
         if rc == SQLITE_OK {

@@ -239,7 +239,7 @@ struct ChangeData {
     p_tab: Option<usize>,
     b_indirect: bool,
     e_op: u8,
-    a_buf: Vec<Vec<u8>>,
+    a_buf: Vec<SessionBuffer>,
     record: Vec<u8>,
 }
 
@@ -289,7 +289,7 @@ impl Changegroup {
     /// `sessionChangesetExtendRecord()` (line 6362): `a_rec` padded with the default values of
     /// the columns after the first `n_col`.
     fn extend_record(&mut self, ti: usize, n_col: usize, op: u8, a_rec: &[u8]) -> (i32, Vec<u8>) {
-        let mut out = Vec::new();
+        let mut out = SessionBuffer::new();
         let mut rc = SQLITE_OK;
         let n_tab_col = self.p_list[ti].n_col;
         if op == SQLITE_INSERT || (op == SQLITE_DELETE && !self.b_patch) {
@@ -308,8 +308,8 @@ impl Changegroup {
                 let db = self.db.clone().expect("db");
                 match ConnSql(&db).rows(&z) {
                     Ok(mut rows) if !rows.is_empty() => self.p_list[ti].dflt_row = Some(rows.remove(0)),
-                    Ok(_) => return (SQLITE_ERROR, out),
-                    Err(rc) => return (rc, out),
+                    Ok(_) => return (SQLITE_ERROR, out.into_vec()),
+                    Err(rc) => return (rc, out.into_vec()),
                 }
             }
             if rc == SQLITE_OK {
@@ -340,7 +340,7 @@ impl Changegroup {
             // a patchset DELETE
             append_blob(&mut out, a_rec, &mut rc);
         }
-        (rc, out)
+        (rc, out.into_vec())
     }
 
     /// `sessionChangesetFindTable()` (line 6486): the index of the table, or the result code.
@@ -469,7 +469,7 @@ impl Changegroup {
             let ti = p_tab.expect("table");
             let n_req = self.p_list[ti].n_col * if e_op == SQLITE_UPDATE { 2 } else { 1 };
             if self.cd.a_buf.len() < n_req {
-                self.cd.a_buf.resize(n_req, Vec::new());
+                self.cd.a_buf.resize_with(n_req, SessionBuffer::new);
             }
             self.cd.p_tab = Some(ti);
             self.cd.e_op = e_op;
@@ -497,7 +497,7 @@ impl Changegroup {
         self.cd.a_buf[i].clear();
         // sessionBufferGrow(pBuf, nReq, &rc) (line 7490)
         let mut rc = SQLITE_OK;
-        if buffer_grow(0, n_req, &mut rc) {
+        if self.cd.a_buf[i].grow(n_req, &mut rc) {
             return Err(rc);
         }
         Ok(i)
@@ -730,7 +730,7 @@ impl Changegroup {
 
     /// `sessionChangegroupOutput()` (line 6720)
     pub fn output(&self, mut x_output: Option<XOutput<'_>>) -> (i32, Vec<u8>) {
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf = SessionBuffer::new();
         let mut rc = SQLITE_OK;
         for tab in &self.p_list {
             if rc != SQLITE_OK {
@@ -764,7 +764,7 @@ impl Changegroup {
                         rc = out(&buf);
                     }
                 }
-                None => ret = buf,
+                None => ret = buf.into_vec(),
             }
         }
         (rc, ret)

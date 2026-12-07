@@ -64,8 +64,8 @@ struct SessionApplyCtx<'a> {
     b_stat1: bool,
     b_defer_constraints: bool,
     b_invert_constraints: bool,
-    constraints: Vec<u8>,
-    rebase: Vec<u8>,
+    constraints: SessionBuffer,
+    rebase: SessionBuffer,
     b_rebase_started: bool,
     b_rebase: bool,
     b_ignore_noop: bool,
@@ -741,11 +741,11 @@ impl SessionApplyCtx<'_> {
         }
         // If there are still constraint failures, try ordering the UPDATE operations.
         while rc == SQLITE_OK && !self.constraints.is_empty() && !self.b_no_update_loop {
-            let mut cons: Vec<u8> = Vec::new();
+            let mut cons = SessionBuffer::new();
             let mut p_update: Option<Statement> = None;
             let mut i_skip: i64 = 0;
             let mut b_constraint = false;
-            let mut p_up = self.retry_iter_init(&self.constraints.clone(), b_patchset, tab);
+            let mut p_up = self.retry_iter_init(&self.constraints.to_vec(), b_patchset, tab);
             let mut i_this: i64 = -1;
             while p_up.next() == SQLITE_ROW {
                 if p_up.op == SQLITE_UPDATE {
@@ -775,9 +775,11 @@ impl SessionApplyCtx<'_> {
             if rc == SQLITE_OK {
                 // (C: `cons = pApply->constraints`, the buffer is kept by the first `app` when
                 // there was no constraint failure, so a later ROLLBACK can restore it)
-                cons = self.constraints.clone();
-                if b_constraint {
-                    self.constraints.clear();
+                // `cons` owns the buffer; without a constraint failure `pApply->constraints`
+                // keeps aliasing it (same aBuf, no allocation of its own).
+                cons = std::mem::take(&mut self.constraints);
+                if !b_constraint {
+                    self.constraints = cons.share();
                 }
                 while rc == SQLITE_OK && !self.constraints.is_empty() {
                     let app = std::mem::take(&mut self.constraints);
@@ -882,8 +884,8 @@ pub fn changeset_apply(
         b_stat1: false,
         b_defer_constraints: false,
         b_invert_constraints: flags & SQLITE_CHANGESETAPPLY_INVERT != 0,
-        constraints: Vec::new(),
-        rebase: Vec::new(),
+        constraints: SessionBuffer::new(),
+        rebase: SessionBuffer::new(),
         b_rebase_started: false,
         b_rebase: want_rebase,
         b_ignore_noop: flags & SQLITE_CHANGESETAPPLY_IGNORENOOP != 0,
@@ -933,7 +935,7 @@ pub fn changeset_apply(
             s.b_defer_constraints = true;
             s.b_rebase_started = false;
             s.b_rowid = false;
-            s.constraints = Vec::new();
+            s.constraints.free();
 
             // If an xFilter() callback was specified, invoke it now. If the xFilter callback
             // returns zero, skip this table. If it returns non-zero, proceed.
@@ -1048,7 +1050,7 @@ pub fn changeset_apply(
     }
     let mut rebase = None;
     if rc == SQLITE_OK && !b_patchset && s.b_rebase {
-        rebase = Some(std::mem::take(&mut s.rebase));
+        rebase = Some(std::mem::take(&mut s.rebase).into_vec());
     }
     if flags & SQLITE_CHANGESETAPPLY_FKNOACTION != 0 && !saved_fk_no_action {
         // (line 5940)

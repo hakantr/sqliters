@@ -1142,14 +1142,14 @@ pub(crate) fn find_table(session: &Mutex<SessionState>, z_name: &str) -> (i32, O
 
 /// `sessionAppendUpdate()` (line 2700)
 fn session_append_update(
-    buf: &mut Vec<u8>,
+    buf: &mut SessionBuffer,
     b_patchset: bool,
     row: &[Value],
     p: &SessionChange,
     ab_pk: &[u8],
 ) -> i32 {
     let mut rc = SQLITE_OK;
-    let mut buf2: Vec<u8> = Vec::new();
+    let mut buf2 = SessionBuffer::new();
     let mut b_noop = true;
     let n_rewind = buf.len();
     let mut csr = 0usize;
@@ -1219,7 +1219,7 @@ fn session_append_update(
 }
 
 /// `sessionAppendDelete()` (line 2799)
-fn session_append_delete(buf: &mut Vec<u8>, b_patchset: bool, p: &SessionChange, n_col: usize, ab_pk: &[u8]) -> i32 {
+fn session_append_delete(buf: &mut SessionBuffer, b_patchset: bool, p: &SessionChange, n_col: usize, ab_pk: &[u8]) -> i32 {
     let mut rc = SQLITE_OK;
     append_byte(buf, SQLITE_DELETE, &mut rc);
     append_byte(buf, p.b_indirect as u8, &mut rc);
@@ -1375,7 +1375,7 @@ impl SessionState {
         if let Err(e) = conn.execute("SAVEPOINT changeset") {
             return (rc_of(&e), Vec::new());
         }
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf = SessionBuffer::new();
         let mut rc = SQLITE_OK;
         let mut ti = 0;
         while rc == SQLITE_OK && ti < self.tables.len() {
@@ -1492,7 +1492,7 @@ impl SessionState {
         let mut ret = Vec::new();
         if rc == SQLITE_OK {
             match x_output.as_mut() {
-                None => ret = std::mem::take(&mut buf),
+                None => ret = buf.into_vec(),
                 Some(out) => {
                     if !buf.is_empty() {
                         rc = out(&buf);
