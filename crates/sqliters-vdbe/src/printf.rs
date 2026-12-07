@@ -8,29 +8,49 @@
 
 use sqliters_types::{Value, fp_decode};
 
-/// `SQLITE_LIMIT_LENGTH` default: the accumulator refuses to grow beyond this (`SQLITE_TOOBIG`).
+/// `SQLITE_MAX_LENGTH`: the accumulator limit of [`sqlite_printf`] (`mxAlloc` of a `StrAccum` made
+/// without a database connection, printf.c:1471); SQL functions pass the connection's
+/// `SQLITE_LIMIT_LENGTH` to [`sqlite_printf_limited`].
 const MX_ALLOC: usize = 1_000_000_000;
 
 /// The accumulated text exceeded `SQLITE_LIMIT_LENGTH` ("string or blob too big").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrintfTooBig;
 
+/// `StrAccum` (printf.c:1221-1256): `mx_alloc` is `mxAlloc`; `n_alloc` is `nAlloc` as the C
+/// code would see it from an allocator that returns exactly the requested size. C's
+/// `nAlloc = sqlite3DbMallocSize()` (printf.c:1256) is the real block size (lookaside slot or
+/// `malloc_usable_size`), which only matters for a result exactly at the limit; it is not
+/// modelled (`docs/tasarim/uzunluk-siniri.md`, band `limit-uzunluk-ayirici`).
 struct Acc {
     out: Vec<u8>,
     too_big: bool,
+    mx_alloc: usize,
+    n_alloc: usize,
 }
 
 impl Acc {
-    /// `sqlite3StrAccumEnlarge` size rule.
+    /// `sqlite3_str_append()` & co. (printf.c:1280-1302): `nChar+N >= nAlloc` calls
+    /// `sqlite3StrAccumEnlarge()` whose size rule is printf.c:1233-1250.
     fn room(&mut self, n: usize) -> bool {
         if self.too_big {
             return false;
         }
-        if self.out.len().saturating_add(n).saturating_add(1) > MX_ALLOC {
+        let n_char = self.out.len();
+        if n_char.saturating_add(n) < self.n_alloc {
+            return true;
+        }
+        let mut sz_new = n_char.saturating_add(n).saturating_add(1);
+        if sz_new.saturating_add(n_char) <= self.mx_alloc {
+            // Force exponential buffer size growth as long as it does not overflow.
+            sz_new += n_char;
+        }
+        if sz_new > self.mx_alloc {
             self.too_big = true;
             self.out = Vec::new();
             return false;
         }
+        self.n_alloc = sz_new;
         true
     }
     fn append(&mut self, z: &[u8]) {
@@ -210,6 +230,12 @@ pub(crate) fn quote_text_bytes(text: &[u8], escape_controls: bool) -> Vec<u8> {
 /// Renders `fmt` with `args` exactly as the `printf()` SQL function of C SQLite does.
 /// `fmt` ends at its first NUL byte.
 pub fn sqlite_printf(fmt: &[u8], args: &[Value]) -> Result<Vec<u8>, PrintfTooBig> {
+    sqlite_printf_limited(fmt, args, MX_ALLOC)
+}
+
+/// [`sqlite_printf`] with the accumulator limit `mx_alloc` (func.c:329 `printfFunc`:
+/// `sqlite3StrAccumInit(&str, db, 0, 0, db->aLimit[SQLITE_LIMIT_LENGTH])`).
+pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Result<Vec<u8>, PrintfTooBig> {
     const DIGITS_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     const DIGITS_LOWER: &[u8; 16] = b"0123456789abcdef";
     let fmt = match fmt.iter().position(|&c| c == 0) {
@@ -221,6 +247,8 @@ pub fn sqlite_printf(fmt: &[u8], args: &[Value]) -> Result<Vec<u8>, PrintfTooBig
     let mut acc = Acc {
         out: Vec::with_capacity(n + 16),
         too_big: false,
+        mx_alloc,
+        n_alloc: 0,
     };
     let mut a = Args { args, used: 0 };
     let mut i = 0usize;
@@ -392,7 +420,8 @@ pub fn sqlite_printf(fmt: &[u8], args: &[Value]) -> Result<Vec<u8>, PrintfTooBig
                     if thousand {
                         need += precision as u64 / 3;
                     }
-                    if need > MX_ALLOC as u64 {
+                    // `n>pAccum->nAlloc && n>pAccum->mxAlloc` (printf.c:171).
+                    if need > acc.n_alloc as u64 && need > acc.mx_alloc as u64 {
                         return Err(PrintfTooBig);
                     }
                 }

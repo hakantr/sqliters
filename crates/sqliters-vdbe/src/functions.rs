@@ -307,6 +307,11 @@ fn check_function_result_length(
             });
             n_in * 2 + 1 > limit
         }
+        // func.c:1174 quoteFunc: a BLOB argument asks the StrAccum for `nBlob*2 + 4` bytes in one
+        // `sqlite3StrAccumEnlarge()`; with nChar==0 that needs `szNew = nBlob*2 + 5 <= mxAlloc`
+        // (printf.c:1233-1243), independent of the allocator, so a result of `2*nBlob+3 >= limit-1`
+        // bytes is refused although it is shorter than the limit.
+        "QUOTE" if matches!(args.first().map(|a| &a.value), Some(Value::Blob(b)) if b.len().saturating_mul(2).saturating_add(5) > limit) => true,
         "PRINTF" | "FORMAT" | "QUOTE" | "UNISTR_QUOTE" | "STRFTIME" => n >= limit,
         _ => n > limit,
     };
@@ -979,7 +984,7 @@ fn eval_scalar_function_plain(
                     fmt_owned.as_bytes()
                 }
             };
-            match crate::printf::sqlite_printf(fmt, &args[1..]) {
+            match crate::printf::sqlite_printf_limited(fmt, &args[1..], usize::try_from(ctx.effective_length_limit()).unwrap_or(0)) {
                 Ok(bytes) => Ok(match String::from_utf8(bytes) {
                     Ok(s) => Value::Text(s),
                     Err(e) => Value::RawText(e.into_bytes()),
