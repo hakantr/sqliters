@@ -17,6 +17,41 @@ Taban `c9059658`. Ayrıntı ve son sonuçlar "14. tur sonuç" altında.
 - **crashsql** tester.tcl:1752 aynen `TESTER_TCL_PRELUDE`'a eklendi; `crashtest` yeteneği açıldı (test_config.c:405); `btree_set_cache_size` (test3.c:578; çekirdekte `test_btree_set_cache_size`, tek küçük ekleme).
 - **writecrash VFS** (test_devsym.c:365-376, 514-523) `crash.rs` altında; `sqlite3_crash_on_write`, `crash_on_write` (tester.tcl:1843), `unregister_devsim` onu da kaldırır. `exec` artık sinyalle ölen çocuğu Tcl gibi bildirir: "child killed: SIGABRT" (TclCleanupChildren; `tcl_signal_msg`).
 
+## 14. tur sonuç (C ve Rust, alt test sayıları)
+
+| Dosya | C | Rust önce | Rust sonra |
+|---|---|---|---|
+| crash | 869-914 (koşuya göre) | boş | 881 |
+| crash2 | 83 | boş | 83 |
+| crash3 | 991 | boş | 991 |
+| crash4 | 1653 | boş | 1653 |
+| crash6 | 140 | boş | 140 |
+| crash7 | 293 | boş | 293 |
+| crash8 | 45 | boş | 45 |
+| crash9 | 2401 | betik hatası | 2401 |
+| walcrash | 2970 | 792 | 2970 |
+| walcrash2 | 1025 | 1025 | 1025 |
+| walcrash3 | 20996 | 1001/1002 | 20996 |
+| walcrash4 | 201 | 100 | 201 |
+| writecrash | 994 | zaman aşımı | 994 |
+| savepoint4 | 3402 | boş | 3566 (hepsi geçer; veri rastgele, sayı farkı aşağıda) |
+| ioerr | 10884 | 10513 | 10777 |
+| pagerfault | 31079 | 2721 | 2819 (faultsim kısmı ayrı iş) |
+| crash5, crashM | boş (C'de de atlanır: memorymanage, 8_3_names) | boş | boş |
+
+crashsql kullanan testlerin hepsi geçti: dayanıklılık (journal/WAL sıralaması) kusuru bulunmadı, düzeltilen yok. Çökme noktası sayımları C ile ölçüldü (aşağıdaki kapsam bulgusu hariç).
+
+## Kapsam bulguları
+
+1. **VACUUM sayfa boyutu küçülürken journal sync sayısı (backup.c:495-546, pgszSrc<pgszDest).** Çökme VFS'si ile ölçüm (`-file test.db-journal`, aynı veritabanı, `btree_set_cache_size 10`):
+   - `PRAGMA page_size=512; VACUUM;` C 48, Rust 46 sync (journal).
+   - `PRAGMA page_size=2048; VACUUM;` C 46, Rust 46; düz `VACUUM` 46/46; önbellek 5000 sayfa iken ikisi de 2.
+   - Fark yalnız pgszSrc<pgszDest yolunda ve yalnız önbellek taşmasında: C'de `backupOnePage` hedef sayfaları tek tek `sqlite3PagerWrite` eder, taşma ile journal sync araya girer; Rust `backup_write_page` (sqliters-pager lib.rs ~5440-5800) tüm kaynak sayfaları bellekte birleştirip sonra sayfaları yazılabilir işaretler. Sonuç: bir taşma döngüsü (2 sync) eksik. Veri güvenli (crash testleri geçer) ama C karar eşliği yok. Düzeltme backup'ın satır satır portunu ister (Y-13 dışı, ayrı iş).
+   - Ölçüm betikleri scratch'te: `sp4/st/{cc2.tcl,cr2.test}` (C ve Rust sürücüsü), taban `base.db` pending-byte 64K altında üretilmeli (tester.tcl kaynakla).
+2. **savepoint4 sayı farkı (3402 C, 3566 Rust):** sınama verisi `randstr`/`random()` ile rastgele; sabit veriyle sync sayıları eşit çıktı (savepoint, düz DELETE/UPDATE, WAL ve checkpoint, ATTACH çok-dosyalı commit: 42/28/34, 13/131 C=Rust). Fark rastgele veri kaynaklı sayılır; kanıtlı değil, `Y` listesine alınabilir.
+3. `sqlite3_simulate_device` C'de writecrash VFS'ini de kaydeder (test_devsym.c:490-492); Rust yalnız `devsym`i kaydediyor. `-vfs writecrash`i yalnız `sqlite3_crash_on_write` ile açan testler var, fark gözlenmedi.
+4. cfSync `nWrite==0` ile `sqlite3_randomness(..) % nWrite` (test6.c:189): C'de sıfıra bölme (SIGFPE), Rust'ta panik; yalnız yazma listesi boşken SEQUENTIAL/SAFE_APPEND çökmesinde olur, testlerde yok.
+
 # 10. tur (F2.12: 33 trunk commits, uzunluk sınırı envanterinin kapanışı, Y-38)
 
 Taban `5414f6e0` (`tek-c-yolu`, referans b5cfd9aa).
