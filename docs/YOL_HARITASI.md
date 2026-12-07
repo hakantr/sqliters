@@ -148,6 +148,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
     - `ExecContext`, `StmtTxTracker`, `SqlSavepoint`, `check_deferred_fks`, `commit_all_databases`/`rollback_*`, `c_statement_halt`, vtab savepoint.
   - Kapsam: `sqlite3VdbeHalt`, `vdbeCommit`, statement journal, `OP_Savepoint`.
   - `poison_with` kalkar (C-14). Okuma programında alt program (tetikleyici) çalışır.
+  - **Durum (2026-12-07, `414bb6b`):** V1 sezgilerinden `late_drop_*` ailesi (b79baa4), `prepared_read_roots` ve kiralık imleç döngüleri (959582b, `lease_roots.rs` silindi) ve `poison_with` (55ccf96) kalktı. Okuma deyimi C'nin `nVdbeRead++`'ı gibi ilk adımdan okuyucu (87e33fd). Kalan: `c_v1_expired_before_run`, journal_mode V1 bloğu, `legacy_app_aggregate_error` (analiz: `docs/devir/f25-kabuk.md` Oturum 14), C-32.
 - [ ] **F1.10 Sanal tablolar ve yeniden giriş.**
   - [x] Üretecin bağlı bulamadığı sanal tabloyu bağlantı bağlıyor ve deyim yeniden hazırlanıyor (C: `vtabCallConstructor()` kod üretimi sırasında); yapıcı hatası kodu ve mesajıyla üretecin hatası oluyor. `PRAGMA integrity_check`'in sanal tablo geçişi (pragma.c:2230) böylece makinede: 8d75c748.
   - [x] Modüllerin tek deyimlik SELECT/INSERT/UPDATE/DELETE'i ve `PRAGMA data_version`'ı C'nin üreteci + makinede (`vdbe_host::run_module_statement`); program, C'nin modülde sakladığı kalıcı deyim gibi bağlantı durumu değişmedikçe saklanıyor (`cgen::nested_prepare_key`): 4a338b3b. Motorda kalan modül SQL'i yol sayacında "module sql: <tür>".

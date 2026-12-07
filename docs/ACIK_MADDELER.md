@@ -41,7 +41,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [ ] **C-11** LOCAL indeks hücresinin kayıt karşılaştırması: C `aKey1` ile sayfa içini okur, Rust sıfırla doldurur. Sonuç: pragma-22'de 2 fazla "row missing".
 - [ ] **C-12** Hücre ofsetleri C'de `maskPage` ile, aralık denetimsiz okunur; Rust `raw_cell_offset` bunları reddediyor. Testler: pragma6-1.2, corruptE, corruptI-3.2. btree'de ~20 yer.
 - [ ] **C-13** Bozuk sayfalarda btree delete/overwrite eşliği: corruptC-2.2/2.9, corruptN-4.2/7.x, rtreefuzz001 hata metinleri.
-- [ ] **C-14 Hata durumu modeli.** `ConnectionInner::poison_with()` kaldırılır; C'deki gibi yapılır:
+- [x] **C-14 Hata durumu modeli.** `ConnectionInner::poison_with()` kaldırılır; C'deki gibi yapılır. **Durum (2026-12-07):** `Poisoned`/`poison_with`/`VacuumFail::Poison` kaldırıldı (55ccf96, R13; R15 doğruladı, `414bb6b`'de birleşti). ioerr.test artık betik hatasıyla durmuyor: 10585/10655, C 10884/10884; görünür hale gelen 70 alt test düşüşü Y-33'te.
   - `sqlite3VdbeHalt` başarısız deyimde `sqlite3RollbackAll(SQLITE_ABORT_ROLLBACK)` yapar.
   - pager ERROR durumu bir sonraki unlock'ta temizlenir.
   - Test: ioerr2-6.
@@ -239,7 +239,11 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 
 - [ ] **Y-31 geopoly/carray feature anlamı (koordinatör, 2026-12-06).** R11'in 9650a83 commit'i ENABLE_GEOPOLY/ENABLE_CARRAY bitlerini Cargo feature'ından ayırıp yalnız `set_geopoly_option`/`set_carray_option` çağrısına bağladı. Amaç, workspace'te feature birleşmesinden doğan 5 test başarısızlığını önlemekti. Sonuç C'nin modeline aykırı: feature'ı açan kullanıcı kodu alıyor, modülü göremiyor; C'de `SQLITE_ENABLE_GEOPOLY` modülü doğrudan kullanılabilir yapar. Çözüm: kodu derleyen feature ile C'nin derleme seçeneğine karşılık gelen (kod + varsayılan açık bit) feature ayrılır; tclsuite bitleri fts3/fts5 gibi çalışma anında açar. `ext-*` feature'ları da aynı açıdan denetlenir. R14 2c00dd8'de uyguladı, doğrulama bekliyor.
 
-- [ ] **Y-32 misc8-2.1 gerilemesi (koord-m7, 2026-12-06).** SELECT içinde `eval()` ile aynı bağlantıda `DELETE FROM t2 …` çalışıyor. C ve koord-m6 10 satır dönüyor, koord-m7 4 satır. Gerileme R8, R9 ya da R10/R12'den birinden geliyor.
+- [x] **Y-32 misc8-2.1 gerilemesi (koord-m7, 2026-12-06).** SELECT içinde `eval()` ile aynı bağlantıda `DELETE FROM t2 …` çalışıyor; C 10 satır, koord-m7 4 satır döndü. **Kapandı (87e33fd, R15):**
+  - Neden: baf98d2 (R8). `prepared_read_roots` kalkınca okuma deyimi, programı çalışmadan önce okuyucu olarak kaydolmuyordu. İç DELETE commit edince okuma işlemini indirmek yerine bitiriyordu.
+  - C'nin karşılığı: vdbeapi.c `sqlite3Step` `if( p->bIsReader ) db->nVdbeRead++` ve `p->btreeMask`; btree.c `btreeEndTransaction` `db->nVdbeRead>1`.
+
+- [ ] **Y-33 ioerr.test'in görünür hale gelen 70 alt test düşüşü (R15, 2026-12-07).** C-14 kapanınca ioerr.test sonuna kadar koşuyor: 10585/10655, C 10884/10884. Düşenler arasında ioerr-3.165-167.4/5, 5.47.3, 5.49.3, 12.10-12.12.4/5, 13.10, 16.22.5 var. Toplam farkın (229) ne kadarının bütçeli ayırma noktası sayısından geldiği de ayrıca belirlenecek.
 
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
