@@ -1437,10 +1437,6 @@ impl WriteHost<'_, '_> {
         &self.ctx.inner.collations
     }
 
-    fn prog(&mut self) -> &mut ProgressTracker {
-        &mut self.ctx.inner.progress
-    }
-
     fn prog_ref(&self) -> &ProgressTracker {
         &self.ctx.inner.progress
     }
@@ -2163,7 +2159,6 @@ impl VdbeHost for WriteHost<'_, '_> {
             is_transaction_savepoint: transaction,
             schemas_at_open,
             schema_gen_at_open: self.ctx.inner.schema_generation,
-            v1_expire_gen_at_open: self.ctx.inner.v1_expire_generation,
             // pNew->nDeferredCons = db->nDeferredCons; pNew->nDeferredImmCons = db->nDeferredImmCons;
             deferred_fk_suspects: self.ctx.inner.deferred_fk_suspects.clone(),
             mutation_len_at_open: self.ctx.inner.mutation_pipeline.len(),
@@ -3709,7 +3704,7 @@ pub(crate) struct NestedTrace {
 /// the legacy callback gets `sqlite3VdbeExpandSql()` with each line commented out ("-- "),
 /// the trace_v2 callback SQLITE_TRACE_STMT with "-- %s".
 pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result<NestedTrace> {
-    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    use crate::execution_context::TraceStmtText;
     let id = ctx.inner.next_handle_id;
     ctx.inner.next_handle_id += 1;
     if ctx.trace_legacy {
@@ -3741,7 +3736,7 @@ pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result
 /// OP_ResultRow of a nested statement: "if( db->mTrace & SQLITE_TRACE_ROW )
 /// db->trace.xV2(SQLITE_TRACE_ROW, db->pTraceArg, p, 0);"
 pub(crate) fn nested_trace_row(ctx: &mut ExecContext<'_>, t: &NestedTrace, sql: &str) -> Result<()> {
-    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    use crate::execution_context::TraceStmtText;
     if ctx.inner.trace_v2_mask() & crate::TRACE_ROW != 0 {
         let event = crate::TraceV2Event::Row { stmt: t.id, text: TraceStmtText { sql, expanded: sql } };
         ctx.inner.call_trace_v2(event)?;
@@ -3752,7 +3747,7 @@ pub(crate) fn nested_trace_row(ctx: &mut ExecContext<'_>, t: &NestedTrace, sql: 
 /// The finalize of a nested statement (sqlite3VdbeReset -> invokeProfileCallback):
 /// db->xProfile, then SQLITE_TRACE_PROFILE.
 pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &str) -> Result<()> {
-    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    use crate::execution_context::TraceStmtText;
     let Some(start) = t.start else { return Ok(()) };
     let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
     ctx.inner.call_profile_hook(sql, nanos)?;

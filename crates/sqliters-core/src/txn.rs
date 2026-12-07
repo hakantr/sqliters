@@ -8,7 +8,6 @@ use std::sync::Arc;
 use sqliters_btree::{Btree, commit_btrees_two_phase};
 use sqliters_pager::{TransactionState};
 use sqliters_types::{ErrorCode, Result, SqliteError, extended};
-use crate::execution_context::catch_infallible_callback_panic;
 use crate::exec_ctx::*;
 use crate::execution_context::{ExecutionContext};
 use crate::db_set::SchemaInstanceId;
