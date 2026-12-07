@@ -17,6 +17,7 @@ pub mod db_set;
 mod dbpage;
 pub(crate) mod ast_walk;
 pub(crate) mod exec_ctx;
+pub(crate) mod hook_call;
 pub(crate) mod driver;
 pub(crate) mod journal;
 pub(crate) mod stmt_class;
@@ -576,19 +577,174 @@ pub trait ScopedScalarSql {
         self.run_statement(sql, false)
     }
 
+    /// `sqlite3_prepare()`/`_v2()`/`_v3()` on the connection (`flags`: `SQLITE_PREPARE_*`); the
+    /// statement outlives the callback and is stepped and finalized like any other.
+    fn prepare_stmt(&mut self, _sql: &str, _mode: PrepareMode, _flags: u32) -> Result<Statement> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_finalize()` of a statement from inside a callback.
+    fn finalize_stmt(&mut self, _stmt: Statement) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_step()` of a statement of the connection from inside a callback.
+    fn step_stmt(&mut self, _stmt: &mut Statement) -> Result<StepResult> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_blob_open()` from inside a callback.
+    fn blob_open(&mut self, _db: &str, _table: &str, _column: &str, _rowid: i64, _rw: bool) -> Result<Blob> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_blob_close()` from inside a callback.
+    fn blob_close(&mut self, _blob: Blob) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// Installs, replaces or removes a hook of the connection from inside a callback.
+    fn set_hook(&mut self, _hook: LentHook) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_reset()` of a statement of the connection from inside a callback.
+    fn reset_stmt(&mut self, _stmt: &mut Statement) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// Prepare the first statement of `sql`, step it ONCE and finalize it: the statement of
+    /// test_func.c `test_eval()` (the first row's columns, or the error of the step/finalize).
+    fn step_first(&mut self, _sql: &str) -> Result<ScopedQuery> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
     #[doc(hidden)]
     fn run_statement(&mut self, _sql: &str, _readonly_only: bool) -> Result<ScopedQuery> {
         Err(SqliteError::misuse("no SQL access here"))
     }
 }
 
-struct ScopedScalarSession<'a> {
-    shared: &'a Arc<ConnectionShared>,
-    inner: &'a mut ConnectionInner,
+thread_local! {
+    static LENT_BIND_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-impl ScopedScalarSql for ScopedScalarSession<'_> {
-    fn run_statement(&mut self, sql: &str, readonly_only: bool) -> Result<ScopedQuery> {
+/// While alive, `Statement::bind*` on this thread works on the connection a callback is lent
+/// (`sqlite3_bind_*()` under `db->mutex`); without it a bind from inside a callback is a
+/// re-entry into the gate and fails with misuse.
+#[doc(hidden)]
+pub struct LentBindGuard(());
+
+impl LentBindGuard {
+    pub fn enter() -> Self {
+        LENT_BIND_DEPTH.with(|d| d.set(d.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for LentBindGuard {
+    fn drop(&mut self) {
+        LENT_BIND_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
+/// A hook a callback installs, replaces or removes on the connection it is lent (the `db`
+/// methods `progress`, `commit_hook`, ... of tclsqlite.c used inside a callback).
+#[doc(hidden)]
+pub enum LentHook {
+    Progress(i32, Option<execution_context::ScopedProgressCallback>),
+    Commit(Option<execution_context::ScopedCommitHookCallback>),
+    Rollback(Option<execution_context::ScopedRollbackHookCallback>),
+    Update(Option<execution_context::ScopedUpdateHookCallback>),
+    Preupdate(Option<execution_context::ScopedPreUpdateCallback>),
+    /// `sqlite3_trace()` (legacy: the callback gets the expanded text) or the scoped trace hook
+    Trace(bool, Option<execution_context::ScopedTraceHookCallback>),
+    TraceV2(u32, Option<execution_context::ScopedTraceV2Callback>),
+    Profile(Option<execution_context::ScopedProfileCallback>),
+    /// `sqlite3_create_function()` of a scalar function the callback registers
+    ScalarFunction { name: String, num_args: i32, flags: FunctionFlags, callback: execution_context::ScopedScalarCallback },
+    /// `sqlite3_create_collation_v2()` of a collation the callback registers
+    Collation {
+        name: String,
+        cmp: Box<dyn Fn(&str, &str) -> Result<std::cmp::Ordering> + Send + Sync>,
+        destroy: Option<Arc<execution_context::CollationDestroy>>,
+    },
+}
+
+impl ConnectionInner {
+    pub(crate) fn apply_lent_hook(&mut self, hook: LentHook) -> Result<()> {
+        match hook {
+            LentHook::ScalarFunction { name, num_args, flags, callback } => {
+                let arity = Connection::checked_function_arity(&name, num_args)?;
+                let replacing = cgen::registration_replaces_definition(&self.functions, &name, arity);
+                self.prepare_function_change(replacing)?;
+                let plain = Arc::clone(&callback);
+                self.functions.register_scalar_with_runtime_flags(
+                    &name, arity, flags, flags, Arc::new(move |args| plain(args, None)), None,
+                );
+                self.functions.attach_scoped_scalar(&name, arity, callback);
+                self.enc_scalar_slots.remove(&(name.to_ascii_uppercase(), arity));
+                if replacing {
+                    self.schema_generation += 1;
+                    self.v1_expire_generation += 1;
+                }
+                return Ok(());
+            }
+            LentHook::Collation { name, cmp, destroy } => {
+                self.prepare_collation_change(&name)?;
+                self.collations.register_fallible_collation_v2(&name, cmp, destroy);
+                self.db_set.rebind_all_collations(&self.collations);
+                self.schema_generation += 1;
+                self.v1_expire_generation += 1;
+                let destroys = self.collations.take_pending_destroy();
+                destroys.iter().for_each(|d| d.fire());
+                return Ok(());
+            }
+            _ => {}
+        }
+        match hook {
+            LentHook::Progress(period_ops, h) => {
+                self.progress.set_scoped_handler(u32::try_from(period_ops).unwrap_or(0), h);
+            }
+            LentHook::Commit(h) => self.commit_hooks.set_scoped_commit_hook(h),
+            LentHook::Rollback(h) => self.commit_hooks.set_scoped_rollback_hook(h),
+            LentHook::Update(h) => self.mutation_pipeline.set_scoped_update_hook(h),
+            LentHook::Preupdate(h) => self.mutation_pipeline.set_scoped_preupdate_hook(h),
+            LentHook::Trace(legacy, h) => {
+                self.trace_xprofile = false;
+                self.trace_legacy = legacy && h.is_some();
+                self.trace_v2 = None;
+                self.trace_hook = h;
+            }
+            LentHook::TraceV2(mask, h) => {
+                self.trace_xprofile = false;
+                self.trace_hook = None;
+                self.trace_legacy = false;
+                self.trace_v2 = h.filter(|_| mask != 0).map(|h| (mask, h));
+            }
+            LentHook::Profile(h) => {
+                if self.trace_legacy {
+                    self.trace_legacy = false;
+                    self.trace_hook = None;
+                }
+                self.trace_xprofile = h.is_some();
+                self.profile_hook = h;
+            }
+            LentHook::ScalarFunction { .. } | LentHook::Collation { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ScopedScalarSession<'a> {
+    pub(crate) shared: &'a Arc<ConnectionShared>,
+    pub(crate) inner: &'a mut ConnectionInner,
+}
+
+impl ScopedScalarSession<'_> {
+    /// Prepare the first statement of `sql`, step it (to its end, or once with `first_only`) and
+    /// finalize it. `readonly_only`: a statement that is not read-only is prepared, not run.
+    fn run_statement_limit(&mut self, sql: &str, readonly_only: bool, first_only: bool) -> Result<ScopedQuery> {
         let (parsed, _) = parse_one_for_prepare(sql)?;
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
@@ -606,7 +762,12 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         if q.has_statement && (q.readonly || !readonly_only) {
             loop {
                 match stmt.step_in_session(self.shared, inner) {
-                    Ok(StepResult::Row(row)) => q.rows.push(row),
+                    Ok(StepResult::Row(row)) => {
+                        q.rows.push(row);
+                        if first_only {
+                            break;
+                        }
+                    }
                     Ok(StepResult::Done) => break,
                     Err(e) => {
                         q.step_error = Some(e);
@@ -617,6 +778,54 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         }
         let _ = stmt.finalize_in_session(self.shared, inner);
         Ok(q)
+    }
+}
+
+impl ScopedScalarSql for ScopedScalarSession<'_> {
+    fn prepare_stmt(&mut self, sql: &str, mode: PrepareMode, flags: u32) -> Result<Statement> {
+        // (Connection::prepare_with_flags: v2/v3 add SQLITE_PREPARE_SAVESQL)
+        let mut prep = (flags & sqliters_codegen::consts::SQLITE_PREPARE_MASK as u32) as u8;
+        if mode == PrepareMode::V2 {
+            prep |= sqliters_codegen::consts::SQLITE_PREPARE_SAVESQL as u8;
+        }
+        self.inner.ensure_usable()?;
+        Statement::prepare_in_session_flags(self.shared, self.inner, sql, mode, prep)
+    }
+
+    fn finalize_stmt(&mut self, mut stmt: Statement) -> Result<()> {
+        stmt.finalize_in_session(self.shared, self.inner)
+    }
+
+    fn step_stmt(&mut self, stmt: &mut Statement) -> Result<StepResult> {
+        // (Statement::step on the lent connection)
+        let res = stmt.step_in_session(self.shared, self.inner);
+        stmt.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
+        res.map_err(|e| stmt.shared.c_errmsg(e))
+    }
+
+    fn reset_stmt(&mut self, stmt: &mut Statement) -> Result<()> {
+        stmt.reset_lent(self.shared, self.inner)
+    }
+
+    fn blob_open(&mut self, db: &str, table: &str, column: &str, rowid: i64, rw: bool) -> Result<Blob> {
+        Blob::open_lent(self.shared, self.inner, db, table, column, rowid, rw)
+    }
+
+    fn blob_close(&mut self, blob: Blob) -> Result<()> {
+        blob.close_lent(self.inner)
+    }
+
+    fn set_hook(&mut self, hook: LentHook) -> Result<()> {
+        self.inner.ensure_usable()?;
+        self.inner.apply_lent_hook(hook)
+    }
+
+    fn step_first(&mut self, sql: &str) -> Result<ScopedQuery> {
+        self.run_statement_limit(sql, false, true)
+    }
+
+    fn run_statement(&mut self, sql: &str, readonly_only: bool) -> Result<ScopedQuery> {
+        self.run_statement_limit(sql, readonly_only, false)
     }
 
     fn execute_one(
@@ -665,7 +874,7 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
     }
 }
 
-fn call_scoped_scalar_in_session(
+pub(crate) fn call_scoped_scalar_in_session(
     shared: &Arc<ConnectionShared>,
     inner: &mut ConnectionInner,
     invocation: execution_context::ScopedScalarInvocation,
@@ -1412,13 +1621,15 @@ pub(crate) struct ConnectionInner {
     pub(crate) commit_hooks: CommitCoordinatorHooks,
     pub(crate) mutation_pipeline: MutationPipeline,
     pub(crate) authorizer: AuthorizerSlot,
-    pub(crate) trace_hook: Option<TraceHookCallback>,
+    pub(crate) trace_hook: Option<execution_context::ScopedTraceHookCallback>,
     /// The trace hook is the legacy `sqlite3_trace` one (expanded SQL text).
     pub(crate) trace_legacy: bool,
     /// `sqlite3_trace_v2`: the event mask and the callback.
-    pub(crate) trace_v2: Option<(u32, TraceV2Callback)>,
+    pub(crate) trace_v2: Option<(u32, execution_context::ScopedTraceV2Callback)>,
     /// `sqlite3_profile`: the statement text and the nanoseconds it ran (db->xProfile).
-    pub(crate) profile_hook: Option<Box<dyn FnMut(&str, i64) + Send>>,
+    pub(crate) profile_hook: Option<execution_context::ScopedProfileCallback>,
+    /// The owning handle (`ConnectionShared::weak_self`): hooks are lent the connection through it.
+    pub(crate) shared_weak: std::sync::Weak<ConnectionShared>,
     /// `db->mTrace & SQLITE_TRACE_XPROFILE`: sqlite3_profile() set it; sqlite3_trace() and
     /// sqlite3_trace_v2() replace the whole mask and clear it (db->xProfile stays).
     pub(crate) trace_xprofile: bool,
@@ -1477,8 +1688,68 @@ impl BindingSettings {
     }
 }
 
+/// The process-wide threading mode, `sqlite3_config(SQLITE_CONFIG_SINGLETHREAD / MULTITHREAD /
+/// SERIALIZED)` (main.c:470-495): the pair `bCoreMutex`/`bFullMutex` of `sqlite3GlobalConfig`.
+/// The default is serialized (`SQLITE_THREADSAFE=1`, sqlite3.c `sqlite3Config` initialiser).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadingMode {
+    /// `bCoreMutex=0, bFullMutex=0` (main.c:473-474).
+    SingleThread,
+    /// `bCoreMutex=1, bFullMutex=0` (main.c:482-483).
+    MultiThread,
+    /// `bCoreMutex=1, bFullMutex=1` (main.c:491-492).
+    Serialized,
+}
+
+static GLOBAL_THREADING_MODE: AtomicU8 = AtomicU8::new(2);
+
+impl ThreadingMode {
+    /// `sqlite3_config(SQLITE_CONFIG_SINGLETHREAD | MULTITHREAD | SERIALIZED)`: sets the mode
+    /// connections opened afterwards use. The caller (the `sqlite3_config` entry) has already
+    /// refused the call while the library is initialized (main.c:`sqlite3_config`).
+    pub fn set_global(mode: Self) {
+        let v = match mode {
+            Self::SingleThread => 0,
+            Self::MultiThread => 1,
+            Self::Serialized => 2,
+        };
+        GLOBAL_THREADING_MODE.store(v, Ordering::Relaxed);
+    }
+
+    /// The current process-wide mode.
+    pub fn global() -> Self {
+        match GLOBAL_THREADING_MODE.load(Ordering::Relaxed) {
+            0 => Self::SingleThread,
+            1 => Self::MultiThread,
+            _ => Self::Serialized,
+        }
+    }
+
+    /// `isThreadsafe` of `openDatabase` (main.c:3416-3423): whether the connection gets a
+    /// `db->mutex` (`sqlite3MutexAlloc(SQLITE_MUTEX_RECURSIVE)`, main.c:3458-3463) for the given
+    /// open flags. When `false`, C's `sqlite3_mutex_enter(db->mutex)` is a no-op and concurrent
+    /// use from several threads is undefined; the port serialises such use anyway (note U2).
+    pub fn is_threadsafe(flags: OpenFlags) -> bool {
+        let g = Self::global();
+        if g == Self::SingleThread {
+            false
+        } else if flags.contains(OpenFlags::NOMUTEX) {
+            false
+        } else if flags.contains(OpenFlags::FULLMUTEX) {
+            true
+        } else {
+            g == Self::Serialized
+        }
+    }
+}
+
 pub(crate) struct ConnectionShared {
+    /// The `Arc` this lives in (set by `Arc::new_cyclic`): a nested statement a callback
+    /// prepares through the context needs an owning handle on the connection.
+    weak_self: std::sync::Weak<ConnectionShared>,
     pub(crate) conn_id: u64,
+    /// `isThreadsafe` as recorded at open (main.c:3416-3423): informational, every mode serialises.
+    pub(crate) is_threadsafe: AtomicBool,
     pub(crate) db_path: Option<PathBuf>,
     pub(crate) database_kind: DatabaseKind,
     pub(crate) is_readonly: bool,
@@ -1637,7 +1908,8 @@ impl ConnectionShared {
     }
 
     /// Acquires the gate for one half of a two-connection entry: waits for another thread to
-    /// leave when `may_wait`, otherwise fails with `SQLITE_BUSY` like [`Self::enter`].
+    /// leave when `may_wait`, otherwise fails with `SQLITE_BUSY` (the caller is inside another connection's gate, see
+    /// [`Self::enter_dual`]).
     #[inline]
     fn acquire_gate_for_dual(&self, may_wait: bool) -> Result<()> {
         if self.try_acquire_gate() {
@@ -1653,21 +1925,32 @@ impl ConnectionShared {
         Ok(())
     }
 
+    /// Enters the connection: the counterpart of `sqlite3_mutex_enter(db->mutex)` at every C API
+    /// entry point (`sqlite3_step` vdbeapi.c:1000, `sqlite3_exec` legacy.c:46, ...).
+    ///
+    /// A thread that finds the connection inside another thread **waits** for it, like C's
+    /// recursive `db->mutex` in serialized mode (main.c:3458-3463); `SQLITE_BUSY` is not a result C
+    /// gives here (C experiment in docs/tasarim/y13-yeniden-giris.md section 5). In C the mutex
+    /// exists only when `isThreadsafe` (main.c:3416-3423, [`ThreadingMode`]); concurrent use of one
+    /// connection from several threads is undefined in the other modes, and here it is serialised
+    /// in every mode (note U2).
+    ///
+    /// Re-entry from the thread that already owns the connection is `SQLITE_MISUSE` for now: C's
+    /// recursive mutex lets a callback run statements on its own connection, which needs the
+    /// context hand-over of Y-13 steps S2/S3 (the owner holds `&mut ConnectionInner`).
+    /// The owning handle of this connection state (see `weak_self`).
+    pub(crate) fn arc(&self) -> Arc<ConnectionShared> {
+        self.weak_self.upgrade().expect("ConnectionShared lives in an Arc")
+    }
+
     pub(crate) fn enter(&self) -> Result<ConnSession<'_>> {
         if is_conn_active_on_current_thread(self.conn_id) {
             return Err(SqliteError::misuse(
                 "reentrant call into active Connection on the same thread",
             ));
         }
-        if self
-            .gate_busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return Err(SqliteError::new(
-                ErrorCode::Busy,
-                "database connection is busy",
-            ));
+        if !self.try_acquire_gate() {
+            self.acquire_gate_blocking();
         }
 
         let mut gate_unwind = GateReleaseOnUnwind {
@@ -1717,11 +2000,14 @@ impl ConnectionShared {
     /// momentary use of either connection by another thread never surfaces as `SQLITE_BUSY`
     /// (C has no such result for these calls) and no wait cycle can form:
     ///
-    /// * [`Self::enter`] and the deferred-drop path never wait for a gate;
     /// * a thread that is already inside some connection's gate (it is running in a callback)
-    ///   does not wait here either, it gets `SQLITE_BUSY` at once; so
-    /// * the only waits are those of threads that own nothing but (possibly) the lower-numbered
-    ///   gate of their own pair, and such waits are ordered by `conn_id`.
+    ///   does not wait here, it gets `SQLITE_BUSY` at once; so
+    /// * the waits of backups are those of threads that own nothing but (possibly) the
+    ///   lower-numbered gate of their own pair, and such waits are ordered by `conn_id`.
+    ///
+    /// [`Self::enter`] and the release of handles wait for a gate too (Y-35), so a callback that
+    /// uses a second connection can close a wait cycle with another thread exactly as in C
+    /// (ABBA on the two `db->mutex`); backups themselves stay cycle-free.
     ///
     /// Re-entry from the thread that owns one of the two gates is `SQLITE_MISUSE`, as for
     /// [`Self::enter`].
@@ -1822,19 +2108,31 @@ impl ConnectionShared {
         Ok(session)
     }
 
+    /// Releases a handle (`Statement`, `Blob`, backup) of this connection.
+    ///
+    /// C's `sqlite3_finalize`/`sqlite3_blob_close`/`sqlite3_backup_finish` take `db->mutex` and so
+    /// wait for a thread that is inside the connection (vdbeapi.c:105-130): from a thread that owns
+    /// no connection this waits for the gate and releases the handle itself. A thread that owns
+    /// this connection (the drop runs inside one of its callbacks) cannot take a second `&mut` to
+    /// it, so the item is queued and the owner releases it on leaving (Y-13 step S3 makes this a
+    /// direct call). A thread inside another connection's gate keeps the non-waiting rule of
+    /// [`Self::enter_dual`] (queue, or release at once when the gate happens to be free).
     pub(crate) fn enqueue_or_run_drop(&self, item: PendingDrop) {
-        let claimed = {
+        let may_wait = !is_any_conn_active_on_current_thread();
+        {
             let mut pq = self.lock_pending_drops();
             pq.push(item);
             self.has_pending_drops.store(true, Ordering::SeqCst);
-            self.gate_busy
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        };
-        if claimed {
-            let _stack_guard = ActiveConnStackGuard::push(self.conn_id);
-            self.drain_and_release_gate();
         }
+        if !self.try_acquire_gate() {
+            if !may_wait {
+                // the owner (another thread, or this thread's own callback) drains on release
+                return;
+            }
+            self.acquire_gate_blocking();
+        }
+        let _stack_guard = ActiveConnStackGuard::push(self.conn_id);
+        self.drain_and_release_gate();
     }
 
     fn drain_and_release_gate(&self) {
@@ -2027,7 +2325,7 @@ impl Drop for ConnectionShared {
                 }
             }
             if notify_rollback {
-                let _ = inner.commit_hooks.invoke_rollback_hook();
+                let _ = inner.call_rollback_hook(None);
             }
             let _ = inner.db_set.close_all();
             inner.state = ConnectionState::Closed;
@@ -2962,65 +3260,37 @@ impl ConnectionInner {
                 }
 
                 // Autocommit write completion with no other active writers: run 6-step 2PC coordinator!
+                // (vdbeaux.c:3563-3565: the statement is counted in nVdbeActive/nVdbeWrite until
+                // sqlite3VdbeHalt is done, so the hooks and xSync/xCommit see it running)
+                if let Some(lease) = &_removed {
+                    self.activity.leases.push((hid, lease.clone()));
+                }
                 let mut expire_self_unused = false;
                 let mut stmt_tx_unused = StmtTxTracker::default();
                 let commit_res = {
-                    let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-                        shared.publish_mirrors(rt, exp, imp, rb);
-                    };
+                    let (c_strict, c_legacy, c_xprofile) = (self.strict_subtype, self.trace_legacy, self.trace_xprofile);
                     let mut ctx = ExecContext {
-                        db_set: &mut self.db_set,
-                        connection_encoding: &mut self.connection_encoding,
+                        inner: &mut *self,
+                        shared,
                         uri_enabled: shared.open_options.uri,
                         is_connection_readonly: shared.is_readonly,
-                        runtime: &mut self.runtime,
-                        interrupt_flag: &self.active_interrupt_flag,
-                        functions: &self.functions,
-                        current_functions: &self.functions,
-                        authorizer: &mut self.authorizer,
-                        collations: &self.collations,
-                        progress: &mut self.progress,
-                        commit_hooks: &mut self.commit_hooks,
-                        mutation_pipeline: &mut self.mutation_pipeline,
-                        strict_subtype: self.strict_subtype,
-                        explicit_tx: &mut self.explicit_tx,
-                        implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-                        in_user_btree_tx: &mut self.in_user_btree_tx,
-                        savepoints: &mut self.savepoints,
-                        schema_generation: &mut self.schema_generation,
-                        v1_expire_generation: &mut self.v1_expire_generation,
-                        expire_self_only: &mut expire_self_unused,
-                        schema_changed_in_tx: &mut self.schema_changed_in_tx,
+                        prepared_functions: None,
+                        strict_subtype: c_strict,
                         activity: summary,
                         stmt_tx: &mut stmt_tx_unused,
-                        foreign_keys: &mut self.foreign_keys,
-                        recursive_triggers: &mut self.recursive_triggers,
-                        legacy_alter_table: &mut self.legacy_alter_table,
-                        count_changes: &mut self.count_changes,
-                        wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-                        default_locking_mode: &mut self.default_locking_mode,
-                        writable_schema: &mut self.writable_schema,
-                        working_dir: &self.working_dir,
-                        busy_policy: &mut self.busy_policy,
-                        rollback_count: &mut self.rollback_count,
-                        deferred_fk_suspects: &mut self.deferred_fk_suspects,
-                        trace_hook: &mut self.trace_hook,
-                        trace_v2: &mut self.trace_v2,
-                        trace_legacy: self.trace_legacy,
-                        trace_xprofile: self.trace_xprofile,
-                        profile_hook: &mut self.profile_hook,
-                        next_handle_id: &mut self.next_handle_id,
-                        publish_mirrors: &mut publish_fn,
+                        expire_self_only: &mut expire_self_unused,
+                        trace_legacy: c_legacy,
+                        trace_xprofile: c_xprofile,
                     };
                     // vdbeaux.c `sqlite3VdbeHalt`: the statement commits (xSync of the virtual
                     // tables may step nested statements) and only then stores its own row count
                     // with `sqlite3VdbeSetChanges` — a DML statement's `changes()` is its own.
                     let dml_changes = (abort_snapshot.is_dml && pending_changes.is_none())
-                        .then_some(ctx.runtime.last_changes);
+                        .then_some(ctx.inner.runtime.last_changes);
                     match commit_all_databases(&mut ctx) {
                         Ok(()) => {
                             if let Some(n) = dml_changes {
-                                ctx.runtime.last_changes = n;
+                                ctx.inner.runtime.last_changes = n;
                             }
                             Ok(())
                         }
@@ -3028,7 +3298,7 @@ impl ConnectionInner {
                             // The statements `xSync` stepped stay counted; what is taken
                             // back below is the failed statement's own row count.
                             if let Some(n) = dml_changes {
-                                ctx.runtime.last_changes = n;
+                                ctx.inner.runtime.last_changes = n;
                             }
                             let rb_res = if disp == CommitFailureDisposition::LeaveOpen {
                                 rollback_all_databases(&mut ctx, false)
@@ -3040,6 +3310,7 @@ impl ConnectionInner {
                     }
                 };
 
+                self.activity.remove(hid);
                 if let Err((cm_err, rb_res)) = commit_res {
                     if let Err(rb_err) = rb_res {
                         let root_err = if cm_err.code == ErrorCode::Busy {
@@ -3138,7 +3409,7 @@ impl ConnectionInner {
         self.db_set.set_c_pragma_flags_at_prepare(0, sqliters_codegen::consts::SQLITE_DeferFKs);
         self.deferred_fk_suspects.clear();
         // main.c:1556 calls the hook before VdbeHalt enables autocommit.
-        let hook_error = if had_tx { self.commit_hooks.invoke_rollback_hook().err() } else { None };
+        let hook_error = if had_tx { self.call_rollback_hook(Some(shared)).err() } else { None };
         self.explicit_tx = false;
         self.implicit_savepoint_tx = false;
         self.in_user_btree_tx = false;
@@ -3185,6 +3456,7 @@ impl ConnectionInner {
         summary: ActivitySummary,
         shared: &ConnectionShared,
         forced: bool,
+        halting: &Option<(HandleId, ActiveLease)>,
     ) -> SqliteError {
         let was_autocommit = self.is_autocommit();
         // sqlite3VdbeHalt(): a special error (IOERR, INTERRUPT; NOMEM / FULL without a
@@ -3206,52 +3478,19 @@ impl ConnectionInner {
         let mut expire_self_unused = false;
         let mut stmt_tx_unused = StmtTxTracker::default();
         let rb_res = {
-            let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-                shared.publish_mirrors(rt, exp, imp, rb);
-            };
+            let (c_strict, c_legacy, c_xprofile) = (self.strict_subtype, self.trace_legacy, self.trace_xprofile);
             let mut ctx = ExecContext {
-                db_set: &mut self.db_set,
-                connection_encoding: &mut self.connection_encoding,
+                inner: &mut *self,
+                shared,
                 uri_enabled: shared.open_options.uri,
                 is_connection_readonly: shared.is_readonly,
-                runtime: &mut self.runtime,
-                interrupt_flag: &self.active_interrupt_flag,
-                functions: &self.functions,
-                current_functions: &self.functions,
-                authorizer: &mut self.authorizer,
-                collations: &self.collations,
-                progress: &mut self.progress,
-                commit_hooks: &mut self.commit_hooks,
-                mutation_pipeline: &mut self.mutation_pipeline,
-                strict_subtype: self.strict_subtype,
-                explicit_tx: &mut self.explicit_tx,
-                implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-                in_user_btree_tx: &mut self.in_user_btree_tx,
-                savepoints: &mut self.savepoints,
-                schema_generation: &mut self.schema_generation,
-                v1_expire_generation: &mut self.v1_expire_generation,
-                expire_self_only: &mut expire_self_unused,
-                schema_changed_in_tx: &mut self.schema_changed_in_tx,
+                prepared_functions: None,
+                strict_subtype: c_strict,
                 activity: summary,
                 stmt_tx: &mut stmt_tx_unused,
-                foreign_keys: &mut self.foreign_keys,
-                recursive_triggers: &mut self.recursive_triggers,
-                legacy_alter_table: &mut self.legacy_alter_table,
-                count_changes: &mut self.count_changes,
-                wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-                default_locking_mode: &mut self.default_locking_mode,
-                writable_schema: &mut self.writable_schema,
-                working_dir: &self.working_dir,
-                busy_policy: &mut self.busy_policy,
-                rollback_count: &mut self.rollback_count,
-                deferred_fk_suspects: &mut self.deferred_fk_suspects,
-                trace_hook: &mut self.trace_hook,
-                trace_v2: &mut self.trace_v2,
-                trace_legacy: self.trace_legacy,
-                trace_xprofile: self.trace_xprofile,
-                profile_hook: &mut self.profile_hook,
-                next_handle_id: &mut self.next_handle_id,
-                publish_mirrors: &mut publish_fn,
+                expire_self_only: &mut expire_self_unused,
+                trace_legacy: c_legacy,
+                trace_xprofile: c_xprofile,
             };
             crate::txn::rollback_all_databases_trip(&mut ctx, false, trip_code)
         };
@@ -3301,7 +3540,7 @@ impl ConnectionInner {
             self.v1_expire_generation += 1;
         }
         self.publish(shared);
-        if let Err(hk_err) = self.commit_hooks.invoke_rollback_hook() {
+        if let Err(hk_err) = self.call_rollback_hook_halting(shared, halting) {
             return hk_err;
         }
         err.clone()
@@ -3314,7 +3553,7 @@ impl ConnectionInner {
         snap: WriteAbortSnapshot,
         shared: &ConnectionShared,
     ) -> SqliteError {
-        self.activity.remove(hid);
+        let halting = self.activity.remove(hid).map(|lease| (hid, lease));
         if self.activity.leases.is_empty() {
             shared.interrupt_flag.store(false, Ordering::SeqCst);
         }
@@ -3372,7 +3611,7 @@ impl ConnectionInner {
         }
         match effective_effect {
             ConflictResolutionEffect::Rollback => {
-                self.abort_roll_back_all(err, &snap, summary, shared, false)
+                self.abort_roll_back_all(err, &snap, summary, shared, false, &halting)
             }
 
             ConflictResolutionEffect::Fail => {
@@ -3389,7 +3628,7 @@ impl ConnectionInner {
                             {
                                 // vdbeaux.c:3535-3546, as for the ABORT case
                                 let e = if err.code == ErrorCode::Constraint { sp_err } else { err.clone() };
-                                return self.abort_roll_back_all(&e, &snap, summary, shared, true);
+                                return self.abort_roll_back_all(&e, &snap, summary, shared, true, &halting);
                             }
                         }
                         if self.db_set.vtab_registry().has_any_in_tx()
@@ -3415,65 +3654,31 @@ impl ConnectionInner {
                     let mut expire_self_unused = false;
                     let mut stmt_tx_unused = StmtTxTracker::default();
                     let commit_res = {
-                        let mut publish_fn =
-                            |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-                                shared.publish_mirrors(rt, exp, imp, rb);
-                            };
+                        let (c_strict, c_legacy, c_xprofile) = (self.strict_subtype, self.trace_legacy, self.trace_xprofile);
                         let mut ctx = ExecContext {
-                            db_set: &mut self.db_set,
-                            connection_encoding: &mut self.connection_encoding,
+                            inner: &mut *self,
+                            shared,
                             uri_enabled: shared.open_options.uri,
                             is_connection_readonly: shared.is_readonly,
-                            runtime: &mut self.runtime,
-                            interrupt_flag: &self.active_interrupt_flag,
-                            functions: &self.functions,
-                            current_functions: &self.functions,
-                            authorizer: &mut self.authorizer,
-                            collations: &self.collations,
-                            progress: &mut self.progress,
-                            commit_hooks: &mut self.commit_hooks,
-                            mutation_pipeline: &mut self.mutation_pipeline,
-                            strict_subtype: self.strict_subtype,
-                            explicit_tx: &mut self.explicit_tx,
-                            implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-                            in_user_btree_tx: &mut self.in_user_btree_tx,
-                            savepoints: &mut self.savepoints,
-                            schema_generation: &mut self.schema_generation,
-                            v1_expire_generation: &mut self.v1_expire_generation,
-                            expire_self_only: &mut expire_self_unused,
-                            schema_changed_in_tx: &mut self.schema_changed_in_tx,
+                            prepared_functions: None,
+                            strict_subtype: c_strict,
                             activity: summary,
                             stmt_tx: &mut stmt_tx_unused,
-                            foreign_keys: &mut self.foreign_keys,
-                            recursive_triggers: &mut self.recursive_triggers,
-                            legacy_alter_table: &mut self.legacy_alter_table,
-                            count_changes: &mut self.count_changes,
-                            wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-                            default_locking_mode: &mut self.default_locking_mode,
-                            writable_schema: &mut self.writable_schema,
-                            working_dir: &self.working_dir,
-                            busy_policy: &mut self.busy_policy,
-                            rollback_count: &mut self.rollback_count,
-                            deferred_fk_suspects: &mut self.deferred_fk_suspects,
-                            trace_hook: &mut self.trace_hook,
-                            trace_v2: &mut self.trace_v2,
-                            trace_legacy: self.trace_legacy,
-                            trace_xprofile: self.trace_xprofile,
-                            profile_hook: &mut self.profile_hook,
-                            next_handle_id: &mut self.next_handle_id,
-                            publish_mirrors: &mut publish_fn,
+                            expire_self_only: &mut expire_self_unused,
+                            trace_legacy: c_legacy,
+                            trace_xprofile: c_xprofile,
                         };
-                        let dml_changes = snap.is_dml.then_some(ctx.runtime.last_changes);
+                        let dml_changes = snap.is_dml.then_some(ctx.inner.runtime.last_changes);
                         match commit_all_databases(&mut ctx) {
                             Ok(()) => {
                                 if let Some(n) = dml_changes {
-                                    ctx.runtime.last_changes = n;
+                                    ctx.inner.runtime.last_changes = n;
                                 }
                                 Ok(())
                             }
                             Err((cm_err, disp)) => {
                                 if let Some(n) = dml_changes {
-                                    ctx.runtime.last_changes = n;
+                                    ctx.inner.runtime.last_changes = n;
                                 }
                                 let rb_res = if disp == CommitFailureDisposition::LeaveOpen {
                                     // vdbeCommit() failed: "sqlite3RollbackAll(db, SQLITE_OK)"
@@ -3594,7 +3799,7 @@ impl ConnectionInner {
                         // SQLITE_CONSTRAINT ){ p->rc = rc; } sqlite3RollbackAll(db,
                         // SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db); db->autoCommit = 1;"
                         let e = if err.code == ErrorCode::Constraint { close_err } else { err.clone() };
-                        return self.abort_roll_back_all(&e, &snap, summary, shared, true);
+                        return self.abort_roll_back_all(&e, &snap, summary, shared, true, &halting);
                     }
                     if sp_slot != ELIDED_STMT_SP && self.db_set.vtab_registry().has_any_in_tx() {
                         self.with_default_exec_ctx(shared, summary, |ctx| {
@@ -3614,6 +3819,8 @@ impl ConnectionInner {
                         crate::vtab::vtab_rollback_all(ctx)
                     });
                     let write_only = !stmt_changed_schema && !self.schema_changed_in_tx;
+                    // sqlite3RollbackAll: "if( sqlite3BtreeTxnState(p)==SQLITE_TXN_WRITE ) inTrans = 1;"
+                    let mut in_trans = false;
                     for &inst in &snap.touched_write_instances {
                         if let Some(db_id) = self.db_set.find_db_id_by_instance(inst) {
                             let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
@@ -3622,10 +3829,12 @@ impl ConnectionInner {
                             if let Some(slot) = self.db_set.slot_mut(db_id)
                                 && let Some(ref mut bt) = slot.btree
                                 && bt.transaction_state() == TransactionState::Write
-                                // autocommit, the only writer: "sqlite3RollbackAll(db, SQLITE_OK)"
-                                && let Err(rb_err) = bt.rollback_with_trip(0, write_only, retain_read)
                             {
-                                return rb_err;
+                                in_trans = true;
+                                // autocommit, the only writer: "sqlite3RollbackAll(db, SQLITE_OK)"
+                                if let Err(rb_err) = bt.rollback_with_trip(0, write_only, retain_read) {
+                                    return rb_err;
+                                }
                             }
                         }
                     }
@@ -3651,6 +3860,14 @@ impl ConnectionInner {
                         self.schema_generation += 1;
                         self.v1_expire_generation += 1;
                         self.schema_changed_in_tx = false;
+                    }
+                    if in_trans {
+                        // main.c:1560-1562: "if( db->xRollbackCallback && (inTrans || !db->autoCommit) )"
+                        // at the end of sqlite3RollbackAll(db, SQLITE_OK) (vdbeaux.c:3508)
+                        self.publish(shared);
+                        if let Err(hk_err) = self.call_rollback_hook_halting(shared, &halting) {
+                            return hk_err;
+                        }
                     }
                 }
                 if std::mem::take(&mut self.db_set.c_schema_load_failed) {
@@ -3995,6 +4212,11 @@ impl Connection {
         Self::from_btree_with_disk_vfs(btree, disk_vfs, options, false)
     }
 
+    /// `isThreadsafe` recorded when the connection was opened ([`ThreadingMode::is_threadsafe`]).
+    pub fn is_threadsafe(&self) -> bool {
+        self.shared.is_threadsafe.load(Ordering::Relaxed)
+    }
+
     /// Opens an isolated private temporary database (`""`, [`DatabaseKind::PrivateTemporary`]).
     pub fn open_private_temporary() -> Result<Self> {
         Self::open_private_temporary_with_options(ConnectionOpenOptions::default())
@@ -4044,7 +4266,18 @@ impl Connection {
         flags: OpenFlags,
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
-        let p = path.as_ref();
+        let conn = Self::open_with_options_impl(path.as_ref(), flags, options)?;
+        conn.shared
+            .is_threadsafe
+            .store(ThreadingMode::is_threadsafe(flags), Ordering::Relaxed);
+        Ok(conn)
+    }
+
+    fn open_with_options_impl(
+        p: &Path,
+        flags: OpenFlags,
+        options: ConnectionOpenOptions,
+    ) -> Result<Self> {
         let uri_enabled = flags.contains(OpenFlags::URI) || options.uri;
         let mut effective_options = options;
         if flags.contains(OpenFlags::URI) {
@@ -4151,6 +4384,9 @@ impl Connection {
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
         let conn = Self::open_with_vfs_and_options_impl(vfs, path, flags, options)?;
+        conn.shared
+            .is_threadsafe
+            .store(ThreadingMode::is_threadsafe(flags), Ordering::Relaxed);
         if flags.contains(OpenFlags::NOFOLLOW) {
             // (db->openFlags keeps SQLITE_OPEN_NOFOLLOW for ATTACH)
             let mut session = conn.shared.enter()?;
@@ -4336,6 +4572,7 @@ impl Connection {
             trace_legacy: false,
             trace_v2: None,
             profile_hook: None,
+            shared_weak: std::sync::Weak::new(),
             trace_xprofile: false,
             strict_subtype: true,
             explicit_tx: false,
@@ -4368,7 +4605,8 @@ impl Connection {
             panic_on_next_pending_drop: false,
         };
 
-        let shared = Arc::new(ConnectionShared {
+        let shared = Arc::new_cyclic(|weak_self| ConnectionShared {
+            weak_self: weak_self.clone(),
             conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             db_path,
             database_kind,
@@ -4376,6 +4614,7 @@ impl Connection {
             open_options,
             interrupt_flag,
             has_external_interrupt: AtomicBool::new(false),
+            is_threadsafe: AtomicBool::new(ThreadingMode::is_threadsafe(OpenFlags(0))),
             gate_busy: AtomicBool::new(false),
             gate_waiters: AtomicU32::new(0),
             conn_state: AtomicU8::new(CONN_STATE_OPEN),
@@ -4394,7 +4633,11 @@ impl Connection {
             collation_needed: std::sync::Mutex::new(None),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
-            inner: Mutex::new(inner),
+            inner: Mutex::new({
+                let mut inner = inner;
+                inner.shared_weak = weak_self.clone();
+                inner
+            }),
         });
 
         let conn = Self { shared };
@@ -4435,10 +4678,8 @@ impl Connection {
             return Ok(());
         }
         // sqlite3Close: "if( db->mTrace & SQLITE_TRACE_CLOSE )" first
-        if let Some((mask, ref mut cb)) = inner.trace_v2
-            && mask & TRACE_CLOSE != 0
-        {
-            cb(TraceV2Event::Close { db: shared.conn_id });
+        if inner.trace_v2_mask() & TRACE_CLOSE != 0 {
+            let _ = inner.call_trace_v2(TraceV2Event::Close { db: shared.conn_id });
         }
 
         // `connectionIsBusy()` (`main.c`): an unfinalized statement, or a database of this
@@ -4479,7 +4720,7 @@ impl Connection {
         if notify_rollback {
             // sqlite3LeaveMutexAndCloseZombie calls sqlite3RollbackAll before
             // resetting the connection's autocommit state.
-            let _ = inner.commit_hooks.invoke_rollback_hook();
+            let _ = inner.call_rollback_hook(Some(&self.shared));
         }
         inner.explicit_tx = false;
         inner.implicit_savepoint_tx = false;
@@ -4637,7 +4878,15 @@ impl Connection {
                 break;
             }
             let name = name.to_string();
+            // (callCollNeeded() runs inside sqlite3Prepare(): `db->pParse` is set while the
+            // callback does, so a statement that changes the schema is refused, vdbe.c:7193 ...)
+            if let Ok(mut session) = self.shared.enter() {
+                session.inner_mut().db_set.c_parse_enter();
+            }
             callback(&name);
+            if let Ok(mut session) = self.shared.enter() {
+                session.inner_mut().db_set.c_parse_leave();
+            }
             tried.push(name);
             res = self.prepare_with_mode_inner(sql, mode, prep);
         }
@@ -6059,6 +6308,36 @@ impl Connection {
         Ok(())
     }
 
+    /// Installs a hook of any kind (see [`LentHook`]).
+    #[doc(hidden)]
+    pub fn set_lent_hook(&self, hook: LentHook) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.apply_lent_hook(hook)
+    }
+
+    /// [`Connection::commit_hook`] for a hook that uses the connection: it runs statements on
+    /// the session it gets, as C's `xCommitCallback` may call `sqlite3_prepare/step` on `db`.
+    #[doc(hidden)]
+    pub fn commit_hook_scoped(&self, hook: Option<execution_context::ScopedCommitHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.commit_hooks.set_scoped_commit_hook(hook);
+        Ok(())
+    }
+
+    /// [`Connection::rollback_hook`] for a hook that uses the connection.
+    #[doc(hidden)]
+    pub fn rollback_hook_scoped(&self, hook: Option<execution_context::ScopedRollbackHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.commit_hooks.set_scoped_rollback_hook(hook);
+        Ok(())
+    }
+
     /// Alias for [`Connection::commit_hook`].
     pub fn set_commit_hook(&self, hook: Option<CommitHookCallback>) -> Result<()> {
         self.commit_hook(hook)
@@ -6109,6 +6388,26 @@ impl Connection {
         Ok(())
     }
 
+    /// [`Connection::update_hook`] for a hook that uses the connection (see `commit_hook_scoped`).
+    #[doc(hidden)]
+    pub fn update_hook_scoped(&self, hook: Option<execution_context::ScopedUpdateHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.mutation_pipeline.set_scoped_update_hook(hook);
+        Ok(())
+    }
+
+    /// [`Connection::preupdate_hook`] for a hook that uses the connection.
+    #[doc(hidden)]
+    pub fn preupdate_hook_scoped(&self, hook: Option<execution_context::ScopedPreUpdateCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.mutation_pipeline.set_scoped_preupdate_hook(hook);
+        Ok(())
+    }
+
     /// Alias for [`Connection::update_hook`].
     pub fn set_update_hook(&self, hook: Option<UpdateHookCallback>) -> Result<()> {
         self.update_hook(hook)
@@ -6123,7 +6422,51 @@ impl Connection {
         inner.trace_xprofile = false;
         inner.trace_legacy = false;
         inner.trace_v2 = None;
+        inner.trace_hook = hook.map(|h| -> execution_context::ScopedTraceHookCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_, text| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(text))
+        });
+        Ok(())
+    }
+
+    /// [`Connection::trace_hook`] for a hook that uses the connection (see `commit_hook_scoped`).
+    #[doc(hidden)]
+    pub fn trace_hook_scoped(&self, legacy: bool, hook: Option<execution_context::ScopedTraceHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.trace_xprofile = false;
+        inner.trace_legacy = legacy && hook.is_some();
+        inner.trace_v2 = None;
         inner.trace_hook = hook;
+        Ok(())
+    }
+
+    /// [`Connection::trace_v2`] for a callback that uses the connection.
+    #[doc(hidden)]
+    pub fn trace_v2_scoped(&self, mask: u32, hook: Option<execution_context::ScopedTraceV2Callback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.trace_xprofile = false;
+        inner.trace_hook = None;
+        inner.trace_legacy = false;
+        inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| (mask, h));
+        Ok(())
+    }
+
+    /// [`Connection::profile_hook`] for a callback that uses the connection.
+    #[doc(hidden)]
+    pub fn profile_hook_scoped(&self, hook: Option<execution_context::ScopedProfileCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        if inner.trace_legacy {
+            inner.trace_legacy = false;
+            inner.trace_hook = None;
+        }
+        inner.trace_xprofile = hook.is_some();
+        inner.profile_hook = hook;
         Ok(())
     }
 
@@ -6139,7 +6482,10 @@ impl Connection {
         inner.trace_xprofile = false;
         inner.trace_hook = None;
         inner.trace_legacy = false;
-        inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| (mask, h));
+        inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| -> (u32, execution_context::ScopedTraceV2Callback) {
+            let h = std::sync::Mutex::new(h);
+            (mask, Arc::new(move |_, event| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(event)))
+        });
         Ok(())
     }
 
@@ -6157,7 +6503,10 @@ impl Connection {
             inner.trace_hook = None;
         }
         inner.trace_xprofile = hook.is_some();
-        inner.profile_hook = hook;
+        inner.profile_hook = hook.map(|h| -> execution_context::ScopedProfileCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_, sql, nanos| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(sql, nanos))
+        });
         Ok(())
     }
 
@@ -6171,7 +6520,10 @@ impl Connection {
         inner.trace_xprofile = false;
         inner.trace_legacy = hook.is_some();
         inner.trace_v2 = None;
-        inner.trace_hook = hook;
+        inner.trace_hook = hook.map(|h| -> execution_context::ScopedTraceHookCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_, text| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(text))
+        });
         Ok(())
     }
 
@@ -6958,6 +7310,21 @@ impl Connection {
         inner.ensure_usable()?;
         let interval = u32::try_from(period_ops).unwrap_or(0);
         inner.progress.set_handler(interval, handler);
+        Ok(())
+    }
+
+    /// [`Connection::progress_handler`] for a handler that uses the connection.
+    #[doc(hidden)]
+    pub fn progress_handler_scoped(
+        &self,
+        period_ops: i32,
+        handler: Option<execution_context::ScopedProgressCallback>,
+    ) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let interval = u32::try_from(period_ops).unwrap_or(0);
+        inner.progress.set_scoped_handler(interval, handler);
         Ok(())
     }
 
@@ -9675,6 +10042,16 @@ fn is_noop_if_exists_ddl(stmt: &Stmt, db_set: &DatabaseSet) -> bool {
 }
 
 impl ConnectionInner {
+    /// The pager savepoint slot a statement that opens its statement journal now takes
+    /// (vdbe.c OP_Transaction: `p->iStatement = db->nSavepoint + db->nStatement`, then
+    /// `sqlite3BtreeBeginStmt(pBt, p->iStatement)` opens savepoint `iStatement-1`): above the SQL
+    /// savepoints and above every statement journal still open, so that a statement a callback
+    /// runs inside a running statement (tkt3718) rolls back only its own changes. The statement
+    /// journals still open are the pager savepoints beyond the SQL ones.
+    fn stmt_journal_slot(&self) -> usize {
+        self.savepoints.len().max(self.db_set.max_subsavepoint_depth())
+    }
+
     fn with_exec_ctx<R>(
         &mut self,
         shared: &ConnectionShared,
@@ -9684,54 +10061,21 @@ impl ConnectionInner {
         f: impl FnOnce(&mut ExecContext<'_>) -> R,
     ) -> R {
         self.runtime.text_encoding = self.effective_encoding();
-        let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-            shared.publish_mirrors(rt, exp, imp, rb);
-        };
         let prepared_functions = stmt_tx.prepared_function_generation
             .and_then(|generation| self.functions.function_registry_at(generation));
+        let (c_strict, c_legacy, c_xprofile) = (self.strict_subtype, self.trace_legacy, self.trace_xprofile);
         let mut ctx = ExecContext {
-            db_set: &mut self.db_set,
-            connection_encoding: &mut self.connection_encoding,
+            inner: &mut *self,
+            shared,
             uri_enabled: shared.open_options.uri,
             is_connection_readonly: shared.is_readonly,
-            runtime: &mut self.runtime,
-            interrupt_flag: &self.active_interrupt_flag,
-            functions: prepared_functions.as_ref().unwrap_or(&self.functions),
-            current_functions: &self.functions,
-            authorizer: &mut self.authorizer,
-            collations: &self.collations,
-            progress: &mut self.progress,
-            commit_hooks: &mut self.commit_hooks,
-            mutation_pipeline: &mut self.mutation_pipeline,
-            strict_subtype: self.strict_subtype,
-            explicit_tx: &mut self.explicit_tx,
-            implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-            in_user_btree_tx: &mut self.in_user_btree_tx,
-            savepoints: &mut self.savepoints,
-            schema_generation: &mut self.schema_generation,
-            v1_expire_generation: &mut self.v1_expire_generation,
-            expire_self_only,
-            schema_changed_in_tx: &mut self.schema_changed_in_tx,
+            prepared_functions,
+            strict_subtype: c_strict,
             activity: summary,
-            stmt_tx,
-            foreign_keys: &mut self.foreign_keys,
-            recursive_triggers: &mut self.recursive_triggers,
-            legacy_alter_table: &mut self.legacy_alter_table,
-            count_changes: &mut self.count_changes,
-            wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-            default_locking_mode: &mut self.default_locking_mode,
-            writable_schema: &mut self.writable_schema,
-            working_dir: &self.working_dir,
-            busy_policy: &mut self.busy_policy,
-            rollback_count: &mut self.rollback_count,
-            deferred_fk_suspects: &mut self.deferred_fk_suspects,
-            trace_hook: &mut self.trace_hook,
-            trace_v2: &mut self.trace_v2,
-            trace_legacy: self.trace_legacy,
-            trace_xprofile: self.trace_xprofile,
-            profile_hook: &mut self.profile_hook,
-            next_handle_id: &mut self.next_handle_id,
-            publish_mirrors: &mut publish_fn,
+            stmt_tx: stmt_tx,
+            expire_self_only: expire_self_only,
+            trace_legacy: c_legacy,
+            trace_xprofile: c_xprofile,
         };
         let res = f(&mut ctx);
         // (`PRAGMA count_changes` runs through this context: keep the lock-free copy current)
@@ -10387,7 +10731,22 @@ impl Statement {
         result
     }
 
+    /// sqlite3Prepare(): `db->pParse` is set for the whole preparation (prepare.c:733-734) and
+    /// restored when the parse object is reset (prepare.c:627-628); the callbacks of the prepare
+    /// (authorizer, collation_needed, xBestIndex, xConnect) run in between.
     fn prepare_in_session_scoped(
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+        sql: &str,
+        mode: PrepareMode,
+    ) -> Result<Self> {
+        inner.db_set.c_parse_enter();
+        let result = Self::prepare_in_session_parsing(shared, inner, sql, mode);
+        inner.db_set.c_parse_leave();
+        result
+    }
+
+    fn prepare_in_session_parsing(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
         sql: &str,
@@ -11163,15 +11522,11 @@ impl Statement {
     fn invoke_profile_callback(&mut self, inner: &mut ConnectionInner) {
         let Some(start) = self.profile_start.take() else { return };
         let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
-        if let Some(ref mut cb) = inner.profile_hook {
-            cb(&self.raw_sql, nanos);
-        }
-        if let Some((mask, ref mut cb)) = inner.trace_v2
-            && mask & TRACE_PROFILE != 0
-        {
+        let _ = inner.call_profile_hook(&self.raw_sql, nanos);
+        if inner.trace_v2_mask() & TRACE_PROFILE != 0 {
             let expanded = self.trace_expanded_sql();
             let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
-            cb(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos, text });
+            let _ = inner.call_trace_v2(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos, text });
         }
     }
 
@@ -11569,7 +11924,11 @@ impl Statement {
         self.handle_id.is_some()
             && self.shared.conn_state.load(Ordering::Acquire) == CONN_STATE_OPEN
             && !self.shared.has_pending_drops.load(Ordering::Acquire)
-            && !self.shared.gate_busy.load(Ordering::Acquire)
+            && (!self.shared.gate_busy.load(Ordering::Acquire)
+                // a callback binds a statement while its own thread holds the connection
+                // (sqlite3_bind_*() under `db->mutex`): only statement-local state changes
+                || (LENT_BIND_DEPTH.with(std::cell::Cell::get) > 0
+                    && is_conn_active_on_current_thread(self.shared.conn_id)))
     }
 
     fn positional_bind_error(inner: &mut ConnectionInner, error: SqliteError) -> SqliteError {
@@ -11772,6 +12131,16 @@ impl Statement {
     /// Surfaces any error recorded on the prior `step()` or encountered while halting/committing
     /// active execution (`sqlite3VdbeReset`), while leaving the statement rewound to `Ready`
     /// .
+    /// [`Statement::reset`] on a connection a callback is lent (`sqlite3_reset()` under `db->mutex`).
+    pub(crate) fn reset_lent(&mut self, shared: &Arc<ConnectionShared>, inner: &mut ConnectionInner) -> Result<()> {
+        self.c_write_schema_retries = 0;
+        self.deferred_error = None;
+        if self.profile_start.is_some() {
+            self.invoke_profile_callback(inner);
+        }
+        self.reset_in_session(shared, inner)
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.c_write_schema_retries = 0;
         self.deferred_error = None;
@@ -12306,12 +12675,10 @@ impl Statement {
         // vdbe.c OP_ResultRow: SQLITE_TRACE_ROW; sqlite3Step: the profile callback once the
         // statement stops returning rows
         if matches!(result, Ok(StepResult::Row(_))) {
-            if let Some((mask, ref mut cb)) = inner.trace_v2
-                && mask & TRACE_ROW != 0
-            {
+            if inner.trace_v2_mask() & TRACE_ROW != 0 {
                 let expanded = self.trace_expanded_sql();
                 let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
-                cb(TraceV2Event::Row { stmt: self.handle_id.map_or(0, |h| h.0), text });
+                let _ = inner.call_trace_v2(TraceV2Event::Row { stmt: self.handle_id.map_or(0, |h| h.0), text });
             }
         } else {
             self.invoke_profile_callback(inner);
@@ -12510,12 +12877,12 @@ impl Statement {
             } else {
                 std::borrow::Cow::Borrowed(self.raw_sql.as_str())
             };
-            if let Some((mask, ref mut cb)) = inner.trace_v2 {
+            {
                 let stmt_id = self.trace_stmt_id();
-                if mask & TRACE_STMT != 0 {
+                if inner.trace_v2_mask() & TRACE_STMT != 0 {
                     let expanded = self.trace_expanded_sql();
                     let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
-                    cb(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql, text });
+                    let _ = inner.call_trace_v2(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql, text });
                 }
             }
             // sqlite3Step: startTime for SQLITE_TRACE_PROFILE / SQLITE_TRACE_XPROFILE
@@ -12525,12 +12892,7 @@ impl Statement {
             {
                 self.profile_start = Some(std::time::Instant::now());
             }
-            if let Some(ref mut cb) = inner.trace_hook
-                && let Err(e) =
-                    execution_context::catch_infallible_callback_panic("trace_hook", || {
-                        cb(&traced)
-                    })
-            {
+            if let Err(e) = inner.call_trace_hook(&traced) {
                 self.lifecycle = StatementLifecycle::Halted {
                     last_error: Some(e.clone()),
                 };
@@ -12691,12 +13053,14 @@ impl Statement {
                 {
                     inner.active_interrupt_flag.store(false, Ordering::SeqCst);
                 }
-                inner.activity.start(hid, false, false);
+                // (vdbeaux.c:929-933: OP_AutoCommit and OP_Savepoint make the statement a reader,
+                // counted in nVdbeRead, vdbeapi.c:894)
+                inner.activity.start(hid, true, false);
                 self.step_machine_control(hid, shared, inner, &mut vm, true)
             }
             StmtCategory::Control => {
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
-                inner.activity.start(hid, false, false);
+                inner.activity.start(hid, true, false); // (a reader: see above)
                 let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let mut expire_self_only = false;
                 let mut stmt_tx = StmtTxTracker::default();
@@ -12800,7 +13164,7 @@ impl Statement {
                             if matches!(&stmt_clone, Stmt::Pragma { name, value: Some(_), .. }
                                 if sqliters_codegen::pragma::flag_mask(name).is_some())
                             {
-                                ctx.db_set.c_expire_all();
+                                ctx.inner.db_set.c_expire_all();
                             }
                             Ok((**out).clone())
                         } else if let Stmt::Pragma {
@@ -13354,7 +13718,7 @@ impl Statement {
                 };
 
                 let stmt_sp_slot = if !inner.is_autocommit() || pre_summary.other_writers > 0 {
-                    let sp_idx = inner.savepoints.len();
+                    let sp_idx = inner.stmt_journal_slot();
                     let ensure_res = inner
                         .db_set
                         .slot_mut(db_id)
@@ -13500,6 +13864,8 @@ impl Statement {
                 };
 
                 let mut prelocked_write: Option<(DatabaseId, SchemaInstanceId)> = None;
+                // slot of the statement journal the prelock opened (the pager depth it created)
+                let mut prelock_sp: Option<usize> = None;
                 if !skip_prelock
                     && let Some(db_id) = target_db
                     && let Some(inst) = inner
@@ -13639,7 +14005,8 @@ impl Statement {
                     // would return to it.
                     let stmt_journal = self.c_machine_write.as_ref().is_none_or(|p| p.uses_stmt_journal);
                     if !stmt_is_dml && stmt_journal && (!inner.is_autocommit() || pre_summary.other_writers > 0) {
-                        let sp_idx = inner.savepoints.len();
+                        let sp_idx = inner.stmt_journal_slot();
+                        prelock_sp = Some(sp_idx);
                         let ensure_res = inner
                             .db_set
                             .slot_mut(db_id)
@@ -13697,7 +14064,7 @@ impl Statement {
                 let machine_write_used = machine_write_ref.is_some();
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
                 let stmt_sp_slot = (!inner.is_autocommit() || pre_summary.other_writers > 0)
-                    .then_some(inner.savepoints.len());
+                    .then(|| prelock_sp.unwrap_or_else(|| inner.stmt_journal_slot()));
                 // vdbe.c OP_Init of a sub-program without P4 traces p->zSql: expanded for the
                 // legacy trace (sqlite3VdbeExpandSql), as written for SQLITE_TRACE_STMT
                 let top_level_sql = if inner.trace_hook.is_some() && inner.trace_legacy {
@@ -13828,9 +14195,9 @@ impl Statement {
                     |ctx| {
                         if let Some(prog) = machine_write_ref {
                             // (test oracle: C's program for the statement, on the machine)
-                            if ctx.runtime.stmt_timestamp_ms.is_none() {
-                                ctx.runtime.stmt_timestamp_ms =
-                                    Some(ctx.db_set.main_btree().pager().vfs().current_unix_millis());
+                            if ctx.inner.runtime.stmt_timestamp_ms.is_none() {
+                                ctx.inner.runtime.stmt_timestamp_ms =
+                                    Some(ctx.inner.db_set.main_btree().pager().vfs().current_unix_millis());
                             }
                             if step_live_vm {
                                 let mut vm = Box::new(vdbe_host::begin_write_vm(

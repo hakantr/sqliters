@@ -9,7 +9,7 @@ use sqliters_syntax::ConflictAction;
 use sqliters_types::{
     AggregateStepId, Collation, CustomCollation, DatabaseId, ErrorCode, ExecutionServices,
     FunctionFlags, KeySortOrder, Result, RowMutationOp, RuntimeValue, SqliteError, TextEncoding,
-    Value, enforce_result_subtype_contract, extended,
+    Value, enforce_result_subtype_contract,
 };
 use sqliters_vdbe::functions::is_datetime_current_value;
 use sqliters_vdbe::{
@@ -33,7 +33,7 @@ where
 pub type ScalarFunctionCallback =
     Arc<dyn Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync>;
 
-pub(crate) type ScopedScalarCallback = Arc<
+pub type ScopedScalarCallback = Arc<
     dyn Fn(&[RuntimeValue], Option<&mut dyn crate::ScopedScalarSql>) -> Result<RuntimeValue>
         + Send
         + Sync,
@@ -1285,10 +1285,14 @@ impl CollationRegistry {
 /// execution with `ErrorCode::Interrupt` (`sqlite3_progress_handler`).
 pub type ProgressCallback = Box<dyn FnMut() -> bool + Send>;
 
+/// The progress handler as the connection stores it: it gets the connection's SQL session
+/// (`xProgress(pArg)` runs under `db->mutex`; sqlite3_progress_handler()).
+pub type ScopedProgressCallback = Arc<dyn Fn(&mut dyn crate::ScopedScalarSql) -> bool + Send + Sync>;
+
 struct ProgressHandlerState {
     interval: u32,
     since_last: u32,
-    callback: ProgressCallback,
+    callback: ScopedProgressCallback,
 }
 
 enum OpenAccumulatorSlot {
@@ -1342,6 +1346,14 @@ impl ProgressTracker {
 
     /// Configures or clears the progress handler (`interval == 0` or `callback.is_none()` disables).
     pub fn set_handler(&mut self, interval: u32, callback: Option<ProgressCallback>) {
+        self.set_scoped_handler(interval, callback.map(|cb| -> ScopedProgressCallback {
+            let cb = std::sync::Mutex::new(cb);
+            Arc::new(move |_| (cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner))())
+        }));
+    }
+
+    /// [`Self::set_handler`] for a handler that uses the connection.
+    pub fn set_scoped_handler(&mut self, interval: u32, callback: Option<ScopedProgressCallback>) {
         if interval == 0 {
             self.handler = None;
             return;
@@ -1351,6 +1363,11 @@ impl ProgressTracker {
             since_last: 0,
             callback: cb,
         });
+    }
+
+    /// `db->xProgress`, cloned for a call.
+    pub(crate) fn callback(&self) -> Option<ScopedProgressCallback> {
+        self.handler.as_ref().map(|h| Arc::clone(&h.callback))
     }
 
     /// Adds `n` executed instructions of the machine to the tick counter (the handler is
@@ -1386,7 +1403,7 @@ impl ProgressTracker {
             h.since_last = h.since_last.saturating_add(1);
             if h.since_last >= h.interval {
                 h.since_last = 0;
-                if catch_infallible_callback_panic("progress_handler", || (h.callback)())? {
+                if catch_infallible_callback_panic("progress_handler", || (h.callback)(&mut crate::hook_call::NoScopedSql))? {
                     return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
                 }
             }
@@ -1402,12 +1419,6 @@ impl ProgressTracker {
     }
 
     /// `db->xProgress(db->pProgressArg)`: `true` asks for an interrupt.
-    pub fn invoke(&mut self) -> Result<bool> {
-        match &mut self.handler {
-            Some(h) => catch_infallible_callback_panic("progress_handler", || (h.callback)()),
-            None => Ok(false),
-        }
-    }
 
     /// Batch-records `ticks` logical steps when no progress handler is installed.
     #[inline(always)]
@@ -1435,8 +1446,23 @@ pub struct UpdateHookEvent {
 /// Callback invoked after each physical row `INSERT`, `UPDATE`, or `DELETE` on a rowid table (`sqlite3_update_hook`).
 pub type UpdateHookCallback = Box<dyn FnMut(RowMutationOp, &str, &str, i64) + Send>;
 
+/// The update hook as the connection stores it: it gets the connection's SQL session.
+pub type ScopedUpdateHookCallback =
+    Arc<dyn Fn(&mut dyn crate::ScopedScalarSql, RowMutationOp, &str, &str, i64) + Send + Sync>;
+
+/// The pre-update hook as the connection stores it: it gets the connection's SQL session.
+pub type ScopedPreUpdateCallback =
+    Arc<dyn Fn(&mut dyn crate::ScopedScalarSql, &sqliters_types::PreUpdate, i32, &str, &str, i64, i64) + Send + Sync>;
+
 /// Callback invoked when a top-level SQL statement begins execution (`sqlite3_trace_v2` / `SQLITE_TRACE_STMT`).
 pub type TraceHookCallback = Box<dyn FnMut(&str) + Send>;
+
+/// The trace/profile callbacks as the connection stores them: they get the connection's SQL
+/// session (C calls them under `db->mutex` with `db` usable) and are shared (see
+/// [`ScopedCommitHookCallback`]).
+pub type ScopedTraceHookCallback = Arc<dyn Fn(&mut dyn crate::ScopedScalarSql, &str) + Send + Sync>;
+pub type ScopedTraceV2Callback = Arc<dyn Fn(&mut dyn crate::ScopedScalarSql, TraceV2Event<'_>) + Send + Sync>;
+pub type ScopedProfileCallback = Arc<dyn Fn(&mut dyn crate::ScopedScalarSql, &str, i64) + Send + Sync>;
 
 /// `SQLITE_TRACE_STMT` / `SQLITE_TRACE_PROFILE` / `SQLITE_TRACE_ROW` / `SQLITE_TRACE_CLOSE`.
 pub const TRACE_STMT: u32 = 0x01;
@@ -1470,11 +1496,20 @@ pub enum TraceV2Event<'a> {
 /// The `sqlite3_trace_v2` callback.
 pub type TraceV2Callback = Box<dyn FnMut(TraceV2Event<'_>) + Send>;
 
+/// The commit hook as the connection stores it: it gets the connection's SQL session, as C's
+/// `xCommitCallback(pArg)` runs under the recursive `db->mutex` and may use `db`. It is shared
+/// (`Arc`, `Fn`): C may call a hook again from inside itself (a statement it runs fires it) and
+/// a call that is running when the hook is replaced finishes with the old one.
+pub type ScopedCommitHookCallback = Arc<dyn Fn(&mut dyn crate::ScopedScalarSql) -> bool + Send + Sync>;
+
+/// The rollback hook as the connection stores it (see [`ScopedCommitHookCallback`]).
+pub type ScopedRollbackHookCallback = Arc<dyn Fn(&mut dyn crate::ScopedScalarSql) + Send + Sync>;
+
 /// Connection-level `vdbeCommit` and rollback hook state (`sqlite3_commit_hook` + `sqlite3_rollback_hook` + Phase 7 virtual table stubs).
 #[derive(Default)]
 pub struct CommitCoordinatorHooks {
-    commit_hook: Option<CommitHookCallback>,
-    rollback_hook: Option<RollbackHookCallback>,
+    commit_hook: Option<ScopedCommitHookCallback>,
+    rollback_hook: Option<ScopedRollbackHookCallback>,
 }
 
 impl std::fmt::Debug for CommitCoordinatorHooks {
@@ -1489,11 +1524,27 @@ impl std::fmt::Debug for CommitCoordinatorHooks {
 impl CommitCoordinatorHooks {
     /// Sets or clears the connection commit hook (`sqlite3_commit_hook`).
     pub fn set_commit_hook(&mut self, hook: Option<CommitHookCallback>) {
+        self.set_scoped_commit_hook(hook.map(|h| -> ScopedCommitHookCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))())
+        }));
+    }
+
+    /// `set_commit_hook` for a hook that uses the connection.
+    pub fn set_scoped_commit_hook(&mut self, hook: Option<ScopedCommitHookCallback>) {
         self.commit_hook = hook;
     }
 
     /// Sets or clears the connection rollback hook (`sqlite3_rollback_hook`).
     pub fn set_rollback_hook(&mut self, hook: Option<RollbackHookCallback>) {
+        self.set_scoped_rollback_hook(hook.map(|h| -> ScopedRollbackHookCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))())
+        }));
+    }
+
+    /// `set_rollback_hook` for a hook that uses the connection.
+    pub fn set_scoped_rollback_hook(&mut self, hook: Option<ScopedRollbackHookCallback>) {
         self.rollback_hook = hook;
     }
 
@@ -1503,42 +1554,18 @@ impl CommitCoordinatorHooks {
         self.rollback_hook.is_some()
     }
 
-    /// Invokes any registered `sqlite3_rollback_hook` inside `std::panic::catch_unwind`.
-    pub fn invoke_rollback_hook(&mut self) -> Result<()> {
-        if let Some(ref mut cb) = self.rollback_hook {
-            catch_infallible_callback_panic("rollback_hook", cb)?;
-        }
-        Ok(())
+    pub(crate) fn commit_hook(&self) -> Option<ScopedCommitHookCallback> {
+        self.commit_hook.clone()
+    }
+
+    pub(crate) fn rollback_hook(&self) -> Option<ScopedRollbackHookCallback> {
+        self.rollback_hook.clone()
     }
 
     /// Step 2 of `vdbeCommit`: runs `xSync` across active virtual tables before `nTrans` counting
     /// and exclusive lock acquisition (Phase 2 no-op; Phase 7 virtual tables plug in here).
     #[inline]
     pub fn vtab_sync_all(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Step 4 of `vdbeCommit`: invokes any registered `sqlite3_commit_hook` when `need_xcommit` is
-    /// true; returning `true` or panicking aborts commit with `SQLITE_CONSTRAINT_COMMITHOOK`.
-    pub fn invoke_commit_hook(&mut self) -> Result<()> {
-        if let Some(ref mut cb) = self.commit_hook {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb)) {
-                Ok(true) => {
-                    return Err(SqliteError::with_extended(
-                        extended::SQLITE_CONSTRAINT_COMMITHOOK,
-                        "constraint failed",
-                    ));
-                }
-                Err(payload) => {
-                    let msg = panic_payload_message(payload.as_ref());
-                    return Err(SqliteError::with_extended(
-                        extended::SQLITE_CONSTRAINT_COMMITHOOK,
-                        format!("commit_hook callback panicked: {msg}"),
-                    ));
-                }
-                Ok(false) => {}
-            }
-        }
         Ok(())
     }
 
@@ -1571,12 +1598,6 @@ impl ExecutionContext<'_> {
     #[inline]
     pub fn vtab_sync_all(&mut self, hooks: &mut CommitCoordinatorHooks) -> Result<()> {
         hooks.vtab_sync_all()
-    }
-
-    /// Phase 2 `vdbeCommit` Step 4 (`xCommitCallback`).
-    #[inline]
-    pub fn invoke_commit_hook(&mut self, hooks: &mut CommitCoordinatorHooks) -> Result<()> {
-        hooks.invoke_commit_hook()
     }
 
     /// Phase 2 `vdbeCommit` Step 6 (`sqlite3VtabCommit`).
@@ -1989,9 +2010,11 @@ pub struct MutationContext {
 pub struct MutationPipeline {
     trace_enabled: bool,
     events: Vec<MutationContext>,
-    update_hook: Option<UpdateHookCallback>,
+    update_hook: Option<ScopedUpdateHookCallback>,
     /// `db->xPreUpdateCallback` (SQLITE_ENABLE_PREUPDATE_HOOK)
-    preupdate_hook: Option<sqliters_types::PreUpdateCallback>,
+    preupdate_hook: Option<ScopedPreUpdateCallback>,
+    /// The pre-update hook is running (`db->pPreUpdate!=0`).
+    pub(crate) preupdate_running: bool,
 }
 
 impl std::fmt::Debug for MutationPipeline {
@@ -2013,11 +2036,37 @@ impl MutationPipeline {
 
     /// Sets or clears the connection `update_hook` (`sqlite3_update_hook`).
     pub fn set_update_hook(&mut self, hook: Option<UpdateHookCallback>) {
+        self.set_scoped_update_hook(hook.map(|h| -> ScopedUpdateHookCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_, op, db, tbl, rowid| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(op, db, tbl, rowid))
+        }));
+    }
+
+    /// [`Self::set_update_hook`] for a hook that uses the connection.
+    pub fn set_scoped_update_hook(&mut self, hook: Option<ScopedUpdateHookCallback>) {
         self.update_hook = hook;
+    }
+
+    pub(crate) fn update_hook(&self) -> Option<ScopedUpdateHookCallback> {
+        self.update_hook.clone()
+    }
+
+    pub(crate) fn preupdate_hook(&self) -> Option<ScopedPreUpdateCallback> {
+        self.preupdate_hook.clone()
     }
 
     /// `sqlite3_preupdate_hook()` (main.c:2447): sets or clears the pre-update callback.
     pub fn set_preupdate_hook(&mut self, hook: Option<sqliters_types::PreUpdateCallback>) {
+        self.set_scoped_preupdate_hook(hook.map(|h| -> ScopedPreUpdateCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_, pu, op, db, tbl, k1, k2| {
+                (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(pu, op, db, tbl, k1, k2)
+            })
+        }));
+    }
+
+    /// [`Self::set_preupdate_hook`] for a hook that uses the connection.
+    pub fn set_scoped_preupdate_hook(&mut self, hook: Option<ScopedPreUpdateCallback>) {
         self.preupdate_hook = hook;
     }
 
@@ -2025,14 +2074,6 @@ impl MutationPipeline {
     #[inline]
     pub fn has_preupdate_hook(&self) -> bool {
         self.preupdate_hook.is_some()
-    }
-
-    /// `db->xPreUpdateCallback(db->pPreUpdateArg, db, op, zDb, zTbl, iKey1, iKey2)`
-    pub fn invoke_preupdate_hook(&mut self, db_name: &str, table: &str, pu: &sqliters_types::PreUpdate) -> Result<()> {
-        if let Some(cb) = self.preupdate_hook.as_mut() {
-            catch_infallible_callback_panic("preupdate_hook", || cb(pu, pu.op, db_name, table, pu.key1, pu.key2))?;
-        }
-        Ok(())
     }
 
     /// Returns `true` if a connection `update_hook` is currently registered.
@@ -2084,56 +2125,5 @@ impl MutationPipeline {
         if self.trace_enabled {
             self.events.push(ctx);
         }
-    }
-
-    /// `db->xUpdateCallback(db->pUpdateArg, op, zDb, zTbl, iRowid)`, called by the port of
-    /// C's virtual machine (`OP_Insert`, `OP_Delete`).
-    pub fn invoke_update_hook(&mut self, op: RowMutationOp, db_name: &str, table: &str, rowid: i64) -> Result<()> {
-        if let Some(cb) = self.update_hook.as_mut() {
-            catch_infallible_callback_panic("update_hook", || cb(op, db_name, table, rowid))?;
-        }
-        Ok(())
-    }
-
-    /// Dispatches a completed physical row mutation, recording trace metadata and invoking any
-    /// registered `sqlite3_update_hook` when `ctx.emit_update_hook` is true.
-    pub fn dispatch_with_db_name(&mut self, ctx: MutationContext, db_name: &str) -> Result<()> {
-        let emit_hook = ctx.emit_update_hook;
-        let op_and_rowid = if emit_hook && self.update_hook.is_some() {
-            match ctx.origin {
-                MutationOrigin::TopLevelInsert => ctx
-                    .new_row
-                    .as_ref()
-                    .map(|r| (RowMutationOp::Insert, r.rowid)),
-                MutationOrigin::TopLevelUpdate
-                | MutationOrigin::UpsertDoUpdate
-                | MutationOrigin::FkActionUpdate => ctx
-                    .new_row
-                    .as_ref()
-                    .map(|r| (RowMutationOp::Update, r.rowid)),
-                MutationOrigin::TopLevelDelete
-                | MutationOrigin::FkCascadeDelete
-                | MutationOrigin::ReplaceConflictDelete => ctx
-                    .old_row
-                    .as_ref()
-                    .map(|r| (RowMutationOp::Delete, r.rowid)),
-            }
-        } else {
-            None
-        };
-        let table_name = if op_and_rowid.is_some() {
-            Some(ctx.table_name.clone())
-        } else {
-            None
-        };
-        if self.trace_enabled {
-            self.events.push(ctx);
-        }
-        if let (Some((op, rowid)), Some(tbl_name), Some(cb)) =
-            (op_and_rowid, table_name, self.update_hook.as_mut())
-        {
-            catch_infallible_callback_panic("update_hook", || cb(op, db_name, &tbl_name, rowid))?;
-        }
-        Ok(())
     }
 }

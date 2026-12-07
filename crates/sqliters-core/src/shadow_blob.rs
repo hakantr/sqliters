@@ -29,18 +29,18 @@ struct BlobTarget {
 /// reload changes it (C: the handle's statement expires, sqlite3ExpirePreparedStatements()).
 #[inline]
 fn open_stamp(ctx: &ExecContext<'_>, db_id: DatabaseId, col_idx: usize, write: bool) -> u64 {
-    let Some(slot) = ctx.db_set.slot(db_id) else {
+    let Some(slot) = ctx.inner.db_set.slot(db_id) else {
         return 0;
     };
     let sc = &slot.schema;
-    let mut h = (*ctx.schema_generation).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut h = (ctx.inner.schema_generation).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= u64::from(sc.schema_cookie).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h = h.rotate_left(17) ^ (sc.tables.len() as u64);
     h = h.rotate_left(13) ^ (sc.indexes.len() as u64);
     h = h.rotate_left(7) ^ slot.schema_instance_id.0;
     h = h.rotate_left(5) ^ (db_id.index() as u64) ^ ((col_idx as u64) << 8);
-    h ^= (u64::from(*ctx.foreign_keys) << 40)
-        ^ (u64::from(*ctx.writable_schema) << 41)
+    h ^= (u64::from(ctx.inner.foreign_keys) << 40)
+        ^ (u64::from(ctx.inner.writable_schema) << 41)
         ^ (u64::from(write) << 42);
     h | 1
 }
@@ -61,7 +61,7 @@ fn blob_open(
         let db_id = DatabaseId((hint.slot >> 24) as usize);
         let t_idx = (hint.slot & 0x00FF_FFFF) as usize;
         if hint.stamp == open_stamp(ctx, db_id, col_idx, write)
-            && let Some(slot) = ctx.db_set.slot(db_id)
+            && let Some(slot) = ctx.inner.db_set.slot(db_id)
             && slot.schema.loaded
             && let Some(tbl) = slot.schema.tables.get(t_idx)
         {
@@ -70,7 +70,7 @@ fn blob_open(
     }
     // sqlite3LocateTable(): "no such table: db.tbl", a view, a virtual table
     let qname = QualifiedName::qualified(db_name.to_owned(), table.to_owned());
-    let (db_id, tbl) = match ctx.db_set.find_relation_in_set(&qname)? {
+    let (db_id, tbl) = match ctx.inner.db_set.find_relation_in_set(&qname)? {
         Some((_, ResolvedRelation::View(_))) => {
             return Err(SqliteError::new(ErrorCode::Error, format!("cannot open view: {table}")));
         }
@@ -101,18 +101,18 @@ fn blob_open(
         // catalog needs writable_schema, a column of a foreign key or an index cannot be
         // written (the key would not follow)
         let is_slot_readonly = ctx
-            .db_set
+            .inner.db_set
             .slot(db_id)
             .and_then(|s| s.btree.as_ref())
             .is_some_and(|bt| bt.pager().is_readonly());
         if (ctx.is_connection_readonly && db_id != DatabaseId::TEMP) || is_slot_readonly {
             return Err(SqliteError::new(ErrorCode::ReadOnly, "attempt to write a readonly database"));
         }
-        if crate::DatabaseSet::is_catalog_table_in_db(db_id, &tbl.name) && !*ctx.writable_schema {
+        if crate::DatabaseSet::is_catalog_table_in_db(db_id, &tbl.name) && !ctx.inner.writable_schema {
             return Err(SqliteError::new(ErrorCode::Error, format!("table {} may not be modified", tbl.name)));
         }
         let mut z_fault: Option<&'static str> = None;
-        if *ctx.foreign_keys
+        if ctx.inner.foreign_keys
             && tbl.foreign_keys.iter().any(|fk| {
                 fk.from_cols.contains(&col_idx)
                     || fk.from_col_names.iter().any(|fc| fc.eq_ignore_ascii_case(&col.name))
@@ -120,7 +120,7 @@ fn blob_open(
         {
             z_fault = Some("foreign key");
         }
-        let indexed = ctx.db_set.slot(db_id).is_some_and(|slot| {
+        let indexed = ctx.inner.db_set.slot(db_id).is_some_and(|slot| {
             slot.schema
                 .indexes_for_table(&tbl.name)
                 .iter()
@@ -133,7 +133,7 @@ fn blob_open(
             return Err(SqliteError::new(ErrorCode::Error, format!("cannot open {fault} column for writing")));
         }
     }
-    let slot = ctx.db_set.slot(db_id).ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+    let slot = ctx.inner.db_set.slot(db_id).ok_or_else(|| SqliteError::misuse("database slot closed"))?;
     let t_idx = slot.schema.tables.iter().position(|t| t.name.eq_ignore_ascii_case(&tbl.name));
     let root_pgno =
         if crate::DatabaseSet::is_catalog_table_in_db(db_id, &tbl.name) { 1 } else { tbl.root_pgno };
@@ -156,7 +156,7 @@ fn begin_read(ctx: &mut ExecContext<'_>, db_id: DatabaseId) -> Result<()> {
     let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
     if (ctx.stmt_tx.read_db_mask & bit) == 0
         || ctx
-            .db_set
+            .inner.db_set
             .slot(db_id)
             .and_then(|s| s.btree.as_ref())
             .is_none_or(|bt| bt.transaction_state() == TransactionState::Open)
@@ -172,7 +172,7 @@ fn begin_write(ctx: &mut ExecContext<'_>, db_id: DatabaseId) -> Result<()> {
     let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
     if (ctx.stmt_tx.touched_write_mask & bit) != 0
         && ctx
-            .db_set
+            .inner.db_set
             .slot(db_id)
             .and_then(|s| s.btree.as_ref())
             .is_some_and(|bt| bt.transaction_state() == TransactionState::Write)
@@ -198,7 +198,7 @@ pub(crate) fn shadow_blob_get(
     out.clear();
     let target = blob_open(ctx, db_name, table, col_idx, false, hint)?;
     begin_read(ctx, target.db_id)?;
-    let Some(bt) = ctx.db_set.slot_mut(target.db_id).and_then(|s| s.btree.as_mut()) else {
+    let Some(bt) = ctx.inner.db_set.slot_mut(target.db_id).and_then(|s| s.btree.as_mut()) else {
         return Ok(false);
     };
     let found = bt.with_table_row_payload(target.root_pgno, rowid, |payload| {
@@ -227,7 +227,7 @@ pub(crate) fn shadow_blob_read(
 ) -> Result<ShadowBlobRead> {
     let target = blob_open(ctx, db_name, table, col_idx, false, hint)?;
     begin_read(ctx, target.db_id)?;
-    let Some(bt) = ctx.db_set.slot_mut(target.db_id).and_then(|s| s.btree.as_mut()) else {
+    let Some(bt) = ctx.inner.db_set.slot_mut(target.db_id).and_then(|s| s.btree.as_mut()) else {
         return Ok(ShadowBlobRead::NoRow);
     };
     let res = bt.with_table_row_payload(target.root_pgno, rowid, |payload| {
@@ -262,7 +262,7 @@ pub(crate) fn shadow_blob_write(
 ) -> Result<bool> {
     let target = blob_open(ctx, db_name, table, col_idx, true, hint)?;
     begin_write(ctx, target.db_id)?;
-    let Some(bt) = ctx.db_set.slot_mut(target.db_id).and_then(|s| s.btree.as_mut()) else {
+    let Some(bt) = ctx.inner.db_set.slot_mut(target.db_id).and_then(|s| s.btree.as_mut()) else {
         return Err(SqliteError::new(ErrorCode::Error, "database is not open"));
     };
     let Some((col_off, live_len)) = bt.inspect_table_row_column(target.root_pgno, rowid, col_idx)? else {
@@ -273,8 +273,8 @@ pub(crate) fn shadow_blob_write(
     }
     bt.write_table_payload_slice(target.root_pgno, rowid, col_off + offset, data)?;
     // (an open user handle on the row: its statement is expired by the write)
-    if !ctx.db_set.open_blobs().is_empty() {
-        ctx.db_set.expire_blobs_for_row(target.inst_id, table, rowid);
+    if !ctx.inner.db_set.open_blobs().is_empty() {
+        ctx.inner.db_set.expire_blobs_for_row(target.inst_id, table, rowid);
     }
     Ok(true)
 }

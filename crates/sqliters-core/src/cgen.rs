@@ -1451,12 +1451,12 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         authorizer: None,
-        functions: ctx.current_functions,
-        collations: ctx.collations,
-        db_set: ctx.db_set,
+        functions: &ctx.inner.functions,
+        collations: &ctx.inner.collations,
+        db_set: &ctx.inner.db_set,
         busy_timeout: None,
-        wal_autocheckpoint: *ctx.wal_autocheckpoint_threshold,
-        default_locking_mode: i64::from(*ctx.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        wal_autocheckpoint: ctx.inner.wal_autocheckpoint_threshold,
+        default_locking_mode: i64::from(ctx.inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
@@ -1467,8 +1467,8 @@ pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql
     };
     let mut db = Db::new(&host);
     db.enc = ctx.encoding() as u8;
-    db.flags ^= ctx.db_set.c_flags_toggled();
-    db.a_db = database_infos(ctx.db_set);
+    db.flags ^= ctx.inner.db_set.c_flags_toggled();
+    db.a_db = database_infos(&ctx.inner.db_set);
     let PrepareResult::Program(program) = sqliters_codegen::prepare(db, sql) else { return None; };
     let unsupported = if program.read_only {
         sqliters_vdbe::vdbe::unsupported_reason(&program)
@@ -1492,15 +1492,15 @@ pub(crate) fn prepare_nested_pragma_program_with(
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
         authorizer: None,
-        functions: ctx.current_functions,
-        collations: ctx.collations,
-        db_set: ctx.db_set,
-        busy_timeout: match *ctx.busy_policy {
+        functions: &ctx.inner.functions,
+        collations: &ctx.inner.collations,
+        db_set: &ctx.inner.db_set,
+        busy_timeout: match ctx.inner.busy_policy {
             crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
             _ => Some(0),
         },
-        wal_autocheckpoint: *ctx.wal_autocheckpoint_threshold,
-        default_locking_mode: i64::from(*ctx.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        wal_autocheckpoint: ctx.inner.wal_autocheckpoint_threshold,
+        default_locking_mode: i64::from(ctx.inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
         suppress_vtab_callbacks: !connect_vtabs,
@@ -1511,7 +1511,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
     };
     let mut db = Db::new(&host);
     db.enc = ctx.encoding() as u8;
-    db.flags ^= ctx.db_set.c_flags_toggled();
+    db.flags ^= ctx.inner.db_set.c_flags_toggled();
     // (the connection state `make_db` gives the generator, from the execution context)
     {
         use sqliters_codegen::consts::{
@@ -1522,41 +1522,41 @@ pub(crate) fn prepare_nested_pragma_program_with(
         let set = |flags: &mut u64, bit: u64, on: bool| {
             if on { *flags |= bit } else { *flags &= !bit }
         };
-        set(&mut db.flags, SQLITE_ForeignKeys, *ctx.foreign_keys);
-        set(&mut db.flags, SQLITE_RecTriggers, *ctx.recursive_triggers);
-        set(&mut db.flags, SQLITE_CountRows, *ctx.count_changes);
-        set(&mut db.flags, SQLITE_LegacyAlter, *ctx.legacy_alter_table);
-        set(&mut db.flags, SQLITE_TrustedSchema, ctx.db_set.trusted_schema());
-        set(&mut db.flags, SQLITE_Defensive, ctx.db_set.defensive());
-        set(&mut db.flags, SQLITE_CellSizeCk, ctx.db_set.cell_size_check());
-        set(&mut db.flags, SQLITE_CacheSpill, ctx.db_set.cache_spill);
-        let ws = ctx.db_set.writable_schema_flag();
+        set(&mut db.flags, SQLITE_ForeignKeys, ctx.inner.foreign_keys);
+        set(&mut db.flags, SQLITE_RecTriggers, ctx.inner.recursive_triggers);
+        set(&mut db.flags, SQLITE_CountRows, ctx.inner.count_changes);
+        set(&mut db.flags, SQLITE_LegacyAlter, ctx.inner.legacy_alter_table);
+        set(&mut db.flags, SQLITE_TrustedSchema, ctx.inner.db_set.trusted_schema());
+        set(&mut db.flags, SQLITE_Defensive, ctx.inner.db_set.defensive());
+        set(&mut db.flags, SQLITE_CellSizeCk, ctx.inner.db_set.cell_size_check());
+        set(&mut db.flags, SQLITE_CacheSpill, ctx.inner.db_set.cache_spill);
+        let ws = ctx.inner.db_set.writable_schema_flag();
         set(&mut db.flags, SQLITE_WriteSchema | SQLITE_NoSchemaError, ws);
     }
-    db.auto_commit = !(*ctx.explicit_tx || *ctx.implicit_savepoint_tx);
-    db.n_analysis_limit = ctx.db_set.analysis_limit();
+    db.auto_commit = !(ctx.inner.explicit_tx || ctx.inner.implicit_savepoint_tx);
+    db.n_analysis_limit = ctx.inner.db_set.analysis_limit();
     {
         use sqliters_codegen::consts::{
             SQLITE_EnableTrigger, SQLITE_EnableView, SQLITE_LIMIT_COLUMN,
             SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG, SQLITE_LIMIT_TRIGGER_DEPTH,
             SQLITE_LIMIT_TRIGGER_STEPS, SQLITE_LIMIT_WORKER_THREADS,
         };
-        if ctx.db_set.enable_view() { db.flags |= SQLITE_EnableView } else { db.flags &= !SQLITE_EnableView }
-        if ctx.db_set.enable_trigger() { db.flags |= SQLITE_EnableTrigger } else { db.flags &= !SQLITE_EnableTrigger }
+        if ctx.inner.db_set.enable_view() { db.flags |= SQLITE_EnableView } else { db.flags &= !SQLITE_EnableView }
+        if ctx.inner.db_set.enable_trigger() { db.flags |= SQLITE_EnableTrigger } else { db.flags &= !SQLITE_EnableTrigger }
         let clamp = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
-        db.a_limit[SQLITE_LIMIT_COLUMN as usize] = clamp(ctx.db_set.column_limit());
-        db.a_limit[SQLITE_LIMIT_EXPR_DEPTH as usize] = clamp(ctx.db_set.expr_depth_limit());
-        db.a_limit[SQLITE_LIMIT_FUNCTION_ARG as usize] = clamp(ctx.db_set.function_arg_limit());
-        db.a_limit[SQLITE_LIMIT_TRIGGER_DEPTH as usize] = clamp(ctx.db_set.trigger_depth_limit());
-        db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = clamp(ctx.db_set.trigger_steps_limit());
-        db.a_limit[SQLITE_LIMIT_WORKER_THREADS as usize] = ctx.db_set.worker_threads_limit;
-        fill_c_limits(&mut db, &ctx.db_set, ctx.runtime.effective_length_limit());
+        db.a_limit[SQLITE_LIMIT_COLUMN as usize] = clamp(ctx.inner.db_set.column_limit());
+        db.a_limit[SQLITE_LIMIT_EXPR_DEPTH as usize] = clamp(ctx.inner.db_set.expr_depth_limit());
+        db.a_limit[SQLITE_LIMIT_FUNCTION_ARG as usize] = clamp(ctx.inner.db_set.function_arg_limit());
+        db.a_limit[SQLITE_LIMIT_TRIGGER_DEPTH as usize] = clamp(ctx.inner.db_set.trigger_depth_limit());
+        db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = clamp(ctx.inner.db_set.trigger_steps_limit());
+        db.a_limit[SQLITE_LIMIT_WORKER_THREADS as usize] = ctx.inner.db_set.worker_threads_limit;
+        fill_c_limits(&mut db, &ctx.inner.db_set, ctx.inner.runtime.effective_length_limit());
     }
-    db.x_auth = ctx.authorizer.is_some();
-    db.x_preupdate_callback = ctx.mutation_pipeline.has_preupdate_hook();
-    db.case_sensitive_like = ctx.db_set.c_case_sensitive_like();
-    db.encoding_fixed = ctx.db_set.c_encoding_fixed();
-    db.a_db = database_infos(ctx.db_set);
+    db.x_auth = ctx.inner.authorizer.is_some();
+    db.x_preupdate_callback = ctx.inner.mutation_pipeline.has_preupdate_hook();
+    db.case_sensitive_like = ctx.inner.db_set.c_case_sensitive_like();
+    db.encoding_fixed = ctx.inner.db_set.c_encoding_fixed();
+    db.a_db = database_infos(&ctx.inner.db_set);
     let result = sqliters_codegen::prepare(db, sql);
     // (a nested prepare leaves no PRAGMA effect behind)
     let _ = take_c_pragma_effects();
@@ -1611,19 +1611,19 @@ impl<'s> DbState<'s> {
 
     pub(crate) fn of_ctx(ctx: &'s crate::exec_ctx::ExecContext<'_>) -> Self {
         DbState {
-            db_set: ctx.db_set,
+            db_set: &ctx.inner.db_set,
             opt_mask: 0,
             err_byte_offset: -1,
-            auto_commit: !(*ctx.explicit_tx || *ctx.implicit_savepoint_tx),
+            auto_commit: !(ctx.inner.explicit_tx || ctx.inner.implicit_savepoint_tx),
             encoding: ctx.encoding(),
-            foreign_keys: *ctx.foreign_keys,
-            recursive_triggers: *ctx.recursive_triggers,
-            count_changes: *ctx.count_changes,
-            legacy_alter_table: *ctx.legacy_alter_table,
-            has_authorizer: ctx.authorizer.is_some(),
-            has_preupdate: ctx.mutation_pipeline.has_preupdate_hook(),
-            authorizer: Some(&*ctx.authorizer),
-            length_limit: ctx.runtime.effective_length_limit(),
+            foreign_keys: ctx.inner.foreign_keys,
+            recursive_triggers: ctx.inner.recursive_triggers,
+            count_changes: ctx.inner.count_changes,
+            legacy_alter_table: ctx.inner.legacy_alter_table,
+            has_authorizer: ctx.inner.authorizer.is_some(),
+            has_preupdate: ctx.inner.mutation_pipeline.has_preupdate_hook(),
+            authorizer: Some(&ctx.inner.authorizer),
+            length_limit: ctx.inner.runtime.effective_length_limit(),
             n_sql_exec: ctx.stmt_tx.n_sql_exec,
         }
     }

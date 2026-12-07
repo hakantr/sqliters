@@ -52,6 +52,7 @@ pub use sqliters_vfs as vfs;
 #[doc(hidden)]
 pub use sqliters_core::TestBlobHandle;
 pub use sqliters_core::{
+    ThreadingMode,
     AuthorizerAction, AuthorizerCallback, AuthorizerResult, AutoVacuumPagesCallback, Backup, BackupStepResult, Blob,
     CloseError, CollationCallback, CollationRegistry, ColumnSchema, CommitHookCallback, Connection,
     ConnectionOpenOptions, DbStatModule, DeclaredVTabSchema, ExecutionContext,

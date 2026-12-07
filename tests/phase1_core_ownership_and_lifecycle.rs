@@ -851,7 +851,10 @@ fn test_group3_entry_gate_reentrancy_interrupt_mirrors_pending_drops_and_poison_
 
     other_stmt.finalize().unwrap();
 
-    // 2. Cross-thread contention (`ErrorCode::Busy`) & cross-thread `pending_drops` handoff:
+    // 2. Cross-thread entry WAITS for the connection (C: `sqlite3_mutex_enter(db->mutex)` at every
+    // API entry, vdbeapi.c:1000, main.c:3458-3463; the C experiment of docs/tasarim/y13-yeniden-
+    // giris.md section 5 gives rc=0 after the wait, never SQLITE_BUSY "connection is busy"). The
+    // handles dropped on the other thread (`sqlite3_finalize`, `sqlite3_blob_close`) wait too.
     let mut stmt_dropped_cross_thread = conn.prepare("SELECT id FROM t ORDER BY id;").unwrap();
     assert!(matches!(
         stmt_dropped_cross_thread.step().unwrap(),
@@ -860,40 +863,38 @@ fn test_group3_entry_gate_reentrancy_interrupt_mirrors_pending_drops_and_poison_
     let blob_dropped_cross_thread = conn.open_test_blob_handle(false).unwrap();
 
     let entered_gate = Arc::new(Barrier::new(2));
-    let release_gate = Arc::new(Barrier::new(2));
     let conn_bg = Arc::clone(&conn);
     let entered_bg = Arc::clone(&entered_gate);
-    let release_bg = Arc::clone(&release_gate);
+    let bg_done = Arc::new(AtomicBool::new(false));
+    let bg_done_bg = Arc::clone(&bg_done);
 
     let bg = thread::spawn(move || {
         entered_bg.wait();
-        // While main thread holds the execution gate, another thread gets `ErrorCode::Busy`!
-        assert_eq!(
-            conn_bg
-                .execute("INSERT INTO t VALUES (30, 'thirty');")
-                .unwrap_err()
-                .code,
-            ErrorCode::Busy
-        );
-        assert_eq!(conn_bg.page_count().unwrap_err().code, ErrorCode::Busy);
-        assert_eq!(
-            conn_bg.prepare("SELECT 1;").unwrap_err().code,
-            ErrorCode::Busy
-        );
-
-        // Dropping handles from Thread 2 while Thread 1 holds the gate enqueues onto `pending_drops`
-        // without blocking and MUST be drained before Thread 1 releases the gate!
+        conn_bg
+            .execute("INSERT INTO t VALUES (30, 'thirty');")
+            .unwrap();
+        assert_eq!(conn_bg.page_count().unwrap() > 0, true);
+        conn_bg.prepare("SELECT 1;").unwrap();
         drop(stmt_dropped_cross_thread);
         drop(blob_dropped_cross_thread);
-        release_bg.wait();
+        bg_done_bg.store(true, Ordering::SeqCst);
     });
 
     conn.with_active_execution_hook_for_testing(|_c| {
         entered_gate.wait();
-        release_gate.wait();
+        thread::sleep(std::time::Duration::from_millis(300));
+        // The other thread is parked on the connection, not finished and not failed.
+        assert!(!bg_done.load(Ordering::SeqCst));
     })
     .unwrap();
     bg.join().unwrap();
+    assert!(bg_done.load(Ordering::SeqCst));
+    assert_eq!(
+        conn.query("SELECT count(*) FROM t WHERE id = 30;", &[])
+            .unwrap()
+            .rows[0][0],
+        Value::Integer(1)
+    );
 
     // Immediately calling `try_close()` (with ZERO extra dummy SQL calls!) MUST succeed because
     // both same-thread and cross-thread `pending_drops` were drained before gate release!
@@ -934,7 +935,7 @@ fn test_group3_entry_gate_reentrancy_interrupt_mirrors_pending_drops_and_poison_
             .unwrap()
             .rows
             .len(),
-        503,
+        504,
     );
     for sql in [
         "SELECT id, val FROM t WHERE val LIKE 'val-%' ORDER BY id;",
@@ -953,7 +954,7 @@ fn test_group3_entry_gate_reentrancy_interrupt_mirrors_pending_drops_and_poison_
             .unwrap()
             .unwrap()
             .get_i64(0),
-        Some(503)
+        Some(504)
     );
 
     // 4. Panic inside execution lease (`catch_unwind`) recovers cleanly without panicking in `Drop`!

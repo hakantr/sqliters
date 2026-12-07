@@ -336,16 +336,17 @@ fn blob_close_refused_does_not_leak() {
     assert_eq!(err.code, ErrorCode::Misuse);
     assert!(conn.try_close().is_ok());
 
-    // Refused because another thread is inside the connection.
+    // Another thread inside the connection: `sqlite3_blob_close` waits for `db->mutex`
+    // (vdbeblob.c:360-376 takes it) and then succeeds; it is not refused with SQLITE_BUSY.
     let conn = Arc::new(Connection::open_in_memory().unwrap());
     conn.execute(
         "CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB); INSERT INTO t VALUES (1, X'CAFE');",
     )
     .unwrap();
     let blob = conn.blob_open("main", "t", "b", 1, true).unwrap();
-    let holder = GateHolder::hold(&conn);
-    assert_eq!(blob.close().unwrap_err().code, ErrorCode::Busy);
-    holder.release();
+    let (res, waited) = run_while_gate_held(&conn, move || blob.close());
+    assert!(waited, "close did not wait for the connection");
+    res.unwrap();
     conn.execute("DROP TABLE t;").unwrap();
     let conn = Arc::try_unwrap(conn).expect("connection still shared");
     assert!(conn.try_close().is_ok());

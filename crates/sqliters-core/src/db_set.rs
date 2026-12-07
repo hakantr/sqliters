@@ -427,11 +427,16 @@ pub struct DatabaseSet {
     pub c_extended_result_codes: bool,
     c_analyzed: Vec<usize>,
     c_encoding_fixed: bool,
+    /// `db->pParse != 0` (prepare.c:733-734, 627-628): a statement is being prepared; the
+    /// nesting depth, since a callback of the prepare can prepare another statement.
+    c_parse_depth: u32,
     /// Number of times C would have run `sqlite3ExpirePreparedStatements(db, 0)` (`OP_Expire`
     /// with P1=0: ANALYZE, DETACH, a flag pragma): a statement of the port of C's virtual
     /// machine that is running then fails with SQLITE_ABORT_ROLLBACK at its next
     /// `OP_OpenRead`.
     c_expire_seq: u64,
+    /// `sqlite3ExpireStmtsUsingSchema(db, iDb, ...)` calls, per database (vdbeaux.c:5407)
+    c_expire_using: [u64; 32],
     c_ddl_rollback_expire_seq: Option<u64>,
     /// sqlite3.nextPagesize, shared by every schema; invalid requests replace older ones.
     pub(crate) next_page_size: i32,
@@ -568,7 +573,9 @@ impl DatabaseSet {
             c_extended_result_codes: false,
             c_analyzed: Vec::new(),
             c_encoding_fixed: false,
+            c_parse_depth: 0,
             c_expire_seq: 0,
+            c_expire_using: [0; 32],
             c_ddl_rollback_expire_seq: None,
             next_page_size: 0,
             next_auto_vacuum: None,
@@ -1006,6 +1013,26 @@ impl DatabaseSet {
     /// `sqlite3ExpirePreparedStatements(db, 0)`.
     pub fn c_expire_all(&mut self) {
         self.c_expire_seq += 1;
+    }
+
+    /// `sqlite3ExpireStmtsUsingSchema(db, iDb, pExcept)` (vdbeaux.c:5407): the statements whose
+    /// `btreeMask` has `iDb` are expired; the caller keeps the statement `pExcept` unexpired.
+    pub fn c_expire_stmts_using_schema(&mut self, i_db: usize) {
+        if let Some(n) = self.c_expire_using.get_mut(i_db) {
+            *n += 1;
+        }
+    }
+
+    /// What changes for a statement with `btreeMask` when it is expired: `c_expire_seq` and the
+    /// `c_expire_stmts_using_schema` counts of its databases.
+    pub fn c_expire_stamp(&self, btree_mask: u32) -> u64 {
+        let mut stamp = self.c_expire_seq;
+        for (i, n) in self.c_expire_using.iter().enumerate() {
+            if btree_mask & (1u32 << i) != 0 {
+                stamp += n;
+            }
+        }
+        stamp
     }
 
     /// See [`Self::c_expire_all`].
@@ -1662,6 +1689,29 @@ impl DatabaseSet {
     #[inline]
     pub(crate) const fn in_cookie_scope(&self) -> bool {
         self.ddl_cookie_depth != 0
+    }
+
+    /// The most subsavepoints any open database's pager holds (the SQL savepoints plus the
+    /// statement journals of the statements running).
+    pub(crate) fn c_parse_active(&self) -> bool {
+        self.c_parse_depth > 0
+    }
+
+    pub(crate) fn c_parse_enter(&mut self) {
+        self.c_parse_depth += 1;
+    }
+
+    pub(crate) fn c_parse_leave(&mut self) {
+        self.c_parse_depth = self.c_parse_depth.saturating_sub(1);
+    }
+
+    pub(crate) fn max_subsavepoint_depth(&self) -> usize {
+        self.slots()
+            .iter()
+            .filter_map(|slot| slot.btree.as_ref())
+            .map(|bt| bt.pager().subsavepoint_depth())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Immutable slice of all slots (`0..nDb`).

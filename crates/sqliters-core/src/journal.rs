@@ -22,9 +22,9 @@ pub(crate) fn can_coordinate_journal_mode(ctx: &ExecContext<'_>, target: Journal
     }
     // WAL entry can stage the first page of each empty named database.
     let allow_empty_wal_entry = target == JournalMode::Wal;
-    let allow_preserved_off = target == JournalMode::Off && ctx.db_set.attached_count() != 0;
+    let allow_preserved_off = target == JournalMode::Off && ctx.inner.db_set.attached_count() != 0;
     let mut has_wal_transition = false;
-    for slot in ctx.db_set.slots() {
+    for slot in ctx.inner.db_set.slots() {
         let Some(bt) = slot.btree.as_ref() else {
             continue;
         };
@@ -64,13 +64,13 @@ pub(crate) fn apply_journal_mode_on_slot(
     target_opt: Option<JournalMode>,
     single_target: bool,
 ) -> Result<JournalMode> {
-    if db_id == DatabaseId::TEMP && !ctx.db_set.is_temp_open() {
+    if db_id == DatabaseId::TEMP && !ctx.inner.db_set.is_temp_open() {
         let enc = ctx.encoding();
-        ctx.db_set.ensure_temp_open(enc, *ctx.writable_schema)?;
+        ctx.inner.db_set.ensure_temp_open(enc, ctx.inner.writable_schema)?;
     }
     {
         let bt = ctx
-            .db_set
+            .inner.db_set
             .slot_mut(db_id)
             .and_then(|s| s.btree.as_mut())
             .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
@@ -79,14 +79,14 @@ pub(crate) fn apply_journal_mode_on_slot(
             && !bt.pager().has_sql_journal_mode_after_busy()
             && bt.pager().db_kind() == DatabaseKind::NamedDisk
         {
-            ctx.busy_policy
+            ctx.inner.busy_policy
                 .retry_btree(bt, |b| b.pager_mut().ensure_header_loaded().map(|_| ()))?;
         }
     }
 
     let Some(target) = target_opt else {
         let cur = ctx
-            .db_set
+            .inner.db_set
             .slot(db_id)
             .and_then(|s| s.btree.as_ref())
             .map_or(JournalMode::Delete, |bt| bt.pager().journal_mode());
@@ -95,7 +95,7 @@ pub(crate) fn apply_journal_mode_on_slot(
 
     if db_id == DatabaseId::TEMP && target == JournalMode::Wal {
         let cur = ctx
-            .db_set
+            .inner.db_set
             .slot(db_id)
             .and_then(|s| s.btree.as_ref())
             .map_or(JournalMode::Delete, |bt| bt.pager().journal_mode());
@@ -103,9 +103,9 @@ pub(crate) fn apply_journal_mode_on_slot(
     }
 
     let disallow_wal_transition = !is_in_autocommit(ctx) || ctx.activity.other_readers > 0;
-    let has_attached = ctx.db_set.attached_count() != 0;
+    let has_attached = ctx.inner.db_set.attached_count() != 0;
     let slot = ctx
-        .db_set
+        .inner.db_set
         .slot_mut(db_id)
         .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
     let instance = slot.schema_instance_id;
@@ -137,7 +137,7 @@ pub(crate) fn apply_journal_mode_on_slot(
     if (single_target || coordinated) && !disallow_wal_transition {
         let (active, staged) = if coordinated {
             let mut cleanup_error = None;
-            let outcome = ctx.busy_policy.retry_btree(bt, |b| {
+            let outcome = ctx.inner.busy_policy.retry_btree(bt, |b| {
                 let pager = b.pager_mut();
                 let result = if pager.page_count() == 0 {
                     // An empty file uses the pager staging path that initializes page one.
@@ -163,11 +163,11 @@ pub(crate) fn apply_journal_mode_on_slot(
         } else if wal_exit && bt.pager().db_kind() == DatabaseKind::NamedDisk
             && bt.pager().locking_mode() == LockingMode::Normal
         {
-            ctx.busy_policy.retry_btree(bt, |b| {
+            ctx.inner.busy_policy.retry_btree(bt, |b| {
                 b.pager_mut().stage_single_target_sql_journal_mode_with_busy_retry(target)
             })??
         } else {
-            ctx.busy_policy
+            ctx.inner.busy_policy
                 .retry_btree(bt, |b| b.pager_mut().stage_single_target_sql_journal_mode(target))?
         };
         if staged {
@@ -177,7 +177,7 @@ pub(crate) fn apply_journal_mode_on_slot(
     } else if readonly_wal_exit {
         bt.set_journal_mode(target)
     } else {
-        ctx.busy_policy
+        ctx.inner.busy_policy
             .retry_btree(bt, |b| b.set_journal_mode(target))
     }
 }
@@ -193,7 +193,7 @@ pub(crate) fn sqlite3_checkpoint(
 ) -> Result<WalCheckpointResult> {
     let all_schemas = i_db.is_none();
     let targets = match i_db {
-        None => 0..ctx.db_set.slot_count(),
+        None => 0..ctx.inner.db_set.slot_count(),
         Some(db_id) => db_id.index()..db_id.index() + 1,
     };
     let mut res = WalCheckpointResult::not_wal();
@@ -204,7 +204,7 @@ pub(crate) fn sqlite3_checkpoint(
         }
         let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
         let bt_state = ctx
-            .db_set
+            .inner.db_set
             .slot(db_id)
             .and_then(|s| s.btree.as_ref())
             .map_or(TransactionState::Open, Btree::transaction_state);
@@ -217,7 +217,7 @@ pub(crate) fn sqlite3_checkpoint(
                 "database table is locked",
             ));
         }
-        let Some(bt) = ctx.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
+        let Some(bt) = ctx.inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
             if all_schemas {
                 continue;
             }
@@ -231,7 +231,7 @@ pub(crate) fn sqlite3_checkpoint(
             // (sqlite3PagerCheckpoint opens the WAL with "PRAGMA table_list"; C's
             // pager has opened the WAL by then even when the read lock is busy, and the
             // checkpoint then meets the same lock: SQLITE_BUSY)
-            match ctx.busy_policy.retry_btree(bt, |b| b.begin_read()) {
+            match ctx.inner.busy_policy.retry_btree(bt, |b| b.begin_read()) {
                 Ok(()) => bt.end_read_if_unused()?,
                 Err(e) if e.code == ErrorCode::Busy => {
                     res.busy = true;
@@ -244,7 +244,7 @@ pub(crate) fn sqlite3_checkpoint(
             WalCheckpointResult::not_wal()
         } else {
             // sqlite3Checkpoint: "if( rc==SQLITE_BUSY ){ bBusy = 1; rc = SQLITE_OK; }"
-            match ctx.busy_policy.checkpoint_btree(bt, mode, &mut busy) {
+            match ctx.inner.busy_policy.checkpoint_btree(bt, mode, &mut busy) {
                 Ok(c) => c,
                 Err(e) if e.extended_code == ErrorCode::Busy as i32 => {
                     res.busy = true;

@@ -11,73 +11,9 @@ use sqliters_types::{ErrorCode, Result, SqliteError, Value};
 use crate::exec_ctx::*;
 
 /// Executes internal sub-SQL on behalf of a [`crate::vtab::CoreVTabHostContext`] callback
-/// within the outer statement's active transaction and statement subsavepoint.
-/// The SQL access an application function gets while the core runs a statement (a Tcl
-/// function that calls `db eval`): C runs the nested statement on the same connection,
-/// inside the transaction of the running one, so it sees what that statement wrote so far.
-/// A SELECT runs through the core's nested query; other statements stay refused.
-pub(crate) struct NestedScopedSql<'a, 'c> {
-    pub(crate) ctx: &'a mut ExecContext<'c>,
-}
-
-/// The parameters of `sql` numbered as sqlite3ExprAssignVarNumber numbers them (`?` the next
-/// number, `?NNN` that number, a name its first number), with the value `bind` gives a name.
-pub(crate) fn scoped_sql_parameters(sql: &str, bind: &mut dyn FnMut(&str) -> Option<Value>) -> Vec<Value> {
-    let Ok(tokens) = sqliters_syntax::tokenize(sql) else { return Vec::new() };
-    let mut names: Vec<(usize, String)> = Vec::new();
-    let mut n_var = 0usize;
-    for token in tokens.iter().filter(|t| t.kind == sqliters_syntax::TokenKind::Variable) {
-        let text = token.text;
-        if text == "?" {
-            n_var += 1;
-        } else if let Some(number) = text.strip_prefix('?').and_then(|n| n.parse::<usize>().ok()) {
-            n_var = n_var.max(number);
-        } else if !names.iter().any(|(_, name)| name == text) {
-            n_var += 1;
-            names.push((n_var, text.to_owned()));
-        }
-    }
-    let mut params = vec![Value::Null; n_var];
-    for (index, name) in names {
-        if let Some(value) = bind(&name) {
-            params[index - 1] = value;
-        }
-    }
-    params
-}
-
-impl crate::ScopedScalarSql for NestedScopedSql<'_, '_> {
-    fn execute_one(
-        &mut self,
-        sql: &str,
-        _first_row_only: bool,
-        binding: &mut dyn FnMut(&str) -> Option<Value>,
-    ) -> Result<(usize, crate::QueryResult)> {
-        let (stmt, tail) = parse_one(sql)?;
-        let consumed = sql.len() - tail.len();
-        let text = &sql[..consumed];
-        let mut result = crate::QueryResult { column_names: Vec::new(), rows: Vec::new() };
-        match stmt {
-            None => {}
-            Some(Stmt::Select(_)) => {
-                let params = scoped_sql_parameters(text, binding);
-                result.rows = query_internal_vtab_sql(self.ctx, text, &params)?
-                    .into_iter()
-                    .map(crate::Row::new)
-                    .collect();
-            }
-            // (a nested write needs its own statement journal, so that its failure rolls back
-            // only its own changes: not done yet)
-            Some(_) => {
-                return Err(SqliteError::misuse(
-                    "reentrant call into active Connection on the same thread",
-                ));
-            }
-        }
-        Ok((consumed, result))
-    }
-}
-
+/// within the outer statement's active transaction and statement subsavepoint. (The SQL an
+/// application function runs while a statement runs is not here: it is an ordinary
+/// prepare/step on the connection, `ScopedScalarSession`.)
 pub fn execute_internal_vtab_sql(
     ctx: &mut ExecContext<'_>,
     sql: &str,
@@ -112,8 +48,8 @@ pub(crate) fn execute_internal_vtab_sql_counted_mode(
 /// outer statement because C does not take it back when the outer statement fails.
 #[inline]
 pub(crate) fn note_nested_statement_changes(ctx: &mut ExecContext<'_>, n: u64) {
-    ctx.runtime.last_changes = n;
-    ctx.runtime.nested_changes += n;
+    ctx.inner.runtime.last_changes = n;
+    ctx.inner.runtime.nested_changes += n;
 }
 
 /// A module statement the machine runs (F1.10): a query, a row change, the schema statements
@@ -157,8 +93,8 @@ pub(crate) fn execute_internal_vtab_sql_impl(
     counted: bool,
     ordinary_only: bool,
 ) -> Result<usize> {
-    ctx.db_set.vtab_registry_mut().internal_sql_depth += 1;
-    let prepared_functions = std::mem::replace(&mut ctx.functions, ctx.current_functions);
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth += 1;
+    let prepared_functions = ctx.prepared_functions.take();
     // (sqlite3_prepare_v3(..., SQLITE_PREPARE_NO_VTAB): build.c:442, 465 refuse a virtual table
     // in C's generator; the statement runs with the flag too)
     let _no_vtab = ordinary_only.then(|| {
@@ -185,17 +121,17 @@ pub(crate) fn execute_internal_vtab_sql_impl(
         }
     };
     let res = (|| match ctx
-        .db_set
+        .inner.db_set
         .vtab_registry_mut()
         .get_or_parse_single_sub_sql(sql)?
     {
         crate::vtab::CachedSubSql::Empty => Ok(0),
         crate::vtab::CachedSubSql::Single(stmt_arc) => {
             prepare(ctx, &stmt_arc, sql)?;
-            let prev_last_changes = ctx.runtime.last_changes;
-            let prev_total_changes = ctx.runtime.total_changes;
-            let prev_last_rowid = ctx.runtime.last_insert_rowid;
-            ctx.runtime.last_changes = 0;
+            let prev_last_changes = ctx.inner.runtime.last_changes;
+            let prev_total_changes = ctx.inner.runtime.total_changes;
+            let prev_last_rowid = ctx.inner.runtime.last_insert_rowid;
+            ctx.inner.runtime.last_changes = 0;
             // (a query or a row change of the module: C's program on the machine)
             let machine = if is_module_dml_or_query(&stmt_arc) {
                 crate::vdbe_host::run_module_statement(ctx, sql, params)
@@ -204,27 +140,27 @@ pub(crate) fn execute_internal_vtab_sql_impl(
             };
             let run_res = match machine {
                 Some(r) => r.map(|(_, n)| {
-                    ctx.runtime.last_changes = n;
+                    ctx.inner.runtime.last_changes = n;
                     QueryOutput::default()
                 }),
                 None => {
                     Err(module_statement_not_run(&stmt_arc))
                 }
             };
-            let sub_changes = ctx.runtime.last_changes as usize;
-            ctx.runtime.total_changes = prev_total_changes;
+            let sub_changes = ctx.inner.runtime.last_changes as usize;
+            ctx.inner.runtime.total_changes = prev_total_changes;
             if counted {
                 match run_res {
                     Ok(_) => note_nested_statement_changes(ctx, sub_changes as u64),
                     Err(e) => {
-                        ctx.runtime.last_changes = 0;
+                        ctx.inner.runtime.last_changes = 0;
                         return Err(e);
                     }
                 }
                 return Ok(sub_changes);
             }
-            ctx.runtime.last_changes = prev_last_changes;
-            ctx.runtime.last_insert_rowid = prev_last_rowid;
+            ctx.inner.runtime.last_changes = prev_last_changes;
+            ctx.inner.runtime.last_insert_rowid = prev_last_rowid;
             run_res?;
             Ok(sub_changes)
         }
@@ -240,10 +176,10 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                 };
                 let stmt_sql = &sql[sql.len() - rest_before.len()..sql.len() - rest.len()];
                 prepare(ctx, &stmt, stmt_sql)?;
-                let prev_last_changes = ctx.runtime.last_changes;
-                let prev_total_changes = ctx.runtime.total_changes;
-                let prev_last_rowid = ctx.runtime.last_insert_rowid;
-                ctx.runtime.last_changes = 0;
+                let prev_last_changes = ctx.inner.runtime.last_changes;
+                let prev_total_changes = ctx.inner.runtime.total_changes;
+                let prev_last_rowid = ctx.inner.runtime.last_insert_rowid;
+                ctx.inner.runtime.last_changes = 0;
                 // (sqlite3_exec(): each statement of the text is prepared and run on its own,
                 // C's program on the machine)
                 let machine = if is_module_dml_or_query(&stmt) {
@@ -253,26 +189,26 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                 };
                 let run_res = match machine {
                     Some(r) => r.map(|(_, n)| {
-                        ctx.runtime.last_changes = n;
+                        ctx.inner.runtime.last_changes = n;
                         QueryOutput::default()
                     }),
                     None => {
                         Err(module_statement_not_run(&stmt))
                     }
                 };
-                let sub_changes = ctx.runtime.last_changes as usize;
-                ctx.runtime.last_changes = prev_last_changes;
-                ctx.runtime.total_changes = prev_total_changes;
-                ctx.runtime.last_insert_rowid = prev_last_rowid;
+                let sub_changes = ctx.inner.runtime.last_changes as usize;
+                ctx.inner.runtime.last_changes = prev_last_changes;
+                ctx.inner.runtime.total_changes = prev_total_changes;
+                ctx.inner.runtime.last_insert_rowid = prev_last_rowid;
                 run_res?;
                 total_changes += sub_changes;
             }
             Ok(total_changes)
         }
     })();
-    ctx.functions = prepared_functions;
-    ctx.db_set.vtab_registry_mut().internal_sql_depth = ctx
-        .db_set
+    ctx.prepared_functions = prepared_functions;
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth = ctx
+        .inner.db_set
         .vtab_registry()
         .internal_sql_depth
         .saturating_sub(1);
@@ -285,19 +221,19 @@ pub fn query_internal_vtab_sql(
     sql: &str,
     params: &[Value],
 ) -> Result<Vec<Vec<Value>>> {
-    ctx.db_set.vtab_registry_mut().internal_sql_depth += 1;
-    let prepared_functions = std::mem::replace(&mut ctx.functions, ctx.current_functions);
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth += 1;
+    let prepared_functions = ctx.prepared_functions.take();
     let res = (|| {
         // (a statement the module kept: run again, not parsed and prepared again)
-        let prev = (ctx.runtime.last_changes, ctx.runtime.total_changes, ctx.runtime.last_insert_rowid);
+        let prev = (ctx.inner.runtime.last_changes, ctx.inner.runtime.total_changes, ctx.inner.runtime.last_insert_rowid);
         if let Some(kept) = crate::vdbe_host::run_kept_module_statement(ctx, sql, params) {
-            ctx.runtime.last_changes = prev.0;
-            ctx.runtime.total_changes = prev.1;
-            ctx.runtime.last_insert_rowid = prev.2;
+            ctx.inner.runtime.last_changes = prev.0;
+            ctx.inner.runtime.total_changes = prev.1;
+            ctx.inner.runtime.last_insert_rowid = prev.2;
             return kept.map(|(rows, _)| rows);
         }
         let stmt_arc = match ctx
-            .db_set
+            .inner.db_set
             .vtab_registry_mut()
             .get_or_parse_single_sub_sql(sql)?
         {
@@ -317,7 +253,7 @@ pub fn query_internal_vtab_sql(
             // pragmaVtabFilter prepares this statement against the current
             // connection, outside the authorization context of its caller.
             use crate::driver::{AuthorizerAction, AuthorizerResult};
-            let decision = ctx.authorizer.check(
+            let decision = ctx.inner.authorizer.check(
                 AuthorizerAction::Pragma, Some(name), None, None, None,
             )?;
             if decision == AuthorizerResult::Ignore {
@@ -333,9 +269,9 @@ pub fn query_internal_vtab_sql(
         {
             return Ok(rows);
         }
-        let prev_last_changes = ctx.runtime.last_changes;
-        let prev_total_changes = ctx.runtime.total_changes;
-        let prev_last_rowid = ctx.runtime.last_insert_rowid;
+        let prev_last_changes = ctx.inner.runtime.last_changes;
+        let prev_total_changes = ctx.inner.runtime.total_changes;
+        let prev_last_rowid = ctx.inner.runtime.last_insert_rowid;
         // (a query or a row change of the module: C's program on the machine)
         let machine = if is_module_dml_or_query(&stmt_arc) {
             crate::vdbe_host::run_module_statement(ctx, sql, params)
@@ -348,14 +284,14 @@ pub fn query_internal_vtab_sql(
             Some(r) => r.map(|(rows, _)| QueryOutput { column_names: Vec::new(), rows }),
             None => Err(module_statement_not_run(&stmt_arc)),
         };
-        ctx.runtime.last_changes = prev_last_changes;
-        ctx.runtime.total_changes = prev_total_changes;
-        ctx.runtime.last_insert_rowid = prev_last_rowid;
+        ctx.inner.runtime.last_changes = prev_last_changes;
+        ctx.inner.runtime.total_changes = prev_total_changes;
+        ctx.inner.runtime.last_insert_rowid = prev_last_rowid;
         Ok(run_res?.rows)
     })();
-    ctx.functions = prepared_functions;
-    ctx.db_set.vtab_registry_mut().internal_sql_depth = ctx
-        .db_set
+    ctx.prepared_functions = prepared_functions;
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth = ctx
+        .inner.db_set
         .vtab_registry()
         .internal_sql_depth
         .saturating_sub(1);
