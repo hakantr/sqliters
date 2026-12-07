@@ -254,3 +254,51 @@ Kalan 41 session dosyası ref-e3-s2'de C ile eşit. avfs (13/18) ve expert1 (atl
 2. Filtre içinden SQL çalıştıran çağrıda BUSY/MISUSE farkı (çekirdek yeniden girişi, Y-13).
 3. avfs-3.x "unknown error" (session dışı).
 4. sessionbig süresi (Faz 7).
+
+## 7. 4. tur (R+ bellek bütçesi: SessionBuffer ve kalan ayırma noktaları)
+
+### 7.1 Yapılanlar (commit, dal `session`)
+- 1abf53f6 `SessionBuffer {buf, n_alloc, guard}`: C `sessionBufferGrow` (1433-1457), nAlloc 128'den ikiye katlama, `SESSION_MAX_BUFFER_SZ` kırpması; bütün ekleme noktaları (apVal 4307 ve cd.aBuf dahil) bütçeli/hata dönen.
+- 2ce1668b yineleyici 3447, tblhdr 3824 ve 5302.
+- 20601919 Value nesneleri/yükleri 3647/3592, pZeroBlob 1800.
+- 1a8df6d1 sessionTableInfo bloğu 1146 (her çağıran için), apply zTab 5814.
+- e9eef3f6 aUpdateMask 4478, SessionUpdate 4527, aUnique 5464.
+- 26165a5a changegroup/rebaser: 6245/6279/6346, 1006, 6556, 6807, 6859, 7301, 7420, 7427, kalıcı `rec`.
+- 49c96543 SQL metin kurucuları C sırasıyla `append_str/ident/integer/printf` ile (sessionSelectStmt 2905-3011, UpdateFind, DeleteRow, InsertRow, UpdateToUpdate, PrepareDfltStmt 2955, sessionPrepare 2877 hata kopyası).
+- 20161715 `change_finish`: kalıcı `cd.record` SessionBuffer (7698) ve mprintf hata iletileri.
+
+### 7.2 Nokta tablosu (C satırı -> Rust)
+| C | Rust | durum |
+|---|---|---|
+| 1433 sessionBufferGrow | `SessionBuffer::grow` | bağlı |
+| 1146 table info | `session_table_info` | bağlı |
+| 1800 pZeroBlob | `SessionState.zero_blob` | bağlı |
+| 3447 yineleyici | `ChangesetIter::start*` | bağlı |
+| 3592/3647 Value | `session_read_record` ValueGuard | bağlı |
+| 4307 apVal | invert `ap_val` | bağlı |
+| 4478 aUpdateMask / 4527 SessionUpdate | apply.rs `update_find` | bağlı |
+| 5464 aUnique | `update_to_update` | bağlı |
+| 6245/6279/6346 | `session_change_merge` | bağlı |
+| 6556, 6807, 6859, 7301, 7427 | changegroup/rebaser | bağlı |
+| mprintf/prepare | `append_printf`, `mprintf`, `session_prepare` | bağlı; prepare'in kendi ayırmaları çekirdek (kapsam eksik) |
+
+### 7.3 Boşluk kanıtı
+Yöntem: C testfixture kopyasında `test_malloc.c` yamalı (FAULTLOG: her başarısız malloc'ta `backtrace_symbols_fd`), `addr2line -a -i -f` ile çerçeveler çözülür (amalgamation'da session fonksiyonları sqlite3.c içinde, static'ler satır içi). Rust tarafında aynı şey `faultsim_step`te `Backtrace`. Her olayın ilk başarısızlığı gruplanır: A session sahipli ayırma, B1 printf, B2 prepare, B3 step, B4 diğer çekirdek, D yalnız çekirdek. Betikler scratch'te (`ref-e/e4/analyze.py`).
+
+| grup | sf C | sf Rust | sf2 C | sf2 Rust | sf3 C | sf3 Rust |
+|---|---|---|---|---|---|---|
+| A session | 1670 | 820 | 620 | 579 | 226 | 253 |
+| B1 printf | 386 | 0 | 458 | 0 | 188 | 0 |
+| B2 prepare | 2921 | 1293 | 2813 | 223 | 544 | 138 |
+| B3 step | 1354 | 0 | 608 | 0 | 406 | 0 |
+| B4 diğer | 65 | 0 | 70 | 0 | 38 | 0 |
+| D çekirdek | 5996 | 316 | 756 | 28 | 46 | 1 |
+| toplam ilk hata | 12392 | 2429 | 5325 | 830 | 1448 | 392 |
+
+Not: Rust'ta B1 (printf) A grubuna düşer (malloc64 session içinde). Alt test sayıları: C 12432/5347/1467; 3. tur sonrası Rust 2162/616/327; 4. tur sonu sessionfault 2469 (diğerleri raporda).
+Bulgu: kalan fark B2/B3/B4/D, yani çekirdek (prepare, step, pager, VDBE) ayırmaları; session kodunun kendi noktaları bağlı. Çekirdek bütçe kapsamı kapanmadan `bellek-sayi` sapması önerilmez (AGENTS.md: kapsam eksikliği sapma değildir).
+
+### 7.4 Kalan işler
+1. Çekirdek ayırma noktaları (prepare/step/OP_Column Mem, pager) bütçeye bağlanınca sessionfault* yeniden ölçülür.
+2. sessionDiff mprintf zinciri (sessionDiffFindNew vb.) ve sessionStat1Sql ayrıca gözden geçirilmeli.
+3. Doğrulama sonuçları: etiketler `ref-e4-s*` (target/c-ref-runs).
