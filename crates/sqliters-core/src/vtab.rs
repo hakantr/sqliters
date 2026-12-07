@@ -2167,6 +2167,35 @@ pub fn vtab_begin_if_needed(
     Ok(())
 }
 
+/// vtab.c `sqlite3VtabCallCreate` (816-821): the table `xCreate` just added to `db->aVTrans`
+/// is told about the innermost open savepoint (`xSavepoint(iSvpt-1)`, `iSvpt = nStatement +
+/// nSavepoint`), as `sqlite3VtabBegin` does, so a ROLLBACK TO that undoes the CREATE also
+/// invokes its xRollbackTo.
+pub fn vtab_open_savepoint_after_create(
+    ctx: &mut ExecContext<'_>,
+    db_name: &str,
+    table_name: &str,
+) -> Result<()> {
+    let active_sp_depth = ctx.inner.savepoints.len() - vtab_tx_savepoint_offset(ctx)
+        + usize::from(ctx.stmt_tx.stmt_sp_slot.is_some());
+    if active_sp_depth == 0 {
+        return Ok(());
+    }
+    let mut vt = ctx
+        .inner.db_set
+        .vtab_registry_mut()
+        .checkout_vtab_instance(db_name, table_name)?;
+    let res = {
+        let mut host_ctx = CoreVTabHostContext::new(ctx, db_name, table_name);
+        catch_callback_panic("vtab xSavepoint", || vt.savepoint(&mut host_ctx, active_sp_depth - 1))
+            .map_err(vtab_savepoint_hook_error)
+    };
+    ctx.inner.db_set
+        .vtab_registry_mut()
+        .restore_vtab(db_name, table_name, vt);
+    res
+}
+
 /// Performs `VirtualTable::update` on `(db_name, table_name)`.
 pub fn vtab_perform_update(
     ctx: &mut ExecContext<'_>,

@@ -1284,6 +1284,7 @@ fn fts5_shadow_tables_inside_a_transaction() {
     );
 }
 
+/// (The rowid '=' constraint is not omitted - fts5_main.c:75-78, fts5simple-24.1/24.3 - so `rowid=2.5` matches nothing.)
 /// `fts5BestIndexMethod`: idxNum holds the ORDER BY flags, idxStr one item per argument (`M<col>`, `r`, `=`, `<`, `>`); MATCH and rank terms are offered as virtual terms (last conjunct first); UPDATE / DELETE show their scan.
 #[test]
 fn fts5_query_plans_are_the_ones_fts5_best_index_reports() {
@@ -1311,7 +1312,7 @@ fn fts5_query_plans_are_the_ones_fts5_best_index_reports() {
             "SELECT rowid FROM ft WHERE ft MATCH 'hello OR x' AND rowid=2.5;",
             "SELECT rowid FROM ft WHERE ft MATCH 'hello OR x' AND rowid<='1';",
         ],
-        "SCAN ft VIRTUAL TABLE INDEX 0:M2\nSCAN ft VIRTUAL TABLE INDEX 0:M0\nSCAN ft VIRTUAL TABLE INDEX 0:=\nSCAN ft VIRTUAL TABLE INDEX 0:\nSCAN ft VIRTUAL TABLE INDEX 32:M2\nSCAN ft VIRTUAL TABLE INDEX 160:M2\nSCAN ft VIRTUAL TABLE INDEX 192:M2>\nSCAN ft VIRTUAL TABLE INDEX 0:rM2\nSCAN ft VIRTUAL TABLE INDEX 0:><\nSCAN ft VIRTUAL TABLE INDEX 0:=M2\nSCAN ft VIRTUAL TABLE INDEX 0:M2\nSCAN ft VIRTUAL TABLE INDEX 0:=\nSCAN ft VIRTUAL TABLE INDEX 0:=\nSCAN ft VIRTUAL TABLE INDEX 0:M2\n2\n2\n1\n2\n1\n",
+        "SCAN ft VIRTUAL TABLE INDEX 0:M2\nSCAN ft VIRTUAL TABLE INDEX 0:M0\nSCAN ft VIRTUAL TABLE INDEX 0:=\nSCAN ft VIRTUAL TABLE INDEX 0:\nSCAN ft VIRTUAL TABLE INDEX 32:M2\nSCAN ft VIRTUAL TABLE INDEX 160:M2\nSCAN ft VIRTUAL TABLE INDEX 192:M2>\nSCAN ft VIRTUAL TABLE INDEX 0:rM2\nSCAN ft VIRTUAL TABLE INDEX 0:><\nSCAN ft VIRTUAL TABLE INDEX 0:=M2\nSCAN ft VIRTUAL TABLE INDEX 0:M2\nSCAN ft VIRTUAL TABLE INDEX 0:=\nSCAN ft VIRTUAL TABLE INDEX 0:=\nSCAN ft VIRTUAL TABLE INDEX 0:M2\n2\n2\n1\n",
         &[],
     );
 }

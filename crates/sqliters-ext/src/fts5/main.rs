@@ -115,6 +115,9 @@ pub(super) struct CsrCore {
     pub(super) aux_registry: Arc<Fts5AuxRegistry>,
     pub(super) db_name: String,
     pub(super) tbl_name: String,
+    /// The error of the last statement the cursor ran on the connection, `None` once one
+    /// succeeded: what `sqlite3_errcode()` / `sqlite3_errmsg()` report in `fts5AuxResultError`.
+    pub(super) db_error: Option<SqliteError>,
     /// `aColumnSize[]`.
     a_column_size: Vec<i32>,
     pub(super) i_csr_id: i64,
@@ -241,6 +244,7 @@ impl CsrCore {
             aux_registry,
             db_name: String::new(),
             tbl_name: String::new(),
+            db_error: None,
             a_column_size: vec![0; n_col],
             i_csr_id,
             e_plan: 0,
@@ -655,7 +659,8 @@ impl CsrCore {
     fn find_rank_function(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let z_rank = self.z_rank.clone().unwrap_or_else(|| FTS5_DEFAULT_RANK.to_owned());
         if let Some(args) = self.z_rank_args.clone() {
-            let rows = ctx.query_sql(&format!("SELECT {args}"), &[]).map_err(rc_only)?;
+            // fts5_main.c:1221: PERSISTENT|FROM_DDL
+            let rows = ctx.query_sql_flags(&format!("SELECT {args}"), &[], PREPARE_FROM_DDL).map_err(rc_only)?;
             if let Some(r) = rows.into_iter().next() {
                 self.ap_rank_arg = r;
             }
@@ -768,7 +773,8 @@ impl CsrCore {
                     cols.join(", ")
                 );
                 let _lock = cfg.lock_guard();
-                let mut rows = ctx.query_sql(&sql, std::slice::from_ref(rowid))?;
+                // fts5_storage.c:202: SQLITE_PREPARE_PERSISTENT|SQLITE_PREPARE_FROM_DDL (no NO_VTAB for LOOKUP)
+                let mut rows = ctx.query_sql_flags(&sql, std::slice::from_ref(rowid), PREPARE_FROM_DDL)?;
                 Ok(if rows.is_empty() { None } else { Some(rows.swap_remove(0)) })
             }
             _ => {
@@ -881,7 +887,8 @@ impl CsrCore {
         {
             return Ok(rows.into());
         }
-        let rows = ctx.query_sql(&sql, &bounds)?;
+        // fts5_storage.c:202: SCAN_ASC / SCAN_DESC are prepared with FROM_DDL (select.c:6477).
+        let rows = ctx.query_sql_flags(&sql, &bounds, PREPARE_FROM_DDL)?;
         Ok(rows.into())
     }
 
@@ -894,10 +901,9 @@ impl CsrCore {
         idx_str: Option<&str>,
         ap_val: &[Value],
     ) -> Result<()> {
-        // ("int bPrefixInsttoken = pConfig->bPrefixInsttoken;" ... restored at filter_out)
-        let b_prefix_insttoken = self.lock_state().index.config.b_prefix_insttoken;
         let r = self.filter_inner(ctx, idx_num, idx_str, ap_val);
-        self.lock_state().index.config.b_prefix_insttoken = b_prefix_insttoken;
+        // filter_out: pConfig->bInsttokenQuery = 0 (fts5_main.c:1674)
+        self.lock_state().index.config.b_insttoken_query = false;
         self.arg_subtypes.clear();
         sqliters_types::dtrace!(
             "TR|f5q|filter|plan={} desc={} err={} eof={}",
@@ -916,6 +922,10 @@ impl CsrCore {
         idx_str: Option<&str>,
         ap_val: &[Value],
     ) -> Result<()> {
+        // fts5CheckTokenizeError(pTab) (fts5_main.c:1499)
+        if self.lock_state().b_tokenize_error {
+            return Err(SqliteError::new(ErrorCode::Error, "fts5 tokenizer error"));
+        }
         if self.e_plan != 0 {
             self.free_cursor_components();
         }
@@ -961,7 +971,7 @@ impl CsrCore {
                         let z_text = &z_text[..z_text.iter().position(|&b| b == 0).unwrap_or(z_text.len())];
                         if self.arg_subtypes.get(i_arg) == Some(&FTS5_INSTTOKEN_SUBTYPE) {
                             // sqlite3_value_subtype(apVal[i])==FTS5_INSTTOKEN_SUBTYPE
-                            self.lock_state().index.config.b_prefix_insttoken = true;
+                            self.lock_state().index.config.b_insttoken_query = true;
                         }
                         if z_text.first() == Some(&b'*') {
                             // The user has issued a query of the form "MATCH '*...'". This
@@ -1108,7 +1118,16 @@ impl CsrCore {
         if self.flag_test(FTS5CSR_REQUIRE_CONTENT) {
             let rowid = self.cursor_rowid();
             sqliters_types::dtrace!("TR|f5q|content|rowid={}", rowid);
-            let row = self.content_lookup(ctx, &Value::Integer(rowid))?;
+            let row = match self.content_lookup(ctx, &Value::Integer(rowid)) {
+                Ok(r) => {
+                    self.db_error = None;
+                    r
+                }
+                Err(e) => {
+                    self.db_error = Some(e.clone());
+                    return Err(e);
+                }
+            };
             match row {
                 Some(r) => {
                     self.stmt = Some(ContentStmt::Lookup(Some(r)));

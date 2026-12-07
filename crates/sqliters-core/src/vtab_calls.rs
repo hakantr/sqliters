@@ -285,6 +285,7 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
         });
     // addToVTrans(): the new table joins the transaction without an xBegin call
     ctx.inner.db_set.vtab_registry_mut().mark_joined_tx(&db_name, &table_name);
+    crate::vtab::vtab_open_savepoint_after_create(ctx, &db_name, &table_name)?;
     ctx.inner.db_set.rebind_all_collations(&ctx.inner.collations);
     ctx.inner.schema_generation += 1;
     ctx.inner.v1_expire_generation += 1;
