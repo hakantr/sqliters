@@ -671,6 +671,15 @@ impl<'a> MachineHost<'a> {
             .scoped_scalar(&func.name, args.len())?;
         crate::call_scoped_scalar_in_session(shared, self.inner, invocation, args)
     }
+
+    fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
+        if let Some(shared) = self.scoped_connection
+            && let Some(callback) = self.inner.collations.get_scoped(&coll.name)
+        {
+            return crate::call_scoped_collation_in_session(shared, self.inner, &callback, a, b);
+        }
+        Ok((coll.cmp)(a, b))
+    }
 }
 
 fn pure_datetime_location(context: u16) -> &'static str {
@@ -735,6 +744,25 @@ macro_rules! host_common {
 
         fn find_collation(&mut self, name: &str) -> Option<CollRt> {
             self.colls().get_custom(name).map(CollRt::from_custom)
+        }
+
+        fn index_search_enter(&mut self, i_db: usize, root: u32) {
+            self.dbs().index_searches.push((i_db, root));
+        }
+
+        fn index_search_leave(&mut self) {
+            self.dbs().index_searches.pop();
+        }
+
+        fn index_search_conflict(&mut self, i_db: usize, root: u32) -> Result<()> {
+            let searches = &self.dbs().index_searches;
+            if searches.is_empty() || !searches.contains(&(i_db, root)) {
+                return Ok(());
+            }
+            Err(SqliteError::new(
+                ErrorCode::Misuse,
+                "cannot write a b-tree while a collating function is running in a search of it",
+            ))
         }
 
         fn call_function(&mut self, func: &FuncDef, args: &[RuntimeValue]) -> Result<RuntimeValue> {
@@ -1015,6 +1043,10 @@ macro_rules! host_common {
 }
 
 impl VdbeHost for MachineHost<'_> {
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
+        self.custom_collation_impl(coll, a, b)
+    }
+
     /// alter.c's SQL functions on the connection's schema
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
         let inner = &*self.inner;
@@ -1405,10 +1437,6 @@ impl WriteHost<'_, '_> {
         &self.ctx.inner.collations
     }
 
-    fn prog(&mut self) -> &mut ProgressTracker {
-        &mut self.ctx.inner.progress
-    }
-
     fn prog_ref(&self) -> &ProgressTracker {
         &self.ctx.inner.progress
     }
@@ -1434,6 +1462,15 @@ impl WriteHost<'_, '_> {
             shared: &shared,
             inner: &mut *self.ctx.inner,
         }))
+    }
+
+    fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
+        let Some(callback) = self.ctx.inner.collations.get_scoped(&coll.name) else {
+            return Ok((coll.cmp)(a, b));
+        };
+        self.ctx.publish();
+        let shared = self.ctx.shared.arc();
+        crate::call_scoped_collation_in_session(&shared, &mut *self.ctx.inner, &callback, a, b)
     }
 
     fn svc(&mut self) -> ExecutionContext<'_> {
@@ -1597,6 +1634,10 @@ impl WriteHost<'_, '_> {
 }
 
 impl VdbeHost for WriteHost<'_, '_> {
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
+        self.custom_collation_impl(coll, a, b)
+    }
+
     /// `pSchema->file_format`: the schema format number of the file (offset 44), as
     /// sqlite3InitOne() read it and OP_SetCookie changed it
     fn schema_file_format(&self, i_db: usize) -> u8 {
@@ -2118,7 +2159,6 @@ impl VdbeHost for WriteHost<'_, '_> {
             is_transaction_savepoint: transaction,
             schemas_at_open,
             schema_gen_at_open: self.ctx.inner.schema_generation,
-            v1_expire_gen_at_open: self.ctx.inner.v1_expire_generation,
             // pNew->nDeferredCons = db->nDeferredCons; pNew->nDeferredImmCons = db->nDeferredImmCons;
             deferred_fk_suspects: self.ctx.inner.deferred_fk_suspects.clone(),
             mutation_len_at_open: self.ctx.inner.mutation_pipeline.len(),
@@ -3664,7 +3704,7 @@ pub(crate) struct NestedTrace {
 /// the legacy callback gets `sqlite3VdbeExpandSql()` with each line commented out ("-- "),
 /// the trace_v2 callback SQLITE_TRACE_STMT with "-- %s".
 pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result<NestedTrace> {
-    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    use crate::execution_context::TraceStmtText;
     let id = ctx.inner.next_handle_id;
     ctx.inner.next_handle_id += 1;
     if ctx.trace_legacy {
@@ -3696,7 +3736,7 @@ pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result
 /// OP_ResultRow of a nested statement: "if( db->mTrace & SQLITE_TRACE_ROW )
 /// db->trace.xV2(SQLITE_TRACE_ROW, db->pTraceArg, p, 0);"
 pub(crate) fn nested_trace_row(ctx: &mut ExecContext<'_>, t: &NestedTrace, sql: &str) -> Result<()> {
-    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    use crate::execution_context::TraceStmtText;
     if ctx.inner.trace_v2_mask() & crate::TRACE_ROW != 0 {
         let event = crate::TraceV2Event::Row { stmt: t.id, text: TraceStmtText { sql, expanded: sql } };
         ctx.inner.call_trace_v2(event)?;
@@ -3707,7 +3747,7 @@ pub(crate) fn nested_trace_row(ctx: &mut ExecContext<'_>, t: &NestedTrace, sql: 
 /// The finalize of a nested statement (sqlite3VdbeReset -> invokeProfileCallback):
 /// db->xProfile, then SQLITE_TRACE_PROFILE.
 pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &str) -> Result<()> {
-    use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
+    use crate::execution_context::TraceStmtText;
     let Some(start) = t.start else { return Ok(()) };
     let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
     ctx.inner.call_profile_hook(sql, nanos)?;

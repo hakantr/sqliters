@@ -445,6 +445,9 @@ pub struct DatabaseSet {
     /// machine that is running then fails with SQLITE_ABORT_ROLLBACK at its next
     /// `OP_OpenRead`.
     c_expire_seq: u64,
+    /// The b-trees (database, root page) an index search is positioned in while a collating
+    /// function runs SQL: a nested statement may read them but not write them (U6).
+    pub(crate) index_searches: Vec<(usize, u32)>,
     /// `sqlite3ExpireStmtsUsingSchema(db, iDb, ...)` calls, per database (vdbeaux.c:5407)
     c_expire_using: [u64; 32],
     c_ddl_rollback_expire_seq: Option<u64>,
@@ -583,6 +586,7 @@ impl DatabaseSet {
             c_encoding_fixed: false,
             c_parse_depth: 0,
             c_expire_seq: 0,
+            index_searches: Vec::new(),
             c_expire_using: [0; 32],
             c_ddl_rollback_expire_seq: None,
             next_page_size: 0,
@@ -612,24 +616,25 @@ impl DatabaseSet {
         out
     }
 
-    pub(crate) fn process_wal_commits(
+    /// `sqlite3WalDefaultHook(pClientData=threshold, db, zDb, nFrame)` (main.c:2509): a
+    /// passive checkpoint of `db_name` when the commit left `frames` >= the threshold.
+    pub(crate) fn default_wal_hook(
         &mut self,
+        db_name: &str,
+        frames: u32,
         threshold: i32,
         is_busy: impl Fn(usize, SchemaInstanceId) -> bool,
     ) {
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            let Some(bt) = &mut slot.btree else { continue };
-            let frames = bt.pager_mut().take_wal_callback_frame_count();
-            if frames == 0 {
-                continue;
-            }
-            if threshold > 0
-                && frames >= threshold as u32
-                && bt.transaction_state() == TransactionState::Open
-                && !is_busy(idx, slot.schema_instance_id)
-            {
-                let _ = bt.wal_checkpoint(WalCheckpointMode::Passive, None);
-            }
+        let Some((idx, slot)) = self.slots.iter_mut().enumerate().find(|(_, slot)| slot.name == db_name) else {
+            return;
+        };
+        let Some(bt) = &mut slot.btree else { return };
+        if threshold > 0
+            && frames >= threshold as u32
+            && bt.transaction_state() == TransactionState::Open
+            && !is_busy(idx, slot.schema_instance_id)
+        {
+            let _ = bt.wal_checkpoint(WalCheckpointMode::Passive, None);
         }
     }
 

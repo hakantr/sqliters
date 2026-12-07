@@ -23,7 +23,14 @@ use crate::vdbeaux_rt::{
     KeyInfoRt, UnpackedRecord, get_varint32, put_varint, sqlite3_varint_len, sqlite3_vdbe_record_compare_with_skip,
     sqlite3_vdbe_record_unpack,
 };
-use crate::vdbemem::{MEM_NULL, Mem};
+use crate::vdbemem::{CollHostRef, MEM_NULL, Mem};
+
+/// Reborrows an optional collation host for one call.
+macro_rules! reh {
+    ($h:expr) => {
+        $h.as_deref_mut().map(|h| h as &mut dyn crate::vdbemem::CollHost)
+    };
+}
 
 /// The in-memory `vdbeSorterSort` schedule, shared by packed records and
 /// materialized rows. C's list head is the newest record.
@@ -417,8 +424,8 @@ impl SorterComparator {
         sqlite3_vdbe_record_unpack(&self.key, record, usize::from(self.key.n_key_field))
     }
 
-    fn compare(&self, lhs: &[u8], rhs: &[Mem]) -> SqlResult<i32> {
-        let mut record = UnpackedRecord::new(&self.key, rhs, rhs.len() as u16, 0);
+    fn compare(&self, lhs: &[u8], rhs: &[Mem], host: CollHostRef<'_, '_>) -> SqlResult<i32> {
+        let mut record = UnpackedRecord::new(&self.key, rhs, rhs.len() as u16, 0).with_host(host);
         let result = sqlite3_vdbe_record_compare_with_skip(lhs, &mut record, false);
         if let Some(error) = &self.error
             && let Some(error) = error.lock().unwrap().as_ref()
@@ -470,7 +477,7 @@ struct PmaChunk {
 }
 
 impl PmaChunk {
-    fn populate(&self, child: &mut PmaMerge, key: &SorterComparator, capacity: usize, map: PmaMap<'_>) -> SqlResult<Option<u64>> {
+    fn populate(&self, child: &mut PmaMerge, key: &SorterComparator, capacity: usize, map: PmaMap<'_>, mut host: CollHostRef<'_, '_>) -> SqlResult<Option<u64>> {
         let mut writer = PmaWriter::new(self.file.as_ref(), self.page_size, self.start);
         // The writer retains a VFS error while the merge advances. Finish
         // still flushes a partial page after an input error and keeps the
@@ -482,7 +489,7 @@ impl PmaChunk {
                 break Ok(());
             }
             writer.record(record);
-            if let Err(err) = child.pop(key, capacity, map) {
+            if let Err(err) = child.pop(key, capacity, map, reh!(host)) {
                 if key.error.as_ref().is_some_and(|error| error.lock().unwrap().is_some()) {
                     return Err(err);
                 }
@@ -586,14 +593,14 @@ impl MergeWork {
             mmap_limit: map.limit(),
             spill: Arc::clone(&self.spill),
         };
-        let result = self.merge.initialize(&self.key, self.capacity, map, Some(&mut intermediate));
+        let result = self.merge.initialize(&self.key, self.capacity, map, Some(&mut intermediate), None);
         *retained.lock().unwrap() = intermediate.file;
         result
     }
 
     fn populate(&mut self, chunk: &PmaChunk) -> SqlResult<Option<u64>> {
         let map = PmaMap::worker(self.mmap_limit.as_deref());
-        chunk.populate(&mut self.merge, &self.key, self.capacity, map)
+        chunk.populate(&mut self.merge, &self.key, self.capacity, map, None)
     }
 }
 
@@ -697,7 +704,7 @@ impl PmaReader {
         Ok(())
     }
 
-    fn refill(&mut self, key: &SorterComparator, refill_bytes: usize, map: PmaMap<'_>) -> SqlResult<()> {
+    fn refill(&mut self, key: &SorterComparator, refill_bytes: usize, map: PmaMap<'_>, mut host: CollHostRef<'_, '_>) -> SqlResult<()> {
         self.refill_disk()?;
         if !self.records.is_empty() {
             return Ok(());
@@ -718,7 +725,7 @@ impl PmaReader {
             return Ok(());
         };
         if let Some(chunk) = &self.chunk {
-            let end = chunk.populate(child, key, refill_bytes, map);
+            let end = chunk.populate(child, key, refill_bytes, map, reh!(host));
             // The old range remains usable during xWrite, then is released
             // before the seek to the freshly populated range.
             self.disk = None;
@@ -732,7 +739,7 @@ impl PmaReader {
         while let Some(record) = child.current() {
             let bytes = record.len() + sqlite3_varint_len(record.len() as u64) as usize;
             let Some(rest) = remaining.checked_sub(bytes) else { break };
-            let Some(record) = child.pop(key, refill_bytes, map)? else { break };
+            let Some(record) = child.pop(key, refill_bytes, map, reh!(host))? else { break };
             self.records.push_back(record);
             remaining = rest;
         }
@@ -784,17 +791,17 @@ impl PmaMerge {
     }
 
     fn initialize(&mut self, key: &SorterComparator, refill_bytes: usize, map: PmaMap<'_>,
-        mut intermediate: Option<&mut PmaIntermediate<'_>>) -> SqlResult<()> {
+        mut intermediate: Option<&mut PmaIntermediate<'_>>, mut host: CollHostRef<'_, '_>) -> SqlResult<()> {
         for reader in &mut self.readers {
             if let Some(child) = &mut reader.child {
-                child.initialize(key, refill_bytes, map, intermediate.as_deref_mut())?;
+                child.initialize(key, refill_bytes, map, intermediate.as_deref_mut(), reh!(host))?;
                 if let Some(intermediate) = intermediate.as_deref_mut() {
                     reader.chunk = Some(intermediate.reserve(refill_bytes)?);
                 }
-                reader.refill(key, refill_bytes, map)?;
+                reader.refill(key, refill_bytes, map, reh!(host))?;
             }
         }
-        self.choose_initial(key)
+        self.choose_initial(key, host)
     }
 
     fn join_workers(&mut self) {
@@ -808,7 +815,7 @@ impl PmaMerge {
         }
     }
 
-    fn choose_initial(&mut self, key: &SorterComparator) -> SqlResult<()> {
+    fn choose_initial(&mut self, key: &SorterComparator, mut host: CollHostRef<'_, '_>) -> SqlResult<()> {
         // vdbeMergeEngineInit visits the nodes from the end of the tree.
         let width = self.winners.len();
         for node in (1..width).rev() {
@@ -818,18 +825,18 @@ impl PmaMerge {
             } else {
                 (left_child - width, left_child + 1 - width)
             };
-            self.winners[node] = self.choose(key, left, right)?;
+            self.winners[node] = self.choose(key, left, right, reh!(host))?;
         }
         Ok(())
     }
 
-    fn choose(&self, key: &SorterComparator, left: usize, right: usize) -> SqlResult<usize> {
+    fn choose(&self, key: &SorterComparator, left: usize, right: usize, host: CollHostRef<'_, '_>) -> SqlResult<usize> {
         Ok(match (self.readers[left].records.front(), self.readers[right].records.front()) {
             (None, _) => right,
             (Some(_), None) => left,
             (Some(a), Some(b)) => {
                 let rhs = key.unpack(b);
-                let cmp = key.compare(a, &rhs)?;
+                let cmp = key.compare(a, &rhs, host)?;
                 if cmp < 0 || (cmp == 0 && left < right) { left } else { right }
             }
         })
@@ -839,12 +846,12 @@ impl PmaMerge {
         self.readers[self.winners[1]].records.front().map(Vec::as_slice)
     }
 
-    fn pop(&mut self, key: &SorterComparator, refill_bytes: usize, map: PmaMap<'_>) -> SqlResult<Option<Vec<u8>>> {
+    fn pop(&mut self, key: &SorterComparator, refill_bytes: usize, map: PmaMap<'_>, mut host: CollHostRef<'_, '_>) -> SqlResult<Option<Vec<u8>>> {
         let previous = self.winners[1];
         let reader = &mut self.readers[previous];
         let Some(result) = reader.records.pop_front() else { return Ok(None) };
         if reader.records.is_empty() {
-            reader.refill(key, refill_bytes, map)?;
+            reader.refill(key, refill_bytes, map, reh!(host))?;
         }
 
         // vdbeMergeEngineStep keeps the winner in the same argument slot
@@ -853,7 +860,7 @@ impl PmaMerge {
         let mut right = previous | 1;
         let mut node = (self.winners.len() + previous) / 2;
         loop {
-            let winner = self.choose(key, left, right)?;
+            let winner = self.choose(key, left, right, reh!(host))?;
             self.winners[node] = winner;
             if node == 1 {
                 break;
@@ -1033,7 +1040,7 @@ impl VdbeSorter {
 
     /// `vdbeSorterMerge(pTask, p1, p2)`: merges two sorted lists; on a tie the record of
     /// `p1` comes first.
-    fn merge(key: &SorterComparator, p1: Vec<Vec<u8>>, p2: Vec<Vec<u8>>) -> SqlResult<Vec<Vec<u8>>> {
+    fn merge(key: &SorterComparator, p1: Vec<Vec<u8>>, p2: Vec<Vec<u8>>, mut host: CollHostRef<'_, '_>) -> SqlResult<Vec<Vec<u8>>> {
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(p1.len() + p2.len());
         let mut i1 = p1.into_iter().peekable();
         let mut i2 = p2.into_iter().peekable();
@@ -1045,7 +1052,7 @@ impl VdbeSorter {
             if cached.is_none() {
                 cached = Some(key.unpack(b));
             }
-            let res = key.compare(a, cached.as_deref().unwrap_or(&[]))?;
+            let res = key.compare(a, cached.as_deref().unwrap_or(&[]), reh!(host))?;
             if res <= 0 {
                 out.push(i1.next().unwrap_or_default());
             } else {
@@ -1059,13 +1066,13 @@ impl VdbeSorter {
     }
 
     /// `vdbeSorterSort(pTask, pList)`: sorts the record list.
-    fn sort_list(&mut self) -> SqlResult<Vec<Vec<u8>>> {
+    fn sort_list(&mut self, mut host: CollHostRef<'_, '_>) -> SqlResult<Vec<Vec<u8>>> {
         let comparator = &self.comparator;
-        sort_memory_runs(std::mem::take(&mut self.list), |p, s| Self::merge(comparator, p, s))
+        sort_memory_runs(std::mem::take(&mut self.list), |p, s| Self::merge(comparator, p, s, reh!(host)))
     }
 
     /// `vdbeSorterFlushPMA`
-    fn flush_pma(&mut self) -> SqlResult<()> {
+    fn flush_pma(&mut self, mut host: CollHostRef<'_, '_>) -> SqlResult<()> {
         self.b_use_pma = true;
         if self.list.is_empty() {
             return Ok(());
@@ -1096,7 +1103,7 @@ impl VdbeSorter {
                     }
                     let output = file.as_mut().expect("PMA file open");
                     output.prepare_run(bytes, PmaMap::worker(mmap_limit.as_deref()).limit());
-                    let sorted = sort_memory_runs(list, |left, right| Self::merge(&key, left, right))?;
+                    let sorted = sort_memory_runs(list, |left, right| Self::merge(&key, left, right, None))?;
                     output.write_run(bytes, sorted)
                 })();
                 (file, result)
@@ -1110,7 +1117,7 @@ impl VdbeSorter {
         if let Some(file) = &self.pma_file {
             file.prepare_run(self.sz_pma as u64, self.mmap_limit);
         }
-        let run = self.sort_list()?;
+        let run = self.sort_list(host)?;
         if let Some(file) = &mut self.pma_file {
             file.write_run(self.sz_pma as u64, run)?;
         } else {
@@ -1129,13 +1136,19 @@ impl VdbeSorter {
     }
 
     pub(crate) fn write_checked(&mut self, val: &[u8]) -> SqlResult<()> {
-        self.write_checked_with_reserve_fault(val, || false)
+        self.write_checked_with_reserve_fault(val, || false, None)
+    }
+
+    /// `sqlite3VdbeSorterWrite`; an application collation runs through `host`.
+    pub(crate) fn write_checked_h(&mut self, val: &[u8], host: CollHostRef<'_, '_>) -> SqlResult<()> {
+        self.write_checked_with_reserve_fault(val, || false, host)
     }
 
     pub(crate) fn write_checked_with_reserve_fault(
         &mut self,
         val: &[u8],
         fail_first_reserve: impl FnOnce() -> bool,
+        host: CollHostRef<'_, '_>,
     ) -> SqlResult<()> {
         let no_mem = |_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str());
         // vdbeSorterWrite(): "pNew = (SorterRecord*)sqlite3Malloc(nReq)" (the one buffer of the
@@ -1164,7 +1177,7 @@ impl VdbeSorter {
                 self.sz_pma > self.mx_pma_size
             };
             if b_flush {
-                self.flush_pma()?;
+                self.flush_pma(host)?;
                 self.sz_pma = 0;
                 self.i_memory = 0;
             }
@@ -1212,6 +1225,10 @@ impl VdbeSorter {
     }
 
     pub(crate) fn rewind_checked(&mut self) -> SqlResult<bool> {
+        self.rewind_checked_h(None)
+    }
+
+    pub(crate) fn rewind_checked_h(&mut self, mut host: CollHostRef<'_, '_>) -> SqlResult<bool> {
         self.pos = 0;
         self.worker_rows = None;
         self.pma_merge = None;
@@ -1220,10 +1237,10 @@ impl VdbeSorter {
                 self.out = Vec::new();
                 return Ok(true);
             }
-            self.out = self.sort_list()?;
+            self.out = self.sort_list(reh!(host))?;
             return Ok(false);
         }
-        let flush = self.flush_pma();
+        let flush = self.flush_pma(reh!(host));
         self.refill_bytes = (self.mx_pma_size as usize / 2).max(self.largest_pma_record + 9);
         if !self.auxiliary_tasks.is_empty() {
             self.join_run_writers(flush)?;
@@ -1246,7 +1263,7 @@ impl VdbeSorter {
             mmap_limit: self.mmap_limit,
             spill: Arc::clone(&self.spill),
         });
-        let init = merge.initialize(&self.comparator, self.refill_bytes, PmaMap::Serial(self.mmap_limit), intermediate.as_mut());
+        let init = merge.initialize(&self.comparator, self.refill_bytes, PmaMap::Serial(self.mmap_limit), intermediate.as_mut(), host);
         self.intermediate_file = intermediate.and_then(|files| files.file);
         init?;
         let empty = merge.current().is_none();
@@ -1312,16 +1329,16 @@ impl VdbeSorter {
                     mmap_limit: map.limit(),
                     spill: Arc::clone(&self.spill),
                 };
-                let init = merge.initialize(key, capacity, map, Some(&mut intermediate))
+                let init = merge.initialize(key, capacity, map, Some(&mut intermediate), None)
                     .and_then(|_| intermediate.reserve(capacity));
                 self.intermediate_file = intermediate.file;
                 foreground.chunk = Some(init?);
             }
             // C warms the foreground reader before joining the reader tasks.
             for reader in root.readers.iter_mut().rev() {
-                reader.refill(key, capacity, map)?;
+                reader.refill(key, capacity, map, None)?;
             }
-            root.choose_initial(key)?;
+            root.choose_initial(key, None)?;
             buffer.initialize(vfs.as_ref())
         })();
 
@@ -1333,7 +1350,7 @@ impl VdbeSorter {
             parallel: Some(Box::new(ParallelReader { active: None, finished: Some((buffer, Ok(end))) })),
             ..PmaReader::default()
         };
-        let first = error.map_or_else(|| output.refill(key, capacity, map), Err);
+        let first = error.map_or_else(|| output.refill(key, capacity, map, None), Err);
         let empty = output.records.is_empty();
         // Keep every still-live reader for the root-first cleanup path,
         // including when initial merge setup failed.
@@ -1349,14 +1366,18 @@ impl VdbeSorter {
     }
 
     pub(crate) fn next_checked(&mut self) -> SqlResult<bool> {
+        self.next_checked_h(None)
+    }
+
+    pub(crate) fn next_checked_h(&mut self, host: CollHostRef<'_, '_>) -> SqlResult<bool> {
         if let Some(reader) = &mut self.worker_rows {
             reader.records.pop_front();
             let map = PmaMap::worker(self.worker_mmap_limit.as_deref());
-            reader.refill(&self.comparator, self.refill_bytes, map)?;
+            reader.refill(&self.comparator, self.refill_bytes, map, None)?;
             return Ok(!reader.records.is_empty());
         }
         if let Some(merge) = &mut self.pma_merge {
-            merge.pop(&self.comparator, self.refill_bytes, PmaMap::Serial(self.mmap_limit))?;
+            merge.pop(&self.comparator, self.refill_bytes, PmaMap::Serial(self.mmap_limit), host)?;
             return Ok(merge.current().is_some());
         }
         // (the record is released as C frees it)
@@ -1382,6 +1403,11 @@ impl VdbeSorter {
     /// `sqlite3VdbeSorterCompare(pCsr, pVal, nKeyCol, &res)`; `key_info` is the cursor's
     /// (`pCsr->pKeyInfo`).
     pub fn compare_with(&self, key_info: &KeyInfoRt, val: &[u8], n_key_col: i32) -> i32 {
+        self.compare_with_h(key_info, val, n_key_col, None)
+    }
+
+    /// [`Self::compare_with`] where an application collation runs through `host`.
+    pub fn compare_with_h(&self, key_info: &KeyInfoRt, val: &[u8], n_key_col: i32, host: CollHostRef<'_, '_>) -> i32 {
         let key = self.rowkey();
         let r2 = sqlite3_vdbe_record_unpack(key_info, key, n_key_col.max(0) as usize);
         for m in r2.iter().take(n_key_col.max(0) as usize) {
@@ -1389,7 +1415,7 @@ impl VdbeSorter {
                 return -1;
             }
         }
-        let mut r = UnpackedRecord::new(key_info, &r2, r2.len() as u16, 0);
+        let mut r = UnpackedRecord::new(key_info, &r2, r2.len() as u16, 0).with_host(host);
         sqlite3_vdbe_record_compare_with_skip(val, &mut r, false)
     }
 

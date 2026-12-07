@@ -10654,34 +10654,36 @@ fn db_collate_cmd(
     let proc_name = args[1].clone();
     // (tclsqlite.c DB_COLLATE: the collation is created with the script, even an empty one)
     match scope {
-        Some(scope) => register_tcl_collation_with(col_name, &proc_name, None, |name, cmp, destroy| {
+        Some(scope) => register_tcl_collation_with(db_id, col_name, &proc_name, None, |name, cmp, destroy| {
             scope.set_hook(sqliters_core::LentHook::Collation { name: name.to_owned(), cmp, destroy })
         }),
         None => {
             let (conn, _) = checkout_db_conn(host, db_id)?;
-            register_tcl_collation(&conn, col_name, &proc_name, None)
+            register_tcl_collation(db_id, &conn, col_name, &proc_name, None)
         }
     }
 }
 
 fn register_tcl_collation(
+    db_id: DbId,
     conn: &Connection,
     col_name: &str,
     proc_name: &str,
     destructor: Option<&str>,
 ) -> TclResult<String> {
-    register_tcl_collation_with(col_name, proc_name, destructor, |name, cmp, destroy| {
-        conn.register_fallible_collation_v2(name, cmp, destroy)
+    register_tcl_collation_with(db_id, col_name, proc_name, destructor, |name, cmp, destroy| {
+        conn.register_scoped_collation_v2(name, cmp, destroy)
     })
 }
 
 fn register_tcl_collation_with(
+    db_id: DbId,
     col_name: &str,
     proc_name: &str,
     destructor: Option<&str>,
     register: impl FnOnce(
         &str,
-        Box<dyn Fn(&str, &str) -> Result<std::cmp::Ordering, SqliteError> + Send + Sync>,
+        sqliters_core::execution_context::ScopedCollationCallback,
         Option<std::sync::Arc<sqliters_core::execution_context::CollationDestroy>>,
     ) -> Result<(), SqliteError>,
 ) -> TclResult<String> {
@@ -10695,12 +10697,18 @@ fn register_tcl_collation_with(
             let _ = eval_global_in_active_interp(&script);
         })
     });
-    register(col_name, Box::new(move |lhs: &str, rhs: &str| {
+    // (tclsqlite.c tclSqlCollate: the script runs with the connection the comparison is made
+    // on, so it can run SQL, as C's xCmp can under the recursive db->mutex)
+    register(col_name, std::sync::Arc::new(move |sql: Option<&mut dyn ScopedScalarSql>, lhs: &str, rhs: &str| {
         let mut call_words = cmd_words.clone();
         call_words.push(lhs.to_string());
         call_words.push(rhs.to_string());
         let call_line = format_list(&call_words);
-        let Some((eval_res, _)) = eval_global_in_active_interp(&call_line) else {
+        let evaluated = match sql {
+            Some(sql) => eval_tcl_scalar(&call_line, db_id, Some(sql), None).map(|(r, _)| r),
+            None => eval_global_in_active_interp(&call_line).map(|(r, _)| r),
+        };
+        let Some(eval_res) = evaluated else {
             return Ok(lhs.cmp(rhs));
         };
         match eval_res {
@@ -12133,8 +12141,8 @@ fn cmd_create_collation_v2(
             "wrong # args: should be \"{invoked_name} DB-HANDLE NAME CMP-PROC DEL-PROC\""
         )));
     };
-    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db_tok)?;
-    register_tcl_collation(&conn, col_name, comparator, Some(destructor))
+    let (db_id, conn, _) = resolve_db_conn_and_cmd_name(host, db_tok)?;
+    register_tcl_collation(db_id, &conn, col_name, comparator, Some(destructor))
 }
 
 fn cmd_create_function_legacy(

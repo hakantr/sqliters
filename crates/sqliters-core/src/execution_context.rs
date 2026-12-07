@@ -866,7 +866,15 @@ pub type FallibleCollationCallback = Arc<dyn Fn(&str, &str) -> Result<Ordering> 
 #[derive(Clone)]
 struct CollationRegistration {
     collation: CustomCollation,
+    /// The callback that takes the connection (`xCmp` running SQL): a comparison made where
+    /// the connection can be lent runs it instead of `collation.comparator`.
+    scoped: Option<ScopedCollationCallback>,
 }
+
+/// `xCmp` of a collation whose callback may run SQL on the connection that is comparing
+/// (`None` where no connection can be lent).
+pub type ScopedCollationCallback =
+    Arc<dyn Fn(Option<&mut dyn crate::ScopedScalarSql>, &str, &str) -> Result<Ordering> + Send + Sync>;
 
 /// A collating function as `sqlite3_create_collation_v2()` registers it for one encoding.
 pub type CollationFn = Arc<dyn Fn(&str, &str) -> Result<Ordering> + Send + Sync>;
@@ -1102,7 +1110,7 @@ impl CollationRegistry {
                 None => Ok(a.cmp(b)),
             }
         });
-        self.custom.insert(key.clone(), CollationRegistration { collation });
+        self.custom.insert(key.clone(), CollationRegistration { collation, scoped: None });
         self.enc_slots.insert(key, slots);
     }
 
@@ -1125,7 +1133,7 @@ impl CollationRegistry {
         let collation = CustomCollation::new(name_str, move |a, b| {
             catch_callback_panic(&label, || callback(a, b))
         });
-        self.custom.insert(key, CollationRegistration { collation });
+        self.custom.insert(key, CollationRegistration { collation, scoped: None });
     }
 
 
@@ -1170,6 +1178,19 @@ impl CollationRegistry {
     #[inline]
     pub fn get_custom(&self, name: &str) -> Option<CustomCollation> {
         self.custom.get(&name.to_ascii_uppercase()).map(|entry| entry.collation.clone())
+    }
+
+    /// The connection-taking `xCmp` of the collation `name`, if it was registered with one.
+    #[inline]
+    pub(crate) fn get_scoped(&self, name: &str) -> Option<ScopedCollationCallback> {
+        self.custom.get(&name.to_ascii_uppercase())?.scoped.clone()
+    }
+
+    /// Attaches the connection-taking `xCmp` to the registration `name` just made.
+    pub(crate) fn attach_scoped(&mut self, name: &str, callback: ScopedCollationCallback) {
+        if let Some(entry) = self.custom.get_mut(&name.to_ascii_uppercase()) {
+            entry.scoped = Some(callback);
+        }
     }
 
     /// The name under which the application-defined collating sequence `name` was registered

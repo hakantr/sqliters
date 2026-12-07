@@ -668,7 +668,7 @@ pub enum LentHook {
     /// `sqlite3_create_collation_v2()` of a collation the callback registers
     Collation {
         name: String,
-        cmp: Box<dyn Fn(&str, &str) -> Result<std::cmp::Ordering> + Send + Sync>,
+        cmp: execution_context::ScopedCollationCallback,
         destroy: Option<Arc<execution_context::CollationDestroy>>,
     },
 }
@@ -694,7 +694,9 @@ impl ConnectionInner {
             }
             LentHook::Collation { name, cmp, destroy } => {
                 self.prepare_collation_change(&name)?;
-                self.collations.register_fallible_collation_v2(&name, cmp, destroy);
+                let plain = Arc::clone(&cmp);
+                self.collations.register_fallible_collation_v2(&name, move |a, b| plain(None, a, b), destroy);
+                self.collations.attach_scoped(&name, cmp);
                 self.db_set.rebind_all_collations(&self.collations);
                 self.schema_generation += 1;
                 self.v1_expire_generation += 1;
@@ -935,6 +937,20 @@ pub(crate) fn call_scoped_scalar_in_session(
         inner,
     });
     Some(result)
+}
+
+/// `pColl->xCmp` of an application collation that runs SQL: the callback gets the session
+/// of the statement that is comparing (C: the callback runs under the recursive `db->mutex`).
+pub(crate) fn call_scoped_collation_in_session(
+    shared: &Arc<ConnectionShared>,
+    inner: &mut ConnectionInner,
+    callback: &execution_context::ScopedCollationCallback,
+    a: &[u8],
+    b: &[u8],
+) -> Result<i32> {
+    inner.publish(shared);
+    let (sa, sb) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    callback(Some(&mut ScopedScalarSession { shared, inner }), &sa, &sb).map(|order| order as i32)
 }
 
 /// An automatic extension (`sqlite3_auto_extension`): run on each new connection; an error
@@ -3016,17 +3032,6 @@ impl ConnectionInner {
         Ok(temp_cookie_changed)
     }
 
-    fn maybe_run_wal_autocheckpoint(&mut self) {
-        // (a hook of sqlite3_wal_hook replaces the default one, main.c:2556; it runs where
-        // sqlite3Step ends the statement, `do_wal_callbacks`)
-        if !self.is_autocommit() || self.wal_hook.is_some() {
-            return;
-        }
-        self.db_set.process_wal_commits(self.wal_autocheckpoint_threshold, |_, instance| {
-            self.activity.has_active_tx_on_instance(instance)
-        });
-    }
-
     fn wal_checkpoint_internal(
         &mut self,
         db_name: Option<&str>,
@@ -3133,7 +3138,6 @@ impl ConnectionInner {
             Ok(())
         };
         let cleanup = self.finish_activity(hid, ActivityFinish::ExplainHalted, shared);
-        self.maybe_run_wal_autocheckpoint();
         result.and(cleanup)
     }
 
@@ -3420,7 +3424,6 @@ impl ConnectionInner {
                     self.set_halt_changes(n);
                 }
                 self.publish(shared);
-                self.maybe_run_wal_autocheckpoint();
                 Ok(())
             }
         }
@@ -3667,7 +3670,6 @@ impl ConnectionInner {
             }
 
             ConflictResolutionEffect::Fail => {
-                let mut committed_autocommit = false;
                 if !self.is_autocommit() || summary.other_writers > 0 {
                     if let Some(sp_slot) = snap.stmt_sp_slot
                         && sp_slot != ELIDED_STMT_SP
@@ -3793,12 +3795,8 @@ impl ConnectionInner {
                     }
                     self.schema_changed_in_tx = false;
                     self.deferred_fk_suspects.clear();
-                    committed_autocommit = true;
                 }
                 self.publish(shared);
-                if committed_autocommit {
-                    self.maybe_run_wal_autocheckpoint();
-                }
                 err.clone()
             }
 
@@ -7042,6 +7040,31 @@ impl Connection {
         inner.ensure_usable()?;
         inner.prepare_collation_change(name)?;
         inner.collations.register_fallible_collation_v2(name, cmp, destroy);
+        inner.db_set.rebind_all_collations(&inner.collations);
+        inner.schema_generation += 1;
+        inner.v1_expire_generation += 1;
+        let destroys = inner.collations.take_pending_destroy();
+        drop(session);
+        destroys.iter().for_each(|d| d.fire());
+        Ok(())
+    }
+
+    /// [`Self::register_fallible_collation_v2`] for a collating function that may run SQL on the
+    /// connection that is comparing (C allows it: `xCmp` runs under the recursive `db->mutex`).
+    /// Where no connection can be lent the callback gets `None`.
+    pub fn register_scoped_collation_v2(
+        &self,
+        name: &str,
+        cmp: execution_context::ScopedCollationCallback,
+        destroy: Option<Arc<execution_context::CollationDestroy>>,
+    ) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.prepare_collation_change(name)?;
+        let plain = Arc::clone(&cmp);
+        inner.collations.register_fallible_collation_v2(name, move |a, b| plain(None, a, b), destroy);
+        inner.collations.attach_scoped(name, cmp);
         inner.db_set.rebind_all_collations(&inner.collations);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;
@@ -13024,7 +13047,6 @@ impl Statement {
         match res {
             Ok(()) => {
                 inner.activity.remove(hid);
-                inner.maybe_run_wal_autocheckpoint();
                 self.lifecycle = StatementLifecycle::Halted { last_error: None };
                 Ok(StepResult::Done)
             }
@@ -13163,7 +13185,6 @@ impl Statement {
                 match res {
                     Ok(()) => {
                         inner.activity.remove(hid);
-                        inner.maybe_run_wal_autocheckpoint();
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
                     }
@@ -13351,7 +13372,6 @@ impl Statement {
                             Ok(StepResult::Done)
                         } else {
                             let _ = inner.finish_activity(hid, ActivityFinish::NoLock, shared);
-                            inner.maybe_run_wal_autocheckpoint();
                             self.lifecycle = StatementLifecycle::Halted { last_error: None };
                             Ok(StepResult::Done)
                         }
@@ -13468,7 +13488,6 @@ impl Statement {
                             self.compiled_v1_expire_generation = inner.v1_expire_generation;
                             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
                         }
-                        inner.maybe_run_wal_autocheckpoint();
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
                     }
@@ -14770,7 +14789,6 @@ impl Statement {
                     Ok(StepResult::Done)
                 } else {
                     let _ = inner.finish_activity(hid, ActivityFinish::NoLock, shared);
-                    inner.maybe_run_wal_autocheckpoint();
                     self.lifecycle = StatementLifecycle::Halted { last_error: None };
                     Ok(StepResult::Done)
                 }
@@ -14949,7 +14967,6 @@ impl Statement {
                 match res {
                     Ok(()) => {
                         inner.activity.remove(hid);
-                        inner.maybe_run_wal_autocheckpoint();
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
                     }

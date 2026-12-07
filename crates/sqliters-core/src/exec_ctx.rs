@@ -33,7 +33,6 @@ pub struct SqlSavepoint {
     pub is_transaction_savepoint: bool,
     pub schemas_at_open: Vec<(SchemaInstanceId, Schema)>,
     pub schema_gen_at_open: u64,
-    pub v1_expire_gen_at_open: u64,
     pub deferred_fk_suspects: FkSuspects,
     pub mutation_len_at_open: usize,
 }
@@ -354,38 +353,6 @@ pub(crate) struct CallerHeldCtx<'c> {
 }
 
 impl<'a> ExecContext<'a> {
-    /// Splits the context into its three groups as disjoint borrows (design B). No field is
-    /// copied or moved, so the call costs nothing at run time.
-    #[inline]
-    pub(crate) fn split(&mut self) -> (LendableCtx<'_>, StmtLendableCtx<'_>, CallerHeldCtx<'_>) {
-        let inner = &mut *self.inner;
-        (
-            LendableCtx {
-                functions: self.prepared_functions.as_ref().unwrap_or(&inner.functions),
-                collations: &inner.collations,
-                interrupt_flag: &inner.active_interrupt_flag,
-                runtime: &mut inner.runtime,
-                authorizer: &mut inner.authorizer,
-                progress: &mut inner.progress,
-                commit_hooks: &mut inner.commit_hooks,
-                mutation_pipeline: &mut inner.mutation_pipeline,
-                trace_hook: &mut inner.trace_hook,
-                trace_v2: &mut inner.trace_v2,
-                profile_hook: &mut inner.profile_hook,
-            },
-            StmtLendableCtx {
-                activity: self.activity,
-                savepoints: &mut inner.savepoints,
-                stmt_tx: &mut *self.stmt_tx,
-                explicit_tx: &mut inner.explicit_tx,
-                implicit_savepoint_tx: &mut inner.implicit_savepoint_tx,
-                in_user_btree_tx: &mut inner.in_user_btree_tx,
-                schema_changed_in_tx: &mut inner.schema_changed_in_tx,
-                rollback_count: &mut inner.rollback_count,
-            },
-            CallerHeldCtx { db_set: &mut inner.db_set },
-        )
-    }
 }
 
 impl ExecContext<'_> {
