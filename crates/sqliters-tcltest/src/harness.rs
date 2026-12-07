@@ -102,6 +102,14 @@ enum HostCmdTarget {
     Intck(u64),
     /// An object command (`sqlite_recoverN`) of test_recover.c's sqlite3_recover_init[_sql].
     Recover(u64),
+    /// A session object command (`sqlite3session CMD DB DBNAME`, test_session.c).
+    Session(u64),
+    /// A changeset iterator command (`csiterN`, test_session.c).
+    SessionIter(u64),
+    /// A rebaser object command (`sqlite3rebaser_create NAME`, test_session.c).
+    Rebaser(u64),
+    /// A changegroup object command (`sqlite3changegroup CMD`, test_session.c).
+    Changegroup(u64),
 }
 
 #[derive(Default, Clone)]
@@ -514,6 +522,20 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
     ("sqlite3_intck", "sqlite3_intck"),
+    ("sqlite3session", "session_cmd"),
+    ("sqlite3changeset_start", "session_cmd"),
+    ("sqlite3session_foreach", "session_cmd"),
+    ("sqlite3changeset_invert", "session_cmd"),
+    ("sql_exec_changeset", "session_cmd"),
+    ("sqlite3session_config", "session_cmd"),
+    ("sqlite3changeset_apply", "session_cmd"),
+    ("sqlite3changegroup", "session_cmd"),
+    ("sqlite3rebaser_create", "session_cmd"),
+    ("test_changeset", "session_cmd"),
+    ("sqlite3changeset_concat", "session_cmd"),
+    ("sqlite3changeset_apply_v2", "session_cmd"),
+    ("sqlite3changeset_apply_v3", "session_cmd"),
+    ("sqlite3changeset_apply_replace_all", "session_cmd"),
     ("sqlite3_recover_init", "sqlite3_recover_init"),
     ("sqlite3_recover_init_sql", "sqlite3_recover_init_sql"),
     ("sqlite3_dbdata_init", "sqlite3_dbdata_init"),
@@ -1908,6 +1930,8 @@ impl SqliteTestHost {
         sqliters_types::set_series_constraint_verify(true);
         // ... and with SQLITE_ENABLE_PREUPDATE_HOOK and SQLITE_ENABLE_SESSION.
         sqliters_types::set_session_options(true, true);
+        // SESSIONS_STRM_CHUNK_SIZE under SQLITE_TEST (sqlite3session.c:20-24)
+        sqliters_core::session::set_strm_chunk_size(64);
         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
         sqliters_core::set_extra_schema_checks(true);
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
@@ -2193,6 +2217,10 @@ pub(crate) fn delete_host_cmd_if_exists(host: &SharedHost, interp: &mut TclInter
     match target {
         Some(HostCmdTarget::Db(db_id)) => invoke_db_delete_hook(host, db_id),
         Some(HostCmdTarget::Backup(backup_id)) => invoke_backup_delete_hook(host, backup_id),
+        Some(HostCmdTarget::Session(id)) => crate::session_cmds::destroy_session(id),
+        Some(HostCmdTarget::SessionIter(id)) => crate::session_cmds::destroy_iter(id),
+        Some(HostCmdTarget::Changegroup(id)) => crate::session_cmds::destroy_changegroup(id),
+        Some(HostCmdTarget::Rebaser(id)) => crate::session_cmds::destroy_rebaser(id),
         Some(HostCmdTarget::Intck(id)) => {
             let ck = host.borrow_mut().intcks.remove(&id);
             if let Some((ck, conn)) = ck {
@@ -2201,6 +2229,42 @@ pub(crate) fn delete_host_cmd_if_exists(host: &SharedHost, interp: &mut TclInter
         }
         _ => {}
     }
+}
+
+pub(crate) fn register_session_cmd(host: &SharedHost, name: &str, id: u64) {
+    host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::Session(id));
+}
+
+/// `sqlite3_set_errmsg(db, rc, zMsg)` for the connection behind the Tcl handle `name`
+pub(crate) fn set_db_error_by_conn(host: &SharedHost, name: &str, rc: i32, z_msg: Option<String>) {
+    let mut h = host.borrow_mut();
+    let Some(id) = h.resolve_db_id(name) else { return };
+    if rc == 0 {
+        h.clear_db_error(id);
+    } else {
+        let msg = z_msg.unwrap_or_else(|| ErrorCode::from_raw_primary(rc).as_str().to_owned());
+        h.set_db_error(id, rc, rc, msg);
+    }
+}
+
+pub(crate) fn register_rebaser_cmd(host: &SharedHost, name: &str, id: u64) {
+    host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::Rebaser(id));
+}
+
+pub(crate) fn register_changegroup_cmd(host: &SharedHost, name: &str, id: u64) {
+    host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::Changegroup(id));
+}
+
+/// The iterator behind the command `name` (`Tcl_GetCommandInfo`)
+pub(crate) fn session_iter_id(host: &SharedHost, name: &str) -> Option<u64> {
+    match host.borrow().cmd_table.get(name) {
+        Some(HostCmdTarget::SessionIter(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+pub(crate) fn register_session_iter_cmd(host: &SharedHost, name: &str, id: u64) {
+    host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::SessionIter(id));
 }
 
 pub(crate) fn rename_or_delete_host_cmd(
@@ -2235,6 +2299,10 @@ pub(crate) fn rename_or_delete_host_cmd(
             }
             // (the command has no delete proc: the handle stays)
             HostCmdTarget::Recover(_) => {}
+            HostCmdTarget::Session(id) => crate::session_cmds::destroy_session(id),
+            HostCmdTarget::SessionIter(id) => crate::session_cmds::destroy_iter(id),
+            HostCmdTarget::Changegroup(id) => crate::session_cmds::destroy_changegroup(id),
+            HostCmdTarget::Rebaser(id) => crate::session_cmds::destroy_rebaser(id),
             HostCmdTarget::Builtin(_) => {}
         }
     } else {
@@ -2938,6 +3006,10 @@ pub fn invoke_host_cmd(
         }
         HostCmdTarget::Intck(id) => Some(dispatch_intck_method(host, cmd, id, args)),
         HostCmdTarget::Recover(id) => Some(dispatch_recover_method(host, interp, cmd, id, args)),
+        HostCmdTarget::Session(id) => Some(crate::session_cmds::session_method(host, interp, cmd, id, args)),
+        HostCmdTarget::SessionIter(id) => Some(crate::session_cmds::iter_method(host, interp, cmd, id, args)),
+        HostCmdTarget::Rebaser(id) => Some(crate::session_cmds::rebaser_method(host, interp, cmd, id, args)),
+        HostCmdTarget::Changegroup(id) => Some(crate::session_cmds::changegroup_method(host, interp, cmd, id, args)),
         HostCmdTarget::Superlock(id) => {
             // superunlock_cmd: no arguments; the command deletes itself
             if !args.is_empty() {
@@ -3240,6 +3312,7 @@ fn dispatch_host_builtin(
         }
         "sorter_test_sort4_helper" => cmd_sorter_test_sort4_helper(host, args),
         "sqlite3_intck" => cmd_sqlite3_intck(host, args),
+        "session_cmd" => crate::session_cmds::dispatch_builtin(host, interp, invoked_name, args),
         "sqlite3_recover_init" | "sqlite3_recover_init_sql" => cmd_sqlite3_recover_init(host, invoked_name, args),
         "sqlite3_dbdata_init" => cmd_sqlite3_dbdata_init(host, invoked_name, args),
         "create_null_module" => {
@@ -8614,6 +8687,8 @@ fn cmd_reset_db(host: &SharedHost, interp: &mut TclInterp) -> TclResult<String> 
 
     interp.remove_non_host_cmd("db");
     let (new_db_id, ptr_token) = host.borrow_mut().register_new_db("db".to_string(), conn);
+    // (reset_db opens `db` through tester.tcl's sqlite3 proc: "db cache size 3")
+    set_tester_eval_cache(host, "db");
     let _ = interp.set_var("::DB", ptr_token);
 
     if let Ok(setup) = interp.get_var("::SETUP_SQL")
@@ -12562,7 +12637,7 @@ fn cmd_get_table_printf(host: &SharedHost, interp: &mut TclInterp, builtin: &str
     }
 }
 
-fn resolve_db_conn_and_cmd_name(
+pub(crate) fn resolve_db_conn_and_cmd_name(
     host: &SharedHost,
     raw_token: &str,
 ) -> Result<(DbId, Rc<Connection>, String), TclControl> {
@@ -14200,6 +14275,18 @@ proc faultsim_test_result {args} {
   set allowed [concat $args $injected_errors]
   if {($hits==0 && $outcome != [lindex $allowed 0]) || [lsearch -exact $allowed $outcome]<0} {
     error "nfail=$hits rc=$rc result=$result list=$allowed"
+  }
+}
+
+# malloc_common.tcl:300 faultsim_test_result_int_strict
+proc faultsim_test_result_strict {args} {
+  upvar 1 testrc rc testresult result testnfail hits testerrlist injected_errors
+  set outcome [list $rc $result]
+  set allowed [concat $args $injected_errors]
+  set nFail [expr {$hits - $::oom_nbenign}]
+  set idx [lsearch -exact $allowed $outcome]
+  if {($nFail==0 && $idx!=0) || ($nFail>0 && $idx<=0)} {
+    error "nfail=$nFail nbenign=$::oom_nbenign rc=$rc result=$result list=$allowed"
   }
 }
 

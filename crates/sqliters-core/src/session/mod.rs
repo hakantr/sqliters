@@ -11,6 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sqliters_types::Value;
 
+pub mod apply;
+pub mod changegroup;
+pub mod rebaser;
+pub mod record;
+pub use record::Session;
+
 // sqlite3.h result codes the module returns (the C functions return `int`).
 pub const SQLITE_OK: i32 = 0;
 pub const SQLITE_NOMEM: i32 = 7;
@@ -227,12 +233,12 @@ pub fn session_read_record(
         }
         if rc == SQLITE_OK {
             if e_type == SQLITE_TEXT || e_type == SQLITE_BLOB {
-                let n_rem = p_in.n_data() - p_in.i_next;
-                let (n_byte, used) = session_varint_get(&p_in.buf[p_in.i_next..p_in.i_next + n_rem.min(9)]);
+                let n_rem = p_in.n_data().saturating_sub(p_in.i_next);
+                let (n_byte, used) = session_varint_get(&p_in.buf[p_in.i_next.min(p_in.n_data())..p_in.i_next.min(p_in.n_data()) + n_rem.min(9)]);
                 p_in.i_next += used;
                 rc = p_in.input_buffer(i64::from(n_byte));
                 if rc == SQLITE_OK {
-                    if n_byte < 0 || n_byte as usize > p_in.n_data() - p_in.i_next {
+                    if n_byte < 0 || i64::from(n_byte) > p_in.n_data() as i64 - p_in.i_next as i64 {
                         rc = SQLITE_CORRUPT;
                     } else {
                         let data = p_in.buf[p_in.i_next..p_in.i_next + n_byte as usize].to_vec();
@@ -364,6 +370,9 @@ pub struct ChangesetIter {
     pub b_invert: bool,
     /// `bSkipEmpty`
     pub b_skip_empty: bool,
+    /// `pConflict`: the row the apply conflict handler is told about (one value per column of
+    /// the conflict statement, a snapshot of `sqlite3_column_value()`)
+    pub conflict: Option<Vec<Value>>,
 }
 
 /// What `sessionChangesetNextOne()` found besides the return code.
@@ -392,6 +401,7 @@ impl ChangesetIter {
             b_patchset: false,
             b_invert,
             b_skip_empty,
+            conflict: None,
         }
     }
 
@@ -553,6 +563,11 @@ impl ChangesetIter {
                     out.b_empty = empty;
                 }
                 track_empty = false;
+                // All fields of an INSERT record must be defined (sqlite3session.c:3956).
+                if self.op == SQLITE_INSERT && self.ap_value[new_off..new_off + n_col].iter().any(Option::is_none) {
+                    self.rc = SQLITE_CORRUPT;
+                    return self.rc;
+                }
             }
             let _ = track_empty;
 
@@ -644,6 +659,27 @@ impl ChangesetIter {
             return Err(SQLITE_RANGE);
         }
         Ok(self.ap_value[self.n_col + i_val as usize].as_ref())
+    }
+
+    /// `sqlite3changeset_conflict()` (line 4165): `Err(SQLITE_MISUSE/SQLITE_RANGE)`, else the
+    /// value of the conflicting row.
+    pub fn conflict_value(&self, i_val: i32) -> Result<Option<&Value>, i32> {
+        let Some(row) = self.conflict.as_ref() else {
+            return Err(SQLITE_MISUSE);
+        };
+        if i_val < 0 || i_val as usize >= self.n_col {
+            return Err(SQLITE_RANGE);
+        }
+        Ok(row.get(i_val as usize))
+    }
+
+    /// `sqlite3changeset_fk_conflicts()` (line 4188): the number of foreign key violations
+    /// (`nCol` of the iterator passed to the conflict handler for `CHANGESET_FOREIGN_KEY`).
+    pub fn fk_conflicts(&self) -> Result<i32, i32> {
+        if self.conflict.is_some() || !self.ap_value.is_empty() {
+            return Err(SQLITE_MISUSE);
+        }
+        Ok(self.n_col as i32)
     }
 
     /// `sqlite3changeset_finalize()` (line 4167): the iterator's final result code.

@@ -6423,7 +6423,8 @@ impl Vdbe {
                             let c = csr!(ci);
                             let i_db = c.i_db as usize;
                             let n_field = c.n_field;
-                            let pu = self.make_preupdate(PREUPDATE_INSERT, t, n_key, op.p2 as usize, -1, n_field, Vec::new());
+                            let pu = self.make_preupdate(PREUPDATE_INSERT, t, n_key, op.p2 as usize, -1, n_field, Vec::new())
+                                .with_encoding(host.text_encoding());
                             host.preupdate_hook(i_db, &t.name, &pu)?;
                         }
                         if !host.has_update_hook() || t.no_cols {
@@ -6747,7 +6748,8 @@ impl Vdbe {
                             if isupd { 0 } else { -1 },
                             n_field,
                             rec,
-                        );
+                        )
+                        .with_encoding(host.text_encoding());
                         host.preupdate_hook(i_db, &t.name, &pu)?;
                     }
                     if op.p2 as u16 & OPFLAG_ISNOOP != 0 {

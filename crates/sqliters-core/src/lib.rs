@@ -613,6 +613,11 @@ pub trait ScopedScalarSql {
         Err(SqliteError::misuse("no SQL access here"))
     }
 
+    /// `sqlite3_table_column_metadata()` from inside a callback.
+    fn table_column_metadata(&mut self, _db: Option<&str>, _table: &str, _column: Option<&str>) -> Result<ColumnMetadata> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
     /// Prepare the first statement of `sql`, step it ONCE and finalize it: the statement of
     /// test_func.c `test_eval()` (the first row's columns, or the error of the step/finalize).
     fn step_first(&mut self, _sql: &str) -> Result<ScopedQuery> {
@@ -854,6 +859,12 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
 
     fn reset_stmt(&mut self, stmt: &mut Statement) -> Result<()> {
         stmt.reset_lent(self.shared, self.inner)
+    }
+
+    fn table_column_metadata(&mut self, db: Option<&str>, table: &str, column: Option<&str>) -> Result<ColumnMetadata> {
+        self.inner.ensure_usable()?;
+        self.inner.ensure_schemas_loaded_for_prepare(false)?;
+        table_column_metadata_in(&self.inner.db_set, self.inner.runtime.effective_length_limit(), db, table, column)
     }
 
     fn blob_open(&mut self, db: &str, table: &str, column: &str, rowid: i64, rw: bool) -> Result<Blob> {
@@ -5893,6 +5904,13 @@ impl Connection {
         Ok(())
     }
 
+    /// The connection's identity (stable while it lives); the session extension keys its
+    /// per-connection list of sessions (`sqlite3_preupdate_hook`'s context) by it.
+    #[doc(hidden)]
+    pub fn conn_id(&self) -> u64 {
+        self.shared.conn_id
+    }
+
     /// `sqlite3_table_column_metadata(db, zDbName, zTableName, zColumnName, ...)`: the declared
     /// type, collation name, NOT NULL, PRIMARY KEY and AUTOINCREMENT flags of a column of an
     /// ordinary table. A rowid name of a rowid table stands for its INTEGER PRIMARY KEY (or is
@@ -7229,6 +7247,27 @@ impl Connection {
         if inner.ensure_usable().is_err() {
             return false;
         }
+        let cur = inner.db_set.c_flags_toggled() & bit != 0;
+        if let Some(enabled) = enabled
+            && enabled != cur
+        {
+            inner.db_set.set_c_flag_toggled(bit, enabled);
+            inner.db_set.c_expire_all();
+        }
+        inner.db_set.c_flags_toggled() & bit != 0
+    }
+
+    /// Queries (`None`) or sets the `SQLITE_FkNoAction` bit of `db->flags`
+    /// (`sqlite3_test_control(SQLITE_TESTCTRL_FK_NO_ACTION)`, main.c:4350; set by
+    /// `sqlite3changeset_apply_v2(SQLITE_CHANGESETAPPLY_FKNOACTION)`, sqlite3session.c:5758).
+    /// A change expires the prepared statements, as C's `schema_cookie -= 32` does there.
+    #[doc(hidden)]
+    pub fn session_fk_no_action(&self, enabled: Option<bool>) -> bool {
+        let bit = sqliters_codegen::consts::SQLITE_FkNoAction;
+        let Ok(mut session) = self.shared.enter() else {
+            return false;
+        };
+        let inner = session.inner_mut();
         let cur = inner.db_set.c_flags_toggled() & bit != 0;
         if let Some(enabled) = enabled
             && enabled != cur

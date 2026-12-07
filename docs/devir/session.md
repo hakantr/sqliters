@@ -1,6 +1,6 @@
 # Devir notu: dal `session` (F4.2: preupdate hook, ardından session eklentisi)
 
-Çalışma ağacı: `/home/hakan/github/sqliters-fts3`, dal `session` (taban 6bc82f4d = `tek-c-yolu`).
+Çalışma ağacı: `/home/hakan/github/sqliters-wt` (eski yol `sqliters-fts3` artık yok), dal `session` (2. tur tabanı 4004aef5 = `tek-c-yolu`).
 Bu not tek başına yeterli olacak şekilde yazıldı. Önce `AGENTS.md`, `docs/OZELLIKLER.md` (satırlar `SESSION`, `PREUPDATE_HOOK`) okunur.
 
 ## 1. Yapılanlar
@@ -98,3 +98,106 @@ Rust sütunu: bu oturumun sonunda `session-a-5` koşusundan (hepsi Tcl komut eks
 | sessionsize.test | pass 23/23 | 1 geçti, 0 düştü, betik hatası |
 | sessionstat1.test | pass 34/34 | 1 geçti, 0 düştü, betik hatası |
 | sessionwor.test | pass 30/30 | 1 geçti, 0 düştü, betik hatası |
+
+## 5. 2. tur (kayıt, uygulama, changegroup, rebaser, Tcl komutları) — yapılanlar
+
+Dal `session`, taban 4004aef5. Her commit derlenir, yeni uyarı yok. Dosya/satır başvuruları kodda yorum olarak durur.
+
+### 5.1 Commit'ler
+| Commit | İçerik |
+|---|---|
+| 9369d727 | Kayıt: `Session::create/attach/enable/indirect/isempty/object_config/table_filter/delete/changeset/patchset[_strm]/diff/memory_used/changeset_size`, hash tablosu, `session_preupdate_one_change`; Tcl: `sqlite3session`, session nesne komutları, `sqlite3changeset_start` + `csiterN`, `sqlite3session_foreach`, `sqlite3changeset_invert`, `sql_exec_changeset`, `sqlite3session_config` |
+| 51443c81 | `changeset_apply[_v2/_v3][_strm]` (apply.rs), changegroup add/output/add_change/config, `changeset_concat[_strm]`, Tcl apply/concat/changegroup komutları |
+| deb5547f | Rebaser (rebaser.rs), apply'da şema uyuşmazlığı `sqlite3_log` iletileri, `sessionReadRecord` varint taşması, `test_changeset`, `sqlite3rebaser_create` |
+| a6f459d2 | changegroup `schema` ve `change_begin/int64/null/double/text/blob/finish`, `sessionChangesetExtendRecord` (varsayılan değerlerle genişletme) |
+| 990660ac | apply sonunda `sqlite3_set_errmsg` (tcltest `set_db_error_by_conn`), `sql_exec_changeset`'te Tcl SQL işlevleri |
+| 8a9a7d91 | `SQLITE_CHANGESETAPPLY_FKNOACTION`: `Connection::session_fk_no_action` (`SQLITE_FkNoAction` biti, ifadeleri süresini doldurur) |
+| e26dece8 | INSERT kaydında tanımsız değer = CORRUPT (3956); `retry_constraints`'te ROLLBACK için önceki tamponun saklanması (C'de `cons` takma adı) |
+| b96fcda3 | tcltest: `reset_db` artık `db cache size 3` uygular (tester.tcl:135); C'nin LRU çıkarması olmadan "DELETE FROM t1" truncate programı önbellekte kalıyordu |
+| (sonraki) | preupdate: kayıtlar veritabanı metin kodlamasında çözülür (`PreUpdate::with_encoding`), UTF-16 veritabanında oturum boş kalıyordu |
+| (sonraki) | tcltest: `faultsim_test_result_strict` |
+| (sonraki) | `SESSION_MAX_BUFFER_SZ` sınırı (changeset üretimi) |
+
+### 5.2 C -> Rust eşlemesi (özet)
+- `crates/sqliters-core/src/session/record.rs`: sqlite3session.c 42-2470 (sessionTableInfo 1063, hash 567-1000, sessionInitTable 1230, UpdateOneChange 1335, PreupdateOneChange 1744, xPreUpdate 1967, attach 2455, generateChangeset 3111, diff 2250+, append update/delete 2700/2799, select SQL 2905).
+- `session/apply.rs`: 4399-6125 (SessionApplyCtx 4455, update find 4468, delete/select/insert/stat1 4612-4730, bind 4752-4806, seek 4806, rebase add 4900, conflict handler 4957, apply one op 5053, with retry 5180, retry buffer 5240-5300, unique columns 5330, update-to-update 5370, retry constraints 5524, changeset apply 5758, V23 5990).
+- `session/changegroup.rs`: 764-900 (merge record/value/update), 6249 (change merge), 6362-6700 (extend record, find table, one change to hash), 6720 output, 6800-7040 API, 7399-7740 change_* API.
+- `session/rebaser.rs`: 7025-7380.
+- Tcl: `crates/sqliters-tcltest/src/session_cmds.rs` (test_session.c 60-1540: komutlar `DEFAULT_HOST_BUILTINS`'te `session_cmd` olarak kayıtlı; nesne komutları `HostCmdTarget::{Session,SessionIter,Changegroup,Rebaser}`).
+
+### 5.3 Hook paylaşımı (tasarım)
+C'de `sqlite3session_create` tek preupdate yuvasını kullanır, oturumlar `pNext` zinciriyle paylaşır. Rust: `static CHAINS: Mutex<HashMap<conn_id, Arc<SessionChain>>>` (`Connection::conn_id()`), zincir yeni oturum önde. `install_hook` `Connection::preupdate_hook_scoped` ile tek kapanış kurar; kapanış zinciri dolaşıp `x_pre_update` çağırır. `session_delete` oturumu çıkarır, kancayı `sqlite3_preupdate_hook(db,0,0)` gibi kaldırır, oturum kalmışsa yeniden kurar. Tcl `db preupdate hook` ile oturum birbirini ezer (C gibi). Kanca içinde SQL (PRAGMA table_xinfo) `ScopedScalarSql` ile ödünç bağlantı üstünden (Y-13); `SessionSql` iki gerçekleme: `ConnSql` (bağlantı) ve `ScopedSql` (kanca).
+
+### 5.4 Kapsam bulguları
+- `sqlite3_log` iletileri yalnız apply'daki üç şema uyuşmazlığı için var; başka `sqlite3_log` yok.
+- Geri çağırmalar (table_filter, conflict) oturum `Mutex`'i tutulurken Tcl çalıştırır; aynı oturumu geri çağırma içinde kullanmak kilitlenir (C'de serbest).
+- `nMalloc` (memory_used) yaklaşık: boyutlar 8'e yuvarlanır; sessionmem yalnız tek yönlü ilişkileri sınar.
+- `SESSION_MAX_BUFFER_SZ` (1434) yalnız `generate_changeset`'te uygulanıyor (sessionbig 5/5 geçer, ~6 dk debug); changegroup/rebaser/apply tamponlarında yok. sessionbig'in süresi performans fazında (Faz 7) yeniden bakılmalı.
+- OOM: session kodunda bütçeli ayırma noktası yok; sessionfault 1649/11893, sessionfault2 273/5167, sessionfault3 158/1453 alt test (hepsi geçiyor, sayı farkı `bellek-sayi` türünde ama kapsam eksik olduğu için "geçici (kapsam eksik)" olmalı; SAPMALAR'a koordinatör işler).
+- `changesetfuzz1.test`, `sessiondiff.test`: `test_find_binary`/`test_find_sqldiff` tcltest'te tanımlı değil (koord-m12'de de script-error; C'de "empty"). tester.tcl yordamları `host.sqlite_test_dir` ile yükleniyor; ext/session'dan çalışınca bulunamıyor, nedeni incelenmedi.
+- `blob.rs` incrblob yazması `PreUpdate`'e kodlama vermiyor (UTF-16 veritabanında metin sütunu için yanlış olur).
+- Tcl `sqlite3changeset_apply` bayrakları (`-nosavepoint`, `-noaction`, `-invert`, `-ignorenoop`, `-noupdateloop`) C'deki önek kuralıyla.
+
+### 5.5 Kalan işler
+1. Session koduna R+ bütçe noktaları (sessionfault* sayı eşliği), `SESSION_MAX_BUFFER_SZ` öbür tamponlarda.
+2. sessionbig performansı (debug ikilide ~385 s).
+3. `test_find_binary` sorunu (changesetfuzz1, sessiondiff, sqldiff1) ve `blob.rs` kodlama.
+4. Geri çağırma sırasında Mutex tutmama.
+
+### 5.6 Sonuçlar (ext/session/*.test)
+
+C = taban-c, önce = koord-m12, sonra = bu dal.
+
+| Dosya | C | Rust önce (koord-m12) | Rust sonra |
+|---|---|---|---|
+| changesetfuzz1.test | empty 0/0 | script-error 0/0 | script-error 0/0 |
+| session1.test | pass 216/216 | script-error 3/36 | pass 216/216 |
+| session2.test | pass 91/91 | script-error 1/1 | pass 91/91 |
+| session3.test | pass 14/14 | script-error 3/14 | pass 14/14 |
+| session4.test | pass 61/61 | fail 1/61 | pass 61/61 |
+| session5.test | pass 187/187 | script-error 1/1 | pass 187/187 |
+| session6.test | pass 3/3 | script-error 0/3 | pass 3/3 |
+| session8.test | pass 19/19 | script-error 1/1 | pass 19/19 |
+| session9.test | pass 86/86 | script-error 47/75 | pass 86/86 |
+| sessionA.test | pass 7/7 | fail 3/7 | pass 7/7 |
+| sessionB.test | pass 124/124 | script-error 1/4 | pass 124/124 |
+| sessionC.test | pass 38/38 | script-error 3/11 | pass 38/38 |
+| sessionD.test | pass 31/31 | script-error 1/3 | pass 31/31 |
+| sessionE.test | pass 11/11 | script-error 1/3 | pass 11/11 |
+| sessionF.test | pass 28/28 | script-error 1/1 | pass 28/28 |
+| sessionG.test | pass 21/21 | fail 7/21 | pass 21/21 |
+| sessionH.test | pass 6/6 | fail 2/6 | pass 6/6 |
+| sessionI.test | pass 7/7 | script-error 1/1 | pass 7/7 |
+| session_gen.test | pass 78/78 | script-error 1/3 | pass 78/78 |
+| sessionalter.test | pass 39/39 | script-error 2/2 | pass 39/39 |
+| sessionat.test | pass 86/86 | script-error 10/16 | pass 86/86 |
+| sessionbig.test | pass 5/5 | fail 3/5 | pass 5/5 |
+| sessionbig2.test | pass 6/6 | script-error 1/1 | pass 6/6 |
+| sessionblob.test | pass 3/3 | script-error 2/3 | pass 3/3 |
+| sessionchange.test | pass 8/8 | script-error 1/5 | pass 8/8 |
+| sessionchange2.test | pass 66/66 | script-error 3/15 | pass 66/66 |
+| sessionconflict.test | pass 4/4 | fail 3/4 | pass 4/4 |
+| sessionconflict2.test | pass 105/105 | fail 32/105 | pass 105/105 |
+| sessioncorrupt.test | pass 26/26 | script-error 5/7 | pass 26/26 |
+| sessiondiff.test | empty 0/0 | script-error 0/0 | script-error 0/0 |
+| sessionfault.test | pass 12432/12432 | script-error 0/4 | pass 1649/1649 |
+| sessionfault2.test | pass 5347/5347 | script-error 3/14 | pass 273/273 |
+| sessionfault3.test | pass 1467/1467 | script-error 1/1 | pass 158/158 |
+| sessioninvert.test | pass 41/41 | script-error 1/1 | pass 41/41 |
+| sessionmem.test | pass 12/12 | script-error 1/2 | pass 12/12 |
+| sessionnoact.test | pass 31/31 | script-error 1/1 | pass 31/31 |
+| sessionnoop.test | pass 10/10 | fail 3/10 | pass 10/10 |
+| sessionnoop2.test | pass 54/54 | script-error 2/2 | pass 54/54 |
+| sessionrebase.test | pass 116/116 | script-error 1/1 | pass 116/116 |
+| sessionrebase2.test | pass 8/8 | script-error 1/5 | pass 8/8 |
+| sessionrowid.test | pass 53/53 | script-error 1/2 | pass 53/53 |
+| sessionsize.test | pass 23/23 | script-error 1/1 | pass 23/23 |
+| sessionstat1.test | pass 34/34 | script-error 1/1 | pass 34/34 |
+| sessionwor.test | pass 30/30 | script-error 1/1 | pass 30/30 |
+
+Doğrulama (son kod değişikliğinden sonra, etiketler `target/c-ref-runs/` altında):
+- Tcl: `ref-e-broad2` (524 dosya: 480 çekirdek/ext + 44 session, dondurulmuş ikili): koord-m12'ye göre kötüleşen yok. like.test like-14.2 zaman ölçümlü, yük altında düştü, tek başına geçer. Düşmeyen: changesetfuzz1, sessiondiff (tabanda da script-error; `test_find_*`). `ref-e-broad` (222 dosya, 3 commit eski ikili) de kötüleşmedi.
+- CLI betikleri `ref-e-sql`: 27/27, koord-m12-sql ile aynı.
+- `cargo test --workspace --no-fail-fast -j 4`: 63 benzersiz düşen test, koord-m12-cargo-fails.txt ile aynı küme.
+- hook, hook2, bind2, incrblob4: C ile aynı sayıda geçer (113, 34, 15, 25).
+- sessionfault* alt test sayıları C'den az (158, 273, 1649; C 1467, 5167, 11893), hepsi geçer: session kodunda bütçeli ayırma noktası yok (kapsam eksik).
