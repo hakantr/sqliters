@@ -178,3 +178,76 @@ Deterministik kural (zBase 70'te ilk ek ≥ max(70,L) ise TOOBIG) için 35 çağ
 ### 8.5 Doğrulama
 
 `u2.py` (16254 durum; L=30..329): düzeltmelerden sonra kalan fark yalnızca band: (a) varsayılan lookaside'ta yalnız ad=35, 4 anahtar sütunu, L=36..155 ve 184 (ileti 158 bayt; ikinci Enlarge lookaside yuvasını (128) aşınca C prepare'da TOOBIG verir, Rust çalışma anında "constraint failed"; `nAlloc` yuva boyutudur); (b) `-lookaside 0 0`'da `malloc_usable_size` yuvarlaması: T==L civarında tek L'lik farklar ve küçük L'de çok parçalı iletiler. Hiçbiri `nAlloc=szNew` varsayımının dışında bir neden taşımaz.
+
+## 9. 11. tur: `StrAccum` portu, kapalı envanter, biçim denetimi
+
+Kullanıcı kararı (2026-12-07): `StrAccum`'un tam portu; yalnız `nAlloc`'ın ayırma sonrası değeri ayırıcı-bağımlıdır. R20'nin "yalnız ilk ek reddedilir"
+kuralı (`str_accum_first_append_too_big`) C'nin kuralı değildi (zBase 70'i aşan ilk Enlarge herhangi bir ekte olabilir) ve silindi.
+
+### 9.1 Port (`crates/sqliters-vdbe/src/printf.rs`)
+
+| C | Rust | Satır |
+|---|---|---|
+| `StrAccum` (`zText/nChar/nAlloc/mxAlloc/accError/printfFlags`) | `StrAccum { z_text, n_alloc, mx_alloc, acc_error, printf_flags }` | sqliteint.h `StrAccum` |
+| `sqlite3StrAccumInit(p, db, zBase, n, mx)` | `StrAccum::new(n, mx)` | printf.c:1456 |
+| `sqlite3_str_new(db)` | `StrAccum::str_new` | printf.c:1467 |
+| `sqlite3VMPrintf`/`sqlite3MPrintf` (zBase[70], `mx=aLimit[LENGTH]`, `SQLITE_PRINTF_INTERNAL`) | `sqlite3_vmprintf`, `StrAccum::for_vmprintf`, `Parse::vmprintf` | printf.c:1479-1498 |
+| `sqlite3_mprintf` (zBase[70], `mx=SQLITE_MAX_LENGTH`) | `sqlite3_mprintf`, `StrAccum::for_mprintf` | printf.c:1519-1535 |
+| `sqlite3StrAccumSetError` | `StrAccum::set_error` (+ `sqlite3ErrorToParser` çağıranın işi: `Parse::vmprintf` rc=TOOBIG, nErr++) | printf.c:138-143, util.c:280-286 |
+| `sqlite3StrAccumEnlarge` (üstel `szNew += nChar`) | `StrAccum::enlarge` | printf.c:1221-1264 |
+| `sqlite3_str_append` / `enlargeAndAppend` / `sqlite3_str_appendchar` | `append`, `append_char` | printf.c:1268-1302 |
+| `sqlite3StrAccumFinish` (TOOBIG: NULL) | `finish` → `Err(accError)` | printf.c:1354-1365 |
+| `printfTempBuf` (`n>nAlloc && n>mxAlloc`) | `temp_buf_too_big` (tamsayı, kayan nokta, **%q/%Q/%w** (yeni), `%z`) | printf.c:163-172, 1040-1046 |
+| `%T`, `%#T` | `Et::Token` (yalnız INTERNAL; değilse biçimleme biter) | printf.c:1088-1108 |
+| `%z` (ilk dönüşüm, genişlik/duyarlık yok: ayırmayı yeniden kullan) | `Et::DynStr` | printf.c:859-878 |
+| `%.Nc` kopyalama döngüsü (`nPrior` ikiye katlanır, her adımda `Enlarge`) | aynen (eskisi tek `room()` idi) | printf.c:723-750 |
+
+**Tek ayırıcı-bağımlı nokta** (`limit-uzunluk-ayirici`): `StrAccum::enlarge` içinde, ayırmadan sonra `n_alloc = sz_new` (C: `sqlite3DbMallocSize()`, printf.c:1256;
+lookaside yuvası ya da `malloc_usable_size`). `try_reserve_exact()` başarılıysa tampon en az `sz_new` bayt tutar. İkinci nokta `%z` yeniden kullanımında
+`n_alloc = len+1` (C: `sqlite3DbMallocSize(bufpt)`, printf.c:873) — aynı ilke, aynı bant. Başka hiçbir yerde ayırıcıya bakılmaz.
+`StrAccum::new` Rust tamponuna küçük bir kapasite verir (48 bayt); bu kapasite `n_alloc`'u etkilemez.
+
+### 9.2 Kapalı envanter: `mxAlloc = LIMIT_LENGTH` kullanan StrAccum çağıranları
+
+Komut: `grep -w <işlev> src/*.c ext/*/*.c` (test*/shell/treeview/tclsqlite hariç); sayılar çağrı + tanım satırlarıdır.
+
+| C işlevi | Satır | Rust karşılığı | Karar |
+|---|---|---|---|
+| `sqlite3NestedParse` | 39 (tanım dahil; 35 çağrı: build 9, alter 21→20 fiili, analyze 3, trigger 2, vtab 1) | `ddl::sqlite3_nested_parse(p, "<C biçimi>", &pf![...])`: `Parse::vmprintf` + build.c:317-323 TOOBIG | **dönüştürüldü** (35/35; biçimler C'den: `%Q %q %w %d %s %.*Q`) |
+| `sqlite3ErrorMsg` | 221 (parse.y dahil) | `Parse::error_msg(&'static str)` (literal = tek ek), `error_msgf(fmt,args)`, `error_msg(pfmsg(..))` → `sqlite3VMPrintf` → TOOBIG'de `zErrMsg=NULL`, `rc=ERROR` (util.c:257-271: kullanıcı "SQL logic error" görür) | **dönüştürüldü**: codegen'deki 190 çağrının tümü (74 doğrudan `error_msgf`, 55 `pfmsg`, geri kalanı literal). Token/`%T`: argüman `%s` ile geçer (aynı ek; `%T` yalnız hata ofsetini kaydeder, bu `error_msgf_tok` ile) |
+| `sqlite3MPrintf` | 75 (core-dışı kodgen tarafı) | `Parse::vmprintf` / `mprintf_s` | **dönüştürüldü**: build.c:3069,3075,4255,4632,5669-5673; insert.c:2058; select.c:2312,2427,6623,6722,6735; auth.c:117; pragma.c:1805,1919,2003-2109; trigger.c:431,1200,1365; vtab.c:478,504,625-640; prepare.c:39-51; alter.c:1133,1245,3089. **Dönüştürülmedi**: aşağıdaki "açık" listesi |
+| `sqlite3VMPrintf` | 10 | `sqlite3_vmprintf` | vdbeaux.c:63 (`sqlite3VdbeError`) → bkz. VdbeError; util.c:209 (`sqlite3SetString`?) çekirdek hata iletisi yolu: R20 `c_errmsg` kuralı; vdbeaux.c:526 (`sqlite3VdbeExplain`), 1682 (`VdbeComment`): `SQLITE_MAX_LENGTH`/EXPLAIN metni, L'ye bağlı değil (ürün farkı yok); vacuum.c:70, alter.c:1217 çekirdek dışı |
+| `sqlite3VdbeError` | 24 (vdbe.c 21, vdbeaux.c 3) | OP_Halt (3 dal) ve vdbe.c:3540 (`cannot store %s value...`), 4091 (`no such savepoint: %s`) `sqlite3_vmprintf` ile | **dönüştürüldü**; kalan 15 satır (sabit metin ≤ 60 bayt ya da işlev/vtab hata iletisi `%s`: vdbe.c:8254,8318,8916,9209 (işlev iletisi), 7397 (vtab), 8599 `database table is locked: %s`): **açık** (çekirdek tarafı, bkz. "Kapsam bulguları") |
+| `sqlite3StrAccumInit(...LIMIT_LENGTH)` | build.c:5635 (UNIQUE iletisi), func.c:329 (printf), func.c:1321 (quote), vdbetrace.c:89 (`sqlite3VdbeExpandSql`) | `sqlite3_unique_constraint` (`StrAccum::new(0,mx)` + `index '%q'`), `sqlite_printf_limited`, `quote()`, vdbetrace: Rust'ta ayrı yol (`.expanded` yok) | ilk üçü **dönüştürüldü**; vdbetrace `sqlite3_expanded_sql` çekirdekte (limit uygulanır, ölçülmedi) → bulgu |
+| diğer `sqlite3StrAccumInit` (mx 0 ya da MAX_LENGTH / SQL_LENGTH / sabit) | 25 | `LIMIT_LENGTH`'e bağlı değil | karar yok (N/A) |
+| `sqlite3_str_new(db)` | 61 (çoğu ext) | `StrAccum::str_new` mevcut; çağıranlar ext'te (`json`, `fts5`, `fts3`, `rtree`, `dbstat`...) kendi Rust tamponlarını kullanır; `LIMIT_LENGTH` sınırı: func.c group_concat/concat (D, ölçüldü §2), json (jsonStringGrow, D) | **D kuralları port edildi** (önceki turlar); kalan ext çağıranlarında `mxAlloc` uygulanmıyor: fts5/rtree/dbstat iletileri L sınırında C ile kesilebilir (bulgu) |
+| `sqlite3MAppendf` | 0 | trunk'ta yok | n/a |
+
+
+Açık (dönüştürülmemiş) çağıranlar, "Kapsam bulguları" olarak devir notuna yazıldı: sqliters-core (txn.rs savepoint iletileri, blob.rs vdbeblob.c iletileri,
+attach), vdbe.c işlev/vtab hata iletileri (`%s` ile tek ek), ext (fts5/rtree/dbstat) iletileri ve `sqlite3_expanded_sql`. Hepsi `%s`/`%z`
+ile tek ek ya da kısa sabit metindir; L bandında yalnız ileti uzunluğu L'ye yakın olduğunda fark edilir.
+
+### 9.3 `sqlite3ErrorMsg` + TOOBIG: kullanıcının gördüğü
+
+`sqlite3ErrorMsg` (util.c:249-286): `VMPrintf` TOOBIG dönerse `zErrMsg` NULL kalır, `rc = SQLITE_ERROR`. Kullanıcı hata iletisi olarak
+`sqlite3ErrStr(SQLITE_ERROR)` = "SQL logic error" görür; bağlantı düzeyindeki R20 kuralı (iletinin tam L bayt olduğu durum) bu yolda yoktur. CLI:
+`CREATE TABLE ...` iletisi tam L baytta C "SQL logic error", eski Rust iletiyi basıyordu (`e3.sql`); şimdi aynı.
+`sqlite3NestedParse` (build.c:317-323): `VMPrintf` NULL ise `rc=TOOBIG; nErr++` (CLI: "string or blob too big (18)"). `OP_Halt`: NULL ileti
+`sqlite3ErrStr(rc)` olur (vdbeaux.c `sqlite3VdbeTransferError`; commit 6e1aa800).
+
+### 9.4 Kapalı denetim: `%q %Q %w %T %S %r %! %.*s %z` (Rust `format!`'a kaybolanlar)
+
+C kaynağındaki dönüşüm sayıları (`grep` src/*.c, test/shell hariç): `%q` 23, `%Q` 64, `%w` 27, `%T` 8, `%S` 8, `%r` 3, `%!` 9, `%.*s` 28, `%z` 54.
+
+| Dönüşüm | Rust'ta | Sonuç |
+|---|---|---|
+| `%q`, `%w`, `%Q` (35 NestedParse + where-metinleri + ileti) | `printf.rs` (`'`, `"` ikileme; `%Q` tırnaklı/NULL) | NestedParse/where-metinlerinde `format!`+elle ikileme kalmadı (hepsi `pf!`/`vmprintf`). **Düzeltme**: `rtree.c:3684` "undersize RTree blobs in \"%q_node\"" `'` ikilemiyordu. C `-unsafe-testing` ile `r''x_node`, Rust `r'x_node` idi; düzeltildi |
+| `%T`, `%S` | `%T` = `Et::Token` (INTERNAL); `%S` çağıranda `%s.%s` parçalarına açılır | 16 yerde `%s` + ayrı `Token`/ofset; kullanıcıya görünür fark yok |
+| `%r` | sıra sayıları (`1st/2nd/3rd/Nth`) | `ORDER BY`/`ON CONFLICT`/`RETURNING` iletileri C ile karşılaştırıldı (`ord2.sql`): aynı |
+| `%!` | `%!.15g` ve `%!f` biçim bayrağı | sayı çıktıları printf testlerinde C ile aynı |
+| `%.*s` | `%.*z` (select.c:2312/6735 sütun adları) | `vmprintf` ile; `format!` kalmadı |
+| `%z` | `Et::DynStr` (ilk dönüşüm, genişlik/duyarlık yok: ayırmayı yeniden kullan, printf.c:859-878) | ayrı ayırıcı noktası (len+1) belgelendi (9.1) |
+
+C CLI gösterimleri (`i'q` indeksi, tırnaklı/Unicode adlar, ALTER RENAME/ADD/DROP COLUMN/CONSTRAINT, AUTOINCREMENT): `q1.sql`, C ve Rust çıktısı aynı
+(21 satır). `UNIQUE constraint failed: index 'u''x'` ikilemeyi korur.
