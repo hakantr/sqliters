@@ -1,0 +1,53 @@
+# Tcl object internal representations decide how a $variable binds (tclsqlite.c:1498-1545);
+# the expected list is the output of the C testfixture for this very script.
+if {[info exists ::env(SQLITE_TESTDIR)]} {
+  set testdir $::env(SQLITE_TESTDIR)
+} else {
+  set testdir [file dirname $argv0]
+}
+source $testdir/tester.tcl
+sqlite3 db :memory:
+proc tyv {v} { db eval {SELECT typeof($v)} }
+proc ty {name} { upvar $name v; return [db eval {SELECT typeof($v)}] }
+do_test rep-all {
+set out {}
+proc rec {tag val} { lappend ::out "$tag=$val" }
+for {set i 0} {$i < 1} {incr i} { rec forvar [tyv $i] }
+set i 0; while {$i < 1} { incr i }; rec whilevar [tyv $i]
+set n 3; foreach k {a b} { incr n }; rec foreachincr [tyv $n]
+proc up {} { uplevel 1 {set zz 5}; }
+up; rec uplevel [tyv $zz]
+proc gl {} { global gg; set gg 6 }
+gl; rec global [tyv $gg]
+proc ret2 {} { set r [expr {1+2}]; return $r }
+rec retexpr [tyv [ret2]]
+proc ret3 {x} { return [string length $x] }
+rec retlen [tyv [ret3 abc]]
+set l {}
+lappend l 1 2
+foreach e $l { rec lapp [tyv $e] }
+set d [dict create a 1 b 2]
+rec dictv [tyv [dict get $d a]]
+set s [split "1,2" ,]
+rec splitv [tyv [lindex $s 0]]
+set m [regexp {(\d)} "a5" all grp]
+rec regv [tyv $grp]
+set a(1) 7; rec arrelt [tyv $a(1)]
+foreach {k v} [array get a] { rec arrget [tyv $v] }
+set t [expr {5 > 3}]; rec cmp [tyv $t]
+set cnt 0; catch {incr cnt}; rec catchincr [tyv $cnt]
+set x "007"; rec zeros [tyv $x]
+set x [expr {007 + 0}]; rec octal [tyv $x]
+set x -5; rec negl [tyv $x]
+set x [expr {-5}]; rec negexpr [tyv $x]
+set x +5; rec plusl [tyv $x]
+set x 5; set y [string cat $x]; rec scat [tyv $y]
+set x [lindex [list 3 4] 1]; rec lindexlist [tyv $x]
+set x [llength [list 1 2 3]]; set y $x; incr y; rec incrcopy [tyv $x]
+set x 9; set y $x; incr y; rec incrcopy2 [tyv $x]
+set x 10; set y $x; set z [expr {$y + 1}]; rec shimcopy [tyv $x]
+set x 20; set y [expr {$x * 2}]; rec shimorig [tyv $x]
+set v 30; db eval {SELECT $v}; set w $v; rec afterdb [tyv $w]
+set out
+} {forvar=integer whilevar=integer foreachincr=integer uplevel=text global=text retexpr=integer retlen=integer lapp=integer lapp=integer dictv=text splitv=text regv=text arrelt=text arrget=text cmp=integer catchincr=integer zeros=text octal=integer negl=text negexpr=integer plusl=text scat=text lindexlist=text incrcopy=integer incrcopy2=text shimcopy=integer shimorig=integer afterdb=text}
+finish_test

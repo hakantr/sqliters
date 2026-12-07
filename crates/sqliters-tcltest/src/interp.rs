@@ -49,15 +49,35 @@ pub(crate) struct TclScalar {
     /// `text` is a canonical list that `lappend` built (`format_list` of its own elements):
     /// appending to it does not need the list parsed again.
     pub(crate) canonical_list: bool,
-    /// The value is a string object that a string command built (`[string range ...]`): it has
-    /// no numeric internal representation, so dbPrepareAndBind (tclsqlite.c:1498-1545) binds a
-    /// `$var` holding it as TEXT even when it looks like a number.
-    pub(crate) pure_str: bool,
+    /// The Tcl object's internal representation (`Obj.typePtr`), see `Rep`.
+    pub(crate) rep: Rep,
+}
+
+/// A Tcl object's internal representation as far as dbPrepareAndBind (tclsqlite.c:1498-1545)
+/// tells them apart: it binds by `typePtr`, not by what the string looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Rep {
+    /// Provenance not modelled (list elements, results of host commands): bound by the text, as
+    /// when the object came from a command that returns a number.
+    #[default]
+    Infer,
+    /// A pure string object (no typePtr: `[string ...]`, a built string): TEXT.
+    Str,
+    /// A literal object of a script: Tcl's literal table shares one object per text across the
+    /// interpreter, so it is TEXT until some use gives that text a numeric representation
+    /// (`TclInterp::lit_reps`).
+    Lit,
+    /// A list object: binds as TEXT; its elements may carry numeric representations.
+    List,
+    /// `int` / `wideInt` / `boolean` (acquired by `incr`, `expr`, `llength`, ...): INTEGER.
+    Int,
+    /// `double`: REAL.
+    Double,
 }
 
 impl From<String> for TclScalar {
     fn from(text: String) -> Self {
-        Self { text, bytearray: false, canonical_list: false, pure_str: false }
+        Self { text, bytearray: false, canonical_list: false, rep: Rep::Infer }
     }
 }
 
@@ -501,9 +521,36 @@ pub struct TclInterp<'scope> {
     /// in C Tcl (results of `expr` / `incr`, numeric SQL arguments), with `true` for a double.
     /// tclSqlFunc types the result by that representation, so other strings are TEXT.
     pub numeric_reps: Option<std::collections::HashMap<String, bool>>,
-    /// The value of the `set VAR [string ...]` being dispatched is a pure string object
-    /// (`TclScalar::pure_str`).
-    next_set_pure: bool,
+    /// The representation of the object the last command (or `$var` substitution) produced
+    /// (`Rep`), like `last_result_is_bytearray`.
+    pub(crate) last_result_rep: Rep,
+    /// The representation of the word `parse_word` returned last.
+    last_word_rep: Rep,
+    /// The representations of the words of the command being dispatched (see `call_proc`,
+    /// `cmd_set`); empty when the command did not come from a script.
+    cur_word_reps: Vec<Rep>,
+    /// The variable a word consisted of (`$var` alone), like `last_word_rep`.
+    last_word_var: Option<String>,
+    cur_word_vars: Vec<Option<String>>,
+    /// The variable the last `$var` substitution read (to give it the representation an
+    /// `expr` operand acquires).
+    pub(crate) last_var_name: Option<String>,
+    /// The representation of the values `array set` stores (from the list word).
+    array_set_elem: Rep,
+    /// The element representations of the last lists a host command returned (`db eval`): a
+    /// list is a string here, so `lindex` / `foreach` find the element types by its text.
+    list_types: Vec<(String, Vec<Rep>)>,
+    /// Nesting depth of `eval` (a script evaluated at depth 0 or read from a file is parsed and
+    /// evaluated command by command; every other script is compiled whole).
+    eval_depth: usize,
+    /// The next `eval` is a script file: not compiled as a whole (see `eval_depth`).
+    uncompiled_next: bool,
+    /// Hashes of the scripts whose numeric constants are registered.
+    prescanned: std::collections::HashSet<u64>,
+    /// Literal texts that acquired a numeric representation (an `expr` constant, `incr` or an
+    /// `expr` operand reading a variable that holds the literal): every `Rep::Lit` object with
+    /// that text has it from then on.
+    pub(crate) lit_reps: HashMap<String, Rep>,
     /// Variables whose value is still the literal object of a `set VAR LITERAL` command, by
     /// (frame, name): Tcl shares literal objects, so reading such a value as an integer
     /// (`incr`) gives every later use of that literal an integer representation.
@@ -567,7 +614,18 @@ impl<'scope> TclInterp<'scope> {
             discard_next_eval: false,
             discard_result: false,
             numeric_reps: None,
-            next_set_pure: false,
+            last_result_rep: Rep::Infer,
+            last_word_rep: Rep::Infer,
+            cur_word_reps: Vec::new(),
+            last_word_var: None,
+            cur_word_vars: Vec::new(),
+            last_var_name: None,
+            array_set_elem: Rep::Infer,
+            list_types: Vec::new(),
+            eval_depth: 0,
+            uncompiled_next: false,
+            prescanned: std::collections::HashSet::new(),
+            lit_reps: HashMap::new(),
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
             result_literal: None,
@@ -607,6 +665,10 @@ impl<'scope> TclInterp<'scope> {
         std::mem::swap(&mut self.subprocess_mode, &mut other.subprocess_mode);
         std::mem::swap(&mut self.last_result_is_bytearray, &mut other.last_result_is_bytearray);
         std::mem::swap(&mut self.numeric_reps, &mut other.numeric_reps);
+        std::mem::swap(&mut self.last_result_rep, &mut other.last_result_rep);
+        std::mem::swap(&mut self.lit_reps, &mut other.lit_reps);
+        std::mem::swap(&mut self.list_types, &mut other.list_types);
+        std::mem::swap(&mut self.prescanned, &mut other.prescanned);
         std::mem::swap(&mut self.literal_vars, &mut other.literal_vars);
         std::mem::swap(&mut self.shimmered_literals, &mut other.shimmered_literals);
         std::mem::swap(&mut self.namespace_stack, &mut other.namespace_stack);
@@ -686,7 +748,18 @@ impl<'scope> TclInterp<'scope> {
             discard_next_eval: false,
             discard_result: false,
             numeric_reps: None,
-            next_set_pure: false,
+            last_result_rep: Rep::Infer,
+            last_word_rep: Rep::Infer,
+            cur_word_reps: Vec::new(),
+            last_word_var: None,
+            cur_word_vars: Vec::new(),
+            last_var_name: None,
+            array_set_elem: Rep::Infer,
+            list_types: Vec::new(),
+            eval_depth: 0,
+            uncompiled_next: false,
+            prescanned: std::collections::HashSet::new(),
+            lit_reps: HashMap::new(),
             literal_vars: std::collections::HashMap::new(),
             shimmered_literals: std::collections::HashSet::new(),
             result_literal: None,
@@ -773,6 +846,90 @@ impl<'scope> TclInterp<'scope> {
 
     pub fn get_var(&self, raw_name: &str) -> Result<String, String> {
         self.get_scalar(raw_name).map(|value| value.text)
+    }
+
+    /// A command converted the object of a word to a string object: a variable holding it, or
+    /// the shared literal, no longer has a numeric representation.
+    fn drop_numeric_rep(&mut self, var: Option<&str>, text: &str, rep: Rep) {
+        match (var, rep) {
+            (_, Rep::Lit) => {
+                if self.lit_reps.contains_key(text) {
+                    self.lit_reps.insert(text.to_owned(), Rep::Str);
+                }
+            }
+            (Some(name), Rep::Int | Rep::Double | Rep::Infer) => {
+                let (is_global, base, idx) = self.parse_var_ref(name);
+                let start_frame = if is_global { 0 } else { self.current_frame };
+                let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
+                if let Some(frame) = self.frames.get_mut(fidx) {
+                    match (frame.vars.get_mut(&bname), idx) {
+                        (Some(VarSlot::Scalar(v)), None) => v.rep = Rep::Str,
+                        (Some(VarSlot::Array(a)), Some(key)) => {
+                            if let Some(entry) = a.entries.get_mut(key) {
+                                entry.value.rep = Rep::Str;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records the element representations of a list a host command returned.
+    pub(crate) fn note_list_types(&mut self, text: &str, types: Vec<Rep>) {
+        if types.is_empty() || types.len() > 4096 {
+            return;
+        }
+        if self.list_types.len() >= 32 {
+            self.list_types.remove(0);
+        }
+        self.list_types.push((text.to_owned(), types));
+    }
+
+    fn list_elem_type(&self, list: &str, idx: usize) -> Option<Rep> {
+        self.list_types.iter().rev().find(|(t, _)| t == list).and_then(|(_, v)| v.get(idx).copied())
+    }
+
+    /// A variable an `expr` operand read acquires the numeric representation of its value
+    /// (Tcl shimmers the variable's object: `Tcl_GetNumberFromObj`).
+    pub(crate) fn shimmer_last_var(&mut self, rep: Rep) {
+        let Some(name) = self.last_var_name.clone() else { return };
+        if rep == Rep::Str {
+            return;
+        }
+        let (is_global, base, idx) = self.parse_var_ref(&name);
+        let start_frame = if is_global { 0 } else { self.current_frame };
+        let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
+        let mut lit = None;
+        let Some(frame) = self.frames.get_mut(fidx) else { return };
+        let target = match (frame.vars.get_mut(&bname), idx) {
+            (Some(VarSlot::Scalar(v)), None) => Some(v),
+            (Some(VarSlot::Array(a)), Some(key)) => a.entries.get_mut(key).map(|e| &mut e.value),
+            _ => None,
+        };
+        if let Some(v) = target {
+            if v.rep == Rep::Lit {
+                // (the shared literal object itself acquires the representation)
+                lit = Some(v.text.clone());
+            } else {
+                v.rep = rep;
+            }
+        }
+        if let Some(text) = lit {
+            self.lit_reps.insert(text, rep);
+        }
+    }
+
+    /// The representation a scalar's object has now (a shared literal has what its text has
+    /// acquired).
+    pub(crate) fn eff_rep(&self, v: &TclScalar) -> Rep {
+        if v.rep == Rep::Lit {
+            self.lit_reps.get(&v.text).copied().unwrap_or(Rep::Str)
+        } else {
+            v.rep
+        }
     }
 
     pub(crate) fn get_scalar(&self, raw_name: &str) -> Result<TclScalar, String> {
@@ -1077,7 +1234,177 @@ impl<'scope> TclInterp<'scope> {
     // TCL 12-rule Script Parser & Evaluator
     // -------------------------------------------------------------------------
 
+    /// Evaluates the contents of a script file: parsed and run command by command, not
+    /// compiled as a whole, so its numeric constants are not registered ahead of time.
+    pub fn eval_file(&mut self, script: &str) -> TclResult<String> {
+        self.uncompiled_next = true;
+        self.eval(script)
+    }
+
     pub fn eval(&mut self, script: &str) -> TclResult<String> {
+        let uncompiled = std::mem::take(&mut self.uncompiled_next);
+        if self.eval_depth > 0 && !uncompiled {
+            self.register_compiled_constants(script);
+        }
+        self.eval_depth += 1;
+        let res = self.eval_commands(script);
+        self.eval_depth -= 1;
+        res
+    }
+
+    /// Compiling a script (a procedure body, a `do_test` body, an `if` body ...) registers the
+    /// numeric constants of its expressions (`expr {..}`, `if {..}`, `while {..}`) as literal
+    /// objects with a numeric representation, which every literal of the same text shares
+    /// (`lit_reps`) before the script runs.
+    fn register_compiled_constants(&mut self, script: &str) {
+        use std::hash::{Hash, Hasher};
+        if script.len() < 6 || script.len() > 200_000 {
+            return;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        script.hash(&mut h);
+        if !self.prescanned.insert(h.finish()) {
+            return;
+        }
+        let b = script.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            // a command word `expr`, `if`, `elseif`, `while` followed by a braced expression
+            let at_word = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$' || b[i - 1] == b':');
+            if at_word {
+                for kw in ["expr", "elseif", "if", "while"] {
+                    let k = kw.as_bytes();
+                    if b[i..].starts_with(k) {
+                        let mut j = i + k.len();
+                        let ws = j;
+                        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                            j += 1;
+                        }
+                        if j > ws && j < b.len() && b[j] == b'{' {
+                            let start = j + 1;
+                            let mut depth = 1;
+                            let mut e = start;
+                            while e < b.len() && depth > 0 {
+                                match b[e] {
+                                    b'\\' => e += 1,
+                                    b'{' => depth += 1,
+                                    b'}' => depth -= 1,
+                                    _ => {}
+                                }
+                                e += 1;
+                            }
+                            if depth == 0 {
+                                self.register_expr_constants(&script[start..e - 1]);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn register_expr_constants(&mut self, expr: &str) {
+        #[derive(PartialEq, Clone, Copy)]
+        enum Tok {
+            Num,
+            Op,
+            Other,
+        }
+        let b = expr.as_bytes();
+        let mut toks: Vec<(Tok, usize, usize, bool)> = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else if c == b'$' {
+                let st = i;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b':') {
+                    i += 1;
+                }
+                toks.push((Tok::Other, st, i, false));
+            } else if c == b'"' {
+                let st = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += 1;
+                }
+                i += 1;
+                toks.push((Tok::Other, st, i.min(b.len()), false));
+            } else if c.is_ascii_digit() {
+                let st = i;
+                let mut is_float = false;
+                if c == b'0' && i + 1 < b.len() && matches!(b[i + 1], b'x' | b'X') {
+                    i += 2;
+                    while i < b.len() && b[i].is_ascii_hexdigit() {
+                        i += 1;
+                    }
+                } else {
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i < b.len() && b[i] == b'.' {
+                        is_float = true;
+                        i += 1;
+                        while i < b.len() && b[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                    if i < b.len() && matches!(b[i], b'e' | b'E') {
+                        let mut j = i + 1;
+                        if j < b.len() && matches!(b[j], b'+' | b'-') {
+                            j += 1;
+                        }
+                        if j < b.len() && b[j].is_ascii_digit() {
+                            is_float = true;
+                            while j < b.len() && b[j].is_ascii_digit() {
+                                j += 1;
+                            }
+                            i = j;
+                        }
+                    }
+                }
+                toks.push((Tok::Num, st, i, is_float));
+            } else if c.is_ascii_alphabetic() || c == b'_' {
+                let st = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                toks.push((Tok::Other, st, i, false));
+            } else {
+                let st = i;
+                i += 1;
+                // two-character operators
+                if i < b.len() && matches!((c, b[i]), (b'*', b'*') | (b'<', b'<') | (b'>', b'>') | (b'<', b'=') | (b'>', b'=') | (b'=', b'=') | (b'!', b'=') | (b'&', b'&') | (b'|', b'|')) {
+                    i += 1;
+                }
+                let op = !matches!(c, b'(' | b')' | b',' | b'?' | b':' | b'[' | b']' | b'{' | b'}');
+                toks.push((if op { Tok::Op } else { Tok::Other }, st, i, false));
+            }
+        }
+        // (an operator with numeric constants for all its operands is folded at compile time:
+        // its constants are not literal objects of the script)
+        for k in 0..toks.len() {
+            let (kind, st, en, is_float) = toks[k];
+            if kind != Tok::Num {
+                continue;
+            }
+            let binary_left = k >= 2 && toks[k - 1].0 == Tok::Op && toks[k - 2].0 == Tok::Num;
+            let binary_right = k + 2 < toks.len() + 0 && toks[k + 1].0 == Tok::Op && toks[k + 2].0 == Tok::Num;
+            let unary = k >= 1
+                && toks[k - 1].0 == Tok::Op
+                && (k < 2 || toks[k - 2].0 == Tok::Op || (toks[k - 2].0 == Tok::Other && b[toks[k - 2].1] == b'('));
+            if binary_left || binary_right || unary {
+                continue;
+            }
+            self.lit_reps.insert(expr[st..en].to_owned(), if is_float { Rep::Double } else { Rep::Int });
+        }
+    }
+
+    fn eval_commands(&mut self, script: &str) -> TclResult<String> {
         let body_discards = std::mem::take(&mut self.discard_next_eval);
         let bytes = script.as_bytes();
         let len = bytes.len();
@@ -1120,7 +1447,8 @@ impl<'scope> TclInterp<'scope> {
             let mut words: Vec<String> = Vec::new();
             let mut bytearrays = Vec::new();
             let mut last_word_literal = false;
-            let mut last_word_pure_string = false;
+            let mut word_reps: Vec<Rep> = Vec::new();
+            let mut word_vars: Vec<Option<String>> = Vec::new();
             while i < len {
                 // Skip horizontal whitespace (and backslash-newline)
                 while i < len {
@@ -1158,13 +1486,15 @@ impl<'scope> TclInterp<'scope> {
                     let items = parse_list(&word).map_err(TclControl::Error)?;
                     words.extend(items);
                     bytearrays.resize(words.len(), false);
+                    word_reps.resize(words.len(), Rep::Infer);
+                    word_vars.resize(words.len(), None);
                 } else {
                     words.push(word);
                     bytearrays.push(bytearray);
+                    word_reps.push(self.last_word_rep);
+                    word_vars.push(self.last_word_var.take());
                 }
                 last_word_literal = literal_word && !expand;
-                last_word_pure_string = !expand
-                    && script.get(word_start..next_i).is_some_and(is_string_command_substitution);
             }
 
             if !words.is_empty() {
@@ -1184,9 +1514,11 @@ impl<'scope> TclInterp<'scope> {
                 // (the result of a command that is not the last of the script, or of the last
                 // one of a loop body, is dropped: `append` need not build it)
                 self.discard_result = body_discards || script_has_more_commands(bytes, i);
-                self.next_set_pure = words.len() == 3 && words[0] == "set" && last_word_pure_string;
+                self.cur_word_reps = word_reps;
+                self.cur_word_vars = word_vars;
                 let dispatched = self.dispatch_command_with_types(&words, &bytearrays);
-                self.next_set_pure = false;
+                self.cur_word_reps.clear();
+                self.cur_word_vars.clear();
                 self.discard_result = false;
                 last_result = dispatched?;
                 // (these commands return a new string object: a numeric representation another
@@ -1256,6 +1588,8 @@ impl<'scope> TclInterp<'scope> {
             } else {
                 raw.to_string()
             };
+            self.last_word_rep = Rep::Lit;
+            self.last_word_var = None;
             return Ok((val, i, false));
         }
 
@@ -1263,6 +1597,9 @@ impl<'scope> TclInterp<'scope> {
             i += 1;
             let start = i;
             let mut bytearray_end = None;
+            let mut single_sub: Option<(usize, Rep)> = None;
+            let mut single_var: Option<String> = None;
+            let mut had_subst = false;
             let mut out = String::new();
             let mut closed = false;
             while i < len {
@@ -1282,6 +1619,11 @@ impl<'scope> TclInterp<'scope> {
                         if i == start && self.last_result_is_bytearray {
                             bytearray_end = Some(nxt);
                         }
+                        had_subst = true;
+                        if i == start {
+                            single_sub = Some((nxt, self.last_result_rep));
+                            single_var = if bytes[i] == b'$' { self.last_var_name.clone() } else { None };
+                        }
                         out.push_str(&val);
                         i = nxt;
                     }
@@ -1292,6 +1634,12 @@ impl<'scope> TclInterp<'scope> {
                     }
                 }
             }
+            self.last_word_var = if matches!(single_sub, Some((end, _)) if end == i - 1) { single_var } else { None };
+            self.last_word_rep = match single_sub {
+                Some((end, rep)) if end == i - 1 => rep,
+                _ if !had_subst => Rep::Lit,
+                _ => Rep::Str,
+            };
             if !closed {
                 return Err(TclControl::Error("missing \"".to_string()));
             }
@@ -1300,6 +1648,9 @@ impl<'scope> TclInterp<'scope> {
 
         let start = i;
         let mut bytearray_end = None;
+        let mut single_sub: Option<(usize, Rep)> = None;
+        let mut single_var: Option<String> = None;
+        let mut had_subst = false;
         let mut out = String::new();
         while i < len {
             let b = bytes[i];
@@ -1320,6 +1671,11 @@ impl<'scope> TclInterp<'scope> {
                     if i == start && self.last_result_is_bytearray {
                         bytearray_end = Some(nxt);
                     }
+                    had_subst = true;
+                    if i == start {
+                        single_sub = Some((nxt, self.last_result_rep));
+                        single_var = if bytes[i] == b'$' { self.last_var_name.clone() } else { None };
+                    }
                     out.push_str(&val);
                     i = nxt;
                 }
@@ -1330,6 +1686,12 @@ impl<'scope> TclInterp<'scope> {
                 }
             }
         }
+        self.last_word_var = if matches!(single_sub, Some((end, _)) if end == i) { single_var } else { None };
+        self.last_word_rep = match single_sub {
+            Some((end, rep)) if end == i => rep,
+            _ if !had_subst => Rep::Lit,
+            _ => Rep::Str,
+        };
         Ok((out, i, bytearray_end == Some(i)))
     }
 
@@ -1344,6 +1706,8 @@ impl<'scope> TclInterp<'scope> {
     fn subst_scalar_var(&mut self, name: &str) -> TclResult<String> {
         let value = self.get_scalar(name).map_err(TclControl::Error)?;
         self.last_result_is_bytearray = value.bytearray;
+        self.last_result_rep = value.rep;
+        self.last_var_name = Some(name.to_owned());
         Ok(value.text)
     }
 
@@ -1354,6 +1718,8 @@ impl<'scope> TclInterp<'scope> {
         do_eval: bool,
     ) -> TclResult<(String, usize)> {
         self.last_result_is_bytearray = false;
+        self.last_result_rep = Rep::Infer;
+        self.last_var_name = None;
         // src.as_bytes()[idx] == b'$'
         let bytes = src.as_bytes();
         let len = bytes.len();
@@ -1520,6 +1886,9 @@ impl<'scope> TclInterp<'scope> {
         let args = &words[1..];
         let arg_types = bytearrays.get(1..).unwrap_or_default();
         self.last_result_is_bytearray = false;
+        let word_reps = std::mem::take(&mut self.cur_word_reps);
+        let word_vars = std::mem::take(&mut self.cur_word_vars);
+        self.last_result_rep = Rep::Infer;
 
         if self.scoped_command.as_ref().is_some_and(|command| {
             command.accepts(cmd) && (command.shadows_script_command() || !self.procs.contains_key(cmd))
@@ -1533,7 +1902,7 @@ impl<'scope> TclInterp<'scope> {
         // 1. User/tester.tcl defined procs take precedence over built-ins when overridden
         //    (e.g., `proc puts` in tester.tcl!)
         if let Some(proc_def) = self.procs.get(cmd).cloned() {
-            return self.call_proc(cmd, &proc_def, args, arg_types);
+            return self.call_proc(cmd, &proc_def, args, arg_types, &word_reps);
         }
 
         // 2. Host commands (`sqlite3`, `db`, `do_test`, `hexio_*`, etc.)
@@ -1541,6 +1910,18 @@ impl<'scope> TclInterp<'scope> {
             && let Some(res) = crate::harness::invoke_host_cmd(&host_rc, self, cmd, args)
         {
             return res;
+        }
+
+        // (Tcl defines each math function as a command too: ::tcl::mathfunc::srand ...)
+        if let Some(func) = cmd.strip_prefix("::").unwrap_or(cmd).strip_prefix("tcl::mathfunc::") {
+            let val = crate::expr::math_func_command(func, args).map_err(TclControl::Error)?;
+            self.last_result_is_bytearray = false;
+            self.last_result_rep = match val {
+                crate::expr::ExprVal::Int(_) => Rep::Int,
+                crate::expr::ExprVal::Float(_) => Rep::Double,
+                crate::expr::ExprVal::Str(_) => Rep::Lit,
+            };
+            return Ok(val.to_tcl_string());
         }
 
         // 3. Built-in TCL commands (resolved through command-identity table)
@@ -1552,7 +1933,7 @@ impl<'scope> TclInterp<'scope> {
         };
 
         match target {
-            "set" => self.cmd_set(args, arg_types),
+            "set" => self.cmd_set(args, arg_types, word_reps.get(2).copied().unwrap_or_default()),
             "unset" | "unset_nocomplain" => self.cmd_unset(target == "unset_nocomplain", args),
             "incr" => {
                 if let Some(var) = args.first() {
@@ -1563,14 +1944,20 @@ impl<'scope> TclInterp<'scope> {
                         self.shimmered_literals.insert(lit);
                     }
                 }
+                // (incr on a shared object duplicates it: the literal keeps its representation)
                 let out = self.cmd_incr(args)?;
+                self.last_result_rep = Rep::Int;
                 if let Some(reps) = self.numeric_reps.as_mut() {
                     reps.insert(out.clone(), false);
                 }
                 Ok(out)
             }
             "append" => self.cmd_append(args),
-            "lappend" => self.cmd_lappend(args),
+            "lappend" => {
+                let out = self.cmd_lappend(args)?;
+                self.last_result_rep = Rep::List;
+                Ok(out)
+            }
             "trace" => self.cmd_trace(args),
             "global" => self.cmd_global(args),
             "variable" => self.cmd_variable(args),
@@ -1579,12 +1966,15 @@ impl<'scope> TclInterp<'scope> {
             "rename" => self.cmd_rename(args),
             "if" => self.cmd_if(args),
             "for" => self.cmd_for(args),
-            "foreach" => self.cmd_foreach(args),
+            "foreach" => {
+                let elem: Vec<Rep> = word_reps.iter().skip(1).map(|r| elem_rep(Some(r))).collect();
+                self.cmd_foreach(args, &elem)
+            }
             "while" => self.cmd_while(args),
             "switch" => self.cmd_switch(args),
             "break" => Err(TclControl::Break),
             "continue" => Err(TclControl::Continue),
-            "return" => self.cmd_return(args, arg_types),
+            "return" => self.cmd_return(args, arg_types, &word_reps),
             "error" => {
                 let msg = args.first().cloned().unwrap_or_default();
                 Err(TclControl::Error(msg))
@@ -1595,13 +1985,22 @@ impl<'scope> TclInterp<'scope> {
                 self.eval(&joined)
             }
             "uplevel" => self.cmd_uplevel(args),
-            "subst" => self.cmd_subst(args),
+            "subst" => {
+                let out = self.cmd_subst(args)?;
+                self.last_result_rep = Rep::Str;
+                Ok(out)
+            }
             "expr" => {
                 let expr_str = args.join(" ");
                 let val = eval_expr(self, &expr_str)?;
                 // (expr's result is a new number or string object, never a byte array)
                 self.last_result_is_bytearray = false;
                 let out = val.to_tcl_string();
+                self.last_result_rep = match val {
+                    crate::expr::ExprVal::Int(_) => Rep::Int,
+                    crate::expr::ExprVal::Float(_) => Rep::Double,
+                    crate::expr::ExprVal::Str(_) => Rep::Lit,
+                };
                 if let Some(reps) = self.numeric_reps.as_mut() {
                     match val {
                         crate::expr::ExprVal::Int(_) => { reps.insert(out.clone(), false); }
@@ -1611,7 +2010,15 @@ impl<'scope> TclInterp<'scope> {
                 }
                 Ok(out)
             }
-            "list" => Ok(format_list(args)),
+            "list" => {
+                // (the elements are the argument objects: pure strings when all arguments are)
+                self.last_result_rep = if word_reps.iter().skip(1).all(|r| matches!(r, Rep::Str | Rep::Lit)) {
+                    Rep::Str
+                } else {
+                    Rep::List
+                };
+                Ok(format_list(args))
+            }
             "concat" => {
                 let mut parts = Vec::new();
                 for a in args {
@@ -1622,24 +2029,92 @@ impl<'scope> TclInterp<'scope> {
                 }
                 Ok(parts.join(" "))
             }
-            "split" => self.cmd_split(args),
-            "join" => self.cmd_join(args),
+            "split" => {
+                let out = self.cmd_split(args)?;
+                self.last_result_rep = Rep::Str;
+                Ok(out)
+            }
+            "join" => {
+                let out = self.cmd_join(args)?;
+                self.last_result_rep = Rep::Str;
+                Ok(out)
+            }
             "llength" => {
                 let items = parse_list(args.first().map_or("", String::as_str))
                     .map_err(TclControl::Error)?;
+                self.last_result_rep = Rep::Int;
                 Ok(items.len().to_string())
             }
-            "lindex" => self.cmd_lindex(args),
-            "lrange" => self.cmd_lrange(args),
+            "lindex" => {
+                let out = self.cmd_lindex(args)?;
+                self.last_result_rep = elem_rep(word_reps.get(1));
+                if self.last_result_rep == Rep::Infer
+                    && args.len() == 2
+                    && let Ok(idx) = args[1].trim().parse::<usize>()
+                    && let Some(r) = self.list_elem_type(&args[0], idx)
+                {
+                    self.last_result_rep = r;
+                }
+                Ok(out)
+            }
+            "lrange" => {
+                let out = self.cmd_lrange(args)?;
+                self.last_result_rep = list_rep(word_reps.get(1));
+                Ok(out)
+            }
             "linsert" => self.cmd_linsert(args),
             "lreplace" => self.cmd_lreplace(args),
             "lset" => self.cmd_lset(args),
             "lsearch" => self.cmd_lsearch(args),
-            "lsort" => self.cmd_lsort(args),
-            "string" => self.cmd_string(args),
-            "array" => self.cmd_array(args),
+            "lsort" => {
+                let out = self.cmd_lsort(args)?;
+                self.last_result_rep = list_rep(word_reps.last());
+                Ok(out)
+            }
+            "string" => {
+                // (these subcommands convert their string operands to the `string` object type,
+                // which replaces a numeric internal representation)
+                if matches!(
+                    args.first().map(String::as_str),
+                    Some("length" | "index" | "range" | "tolower" | "toupper" | "totitle" | "repeat" | "reverse" | "first" | "last" | "replace")
+                ) {
+                    let operands: &[usize] = match args.first().map(String::as_str) {
+                        Some("first" | "last") => &[2, 3],
+                        _ => &[2],
+                    };
+                    for &w in operands {
+                        if w < words.len() {
+                            self.drop_numeric_rep(word_vars.get(w).and_then(|v| v.as_deref()), &words[w], word_reps.get(w).copied().unwrap_or_default());
+                        }
+                    }
+                }
+                let out = self.cmd_string(args)?;
+                // (length/first/last/compare/... return numbers; the others new string objects)
+                self.last_result_rep = if matches!(
+                    args.first().map(String::as_str),
+                    Some("length" | "bytelength" | "first" | "last" | "compare" | "equal" | "match" | "is" | "wordstart" | "wordend")
+                ) { Rep::Int } else { Rep::Str };
+                // (trim, map, range ... return their argument object when nothing changed)
+                if matches!(
+                    args.first().map(String::as_str),
+                    Some("trim" | "trimleft" | "trimright" | "map" | "range" | "replace")
+                ) && let Some(i) = args.iter().skip(1).position(|a| *a == out)
+                {
+                    self.last_result_rep = word_reps.get(i + 2).copied().unwrap_or(Rep::Str);
+                }
+                Ok(out)
+            }
+            "array" => {
+                self.array_set_elem = elem_rep(word_reps.get(3));
+                self.cmd_array(args)
+            }
             "info" => self.cmd_info(args),
-            "format" => self.cmd_format(args),
+            "format" => {
+                let out = self.cmd_format(args)?;
+                // (a new string; `%d` alone gives the integer object)
+                self.last_result_rep = if args.first().is_some_and(|f| f == "%d") { Rep::Int } else { Rep::Str };
+                Ok(out)
+            }
             "scan" => self.cmd_scan(args),
             "regexp" => self.cmd_regexp(args),
             "regsub" => self.cmd_regsub(args),
@@ -1671,7 +2146,16 @@ impl<'scope> TclInterp<'scope> {
             "clock" => self.cmd_clock(args),
             "namespace" => self.cmd_namespace(args),
             "encoding" => self.cmd_encoding(args),
-            "dict" => self.cmd_dict(args),
+            "dict" => {
+                let out = self.cmd_dict(args)?;
+                if args.first().is_some_and(|a| a == "get") {
+                    self.last_result_rep = elem_rep(word_reps.get(2));
+                } else if args.first().is_some_and(|a| matches!(a.as_str(), "create" | "set" | "replace" | "merge" | "remove" | "filter")) {
+                    // (the values are the argument objects)
+                    self.last_result_rep = if word_reps.iter().skip(2).all(|r| matches!(r, Rep::Str | Rep::Lit)) { Rep::Str } else { Rep::List };
+                }
+                Ok(out)
+            }
             "after" => self.cmd_after(args),
             "vwait" => self.cmd_vwait(args),
             "update" => self.cmd_update(args),
@@ -1685,7 +2169,7 @@ impl<'scope> TclInterp<'scope> {
         }
     }
 
-    fn call_proc(&mut self, _name: &str, proc_def: &TclProc, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
+    fn call_proc(&mut self, _name: &str, proc_def: &TclProc, args: &[String], bytearrays: &[bool], word_reps: &[Rep]) -> TclResult<String> {
         let mut frame = CallFrame::default();
         let min_args = proc_def
             .params
@@ -1708,7 +2192,7 @@ impl<'scope> TclInterp<'scope> {
                 text: val,
                 bytearray: bytearrays.get(i).copied().unwrap_or(false),
                 canonical_list: false,
-                pure_str: false,
+                rep: word_reps.get(i + 1).copied().unwrap_or_default(),
             }));
         }
 
@@ -1753,21 +2237,21 @@ impl<'scope> TclInterp<'scope> {
     // Individual Built-in Commands
     // -------------------------------------------------------------------------
 
-    fn cmd_set(&mut self, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
-        let pure_str = std::mem::take(&mut self.next_set_pure);
+    fn cmd_set(&mut self, args: &[String], bytearrays: &[bool], rep: Rep) -> TclResult<String> {
         let value = match args {
             [name] => self.get_scalar(name),
             [name, text] => self.set_scalar(name, TclScalar {
                 text: text.clone(),
                 bytearray: bytearrays.get(1).copied().unwrap_or(false),
                 canonical_list: false,
-                pure_str,
+                rep,
             }),
             _ => return Err(TclControl::Error(
                 "wrong # args: should be \"set varName ?newValue?\"".to_string(),
             )),
         }.map_err(TclControl::Error)?;
         self.last_result_is_bytearray = value.bytearray;
+        self.last_result_rep = value.rep;
         Ok(value.text)
     }
 
@@ -1812,7 +2296,9 @@ impl<'scope> TclInterp<'scope> {
         let next = cur.checked_add(delta)
             .ok_or_else(|| TclControl::Error("integer value too large to represent".to_owned()))?
             .to_string();
-        self.set_var(&args[0], next).map_err(TclControl::Error)
+        self.set_scalar(&args[0], TclScalar { text: next, bytearray: false, canonical_list: false, rep: Rep::Int })
+            .map(|value| value.text)
+            .map_err(TclControl::Error)
     }
 
     fn cmd_append(&mut self, args: &[String]) -> TclResult<String> {
@@ -1830,7 +2316,10 @@ impl<'scope> TclInterp<'scope> {
         for v in &args[1..] {
             cur.push_str(v);
         }
-        self.set_var(&args[0], cur).map_err(TclControl::Error)
+        self.last_result_rep = Rep::Str;
+        self.set_scalar(&args[0], TclScalar { text: cur, bytearray: false, canonical_list: false, rep: Rep::Str })
+            .map(|v| v.text)
+            .map_err(TclControl::Error)
     }
 
     /// `append` on an existing plain scalar of the current frame that nothing watches or traces;
@@ -1857,6 +2346,8 @@ impl<'scope> TclInterp<'scope> {
                     scalar.text.push_str(part);
                 }
                 scalar.canonical_list = false;
+                // (appending builds a new string object)
+                scalar.rep = Rep::Str;
                 true
             }
             _ => false,
@@ -1884,7 +2375,7 @@ impl<'scope> TclInterp<'scope> {
             }
             Err(_) => format_list(&args[1..]),
         };
-        self.set_scalar(&args[0], TclScalar { text: formatted, bytearray: false, canonical_list: true, pure_str: false })
+        self.set_scalar(&args[0], TclScalar { text: formatted, bytearray: false, canonical_list: true, rep: Rep::Infer })
             .map(|value| value.text)
             .map_err(TclControl::Error)
     }
@@ -2212,7 +2703,7 @@ impl<'scope> TclInterp<'scope> {
         Ok(String::new())
     }
 
-    fn cmd_foreach(&mut self, args: &[String]) -> TclResult<String> {
+    fn cmd_foreach(&mut self, args: &[String], elem_reps: &[Rep]) -> TclResult<String> {
         if args.len() < 3 || args.len().is_multiple_of(2) {
             return Err(TclControl::Error(
                 "wrong # args: should be \"foreach varList list ?varList list ...? command\""
@@ -2221,10 +2712,10 @@ impl<'scope> TclInterp<'scope> {
         }
         let body = args.last().unwrap();
         let pairs_slice = &args[..args.len() - 1];
-        let mut specs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let mut specs: Vec<(Vec<String>, Vec<String>, Rep)> = Vec::new();
         let mut max_iters = 0usize;
 
-        for pair in pairs_slice.as_chunks::<2>().0 {
+        for (pair_idx, pair) in pairs_slice.as_chunks::<2>().0.iter().enumerate() {
             let vars = parse_list(&pair[0]).map_err(TclControl::Error)?;
             if vars.is_empty() {
                 return Err(TclControl::Error("foreach varlist is empty".to_string()));
@@ -2234,15 +2725,27 @@ impl<'scope> TclInterp<'scope> {
             if iters > max_iters {
                 max_iters = iters;
             }
-            specs.push((vars, vals));
+            specs.push((vars, vals, elem_reps.get(pair_idx * 2 + 1).copied().unwrap_or_default()));
         }
 
+        let types: Vec<Option<Vec<Rep>>> = pairs_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| self.list_types.iter().rev().find(|(t, _)| *t == pair[1]).map(|(_, v)| v.clone()))
+            .collect();
         for iter_idx in 0..max_iters {
-            for (vars, vals) in &specs {
+            for (spec_idx, (vars, vals, elem)) in specs.iter().enumerate() {
                 let base = iter_idx * vars.len();
                 for (vi, vname) in vars.iter().enumerate() {
                     let val = vals.get(base + vi).cloned().unwrap_or_default();
-                    self.set_var(vname, val).map_err(TclControl::Error)?;
+                    let rep = if *elem == Rep::Infer {
+                        types[spec_idx].as_ref().and_then(|t| t.get(base + vi)).copied().unwrap_or(Rep::Infer)
+                    } else {
+                        *elem
+                    };
+                    self.set_scalar(vname, TclScalar { text: val, bytearray: false, canonical_list: false, rep })
+                        .map_err(TclControl::Error)?;
                 }
             }
             if !body.trim().is_empty() {
@@ -2353,7 +2856,7 @@ impl<'scope> TclInterp<'scope> {
         Ok(String::new())
     }
 
-    fn cmd_return(&mut self, args: &[String], bytearrays: &[bool]) -> TclResult<String> {
+    fn cmd_return(&mut self, args: &[String], bytearrays: &[bool], word_reps: &[Rep]) -> TclResult<String> {
         let mut code = 0i32;
         let mut i = 0;
         while i + 1 < args.len() && args[i].starts_with('-') {
@@ -2376,7 +2879,9 @@ impl<'scope> TclInterp<'scope> {
             }
         }
         let value = args.get(i).cloned().unwrap_or_default();
+        let return_rep = word_reps.get(i + 1).copied().unwrap_or(Rep::Str);
         self.last_result_is_bytearray = bytearrays.get(i).copied().unwrap_or(false);
+        self.last_result_rep = return_rep;
         Err(TclControl::Return { code, value })
     }
 
@@ -2399,7 +2904,7 @@ impl<'scope> TclInterp<'scope> {
             && !var_name.is_empty()
         {
             let bytearray = matches!(code, 0 | 2) && self.last_result_is_bytearray;
-            self.set_scalar(var_name, TclScalar { text: val, bytearray, canonical_list: false, pure_str: false })
+            self.set_scalar(var_name, TclScalar { text: val, bytearray, canonical_list: false, rep: Rep::Infer })
                 .map_err(TclControl::Error)?;
         }
         self.last_result_is_bytearray = false;
@@ -2786,6 +3291,7 @@ impl<'scope> TclInterp<'scope> {
         match sub {
             "length" => Ok(rest.first().map_or(0, |s| s.chars().count()).to_string()),
             "bytelength" => Ok(rest.first().map_or(0, String::len).to_string()),
+            "cat" => Ok(rest.concat()),
             "tolower" => Ok(rest.first().map_or(String::new(), |s| s.to_lowercase())),
             "toupper" => Ok(rest.first().map_or(String::new(), |s| s.to_uppercase())),
             "trim" | "trimleft" | "trimright" => {
@@ -3087,7 +3593,8 @@ impl<'scope> TclInterp<'scope> {
                     )));
                 }
                 for kv in items.as_chunks::<2>().0 {
-                    self.set_var(&format!("{arr_name}({})", kv[0]), kv[1].clone())
+                    let elem = TclScalar { text: kv[1].clone(), bytearray: false, canonical_list: false, rep: self.array_set_elem };
+                    self.set_scalar(&format!("{arr_name}({})", kv[0]), elem)
                         .map_err(TclControl::Error)?;
                 }
                 Ok(String::new())
@@ -3095,11 +3602,14 @@ impl<'scope> TclInterp<'scope> {
             "get" => {
                 let pat = args.get(2).map_or("*", String::as_str);
                 let mut out = Vec::new();
+                let mut all_str = true;
                 if let Some(VarSlot::Array(map)) = self.frames[fidx].vars.get(&bname) {
                     for (key, value) in map.matching_entries(pat) {
+                        all_str &= matches!(value.rep, Rep::Str | Rep::Lit);
                         out.extend([key, value.text.as_str()]);
                     }
                 }
+                self.last_result_rep = if all_str { Rep::Str } else { Rep::List };
                 Ok(format_list(&out))
             }
             "names" => {
@@ -3487,7 +3997,8 @@ impl<'scope> TclInterp<'scope> {
                     .flatten()
                     .map(|(s, e)| chars[s..e].iter().collect::<String>())
                     .unwrap_or_default();
-                self.set_var(vname, sub).map_err(TclControl::Error)?;
+                self.set_scalar(vname, TclScalar { text: sub, bytearray: false, canonical_list: false, rep: Rep::Str })
+                    .map_err(TclControl::Error)?;
             }
             if all {
                 let (_, cnt) = re.replace(txt, "", true);
@@ -6256,28 +6767,19 @@ fn script_has_more_commands(bytes: &[u8], mut i: usize) -> bool {
     }
 }
 
-/// `raw` is exactly one `[string SUBCOMMAND ...]` substitution whose result is a new string
-/// object (a string command that returns a number, such as `string length`, is not).
-fn is_string_command_substitution(raw: &str) -> bool {
-    let Some(inner) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else { return false };
-    let mut depth = 0i32;
-    for b in inner.bytes() {
-        match b {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
+/// The representation of an element of a list held by an object of representation `src`:
+/// a list parsed from a pure string has pure string elements; otherwise unknown.
+fn elem_rep(src: Option<&Rep>) -> Rep {
+    match src {
+        Some(Rep::Str | Rep::Lit) => Rep::Str,
+        _ => Rep::Infer,
     }
-    if depth != 0 {
-        return false;
+}
+
+/// The representation of a list built from the elements of a list of representation `src`.
+fn list_rep(src: Option<&Rep>) -> Rep {
+    match src {
+        Some(Rep::Str | Rep::Lit) => Rep::Str,
+        _ => Rep::List,
     }
-    let mut words = inner.split_whitespace();
-    words.next() == Some("string")
-        && words.next().is_some_and(|sub| matches!(sub, "range" | "index" | "tolower" | "toupper"
-            | "totitle" | "trim" | "trimleft" | "trimright" | "map" | "repeat" | "reverse" | "replace" | "cat"))
 }

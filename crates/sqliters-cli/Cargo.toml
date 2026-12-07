@@ -22,6 +22,10 @@ default = ["cli-ref"]
 cli-ref = ["sqliters/dbpage-vtab", "sqliters/fts5", "sqliters/rtree", "sqliters/dbstat-vtab", "sqliters/math-functions"]
 fts5 = ["sqliters/fts5"]
 rtree = ["sqliters/rtree"]
+# SQLITE_ENABLE_GEOPOLY (neither reference shell has it)
+geopoly = ["sqliters/geopoly"]
+# SQLITE_ENABLE_CARRAY (neither reference shell has it)
+carray = ["sqliters/carray"]
 dbstat-vtab = ["sqliters/dbstat-vtab"]
 math-functions = ["sqliters/math-functions"]
 dbpage-vtab = ["sqliters/dbpage-vtab"]
@@ -37,4 +41,4 @@ session = ["sqliters/session"]
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER
 # adds ext/recover and dbdata). They are not in the library, so the shell turns them on.
-sqliters = { path = "../..", features = ["ext-sha", "ext-stmtrand", "ext-decimal", "ext-basexx", "ext-regexp", "ext-ieee754", "ext-series", "ext-diskused", "ext-tryeval", "ext-fileio", "ext-optname", "ext-intck", "ext-dbdata", "ext-recover"] }
+sqliters = { path = "../..", features = ["ext-sha", "ext-stmtrand", "ext-decimal", "ext-basexx", "ext-regexp", "ext-ieee754", "ext-series", "ext-diskused", "ext-tryeval", "ext-fileio", "ext-optname", "ext-intck", "ext-dbdata", "ext-recover", "ext-appendvfs"] }

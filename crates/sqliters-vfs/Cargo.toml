@@ -10,5 +10,9 @@ license.workspace = true
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
+[features]
+# ext/misc/appendvfs.c (built into the shell)
+appendvfs = []
+
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

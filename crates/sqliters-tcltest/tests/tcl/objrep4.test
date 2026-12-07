@@ -1,0 +1,20 @@
+# Tcl object internal representations decide how a $variable binds (tclsqlite.c:1498-1545);
+# the expected list is the output of the C testfixture for this very script.
+if {[info exists ::env(SQLITE_TESTDIR)]} {
+  set testdir $::env(SQLITE_TESTDIR)
+} else {
+  set testdir [file dirname $argv0]
+}
+source $testdir/tester.tcl
+sqlite3 db :memory:
+proc tyv {v} { db eval {SELECT typeof($v)} }
+do_test x {
+  set o {}
+  set a 41; incr a; lappend o a=[tyv 41]
+  set b 42; set c $b; incr c; lappend o b=[tyv $b]
+  set d 43; set e $d; incr d; lappend o c=[tyv 43]
+  set f 44; set g [expr {$f+1}]; lappend o d=[tyv 44]
+  set h 45; set i $h; set j [expr {$i+1}]; lappend o e=[tyv 45]
+  set o
+} {a=text b=text c=text d=integer e=integer}
+finish_test

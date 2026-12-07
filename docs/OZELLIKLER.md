@@ -50,6 +50,7 @@ Her profil, aynı `-D` bayraklarıyla derlenmiş bir C referansıyla eşleşir. 
 3. Her feature `Cargo.toml`'da tek yerde tanımlanır (kök `sqliters` crate'i) ve ilgili alt crate'lere iletilir (`sqliters-codegen/fts5` gibi).
 4. Yeni bir C yeteneği port edilirken önce feature'ı ve `ctime` kaydı eklenir. Ardından kod, sonra testler gelir. Feature kapalı derleme de CI matrisinde kalır.
 5. C'de olmayan yetenekler (bkz. `docs/ILERI_SURUM.md`) ayrı bir ad alanındadır: `x-` önekiyle (`x-rtree-deferred-write` gibi). Hiçbiri varsayılan ya da C eşleşmeli profillerde açık değildir.
+6. **Kod özelliği / kullanıcı özelliği ayrımı (Y-31).** Cargo özellikleri çalışma alanında birleşir: Tcl ikilileri (`tclsuite`) kodu derlemek için bir özelliği açınca aynı özellik her crate'te ve `cargo test --workspace` altında açık olur. C'nin `-DSQLITE_ENABLE_*` seçeneği bu birleşmeyle varsayılan açılmamalıdır. Bu yüzden çalışma anı seçeneği taşıyan özellik ikiye ayrılır: `<ad>-code` yalnız modülü derler (seçenek biti `sqliters-types`te çalışma anında `set_*_option` ile, fts3/fts5 gibi, açılır; `tclsuite` bunu kullanır), `<ad>` = `<ad>-code` + `sqliters-types/<ad>` (seçenek bitinin varsayılanı açık: kütüphane kullanıcısının C'deki `-DSQLITE_ENABLE_<AD>` karşılığı). Şu an böyle ayrılanlar: `geopoly`, `carray` (`sqliters-core`). `ext-*` özellikleri (Y-30) zaten yalnız koddur: hiçbiri bağlantıya kendiliğinden kaydolmaz, kaydı kabuk ya da test düzeneği yapar, bu yüzden ayrıma gerek yoktur. fts3/fts4/fts5/rtree/dbstat/math/dbpage/preupdate/session `tclsuite` tarafından özellik olarak açılmaz, yalnız çalışma anında `set_*` ile açılır.
 
 ## 2. ENABLE seçenekleri
 
@@ -94,7 +95,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 |---|---|---|---|---|
 | `FTS5` (`ext/fts5`) | `fts5` | 6 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | yazma/okuma yolu portları (H5/H7). Kapalıyken `fts5`/`fts5vocab` modülleri ve `fts5`, `fts5_source_id`, `fts5_locale`, `fts5_insttoken`, `fts5_get_locale`, `highlight`, `bm25` (`snippet` FTS3 açıksa yine) kaydedilmez (`sqlite3BuiltinExtensions`, main.c:50) |
 | `RTREE` (`ext/rtree`) | `rtree` | 8 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | H4 portu. Kapalıyken `rtree`/`rtree_i32` modülleri ve `rtreenode`/`rtreedepth`/`rtreecheck` kaydedilmez |
-| `GEOPOLY` | `geopoly` | 5 | yok | yalnız ad listesinde geçiyor |
+| `GEOPOLY` (`ext/rtree/geopoly.c`) | `geopoly` | 5 | var (Cargo feature `geopoly` = kod + varsayılan açık seçenek, `rtree` ister; `default` ve `cli-ref` kapalı; Tcl ikilileri yalnız kod özelliğini `geopoly-code` ile derler, seçeneği çalışma anında açar) | `geopoly_*` işlevleri, `geopoly` modülü, `geopoly_group_bbox`; `compile_options` ENABLE_GEOPOLY |
 | `FTS3`, `FTS4` (+`FTS3_PARENTHESIS`, `FTS3_TOKENIZER`; `fts3tokenize`, `fts4aux`) | `fts3`, `fts4`, `fts3-parenthesis`, `fts3-tokenizer` | 31 | var (Cargo feature; `default` ve `cli-ref` kapalı) | ext/fts3 portu (`sqliters-ext/src/fts3`): modül, segment yazıcı/okuyucu, ifade çözümleyici, matchinfo/snippet/offsets/optimize, fts3tokenize, fts4aux, ertelenmiş token'lar. `sqliters-types` özellikleri `PRAGMA compile_options`'a `ENABLE_FTS3`, `ENABLE_FTS3_PARENTHESIS`, `ENABLE_FTS3_TOKENIZER`, `ENABLE_FTS4` olarak yazar; modüller ve fonksiyonlar yalnız açıkken kaydedilir. Test ikilileri (tclsuite) testfixture gibi FTS3+FTS4 ile başlar (çalışma anında, `dbpage-vtab` gibi; böylece `cargo test --workspace` özellik birleşmesi kütüphaneyi değiştirmez). CLI: `cargo build -p sqliters-cli --features fts3,fts4` |
 | `SESSION` (`ext/session`) | `session` | 6 | kısmi (Cargo feature; `default` ve `cli-ref` kapalı) | `sqliters-core/src/session/`: değişiklik kümesi yineleyicisi (`sqlite3changeset_start/next/op/pk/old/new`), `sqlite3changeset_invert[_strm]`. Kayıt (session nesnesi, changeset/patchset üretimi), apply, changegroup, concat, rebaser henüz yok. `PRAGMA compile_options`'a `ENABLE_SESSION`; test ikilileri açık başlar (`ifcapable session`) |
 | `PREUPDATE_HOOK` | `preupdate-hook` | 35 | var (Cargo feature; `default` ve `cli-ref` kapalı) | vdbe.c OP_Insert/OP_Delete, `sqlite3VdbePreUpdateHook`, `sqlite3_preupdate_hook/old/new/count/depth/blobwrite`, incrblob yazması (vdbeblob.c). Kod üretimi açıkken C'nin `#ifdef` bloklarını izler: `OP_Delete` ISNOOP/ISUPDATE (insert.c REPLACE, update.c), `codeWithoutRowidPreupdate`, WITHOUT ROWID çakışma atlamasının kapanması, xfer'de `OP_RowData`, delete.c ve analyze.c'de satır satır silme, `sqlite_stat1` P4. `ENABLE_PREUPDATE_HOOK` `PRAGMA compile_options`'ta yalnız açıkken; test ikilileri açık başlar. Tcl: `db preupdate hook/old/new/count/depth`, `sqlite3_bind_value_from_preupdate` |
@@ -104,7 +105,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `DBPAGE_VTAB` | `dbpage-vtab` | 3 | var (Cargo feature; CLI açık) | `sqlite_dbpage`; `.recover` (ext/recover, `misc_ext/recover.rs`) bunu ister |
 | `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | doğrulanacak | |
 | `BYTECODE_VTAB` (`bytecode`, `tables_used`) | `bytecode-vtab` | 7 | yok | |
-| `CARRAY` | `carray` | 5 | yok | `sqlite3_carray_bind`, işaretçi bağlama |
+| `CARRAY` (`src/carray.c`) | `carray` | 5 | var (Cargo feature `carray` = kod + varsayılan açık seçenek; `default` ve `cli-ref` kapalı; Tcl ikilileri `carray-code` ile derler, seçeneği çalışma anında açar) | eponim `carray` modülü, `"carray-bind"` ve `"carray"` işaretçileri, `Statement::bind_pointer`; Tcl: `sqlite3_carray_bind`, `bind_carray_intptr`, `*array_addr`, `inttoptr()` |
 | `ext/vec1` (vektör arama) | `vec1` | – | yok | trunk'ta var; K10 "Vector" maddesiyle ilişkili |
 | `MEMSTATVTAB` | `memstatvtab` | 1 | yok | |
 
@@ -115,7 +116,7 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 | Feature | C dosyası | CLI (`shell.c.in`) | tclsuite (testfixture) |
 |---|---|---|---|
 | `ext-sha` | `shathree.c`, `sha1.c` | açık | açık |
-| `ext-stmtrand`, `ext-diskused`, `ext-decimal`, `ext-ieee754`, `ext-regexp`, `ext-basexx` (`base64.c`, `base85.c`), `ext-tryeval`, `ext-fileio`, `ext-series` (`series.c`, `GenerateSeriesModule`) | aynı adlı dosya | açık | açık |
+| `ext-stmtrand`, `ext-diskused`, `ext-decimal`, `ext-ieee754`, `ext-regexp`, `ext-basexx` (`base64.c`, `base85.c`), `ext-tryeval`, `ext-fileio`, `ext-series` (`series.c`, `GenerateSeriesModule`), `ext-appendvfs` (`appendvfs.c`, `AppendVfs` kabuğu: `sqliters_vfs::appendvfs`) | aynı adlı dosya | açık | açık |
 | `ext-optname`, `ext-intck` (`ext/intck`), `ext-dbdata`, `ext-recover` (`ext/recover`) | `optname.c`, `sqlite3_intck.c`, `dbdata.c`, `sqlite3recover.c` | açık (`.recover` yine `dbpage-vtab` ister) | açık |
 | `ext-unionvtab`, `ext-amatch`, `ext-nextchar`, `ext-spellfix`, `ext-remember`, `ext-totype`, `ext-csv`, `ext-closure`, `ext-explain`, `ext-fuzzer`, `ext-prefixes` | aynı adlı dosya | kapalı (kabukta yok) | açık |
 
@@ -172,7 +173,7 @@ Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature
 |---|---|---|---|
 | `qrf` (çıktı biçimleme) | var | `shathree`, `sha1` | var |
 | `uint`, `decimal`, `ieee754`, `base64`, `base85` | var (doğrulanacak) | `regexp`, `series`, `fileio`, `completion` | var |
-| `appendvfs` | doğrulanacak | `zipfile`, `sqlar` (`.archive`) | yok (zlib'in saf Rust portu gerekir) |
+| `appendvfs` | var (`sqliters-vfs/appendvfs` = kök `ext-appendvfs`; CLI ve `tclsuite` açar: `-append`, `.open --append`, `file:...?vfs=apndvfs`; CLI dosyayı sonundaki işaretle tanır, deduceDatabaseType) | `zipfile`, `sqlar` (`.archive`) | yok (zlib'in saf Rust portu gerekir) |
 | `expert` (`.expert`) | yok | `intck` (`.intck`) | var |
 | `stmtrand`, `diskused` | var | `vfstrace`, `memtrace`, `pcachetrace` | yok |
 | `recover`, `dbdata` (`.recover`) | yok | `tryeval` (trunk'ta yeni) | yok |

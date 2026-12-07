@@ -19,6 +19,10 @@ use sqliters_types::{
     VTabConstraintOp, VTabHostContext, VTabIndexInfo, VTabRiskFlags, VTabUpdateOperation, Value,
     VirtualCursor, VirtualTable, VirtualTableModule, cmp_int_float,
 };
+use sqliters_types::VTabScalarFunction;
+
+#[cfg(feature = "geopoly")]
+pub mod geopoly;
 
 const RTREE_MAX_DIMENSIONS: usize = 5;
 const RTREE_MAX_COORDS: usize = RTREE_MAX_DIMENSIONS * 2;
@@ -342,6 +346,8 @@ struct Rtree {
     write_aux_sql: String,
     /// Buffers of the last finished scan, kept for the next one.
     search_pool: Option<RtreeSearch>,
+    /// The table is a geopoly table (`geopolyInit`): `nAuxNotNull == 1`, column 0 is `_shape`.
+    geopoly: bool,
 }
 
 impl Rtree {
@@ -2220,6 +2226,11 @@ impl Rtree {
             }
             Ok(())
         } else {
+            // geopolyFilter: the scan of a geopoly table
+            #[cfg(feature = "geopoly")]
+            if self.geopoly {
+                return self.geopoly_search_start(ctx, cur, idx_num, argv);
+            }
             // Normal case - r-tree scan. Set up the RtreeCursor.aConstraint array with the
             // configured constraints.
             let root = self.node_acquire(ctx, 1, NIL)?;
@@ -2440,6 +2451,8 @@ struct RTreeTable {
     coord_int: bool,
     /// `nRowEst` (fixed when the table is connected).
     n_row_est: i64,
+    /// A table of the `geopoly` module.
+    geopoly: bool,
 }
 
 impl RTreeTable {
@@ -2546,6 +2559,24 @@ impl RTreeTable {
             ));
         }
 
+        Self::init_tail(ctx, is_create, db_name, table_name, coord_int, n_dim, n_dim2, n_aux, col_names, false)
+    }
+
+    /// The part of `rtreeInit` / `geopolyInit` that follows the declaration of the table:
+    /// `getNodeSize`, `rtreeSqlInit` and `rtreeQueryStat1`.
+    #[allow(clippy::too_many_arguments)]
+    fn init_tail(
+        ctx: &mut dyn VTabHostContext,
+        is_create: bool,
+        db_name: String,
+        table_name: String,
+        coord_int: bool,
+        n_dim: usize,
+        n_dim2: usize,
+        n_aux: usize,
+        col_names: Vec<String>,
+        geopoly: bool,
+    ) -> Result<Self> {
         let bytes_per_cell = 8 + n_dim2 * 4;
         let q_db = quote_ident(&db_name);
         let node_tbl = format!("{table_name}_node");
@@ -2623,14 +2654,7 @@ impl RTreeTable {
                 "INSERT INTO{q_db}.{q_rowid}(rowid,nodeno)VALUES(?1,?2)\
                  ON CONFLICT(rowid)DO UPDATE SET nodeno=excluded.nodeno"
             );
-            write_aux_sql = format!("UPDATE {q_db}.{q_rowid}SET ");
-            for ii in 0..n_aux {
-                if ii > 0 {
-                    write_aux_sql.push(',');
-                }
-                let _ = write!(write_aux_sql, "a{ii}=?{}", ii + 2);
-            }
-            write_aux_sql.push_str(" WHERE rowid=?1");
+            write_aux_sql = write_aux_update_sql(&q_db, &q_rowid, n_aux, geopoly);
         }
 
         // rtreeSqlInit prepares these persistent statements with SQLITE_PREPARE_NO_VTAB.
@@ -2697,14 +2721,35 @@ impl RTreeTable {
             first_bad_stmt,
             write_aux_sql,
             search_pool: None,
+            geopoly,
         };
         Ok(Self {
             rt: Arc::new(Mutex::new(rt)),
             n_dim2,
             coord_int,
             n_row_est,
+            geopoly,
         })
     }
+}
+
+/// `pWriteAux` (rtreeSqlInit, rtree.c:3584-3604): the UPDATE of the auxiliary columns of a
+/// `%_rowid` row. A geopoly table (SQLITE_ENABLE_GEOPOLY) has `nAuxNotNull == 1`: its `_shape`
+/// column is `coalesce(?2,a0)`.
+fn write_aux_update_sql(q_db: &str, q_rowid: &str, n_aux: usize, geopoly: bool) -> String {
+    let mut sql = format!("UPDATE {q_db}.{q_rowid}SET ");
+    for ii in 0..n_aux {
+        if ii > 0 {
+            sql.push(',');
+        }
+        if geopoly && ii < 1 {
+            let _ = write!(sql, "a{ii}=coalesce(?{},a{ii})", ii + 2);
+        } else {
+            let _ = write!(sql, "a{ii}=?{}", ii + 2);
+        }
+    }
+    sql.push_str(" WHERE rowid=?1");
+    sql
 }
 
 /// `rtreeQueryStat1`: the estimated number of rows, from `sqlite_stat1` when it exists.
@@ -2763,12 +2808,18 @@ impl VirtualTable for RTreeTable {
     /// idxStr.
     fn best_index_calls(&self, info: &mut VTabIndexInfo, _calls: &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()> {
         self.best_index(info)?;
-        info.need_to_free_idx_str = info.idx_num == 2;
+        // (geopolyBestIndex's idxStr is a static string)
+        info.need_to_free_idx_str = info.idx_num == 2 && !self.geopoly;
         Ok(())
     }
 
     /// `rtreeBestIndex`
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        #[cfg(feature = "geopoly")]
+        if self.geopoly {
+            self.geopoly_best_index(info);
+            return Ok(());
+        }
         // Check if there exists a MATCH constraint - even an unusable one. If there is, do
         // not consider the lookup-by-rowid plan.
         let b_match = info
@@ -2840,6 +2891,19 @@ impl VirtualTable for RTreeTable {
         Ok(())
     }
 
+    /// `geopolyFindFunction` (an r-tree has no xFindFunction)
+    fn has_scalar_overloads(&self) -> bool {
+        self.geopoly
+    }
+
+    fn find_function(&self, _name: &str, _n_arg: usize) -> Option<VTabScalarFunction> {
+        #[cfg(feature = "geopoly")]
+        if self.geopoly {
+            return geopoly::find_function(_name);
+        }
+        None
+    }
+
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
         Ok(Box::new(RTreeCursor {
             table: self.clone(),
@@ -2883,6 +2947,23 @@ impl VirtualTable for RTreeTable {
         // A live scan owns node references; a buffered Engine scan is tracked by the host.
         if rt.n_node_ref != 0 || ctx.vtab_cursor_positioned() {
             return Err(locked_vtab());
+        }
+        #[cfg(feature = "geopoly")]
+        if self.geopoly {
+            let res = match &op {
+                VTabUpdateOperation::Delete { old_rowid } => rt.geopoly_update(ctx, old_rowid, &Value::Null, None),
+                VTabUpdateOperation::Insert { values, new_rowid } => {
+                    let new_rowid = new_rowid.clone().unwrap_or(Value::Null);
+                    rt.geopoly_update(ctx, &Value::Null, &new_rowid, Some(values))
+                }
+                VTabUpdateOperation::Update { old_rowid, new_rowid, values } => {
+                    rt.geopoly_update(ctx, old_rowid, new_rowid, Some(values))
+                }
+            };
+            if res.is_err() && rt.n_node_ref != 0 {
+                rt.reset_nodes();
+            }
+            return res;
         }
         let res = match &op {
             VTabUpdateOperation::Delete { old_rowid } => rt.rtree_update(ctx, old_rowid, &Value::Null, None),
@@ -2934,15 +3015,7 @@ impl VirtualTable for RTreeTable {
                 "INSERT INTO{q_db}.{q_rowid}(rowid,nodeno)VALUES(?1,?2)\
                  ON CONFLICT(rowid)DO UPDATE SET nodeno=excluded.nodeno"
             );
-            let mut sql = format!("UPDATE {q_db}.{q_rowid}SET ");
-            for ii in 0..rt.n_aux {
-                if ii > 0 {
-                    sql.push(',');
-                }
-                let _ = write!(sql, "a{ii}=?{}", ii + 2);
-            }
-            sql.push_str(" WHERE rowid=?1");
-            rt.write_aux_sql = sql;
+            rt.write_aux_sql = write_aux_update_sql(&q_db, &q_rowid, rt.n_aux, rt.geopoly);
         }
         Ok(())
     }
@@ -2971,6 +3044,15 @@ struct RTreeCursor {
 }
 
 impl RTreeCursor {
+    /// `geopolyColumn`: every column is read from the `%_rowid` row (`a0` is `_shape`)
+    fn geopoly_column(&self, col_idx: usize) -> Value {
+        self.aux_rows
+            .get(self.pos)
+            .and_then(|r| r.get(col_idx))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
     fn cell_column(cell: &RtreeCell, col_idx: usize, coord_int: bool) -> Value {
         if col_idx == 0 {
             return Value::Integer(cell.rowid);
@@ -3087,6 +3169,9 @@ impl VirtualCursor for RTreeCursor {
         let Some(cell) = self.cells.get(self.pos) else {
             return Ok(Value::Null);
         };
+        if self.table.geopoly {
+            return Ok(self.geopoly_column(col_idx));
+        }
         if col_idx <= self.table.n_dim2 {
             return Ok(Self::cell_column(cell, col_idx, self.table.coord_int));
         }
@@ -3107,6 +3192,12 @@ impl VirtualCursor for RTreeCursor {
         let Some(cell) = rt.search_cell(ctx, search)? else {
             return Ok(Value::Null);
         };
+        if self.table.geopoly {
+            if search.aux_row.is_none() {
+                search.aux_row = ctx.shadow_get_rowid(&rt.rowid_tbl, cell.rowid)?;
+            }
+            return Ok(search.aux_row.as_ref().and_then(|row| row.get(2 + col_idx)).cloned().unwrap_or(Value::Null));
+        }
         if col_idx <= self.table.n_dim2 {
             return Ok(Self::cell_column(&cell, col_idx, self.table.coord_int));
         }
@@ -3686,6 +3777,7 @@ mod tests {
             first_bad_stmt: 8,
             write_aux_sql: String::new(),
             search_pool: None,
+            geopoly: false,
         }
     }
 

@@ -288,8 +288,7 @@ impl VirtualTable for GenerateSeriesTable {
                 n_arg += 1;
                 info.constraint_usage[j as usize].argv_index = n_arg;
                 // !SQLITE_SERIES_CONSTRAINT_VERIFY || i>=3
-                info.constraint_usage[j as usize].omit = true;
-                let _ = i;
+                info.constraint_usage[j as usize].omit = !sqliters_types::series_constraint_verify() || i >= 3;
             }
         }
         // The current generate_column() implementation requires at least one argument (the

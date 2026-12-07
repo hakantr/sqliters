@@ -643,9 +643,18 @@ pub(crate) fn structure_decode(data: &[u8]) -> Result<(i32, Structure)> {
         i += n;
         let (n_total, n) = get_varint32(data, i);
         i += n;
+        if n_total < n_merge {
+            return Err(corrupt());
+        }
+        // fts5StructureDecode (fts5_index.c:1197) allocates `nTotal * sizeof(Fts5StructureSegment)`
+        // (56 bytes) before it looks at the segments left: a request over
+        // SQLITE_MAX_ALLOCATION_SIZE (sqlite3_malloc64 returns NULL) is SQLITE_NOMEM.
+        if ((i64::from(n_total)).wrapping_mul(56) as u64) > SQLITE_MAX_ALLOCATION_SIZE as u64 {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         // (C ends with `nSegment!=0` for a level larger than the segments left; checking it
         // here bounds the reservation below by FTS5_MAX_SEGMENT)
-        if n_total < n_merge || !(0..=n_segment).contains(&n_total) {
+        if !(0..=n_segment).contains(&n_total) {
             return Err(corrupt());
         }
         n_segment -= n_total;
@@ -1654,6 +1663,7 @@ impl Fts5Index {
         let data = self.data_read(ctx, FTS5_STRUCTURE_ROWID)?;
         let (i_cookie, st) = match structure_decode(&data.p[..data.nn as usize]) {
             Ok(v) => v,
+            Err(e) if e.code == ErrorCode::NoMem => return Err(e),
             Err(_) => {
                 return Err(SqliteError::with_extended(
                     FTS5_CORRUPT,
@@ -5676,6 +5686,10 @@ mod tests {
         assert_eq!(structure_decode(&encoded[..7]).unwrap_err().extended_code, FTS5_CORRUPT);
         // An empty record is an empty structure.
         assert_eq!(structure_decode(&[]).unwrap(), (0, Structure::default()));
+        // fts5corrupt5-14.1: a level that claims 2^31-1 segments asks fts5StructureDecode for
+        // more than SQLITE_MAX_ALLOCATION_SIZE bytes before the segment count is checked: NOMEM.
+        let huge = [0, 0, 0, 0, 1, 1, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x07];
+        assert_eq!(structure_decode(&huge).unwrap_err().code, ErrorCode::NoMem);
     }
 
     #[test]

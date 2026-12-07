@@ -65,3 +65,11 @@ fn insert_into_a_page_with_corrupt_free_space_fails() {
 fn vdbe_trunk_changes_clear_bindings_readonly_triggers_and_rce_stale() {
     run_script("vdbetrunk.test");
 }
+
+#[test]
+fn tcl_object_representations_decide_how_dollar_variables_bind() {
+    run_script("objrep1.test");
+    run_script("objrep2.test");
+    run_script("objrep3.test");
+    run_script("objrep4.test");
+}

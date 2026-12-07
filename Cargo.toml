@@ -50,6 +50,10 @@ fts3-tokenizer = ["sqliters-core/fts3-tokenizer"]
 # SQLITE_ENABLE_FTS5 / RTREE / DBSTAT_VTAB / MATH_FUNCTIONS
 fts5 = ["sqliters-core/fts5"]
 rtree = ["sqliters-core/rtree"]
+# SQLITE_ENABLE_GEOPOLY
+geopoly = ["sqliters-core/geopoly"]
+# SQLITE_ENABLE_CARRAY
+carray = ["sqliters-core/carray"]
 dbstat-vtab = ["sqliters-core/dbstat-vtab"]
 math-functions = ["sqliters-core/math-functions"]
 # SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION
@@ -76,6 +80,8 @@ ext-tryeval = ["sqliters-core/ext-tryeval"]
 ext-remember = ["sqliters-core/ext-remember"]
 ext-fileio = ["sqliters-core/ext-fileio"]
 ext-series = ["sqliters-core/ext-series"]
+# ext/misc/appendvfs.c: the "apndvfs" VFS shim (built into the shell)
+ext-appendvfs = ["sqliters-vfs/appendvfs"]
 ext-csv = ["sqliters-core/ext-csv"]
 ext-closure = ["sqliters-core/ext-closure"]
 ext-explain = ["sqliters-core/ext-explain"]

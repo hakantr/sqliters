@@ -214,3 +214,58 @@ Tek tek dosyalar C ile karşılaştırıldı (yukarıdaki sayılar). Tam `cargo 
 1. Y-21 genel nesne türü izlemesi (değer başına tür bayrağı; WIP yamanın `num` alanı fikri geçerli, ama `expr.rs` shimmer ve `numeric_reps` ile birleştirilmeli).
 2. Y-23 GEOPOLY, ardından carray.
 3. fts5corrupt5-14.1 (OOM sınıfı).
+
+# Tur 7 (referans bb144c77; dal uzanti)
+
+## Yapılanlar
+| Commit | İçerik |
+|---|---|
+| af2a8f2c | **Y-23 GEOPOLY** (`ext/rtree/geopoly.c`, `crates/sqliters-ext/src/rtree/geopoly.rs`): geopoly modülü R-Tree üstünde (nDim=2, nAux `_shape` dahil, `a0=coalesce(?2,a0)` yazma SQL'i), `geopoly_*` işlevleri, `geopoly_group_bbox`, geopolyOverlap taraması, xBestIndex/xFilter/xUpdate/xFindFunction. Feature `geopoly` (rtree ister), seçenek ENABLE_GEOPOLY, `geopoly_enabled()`. iVersion 3 olduğundan integrity_check atlar (pragma.c:2236). İşlev bayrakları `tools/funcdump.c` + `gen_funcs.py`, `builtin_funcs.rs` yeniden üretildi. **carray** (`src/carray.c`, `crates/sqliters-ext/src/carray.rs`): eponim modül (build.c:452'deki gibi aramada kaydolur), `"carray-bind"` ve `"carray"` işaretçileri, `Statement::bind_pointer` (BoundParams'a 4. eleman `param_ptr`, `Vdbe::bind_pointer`), `CarrayMemory` metin/blob dizilerine genişledi (`CarrayData`), Tcl: `sqlite3_carray_bind`, `bind_carray_intptr`, `intarray_addr` vb., `inttoptr()`, `ifcapable carray`. Ayrıca `x IN tvf(?)` argümanlarındaki parametreler artık sayılıyor (`collect_expr_params`). ENABLE_CARRAY yalnız Tcl ikililerinde açık, CLI varsayılanında kapalı. |
+| 493dc9c1 | `SQLITE_SERIES_CONSTRAINT_VERIFY=1` (main.mk:1848, yalnız testfixture): `set_series_constraint_verify`, `generate_series(0,0,0)` boş döner (tabfunc01-1370). |
+
+## Doğrulama
+- Ad hoc geo1/geo2 betikleri C testfixture ile birebir (pragma function_list/module_list, gölge tablolar, rename, update, replace, savepoint, 300 satırlık ağaç).
+- Tcl (run-all.sh, etiket ref-k-*): rtree*.test taban ile eşit (rtree3 sayı farkı eskiden de vardı; rtreeD eskiden de boş). carray01 30/30, carray02 25/25, carrayfault 17/17 (C 181: carray ayırma noktaları bütçeye bağlı değil, `bellek-sayi` kapsam eksiği), tabfunc01 262/262.
+- generate_series kullanan 8 dosyada merge1 (8/16) ve schemareset (19/29) önceki Rust koşularıyla aynı, yeni bozulma yok.
+- CLI varsayılan ve `--no-default-features` derlenir; ikisinde de geopoly/carray modülü yok. `cargo check -p sqliters-core --features geopoly,carray --tests` tamam.
+
+## Yapılmayanlar / kalan
+1. **Y-21 genel nesne türü izlemesi** (Görev 3) bu turda BAŞLANMADI. `pure_str` (interp.rs:55, harness.rs:5977) yerinde duruyor. Plan: TclScalar'a tür bayrağı (int/double iç temsili: sayısal kullanımda kazanılır, `set y $x` paylaşır), dbPrepareAndBind (tclsqlite.c:1498-1545) karar noktası bayrakla verilir. Etkisi tüm Tcl dosyalarında ölçülmeli (tam koşu ~70 dk).
+2. fts5corrupt5-14.1 (OOM sınıfı) yapılmadı.
+3. carrayfault: C'nin 181 alt testine ulaşmak için carray ayırma noktalarının bütçeye bağlanması (sqlite3_carray_bind malloc, metin kopyası) gerekir.
+4. `-static`/`-malloc` carray bağlamalarında veri her zaman kopyalanır (güvenli Rust'ta Tcl ile paylaşılan bellek yok); seçenek denetimleri C'deki gibi.
+
+## Tam cargo testi (tur 7)
+`cargo test --workspace --no-fail-fast -j 4` (cbin PATH'te): koord-m6-cargo-fails.txt (70) ile karşılaştırma: tek yeni gerçek fark, Cargo feature birleşmesiyle geopoly/carray'ın çalışma anında varsayılan açık olmasıydı (5 test: compile_options, module_list, 3 group65 function_list). Düzeltme: ENABLE_GEOPOLY / ENABLE_CARRAY bitleri Cargo feature'ından değil yalnız `set_geopoly_option` / `set_carray_option` çağrısından açılır (Tcl harness çağırır). Bu 5 test düzeltmeden sonra ayrı koşuldu ve geçti; ardından tam koşu yinelenmedi. `c_align_5h_tests::b_functions` artık geçiyor. (`src/lib.rs - libversion` doctest satır numarası 91 -> 93 kaydı, aynı başarısızlık.)
+
+# Tur 8 (referans bb144c77; dal uzanti)
+
+## Yapılanlar
+| Commit | İçerik |
+|---|---|
+| 2c00dd8c | **Y-31 özellik anlamı.** `sqliters-core`: `geopoly-code` / `carray-code` yalnız modülü derler (tclsuite bunları açar, ENABLE bitini çalışma anında `set_*_option` ile açar); kullanıcı özelliği `geopoly` = `geopoly-code` + `rtree` + `sqliters-types/geopoly` (bit varsayılan açık), `carray` = `carray-code` + `sqliters-types/carray`. Aynı kusur `dbpage-vtab`te de vardı (tclsuite özelliği açıyor, sabit dizi cfg ile ikiye bölünüyordu): ENABLE_DBPAGE_VTAB artık EXT_OPTIONS bit 7, `set_dbpage_option`/`dbpage_enabled`, çekirdekteki ayrı AtomicBool kalktı, tclsuite `dbpage-vtab` özelliğini açmıyor. `ext-*` özellikleri yalnız koddur (hiçbiri bağlantıya kendiliğinden kaydolmaz), ayrıma gerek yok. docs/OZELLIKLER.md 1.4 madde 6. |
+| (Y-21 turu, aşağıda) | **Y-21 genel nesne iç temsili.** `crates/sqliters-tcltest/src/interp.rs`: `TclScalar.rep: Rep` (`Infer` eski davranış: metne bakarak, `Str` saf metin, `Lit` betik değişmezi, `List` liste nesnesi, `Int`, `Double`). `pure_str` kalktı. Kaynaklar: değişmez sözcükler (`Lit`), `$var` tek başına sözcük (değişkenin temsili aktarılır, `set y $x`, proc argümanı, `return $x`), komut sonuçları yan kanalla (`last_result_rep`, `last_result_is_bytearray` gibi): `expr` (Int/Double/Str), `incr`/`llength`/`string length…` (Int), diğer `string` alt komutları, `join`, `split`, `subst`, `append` (Str), `list`/`lrange`/`lsort`/`lindex`/`dict get`/`foreach`/`array set` (kaynak Str/Lit ise elemanlar Str, değilse Infer/List), `db one`/satır değişkenleri (SQL türüne göre Int/Double/Str), `db eval` listesi (List). `expr` işleneni olan `$var` kendi nesnesini sayısal yapar (`shimmer_last_var`); değişmez nesne ise `lit_reps` (metin → Rep) tablosuna girer: Tcl'de aynı metinli değişmez nesne yorumlayıcı boyunca paylaşılır (`incr`, `expr` işleneni, `expr` içindeki sayı sabitleri). Bağlama: `tcl_sql_parameter_value` (harness.rs) `eff_rep` ile tclsqlite.c:1498-1545'teki `typePtr` kararını verir. Araç: scratchpad'de `zz_rep2.test` + `cmp.sh` (C testfixture ile 71 durum karşılaştırması: 5 fark kaldı, aşağıda). |
+
+# Tur 9 (dal uzanti; referans bb144c77)
+
+## Yapılanlar
+| Commit | İçerik |
+|---|---|
+| c71a1679 | **carray bellek bütçesi.** carray.c:131 (carrayConnect nesnesi), :151 (carrayOpen imleci), :462 (carray_bind), :490 (SQLITE_TRANSIENT kopyası, boyut mFlags'e göre) ve test1.c:4620-4780 `sqlite3_carray_bind` (dizi, metin başına mprintf, blob başına malloc64; sıfır uzunluklu blob NULL, yani NOMEM; `-malloc` n+16) C sırasıyla `membudget::charge` ile bütçeye bağlandı (`CarrayBind.guards`). carrayfault 17 -> 49 alt test (C 181: kalanı open/prepare ve VFS kilit ayırmaları, yani başka katmanlar; carray payı C ile aynı: bind 2/3/4/5 nokta, imleç 1). `tests/v6b_compile_options.rs` kullanıcı özelliği açıkken ENABLE_GEOPOLY/CARRAY'ı sayar. |
+| 6f5ad2b2 | **appendvfs.** `sqliters_vfs::appendvfs::AppendVfs` (appendvfs.c apndOpen/ReadMark/Write/Truncate/FileSize/Fetch/FileControl). Özellik: `sqliters-vfs/appendvfs` = kök `ext-appendvfs` (CLI ve tclsuite açar). CLI: `-append`, `.open --append`, dosya sonunda `Start-Of-SQLite3-` işareti varsa bayraksız (shell.c.in:5241 deduceDatabaseType). Tcl: `load_static_extension db appendvfs` ("apndvfs", kapalı db olabilir), `vfs=apndvfs` URI/`sqlite3 -vfs`; `::tcl::mathfunc::NAME` komutları. CLI ile üretilen dosya C kabuğununkiyle bayt bayt aynı (page_size, 2000 insert, delete, vacuum). avfs.test script-error -> 13/18. |
+
+## Doğrulama (bu tur)
+- Y-31 matrisi: varsayılan `cargo test -p sqliters` (geopoly/carray modülü yok, compile_options yalın: `no such table: carray`, ENABLE_* 0); `--features geopoly,carray` (modüller çağrısız kullanılır, compile_options 2 ek satır, 13 geopoly_* işlevi). Tcl ikilileri yalnız `*-code` derler. OZELLIKLER.md 1.4 madde 6 zaten matrisi anlatıyor.
+- fts5corrupt5-14.1 (eaf668d0): fts5_index.c:1197-1200 `sqlite3Fts5MallocZero(&rc, nTotal*sizeof(Fts5StructureSegment))` nTotal<nMerge denetiminden SONRA, nSegment denetiminden ÖNCE; port aynı sırada (kod okundu; dosya sonuçları tam koşuda).
+- `pure_str` zaten kaldırılmış (grep boş).
+- Tam Tcl koşusu (Y-21): `ref-p-y21full` (donmuş ikili scratchpad/ref-p/bin1, carray ve appendvfs değişikliklerinden ÖNCE): bakınız son rapor.
+
+## Bulunan, bu turda kapatılmayan
+1. **`SELECT * FROM pragma_integrity_check` / `pragma_quick_check`** (hem CLI hem Tcl): "unknown error". Neden: iç içe PRAGMA programı `vdbe_host.rs` `WriteHost::btree(1)` ister (OP_IntegrityCk p5=1, temp veritabanı), temp b-tree henüz açık değil (`slot.btree` None), `vdbe.rs:4624` "IntegrityCk without its b-tree". Düz `PRAGMA integrity_check` çalışıyor (adım temp'i önceden açıyor). Çözüm statement yaşam döngüsü alanında (f25 ajanı; vdbe_host.rs/db_set.rs). avfs-3.1..3.5 bunu bekliyor.
+2. **swarmvtab** (unionvtab.c:196-760, 893-1000; swarmvtab/2/3 testleri) başlanmadı. Plan: `misc_ext/unionvtab.rs`e `bSwarm` kolu: UnionSrc.zFile/zContext/nUser/db, LRU `pClosable`, `nMaxOpen` (9), `unionOpenDatabaseInner` (ayrı salt-okunur bağlantı `Connection::open_with_flags(file, READONLY|URI)`, bulunamazsa `pNotFound` UDF'i), `unionInvokeOpenClose`, "swarmvtab: ..." seçenek hataları; `sqlite3_create_module(db,"swarmvtab")`.
+3. carrayfault'un kalan 132 alt testi open/prepare/VFS-kilit ayırma noktalarına bağlı (carray dışı).
+
+## Doğrulama sonucu (Tur 9)
+- Tam `cargo test --workspace --no-fail-fast`: benzersiz başarısız test adları koord-m7'nin 63'üyle AYNI (yeni yok, düzelen yok; `result: FAILED` özet satırları ad değil). Not: carray bütçe değişikliğinden sonra koşuldu.
+- CLI betikleri (`run-sql.sh rs ref-p-sql`): 28 dosyanın hepsi koord-m7-sql ile aynı.
+- Y-21 tam Tcl koşusu YARIM BIRAKILDI (yük altında ~35 dk'da 631/1543 dosya; ikili: R14 birleşik durum, carray/appendvfs ÖNCESİ; dizin `target/c-ref-runs/ref-p-y21full`, `files.txt` listesi). Biten ilk ~620 dosya (a..~pager) koord-m7 ile eşit; farklar: carray01/02/carrayfault (R11 iyileşme), ctime 75->77 (C 89), e_fts3 5813->5817, fts3snippet 1634->1682 (iyileşme yönünde; Y-21'in fts3 bağlama düzeltmeleri); mmap4/pagerfault/fuzz/backup_ioerr/fts3rnd "no-result" = durdurulduğunda işlemdeydi veya koord-m7'de de timeout. Kalan dosyalar için `tools/c-ref/run-all.sh rs <etiket> <liste>` ile liste verilerek sürdürülebilir (yeni derlemeyle, appendvfs dahil: avfs.test script-error -> 13/18).

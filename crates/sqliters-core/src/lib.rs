@@ -363,6 +363,51 @@ fn register_builtin_extension_functions(
                 "__sqliters_builtin_rtreecheck__",
             ))
         });
+
+        // sqlite3_geopoly_init() (rtree.c:4436, SQLITE_ENABLE_GEOPOLY): the geopoly_*()
+        // functions, then the aggregate geopoly_group_bbox()
+        #[cfg(feature = "geopoly-code")]
+        if sqliters_types::geopoly_enabled() {
+            use sqliters_ext::rtree::geopoly;
+            for &(name, n_arg, pure) in geopoly::GEOPOLY_FUNCS.iter() {
+                let flags = if pure {
+                    FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS
+                } else {
+                    FunctionFlags::DIRECTONLY
+                };
+                functions.register_scalar(name, usize::try_from(n_arg).ok(), flags, move |args| {
+                    // sqlite3_str_appendf(): the %g and %!0.17g of a coordinate
+                    geopoly::call_function(name, args, &|fmt, v| {
+                        sqliters_vdbe::printf::sqlite_printf(fmt, &[Value::Real(v)]).unwrap_or_default()
+                    })
+                });
+            }
+            functions.register_window_aggregate(
+                "geopoly_group_bbox",
+                Some(1),
+                FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS,
+                false,
+                false,
+                || Box::<GeopolyGroupBBox>::default(),
+            );
+        }
+    }
+}
+
+/// `geopoly_group_bbox(X)` (`geopolyBBoxStep` / `geopolyBBoxFinal`)
+#[cfg(feature = "geopoly-code")]
+#[derive(Default)]
+struct GeopolyGroupBBox(sqliters_ext::rtree::geopoly::GeoBBox);
+
+#[cfg(feature = "geopoly-code")]
+impl execution_context::WindowAggregateInstance for GeopolyGroupBBox {
+    fn step(&mut self, args: &[RuntimeValue]) -> Result<()> {
+        self.0.step(&args[0]);
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> Result<RuntimeValue> {
+        Ok(self.0.finish())
     }
 }
 
@@ -7700,6 +7745,8 @@ pub struct Statement {
     /// `sqlite3_bind_zeroblob()`: the length of a parameter held as an unexpanded zero blob
     /// (`MEM_Zero`, `u.nZero`; its `params` slot is an empty blob); 0 for every other value.
     param_zero: Vec<i32>,
+    /// `sqlite3_bind_pointer()`: the pointer a parameter holds (its `params` slot is NULL).
+    param_ptr: Vec<Option<sqliters_types::RuntimePointer>>,
     named_params: HashMap<String, usize>,
     ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
     unparsed_tail: String,
@@ -9887,6 +9934,7 @@ impl Statement {
                 new.params[i] = v.clone();
                 new.param_text_encodings[i] = self.param_text_encodings[i];
                 new.param_zero[i] = self.param_zero[i];
+                new.param_ptr[i] = self.param_ptr[i].clone();
             }
         }
         drop(std::mem::replace(self, new));
@@ -9978,7 +10026,7 @@ impl Statement {
         let no_lock = self.category == Some(StmtCategory::NoLockPragma);
         let function_generation = self.compiled_function_generation;
         let (result, pragma_schema_error_offset) =
-            vdbe_host::step(inner, shared, hid, &mut vm, (&self.params, &self.param_text_encodings, &self.param_zero), true, &self.raw_sql, function_generation);
+            vdbe_host::step(inner, shared, hid, &mut vm, (&self.params, &self.param_text_encodings, &self.param_zero, &self.param_ptr), true, &self.raw_sql, function_generation);
         // OP_Expire of this statement ("p->expired = pOp->p2+1"), or of every statement
         if vm.expired_on_reset || vm.expired { self.expired = true; }
         match result {
@@ -10115,7 +10163,7 @@ impl Statement {
             unreachable!("machine_advance requires a statement suspended on the machine");
         };
         let (res, pragma_schema_error_offset) =
-            vdbe_host::step(inner, shared, hid, vm, (&self.params, &self.param_text_encodings, &self.param_zero), false, &self.raw_sql, *function_generation);
+            vdbe_host::step(inner, shared, hid, vm, (&self.params, &self.param_text_encodings, &self.param_zero, &self.param_ptr), false, &self.raw_sql, *function_generation);
         // OP_Expire of this statement ("p->expired = pOp->p2+1"), or of every statement
         if vm.expired_on_reset || vm.expired { self.expired = true; }
         if let Ok(Some(row)) = res {
@@ -11091,6 +11139,7 @@ impl Statement {
             params: vec![Value::Null; artifacts.max_param],
             param_text_encodings: vec![None; artifacts.max_param],
             param_zero: vec![0; artifacts.max_param],
+            param_ptr: vec![None; artifacts.max_param],
             named_params: artifacts.named_params,
             ignored_fk_parent_tables: artifacts.ignored_fk_parent_tables,
             unparsed_tail,
@@ -11460,6 +11509,7 @@ impl Statement {
             self.params[index] = Value::Null;
             self.param_text_encodings[index] = None;
             self.param_zero[index] = 0;
+            self.param_ptr[index] = None;
             return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
         }
         Ok(())
@@ -11473,6 +11523,7 @@ impl Statement {
         self.check_bind_size(index, value.as_bytes().map_or(0, <[u8]>::len), settings.length_limit)?;
         self.param_text_encodings[index] = matches!(value, Value::Text(_)).then_some(settings.encoding);
         self.param_zero[index] = 0;
+        self.param_ptr[index] = None;
         self.params[index] = value;
         Ok(())
     }
@@ -11484,6 +11535,7 @@ impl Statement {
         self.check_bind_size(index, text.len(), settings.length_limit)?;
         self.param_text_encodings[index] = Some(settings.encoding);
         self.param_zero[index] = 0;
+        self.param_ptr[index] = None;
         let slot = &mut self.params[index];
         if let Value::Text(buffer) = slot {
             buffer.clear();
@@ -11511,6 +11563,7 @@ impl Statement {
             self.check_bind_size(i, v.as_bytes().map_or(0, <[u8]>::len), settings.length_limit)?;
             self.param_text_encodings[i] = matches!(v, Value::Text(_)).then_some(settings.encoding);
             self.param_zero[i] = 0;
+            self.param_ptr[i] = None;
             self.params[i] = v.clone();
         }
         Ok(())
@@ -11579,6 +11632,15 @@ impl Statement {
         // the slot holds an empty blob and the length goes into `param_zero`.
         self.bind_unchecked_size(index_1_based, Value::Blob(Vec::new()))?;
         self.param_zero[index_1_based - 1] = i32::try_from(n).unwrap_or(i32::MAX);
+        Ok(self)
+    }
+
+    /// `sqlite3_bind_pointer()`: a parameter that holds a typed pointer (a NULL that carries it
+    /// to the functions and virtual tables that ask for its type with
+    /// `sqlite3_value_pointer()`).
+    pub fn bind_pointer(&mut self, index_1_based: usize, pointer: sqliters_types::RuntimePointer) -> Result<&mut Self> {
+        self.bind_unchecked_size(index_1_based, Value::Null)?;
+        self.param_ptr[index_1_based - 1] = Some(pointer);
         Ok(self)
     }
 
@@ -11686,6 +11748,7 @@ impl Statement {
             self.params.fill(Value::Null);
             self.param_text_encodings.fill(None);
             self.param_zero.fill(0);
+            self.param_ptr.fill(None);
             return Ok(());
         }
         let shared = Arc::clone(&self.shared);
@@ -11695,6 +11758,7 @@ impl Statement {
         self.params.fill(Value::Null);
         self.param_text_encodings.fill(None);
         self.param_zero.fill(0);
+        self.param_ptr.fill(None);
         Ok(())
     }
 
@@ -12147,6 +12211,7 @@ impl Statement {
             self.params = transferred;
             self.param_text_encodings.resize(artifacts.max_param, None);
             self.param_zero.resize(artifacts.max_param, 0);
+            self.param_ptr.resize(artifacts.max_param, None);
             self.named_params = artifacts.named_params;
             self.ignored_fk_parent_tables = artifacts.ignored_fk_parent_tables;
             self.compiled_function_generation = inner.functions.function_generation();
@@ -12752,7 +12817,7 @@ impl Statement {
                             Ok(QueryOutput::default())
                         } else if let Some(prog) = &self.c_nolock_program {
                             vdbe_host::run_nolock_pragma_program(
-                                ctx, prog, (&self.params, &self.param_text_encodings, &self.param_zero), &self.raw_sql,
+                                ctx, prog, (&self.params, &self.param_text_encodings, &self.param_zero, &self.param_ptr), &self.raw_sql,
                             )
                         } else {
                             Err(statement_not_run(Some(&stmt_clone)))
@@ -12895,7 +12960,7 @@ impl Statement {
                         Some(prog) => vdbe_host::run_vacuum_program(
                             ctx,
                             prog,
-                            (&self.params, &self.param_text_encodings, &self.param_zero),
+                            (&self.params, &self.param_text_encodings, &self.param_zero, &self.param_ptr),
                             &self.raw_sql,
                         ),
                         None => Err(vdbe_host::VacuumFail::Clean(statement_not_run(self.stmt.as_ref()))),
@@ -13723,6 +13788,7 @@ impl Statement {
                 let params_ref = &self.params;
                 let param_text_encodings = &self.param_text_encodings;
                 let param_zero = &self.param_zero;
+                let param_ptr = &self.param_ptr;
                 let prev_ts = inner.runtime.stmt_timestamp_ms;
                 if prev_ts.is_none() {
                     inner.runtime.stmt_timestamp_ms = Some(
@@ -13769,7 +13835,7 @@ impl Statement {
                             }
                             if step_live_vm {
                                 let mut vm = Box::new(vdbe_host::begin_write_vm(
-                                    ctx, prog, (params_ref, param_text_encodings, param_zero), raw_sql_ref,
+                                    ctx, prog, (params_ref, param_text_encodings, param_zero, param_ptr), raw_sql_ref,
                                 )?);
                                 vm.a_counter = prior_write_counters;
                                 let step = vdbe_host::step_parked_write(ctx, &mut vm, false, raw_sql_ref);
@@ -13780,7 +13846,7 @@ impl Statement {
                                 });
                             }
                             return vdbe_host::run_write(
-                                ctx, prog, (params_ref, param_text_encodings, param_zero), raw_sql_ref,
+                                ctx, prog, (params_ref, param_text_encodings, param_zero, param_ptr), raw_sql_ref,
                                 vm_steps.as_mut(),
                             );
                         }
@@ -14824,8 +14890,13 @@ fn collect_expr_params(expr: &Expr, max_idx: &mut usize, named: &mut HashMap<Str
             collect_expr_params(v, max_idx, named);
             collect_select_params(subquery, max_idx, named);
         }
-        Expr::InTable { expr: v, .. } => {
+        Expr::InTable { expr: v, args, .. } => {
             collect_expr_params(v, max_idx, named);
+            // parse.y:1563 `expr in_op nm dbnm paren_exprlist`: a parameter in an argument of
+            // the table-valued function counts (sqlite3ExprAssignVarNumber)
+            for a in args {
+                collect_expr_params(a, max_idx, named);
+            }
         }
         Expr::Like {
             expr: v,

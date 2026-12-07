@@ -17,8 +17,14 @@ fn compile_options_are_reusable_and_share_the_scalar_diagnostic_profile() {
         let mut list = db.prepare("PRAGMA compile_options").unwrap();
         let first = strings(&mut list);
         // (C built with SQLITE_ENABLE_DBPAGE_VTAB lists ENABLE_DBPAGE_VTAB too; a workspace
-        // build enables the feature for the shell)
-        assert_eq!(first.len(), 42 + usize::from(cfg!(feature = "dbpage-vtab")));
+        // build enables the feature for the shell; likewise ENABLE_GEOPOLY / ENABLE_CARRAY for
+        // the `geopoly` / `carray` features)
+        assert_eq!(
+            first.len(),
+            42 + usize::from(cfg!(feature = "dbpage-vtab"))
+                + usize::from(cfg!(feature = "geopoly"))
+                + usize::from(cfg!(feature = "carray"))
+        );
         list.reset().unwrap();
         assert_eq!(strings(&mut list), first);
         assert_eq!(list.machine_stmt_status(5, false), 0);

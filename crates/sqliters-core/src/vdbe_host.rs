@@ -2671,12 +2671,13 @@ pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Re
 }
 
 /// The bound parameters: values, text encodings, and zero-blob lengths (`sqlite3_bind_zeroblob`).
-pub(crate) type BoundParams<'a> = (&'a [Value], &'a [Option<TextEncoding>], &'a [i32]);
+pub(crate) type BoundParams<'a> =
+    (&'a [Value], &'a [Option<TextEncoding>], &'a [i32], &'a [Option<sqliters_types::RuntimePointer>]);
 
 /// Load text registers in the encoding from `bind`, including after a reprepare.
 fn bind_machine_parameters(
     vm: &mut Vdbe,
-    (values, text_encodings, zero): BoundParams<'_>,
+    (values, text_encodings, zero, pointers): BoundParams<'_>,
     current_encoding: TextEncoding,
 ) {
     debug_assert_eq!(values.len(), text_encodings.len());
@@ -2684,7 +2685,10 @@ fn bind_machine_parameters(
         let encoding = encoding.unwrap_or(current_encoding) as u8;
         match zero.get(i) {
             Some(&n) if n > 0 => vm.bind_zeroblob(i + 1, n),
-            _ => vm.bind(i + 1, value),
+            _ => match pointers.get(i) {
+                Some(Some(pointer)) => vm.bind_pointer(i + 1, pointer),
+                _ => vm.bind(i + 1, value),
+            },
         }
         vm.a_var[i].change_encoding(encoding);
         vm.a_var[i].enc = encoding;

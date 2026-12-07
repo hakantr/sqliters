@@ -19,6 +19,16 @@ fts3-parenthesis = ["sqliters-types/fts3-parenthesis"]
 fts3-tokenizer = ["sqliters-types/fts3-tokenizer"]
 fts5 = ["sqliters-types/fts5"]
 rtree = ["sqliters-types/rtree"]
+# Code-only features (docs/OZELLIKLER.md section 2.3): compile the module but leave the
+# ENABLE_* option bit to the embedder (`set_geopoly_option` / `set_carray_option`), as
+# fts3 etc. are switched on at run time by the Tcl binaries. Cargo unifies features across a
+# workspace, so a front-end that needs the code must not turn the option on in every build.
+geopoly-code = ["sqliters-ext/geopoly"]
+carray-code = ["sqliters-ext/carray"]
+# SQLITE_ENABLE_GEOPOLY (ext/rtree/geopoly.c): code + the option on by default
+geopoly = ["rtree", "geopoly-code", "sqliters-types/geopoly"]
+# SQLITE_ENABLE_CARRAY (src/carray.c): code + the option on by default
+carray = ["carray-code", "sqliters-types/carray"]
 dbstat-vtab = ["sqliters-types/dbstat-vtab"]
 math-functions = ["sqliters-types/math-functions"]
 # SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION

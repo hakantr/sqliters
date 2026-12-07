@@ -437,6 +437,12 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_bind_zeroblob", "sqlite3_bind_zeroblob"),
     ("sqlite3_bind_zeroblob64", "sqlite3_bind_zeroblob64"),
     ("sqlite3_bind_value_from_select", "sqlite3_bind_value_from_select"),
+    ("sqlite3_carray_bind", "sqlite3_carray_bind"),
+    ("bind_carray_intptr", "bind_carray_intptr"),
+    ("intarray_addr", "intarray_addr"),
+    ("int64array_addr", "int64array_addr"),
+    ("doublearray_addr", "doublearray_addr"),
+    ("textarray_addr", "textarray_addr"),
     ("sqlite3_bind_value_from_preupdate", "sqlite3_bind_value_from_preupdate"),
     ("sqlite3_bind_text16", "sqlite3_bind_text16"),
     (
@@ -715,7 +721,8 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("deprecated", false),
     ("deserialize", true),
     ("empty_result_callbacks", false),
-    ("geopoly", false),
+    ("geopoly", true),
+    ("carray", true),
     ("get_table", false),
     ("icu", false),
     ("load_ext", false),
@@ -1571,6 +1578,8 @@ pub struct SqliteTestHost {
     clock_seconds: Arc<AtomicI32>,
     disk_vfs: Arc<dyn Vfs>,
     named_vfs: HashMap<String, Arc<HarnessVfs>>,
+    /// "apndvfs" (ext/misc/appendvfs.c), registered by `load_static_extension db appendvfs`
+    apnd_vfs: Option<Arc<dyn Vfs>>,
     default_test_vfs: Option<String>,
     /// test_multiplex.c: the "multiplex" VFS (`crate::multiplex::current()`) is the default VFS.
     multiplex_default: bool,
@@ -1822,6 +1831,12 @@ impl SqliteTestHost {
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
         sqliters_types::set_fts3_options(true, false, false, true);
         sqliters_types::set_ext_options(true, true, true, true);
+        // ... and SQLITE_ENABLE_GEOPOLY.
+        sqliters_types::set_geopoly_option(true);
+        // ... and SQLITE_ENABLE_CARRAY.
+        sqliters_types::set_carray_option(true);
+        // main.mk:1848: TESTFIXTURE_FLAGS has -DSQLITE_SERIES_CONSTRAINT_VERIFY=1.
+        sqliters_types::set_series_constraint_verify(true);
         // ... and with SQLITE_ENABLE_PREUPDATE_HOOK and SQLITE_ENABLE_SESSION.
         sqliters_types::set_session_options(true, true);
         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
@@ -1871,6 +1886,7 @@ impl SqliteTestHost {
             clock_seconds,
             disk_vfs,
             named_vfs: HashMap::new(),
+            apnd_vfs: None,
             default_test_vfs: None,
             multiplex_default: false,
             quota_default: false,
@@ -2814,7 +2830,7 @@ pub fn bootstrap_tester(
     let thread_common = host.borrow().sqlite_test_dir.join("thread_common.tcl");
     if let Ok(script) = std::fs::read_to_string(&thread_common) {
         let script = script.replace("proc run_thread_tests ", "proc tester_thread_common_run_thread_tests ");
-        match interp.eval(&script) {
+        match interp.eval_file(&script) {
             Ok(_) | Err(TclControl::Return { .. }) => {}
             Err(e) => return Err(e),
         }
@@ -3970,6 +3986,11 @@ fn dispatch_host_builtin(
         "sqlite3_bind_zeroblob" => cmd_bind_scalar(host, "zeroblob", args),
         "sqlite3_bind_zeroblob64" => cmd_bind_scalar(host, "zeroblob64", args),
         "sqlite3_bind_value_from_select" => cmd_bind_value_from_select(host, args),
+        "sqlite3_carray_bind" => cmd_carray_bind(host, args),
+        "bind_carray_intptr" => cmd_bind_carray_intptr(host, args),
+        "intarray_addr" | "int64array_addr" | "doublearray_addr" | "textarray_addr" => {
+            cmd_array_addr(builtin, args)
+        }
         "sqlite3_bind_value_from_preupdate" => cmd_bind_value_from_preupdate(host, args),
         "sqlite3_bind_text16" => cmd_bind_text16(host, args),
         "sqlite3_bind_parameter_count" => cmd_bind_param_count(host, args),
@@ -4900,6 +4921,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             Some("multiplex") if crate::multiplex::current().is_some() => {
                 crate::multiplex::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
             }
+            Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
             Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
         };
@@ -5952,15 +5974,25 @@ fn current_db_nullvalue(host: &SharedHost, db_id: DbId, fallback: &str) -> Strin
 
 pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<Value> {
     let lookup = name.strip_prefix(['$', ':', '@'])?;
-    Some(match interp.get_scalar(lookup) {
+    Some(match interp.get_scalar(lookup).map(|mut v| { v.rep = interp.eff_rep(&v); v }) {
         Ok(value) if value.bytearray && !name.starts_with('@') && RAW_TEXT_REPS.with(|r| r.borrow().contains(&value.text)) => {
             Value::RawText(value.text.chars().map(|ch| ch as u8).collect())
         }
         Ok(value) if value.bytearray || name.starts_with('@') => {
             Value::Blob(value.text.chars().map(|ch| ch as u8).collect())
         }
-        // (a pure string object, see `TclScalar::pure_str`, is bound as TEXT)
-        Ok(value) if value.pure_str => Value::Text(value.text),
+        // dbPrepareAndBind (tclsqlite.c:1498-1545) binds by the object's typePtr: a pure
+        // string object is TEXT even when it looks like a number; int/wideInt/boolean objects
+        // bind as INTEGER (their value, not their text), double objects as REAL.
+        Ok(value) if matches!(value.rep, crate::interp::Rep::Str | crate::interp::Rep::Lit | crate::interp::Rep::List) => Value::Text(value.text),
+        Ok(value) if value.rep == crate::interp::Rep::Int => match parse_tcl_int(value.text.trim()) {
+            Some(i) => Value::Integer(i),
+            None => tcl_string_to_sqlite_value(&value.text),
+        },
+        Ok(value) if value.rep == crate::interp::Rep::Double => match parse_tcl_float(value.text.trim()) {
+            Some(f) if f.is_finite() => Value::real(f),
+            _ => tcl_string_to_sqlite_value(&value.text),
+        },
         Ok(value) => tcl_string_to_sqlite_value(&value.text),
         Err(_) => Value::Null,
     })
@@ -6171,6 +6203,7 @@ fn db_eval(
 
     let mut rem: &str = sql;
     let mut flat_out: Vec<String> = Vec::new();
+    let mut flat_types: Vec<crate::interp::Rep> = Vec::new();
 
     while !rem.is_empty() {
         let is_empty_stmt = match sqliters_syntax::parse_one(rem) {
@@ -6301,7 +6334,9 @@ fn db_eval(
                     } else {
                         // (dbEvalColumnValue: a BLOB is a Tcl byte array, one character per byte)
                         for v in row.values() {
-                            flat_out.push(value_to_tcl_scalar(v, &nv).text);
+                            let scalar = value_to_tcl_scalar(v, &nv);
+                            flat_types.push(if scalar.bytearray { crate::interp::Rep::Infer } else { scalar.rep });
+                            flat_out.push(scalar.text);
                         }
                     }
                 }
@@ -6344,7 +6379,12 @@ fn db_eval(
     if body_spec.is_some() {
         Ok(String::new())
     } else {
-        Ok(format_list(&flat_out))
+        interp.last_result_rep = crate::interp::Rep::List;
+        let out = format_list(&flat_out);
+        if flat_types.len() == flat_out.len() {
+            interp.note_list_types(&out, flat_types);
+        }
+        Ok(out)
     }
 }
 
@@ -6381,6 +6421,7 @@ fn db_eval_first(
                 let _ = release_eval_statement(host, interp, db_id, stmt);
                 host.borrow_mut().clear_db_error(db_id);
                 interp.last_result_is_bytearray = result.bytearray;
+                interp.last_result_rep = result.rep;
                 return Ok(result.text);
             }
             Ok(StepResult::Done) => {
@@ -6558,7 +6599,7 @@ fn cmd_source(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tcl
                 &mut interp.script_path,
                 candidate.to_string_lossy().into_owned(),
             );
-            let eval_res = interp.eval(&script);
+            let eval_res = interp.eval_file(&script);
             interp.script_path = prev_script_path;
             match eval_res {
                 Ok(v) => Ok(v),
@@ -7296,6 +7337,7 @@ fn cmd_superlock(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> 
         let vfs = match vfs_name.as_deref() {
             None => h.disk_vfs(),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
+            Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
             Some(n) => match h.named_vfs.get(n) {
                 Some(v) => v.clone() as Arc<dyn Vfs>,
                 None => return Err(TclControl::Error("unknown error".to_owned())),
@@ -9155,6 +9197,274 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
         h.stmts.insert(id.to_string(), StmtSlot::Present(rec));
     }
     ret
+}
+
+/// Binds the pointer `ptr` to parameter `idx` of the statement `id` (`sqlite3_bind_pointer()`);
+/// the result is the return code.
+fn bind_pointer_to_stmt(
+    host: &SharedHost,
+    id: &str,
+    idx: i64,
+    ptr: sqliters_types::RuntimePointer,
+) -> TclResult<Result<(), SqliteError>> {
+    let mut rec = {
+        let mut h = host.borrow_mut();
+        let Some(slot) = h.stmts.get_mut(id) else {
+            return Err(TclControl::Error(format!("invalid statement handle: {id}")));
+        };
+        let StmtSlot::Present(ref cur) = *slot else {
+            return Err(TclControl::Error(format!("invalid statement handle: {id}")));
+        };
+        let prev = std::mem::replace(slot, StmtSlot::CheckedOut { column_names: cur.column_names.clone() });
+        let StmtSlot::Present(owned) = prev else { unreachable!() };
+        owned
+    };
+    let res = if idx <= 0 {
+        Err(SqliteError::new(ErrorCode::Range, "column index out of range"))
+    } else {
+        rec.stmt.bind_pointer(idx as usize, ptr).map(|_| ())
+    };
+    let owner = rec.owner_db_id;
+    match &res {
+        Ok(()) => host.borrow_mut().clear_db_error(owner),
+        Err(e) => {
+            let msg = sqlite_err_text(e);
+            host.borrow_mut().set_db_error(owner, e.code as i32, e.extended_code, msg);
+        }
+    }
+    host.borrow_mut().stmts.insert(id.to_string(), StmtSlot::Present(rec));
+    Ok(res)
+}
+
+fn tcl_int_arg(a: &str) -> TclResult<i64> {
+    parse_tcl_int(a.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{a}\"")))
+}
+
+/// test1.c bind_carray_intptr(): `bind_carray_intptr STMT IPARAM INT-0 INT-1 ...`
+fn cmd_bind_carray_intptr(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    if args.len() < 2 {
+        return Err(TclControl::Error("wrong # args: should be \"bind_carray_intptr STMT\"".to_owned()));
+    }
+    let idx = tcl_int_arg(&args[1])?;
+    let mut bytes = Vec::new();
+    for a in &args[2..] {
+        let v = tcl_int_arg(a)?;
+        bytes.extend_from_slice(&(v as i32).to_le_bytes());
+    }
+    let ptr = sqliters_types::RuntimePointer::new("carray", sqliters_types::CarrayMemory::new(bytes));
+    let res = bind_pointer_to_stmt(host, &args[0], idx, ptr)?;
+    Ok(sqlite_err_name(res.err().map_or(0, |e| e.code as i32)).to_owned())
+}
+
+/// test1.c test_intarray_addr() and its relatives: the address of a new C array of the
+/// values (`0` for none).
+fn cmd_array_addr(name: &str, args: &[String]) -> TclResult<String> {
+    use sqliters_types::{CarrayData, CarrayMemory};
+    if args.is_empty() {
+        return Ok(sqliters_types::test_pointer_to_string(None));
+    }
+    let data = match name {
+        "intarray_addr" => {
+            let mut b = Vec::new();
+            for a in args {
+                b.extend_from_slice(&(tcl_int_arg(a)? as i32).to_le_bytes());
+            }
+            CarrayData::Bytes(b)
+        }
+        "int64array_addr" => {
+            let mut b = Vec::new();
+            for a in args {
+                b.extend_from_slice(&tcl_int_arg(a)?.to_le_bytes());
+            }
+            CarrayData::Bytes(b)
+        }
+        "doublearray_addr" => {
+            let mut b = Vec::new();
+            for a in args {
+                let v = parse_tcl_float(a.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected floating-point number but got \"{a}\""))
+                })?;
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            CarrayData::Bytes(b)
+        }
+        _ => CarrayData::Text(args.iter().map(|a| Some(a.as_bytes().to_vec())).collect()),
+    };
+    Ok(sqliters_types::test_pointer_to_string(Some(CarrayMemory::from_data(data))))
+}
+
+/// test1.c test_carray_bind(): `sqlite3_carray_bind [options] STMT IDX VALUE ...`; the data
+/// is copied (a block of the port cannot be shared with Tcl), so `-static`, `-transient` and
+/// `-malloc` differ only in the checks made on the options.
+fn cmd_carray_bind(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    use sqliters_types::{CarrayBind, CarrayData};
+    if args.is_empty() {
+        return Ok(String::new());
+    }
+    let (mut e_type, mut flags_override) = (0i32, 0i32);
+    let (mut is_transient, mut is_static) = (false, false);
+    // xDel==SQLITE_TRANSIENT (test1.c keeps it for no data even though isTransient is cleared)
+    let mut transient_opt = false;
+    let mut is_malloc = false;
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        match args[i].as_str() {
+            "-transient" => {
+                is_transient = true;
+                is_malloc = false;
+                transient_opt = true;
+                is_static = false;
+            }
+            "-static" => {
+                is_static = true;
+                is_malloc = false;
+                transient_opt = false;
+                is_transient = false;
+            }
+            "-malloc" => {
+                is_malloc = true;
+                is_static = false;
+                transient_opt = false;
+                is_transient = false;
+            }
+            "-v2" => {}
+            "-int32" => e_type = 0,
+            "-int64" => e_type = 1,
+            "-double" => e_type = 2,
+            "-text" => e_type = 3,
+            "-blob" => e_type = 4,
+            "-flags" if i + 1 < args.len() => {
+                i += 1;
+                flags_override = tcl_int_arg(&args[i])? as i32;
+            }
+            "--" => break,
+            z => return Err(TclControl::Error(format!("unknown option: {z}"))),
+        }
+        i += 1;
+    }
+    if e_type == 3 && !is_static && !is_transient {
+        return Err(TclControl::Error("text data must be either -static or -transient".to_owned()));
+    }
+    if e_type == 4 && !is_static && !is_transient {
+        return Err(TclControl::Error("blob data must be either -static or -transient".to_owned()));
+    }
+    if args.len() - i < 2 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_carray_bind [OPTIONS] STMT IDX VALUE ...\"".to_owned(),
+        ));
+    }
+    let id = args[i].clone();
+    let idx = tcl_int_arg(&args[i + 1])?;
+    let vals = &args[i + 2..];
+    let n_data = vals.len();
+    // Every sqlite3_malloc() of test_carray_bind() and sqlite3_carray_bind_v2() is a budgeted
+    // buffer here, in C's order (test1.c:4620-4780, carray.c:462-492): the fault simulation
+    // and the hard limit see the same allocation points. The buffers C frees before the call
+    // returns (`tmp`) give their share back on drop.
+    let nomem = || TclControl::Error(ErrorCode::NoMem.as_str().to_owned());
+    let ch = |n: usize| sqliters_types::membudget::charge(n, sqliters_types::membudget::Kind::Heap).map_err(|_| nomem());
+    let mut tmp: Vec<sqliters_types::membudget::MemGuard> = Vec::new();
+    let data = if n_data == 0 {
+        // (case 5: aData = "")
+        CarrayData::Bytes(Vec::new())
+    } else {
+        match e_type {
+            0..=2 => {
+                // `a = sqlite3_malloc( sizeof(int)*nData )` (4 or 8 bytes each)
+                tmp.push(ch(n_data * if e_type == 0 { 4 } else { 8 })?);
+                let mut b = Vec::new();
+                for a in vals {
+                    match e_type {
+                        0 => b.extend_from_slice(&(tcl_int_arg(a)? as i32).to_le_bytes()),
+                        1 => b.extend_from_slice(&tcl_int_arg(a)?.to_le_bytes()),
+                        _ => b.extend_from_slice(
+                            &parse_tcl_float(a.trim())
+                                .ok_or_else(|| {
+                                    TclControl::Error(format!("expected floating-point number but got \"{a}\""))
+                                })?
+                                .to_le_bytes(),
+                        ),
+                    }
+                }
+                CarrayData::Bytes(b)
+            }
+            3 => {
+                // `a = sqlite3_malloc( sizeof(char*)*nData )`, then one sqlite3_mprintf("%s")
+                tmp.push(ch(n_data * 8)?);
+                let mut t = Vec::with_capacity(n_data);
+                for v in vals {
+                    if v == "NULL" {
+                        t.push(None);
+                    } else {
+                        tmp.push(ch(v.len() + 1)?);
+                        t.push(Some(v.as_bytes().to_vec()));
+                    }
+                }
+                CarrayData::Text(t)
+            }
+            _ => {
+                // `a = sqlite3_malloc( sizeof(struct iovec)*nData )`, then sqlite3_malloc64(n)
+                // for every element: a zero-length one is NULL, so SQLITE_NOMEM
+                tmp.push(ch(n_data * 16)?);
+                let mut t = Vec::with_capacity(n_data);
+                for v in vals {
+                    let bytes: Vec<u8> = v.chars().map(|c| (c as u32 & 0xff) as u8).collect();
+                    if bytes.is_empty() {
+                        return Err(nomem());
+                    }
+                    tmp.push(ch(bytes.len())?);
+                    t.push(Some(bytes));
+                }
+                CarrayData::Blob(t)
+            }
+        }
+    };
+    // what the bind keeps
+    let mut keep: Vec<sqliters_types::membudget::MemGuard> = Vec::new();
+    if is_malloc && n_data > 0 && e_type <= 2 {
+        // -malloc: `testCarrayAlloc(nByte)` is sqlite3_malloc(n+16); `a` is freed after the copy
+        let n_byte = n_data * if e_type == 0 { 4 } else { 8 };
+        keep.push(ch(n_byte + 16)?);
+        tmp.clear();
+    } else if !is_transient {
+        // -static: aStaticData, kept by the test until its next call; no option: xDel is
+        // sqlite3_free, the bind owns the array
+        keep.append(&mut tmp);
+    }
+    // sqlite3_carray_bind_v2(): the flags must name a data type
+    let flags = if flags_override == 0 { e_type } else { flags_override };
+    if !(0..=4).contains(&flags) {
+        return Err(TclControl::Error(ErrorCode::Error.as_str().to_owned()));
+    }
+    // `pNew = sqlite3_malloc64(sizeof(*pNew))` (carray.c:462)
+    keep.push(ch(32)?);
+    // SQLITE_TRANSIENT: `pNew->aData = sqlite3_malloc64( sz>0 ? sz : 1 )` (carray.c:490), also
+    // for no data (the test keeps SQLITE_TRANSIENT then)
+    if transient_opt {
+        let mut sz = n_data * match flags {
+            0 => 4,
+            1 | 2 => 8,
+            _ => 16,
+        };
+        match &data {
+            CarrayData::Text(t) if flags == 3 => sz += t.iter().flatten().map(|z| z.len() + 1).sum::<usize>(),
+            CarrayData::Blob(t) if flags == 4 => sz += t.iter().flatten().map(Vec::len).sum::<usize>(),
+            _ => {}
+        }
+        keep.push(ch(sz.max(1))?);
+    }
+    drop(tmp);
+    let bind = CarrayBind {
+        data: std::sync::Arc::new(std::sync::Mutex::new(data)),
+        n_data: n_data as i32,
+        flags,
+        guards: std::sync::Arc::new(keep),
+    };
+    let ptr = sqliters_types::RuntimePointer::new("carray-bind", bind);
+    match bind_pointer_to_stmt(host, &id, idx, ptr)? {
+        Ok(()) => Ok(String::new()),
+        Err(e) => Err(TclControl::Error(e.code.as_str().to_owned())),
+    }
 }
 
 /// test1.c test_bind_value_from_select(): `sqlite3_bind_value_from_select STMT N SELECT`
@@ -11438,7 +11748,7 @@ impl Drop for TclFunctionDestructor {
             if let Ok(text) = interp.eval(&self.0) {
                 FUNCTION_DESTRUCTOR_RESULTS.with(|stack| {
                     if let Some(slot) = stack.borrow_mut().last_mut() {
-                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false, pure_str: false });
+                        *slot = Some(TclScalar { text, bytearray: interp.last_result_is_bytearray, canonical_list: false, rep: crate::interp::Rep::Infer });
                     }
                 });
             }
@@ -11852,13 +12162,27 @@ fn cmd_load_static_extension(
             "wrong # args: should be \"{invoked_name} db NAME ...\""
         )));
     }
-    let (_db_id, conn, db_cmd_name) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    // (getDbPointer() reads a name that is no db command as a pointer, here NULL; the init of
+    // appendvfs ignores its db argument, the others need a connection)
+    let resolved = resolve_db_conn_and_cmd_name(host, &args[0]);
     for raw_ext in &args[1..] {
         let base = Path::new(raw_ext.trim())
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(raw_ext.trim())
             .to_ascii_lowercase();
+        if base == "appendvfs" {
+            // sqlite3_appendvfs_init(): "apndvfs" over the default VFS, not the default
+            let mut h = host.borrow_mut();
+            let orig = h.disk_vfs();
+            h.apnd_vfs = Some(Arc::new(sqliters_vfs::appendvfs::AppendVfs::new(orig)));
+            h.register_vfs_name("apndvfs", false);
+            continue;
+        }
+        let (_db_id, conn, db_cmd_name) = match &resolved {
+            Ok(r) => r.clone(),
+            Err(e) => return Err(e.clone()),
+        };
         let res: sqliters_types::Result<()> = match base.as_str() {
             "wholenumber" => conn.register_module(Arc::new(crate::vtab_helpers::WholenumberModule)),
             "qpvtab" => conn.register_module(Arc::new(crate::vtab_helpers::QpVtabModule)),
@@ -12371,7 +12695,7 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
             text: bytes.iter().copied().map(char::from).collect(),
             bytearray: true,
             canonical_list: false,
-            pure_str: false,
+            rep: crate::interp::Rep::Infer,
         }
     } else if let Value::RawText(bytes) = value {
         // A TEXT value whose bytes are not valid UTF-8: Tcl keeps them in a string object, and
@@ -12379,9 +12703,16 @@ pub(crate) fn value_to_tcl_scalar(value: &Value, nullvalue: &str) -> TclScalar {
         // for them, as for a byte array; the text is remembered so that binding it gives TEXT.
         let text: String = bytes.iter().copied().map(char::from).collect();
         RAW_TEXT_REPS.with(|r| r.borrow_mut().insert(text.clone()));
-        TclScalar { text, bytearray: true, canonical_list: false, pure_str: false }
+        TclScalar { text, bytearray: true, canonical_list: false, rep: crate::interp::Rep::Infer }
     } else {
-        value_to_tcl_str(value, nullvalue).into()
+        // (dbEvalColumnValue: an INTEGER is a wide-int object, a REAL a double, TEXT and NULL
+        // pure strings)
+        let rep = match value {
+            Value::Integer(_) => crate::interp::Rep::Int,
+            Value::Real(_) => crate::interp::Rep::Double,
+            _ => crate::interp::Rep::Str,
+        };
+        TclScalar { text: value_to_tcl_str(value, nullvalue), bytearray: false, canonical_list: false, rep }
     }
 }
 
@@ -14414,6 +14745,19 @@ fn cmd_test_create_function(host: &SharedHost, args: &[String]) -> TclResult<Str
             .collect();
         Ok(Value::Text(hex).into())
     }));
+    // inttoptrFunc: the pointer an `intarray_addr` & co. name, with an optional byte offset
+    for n_arg in [1, 2] {
+        reg(conn.create_scalar_function("inttoptr", n_arg, FunctionFlags::NONE, move |args| {
+            let name = text_of(&args[0].value).unwrap_or_default();
+            let Some(mut mem) = sqliters_types::test_string_to_pointer(&name) else {
+                return Ok(RuntimeValue::null());
+            };
+            if let Some(off) = args.get(1) {
+                mem.offset = mem.offset.wrapping_add(off.value.to_integer_lossy() as i32 as isize as usize);
+            }
+            Ok(RuntimeValue::with_pointer("carray", mem))
+        }));
+    }
     // tkt2213Function: a copy of the text of the argument
     reg(conn.create_scalar_function("tkt2213func", 1, FunctionFlags::NONE, move |args| {
         Ok(match text_of(&args[0].value) {
