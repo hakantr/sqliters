@@ -224,8 +224,10 @@ use pcache::{
 struct SubsavepointSlot {
     orig_page_count: Pgno,
     orig_header: DatabaseHeader,
-    /// Pre-images of pages (`<= orig_page_count`) modified or spilled since this subsavepoint opened.
-    saved_pages: FastPgnoMap<Vec<u8>>,
+    /// `PagerSavepoint.pInSavepoint`: the pages (`<= orig_page_count`) this savepoint needs no
+    /// further image of (modified, spilled or fetched NOCONTENT since it opened). The images
+    /// themselves are the records of the main journal and of the sub-journal (`sjfd`).
+    saved_pages: FastPgnoMap<()>,
     /// 4-word WAL savepoint token (`[mx_frame, cksum0, cksum1, n_ckpt]`) when `use_wal` is active.
     wal_savepoint: Option<[u32; WAL_SAVEPOINT_NDATA]>,
     /// `PagerSavepoint.bTruncateOnRelease`: true while every image saved since this savepoint
@@ -241,8 +243,6 @@ struct SubsavepointSlot {
     i_sub_rec: u32,
     /// `PagerSavepoint.nOrig` (the pager's database size; `orig_page_count` is the b-tree's).
     orig_db_size: Pgno,
-    /// Index of the sub-journal record behind each image of `saved_pages` (playback order).
-    saved_seq: FastPgnoMap<u32>,
 }
 
 /// Validation hook for `PRAGMA cell_size_check` (see [`Pager::set_page_load_check`]): returns
@@ -2233,7 +2233,7 @@ impl Pager {
         }
         for sp in &mut self.subsavepoints {
             if pgno <= sp.orig_page_count && !sp.saved_pages.contains_key(&pgno) {
-                sp.saved_pages.insert(pgno, Vec::new());
+                sp.saved_pages.insert(pgno, ());
             }
         }
     }
@@ -2518,13 +2518,9 @@ impl Pager {
             );
             self.subjournal_write(pgno, slot, seq)?;
         }
-        let cur_img = self.cache.entry_data(slot).to_vec();
         for sp in &mut self.subsavepoints {
             if pgno <= sp.orig_page_count && !sp.saved_pages.contains_key(&pgno) {
-                sp.saved_pages.insert(pgno, cur_img.clone());
-                if seq != u32::MAX {
-                    sp.saved_seq.insert(pgno, seq);
-                }
+                sp.saved_pages.insert(pgno, ());
             }
         }
         Ok(())
@@ -5096,56 +5092,31 @@ impl Pager {
         } else {
             u32::MAX
         };
-        if need_tx_preimage || need_sp_preimage {
-            let src = self.cache.entry_data(slot);
-            if need_tx_preimage && !need_sp_preimage {
-                let mut orig = self.sp_page_buf_pool.pop().unwrap_or_default();
-                orig.clear();
-                orig.extend_from_slice(src);
+        if need_tx_preimage {
+            // pagerAddPageToRollbackJournal: the record goes to the rollback journal and the
+            // page enters every savepoint's page set (`pInSavepoint`) with it.
+            let mut orig = self.sp_page_buf_pool.pop().unwrap_or_default();
+            orig.clear();
+            orig.extend_from_slice(self.cache.entry_data(slot));
+            if writes_disk_journal {
+                // The main record covers these savepoints once it is complete.
                 self.append_journal_page(pgno, &orig)?;
-                self.tx_preimages.insert(pgno, orig);
-            } else if !need_tx_preimage && self.subsavepoints.len() == 1 {
-                let sp = &mut self.subsavepoints[0];
-                if pgno <= sp.orig_page_count && !sp.saved_pages.contains_key(&pgno) {
-                    let mut orig = self.sp_page_buf_pool.pop().unwrap_or_default();
-                    orig.clear();
-                    orig.extend_from_slice(src);
-                    sp.saved_pages.insert(pgno, orig);
-                    if sub_seq != u32::MAX {
-                        sp.saved_seq.insert(pgno, sub_seq);
-                    }
+            }
+            for sp in &mut self.subsavepoints {
+                if pgno <= sp.orig_page_count {
+                    sp.saved_pages.insert(pgno, ());
                 }
-            } else {
-                let mut orig = self.sp_page_buf_pool.pop().unwrap_or_default();
-                orig.clear();
-                orig.extend_from_slice(src);
-
-                if writes_disk_journal {
-                    // The main record covers these savepoints once it is complete.
-                    self.append_journal_page(pgno, &orig)?;
-                }
-
-                // Always record pre-images for active sub-savepoint slots (even in `JournalMode::Off`
-                // so `SAVEPOINT` / `ROLLBACK TO` works in cache per `savepoint-13.4`!).
-                for sp in &mut self.subsavepoints {
-                    if pgno <= sp.orig_page_count && !sp.saved_pages.contains_key(&pgno) {
-                        let mut copy = self.sp_page_buf_pool.pop().unwrap_or_default();
-                        copy.clear();
-                        copy.extend_from_slice(&orig);
-                        sp.saved_pages.insert(pgno, copy);
-                        if sub_seq != u32::MAX {
-                            sp.saved_seq.insert(pgno, sub_seq);
-                        }
-                    }
-                }
-
-                if need_tx_preimage {
-                    if !writes_disk_journal {
-                        self.append_journal_page(pgno, &orig)?;
-                    }
-                    self.tx_preimages.insert(pgno, orig);
-                } else if self.sp_page_buf_pool.len() < 64 {
-                    self.sp_page_buf_pool.push(orig);
+            }
+            if !writes_disk_journal {
+                self.append_journal_page(pgno, &orig)?;
+            }
+            self.tx_preimages.insert(pgno, orig);
+        } else if need_sp_preimage {
+            // subjournalPage -> addToSavepointBitvecs: the sub-journal record (written below)
+            // is the image.
+            for sp in &mut self.subsavepoints {
+                if pgno <= sp.orig_page_count {
+                    sp.saved_pages.insert(pgno, ());
                 }
             }
         }
@@ -7393,7 +7364,6 @@ impl Pager {
                 reused.journal_off = i_offset;
                 reused.i_sub_rec = self.n_sub_rec;
                 reused.orig_db_size = self.db_size.max(self.page_count);
-                reused.saved_seq.clear();
                 reused
             } else {
                 SubsavepointSlot {
@@ -7405,7 +7375,6 @@ impl Pager {
                     journal_off: i_offset,
                     i_sub_rec: self.n_sub_rec,
                     orig_db_size: self.db_size.max(self.page_count),
-                    saved_seq: FastPgnoMap::default(),
                 }
             };
             self.subsavepoints.push(slot);
@@ -7414,12 +7383,7 @@ impl Pager {
     }
 
     #[inline]
-    fn recycle_subsavepoint_slot(&mut self, mut sp: SubsavepointSlot) {
-        for (_, buf) in sp.saved_pages.drain() {
-            if self.sp_page_buf_pool.len() < 64 {
-                self.sp_page_buf_pool.push(buf);
-            }
-        }
+    fn recycle_subsavepoint_slot(&mut self, sp: SubsavepointSlot) {
         if self.sp_slot_pool.len() < 8 {
             self.sp_slot_pool.push(sp);
         }
@@ -7451,45 +7415,27 @@ impl Pager {
         }
         // C keeps one sub-journal for all savepoints and a rollback does not shorten it: the
         // records the inner savepoints wrote stay behind the target's first record and are
-        // played back again by the next rollback to the target (the first record of a page
-        // wins). Where the target itself holds no image of a page (fetched NOCONTENT while
-        // it was open) the earliest inner image therefore becomes the target's. A rollback
-        // of the transaction savepoint plays the main journal only.
+        // played back again by the next rollback to the target (`pagerPlaybackSavepoint` reads
+        // `iSubRec..nSubRec`; the first record of a page wins). A rollback of the transaction
+        // savepoint plays the main journal only.
         // sqlite3PagerSavepoint drops younger slots even when a private
         // TEMP pager in OFF has no journal handle to play back.
-        let skip_playback = self.db_kind == DatabaseKind::PrivateTemporary
-            && self.journal_mode == JournalMode::Off
-            && self.journal_file.is_none();
-        let fold_inner = !skip_playback && index >= usize::from(self.transaction_savepoint);
-        let mut folded: FastPgnoMap<()> = FastPgnoMap::default();
+        // pager.c:7160: "else if( pagerUseWal(pPager) || isOpen(pPager->jfd) )": journal_mode=OFF
+        // opens no journal file, so nothing is played back and `dbSize` stays.
+        let skip_playback = !self.use_wal()
+            && (self.journal_mode == JournalMode::Off
+                || (self.db_kind == DatabaseKind::PrivateTemporary
+                    && self.journal_file.is_none()));
+        let tx_slot = index < usize::from(self.transaction_savepoint);
         while self.subsavepoints.len() > index + 1 {
             let sp = self.subsavepoints.pop().expect("len checked");
-            if fold_inner {
-                // (innermost slot first: an outer slot's image is the earlier record)
-                let target = &mut self.subsavepoints[index];
-                for (&pgno, img) in &sp.saved_pages {
-                    if !img.is_empty()
-                        && pgno <= target.orig_page_count
-                        && target
-                            .saved_pages
-                            .get(&pgno)
-                            .is_some_and(|held| held.is_empty() || folded.contains_key(&pgno))
-                    {
-                        folded.insert(pgno, ());
-                        target.saved_pages.insert(pgno, img.clone());
-                        if let Some(&seq) = sp.saved_seq.get(&pgno) {
-                            target.saved_seq.insert(pgno, seq);
-                        }
-                    }
-                }
-            }
             self.recycle_subsavepoint_slot(sp);
         }
         if skip_playback {
             return Ok(());
         }
         if self.use_wal() {
-            if !fold_inner {
+            if tx_slot {
                 // `pagerPlaybackSavepoint(pPager, 0)` in WAL mode is `pagerRollbackWal`: the
                 // frames of the transaction are taken back and every page it touched leaves
                 // the cache (or is read again).
@@ -7511,7 +7457,7 @@ impl Pager {
             }
         }
         let target = self.subsavepoints[index].clone();
-        self.apply_subsavepoint_undo(&target)
+        self.apply_subsavepoint_undo(&target, tx_slot)
         // The savepoint stays open with its page set (`pInSavepoint`) and its sub-journal
         // records: a page already in the set is not saved again, and a page fetched
         // NOCONTENT stays exempt from later rollbacks to this savepoint.
@@ -7573,7 +7519,7 @@ impl Pager {
     ///
     /// The database size goes back to the savepoint's; pages past it stay in the cache until
     /// the transaction ends (they are not written).
-    fn apply_subsavepoint_undo(&mut self, sp: &SubsavepointSlot) -> Result<()> {
+    fn apply_subsavepoint_undo(&mut self, sp: &SubsavepointSlot, is_tx_slot: bool) -> Result<()> {
         self.cache.shadow.clear();
         self.commit_phase_one_done = false;
         self.pending_byte_copy = None;
@@ -7583,41 +7529,81 @@ impl Pager {
 
         let wal = self.use_wal();
         let rec_size = u64::from(self.tx_orig_header.page_size) + 8;
-        let mut order: Vec<(u8, u64, Pgno)> = Vec::with_capacity(sp.saved_pages.len());
-        for (&pgno, img) in &sp.saved_pages {
-            // (An empty image marks a page fetched with `PAGER_GET_NOCONTENT`: it is not
-            // played back.)
-            if pgno > sp.orig_page_count || img.is_empty() {
-                continue;
-            }
-            let main_end = if wal {
-                None
-            } else {
-                self.tx_journal_end
-                    .get(&pgno)
-                    .copied()
-                    .filter(|&end| end >= sp.journal_off + rec_size)
-            };
-            match main_end {
-                Some(end) => order.push((0, end, pgno)),
-                None => order.push((
-                    1,
-                    u64::from(sp.saved_seq.get(&pgno).copied().unwrap_or(0)),
-                    pgno,
-                )),
+        let ps = u64::from(self.header.page_size);
+        // pagerPlaybackSavepoint (pager.c:3527-3534, 3543-3564): "Begin by rolling back records
+        // from the main journal starting at PagerSavepoint.iOffset", in journal order. Pages
+        // past `nOrig` are skipped, each page is played back once (`pDone`).
+        let mut order: Vec<(u8, u64, Pgno)> = Vec::new();
+        let mut done: FastPgnoMap<()> = FastPgnoMap::default();
+        if !wal {
+            for (&pgno, &end) in &self.tx_journal_end {
+                if pgno > sp.orig_page_count || end < sp.journal_off + rec_size {
+                    continue;
+                }
+                order.push((0, end, pgno));
             }
         }
         order.sort_unstable();
+        // pager.c:3571-3583: "Finally, rollback pages from the sub-journal": the records
+        // `iSubRec..nSubRec` of `sjfd`, in the order they were written (not for the
+        // transaction savepoint, which is no savepoint in C: `pSavepoint` is NULL there).
+        let mut sub_recs: Vec<(Pgno, Vec<u8>)> = Vec::new();
+        if !is_tx_slot {
+            for ii in sp.i_sub_rec..self.n_sub_rec {
+                let offset = u64::from(ii) * (4 + ps);
+                let Some(sjfd) = self.sjfd.as_ref() else {
+                    return Err(SqliteError::with_extended(
+                        extended::SQLITE_IOERR_SHORT_READ,
+                        ErrorCode::IoErr.as_str(),
+                    ));
+                };
+                // pager_playback_one_page: "read32bits(jfd, *pOffset, &pgno)" and the page
+                let mut word = [0u8; 4];
+                if sjfd.read_at(&mut word, offset)? != 4 {
+                    return Err(SqliteError::with_extended(
+                        extended::SQLITE_IOERR_SHORT_READ,
+                        ErrorCode::IoErr.as_str(),
+                    ));
+                }
+                let pgno = u32::from_be_bytes(word);
+                if pgno == 0 || pgno > sp.orig_page_count {
+                    continue;
+                }
+                let mut data = vec![0u8; ps as usize];
+                if sjfd.read_at(&mut data, offset + 4)? != data.len() {
+                    return Err(SqliteError::with_extended(
+                        extended::SQLITE_IOERR_SHORT_READ,
+                        ErrorCode::IoErr.as_str(),
+                    ));
+                }
+                sub_recs.push((pgno, data));
+            }
+        }
 
         // `pPager->dbSize = pSavepoint->nOrig`
         self.page_count = sp.orig_page_count;
         self.db_size = sp.orig_db_size.max(sp.orig_page_count);
         self.header = sp.orig_header.clone();
-        let ps = u64::from(self.header.page_size);
         let lock_byte = self.lock_byte_page();
         let no_sync = self.pager_no_sync();
+        let mut played: Vec<(u8, u64, Pgno, Vec<u8>)> = Vec::with_capacity(order.len() + sub_recs.len());
         for (kind, key, pgno) in order {
-            let img = &sp.saved_pages[&pgno];
+            if done.insert(pgno, ()).is_none() {
+                let img = self.tx_preimages.get(&pgno).cloned().unwrap_or_default();
+                if !img.is_empty() {
+                    played.push((kind, key, pgno, img));
+                }
+            }
+        }
+        for (seq, (pgno, data)) in sub_recs.into_iter().enumerate() {
+            if done.insert(pgno, ()).is_none() {
+                played.push((1, seq as u64, pgno, data));
+            }
+        }
+        let mut played_page1 = false;
+        for (kind, key, pgno, img) in played {
+            let img = &img;
+            played_page1 |= pgno == 1;
             // (WAL mode: "pPg = 0" — the page is always fetched below.)
             let mut slot = if wal { None } else { self.cache.slot_of(pgno) };
             let is_synced = if kind == 0 {
@@ -7683,7 +7669,7 @@ impl Pager {
             }
         }
 
-        if sp.saved_pages.contains_key(&1) {
+        if played_page1 {
             // `pager_playback_one_page`: "If this was page 1, then restore the value of
             // Pager.dbFileVers".
             self.db_file_vers_cc = self.header.change_counter;
@@ -7739,41 +7725,11 @@ impl Pager {
                 self.n_sub_rec = 0;
             }
         }
-        // (pages of the parent whose NOCONTENT marker this release replaced by an image)
-        let mut folded: FastPgnoMap<()> = FastPgnoMap::default();
+        // pager.c:7136-7139: "sqlite3BitvecDestroy(pPager->aSavepoint[ii].pInSavepoint)" for
+        // the released slots; the parent's set already holds every page (`addToSavepointBitvecs`).
         while self.subsavepoints.len() > index {
-            let mut sp = self.subsavepoints.pop().expect("len > index");
-            if index > 0 {
-                let parent = &mut self.subsavepoints[index - 1];
-                for (pgno, data) in sp.saved_pages.drain() {
-                    let take = pgno <= parent.orig_page_count
-                        && match parent.saved_pages.get(&pgno) {
-                            None => true,
-                            Some(held) => {
-                                keep_records
-                                    && !data.is_empty()
-                                    && (held.is_empty() || folded.contains_key(&pgno))
-                            }
-                        };
-                    if take {
-                        if keep_records && parent.saved_pages.contains_key(&pgno) {
-                            folded.insert(pgno, ());
-                        }
-                        parent.saved_pages.insert(pgno, data);
-                        if let Some(&seq) = sp.saved_seq.get(&pgno) {
-                            parent.saved_seq.insert(pgno, seq);
-                        }
-                    } else if self.sp_page_buf_pool.len() < 64 {
-                        self.sp_page_buf_pool.push(data);
-                    }
-                }
-                sp.saved_seq.clear();
-                if self.sp_slot_pool.len() < 8 {
-                    self.sp_slot_pool.push(sp);
-                }
-            } else {
-                self.recycle_subsavepoint_slot(sp);
-            }
+            let sp = self.subsavepoints.pop().expect("len > index");
+            self.recycle_subsavepoint_slot(sp);
         }
         Ok(())
     }

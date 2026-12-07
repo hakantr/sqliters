@@ -734,3 +734,18 @@ ayrılan satırı bulmak. Bu pager değil, `btree-esit` dalının b-tree işi.
   rtree_five_dimensions_savepoints_4096, fts5_flush_before_statement_savepoint_survives_rollback); tam koşuda düşmüyorlar,
   nedeni (ortam mı sub-journal mı) ayrılmadı: sonraki ajan bakmalı.
 - CLI betikleri (ref-p7-sql1) ve savepoint4 son sayımı (h4/h5) bu turda sonuçlanmadı.
+
+# 17. tur (R36 doğrulaması, sub-journal okuma yolu, Y-45)
+
+Ajan: `btree-esit`, worktree `/home/hakan/github/sqliters-y13`; betikler `scratchpad/ref-p/` (alt dizin `y45/`). Koşu etiketleri `ref-p8-*`.
+
+## 1a. `-p sqliters-core --lib` tek başına düşen 3 test: neden
+
+Neden Cargo feature birleşmesi, R36'nın commit'leri değil. `cargo test -p sqliters-core --lib` yalnız çekirdeğin
+varsayılan feature'larıyla derler: `fts5` ve `rtree` kapalı olduğundan 109 test düşer (üçü bunlardan: fts5/rtree kullanan
+`savepoint_rollbacks_follow_the_sub_journal_of_c`, `rtree_five_dimensions_savepoints_4096`,
+`fts5_flush_before_statement_savepoint_survives_rollback`; "0 bytes (Rust) vs 24576 bytes (C)" = tablo hiç oluşmadı). `--workspace`
+koşusunda diğer paketler feature'ları açar (birleşme), testler geçer. `--features fts5,rtree` ile tek başına: 340 geçti, 5 düştü
+(`fts5_rebuild_delete_all_external_content_512`, üç `main_*_one_shot_prepare_lifecycle`, `file_without_rowid_update_and_replace_in_place_512`);
+aynı 5, R36'dan önceki taban (67f14ef0, `b89f39a0^`) ile de düşüyor: R36 kaynaklı değil (kalan feature'lar workspace
+koşusunda açılıyor, ilk dördü d27 listesinde). Düzeltilecek kod yok; tek paket koşusu için `--features fts5,rtree` kullanılır.
