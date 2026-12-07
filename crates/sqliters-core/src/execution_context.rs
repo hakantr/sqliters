@@ -1183,6 +1183,16 @@ impl CollationRegistry {
     /// The connection-taking `xCmp` of the collation `name`, if it was registered with one.
     #[inline]
     pub(crate) fn get_scoped(&self, name: &str) -> Option<ScopedCollationCallback> {
+        // (the registry is keyed by the upper-cased name; short names are looked up without
+        // allocating, this runs for every comparison of an application collation)
+        let mut buf = [0u8; 48];
+        if name.len() <= buf.len() && name.is_ascii() {
+            for (d, b) in buf.iter_mut().zip(name.bytes()) {
+                *d = b.to_ascii_uppercase();
+            }
+            let key = std::str::from_utf8(&buf[..name.len()]).ok()?;
+            return self.custom.get(key)?.scoped.clone();
+        }
         self.custom.get(&name.to_ascii_uppercase())?.scoped.clone()
     }
 

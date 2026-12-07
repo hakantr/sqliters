@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::AtomicI32};
 
 use sqliters_btree::Btree;
-use sqliters_btree::btcursor::{BTREE_AUXDELETE, BTREE_SEEK_EQ, BcParked, BtCursor, CURSOR_REQUIRESEEK, CURSOR_VALID};
+use sqliters_btree::btcursor::{IndexSeek, IndexSeekStep, BTREE_AUXDELETE, BTREE_SEEK_EQ, BcParked, BtCursor, CURSOR_REQUIRESEEK, CURSOR_VALID};
 use sqliters_types::{ConflictResolutionEffect, ErrorCode, KeySortOrder, Pgno, Result, RuntimeValue, SqliteError, TextEncoding, Value};
 
 use crate::function_aux::{FunctionAuxData, FunctionAuxDataStore};
@@ -197,6 +197,14 @@ pub trait VdbeHost {
     fn index_search_enter(&mut self, _i_db: usize, _root: u32) {}
     /// The search [`Self::index_search_enter`] announced is over.
     fn index_search_leave(&mut self) {}
+    /// A statement that runs inside an application collation is about to roll the transaction
+    /// back (`sqlite3RollbackAll`, which trips every cursor with `SQLITE_ABORT_ROLLBACK` and
+    /// truncates the file) while an index search is under way: an error. C continues the search
+    /// with the cursor's pages released (`btreeReleaseAllCursorPages`) and the result is
+    /// whatever the stale pointers give.
+    fn index_search_rollback_conflict(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// A statement that runs inside an application collation is about to write the b-tree
     /// (`i_db`, `root`): an error when an index search is positioned in it. C leaves the
     /// result undefined (the searched index is corrupted: `xc.tcl`, docs/tasarim U6).
@@ -2761,22 +2769,81 @@ fn vdbe_skip_field(mask: u64, i_col: usize, m1: &Mem, m2: &Mem, b_integrity: boo
     false
 }
 
-/// `vdbeIsMatchingIndexKey(pCur, bInt, mask, p, &res)`: `Ok(res)`, 0 for a match.
-fn vdbe_is_matching_index_key(
-    bt: &mut Btree,
+/// The b-tree of a cursor: the connection's (`host.btree(iDb)`) or the cursor's own
+/// ephemeral one. Borrows the host, so a caller that needs the host between two uses of the
+/// b-tree (an application collation runs SQL) asks again for it.
+fn btree_in<'a, H: VdbeHost>(
+    ephem: &'a mut [Option<EphemBt>],
+    host: &'a mut H,
+    btx: Option<usize>,
+    i_db: i8,
+) -> Result<&'a mut Btree> {
+    match btx {
+        Some(x) => match ephem.get_mut(x).and_then(|e| e.as_mut()) {
+            Some(e) => Ok(&mut e.bt),
+            None => Err(internal("ephemeral b-tree is closed")),
+        },
+        None => match host.btree(i_db as usize) {
+            Some(b) => Ok(b),
+            None => Err(internal("database has no b-tree")),
+        },
+    }
+}
+
+/// `sqlite3BtreeIndexMoveto(pCur, pIdxKey, &res)` of the cursor `pc` with the key `r`. A key
+/// that compares with an application collation has its comparisons made here: the search stops
+/// at each comparison ([`IndexSeek::lent`]) and the collation's `xCmp` runs with the connection
+/// lent to it (vdbeaux.c:4872 `vdbeCompareMemString` runs with the connection mutex held by
+/// the thread, so `xCmp` may run SQL), no borrow of the b-tree being held meanwhile. A write
+/// of the callback to the searched b-tree is an error (U6, `VdbeHost::index_search_conflict`).
+fn index_moveto<H: VdbeHost>(
+    host: &mut H,
+    ephem: &mut [Option<EphemBt>],
+    btx: Option<usize>,
+    i_db: i8,
+    pgno_root: Pgno,
     cur: &mut BtCursor,
+    r: &mut UnpackedRecord<'_>,
+) -> Result<i32> {
+    if !r.has_custom_collation() {
+        return btree_in(ephem, host, btx, i_db)?.bc_index_moveto(cur, r);
+    }
+    let mut st = IndexSeek::lent();
+    host.index_search_enter(i_db as usize, pgno_root);
+    let res = loop {
+        let step = btree_in(ephem, host, btx, i_db).and_then(|bt| bt.bc_index_seek(cur, &mut st, r));
+        match step {
+            Err(e) => break Err(e),
+            Ok(IndexSeekStep::Done(c)) => break Ok(c),
+            Ok(IndexSeekStep::Compare) => {
+                let (c, _) = r.answer_probe(st.probe(), Some(&mut *host));
+                st.answer(c);
+            }
+        }
+    };
+    host.index_search_leave();
+    res
+}
+
+/// `vdbeIsMatchingIndexKey(pCur, bInt, mask, p, &res)`: `Ok(res)`, 0 for a match.
+fn vdbe_is_matching_index_key<H: VdbeHost>(
+    host: &mut H,
+    ephem: &mut [Option<EphemBt>],
+    pc: &mut VdbeCursor,
     b_int: bool,
     mask: u64,
     ki: &KeyInfoRt,
     a_mem: &[Mem],
 ) -> Result<i32> {
-    let n_rec = bt.bc_payload_size(cur)?;
+    let (btx, i_db) = (pc.btx, pc.i_db);
+    let bt = btree_in(ephem, host, btx, i_db)?;
+    let n_rec = bt.bc_payload_size(&mut pc.cur)?;
     if n_rec > 0x7fff_ffff {
         return Err(corrupt());
     }
     // (5 extra zero bytes: getVarint32 may read past the end of a corrupt record)
     let mut a_rec = vec![0u8; n_rec as usize + 5];
-    bt.bc_payload(cur, 0, &mut a_rec[..n_rec as usize])?;
+    bt.bc_payload(&mut pc.cur, 0, &mut a_rec[..n_rec as usize])?;
     let (sz_hdr, mut idx_hdr) = get_varint32(&a_rec, 0);
     if sz_hdr > 98307 {
         // rc = SQLITE_CORRUPT
@@ -2784,7 +2851,8 @@ fn vdbe_is_matching_index_key(
     }
     let mut res = 0;
     let mut idx_rec = sz_hdr;
-    let mut m = Mem::default();
+    // "memset(&m, 0, sizeof(m)); m.enc = p->pKeyInfo->enc;" (vdbeaux.c:5546)
+    let mut m = Mem { enc: ki.enc, ..Mem::default() };
     for ii in 0..usize::from(ki.n_all_field) {
         if idx_hdr as u32 >= sz_hdr {
             return Err(corrupt());
@@ -2801,7 +2869,8 @@ fn vdbe_is_matching_index_key(
         };
         if !vdbe_skip_field(mask, ii, p_mem, &m, b_int) {
             let coll = ki.a_coll.get(ii).and_then(|c| c.as_deref());
-            res = sqlite3_mem_compare(&m, p_mem, coll);
+            // (an application collation's xCmp runs with the connection lent)
+            res = sqlite3_mem_compare_h(Some(&mut *host), &m, p_mem, coll);
             if res != 0 {
                 break;
             }
@@ -2814,37 +2883,39 @@ fn vdbe_is_matching_index_key(
 /// `sqlite3VdbeFindIndexKey(pCur, pIdx, p, &res, bIntegrity)` with the mask of `pIdx`
 /// computed by the host ([`VdbeHost::index_expr_mask`]): `Ok(res)`, 0 when the cursor was left
 /// on a matching entry.
-fn find_index_key(
-    bt: &mut Btree,
-    cur: &mut BtCursor,
+fn find_index_key<H: VdbeHost>(
+    host: &mut H,
+    ephem: &mut [Option<EphemBt>],
+    pc: &mut VdbeCursor,
     mask: u64,
     ki: &KeyInfoRt,
     a_mem: &[Mem],
     b_integrity: bool,
 ) -> Result<i32> {
+    let (btx, i_db) = (pc.btx, pc.i_db);
     let mut res = 1;
     if mask != 0 {
         // Move the cursor back BTREE_FDK_RANGE entries; at EOF scan the whole index.
         let mut done = false;
         let mut ii = 0;
-        while !cur.eof() && ii < BTREE_FDK_RANGE {
-            done = !bt.bc_previous(cur)?;
+        while !pc.cur.eof() && ii < BTREE_FDK_RANGE {
+            done = !btree_in(ephem, host, btx, i_db)?.bc_previous(&mut pc.cur)?;
             ii += 1;
         }
         let mut n_step: i32 = if done {
-            res = i32::from(bt.bc_first(cur)?);
+            res = i32::from(btree_in(ephem, host, btx, i_db)?.bc_first(&mut pc.cur)?);
             -1
         } else {
             BTREE_FDK_RANGE * 2
         };
-        while cur.is_valid() {
+        while pc.cur.is_valid() {
             let mut ii = 0;
             while ii < n_step || n_step < 0 {
-                res = vdbe_is_matching_index_key(bt, cur, b_integrity, mask, ki, a_mem)?;
+                res = vdbe_is_matching_index_key(host, ephem, pc, b_integrity, mask, ki, a_mem)?;
                 if res == 0 {
                     break;
                 }
-                if !bt.bc_next(cur)? {
+                if !btree_in(ephem, host, btx, i_db)?.bc_next(&mut pc.cur)? {
                     // SQLITE_DONE -> SQLITE_OK
                     break;
                 }
@@ -2855,7 +2926,7 @@ fn find_index_key(
             }
             // the first, non-exhaustive search failed: search the entire index
             n_step = -1;
-            res = i32::from(bt.bc_first(cur)?);
+            res = i32::from(btree_in(ephem, host, btx, i_db)?.bc_first(&mut pc.cur)?);
         }
     }
     Ok(res)
@@ -2874,31 +2945,38 @@ fn finish_moveto(bt: &mut Btree, pc: &mut VdbeCursor) -> Result<()> {
 }
 
 /// `btreeRestoreCursorPosition` for a cursor of the machine: an index cursor in
-/// `CURSOR_REQUIRESEEK` is sought with its saved key (`btreeMoveto`).
-fn restore_cursor_position(bt: &mut Btree, pc: &mut VdbeCursor) -> Result<()> {
+/// `CURSOR_REQUIRESEEK` is sought with its saved key (`btreeMoveto`, the search of
+/// [`index_moveto`]).
+fn restore_cursor_position<H: VdbeHost>(host: &mut H, ephem: &mut [Option<EphemBt>], pc: &mut VdbeCursor) -> Result<()> {
     if pc.cur.e_state < CURSOR_REQUIRESEEK {
         return Ok(());
     }
+    let (btx, i_db) = (pc.btx, pc.i_db);
+    let bt = btree_in(ephem, host, btx, i_db)?;
     if bt.bc_needs_index_restore(&pc.cur) {
         let Some(ki) = pc.key_info.clone() else {
             return Err(corrupt());
         };
-        return bt.bc_restore_index_with(&mut pc.cur, &mut |bt, cur, key| {
-            let mems = sqlite3_vdbe_record_unpack(&ki, key, usize::from(ki.n_key_field) + 1);
+        let Some(key) = bt.bc_restore_index_begin(&mut pc.cur)? else {
+            return Ok(());
+        };
+        let moved = (|| {
+            let mems = sqlite3_vdbe_record_unpack(&ki, &key, usize::from(ki.n_key_field) + 1);
             if mems.is_empty() || mems.len() > usize::from(ki.n_all_field) {
                 return Err(corrupt());
             }
             let mut r = UnpackedRecord::new(&ki, &mems, mems.len() as u16, 0);
             r.find_compare();
-            bt.bc_index_moveto(cur, &mut r)
-        });
+            index_moveto(&mut *host, ephem, btx, i_db, pc.pgno_root, &mut pc.cur, &mut r)
+        })();
+        return btree_in(ephem, host, btx, i_db)?.bc_restore_index_end(&mut pc.cur, key, moved);
     }
     bt.bc_cursor_restore(&mut pc.cur).map(|_| ())
 }
 
 /// `sqlite3VdbeHandleMovedCursor`
-fn handle_moved_cursor(bt: &mut Btree, pc: &mut VdbeCursor) -> Result<()> {
-    let rc = restore_cursor_position(bt, pc);
+fn handle_moved_cursor<H: VdbeHost>(host: &mut H, ephem: &mut [Option<EphemBt>], pc: &mut VdbeCursor) -> Result<()> {
+    let rc = restore_cursor_position(host, ephem, pc);
     let is_different_row = rc.is_err() || !pc.cur.is_valid();
     pc.cache_status = CACHE_STALE;
     // 821617a: `if( p->colCache ) p->pCache->cacheStatus = CACHE_STALE;`
@@ -2913,9 +2991,9 @@ fn handle_moved_cursor(bt: &mut Btree, pc: &mut VdbeCursor) -> Result<()> {
 
 /// `sqlite3VdbeCursorRestore`
 #[inline]
-fn cursor_restore(bt: &mut Btree, pc: &mut VdbeCursor) -> Result<()> {
+fn cursor_restore<H: VdbeHost>(host: &mut H, ephem: &mut [Option<EphemBt>], pc: &mut VdbeCursor) -> Result<()> {
     if pc.cur.has_moved() {
-        return handle_moved_cursor(bt, pc);
+        return handle_moved_cursor(host, ephem, pc);
     }
     Ok(())
 }
@@ -3872,35 +3950,12 @@ impl Vdbe {
             };
         }
 
-        // `sqlite3BtreeIndexMoveto(pCur, pIdxKey, &res)` of the cursor `$pc` with the key `$r`. A key
-        // that compares with an application collation has its comparisons made here, with the
-        // connection (the b-tree being searched is part of it) lent to the collation's `xCmp`
-        // between the steps of the search.
+        // `sqlite3BtreeIndexMoveto(pCur, pIdxKey, &res)` of the cursor `$pc` with the key `$r`
+        // ([`index_moveto`]).
         macro_rules! index_moveto {
-            ($pc:expr, $r:expr) => {{
-                if $r.has_custom_collation() {
-                    let mut replay = sqliters_btree::btcursor::IndexSeekReplay::new();
-                    host.index_search_enter($pc.i_db as usize, $pc.pgno_root);
-                    loop {
-                        match btree_of!($pc).bc_index_moveto_replay(&mut $pc.cur, &mut replay) {
-                            Err(e) => {
-                                host.index_search_leave();
-                                return Err(e);
-                            }
-                            Ok(sqliters_btree::btcursor::IndexSeekStep::Done(c)) => {
-                                host.index_search_leave();
-                                break c;
-                            }
-                            Ok(sqliters_btree::btcursor::IndexSeekStep::Compare(probe)) => {
-                                let (c, err) = $r.answer_probe(&probe, Some(&mut *host));
-                                replay.answer(c, err);
-                            }
-                        }
-                    }
-                } else {
-                    btree_of!($pc).bc_index_moveto(&mut $pc.cur, &mut $r)?
-                }
-            }};
+            ($pc:expr, $r:expr) => {
+                index_moveto(&mut *host, &mut self.ephem, $pc.btx, $pc.i_db, $pc.pgno_root, &mut $pc.cur, &mut $r)?
+            };
         }
 
         // One pass per frame switch: `a_op` is `p->aOp` (the main program or the sub-program of
@@ -4893,8 +4948,7 @@ impl Vdbe {
                                     let bt = btree_of!(pc_);
                                     finish_moveto(bt, pc_)?;
                                 } else if pc_.cur.has_moved() {
-                                    let bt = btree_of!(pc_);
-                                    handle_moved_cursor(bt, pc_)?;
+                                    handle_moved_cursor(&mut *host, &mut self.ephem, &mut *pc_)?;
                                     continue 'col;
                                 }
                                 let bt = btree_of!(pc_);
@@ -4933,8 +4987,7 @@ impl Vdbe {
                                 read_header_direct = true;
                             }
                         } else if pc_.e_cur_type == CURTYPE_BTREE && pc_.cur.has_moved() {
-                            let bt = btree_of!(pc_);
-                            handle_moved_cursor(bt, pc_)?;
+                            handle_moved_cursor(&mut *host, &mut self.ephem, &mut *pc_)?;
                             continue 'col;
                         }
 
@@ -5493,6 +5546,7 @@ impl Vdbe {
                         } else {
                             let is_schema_change;
                             if p1 == SAVEPOINT_ROLLBACK {
+                                host.index_search_rollback_conflict()?;
                                 is_schema_change = host.savepoint_schema_change(k);
                                 for ii in 0..host.n_db() {
                                     host.trip_all_cursors(ii, !is_schema_change)?;
@@ -5527,6 +5581,7 @@ impl Vdbe {
                     let i_rollback = op.p2 != 0;
                     if desired_auto_commit != host.auto_commit() {
                         if i_rollback {
+                            host.index_search_rollback_conflict()?;
                             host.rollback_all()?;
                             host.set_auto_commit(true);
                         } else if desired_auto_commit && host.n_vdbe_write() > 0 {
@@ -5681,7 +5736,6 @@ impl Vdbe {
                     // (out2Prerelease: pOut->flags = MEM_Null)
                     self.a_mem[op.p2 as usize].set_null();
                     let i_db = op.p3 as usize;
-                    host.index_search_conflict(i_db, op.p1 as u32)?;
                     let i_moved = host.destroy_btree(i_db, op.p1 as u32)?;
                     let out = &mut self.a_mem[op.p2 as usize];
                     out.set_flags(MEM_INT);
@@ -6700,12 +6754,12 @@ impl Vdbe {
                         break 'op_delete;
                     }
                     let c = csr!(ci);
-                    let bt = btree_of!(c);
-                    let restored = c.cur.e_state >= CURSOR_REQUIRESEEK && bt.bc_needs_index_restore(&c.cur);
+                    let restored = c.cur.e_state >= CURSOR_REQUIRESEEK && btree_of!(c).bc_needs_index_restore(&c.cur);
                     if restored {
                         // (sqlite3BtreeDelete: btreeRestoreCursorPosition of an index cursor)
-                        restore_cursor_position(bt, c)?;
+                        restore_cursor_position(&mut *host, &mut self.ephem, &mut *c)?;
                     }
+                    let bt = btree_of!(c);
                     // sqlite3BtreeDelete: "if( pCur->pKeyInfo==0 && p->hasIncrblobCur ){
                     // invalidateIncrblobCursors(p, pCur->pgnoRoot, pCur->info.nKey, 0); }"
                     let blob_row = if c.is_table && has_incrblob {
@@ -6797,14 +6851,13 @@ impl Vdbe {
                         if pc_.deferred_moveto {
                             v = pc_.moveto_target;
                         } else {
-                            let bt = btree_of!(pc_);
-                            cursor_restore(bt, pc_)?;
+                            cursor_restore(&mut *host, &mut self.ephem, &mut *pc_)?;
                             if pc_.null_row {
                                 self.a_mem[p2].set_null();
                                 pc += 1;
                                 continue;
                             }
-                            v = bt.bc_integer_key(&mut pc_.cur)?;
+                            v = btree_of!(pc_).bc_integer_key(&mut pc_.cur)?;
                         }
                         let out = &mut self.a_mem[p2];
                         out.set_flags(MEM_INT);
@@ -6926,13 +6979,13 @@ impl Vdbe {
                         s.set_mmap_limit(host.sorter_mmap_limit());
                         ok = s.next_checked_h(Some(&mut *host))?;
                     } else {
-                        let bt = btree_of!(pc_);
                         if pc_.cur.e_state >= CURSOR_REQUIRESEEK {
-                            if let Err(e) = restore_cursor_position(bt, pc_) {
+                            if let Err(e) = restore_cursor_position(&mut *host, &mut self.ephem, &mut *pc_) {
                                 pc_.cache_status = CACHE_STALE;
                                 return Err(e);
                             }
                         }
+                        let bt = btree_of!(pc_);
                         let r = if op.opcode == OP_Prev { bt.bc_previous(&mut pc_.cur) } else { bt.bc_next(&mut pc_.cur) };
                         pc_.cache_status = CACHE_STALE;
                         ok = r?;
@@ -6994,12 +7047,12 @@ impl Vdbe {
                             r.find_compare();
                             // (sqlite3BtreeInsert's btreeMoveto when the cursor is not
                             // positioned, made here when the key needs the connection)
-                            let seek_result = if seek_result == 0 && r.has_custom_collation() {
-                                index_moveto!(c, r)
+                            if seek_result == 0 && flags & (OPFLAG_SAVEPOSITION as u8) == 0 && r.has_custom_collation() {
+                                let moved = index_moveto!(c, r);
+                                btree_of!(c).bc_insert_positioned(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, moved)
                             } else {
-                                seek_result
-                            };
-                            btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                                btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                            }
                         } else {
                             // btreeMoveto: sqlite3VdbeRecordUnpack of the key
                             let mems = sqlite3_vdbe_record_unpack(&ki, &self.a_mem[op.p2 as usize].z, usize::from(ki.n_key_field) + 1);
@@ -7009,12 +7062,12 @@ impl Vdbe {
                             let mut r = UnpackedRecord::new(&ki, &mems, mems.len() as u16, 0);
                             r.sort_error = sort_error;
                             r.find_compare();
-                            let seek_result = if seek_result == 0 && r.has_custom_collation() {
-                                index_moveto!(c, r)
+                            if seek_result == 0 && flags & (OPFLAG_SAVEPOSITION as u8) == 0 && r.has_custom_collation() {
+                                let moved = index_moveto!(c, r);
+                                btree_of!(c).bc_insert_positioned(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, moved)
                             } else {
-                                seek_result
-                            };
-                            btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                                btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                            }
                         };
                         c.cache_status = CACHE_STALE;
                         if let Some(error) = self.sort_callback_error() {
@@ -7042,10 +7095,9 @@ impl Vdbe {
                     let mask = host.index_expr_mask(c.i_db as usize, &x.name);
                     let p3 = op.p3 as usize;
                     let n_field = usize::from(x.n_column);
-                    let bt = btree_of!(c);
                     // "rc = sqlite3VdbeFindIndexKey(pC->uc.pCursor, pOp->p4.pIdx, &r, &res, 1);
                     // if( rc || res!=0 ){ rc = SQLITE_OK; goto jump_to_p2; }"
-                    let res = find_index_key(bt, &mut c.cur, mask, &ki, &self.a_mem[p3..p3 + n_field], true);
+                    let res = find_index_key(&mut *host, &mut self.ephem, &mut *c, mask, &ki, &self.a_mem[p3..p3 + n_field], true);
                     if !matches!(res, Ok(0)) {
                         jump_check!(op.p2);
                     }
@@ -7072,8 +7124,7 @@ impl Vdbe {
                             P4::Index(x) => host.index_expr_mask(c.i_db as usize, &x.name),
                             _ => 0,
                         };
-                        let bt = btree_of!(c);
-                        find_index_key(bt, &mut c.cur, mask, &ki, &self.a_mem[p2..p2 + n_field], false)?
+                        find_index_key(&mut *host, &mut self.ephem, &mut *c, mask, &ki, &self.a_mem[p2..p2 + n_field], false)?
                     } else {
                         0
                     };
@@ -7145,10 +7196,13 @@ impl Vdbe {
                     };
                     s.set_mmap_limit(host.sorter_mmap_limit());
                     #[cfg(feature = "test-diagnostics")]
-                    s.write_checked_with_reserve_fault(&self.a_mem[op.p2 as usize].z, || {
-                        self.frames.is_empty() && prog.window_input_sorters.contains(&op.p1)
-                            && host.take_window_sort_reserve_fault()
-                    }, None)?;
+                    {
+                        let fail_first_reserve = s.first_record_pending()
+                            && self.frames.is_empty()
+                            && prog.window_input_sorters.contains(&op.p1)
+                            && host.take_window_sort_reserve_fault();
+                        s.write_checked_with_reserve_fault(&self.a_mem[op.p2 as usize].z, || fail_first_reserve, Some(&mut *host))?;
+                    }
                     #[cfg(not(feature = "test-diagnostics"))]
                     s.write_checked_h(&self.a_mem[op.p2 as usize].z, Some(&mut *host))?;
                 }
@@ -7157,11 +7211,11 @@ impl Vdbe {
                     let ci = op.p1 as usize;
                     let rowid: Option<i64> = {
                         let pc_ = csr!(ci);
-                        let bt = btree_of!(pc_);
                         // The IdxRowid and Seek opcodes are combined because of the
                         // commonality of sqlite3VdbeCursorRestore() and
                         // sqlite3VdbeIdxRowid().
-                        cursor_restore(bt, pc_)?;
+                        cursor_restore(&mut *host, &mut self.ephem, &mut *pc_)?;
+                        let bt = btree_of!(pc_);
                         if !pc_.null_row { Some(sqlite3_vdbe_idx_rowid(bt, &mut pc_.cur, &mut self.scratch)?) } else { None }
                     };
                     match rowid {

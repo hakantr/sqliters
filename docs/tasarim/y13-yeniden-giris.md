@@ -314,3 +314,57 @@ Sıra: S1 küçük ve bağımsızdır; S2 en büyük ve S3'ün önkoşuludur. S3
   - Paylasilan VTable: `with_lent_instance` ayni sanal tablo icin ic ice xBestIndex'te `Locked` doner (checkout Busy); C `VTable` nesnesini paylasir (vtab.c sqlite3GetVTable). Test yok; yapilmadi.
 - **S4 (VFS geri cagrilari):** yapilmadi (walvfs-3.2/3.2.2/4.0 icin pager `&mut` tutarken VFS cagrisi icinden baglanti odunc vermek `DatabaseSet`'ten calisan yuvanin ayrilmasini ister; `sqlite3_memdebug_fail` ayrica bellek enjeksiyonu).
 - **prepare perf (S3b `RefCell<&mut ConnectionInner>`):** release, 30000 hazirlama agirlikli deyim, 5 koşu yuklu makinede: onceki ikili (bin-base/sqliters-rel) en iyi 1.71 s (1.71-2.04), simdiki en iyi 1.68 s (1.68-2.86). Fark gurultu icinde; calisma zamani odunc denetimi kaldirilmadi.
+
+## Adim durumu (oturum 6, R30): xCmp kapali envanter, devam ettirilebilir arama
+
+### 1. Uygulama collation'i karsilastirma yerleri (kapali envanter)
+
+Yontem: `grep` ile `coll.cmp`, `.cmp)(`, `compare_text_bytes`, `sqlite3_mem_compare`, `record_compare`, `x_record_compare`, `IdxKeyCompare`, `bc_index_moveto`, `custom_collation`, `from_custom` butun `crates/` (tests dahil) uzerinde. Tek bir yerde `(coll.cmp)(a, b)` calisir: `compare_text_bytes_h` (vdbemem.rs, C `vdbeCompareMemString` vdbeaux.c:4515) ve ev sahibinin `custom_collation_impl`i (vdbe_host.rs, kapsamli cagri yoksa yedek). Ona giden butun yollar:
+
+| # | Port yeri | C karsiligi | Uygulama collation'ina ulasir mi | Baglanti odunc |
+|---|---|---|---|---|
+| 1 | `sqlite3_mem_compare_h` <- OP_Eq/Ne/Lt/Le/Gt/Ge (vdbe.rs), OP_Compare | vdbe.c OP_Eq.. -> `sqlite3MemCompare` vdbeaux.c:4618 | evet | evet (R29) |
+| 2 | `sqlite3_mem_compare_h` <- `minmaxStep`, `minmaxFunc`, `nullifFunc` | func.c | evet | evet (R29) |
+| 3 | `vdbe_is_matching_index_key` -> `sqlite3_mem_compare_h` | vdbeaux.c:5533 `vdbeIsMatchingIndexKey` (`sqlite3VdbeFindIndexKey` :5631) | evet (OP_IFindKey, OP_IdxDelete `sqlite3VdbeFindIndexKey`) | **evet (R30; once host'suz)** |
+| 4 | `UnpackedRecord::x_record_compare*` <- `bc_index_seek` (btcursor.rs) <- `index_moveto` (OP_SeekGE/GT/LE/LT, OP_Found/NotFound/NoConflict/IfNoHope, OP_IdxDelete, OP_SeekScan, OP_IdxInsert) | btree.c:6077 `sqlite3BtreeIndexMoveto` -> `xRecordCompare` -> `sqlite3VdbeRecordCompareWithSkip` vdbeaux.c:4772 -> `vdbeCompareMemString` | evet | evet (R30: durum makinesi) |
+| 5 | `restore_cursor_position` (vdbe.rs) -> `index_moveto` | btree.c:906 `btreeRestoreCursorPosition` -> :918 `btreeMoveto` (:870) -> `sqlite3BtreeIndexMoveto` | evet (kaydedilmis indeks imleci) | **evet (R30; once host'suz)** |
+| 6 | `bc_insert_inner` ici moveto (btcursor.rs) | btree.c:9467 `sqlite3BtreeInsert`: :9601 `btreeMoveto` "if( loc==0 && (flags & BTREE_SAVEPOSITION)==0 )" | evet (OP_IdxInsert, USESEEKRESULT yok) | **evet (R30)**: VDBE aramayi `index_moveto` ile yapar, `bc_insert_positioned` ayni aramayi tekrarlamaz |
+| 7 | `sqlite3_vdbe_idx_key_compare` <- OP_IdxGE/GT/LE/LT, OP_SeekScan | vdbeaux.c:5286 `sqlite3VdbeIdxKeyCompare` | evet | evet (`compare_with_host`) |
+| 8 | siralayici: `SorterComparator::compare`, `compare_with_h`, `PmaMerge::*` (vdbesort.rs) | vdbesort.c `vdbeSorterCompare`, `vdbeMergeEngineStep` | evet | evet (ana is parcacigi; is parcacigi isleri U7) |
+| 9 | `sqlite3_mem_compare(.., None)` expr.rs:2124 | expr.c:6980 `exprCompareVariable` -> `sqlite3MemCompare(pL, pR, 0)` | **hayir**: C de `pColl=0` verir | gerekmez |
+| 10 | `compare_records_with_encoding`, `compare_raw_*`, `seek_index_*`, `index_contains_prefix_raw` (sqliters-types/record.rs, btree lib.rs/page.rs) | eski btree yardimcilari | `delete_index` yalniz btree testlerinde; `seek_index_equal` ve ekibi cekirdek/VDBE'den cagrilmaz (grep: 0 cagri disinda testler) | olu kod, yurutmede ulasilmaz |
+
+Kalan yer yok. Genel kural (R30): bir anahtarin alanlarindan biri **kapsamli** (baglanti alan) geri cagrili collation ise (`CollRt.scoped`) arama durum makinesi her karsilastirmada durur ve ev sahibi `xCmp`yi baglanti odunc vererek calistirir; duz `Fn(&str,&str)` kapanislarinin SQL calistiracak baglantisi yoktur (`enter()` MISUSE verir), onlar yerinde karsilastirilir (onceki arama davranisi, performans).
+
+### 2. Devam ettirilebilir arama (replay kalkti)
+
+`bc_index_moveto` artik `bc_index_seek`in satir ici surucusudur. `bc_index_seek(cur, &mut IndexSeek, key)` C'nin `sqlite3BtreeIndexMoveto`sunun durum makinesidir: fazlar `Start / AwaitLast / AfterLast / AwaitFirst / AfterFirst / Root / PageTop / Probe / AwaitCell / PageEnd`; kararlar ve sirasi btree.c:6077-6250: son hucreyi dene (`cursorOnLastPage`, `indexCellCompare` 99 kurali), ilk hucreyi dene (iPage>0, `BTCF_ValidOvfl|AtLast` temizligi), `moveToRoot`, sayfada ikili arama (`lwr/upr/idx`), tasan kayit `bc_access_payload` + genel karsilastirma, `c==0` ise `errCode` denetimi, yaprakta `*pRes=c`, aksi halde `moveToChild(lwr)`. `IndexSeek::lent()` ile karsilastirma yerine `IndexSeekStep::Compare(probe)` doner; cagiran `answer_probe` ile (host uzerinden) karsilastirir, `IndexSeek::answer(c)` verir, ayni durumdan devam eder. Yeniden oynatma, bellek (`memo`), klonlanan imlec ve `restarts>8 -> corrupt()` **silindi**.
+
+**`restarts > 8` analizi.** Eski tasarimda her karsilastirma aramayi bastan, bellekteki yanitlarla yeniden calistiriyordu; uyusmazlik ancak imlec/sayfa karsilastirmalar arasinda degisirse olusurdu (yanitlanan probe baska bir hucreyi gosterirdi). Imleci ve sayfalari karsilastirma sirasinda degistirebilecek tek sey arama sirasinda calisan ic ice SQL'dir. Yeni makinede uyusmazlik kavrami yoktur: `cur` ve `st` cagirandadir, aralarda dokunulmaz. Kalan tehlike ic ice SQL'in **aranan b-agacinin sayfalarini** degistirmesidir; C'de sonuc tanimsizdir (U6) ve tanimli hatalar bunu kapatir: (a) aranan koke yazan `OP_OpenWrite`/`OP_Clear`/`OP_Destroy` -> MISUSE (`index_search_conflict`); `OP_Destroy`da C'nin kendi `SQLITE_LOCKED` denetimi (`nVdbeRead > nVDestroy+1`, vdbe.c:7199) once gelir ve etkin bir dis deyimle her zaman tetiklenir; (b) **yeni:** ic ice `ROLLBACK` ve `ROLLBACK TO` (`sqlite3RollbackAll`/`sqlite3BtreeSavepoint` btree.c:4651 hepsi imleci "FAULT" yapar, sayfalari birakir; C aramayi birakilmis sayfa isaretcileriyle surdurur: tanimsiz) -> MISUSE ("cannot roll back while a collating function is running in an index search"). `SQLITE_CORRUPT` artik bu yoldan hic uretilmez.
+
+### 3. Deneyler (C = `configure --all --memsys5`, hata ayiklamasiz, ayri dizinde derlendi; testfixture'in kendisi `SQLITE_DEBUG`tur ve `vdbeRecordCompareDebug` ile her sifir olmayan karsilastirmada `xCmp`yi ikinci kez cagirir)
+- `y13b/e1.tcl` (kaydedilmis indeks imlecinin geri yuklenmesi + ic SQL), `e2.tcl` (UNIQUE/REPLACE/IGNORE/UPDATE/DELETE/join, ic SQL): sonuc ve karsilastirma **sirasi ve sayisi** C ile ayni (`diff` bos). Birim testi: `crates/sqliters-core/src/y13_collation_tests.rs` (beklenen sayilar C'den).
+- `e3.tcl` (ic SQL baska tabloya yazar, DROP, ROLLBACK, COMMIT, DROP INDEX, ayni indekse INSERT, VACUUM): COMMIT, baska tabloya yazma, VACUUM sonucu ve hata metni C ile ayni; `DROP`: C `database table is locked`, port ayni; `ROLLBACK` ve ayni indekse INSERT tanimsiz C davranisi icin tanimli hatadir.
+
+### 4. S4 (VFS geri cagrilari): sayilar ve kalan tasarim (yapilmadi)
+Ayrintili plan devir notu §24'tedir. Bu oturumun olcumu: pager+btree kutuphanesinde dosya yontemi cagri yeri sayisi (testler haric): `read_at` 31, `write_at` 42, `truncate` 34, `sync` 18, `file_size` 34, `lock`/`unlock` 115, `device_characteristics`/`sector_size` 12; yani `VfsFile` yontemlerine baglam parametresi eklemek ~300 cagri yerine dokunur ve her birinin ustundeki `&mut Pager`/`&mut Btree` zinciri, baglanti `ConnectionInner`i ile ayni nesne agacinda oldugundan (`inner.db_set` -> yuva -> btree -> pager) `&mut ConnectionInner`in odunc verilebilmesi icin calisan yuvanin `DatabaseSet`ten gecici ayrilmasini (`Option::take`) ve dis deyimin her yuva erisiminin bunu tolere etmesini ister. walvfs-3.2/3.2.2 ic ice deyimi (`SELECT hex(randomblob(4000))`) tablo ve sayfaya dokunmaz, yani U3 tanimli hatasi ile uyumludur; 3.2.2 ayrica `sqlite3_memdebug_fail` ister (belleklenmis N'inci ayirma basarisizligi: `membudget` enjeksiyonu, R+ karari). Ayni kapsamda U3 hatasi: ayrilan yuvaya dokunan her deyim `SQLITE_MISUSE` ("the database is being written by a VFS callback"). Bir oturumdan buyuk is; btree-esit dalinin pager/WAL degisiklikleri birlestikten sonra yapilmali.
+
+### 5. Y-44 (cok gecisli hazirlama): karar tablosu (kod degismedi)
+Ortak neden: cekirdegin eski on yuzu (`Stmt` AST'si, eski cozumleme ve dogrulama: `check_c_prepare_error` vb.) C boru hattindan once calisir; C ile ayni hata kodu/metni/ofseti gerektigi yerde C'nin kod uretecini ikinci kez calistirip yanitini ister (`c_prepare_diagnostic`). C'de bu kararlarin hepsi tek `sqlite3Prepare` gecisinde, kod uretimi sirasinda verilir.
+
+| Yer (lib.rs) | Ne karar veriyor | C'deki yeri | Hedef |
+|---|---|---|---|
+| 4842, 10882, 12440 `connect_vtab_misses` | hangi sanal tablolarin once baglanacagi (uretec bagli ornege salt okur bakar) | `sqlite3LocateTable` -> `sqlite3VtabCallConnect` (build.c/vtab.c), kod uretimi sirasinda | uretecin tablo aramasi bagli olmayan sanal tabloyu odunc baglantiyla (`with_lent_instance`, S3b) kendisi baglasin; tekrar hazirlama kalkar |
+| 8463 | gorunume DML'de `SQLITE_ERROR_MISSING_COLLSEQ` | `sqlite3ViewGetColumnNames`/resolve.c | on yuz denetimi silinince uretecin hatasi dogrudan |
+| 8778 | SELECT sutun adlari (makine yoksa) | `generateColumnNames` select.c | program zaten sutun adlarini tasir; on yuz yedegi silinir |
+| 9391 | ORDER BY'da toplama ("misuse of aggregate") | resolve.c `resolveOrderGroupBy`/`sqlite3ExprAnalyzeAggregates` | uretecin hatasi |
+| 9420, 9448, vdbe_host.rs:321 | "row value misused" / "sub-select returns N columns" (hangisi, nerede) | expr.c `sqlite3ExprCheckHeight`/resolve.c `resolveExprStep` | uretecin hatasi |
+| 9494, 9849 | "unknown database" (qualifier, ofset) | build.c `sqlite3TwoPartName` | uretecin hatasi |
+| 9517 | ALTER TABLE ... ofset | alter.c | uretecin hatasi |
+| 9590 | `no such function` / argüman sayisi | resolve.c `resolveExprStep` | uretecin hatasi |
+| 11088 | "Recursion limit" / ayristirici sinirlari | parse.y / `sqlite3ErrorMsg` | uretecin hatasi |
+| 11111-11128 `c_explain_tail` | cekirdegin ayristiricisi reddettigi deyimde C'nin mesaji/ofseti, EXPLAIN | parse.y, `sqlite3Prepare` | on yuz silinince tek gecis |
+| 11787 | sutun decltype'i (makine yoksa) | `generateColumnTypes` select.c | program tasir; yedek silinir |
+| cgen.rs:1686 `schema_probe` | sema yuklu degilken hata ofsetinin davranisi (karsi olgusal onbellek durumu) | `sqlite3Init` `EncodingFixed` (parse.y:523) | on yuz silinince gerekmez |
+
+Hepsi bagimsiz kararlar degil, ayni kok nedene (eski on yuz) bagli; tek tek tasimak yerine on yuzun hata uretimi Faz 1 ile kalkinca satir satir silinir. `BEST_INDEX_MEMO` (cgen.rs:214) tek gecise baglidir: `connect_vtab_misses` ve `prepare_program_in_session` ikinci gecisi kalkmadan silinemez (xBestIndex cagri sayisi C'den fazla olur).

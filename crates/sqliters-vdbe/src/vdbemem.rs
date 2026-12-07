@@ -54,6 +54,10 @@ pub struct CollRt {
     pub cmp: CollCmp,
     /// The application-defined collation behind `cmp` (`None` for the three built-ins).
     pub custom: Option<sqliters_types::CustomCollation>,
+    /// The application collation's callback takes the connection (it may run SQL): its
+    /// comparisons are made with the connection lent ([`CollHost`]). A callback that is a plain
+    /// closure has no connection to run SQL with and is compared in place.
+    pub scoped: bool,
     /// Where a failing application callback leaves its error for a caller that checks it after
     /// each record comparison (`with_fallible_cmp`).
     pub failure: Option<Arc<Mutex<Option<SqliteError>>>>,
@@ -77,6 +81,7 @@ impl CollRt {
                 }
             }),
             custom: Some(cc),
+            scoped: false,
             failure: None,
         }
     }
@@ -173,7 +178,7 @@ pub fn builtin_coll(name: &str) -> Option<CollRt> {
     } else {
         return None;
     };
-    Some(CollRt { enc: 1, name: name.to_owned(), is_binary, cmp: Arc::new(f), custom: None, failure: None })
+    Some(CollRt { enc: 1, name: name.to_owned(), is_binary, cmp: Arc::new(f), custom: None, scoped: false, failure: None })
 }
 
 /// `struct sqlite3_value` / `Mem`.

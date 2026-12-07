@@ -1072,7 +1072,7 @@ impl VdbeSorter {
     }
 
     /// `vdbeSorterFlushPMA`
-    fn flush_pma(&mut self, mut host: CollHostRef<'_, '_>) -> SqlResult<()> {
+    fn flush_pma(&mut self, host: CollHostRef<'_, '_>) -> SqlResult<()> {
         self.b_use_pma = true;
         if self.list.is_empty() {
             return Ok(());
@@ -1140,8 +1140,15 @@ impl VdbeSorter {
     }
 
     /// `sqlite3VdbeSorterWrite`; an application collation runs through `host`.
+    #[cfg(not(feature = "test-diagnostics"))]
     pub(crate) fn write_checked_h(&mut self, val: &[u8], host: CollHostRef<'_, '_>) -> SqlResult<()> {
         self.write_checked_with_reserve_fault(val, || false, host)
+    }
+
+    /// No record has been written to this sorter yet (`largest_pma_record == 0`).
+    #[cfg(feature = "test-diagnostics")]
+    pub(crate) fn first_record_pending(&self) -> bool {
+        self.largest_pma_record == 0
     }
 
     pub(crate) fn write_checked_with_reserve_fault(
