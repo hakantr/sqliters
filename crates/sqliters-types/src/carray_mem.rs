@@ -58,6 +58,10 @@ pub struct CarrayBind {
     pub n_data: i32,
     /// `mFlags`
     pub flags: i32,
+    /// The budget shares of the buffers `sqlite3_carray_bind_v2()` keeps: the `carray_bind`
+    /// object (carray.c:462) and, for `SQLITE_TRANSIENT`, its copy of the data (carray.c:490).
+    /// Given back when the last clone of the pointer goes away (`carrayBindDel()`).
+    pub guards: Arc<Vec<crate::membudget::MemGuard>>,
 }
 
 /// The addresses the test fixture hands to Tcl (`testPointerToString()` of test1.c): each

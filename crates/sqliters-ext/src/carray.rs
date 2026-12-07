@@ -4,6 +4,7 @@
 //! raw addresses, so the pointer is a [`CarrayMemory`] (`sqlite3_bind_pointer(.., "carray", ..)`)
 //! or a [`CarrayBind`] (`sqlite3_carray_bind()`, pointer type `"carray-bind"`).
 
+use sqliters_types::membudget::{self, Kind, MemGuard, NoMem};
 use sqliters_types::{
     CarrayBind, CarrayData, CarrayMemory, ErrorCode, Result, RuntimePointer, SqliteError, VTabConstraintOp,
     VTabHostContext, VTabIndexInfo, VTabRiskFlags, Value, VirtualCursor, VirtualTable, VirtualTableModule,
@@ -52,12 +53,26 @@ impl VirtualTableModule for CarrayModule {
     /// `carrayConnect`
     fn connect(&self, ctx: &mut dyn VTabHostContext, _args: &[String]) -> Result<Box<dyn VirtualTable>> {
         ctx.declare_vtab("CREATE TABLE x(value,pointer hidden,count hidden,ctype hidden)")?;
-        Ok(Box::new(CarrayTable))
+        // pNew = sqlite3_malloc( sizeof(*pNew) ) (carray.c:131): the table object is budgeted
+        let guard = charge(std::mem::size_of::<CarrayTable>()).map_err(|_| nomem())?;
+        Ok(Box::new(CarrayTable { _guard: guard }))
     }
 }
 
+/// The budget share of a heap allocation (`sqlite3_malloc()`): `Err` is `SQLITE_NOMEM`.
+fn charge(n: usize) -> std::result::Result<MemGuard, NoMem> {
+    membudget::charge(n, Kind::Heap)
+}
+
+fn nomem() -> SqliteError {
+    SqliteError::new(ErrorCode::NoMem, "out of memory")
+}
+
+/// `sqlite3_vtab` as `carrayConnect()` allocates it
 #[derive(Debug)]
-struct CarrayTable;
+struct CarrayTable {
+    _guard: MemGuard,
+}
 
 impl VirtualTable for CarrayTable {
     /// `carrayBestIndex`
@@ -119,7 +134,10 @@ impl VirtualTable for CarrayTable {
     }
 
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+        // pCur = sqlite3_malloc( sizeof(*pCur) ) (carray.c:151)
+        let guard = charge(std::mem::size_of::<CarrayCursor>()).map_err(|_| nomem())?;
         Ok(Box::new(CarrayCursor {
+            _guard: guard,
             i_rowid: 0,
             data: None,
             offset: 0,
@@ -132,6 +150,8 @@ impl VirtualTable for CarrayTable {
 
 /// `struct carray_cursor`
 struct CarrayCursor {
+    /// the budget share of `sqlite3_malloc( sizeof(*pCur) )`
+    _guard: MemGuard,
     i_rowid: i64,
     /// `pPtr`: the block and the byte offset the pointer designates
     data: Option<sqliters_types::CarrayBlock>,

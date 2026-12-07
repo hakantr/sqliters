@@ -9298,19 +9298,28 @@ fn cmd_carray_bind(host: &SharedHost, args: &[String]) -> TclResult<String> {
     }
     let (mut e_type, mut flags_override) = (0i32, 0i32);
     let (mut is_transient, mut is_static) = (false, false);
+    // xDel==SQLITE_TRANSIENT (test1.c keeps it for no data even though isTransient is cleared)
+    let mut transient_opt = false;
+    let mut is_malloc = false;
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         match args[i].as_str() {
             "-transient" => {
                 is_transient = true;
+                is_malloc = false;
+                transient_opt = true;
                 is_static = false;
             }
             "-static" => {
                 is_static = true;
+                is_malloc = false;
+                transient_opt = false;
                 is_transient = false;
             }
             "-malloc" => {
+                is_malloc = true;
                 is_static = false;
+                transient_opt = false;
                 is_transient = false;
             }
             "-v2" => {}
@@ -9343,11 +9352,21 @@ fn cmd_carray_bind(host: &SharedHost, args: &[String]) -> TclResult<String> {
     let idx = tcl_int_arg(&args[i + 1])?;
     let vals = &args[i + 2..];
     let n_data = vals.len();
+    // Every sqlite3_malloc() of test_carray_bind() and sqlite3_carray_bind_v2() is a budgeted
+    // buffer here, in C's order (test1.c:4620-4780, carray.c:462-492): the fault simulation
+    // and the hard limit see the same allocation points. The buffers C frees before the call
+    // returns (`tmp`) give their share back on drop.
+    let nomem = || TclControl::Error(ErrorCode::NoMem.as_str().to_owned());
+    let ch = |n: usize| sqliters_types::membudget::charge(n, sqliters_types::membudget::Kind::Heap).map_err(|_| nomem());
+    let mut tmp: Vec<sqliters_types::membudget::MemGuard> = Vec::new();
     let data = if n_data == 0 {
+        // (case 5: aData = "")
         CarrayData::Bytes(Vec::new())
     } else {
         match e_type {
-            0 | 1 | 2 => {
+            0..=2 => {
+                // `a = sqlite3_malloc( sizeof(int)*nData )` (4 or 8 bytes each)
+                tmp.push(ch(n_data * if e_type == 0 { 4 } else { 8 })?);
                 let mut b = Vec::new();
                 for a in vals {
                     match e_type {
@@ -9364,23 +9383,77 @@ fn cmd_carray_bind(host: &SharedHost, args: &[String]) -> TclResult<String> {
                 }
                 CarrayData::Bytes(b)
             }
-            3 => CarrayData::Text(
-                vals.iter().map(|v| (v != "NULL").then(|| v.as_bytes().to_vec())).collect(),
-            ),
-            _ => CarrayData::Blob(
-                vals.iter().map(|v| Some(v.chars().map(|c| (c as u32 & 0xff) as u8).collect())).collect(),
-            ),
+            3 => {
+                // `a = sqlite3_malloc( sizeof(char*)*nData )`, then one sqlite3_mprintf("%s")
+                tmp.push(ch(n_data * 8)?);
+                let mut t = Vec::with_capacity(n_data);
+                for v in vals {
+                    if v == "NULL" {
+                        t.push(None);
+                    } else {
+                        tmp.push(ch(v.len() + 1)?);
+                        t.push(Some(v.as_bytes().to_vec()));
+                    }
+                }
+                CarrayData::Text(t)
+            }
+            _ => {
+                // `a = sqlite3_malloc( sizeof(struct iovec)*nData )`, then sqlite3_malloc64(n)
+                // for every element: a zero-length one is NULL, so SQLITE_NOMEM
+                tmp.push(ch(n_data * 16)?);
+                let mut t = Vec::with_capacity(n_data);
+                for v in vals {
+                    let bytes: Vec<u8> = v.chars().map(|c| (c as u32 & 0xff) as u8).collect();
+                    if bytes.is_empty() {
+                        return Err(nomem());
+                    }
+                    tmp.push(ch(bytes.len())?);
+                    t.push(Some(bytes));
+                }
+                CarrayData::Blob(t)
+            }
         }
     };
+    // what the bind keeps
+    let mut keep: Vec<sqliters_types::membudget::MemGuard> = Vec::new();
+    if is_malloc && n_data > 0 && e_type <= 2 {
+        // -malloc: `testCarrayAlloc(nByte)` is sqlite3_malloc(n+16); `a` is freed after the copy
+        let n_byte = n_data * if e_type == 0 { 4 } else { 8 };
+        keep.push(ch(n_byte + 16)?);
+        tmp.clear();
+    } else if !is_transient {
+        // -static: aStaticData, kept by the test until its next call; no option: xDel is
+        // sqlite3_free, the bind owns the array
+        keep.append(&mut tmp);
+    }
     // sqlite3_carray_bind_v2(): the flags must name a data type
     let flags = if flags_override == 0 { e_type } else { flags_override };
     if !(0..=4).contains(&flags) {
         return Err(TclControl::Error(ErrorCode::Error.as_str().to_owned()));
     }
+    // `pNew = sqlite3_malloc64(sizeof(*pNew))` (carray.c:462)
+    keep.push(ch(32)?);
+    // SQLITE_TRANSIENT: `pNew->aData = sqlite3_malloc64( sz>0 ? sz : 1 )` (carray.c:490), also
+    // for no data (the test keeps SQLITE_TRANSIENT then)
+    if transient_opt {
+        let mut sz = n_data * match flags {
+            0 => 4,
+            1 | 2 => 8,
+            _ => 16,
+        };
+        match &data {
+            CarrayData::Text(t) if flags == 3 => sz += t.iter().flatten().map(|z| z.len() + 1).sum::<usize>(),
+            CarrayData::Blob(t) if flags == 4 => sz += t.iter().flatten().map(Vec::len).sum::<usize>(),
+            _ => {}
+        }
+        keep.push(ch(sz.max(1))?);
+    }
+    drop(tmp);
     let bind = CarrayBind {
         data: std::sync::Arc::new(std::sync::Mutex::new(data)),
         n_data: n_data as i32,
         flags,
+        guards: std::sync::Arc::new(keep),
     };
     let ptr = sqliters_types::RuntimePointer::new("carray-bind", bind);
     match bind_pointer_to_stmt(host, &id, idx, ptr)? {
