@@ -723,3 +723,14 @@ taşma/balance yok; port aynı noktada 7. sayfaya `balance` girişi `free=115 ov
 yerine koyduğu hücrenin 7. yaprağa sığması C'de farklı karar veriyor (hücre boyu ya da nFree). Sonraki adım: C'de `sqlite3BtreeInsert`
 (btree.c ~9230-9330) girişinde `szNew`, `pPage->nFree`, `loc` ve port'taki `Btree::insert`/`replace` yolunda aynı değerleri yazdırıp ilk
 ayrılan satırı bulmak. Bu pager değil, `btree-esit` dalının b-tree işi.
+
+## 16. tur: doğrulama sonucu
+
+- Commit'ler: b89f39a0 (Y-47), 5e4cbf8c (SIZE_HINT), 3d7adb17 (savepoint4: pagerWriteLargeSector Lookup/Unref + sjfd), docs commit'leri.
+- Tcl: ref-p7-a1 (311 dosya) + ref-p7-q1 (18) koord-m12/d27'ye karşı gerileme yok; ref-p7-f1 (A+C listesi) ~401 dosyada
+  tamamlanmadan durduruldu (ioerr/backup_ioerr çok yavaş): yalnız fts3fault3 farklı (46 -> 48, iyileşme).
+- cargo test --workspace (ref-p/cargo-final.log): 63 başarısız ad, d27/koord-m12 listesinin altkümesi (yeni ad yok).
+  Not: `-p sqliters-core --lib` tek başına koşulunca h5/h4 testlerinden 3'ü düşüyor (savepoint_rollbacks_follow_the_sub_journal_of_c,
+  rtree_five_dimensions_savepoints_4096, fts5_flush_before_statement_savepoint_survives_rollback); tam koşuda düşmüyorlar,
+  nedeni (ortam mı sub-journal mı) ayrılmadı: sonraki ajan bakmalı.
+- CLI betikleri (ref-p7-sql1) ve savepoint4 son sayımı (h4/h5) bu turda sonuçlanmadı.
