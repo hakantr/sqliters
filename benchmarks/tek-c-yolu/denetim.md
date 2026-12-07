@@ -454,3 +454,8 @@ Tam koşu, referans `b5cfd9aa`.
 
 - **R31:** tam `cargo test` 63 (= koord-m11); 482 dosya koord-m11'e göre 477 eşit, 5 iyi (çökme VFS'i birleşmesinden), kötü yok; CLI'de gerileme yok. Birleştirildi: `a9bdf73`.
 - **R30** (koordinatör, son ikili `r30-21245cc`, 488 dosya, koord-m11'e göre): 16 iyi; speed2 (betik hatası "cannot commit") ve walthread (1 alt test) bir kez kötü. İkisi de r30 ve koord-m12 ikilileriyle yan yana yeniden koşuda geçti (speed2 3/3, walthread 57/57); aralıklı, tekrarlanmadı. İlk koşu disk temizliğinden önce (~31 GB boş) ve yoğun yükte yapıldı. CLI: yalnız misc003/misc004 iyi. Tam `cargo test` iki geri almadan önceki kodla 63. Birleştirildi: `4da0d16`.
+
+### Birleştirme doğrulaması: `session` R33 (`eb41c292`)
+
+- Koordinatör, son ikili `r33-eb41c29`: 49 dosya (`ext/session/*.test`, preupdate kullanan dosyalar, hook*, bind2, incrblob4). 44 dosya d27'nin yeni C tabanıyla tam eşit; koord-m12'ye göre kötü yok. Kalan 5: changesetfuzz1 ve sessiondiff (betik hatası, C boş: `test_find_binary` eksik), sessionfault 1649/12432, sessionfault2 273/5347, sessionfault3 158/1467 (geçiyor; bütçe noktası yok, kapsam eksik). CLI betikleri koord-m12 ile aynı.
+- R33: 524 dosyalık liste koord-m12'ye göre kötüsüz (like-14.2 süre ölçümü yükte düştü, tek başına geçti); son kod değişikliğinden sonra tam `cargo test` 63 (= koord-m12). Birleştirildi: `fbbfba4`.

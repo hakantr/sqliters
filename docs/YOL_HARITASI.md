@@ -294,6 +294,7 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 
 - [ ] F4.1 `stat4`: analyze.c, where.c `whereKeyStats`, `sqlite_stat4`; analyze3/5/6/8/9/B–G testleri.
 - [ ] F4.2 `preupdate-hook`, ardından `session` (`ext/session`; changeset/patchset, rebase). CDC'nin (K10-3) ve `sqldiff`'in temeli.
+  - Durum (R33, birleştirme `fbbfba4`, 2026-12-07): kayıt, apply (_v2/_v3/_strm), changegroup/concat, rebaser ve test_session.c komutları port edildi (`crates/sqliters-core/src/session/`, `sqliters-tcltest/src/session_cmds.rs`). 44 `ext/session/*.test` dosyasının 41'i C ile aynı. Kalan (R34): sessionfault/2/3 alt test sayıları (session kodunda bütçe noktası yok), changesetfuzz1/sessiondiff (`test_find_binary`), callback sırasında tutulan oturum kilidi, `SESSION_MAX_BUFFER_SZ`'nin öbür tamponları.
 - [ ] F4.3 `explain-comments`, `bytecode-vtab` (`bytecode`, `tables_used`), `stmtvtab` doğrulaması, `carray` (işaretçi bağlama dahil).
 - [ ] F4.4 `fts3`, `fts4` (+`fts3-parenthesis`, `fts3-tokenizer`, `fts3tokenize`, `fts4aux`).
 - [ ] F4.5 `geopoly`.
