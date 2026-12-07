@@ -416,3 +416,22 @@ odunc verme desenini checkpoint'a uygulamak:
 Kapsam siniri (acik yazilir): baglanti yalniz checkpoint'in db dosyasi G/C'sinde (xWrite, xTruncate, xSync, xFileControl SIZE_HINT) odunc verilir. Diger VFS
 olaylarinda (okuma, kilit, shm, journal) ic ice SQL hala "reentrant" MISUSE'tur; testlerde kullanan yoktur (envanter). Genellestirme: ayni `*_lent` deseni her pager yoluna
 eklenebilir; her yol icin once yuva `take` edilmelidir.
+
+### 5. Y-44 (tek gecisli hazirlama): oturum 7 karar tablosu ve sonuc
+Gozlenebilir olcut: bir `prepare`in xConnect / xBestIndex / xAuth cagri sayisi ve sirasi C ile ayni (Tcl deneyi `scratchpad/y13s4/cnt*.test`, C testfixture ve tclsuite ayni
+betik; `runcmp.sh`). Eski durumda iki fark vardi: (1) bagli olmayan sanal tablo icin uretec "ıskaladi", cekirdek tabloyu baglayip deyimi **yeniden uretti**: yetkilendirici
+`SQLITE_SELECT`i/`SQLITE_ALTER_TABLE`i iki kez gordu (C bir kez; cnt2.test); (2) `BEST_INDEX_MEMO` ikinci gecisin xBestIndex cagrilarini saklayip tekrar oynatiyordu.
+
+| Ek gecis (eski) | Ne karar veriyordu | C'deki yeri | Sonuc |
+|---|---|---|---|
+| `connect_vtab_misses` dongusu (`prepare_in_session_parsing`, `reprepare_in_open_tx`, `c_generated_program`) | hangi sanal tablolarin baglanacagi; sonra deyim yeniden uretilir | `sqlite3LocateTable` -> `sqlite3VtabCallConnect` (vtab.c:1002, build.c) -> `vtabCallConstructor` (vtab.c:559): kod uretimi sirasinda baglar, uretim surer | **tasindi**: `CgenHost::vtab_connect_once` (cgen.rs), baglanti odunc veren (`Source::Lent`) hazirlikta tabloyu uretecin kendi cagrisinda baglar (xConnect, odunc baglantiyla SQL calistirabilir) ve uretim devam eder. Uc dongu tek cagriya indi. Yapici hata verirse `VtabConnect::Err` (C: pParse->zErrMsg). |
+| `BEST_INDEX_MEMO` (cgen.rs) | ayni deyimin ikinci uretiminde xBestIndex cevabini tekrar oynatir | C'de yok (C bir kez uretir; SQLITE_SCHEMA yeniden denemesinde xBestIndex yeniden cagrilir) | **silindi** (+ `begin/end_best_index_memo`, harness `BestIndexMemoGuard`). Ikinci uretim bu yuzden silinebildi cunku: |
+| `check_c_prepare_error` ikinci uretimi (yalniz sanal tabloya dokunan SELECT, yetkilendirici yok) | C'nin hatasi + programi | `sqlite3Prepare` tek gecis | SELECT'te program `prepared_vtab` olarak yeniden kullanilir (tek uretim); **UTF-16 veritabanında kullanilmiyordu** (`effective_encoding()==Utf8` kosulu) -> kosul kalkti, uretim bir kez; EXPLAIN'de `c_explain_of` ayni deyimi bir daha uretiyordu -> `check_c_prepare_error` EXPLAIN'i atlar (hata `c_explain_of`un `CExplain::Error`undan gelir). |
+| `c_prepare_probe` / `select_schema_use_of` (kaynak `Source::Refs`, `suppress_vtab_callbacks`, yetkilendiricisiz, sessiz) | sema yukleme/btree maskesi/okuma-yazma karari (cekirdegin on yuzu) | sqlite3Init + `sqlite3ReadSchema` kod uretimi icinde (sqlite3LocateTable) | **kaldi (yapisal)**: modul/yetkilendirici cagirmaz (askiya alinmis), gozlenebilir cagri sayisini etkilemez; tek gecise inmesi on yuzun (`Stmt` AST, `stmt_class`, `select_schema_use_of`) Faz 1'de kalkmasina baglidir. |
+| `c_prepare_diagnostic` / `c_explain_tail` / `schema_probe` (lib.rs ~15 yer) | hata kodu/mesaji/ofset ve EXPLAIN yedegi | parse.y / `sqlite3Prepare` | **kaldi (yapisal)**: `Source::Refs` + `suppress_vtab_callbacks`, hic modul/yetkilendirici cagirmaz; gozlenebilir etkisi yok. Silinmeleri on yuzun hata uretimiyle birlikte (Faz 1). |
+
+Deney sonuclari (C ve Rust ayni betik, ciktilar bayt bayt ayni): `cnt` (xCreate/xConnect/xBestIndex/xFilter + yetkilendirici, SELECT/UPDATE/DELETE/EXPLAIN QUERY PLAN/gorunum/iki kez
+bagli tablo), `cnt2` (kapali-acik baglanti: xConnect hazirlik sirasinda; DROP/ALTER; yetkilendiricili), `cnt3/cnt3b` (yetkilendiricisiz; IN alt sorgusu; kosul; JOIN; hazirlanmis deyim
+ve `sqlite3_step`te yeniden hazirlama), `cnt4` (UTF-16 veritabani, sema degisikligi sonrasi `sqlite3_step` yeniden hazirlamasi, bagli parametre, CTE/UNION/LIKE xFindFunction),
+`cnt5` (xConnect hatasi: bir deyimde uc tablo; gorunum; tetikleyici; ALTER/ANALYZE/CREATE INDEX; yetkilendiricili ve yetkilendiricisiz), `cnt6` (pragma_/json_each/generate_series
+eponim tablolari). Hepsi `SAME`.
