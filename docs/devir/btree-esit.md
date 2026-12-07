@@ -531,3 +531,8 @@ Commit'ler (btree-esit): 73f7ab7b (Tcl yorumlayıcısı), 36393e50 (uyarılar), 
 
 ### fts5aj ve dev profili (ölçüm)
 `--config profile.dev.opt-level=1` (tüm çalışma alanı) ile aj4000 (fts5aj'nin 4000 yinelemesi): 3.65 s; mevcut dev (opt 0): 15.3 s; C 2.28 s. Yani kalan fts5aj farkı dev profilinin opt-level 0 olmasından; `[profile.dev] opt-level = 1` tek satır, karar koordinatörün (derleme süresi/hata ayıklama etkisi).
+
+### 13. tur: son doğrulama
+- Tcl `ref-z-2` (1182 dosya, JOBS=3, bin2 = 0d6348e2 ikilileri): koord-m10 ve d26'ya göre hiçbir dosya kötüleşmedi. İyileşenler: rtreedoc3 pass (228 s, yükte), fts5aj pass 52/52 (1028 s yükte, tek başına ~233 s), progress, values, vtab1, schemareset, hook, insert4, eval, bind2 ... (d26 karşısında), interrupt 2568->3087, fts5interrupt 322->379, ctime 77->78. `ref-z-1` (168 dosya explain/progress/stmt_status): kötüleşme yok, fuzz pass.
+- cargo test --workspace: tek yeni hata `covering_index_vdbe_no_table_cursor_and_execution`: aynı süreçteki bir sibling test harness'i çalıştırıp süreç çapında DEBUG bayrağını açıyordu. DEBUG artık yalnız tclsuite/testfixture `main`'inde açılır (commit "tcltest: enable DEBUG only in the tclsuite/testfixture binaries"); test tek başına ve dosya olarak geçti. Kalan 63 hata koord-m10 listesiyle aynı.
+- CLI betikleri: koord-m10 CLI'si ile aynı sonuç (misc003 4 hata, misc005 1, if.sql 0); d26'dan farklar y13 birleşmesinden.
