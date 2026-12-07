@@ -7,9 +7,18 @@ use super::main::CsrCore;
 use super::*;
 use crate::fts5_index::rc_only;
 
-/// `sqlite3_result_error_code(pCtx, rc)`: the error an auxiliary function reports when an
-/// API call fails is the result code with its standard text.
-fn result_error_code(e: SqliteError) -> SqliteError {
+/// `fts5AuxResultError` (fts5_aux.c:111): the error an auxiliary function reports when an
+/// API call fails is the result code with its standard text, except that for SQLITE_ERROR
+/// the connection's own error message is used when `sqlite3_errcode(db)==SQLITE_ERROR`:
+/// `core.db_error` is the error of the last statement the cursor ran on the connection
+/// (cleared when one succeeds).
+fn aux_result_error(core: &CsrCore, e: SqliteError) -> SqliteError {
+    if e.code == ErrorCode::Error
+        && let Some(d) = &core.db_error
+        && d.code == ErrorCode::Error
+    {
+        return d.clone();
+    }
     rc_only(e)
 }
 
@@ -201,7 +210,7 @@ fn highlight_function(
     let z_close = fts5_value_bytes(&ap_val[2]);
     let z_in = match core.api_column_text(ctx, i_col) {
         Err(e) if e.code == ErrorCode::Range => return Ok(Value::Text(String::new())),
-        Err(e) => return Err(result_error_code(e)),
+        Err(e) => return Err(aux_result_error(core, e)),
         Ok(None) => return Ok(Value::Null),
         Ok(Some(z)) => z,
     };
@@ -224,12 +233,12 @@ fn highlight_function(
         Err(e) => hc.rc = Err(e),
     }
     if hc.rc.is_ok() {
-        let locale = core.api_column_locale(ctx, i_col).map_err(result_error_code)?;
-        cfg.tokenizer.get().map_err(result_error_code)?.tokenize(
+        let locale = core.api_column_locale(ctx, i_col).map_err(|e| aux_result_error(core, e))?;
+        cfg.tokenizer.get().map_err(|e| aux_result_error(core, e))?.tokenize(
             Fts5TokenizeMode::Auxiliary, cstr_all(&z_in), locale.as_deref(), &mut |_, s, e, colocated| {
                 if !colocated { hc.token(core, ctx, s as i32, e as i32); }
             }
-        ).map_err(result_error_code)?;
+        ).map_err(|e| aux_result_error(core, e))?;
     }
     if hc.b_open {
         let c = hc.z_close;
@@ -239,7 +248,7 @@ fn highlight_function(
     hc.append_in(hc.i_off, n_in - hc.i_off);
     match hc.rc {
         Ok(()) => Ok(result_text(&hc.z_out)),
-        Err(e) => Err(result_error_code(e)),
+        Err(e) => Err(aux_result_error(core, e)),
     }
 }
 
@@ -351,7 +360,7 @@ fn snippet_function(
             if let Some(doc) = z_doc.as_deref() {
                 let mut i_pos = 0i32;
                 // fts5SentenceFinderCb
-                cfg.tokenizer.get().map_err(result_error_code)?.tokenize(
+                cfg.tokenizer.get().map_err(|e| aux_result_error(core, e))?.tokenize(
                     Fts5TokenizeMode::Auxiliary, doc, locale.as_deref(), &mut |_, start, _, colocated| {
                     if colocated { return; }
                     let i_start_off = start.min(doc.len());
@@ -372,7 +381,7 @@ fn snippet_function(
                         a_first.push(0);
                     }
                     i_pos += 1;
-                }).map_err(result_error_code)?;
+                }).map_err(|e| aux_result_error(core, e))?;
             }
             let n_docsize = match core.api_column_size(ctx, i) {
                 Ok(n) => n,
@@ -492,12 +501,12 @@ fn snippet_function(
             hc.iter = it;
         }
         if hc.rc.is_ok() {
-            let locale = core.api_column_locale(ctx, i_best_col).map_err(result_error_code)?;
-            cfg.tokenizer.get().map_err(result_error_code)?.tokenize(
+            let locale = core.api_column_locale(ctx, i_best_col).map_err(|e| aux_result_error(core, e))?;
+            cfg.tokenizer.get().map_err(|e| aux_result_error(core, e))?.tokenize(
                 Fts5TokenizeMode::Auxiliary, zin, locale.as_deref(), &mut |_, s, e, colocated| {
                     if !colocated { hc.token(core, ctx, s as i32, e as i32); }
                 }
-            ).map_err(result_error_code)?;
+            ).map_err(|e| aux_result_error(core, e))?;
         }
         if hc.b_open {
             let c = hc.z_close;
@@ -513,7 +522,7 @@ fn snippet_function(
         z_out = hc.z_out;
         match rc {
             Ok(()) => return Ok(result_text(&z_out)),
-            Err(e) => return Err(result_error_code(e)),
+            Err(e) => return Err(aux_result_error(core, e)),
         }
     }
     match rc {
@@ -522,7 +531,7 @@ fn snippet_function(
             let _ = z_out;
             Ok(Value::Null)
         }
-        Err(e) => Err(result_error_code(e)),
+        Err(e) => Err(aux_result_error(core, e)),
     }
 }
 
@@ -579,7 +588,7 @@ fn bm25_function(
 ) -> Result<Value> {
     const K1: f64 = 1.2; // Constant "k1" from BM25 formula
     const B: f64 = 0.75; // Constant "b" from BM25 formula
-    let mut data = bm25_get_data(core, ctx).map_err(result_error_code)?;
+    let mut data = bm25_get_data(core, ctx).map_err(|e| aux_result_error(core, e))?;
     // Calculate the phrase frequency (symbol "f(qi,D)" in the documentation) for each
     // phrase in the query for the current row.
     let r = (|| -> Result<f64> {
@@ -611,7 +620,7 @@ fn bm25_function(
     core.api_set_auxdata(data);
     match r {
         Ok(score) => Ok(real_result(score)),
-        Err(e) => Err(result_error_code(e)),
+        Err(e) => Err(aux_result_error(core, e)),
     }
 }
 
@@ -640,7 +649,7 @@ fn get_locale_function(
     match core.api_column_locale(ctx, i_col) {
         Ok(Some(z)) => Ok(Value::Text(String::from_utf8_lossy(&z).into_owned())),
         Ok(None) => Ok(Value::Null),
-        Err(e) => Err(result_error_code(e)),
+        Err(e) => Err(aux_result_error(core, e)),
     }
 }
 

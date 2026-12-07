@@ -2572,14 +2572,15 @@ impl Fts5Table {
         if b_use_cksum {
             // Generate the expected index checksum based on the contents of the %_content
             // table. This block also checks that the %_docsize records match the content.
-            // (sqlite3Fts5StorageIntegrity prepares the scan without an error-message output)
+            // (fts5StorageGetStmt keeps the message in pConfig->pzErrmsg, which xUpdate and
+            // xIntegrity both set: fts5_storage.c:210, fts5_main.c:1994, 3797)
             let db_q = quote_ident(ctx.db_name());
             let src_rows = match &self.cfg.content_mode {
                 ContentMode::Normal => {
                     let content_q = quote_ident(&state.shadows.content);
                     let projection = self.cfg.content_scan_projection();
                     let sql = format!("SELECT {projection} FROM {db_q}.{content_q} AS T");
-                    storage_scan(&mut state.stmts, ctx, &sql, false)?
+                    storage_scan(&mut state.stmts, ctx, &sql, true)?
                 }
                 ContentMode::External { table, rowid_col } => {
                     let ext_q = quote_ident(table);
@@ -2589,7 +2590,7 @@ impl Fts5Table {
                         cols.push(format!("T.{}", quote_ident(c)));
                     }
                     let sql = format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", "));
-                    storage_scan(&mut state.stmts, ctx, &sql, false)?
+                    storage_scan(&mut state.stmts, ctx, &sql, true)?
                 }
                 ContentMode::Contentless => Vec::new(),
             };

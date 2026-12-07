@@ -115,6 +115,9 @@ pub(super) struct CsrCore {
     pub(super) aux_registry: Arc<Fts5AuxRegistry>,
     pub(super) db_name: String,
     pub(super) tbl_name: String,
+    /// The error of the last statement the cursor ran on the connection, `None` once one
+    /// succeeded: what `sqlite3_errcode()` / `sqlite3_errmsg()` report in `fts5AuxResultError`.
+    pub(super) db_error: Option<SqliteError>,
     /// `aColumnSize[]`.
     a_column_size: Vec<i32>,
     pub(super) i_csr_id: i64,
@@ -241,6 +244,7 @@ impl CsrCore {
             aux_registry,
             db_name: String::new(),
             tbl_name: String::new(),
+            db_error: None,
             a_column_size: vec![0; n_col],
             i_csr_id,
             e_plan: 0,
@@ -1110,7 +1114,16 @@ impl CsrCore {
         if self.flag_test(FTS5CSR_REQUIRE_CONTENT) {
             let rowid = self.cursor_rowid();
             sqliters_types::dtrace!("TR|f5q|content|rowid={}", rowid);
-            let row = self.content_lookup(ctx, &Value::Integer(rowid))?;
+            let row = match self.content_lookup(ctx, &Value::Integer(rowid)) {
+                Ok(r) => {
+                    self.db_error = None;
+                    r
+                }
+                Err(e) => {
+                    self.db_error = Some(e.clone());
+                    return Err(e);
+                }
+            };
             match row {
                 Some(r) => {
                     self.stmt = Some(ContentStmt::Lookup(Some(r)));
