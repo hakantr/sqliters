@@ -557,15 +557,20 @@ impl SessionApplyCtx<'_> {
     }
 
     /// `sessionRetryIterInit()` (line 5240)
-    fn retry_iter_init(&self, retry: &[u8], b_patchset: bool, z_tab: &str) -> ChangesetIter {
+    fn retry_iter_init(&self, retry: &[u8], b_patchset: bool, z_tab: &str) -> Result<ChangesetIter, i32> {
         let mut it =
-            ChangesetIter::start(SessionInput::from_bytes(retry), self.b_invert_constraints, true);
+            ChangesetIter::start(SessionInput::from_bytes(retry), self.b_invert_constraints, true)?;
         it.b_patchset = b_patchset;
         it.z_tab = Some(z_tab.to_owned());
         it.n_col = self.n_col;
         it.ab_pk = self.ab_pk.clone();
+        let rc = it.grow_tblhdr_for_retry(self.n_col);
+        if rc != SQLITE_OK {
+            it.finalize();
+            return Err(rc);
+        }
         it.ap_value = vec![None; 2 * self.n_col];
-        it
+        Ok(it)
     }
 
     /// `sessionApplyRetryBuffer()` (line 5282)
@@ -577,7 +582,10 @@ impl SessionApplyCtx<'_> {
         z_tab: &str,
         x_conflict: XConflict<'_>,
     ) -> i32 {
-        let mut it = self.retry_iter_init(retry, b_patchset, z_tab);
+        let mut it = match self.retry_iter_init(retry, b_patchset, z_tab) {
+            Ok(it) => it,
+            Err(rc) => return rc,
+        };
         let mut rc = SQLITE_OK;
         let mut ii: i64 = 0;
         while rc == SQLITE_OK && it.next() == SQLITE_ROW {
@@ -745,7 +753,13 @@ impl SessionApplyCtx<'_> {
             let mut p_update: Option<Statement> = None;
             let mut i_skip: i64 = 0;
             let mut b_constraint = false;
-            let mut p_up = self.retry_iter_init(&self.constraints.to_vec(), b_patchset, tab);
+            let mut p_up = match self.retry_iter_init(&self.constraints.to_vec(), b_patchset, tab) {
+                Ok(it) => it,
+                Err(e) => {
+                    rc = e;
+                    break;
+                }
+            };
             let mut i_this: i64 = -1;
             while p_up.next() == SQLITE_ROW {
                 if p_up.op == SQLITE_UPDATE {
@@ -1027,7 +1041,7 @@ pub fn changeset_apply(
     if rc == SQLITE_OK {
         let n_fk = db.db_status64(SQLITE_DBSTATUS_DEFERRED_FKS, false).map(|r| r.0).unwrap_or(0);
         if n_fk != 0 {
-            let mut s_iter = ChangesetIter::start(SessionInput::from_bytes(&[]), false, false);
+            let mut s_iter = ChangesetIter::local(SessionInput::from_bytes(&[]));
             s_iter.n_col = n_fk as usize;
             let res = x_conflict(SQLITE_CHANGESET_FOREIGN_KEY, &s_iter);
             if res != SQLITE_CHANGESET_OMIT {
@@ -1073,6 +1087,9 @@ pub fn changeset_apply_v23(
     flags: i32,
 ) -> (i32, Option<Vec<u8>>, Option<String>) {
     let b_inverse = flags & SQLITE_CHANGESETAPPLY_INVERT != 0;
-    let it = ChangesetIter::start(input, b_inverse, true);
+    let it = match ChangesetIter::start(input, b_inverse, true) {
+        Ok(it) => it,
+        Err(rc) => return (rc, None, None),
+    };
     changeset_apply(db, it, x_filter, x_filter_iter, x_conflict, want_rebase, flags)
 }

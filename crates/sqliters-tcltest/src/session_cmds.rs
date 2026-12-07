@@ -434,6 +434,10 @@ fn cmd_changeset_start(host: &SharedHost, interp: &mut TclInterp, cmd: &str, arg
     } else {
         ChangesetIter::start_v2(&cs, flags)
     };
+    let it = match it {
+        Ok(it) => it,
+        Err(rc) => return err(format!("error in sqlite3changeset_start_v2() - {rc}")),
+    };
     let id = next_id();
     ITERS.with(|i| i.borrow_mut().insert(id, TestChangeIter { iter: Some(it) }));
     let n = NEXT_ITER_CMD.with(|n| {
@@ -501,10 +505,14 @@ fn cmd_session_foreach(interp: &mut TclInterp, cmd: &str, args: &[String]) -> Tc
     let cs = bytes_of(cs);
     let n_stream = test_tcl_integer(interp, SESSION_STREAM_TCL_VAR);
     let flags = if is_invert { sqliters_core::session::SQLITE_CHANGESETSTART_INVERT } else { 0 };
-    let mut it = if n_stream == 0 {
+    let it = if n_stream == 0 {
         ChangesetIter::start_v2(&cs, flags)
     } else {
         ChangesetIter::start_v2_strm(test_stream_input(cs, n_stream), flags)
+    };
+    let mut it = match it {
+        Ok(it) => it,
+        Err(rc) => return test_session_error(rc, None),
     };
     while it.next() == sqliters_core::session::SQLITE_ROW {
         let data = test_iter_data(&it);
@@ -1084,7 +1092,10 @@ fn cmd_test_changeset(cmd: &str, args: &[String]) -> TclResult<String> {
     };
     let data = bytes_of(cs);
     let b_patch = data.first() == Some(&b'P');
-    let mut it = ChangesetIter::start_bytes(&data);
+    let mut it = match ChangesetIter::start_bytes(&data) {
+        Ok(it) => it,
+        Err(rc) => return err(format!("({rc}) - \"(null)\"")),
+    };
     let mut rc = SQLITE_OK;
     let mut z_err = String::new();
     while rc == SQLITE_OK && it.next() == sqliters_core::session::SQLITE_ROW {

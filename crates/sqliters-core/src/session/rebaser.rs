@@ -84,7 +84,10 @@ impl Rebaser {
 
     /// `sqlite3rebaser_configure()` (line 7314)
     pub fn configure(&mut self, rebase: &[u8]) -> i32 {
-        let mut it = ChangesetIter::start_bytes(rebase);
+        let mut it = match ChangesetIter::start_bytes(rebase) {
+            Ok(it) => it,
+            Err(rc) => return rc,
+        };
         let rc = self.grp.changeset_to_hash(&mut it, true);
         it.finalize();
         rc
@@ -203,7 +206,10 @@ impl Rebaser {
 
     /// `sqlite3rebaser_rebase()` (line 7331)
     pub fn rebase_bytes(&self, input: &[u8]) -> (i32, Vec<u8>) {
-        let mut it = ChangesetIter::start_bytes(input);
+        let mut it = match ChangesetIter::start_bytes(input) {
+            Ok(it) => it,
+            Err(rc) => return (rc, Vec::new()),
+        };
         let r = self.rebase(&mut it, None);
         it.finalize();
         r
@@ -211,7 +217,10 @@ impl Rebaser {
 
     /// `sqlite3rebaser_rebase_strm()` (line 7350)
     pub fn rebase_strm(&self, x_input: XInput, x_output: XOutput<'_>) -> i32 {
-        let mut it = ChangesetIter::start_strm(x_input);
+        let mut it = match ChangesetIter::start_strm(x_input) {
+            Ok(it) => it,
+            Err(rc) => return rc,
+        };
         let r = self.rebase(&mut it, Some(x_output)).0;
         it.finalize();
         r

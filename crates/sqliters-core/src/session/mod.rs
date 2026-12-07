@@ -564,6 +564,9 @@ pub struct ChangesetIter {
     pub ab_pk: Vec<u8>,
     /// `apValue[]`: `2*nCol` values, old.* then new.*; `None` is an undefined value
     pub ap_value: Vec<Option<Value>>,
+    /// `tblhdr` (line 100): the buffer C keeps `apValue[]`, `abPK` and `zTab` in. The pointer
+    /// part is zeroed; the PK flags and the name are copied into it as in C (3837-3843).
+    tblhdr: SessionBuffer,
     /// `bPatchset`
     pub b_patchset: bool,
     /// `bInvert`
@@ -573,6 +576,9 @@ pub struct ChangesetIter {
     /// `pConflict`: the row the apply conflict handler is told about (one value per column of
     /// the conflict statement, a snapshot of `sqlite3_column_value()`)
     pub conflict: Option<Vec<Value>>,
+    /// The `sqlite3_malloc(sizeof(sqlite3_changeset_iter))` of `sessionChangesetStart()`
+    /// (3447), freed with the iterator.
+    _guard: sqliters_types::membudget::MemGuard,
 }
 
 /// What `sessionChangesetNextOne()` found besides the return code.
@@ -587,9 +593,12 @@ pub struct NextOne {
 }
 
 impl ChangesetIter {
-    /// `sessionChangesetStart()` (line 3397)
-    pub fn start(input: SessionInput, b_invert: bool, b_skip_empty: bool) -> ChangesetIter {
-        ChangesetIter {
+    /// `sessionChangesetStart()` (line 3425): `SQLITE_NOMEM` if the iterator cannot be
+    /// allocated (3447).
+    pub fn start(input: SessionInput, b_invert: bool, b_skip_empty: bool) -> Result<ChangesetIter, i32> {
+        let guard = malloc64(std::mem::size_of::<ChangesetIter>())?;
+        Ok(ChangesetIter {
+            _guard: guard,
             in_: input,
             rc: SQLITE_OK,
             n_col: 0,
@@ -598,30 +607,49 @@ impl ChangesetIter {
             z_tab: None,
             ab_pk: Vec::new(),
             ap_value: Vec::new(),
+            tblhdr: SessionBuffer::new(),
             b_patchset: false,
             b_invert,
             b_skip_empty,
             conflict: None,
+        })
+    }
+
+    /// An iterator that C does not allocate (the stack `sqlite3_changeset_iter` of a caller
+    /// that only needs the fields), so it holds no budget share.
+    pub fn local(input: SessionInput) -> ChangesetIter {
+        let mut it = Self::start(input, false, false).unwrap_or_else(|_| unreachable!());
+        it._guard = sqliters_types::membudget::MemGuard::none();
+        it
+    }
+
+    /// `sessionRetryIterInit()` (5302): `sessionBufferGrow(&pRet->tblhdr, 2*nCol*sizeof(sqlite3_value*))`
+    pub fn grow_tblhdr_for_retry(&mut self, n_col: usize) -> i32 {
+        let mut rc = SQLITE_OK;
+        let n_byte = 2 * n_col * std::mem::size_of::<usize>();
+        if !self.tblhdr.grow(n_byte as i64, &mut rc) {
+            self.tblhdr.resize(n_byte, 0);
         }
+        rc
     }
 
     /// `sqlite3changeset_start()`
-    pub fn start_bytes(changeset: &[u8]) -> ChangesetIter {
+    pub fn start_bytes(changeset: &[u8]) -> Result<ChangesetIter, i32> {
         Self::start(SessionInput::from_bytes(changeset), false, false)
     }
 
     /// `sqlite3changeset_start_v2()`
-    pub fn start_v2(changeset: &[u8], flags: i32) -> ChangesetIter {
+    pub fn start_v2(changeset: &[u8], flags: i32) -> Result<ChangesetIter, i32> {
         Self::start(SessionInput::from_bytes(changeset), flags & SQLITE_CHANGESETSTART_INVERT != 0, false)
     }
 
     /// `sqlite3changeset_start_strm()`
-    pub fn start_strm(x_input: XInput) -> ChangesetIter {
+    pub fn start_strm(x_input: XInput) -> Result<ChangesetIter, i32> {
         Self::start(SessionInput::from_stream(x_input), false, false)
     }
 
     /// `sqlite3changeset_start_v2_strm()`
-    pub fn start_v2_strm(x_input: XInput, flags: i32) -> ChangesetIter {
+    pub fn start_v2_strm(x_input: XInput, flags: i32) -> Result<ChangesetIter, i32> {
         Self::start(SessionInput::from_stream(x_input), flags & SQLITE_CHANGESETSTART_INVERT != 0, false)
     }
 
@@ -636,6 +664,10 @@ impl ChangesetIter {
                 self.n_col = n_col as usize;
                 n_copy -= n_varint;
                 self.in_.i_next += n_varint;
+                // nByte = nCol*sizeof(sqlite3_value*)*2 + nCopy (3822); sessionBufferGrowOrFree()
+                let n_byte = self.n_col * std::mem::size_of::<usize>() * 2 + n_copy;
+                self.tblhdr.clear();
+                self.tblhdr.grow_or_free(n_byte as i64, &mut rc);
             } else {
                 self.n_col = n_col.max(0) as usize;
                 rc = SQLITE_CORRUPT;
@@ -643,6 +675,10 @@ impl ChangesetIter {
         }
         if rc == SQLITE_OK {
             let at = self.in_.i_next;
+            // memset(aBuf, 0, iPK); memcpy(&aBuf[iPK], &aData[iNext], nCopy) (3831-3833)
+            let i_pk = std::mem::size_of::<usize>() * self.n_col * 2;
+            self.tblhdr.resize(i_pk, 0);
+            self.tblhdr.extend_from_slice(&self.in_.buf[at..at + n_copy]);
             self.ab_pk = self.in_.buf[at..at + self.n_col].to_vec();
             let name = &self.in_.buf[at + self.n_col..at + n_copy - 1];
             self.z_tab = Some(String::from_utf8_lossy(name).into_owned());

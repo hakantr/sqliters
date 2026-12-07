@@ -704,7 +704,10 @@ impl Changegroup {
 
     /// `sqlite3changegroup_add()` (line 6860)
     pub fn add(&mut self, changeset: &[u8]) -> i32 {
-        let mut it = ChangesetIter::start_bytes(changeset);
+        let mut it = match ChangesetIter::start_bytes(changeset) {
+            Ok(it) => it,
+            Err(rc) => return rc,
+        };
         let rc = self.changeset_to_hash(&mut it, false);
         it.finalize();
         rc
@@ -712,7 +715,10 @@ impl Changegroup {
 
     /// `sqlite3changegroup_add_strm()` (line 6914)
     pub fn add_strm(&mut self, x_input: XInput) -> i32 {
-        let mut it = ChangesetIter::start_strm(x_input);
+        let mut it = match ChangesetIter::start_strm(x_input) {
+            Ok(it) => it,
+            Err(rc) => return rc,
+        };
         let rc = self.changeset_to_hash(&mut it, false);
         it.finalize();
         rc
