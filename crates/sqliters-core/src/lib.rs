@@ -1690,6 +1690,9 @@ pub(crate) struct ConnectionInner {
     pub(crate) legacy_alter_table: bool,
     pub(crate) count_changes: bool,
     pub(crate) wal_autocheckpoint_threshold: i32,
+    /// `db->xWalCallback` of `sqlite3_wal_hook` (main.c:2556); `None` leaves the default
+    /// hook of `sqlite3_wal_autocheckpoint` (`wal_autocheckpoint_threshold`, main.c:2509).
+    pub(crate) wal_hook: Option<execution_context::ScopedWalHookCallback>,
     pub(crate) c_error_byte_offset: i32,
     /// `db->dbOptFlags`: the optimizations SQLITE_TESTCTRL_OPTIMIZATIONS disabled.
     c_test_optimization_disable_mask: u64,
@@ -3014,7 +3017,9 @@ impl ConnectionInner {
     }
 
     fn maybe_run_wal_autocheckpoint(&mut self) {
-        if !self.is_autocommit() {
+        // (a hook of sqlite3_wal_hook replaces the default one, main.c:2556; it runs where
+        // sqlite3Step ends the statement, `do_wal_callbacks`)
+        if !self.is_autocommit() || self.wal_hook.is_some() {
             return;
         }
         self.db_set.process_wal_commits(self.wal_autocheckpoint_threshold, |_, instance| {
@@ -4640,6 +4645,7 @@ impl Connection {
             legacy_alter_table: false,
             count_changes: false,
             wal_autocheckpoint_threshold: SQLITE_DEFAULT_WAL_AUTOCHECKPOINT,
+            wal_hook: None,
             c_error_byte_offset: -1,
             c_test_optimization_disable_mask: 0,
             c_retained_error_message: None,
@@ -7470,30 +7476,22 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.db_set.set_wal_autocheckpoint(&mut inner.wal_autocheckpoint_threshold, n_frames);
+        inner.wal_hook = None;
         Ok(())
     }
 
-    /// Observe committed WAL frames for the Tcl fixture. Installing an observer replaces
-    /// automatic checkpointing, just as registering a callback does in SQLite.
+    /// `sqlite3_wal_hook(db, xCallback, pArg)` (main.c:2556) for a hook that uses the
+    /// connection: `hook(session, zDb, nEntry)` runs after the statement that committed the
+    /// transaction (`doWalCallbacks`, vdbeapi.c:816, 957) and may run statements on the
+    /// session. It replaces the default hook of `sqlite3_wal_autocheckpoint`.
     #[doc(hidden)]
-    #[cfg(feature = "test-diagnostics")]
-    pub fn set_test_wal_commit_observer(&self, observe: bool) -> Result<()> {
+    pub fn wal_hook_scoped(&self, hook: Option<execution_context::ScopedWalHookCallback>) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.wal_autocheckpoint_threshold = 0;
-        inner.db_set.wal_commit_events = observe.then(Vec::new);
+        inner.wal_hook = hook;
         Ok(())
-    }
-
-    /// Take post-commit events after the statement has returned and released the connection.
-    #[doc(hidden)]
-    #[cfg(feature = "test-diagnostics")]
-    pub fn take_test_wal_commit_events(&self) -> Result<Vec<(String, u32)>> {
-        let mut session = self.shared.enter()?;
-        let inner = session.inner_mut();
-        inner.ensure_usable()?;
-        Ok(inner.db_set.wal_commit_events.as_mut().map_or_else(Vec::new, std::mem::take))
     }
 
     /// Returns the currently configured `wal_autocheckpoint` threshold (`0` when disabled).
@@ -9230,6 +9228,7 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
             }
             PrepareEffect::WalAutocheckpoint(n) => {
                 inner.db_set.set_wal_autocheckpoint(&mut inner.wal_autocheckpoint_threshold, n);
+                inner.wal_hook = None;
             }
             PrepareEffect::Encoding(enc) => {
                 let enc = match enc { 2 => TextEncoding::Utf16Le, 3 => TextEncoding::Utf16Be, _ => TextEncoding::Utf8 };
@@ -12755,6 +12754,11 @@ impl Statement {
             self.invoke_profile_callback(inner);
         }
         inner.db_set.vtab_registry_mut().enter_stmt(prev_stmt);
+        // vdbeapi.c:955: "if( rc==SQLITE_DONE && db->autoCommit ){ p->rc = doWalCallbacks(db); ...}"
+        let result = match result {
+            Ok(StepResult::Done) if inner.is_autocommit() => inner.do_wal_callbacks(shared).map(|()| StepResult::Done),
+            other => other,
+        };
         if let (Some((message, offset, prior_code)), Err(error)) = (prior_diagnostic, &result)
             && !self.read_io_during_prepare
         {

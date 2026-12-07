@@ -1496,6 +1496,10 @@ pub enum TraceV2Event<'a> {
 /// The `sqlite3_trace_v2` callback.
 pub type TraceV2Callback = Box<dyn FnMut(TraceV2Event<'_>) + Send>;
 
+/// `xWalCallback` with the connection lent to it: `(session, zDb, nEntry) -> rc`
+/// (`sqlite3_wal_hook`, main.c:2556).
+pub type ScopedWalHookCallback = Arc<dyn Fn(&mut dyn crate::ScopedScalarSql, &str, i32) -> i32 + Send + Sync>;
+
 /// The commit hook as the connection stores it: it gets the connection's SQL session, as C's
 /// `xCommitCallback(pArg)` runs under the recursive `db->mutex` and may use `db`. It is shared
 /// (`Arc`, `Fn`): C may call a hook again from inside itself (a statement it runs fires it) and
