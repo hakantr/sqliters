@@ -2851,7 +2851,8 @@ fn vdbe_is_matching_index_key<H: VdbeHost>(
     }
     let mut res = 0;
     let mut idx_rec = sz_hdr;
-    let mut m = Mem::default();
+    // "memset(&m, 0, sizeof(m)); m.enc = p->pKeyInfo->enc;" (vdbeaux.c:5546)
+    let mut m = Mem { enc: ki.enc, ..Mem::default() };
     for ii in 0..usize::from(ki.n_all_field) {
         if idx_hdr as u32 >= sz_hdr {
             return Err(corrupt());

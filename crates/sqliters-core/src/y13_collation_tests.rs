@@ -39,8 +39,9 @@ fn setup() -> (Connection, Arc<AtomicUsize>, Arc<AtomicUsize>) {
 }
 
 /// Statement by statement the comparison counts of C (the insert's own `btreeMoveto`, the
-/// unique-index `NoConflict` probe, the update seeks, the scans, the join's probes). (A DELETE through
-/// this API makes 85 comparisons where C and the Tcl harness make 55: scope finding, not asserted.)
+/// unique-index `NoConflict` probe, the update seeks, the scans, the join's probes). (A DELETE makes 85
+/// comparisons here and in a default-options C build, 55 in C's `--all` testfixture build: the count
+/// depends on compile options, so it is not asserted.)
 #[test]
 fn application_collation_runs_sql_in_every_index_search() {
     let (db, compares, inner) = setup();
