@@ -4,8 +4,6 @@
 
 mod percentile;
 pub mod qrf;
-#[doc(hidden)]
-pub use cgen::{begin_best_index_memo, end_best_index_memo};
 pub mod backup;
 pub mod blob;
 pub mod session;
@@ -4848,18 +4846,10 @@ impl Connection {
                 if unloaded { inner.db_set.c_note_stats(false); }
             }
         }
-        // (C connects a virtual table while the generator codes the statement: a table it did
-        // not find connected is connected and the statement coded again, as prepare does)
+        // (C connects a virtual table while the generator codes the statement: the generator's
+        // host does, `CgenHost::vtab_connect_once`)
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
-        let mut tried = Vec::new();
-        let r = loop {
-            let outer = cgen::begin_vtab_miss_log();
-            let (r, _, _) = cgen::c_prepare(session.inner_mut(), sql);
-            let misses = cgen::end_vtab_miss_log(outer);
-            if !connect_vtab_misses(&self.shared, session.inner_mut(), misses, &mut tried) {
-                break r;
-            }
-        };
+        let (r, _, _) = cgen::c_prepare(session.inner_mut(), sql);
         // The preview's top-level PRAGMA effects must not leak
         // into a later prepare/reprepare, including one on another connection.
         let _ = cgen::take_c_pragma_effects();
@@ -4928,11 +4918,7 @@ impl Connection {
         // (one sqlite3_prepare: the code generator's sqlite3_log calls of one pass only)
         #[cfg(feature = "test-diagnostics")]
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
-        let memo = cgen::begin_best_index_memo();
         let res = self.prepare_with_mode_logged(sql, mode, prep);
-        if memo {
-            cgen::end_best_index_memo();
-        }
         #[cfg(feature = "test-diagnostics")]
         if capture {
             sqliters_types::test_diagnostics::end_codegen_log_capture();
@@ -8432,7 +8418,7 @@ struct VtabReadPrepare {
 /// instance: the tables it asked for and did not find (`misses`, not in `tried`) are
 /// connected here and the statement is prepared again; a constructor error is the
 /// generator's to report then. Returns whether there was one to connect.
-fn connect_vtab_misses(
+pub(crate) fn connect_vtab_misses(
     shared: &Arc<ConnectionShared>,
     inner: &mut ConnectionInner,
     misses: Vec<(usize, String)>,
@@ -8486,7 +8472,11 @@ fn check_c_prepare_error(
     // (this prepare is a run of the generator that is not the statement's: with an authorizer
     // it would be asked a second time, which C does not do - the program run that follows
     // decides the statement and asks it once)
-    if !usage.is_some_and(|u| u.btree_mask.is_none()) || inner.authorizer.is_some() {
+    // (an EXPLAIN is coded once, by `c_explain_of`, which reports C's error itself)
+    if !usage.is_some_and(|u| u.btree_mask.is_none())
+        || inner.authorizer.is_some()
+        || matches!(stmt, Some(Stmt::Explain { .. }))
+    {
         return Ok(VtabReadPrepare::default());
     }
     let (result, _, _) = match bound_pattern_values {
@@ -8511,8 +8501,7 @@ fn check_c_prepare_error(
                 .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }))
         }
         sqliters_codegen::PrepareResult::Program(prog)
-            if inner.effective_encoding() == TextEncoding::Utf8
-                && !cgen::prepare_dump_requested(sql) =>
+            if !cgen::prepare_dump_requested(sql) =>
         {
             Ok(VtabReadPrepare { machine: Some(prog), ..VtabReadPrepare::default() })
         }
@@ -10676,13 +10665,9 @@ impl Statement {
         // the code generator's sqlite3_log calls of one pass only, as for a prepare)
         #[cfg(feature = "test-diagnostics")]
         let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
-        let memo = cgen::begin_best_index_memo();
         let res = Self::c_machine_of_logged(
             inner, artifacts, raw_sql, is_explain, bound_values, prepared_vtab,
         );
-        if memo {
-            cgen::end_best_index_memo();
-        }
         #[cfg(feature = "test-diagnostics")]
         if capture {
             sqliters_types::test_diagnostics::end_codegen_log_capture();
@@ -10884,24 +10869,10 @@ impl Statement {
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
-        let mut tried = Vec::new();
-        let result = loop {
-            let outer = cgen::begin_vtab_miss_log();
-            let result = {
-                Self::prepare_program_in_session(shared, inner, sql, mode)
-            };
-            let misses = cgen::end_vtab_miss_log(outer);
-            // (C connects a virtual table the generator meets as it codes the statement -
-            // vtabCallConstructor(), sqlite3VtabEponymousTableInit() - and goes on: a table
-            // not connected yet is connected and the statement prepared again, also when the
-            // prepare failed without it. A constructor runs once: a table already tried
-            // returns its error to the generator.)
-            if !connect_vtab_misses(shared, inner, misses, &mut tried) {
-                break result;
-            }
-            // (prepared again with the tables connected)
-            drop(result);
-        };
+        // (C connects a virtual table the generator meets as it codes the statement -
+        // vtabCallConstructor(), sqlite3VtabEponymousTableInit() - and goes on: the generator's
+        // host does, `CgenHost::vtab_connect_once`; the statement is coded once)
+        let result = Self::prepare_program_in_session(shared, inner, sql, mode);
         let registry = inner.db_set.vtab_registry_mut();
         registry.enter_stmt(prev_stmt);
         match result.as_ref().ok().and_then(|stmt| stmt.handle_id) {
@@ -12437,26 +12408,17 @@ impl Statement {
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
         let _prep_flags = cgen::PrepFlagsScope::enter(self.prep_flags);
-        let mut tried = Vec::new();
-        let shared = Arc::clone(&self.shared);
-        let result = loop {
-            let outer = cgen::begin_vtab_miss_log();
-            // (sqlite3Prepare: a failed parse that set checkSchema calls schemaIsValid(); a
-            // changed cookie resets the schema and the statement is prepared once more)
-            let result = match self.recompile_in_open_tx(inner) {
-                Err(e) if e.code == ErrorCode::Error && c_sets_check_schema(&e.message) => {
-                    match inner.ensure_schemas_loaded_for_prepare(true) {
-                        Ok(true) => self.recompile_in_open_tx(inner),
-                        Ok(false) => Err(e),
-                        Err(e2) => Err(e2),
-                    }
+        // (sqlite3Prepare: a failed parse that set checkSchema calls schemaIsValid(); a
+        // changed cookie resets the schema and the statement is prepared once more)
+        let result = match self.recompile_in_open_tx(inner) {
+            Err(e) if e.code == ErrorCode::Error && c_sets_check_schema(&e.message) => {
+                match inner.ensure_schemas_loaded_for_prepare(true) {
+                    Ok(true) => self.recompile_in_open_tx(inner),
+                    Ok(false) => Err(e),
+                    Err(e2) => Err(e2),
                 }
-                r => r,
-            };
-            let misses = cgen::end_vtab_miss_log(outer);
-            if !connect_vtab_misses(&shared, inner, misses, &mut tried) {
-                break result;
             }
+            r => r,
         };
         let registry = inner.db_set.vtab_registry_mut();
         registry.enter_stmt(prev_stmt);

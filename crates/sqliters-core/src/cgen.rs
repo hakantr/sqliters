@@ -166,15 +166,10 @@ fn vtab_op_from_c(op: u8) -> VTabConstraintOp {
 /// The calls of an engine module into the generator's `HiddenIndexInfo` during xBestIndex.
 struct CallsAdapter<'x> {
     h: &'x mut dyn IndexInfoHidden,
-    /// The `sqlite3_vtab_in(.., bHandle>=0)` requests of the module (replayed with its plan).
-    in_requests: Vec<(usize, i32)>,
 }
 
 impl VTabIndexInfoCalls for CallsAdapter<'_> {
     fn vtab_in(&mut self, i_cons: usize, b_handle: i32) -> bool {
-        if b_handle >= 0 {
-            self.in_requests.push((i_cons, b_handle));
-        }
         self.h.vtab_in(i_cons as i32, b_handle)
     }
     fn rhs_value(&mut self, i_cons: usize) -> Option<Value> {
@@ -186,32 +181,6 @@ impl VTabIndexInfoCalls for CallsAdapter<'_> {
     fn collation(&mut self, i_cons: usize) -> String {
         self.h.collation(i_cons as i32).unwrap_or_else(|| "BINARY".to_owned())
     }
-}
-
-/// One xBestIndex call of the module during a prepare: what it was asked and what it decided.
-struct BestIndexMemoEntry {
-    db: String,
-    tab: String,
-    input: VTabIndexInfo,
-    rhs: Vec<Option<Value>>,
-    distinct: i32,
-    output: VTabIndexInfo,
-    rc: (i32, Option<String>),
-    in_requests: Vec<(usize, i32)>,
-}
-
-#[derive(Default)]
-struct BestIndexMemo {
-    entries: Vec<BestIndexMemoEntry>,
-    cursor: usize,
-}
-
-thread_local! {
-    /// C prepares a statement once, so a module's xBestIndex runs once for each plan the
-    /// planner weighs. The core can run C's code generator over the same statement more than
-    /// once (a probe, then the program): while a memo is open, the first pass calls the module
-    /// and later passes asking the same in the same order get its recorded answers.
-    static BEST_INDEX_MEMO: std::cell::RefCell<Option<BestIndexMemo>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -303,34 +272,6 @@ impl Drop for VtabConnectErrorsScope {
         let outer_failed = self.1.take();
         VTAB_CONSTRUCTOR_FAILED.with(|f| *f.borrow_mut() = outer_failed);
     }
-}
-
-/// Opens the xBestIndex memo of one statement; `false` when one is open already.
-#[doc(hidden)]
-pub fn begin_best_index_memo() -> bool {
-    BEST_INDEX_MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.is_some() {
-            return false;
-        }
-        *m = Some(BestIndexMemo::default());
-        true
-    })
-}
-
-/// Closes the memo [`begin_best_index_memo`] opened.
-#[doc(hidden)]
-pub fn end_best_index_memo() {
-    BEST_INDEX_MEMO.with(|m| *m.borrow_mut() = None);
-}
-
-/// A code generation pass begins: the module's calls are compared from the first again.
-fn best_index_memo_new_pass() {
-    BEST_INDEX_MEMO.with(|m| {
-        if let Some(memo) = m.borrow_mut().as_mut() {
-            memo.cursor = 0;
-        }
-    });
 }
 
 /// `sqlite3CreateFunc()`: the `funcFlags` of an application-defined function.
@@ -537,6 +478,105 @@ impl<'a> CgenHost<'a> {
         let inner: &mut ConnectionInner = &mut guard;
         inner.publish(&shared);
         Some(f(inner, &shared))
+    }
+}
+
+impl CgenHost<'_> {
+    /// [`Host::vtab_connect`]; `may_connect`: the table may be connected now (once).
+    fn vtab_connect_once(
+        &self, i_db: usize, table: &str, _module: &str, _args: &[String], eponymous: bool, may_connect: bool,
+    ) -> VtabConnect {
+        if let Some(deferred) = self.deferred_vtab_connect {
+            deferred.set(true);
+        }
+        if self.suppress_vtab_callbacks { return VtabConnect::Unsupported; }
+        // sqlite3VtabCallConnect() (vtab.c:698; build.c:3237 sqlite3ViewGetColumnNames): a virtual table
+        // the statement names that is not connected is connected - xConnect runs - as the
+        // statement is coded, and the coding goes on. (A prepare that owns the connection can;
+        // the constructor may run SQL on it, the lent connection.)
+        if may_connect && matches!(self.src, Source::Lent { .. }) {
+            let missing = {
+                let ds = self.db_set();
+                let reg = ds.vtab_registry();
+                ds.slots().get(i_db).is_some_and(|slot| {
+                    reg.get_connected(&slot.name, table).is_none()
+                        && !(eponymous && reg.get_connected_eponymous(table).is_some())
+                })
+            };
+            if missing && vtab_connect_error(i_db, table).is_none() {
+                let name = table.to_owned();
+                let connected = self.with_lent(|inner, shared| {
+                    crate::connect_vtab_misses(shared, inner, vec![(i_db, name.clone())], &mut Vec::new())
+                });
+                if connected == Some(true) {
+                    return self.vtab_connect_once(i_db, table, _module, _args, eponymous, false);
+                }
+            }
+        }
+        let ds = self.db_set();
+        let Some(slot) = ds.slots().get(i_db) else { return VtabConnect::Unsupported };
+        let ds = self.db_set();
+        let reg = ds.vtab_registry();
+        // (the core connects the virtual tables a statement names before the generator runs,
+        // see `prepare_in_session()`; a table it could not connect stays unsupported. An
+        // eponymous table may be connected under the schema the statement named.)
+        let entry = reg.get_connected(&slot.name, table).or_else(|| if eponymous { reg.get_connected_eponymous(table) } else { None });
+        let Some(entry) = entry else {
+            if let Some(misses) = self.vtab_misses {
+                misses.borrow_mut().push((i_db, table.to_owned()));
+            } else if let Some((rc, z_err)) = vtab_connect_error(i_db, table) {
+                // (the connection ran the constructor for this prepare and it failed)
+                return VtabConnect::Err(rc, z_err);
+            } else {
+                note_vtab_miss(i_db, table);
+            }
+            return VtabConnect::Unsupported;
+        };
+        // (an instance a prepare has lent to its xBestIndex is still the table to a statement
+        // that module runs and that names it: C's VTable stays where it is)
+        let (has_scalar_overloads, has_rename) = match &entry.state {
+            crate::vtab::VTabInstanceState::Available(vt) => {
+                let overloads = match crate::vtab::catch_callback_panic("vtab xFindFunction capability", || {
+                    Ok(vt.has_scalar_overloads())
+                }) {
+                    Ok(supported) => supported,
+                    Err(error) => return VtabConnect::Err(error.extended_code, error.message),
+                };
+                // pModule->xRename!=0
+                (overloads, vt.has_rename())
+            }
+            crate::vtab::VTabInstanceState::Busy => match entry.busy_caps {
+                Some(caps) => caps,
+                None => return VtabConnect::Unsupported,
+            },
+        };
+        // An address names the instance (C lists `vtab:%p`): the one of the registry entry (a
+        // module's table object can have size zero)
+        let id = entry.p4_id;
+        let mut ids = self.vtabs.borrow_mut();
+        if !ids.iter().any(|(i, _, _)| *i == id) {
+            ids.push((id, entry.db_name.clone(), entry.table_name.clone()));
+        }
+        let d = &entry.declared;
+        VtabConnect::Ok {
+            vtab: VTable {
+                id,
+                module_name: entry.module_name.clone(),
+                b_constraint: d.constraint_support,
+                b_all_schemas: d.uses_all_schemas,
+                // (the core's module-level risk flags stand in for sqlite3_vtab_config() calls
+                // a module would make in xConnect: the same flags the core's own checks use)
+                e_vtab_risk: match entry.effective_risk_flags() {
+                    VTabRiskFlags::Innocuous => sqliters_codegen::sqliteint::SQLITE_VTABRISK_Low,
+                    VTabRiskFlags::DirectOnly => sqliters_codegen::sqliteint::SQLITE_VTABRISK_High,
+                    _ => sqliters_codegen::sqliteint::SQLITE_VTABRISK_Normal,
+                },
+                has_find_function: d.find_function || has_scalar_overloads,
+                has_update: !entry.is_read_only && !entry.is_eponymous_only,
+                has_rename,
+            },
+            declare: Some(d.declare_sql.clone()).filter(|s| !s.is_empty()),
+        }
     }
 }
 
@@ -890,75 +930,8 @@ impl Host for CgenHost<'_> {
         })
     }
 
-    fn vtab_connect(&self, i_db: usize, table: &str, _module: &str, _args: &[String], eponymous: bool) -> VtabConnect {
-        if let Some(deferred) = self.deferred_vtab_connect {
-            deferred.set(true);
-        }
-        if self.suppress_vtab_callbacks { return VtabConnect::Unsupported; }
-        let ds = self.db_set();
-        let Some(slot) = ds.slots().get(i_db) else { return VtabConnect::Unsupported };
-        let ds = self.db_set();
-        let reg = ds.vtab_registry();
-        // (the core connects the virtual tables a statement names before the generator runs,
-        // see `prepare_in_session()`; a table it could not connect stays unsupported. An
-        // eponymous table may be connected under the schema the statement named.)
-        let entry = reg.get_connected(&slot.name, table).or_else(|| if eponymous { reg.get_connected_eponymous(table) } else { None });
-        let Some(entry) = entry else {
-            if let Some(misses) = self.vtab_misses {
-                misses.borrow_mut().push((i_db, table.to_owned()));
-            } else if let Some((rc, z_err)) = vtab_connect_error(i_db, table) {
-                // (the connection ran the constructor for this prepare and it failed)
-                return VtabConnect::Err(rc, z_err);
-            } else {
-                note_vtab_miss(i_db, table);
-            }
-            return VtabConnect::Unsupported;
-        };
-        // (an instance a prepare has lent to its xBestIndex is still the table to a statement
-        // that module runs and that names it: C's VTable stays where it is)
-        let (has_scalar_overloads, has_rename) = match &entry.state {
-            crate::vtab::VTabInstanceState::Available(vt) => {
-                let overloads = match crate::vtab::catch_callback_panic("vtab xFindFunction capability", || {
-                    Ok(vt.has_scalar_overloads())
-                }) {
-                    Ok(supported) => supported,
-                    Err(error) => return VtabConnect::Err(error.extended_code, error.message),
-                };
-                // pModule->xRename!=0
-                (overloads, vt.has_rename())
-            }
-            crate::vtab::VTabInstanceState::Busy => match entry.busy_caps {
-                Some(caps) => caps,
-                None => return VtabConnect::Unsupported,
-            },
-        };
-        // An address names the instance (C lists `vtab:%p`): the one of the registry entry (a
-        // module's table object can have size zero)
-        let id = entry.p4_id;
-        let mut ids = self.vtabs.borrow_mut();
-        if !ids.iter().any(|(i, _, _)| *i == id) {
-            ids.push((id, entry.db_name.clone(), entry.table_name.clone()));
-        }
-        let d = &entry.declared;
-        VtabConnect::Ok {
-            vtab: VTable {
-                id,
-                module_name: entry.module_name.clone(),
-                b_constraint: d.constraint_support,
-                b_all_schemas: d.uses_all_schemas,
-                // (the core's module-level risk flags stand in for sqlite3_vtab_config() calls
-                // a module would make in xConnect: the same flags the core's own checks use)
-                e_vtab_risk: match entry.effective_risk_flags() {
-                    VTabRiskFlags::Innocuous => sqliters_codegen::sqliteint::SQLITE_VTABRISK_Low,
-                    VTabRiskFlags::DirectOnly => sqliters_codegen::sqliteint::SQLITE_VTABRISK_High,
-                    _ => sqliters_codegen::sqliteint::SQLITE_VTABRISK_Normal,
-                },
-                has_find_function: d.find_function || has_scalar_overloads,
-                has_update: !entry.is_read_only && !entry.is_eponymous_only,
-                has_rename,
-            },
-            declare: Some(d.declare_sql.clone()).filter(|s| !s.is_empty()),
-        }
+    fn vtab_connect(&self, i_db: usize, table: &str, module: &str, args: &[String], eponymous: bool) -> VtabConnect {
+        self.vtab_connect_once(i_db, table, module, args, eponymous, true)
     }
 
     fn vtab_best_index(&self, vtab_id: u64, info: &mut IndexInfo, hidden: &mut dyn IndexInfoHidden) -> (i32, Option<String>) {
@@ -993,57 +966,8 @@ impl Host for CgenHost<'_> {
         v.estimated_rows = info.estimated_rows;
         v.idx_flags = info.idx_flags as u32;
         v.col_used = info.col_used;
-        let memo_key = BEST_INDEX_MEMO.with(|m| m.borrow().is_some()).then(|| {
-            let rhs: Vec<Option<Value>> = (0..info.a_constraint.len()).map(|i| hidden.rhs_value(i as i32).1).collect();
-            (v.clone(), rhs, hidden.distinct())
-        });
-        // (a later pass of the same prepare: the answer the module gave to the same question)
-        let replay = memo_key.as_ref().and_then(|(input, rhs, distinct)| {
-            BEST_INDEX_MEMO.with(|m| {
-                let mut m = m.borrow_mut();
-                let memo = m.as_mut()?;
-                let e = memo.entries.get(memo.cursor)?;
-                if e.db == db && e.tab == tab && e.input == *input && e.rhs == *rhs && e.distinct == *distinct {
-                    memo.cursor += 1;
-                    Some((e.output.clone(), e.rc.clone(), e.in_requests.clone()))
-                } else {
-                    None
-                }
-            })
-        });
-        let r = if let Some((output, rc, in_requests)) = replay {
-            v = output;
-            for (i, b) in in_requests {
-                hidden.vtab_in(i as i32, b);
-            }
-            match rc {
-                (0, _) => Ok(()),
-                (19, _) => Err(SqliteError::new(ErrorCode::Constraint, String::new())),
-                (code, msg) => Err(SqliteError::with_extended(code, msg.unwrap_or_default())),
-            }
-        } else {
-            let mut calls = CallsAdapter { h: hidden, in_requests: Vec::new() };
-            let r = self.call_best_index(&db, &tab, &mut v, &mut calls);
-            let in_requests = calls.in_requests;
-            if let Some((input, rhs, distinct)) = memo_key {
-                let rc = match &r {
-                    Ok(()) => (0, None),
-                    Err(e) if e.code == ErrorCode::Constraint => (19, None),
-                    Err(e) => (e.code as i32, Some(e.message.clone())),
-                };
-                BEST_INDEX_MEMO.with(|m| {
-                    if let Some(memo) = m.borrow_mut().as_mut() {
-                        memo.entries.truncate(memo.cursor);
-                        memo.entries.push(BestIndexMemoEntry {
-                            db: db.clone(), tab: tab.clone(), input, rhs, distinct,
-                            output: v.clone(), rc, in_requests,
-                        });
-                        memo.cursor += 1;
-                    }
-                });
-            }
-            r
-        };
+        let mut calls = CallsAdapter { h: hidden };
+        let r = self.call_best_index(&db, &tab, &mut v, &mut calls);
         for (u, cu) in info.a_constraint_usage.iter_mut().zip(v.constraint_usage.iter()) {
             u.argv_index = cu.argv_index as i32;
             u.omit = cu.omit;
@@ -1626,7 +1550,6 @@ fn c_prepare_impl(
 ) -> (PrepareResult, usize, bool) {
     #[cfg(feature = "test-diagnostics")]
     sqliters_types::test_diagnostics::new_codegen_log_pass();
-    best_index_memo_new_pass();
     let interrupted = deferred_vtab_connect.is_some();
     let use_auth = !C_NO_AUTHORIZER.with(std::cell::Cell::get);
     let (busy_timeout, wal_autocheckpoint, default_locking_mode) = {

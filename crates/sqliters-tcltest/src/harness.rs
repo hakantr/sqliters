@@ -6310,17 +6310,6 @@ fn take_eval_statement(host: &SharedHost, db_id: DbId, sql: &str) -> Option<(Sta
     Some((stmt, tail_len))
 }
 
-/// Closes the xBestIndex memo it opened.
-struct BestIndexMemoGuard(bool);
-
-impl Drop for BestIndexMemoGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            sqliters_core::end_best_index_memo();
-        }
-    }
-}
-
 /// `stmt_text` is the statement at the start of `sql`: it is what gets prepared, the rest of the
 /// script is only counted (a statement keeps a copy of the text it was prepared from).
 fn checkout_eval_statement(
@@ -6491,11 +6480,6 @@ fn db_eval(
         // dbPrepareAndBind: "Trim spaces from the start of zSql"
         rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
         let (conn, initial_nullvalue) = checkout_db_conn(host, db_id)?;
-        // (one prepare in C: the probe below and the prepare share the xBestIndex answers of
-        // virtual tables; a statement reused from the cache is not prepared again)
-        // (the engine's executor asks the modules itself when the machine does not run the
-        // statement: there the probe stays outside the interpreter, as before)
-        let memo_guard = BestIndexMemoGuard(sqliters_core::begin_best_index_memo());
         // (the statement's own text, not the rest of the script after it: a script of 100000
         // statements would otherwise key and scan 100000 ever longer strings)
         let stmt_text = match sqliters_syntax::parse_one(rem) {
@@ -6503,7 +6487,6 @@ fn db_eval(
             _ => rem,
         };
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem, stmt_text)?;
-        drop(memo_guard);
         let cur_rem_len = rem.len();
         let mut wrote_array_star = false;
 
