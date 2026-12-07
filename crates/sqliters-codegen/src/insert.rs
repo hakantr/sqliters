@@ -1720,7 +1720,8 @@ fn xfer_compatible_index(p: &Parse, dest: IndexId, src: IndexId) -> bool {
     if d.on_error != s.on_error {
         return false; // Different conflict resolution strategies
     }
-    for i in 0..s.n_key_col as usize {
+    // insert.c:3033 (trunk fd27955): compare all nColumn columns, not only the key columns.
+    for i in 0..s.n_column as usize {
         if s.ai_column[i] != d.ai_column[i] {
             return false; // Different columns indexed
         }

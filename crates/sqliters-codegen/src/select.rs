@@ -5003,7 +5003,7 @@ pub fn sqlite3_multi_values_end(p: &mut Parse, val: SelectId) {
 /// `exprListIsNoAffinity(pParse, pRow)`: return true if all expressions in the
 /// expression-list passed as the only argument are constant and have no affinity.
 fn expr_list_is_no_affinity(p: &mut Parse, row: ExprListId) -> bool {
-    if !sqlite3_expr_list_is_constant(p, row, false) {
+    if !sqlite3_expr_list_is_constant(p, row) {
         return false;
     }
     for ii in 0..p.l(row).a.len() {
@@ -5081,7 +5081,7 @@ pub fn sqlite3_multi_values(p: &mut Parse, left: SelectId, row: ExprListId) -> S
     let left_n_src = p.src(p.s(left).p_src).a.len();
     if p.b_has_with
         || p.db.init_busy
-        || !sqlite3_expr_list_is_constant(p, row, true)
+        || !sqlite3_expr_list_is_constant(p, row)
         || (left_n_src == 0 && !{
             let el = p.s(left).p_e_list;
             expr_list_is_no_affinity(p, el)

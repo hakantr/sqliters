@@ -141,14 +141,20 @@ impl PreUpdate {
             None => {
                 // This occurs when the table has been extended using ALTER TABLE ADD COLUMN.
                 // The value to return is the default value of the column.
-                match t.defaults.get(i_idx as usize).and_then(|d| d.as_ref()) {
-                    Some(Some(v)) => Ok(v.clone()),
-                    Some(None) => Err(SqliteError::new(ErrorCode::Corrupt, "database disk image is malformed")),
-                    None => Ok(Value::Null),
-                }
+                self.column_default(i_idx)
             }
             Some(Value::Integer(i)) if aff_real => Ok(Value::real(*i as f64)),
             Some(v) => Ok(v.clone()),
+        }
+    }
+
+    /// `preupdateColumnDefault()` (vdbeapi.c:2333-2375, trunk 0d8421c): the default value of
+    /// column `i_idx`, or NULL when the column has none.
+    fn column_default(&self, i_idx: i32) -> Result<Value> {
+        match self.table.defaults.get(i_idx as usize).and_then(|d| d.as_ref()) {
+            Some(Some(v)) => Ok(v.clone()),
+            Some(None) => Err(SqliteError::new(ErrorCode::Corrupt, "database disk image is malformed")),
+            None => Ok(Value::Null),
         }
     }
 
@@ -178,7 +184,9 @@ impl PreUpdate {
                 Ok(Value::Integer(self.key2))
             } else {
                 match rec.get(i_store as usize) {
-                    None => Ok(Value::Null),
+                    // vdbeapi.c:2564-2570 (trunk 0d8421c): the transfer optimization copied a
+                    // record written before ALTER TABLE ADD COLUMN; return the column default.
+                    None => self.column_default(i_idx),
                     Some(Value::Integer(i)) if t.affinity.get(i_idx as usize) == Some(&b'E') => {
                         Ok(Value::real(*i as f64))
                     }

@@ -1302,9 +1302,10 @@ pub fn sqlite3_expr_is_constant_no_parse(p: &mut Parse, e: ExprId) -> i32 {
     expr_is_const(p, e, 1, false, 0)
 }
 
-/// `sqlite3ExprListIsConstant(pParse, pList, bNoIs)`
-pub fn sqlite3_expr_list_is_constant(p: &mut Parse, list: ExprListId, b_no_is: bool) -> bool {
-    let i_init = if b_no_is { 6 } else { 1 };
+/// `sqlite3ExprListIsConstant(pParse, pList)` (expr.c:2805-2812, trunk 64c6b83): expressions
+/// containing "IS" operators are never constant here (eCode 6).
+pub fn sqlite3_expr_list_is_constant(p: &mut Parse, list: ExprListId) -> bool {
+    let i_init = 6;
     for ii in 0..p.l(list).a.len() {
         let e = p.l(list).a[ii].p_expr;
         if expr_is_const(p, e, i_init, true, 0) == 0 {

@@ -7420,6 +7420,7 @@ impl Vdbe {
                     let mut h = filter_hash(&self.a_mem, op);
                     let m = &mut self.a_mem[op.p1 as usize];
                     let n = m.z.len() as u64;
+                    debug_assert!(n <= 10_000_000); // vdbe.c:9287/9325 (trunk f287777): Bloom filters never exceed 10MB
                     if n > 0 {
                         h %= n * 8;
                         m.z[(h / 8) as usize] |= 1 << (h & 7);
@@ -7430,6 +7431,7 @@ impl Vdbe {
                     let mut h = filter_hash(&self.a_mem, op);
                     let m = &self.a_mem[op.p1 as usize];
                     let n = m.z.len() as u64;
+                    debug_assert!(n <= 10_000_000); // vdbe.c:9287/9325 (trunk f287777): Bloom filters never exceed 10MB
                     if n > 0 {
                         h %= n * 8;
                         if m.z[(h / 8) as usize] & (1 << (h & 7)) == 0 {
